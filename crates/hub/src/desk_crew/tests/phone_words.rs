@@ -166,14 +166,9 @@ async fn a_classic_bosss_turn_is_held_to_its_phone_and_allows_only_what_the_phon
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
         let base = std::fs::canonicalize(dir.path()).unwrap();
-        let (overseer, crew, d, _llm) = overseeing(
-            &base,
-            pool,
-            "ok",
-            "[oversight]\nenabled = true\nlevel = \"watch\"\n",
-            &[],
-        )
-        .await;
+        let d = desk_remembering(pool, &base).await;
+        let watches = "[oversight]\nenabled = true\nlevel = \"watch\"\n";
+        let (overseer, crew, d, _llm) = overseeing_on(&base, d, "ok", watches, &[], FAST).await;
         let (person, phone) = phone_of(&crew, &d, false).await;
         let mut dm = overseer
             .sessions
@@ -200,13 +195,16 @@ async fn a_classic_bosss_turn_is_held_to_its_phone_and_allows_only_what_the_phon
         };
         let holds: workforce_desk::phone::HoldsHub = Arc::new(|_: &str| Ok(true));
         let connected = Phone::connect(d.clone(), phone, holds).await.unwrap();
-        // Desk has no redactor here, so a phone is shown neither.
-        for (input, risky) in [
+        for (input, refused) in [
+            (json!({ "command": "cargo test" }), None),
             (
                 json!({ "command": "cargo test", "run_in_background": true }),
-                false,
+                Some(PhoneRefused::NotShown),
             ),
-            (json!({ "command": "git push --force origin main" }), true),
+            (
+                json!({ "command": "git push --force origin main" }),
+                Some(PhoneRefused::NeedsFaceId),
+            ),
         ] {
             let (url, body) = (
                 url.clone(),
@@ -215,25 +213,30 @@ async fn a_classic_bosss_turn_is_held_to_its_phone_and_allows_only_what_the_phon
             );
             let waiting = tokio::spawn(async move { hook(&url, body).await });
             let pending = eventually("the request", async || d.view(s.id).unwrap().pending).await;
-            let shown = d.request_for_phone(s.id, pending.id, String::new());
-            assert!(!shown.unwrap().0.whole);
             let ask = json!({ "session_id": s.id, "approval_id": pending.id });
             let approve = || withheld(&crew, &dm.id, "crew.approve", ask.clone());
-            assert_eq!(approve(), risky, "{input}");
+            let judged = || {
+                CURRENT_SESSION_ID.sync_scope(dm.id.clone(), || {
+                    crew.phone_judged("desk", s.id, pending.id)
+                })
+            };
+            assert_eq!(approve(), refused.is_some(), "{input}");
+            match refused {
+                None => assert_eq!(judged(), Ok(pending.request.clone())),
+                Some(_) => assert!(judged().is_err(), "{input}"),
+            }
             assert!(!withheld(&crew, &dm.id, "crew.deny", ask.clone()));
 
             let mut item = NewItem::ask("desk", OpenKind::Ask, Some(s.id), "It waits on a request");
             item.dedupe_key = approval_key(&s.id.to_string(), &pending.id.to_string());
             let item = d.store().item_open(&item).await.unwrap().item().id;
             let yes = NeedsAct::Answer("Yes, allow it".into());
-            let expected = match risky {
-                true => Err(PhoneRefused::NeedsFaceId),
-                false => Ok(()),
-            };
+            let expected = refused.map_or(Ok(()), Err);
             assert_eq!(crew.phone_may(&connected, item, &yes).await, expected);
 
             runs(true).await;
             assert!(!approve(), "{input}");
+            assert_eq!(judged(), Ok(None), "its boss reads it whole itself");
             assert!(!start(&dm.id));
             runs(false).await;
             d.decide(

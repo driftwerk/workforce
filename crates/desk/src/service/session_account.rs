@@ -701,7 +701,7 @@ impl Desk {
     }
 
     /// What the model wrote, as safely kept as what it read.
-    pub(super) fn account_redacted_text(&self, text: String) -> String {
+    fn account_redacted_text(&self, text: String) -> String {
         match &self.0.ledger.redactor {
             Some(r) => r.stored(&text).text.into_owned(),
             None => text,

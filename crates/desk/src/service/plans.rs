@@ -794,32 +794,29 @@ impl Desk {
             ),
         };
         let need = Need {
-            id: format!("plan:{}", p.id),
-            kind: NeedKind::Approval,
-            who: Who {
-                kind: PartyKind::Manager,
-                id: p.boss.clone(),
-                name: boss,
-                engine: None,
-            },
-            ask,
             why,
-            options: None,
-            chose: None,
-            since: summary.map_or(p.updated_at, |r| r.at),
-            place: Place::Dm,
-            answer: Answer::Decide {
-                at: DecideRef::Plan {
-                    plan: p.id,
-                    revision: p.revision,
-                },
-            },
             // Its plan's group, whoever its boss is now.
             group: p.group.clone(),
-            boss: None,
-            needs_face_id: false,
-            request: None,
             plan: Some(plan),
+            ..Need::new(
+                format!("plan:{}", p.id),
+                NeedKind::Approval,
+                Who {
+                    kind: PartyKind::Manager,
+                    id: p.boss.clone(),
+                    name: boss,
+                    engine: None,
+                },
+                ask,
+                summary.map_or(p.updated_at, |r| r.at),
+                Place::Dm,
+                Answer::Decide {
+                    at: DecideRef::Plan {
+                        plan: p.id,
+                        revision: p.revision,
+                    },
+                },
+            )
         };
         self.0.boss_plans.lock().awaiting.insert(p.id, need);
     }

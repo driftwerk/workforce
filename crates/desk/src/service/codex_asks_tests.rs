@@ -976,14 +976,13 @@ async fn an_allow_is_held_to_what_was_shown_when_codex_asks_again_with_more() {
         until(|| pending().is_some()).await;
         let first = pending().unwrap();
         let shown = || {
-            d.request_for_phone(s.id, first.id, String::new())
-                .unwrap()
-                .0
+            let view = d.view(s.id).unwrap();
+            d.shown_request(&view, view.pending.as_ref().unwrap())
         };
         let read = shown();
         assert!(read.whole);
         assert!(
-            !read.said_by(&first.detail),
+            !read.said_by(&first.detail, "/repo"),
             "its line is Codex's own account of the command"
         );
         let mut again = ask(0, None);
@@ -1004,7 +1003,7 @@ async fn an_allow_is_held_to_what_was_shown_when_codex_asks_again_with_more() {
                 Some(By::you()),
                 first.request.as_ref()
             ),
-            Err(DeskError::Conflict(_))
+            Err(DeskError::AskedAnew)
         ));
         assert!(pending().is_some(), "still waits");
         d.decide_judged(

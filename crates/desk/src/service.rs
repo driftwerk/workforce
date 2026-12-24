@@ -281,6 +281,9 @@ pub enum DeskError {
     NotFound,
     #[error("{0}")]
     Conflict(String),
+    /// A request asks something else by now than what was judged.
+    #[error("it asks something else now: read it again")]
+    AskedAnew,
     /// A change only a move may make: the sidebar's own routes would put a
     /// session in another boss's part of Desk. Answered as a 409 with its
     /// own `code`, so a client asks the person rather than reading the
@@ -1655,9 +1658,7 @@ fn still_asks(
 ) -> Result<(), DeskError> {
     match judged.is_none() || pending.and_then(|p| p.request.as_ref()) == judged {
         true => Ok(()),
-        false => Err(DeskError::Conflict(
-            "it asks something else now: read it again".into(),
-        )),
+        false => Err(DeskError::AskedAnew),
     }
 }
 

@@ -18,7 +18,7 @@ use workforce_desk::needs_you::{
     KEPT_SETTLED,
 };
 use workforce_desk::open_item::{ClosedBy, OpenItem, OpenState, DELEGATED_WHY};
-use workforce_desk::phone::speaking;
+use workforce_desk::phone::{speaker, speaking};
 
 use super::CrewHub;
 use crate::notices::send::{ride, send, NeedsRef, Reach, Ride, Sending};
@@ -57,6 +57,7 @@ impl CrewHub {
     /// be told otherwise already has.
     pub(super) fn needs_shown(&self, item: &OpenItem, now: DateTime<Utc>) -> Option<NeedsItem> {
         needs_item(item, self.acts_fully(&item.boss), now).map(|n| NeedsItem {
+            revision: self.with_waiting(&n),
             undo: n.undo && !(answered(n.state) && self.runs_classic(&item.boss)),
             ..n
         })
@@ -241,7 +242,8 @@ impl CrewHub {
 
     /// The person does `act` with item `id` of their Needs you list: every
     /// popup of it settled, every Desk told, and the item as it is now.
-    /// Refused when it waits on them reworded since revision `seen`.
+    /// Refused when it waits on them reworded since revision `seen`, and when
+    /// a phone answers it, or leaves it to Desk, without saying what it read.
     pub(crate) async fn needs_act(
         &self,
         id: Uuid,
@@ -263,7 +265,10 @@ impl CrewHub {
             self.needs_shown(&item, now)
                 .is_some_and(|shown| shown.revision != seen)
         };
-        if item.state != OpenState::Closed && seen.is_some_and(reworded) {
+        let unsaid = seen.is_none()
+            && speaker().is_some()
+            && matches!(act, NeedsAct::Answer(_) | NeedsAct::Delegate);
+        if item.state != OpenState::Closed && (unsaid || seen.is_some_and(reworded)) {
             return Err(ItemRefused::Reworded);
         }
         let kept = |r: eyre::Result<Option<OpenItem>>| {
@@ -274,7 +279,7 @@ impl CrewHub {
         match act {
             NeedsAct::Answer(answer) => {
                 let said = format!("{}{answer}", workforce_desk::goal::YOU_ANSWERED);
-                self.answer_needs(&item, &answer, &said).await?
+                self.answer_needs(&item, &answer, &said, seen).await?
             }
             NeedsAct::Snooze(s) => kept(
                 store
@@ -295,14 +300,15 @@ impl CrewHub {
     }
 
     /// The person answers `item` with `answer`, which its result says
-    /// as `said`.
+    /// as `said`; read at revision `seen`, when that is said.
     async fn answer_needs(
         &self,
         item: &OpenItem,
         answer: &str,
         said: &str,
+        seen: Option<&str>,
     ) -> Result<(), ItemRefused> {
-        self.answer_item(item.id, answer).await?;
+        self.answer_item_read(item.id, answer, seen).await?;
         if decided_only(&item.dedupe_key) {
             return Ok(());
         }
@@ -338,7 +344,7 @@ impl CrewHub {
             .find(|c| c.suggested);
         if let Some(choice) = suggested {
             let said = format!("{DELEGATED_WHY}: it went with “{}”.", choice.label);
-            return self.answer_needs(item, &choice.label, &said).await;
+            return self.answer_needs(item, &choice.label, &said, None).await;
         }
         if self.runs_classic(&item.boss) {
             return Err(ItemRefused::Cant(

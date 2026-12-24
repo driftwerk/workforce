@@ -3,15 +3,26 @@
 //! signed for with Face ID, or is allowed at the computer. It may turn
 //! anything down.
 
+use futures::StreamExt as _;
 use workforce_desk::floor::{Answer, DecideRef, Need};
-use workforce_desk::model::{Decision, Request};
+use workforce_desk::model::Request;
 use workforce_desk::phone::PhoneRefused;
+use workforce_desk::shown_request::ShownRequest;
 use workforce_desk::{Desk, DeskError};
 
 use crate::agent_registry::AgentRegistry;
 use crate::approvals::decide::kept_in;
 use crate::approvals::PendingApproval;
 use crate::desk_floor::Choice;
+
+/// How many needs of a floor are looked into at once.
+const LOOKED_AT_ONCE: usize = 4;
+
+/// How much of its sessions' requests one floor shows, in bytes.
+const REQUESTS_MAX: usize = 128 * 1024;
+
+/// What a request that stopped waiting as the floor was read asks.
+const ANSWERED: &str = "Answered just now";
 
 /// Whether a phone may answer the need `at` with `choice`, and the session's
 /// request that was judged, if one was; the error is one that no longer
@@ -55,34 +66,65 @@ pub(crate) async fn foretold(
     desk: Option<&Desk>,
     needs: Vec<Need>,
 ) -> Vec<Need> {
-    futures::future::join_all(needs.into_iter().map(|need| async move {
-        let Answer::Decide { at } = &need.answer else {
-            return need;
-        };
-        let session = at.of_session().zip(desk);
-        let (request, ask) = session
-            .and_then(|((id, approval, _), desk)| {
-                desk.request_for_phone(id, approval, need.ask.clone())
-            })
-            .map_or_else(
-                || (None, need.ask.clone()),
-                |(request, ask)| (Some(request), ask),
-            );
-        let may = match (session, &request) {
-            (Some(((id, approval, _), desk)), Some(shown)) => {
-                desk.phone_may_decide(id, approval, Decision::Allow, Some(&shown.revision))
-                    .await
+    let needs = futures::stream::iter(needs)
+        .map(|need| shown(registry, desk, need))
+        .buffered(LOOKED_AT_ONCE)
+        .collect()
+        .await;
+    within(needs, REQUESTS_MAX)
+}
+
+/// `needs` with the requests that `room` bytes hold, the first ones first:
+/// any more say they aren't shown.
+pub(super) fn within(needs: Vec<Need>, mut room: usize) -> Vec<Need> {
+    needs
+        .into_iter()
+        .map(|need| {
+            let Some(request) = &need.request else {
+                return need;
+            };
+            match room.checked_sub(request.size()) {
+                Some(left) => {
+                    room = left;
+                    need
+                }
+                None => Need {
+                    needs_face_id: false,
+                    request: need.request.map(ShownRequest::without_fields),
+                    ..need
+                },
             }
-            _ => may_decide(registry, desk, at, Choice::Allow).await,
+        })
+        .collect()
+}
+
+/// `need` as [`foretold`] shows it, however much others show.
+async fn shown(registry: &AgentRegistry, desk: Option<&Desk>, need: Need) -> Need {
+    let Answer::Decide { at } = &need.answer else {
+        return need;
+    };
+    if let (Some((session, approval, _)), Some(desk)) = (at.of_session(), desk) {
+        return match desk
+            .shown_on_phone(session, approval, need.ask.clone())
+            .await
+        {
+            Some(on_phone) => Need {
+                request: on_phone.request,
+                ask: on_phone.ask,
+                needs_face_id: on_phone.needs_face_id,
+                ..need
+            },
+            None => Need {
+                ask: ANSWERED.into(),
+                ..need
+            },
         };
-        Need {
-            needs_face_id: matches!(may, Ok(Err(PhoneRefused::NeedsFaceId))),
-            request,
-            ask,
-            ..need
-        }
-    }))
-    .await
+    }
+    let may = may_decide(registry, desk, at, Choice::Allow).await;
+    Need {
+        needs_face_id: matches!(may, Ok(Err(PhoneRefused::NeedsFaceId))),
+        ..need
+    }
 }
 
 /// Whether every one of the agents' requests `ids` is known to be undoable.

@@ -729,6 +729,37 @@ pub struct Need {
     pub plan: Option<PlanAsk>,
 }
 
+impl Need {
+    /// A need with nothing more said of it.
+    pub fn new(
+        id: impl Into<String>,
+        kind: NeedKind,
+        who: Who,
+        ask: impl Into<String>,
+        since: DateTime<Utc>,
+        place: Place,
+        answer: Answer,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            kind,
+            who,
+            ask: ask.into(),
+            why: None,
+            options: None,
+            chose: None,
+            since,
+            place,
+            answer,
+            group: None,
+            boss: None,
+            needs_face_id: false,
+            request: None,
+            plan: None,
+        }
+    }
+}
+
 text_enum!(PlanAsk {
     // To run it for the first time: Deny leaves it as proposed.
     New => "new",
@@ -996,44 +1027,34 @@ pub fn open_needs(turns: &[Turn]) -> Vec<Need> {
             .iter()
             .filter(|w| w.to.is_none())
             .map(move |w| Need {
-                id: format!("wait:{}:{}", t.id, w.key),
-                kind: match (&w.answer, &w.options) {
-                    (Answer::Reply, _) | (_, Some(_)) => NeedKind::Question,
-                    (Answer::Decide { .. } | Answer::Terminal, None) => NeedKind::Approval,
-                },
-                who: t.subject.who(&t.name),
-                ask: w.ask.clone(),
-                why: None,
                 options: w.options.clone(),
-                chose: None,
-                since: w.from,
-                place: t.place.clone(),
-                answer: w.answer.clone(),
-                group: None,
-                boss: None,
-                needs_face_id: false,
-                request: None,
-                plan: None,
+                ..Need::new(
+                    format!("wait:{}:{}", t.id, w.key),
+                    match (&w.answer, &w.options) {
+                        (Answer::Reply, _) | (_, Some(_)) => NeedKind::Question,
+                        (Answer::Decide { .. } | Answer::Terminal, None) => NeedKind::Approval,
+                    },
+                    t.subject.who(&t.name),
+                    w.ask.clone(),
+                    w.from,
+                    t.place.clone(),
+                    w.answer.clone(),
+                )
             })
     });
     let questions = turns.iter().filter(|t| t.asking()).filter_map(|t| {
         let q = t.question.as_ref()?;
         Some(Need {
-            id: format!("question:{}", t.id),
-            kind: NeedKind::Question,
-            who: t.subject.who(&t.name),
-            ask: q.text.clone(),
-            why: None,
             options: q.options.clone(),
-            chose: None,
-            since: t.ended_at.unwrap_or(t.started_at),
-            place: t.place.clone(),
-            answer: Answer::Reply,
-            group: None,
-            boss: None,
-            needs_face_id: false,
-            request: None,
-            plan: None,
+            ..Need::new(
+                format!("question:{}", t.id),
+                NeedKind::Question,
+                t.subject.who(&t.name),
+                q.text.clone(),
+                t.ended_at.unwrap_or(t.started_at),
+                t.place.clone(),
+                Answer::Reply,
+            )
         })
     });
     longest_waiting(waits.chain(questions).collect())
@@ -1980,27 +2001,19 @@ mod tests {
 
     #[test]
     fn needs_have_the_wire_shape_desk_reads() {
-        let need = Need {
-            id: "wait:t:a".into(),
-            kind: NeedKind::Approval,
-            who: Subject::Session {
+        let need = Need::new(
+            "wait:t:a",
+            NeedKind::Approval,
+            Subject::Session {
                 id: Uuid::nil(),
                 engine: Engine::Claude,
             }
             .who("auth-fix"),
-            ask: "Run npm test?".into(),
-            why: None,
-            options: None,
-            chose: None,
-            since: at("2026-10-29T16:30:00Z"),
-            place: Place::Session,
-            answer: decide(),
-            group: None,
-            boss: None,
-            needs_face_id: false,
-            request: None,
-            plan: None,
-        };
+            "Run npm test?",
+            at("2026-10-29T16:30:00Z"),
+            Place::Session,
+            decide(),
+        );
         let nil = Uuid::nil().to_string();
         assert_eq!(
             serde_json::to_value(&need).unwrap(),

@@ -638,22 +638,16 @@ fn floor_of(whos: &[crate::floor::Who]) -> crate::floor::FloorView {
         as_of: now,
         needs: whos
             .iter()
-            .map(|who| Need {
-                id: format!("need:{}", who.id),
-                kind: NeedKind::Question,
-                who: who.clone(),
-                ask: "Go on?".into(),
-                why: None,
-                options: None,
-                chose: None,
-                since: now,
-                place: Place::Elsewhere,
-                answer: Answer::Reply,
-                group: None,
-                boss: None,
-                needs_face_id: false,
-                request: None,
-                plan: None,
+            .map(|who| {
+                Need::new(
+                    format!("need:{}", who.id),
+                    NeedKind::Question,
+                    who.clone(),
+                    "Go on?",
+                    now,
+                    Place::Elsewhere,
+                    Answer::Reply,
+                )
             })
             .collect(),
         went_ahead: vec![],

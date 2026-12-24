@@ -133,6 +133,7 @@ impl IntoResponse for DeskError {
         let status = match &self {
             DeskError::NotFound => StatusCode::NOT_FOUND,
             DeskError::Conflict(_) => StatusCode::CONFLICT,
+            DeskError::AskedAnew => return PhoneRefused::AskedAnew.into_response(),
             DeskError::CrossesBoss => {
                 return (
                     StatusCode::CONFLICT,

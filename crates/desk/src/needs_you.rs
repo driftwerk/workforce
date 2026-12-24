@@ -321,7 +321,7 @@ fn revision_of(item: &OpenItem, choices: &[Choice]) -> String {
 }
 
 /// What `read` is told apart from any other by.
-pub(crate) fn digest(read: &serde_json::Value) -> String {
+pub fn digest(read: &serde_json::Value) -> String {
     hex::encode(Sha256::digest(read.to_string().as_bytes()))
 }
 

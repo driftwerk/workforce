@@ -965,7 +965,7 @@ async fn a_phones_floor_says_beforehand_which_needs_wait_for_face_id() {
             let id = hub.paired(false).await;
             let installed =
                 crate::floor::Installed::open(PgFloorStore::with_pool(floor).await.unwrap());
-            hub.phones.floor = Some(crate::desk_floor::Sources::new(
+            Arc::get_mut(&mut hub.phones).unwrap().floor = Some(crate::desk_floor::Sources::new(
                 installed,
                 Arc::new(|| None),
             ));
@@ -1028,7 +1028,7 @@ async fn a_phones_floor_shows_all_a_session_asks_and_its_allow_says_so() {
                 crate::floor::Installed::open(PgFloorStore::with_pool(floor).await.unwrap()),
                 d.clone(),
             );
-            hub.phones.floor = Some(crate::desk_floor::Sources::new(
+            Arc::get_mut(&mut hub.phones).unwrap().floor = Some(crate::desk_floor::Sources::new(
                 installed,
                 Arc::new(move || Some(sessions.clone())),
             ));
@@ -1054,7 +1054,8 @@ async fn a_phones_floor_shows_all_a_session_asks_and_its_allow_says_so() {
                 None,
                 "a browser's floor says nothing of it"
             );
-            let shown = approvals::foretold(&hub.phones.state.registry, Some(&d), vec![need]).await;
+            let shown =
+                approvals::foretold(&hub.phones.state.registry, Some(&d), vec![need.clone()]).await;
             let shown = serde_json::to_value(&shown[0]).unwrap();
             let request = &shown["request"];
             assert_eq!(
@@ -1067,6 +1068,45 @@ async fn a_phones_floor_shows_all_a_session_asks_and_its_allow_says_so() {
             );
             assert_eq!(shown["answer"]["at"], at, "its app adds the revision");
             assert_eq!(shown["needsFaceId"], json!(true));
+
+            let needs = vec![need.clone(); 40];
+            let all = approvals::foretold(&hub.phones.state.registry, Some(&d), needs).await;
+            let whole = |needs: &[workforce_desk::floor::Need]| -> Vec<bool> {
+                let requests = needs.iter().map(|n| n.request.as_ref().unwrap());
+                requests.map(|r| r.whole && !r.fields.is_empty()).collect()
+            };
+            assert_eq!(whole(&all), [true; 40]);
+            let room = all[0].request.as_ref().unwrap().size() * 2;
+            let capped = approvals::within(all, room);
+            assert_eq!(whole(&capped[..4]), [true, true, false, false]);
+            let last = &capped[39];
+            assert!(!last.needs_face_id);
+            assert!(last
+                .request
+                .as_ref()
+                .is_some_and(|r| !r.whole && r.fields.is_empty()));
+
+            // Codex can ask it again with more between its check and its answer.
+            let me = crate::desk_floor::FloorCaller {
+                id: hub.person.clone(),
+                personal: true,
+            };
+            let mut judged = pending.request.clone().unwrap();
+            judged.input["command"] = json!("npm test");
+            let session = serde_json::from_value(at.clone()).unwrap();
+            let answered = crate::desk_floor::answer(
+                &hub.phones.state,
+                hub.phones.floor.as_ref().unwrap(),
+                &me,
+                &session,
+                Choice::Allow,
+                None,
+                Some(&judged),
+            )
+            .await
+            .unwrap();
+            assert_eq!(answered, Err(crate::desk_floor::Unanswered::AskedAnew));
+            assert!(d.view(s.id).unwrap().pending.is_some(), "still waits");
 
             let app = hub.phones.router(&hub.phones.connect(id).await.unwrap());
             let decide = async |revision: Value, choice: &str| {

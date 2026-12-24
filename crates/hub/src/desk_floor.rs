@@ -28,7 +28,7 @@ use workforce_desk::floor::{
     self, Answer, DecideRef, Need, NeedKind, Place, Scope, Subject, Turn, Who,
 };
 use workforce_desk::model::Decision;
-use workforce_desk::phone::Phone;
+use workforce_desk::phone::{Phone, PhoneRefused};
 use workforce_desk::{Desk, DeskError};
 use workforce_identity::store::IdentityStore;
 
@@ -423,26 +423,21 @@ fn routed_need(
         ),
     };
     Need {
-        id,
-        kind: NeedKind::Approval,
-        who: Who {
-            kind: PartyKind::Agent,
-            id: row.agent_id.clone(),
-            name,
-            engine: None,
-        },
-        ask,
         why: on_its_own_why(store, row),
-        options: None,
-        chose: None,
-        since: row.created_at,
-        place,
-        answer: Answer::Decide { at },
-        group: None,
-        boss: None,
-        needs_face_id: false,
-        request: None,
-        plan: None,
+        ..Need::new(
+            id,
+            NeedKind::Approval,
+            Who {
+                kind: PartyKind::Agent,
+                id: row.agent_id.clone(),
+                name,
+                engine: None,
+            },
+            ask,
+            row.created_at,
+            place,
+            Answer::Decide { at },
+        )
     }
 }
 
@@ -544,33 +539,25 @@ pub(crate) fn config_need(
              {changed} Deny keeps the saved one.{wait}"
         )
     };
-    Need {
-        id: format!("config:{agent_id}:{}", elsewhere.hash),
-        kind: NeedKind::Approval,
-        who: Who {
+    Need::new(
+        format!("config:{agent_id}:{}", elsewhere.hash),
+        NeedKind::Approval,
+        Who {
             kind: PartyKind::Agent,
             id: agent_id.to_string(),
             name,
             engine: None,
         },
         ask,
-        why: None,
-        options: None,
-        chose: None,
         since,
-        place: Place::Dm,
-        answer: Answer::Decide {
+        Place::Dm,
+        Answer::Decide {
             at: DecideRef::Config {
                 agent_id: agent_id.to_string(),
                 hash: elsewhere.hash.clone(),
             },
         },
-        group: None,
-        boss: None,
-        needs_face_id: false,
-        request: None,
-        plan: None,
-    }
+    )
 }
 
 /// The changes made to agents' settings files outside the hub, for the
@@ -1009,6 +996,8 @@ pub(crate) enum Unanswered {
     Unloadable(crate::workspace_admission::ConfigRefusal),
     /// Not an answer it takes.
     NotOffered,
+    /// It asks something else now than what was judged.
+    AskedAnew,
 }
 
 /// Answers the request of a session `at` names with `choice`, while it still
@@ -1038,6 +1027,7 @@ fn answer_session(
     ) {
         Ok(_) => Ok(Ok(())),
         Err(DeskError::NotFound) => Ok(Err(Unanswered::Unknown)),
+        Err(DeskError::AskedAnew) => Ok(Err(Unanswered::AskedAnew)),
         Err(DeskError::Conflict(_)) => Ok(Err(Unanswered::AlreadyAnswered)),
         Err(DeskError::Invalid(_)) => Ok(Err(Unanswered::NotOffered)),
         Err(e) => Err(e.into()),
@@ -1045,7 +1035,8 @@ fn answer_session(
 }
 
 /// Answers the need `at` points to with `choice`, as `caller`, through the
-/// function that answers it everywhere else.
+/// function that answers it everywhere else; a session's request only while
+/// it still asks what was `judged`, when that is said.
 pub(crate) async fn answer(
     state: &GatewayState,
     sources: &Sources,
@@ -1053,6 +1044,7 @@ pub(crate) async fn answer(
     at: &DecideRef,
     choice: Choice,
     budget: Option<Option<workforce_desk::plan::PlanBudget>>,
+    judged: Option<&workforce_desk::model::Request>,
 ) -> eyre::Result<Result<(), Unanswered>> {
     // Only a plan's approval takes a budget.
     if budget.is_some() && !(matches!(at, DecideRef::Plan { .. }) && choice == Choice::Allow) {
@@ -1139,7 +1131,7 @@ pub(crate) async fn answer(
         }
         DecideRef::Other => Ok(Err(Unanswered::Unknown)),
         DecideRef::Session { .. } | DecideRef::Codex { .. } => {
-            answer_session(sources, caller, at, choice, None)
+            answer_session(sources, caller, at, choice, judged)
         }
         DecideRef::Breaker { subject } => {
             // The person's alone: no agent or overseer path reaches here.
@@ -1255,20 +1247,16 @@ async fn decide(
     } else {
         None
     };
-    let answered = match judged.as_ref().filter(|_| body.budget.is_none()) {
-        Some(judged) => answer_session(&sources, &caller, &body.at, body.choice, Some(judged)),
-        None => {
-            answer(
-                &r.state,
-                &sources,
-                &caller,
-                &body.at,
-                body.choice,
-                body.budget,
-            )
-            .await
-        }
-    };
+    let answered = answer(
+        &r.state,
+        &sources,
+        &caller,
+        &body.at,
+        body.choice,
+        body.budget,
+        judged.as_ref(),
+    )
+    .await;
     match answered {
         // A plan's card reads the plan as it is now.
         Ok(Ok(())) => match (&body.at, (sources.desk)()) {
@@ -1279,6 +1267,7 @@ async fn decide(
             _ => StatusCode::NO_CONTENT.into_response(),
         },
         Ok(Err(Unanswered::AlreadyAnswered)) => refusal(StatusCode::CONFLICT, "already_answered"),
+        Ok(Err(Unanswered::AskedAnew)) => PhoneRefused::AskedAnew.into_response(),
         Ok(Err(Unanswered::NotYours)) => refusal(StatusCode::FORBIDDEN, "not_yours"),
         Ok(Err(Unanswered::Unknown)) => refusal(StatusCode::NOT_FOUND, "unknown"),
         Ok(Err(Unanswered::Unloadable(why))) => {

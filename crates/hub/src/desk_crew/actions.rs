@@ -726,10 +726,9 @@ pub(super) fn charge_plain(e: workforce_desk::DeskError) -> String {
         | workforce_desk::DeskError::Invalid(why)
         | workforce_desk::DeskError::NotHeld(why)
         | workforce_desk::DeskError::WorktreeTaken { why, .. } => why,
-        e
-        @ (workforce_desk::DeskError::CrossesBoss | workforce_desk::DeskError::TooLong { .. }) => {
-            e.to_string()
-        }
+        e @ (workforce_desk::DeskError::AskedAnew
+        | workforce_desk::DeskError::CrossesBoss
+        | workforce_desk::DeskError::TooLong { .. }) => e.to_string(),
         workforce_desk::DeskError::NotFound => "That session isn’t there any more.".into(),
         workforce_desk::DeskError::Internal(e) => {
             tracing::warn!(error = %e, "a charge failed");
@@ -809,10 +808,9 @@ pub(super) fn board_plain(e: workforce_desk::DeskError) -> String {
         | workforce_desk::DeskError::Invalid(why)
         | workforce_desk::DeskError::NotHeld(why)
         | workforce_desk::DeskError::WorktreeTaken { why, .. } => why,
-        e
-        @ (workforce_desk::DeskError::CrossesBoss | workforce_desk::DeskError::TooLong { .. }) => {
-            e.to_string()
-        }
+        e @ (workforce_desk::DeskError::AskedAnew
+        | workforce_desk::DeskError::CrossesBoss
+        | workforce_desk::DeskError::TooLong { .. }) => e.to_string(),
         workforce_desk::DeskError::NotFound => "That ticket isn’t there any more.".into(),
         workforce_desk::DeskError::Internal(e) => {
             tracing::warn!(error = %e, "a board change failed");
@@ -2467,8 +2465,9 @@ impl CrewHub {
                     (true, true) => Decision::AllowForSession,
                     _ => Decision::Allow,
                 };
+                let judged = self.phone_judged(&by.party.id, *session, *approval)?;
                 let v = d
-                    .decide(*session, *approval, decision, Some(by))
+                    .decide_judged(*session, *approval, decision, Some(by), judged.as_ref())
                     .map_err(|e| answer_refused(e).unwrap_or_else(plain))?;
                 Ok(match (order.always, offered) {
                     (true, true) => format!("allowed {} and what is like it for the rest of the session", v.label()),

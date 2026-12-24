@@ -3366,10 +3366,10 @@ impl Desk {
         let st = self.0.state.lock();
         let stalled = st.lines.stalled.iter().map(|(id, s)| {
             let view = st.records.get(id).map(|r| Self::view_of(&st, r));
-            crate::floor::Need {
-                id: format!("stalled:{id}"),
-                kind: crate::floor::NeedKind::Question,
-                who: crate::floor::Who {
+            crate::floor::Need::new(
+                format!("stalled:{id}"),
+                crate::floor::NeedKind::Question,
+                crate::floor::Who {
                     kind: PartyKind::Session,
                     id: id.to_string(),
                     name: view
@@ -3377,33 +3377,16 @@ impl Desk {
                         .map_or_else(|| "A session".into(), |v| v.label().to_string()),
                     engine: view.as_ref().map(|v| v.engine),
                 },
-                ask: s.text.clone(),
-                chose: None,
-                why: None,
-                options: None,
-                since: s.since,
-                place: crate::floor::Place::Session,
-                answer: crate::floor::Answer::Reply,
-                group: None,
-                boss: None,
-                needs_face_id: false,
-                request: None,
-                plan: None,
-            }
+                s.text.clone(),
+                s.since,
+                crate::floor::Place::Session,
+                crate::floor::Answer::Reply,
+            )
         });
         st.lines
             .for_you
             .values()
             .map(|m| crate::floor::Need {
-                id: format!("line:{}", m.id),
-                kind: crate::floor::NeedKind::Question,
-                who: crate::floor::Who {
-                    kind: m.from.kind,
-                    id: m.from.id.clone(),
-                    name: m.from.name.clone(),
-                    engine: m.from.engine,
-                },
-                ask: m.headline().to_string(),
                 chose: m.chose.clone(),
                 why: m
                     .escalation
@@ -3415,14 +3398,20 @@ impl Desk {
                     .as_ref()
                     .map(|e| e.options.clone())
                     .filter(|o| !o.is_empty()),
-                since: m.at,
-                place: crate::floor::Place::Session,
-                answer: crate::floor::Answer::Reply,
-                group: None,
-                boss: None,
-                needs_face_id: false,
-                request: None,
-                plan: None,
+                ..crate::floor::Need::new(
+                    format!("line:{}", m.id),
+                    crate::floor::NeedKind::Question,
+                    crate::floor::Who {
+                        kind: m.from.kind,
+                        id: m.from.id.clone(),
+                        name: m.from.name.clone(),
+                        engine: m.from.engine,
+                    },
+                    m.headline().to_string(),
+                    m.at,
+                    crate::floor::Place::Session,
+                    crate::floor::Answer::Reply,
+                )
             })
             .chain(stalled)
             .collect()

@@ -382,28 +382,32 @@ impl Desk {
         if pending.options.is_some() {
             return Ok(Ok(None));
         }
-        let shown = self.shown_request(&pending);
+        let view = self.view(id)?;
+        let shown = self.shown_request(&view, &pending);
         let refused = match revision {
             Some(read) if read != shown.revision => Some(PhoneRefused::AskedAnew),
             _ if !shown.whole => Some(PhoneRefused::NotShown),
-            None if !shown.said_by(&pending.detail) => Some(PhoneRefused::NotShown),
+            None if !shown.said_by(&pending.detail, &view.cwd) => Some(PhoneRefused::NotShown),
             _ => None,
         };
         if let Some(refused) = refused {
             return Ok(Err(refused));
         }
-        // Reads the repository with git.
         let desk = self.clone();
-        let safe = tokio::task::spawn_blocking(move || {
-            desk.boss_answerable(id, approval, UNGRANTED).is_ok()
-                && desk.risk_why(id, approval, UNGRANTED).is_none()
-        })
-        .await
-        .unwrap_or(false);
+        let safe = tokio::task::spawn_blocking(move || desk.safe_unsigned(id, approval))
+            .await
+            .unwrap_or(false);
         Ok(match safe {
             true => Ok(pending.request),
             false => Err(PhoneRefused::NeedsFaceId),
         })
+    }
+
+    /// Whether Desk judges session `id`'s request `approval` safe for a boss
+    /// it granted nothing. Reads the repository with git.
+    pub(crate) fn safe_unsigned(&self, id: Uuid, approval: Uuid) -> bool {
+        self.boss_answerable(id, approval, UNGRANTED).is_ok()
+            && self.risk_why(id, approval, UNGRANTED).is_none()
     }
 }
 

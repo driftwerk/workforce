@@ -626,23 +626,19 @@ impl Desk {
                     _ => None,
                 };
                 Some(Need {
-                    id: format!("breaker:{subject}"),
-                    kind: NeedKind::Approval,
-                    who,
-                    ask: view.ask?,
                     why: view.why,
-                    options: None,
-                    chose: None,
-                    since,
-                    place,
-                    answer: Answer::Decide {
-                        at: DecideRef::Breaker { subject },
-                    },
                     group,
-                    boss: None,
-                    needs_face_id: false,
-                    request: None,
-                    plan: None,
+                    ..Need::new(
+                        format!("breaker:{subject}"),
+                        NeedKind::Approval,
+                        who,
+                        view.ask?,
+                        since,
+                        place,
+                        Answer::Decide {
+                            at: DecideRef::Breaker { subject },
+                        },
+                    )
                 })
             })
             .collect()

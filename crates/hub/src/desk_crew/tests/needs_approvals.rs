@@ -639,13 +639,32 @@ async fn a_phone_approves_only_what_is_known_to_be_undoable() {
             }));
         assert_eq!(says(item, APPROVE_ALL).await, Ok(()));
 
-        // One that can't be taken back joins the card after it was checked:
-        // what is decided is checked again.
+        // One that can't be taken back joins the card after it was read:
+        // what is decided is what was read, and is checked again.
+        let revision = async || {
+            let listed = crew.needs_listed().await.unwrap();
+            listed.into_iter().find(|n| n.id == item).unwrap().revision
+        };
+        let read = revision().await;
         asked_for(store.as_ref(), &person, "r2", "ledger.entry_delete");
         carded(store.as_ref(), "books1", "r2", "desk", &person);
-        let approve = NeedsAct::Answer(APPROVE_ALL.into());
-        let decided =
-            workforce_desk::phone::speaking(Some(phone.id()), crew.needs_act(item, approve, None)).await;
+        let approves = async |seen: Option<&str>| {
+            let approve = NeedsAct::Answer(APPROVE_ALL.into());
+            let act = crew.needs_act(item, approve, seen);
+            workforce_desk::phone::speaking(Some(phone.id()), act).await
+        };
+        assert_eq!(approves(None).await, Err(ItemRefused::Reworded));
+        assert_eq!(approves(Some(&read)).await, Err(ItemRefused::Reworded));
+        let row = d.store().open_item(item).await.unwrap().unwrap();
+        let card = Decided::of(&row.dedupe_key).unwrap();
+        assert_eq!(
+            crew.decide_item(&card, APPROVE_ALL, Some(&read)).await,
+            Err(ItemRefused::Reworded),
+            "held to the very requests it decides"
+        );
+        let now = revision().await;
+        assert_ne!(now, read);
+        let decided = approves(Some(&now)).await;
         assert!(
             matches!(&decided, Err(ItemRefused::Cant(why)) if why == PhoneRefused::NeedsFaceId.said()),
             "{decided:?}"

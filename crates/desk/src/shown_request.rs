@@ -2,26 +2,32 @@
 //! with secrets hidden, and whether that is all of it. A phone allows only
 //! what it could show whole.
 
+mod secrets;
+
 use std::borrow::Cow;
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use workforce_common::redact::is_credential_field;
+use serde_json::{json, Value};
 
 use crate::boss_ask::unshown;
 use crate::memory::record::cleaned;
 use crate::memory::Redactor;
-use crate::model::PendingApproval;
+use crate::model::{Engine, PendingApproval};
 
 /// How much of a request is shown, in bytes.
 const SHOWN_MAX: usize = 16 * 1024;
+
+/// How far past that a value is read, so a secret the cut goes through is
+/// still known for one.
+const PAST_THE_CUT: usize = 8 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ShownRequest {
     /// The engine's own name for the tool: `Bash`, `mcp__books__invoice_get`.
     pub tool: String,
-    /// Where it runs, when the engine says.
+    /// Where it runs, as Desk judges it: none when Desk can't tell.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
     /// Every value the tool is given.
@@ -35,6 +41,17 @@ pub struct ShownRequest {
     pub revision: String,
 }
 
+/// A session's request on a phone's floor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShownOnPhone {
+    /// All it asks; none for a question, which its terminal shows.
+    pub request: Option<ShownRequest>,
+    /// Its one line, with no secret in it.
+    pub ask: String,
+    /// Allowing it waits for Face ID.
+    pub needs_face_id: bool,
+}
+
 /// One value of a request, by its path in what the tool is given:
 /// `command`, `changes.0.diff`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,8 +61,14 @@ pub struct ShownField {
 }
 
 impl ShownRequest {
-    /// `pending`'s request; nothing of it is shown without a `redactor`.
-    pub fn of(pending: &PendingApproval, redactor: Option<&dyn Redactor>) -> Self {
+    /// `pending`'s request, of a session of `engine`, which runs in `cwd` as
+    /// far as Desk can tell; nothing of it is shown without a `redactor`.
+    pub fn of(
+        pending: &PendingApproval,
+        engine: Engine,
+        cwd: Option<&Path>,
+        redactor: Option<&dyn Redactor>,
+    ) -> Self {
         let mut showing = Showing {
             redactor,
             left: redactor.map_or(0, |_| SHOWN_MAX),
@@ -53,45 +76,95 @@ impl ShownRequest {
             whole: true,
         };
         let request = pending.request.as_ref();
-        let tool = showing.text(request.map_or(&pending.tool, |r| &r.tool));
-        let cwd = request
-            .and_then(|r| r.cwd.as_deref())
-            .map(|cwd| showing.text(cwd));
+        // A label without its detail, which is cut.
+        let label = pending.tool.split('(').next().unwrap_or_default();
+        let tool = showing.text(request.map_or(label, |r| r.tool.as_str()));
+        let folder = cwd.map(|cwd| showing.text(&cwd.to_string_lossy()));
         let fields = request.map_or_else(Vec::new, |r| {
+            let input = match engine {
+                Engine::Devin => crate::devin::said_once(&r.input),
+                _ => Cow::Borrowed(&r.input),
+            };
             let mut values = Vec::new();
-            values_of(String::new(), &r.input, &mut values);
+            values_of(String::new(), &input, false, &mut values);
             values
                 .iter()
-                .filter(|value| !crate::devin::said_already(value, &values))
-                .map_while(|(name, value)| showing.field(name, value))
+                .map_while(|value| showing.field(value))
                 .collect()
         });
-        let told = request.is_some_and(|r| {
-            !r.input.is_null() && !r.clipped() && crate::codex::told_whole(&r.input)
+        let told = request.filter(|r| {
+            let runs = || cwd.is_some() && r.input.get("command").is_some_and(Value::is_string);
+            !r.input.is_null()
+                && !r.clipped()
+                && crate::codex::told_whole(&r.input)
+                && (r.tool != "Bash" || runs())
         });
         let shown = Self {
             tool,
-            cwd,
+            cwd: folder,
             fields,
             hidden: showing.hidden,
-            whole: showing.whole && told,
+            whole: showing.whole && told.is_some(),
             revision: String::new(),
         };
-        let revision = crate::needs_you::digest(&serde_json::json!(shown));
-        Self { revision, ..shown }
+        // Of what was sent, unless something of it is hidden: a short
+        // secret could be guessed from its digest.
+        let read = match told.filter(|_| shown.whole) {
+            Some(r) => json!([shown.cwd, r.tool, r.input, r.read_only]),
+            None => json!(shown),
+        };
+        Self {
+            revision: crate::needs_you::digest(&read),
+            ..shown
+        }
     }
 
-    /// Whether an approval's one-line `detail` says all of it: what an app
-    /// that shows only that line may allow. What Claude Code says a command
-    /// is for is no part of what it does.
-    pub fn said_by(&self, detail: &str) -> bool {
+    /// Whether an approval's one-line `detail` says all of it, in a session
+    /// that works in `own`: what an app that shows only that line may allow.
+    /// What Claude Code says a command is for is no part of what it does.
+    pub fn said_by(&self, detail: &str, own: &str) -> bool {
         self.whole
+            && self.cwd.as_deref() == Some(own)
             && self
                 .fields
                 .iter()
                 .filter(|f| !(self.tool == "Bash" && f.name == "description"))
                 .all(|f| f.value.trim() == detail)
     }
+
+    /// How much of it there is to show, in bytes.
+    pub fn size(&self) -> usize {
+        let fields = self.fields.iter().map(|f| f.name.len() + f.value.len());
+        self.tool.len() + self.cwd.as_ref().map_or(0, String::len) + fields.sum::<usize>()
+    }
+
+    /// What is left of it where there is no more room: which tool, and that
+    /// it can't be allowed there.
+    pub fn without_fields(self) -> Self {
+        Self {
+            cwd: None,
+            fields: Vec::new(),
+            whole: false,
+            revision: String::new(),
+            ..self
+        }
+    }
+}
+
+/// Whether `text` has no secret in it.
+pub(crate) fn has_no_secret(redactor: Option<&dyn Redactor>, text: &str) -> bool {
+    redactor.is_some_and(|r| {
+        let mut hidden = 0;
+        without_secrets(r, text, &mut hidden);
+        hidden == 0
+    })
+}
+
+/// `text` with its secrets hidden, counted in `hidden`: by their pattern
+/// first, which may reach past where the value of a name ends.
+fn without_secrets(redactor: &dyn Redactor, text: &str, hidden: &mut u32) -> String {
+    let cleaned = cleaned(redactor, text, hidden, None);
+    secrets::hidden_in(&cleaned, hidden)
 }
 
 struct Showing<'a> {
@@ -110,53 +183,106 @@ impl Showing<'_> {
             self.whole = false;
             return String::new();
         };
-        let raw = raw.replace("\r\n", "\n");
-        let mut shown = cleaned(redactor, &raw, &mut self.hidden, None);
+        let read = &raw[..raw.floor_char_boundary(self.left + PAST_THE_CUT)];
+        let lines = read.replace("\r\n", "\n");
+        let mut shown = without_secrets(redactor, &lines, &mut self.hidden);
         shown.truncate(shown.floor_char_boundary(self.left));
         self.left -= shown.len();
-        self.whole &= shown == raw && !raw.contains(unshown);
+        self.whole &= read.len() == raw.len() && shown == lines && !lines.contains(unshown);
         shown
     }
 
     /// None once nothing more can be shown.
-    fn field(&mut self, name: &str, value: &str) -> Option<ShownField> {
+    fn field(&mut self, given: &Given<'_>) -> Option<ShownField> {
         if self.left == 0 {
             self.whole = false;
             return None;
         }
-        // A bare value has none of the words a secret is known by.
-        let secret = name.split('.').any(is_credential_field);
-        let name = self.text(name);
-        let value = match secret {
+        let name = self.text(&given.name);
+        let says_none = matches!(&*given.value, "" | "null" | "true" | "false" | "[]" | "{}");
+        let value = match given.secret && !says_none {
             true => {
                 self.hidden += 1;
                 self.whole = false;
-                "[hidden]".to_string()
+                secrets::HIDDEN.to_string()
             }
-            false => self.text(value),
+            false => self.text(&given.value),
         };
         Some(ShownField { name, value })
     }
 }
 
-/// Every value in `value`, by its path from `name`.
-fn values_of<'a>(name: String, value: &'a Value, out: &mut Vec<(String, Cow<'a, str>)>) {
-    let under = |key: &str| match name.is_empty() {
-        true => key.to_string(),
-        false => format!("{name}.{key}"),
+/// A value a tool is given, by its path there, and whether it is a secret by
+/// what it is called.
+struct Given<'a> {
+    name: String,
+    value: Cow<'a, str>,
+    secret: bool,
+}
+
+/// Every value in `value`, by its path from `name`, all secret when `secret`.
+fn values_of<'a>(name: String, value: &'a Value, secret: bool, out: &mut Vec<Given<'a>>) {
+    let under = |key: &str| {
+        let key = key.replace('\\', r"\\").replace('.', r"\.");
+        match name.is_empty() {
+            true => key,
+            false => format!("{name}.{key}"),
+        }
     };
     match value {
         Value::Object(map) if map.is_empty() && name.is_empty() => {}
-        Value::Object(map) if !map.is_empty() => map
-            .iter()
-            .for_each(|(key, value)| values_of(under(key), value, out)),
-        Value::Array(items) if !items.is_empty() => items
-            .iter()
-            .enumerate()
-            .for_each(|(i, value)| values_of(under(&i.to_string()), value, out)),
-        Value::String(text) => out.push((name, Cow::Borrowed(text))),
-        other => out.push((name, Cow::Owned(other.to_string()))),
+        Value::Object(map) if !map.is_empty() => {
+            // `{ "name": "API_KEY", "value": … }`
+            let names = |key: &str| ["name", "key"].iter().any(|n| key.eq_ignore_ascii_case(n));
+            let named = map
+                .iter()
+                .any(|(k, v)| names(k) && v.as_str().is_some_and(secrets::holds));
+            for (key, value) in map {
+                let secret = secret || secrets::holds(key) || (named && !names(key));
+                values_of(under(key), value, secret, out);
+            }
+        }
+        Value::Array(items) if !items.is_empty() => {
+            // `["--password", …]`
+            let given_by = |option: &str, item: &str| {
+                let mut hidden = 0;
+                if option.starts_with('-') {
+                    secrets::hidden_in(&format!("{option} {item}"), &mut hidden);
+                }
+                hidden > 0
+            };
+            let mut before = None;
+            for (i, item) in items.iter().enumerate() {
+                let follows = before
+                    .zip(item.as_str())
+                    .is_some_and(|(option, item)| given_by(option, item));
+                values_of(under(&i.to_string()), item, secret || follows, out);
+                before = item.as_str();
+            }
+        }
+        Value::String(text) => out.push(Given {
+            name,
+            value: match reads_as_another(text) {
+                true => Cow::Owned(value.to_string()),
+                false => Cow::Borrowed(text),
+            },
+            secret,
+        }),
+        other => out.push(Given {
+            name,
+            value: Cow::Owned(other.to_string()),
+            secret,
+        }),
     }
+}
+
+/// Whether `text` would be taken for a value that isn't text (`10`, `null`),
+/// or for one shown quoted because it would.
+fn reads_as_another(text: &str) -> bool {
+    matches!(text, "null" | "true" | "false" | "[]" | "{}")
+        || text.parse::<serde_json::Number>().is_ok()
+        || (text.starts_with('"')
+            && serde_json::from_str::<String>(text).is_ok_and(|t| reads_as_another(&t)))
 }
 
 #[cfg(test)]
@@ -193,7 +319,12 @@ mod tests {
     }
 
     fn shown(pending: &PendingApproval) -> ShownRequest {
-        ShownRequest::of(pending, Some(&Plain))
+        shown_of(pending, Engine::Claude)
+    }
+
+    fn shown_of(pending: &PendingApproval, engine: Engine) -> ShownRequest {
+        let cwd = pending.request.as_ref().and_then(|r| r.cwd.as_deref());
+        ShownRequest::of(pending, engine, cwd.map(Path::new), Some(&Plain))
     }
 
     fn values(shown: &ShownRequest) -> Vec<(&str, &str)> {
@@ -215,19 +346,20 @@ mod tests {
             ("Bash", Some("/repo"))
         );
         assert_eq!(two.detail, "npm test…");
-        assert!(!all.said_by(&two.detail));
+        assert!(!all.said_by(&two.detail, "/repo"));
 
         let one = asks(
             "Bash",
             json!({ "command": "npm test", "description": "Run the tests" }),
         );
-        assert!(shown(&one).said_by(&one.detail));
+        assert!(shown(&one).said_by(&one.detail, "/repo"));
+        assert!(!shown(&one).said_by(&one.detail, "/elsewhere"));
         let outside = asks(
             "Bash",
             json!({ "command": "npm test", "dangerouslyDisableSandbox": true }),
         );
         assert!(shown(&outside).whole);
-        assert!(!shown(&outside).said_by(&outside.detail));
+        assert!(!shown(&outside).said_by(&outside.detail, "/repo"));
     }
 
     #[test]
@@ -263,10 +395,13 @@ mod tests {
             let mut read = values(&all);
             read.sort_unstable();
             assert_eq!(read, expected, "{tool}");
-            assert!(all.whole && !all.said_by(&pending.detail), "{tool}");
+            assert!(
+                all.whole && !all.said_by(&pending.detail, "/repo"),
+                "{tool}"
+            );
         }
         let bare = asks("mcp__books__invoices_list", json!({}));
-        assert!(shown(&bare).fields.is_empty() && shown(&bare).said_by(&bare.detail));
+        assert!(shown(&bare).fields.is_empty() && shown(&bare).said_by(&bare.detail, "/repo"));
     }
 
     #[test]
@@ -286,6 +421,17 @@ mod tests {
         assert!(values(&keyed).contains(&("max_tokens", "5")));
         let said = format!("{:?}", keyed.fields);
         assert!(!said.contains("hunter2") && !said.contains("swordfish"));
+
+        for input in [
+            json!({ "vars": [{ "name": "DB_PASSWORD", "value": "hunter2" }] }),
+            json!({ "args": ["login", "--password", "hunter2"] }),
+            json!({ "refreshToken": "hunter2", "headers": {} }),
+            json!({ "script": "PGPASSWORD=hunter2 psql" }),
+        ] {
+            let named = shown(&asks("mcp__books__run", input));
+            assert_eq!((named.hidden, named.whole), (1, false), "{named:?}");
+            assert!(!format!("{named:?}").contains("hunter2"));
+        }
 
         let long = shown(&asks(
             "Write",
@@ -316,8 +462,12 @@ mod tests {
             ..asks("Bash", json!({ "command": "ls" }))
         };
         assert!(!shown(&unsent).whole);
-        let unread = ShownRequest::of(&asks("Bash", json!({ "command": "ls" })), None);
+        let ls = asks("Bash", json!({ "command": "ls" }));
+        let unread = ShownRequest::of(&ls, Engine::Claude, Some(Path::new("/repo")), None);
         assert!(!unread.whole && unread.fields.is_empty() && unread.tool.is_empty());
+        let nowhere = ShownRequest::of(&ls, Engine::Claude, None, Some(&Plain));
+        assert!(!nowhere.whole, "a command that runs Desk can't tell where");
+        assert!(!shown(&asks("Bash", json!({ "timeout": 5 }))).whole);
     }
 
     #[test]
@@ -339,7 +489,7 @@ mod tests {
             ]
         );
         let two = asks("Bash", json!({ "command": "npm test\r\nrm -rf build" }));
-        assert!(shown(&two).whole && !shown(&two).said_by(&two.detail));
+        assert!(shown(&two).whole && !shown(&two).said_by(&two.detail, "/repo"));
     }
 
     #[test]
@@ -351,10 +501,11 @@ mod tests {
         else {
             panic!("a permission request")
         };
-        let all = shown(&PendingApproval {
+        let pending = PendingApproval {
             request: Some(request),
             ..asks("Bash", json!({}))
-        });
+        };
+        let all = shown_of(&pending, Engine::Devin);
         assert!(all.whole && all.cwd.as_deref() == Some("/repo"));
         let mut read = values(&all);
         read.sort_unstable();
@@ -385,6 +536,19 @@ mod tests {
         for moved in [&elsewhere, &other] {
             assert_ne!(shown(moved).revision, shown(&ls).revision);
         }
+        for (one, two) in [
+            (json!({ "a.b": "x" }), json!({ "a": { "b": "x" } })),
+            (json!({ "n": "10" }), json!({ "n": 10 })),
+            (json!({ "n": "null" }), json!({ "n": null })),
+            (json!({ "n": "\"10\"" }), json!({ "n": "10" })),
+        ] {
+            let [one, two] = [one, two].map(|input| shown(&asks("mcp__books__set", input)));
+            assert_ne!(one.fields, two.fields);
+            assert_ne!(one.revision, two.revision);
+        }
+        let ends = |text: &str| shown(&asks("Bash", json!({ "command": text })));
+        assert_eq!(ends("ls\r\n").fields, ends("ls\n").fields);
+        assert_ne!(ends("ls\r\n").revision, ends("ls\n").revision);
     }
 
     #[test]

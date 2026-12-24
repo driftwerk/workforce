@@ -806,6 +806,17 @@ fn git(dir: &std::path::Path, args: &[&str]) {
     assert!(done.success(), "git {args:?}");
 }
 
+/// Session `id`'s request `approval` as a phone is shown it, and its line.
+async fn shown_of(
+    d: &Desk,
+    id: Uuid,
+    approval: Uuid,
+    ask: &str,
+) -> (crate::shown_request::ShownRequest, String) {
+    let shown = d.shown_on_phone(id, approval, ask.into()).await.unwrap();
+    (shown.request.unwrap(), shown.ask)
+}
+
 #[tokio::test]
 async fn a_phone_allows_only_what_desk_judges_safe_and_may_deny_anything() {
     with_test_pool(build_pool, |pool| async move {
@@ -866,7 +877,7 @@ async fn a_phone_allows_only_what_desk_judges_safe_and_may_deny_anything() {
             let asked = ask(tool, input.clone());
             let at = waiting().await;
             let approval = d.view(s.id).unwrap().pending.unwrap().id;
-            let (shown, _) = d.request_for_phone(s.id, approval, String::new()).unwrap();
+            let shown = shown_of(&d, s.id, approval, "").await.0;
             let allow = json!({ "decision": "allow", "revision": shown.revision });
             let answer = send(&app, "POST", &at, allow).await;
             assert!(
@@ -909,9 +920,9 @@ async fn a_phone_allows_only_what_desk_judges_safe_and_may_deny_anything() {
         let answer = allow(json!("older")).await;
         assert!(refused(PhoneRefused::AskedAnew, &answer), "{answer:?}");
         let approval = d.view(s.id).unwrap().pending.unwrap().id;
-        let line = "Read README.md?".to_string();
-        let (shown, ask_line) = d.request_for_phone(s.id, approval, line.clone()).unwrap();
-        assert_eq!((shown.whole, ask_line), (true, line));
+        let (shown, ask_line) = shown_of(&d, s.id, approval, "Read README.md?").await;
+        assert!(shown.whole);
+        assert_eq!(ask_line, "Read README.md?");
         let answer = allow(json!(shown.revision)).await;
         assert_eq!(answer.0, StatusCode::OK, "{answer:?}");
         assert_eq!(behaved(part.await.unwrap()), "allow");
@@ -922,8 +933,7 @@ async fn a_phone_allows_only_what_desk_judges_safe_and_may_deny_anything() {
         );
         let at = waiting().await;
         let approval = d.view(s.id).unwrap().pending.unwrap().id;
-        let cut = "Run curl -H 'x: SECR…?".to_string();
-        let (shown, ask_line) = d.request_for_phone(s.id, approval, cut).unwrap();
+        let (shown, ask_line) = shown_of(&d, s.id, approval, "Run curl -H 'x: SECR…?").await;
         assert_eq!((shown.hidden, shown.whole), (1, false));
         assert_eq!(ask_line, "Use Bash?");
         let allow = json!({ "decision": "allow", "revision": shown.revision });

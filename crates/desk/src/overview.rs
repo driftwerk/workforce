@@ -556,28 +556,20 @@ mod tests {
 
     fn need(id: &str, kind: crate::floor::NeedKind, who: PartyKind, of: &str) -> Need {
         use crate::floor::{Answer, Place, Who};
-        Need {
-            id: id.into(),
+        Need::new(
+            id,
             kind,
-            who: Who {
+            Who {
                 kind: who,
                 id: of.into(),
                 name: of.into(),
                 engine: None,
             },
-            ask: "Ship it?".into(),
-            why: None,
-            options: None,
-            chose: None,
-            since: Utc::now() - Duration::minutes(5),
-            place: Place::Dm,
-            answer: Answer::Reply,
-            group: None,
-            boss: None,
-            needs_face_id: false,
-            request: None,
-            plan: None,
-        }
+            "Ship it?",
+            Utc::now() - Duration::minutes(5),
+            Place::Dm,
+            Answer::Reply,
+        )
     }
 
     fn item(kind: ItemKind, id: &str, state: ItemState, since: DateTime<Utc>) -> Item {

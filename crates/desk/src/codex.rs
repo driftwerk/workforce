@@ -940,17 +940,36 @@ const ABOUT_IT: &[&str] = &[
 /// Names what a request said that its input leaves out.
 const LEFT_OUT: &str = "leftOutByDesk";
 
-/// `input`, naming what `params` says that it leaves out.
-fn owning_up(mut input: Value, params: &Value) -> Value {
-    let left_out: Vec<&String> = params
-        .as_object()
+/// What `said` says by a name `known` doesn't have.
+fn unknown_in<'a>(
+    said: &'a Value,
+    known: impl Fn(&str) -> bool + 'a,
+) -> impl Iterator<Item = &'a str> {
+    said.as_object()
         .into_iter()
         .flatten()
-        .filter(|(k, v)| {
-            !v.is_null() && !ABOUT_IT.contains(&k.as_str()) && input.get(k.as_str()).is_none()
-        })
-        .map(|(k, _)| k)
-        .collect();
+        .filter(|(_, v)| !v.is_null())
+        .map(|(k, _)| k.as_str())
+        .filter(move |k| !known(k))
+}
+
+/// `input`, naming what `params`, and the `changes` it is about, say that it
+/// leaves out.
+fn owning_up(mut input: Value, params: &Value, changes: &[Value]) -> Value {
+    let left_out: Vec<&str> =
+        unknown_in(params, |k| ABOUT_IT.contains(&k) || input.get(k).is_some())
+            .chain(
+                changes
+                    .iter()
+                    .flat_map(|c| unknown_in(c, |k| ["path", "kind", "diff"].contains(&k))),
+            )
+            .chain(
+                params
+                    .get("permissions")
+                    .into_iter()
+                    .flat_map(|p| unknown_in(p, |k| GRANTED.contains(&k))),
+            )
+            .collect();
     if !left_out.is_empty() {
         input[LEFT_OUT] = json!(left_out);
     }
@@ -972,7 +991,7 @@ pub(crate) fn told_whole(input: &Value) -> bool {
         .flat_map(|c| {
             let touched = changed_paths(c);
             let diff = c.get("diff").and_then(Value::as_str);
-            let says = deletes(c) || touched.len() > 1 || diff.is_some_and(|d| !d.is_empty());
+            let says = deletes(c) || diff.is_some_and(|d| touched.len() > 1 || !d.is_empty());
             if says {
                 touched
             } else {
@@ -1050,12 +1069,15 @@ fn permissions_asked(asked: &Value, home: Option<&Path>) -> String {
     }
 }
 
+/// What a profile of permissions is made of.
+const GRANTED: [&str; 2] = ["network", "fileSystem"];
+
 /// The permissions a request asks, as Codex takes them back granted:
 /// exactly its profile's network and file system, nothing it might add.
 fn requested_grant(params: &Value) -> Value {
     let asked = params.get("permissions");
     let mut grant = serde_json::Map::new();
-    for k in ["network", "fileSystem"] {
+    for k in GRANTED {
         if let Some(v) = asked.and_then(|a| a.get(k)).filter(|v| !v.is_null()) {
             grant.insert(k.to_string(), v.clone());
         }
@@ -1074,6 +1096,12 @@ pub fn ask_of(
     home: Option<&Path>,
 ) -> Option<Seen> {
     let files = &changed.files;
+    let about = params
+        .get("itemId")
+        .and_then(Value::as_str)
+        .filter(|_| method == "item/fileChange/requestApproval")
+        .and_then(|item| changed.diffs.get(item))
+        .map_or(&[][..], Vec::as_slice);
     let thread = params.get("threadId")?.as_str()?.to_string();
     let cwd = params
         .get("cwd")
@@ -1111,7 +1139,9 @@ pub fn ask_of(
                     if deletes(c) {
                         return json!({"path": c.get("path"), "kind": c.get("kind")});
                     }
-                    let diff = c.get("diff").and_then(Value::as_str).unwrap_or_default();
+                    let Some(diff) = c.get("diff").and_then(Value::as_str) else {
+                        return json!({"path": c.get("path"), "kind": c.get("kind")});
+                    };
                     let room = DIFF_MAX.min(left);
                     let cut = diff.chars().count() > room;
                     let shown = match cut {
@@ -1170,7 +1200,7 @@ pub fn ask_of(
             },
             whole: input.map(|input| crate::model::Request {
                 tool: tool.into(),
-                input: owning_up(input, params),
+                input: owning_up(input, params, about),
                 cwd,
                 read_only: false,
             }),
@@ -3663,6 +3693,43 @@ pub(crate) mod tests {
         let input = input(&more);
         assert_eq!(input[LEFT_OUT], json!(["sandbox"]));
         assert!(!told_whole(&input));
+
+        let ask = |method: &str, params: Value, change: Value| {
+            let mut changed = Changed::default();
+            changed.files.insert("i1".into(), vec!["/r/a".into()]);
+            changed.diffs.insert("i1".into(), vec![change]);
+            let seen = ask_of(method, &json!(0), &params, &changed, None);
+            match seen.map(|s| s.event) {
+                Some(CodexEvent::Asks(ask)) => ask.whole.unwrap().input,
+                other => panic!("an ask: {other:?}"),
+            }
+        };
+        let of = |mut params: Value| {
+            params["threadId"] = json!("t1");
+            params["itemId"] = json!("i1");
+            params
+        };
+        let edit = |change| ask("item/fileChange/requestApproval", of(json!({})), change);
+        let change = json!({"path": "/r/a", "kind": {"type": "update"}, "diff": "+1"});
+        assert!(told_whole(&edit(change.clone())));
+        let mut moded = change.clone();
+        moded["mode"] = json!("0777");
+        assert_eq!(edit(moded)[LEFT_OUT], json!(["mode"]));
+        let mut untold = change;
+        untold.as_object_mut().unwrap().remove("diff");
+        untold["kind"]["move_path"] = json!("/r/b");
+        let untold = edit(untold);
+        assert!(untold["changes"][0].get("diff").is_none() && !told_whole(&untold));
+
+        let grants = |asked: Value| {
+            let params = of(json!({"permissions": asked}));
+            ask("item/permissions/requestApproval", params, json!({}))
+        };
+        let network = json!({"network": {"enabled": true}});
+        assert!(told_whole(&grants(network.clone())));
+        let mut wider = network;
+        wider["devices"] = json!(["camera"]);
+        assert_eq!(grants(wider)[LEFT_OUT], json!(["devices"]));
     }
 
     #[test]

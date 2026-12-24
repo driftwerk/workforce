@@ -477,16 +477,28 @@ pub fn normalized(body: &[u8], event: Option<&str>) -> Result<Vec<u8>> {
 /// input put in Claude Code's terms: what a boss reads as Devin's words.
 pub const RAW: &str = "devin";
 
-/// Whether `value`, of a call's input by its path, is one of Devin's own
-/// that the same call has in Claude Code's terms too.
-pub fn said_already((path, value): &Said<'_>, all: &[Said<'_>]) -> bool {
-    path.strip_prefix(RAW)
-        .and_then(|path| path.strip_prefix(".input."))
-        .is_some_and(|name| all.iter().any(|(n, v)| n == name && v == value))
+/// A Devin call's `input` less what it says twice: Devin's own of a field
+/// it has the same in Claude Code's terms.
+pub fn said_once(input: &Value) -> std::borrow::Cow<'_, Value> {
+    let Some(Value::Object(own)) = input.get(RAW).and_then(|raw| raw.get("input")) else {
+        return std::borrow::Cow::Borrowed(input);
+    };
+    let own: Map<String, Value> = own
+        .iter()
+        .filter(|(name, value)| input.get(name.as_str()) != Some(*value))
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
+    let mut once = input.clone();
+    match own.is_empty() {
+        true => drop(
+            once[RAW]
+                .as_object_mut()
+                .and_then(|raw| raw.remove("input")),
+        ),
+        false => once[RAW]["input"] = Value::Object(own),
+    }
+    std::borrow::Cow::Owned(once)
 }
-
-/// A value of a call's input, by its path there.
-type Said<'a> = (String, std::borrow::Cow<'a, str>);
 
 /// Puts a Devin hook payload in Claude Code's terms: its event named, its
 /// tool by Claude Code's name with the input fields Desk reads, a failed
