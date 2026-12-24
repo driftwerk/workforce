@@ -643,6 +643,8 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let fetcher = Fetcher::new(None).with_patience(Patience {
             long: Duration::from_secs(4),
+            // Connecting is not what ends a try here.
+            stall: STALL,
             ..hasty(3)
         });
         let started = Instant::now();

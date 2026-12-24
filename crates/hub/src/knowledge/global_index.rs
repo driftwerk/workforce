@@ -1541,7 +1541,7 @@ mod tests {
         assert_eq!(remote.fetches(), 2);
         // The log tells the try at the end of the pass from the first.
         let log = lines.text();
-        let failed = |at_end| {
+        let failed = |at_end: &str| {
             log.lines()
                 .any(|line| line.contains("git step") && line.contains(at_end))
         };
