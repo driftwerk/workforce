@@ -764,7 +764,7 @@ pub fn renewal(theirs: &[Dashboard], from: i32) -> Option<Renewal> {
         ),
     };
     let renewed = renewed.checked().ok()?;
-    (renewed != plan).then(|| Renewal {
+    (renewed != plan).then_some(Renewal {
         id: board.id,
         revision: board.revision,
         plan: renewed,
