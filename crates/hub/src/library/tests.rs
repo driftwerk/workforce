@@ -3583,6 +3583,13 @@ async fn the_postgres_library_starts_each_person_once_on_every_replica() {
     .await;
 }
 
+/// `plan` with its placements in the order Postgres reads them back.
+#[cfg(feature = "postgres")]
+fn by_area(mut plan: Plan) -> Plan {
+    plan.placements.sort_by(|a, b| a.area.cmp(&b.area));
+    plan
+}
+
 /// Keeps `plan` as `owner`'s dashboard made at `minute`, as a hub from
 /// before it knew who was given the Overview did.
 #[cfg(feature = "postgres")]
@@ -3698,7 +3705,7 @@ async fn the_postgres_library_gives_the_overview_once_to_whoever_had_dashboards_
             let theirs = a.dashboards(ANN).await.unwrap();
             assert_eq!(theirs.len(), 2, "one replica gives it");
             assert_eq!(theirs[0], before[ANN][0], "their own stays as it was");
-            assert_eq!(theirs[1].plan(), builtin::overview());
+            assert_eq!(by_area(theirs[1].plan()), by_area(builtin::overview()));
             assert_eq!(
                 [one.unwrap(), two.unwrap()],
                 [theirs.clone(), theirs.clone()]
@@ -3994,10 +4001,6 @@ async fn the_postgres_library_gives_each_person_an_edition_once_on_every_replica
 
             let store = builtin::Builtins::over(Arc::new(b));
             let theirs = ops::dashboards_from_overview(&store, ANN).await.unwrap();
-            let by_area = |mut plan: Plan| {
-                plan.placements.sort_by(|a, b| a.area.cmp(&b.area));
-                plan
-            };
             assert_eq!(by_area(theirs[0].plan()), by_area(builtin::overview()));
 
             let mut without = theirs[0].plan();
