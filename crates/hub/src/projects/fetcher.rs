@@ -206,6 +206,12 @@ impl Fetcher {
         self.clone_from(source, urls, dest, branch).await
     }
 
+    /// How old an unfinished clone is when it can only be a leftover: the
+    /// tries of one in progress share `long`.
+    fn leftover_age(&self) -> Duration {
+        self.patience.long.max(git_timeout()) * 2
+    }
+
     /// [`clone_repo`](Self::clone_repo) from the first of `urls`, leaving the
     /// second as the remote. The clone is made beside `dest` and moved there
     /// whole, so that a failure removes nothing another clone put there.
@@ -220,8 +226,7 @@ impl Fetcher {
             .parent()
             .ok_or_else(|| eyre!("clone destination has no parent: {}", dest.display()))?;
         tokio::fs::create_dir_all(parent).await?;
-        // No clone in progress is this old: its tries share `long`.
-        sweep(parent, self.patience.long.max(git_timeout()) * 2).await;
+        sweep(parent, self.leftover_age()).await;
         let made = parent.join(format!("{CLONING}{}", uuid::Uuid::new_v4().simple()));
         let _leftover = Leftover(made.clone());
 
@@ -301,6 +306,11 @@ impl Fetcher {
         // self-heals on the reuse path — the clone-time helper would otherwise
         // keep authenticating with the stale token until the base is wiped.
         self.install_credential_helper(dest).await?;
+        // A leftover too young to remove when `dest` was cloned is not met by
+        // another clone, so look again here.
+        if let Some(parent) = dest.parent() {
+            sweep(parent, self.leftover_age()).await;
+        }
         let before = head_sha(dest).await?;
         self.remote(source, Some(dest), &["fetch", "origin"], None)
             .await?;
@@ -574,6 +584,28 @@ mod tests {
         assert!(left.exists(), "it may still be being made");
         sweep(tmp.path(), Duration::ZERO).await;
         assert!(!left.exists() && kept.exists());
+    }
+
+    #[tokio::test]
+    async fn a_pull_removes_an_old_leftover_beside_its_checkout() {
+        let tmp = TempDir::new().unwrap();
+        let dest = tmp.path().join("clones/widgets");
+        let healthy = Fault::Status {
+            times: 0,
+            status: 500,
+        };
+        Remote::behind(tmp.path(), &dest, healthy).await;
+        let left = dest.with_file_name(format!("{CLONING}dead"));
+        std::fs::create_dir(&left).unwrap();
+        std::fs::File::open(&left)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH)
+            .unwrap();
+        Fetcher::new(None)
+            .pull_repo(&sample_source(), &dest, "main")
+            .await
+            .unwrap();
+        assert!(!left.exists());
     }
 
     #[test]
