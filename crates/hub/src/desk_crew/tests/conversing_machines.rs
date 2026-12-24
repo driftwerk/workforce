@@ -782,25 +782,31 @@ async fn the_persons_close_of_a_devbox_session_no_grant_holds_goes_there_and_not
     .await;
 }
 
-/// Acme's boss keeps to Acme: the person's ask to close a devbox session
-/// outside it is refused here and never sent, as it is for one here.
+/// Acme's boss keeps to Acme: the person's ask to close a session outside
+/// it, on devbox or here, is refused and never sent.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_group_bosss_close_the_person_asked_for_stays_inside_its_group_on_a_machine() {
+async fn a_group_bosss_close_the_person_asked_for_stays_inside_its_group() {
     with_stores(|pool, store| async move {
         let dir = tempfile::tempdir().unwrap();
         let (b, devbox) = acme_on_devbox(dir.path(), pool, store, "act", "").await;
+        let here = new_session(&b.d, dir.path(), "loose").await;
         let c = b.store.conversation(b.conversation).await.unwrap().unwrap();
-        heard(&b.store, &c, "dm:m1", "Close that devbox session.").await;
-        let outside = format!("devbox/{}", Uuid::new_v4());
-        let refused = b
-            .call(
-                "crew.control",
-                json!({"action": "close", "session_id": outside, "person_asked": true,
-                       "reason": "The person asked to close it."}),
-            )
-            .await;
-        assert!(refused.is_err(), "{refused:?}");
+        heard(&b.store, &c, "dm:m1", "Close those sessions.").await;
+        for outside in [format!("devbox/{}", Uuid::new_v4()), here.id.to_string()] {
+            let refused = b
+                .call(
+                    "crew.control",
+                    json!({"action": "close", "session_id": outside, "person_asked": true,
+                           "reason": "The person asked to close it."}),
+                )
+                .await;
+            assert!(refused.is_err(), "{outside}: {refused:?}");
+        }
         assert!(devbox.sent(crate::desk_crew::closing::TOOL).is_empty());
+        assert!(b
+            .d
+            .view(here.id)
+            .is_ok_and(|v| v.state != workforce_desk::model::SessionState::Closed));
     })
     .await;
 }

@@ -366,13 +366,14 @@ impl CrewHub {
 }
 
 /// What a machine's refusal of `tool` means when it is one an older Desk
-/// there doesn't serve, or under [`PERSONS_CLOSE`], which it doesn't know:
-/// that Desk there needs updating.
+/// there doesn't serve, or a close under [`PERSONS_CLOSE`], which it
+/// doesn't know: that Desk there needs updating.
 pub(crate) fn older(machine: &str, tool: &str, answer: &RelayAnswer) -> Option<String> {
+    let persons_close = tool == super::closing::TOOL;
     (answer.status == ServedStatus::Refused
-        && answer.body["error"]
-            .as_str()
-            .is_some_and(|e| e == super::served::not_served(tool) || e == NOT_A_GROUP))
+        && answer.body["error"].as_str().is_some_and(|e| {
+            e == super::served::not_served(tool) || (persons_close && e == NOT_A_GROUP)
+        }))
     .then(|| {
         format!("Desk on {machine} is older and can't do {tool} yet: tell the person to update Desk there.")
     })

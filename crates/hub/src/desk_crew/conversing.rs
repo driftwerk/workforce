@@ -220,7 +220,15 @@ impl CrewHub {
                 },
             });
         }
-        let mut prepared = self.prepare(tool, b, input, |_| {}).await?;
+        // The person's own close, in the words the turn was given, is
+        // theirs whoever runs it; the main overseer's reaches any session.
+        let persons_close = tool == super::closing::TOOL
+            && self
+                .close_acting(input["person_asked"].as_bool().unwrap_or(false), c)
+                .await
+                == Acting::PersonsClose;
+        let reaches_any = persons_close && b.oversight.scope == Scope::Ungrouped;
+        let mut prepared = self.prepare(tool, b, input, reaches_any, |_| {}).await?;
         self.answer_is_boss(b, &prepared.action)?;
         self.review_head(b, &mut prepared.action, &mut prepared.input)
             .await?;
@@ -230,9 +238,13 @@ impl CrewHub {
             always: input["always"].as_bool().unwrap_or(false),
             ..Order::of(input)
         };
-        let acting = self
-            .acting(&prepared.action, agent, level, order.urgent, c)
-            .await;
+        let acting = match persons_close {
+            true => Acting::PersonsClose,
+            false => {
+                self.acting(&prepared.action, agent, level, order.urgent, c)
+                    .await
+            }
+        };
         let about = about(&prepared.action);
         let rules = match acting {
             Acting::Updates { theirs: true } => None,
