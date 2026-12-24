@@ -33,8 +33,6 @@ pub(crate) use digester::{wake, Digester, HubCarding};
 
 /// How long a round waits for a card on its way before it shows the facts.
 pub(crate) const DIGEST_WAIT: Duration = Duration::from_secs(20);
-/// The most characters a turn's notice of a turn end shows.
-pub(crate) const DIGEST_SHOWN: usize = 1_200;
 /// The most characters of a card's own words: the rest is `crew.read`'s.
 const CARD_BODY: usize = 420;
 const HEADLINE_CHARS: usize = 160;

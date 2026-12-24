@@ -11,6 +11,8 @@ use crate::boss::store::{MemoryBossStore, DIGEST_ATTEMPTS};
 use crate::boss::{channels, BossKey, Bosses};
 
 const LABEL: &str = "Ticket 3: retry budget";
+/// The most characters a notice of a turn end shows, whatever its reply.
+const DIGEST_SHOWN: usize = 1_200;
 
 fn turn(outcome: Outcome, reply: &str) -> NewDigest {
     let ended = Utc::now();
