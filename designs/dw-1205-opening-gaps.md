@@ -4,15 +4,17 @@ Follows `designs/dw-1205-opening-diet.md` (hub #853) and closes the gaps listed 
 
 ## Rich output on demand
 
-- **New tool.** `crew.rich_output` is a crew read tool. It returns the whole Rich output section for the conversation it is called in: the features the agent has on (`[rich]`), intersected with what the client renders, and on a spoken turn only what works heard.
-- **One source.** The prompt and the tool both get their features from `turn_loop::rich_taught`, so they cannot drift.
-- **What a boss conversation's prompt carries.** When its turn is offered the tool, it carries a short `## Rich output` block instead of the whole section:
+- **Where it is read.** The whole Rich output section is read from the tool a boss really has. It is given for the conversation the call is made in: the features the agent has on (`[rich]`), intersected with what the client renders, and on a spoken turn only what works heard.
+  - A conversation boss, main among them, has its 18 boss tools. It reads the section with `crew.read` and `rich_output: true`.
+  - A classic boss, such as a Desk group's, reads it with the new crew read tool `crew.rich_output`.
+- **One source.** The prompt and the read both get their features from `turn_loop::rich_taught`, so they cannot drift.
+- **What a boss conversation's prompt carries.** When its turn is offered either tool, it carries a short `## Rich output` block instead of the whole section:
   - the fences it may write;
-  - that the tool gives their syntax;
+  - how to call the tool it has;
   - the rule for writing numbers in prose.
-- **Everyone else is unchanged.** Every other conversation, and a boss not offered the tool, is still taught the section whole.
+- **Everyone else is unchanged.** Every other conversation, and a boss offered neither tool, is still taught the section whole.
 - **Why no existing loader.** The know-how and skills loaders hold other things, so neither could carry this.
-- **Tests.** The tool is tested both from the boss's own tools and through the MCP route a Claude Code boss calls it by, each in the conversation's own session.
+- **Tests.** Both reads are tested from the boss's own tools and through the MCP route a Claude Code boss calls them by, each in the conversation's own session. A prompt test covers main and a group boss.
 
 ## Per-turn parts held in a boss conversation
 
@@ -34,6 +36,10 @@ These parts are already bounded, so they are not held again here:
 - **Fixed in size:** the runtime and voice blocks.
 
 The person's words and Desk's promises are never in a held part.
+
+## Main's catch-up pointer
+
+The catch-up of main keeps 12K characters and says that `crew.read` with the boss's own agent_id reads the rest. That read gives the newest 20 messages unless asked for more. Twenty short messages can fall inside what the catch-up already holds, so the pointer now says to ask for up to 100. A test shows the boss is allowed this read of its own Desk DM, and that it returns the oldest message the catch-up left out, on both engine paths.
 
 ## Setup step by step
 

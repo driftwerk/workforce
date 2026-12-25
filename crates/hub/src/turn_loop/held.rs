@@ -8,6 +8,13 @@ use workforce_common::text::truncate_with_ellipsis;
 /// their names.
 pub(crate) const RICH_GUIDE: &str = "crew.rich_output";
 
+/// Where a boss told only the rich blocks' names reads their syntax: each
+/// tool it may be offered, and how the prompt says to call it.
+pub(crate) const RICH_GUIDES: [(&str, &str); 2] = [
+    ("crew.read", "crew.read (rich_output: true)"),
+    (RICH_GUIDE, RICH_GUIDE),
+];
+
 /// The most of a recalled memory's text a turn is given.
 pub(crate) const MEMORY_SHOWN: usize = 500;
 /// The tool that reads a memory whole.

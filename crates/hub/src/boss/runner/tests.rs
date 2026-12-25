@@ -2155,9 +2155,11 @@ async fn a_fresh_opening_of_main_stays_under_30k_tokens_beside_its_tool_names() 
     )
     .unwrap();
     service.reload_config().await.unwrap();
-    service
-        .tools
-        .register(crate::turn_loop::tools::tests::named(held::RICH_GUIDE));
+    crate::boss::tools::NAMES.into_iter().for_each(|name| {
+        service
+            .tools
+            .register(crate::turn_loop::tools::tests::named(name))
+    });
     let mut main = Session::new(
         workforce_common::channels::DESK_CHANNEL,
         "person",
@@ -2284,7 +2286,7 @@ async fn a_fresh_opening_of_main_stays_under_30k_tokens_beside_its_tool_names() 
     let tokens: u32 = sized.iter().map(|(_, t)| t).sum();
     assert!(tokens < 30_000, "{tokens} tokens: {sized:?}");
     assert!(
-        opened.stable.contains(held::RICH_GUIDE) && !opened.stable.contains("```wf-"),
+        opened.stable.contains(held::RICH_GUIDES[0].1) && !opened.stable.contains("```wf-"),
         "the rich blocks are read on demand"
     );
     assert!(own.contains("word 39."), "the person's newest words");

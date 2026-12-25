@@ -1052,53 +1052,70 @@ async fn rich_blocks_are_taught_where_the_agent_and_the_client_both_have_them() 
 #[tokio::test]
 async fn a_boss_conversation_is_pointed_to_the_rich_blocks_it_can_read_whole() {
     use workforce_common::rich::RichFeatures;
+    use workforce_common::session::BOSS_KEY;
 
-    let tmp = tempfile::tempdir().unwrap();
-    let service = plain_service(tmp.path()).await;
-    std::fs::write(
-        service.workspace.join("config.toml"),
-        "[rich]\ntables = true\ncharts = true\n",
-    )
-    .unwrap();
-    service.reload_config().await.unwrap();
-    let mut boss = Session::new("desk:boss:k", "alice", service.agent_id.as_str());
-    boss.metadata = serde_json::json!({ "desk_boss": { "groupKey": "k" } });
-    boss.set_rendered_rich(RichFeatures::from_names(["tables,charts"]));
-    service.sessions.save(&boss).unwrap();
-    let prompt = || async {
-        crate::turn_loop::build_enhanced_prompt_with_context(
-            &service,
-            Some(&boss.id),
-            Some("alice"),
-            false,
-            Some("hello"),
-            None,
-            PromptPrivacy::Private,
-            false,
-            PromptSurface::Full,
-        )
-        .await
-        .stable
+    let main = |agent: &str| {
+        let mut main = Session::new(workforce_common::channels::DESK_CHANNEL, "alice", agent);
+        main.metadata = serde_json::json!({ (BOSS_KEY): { "runtime": "conversation" } });
+        main
     };
+    let group = |agent: &str| {
+        let mut group = Session::new("desk:boss:k", "alice", agent);
+        group.metadata = serde_json::json!({ "desk_boss": { "groupKey": "k" } });
+        group
+    };
+    let conversations: [(fn(&str) -> Session, &str); 2] =
+        [(main, "crew.read"), (group, "crew.rich_output")];
+    for ((conversation, tool), (offered, call)) in conversations
+        .into_iter()
+        .zip(crate::turn_loop::held::RICH_GUIDES)
+    {
+        assert_eq!(tool, offered);
+        let tmp = tempfile::tempdir().unwrap();
+        let service = plain_service(tmp.path()).await;
+        std::fs::write(
+            service.workspace.join("config.toml"),
+            "[rich]\ntables = true\ncharts = true\n",
+        )
+        .unwrap();
+        service.reload_config().await.unwrap();
+        let mut boss = conversation(service.agent_id.as_str());
+        boss.set_rendered_rich(RichFeatures::from_names(["tables,charts"]));
+        service.sessions.save(&boss).unwrap();
+        let prompt = || async {
+            crate::turn_loop::build_enhanced_prompt_with_context(
+                &service,
+                Some(&boss.id),
+                Some("alice"),
+                false,
+                Some("hello"),
+                None,
+                PromptPrivacy::Private,
+                false,
+                PromptSurface::Full,
+            )
+            .await
+            .stable
+        };
 
-    let whole = prompt().await;
-    assert!(
-        whole.contains("```wf-table") && whole.contains("```wf-chart"),
-        "{whole}"
-    );
+        let whole = prompt().await;
+        assert!(
+            whole.contains("```wf-table") && whole.contains("```wf-chart"),
+            "{tool}: {whole}"
+        );
 
-    let guide = crate::turn_loop::held::RICH_GUIDE;
-    service
-        .tools
-        .register(crate::turn_loop::tools::tests::named(guide));
-    let pointed = prompt().await;
-    assert!(!pointed.contains("```wf-"), "{pointed}");
-    assert!(
-        pointed.contains("## Rich output\nThis chat draws wf-table, wf-chart from")
-            && pointed.contains(guide),
-        "{pointed}"
-    );
-    assert!(pointed.len() + 2_000 < whole.len());
+        service
+            .tools
+            .register(crate::turn_loop::tools::tests::named(tool));
+        let pointed = prompt().await;
+        assert!(!pointed.contains("```wf-"), "{tool}: {pointed}");
+        assert!(
+            pointed.contains("## Rich output\nThis chat draws wf-table, wf-chart from")
+                && pointed.contains(&format!("with {call}:")),
+            "{tool}: {pointed}"
+        );
+        assert!(pointed.len() + 2_000 < whole.len(), "{tool}");
+    }
 }
 
 #[tokio::test]

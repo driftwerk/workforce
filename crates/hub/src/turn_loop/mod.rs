@@ -1469,16 +1469,19 @@ pub(crate) async fn build_enhanced_prompt_with_context(
     // it keeps only what works heard: exercises, on Desk.
     // A boss conversation that can read them whole is told only which
     // blocks it may write and where their syntax is.
-    let guide = held::RICH_GUIDE;
-    let guided = boss_round && service.tools.has(guide) && surface.admits(&[guide]);
+    let offered = |name: &str| service.tools.has(name) && surface.admits(&[name]);
+    let guide = held::RICH_GUIDES
+        .into_iter()
+        .find(|(tool, _)| boss_round && offered(tool))
+        .map(|(_, call)| call);
     if let Some(block) = session
         .as_ref()
         .filter(|_| !matches!(privacy, PromptPrivacy::Withheld { .. }))
         .and_then(|session| {
             let taught = rich_taught(service, session);
-            match guided {
-                true => taught.pointer_block(guide),
-                false => taught.system_block(),
+            match guide {
+                Some(guide) => taught.pointer_block(guide),
+                None => taught.system_block(),
             }
         })
     {
@@ -1772,7 +1775,7 @@ pub(crate) async fn build_enhanced_prompt_with_context(
             });
         }
 
-        let held_days = boss_round && service.tools.has(held::NOTES_TOOL);
+        let held_days = boss_round && offered(held::NOTES_TOOL);
         let contents: Vec<Option<String>> = match held_days {
             true => contents
                 .into_iter()
@@ -1814,7 +1817,7 @@ pub(crate) async fn build_enhanced_prompt_with_context(
         )
         .await
         {
-            let block = match boss_round && service.tools.has(held::DESK_WORK_TOOL) {
+            let block = match boss_round && offered(held::DESK_WORK_TOOL) {
                 true => held::first_lines(&block, held::DESK_WORK_SHOWN, held::DESK_WORK_MORE),
                 false => block,
             };
@@ -2198,7 +2201,7 @@ pub(crate) async fn build_enhanced_prompt_with_context(
                         .partial_cmp(&a.score)
                         .unwrap_or(std::cmp::Ordering::Equal)
                 });
-                let most = match boss_round && service.tools.has(held::MEMORY_TOOL) {
+                let most = match boss_round && offered(held::MEMORY_TOOL) {
                     true => held::MEMORY_SHOWN,
                     false => usize::MAX,
                 };
