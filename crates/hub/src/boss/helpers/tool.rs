@@ -13,9 +13,9 @@ use uuid::Uuid;
 use workforce_agent::tools::{Reach, Tool, ToolResult};
 use workforce_core::text_enum;
 
-use super::{is_helper, name};
+use super::{is_ended, is_helper, name};
 use crate::boss::channels::{self, FULL};
-use crate::boss::store::{BossStore, ChannelState, Conversation, WorkItem};
+use crate::boss::store::{BossStore, Conversation, WorkItem};
 use crate::boss::work::{self, asks};
 use crate::boss::Bosses;
 use crate::desk_crew::CrewHub;
@@ -32,6 +32,13 @@ text_enum!(Act {
 });
 
 const NOT_RUNNING: &str = "Not done: Desk is not running.";
+
+/// What a call on a helper that has ended is answered with.
+const ENDED: &str = "That helper has ended: start one again on its request if it should go on.";
+
+/// What a start of a helper already at work on its request is answered
+/// with.
+const AT_WORK: &str = "It is at work on that request already, so it wasn't briefed again: tell it what is new with crew.helper tell.";
 
 /// What a helper started is answered with.
 const STARTED: &str = "It runs beside you and answers the person under their message; you'll hear when it ends. End your turn unless something else is quick.";
@@ -112,7 +119,7 @@ async fn started(r: &Reached<'_>, input: &Value) -> Result<Value, String> {
     let service = r.crew.service(&r.main.key.agent).ok_or(NOT_RUNNING)?;
     let brief = text(input, "brief").unwrap_or_default();
     let tz = r.crew.desk().timezone();
-    let helper = super::start(
+    let (helper, briefed) = super::start(
         r.bosses,
         service.sessions.as_ref(),
         &r.main,
@@ -130,7 +137,10 @@ async fn started(r: &Reached<'_>, input: &Value) -> Result<Value, String> {
         "ask": work::handle(ask.id),
         "title": name(&ask),
         "running": true,
-        "said": STARTED,
+        "said": match briefed {
+            true => STARTED,
+            false => AT_WORK,
+        },
     }))
 }
 
@@ -153,10 +163,13 @@ async fn told(r: &Reached<'_>, input: &Value) -> Result<Value, String> {
         }
         None => None,
     };
-    super::tell(r.bosses, &r.main, &helper, said, handed.as_ref())
+    match super::tell(r.bosses, &r.main, &helper, said, handed.as_ref())
         .await
-        .map_err(unkept)?;
-    Ok(json!({ "told": true }))
+        .map_err(unkept)?
+    {
+        true => Ok(json!({ "told": true })),
+        false => Err(ENDED.into()),
+    }
 }
 
 /// The helper named stopped, its ask main's again.
@@ -178,7 +191,7 @@ async fn listed(r: &Reached<'_>) -> Result<String, String> {
         .await
         .map_err(unread)?
         .into_iter()
-        .filter(|c| is_helper(c) && !is_closed(c))
+        .filter(|c| is_helper(c) && !is_ended(c))
         .collect();
     if open.is_empty() {
         return Ok("You have no helpers running.".into());
@@ -266,18 +279,10 @@ async fn helper(r: &Reached<'_>, input: &Value) -> Result<Conversation, String> 
         .map_err(unread)?
         .filter(|c| is_helper(c) && c.root() == r.main.id)
         .ok_or(SAY)?;
-    match is_closed(&helper) {
-        true => {
-            Err("That helper has ended: start one again on its request if it should go on.".into())
-        }
+    match is_ended(&helper) {
+        true => Err(ENDED.into()),
         false => Ok(helper),
     }
-}
-
-fn is_closed(c: &Conversation) -> bool {
-    c.child
-        .as_ref()
-        .is_some_and(|c| c.state != ChannelState::Open)
 }
 
 fn text<'a>(input: &'a Value, key: &str) -> Option<&'a str> {

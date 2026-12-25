@@ -6,7 +6,7 @@
 use serde_json::json;
 
 use super::*;
-use crate::boss::store::{ChannelState, PauseWhy};
+use crate::boss::store::ChannelState;
 use crate::boss::work::{self, asks};
 
 /// The id of the person's message `text` in main's DM.
@@ -336,12 +336,13 @@ async fn two_replicas_starting_a_helper_on_one_request_make_one_briefed_once() {
         let ask = kept.store.item(ask_of(&c, asked)).await.unwrap().unwrap();
         let replica = Bosses::local(kept.store.clone());
         let sessions = hub.overseer.sessions.as_ref();
+        hub.stalls(&brief_of(&work::handle(ask.id))).await;
 
         let (one, two) = tokio::join!(
             crate::boss::helpers::start(&hub.bosses, sessions, &c, &ask, "", chrono_tz::UTC),
             crate::boss::helpers::start(&replica, sessions, &c, &ask, "", chrono_tz::UTC),
         );
-        let (one, two) = (one.unwrap(), two.unwrap());
+        let ((one, _), (two, _)) = (one.unwrap(), two.unwrap());
 
         assert_eq!(one.id, two.id, "one helper");
         assert_eq!(kept.texts(one.id, "handed").await.len(), 1, "briefed once");
@@ -350,18 +351,178 @@ async fn two_replicas_starting_a_helper_on_one_request_make_one_briefed_once() {
             Some(one.id)
         );
 
-        kept.store.begin_turn(one.id).await.unwrap();
         let held = kept.store.item(ask.id).await.unwrap().unwrap();
-        let again =
+        let (again, briefed) =
             crate::boss::helpers::start(&hub.bosses, sessions, &c, &held, "", chrono_tz::UTC)
                 .await
                 .unwrap();
         assert_eq!(again.id, one.id);
+        assert!(!briefed);
         assert_eq!(
             kept.texts(one.id, "handed").await.len(),
             1,
             "a helper at work is never briefed again"
         );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_posted_before_its_hub_went_is_posted_once_and_closes_its_request() {
+    on_postgres(|pool, kept| async move {
+        use workforce_common::session::{MessageRole, SessionMessage};
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::start(dir.path(), pool, &kept, &conversing("")).await;
+        let c = hub.conversation().await;
+        let asked = "Count the open incidents.";
+        says(&hub, &c, asked, false).await;
+        let words = kept.store.pending(c.id, 10).await.unwrap();
+        asks::track(kept.store.as_ref(), &c, &words).await.unwrap();
+        let ask = kept.store.item(ask_of(&c, asked)).await.unwrap().unwrap();
+        let sessions = hub.overseer.sessions.as_ref();
+        let again = "There are three open incidents, as I said.";
+        hub.calls(
+            &brief_of(&handle_of(&c, asked)),
+            "crew.tell_person",
+            json!({ "text": again, "done": true }),
+        )
+        .await;
+        let thread = sessions
+            .get_or_create(
+                &workforce_common::channels::desk::dm_thread_channel(
+                    &row_of(&c, asked).to_string(),
+                ),
+                PERSON,
+                hub.overseer.agent_id.as_str(),
+            )
+            .unwrap();
+        let helper: Uuid = thread.id.parse().unwrap();
+        let first = "There are three open incidents.";
+        let mut dm = sessions
+            .get_or_create(DESK_CHANNEL, PERSON, hub.overseer.agent_id.as_str())
+            .unwrap();
+        dm.push_message(SessionMessage {
+            id: crate::boss::helpers::answer_id(helper, std::slice::from_ref(&ask)),
+            role: MessageRole::Assistant,
+            ..SessionMessage::user(first, None, None, None)
+        });
+        sessions.save(&dm).unwrap();
+
+        let (started, _) =
+            crate::boss::helpers::start(&hub.bosses, sessions, &c, &ask, "", chrono_tz::UTC)
+                .await
+                .unwrap();
+        assert_eq!(started.id, helper);
+
+        done(kept.store.as_ref(), ask.id).await;
+        assert_eq!(hub.posted(first), 1);
+        assert_eq!(hub.posted(again), 0, "posted once");
+        assert!(hub
+            .sent()
+            .await
+            .iter()
+            .any(|b| b.contains("Told the person already")));
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_helper_holding_two_requests_names_the_one_its_done_answers() {
+    on_postgres(|pool, kept| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::start(dir.path(), pool, &kept, &conversing("")).await;
+        let store = kept.store.as_ref();
+        let c = hub.conversation().await;
+        let asked = "Find why the export is slow.";
+        let handle = handle_of(&c, asked);
+        hub.calls(
+            asked,
+            "crew.helper",
+            json!({ "action": "start", "ask": handle }),
+        )
+        .await;
+        says(&hub, &c, asked, true).await;
+        let helper = helper_on(&kept, &c, asked).await;
+        eventually("its helper briefed", async || {
+            hub.sent()
+                .await
+                .iter()
+                .any(|b| b.contains(&brief_of(&handle)))
+                .then_some(())
+        })
+        .await;
+
+        let more = "And why the import is slow.";
+        hub.calls(
+            more,
+            "crew.helper",
+            json!({
+                "action": "tell",
+                "helper": helper.id.to_string(),
+                "text": "The import too.",
+                "ask": handle_of(&c, more),
+            }),
+        )
+        .await;
+        hub.calls(
+            "Main: The import too.",
+            "crew.tell_person",
+            json!({ "text": "Both are slow on one index.", "done": true }),
+        )
+        .await;
+        says(&hub, &c, more, true).await;
+
+        eventually("the tell refused, naming both", async || {
+            hub.sent()
+                .await
+                .iter()
+                .any(|b| {
+                    b.contains("you hold 2 of their requests")
+                        && b.contains(&handle)
+                        && b.contains(&handle_of(&c, more))
+                })
+                .then_some(())
+        })
+        .await;
+        assert_eq!(hub.posted("Both are slow on one index."), 0, "not told");
+        for words in [asked, more] {
+            let ask = store.item(ask_of(&c, words)).await.unwrap().unwrap();
+            assert!(ask.state.is_open(), "{words} still open");
+            assert_eq!(ask.held_by, Some(helper.id), "{words} still its helper's");
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn main_closes_an_earlier_request_it_names_as_answered() {
+    on_postgres(|pool, kept| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::start(dir.path(), pool, &kept, &conversing("")).await;
+        let store = kept.store.as_ref();
+        let c = hub.conversation().await;
+        let (earlier, now) = ("Is the nightly build green?", "Thanks, and the docs?");
+        says(&hub, &c, earlier, true).await;
+        eventually("the earlier request given", async || {
+            store
+                .item(ask_of(&c, earlier))
+                .await
+                .unwrap()
+                .filter(|a| a.state.is_open())
+        })
+        .await;
+        let said = "The nightly build is green; the docs are up.";
+        hub.calls(
+            now,
+            "crew.tell_person",
+            json!({ "text": said, "done": true, "ask": [handle_of(&c, earlier), handle_of(&c, now)] }),
+        )
+        .await;
+        says(&hub, &c, now, true).await;
+
+        for words in [earlier, now] {
+            done(store, ask_of(&c, words)).await;
+        }
     })
     .await;
 }
@@ -772,8 +933,6 @@ async fn a_helper_whose_turn_fails_hands_its_request_back_and_wakes_main() {
 
         kept.earlier(helper.id, std::time::Duration::from_secs(600))
             .await;
-        let ended = store.conversation(helper.id).await.unwrap().unwrap();
-        assert_eq!(ended.pause.map(|p| p.why), Some(PauseWhy::Stop), "ended");
         assert!(
             !store
                 .waiting(std::time::Duration::ZERO)

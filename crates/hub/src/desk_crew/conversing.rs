@@ -1100,12 +1100,13 @@ impl CrewHub {
     }
 
     /// Posts `text`, the helper `c`'s answer unless it is a report of
-    /// `kind`, to the person under their message it answers, in main's DM, as
-    /// their update settings let it; then in main's Slack thread when they
-    /// have it there. It answers the asks `named` it holds, else all it
-    /// holds, closing them when `done` says it finishes them, and main hears it
-    /// answered without being woken. Nothing is told by a helper stopped or
-    /// ended meanwhile.
+    /// `kind` that finishes nothing, to the person under their message it
+    /// answers, in main's DM, as their update settings let it; then in
+    /// main's Slack thread when they have it there. It answers the asks it
+    /// holds that [`helpers::answering`] gives for `named`, closing them when
+    /// `done` says it finishes them, posted once however often a turn lost
+    /// with its hub says it, and main hears it answered without being woken.
+    /// Nothing is told by a helper stopped or ended meanwhile.
     async fn helper_tells(
         &self,
         b: &Bound,
@@ -1113,7 +1114,7 @@ impl CrewHub {
         text: &str,
         kind: Option<EventKind>,
         done: bool,
-        named: &[uuid::Uuid],
+        named: &[Uuid],
     ) -> Result<Value, String> {
         use crate::boss::helpers;
         const ENDED: &str =
@@ -1122,44 +1123,64 @@ impl CrewHub {
         let store = bosses.store.as_ref();
         let read = |id| async move { store.conversation(id).await.ok().flatten() };
         let c = read(c.id).await.ok_or(UNTOLD)?;
-        if c.pause.as_ref().is_some_and(|p| p.why == PauseWhy::Stop) {
+        if helpers::is_ended(&c) || c.pause.as_ref().is_some_and(|p| p.why == PauseWhy::Stop) {
             return Err(ENDED.into());
         }
         let main = read(c.root()).await.ok_or(UNTOLD)?;
-        let answers = helpers::answering(store, &c, named).await?;
+        let answers = helpers::answering(store, &c, named, done).await?;
         let (target, row) = helpers::told_at(&c);
-        let word = Word {
-            text: text.to_string(),
-            thread: None,
-            saying: deliver::telling(kind.is_none(), kind),
-            event: c.latest_turn(),
+        let once = (done && !answers.is_empty()).then(|| helpers::answer_id(c.id, &answers));
+        let posted = once.as_ref().is_some_and(|id| {
+            b.service
+                .sessions
+                .get_or_create(&target.channel, &c.key.person, &c.key.agent)
+                .is_ok_and(|dm| dm.messages.iter().any(|m| m.id == *id))
+        });
+        let said = match posted {
+            true => "Told the person already, under their message.".to_string(),
+            false => {
+                let word = Word {
+                    text: text.to_string(),
+                    thread: None,
+                    saying: deliver::telling(done || kind.is_none(), kind),
+                    event: c.latest_turn(),
+                };
+                let tz = self.desk().timezone();
+                let delivered = deliver::deliver(
+                    store,
+                    &c,
+                    &b.oversight.updates.cadence,
+                    tz,
+                    &word,
+                    |stamp| async {
+                        let delivery =
+                            crate::desk_surface::Delivery::told(text, Some(c.latest_turn()))
+                                .stamped(stamp)
+                                .replying_to(row);
+                        let id = once.clone().unwrap_or_else(|| Uuid::new_v4().to_string());
+                        crate::desk_surface::deliver_as(
+                            &b.service,
+                            &c.key.person,
+                            &target,
+                            delivery,
+                            id,
+                        )
+                        .await
+                        .map(drop)
+                    },
+                )
+                .await
+                .map_err(|e| {
+                    tracing::warn!(error = %format!("{e:#}"), "a helper's post to the person failed");
+                    UNTOLD.to_string()
+                })?;
+                if let Some(unsent) = delivered.unsent(tz) {
+                    return Ok(deliver::unsent_answer(unsent));
+                }
+                let slack = slack::post(self, &main, slack::Post::Text(text)).await;
+                slack::said_with("Told the person, under their message.", slack)
+            }
         };
-        let tz = self.desk().timezone();
-        let delivered = deliver::deliver(
-            store,
-            &c,
-            &b.oversight.updates.cadence,
-            tz,
-            &word,
-            |stamp| async {
-                let delivery = crate::desk_surface::Delivery::told(text, Some(c.latest_turn()))
-                    .stamped(stamp)
-                    .replying_to(row);
-                crate::desk_surface::deliver(&b.service, &c.key.person, &target, delivery)
-                    .await
-                    .map(drop)
-            },
-        )
-        .await
-        .map_err(|e| {
-            tracing::warn!(error = %format!("{e:#}"), "a helper's post to the person failed");
-            UNTOLD.to_string()
-        })?;
-        if let Some(unsent) = delivered.unsent(tz) {
-            return Ok(deliver::unsent_answer(unsent));
-        }
-        let slack = slack::post(self, &main, slack::Post::Text(text)).await;
-        let said = slack::said_with("Told the person, under their message.", slack);
         Ok(json!(
             match helpers::answered(bosses, &c, &answers, done, text).await {
                 Ok(closed) if !closed.is_empty() => {

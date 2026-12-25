@@ -582,7 +582,7 @@ impl Runner {
             let Some(c) = store.conversation(id).await? else {
                 return Ok(true);
             };
-            if c.pause.is_some() {
+            if c.pause.is_some() || super::helpers::is_ended(&c) {
                 return Ok(true);
             }
             // Weighed first: what a crossing of the limit tells the boss is

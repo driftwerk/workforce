@@ -656,7 +656,7 @@ fn own_fields(tool: &str) -> Vec<(&'static str, Value)> {
             ),
             (
                 "ask",
-                json!({ "description": "The handle of the person's message this answers, or a list of them: needed with done when several of theirs are open in this turn. A helper's tell answers every request it holds unless it names some", "oneOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }] }),
+                json!({ "description": "The handle of the person's message this answers, or a list of them: needed with done when several of theirs are open in this turn. A helper's tell answers its own request unless it names others; with done it names them when it holds several", "oneOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }] }),
             ),
         ],
         "crew.react" => vec![

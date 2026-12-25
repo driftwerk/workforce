@@ -20,7 +20,8 @@ use super::channels::{self, Event};
 use super::notices::quoted_own;
 use super::person::{self, Via};
 use super::store::{
-    BossStore, ChannelState, Conversation, ItemState, NewNotice, NoticeKind, PauseWhy, WorkItem,
+    BossStore, ChannelState, Conversation, ItemState, NewNotice, NoticeKind, NoticeState, PauseWhy,
+    WorkItem,
 };
 use super::work::{self, asks};
 use super::{Bosses, HELPERS};
@@ -65,7 +66,8 @@ pub(crate) fn is_helper(c: &Conversation) -> bool {
 /// recent conversation, its work list and the person's words of the last
 /// day, their times read in `tz`, and woken. Each step is idempotent, so a
 /// replica that stops half way, or another racing it, makes one helper; one
-/// already at work on `ask` is left to it, unbriefed again.
+/// already at work on `ask` is left to it, unbriefed again. The helper, and
+/// whether it was briefed now.
 pub(crate) async fn start(
     bosses: &Bosses,
     sessions: &dyn SessionStore,
@@ -73,7 +75,7 @@ pub(crate) async fn start(
     ask: &WorkItem,
     brief: &str,
     tz: Tz,
-) -> Result<Conversation> {
+) -> Result<(Conversation, bool)> {
     let store = bosses.store.as_ref();
     let (anchor, own) = anchor_of(main.id, ask);
     let session = sessions.get_or_create(
@@ -88,8 +90,8 @@ pub(crate) async fn start(
         )
     })?;
     let mut helper = store.ensure_helper(id, main, ask.id, &anchor).await?;
-    if at_work(&helper, ask) {
-        return Ok(helper);
+    if at_work(store, &helper, ask).await? {
+        return Ok((helper, false));
     }
     super::conversation::mark(sessions, &session.id, &helper.key)?;
     if helper
@@ -130,18 +132,24 @@ pub(crate) async fn start(
     )
     .await?;
     logged(main.id, &helper, ask, "helper started");
-    Ok(helper)
+    Ok((helper, true))
 }
 
-/// Whether `helper` is open and at work on `ask` already: it holds it and
-/// has begun on its brief.
-fn at_work(helper: &Conversation, ask: &WorkItem) -> bool {
-    helper.turns > 0
-        && ask.held_by == Some(helper.id)
-        && helper
-            .child
-            .as_ref()
-            .is_some_and(|c| c.state == ChannelState::Open)
+/// Whether `helper` is open and at work on `ask` already: it holds it, and
+/// has what it was given or is to be given.
+async fn at_work(store: &dyn BossStore, helper: &Conversation, ask: &WorkItem) -> Result<bool> {
+    if is_ended(helper) || ask.held_by != Some(helper.id) {
+        return Ok(false);
+    }
+    let tally = store.tally(helper.id).await?;
+    Ok(tally.pending + tally.given > 0)
+}
+
+/// Whether `c` is a helper that has ended: answered, failed or stopped.
+pub(crate) fn is_ended(c: &Conversation) -> bool {
+    c.child
+        .as_ref()
+        .is_some_and(|k| k.helper && k.state != ChannelState::Open)
 }
 
 /// The person's words of `ask`: whole as it keeps them when its title
@@ -172,16 +180,19 @@ fn logged(main: Uuid, helper: &Conversation, ask: &WorkItem, what: &str) {
 /// Gives `helper` the words `text` of `main`'s running turn, and the ask
 /// `ask` when it names one, to act on now: given to its running turn as a
 /// follow-up, or to its next; once however often the same turn says them.
+/// Whether it was told: not once it has ended.
 pub(crate) async fn tell(
     bosses: &Bosses,
     main: &Conversation,
     helper: &Conversation,
     text: &str,
     ask: Option<&WorkItem>,
-) -> Result<()> {
+) -> Result<bool> {
     let store = bosses.store.as_ref();
     if let Some(ask) = ask {
-        store.hand(ask.id, helper.id).await?;
+        if !store.hand(ask.id, helper.id).await? {
+            return Ok(false);
+        }
     }
     let words = match ask {
         Some(ask) => format!(
@@ -202,10 +213,15 @@ pub(crate) async fn tell(
         at: store.now().await?,
         digest: None,
     };
-    if store.record(&notice).await?.is_some() {
+    let recorded = store.record(&notice).await?.is_some();
+    let open = store
+        .conversation(helper.id)
+        .await?
+        .is_some_and(|h| !is_ended(&h));
+    if recorded && open {
         bosses.bus.kick(helper.id).await;
     }
-    Ok(())
+    Ok(open)
 }
 
 /// Stops `helper`, `service`'s, at once wherever its turn runs: ended
@@ -224,9 +240,7 @@ pub(crate) async fn stop(
         TurnControl::Cancel,
     )
     .await;
-    let ask = handed_back(store, helper).await?;
-    ended(store, helper).await?;
-    if let Some(ask) = ask {
+    if let Some(ask) = ended(bosses, helper).await? {
         logged(helper.root(), helper, &ask, "helper stopped");
     }
     Ok(())
@@ -247,35 +261,65 @@ async fn handed_back(store: &dyn BossStore, helper: &Conversation) -> Result<Opt
 /// What an ended helper's notices not yet done are left as.
 const ENDED: &str = "the helper ended";
 
-/// Ends `helper`: what waits for it left done, paused and archived, so no
-/// sweep wakes it again; [`start`] opens it again.
-async fn ended(store: &dyn BossStore, helper: &Conversation) -> Result<()> {
+/// Ends `helper`, archived, so it takes no turn again until [`start`] opens
+/// it: the person's words it has not answered told to main, what it held
+/// handed back to main, open, and what else waits for it left done. Its
+/// ask.
+async fn ended(bosses: &Bosses, helper: &Conversation) -> Result<Option<WorkItem>> {
+    let store = bosses.store.as_ref();
+    for words in store
+        .person_words(helper.id, helper.created_at)
+        .await?
+        .into_iter()
+        .filter(|n| n.state != NoticeState::Done)
+    {
+        let (key, text) = (&words.notice.dedupe, &words.notice.text);
+        channels::tell_main(bosses, helper, Event::Wrote, key, text).await?;
+    }
+    let ask = handed_back(store, helper).await?;
     store.hand_back(helper.id, ENDED).await?;
-    store.pause(helper.id, PauseWhy::Stop, None).await?;
     store
         .set_channel_state(helper.id, ChannelState::Archived)
-        .await
-        .map(drop)
+        .await?;
+    Ok(ask)
 }
 
-/// `helper`, its ask `ask` closed: what else it held handed back to main,
-/// ended at once (its whole history is the thread under the person's
-/// message), and main told it answered, once, without being woken.
+/// `helper`, its ask `ask` closed: main told it answered, once, without
+/// being woken, and the helper ended at once (its whole history is the
+/// thread under the person's message) unless it goes on with another of
+/// the person's requests or what waits for it.
 pub(crate) async fn closed(bosses: &Bosses, helper: &Conversation, ask: &WorkItem) -> Result<()> {
     let store = bosses.store.as_ref();
-    handed_back(store, helper).await?;
-    if ask.state == ItemState::Done {
-        let said = format!("“{}” is done.", ask.title);
-        channels::tell_main(bosses, helper, Event::Answered, &ask.id.to_string(), &said).await?;
+    let more = work::held(store, helper)
+        .await?
+        .iter()
+        .any(|i| asks::is_ask(i) && i.state.is_open());
+    if more || store.tally(helper.id).await?.pending > 0 {
+        return told_main(bosses, helper, ask).await;
     }
-    ended(store, helper).await?;
+    finished(bosses, helper, ask).await
+}
+
+/// Main told `helper` answered `ask`, when it is done: once, unwoken.
+async fn told_main(bosses: &Bosses, helper: &Conversation, ask: &WorkItem) -> Result<()> {
+    if ask.state != ItemState::Done {
+        return Ok(());
+    }
+    let said = format!("“{}” is done.", ask.title);
+    channels::tell_main(bosses, helper, Event::Answered, &ask.id.to_string(), &said).await
+}
+
+/// `helper`, its ask `ask` closed, ended, main told it answered.
+async fn finished(bosses: &Bosses, helper: &Conversation, ask: &WorkItem) -> Result<()> {
+    told_main(bosses, helper, ask).await?;
+    ended(bosses, helper).await?;
     logged(helper.root(), helper, ask, "helper answered");
     Ok(())
 }
 
-/// `helper`, whose turn failed with `error`: closed as answered when its
-/// ask is, else what it held handed back to main, open, the helper ended,
-/// and main woken to tell the person and start it again if it should.
+/// `helper`, whose turn failed with `error`: ended as answered when its ask
+/// is closed, else ended, its request main's again, and main woken to tell
+/// the person and start it again if it should.
 pub(crate) async fn failed(bosses: &Bosses, helper: &Conversation, error: &str) -> Result<()> {
     let store = bosses.store.as_ref();
     let own = match helper.child.as_ref().and_then(|c| c.helps()) {
@@ -283,10 +327,9 @@ pub(crate) async fn failed(bosses: &Bosses, helper: &Conversation, error: &str) 
         None => None,
     };
     if let Some(answered) = own.filter(|a| !a.state.is_open()) {
-        return closed(bosses, helper, &answered).await;
+        return finished(bosses, helper, &answered).await;
     }
-    let ask = handed_back(store, helper).await?;
-    ended(store, helper).await?;
+    let ask = ended(bosses, helper).await?;
     let said = format!(
         "{error}. Its request is yours again: tell the person, and start a helper on it again with {NAME} start if it should go on."
     );
@@ -305,12 +348,15 @@ pub(crate) fn told_at(helper: &Conversation) -> (DeskTarget, Option<Uuid>) {
 }
 
 /// The open asks of the person's that `helper` holds and its tell answers:
-/// those `named`, each its own, else every one it holds. Why not, said to
-/// the helper, when one named is no open ask of its.
+/// those `named`, each its own; else its own, or said `done`, the one it
+/// holds. Why not, said to the helper, when one named is no open ask of
+/// its, or it holds several and said done naming none, so one answer never
+/// closes another.
 pub(crate) async fn answering(
     store: &dyn BossStore,
     helper: &Conversation,
     named: &[Uuid],
+    done: bool,
 ) -> std::result::Result<Vec<WorkItem>, String> {
     let held: Vec<WorkItem> = work::held(store, helper)
         .await
@@ -320,16 +366,38 @@ pub(crate) async fn answering(
         .into_iter()
         .filter(|a| asks::is_ask(a) && a.state.is_open())
         .collect();
-    match named.iter().find(|id| !held.iter().any(|a| a.id == **id)) {
-        Some(other) => Err(format!(
-            "Not told: ask {} is no open request of yours; name those you hold, or none to answer all of them.",
+    if let Some(other) = named.iter().find(|id| !held.iter().any(|a| a.id == **id)) {
+        return Err(format!(
+            "Not told: ask {} is no open request of yours; name those you hold.",
             work::handle(*other)
-        )),
-        None => Ok(held
-            .into_iter()
-            .filter(|a| named.is_empty() || named.contains(&a.id))
-            .collect()),
+        ));
     }
+    if named.is_empty() && done && held.len() > 1 {
+        return Err(format!(
+            "Not told: you hold {} of their requests (ask {}): name the ones this answers with ask, so one answer never closes another.",
+            held.len(),
+            held.iter()
+                .map(|a| work::handle(a.id))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    let own = helper.child.as_ref().and_then(|c| c.helps());
+    Ok(held
+        .into_iter()
+        .filter(|a| match named {
+            [] => done || Some(a.id) == own,
+            named => named.contains(&a.id),
+        })
+        .collect())
+}
+
+/// The id of `helper`'s answer finishing `answers`, the same however often
+/// it is told, so one told again by a turn its hub lost is posted once.
+pub(crate) fn answer_id(helper: Uuid, answers: &[WorkItem]) -> String {
+    let mut ids: Vec<String> = answers.iter().map(|a| a.id.to_string()).collect();
+    ids.sort();
+    Uuid::new_v5(&helper, format!("answer:{}", ids.join(",")).as_bytes()).to_string()
 }
 
 /// `helper`'s tell `text` to the person told, answering `answers`: kept as

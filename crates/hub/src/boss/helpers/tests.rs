@@ -59,3 +59,17 @@ fn a_helper_is_named_by_its_request_clipped() {
     let long = name(&ask(main, "dm:m2", &"x".repeat(200), ""));
     assert!(long.chars().count() < 100, "{long}");
 }
+
+#[test]
+fn an_answer_is_known_by_its_helper_and_the_requests_it_finishes() {
+    let main = Uuid::new_v4();
+    let (one, two) = (
+        ask(main, "dm:m1", "Why is the export slow?", ""),
+        ask(main, "dm:m2", "And the import?", ""),
+    );
+    let helper = Uuid::new_v4();
+    let both = answer_id(helper, &[one.clone(), two.clone()]);
+    assert_eq!(both, answer_id(helper, &[two.clone(), one.clone()]));
+    assert_ne!(both, answer_id(helper, std::slice::from_ref(&one)));
+    assert_ne!(both, answer_id(Uuid::new_v4(), &[one, two]));
+}
