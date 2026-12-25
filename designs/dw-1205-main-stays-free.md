@@ -13,10 +13,10 @@ Follows "Desk answers at once" (designs/dw-1205-desk-answers-at-once.md). Sits b
 **Why.**
 1. **Every notice in main's inbox starts a turn of main's,** whatever it is, except "a channel opened". That includes notices that need nothing of main:
    - "the channel told the person …": the person has already read it;
-   - most `crew.channel tell` lines: in the window, nearly every main turn began within a second of a channel's `crew.channel tell`. A channel had one way to tell main anything, and that way always woke it, whether the news was "act on this now" or "for your information".
+   - a channel's `crew.channel tell` lines that were news, not requests: of the 24 main turns from 13:50 to 14:12, about 11 began within 2 s of a channel's `crew.channel` call (the log names only the tool, not the action). A channel had one way to tell main anything, and that way always woke it, whether the news was "act on this now" or "for your information". The other turns began on what this design does not move: due times, asks, watches and the like.
 
    "A session the person follows finished" does need main, but it was told as plain "closed". Blockers, failures, closed work (main may be waiting on it) and turns of followed sessions are real reasons to wake main. But each one arrived alone, and each started its own turn.
-2. **The ~95K opening is mostly the turn's own input.** It is not tool schemas. Claude Code 2.1.358, run with the hub's flags in a plain shell (not the hub's environment), defers MCP tools behind ToolSearch, and only their names cost anything: about 7K tokens for 644 tools. The system prompt file is 54–65K characters, about 15K tokens. The rest is the fresh transcript's opening input:
+2. **The ~95K opening is mostly the turn's own input.** It is the first model call's own context (`opened_tokens`, 94.8–99.6K on fresh transcripts), not a sum over calls. It is not tool schemas. Claude Code 2.1.358, run with the hub's flags in a plain shell (not the hub's environment), defers MCP tools behind ToolSearch, and only their names cost anything: about 7K tokens for 644 tools. The system prompt file is 54–65K characters, about 15K tokens. The rest is the fresh transcript's opening input:
    - the catch-up, up to 24K characters;
    - the whole work list, up to 32K characters;
    - the open watches and the promises, both uncapped;
