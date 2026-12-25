@@ -548,6 +548,50 @@ fn running(claude: &crate::agent_turn::tests::Hub, slow: &[&str]) -> usize {
         .count()
 }
 
+/// What each run of `claude`'s scripted `claude` was given and left, to
+/// say why a scenario on it never came to pass.
+fn seen(claude: &crate::agent_turn::tests::Hub) -> String {
+    let clip = |text: String| text.chars().take(400).collect::<String>();
+    (1..=claude.claude.runs())
+        .map(|n| {
+            let prompt = claude.claude.recorded(n, "prompt");
+            let left = ["ack0", "start0", "front0", "helped", "told", "quick"]
+                .iter()
+                .map(|f| format!("{f}={}", clip(claude.claude.recorded(n, f))))
+                .collect::<Vec<_>>()
+                .join(" ");
+            format!(
+                "run {n}: args {:?}\n prompt {} chars, front {}, helper {}\n stdin {}\n {left}",
+                claude
+                    .claude
+                    .recorded(n, "args")
+                    .lines()
+                    .collect::<Vec<_>>(),
+                prompt.len(),
+                prompt.contains("You are the person's front"),
+                prompt.contains("You are a helper"),
+                clip(claude.claude.recorded(n, "stdin")),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Until `check` holds on `claude`'s scenario, else why not.
+async fn on_claude_until(
+    claude: &crate::agent_turn::tests::Hub,
+    what: &str,
+    mut check: impl AsyncFnMut() -> bool,
+) {
+    for _ in 0..600 {
+        if check().await {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("{what} never happened; claude ran:\n{}", seen(claude));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn on_claude_code_a_flood_of_requests_is_each_acknowledged_at_once_and_answered_by_its_own_helper(
 ) {
@@ -575,20 +619,22 @@ async fn on_claude_code_a_flood_of_requests_is_each_acknowledged_at_once_and_ans
         }
 
         for words in slow {
-            eventually("each acknowledged at once", async || {
-                (hub.posted(&ack_of(words)) == 1).then_some(())
+            on_claude_until(&claude, "each acknowledged at once", async || {
+                hub.posted(&ack_of(words)) == 1
             })
             .await;
         }
         let pool_of = workforce_common::oversight::HELPERS_PARALLEL as usize;
-        eventually("the helpers' pool full", async || {
-            (running(&claude, &slow) == pool_of).then_some(())
+        on_claude_until(&claude, "the helpers' pool full", async || {
+            running(&claude, &slow) == pool_of
         })
         .await;
         says(&hub, &c, quick, true).await;
-        eventually("main answers while every helper works", async || {
-            (hub.posted(QUICK) == 1).then_some(())
-        })
+        on_claude_until(
+            &claude,
+            "main answers while every helper works",
+            async || hub.posted(QUICK) == 1,
+        )
         .await;
         done(store, ask_of(&c, quick)).await;
         assert_eq!(
@@ -604,8 +650,8 @@ async fn on_claude_code_a_flood_of_requests_is_each_acknowledged_at_once_and_ans
         claude.claude.put("release", "1");
 
         for words in slow {
-            eventually("each answered under its own request", async || {
-                (hub.posted(&answer_of(words)) == 1).then_some(())
+            on_claude_until(&claude, "each answered under its own request", async || {
+                hub.posted(&answer_of(words)) == 1
             })
             .await;
             assert_eq!(
@@ -642,8 +688,8 @@ async fn on_claude_code_main_is_refused_a_long_call_its_helper_makes() {
 
         says(&hub, &c, asked, true).await;
 
-        eventually("its helper answers", async || {
-            (hub.posted(&answer_of(asked)) == 1).then_some(())
+        on_claude_until(&claude, "its helper answers", async || {
+            hub.posted(&answer_of(asked)) == 1
         })
         .await;
         let refused = (1..=claude.claude.runs())
