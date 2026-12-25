@@ -107,9 +107,13 @@ The window is the transcript's own (`ran_in`), so the budget is absolute. `FRONT
 
 ## 4. PR 3: context survives every restart
 
-- **What a fresh transcript is given.** `owed_again` gains the person's own words since the newest summary, from the rows `person_words` marks, each whole up to `OWN_MAX`. Together they stay within a `HELD_WORDS = 12_000` character budget, newest first. Past that, each older one is a line with its time and `crew.history {message_id}`.
-- **Promises and decisions.** Promises are given through `regive` "promises" and are part of `owed_again` on a fresh transcript.
-- **The board.** It is given whole on a fresh transcript. On a resumed one, `regive` gives only the rows that changed, under the board's head. A resumed Claude Code transcript only grows, so a board cannot be replaced inside it. The restart at the budget is what bounds it.
+- **The person's own words.** `owed_again`, which every fresh context is given (the runner's reseed, and `KeptTranscripts::afresh` when a CLI transcript starts afresh), gains `own_again`. It is a pure renderer of the person's own words that turns were given in the last day (`person_words`, given ones only: pending ones are the round's own).
+  - They are listed oldest first, headed `OWN_AGAIN_HEAD`.
+  - The newest are kept within `OWN_AGAIN = 12_000` characters, each within `OWN_AGAIN_EACH = 4_000`.
+  - A count says how many earlier ones only the summary holds.
+- **Promises.** On the runner's path they are already given again whole on a fresh context, through `regive` "promises", since the mark changed. `afresh`, the CLI's own fresh start mid-turn, now adds them too (`promised`) beside `owed_again`, so they are never lost to a restart.
+- **The work list and the board.** The work list is in `owed_again`. The board is given whole on any fresh context (`regive` starts empty when the mark changed), and otherwise only when it changed.
+- **The limit.** A resumed Claude Code transcript only grows, so a board given there cannot be replaced in place. What bounds it is main's restart at `FRONT_BUDGET` (PR 1). The hub's own copy cuts every superseded board (`cut_superseded_boards`).
 
 ## 5. Tests
 
@@ -136,10 +140,10 @@ PR 2:
   - words both held and untaken wait once;
   - a reply the turn overtook is skipped.
 
-PR 3: on the Claude Code path, after a compaction restarts main's transcript, the fresh CLI's input holds:
-- the person's earlier asks, verbatim;
-- the open promises;
-- the work list and the whole board;
-- older words past the budget as `crew.history` pointers.
-
-A resumed turn gives only the board's changed rows.
+PR 3:
+- `runner::tests::a_context_started_over_is_given_the_person_s_own_words_again`:
+  - oldest first;
+  - pending words left out;
+  - beside the work list;
+  - the budget and the earlier count.
+- `boss::tests::transcripts::a_fresh_transcript_is_given_the_person_s_earlier_asks_in_their_own_words`, on the Claude Code path. A transcript the CLI cannot resume starts afresh, and its first call's input holds the person's earlier ask verbatim and the work list.

@@ -162,9 +162,15 @@ impl TranscriptKeeper for KeptTranscripts {
             .conversation(id)
             .await?
             .ok_or_else(|| eyre!("no boss conversation {id}"))?;
-        super::runner::owed_again(self.store.as_ref(), &c, self.tz)
-            .await
-            .map(Some)
+        let owed = super::runner::owed_again(self.store.as_ref(), &c, self.tz).await?;
+        let promised =
+            super::runner::promised(crate::notices::installed().as_deref(), &c, self.tz).await;
+        Ok(Some(
+            std::iter::once(owed)
+                .chain(promised.flatten())
+                .collect::<Vec<_>>()
+                .join("\n\n"),
+        ))
     }
 }
 
