@@ -138,7 +138,7 @@ fn text_chars(block: &ContentBlock) -> Option<usize> {
 
 /// How many characters each text block of `blocks` holds, in order, as
 /// `24000,1800,9000`.
-pub(super) fn sized(blocks: &[ContentBlock]) -> String {
+fn sized(blocks: &[ContentBlock]) -> String {
     blocks
         .iter()
         .filter_map(text_chars)
@@ -149,7 +149,7 @@ pub(super) fn sized(blocks: &[ContentBlock]) -> String {
 
 /// How many characters each `## ` section of `text` holds, in order, the
 /// lead before the first counted first.
-pub(super) fn sectioned(text: &str) -> String {
+fn sectioned(text: &str) -> String {
     text.split("\n## ")
         .map(|section| section.chars().count().to_string())
         .collect::<Vec<_>>()
@@ -157,29 +157,29 @@ pub(super) fn sectioned(text: &str) -> String {
 }
 
 /// Logs, under [`crate::boss::TIMING`], how big each part of a boss
-/// conversation's turn opens as its first round sends it: its system prompt
-/// and each of its sections, what it is owed whole on a fresh transcript,
-/// its catch-up, each block of its task less what the transcript holds, and
-/// each section of the hub's per-turn context among them. Sizes alone, never
-/// text.
+/// conversation's turn opens: its system prompt and each of its sections,
+/// what it is owed whole on a fresh transcript, and of `opened`, the
+/// [`opening`] its first round sends of `task`, its catch-up and each block
+/// of the task less what the transcript holds; and each section of the
+/// hub's per-turn context in `task`. Sizes alone, never text.
 pub(super) fn read_out(
     system: &str,
     afresh: Option<&str>,
     task: &[ContentBlock],
-    transcript: &Transcript,
+    opened: &[ContentBlock],
+    resumed: bool,
     conversation: &Conversation<'_>,
 ) {
-    let opened = opening(task, transcript, Some(conversation));
-    let (catch_up, task) = opened.split_at(opened.len() - task.len());
+    let (catch_up, sent) = opened.split_at(opened.len() - task.len());
     tracing::info!(
         target: crate::boss::TIMING,
         session = %conversation.session.id,
-        resumed = transcript.resume,
+        resumed,
         system_chars = system.chars().count(),
         system_sections = %sectioned(system),
-        owed_chars = afresh.filter(|_| !transcript.resume).map_or(0, |a| a.chars().count()),
+        owed_chars = afresh.filter(|_| !resumed).map_or(0, |a| a.chars().count()),
         catch_up_chars = catch_up.iter().filter_map(text_chars).sum::<usize>(),
-        task_chars = %sized(task),
+        task_chars = %sized(sent),
         context_sections = %task
             .iter()
             .find_map(|block| match block {
