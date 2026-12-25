@@ -261,6 +261,7 @@ impl Hub {
                     rx,
                     self_serve: workforce_agent::tools::approval::SelfServe::Answerable,
                     heard: None,
+                    reply_id: None,
                 }),
                 None,
                 None,

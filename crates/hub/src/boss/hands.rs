@@ -978,7 +978,7 @@ async fn attempt(
         move || turn.beat(Utc::now())
     });
     let watching = watch(c.id, Arc::clone(turn), live.cancel_token());
-    let forward = shown.forward(&session_id);
+    let forward = shown.forward(&session_id, None);
     let conducted = crate::live_turns::conduct_handing_over(
         &mut live,
         service,

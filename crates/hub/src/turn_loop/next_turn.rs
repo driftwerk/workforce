@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use workforce_agent::tools::approval::SelfServe;
-use workforce_common::channels::desk::{DeskPlace, DeskSpeaker, DeskTurn, DeskTurnContext};
+use workforce_common::channels::desk::{DeskPlace, DeskTurn, DeskTurnContext};
 use workforce_common::trust::TrustLevel;
 
 use crate::hub_core::live_turns::{Ending, Heard};
@@ -77,18 +77,7 @@ pub(crate) fn heard_in(
 /// The person's own turn in their DM on `channel`.
 fn persons_dm_turn(channel: &str) -> DeskTurnContext {
     DeskTurnContext::new(
-        DeskTurn {
-            place: DeskPlace::Dm { thread: None },
-            speaker: DeskSpeaker::Person,
-            hop: 0,
-            context: Vec::new(),
-            message: None,
-            spoken: false,
-            voice: None,
-            members: Vec::new(),
-            edit: None,
-            starts_thread: false,
-        },
+        DeskTurn::in_dm(),
         channel,
         None,
         false,

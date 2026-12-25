@@ -2328,7 +2328,7 @@ async fn relayed_frame(
         if frame.session_id != sid {
             continue;
         }
-        if frame.msg_type == super::deliver::USER_MESSAGE {
+        if frame.msg_type == crate::broadcast::USER_MESSAGE {
             return (frame, before);
         }
         before.push(frame.msg_type);

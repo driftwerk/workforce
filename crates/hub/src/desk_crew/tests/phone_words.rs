@@ -518,6 +518,7 @@ async fn a_phones_message_is_known_by_its_id_to_each_agent_alone() {
                 phone,
                 id,
                 "How is it going?".into(),
+                false,
             );
             let mut at = said.unwrap();
             let settled = at.wait_for(|at| *at != Said::Waiting);
@@ -801,7 +802,7 @@ async fn a_phones_turn_knows_its_phone_and_its_message() {
             taken: Arc::clone(&taken),
         }));
         for (id, text) in [("m1", "WHERE-PHONE?"), ("m2", "AGAIN-PHONE?")] {
-            let turn = crew.run_dm_turn_as(&scout, PERSON, text, id.into());
+            let turn = crew.run_dm_turn_as(&scout, PERSON, text, id.into(), false);
             speaking(Some(phone), turn).await.unwrap();
         }
 

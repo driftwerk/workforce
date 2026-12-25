@@ -18,10 +18,12 @@ use uuid::Uuid;
 use workforce_common::channels::DESK_CHANNEL;
 use workforce_common::session::SessionStore;
 use workforce_desk::phone::{self, speaking};
+use workforce_nats::chat::TurnControl;
 
 use super::deliver::{theirs_mark, told_when_asked};
 use super::CrewHub;
 use crate::desk_phones::reach::{Reach, Unreached};
+use crate::gateway::steer;
 use crate::hub_core::live_turns::TurnBusy;
 use crate::live_turns::Unfreed;
 use crate::serve::{chat_turn, AgentService};
@@ -117,6 +119,7 @@ struct Message<'a> {
     id: &'a str,
     mark: &'a str,
     text: &'a str,
+    spoken: bool,
 }
 
 impl Message<'_> {
@@ -151,8 +154,9 @@ impl CrewHub {
     }
 
     /// Has the agent of `service` answer `text`, which `owner` sent it from
-    /// `phone` as message `id`: where it is, as that changes. One already on
-    /// its way is that one. None when too many wait on its DM.
+    /// `phone` as message `id`, aloud when it was `spoken`: where it is, as
+    /// that changes. One already on its way is that one. None when too many
+    /// wait on its DM.
     pub(crate) fn phone_said(
         &self,
         service: Arc<AgentService>,
@@ -160,6 +164,7 @@ impl CrewHub {
         phone: Uuid,
         id: Uuid,
         text: String,
+        spoken: bool,
     ) -> Option<watch::Receiver<Said>> {
         let id = id.to_string();
         let mark = theirs_mark(Some(phone), &id);
@@ -193,6 +198,7 @@ impl CrewHub {
                 id: &id,
                 mark: &mark,
                 text: &text,
+                spoken,
             };
             let unsaid = match crew.phone_answered(&message, &turn, &at).await {
                 Ok(()) => Said::Lost,
@@ -260,6 +266,7 @@ impl CrewHub {
                         message.owner,
                         message.text,
                         message.id.to_string(),
+                        message.spoken,
                     )),
                 );
                 let told = async {
@@ -282,10 +289,23 @@ impl CrewHub {
             .await
             .map_err(Unreached::Refused)?;
         Reach::new(&self.state, self, &allowed).talks_with(message.service.agent_id.as_str())?;
-        Ok(allowed.may_run
+        let taken = allowed.may_run
             && self
                 .offered(message.service, message.owner, message.mark, message.text)
-                .await)
+                .await;
+        if taken {
+            self.shown_anew(message.service, message.owner).await;
+        }
+        Ok(taken)
+    }
+
+    /// Has the turn running in `owner`'s DM with the agent of `service` say
+    /// again how it stands, with the messages that joined it.
+    async fn shown_anew(&self, service: &AgentService, owner: &str) {
+        if let Ok(Some(dm)) = service.sessions.find(DESK_CHANNEL, owner) {
+            let nats = service.nats();
+            steer(nats.as_ref(), service, &dm.id, TurnControl::Snapshot).await;
+        }
     }
 }
 

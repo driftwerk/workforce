@@ -1,7 +1,8 @@
 //! What the person writes an agent of theirs from a phone that reaches it
 //! ([`super::reach`]): kept in their DM as theirs, marked with the phone it
 //! came from, which holds the agent to what that phone may have done. The
-//! reply is read in the conversation, as any other. A phone stops whichever
+//! reply is read in the conversation, as any other, or heard as it is
+//! written ([`super::listen`]). A phone stops whichever
 //! agents it may message; letting a boss go on again is no phone's.
 
 use std::sync::Arc;
@@ -25,7 +26,7 @@ use workforce_desk::phone::{Phone, PhoneRefused};
 use super::reach::{Reach, Unreached};
 use crate::boss::person::{given, Via, Words, UNKEPT};
 use crate::boss::state::{pause_words, pause_words_on_phone};
-use crate::desk_crew::deliver::theirs_mark;
+use crate::desk_crew::deliver::{said_on_phone, theirs_mark};
 use crate::desk_crew::phone_said::Said;
 use crate::desk_crew::plan_limit::at_time;
 use crate::desk_crew::CrewHub;
@@ -39,12 +40,14 @@ const TEXT_MAX: usize = 20_000;
 const KEPT_WITHIN: Duration = Duration::from_secs(10);
 
 /// A message, by the id its app gave it: sent again under it, it is said
-/// once.
+/// once. One said aloud is `spoken`, and answered to be heard.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Say {
     id: Uuid,
     text: String,
+    #[serde(default)]
+    spoken: bool,
 }
 
 fn refused(status: StatusCode, why: &str) -> Response {
@@ -59,7 +62,7 @@ fn refused(status: StatusCode, why: &str) -> Response {
 pub(super) async fn say(
     State((state, phone)): State<(Arc<GatewayState>, Phone)>,
     Path(agent): Path<String>,
-    Json(Say { id, text }): Json<Say>,
+    Json(Say { id, text, spoken }): Json<Say>,
 ) -> Response {
     let allowed = match phone.standing().await {
         Ok(allowed) => allowed,
@@ -89,6 +92,7 @@ pub(super) async fn say(
         person: &allowed.person,
         id,
         text,
+        spoken,
     };
     let said = match crew.runs_classic(&agent) {
         true => message.queued().await,
@@ -105,6 +109,7 @@ struct Message<'a> {
     person: &'a str,
     id: Uuid,
     text: &'a str,
+    spoken: bool,
 }
 
 impl Message<'_> {
@@ -142,7 +147,7 @@ impl Message<'_> {
             None => {
                 let (service, person) = (Arc::clone(self.service), self.person.to_string());
                 let read = self.admitted().await?;
-                crew.phone_said(service, person, phone, self.id, read)
+                crew.phone_said(service, person, phone, self.id, read, self.spoken)
             }
         };
         let mut at = at.ok_or_else(|| {
@@ -166,7 +171,7 @@ impl Message<'_> {
         let unkept = || refused(StatusCode::SERVICE_UNAVAILABLE, UNKEPT);
         let turn = DeskTurn {
             message: Some(self.id),
-            ..DeskTurn::legacy(DESK_CHANNEL).ok_or_else(unkept)?
+            ..said_on_phone(self.spoken)
         };
         let agent = self.service.agent_id.as_str();
         let sessions = &self.service.sessions;
@@ -174,7 +179,7 @@ impl Message<'_> {
             .get_or_create(DESK_CHANNEL, self.person, agent)
             .map_err(|e| self.unread(&e))?;
         let id = self.id.to_string();
-        let context = DeskTurnContext::new(turn, DESK_CHANNEL, None, false, None, id.clone());
+        let context = DeskTurnContext::new(turn, DESK_CHANNEL, None, self.spoken, None, id.clone());
         let (mark, via) = (
             theirs_mark(Some(self.phone.id()), &id),
             Via::desk(&context.turn.place),
@@ -196,7 +201,7 @@ impl Message<'_> {
             via,
             files: &[],
             unseen: None,
-            spoken: false,
+            spoken: self.spoken,
         };
         given(state, self.service, &dm.id, self.person, &context, words)
             .await

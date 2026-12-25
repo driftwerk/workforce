@@ -387,6 +387,7 @@ impl TurnMirror {
             since: self.since,
             status: self.status,
             text: self.text.clone(),
+            joined: Vec::new(),
             progress: Some(self.progress()),
         }
     }
@@ -549,6 +550,7 @@ impl LiveTurns {
                 rx,
                 self_serve,
                 heard: Some(heard),
+                reply_id: desk.map(|desk| desk.reply_id.clone()),
             },
         ))
     }
@@ -625,6 +627,7 @@ pub struct TurnWatch {
     cancel: CancellationToken,
     answered: Arc<AtomicBool>,
     untaken: Untaken,
+    heard: HeardLog,
     desk: Option<Arc<DeskLive>>,
 }
 
@@ -646,10 +649,11 @@ impl TurnWatch {
     }
 
     /// The Desk turn as it stands, if it is one.
-    fn snapshot(&self) -> Option<ProgressEvent> {
-        self.desk
-            .as_ref()
-            .map(|desk| ProgressEvent::Snapshot(desk.mirror.lock().snapshot()))
+    fn snapshot(&self) -> Option<TurnSnapshot> {
+        self.desk.as_ref().map(|desk| TurnSnapshot {
+            joined: self.heard.ids(),
+            ..desk.mirror.lock().snapshot()
+        })
     }
 
     /// Resolves when a snapshot of the Desk turn is asked for; never for
@@ -701,6 +705,7 @@ impl LiveTurn {
             cancel: self.entry.cancel.clone(),
             answered: Arc::clone(&self.entry.answered),
             untaken: self.entry.untaken.clone(),
+            heard: self.entry.heard.clone(),
             desk: self.entry.desk.clone(),
         }
     }
@@ -818,7 +823,11 @@ pub async fn relay(
     watch: TurnWatch,
 ) {
     if let Some(snapshot) = watch.snapshot() {
-        if relay_tx.send(snapshot).await.is_err() {
+        if relay_tx
+            .send(ProgressEvent::Snapshot(snapshot))
+            .await
+            .is_err()
+        {
             return;
         }
     }
@@ -827,7 +836,7 @@ pub async fn relay(
             biased;
             () = watch.stopped() => return,
             () = watch.asked() => match watch.snapshot() {
-                Some(snapshot) => vec![snapshot],
+                Some(snapshot) => vec![ProgressEvent::Snapshot(snapshot)],
                 None => continue,
             },
             event = progress_rx.recv() => match event {

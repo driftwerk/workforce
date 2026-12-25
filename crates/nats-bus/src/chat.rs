@@ -222,6 +222,14 @@ pub enum ChatProgress {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         doing: Option<workforce_core::desk::Doing>,
     },
+    /// A message of the DM said elsewhere than on a connection to it, as its
+    /// history gives it.
+    UserMessage {
+        id: String,
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        author: Option<serde_json::Value>,
+    },
 }
 
 fn default_prompt_options() -> workforce_core::policy::PermissionPromptOptions {
@@ -351,6 +359,7 @@ mod tests {
             since: "2026-10-29T09:00:00Z".parse().unwrap(),
             status: workforce_core::desk::TurnPhase::Writing,
             text: "Hel".into(),
+            joined: Vec::new(),
             progress: None,
         });
         let wire = serde_json::to_value(&snapshot).unwrap();
