@@ -883,8 +883,52 @@ async fn attempt(
     }
     let ours = Own::mark(&turns.live, c.id);
     turn.live(Utc::now());
+    let shown = Shown::of(&seat.broadcast, service, sid);
+    shown.say(sid, ChatProgress::Typing).await;
+    let quick = QuickTo {
+        service: Arc::clone(service),
+        person: c.key.person.clone(),
+        target: Arc::new({
+            let (c, turn, told) = (c.clone(), Arc::clone(turn), seat.told);
+            move || told(&c, turn.thread())
+        }),
+        words: Arc::new({
+            let turn = Arc::clone(turn);
+            move |heard| {
+                heard
+                    .external_id
+                    .as_deref()
+                    .and_then(|id| turn.person_words_in(id))
+            }
+        }),
+        held: Arc::new({
+            let (turn, person, untaken) = (Arc::clone(turn), c.key.person.clone(), live.untaken());
+            move || turn.waiting_words(&person, &untaken.waiting(), Utc::now())
+        }),
+        after: Arc::new({
+            let (c, turn) = (c.clone(), Arc::clone(turn));
+            move |heard| super::quick::after(&c, turn.spoken_in(heard.external_id.as_deref()))
+        }),
+        context: super::quick::context(
+            turns.bosses.clone(),
+            Arc::clone(service),
+            c.clone(),
+            seat.crew.clone(),
+        ),
+        delivered: Arc::new({
+            let turn = Arc::clone(turn);
+            move |at| turn.replied_quickly(at)
+        }),
+    };
+    if turn.heard_again() {
+        let replied = service.sessions.get(sid).ok().flatten();
+        if let Some(at) = replied.as_ref().and_then(crate::quick_reply::last_replied) {
+            turn.replied_quickly(at);
+        }
+    }
+    let quickly = crate::quick_reply::watch(quick, sid.to_string(), live.untaken());
     let person = c.key.person.as_str();
-    let progress = Box::pin(workforce_agent::runner::with_desk(
+    let setting_up = Box::pin(workforce_agent::runner::with_desk(
         seat.desk.clone(),
         service.process_message_with_progress(
             &seat.channel,
@@ -912,61 +956,35 @@ async fn attempt(
             None,
             None,
         ),
-    ))
-    .await?;
+    ));
+    let progress = match setting_up.await {
+        Ok(progress) => progress,
+        Err(e) => {
+            if !crate::session_turn_claim::held(&e) {
+                let end = workforce_common::channels::desk::TurnEnd {
+                    turn_ref: None,
+                    reply_id: None,
+                    command: false,
+                };
+                shown.say(sid, ChatProgress::TurnEnd(end)).await;
+            }
+            return Err(e);
+        }
+    };
     turn.ran_from(Utc::now());
     let session_id = progress.session_id.clone();
-    let shown = Shown::of(&seat.broadcast, service, &session_id);
-    shown.say(&session_id, ChatProgress::Typing).await;
     let alive = shown.alive(&session_id, {
         let turn = Arc::clone(turn);
         move || turn.beat(Utc::now())
     });
     let watching = watch(c.id, Arc::clone(turn), live.cancel_token());
     let forward = shown.forward(&session_id);
-    let quick = QuickTo {
-        service: Arc::clone(service),
-        person: c.key.person.clone(),
-        target: Arc::new({
-            let (c, turn, told) = (c.clone(), Arc::clone(turn), seat.told);
-            move || told(&c, turn.thread())
-        }),
-        words: Arc::new({
-            let turn = Arc::clone(turn);
-            move |heard| {
-                heard
-                    .external_id
-                    .as_deref()
-                    .and_then(|id| turn.person_words_in(id))
-            }
-        }),
-        after: Arc::new({
-            let (c, turn) = (c.clone(), Arc::clone(turn));
-            move |heard| {
-                let spoken = heard
-                    .external_id
-                    .as_deref()
-                    .is_some_and(|id| turn.spoken_in(id));
-                super::quick::after(&c, spoken)
-            }
-        }),
-        context: super::quick::context(
-            turns.bosses.clone(),
-            Arc::clone(service),
-            c.clone(),
-            seat.crew.clone(),
-        ),
-        delivered: Arc::new({
-            let turn = Arc::clone(turn);
-            move |at| turn.worded(at)
-        }),
-    };
     let conducted = crate::live_turns::conduct_handing_over(
         &mut live,
         service,
         progress,
         forward,
-        Some(quick),
+        Some(quickly),
         || turn.handover(),
     )
     .await;

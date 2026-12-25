@@ -88,19 +88,28 @@ The window is the transcript's own (`ran_in`), so the budget is absolute. The 1.
 
 ## 3. PR 2: the person hears at once
 
-- **Typing at once.** `attempt` says `Typing` on the DM session before the run is set up. The session id is the conversation's own (`sid`).
-- **Quick reply on what nobody has answered.** `QuickTo` gains `opening: Vec<Heard>`: the person's words in the turn's own input, from `BossTurn`'s heard words. `watch` treats the words as waiting when either:
-  - they are untaken; or
-  - they were in the opening or taken in, and no words have reached the person since they were said (`first_words` after `at`).
-
-  `owed` and `after` are unchanged. A quick reply already sent is never sent twice (`replied`).
-- **Logged.** At info, under `workforce_hub::quick_reply`, whenever words become owed:
-  - `fired` or `skipped`, with the reason:
-    - `taken_and_answered`: the turn answered meanwhile;
-    - `no_context`;
-    - `no_answer`;
-    - `undeliverable`;
-  - `waited_ms`.
+- **Typing at once.** `attempt` says `Typing` on the conversation's session before the run is set up. If the setup fails, it says `TurnEnd`, so Desk never shows a turn that will not come. A setup that failed because another turn holds the session (`session_turn_claim::held`) says nothing: that turn is live, possibly on another replica, and ends itself in Desk.
+- **The quick reply watch starts with the turn, not after its setup.** `attempt` runs `quick_reply::watch` from the moment the turn is live and hands the running watch to `conduct_handing_over`, which drops it the moment the run ends, as before. `conduct` starts its watch from its `QuickTo`.
+- **A quick reply covers the words nobody has answered.**
+  - `QuickTo` gains `held: Held`: the person's words the turn took in, its own input or a follow-up, that it has told them nothing since.
+  - Only words that reach the person answer them: a successful `crew.tell_person` or `crew.react` (`TELLS`), heard as the turn's `ToolEnd`. On Claude Code that event comes from the MCP gate with the registry name. What the turn streams between its calls is a working note and answers nothing.
+  - `BossTurn::waiting_words(person, untaken, now)` gives them: the opening words together, and each follow-up's by its id.
+    - Each run counts from when its first words were said (`Heard.at`, from the notice).
+    - Opening words are taken at the turn's start. A follow-up's are taken once `untaken` no longer holds them, so words taken after the last tell still wait.
+    - Words an earlier turn was given too (`gives > 0`: cut, failed or lost with its replica) wait only while no quick reply came after them, read once from the DM (`quick_reply::last_replied`), so a turn given them again never replies twice.
+  - A delivered quick reply sets `first_words` and the last quick reply, never the tell: the watch's own `replied` keeps it from replying to the same words twice.
+  - `QuickTo::at` holds none, so other agents keep today's behaviour.
+  - `waiting` merges what is held with what is untaken, oldest first. Words with a client id count once, whichever way they wait (`same`), so they are never replied to twice.
+  - `owed` and `after` are unchanged. `after` reads `spoken_in(None)` for the opening too, so spoken words wait 1.5 s and typed ones 3 s in main.
+  - The watch runs on the replica running the turn, and everything it reads is that turn's or the store's, so two replicas never both reply.
+- **Logged.** Every quick reply owed logs, at info under `workforce_hub::quick_reply`, its `session_id`, `words`, `waited_ms` (from the words to the outcome) and `outcome`, and no words. The outcome is one of:
+  - `sent`;
+  - `skipped: no context`;
+  - `skipped: no route`;
+  - `skipped: no answer`;
+  - `skipped: the turn answered first`;
+  - `skipped: undeliverable`.
+- A light model that fails logs at warn, its error's secrets redacted.
 
 ## 4. PR 3: context survives every restart
 
@@ -122,12 +131,18 @@ PR 1:
   - gives way to a redaction, a redaction past the head then clipped, a person's truncation, a forged cut note, another field changed, or a board row reworded or its rest shortened.
 - The default filter keeps `boss::timing` and `quick_reply` at info, and nothing else of the boss.
 
-PR 2: on the Claude Code path:
-- an idle main whose CLI is slow gets a quick reply within `MAIN_AFTER` for words that opened the turn;
-- words the CLI took but has not answered get one;
-- words already answered get none;
-- typing is said before the run is set up;
-- fired and skipped are logged with reasons.
+PR 2:
+- `BossTurn::waiting_words`:
+  - the opening words wait together, as of when the first was said;
+  - a streamed note and a failed tell leave them waiting; a tell answers them;
+  - a spoken follow-up waits as untaken until taken, then on its own, by its id;
+  - a reaction answers it;
+  - words given again wait only while no quick reply came after them.
+- On the Claude Code path (agent_turn/tests.rs): a boss turn's CLI that only streams leaves the words waiting, and one that calls `crew_tell_person` over its MCP answers them.
+- `quick_reply`:
+  - words a turn holds unanswered get a quick reply after their wait, once;
+  - words both held and untaken wait once;
+  - a reply the turn overtook is skipped.
 
 PR 3: on the Claude Code path, after a compaction restarts main's transcript, the fresh CLI's input holds:
 - the person's earlier asks, verbatim;
