@@ -1864,7 +1864,7 @@ fn only_turn_ends_stops_and_a_channel_s_bursts_settle() {
         at: Utc::now(),
         digest: None,
     };
-    let settles = |kind, dedupe| crate::boss::notices::settles(&of(kind, dedupe));
+    let settles = |kind, dedupe: &str| crate::boss::notices::settles(&of(kind, dedupe));
     assert!(settles(NoticeKind::TurnEnd, "turn_end:s:1"));
     assert!(settles(NoticeKind::Failed, "stopped:s:1"));
     assert!(!settles(NoticeKind::Failed, "failed:s:1"));
