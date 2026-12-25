@@ -26,7 +26,7 @@ use crate::serve::AgentService;
 
 pub const NAME: &str = "crew.updates_cadence";
 
-pub const DESCRIPTION: &str = "Change how and when you tell the person what happened, when they say so in their own message to you (\"roundup every two hours\", \"nothing overnight\", \"only tell me when something's finished\"): a preset (as_it_happens, balanced, roundups_only, very_quiet), or any of needs_you, problems, finished, progress, routine and stopped (the boss itself stopping and coming back) (right_away, roundup, ask; needs_you ask is Off: what needs them waits on the Floor and is counted in the roundup), roundup (30m, 1h, 2h, meals, never), quiet_hours (\"22:00-07:00\", or \"\" for none), quiet_needs_you (whether what needs them still comes at once in quiet hours), decisions (important, important_right_away, all, ask), also_to (desk, slack, iphone) working_notes (off, important, all: which of your working notes they see), pointers (line, needs, off: what your main conversation shows of what your channels told or asked them) move (propose, auto, never: what becomes of their words in main about one channel's work), channels (on, off: whether the work you start sessions for gets a channel of its own) max_parallel (1 to 8: how many channels work at once) and needs_you_roundup (\"08:30\": when their morning roundup of what needs them comes, or \"\" for none). needs_you_from changes where their Needs you list looks, by source (sessions, agents, email, slack, calendar, promises, tickets), each with any of enabled, loudness (right_away: a popup and reminders; roundup: only in the morning roundup; ask: only in the list), and its scope: accounts (email, calendar), people (email, slack: only from them), dms and mentions (slack), channels (slack), boards (tickets); a list replaces the one kept, empty is all. \"stop making items from email\" is {\"email\": {\"enabled\": false}}; \"only Slack DMs from Ann\" is {\"slack\": {\"dms\": true, \"mentions\": false, \"channels\": [], \"people\": [\"Ann\"]}}. roundup_now: true sends them their roundup now, or says nothing is new. With nothing to change it says the cadence as it is. It works only in a turn answering their own message; then tell them in one line what you changed.";
+pub const DESCRIPTION: &str = "Change how and when you tell the person what happened, when they say so in their own message to you (\"roundup every two hours\", \"nothing overnight\", \"only tell me when something's finished\"): a preset (as_it_happens, balanced, roundups_only, very_quiet), or any of needs_you, problems, finished, progress, routine and stopped (the boss itself stopping and coming back) (right_away, roundup, ask; needs_you ask is Off: what needs them waits in Needs you and is counted in the roundup), roundup (30m, 1h, 2h, meals, never), quiet_hours (\"22:00-07:00\", or \"\" for none), quiet_needs_you (whether what needs them still comes at once in quiet hours), decisions (important, important_right_away, all, ask), also_to (desk, slack, iphone) working_notes (off, important, all: which of your working notes they see), pointers (line, needs, off: what your main conversation shows of what your channels told or asked them) move (propose, auto, never: what becomes of their words in main about one channel's work), channels (on, off: whether the work you start sessions for gets a channel of its own) max_parallel (1 to 8: how many channels work at once) and needs_you_roundup (\"08:30\": when their morning roundup of what needs them comes, or \"\" for none). needs_you_from changes where their Needs you list looks, by source (sessions, agents, email, slack, calendar, promises, tickets), each with any of enabled, loudness (right_away: a popup and reminders; roundup: only in the morning roundup; ask: only in the list), and its scope: accounts (email, calendar), people (email, slack: only from them), dms and mentions (slack), channels (slack), boards (tickets); a list replaces the one kept, empty is all. \"stop making items from email\" is {\"email\": {\"enabled\": false}}; \"only Slack DMs from Ann\" is {\"slack\": {\"dms\": true, \"mentions\": false, \"channels\": [], \"people\": [\"Ann\"]}}. roundup_now: true sends them their roundup now, or says nothing is new. With nothing to change it says the cadence as it is. It works only in a turn answering their own message; then tell them in one line what you changed.";
 
 pub fn schema() -> Value {
     let route = json!({ "type": "string", "enum": ["right_away", "roundup", "ask"] });
@@ -200,8 +200,8 @@ pub fn describe(c: &Cadence, runtime: Runtime) -> String {
     }
     if off {
         out.push(match c.roundup {
-            RoundupEvery::Never => "What needs you: off, it waits on the Floor".into(),
-            _ => "What needs you: off, it waits on the Floor and is counted in the roundup".into(),
+            RoundupEvery::Never => "What needs you: off, it waits in Needs you".into(),
+            _ => "What needs you: off, it waits in Needs you and is counted in the roundup".into(),
         });
     }
     out.push(format!(
@@ -432,7 +432,7 @@ mod tests {
         let said = describe(&off, Runtime::Conversation);
         assert!(!said.contains("Only if you ask: what needs you"), "{said}");
         assert!(
-            said.contains("What needs you: off, it waits on the Floor"),
+            said.contains("What needs you: off, it waits in Needs you"),
             "{said}"
         );
 
@@ -460,7 +460,7 @@ mod tests {
         };
         assert!(
             describe(&never, Runtime::Conversation)
-                .contains("What needs you: off, it waits on the Floor;"),
+                .contains("What needs you: off, it waits in Needs you;"),
             "no roundup to count it in"
         );
     }

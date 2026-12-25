@@ -87,7 +87,7 @@ pub(crate) fn flush(
     if cadence::next_roundup(c, now, tz).is_some() {
         return None;
     }
-    let off = floor_only(c);
+    let off = needs_you_only(c);
     let oldest = held
         .iter()
         .find(|h| for_roundup(h) && !(off && h.kind == HeldKind::NeedsYou))?;
@@ -186,17 +186,17 @@ fn item_of(h: &Held) -> Option<Uuid> {
     about.strip_prefix("item:")?.parse().ok()
 }
 
-/// Whether what needs the person waits on the Floor only by `cadence`,
+/// Whether what needs the person waits in Needs you only by `cadence`,
 /// needs-you being Off.
-fn floor_only(cadence: &Cadence) -> bool {
+fn needs_you_only(cadence: &Cadence) -> bool {
     gate(Saying::NeedsYou, cadence, false) == Gate::Keep
 }
 
 /// `held` as `cadence` has it now: what goes out with a roundup and what is
-/// kept for asking, and how many cards wait on the Floor only, needs-you
+/// kept for asking, and how many cards wait in Needs you only, needs-you
 /// being Off, past the items of `listed`, which the roundup counts itself.
-fn on_floor(cadence: &Cadence, held: Vec<Held>, listed: &HashSet<Uuid>) -> (Vec<Held>, usize) {
-    let off = floor_only(cadence);
+fn waiting_aside(cadence: &Cadence, held: Vec<Held>, listed: &HashSet<Uuid>) -> (Vec<Held>, usize) {
+    let off = needs_you_only(cadence);
     let (waiting, held): (Vec<Held>, Vec<Held>) = held
         .into_iter()
         .partition(|h| off && h.kind == HeldKind::NeedsYou);
@@ -354,7 +354,7 @@ pub(crate) struct Aside {
 impl Aside {
     /// `b` said by `c`'s settings at `now` in `tz`: what waits on the
     /// person with its buttons, or with needs-you Off counted in one line
-    /// with the `elsewhere` cards that wait on the Floor too; the decisions
+    /// with the `elsewhere` cards that wait in Needs you too; the decisions
     /// listed as they chose, a session at a time.
     pub(crate) fn of(
         b: &Beside,
@@ -367,7 +367,7 @@ impl Aside {
         let session = |id: Option<Uuid>| id.and_then(|id| link(&id.to_string()));
         let label = |id: Uuid| link(&id.to_string()).map(|l| l.name);
         let waiting = b.waiting.len() + elsewhere;
-        let needs_you: Vec<NeedsYou> = match floor_only(c) {
+        let needs_you: Vec<NeedsYou> = match needs_you_only(c) {
             true => Vec::new(),
             false => b
                 .waiting
@@ -375,9 +375,9 @@ impl Aside {
                 .map(|i| NeedsYou::of(i, now, b.full))
                 .collect(),
         };
-        let up_to_you: Vec<Said> = match (floor_only(c), waiting) {
+        let up_to_you: Vec<Said> = match (needs_you_only(c), waiting) {
             (_, 0) => Vec::new(),
-            (true, n) => vec![Said::line(EventKind::NeedsYou, on_the_floor(n))],
+            (true, n) => vec![Said::line(EventKind::NeedsYou, in_needs_you(n))],
             (false, _) => b
                 .waiting
                 .iter()
@@ -426,11 +426,11 @@ impl Aside {
     }
 }
 
-/// The line that counts `n` things waiting on the person on the Floor.
-fn on_the_floor(n: usize) -> String {
+/// The line that counts `n` things waiting on the person in Needs you.
+fn in_needs_you(n: usize) -> String {
     match n {
-        1 => "1 thing waits on you · on the Floor".into(),
-        n => format!("{n} things wait on you · on the Floor"),
+        1 => "1 thing waits on you · in Needs you".into(),
+        n => format!("{n} things wait on you · in Needs you"),
     }
 }
 
@@ -608,7 +608,7 @@ async fn gather(
 ) -> Result<Gathered> {
     let beside = hands.beside(c, since).await?;
     let shown: HashSet<Uuid> = beside.waiting.iter().map(|i| i.id).collect();
-    let (held, elsewhere) = on_floor(cadence, held, &shown);
+    let (held, elsewhere) = waiting_aside(cadence, held, &shown);
     let (listed, held) = held
         .into_iter()
         .partition(|h| item_of(h).is_some_and(|i| shown.contains(&i)));

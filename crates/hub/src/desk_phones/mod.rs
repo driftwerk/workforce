@@ -17,7 +17,7 @@ use axum::Router;
 use uuid::Uuid;
 use workforce_common::settings::DeskPhonesConfig;
 use workforce_desk::crew::Crew;
-use workforce_desk::phone::{speaking, HoldsHub, Phone, PhoneRefused};
+use workforce_desk::phone::{speaking, Allowed, HoldsHub, Phone, PhoneRefused};
 use workforce_desk::providers::Accounts;
 use workforce_desk::realtime::Realtime;
 use workforce_desk::speech::Speech;
@@ -32,6 +32,7 @@ pub mod keys;
 pub(crate) mod link;
 mod owned;
 pub(crate) mod pairing;
+pub(crate) mod reach;
 pub mod routes;
 mod say;
 #[cfg(test)]
@@ -185,12 +186,22 @@ pub(crate) async fn caller_of(
 
 /// The caller a phone's request is: its person, never an administrator.
 pub(crate) async fn phone_caller(phone: &Phone) -> CallerContext {
-    match phone.standing().await {
-        Ok(allowed) => CallerContext {
-            identity_id: Some(allowed.person),
-            scopes: vec![crate::jwt::SCOPE_SESSIONS.to_string()],
-            ..Default::default()
-        },
+    caller_standing(&phone.standing().await)
+}
+
+/// `person`, as the caller a phone of theirs makes.
+pub(crate) fn person_caller(person: &str) -> CallerContext {
+    CallerContext {
+        identity_id: Some(person.to_string()),
+        scopes: vec![crate::jwt::SCOPE_SESSIONS.to_string()],
+        ..Default::default()
+    }
+}
+
+/// [`phone_caller`], for a phone that stands as `standing`.
+pub(crate) fn caller_standing(standing: &Result<Allowed, PhoneRefused>) -> CallerContext {
+    match standing {
+        Ok(allowed) => person_caller(&allowed.person),
         Err(PhoneRefused::Unavailable) => CallerContext {
             auth_failure: Some(AuthFailure::StoreError),
             ..Default::default()

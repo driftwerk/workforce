@@ -134,6 +134,11 @@ jobs:
           (cd ui && npx tsc --noEmit)
           npm --prefix ui test
           npm --prefix ui run build
+      - name: Type-check and test the rich blocks
+        run: |
+          npm --prefix packages/rich ci
+          npm --prefix packages/rich run typecheck
+          npm --prefix packages/rich test
 
   fmt:
     name: Format

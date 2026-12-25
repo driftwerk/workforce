@@ -65,6 +65,18 @@ async fn groups(d: &Desk) {
     d.set_bosses(bosses());
 }
 
+#[tokio::test]
+async fn setting_the_bosses_says_whether_they_changed() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk(pool, dir.path()).await;
+        assert!(d.set_bosses(bosses()));
+        assert!(!d.set_bosses(bosses()));
+        assert!(d.set_bosses(vec![]));
+    })
+    .await;
+}
+
 async fn seen_events(d: &Desk, scope: &Scope, n: usize) -> Vec<Event> {
     let seen = d.seen_by(scope);
     for _ in 0..200 {

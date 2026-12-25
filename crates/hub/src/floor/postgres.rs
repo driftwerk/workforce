@@ -928,7 +928,7 @@ mod tests {
                 session_id: "s1".into(),
             },
             name: "Scout".into(),
-            place: Place::Dm,
+            place: Place::DM,
             task: Some("Compare spend.".into()),
             doing: None,
             started_at: at(from),

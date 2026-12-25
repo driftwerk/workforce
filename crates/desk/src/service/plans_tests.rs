@@ -1692,7 +1692,7 @@ async fn a_plan_paused_for_a_ticket_that_keeps_failing_says_why_again_after_a_re
         assert_eq!(read.summary.plan.paused, Some(Paused::StartFailing));
         assert_eq!(read.summary.paused_why.as_deref(), Some(why));
         let needs = again.plan_needs();
-        assert_eq!(needs.len(), 1, "its Floor need is read back");
+        assert_eq!(needs.len(), 1, "its need is read back");
         assert!(needs[0].ask.contains(why), "{}", needs[0].ask);
         // Paused again for a newer reason: that one is kept.
         let newer = "DES-1 couldn't start 5 times: its checkout is gone";

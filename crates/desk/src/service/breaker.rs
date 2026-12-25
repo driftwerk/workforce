@@ -602,7 +602,7 @@ impl Desk {
                             name: view.name.clone(),
                             engine: None,
                         },
-                        Place::Dm,
+                        Place::DM,
                     ),
                     BreakerOf::Pool(_) | BreakerOf::Plan(_) => (
                         Who {
@@ -887,7 +887,7 @@ impl Desk {
                     .unwrap_or_default();
                 return Some(format!(
                     "Desk's breaker has paused this session: {ask} Don't try other tools. End \
-                     your turn and tell the person they can say Continue on Desk's Floor."
+                     your turn and tell the person they can say Continue on Desk's Unread page."
                 ));
             }
         }
@@ -1521,7 +1521,7 @@ impl Desk {
                     .unwrap_or_default();
                 return Err(DeskError::Conflict(format!(
                     "Desk's breaker holds new sessions: {ask} The person can say Continue on \
-                     Desk's Floor."
+                     Desk's Unread page."
                 )));
             }
         }
@@ -1548,7 +1548,7 @@ impl Desk {
                     .unwrap_or_default();
                 Err(DeskError::Conflict(format!(
                     "Desk's breaker has paused this session: {ask} The person can say Continue \
-                     on Desk's Floor."
+                     on Desk's Unread page."
                 )))
             }
             None => Ok(()),

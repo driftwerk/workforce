@@ -1,4 +1,4 @@
-//! What a boss may have done in a turn that holds words from the person's
+//! What an agent may have done in a turn that holds words from the person's
 //! phone (DW-1074): nothing that runs work while that phone may not, all of
 //! it once it may, by what the phone may do as each call is made.
 
@@ -19,7 +19,9 @@ use crate::approvals::resume::APPROVAL_DIRECTIVE;
 use crate::boss::closing::BossTurn;
 use crate::boss::store::{NewNotice, NoticeKind};
 use crate::desk_crew::deliver::{sent_on_mark, theirs_mark, Phoned};
+use crate::desk_crew::phone_said::Said;
 use crate::desk_crew::phone_words::{phone_asked, picked_up};
+use crate::hub_core::live_turns::{Applied, LiveTurns};
 use crate::slack_manager::RESUME_PROMPT;
 
 /// A phone of a person who holds `crew`'s hub, and that person.
@@ -489,7 +491,43 @@ async fn calls_no_phone_spoke_to_are_judged_without_reading_anything() {
             .insert("s1".into(), (Uuid::new_v4(), Uuid::new_v4()));
         assert!(withheld("desk", "exec.run"), "a phone's can't be read here");
         assert!(!withheld("desk", "crew.overview"));
-        assert!(!withheld("web", "exec.run"), "no boss of the person's");
+        assert!(
+            withheld("web", "exec.run"),
+            "nor for an agent that is no boss"
+        );
+    })
+    .await;
+}
+
+/// One id sent to two agents is a message to each.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phones_message_is_known_by_its_id_to_each_agent_alone() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (web, _llm) = agent(dir.path(), "web", "ok").await;
+        let on = "[oversight]\nenabled = true\n";
+        let (overseer, crew, d, _boss_llm) =
+            overseeing(dir.path(), pool, "ok", on, &[Arc::clone(&web)]).await;
+        let (person, phone) = phone_of(&crew, &d, true).await;
+        let id = Uuid::new_v4();
+        let mark = theirs_mark(Some(phone), &id.to_string());
+        for service in [overseer, web] {
+            let said = crew.phone_said(
+                Arc::clone(&service),
+                person.clone(),
+                phone,
+                id,
+                "How is it going?".into(),
+            );
+            let mut at = said.unwrap();
+            let settled = at.wait_for(|at| *at != Said::Waiting);
+            let settled = tokio::time::timeout(Duration::from_secs(60), settled).await;
+            assert_eq!(*settled.expect("in time").unwrap(), Said::Kept);
+            let dm = service.sessions.find(DESK_CHANNEL, &person).unwrap();
+            let dm = dm.unwrap().messages.into_iter();
+            let kept = dm.filter(|m| m.external_id.as_ref() == Some(&mark));
+            assert_eq!(kept.count(), 1, "{}", service.agent_id);
+        }
     })
     .await;
 }
@@ -703,6 +741,82 @@ async fn a_bosss_picture_leaves_out_what_a_limited_phone_said() {
             .await
             .unwrap();
         assert!(picture().contains("Restart the billing service"));
+    })
+    .await;
+}
+
+/// Sends the turn it is called in the message kept under `mark` again.
+struct SentAgain {
+    turns: Arc<LiveTurns>,
+    mark: String,
+    taken: Arc<parking_lot::Mutex<Option<Applied>>>,
+}
+
+#[async_trait::async_trait]
+impl workforce_agent::tools::Tool for SentAgain {
+    fn name(&self) -> &str {
+        "probe.again"
+    }
+    fn description(&self) -> &str {
+        "the turn's message sent again"
+    }
+    fn input_schema(&self) -> Value {
+        json!({"type": "object"})
+    }
+    async fn execute(&self, _input: Value) -> eyre::Result<workforce_agent::tools::ToolResult> {
+        let follow_up = workforce_nats::chat::TurnControl::FollowUp {
+            text: "sent again".into(),
+            user: PERSON.into(),
+            place: None,
+            queue: false,
+            id: Some(self.mark.clone()),
+        };
+        let session = CURRENT_SESSION_ID.with(String::clone);
+        let taken = self.turns.apply(&session, follow_up.into()).await;
+        *self.taken.lock() = Some(taken);
+        Ok(workforce_agent::tools::ToolResult::success(json!({}), 0))
+    }
+}
+
+/// A turn on what the person said from their phone is known as that phone's,
+/// and by the message it is on: sent again, that is no follow-up.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phones_turn_knows_its_phone_and_its_message() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = [
+            ("WHERE-PHONE", "probe_where"),
+            ("AGAIN-PHONE", "probe_again"),
+        ];
+        let (scout, _s) = agent_calling(dir.path(), "scout", "Done.", &calls).await;
+        let on = "[oversight]\nenabled = true\n";
+        let (_overseer, crew, d, _llm) =
+            overseeing(dir.path(), pool, "ok", on, &[Arc::clone(&scout)]).await;
+        let (_, phone) = phone_of(&crew, &d, true).await;
+        let (seen, taken) = (Arc::default(), Arc::default());
+        scout.tools.register(Arc::new(Where(Arc::clone(&seen))));
+        scout.tools.register(Arc::new(SentAgain {
+            turns: Arc::clone(&scout.live_turns),
+            mark: theirs_mark(Some(phone), "m2"),
+            taken: Arc::clone(&taken),
+        }));
+        for (id, text) in [("m1", "WHERE-PHONE?"), ("m2", "AGAIN-PHONE?")] {
+            let turn = crew.run_dm_turn_as(&scout, PERSON, text, id.into());
+            speaking(Some(phone), turn).await.unwrap();
+        }
+
+        let (place, _) = seen.lock().take().unwrap();
+        let from = format!("Dm {{ thread: None }} for {PERSON}, relayed from a phone");
+        assert_eq!(place, Some(from));
+        assert_eq!(taken.lock().take(), Some(Applied::Injected));
+        let dm = scout.sessions.find(DESK_CHANNEL, PERSON).unwrap().unwrap();
+        let said: Vec<_> = dm
+            .messages
+            .iter()
+            .filter(|m| m.role == MessageRole::User)
+            .map(|m| m.content.as_str())
+            .collect();
+        assert_eq!(said, ["WHERE-PHONE?", "AGAIN-PHONE?"]);
     })
     .await;
 }

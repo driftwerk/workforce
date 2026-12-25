@@ -18,10 +18,11 @@ use std::sync::Arc;
 use eyre::Result;
 use uuid::Uuid;
 use workforce_agent::tools::approval::SelfServe;
-use workforce_common::channels::desk::{DeskPlace, DeskScope, DeskTarget};
+use workforce_common::channels::desk::{DeskPlace, DeskScope, DeskTarget, Relayer};
 use workforce_common::channels::DESK_CHANNEL;
 use workforce_common::session::MessageRole;
 use workforce_common::trust::TrustLevel;
+use workforce_desk::conversations::SpeakerKind;
 use workforce_desk::crew::MentionedApproval;
 use workforce_desk::phone::speaker;
 use workforce_desk::Speaker;
@@ -238,10 +239,7 @@ impl CrewHub {
         // What another overseer sent on is never the person's word, unless
         // it was sent in answer to theirs: then their own words, relayed,
         // are what this turn answers.
-        let by_overseer = in_dm
-            && author
-                .as_ref()
-                .is_some_and(|a| a.kind != workforce_desk::conversations::SpeakerKind::You);
+        let by_overseer = in_dm && author.as_ref().is_some_and(|a| a.kind != SpeakerKind::You);
         let _relayed = by_overseer.then(|| Relayed::mark(&self.relayed_turns, &sid));
         let theirs = theirs.filter(|_| by_overseer);
         // A message of the DM is found again by a mark of its own.
@@ -250,7 +248,7 @@ impl CrewHub {
                 .try_with(String::clone)
                 .unwrap_or_else(|_| workforce_desk::crew::new_id().to_string());
             match a.kind {
-                workforce_desk::conversations::SpeakerKind::You => theirs_mark(speaker(), &id),
+                SpeakerKind::You => theirs_mark(speaker(), &id),
                 _ => sent_on_mark(speaker(), &id),
             }
         });
@@ -261,7 +259,12 @@ impl CrewHub {
             self.picture_person_told(service.agent_id.as_str(), words);
         }
         let (mut live, inbox) = match service
-            .begin_live_turn(&sid, SelfServe::answerable_if(false), None)
+            .begin_live_turn_on(
+                &sid,
+                SelfServe::answerable_if(false),
+                None,
+                relay.as_deref(),
+            )
             .await
         {
             Ok(begun) => begun,
@@ -279,10 +282,8 @@ impl CrewHub {
         // another.
         let _under = self.turn_under_mind(agent_id, &sid);
         // Gone with the turn, however it ends, as the person's own are.
-        let persons = theirs.is_some()
-            || author
-                .as_ref()
-                .is_some_and(|a| a.kind == workforce_desk::conversations::SpeakerKind::You);
+        let persons =
+            theirs.is_some() || author.as_ref().is_some_and(|a| a.kind == SpeakerKind::You);
         let _theirs = theirs.map(|words| Theirs::keep(&self.person_turns, &sid, words));
         // The crew's own wake-up, by name, for as long as its turn runs:
         // named only once the turn is the crew's (a session busy with the
@@ -296,12 +297,11 @@ impl CrewHub {
             // words aren't posted: it acts as the DM's would.
             attended: in_dm || channel.starts_with(&format!("{DESK_CHANNEL}:checkin:")),
             relayed: true,
-            relayed_by: author
-                .as_ref()
-                .filter(|a| {
-                    by_overseer && a.kind == workforce_desk::conversations::SpeakerKind::Overseer
-                })
-                .map(|a| a.id.clone()),
+            relayed_by: author.as_ref().and_then(|a| match a.kind {
+                SpeakerKind::Overseer if by_overseer => Some(Relayer::Boss(a.id.clone())),
+                SpeakerKind::You => speaker().map(|_| Relayer::Phone),
+                _ => None,
+            }),
         };
         // A turn with no author is the agent's own wake (a check-in, a
         // session's line, a summary): its heavy background model's work. A

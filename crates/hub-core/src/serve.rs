@@ -2565,8 +2565,24 @@ impl AgentService {
         (crate::hub_core::live_turns::LiveTurn, TurnInbox),
         crate::hub_core::live_turns::TurnBusy,
     > {
+        self.begin_live_turn_on(session_id, self_serve, desk, None)
+            .await
+    }
+
+    /// [`Self::begin_live_turn`] on the message that has the id `opening`:
+    /// one sent again under it while the turn runs is the message it is on.
+    pub async fn begin_live_turn_on(
+        &self,
+        session_id: &str,
+        self_serve: workforce_agent::tools::approval::SelfServe,
+        desk: Option<&workforce_common::channels::desk::DeskTurnContext>,
+        opening: Option<&str>,
+    ) -> Result<
+        (crate::hub_core::live_turns::LiveTurn, TurnInbox),
+        crate::hub_core::live_turns::TurnBusy,
+    > {
         self.live_turns
-            .begin(session_id, self_serve, desk, self.nats())
+            .begin_on(session_id, self_serve, desk, opening, self.nats())
             .await
     }
 

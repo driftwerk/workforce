@@ -331,8 +331,8 @@ impl Desk {
     }
 
     /// The overseers there are now, each with its scope: the hub says, each
-    /// time it reads its agents' `[oversight]`.
-    pub fn set_bosses(&self, bosses: Vec<Boss>) {
+    /// time it reads its agents' `[oversight]`. Whether they changed.
+    pub fn set_bosses(&self, bosses: Vec<Boss>) -> bool {
         let changed = {
             let mut scopes = self.0.scopes.lock();
             let changed = scopes.bosses.as_ref() != Some(&bosses);
@@ -343,6 +343,7 @@ impl Desk {
         if changed {
             self.modes_changed();
         }
+        changed
     }
 
     /// The overseers there are: as the hub said last, else the crew's one

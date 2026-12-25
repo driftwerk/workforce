@@ -181,7 +181,7 @@ async fn codex_asks_are_answered_from_desk_and_go_when_answered_anywhere() {
                     && wait.ask.starts_with("Run rm a.txt?")
                     && wait.ask.contains("Delete it?"))))
             .await,
-            "the Floor's need carries what Codex offers"
+            "the need carries what Codex offers"
         );
         let you = || Some(By::you());
         // Acting fully anywhere but not unbound, a boss still never answers

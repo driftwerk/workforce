@@ -298,6 +298,8 @@ struct Entry {
     settled: CancellationToken,
     answered: Arc<AtomicBool>,
     inject: mpsc::Sender<InjectedMessage>,
+    /// The id of the message the turn began on, when it has one.
+    opening: Option<Arc<str>>,
     heard: HeardLog,
     untaken: Untaken,
     desk: Option<Arc<DeskLive>>,
@@ -408,11 +410,14 @@ impl Entry {
     /// wound up instead, so the message starts the next turn once this one
     /// has saved; the hub's own note never winds it up.
     async fn inject(&self, message: InjectedMessage) -> Applied {
+        let said = matches!(message, InjectedMessage::UserMessage { .. });
+        let heard = Heard::of(&message);
+        if self.is_on(heard.as_ref()) {
+            return Applied::Injected;
+        }
         if self.cancel.is_cancelled() {
             return Applied::NotLive;
         }
-        let said = matches!(message, InjectedMessage::UserMessage { .. });
-        let heard = Heard::of(&message);
         if self.answered.load(Ordering::Acquire) {
             if !said || heard.is_some() {
                 self.stop().await;
@@ -430,6 +435,13 @@ impl Entry {
             true => Applied::Injected,
             false => Applied::NotLive,
         }
+    }
+
+    /// Whether `heard` is the message the turn began on, sent again: it has
+    /// that one however far it has got, though it may not be saved yet.
+    fn is_on(&self, heard: Option<&Heard>) -> bool {
+        let id = heard.and_then(|heard| heard.external_id.as_deref());
+        id.is_some() && id == self.opening.as_deref()
     }
 
     /// A message sent to wait for the turn: refused as busy while the turn
@@ -481,6 +493,20 @@ impl LiveTurns {
         desk: Option<&DeskTurnContext>,
         nats: Option<async_nats::Client>,
     ) -> Result<(LiveTurn, TurnInbox), TurnBusy> {
+        self.begin_on(session_id, self_serve, desk, None, nats)
+            .await
+    }
+
+    /// [`Self::begin`] on the message that has the id `opening`: one sent
+    /// again under it is taken for that message, never a follow-up.
+    pub async fn begin_on(
+        self: &Arc<Self>,
+        session_id: &str,
+        self_serve: SelfServe,
+        desk: Option<&DeskTurnContext>,
+        opening: Option<&str>,
+        nats: Option<async_nats::Client>,
+    ) -> Result<(LiveTurn, TurnInbox), TurnBusy> {
         let (inject, rx) = mpsc::channel(INBOX_BUFFER);
         let heard = HeardLog::default();
         let entry = Entry {
@@ -489,6 +515,7 @@ impl LiveTurns {
             settled: CancellationToken::new(),
             answered: Arc::new(AtomicBool::new(false)),
             inject,
+            opening: opening.map(Arc::from),
             heard: heard.clone(),
             untaken: Untaken::default(),
             desk: desk.map(|desk| {
@@ -1045,6 +1072,40 @@ mod tests {
         assert_eq!(given, 4);
         drop(turn);
         assert!(turns.follow_ups("s1").is_empty(), "gone with the turn");
+    }
+
+    /// The message a turn began on, sent again before the turn has saved it
+    /// or as it ends, is no follow-up: not handed to it, nor left by it to
+    /// be saved again.
+    #[tokio::test]
+    async fn the_message_a_turn_began_on_sent_again_is_no_follow_up() {
+        let turns = LiveTurns::new("allan");
+        let (turn, mut inbox) = turns
+            .begin_on("s1", SelfServe::Unanswerable, None, Some("c-1"), None)
+            .await
+            .unwrap();
+        let named = |id: &str| {
+            Control::from(TurnControl::FollowUp {
+                text: "don't merge that".into(),
+                user: "u1".into(),
+                place: None,
+                queue: false,
+                id: Some(id.to_string()),
+            })
+        };
+        assert_eq!(turns.apply("s1", named("c-1")).await, Applied::Injected);
+        assert!(inbox.rx.try_recv().is_err());
+        assert!(turns.follow_ups("s1").is_empty());
+        assert!(turn.untaken().waiting().is_empty());
+
+        assert_eq!(turns.apply("s1", named("c-2")).await, Applied::Injected);
+        assert!(inbox.rx.try_recv().is_ok(), "another is one");
+        turn.entry.cancel.cancel();
+        assert_eq!(turns.apply("s1", named("c-1")).await, Applied::Injected);
+        assert_eq!(turns.apply("s1", named("c-3")).await, Applied::NotLive);
+        let left = inbox.heard.unwrap().take();
+        let left: Vec<_> = left.iter().map(|h| h.external_id.as_deref()).collect();
+        assert_eq!(left, [Some("c-2")]);
     }
 
     /// A person's follow-up waits on the turn from when it is handed to it
@@ -1643,7 +1704,7 @@ mod tests {
         let reply: TurnControlReply = serde_json::from_slice(&reply.payload).unwrap();
         assert!(reply.applied);
 
-        let (_turn, _inbox) = turns
+        let (in_a_room, _inbox) = turns
             .begin(
                 "s1",
                 SelfServe::Answerable,
@@ -1668,5 +1729,33 @@ mod tests {
                 refused: Some(REFUSED_BUSY.into())
             }
         );
+
+        drop(in_a_room);
+
+        // Another copy of the hub sends the turn the message it began on,
+        // which it hasn't saved yet, then one it doesn't have.
+        let (_turn, mut inbox) = turns
+            .begin_on(
+                "s1",
+                SelfServe::Unanswerable,
+                None,
+                Some("c-1"),
+                Some(nats.clone()),
+            )
+            .await
+            .unwrap();
+        for (id, given) in [("c-1", false), ("c-2", true)] {
+            let sent = TurnControl::FollowUp {
+                text: "ship it".into(),
+                user: "u1".into(),
+                place: None,
+                queue: false,
+                id: Some(id.into()),
+            };
+            let reply = request(&sent).await.expect("the owner replies");
+            let reply: TurnControlReply = serde_json::from_slice(&reply.payload).unwrap();
+            assert!(reply.applied, "{id}");
+            assert_eq!(inbox.rx.try_recv().is_ok(), given, "{id}");
+        }
     }
 }

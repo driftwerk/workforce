@@ -10,6 +10,7 @@ use std::time::Duration;
 use parking_lot::Mutex;
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
+use workforce_core::desk::DeskScope;
 use workforce_core::policy::PermissionChoice;
 
 use crate::runner::InjectedMessage;
@@ -20,6 +21,9 @@ pub struct GatedCall {
     pub tool: String,
     pub input: Value,
 }
+
+const NOT_FROM_A_PHONE: &str =
+    "It can't be done from a phone yet: tell the person to ask for it in Desk on the computer.";
 
 /// Why a gated call did not run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,6 +56,18 @@ impl Refusal {
                 "This call needs a person's approval and nobody can answer an approval prompt \
                  here, so it did not run. Do not call it again; report that it needs approval."
             }
+        }
+    }
+
+    /// [`Self::tool_result`] for a call held for `reason` in the Desk turn
+    /// `desk`. When nobody could be asked, the model is told why, and where
+    /// the person can ask for it instead when they did from their phone.
+    pub fn told(self, reason: &str, desk: Option<&DeskScope>) -> String {
+        let refused = self.tool_result();
+        match (self, desk.is_some_and(DeskScope::from_phone)) {
+            (Self::Unattended, false) => format!("{refused} Why: {reason}"),
+            (Self::Unattended, true) => format!("{refused} Why: {reason}. {NOT_FROM_A_PHONE}"),
+            _ => refused.to_string(),
         }
     }
 }
@@ -449,6 +465,32 @@ mod tests {
             others.recv().await.is_none(),
             "answers never reach the follow-up side"
         );
+    }
+
+    /// The computer is named only to a phone's turn, and only for a call
+    /// nobody could be asked about.
+    #[test]
+    fn a_phones_turn_is_told_to_ask_on_the_computer_when_nobody_can_be_asked() {
+        use workforce_core::desk::{DeskPlace, DeskTarget, Relayer};
+        let desk = |relayed_by| DeskScope {
+            target: DeskTarget::of_turn(&DeskPlace::Dm { thread: None }, "desk", None, false),
+            owner: "person-1".into(),
+            attended: true,
+            relayed: true,
+            relayed_by,
+        };
+        let (phone, boss) = (
+            desk(Some(Relayer::Phone)),
+            desk(Some(Relayer::Boss("desk".into()))),
+        );
+        let told = |refusal: Refusal, desk| refusal.told("fs.remove deletes", desk);
+        assert!(told(Refusal::Unattended, Some(&phone)).ends_with(NOT_FROM_A_PHONE));
+        for desk in [None, Some(&boss)] {
+            assert!(told(Refusal::Unattended, desk).ends_with("Why: fs.remove deletes"));
+        }
+        for refusal in [Refusal::Denied, Refusal::Unanswered, Refusal::Failed] {
+            assert_eq!(told(refusal, Some(&phone)), refusal.tool_result());
+        }
     }
 
     #[tokio::test]

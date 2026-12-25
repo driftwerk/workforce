@@ -105,7 +105,7 @@ fn stamp(at: DateTime<Utc>) -> Value {
 }
 
 /// What runs now: who, what it's doing, and whether it waits on work of its
-/// own, as the Floor's tiles say it.
+/// own.
 fn sessions(working: &[Work]) -> Frame {
     Stream::Sessions.frame(working.iter().map(|work| {
         let (state, tone) = match &work.background {
@@ -160,8 +160,8 @@ const fn plan_name(kind: PlanKind) -> &'static str {
 
 const MINUTES_A_DAY: u32 = 1440;
 
-/// "5-hour window", "Weekly", else "3-hour" or "2-day", as the Floor's plan
-/// cards say it.
+/// "5-hour window", "Weekly", else "3-hour" or "2-day", as Desk's plan cards
+/// say it.
 fn window_label(minutes: u32) -> String {
     match minutes {
         300 => "5-hour window".into(),
@@ -172,7 +172,7 @@ fn window_label(minutes: u32) -> String {
     }
 }
 
-/// How full a window is, as the Floor colours it.
+/// How full a window is, as Desk's meters colour it.
 fn fullness(used: f64) -> &'static str {
     match used {
         u if u < 60.0 => "good",

@@ -3505,7 +3505,7 @@ impl CrewHub {
                     plan,
                     format!(
                         "Desk {}: Desk's breaker holds its new starts. Only the person lets them \
-                         go on, on the Floor; its running sessions carry on.",
+                         go on, on Desk's Unread page; its running sessions carry on.",
                         event.text
                     ),
                 ))
