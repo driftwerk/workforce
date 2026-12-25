@@ -207,7 +207,7 @@ impl<S: Subscriber> tracing_subscriber::Layer<S> for BufferLayer {
 
 // ─── Setup ───────────────────────────────────────────────────────────────────
 
-const DEFAULT_FILTER: &str = "workforce_core=info,workforce_common=info,workforce_nats=info,workforce_policy=info,workforce_agent=info,workforce::docs=info,workforce_desk::starts=info,workforce_hub::desk_crew::closing=info,workforce_hub::memory_consolidation::scans=info,warn";
+const DEFAULT_FILTER: &str = "workforce_core=info,workforce_common=info,workforce_nats=info,workforce_policy=info,workforce_agent=info,workforce::docs=info,workforce_desk::starts=info,workforce_hub::desk_crew::closing=info,workforce_hub::boss::timing=info,workforce_hub::quick_reply=info,workforce_hub::memory_consolidation::scans=info,warn";
 
 /// Targets pinned below their natural level regardless of the global filter.
 /// These are high-volume diagnostic streams whose data lives elsewhere (e.g.
@@ -541,8 +541,9 @@ mod tests {
     }
 
     /// Each step of a session's start, each close of a boss's finished
-    /// sessions, and each memory scan's counts reach the log by
-    /// default, and none of the rest of Desk's info.
+    /// sessions, each memory scan's counts, a boss turn's timing and a
+    /// quick reply reach the log by default, and none of the rest of Desk's
+    /// info.
     #[test]
     fn a_sessions_start_and_close_are_logged_by_default_and_the_rest_of_desk_isnt() {
         let buffer = Arc::new(SharedLogBuffer::new(10));
@@ -558,6 +559,9 @@ mod tests {
             tracing::info!(target: "workforce_hub::desk_crew::watcher", "chatter");
             tracing::info!(target: "workforce_hub::memory_consolidation::scans", "a scan");
             tracing::info!(target: "workforce_hub::memory_consolidation", "chatter");
+            tracing::info!(target: "workforce_hub::boss::timing", "a turn's timing");
+            tracing::info!(target: "workforce_hub::boss::runner", "chatter");
+            tracing::info!(target: "workforce_hub::quick_reply", "a quick reply");
         });
         let targets: Vec<String> = buffer.read_last(10).into_iter().map(|e| e.target).collect();
         assert_eq!(
@@ -565,7 +569,9 @@ mod tests {
             [
                 "workforce_desk::starts",
                 "workforce_hub::desk_crew::closing",
-                "workforce_hub::memory_consolidation::scans"
+                "workforce_hub::memory_consolidation::scans",
+                "workforce_hub::boss::timing",
+                "workforce_hub::quick_reply"
             ]
         );
     }

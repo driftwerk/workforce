@@ -3109,12 +3109,14 @@ fn start_within_window(
     config: &workforce_common::session::CompactionConfig,
     reserved: workforce_common::session::ReservedContext,
 ) {
+    let boards = session.cut_superseded_boards();
     let cut = session.fit_within(config.urgent_threshold(), reserved);
     if cut > 0 {
         tracing::warn!(
             session_id = %session.id,
             cut_messages = cut,
-            tokens_after = session.estimated_total_tokens(),
+            boards,
+            replayed_tokens = session.non_system_message_tokens(),
             "Cut the largest messages so the turn starts within its window"
         );
     }
@@ -3217,7 +3219,7 @@ impl Compactor {
                         "Background compaction complete"
                     );
                 }
-                Ok(None) => tracing::info!(
+                Ok(None) => tracing::warn!(
                     session_id = %read.id,
                     "Background compaction left for the next turn: the session moved on"
                 ),

@@ -1,0 +1,138 @@
+# Desk answers at once, and still knows everything (DW-1205)
+
+Follows DW-1180 (designs/dw-1163b-desk-stays-on-the-ball.md, hub #839–#841, Desk #645).
+
+## In plain words
+
+**What Kingsley saw.** He typed to Desk. The light stayed green and nothing happened for several seconds, then the answer took several more.
+
+**Why.**
+1. Desk on the Claude Code engine answers from Claude Code's own transcript of the conversation, not from the hub's copy. DW-1180 kept the hub's copy small, but the transcript only started afresh once it had doubled its opening size, and the 60K budget was a share of a window that was not the transcript's. So Desk reread about twice its opening every time, and from scratch whenever the prompt cache had gone cold.
+2. A compaction runs beside Desk's turns, never in front of them. But when a turn trimmed an old row to fit while a compaction ran, the compaction's work was thrown away and done again. On 25 Dec 05:36–05:39 three of four compactions were lost this way, and the conversation stayed at 230–257K for ten minutes.
+3. The quick answer only covered words sent while Desk was already in a turn. When Desk was idle, his words started the turn themselves, and nothing answered them early. Desk was told "typing" only once the turn was set up.
+4. None of this could be measured: the hub's boss code logs at warning level only, so "a boss turn ended" and its timings never reached the log.
+
+**After this change.**
+- Main's transcript starts afresh at 60K tokens, whatever the window, and every restart frees at least a third of it, however large its opening.
+- A compaction lands even when a turn trimmed rows to fit meanwhile. A real edit or redaction still makes it give way.
+- Desk shows it is on the answer the moment his words are taken. If no words have reached him within 3 seconds (1.5 s for speech), the quick answer comes, whether Desk was idle or busy.
+- Every turn logs how long each part took, and how big the transcript is and where it restarts.
+- Nothing he said is lost. His own words and Desk's open promises are given again in full whenever the transcript starts afresh. Whatever leaves the front stays a pointer away.
+
+## Brief
+
+Design brief, verbatim:
+
+> Please design a full solution correctly and ensure you don't miss anything or cause any bugs and you handle any edge cases. / Please design a robust, elegant, production quality engineering solution that employs idiomatic code using a functional programming style and follows the existing codebase tech patterns. / Please make sure to design the most elegant and best solution possible from both a code and an architectural perspective / Please ensure you specify that there should be no todos or partial implementations and make sure to design appropriate tests. / Please ensure the design specifies to not write any comments that are not absolutely needed and to not create excess code duplication.
+
+Rules for every PR: no TODOs, no partial implementations, no comment that is not absolutely needed, and no duplicated code. Write pure functions, with IO at the edges, in the code's own patterns. Nothing is held in memory that two hub replicas would disagree on. No migrations. Every test runs on the Claude Code boss path, the one Desk takes.
+
+Kingsley's constraint: "without making Desk stupid and losing context".
+- The person's own words, and Desk's own decisions and promises, are never summarised away.
+- Whatever leaves the front can be read back on demand: cards and digests point to the whole reply and to `crew.read`.
+- Compaction runs in the background, never on the person's turn, and the next turn swaps its summary in at once.
+- The board is replaced each round, never appended.
+- The front budget is kept by moving bulky session reports to cards, never by dropping recent conversation.
+
+B = `crates/hub/src/boss`, H = `crates/hub/src`, C = `crates/common/src`.
+
+## 1. Facts from the code and the log
+
+| | Where | What it does |
+|---|---|---|
+| Transcript restart | B/hands.rs `outgrown`, `restart_at` | Past `share × ran_in(slot)` and never below `2 × opened_tokens`. `share = 60K / hub window`, but the CLI's window may differ (200K against 1M). |
+| Boss rounds and compaction | H/turn_loop `stream_admitted` (`in_round`), B/runner.rs `holding` | A round never compacts inline. The runner spawns compaction under its own claim, between rounds and when idle. |
+| Saving a compaction | C/session.rs `compaction_onto` | Gives way when a row it folded was changed since. `start_within_window` changes folded rows: it cuts boards and clips the largest. |
+| Quick reply | H/quick_reply.rs `watch` | Watches `Untaken` only: follow-ups injected into a running turn. |
+| Typing | B/hands.rs `attempt` | Said after `process_message_with_progress` returns, which is after the whole setup. |
+| Log filter | C/logging `DEFAULT_FILTER` | `workforce_hub` is at warn. `timed` logs at info. |
+
+From the log, on 25 Dec, metadata only:
+- 8 compactions completed and 5 saved. The 3 lost ones each had a turn's "Cut the largest messages" inside them, and `message_count` kept rising: 542, 546, 553, 562.
+- The compactions at 05:44, 05:52 and 06:02 have no threshold line, so they are summary passes triggered by an outgrown transcript, every 8–10 minutes.
+- `tokens_after` in the cut warning was `estimated_total_tokens`, which counts rows never replayed. The replayed size after compaction was 13–21K.
+
+## 2. PR 1: main holds its budget, compactions land, turns are timed
+
+### 2.1 Main's transcript budget (B/hands.rs)
+
+`restart_at(slot, model, percent, front)`:
+- main (`front`): `min(percent of window, FRONT_BUDGET).max(opened × 1.5)`;
+- a child: `max(percent of window, 2 × opened)`, as today;
+- either way, never past `resumable(window)`.
+
+The window is the transcript's own (`ran_in`), so the budget is absolute. The 1.5 × opened floor keeps a large opening from making main restart every few turns: a restart rereads its opening uncached, so each one frees at least a third of the transcript. The hub's own session threshold keeps `share_of`, since that one is measured in the hub's window.
+
+### 2.2 A compaction lands over a turn's cuts (C/session.rs)
+
+`SessionMessage::cut_from(read, board)` is true when a row is `read` as `cut_board`, `clip_to`, or both in that order, left it. The board's length comes from `read.boards()`, and the cut is replayed on a copy of `read`:
+- every field but `content` and `tokens` is equal;
+- and either:
+  - the content is `read`'s, or `read`'s with its board cut, exactly; or
+  - it is a head of either under `CUT_NOTE`, and the note's count is that source's whole length (`clipped`), and scrubbing that source at rest would not change it.
+
+`compaction_onto` accepts a folded row that is a `cut_from` of what it read, because the summary was made from the fuller text. An edit, a redaction, a person's truncation, or any change to another field still makes the compaction give way, exactly as today.
+
+### 2.3 Timings (C/logging, B/runner.rs, B/closing.rs, B/hands.rs)
+
+- `boss::TIMING = "workforce_hub::boss::timing"` and `workforce_hub::quick_reply` join `DEFAULT_FILTER` at info.
+- `timed` logs under it:
+  - `waited_ms`: the person's words recorded → turn begun;
+  - `built_ms`: round build → begun;
+  - `set_up_ms`: begun → run handed to the engine (`BossTurn::ran_from`);
+  - `first_call_ms`: begun → the first model reply (`LlmCall`);
+  - `first_words_ms` and `took_ms`.
+- `compacted` logs each CLI transcript: `opened_tokens`, `context_tokens`, `window`, `restart_at`, `restarting`, `replayed_tokens`.
+- `start_within_window` cuts superseded boards first and warns only when real rows were cut, with `replayed_tokens`.
+- A compaction given up because the session moved on is a warning.
+
+## 3. PR 2: the person hears at once
+
+- **Typing at once.** `attempt` says `Typing` on the DM session before the run is set up. The session id is the conversation's own (`sid`).
+- **Quick reply on what nobody has answered.** `QuickTo` gains `opening: Vec<Heard>`: the person's words in the turn's own input, from `BossTurn`'s heard words. `watch` treats the words as waiting when either:
+  - they are untaken; or
+  - they were in the opening or taken in, and no words have reached the person since they were said (`first_words` after `at`).
+
+  `owed` and `after` are unchanged. A quick reply already sent is never sent twice (`replied`).
+- **Logged.** At info, under `workforce_hub::quick_reply`, whenever words become owed:
+  - `fired` or `skipped`, with the reason:
+    - `taken_and_answered`: the turn answered meanwhile;
+    - `no_context`;
+    - `no_answer`;
+    - `undeliverable`;
+  - `waited_ms`.
+
+## 4. PR 3: context survives every restart
+
+- **What a fresh transcript is given.** `owed_again` gains the person's own words since the newest summary, from the rows `person_words` marks, each whole up to `OWN_MAX`. Together they stay within a `HELD_WORDS = 12_000` character budget, newest first. Past that, each older one is a line with its time and `crew.history {message_id}`.
+- **Promises and decisions.** Promises are given through `regive` "promises" and are part of `owed_again` on a fresh transcript.
+- **The board.** It is given whole on a fresh transcript. On a resumed one, `regive` gives only the rows that changed, under the board's head. A resumed Claude Code transcript only grows, so a board cannot be replaced inside it. The restart at the budget is what bounds it.
+
+## 5. Tests
+
+PR 1:
+- `restart_at` through `outgrown`, table-driven:
+  - main restarts past 60K in a 1M and in a 200K window;
+  - never below 1.5 × its opening, in 1M and in 200K;
+  - a lower set percent is kept;
+  - children unchanged.
+- On the Claude Code path (B/tests/transcripts.rs): a real CLI turn's reading (opened 30K, read 64K, window 1M) makes main's transcript outgrown, and a channel's not.
+- `compaction_onto`:
+  - lands over a clipped, re-clipped, board-cut, and board-cut-then-clipped folded row, with the turn's appended row kept after it;
+  - gives way to a redaction, a redaction past the head then clipped, a person's truncation, a forged cut note, another field changed, or a board row reworded or its rest shortened.
+- The default filter keeps `boss::timing` and `quick_reply` at info, and nothing else of the boss.
+
+PR 2: on the Claude Code path:
+- an idle main whose CLI is slow gets a quick reply within `MAIN_AFTER` for words that opened the turn;
+- words the CLI took but has not answered get one;
+- words already answered get none;
+- typing is said before the run is set up;
+- fired and skipped are logged with reasons.
+
+PR 3: on the Claude Code path, after a compaction restarts main's transcript, the fresh CLI's input holds:
+- the person's earlier asks, verbatim;
+- the open promises;
+- the work list and the whole board;
+- older words past the budget as `crew.history` pointers.
+
+A resumed turn gives only the board's changed rows.

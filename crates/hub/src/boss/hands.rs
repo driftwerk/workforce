@@ -234,7 +234,9 @@ async fn compacted(
         ..config
     };
     let reserved = ReservedContext::default();
-    let restarting = outgrown(&session, &model, share);
+    let front = c.child.is_none();
+    let restarting = outgrown(&session, &model, percent, front);
+    read_out(c, &session, &model, percent, front, &restarting);
     let pass = match (
         session.needs_compaction(&config, reserved),
         restarting.is_empty(),
@@ -270,31 +272,73 @@ async fn compacted(
 }
 
 /// The CLI transcripts of `session` on `model` past where they start
-/// afresh ([`restart_at`]), which the hub's own context of it is small
-/// beside: a CLI's turns carry that whole transcript, so each starts afresh
-/// from a summary of the session, and its work given again, once the
-/// session is compacted. Those its newest summary starts afresh already are
-/// left out.
-fn outgrown(session: &Session, model: &str, share: f32) -> Vec<Uuid> {
+/// afresh ([`restart_at`]), main's when `front`, which the hub's own
+/// context of it is small beside: a CLI's turns carry that whole
+/// transcript, so each starts afresh from a summary of the session, and its
+/// work given again, once the session is compacted. Those its newest
+/// summary starts afresh already are left out.
+pub(crate) fn outgrown(session: &Session, model: &str, percent: u32, front: bool) -> Vec<Uuid> {
     [CliKind::ClaudeCode, CliKind::Codex]
         .into_iter()
         .filter_map(|cli| session.engine_slot(cli.slot_key()))
         .filter(|slot| {
-            slot.context_tokens > restart_at(slot, model, share)
+            slot.context_tokens > restart_at(slot, model, percent, front)
                 && !session.restarts_transcript(slot.id)
         })
         .map(|slot| slot.id)
         .collect()
 }
 
+/// Logs, under [`super::TIMING`], how big the context of `c`, its session
+/// `session` on `model`, is: what the hub replays of it, and each CLI
+/// transcript of it with where it starts afresh at `percent`, main's when
+/// `front`; of a channel only those `restarting`.
+fn read_out(
+    c: &Conversation,
+    session: &Session,
+    model: &str,
+    percent: u32,
+    front: bool,
+    restarting: &[Uuid],
+) {
+    [CliKind::ClaudeCode, CliKind::Codex]
+        .into_iter()
+        .filter_map(|cli| Some((cli, session.engine_slot(cli.slot_key())?)))
+        .filter(|(_, slot)| front || restarting.contains(&slot.id))
+        .for_each(|(cli, slot)| {
+            tracing::info!(
+                target: super::TIMING,
+                conversation = %c.id,
+                main = front,
+                cli = cli.slot_key(),
+                turns = slot.turns,
+                opened_tokens = slot.opened_tokens,
+                context_tokens = slot.context_tokens,
+                window = ran_in(&slot, model),
+                restart_at = restart_at(&slot, model, percent, front),
+                restarting = restarting.contains(&slot.id),
+                replayed_tokens = session.non_system_message_tokens(),
+                "a boss conversation's transcript"
+            )
+        });
+}
+
 /// The context past which transcript `slot` on `model` starts afresh:
-/// `share` of the window it ran in, never below twice what it opened at,
-/// so a restart frees at least half of it, and never past resuming.
-fn restart_at(slot: &EngineSlot, model: &str, share: f32) -> u64 {
+/// `percent` of the window it ran in; for main, `front`, no more than
+/// [`FRONT_BUDGET`] tokens but never below one and a half times what it
+/// opened at, and for the rest never below twice that, so a restart frees a
+/// third of it or more however much it opens with; never past resuming.
+fn restart_at(slot: &EngineSlot, model: &str, percent: u32, front: bool) -> u64 {
     let window = ran_in(slot, model);
-    let most = (f64::from(window) * f64::from(share)) as u64;
-    most.max(slot.opened_tokens.saturating_mul(2))
-        .min(resumable(window))
+    let set = u64::from(window) * u64::from(percent) / 100;
+    let opened = slot.opened_tokens;
+    let most = match front {
+        true => set
+            .min(u64::from(FRONT_BUDGET))
+            .max(opened.saturating_add(opened / 2)),
+        false => set.max(opened.saturating_mul(2)),
+    };
+    most.min(resumable(window))
 }
 
 /// Keeps the transcripts of `service`'s conversations in `bosses`' store
@@ -870,6 +914,7 @@ async fn attempt(
         ),
     ))
     .await?;
+    turn.ran_from(Utc::now());
     let session_id = progress.session_id.clone();
     let shown = Shown::of(&seat.broadcast, service, &session_id);
     shown.say(&session_id, ChatProgress::Typing).await;
@@ -1208,10 +1253,10 @@ mod tests {
         let (claude, codex) = (slot(130_000, 0, 0), slot(110_000, 0, 0));
         session.set_engine_slot(CliKind::ClaudeCode.slot_key(), &claude);
         session.set_engine_slot(CliKind::Codex.slot_key(), &codex);
-        assert_eq!(outgrown(&session, model, 0.6), [claude.id]);
-        assert_eq!(outgrown(&session, model, 0.5), [claude.id, codex.id]);
+        assert_eq!(outgrown(&session, model, 60, false), [claude.id]);
+        assert_eq!(outgrown(&session, model, 50, false), [claude.id, codex.id]);
         assert!(
-            outgrown(&session, "opus[1m]", 0.6).is_empty(),
+            outgrown(&session, "opus[1m]", 60, false).is_empty(),
             "a 1M window is far off"
         );
         session.set_engine_slot(CliKind::Codex.slot_key(), &slot(0, 0, 0));
@@ -1219,30 +1264,57 @@ mod tests {
         let said = slot(277_000, 75_000, 1_000_000);
         session.set_engine_slot(CliKind::ClaudeCode.slot_key(), &said);
         assert!(
-            outgrown(&session, model, 0.6).is_empty(),
+            outgrown(&session, model, 60, false).is_empty(),
             "its CLI said it runs in 1M"
         );
         let floored = slot(140_000, 75_000, 0);
         session.set_engine_slot(CliKind::ClaudeCode.slot_key(), &floored);
         assert!(
-            outgrown(&session, model, 0.6).is_empty(),
+            outgrown(&session, model, 60, false).is_empty(),
             "starting afresh at 75k would free less than half of it"
         );
         let high = slot(161_000, 110_000, 0);
         session.set_engine_slot(CliKind::ClaudeCode.slot_key(), &high);
         assert_eq!(
-            outgrown(&session, model, 0.6),
+            outgrown(&session, model, 60, false),
             [high.id],
             "a floor past 200k's resuming is never waited for"
         );
         assert_eq!(
-            outgrown(&session, model, 0.9),
+            outgrown(&session, model, 90, false),
             [high.id],
             "nor a share past it"
         );
         let doubled = slot(151_000, 75_000, 0);
         session.set_engine_slot(CliKind::ClaudeCode.slot_key(), &doubled);
-        assert_eq!(outgrown(&session, model, 0.6), [doubled.id]);
+        assert_eq!(outgrown(&session, model, 60, false), [doubled.id]);
+
+        let front = |percent, context_tokens, opened_tokens, window| {
+            let mut main = session.clone();
+            main.set_engine_slot(
+                CliKind::ClaudeCode.slot_key(),
+                &slot(context_tokens, opened_tokens, window),
+            );
+            !outgrown(&main, model, percent, true).is_empty()
+        };
+        assert!(
+            front(80, 61_000, 30_000, 1_000_000),
+            "main holds to its budget in a 1M window"
+        );
+        assert!(front(80, 61_000, 30_000, 200_000), "and in 200k");
+        assert!(!front(80, 59_000, 30_000, 1_000_000));
+        assert!(
+            !front(80, 74_000, 50_000, 1_000_000) && front(80, 76_000, 50_000, 1_000_000),
+            "a restart frees at least a third of a large opening"
+        );
+        assert!(
+            !front(80, 112_000, 75_000, 0) && front(80, 113_000, 75_000, 0),
+            "in 200k too"
+        );
+        assert!(
+            front(20, 45_000, 10_000, 0) && !front(80, 45_000, 10_000, 0),
+            "a lower share set is kept"
+        );
 
         let config = CompactionConfig {
             enable_memory_flush: false,
@@ -1284,7 +1356,7 @@ mod tests {
         );
         assert!(session.restarts_transcript(doubled.id));
         assert!(
-            outgrown(&session, model, 0.6).is_empty(),
+            outgrown(&session, model, 60, false).is_empty(),
             "a transcript its summary starts afresh already isn't summarised again"
         );
     }

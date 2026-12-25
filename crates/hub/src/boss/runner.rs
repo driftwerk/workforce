@@ -605,6 +605,7 @@ impl Runner {
         work: Work,
     ) -> Result<bool> {
         let store = self.bosses.store.as_ref();
+        let building = Utc::now();
         let mark = self.hands.context(c).await?;
         let kept = Held::of(self.hands.kept_context(c).await?);
         let owed = c.reseed || kept.context.as_ref() != Some(&mark);
@@ -679,7 +680,7 @@ impl Runner {
         }
         let begun = Utc::now();
         let ended = self.ran(c, &input, &turn, gives, work.clone()).await?;
-        timed(c, &batch, begun, &ended, turn.first_words());
+        timed(c, &batch, [building, begun], &ended, &turn);
         Ok(match &ended {
             Ended::Kept { closing, .. } => {
                 let stopped = self.closed(c, &turn, closing, gives, work).await?;
@@ -1057,22 +1058,24 @@ impl Runner {
     }
 }
 
-/// Logs how long the turn of `c` given `batch`, begun at `begun`, took to
-/// end as `ended`, how long the person's words in it waited for it, and
-/// how long for the first words sent them, `first_words`.
+/// Logs, under [`super::TIMING`], how long the turn of `c` given `batch`,
+/// its round built from `building` and begun at `begun`, took to end as
+/// `ended`: how long the person's words in it waited for it, for its run to
+/// be set up, for its model's first reply and for the first words sent them.
 fn timed(
     c: &Conversation,
     batch: &[Notice],
-    begun: DateTime<Utc>,
+    [building, begun]: [DateTime<Utc>; 2],
     ended: &Ended,
-    first_words: Option<DateTime<Utc>>,
+    turn: &BossTurn,
 ) {
     let person = batch.iter().filter(|n| n.notice.kind == NoticeKind::Person);
     let heard = person.clone().map(|n| n.recorded_at).min();
-    let waited_ms = heard.map(|at| (begun - at).num_milliseconds().max(0));
-    let first_words_ms = heard
-        .zip(first_words)
-        .map(|(at, first)| (first - at).num_milliseconds().max(0));
+    let since = |from: Option<DateTime<Utc>>, to: Option<DateTime<Utc>>| {
+        from.zip(to)
+            .map(|(from, to)| (to - from).num_milliseconds().max(0))
+    };
+    let (set_up, first_call) = turn.under_way();
     let how = match ended {
         Ended::Kept { .. } => "kept",
         Ended::Stopped => "stopped",
@@ -1082,11 +1085,16 @@ fn timed(
         Ended::Failed(_) => "failed",
     };
     tracing::info!(
+        target: super::TIMING,
         conversation = %c.id,
+        main = c.child.is_none(),
         notices = batch.len(),
         person = person.count(),
-        waited_ms,
-        first_words_ms,
+        waited_ms = since(heard, Some(begun)),
+        built_ms = since(Some(building), Some(begun)),
+        set_up_ms = since(Some(begun), set_up),
+        first_call_ms = since(Some(begun), first_call),
+        first_words_ms = since(heard, turn.first_words()),
         took_ms = (Utc::now() - begun).num_milliseconds(),
         ended = how,
         "a boss turn ended"
