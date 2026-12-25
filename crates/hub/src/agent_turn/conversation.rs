@@ -519,6 +519,7 @@ mod tests {
             }
             for n in 0..40 {
                 session.add_user_message(&format!("{n}: {}", "w".repeat(1_000)), None);
+                session.add_assistant_message("Noted.", 1);
             }
             catch_up(&session, None, None).unwrap()
         };
