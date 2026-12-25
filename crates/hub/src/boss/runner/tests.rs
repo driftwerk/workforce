@@ -1938,3 +1938,74 @@ async fn main_stays_within_its_front_budget_through_a_hundred_turn_ends_of_thirt
     assert!(failed >= 4, "each failed turn is told: {failed}");
     assert_eq!(store.pending(watch.id, 200).await.unwrap().len(), 100);
 }
+
+/// A context that starts over is given again the person's own words of the
+/// last day that turns were given, oldest first, the newest whole within
+/// its budget, and how many earlier ones only the summary holds; their
+/// words still pending are the round's own, and words of before are not.
+#[tokio::test]
+async fn a_context_started_over_is_given_the_person_s_own_words_again() {
+    let store = MemoryBossStore::default();
+    let c = conversation(&store).await;
+    let alone = owed_again(&store, &c, None, chrono_tz::UTC).await.unwrap();
+    assert!(!alone.contains(OWN_AGAIN_HEAD), "{alone}");
+
+    let asks = [
+        "Ship the export by Friday.",
+        "Keep the old CSV columns.",
+        "Is the deploy done?",
+    ];
+    let mut seqs = Vec::new();
+    for ask in asks {
+        seqs.push(kind_of(&store, &c, NoticeKind::Person, ask).await);
+    }
+    let pending = kind_of(&store, &c, NoticeKind::Person, "and the PRs?").await;
+    store.give(c.id, &seqs, "c:1").await.unwrap();
+    let owed = owed_again(&store, &c, None, chrono_tz::UTC).await.unwrap();
+    let own = &owed[owed.find(OWN_AGAIN_HEAD).expect("given again")..];
+    let at = |text: &str| own.find(text).unwrap_or_else(|| panic!("{text} in {own}"));
+    assert!(
+        at(asks[0]) < at(asks[1]) && at(asks[1]) < at(asks[2]),
+        "{own}"
+    );
+    assert!(!own.contains("and the PRs?"), "pending, it is this round's");
+    assert!(!own.contains("earlier of their messages"), "{own}");
+    assert!(owed.contains(work::INDEX), "beside the work list");
+
+    let long = "a long brief ".repeat(1_000);
+    let briefs: Vec<String> = (0..5).map(|n| format!("{n} {long}")).collect();
+    let many: Vec<i64> = futures::future::join_all(
+        briefs
+            .iter()
+            .map(|brief| kind_of(&store, &c, NoticeKind::Person, brief)),
+    )
+    .await;
+    store.give(c.id, &[pending], "c:2").await.unwrap();
+    store.give(c.id, &many, "c:3").await.unwrap();
+    let owed = owed_again(&store, &c, None, chrono_tz::UTC).await.unwrap();
+    let own = &owed[owed.find(OWN_AGAIN_HEAD).unwrap()..];
+    assert!(
+        own.chars().count() <= OWN_AGAIN + OWN_AGAIN_HEAD.len() + 300,
+        "{}",
+        own.len()
+    );
+    assert!(
+        own.contains("earlier of their messages in the last day") && own.contains(work::NAME),
+        "{own}"
+    );
+    let newest = own.rsplit("\n- ").next().unwrap_or_default();
+    assert!(
+        newest.contains("a long brief")
+            && newest.contains(&format!("(its last {OWN_AGAIN_EACH} of"))
+            && newest.trim_end().ends_with(">>>"),
+        "cut to its end, and fenced whole as theirs: {newest}"
+    );
+
+    let carried = owed_again(&store, &c, Some("c:3"), chrono_tz::UTC)
+        .await
+        .unwrap();
+    assert!(
+        !carried.contains("a long brief") && carried.contains(asks[2]),
+        "the words a fresh transcript's own input carries aren't given twice"
+    );
+}

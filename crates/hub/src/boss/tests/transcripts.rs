@@ -177,6 +177,51 @@ async fn a_damaged_copy_starts_a_fresh_transcript_given_what_it_is_owed_in_that_
     .await;
 }
 
+/// A transcript that starts afresh is given the person's earlier asks in
+/// their own words, beside the work list, on the Claude Code path.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fresh_transcript_is_given_the_person_s_earlier_asks_in_their_own_words() {
+    on_postgres(|_, kept| async move {
+        let (claude, _) = conversing_on_claude(&kept.store, b"{\"type\":\"user\"}\n", true).await;
+        let store = kept.store.as_ref();
+        let c = store
+            .find(&BossKey::main(claude.service.agent_id.as_str(), ALICE))
+            .await
+            .unwrap()
+            .expect("main");
+        let ask = store
+            .record(&crate::boss::store::NewNotice {
+                conversation: c.id,
+                kind: NoticeKind::Person,
+                source: "desk".into(),
+                about: None,
+                dedupe: "dm:m0".into(),
+                text: "Ship the export by Friday, and keep the old CSV columns.".into(),
+                at: Utc::now(),
+                digest: None,
+            })
+            .await
+            .unwrap()
+            .expect("recorded");
+        store.give(c.id, &[ask], "c:0").await.unwrap();
+        claude.claude.script(
+            Some(2),
+            "echo 'No conversation found with session ID: gone' >&2\nexit 1\n",
+        );
+
+        turn(&claude).await;
+
+        let fresh = claude.claude.calls()[2].text();
+        assert!(
+            fresh.contains(crate::boss::runner::OWN_AGAIN_HEAD)
+                && fresh.contains("Ship the export by Friday, and keep the old CSV columns.")
+                && fresh.contains("Ticket B"),
+            "{fresh}"
+        );
+    })
+    .await;
+}
+
 /// One of a Claude Code round's model calls, on a model it runs in a
 /// million tokens, reading `read` tokens.
 fn call(id: &str, read: u64) -> serde_json::Value {

@@ -113,9 +113,15 @@ The window is the transcript's own (`ran_in`), so the budget is absolute. The 1.
 
 ## 4. PR 3: context survives every restart
 
-- **What a fresh transcript is given.** `owed_again` gains the person's own words since the newest summary, from the rows `person_words` marks, each whole up to `OWN_MAX`. Together they stay within a `HELD_WORDS = 12_000` character budget, newest first. Past that, each older one is a line with its time and `crew.history {message_id}`.
-- **Promises and decisions.** Promises are given through `regive` "promises" and are part of `owed_again` on a fresh transcript.
-- **The board.** It is given whole on a fresh transcript. On a resumed one, `regive` gives only the rows that changed, under the board's head. A resumed Claude Code transcript only grows, so a board cannot be replaced inside it. The restart at the budget is what bounds it.
+- **The person's own words.** `owed_again`, which every fresh context is given (the runner's reseed, and `KeptTranscripts::afresh` when a CLI transcript starts afresh), gains `own_again`. It is a pure renderer of the person's own words that turns were given in the last day (`person_words`, given ones only: pending ones are the round's own).
+  - They are listed oldest first, headed `OWN_AGAIN_HEAD`, which says they are what the person said before, not new asks, and that the work list says what is still open.
+  - The newest are kept within `OWN_AGAIN = 12_000` characters, each within `OWN_AGAIN_EACH = 4_000`.
+  - A notice's text is stored fenced already (`quoted_own`, and a thread's message as outside data). One within `OWN_AGAIN_EACH` is given as stored. A longer one goes through `notices::refenced`: what it fences is unfenced, its secrets redacted, cut to its end by characters (never inside a credential or a multibyte character), and fenced again whole, as outside data when any of it was. No fence is ever cut open.
+  - A count says how many earlier ones are not repeated, and where they are read: the conversation's summary, and each ask on the work list (`crew.work`) by its handle.
+  - On `afresh` the words of the turn whose input holds them already (`given_turn` = the conversation's latest turn) are left out, so they are not given twice. Its follow-ups are kept. The runner's reseed runs before the turn begins, so it leaves none out.
+- **Promises.** On the runner's path they are already given again whole on a fresh context, through `regive` "promises", since the mark changed. `afresh`, the CLI's own fresh start mid-turn, now adds them too (`promised`) beside `owed_again`, so they are never lost to a restart.
+- **The work list and the board.** The work list is in `owed_again`. The board is given whole on any fresh context (`regive` starts empty when the mark changed), and otherwise only when it changed.
+- **The limit.** A resumed Claude Code transcript only grows, so a board given there cannot be replaced in place. What bounds it is main's restart at `FRONT_BUDGET` (PR 1). The hub's own copy cuts every superseded board (`cut_superseded_boards`).
 
 ## 5. Tests
 
@@ -144,10 +150,12 @@ PR 2:
   - words both held and untaken wait once;
   - a reply the turn overtook is skipped.
 
-PR 3: on the Claude Code path, after a compaction restarts main's transcript, the fresh CLI's input holds:
-- the person's earlier asks, verbatim;
-- the open promises;
-- the work list and the whole board;
-- older words past the budget as `crew.history` pointers.
-
-A resumed turn gives only the board's changed rows.
+PR 3:
+- `runner::tests::a_context_started_over_is_given_the_person_s_own_words_again`:
+  - oldest first;
+  - pending words left out;
+  - beside the work list;
+  - the budget and the earlier count, with where they are read;
+  - a long one cut to its end and fenced whole;
+  - the words of the turn a fresh transcript carries are left out.
+- `boss::tests::transcripts::a_fresh_transcript_is_given_the_person_s_earlier_asks_in_their_own_words`, on the Claude Code path. A transcript the CLI cannot resume starts afresh, and its first call's input holds the person's earlier ask verbatim and the work list.
