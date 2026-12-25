@@ -510,7 +510,7 @@ impl Event {
             Self::Says => "tells you",
             Self::Off => "paused with channels off",
             Self::Wrote => {
-                "was written to by the person while channels are off; answer them here in main"
+                "was written to by the person where it can't answer them now (channels off, or a helper that ended); answer them here in main"
             }
             Self::Blocked => "has a session blocked",
             Self::Followed => "has news the person asked to hear",
