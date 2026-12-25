@@ -144,12 +144,12 @@ async fn started(r: &Reached<'_>, input: &Value) -> Result<Value, String> {
 /// Main's words given to the helper named, and the ask named handed to it.
 async fn told(r: &Reached<'_>, input: &Value) -> Result<Value, String> {
     let helper = helper(r, input).await?;
-    let text = text(input, "text").ok_or("Say what to tell it, in text.")?;
+    let said = text(input, "text").ok_or("Say what to tell it, in text.")?;
     let handed = match text(input, "ask") {
         Some(_) => Some(ask(r, input).await?).filter(|a| a.state.is_open()),
         None => None,
     };
-    super::tell(r.bosses, &r.main, &helper, text, handed.as_ref())
+    super::tell(r.bosses, &r.main, &helper, said, handed.as_ref())
         .await
         .map_err(unkept)?;
     Ok(json!({ "told": true }))

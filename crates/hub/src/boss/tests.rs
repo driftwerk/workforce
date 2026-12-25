@@ -4,6 +4,7 @@
 
 mod chained;
 mod chrome;
+mod helpers;
 mod restart;
 mod rounds;
 mod scopes;
@@ -35,7 +36,7 @@ use super::{BossKey, BossStore, Bosses};
 use crate::desk_crew::tests::{
     agent, desk, eventually, hook, hook_url, hub_with, new_session, write_config, FAST, PERSON,
 };
-use crate::desk_crew::CrewHub;
+use crate::desk_crew::{CrewHub, Timing};
 use crate::serve::AgentService;
 
 const BOSS: &str = "desk";
@@ -181,16 +182,27 @@ impl Hub {
     /// A hub whose Desk is kept in `pool` and its runtime in `dir`, the
     /// boss overseeing as `oversight`.
     async fn start(dir: &Path, pool: PostgresPool, kept: &Kept, oversight: &str) -> Self {
+        Self::timed(dir, pool, kept, oversight, FAST).await
+    }
+
+    /// [`Hub::start`], its crew's clocks `timing`.
+    async fn timed(
+        dir: &Path,
+        pool: PostgresPool,
+        kept: &Kept,
+        oversight: &str,
+        timing: Timing,
+    ) -> Self {
         let (overseer, llm) = agent(dir, BOSS, "ok").await;
         write_config(&overseer, oversight);
-        Self::over(dir, pool, kept, overseer, Arc::new(llm)).await
+        Self::over(dir, pool, kept, overseer, Arc::new(llm), timing).await
     }
 
     /// The same boss on a hub started again over the same Postgres, its
     /// Desk run from `dir`: this one is gone.
     async fn again(self, dir: &Path, pool: PostgresPool, kept: &Kept) -> Self {
         self.cancel.cancel();
-        Self::over(dir, pool, kept, self.overseer, self.llm).await
+        Self::over(dir, pool, kept, self.overseer, self.llm, FAST).await
     }
 
     async fn over(
@@ -199,6 +211,7 @@ impl Hub {
         kept: &Kept,
         overseer: Arc<AgentService>,
         llm: Arc<wiremock::MockServer>,
+        timing: Timing,
     ) -> Self {
         let dm = overseer
             .sessions
@@ -211,7 +224,7 @@ impl Hub {
         let crew = CrewHub::start(
             hub_with(std::slice::from_ref(&overseer), Some(bosses.clone())),
             d.clone(),
-            FAST,
+            timing,
             cancel.clone(),
         );
         crew.tooled(&overseer).await;

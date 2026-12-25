@@ -6230,3 +6230,53 @@ async fn a_crew_round_the_person_stopped_after_the_cli_compacted_is_given_everyt
         "the stopped round's compaction left the transcript only its own summary"
     );
 }
+
+/// DW-1231 §2.4 on Claude Code: a boss's main turn running here, its calls
+/// made over the CLI's MCP, is refused one that takes long, so it hands it
+/// to a helper, and makes a quick one; the same long call outside main's
+/// front runs.
+#[tokio::test]
+async fn a_boss_mains_long_call_over_claude_codes_mcp_is_refused_and_a_quick_one_runs() {
+    let hub = hub(claude_first).await;
+    hub.claude_login(ALICE);
+    let long = Canned::new("investigate", json!({ "found": true }), false);
+    let quick = Canned::new("email.read", json!({ "body": "hi" }), false);
+    for tool in [&long, &quick] {
+        hub.service
+            .tools
+            .register(Arc::clone(tool) as Arc<dyn workforce_agent::tools::Tool>);
+    }
+    let main: uuid::Uuid = hub.session(ALICE).id.parse().unwrap();
+    hub.claude.script(
+        None,
+        &calling(
+            &[
+                (
+                    "investigate",
+                    json!({ "question": "Why is the export slow?" }),
+                ),
+                ("email_read", json!({})),
+            ],
+            "Handed it over.",
+        ),
+    );
+
+    {
+        let _front = crate::boss::front::Front::mark(main);
+        hub.ask(ALICE, "Why is the export slow?").await.unwrap();
+    }
+
+    let refused = hub.claude.file("1.mcp1");
+    assert_eq!(long.runs(), 0, "{refused}");
+    assert!(held(&refused), "{refused}");
+    assert!(refused.contains("crew.helper start"), "{refused}");
+    assert_eq!(quick.runs(), 1, "{}", hub.claude.file("1.mcp2"));
+
+    hub.ask(ALICE, "And now?").await.unwrap();
+    assert_eq!(
+        long.runs(),
+        1,
+        "outside main's front it runs: {}",
+        hub.claude.file("2.mcp1")
+    );
+}

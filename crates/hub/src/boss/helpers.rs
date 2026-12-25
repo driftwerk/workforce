@@ -107,15 +107,11 @@ pub(crate) async fn start(
         )?;
     }
     store.hand(ask.id, helper.id).await?;
-    let words = match ask.detail.trim() {
-        "" => ask.title.as_str(),
-        whole => whole,
-    };
     let brief = [
         Some(format!(
             "You are at work on ask {}, which the person wrote:\n{}",
             work::handle(ask.id),
-            quoted_own(words, "the person")
+            quoted_own(words_of(ask), "the person")
         )),
         (!brief.trim().is_empty())
             .then(|| format!("What main asks of you:\n{}", quoted_own(brief, "main"))),
@@ -131,6 +127,15 @@ pub(crate) async fn start(
     .await?;
     logged(main.id, &helper, ask, "helper started");
     Ok(helper)
+}
+
+/// The person's words of `ask`: whole as it keeps them when its title
+/// doesn't say all of them, else its title.
+fn words_of(ask: &WorkItem) -> &str {
+    match ask.detail.trim() {
+        "" => ask.title.as_str(),
+        _ => ask.detail.as_str(),
+    }
 }
 
 /// Logs `what` of `helper`, main's `main`, at work on `ask`, under
@@ -167,7 +172,7 @@ pub(crate) async fn tell(
         Some(ask) => format!(
             "Main: {text}\nIt hands you ask {} too, which the person wrote:\n{}",
             work::handle(ask.id),
-            quoted_own(&ask.title, "the person")
+            quoted_own(words_of(ask), "the person")
         ),
         None => format!("Main: {text}"),
     };
