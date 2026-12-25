@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 
 use chrono::{DateTime, Utc};
 use workforce_agent::llm::types::{ContentBlock, LlmMessage, Role};
-use workforce_common::channels::is_crew_channel;
+use workforce_common::channels::{is_crew_channel, DESK_CHANNEL};
 use workforce_common::session::{EngineSlot, Session};
 use workforce_common::text::truncate_with_ellipsis;
 
@@ -16,12 +16,16 @@ use crate::cli_session::{
 };
 use crate::serve::{build_prior_messages, SharedReplay};
 
-/// The most history a catch-up block carries, from the newest back.
+/// The most bytes of history a catch-up block carries, from the newest back.
 const CATCH_UP_BUDGET: usize = 24_000;
-/// The most a boss conversation's catch-up carries: its work list, the
-/// person's own words and the board come with its rounds besides, and the
-/// rest of its history is read with its tools.
+/// The most bytes a boss conversation in its Desk DM carries in the
+/// catch-up of a fresh transcript: its work list, the person's own words
+/// of the last day and the board are given it again besides, and
+/// [`BOSS_HISTORY_READ`] says where the rest is read.
 pub(crate) const BOSS_CATCH_UP: usize = 12_000;
+/// Said in a boss conversation's catch-up when its older lines are left out.
+const BOSS_HISTORY_READ: &str = "[Older lines of this conversation are left out: crew.read with \
+     agent_id set to your own reads your Desk DM with the person further back]";
 
 /// The shortest passage of a turn's input left out when its transcript
 /// already holds it: shorter ones (headings, one-line notes) cost less than
@@ -281,9 +285,10 @@ fn readable(block: &ContentBlock) -> ContentBlock {
 /// The conversation since `resumed`, the transcript a turn continues, last
 /// saw it, up to the message being answered, scoped to what `replay`'s
 /// viewer may see, newest kept first within [`CATCH_UP_BUDGET`], or
-/// [`BOSS_CATCH_UP`] for a boss conversation: from the
-/// last message it saw, or the ones saved after it once a compaction removed
-/// it; for a fresh transcript, from the last compaction summary. "After" is
+/// [`BOSS_CATCH_UP`] for a fresh transcript of a boss conversation in its
+/// Desk DM, a boss's saying where the rest is read: from the last message
+/// it saw, or the ones saved after it once a compaction removed it; for a
+/// fresh transcript, from the last compaction summary. "After" is
 /// by each message's own saved time: a session's messages are stamped by the
 /// one hub that serves it, so the order holds without a clock shared across
 /// hubs; the store keeps no sequence that a compaction doesn't renumber.
@@ -293,7 +298,8 @@ pub(crate) fn catch_up(
     replay: Option<&SharedReplay>,
 ) -> Option<String> {
     let messages = &session.messages;
-    let budget = match session.is_boss_conversation() {
+    let boss = session.is_boss_conversation() && session.channel == DESK_CHANNEL;
+    let budget = match boss && resumed.is_none() {
         true => BOSS_CATCH_UP,
         false => CATCH_UP_BUDGET,
     };
@@ -317,10 +323,15 @@ pub(crate) fn catch_up(
         (_, Some(summary), _) => (summary + 1, Some(messages[summary].content.as_str())),
         (None, None, _) => (0, None),
     };
-    let lines: Vec<String> = build_prior_messages(&messages[from..], replay)
+    let rendered: Vec<String> = build_prior_messages(&messages[from..], replay)
         .iter()
         .rev()
         .filter_map(render_line)
+        .collect();
+    let left_out = (boss && rendered.iter().map(String::len).sum::<usize>() > budget)
+        .then_some(BOSS_HISTORY_READ);
+    let lines: Vec<String> = rendered
+        .into_iter()
         .scan(0usize, |spent, line| {
             let left = budget.checked_sub(*spent).filter(|left| *left > 0)?;
             *spent += line.len().min(left);
@@ -342,6 +353,7 @@ pub(crate) fn catch_up(
         ]
         .into_iter()
         .chain(summary.map(str::to_string))
+        .chain(left_out.map(str::to_string))
         .chain((!history.is_empty()).then_some(history))
         .collect::<Vec<_>>()
         .join("\n\n"),
@@ -508,9 +520,9 @@ mod tests {
     }
 
     #[test]
-    fn a_boss_conversation_catches_up_on_half_what_another_does_newest_first() {
-        let long = |boss: bool| {
-            let mut session = Session::new(CREW, "person", "boss");
+    fn a_boss_conversation_s_fresh_transcript_catches_up_on_half_what_another_does_newest_first() {
+        let long = |channel: &str, boss: bool| {
+            let mut session = Session::new(channel, "person", "boss");
             if boss {
                 session.metadata_object_mut().insert(
                     workforce_common::session::BOSS_KEY.into(),
@@ -521,13 +533,27 @@ mod tests {
                 session.add_user_message(&format!("{n}: {}", "w".repeat(1_000)), None);
                 session.add_assistant_message("Noted.", 1);
             }
-            catch_up(&session, None, None).unwrap()
+            session
         };
-        let (boss, other) = (long(true), long(false));
-        assert!(boss.len() <= BOSS_CATCH_UP + 400, "{}", boss.len());
+        let boss = long(DESK_CHANNEL, true);
+        let fresh = catch_up(&boss, None, None).unwrap();
+        let resumed = catch_up(&boss, Some(&EngineSlot::fresh()), None).unwrap();
+        let other = catch_up(&long(DESK_CHANNEL, false), None, None).unwrap();
+        let elsewhere = catch_up(&long(CREW, true), None, None).unwrap();
+        assert!(fresh.len() <= BOSS_CATCH_UP + 400, "{}", fresh.len());
         assert!(other.len() > CATCH_UP_BUDGET - 1_000 && other.len() <= CATCH_UP_BUDGET + 400);
-        assert!(boss.contains("39: "), "the newest first");
-        assert!(!boss.contains("20: ") && other.contains("20: "));
+        assert!(fresh.contains("39: "), "the newest first");
+        assert!(!fresh.contains("20: ") && other.contains("20: "));
+        assert!(fresh.contains(BOSS_HISTORY_READ), "where the rest is read");
+        assert!(!other.contains(BOSS_HISTORY_READ));
+        assert!(
+            elsewhere.contains("20: ") && !elsewhere.contains(BOSS_HISTORY_READ),
+            "a boss conversation off its Desk DM, whose lines crew.read doesn't read, keeps them"
+        );
+        assert!(
+            resumed.contains("20: ") && resumed.contains(BOSS_HISTORY_READ),
+            "a resumed transcript isn't given its work list again, so it keeps the whole budget"
+        );
     }
 
     #[test]

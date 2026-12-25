@@ -2011,8 +2011,9 @@ async fn a_context_started_over_is_given_the_person_s_own_words_again() {
 }
 
 /// What a fresh transcript of main is given beside its round, every
-/// source full: its work list, open watches, open promises, the person's
-/// words of the last day and the board, then the catch-up's budget.
+/// source full: its work list, open watches, its open promises whole, the
+/// person's words of the last day and the board, then the catch-up's
+/// budget.
 #[test]
 fn a_fresh_opening_s_own_blocks_stay_small_however_full_their_sources() {
     use workforce_common::session::estimate_tokens;
@@ -2062,16 +2063,23 @@ fn a_fresh_opening_s_own_blocks_stay_small_however_full_their_sources() {
             phone: None,
         })
         .collect();
-    let lines = |what: &str| -> Vec<String> {
-        (0..60)
-            .map(|n| format!("- {what} {n}: {}", "x".repeat(200)))
-            .collect()
-    };
-    let watches = within(lines("watch"), "more open: crew.watches lists them all");
-    let promises = within(
-        lines("promise"),
-        "more open: notify's promises gives them all",
+    let watches = within(
+        (0..crate::boss::watch::MAX_OPEN)
+            .map(|n| format!("- watch {n}: {}", "x".repeat(200)))
+            .collect(),
+        "more open: crew.watch with action list lists them all",
     );
+    let promises = (0..crate::notices::promises::MAX_WAITING)
+        .map(|n| {
+            format!(
+                "- \"{}\" (promise_id {}): waiting for driftwerk/workforce#{n} to merge, since \
+                 Wed 25 Dec 10:00, until Sat 28 Dec 10:00",
+                "p".repeat(crate::notices::TITLE_MAX),
+                Uuid::new_v4()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
     let own = own_again(&words, None, chrono_tz::UTC).unwrap();
     let blocks = [
         crate::boss::work::regiven(&items),
@@ -2084,22 +2092,55 @@ fn a_fresh_opening_s_own_blocks_stay_small_however_full_their_sources() {
     let tokens: u32 = blocks.iter().map(|b| estimate_tokens(b)).sum();
     assert!(tokens <= 12_000, "{tokens} tokens");
     assert!(
-        watches.ends_with("51 more open: crew.watches lists them all."),
+        watches.ends_with("41 more open: crew.watch with action list lists them all."),
         "{watches}"
     );
-    assert!(promises.contains("- promise 0: ") && promises.ends_with("gives them all."));
     assert!(own.contains("word 39."), "the newest of the person's words");
     assert!(blocks[0].contains("not shown: crew.work list reads them."));
 }
 
 #[test]
-fn lines_given_again_are_held_to_their_budget_and_say_where_the_rest_are() {
+fn watches_given_again_are_held_to_their_budget_and_say_where_the_rest_are() {
     let lines = |n: usize| -> Vec<String> { (0..n).map(|i| format!("- line {i}")).collect() };
     assert_eq!(within(lines(2), "more"), "- line 0\n- line 1");
     assert_eq!(within(Vec::new(), "more"), "");
-    let held = within(vec!["x".repeat(LINES_AGAIN), "y".into()], "more: read them");
+    let held = within(
+        vec!["x".repeat(WATCHES_AGAIN), "y".into()],
+        "more: read them",
+    );
     assert_eq!(
         held, "2 more: read them.",
         "what follows a line past the budget is counted too"
+    );
+}
+
+#[tokio::test]
+async fn the_newest_open_watches_are_given_again_and_the_rest_counted() {
+    let store = MemoryBossStore::default();
+    let c = conversation(&store).await;
+    let now = Utc::now();
+    let watches: Vec<crate::boss::store::Watch> = (0..30)
+        .map(|n| crate::boss::store::Watch {
+            created_at: now + chrono::Duration::seconds(n),
+            note: "w".repeat(NOTE_SHOWN),
+            ..crate::boss::tests::pr_watch(c.id, n, Uuid::new_v4(), Uuid::new_v4())
+        })
+        .collect();
+    for w in &watches {
+        store
+            .open_watch(w, crate::boss::watch::MAX_OPEN)
+            .await
+            .unwrap();
+    }
+    let owed = owed_again(&store, &c, None, chrono_tz::UTC).await.unwrap();
+    let at = |w: &crate::boss::store::Watch| owed.find(&w.id.to_string());
+    assert!(
+        matches!((at(&watches[29]), at(&watches[28])), (Some(newest), Some(next)) if newest < next),
+        "the newest first: {owed}"
+    );
+    assert!(at(&watches[0]).is_none(), "the oldest are counted");
+    assert!(
+        owed.contains("more open: crew.watch with action list lists them all."),
+        "{owed}"
     );
 }

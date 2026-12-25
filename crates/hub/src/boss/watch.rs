@@ -702,7 +702,7 @@ pub(crate) async fn tool(
                 {
                     true => Ok(json!({ "ended": id })),
                     false => {
-                        Err("That isn't one of your open watches; crew.watches lists them.".into())
+                        Err("That isn't one of your open watches; crew.watch with action list lists them.".into())
                     }
                 }
             }
@@ -779,8 +779,8 @@ async fn start(
             "note": "That wait is open already: you're told when it ends.",
         })),
         Opened::Full(open) => Err(format!(
-            "You have {MAX_OPEN} waits open, the most at once; end one first (crew.watches with \
-             end). Open: {}",
+            "You have {MAX_OPEN} waits open, the most at once; end one first (crew.watch with \
+             action end). Open: {}",
             open.iter()
                 .map(|w| format!("{} ({})", what(w), w.id))
                 .collect::<Vec<_>>()

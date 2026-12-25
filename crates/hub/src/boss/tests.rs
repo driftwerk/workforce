@@ -362,7 +362,7 @@ impl Github for Green {
 
 /// The boss's watch on pull request `number` of `acme/web`, for `item`
 /// that `session` works on, due a look now.
-fn pr_watch(conversation: Uuid, number: i64, item: Uuid, session: Uuid) -> Watch {
+pub(super) fn pr_watch(conversation: Uuid, number: i64, item: Uuid, session: Uuid) -> Watch {
     let now = Utc::now();
     Watch {
         id: Uuid::new_v4(),
