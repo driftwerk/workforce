@@ -128,15 +128,21 @@ pub(super) fn opening(
         .collect()
 }
 
+/// How many characters `block` holds, when it is text.
+fn text_chars(block: &ContentBlock) -> Option<usize> {
+    match block {
+        ContentBlock::Text { text } => Some(text.chars().count()),
+        _ => None,
+    }
+}
+
 /// How many characters each text block of `blocks` holds, in order, as
 /// `24000,1800,9000`.
 pub(super) fn sized(blocks: &[ContentBlock]) -> String {
     blocks
         .iter()
-        .filter_map(|block| match block {
-            ContentBlock::Text { text } => Some(text.chars().count().to_string()),
-            _ => None,
-        })
+        .filter_map(text_chars)
+        .map(|chars| chars.to_string())
         .collect::<Vec<_>>()
         .join(",")
 }
@@ -151,10 +157,11 @@ pub(super) fn sectioned(text: &str) -> String {
 }
 
 /// Logs, under [`crate::boss::TIMING`], how big each part of a boss
-/// conversation's turn opens: its system prompt and each of its sections,
-/// what it is owed whole on a fresh transcript, its catch-up, each block of
-/// its task, and each section of the hub's per-turn context among them.
-/// Sizes alone, never text.
+/// conversation's turn opens as its first round sends it: its system prompt
+/// and each of its sections, what it is owed whole on a fresh transcript,
+/// its catch-up, each block of its task less what the transcript holds, and
+/// each section of the hub's per-turn context among them. Sizes alone, never
+/// text.
 pub(super) fn read_out(
     system: &str,
     afresh: Option<&str>,
@@ -162,11 +169,8 @@ pub(super) fn read_out(
     transcript: &Transcript,
     conversation: &Conversation<'_>,
 ) {
-    let catch_up = catch_up(
-        conversation.session,
-        transcript.resumed(),
-        conversation.replay,
-    );
+    let opened = opening(task, transcript, Some(conversation));
+    let (catch_up, task) = opened.split_at(opened.len() - task.len());
     tracing::info!(
         target: crate::boss::TIMING,
         session = %conversation.session.id,
@@ -174,7 +178,7 @@ pub(super) fn read_out(
         system_chars = system.chars().count(),
         system_sections = %sectioned(system),
         owed_chars = afresh.filter(|_| !transcript.resume).map_or(0, |a| a.chars().count()),
-        catch_up_chars = catch_up.as_deref().map_or(0, |c| c.chars().count()),
+        catch_up_chars = catch_up.iter().filter_map(text_chars).sum::<usize>(),
         task_chars = %sized(task),
         context_sections = %task
             .iter()
@@ -433,23 +437,6 @@ mod tests {
 
     const CREW: &str = "desk:checkin:boss";
 
-    #[test]
-    fn an_opening_is_sized_by_its_text_blocks_alone() {
-        let text = |t: &str| ContentBlock::Text { text: t.into() };
-        let image = ContentBlock::image_base64("image/png", "AAAA".into());
-        assert_eq!(
-            sized(&[text("ünï"), image, text(""), text("abcd")]),
-            "3,0,4"
-        );
-        assert_eq!(sized(&[]), "");
-    }
-
-    #[test]
-    fn a_prompt_is_sized_by_its_sections_in_order() {
-        assert_eq!(sectioned("lead\n## Één\nab\n## Two"), "4,6,3");
-        assert_eq!(sectioned("no sections"), "11");
-        assert_eq!(sectioned(""), "0");
-    }
     const MODEL: &str = "claude-opus-5-6";
 
     fn long(word: &str) -> String {
@@ -464,6 +451,23 @@ mod tests {
 
     fn task(parts: &[&str]) -> Vec<ContentBlock> {
         vec![text(&parts.join("\n\n"))]
+    }
+
+    #[test]
+    fn an_opening_is_sized_by_its_text_blocks_alone() {
+        let image = ContentBlock::image_base64("image/png", "AAAA".into());
+        assert_eq!(
+            sized(&[text("ünï"), image, text(""), text("abcd")]),
+            "3,0,4"
+        );
+        assert_eq!(sized(&[]), "");
+    }
+
+    #[test]
+    fn a_prompt_is_sized_by_its_sections_in_order() {
+        assert_eq!(sectioned("lead\n## Één\nab\n## Two"), "4,6,3");
+        assert_eq!(sectioned("no sections"), "11");
+        assert_eq!(sectioned(""), "0");
     }
 
     fn read(context_tokens: u64, compacted: bool) -> Reading {
