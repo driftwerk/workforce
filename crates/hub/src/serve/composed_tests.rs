@@ -994,6 +994,61 @@ async fn rich_blocks_are_taught_where_the_agent_and_the_client_both_have_them() 
     );
 }
 
+/// A boss conversation that can read the rich blocks whole is told only
+/// which it may write and where their syntax is; one that can't is taught
+/// them all.
+#[tokio::test]
+async fn a_boss_conversation_is_pointed_to_the_rich_blocks_it_can_read_whole() {
+    use workforce_common::rich::RichFeatures;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let service = plain_service(tmp.path()).await;
+    std::fs::write(
+        service.workspace.join("config.toml"),
+        "[rich]\ntables = true\ncharts = true\n",
+    )
+    .unwrap();
+    service.reload_config().await.unwrap();
+    let mut boss = Session::new("desk:boss:k", "alice", service.agent_id.as_str());
+    boss.metadata = serde_json::json!({ "desk_boss": { "groupKey": "k" } });
+    boss.set_rendered_rich(RichFeatures::from_names(["tables,charts"]));
+    service.sessions.save(&boss).unwrap();
+    let prompt = || async {
+        crate::turn_loop::build_enhanced_prompt_with_context(
+            &service,
+            Some(&boss.id),
+            Some("alice"),
+            false,
+            Some("hello"),
+            None,
+            PromptPrivacy::Private,
+            false,
+            PromptSurface::Full,
+        )
+        .await
+        .stable
+    };
+
+    let whole = prompt().await;
+    assert!(
+        whole.contains("```wf-table") && whole.contains("```wf-chart"),
+        "{whole}"
+    );
+
+    let guide = crate::turn_loop::held::RICH_GUIDE;
+    service
+        .tools
+        .register(crate::turn_loop::tools::tests::named(guide));
+    let pointed = prompt().await;
+    assert!(!pointed.contains("```wf-"), "{pointed}");
+    assert!(
+        pointed.contains("## Rich output\nThis chat draws wf-table, wf-chart from")
+            && pointed.contains(guide),
+        "{pointed}"
+    );
+    assert!(pointed.len() + 2_000 < whole.len());
+}
+
 #[tokio::test]
 async fn full_surface_prompt_equals_exclusive_surface_over_full_registry() {
     let tmp = tempfile::tempdir().unwrap();

@@ -12,7 +12,7 @@ mod cli;
 pub mod connect;
 mod conversation;
 #[cfg(test)]
-pub(crate) use conversation::BOSS_CATCH_UP;
+pub(crate) use conversation::{catch_up, BOSS_CATCH_UP};
 pub mod kept;
 mod pulse;
 mod relay;

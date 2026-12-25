@@ -2010,15 +2010,10 @@ async fn a_context_started_over_is_given_the_person_s_own_words_again() {
     );
 }
 
-/// What a fresh transcript of main is given beside its round, every
-/// source full: its work list, open watches, open promises, the person's
-/// words of the last day and the board, then the catch-up's budget.
-#[test]
-fn a_fresh_opening_s_own_blocks_stay_small_however_full_their_sources() {
-    use workforce_common::session::estimate_tokens;
-    let c = Uuid::new_v4();
-    let now = Utc::now();
-    let items: Vec<WorkItem> = (0..200)
+/// A work list fuller than any it is given of: 200 items, a third under
+/// way and a fifth waiting on the person.
+fn a_full_work_list(c: Uuid, now: DateTime<Utc>) -> Vec<WorkItem> {
+    (0..200)
         .map(|n| WorkItem {
             title: format!(
                 "DW-{n} {}",
@@ -2035,41 +2030,75 @@ fn a_fresh_opening_s_own_blocks_stay_small_however_full_their_sources() {
             position: n,
             ..crate::boss::work::blank(Uuid::new_v4(), c, now, now)
         })
-        .collect();
-    let words: Vec<Notice> = (0..40)
-        .map(|n| Notice {
-            seq: n,
-            notice: NewNotice {
-                conversation: c,
-                kind: NoticeKind::Person,
-                source: "desk".into(),
-                about: None,
-                dedupe: format!("dm:m{n}"),
-                text: format!("{}word {n}.", "please ship the export first ".repeat(140)),
-                at: now - chrono::Duration::minutes(60 - n),
-                digest: None,
-            },
-            recorded_at: now,
-            state: crate::boss::store::NoticeState::Done,
-            given_turn: Some(format!("t{n}")),
-            given_at: Some(now),
-            gives: 1,
-            done_at: Some(now),
-            note: None,
-            waited_at: None,
-            wait_claimed_at: None,
-            ended_well: None,
-            phone: None,
+        .collect()
+}
+
+/// A notice of `kind` in `c`, its `n`th, saying `text` at `at`.
+fn noticed(c: Uuid, n: i64, kind: NoticeKind, text: String, at: DateTime<Utc>) -> Notice {
+    Notice {
+        seq: n,
+        notice: NewNotice {
+            conversation: c,
+            kind,
+            source: "desk".into(),
+            about: None,
+            dedupe: format!("dm:m{n}"),
+            text,
+            at,
+            digest: None,
+        },
+        recorded_at: at,
+        state: crate::boss::store::NoticeState::Done,
+        given_turn: Some(format!("t{n}")),
+        given_at: Some(at),
+        gives: 1,
+        done_at: Some(at),
+        note: None,
+        waited_at: None,
+        wait_claimed_at: None,
+        ended_well: None,
+        phone: None,
+    }
+}
+
+/// A day of the person's long words in `c`, the newest last.
+fn a_day_of_words(c: Uuid, now: DateTime<Utc>) -> Vec<Notice> {
+    (0..40)
+        .map(|n| {
+            noticed(
+                c,
+                n,
+                NoticeKind::Person,
+                format!("{}word {n}.", "please ship the export first ".repeat(140)),
+                now - chrono::Duration::minutes(60 - n),
+            )
         })
-        .collect();
-    let lines = |what: &str| -> Vec<String> {
-        (0..60)
-            .map(|n| format!("- {what} {n}: {}", "x".repeat(200)))
-            .collect()
-    };
-    let watches = within(lines("watch"), "more open: crew.watches lists them all");
+        .collect()
+}
+
+/// 60 long open lines of `what`, more than are ever given again.
+fn open_lines(what: &str) -> Vec<String> {
+    (0..60)
+        .map(|n| format!("- {what} {n}: {}", "x".repeat(200)))
+        .collect()
+}
+
+/// What a fresh transcript of main is given beside its round, every
+/// source full: its work list, open watches, open promises, the person's
+/// words of the last day and the board, then the catch-up's budget.
+#[test]
+fn a_fresh_opening_s_own_blocks_stay_small_however_full_their_sources() {
+    use workforce_common::session::estimate_tokens;
+    let c = Uuid::new_v4();
+    let now = Utc::now();
+    let items = a_full_work_list(c, now);
+    let words = a_day_of_words(c, now);
+    let watches = within(
+        open_lines("watch"),
+        "more open: crew.watches lists them all",
+    );
     let promises = within(
-        lines("promise"),
+        open_lines("promise"),
         "more open: notify's promises gives them all",
     );
     let own = own_again(&words, None, chrono_tz::UTC).unwrap();
@@ -2090,6 +2119,173 @@ fn a_fresh_opening_s_own_blocks_stay_small_however_full_their_sources() {
     assert!(promises.contains("- promise 0: ") && promises.ends_with("gives them all."));
     assert!(own.contains("word 39."), "the newest of the person's words");
     assert!(blocks[0].contains("not shown: crew.work list reads them."));
+}
+
+/// A fresh opening of main, from fixtures with every source full: its
+/// system prompt with the person's preferences, its turn's context with
+/// each part that can grow at its hold, its channel's own words, what it is
+/// owed again, its catch-up on a compacted conversation and a round of
+/// notices, all under 30K tokens beside the tool names its engine defers.
+/// The person's words, Desk's promises and where the rest is read stay.
+#[cfg(feature = "postgres")]
+#[tokio::test]
+async fn a_fresh_opening_of_main_stays_under_30k_tokens_beside_its_tool_names() {
+    use crate::turn_loop::held;
+    use workforce_common::rich::RichFeatures;
+    use workforce_common::session::{estimate_tokens, Session, BOSS_KEY};
+    use workforce_memory::types::{Memory, MemoryLayer};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let service = crate::serve::testing::plain_service(tmp.path()).await;
+    std::fs::write(
+        service.workspace.join("config.toml"),
+        "[rich]\ntables = true\ncharts = true\nforms = true\nmaps = true\ndiagrams = true\nimages = true\nlearning = true\n",
+    )
+    .unwrap();
+    service.reload_config().await.unwrap();
+    service
+        .tools
+        .register(crate::turn_loop::tools::tests::named(held::RICH_GUIDE));
+    let mut main = Session::new(
+        workforce_common::channels::DESK_CHANNEL,
+        "person",
+        service.agent_id.as_str(),
+    );
+    main.metadata_object_mut()
+        .insert(BOSS_KEY.into(), json!({}));
+    main.set_rendered_rich(RichFeatures::ALL);
+    main.add_system_message(&format!(
+        "[Compaction Summary — earlier conversation condensed]\n\n{}",
+        "What was decided, what is open and what the person asked for. ".repeat(100)
+    ));
+    for n in 0..40 {
+        main.add_user_message(&format!("{n}: {}", "w".repeat(1_000)), None);
+        main.add_assistant_message("Noted.", 1);
+    }
+    service.sessions.save(&main).unwrap();
+    let opened = crate::turn_loop::build_enhanced_prompt_with_context(
+        &service,
+        Some(&main.id),
+        Some("person"),
+        true,
+        Some("Where is the export now?"),
+        None,
+        crate::serve::PromptPrivacy::Private,
+        false,
+        crate::turn_loop::tools::PromptSurface::Full,
+    )
+    .await;
+
+    let agent = workforce_core::types::AgentId::new("boss");
+    let preferences: Vec<Memory> = (0..30)
+        .map(|n| {
+            Memory::new(
+                &format!(
+                    "Preference {n}: {}",
+                    "keep the person told of what you do ".repeat(13)
+                ),
+                MemoryLayer::Semantic,
+                agent.clone(),
+            )
+        })
+        .collect();
+    let recalled: Vec<String> = (0..8)
+        .map(|n| {
+            format!(
+                "- (2 days ago) {}",
+                held::head(
+                    &format!("memory {n}: {}", "m".repeat(3_000)),
+                    held::MEMORY_SHOWN
+                )
+            )
+        })
+        .collect();
+    let day = held::newest(
+        &"- a note of the day\n".repeat(400),
+        held::DAY_SHOWN,
+        held::DAY_MORE,
+    );
+    let desk_work = held::first_lines(
+        &"- a session of the person's\n".repeat(400),
+        held::DESK_WORK_SHOWN,
+        held::DESK_WORK_MORE,
+    );
+
+    let c = Uuid::new_v4();
+    let now = Utc::now();
+    let items = a_full_work_list(c, now);
+    let words = a_day_of_words(c, now);
+    let watches = within(
+        open_lines("watch"),
+        "more open: crew.watches lists them all",
+    );
+    let promises = within(
+        open_lines("promise"),
+        "more open: notify's promises gives them all",
+    );
+    let own = own_again(&words, None, chrono_tz::UTC).unwrap();
+    let crew_said = "the session finished its step and waits for the next one. ".repeat(7);
+    let batch: Vec<Notice> =
+        std::iter::once((NoticeKind::Person, "Where is the export now?".to_string()))
+            .chain((0..4).map(|_| (NoticeKind::TurnEnd, crew_said.clone())))
+            .enumerate()
+            .map(|(n, (kind, text))| noticed(c, 100 + n as i64, kind, text, now))
+            .collect();
+    let caught_up = crate::agent_turn::catch_up(
+        &service.sessions.get(&main.id).unwrap().unwrap(),
+        None,
+        None,
+    )
+    .unwrap();
+    let oversight = workforce_common::oversight::Oversight {
+        level: workforce_common::oversight::Level::Full,
+        ..Default::default()
+    };
+
+    let parts = [
+        ("system", opened.stable.clone()),
+        (
+            "preferences",
+            crate::preferences::format_preferences_within(
+                &preferences,
+                crate::turn_loop::BOSS_PREFERENCES,
+            ),
+        ),
+        ("context", opened.turn_context.clone()),
+        (
+            "memories",
+            format!("{}{}", recalled.join("\n"), held::MEMORY_MORE),
+        ),
+        ("daily_notes", [day.clone(), day].concat()),
+        ("desk_work", desk_work),
+        ("crew", "k".repeat(crate::desk_crew::context::CAP_CHARS)),
+        ("channel", crate::boss::prompt::system(&oversight)),
+        ("work", crate::boss::work::regiven(&items)),
+        ("watches", watches.clone()),
+        ("promises", promises.clone()),
+        ("own_words", own.clone()),
+        ("board", "b".repeat(crate::boss::board::BOARD_CHARS)),
+        ("catch_up", caught_up.clone()),
+        (
+            "round",
+            crate::boss::inbox::round(None, &batch, chrono_tz::UTC),
+        ),
+    ];
+    let sized: Vec<(&str, u32)> = parts
+        .iter()
+        .map(|(name, text)| (*name, estimate_tokens(text)))
+        .collect();
+    let tokens: u32 = sized.iter().map(|(_, t)| t).sum();
+    assert!(tokens < 30_000, "{tokens} tokens: {sized:?}");
+    assert!(
+        opened.stable.contains(held::RICH_GUIDE) && !opened.stable.contains("```wf-"),
+        "the rich blocks are read on demand"
+    );
+    assert!(own.contains("word 39."), "the person's newest words");
+    assert!(promises.contains("- promise 0: ") && promises.ends_with("gives them all."));
+    assert!(watches.ends_with("crew.watches lists them all."));
+    assert!(caught_up.contains("39: ") && caught_up.contains("What was decided"));
+    assert!(parts[14].1.contains("Where is the export now?"));
 }
 
 #[test]

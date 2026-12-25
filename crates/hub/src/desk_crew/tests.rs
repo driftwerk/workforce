@@ -2529,6 +2529,7 @@ mod preferences;
 mod promises;
 mod quiet_turns;
 mod repeats;
+mod rich_output;
 mod silent_waits;
 mod slow_bosses;
 mod stalls;

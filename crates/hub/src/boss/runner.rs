@@ -1077,7 +1077,8 @@ impl Runner {
 /// Logs, under [`super::TIMING`], how long the turn of `c` given `batch`,
 /// its round built from `building` and begun at `begun`, took to end as
 /// `ended`: how long the person's words in it waited for it, for its run to
-/// be set up, for its model's first reply and for the first words sent them.
+/// be set up, step by step, for its model's first reply and for the first
+/// words sent them.
 fn timed(
     c: &Conversation,
     batch: &[Notice],
@@ -1092,6 +1093,7 @@ fn timed(
             .map(|(from, to)| (to - from).num_milliseconds().max(0))
     };
     let (set_up, first_call) = turn.under_way();
+    let [set_up_steps, first_call_steps] = turn.steps_taken(begun);
     let how = match ended {
         Ended::Kept { .. } => "kept",
         Ended::Stopped => "stopped",
@@ -1109,7 +1111,9 @@ fn timed(
         waited_ms = since(heard, Some(begun)),
         built_ms = since(Some(building), Some(begun)),
         set_up_ms = since(Some(begun), set_up),
+        set_up_steps = %set_up_steps,
         first_call_ms = since(Some(begun), first_call),
+        first_call_steps = %first_call_steps,
         first_words_ms = since(heard, turn.first_words()),
         took_ms = (Utc::now() - begun).num_milliseconds(),
         ended = how,
