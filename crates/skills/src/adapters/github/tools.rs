@@ -1175,6 +1175,10 @@ impl Tool for GithubGetPullTool {
                 "number": {
                     "type": "integer",
                     "description": "Pull request number (integer, required — NOT a string)"
+                },
+                "files": {
+                    "type": "boolean",
+                    "description": "List its changed files (default true); false reads only its state, reviews and checks"
                 }
             },
             "required": ["repo", "number"]
@@ -1218,6 +1222,7 @@ impl Tool for GithubGetPullTool {
 
         let pr_path = format!("/repos/{}/{}/pulls/{}", owner, repo, number);
         let files_path = format!("/repos/{}/{}/pulls/{}/files", owner, repo, number);
+        let reviews_path = format!("/repos/{}/{}/pulls/{}/reviews", owner, repo, number);
         let duration_ms = start.elapsed().as_millis() as u64;
 
         let pr = match client.get(&pr_path).await {
@@ -1231,7 +1236,26 @@ impl Tool for GithubGetPullTool {
             }
         };
 
-        let files = client.get(&files_path).await.unwrap_or_default();
+        // A part GitHub refused for its rate limit fails the read: an answer
+        // missing it would be kept as though it were whole.
+        let part = |read: eyre::Result<serde_json::Value>| match read {
+            Err(e) if rate_limited(&e) => Err(e),
+            read => Ok(read.unwrap_or_default()),
+        };
+        let files = match input["files"].as_bool() {
+            Some(false) => Ok(serde_json::Value::Null),
+            _ => part(client.get(&files_path).await),
+        };
+        let reviews = part(client.get(&reviews_path).await);
+        let (files, reviews) = match (files, reviews) {
+            (Ok(files), Ok(reviews)) => (files, reviews),
+            (Err(e), _) | (_, Err(e)) => {
+                return Ok(ToolResult::from_report(
+                    &e.wrap_err("Failed to get pull request"),
+                    start.elapsed().as_millis() as u64,
+                ))
+            }
+        };
         let file_summary: Vec<serde_json::Value> = files
             .as_array()
             .unwrap_or(&vec![])
@@ -1247,13 +1271,9 @@ impl Tool for GithubGetPullTool {
             })
             .collect();
 
-        // Fetch review status
-        let reviews_path = format!("/repos/{}/{}/pulls/{}/reviews", owner, repo, number);
-        let review_summary: Vec<serde_json::Value> = client
-            .get(&reviews_path)
-            .await
-            .ok()
-            .and_then(|v| v.as_array().cloned())
+        let review_summary: Vec<serde_json::Value> = reviews
+            .as_array()
+            .cloned()
             .unwrap_or_default()
             .iter()
             .map(|r| {
@@ -1296,6 +1316,12 @@ impl Tool for GithubGetPullTool {
                         }),
                         note,
                     )
+                }
+                Err(e) if rate_limited(&e) => {
+                    return Ok(ToolResult::from_report(
+                        &e.wrap_err("Failed to read the pull request's checks"),
+                        start.elapsed().as_millis() as u64,
+                    ))
                 }
                 Err(_) => serde_json::json!(null),
             }
@@ -5016,6 +5042,14 @@ async fn commit_checks(
         runs: runs.into_iter().chain(statuses).collect(),
         note: Some(note),
         complete,
+    })
+}
+
+/// Whether GitHub refused `e` for its rate limit, or the ledger held it off.
+fn rate_limited(e: &eyre::Report) -> bool {
+    e.chain().any(|c| {
+        c.downcast_ref::<workforce_agent::tools::RateLimitedError>()
+            .is_some()
     })
 }
 

@@ -24,6 +24,7 @@ use serde_json::{json, Value};
 use workforce_agent::tools::registry::ToolRegistry;
 use workforce_agent::tools::{RateLimitedError, Tool};
 use workforce_common::settings::WorkforceConfig;
+use workforce_skills::adapters::github::allowance::{self, Reader};
 
 use crate::vault::Vault;
 
@@ -40,6 +41,20 @@ pub(super) const CALLS: [&str; 6] = [
     "github.workflow_run_logs",
     "github.compare",
 ];
+
+/// How long an answer a background reader of Desk's was given may be kept
+/// for another: a pull request watched by several waits is read once.
+const SHARED_FOR: std::time::Duration = std::time::Duration::from_secs(50);
+
+/// Who Desk's own GitHub reads are counted as, and how they are admitted
+/// ([`allowance`]): what it keeps of its sessions' pull requests, its
+/// watches, its promises and its goals' checks read in the background; a
+/// boss's own check on its turn as the boss.
+pub(crate) const PULLS: Reader = Reader::background("pull requests", std::time::Duration::ZERO);
+pub(crate) const WATCHES: Reader = Reader::background("watches", SHARED_FOR);
+pub(crate) const PROMISES: Reader = Reader::background("promises", SHARED_FOR);
+pub(crate) const GOALS: Reader = Reader::background("goals", std::time::Duration::ZERO);
+pub(crate) const BOSS: Reader = Reader::foreground("boss");
 
 /// What the boss is told when GitHub can't be read as the person.
 pub(super) const NOT_CONNECTED: &str = "GitHub isn't connected for the person here, so this \
@@ -375,14 +390,24 @@ fn person_tools(access: &GithubAccess<'_>) -> Result<(String, Vec<Arc<dyn Tool>>
     Ok((person, skill.tools()))
 }
 
-/// What `call`, one of [`CALLS`], answers `args` with among `tools`.
-async fn call_one(tools: &[Arc<dyn Tool>], call: &str, args: Value) -> Result<Value, GithubError> {
+/// What `call`, one of [`CALLS`], answers `args` with among `tools`: as
+/// the boss unless a reader is named; a pull request without its files,
+/// which Desk never reads.
+async fn call_one(
+    tools: &[Arc<dyn Tool>],
+    call: &str,
+    mut args: Value,
+) -> Result<Value, GithubError> {
     debug_assert!(CALLS.contains(&call));
     let tool = tools
         .iter()
         .find(|t| t.name() == call)
         .ok_or(GithubError::NotConnected)?;
-    let r = tool.execute(args).await.map_err(|e| {
+    if call == "github.get_pull" {
+        args["files"] = json!(false);
+    }
+    let executed = allowance::reading_or(BOSS, tool.execute(args)).await;
+    let r = executed.map_err(|e| {
         let limited = e
             .chain()
             .find_map(|e| e.downcast_ref::<RateLimitedError>())
@@ -863,9 +888,9 @@ pub(super) mod tests {
     }
 
     /// A rate limit is told apart, with when to try again, and the boss
-    /// is told it in the words it always was.
+    /// is told GitHub couldn't be read; until then nothing more is sent.
     #[tokio::test]
-    async fn a_rate_limit_is_kept_apart_with_its_retry() {
+    async fn a_rate_limit_is_kept_apart_with_its_retry_and_nothing_is_sent_until_then() {
         let server = MockServer::start().await;
         no_writes(&server).await;
         Mock::given(method("GET"))
@@ -874,6 +899,7 @@ pub(super) mod tests {
                     .insert_header("retry-after", "120")
                     .set_body_json(json!({"message": "API rate limit exceeded"})),
             )
+            .expect(1)
             .mount(&server)
             .await;
         let h = hub(&server);
@@ -883,8 +909,16 @@ pub(super) mod tests {
             matches!(&e, GithubError::RateLimited { retry_after: Some(d), .. } if d.as_secs() == 120),
             "{e:?}"
         );
+        assert!(
+            e.to_string().starts_with("GitHub couldn't be read: "),
+            "{e}"
+        );
+        let held = h.fetch("ann", BRANCH, input.clone()).await.unwrap_err();
+        assert!(
+            matches!(&held, GithubError::RateLimited { retry_after: Some(d), .. } if (110..=120).contains(&d.as_secs())),
+            "{held:?}"
+        );
         let said = h.read(Some("ann"), BRANCH, input).await.unwrap_err();
-        assert_eq!(said, e.to_string());
         assert!(said.starts_with("GitHub couldn't be read: "), "{said}");
     }
 

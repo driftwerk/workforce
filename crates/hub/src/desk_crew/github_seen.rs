@@ -3,7 +3,8 @@
 //! inside a session read the same pull requests, by number or by branch.
 //!
 //! - **Kept.** A merged or closed pull request is read once, an open one
-//!   again after [`PULL_AGAIN`], a branch's list after [`BRANCH_AGAIN`],
+//!   again after [`PULL_AGAIN`] (a draft after [`DRAFT_AGAIN`], one whose
+//!   checks finished after [`SETTLED_AGAIN`]), a branch's list after [`BRANCH_AGAIN`],
 //!   and what GitHub has nothing of for the person after [`MISSING_FOR`];
 //!   the least lately used go past [`KEPT`]. The boss's own check
 //!   ([`Freshness::Settled`]) believes only what is settled, and
@@ -26,6 +27,8 @@ use parking_lot::Mutex;
 use serde_json::{json, Value};
 use tokio::sync::watch;
 
+use workforce_skills::adapters::github::allowance::{reading, Reader};
+
 use super::github::{self, GithubError};
 use super::{AgentService, CrewHub};
 
@@ -33,6 +36,11 @@ use super::{AgentService, CrewHub};
 /// again: GitHub's rate limit is everyone's, but a session waiting on its
 /// CI is told within minutes ([`super::plan_watch`]).
 const PULL_AGAIN: Duration = Duration::from_secs(5 * 60);
+/// How long an open pull request whose checks finished, on a head GitHub
+/// knew it could merge or not, is believed: what is left is its merge.
+const SETTLED_AGAIN: Duration = Duration::from_secs(10 * 60);
+/// How long a draft is believed: no one merges it while it is one.
+const DRAFT_AGAIN: Duration = Duration::from_secs(15 * 60);
 /// How long a branch's pull requests are believed.
 const BRANCH_AGAIN: Duration = Duration::from_secs(5 * 60);
 /// How long GitHub having nothing there for the person is believed: a
@@ -111,6 +119,16 @@ impl Pull {
     /// mergeability said and not known yet.
     fn settling(&self) -> bool {
         self.open && self.said.get("mergeable").is_some_and(Value::is_null)
+    }
+
+    /// How long what GitHub said of it, open, is believed.
+    fn believed_for(&self) -> Duration {
+        let finished = matches!(self.checks.as_deref(), Some("success" | "failure"));
+        match self.draft {
+            true => DRAFT_AGAIN,
+            false if finished && !self.settling() => SETTLED_AGAIN,
+            false => PULL_AGAIN,
+        }
     }
 }
 
@@ -480,7 +498,7 @@ where
     F: Future<Output = Result<Value, GithubError>>,
 {
     let fresh = |k: &Kept<Option<Pull>>| match freshness {
-        Freshness::Kept => believed(k, now, |p: &Pull, age| !p.open || age < PULL_AGAIN),
+        Freshness::Kept => believed(k, now, |p: &Pull, age| !p.open || age < p.believed_for()),
         Freshness::Settled => k.value.as_ref().is_some_and(|p| {
             p.merged || (now.saturating_duration_since(k.read) < PULL_AGAIN && !p.settling())
         }),
@@ -611,29 +629,29 @@ impl GithubSeen {
 }
 
 impl CrewHub {
-    /// How `service`'s GitHub reads are made: as the person; none without
-    /// one, so nothing is read or learnt of GitHub for anyone.
+    /// How `service`'s GitHub reads are made: as the person, counted as
+    /// `reader`; none without one, so nothing is read or learnt of GitHub
+    /// for anyone.
     fn github_reader(
         &self,
         service: &Arc<AgentService>,
+        reader: Reader,
     ) -> Option<impl Fn(&'static str, Value) -> Reading> {
         let person = self.person(Some(service))?;
         let service = Arc::clone(service);
         Some(move |name, input| -> Reading {
             let (person, service) = (person.clone(), Arc::clone(&service));
             Box::pin(async move {
+                let fetch = github::fetch(
+                    service.vault.clone(),
+                    service.global_vault.clone(),
+                    &service.config,
+                    &service.tools,
+                    name,
+                    &input,
+                );
                 workforce_agent::runner::CURRENT_USER_ID
-                    .scope(
-                        person,
-                        github::fetch(
-                            service.vault.clone(),
-                            service.global_vault.clone(),
-                            &service.config,
-                            &service.tools,
-                            name,
-                            &input,
-                        ),
-                    )
+                    .scope(person, reading(reader, fetch))
                     .await
             })
         })
@@ -647,7 +665,7 @@ impl CrewHub {
         repo: &str,
         n: u64,
     ) -> Option<Pull> {
-        let read = self.github_reader(service)?;
+        let read = self.github_reader(service, github::PULLS)?;
         match pull(
             &self.github_seen,
             &read,
@@ -678,7 +696,7 @@ impl CrewHub {
             .try_with(Clone::clone)
             .ok();
         let read = self
-            .github_reader(service)
+            .github_reader(service, github::BOSS)
             .filter(|_| turn.is_some() && turn == self.person(Some(service)));
         let Some(read) = read else {
             return github::read(
@@ -733,7 +751,9 @@ impl CrewHub {
         repo: &str,
         branch: &str,
     ) -> Result<Seen<Option<Pull>>, Unseen> {
-        let read = self.github_reader(service).ok_or(Unseen::NotConnected)?;
+        let read = self
+            .github_reader(service, github::PULLS)
+            .ok_or(Unseen::NotConnected)?;
         branch_pull(&self.github_seen, &read, repo, branch, Instant::now()).await
     }
 
@@ -855,7 +875,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_open_pull_request_is_read_again_after_five_minutes_a_merged_one_never() {
+    async fn a_draft_is_read_again_after_fifteen_minutes_a_merged_one_never() {
         let server = MockServer::start().await;
         no_writes(&server).await;
         pr_at(
@@ -882,26 +902,11 @@ mod tests {
             .unwrap();
         assert!(open.value.open && open.value.draft && open.held.is_none());
         assert_eq!(open.value.head.as_deref(), Some("abc"));
-        pull(
-            &seen,
-            &read,
-            "acme/web",
-            7,
-            Freshness::Kept,
-            t0 + 4 * MINUTE,
-        )
-        .await
-        .unwrap();
-        pull(
-            &seen,
-            &read,
-            "acme/web",
-            7,
-            Freshness::Kept,
-            t0 + 6 * MINUTE,
-        )
-        .await
-        .unwrap();
+        for at in [t0 + 6 * MINUTE, t0 + 16 * MINUTE] {
+            pull(&seen, &read, "acme/web", 7, Freshness::Kept, at)
+                .await
+                .unwrap();
+        }
         for at in [t0, t0 + 60 * MINUTE] {
             let merged = pull(&seen, &read, "acme/web", 8, Freshness::Kept, at)
                 .await
@@ -1097,7 +1102,7 @@ mod tests {
             .mount(&server)
             .await;
         pr(limited).up_to_n_times(1).expect(1).mount(&server).await;
-        pr(open).expect(1).mount(&server).await;
+        pr(open).expect(0).mount(&server).await;
         Mock::given(method("GET"))
             .and(path("/repos/acme/web/pulls/10"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({"state": "open"})))
@@ -1139,7 +1144,7 @@ mod tests {
             .await,
             Err(Unseen::Held(Held::Limited))
         );
-        let again = pull(
+        let still = pull(
             &seen,
             &read,
             "acme/web",
@@ -1149,7 +1154,57 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(again.held, None, "past its retry, it reads again");
+        assert_eq!(
+            still.held,
+            Some(Held::Limited),
+            "until GitHub's own wait is over, nothing is sent"
+        );
+    }
+
+    #[test]
+    fn past_githubs_wait_its_reads_open_again() {
+        let mut gate = Gate::default();
+        let t0 = Instant::now();
+        let limited = GithubError::RateLimited {
+            retry_after: Some(2 * MINUTE),
+            said: String::new(),
+        };
+        gate.learn(&Err(limited), t0);
+        assert_eq!(gate.open(t0 + MINUTE), Err(Unseen::Held(Held::Limited)));
+        assert_eq!(gate.open(t0 + 3 * MINUTE), Ok(()));
+    }
+
+    #[test]
+    fn a_draft_and_one_whose_checks_finished_are_believed_longer() {
+        let said = |mergeable: Value| json!({ "mergeable": mergeable });
+        let open = |checks: &str, draft: bool, mergeable: Value| Pull {
+            open: true,
+            draft,
+            checks: Some(checks.to_string()),
+            said: said(mergeable),
+            ..Pull::default()
+        };
+        assert_eq!(
+            open("pending", false, json!(true)).believed_for(),
+            PULL_AGAIN
+        );
+        assert_eq!(
+            open("success", false, json!(true)).believed_for(),
+            SETTLED_AGAIN
+        );
+        assert_eq!(
+            open("failure", false, json!(false)).believed_for(),
+            SETTLED_AGAIN
+        );
+        assert_eq!(
+            open("success", false, Value::Null).believed_for(),
+            PULL_AGAIN,
+            "GitHub still working out whether it can merge"
+        );
+        assert_eq!(
+            open("pending", true, json!(true)).believed_for(),
+            DRAFT_AGAIN
+        );
     }
 
     #[tokio::test]

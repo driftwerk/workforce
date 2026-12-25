@@ -16,6 +16,7 @@ use futures::StreamExt;
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 use workforce_agent::runner::CURRENT_USER_ID;
+use workforce_skills::adapters::github::allowance::reading;
 
 use super::{
     finish, finish_agentless, unreachable, Condition, Ending, Promise, PromiseState, Tracker,
@@ -146,18 +147,16 @@ impl Readers for AsPerson {
                 (github::CI, json!({ "repo": repo, "branch": branch }))
             }
         };
+        let fetch = github::fetch(
+            service.vault.clone(),
+            service.global_vault.clone(),
+            &service.config,
+            &service.tools,
+            name,
+            &input,
+        );
         CURRENT_USER_ID
-            .scope(
-                owner.to_string(),
-                github::fetch(
-                    service.vault.clone(),
-                    service.global_vault.clone(),
-                    &service.config,
-                    &service.tools,
-                    name,
-                    &input,
-                ),
-            )
+            .scope(owner.to_string(), reading(github::PROMISES, fetch))
             .await
             .map_err(unread)
     }
