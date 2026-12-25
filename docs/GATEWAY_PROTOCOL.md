@@ -130,6 +130,57 @@ arriving right after it closes nothing:
 {"type": "stream_end", "session_id": "abc-123"}
 ```
 
+## A Phone Hears an Agent (`/api/desk/dm/{agent}/listen`)
+
+A phone paired with Desk hears its person's DM with one agent, as its turns
+are written, on a WebSocket at `GET /api/desk/dm/{agent}/listen` over its own
+link. There is no query. A hub that has it offers `desk.phone_listen` in the
+`features` of the `hello` it says on that phone's `/ws/desk`; the same hub
+takes `"spoken": true` in `POST /api/desk/dm/{agent}/say`. Without it, a
+phone reads the conversation instead.
+
+The socket only listens. The phone says and stops through
+`/api/desk/dm/{agent}/say` and `/stop`; the one frame it may send here is
+`{"type": "ping"}`, answered `{"type": "pong"}`, and any other does nothing.
+Before the upgrade, a refusal is what those routes answer, and `429` is too
+much open at once.
+
+Each frame is an object with `type`, `content`, `session_id` and `speakable`
+(the agent's words to the person), and those of these that apply:
+
+| Field | Meaning |
+|-------|---------|
+| `id` | The message the frame is of, as the conversation has it. On a turn's frames, the answer it is writing |
+| `turn_ref` | The turn: for one a phone began, the `id` it gave its message |
+| `answers` | The `id`s of the person's messages it answers, those that joined the turn included. On `turn_snapshot`, `turn_alive`, `turn_end`, `message` and `image` |
+| `kind` | Why a message came outside the answer: `quick_reply`, `approval`, `reminder` and the like, or `note` for an agent's note to itself |
+
+| `type` | When |
+|--------|------|
+| `connected` | First, with `features` |
+| `turn_snapshot` | How the running turn stands: `text` so far, `status` and `since`. After joining, a message joining the turn, and `resync`. It replaces what was heard of the answer |
+| `typing`, `stream_start`, `stream_delta`, `stream_end` | The answer as it is written, each `stream_delta` the next piece in `content` |
+| `stream_discard` | What was streamed is taken back |
+| `message`, `image` | A whole message; `image` has attachments, read in the conversation |
+| `user_message` | What the person said, with its `author` |
+| `tool_start`, `tool_end` | A tool, by its name alone in `content` |
+| `compact_start`, `compact_end` | The conversation is being shortened |
+| `permission_prompt` | The turn waits for an answer: `request_id`, `tool_name` |
+| `connect_prompt` | The agent needs a sign-in, made on the computer: `connect_prompt` has `kind`, `agent_id`, `reason` and `resumes` |
+| `error` | The turn failed |
+| `turn_alive` | A turn without a stream of its own still runs, `since` then |
+| `turn_end` | The turn is over; `id` is the answer as kept |
+| `resync` | Some was missed: read the conversation again. A running turn's `turn_snapshot` follows |
+| `session_rollover` | The DM went on in the session in `content`: read the conversation again |
+
+Text is as the conversation shows it on a phone, its secrets hidden, so a
+word is told once it is whole. An agent that runs as one conversation
+streams notes to itself (`speakable` is false) and answers in `message`s.
+
+The hub closes the socket with `1008` once the phone may no longer hear the
+agent, and with `1013` when it is stopping or the phone can't keep up: the
+phone connects again after a moment.
+
 ## REST Endpoints
 
 ### POST /api/chat

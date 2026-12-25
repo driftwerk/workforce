@@ -67,6 +67,7 @@ const ROUTES: &[Route] = &[
     always("PUT", "/api/desk/conversations/{agent}/read"),
     always("GET", "/api/desk/conversations/{agent}/search"),
     always("GET", "/api/desk/conversations/{agent}/threads"),
+    always("GET", "/api/desk/dm/{agent}/listen"),
     always("POST", "/api/desk/dm/{agent}/say"),
     always("POST", "/api/desk/dm/{agent}/stop"),
     always("GET", "/api/desk/events"),

@@ -35,6 +35,8 @@ use workforce_phone_link::{LinkKeys, Secret};
 use workforce_postgres::test_support::with_test_pool;
 use workforce_postgres::PostgresPool;
 
+mod listening;
+
 use super::*;
 use crate::agent_registry::AgentRegistry;
 use crate::approvals::grant;
@@ -52,6 +54,7 @@ use crate::desk_crew::tests::{
 use crate::desk_floor::Choice;
 use crate::desk_phones::reach::Unreached;
 use crate::scope_gate::ScopeGate;
+use crate::serve::AgentService;
 
 /// The hub's holder, asking from their own Desk.
 pub(super) struct Person(pub(super) String);
@@ -123,7 +126,24 @@ async fn hub_on(
     oversight: &str,
     stop: CancellationToken,
 ) -> Hub {
-    let (scout, _llm) = agent(dir, "scout", "Shipped.").await;
+    let person = Identity::new("Sam", IdentityRole::SystemAdmin);
+    let scout = agent(dir, "scout", "Shipped.").await;
+    hub_of(scout, person, None, desk, pool, dir, oversight, stop).await
+}
+
+/// [`hub_on`], its agent `scout` with its model, held by `person`, on the
+/// bus `nats`.
+#[allow(clippy::too_many_arguments)]
+async fn hub_of(
+    (scout, _llm): (Arc<AgentService>, wiremock::MockServer),
+    person: Identity,
+    nats: Option<async_nats::Client>,
+    desk: Desk,
+    pool: PostgresPool,
+    dir: &std::path::Path,
+    oversight: &str,
+    stop: CancellationToken,
+) -> Hub {
     let bosses = (!oversight.is_empty()).then(|| {
         write_config(&scout, oversight);
         Bosses::local(Arc::new(MemoryBossStore::default()))
@@ -141,9 +161,9 @@ async fn hub_on(
     let state = Arc::new(GatewayState {
         identity_store: Some(Arc::new(people)),
         vault: Some(Arc::new(vault)),
+        nats: nats.or(state.nats.clone()),
         ..state
     });
-    let person = Identity::new("Sam", IdentityRole::SystemAdmin);
     state
         .identity_store
         .as_ref()
@@ -951,7 +971,14 @@ async fn a_limited_phones_messages_wait_in_order_and_only_so_many() {
             .unwrap();
         let (turn, mut inbox) = hold_session(&scout, &dm.id).await;
         let says = |id: Uuid, text: String| {
-            crew.phone_said(Arc::clone(&scout), hub.person.clone(), phone, id, text)
+            crew.phone_said(
+                Arc::clone(&scout),
+                hub.person.clone(),
+                phone,
+                id,
+                text,
+                false,
+            )
         };
         let ids: Vec<Uuid> = std::iter::repeat_with(Uuid::new_v4).take(20).collect();
         let mut waiting = Vec::new();
@@ -1295,6 +1322,7 @@ async fn a_message_sent_again_is_not_checked_against_the_agents_scope_again() {
             phone,
             id,
             "Is it out?".into(),
+            false,
         );
         assert!(on_its_way.is_some());
         let body = json!({ "id": id, "text": "Is it out?" });
@@ -1408,6 +1436,7 @@ async fn a_waiting_message_is_refused_once_its_phone_doesnt_reach_the_agent() {
                     phone,
                     Uuid::new_v4(),
                     "Go on.".into(),
+                    false,
                 )
                 .unwrap();
             match meanwhile {
@@ -1481,10 +1510,15 @@ impl axum::serve::Listener for Link {
 
 impl Hub {
     async fn linked(&self, id: Uuid) -> WebSocketStream<DuplexStream> {
+        self.opened(id, "/ws/desk").await
+    }
+
+    /// The socket phone `id` opens at `path`.
+    async fn opened(&self, id: Uuid, path: &str) -> WebSocketStream<DuplexStream> {
         let app = self.phones.router(&self.phones.connect(id).await.unwrap());
         let (ours, theirs) = tokio::io::duplex(64 * 1024);
         tokio::spawn(async move { axum::serve(Link(Some(ours)), app).await });
-        tokio_tungstenite::client_async("ws://phone/ws/desk", theirs)
+        tokio_tungstenite::client_async(format!("ws://phone{path}"), theirs)
             .await
             .unwrap()
             .0
