@@ -235,8 +235,8 @@ async fn compacted(
     };
     let reserved = ReservedContext::default();
     let front = c.child.is_none();
-    read_out(c, &session, &model, percent, front);
     let restarting = outgrown(&session, &model, percent, front);
+    read_out(c, &session, &model, percent, front, &restarting);
     let pass = match (
         session.needs_compaction(&config, reserved),
         restarting.is_empty(),
@@ -291,10 +291,21 @@ pub(crate) fn outgrown(session: &Session, model: &str, percent: u32, front: bool
 
 /// Logs, under [`super::TIMING`], how big the context of `c`, its session
 /// `session` on `model`, is: what the hub replays of it, and each CLI
-/// transcript of it with where it starts afresh.
-fn read_out(c: &Conversation, session: &Session, model: &str, percent: u32, front: bool) {
-    for cli in [CliKind::ClaudeCode, CliKind::Codex] {
-        if let Some(slot) = session.engine_slot(cli.slot_key()) {
+/// transcript of it with where it starts afresh at `percent`, main's when
+/// `front`; of a channel only those `restarting`.
+fn read_out(
+    c: &Conversation,
+    session: &Session,
+    model: &str,
+    percent: u32,
+    front: bool,
+    restarting: &[Uuid],
+) {
+    [CliKind::ClaudeCode, CliKind::Codex]
+        .into_iter()
+        .filter_map(|cli| Some((cli, session.engine_slot(cli.slot_key())?)))
+        .filter(|(_, slot)| front || restarting.contains(&slot.id))
+        .for_each(|(cli, slot)| {
             tracing::info!(
                 target: super::TIMING,
                 conversation = %c.id,
@@ -305,31 +316,27 @@ fn read_out(c: &Conversation, session: &Session, model: &str, percent: u32, fron
                 context_tokens = slot.context_tokens,
                 window = ran_in(&slot, model),
                 restart_at = restart_at(&slot, model, percent, front),
-                restarting = session.restarts_transcript(slot.id),
+                restarting = restarting.contains(&slot.id),
                 replayed_tokens = session.non_system_message_tokens(),
                 "a boss conversation's transcript"
-            );
-        }
-    }
+            )
+        });
 }
-
-/// The least a restart of main's transcript frees: it never starts afresh
-/// on every turn, however much it opens with.
-const FRONT_ROOM: u64 = FRONT_BUDGET as u64 / 3;
 
 /// The context past which transcript `slot` on `model` starts afresh:
 /// `percent` of the window it ran in; for main, `front`, no more than
-/// [`FRONT_BUDGET`] tokens, never within [`FRONT_ROOM`] of what it opened
-/// at, and for the rest never below twice that, so a restart frees enough;
-/// never past resuming.
+/// [`FRONT_BUDGET`] tokens but never below one and a half times what it
+/// opened at, and for the rest never below twice that, so a restart frees a
+/// third of it or more however much it opens with; never past resuming.
 fn restart_at(slot: &EngineSlot, model: &str, percent: u32, front: bool) -> u64 {
     let window = ran_in(slot, model);
     let set = u64::from(window) * u64::from(percent) / 100;
+    let opened = slot.opened_tokens;
     let most = match front {
         true => set
             .min(u64::from(FRONT_BUDGET))
-            .max(slot.opened_tokens.saturating_add(FRONT_ROOM)),
-        false => set.max(slot.opened_tokens.saturating_mul(2)),
+            .max(opened.saturating_add(opened / 2)),
+        false => set.max(opened.saturating_mul(2)),
     };
     most.min(resumable(window))
 }
@@ -1297,10 +1304,13 @@ mod tests {
         assert!(front(80, 61_000, 30_000, 200_000), "and in 200k");
         assert!(!front(80, 59_000, 30_000, 1_000_000));
         assert!(
-            !front(80, 90_000, 75_000, 0),
-            "a restart frees at least a third of the budget"
+            !front(80, 74_000, 50_000, 1_000_000) && front(80, 76_000, 50_000, 1_000_000),
+            "a restart frees at least a third of a large opening"
         );
-        assert!(front(80, 96_000, 75_000, 0));
+        assert!(
+            !front(80, 112_000, 75_000, 0) && front(80, 113_000, 75_000, 0),
+            "in 200k too"
+        );
         assert!(
             front(20, 45_000, 10_000, 0) && !front(80, 45_000, 10_000, 0),
             "a lower share set is kept"

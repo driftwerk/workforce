@@ -4,7 +4,7 @@
 //! whole in that same turn.
 
 use sha2::{Digest, Sha256};
-use workforce_common::session::{EngineSlot, BOSS_KEY};
+use workforce_common::session::{CompactionKind, EngineSlot, Session, BOSS_KEY};
 
 use super::*;
 use crate::agent_turn::tests::{claude_first, hub, Hub as Claude, ALICE};
@@ -35,21 +35,10 @@ async fn conversing_on_claude(
         }));
     claude.ask(ALICE, "Start on the export.").await.unwrap();
     let agent = claude.service.agent_id.as_str().to_string();
-    let sessions = &claude.service.sessions;
-    let dm = sessions.get_or_create("web", ALICE, &agent).unwrap();
+    let dm = boss_main(&claude);
     let slot = dm
         .engine_slot(CliKind::ClaudeCode.slot_key())
         .expect("its first turn's transcript");
-    sessions
-        .merge_metadata(
-            &dm.id,
-            serde_json::Map::from_iter([(
-                BOSS_KEY.to_string(),
-                json!({ "agent": agent, "person": ALICE, "scope": BossKey::MAIN, "runtime": "conversation" }),
-            )]),
-            &[],
-        )
-        .unwrap();
     let c = store
         .ensure(dm.id.parse().unwrap(), &BossKey::main(&agent, ALICE))
         .await
@@ -103,6 +92,24 @@ async fn conversing_on_claude(
         .await
         .unwrap();
     (claude, slot)
+}
+
+/// Alice's web session with the boss, marked its main conversation.
+fn boss_main(claude: &Claude) -> Session {
+    let agent = claude.service.agent_id.as_str();
+    let sessions = &claude.service.sessions;
+    let dm = sessions.get_or_create("web", ALICE, agent).unwrap();
+    sessions
+        .merge_metadata(
+            &dm.id,
+            serde_json::Map::from_iter([(
+                BOSS_KEY.to_string(),
+                json!({ "agent": agent, "person": ALICE, "scope": BossKey::MAIN, "runtime": "conversation" }),
+            )]),
+            &[],
+        )
+        .unwrap();
+    sessions.get(&dm.id).unwrap().expect("its session")
 }
 
 /// Alice's next word to the boss, answered.
@@ -207,12 +214,7 @@ async fn mains_claude_code_transcript_starts_afresh_past_its_front_budget_in_a_m
 
     claude.ask(ALICE, "Start on the export.").await.unwrap();
 
-    let agent = claude.service.agent_id.as_str().to_string();
-    let session = claude
-        .service
-        .sessions
-        .get_or_create("web", ALICE, &agent)
-        .unwrap();
+    let mut session = boss_main(&claude);
     let slot = session
         .engine_slot(CliKind::ClaudeCode.slot_key())
         .expect("its transcript");
@@ -221,13 +223,24 @@ async fn mains_claude_code_transcript_starts_afresh_past_its_front_budget_in_a_m
         (30_000, 64_000, 1_000_000),
         "as its CLI read it"
     );
+    let restarting = crate::boss::hands::outgrown(&session, "sonnet", 80, true);
     assert_eq!(
-        crate::boss::hands::outgrown(&session, "sonnet", 80, true),
+        restarting,
         [slot.id],
         "main starts afresh past its budget, however wide the window"
     );
     assert!(
         crate::boss::hands::outgrown(&session, "sonnet", 80, false).is_empty(),
         "a channel keeps its share of the window"
+    );
+    session.compact_with_summary("Started on the export.", 0, CompactionKind::Summarisation);
+    session.restart_from_summary(None, &restarting);
+    claude.service.sessions.save(&session).unwrap();
+
+    turn(&claude).await;
+
+    assert!(
+        !claude.claude.calls()[1].has("--resume"),
+        "the next turn starts its transcript afresh"
     );
 }
