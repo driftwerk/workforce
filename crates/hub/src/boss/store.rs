@@ -328,6 +328,10 @@ impl NoticeKind {
         }
     }
 
+    /// What a turn takes in however far on it is: the person's words, and
+    /// what a session stands still for until its boss answers.
+    pub const WAITED_ON: [Self; 3] = [Self::Person, Self::Asked, Self::Request];
+
     /// What the sessions a boss runs did: each is in the next roundup.
     pub const ACTIVITY: [Self; 6] = [
         Self::TurnEnd,
@@ -975,7 +979,16 @@ pub trait BossStore: Send + Sync {
     /// became of it since, until it is pruned.
     async fn noticed(&self, conversation: Uuid, dedupe: &str) -> Result<Option<Notice>>;
     /// The oldest `limit` pending notices.
-    async fn pending(&self, conversation: Uuid, limit: usize) -> Result<Vec<Notice>>;
+    async fn pending(&self, conversation: Uuid, limit: usize) -> Result<Vec<Notice>> {
+        self.pending_of(conversation, None, limit).await
+    }
+    /// [`BossStore::pending`], of `kinds` alone when given.
+    async fn pending_of(
+        &self,
+        conversation: Uuid,
+        kinds: Option<&[NoticeKind]>,
+        limit: usize,
+    ) -> Result<Vec<Notice>>;
     /// Marks those of `seqs` still pending as given to `turn`; those it marked.
     async fn give(&self, conversation: Uuid, seqs: &[i64], turn: &str) -> Result<Vec<i64>>;
     /// The phones whose words its running turn was given.

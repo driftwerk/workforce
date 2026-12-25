@@ -227,6 +227,9 @@ pub(crate) struct CliServed {
     pub model: String,
     pub injected: Vec<InjectedUserMessage>,
     pub capped: bool,
+    /// Whether any of its rounds was cut at its cap or its time, though a
+    /// later one ended well.
+    pub cut_short: bool,
     /// The transcript the turn continued, when its session keeps one.
     pub slot: Option<EngineSlot>,
     /// The plan that paid for it.
@@ -246,7 +249,7 @@ impl CliServed {
             model: self.model,
             model_switches: Vec::new(),
             budget_capped: self.capped,
-            hit_round_cap: self.capped,
+            hit_round_cap: self.cut_short,
             injected_user_messages: self.injected,
             gate_notice: None,
             // The turn's guard, as its round's calls armed it.
@@ -265,6 +268,7 @@ struct Tally {
     /// What its CLI said of the transcript: its first round's first call,
     /// its last round's last call and window, and whether any compacted it.
     read: Reading,
+    cut_short: bool,
 }
 
 impl Tally {
@@ -275,6 +279,7 @@ impl Tally {
     fn add(&mut self, result: &ClaudeCodeResult) {
         self.spend(result.usage());
         self.rounds += result.num_turns;
+        self.cut_short |= matches!(result.completion, Completion::TurnCap | Completion::Timeout);
         self.read = self.read.then(Reading::of(result));
     }
 }
@@ -856,6 +861,7 @@ impl AgentTurnRig {
             model: served.ledger_model(&model),
             injected: tally.injected,
             capped: answer.completion == Completion::TurnCap,
+            cut_short: tally.cut_short,
             slot,
             served: served.clone(),
         };

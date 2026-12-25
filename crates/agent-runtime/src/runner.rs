@@ -1498,7 +1498,8 @@ pub struct RunResult {
     pub budget_capped: bool,
     /// Whether the run reached its round cap at all — including the graceful
     /// path where the wind-down warning landed and the agent wrapped up
-    /// cleanly, which ends `end_turn` with `budget_capped` FALSE.
+    /// cleanly, which ends `end_turn` with `budget_capped` FALSE; and, on a
+    /// CLI, whether any of its runs was cut at its cap or its time.
     ///
     /// Both are "the turn stopped because it ran out of rounds, not because
     /// the work was done", and a reader needs the same offer to continue. The

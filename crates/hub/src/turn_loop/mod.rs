@@ -5688,6 +5688,16 @@ pub(crate) async fn stream_admitted(
     let turn_thinking_budget = turn_thinking_budget(service, &session);
     let model_aware_config = service.compaction_config_for(&resolved_model).await;
 
+    let max_rounds = RoundCap::of(
+        step_max_rounds,
+        *service.active_max_rounds.read(),
+        records::Asker::of(user, request.as_ref()),
+        &service.effective_llm,
+    )
+    .logged(service.agent_id.as_str());
+    if let Some(turn) = crate::boss::hands::boss_turn() {
+        turn.capped(max_rounds);
+    }
     let config = RunnerConfig {
         agent_id: service.agent_id.clone(),
         system_prompt: turn_prompt.stable.clone(),
@@ -5698,13 +5708,7 @@ pub(crate) async fn stream_admitted(
                 .read()
                 .unwrap_or(service.effective_llm.max_tokens),
         ),
-        max_rounds: RoundCap::of(
-            step_max_rounds,
-            *service.active_max_rounds.read(),
-            records::Asker::of(user, request.as_ref()),
-            &service.effective_llm,
-        )
-        .logged(service.agent_id.as_str()),
+        max_rounds,
         team_id: None,
         role: None,
         compaction: model_aware_config.clone(),

@@ -871,13 +871,19 @@ impl BossStore for MemoryBossStore {
             .cloned())
     }
 
-    async fn pending(&self, conversation: Uuid, limit: usize) -> Result<Vec<Notice>> {
+    async fn pending_of(
+        &self,
+        conversation: Uuid,
+        kinds: Option<&[NoticeKind]>,
+        limit: usize,
+    ) -> Result<Vec<Notice>> {
         Ok(self
             .rows
             .lock()
             .inbox
             .values()
             .filter(|n| n.notice.conversation == conversation && n.state == NoticeState::Pending)
+            .filter(|n| kinds.is_none_or(|kinds| kinds.contains(&n.notice.kind)))
             .take(limit)
             .cloned()
             .collect())
