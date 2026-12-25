@@ -164,6 +164,35 @@ describe("WfForm", () => {
   });
 });
 
+describe("two copies of one form", () => {
+  it("keep their own labels and radio groups", () => {
+    const spec = validSpec({
+      title: "Lead",
+      fields: [
+        { name: "company", label: "Company", type: "text" },
+        { name: "size", label: "Size", type: "radio", options: [{ value: "s", label: "Small" }, { value: "l", label: "Large" }] },
+      ],
+    });
+    const { container } = render(
+      <RichHostProvider host={{ submitForm: vi.fn().mockResolvedValue(true) }}>
+        <WfForm spec={spec} />
+        <WfForm spec={spec} />
+      </RichHostProvider>,
+    );
+    const forms = [...container.querySelectorAll("form")];
+    expect(forms).toHaveLength(2);
+    const groups = forms.map((form) => {
+      const label = form.querySelector<HTMLLabelElement>("label.wf-form-label")!;
+      expect(label.control).not.toBeNull();
+      expect(label.control).toBe(form.querySelector("input[type=text]"));
+      const names = [...form.querySelectorAll<HTMLInputElement>("input[type=radio]")].map((r) => r.name);
+      expect(new Set(names).size).toBe(1);
+      return names[0];
+    });
+    expect(groups[0]).not.toBe(groups[1]);
+  });
+});
+
 describe("WfForm answered", () => {
   it("shows locked and Submitted when the host says it was answered", () => {
     const spec = validSpec({ title: "Pick", fields: [{ name: "a", type: "text", label: "A" }] });
