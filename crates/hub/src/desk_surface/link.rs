@@ -8,7 +8,10 @@
 //! Server → client: `{"type": "hello", "features": [...]}` once, then
 //! `{"type": "desk_delivered", "agent_id", "channel", "session_id",
 //! "message_id", "kind", "place", "spoken"}` per delivery,
-//! `{"type": "floor_changed"}` / `{"type": "usage_changed"}` per change,
+//! `{"type": "floor_changed"}` / `{"type": "usage_changed"}` per change (the
+//! first also when a boss is added, changed or gone, and to a phone when
+//! whether it may run things changes, as which agents take its messages does
+//! then: it reads `/api/agents` again too),
 //! `{"type": "channels_changed", "agent_id", "channel"}` when a boss's
 //! work channel or thread begins a turn the person didn't start there,
 //! `{"type": "talks_changed"}` when one of their talks between agents
@@ -25,7 +28,7 @@ use futures::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast::error::RecvError;
 use workforce_common::channels::desk::{DeskDelivered, DeskSignal};
-use workforce_desk::phone::{gone, Needs, Phone};
+use workforce_desk::phone::{gone, switched, Needs, Phone};
 
 use crate::broadcast::{BroadcastMessage, DESK_DELIVERED};
 use crate::gateway::{authenticate_ws, desk_features, ws_token, GatewayState};
@@ -274,6 +277,7 @@ async fn send(
 async fn run(socket: WebSocket, state: Arc<GatewayState>, mut listener: Listener, by: By) {
     let (mut sender, mut receiver) = socket.split();
     let mut broadcasts = state.broadcast_tx.subscribe();
+    let mut runs = by.phone().and_then(Phone::runs);
     let hello = LinkFrame::Hello {
         features: desk_features(true),
     };
@@ -285,6 +289,12 @@ async fn run(socket: WebSocket, state: Arc<GatewayState>, mut listener: Listener
             () = gone(by.phone()) => {
                 let _ = sender.send(Message::Close(None)).await;
                 return;
+            }
+            now = switched(by.phone(), runs) => {
+                runs = Some(now);
+                if !send(&mut sender, &LinkFrame::FloorChanged).await {
+                    return;
+                }
             }
             broadcast = broadcasts.recv() => match broadcast {
                 Ok(msg) => {

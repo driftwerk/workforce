@@ -1,8 +1,8 @@
-//! What a boss may do in a turn that holds words from the person's phone.
-//! A phone that may not run things could otherwise have a boss do it: while
-//! one's words are in its turn, a boss starts and runs nothing, and allows
-//! only what that phone could itself. Judged as each call is made, by what
-//! the phone may do then; a phone that may run things holds a boss to
+//! What an agent may do in a turn that holds words from the person's phone.
+//! A phone that may not run things could otherwise have an agent do it:
+//! while one's words are in its turn, an agent starts and runs nothing, and
+//! allows only what that phone could itself. Judged as each call is made, by
+//! what the phone may do then; a phone that may run things holds an agent to
 //! nothing.
 //!
 //! A turn's phones are known by what it was given, for a boss that runs as
@@ -43,7 +43,7 @@ const MAY_NOT_ALLOW: &str = "Not allowed: this turn answers words from the perso
 /// Why a call isn't made while Desk can't read what holds it.
 const CANT_CHECK: &str = "Not done yet: Desk couldn't check just now whether the person's phone, whose words this turn answers, may have this done. Try again in a moment.";
 
-/// What a boss's call does, as far as a phone's words may have it done.
+/// What an agent's call does, as far as a phone's words may have it done.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Doing {
     /// Reads, says, interrupts or turns down.
@@ -56,7 +56,7 @@ enum Doing {
     Runs,
 }
 
-/// What the call of `tool` with `input` does, for a boss of `runtime`.
+/// What the call of `tool` with `input` does, for an agent of `runtime`.
 /// Whatever isn't known to be harmless runs things.
 fn doing(runtime: Runtime, tool: &str, input: &Value) -> Doing {
     let called = tool.replace('.', "_");
@@ -240,7 +240,7 @@ impl CrewHub {
         Running(Arc::clone(&self.boss_turns), session, turn)
     }
 
-    /// Why the boss `agent` may not call `tool` with `input` in the turn in
+    /// Why the agent `agent` may not call `tool` with `input` in the turn in
     /// scope, when that turn holds words from a phone that may not have it
     /// done. None for every other call.
     pub(crate) fn phone_withholds(&self, agent: &str, tool: &str, input: &Value) -> Option<String> {
@@ -261,9 +261,9 @@ impl CrewHub {
         self.phone_lets(agent, |_| Doing::Allows { session, approval })
     }
 
-    /// Whether the phones whose words the turn in scope of the boss `agent`
-    /// holds may have it do what `doing` says, and the request they were
-    /// judged on, if one was.
+    /// Whether the phones whose words the turn in scope of `agent` holds may
+    /// have it do what `doing` says, and the request they were judged on, if
+    /// one was.
     fn phone_lets(
         &self,
         agent: &str,
@@ -273,10 +273,11 @@ impl CrewHub {
             return Ok(None);
         };
         let oversight = self.oversight_of(&service);
-        if !oversight.enabled {
-            return Ok(None);
-        }
-        let doing = doing(oversight.runtime);
+        let runtime = match oversight.enabled {
+            true => oversight.runtime,
+            false => Runtime::Classic,
+        };
+        let doing = doing(runtime);
         if doing == Doing::Harmless {
             return Ok(None);
         }
@@ -293,7 +294,7 @@ impl CrewHub {
         let joined = service.live_turns.follow_ups(&session);
         phones.extend(joined.iter().filter_map(|mark| phone_of(mark)));
         let running = self.boss_turns.lock().get(&session).cloned();
-        match (running, oversight.runtime) {
+        match (running, runtime) {
             (Some(turn), _) => phones.extend(turn.phones()),
             // Not a turn its runner runs here: what it was given says.
             (None, Runtime::Conversation) => {
@@ -352,7 +353,7 @@ impl CrewHub {
 }
 
 fn unread(agent: &str, e: &eyre::Report) -> String {
-    tracing::warn!(%agent, error = %format!("{e:#}"), "whether a boss's turn holds a phone's words couldn't be read");
+    tracing::warn!(%agent, error = %format!("{e:#}"), "whether an agent's turn holds a phone's words couldn't be read");
     CANT_CHECK.into()
 }
 

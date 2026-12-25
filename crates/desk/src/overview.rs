@@ -567,7 +567,7 @@ mod tests {
             },
             "Ship it?",
             Utc::now() - Duration::minutes(5),
-            Place::Dm,
+            Place::DM,
             Answer::Reply,
         )
     }

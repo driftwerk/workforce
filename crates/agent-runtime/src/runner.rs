@@ -1974,17 +1974,17 @@ async fn report(
     conclude(ptx, round, tool_use_id, tool_name, input, exec, decision).await
 }
 
-/// Report a call that needed approval and did not run.
+/// Report a call that needed approval and did not run, as the model is `told`.
 async fn refuse(
     ptx: &tokio::sync::mpsc::Sender<ProgressEvent>,
     round: u32,
     tool_use_id: String,
     tool_name: String,
     input: serde_json::Value,
-    refusal: Refusal,
+    told: String,
     reason: String,
 ) -> ToolOutcome {
-    let exec = ToolExecution::blocked(refusal.tool_result().to_string(), reason);
+    let exec = ToolExecution::blocked(told, reason);
     conclude(
         ptx,
         round,
@@ -6680,6 +6680,7 @@ impl AgentRunner {
                                             crate::tools::computer::refused_as(refusal),
                                             Some(&reason),
                                         );
+                                        let told = refusal.told(&reason, current_desk().as_ref());
                                         join_set.spawn(async move {
                                             refuse(
                                                 &ptx,
@@ -6687,7 +6688,7 @@ impl AgentRunner {
                                                 tool_use_id,
                                                 tool_name,
                                                 input,
-                                                refusal,
+                                                told,
                                                 reason,
                                             )
                                             .await
@@ -6747,7 +6748,7 @@ impl AgentRunner {
                                                         tool_use_id,
                                                         tool_name,
                                                         input,
-                                                        refusal,
+                                                        refusal.tool_result().to_string(),
                                                         reason,
                                                     )
                                                     .await
@@ -17821,7 +17822,7 @@ issue?"#;
             fn refused_as(&self, refusal: Refusal) -> usize {
                 self.failures()
                     .iter()
-                    .filter(|failure| **failure == refusal.tool_result())
+                    .filter(|failure| failure.starts_with(refusal.tool_result()))
                     .count()
             }
         }

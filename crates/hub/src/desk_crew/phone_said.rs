@@ -1,9 +1,10 @@
-//! What the person says from a phone to a boss whose DM runs in turns of
+//! What the person says from a phone to an agent whose DM runs in turns of
 //! its own. A phone that may run things says it into the turn running, as
 //! the person's computer does; one that may not waits for a turn of its own,
-//! which is what holds the boss to what that phone may have done. The
+//! which is what holds the agent to what that phone may have done. The
 //! messages waiting on a DM each get their turn in the order they came, and
-//! one sent again while it waits is the same message.
+//! one sent again while it waits is the same message. Whether the phone
+//! still reaches the agent is looked at again as each turn is about to begin.
 //!
 //! What waits is kept in this process alone: its sender is told it isn't
 //! kept yet, and sends it again until it is.
@@ -16,13 +17,14 @@ use tokio::sync::{watch, Mutex};
 use uuid::Uuid;
 use workforce_common::channels::DESK_CHANNEL;
 use workforce_common::session::SessionStore;
-use workforce_desk::phone::speaking;
+use workforce_desk::phone::{self, speaking};
 
 use super::deliver::{theirs_mark, told_when_asked};
 use super::CrewHub;
+use crate::desk_phones::reach::{Reach, Unreached};
 use crate::hub_core::live_turns::TurnBusy;
 use crate::live_turns::Unfreed;
-use crate::serve::AgentService;
+use crate::serve::{chat_turn, AgentService};
 use crate::shutdown::Settling;
 
 /// The most messages one DM has waiting.
@@ -32,11 +34,13 @@ const WAITING_MAX: usize = 20;
 const EARLIER_SESSIONS: usize = 5;
 
 /// Where a message from a phone is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Said {
     Waiting,
     /// In the DM.
     Kept,
+    /// Its phone no longer reaches the agent.
+    Refused(Unreached),
     /// It couldn't be said.
     Lost,
 }
@@ -97,7 +101,15 @@ fn holds(sessions: &dyn SessionStore, head: &str, mark: &str) -> Result<bool> {
     Ok(false)
 }
 
-/// A message from a phone on its way to a boss.
+/// Whether the DM of `owner` with the agent of `service` holds the message
+/// kept under `mark`.
+fn dm_holds(service: &AgentService, owner: &str, mark: &str) -> Result<bool> {
+    let sessions = service.sessions.as_ref();
+    let dm = sessions.get_or_create(DESK_CHANNEL, owner, service.agent_id.as_str())?;
+    holds(sessions, &dm.id, mark)
+}
+
+/// A message from a phone on its way to an agent.
 struct Message<'a> {
     service: &'a Arc<AgentService>,
     owner: &'a str,
@@ -109,15 +121,36 @@ struct Message<'a> {
 
 impl Message<'_> {
     fn held(&self) -> Result<bool> {
-        let sessions = self.service.sessions.as_ref();
-        let dm =
-            sessions.get_or_create(DESK_CHANNEL, self.owner, self.service.agent_id.as_str())?;
-        holds(sessions, &dm.id, self.mark)
+        dm_holds(self.service, self.owner, self.mark)
     }
 }
 
 impl CrewHub {
-    /// Has the boss of `service` answer `text`, which `owner` sent it from
+    /// Where the message `id` that `owner` sent the agent of `service` from
+    /// `phone` is, as that changes, when it came before: on its way through
+    /// this copy of the hub, or in the DM. None for one that is new here.
+    pub(crate) fn phone_sent(
+        &self,
+        service: &AgentService,
+        owner: &str,
+        phone: Uuid,
+        id: Uuid,
+    ) -> Result<Option<watch::Receiver<Said>>> {
+        let mark = theirs_mark(Some(phone), &id.to_string());
+        let dm = (service.agent_id.as_str().to_string(), owner.to_string());
+        let on_its_way = self
+            .phone_lines
+            .lock()
+            .get(&dm)
+            .and_then(|line| line.said.get(&mark).cloned());
+        if on_its_way.is_some() {
+            return Ok(on_its_way);
+        }
+        let held = dm_holds(service, owner, &mark)?;
+        Ok(held.then(|| watch::channel(Said::Kept).1))
+    }
+
+    /// Has the agent of `service` answer `text`, which `owner` sent it from
     /// `phone` as message `id`: where it is, as that changes. One already on
     /// its way is that one. None when too many wait on its DM.
     pub(crate) fn phone_said(
@@ -161,15 +194,20 @@ impl CrewHub {
                 mark: &mark,
                 text: &text,
             };
-            if let Err(e) = crew.phone_answered(&message, &turn, &at).await {
-                tracing::warn!(agent_id = %service.agent_id, error = %format!("{e:#}"), "a phone's message to a boss wasn't answered");
-            }
-            at.send_if_modified(|at| {
-                let lost = *at == Said::Waiting;
-                if lost {
-                    *at = Said::Lost;
+            let unsaid = match crew.phone_answered(&message, &turn, &at).await {
+                Ok(()) => Said::Lost,
+                Err(e) => {
+                    tracing::warn!(agent_id = %service.agent_id, error = %format!("{e:#}"), "a phone's message to an agent wasn't answered");
+                    let unreached = e.downcast_ref::<Unreached>();
+                    unreached.cloned().map_or(Said::Lost, Said::Refused)
                 }
-                lost
+            };
+            at.send_if_modified(|at| {
+                let waited = *at == Said::Waiting;
+                if waited {
+                    *at = unsaid;
+                }
+                waited
             });
         }));
         Some(seen)
@@ -178,7 +216,7 @@ impl CrewHub {
     /// Has `message` answered: in the turn running when its phone may run
     /// things, else, or when that turn never read it, in one of its own once
     /// it is its `turn` and the DM is free. One the DM holds isn't said
-    /// again, nor any of a phone removed meanwhile.
+    /// again, nor any whose phone no longer reaches the agent.
     async fn phone_answered(
         &self,
         message: &Message<'_>,
@@ -208,15 +246,21 @@ impl CrewHub {
                 if self.phone_steers(message).await? {
                     return Err(TurnBusy.into());
                 }
+                // A turn on another copy may have taken it in, saved it and
+                // ended since.
+                if message.held()? {
+                    at.send_replace(Said::Kept);
+                    return Ok(());
+                }
                 let (asked, heard) = tokio::sync::oneshot::channel();
                 let turn = told_when_asked(
                     asked,
-                    self.run_dm_turn_as(
+                    chat_turn(self.run_dm_turn_as(
                         message.service,
                         message.owner,
                         message.text,
                         message.id.to_string(),
-                    ),
+                    )),
                 );
                 let told = async {
                     if heard.await.is_ok() {
@@ -230,14 +274,15 @@ impl CrewHub {
     }
 
     /// Offers `message` to the turn running in its DM, when its phone may
-    /// run things: whether that turn has it. An error when the phone may do
-    /// nothing now.
+    /// run things: whether that turn has it. An error, [`Unreached`], when
+    /// the agent doesn't take the phone's messages now.
     async fn phone_steers(&self, message: &Message<'_>) -> Result<bool> {
-        let runs = self
-            .phone_runs(message.phone)
+        let holds = crate::desk_phones::holds(&self.state);
+        let allowed = phone::allowed(&self.desk, message.phone, &holds)
             .await
-            .map_err(|why| eyre::eyre!("{}", why.said()))?;
-        Ok(runs
+            .map_err(Unreached::Refused)?;
+        Reach::new(&self.state, self, &allowed).talks_with(message.service.agent_id.as_str())?;
+        Ok(allowed.may_run
             && self
                 .offered(message.service, message.owner, message.mark, message.text)
                 .await)

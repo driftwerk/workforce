@@ -898,7 +898,7 @@ pub fn equip(service: &crate::serve::AgentService) {
     }
 }
 
-/// Has every call of a boss's of `state`'s hub held to the phones whose
+/// Has every call of an agent's of `state`'s hub held to the phones whose
 /// words its turn answers ([`crate::desk_crew::phone_words`]).
 pub(crate) fn hold_to_phones(state: &Arc<GatewayState>) {
     let state = Arc::downgrade(state);

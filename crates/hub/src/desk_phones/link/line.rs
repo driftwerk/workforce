@@ -379,6 +379,7 @@ fn refused(why: PhoneRefused) -> Reason {
         PhoneRefused::Unavailable => Reason::Unavailable,
         PhoneRefused::NotAllowed
         | PhoneRefused::MayNotRun
+        | PhoneRefused::BossesOnly
         | PhoneRefused::NeedsFaceId
         | PhoneRefused::NotShown
         | PhoneRefused::AskedAnew => Reason::Refused,

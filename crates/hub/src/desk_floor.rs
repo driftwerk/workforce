@@ -71,7 +71,10 @@ impl Origin<'_> {
 /// knows only by its slug has no id to open, and its answers go to the DM.
 pub(crate) fn place_in_desk(place: &DeskPlace) -> Place {
     match place {
-        DeskPlace::Dm { .. } | DeskPlace::LegacyRoom { .. } => Place::Dm,
+        DeskPlace::Dm { thread } => Place::Dm {
+            thread: thread.clone(),
+        },
+        DeskPlace::LegacyRoom { .. } => Place::DM,
         DeskPlace::Room { room, thread, .. } => Place::Room {
             room: *room,
             thread: *thread,
@@ -86,7 +89,7 @@ pub(crate) fn place_of(o: &Origin<'_>) -> Place {
         return place_in_desk(place);
     }
     if o.channel == DESK_CHANNEL {
-        return Place::Dm;
+        return Place::DM;
     }
     if is_platform(o.channel, "slack") {
         let mut key = o.channel.split(':').skip(1);
@@ -393,7 +396,7 @@ fn routed_need(
                 .and_then(|session| session.desk_origin())
                 .map(|target| place_in_desk(&target.place))
         })
-        .unwrap_or(Place::Dm);
+        .unwrap_or(Place::DM);
     let chat = row
         .card
         .as_ref()
@@ -552,7 +555,7 @@ pub(crate) fn config_need(
         },
         ask,
         since,
-        Place::Dm,
+        Place::DM,
         Answer::Decide {
             at: DecideRef::Config {
                 agent_id: agent_id.to_string(),
@@ -1788,7 +1791,7 @@ mod tests {
 
     #[test]
     fn a_turn_is_found_where_it_came_in() {
-        assert_eq!(place_of(&origin("desk", "u1", "hi")), Place::Dm);
+        assert_eq!(place_of(&origin("desk", "u1", "hi")), Place::DM);
         let slack = Origin {
             channel_id: Some("C1"),
             thread_id: Some("1700.1"),
@@ -1857,6 +1860,13 @@ mod tests {
                 thread: Some(thread)
             }
         );
+        for thread in [None, Some("m1".to_string())] {
+            let place = DeskPlace::Dm {
+                thread: thread.clone(),
+            };
+            let dm = asked_from(place, DeskSpeaker::Person, "desk");
+            assert_eq!(at(&dm, "desk"), Place::Dm { thread });
+        }
         let call = asked_from(DeskPlace::Call, DeskSpeaker::Person, "desk:tuple");
         assert_eq!(at(&call, "desk:tuple"), Place::Call);
         let legacy = asked_from(
@@ -1868,7 +1878,7 @@ mod tests {
         );
         assert_eq!(
             at(&legacy, "desk:release"),
-            Place::Dm,
+            Place::DM,
             "a room known only by its slug is answered in the DM"
         );
         let job = DeskPlace::Room {
@@ -1964,7 +1974,7 @@ mod tests {
             owner: Some("u1".into()),
             subject,
             name: "Scout".into(),
-            place: Place::Dm,
+            place: Place::DM,
             task: None,
             doing: None,
             started_at: Utc::now(),

@@ -1154,10 +1154,34 @@ pub struct DeskScope {
     /// "Always allow" the person kept for their own turns, and none is
     /// offered.
     pub relayed: bool,
+    /// Whom the turn was relayed by, when that bears on what it may do.
+    pub relayed_by: Option<Relayer>,
+}
+
+/// Whom a relayed Desk turn came through.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Relayer {
     /// The boss whose message the turn relays: while that boss acts fully,
     /// judged call by call, the agent remembers and hands work on in it as
     /// the boss would in its own.
-    pub relayed_by: Option<String>,
+    Boss(String),
+    /// The person's own phone, which can't answer what the turn asks.
+    Phone,
+}
+
+impl DeskScope {
+    /// The boss whose message the turn relays, if one's.
+    pub fn relaying_boss(&self) -> Option<&str> {
+        match &self.relayed_by {
+            Some(Relayer::Boss(boss)) => Some(boss),
+            Some(Relayer::Phone) | None => None,
+        }
+    }
+
+    /// Whether the turn is on what the person said from their phone.
+    pub fn from_phone(&self) -> bool {
+        self.relayed_by == Some(Relayer::Phone)
+    }
 }
 
 /// What the hub link tells a Desk when a message lands in one of its

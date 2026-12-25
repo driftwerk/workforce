@@ -6,7 +6,7 @@
 // submission gets a read-only form. Large/dynamic option sets resolve through a
 // typeahead over the host's staged-table pages.
 
-import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from "react";
 
 import {
   buildSummary,
@@ -182,11 +182,13 @@ function CheckGroup({
 }
 
 function RadioGroup({
+  id,
   field,
   value,
   disabled,
   onChange,
 }: {
+  id: string;
   field: FormField;
   value: string;
   disabled: boolean;
@@ -198,7 +200,7 @@ function RadioGroup({
         <label key={o.value} className="wf-form-check">
           <input
             type="radio"
-            name={field.name}
+            name={id}
             disabled={disabled}
             checked={value === o.value}
             onChange={() => onChange(o.value)}
@@ -356,7 +358,13 @@ function Control({
       );
     case "radio":
       return (
-        <RadioGroup field={field} value={value as string} disabled={disabled} onChange={onChange} />
+        <RadioGroup
+          id={id}
+          field={field}
+          value={value as string}
+          disabled={disabled}
+          onChange={onChange}
+        />
       );
     case "hidden":
       return null;
@@ -364,6 +372,7 @@ function Control({
 }
 
 function FieldRow({
+  id,
   field,
   value,
   showErrors,
@@ -371,6 +380,7 @@ function FieldRow({
   onChange,
   onPick,
 }: {
+  id: string;
   field: FormField;
   value: FieldState;
   showErrors: boolean;
@@ -380,7 +390,6 @@ function FieldRow({
 }) {
   const error = (showErrors ? fieldError(field, value) : null) ?? field.error ?? null;
   const invalid = !!error;
-  const id = "wf-field-" + field.name;
   // Radio/checkbox groups label a group (not one input); a single checkbox carries
   // its own inline label, so no separate field label is drawn above it.
   const isGroup = field.type === "radio" || (field.type === "checkbox" && !!field.options);
@@ -425,6 +434,8 @@ function FieldRow({
 
 export default function WfForm({ spec }: { spec: FormSpec }): ReactNode {
   const { latest, forms, answered } = useHost();
+  // The same form can be on the page more than once.
+  const formId = useId();
   const [state, setState] = useState<Record<string, FieldState>>(() => initialFormState(spec));
   // Labels resolved by an options_ref typeahead, so the summary reads the chosen
   // row's label rather than its raw id.
@@ -464,6 +475,7 @@ export default function WfForm({ spec }: { spec: FormSpec }): ReactNode {
         field.type === "hidden" ? null : (
           <FieldRow
             key={field.name}
+            id={`${formId}-${field.name}`}
             field={field}
             value={state[field.name]}
             showErrors={showErrors}

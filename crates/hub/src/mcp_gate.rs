@@ -1001,17 +1001,12 @@ impl GatedExecutor {
         let options =
             workforce_agent::tools::dispatch::options_for_tool(tools, name, input, options);
         let reason = asked.reason;
-        // With nobody to ask, the model is told why the call needed a
-        // person, so it can say so: its guard's reason when that held it.
         let refused = |refusal: Refusal, reason: String| {
-            let told = match refusal {
-                Refusal::Unattended => {
-                    tell_guard_refused(&site.gates, tools, name, input);
-                    format!("{} Why: {reason}", refusal.tool_result())
-                }
-                _ => refusal.tool_result().to_string(),
-            };
-            Held::refused(told, reason)
+            if refusal == Refusal::Unattended {
+                tell_guard_refused(&site.gates, tools, name, input);
+            }
+            let desk = workforce_agent::runner::current_desk();
+            Held::refused(refusal.told(&reason, desk.as_ref()), reason)
         };
         let Some(ledger) = &turn.approvals else {
             return refused(Refusal::Unattended, reason);

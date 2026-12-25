@@ -602,7 +602,7 @@ impl Desk {
                             name: view.name.clone(),
                             engine: None,
                         },
-                        Place::Dm,
+                        Place::DM,
                     ),
                     BreakerOf::Pool(_) | BreakerOf::Plan(_) => (
                         Who {

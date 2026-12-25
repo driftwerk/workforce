@@ -11,6 +11,7 @@ use axum::http::{HeaderMap, Request, StatusCode};
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
+use workforce_common::channels::desk::Relayer;
 use workforce_common::channels::DESK_CHANNEL;
 use workforce_common::oversight::Cadence;
 use workforce_common::settings::{AgentConfig, AgentWorkspaceConfig};
@@ -1989,7 +1990,11 @@ impl workforce_agent::tools::Tool for Where {
                 d.target.place,
                 d.owner,
                 if d.relayed { ", relayed" } else { "" },
-                d.relayed_by.map(|b| format!(" by {b}")).unwrap_or_default()
+                match d.relayed_by {
+                    Some(Relayer::Boss(boss)) => format!(" by {boss}"),
+                    Some(Relayer::Phone) => " from a phone".to_string(),
+                    None => String::new(),
+                }
             )
         });
         let platform =
@@ -3065,7 +3070,7 @@ mod floor {
                         (
                             NeedKind::Question,
                             "Deploy it to staging?",
-                            &Place::Dm,
+                            &Place::DM,
                             "scout"
                         )
                     );

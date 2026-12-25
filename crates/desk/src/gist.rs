@@ -52,7 +52,7 @@ pub const ELSEWHERE_PURPOSE: &str = "Working on requests from other places.";
 /// a Desk turn. Said in plain words, never with that conversation's content.
 pub fn elsewhere(place: &Place) -> Option<&'static str> {
     match place {
-        Place::Dm | Place::Room { .. } => None,
+        Place::Dm { .. } | Place::Room { .. } => None,
         Place::Slack { .. } => Some("Slack"),
         Place::Call => Some("a call"),
         Place::Session | Place::Elsewhere => Some("another place"),
