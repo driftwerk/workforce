@@ -82,17 +82,20 @@ pub(crate) async fn conduct<Fut>(
 where
     Fut: Future<Output = ()> + Send + 'static,
 {
-    conduct_handing_over(turn, svc, progress, forward, quick, Handover::default).await
+    let quickly =
+        quick.map(|to| crate::quick_reply::watch(to, progress.session_id.clone(), turn.untaken()));
+    conduct_handing_over(turn, svc, progress, forward, quickly, Handover::default).await
 }
 
-/// [`conduct`], a stopped turn handed over to the next as `handover` says
-/// once it has stopped.
+/// [`conduct`], its quick replies watched by `quickly` until its run ends,
+/// a stopped turn handed over to the next as `handover` says once it has
+/// stopped.
 pub(crate) async fn conduct_handing_over<Fut>(
     turn: &mut LiveTurn,
     svc: &AgentService,
     progress: MessageProgress,
     forward: impl FnOnce(mpsc::Receiver<ProgressEvent>) -> Fut,
-    quick: Option<QuickTo>,
+    quickly: Option<tokio_util::task::AbortOnDropHandle<()>>,
     handover: impl FnOnce() -> Handover,
 ) -> Conducted
 where
@@ -112,7 +115,6 @@ where
     let (relay_tx, relay_rx) = mpsc::channel(RELAY_BUFFER);
     let relay = tokio::spawn(relay(progress_rx, relay_tx, turn.watch()));
     let forwarder = tokio::spawn(forward(relay_rx));
-    let quickly = quick.map(|to| crate::quick_reply::watch(to, session_id.clone(), turn.untaken()));
     let ending = turn.drive(handle).await;
     drop(quickly);
     if matches!(ending, Ending::Stopped) {

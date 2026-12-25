@@ -902,8 +902,8 @@ async fn attempt(
             }
         }),
         held: Arc::new({
-            let (turn, person) = (Arc::clone(turn), c.key.person.clone());
-            move || turn.waiting_words(&person)
+            let (turn, person, untaken) = (Arc::clone(turn), c.key.person.clone(), live.untaken());
+            move || turn.waiting_words(&person, &untaken.waiting(), Utc::now())
         }),
         after: Arc::new({
             let (c, turn) = (c.clone(), Arc::clone(turn));
@@ -917,9 +917,15 @@ async fn attempt(
         ),
         delivered: Arc::new({
             let turn = Arc::clone(turn);
-            move |at| turn.worded(at)
+            move |at| turn.replied_quickly(at)
         }),
     };
+    if turn.heard_again() {
+        let replied = service.sessions.get(sid).ok().flatten();
+        if let Some(at) = replied.as_ref().and_then(crate::quick_reply::last_replied) {
+            turn.replied_quickly(at);
+        }
+    }
     let quickly = crate::quick_reply::watch(quick, sid.to_string(), live.untaken());
     let person = c.key.person.as_str();
     let setting_up = Box::pin(workforce_agent::runner::with_desk(
@@ -954,12 +960,14 @@ async fn attempt(
     let progress = match setting_up.await {
         Ok(progress) => progress,
         Err(e) => {
-            let end = workforce_common::channels::desk::TurnEnd {
-                turn_ref: None,
-                reply_id: None,
-                command: false,
-            };
-            shown.say(sid, ChatProgress::TurnEnd(end)).await;
+            if !crate::session_turn_claim::held(&e) {
+                let end = workforce_common::channels::desk::TurnEnd {
+                    turn_ref: None,
+                    reply_id: None,
+                    command: false,
+                };
+                shown.say(sid, ChatProgress::TurnEnd(end)).await;
+            }
             return Err(e);
         }
     };
@@ -976,11 +984,10 @@ async fn attempt(
         service,
         progress,
         forward,
-        None,
+        Some(quickly),
         || turn.handover(),
     )
     .await;
-    drop(quickly);
     drop(watching);
     alive.abort();
     let _ = alive.await;
