@@ -579,6 +579,49 @@ async fn a_thread_never_tells_or_wakes_main() {
 }
 
 #[tokio::test]
+async fn a_channel_wakes_main_only_for_what_needs_it() {
+    let bosses = Bosses::local(Arc::new(MemoryBossStore::default()));
+    let sessions = InMemorySessionStore::new();
+    let main = main_of(&bosses, &sessions).await;
+    let store = bosses.store.as_ref();
+    let now = Utc::now();
+    let goal = store
+        .add_item(&WorkItem {
+            title: "Billing export".into(),
+            holder: Holder::Session(Uuid::new_v4()),
+            ..work::blank(Uuid::new_v4(), main.id, now, now)
+        })
+        .await
+        .unwrap();
+    let channel = open(&bosses, &sessions, &main, &goal).await.unwrap();
+    let mut kicks = bosses.bus.kicks().await.unwrap();
+    let woken =
+        |kicks: &mut _| futures::FutureExt::now_or_never(futures::StreamExt::next(kicks)).is_some();
+
+    for (n, event) in [Event::Told, Event::Closed].into_iter().enumerate() {
+        tell_main(
+            &bosses,
+            &channel,
+            event,
+            &n.to_string(),
+            "The export shipped.",
+        )
+        .await
+        .unwrap();
+        assert!(!woken(&mut kicks), "{event:?} rides along");
+    }
+    tell_main(&bosses, &channel, Event::Needs, "q", "Which region?")
+        .await
+        .unwrap();
+    assert!(woken(&mut kicks), "a question for the person wakes main");
+    assert_eq!(
+        store.pending(main.id, 10).await.unwrap().len(),
+        4,
+        "its opening, both lines and its question wait in main"
+    );
+}
+
+#[tokio::test]
 async fn a_closed_channel_hands_its_work_back_and_its_notices_go_to_main() {
     let bosses = Bosses::local(Arc::new(MemoryBossStore::default()));
     let sessions = InMemorySessionStore::new();

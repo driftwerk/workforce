@@ -498,21 +498,30 @@ impl Runner {
         }
     }
 
-    /// When a fresh round of `c` is owed on `pending`, oldest first: at once,
-    /// unless every one of them only settles and a round would not be full,
-    /// when the oldest has waited [`Hands::settle`], as the store's clock
-    /// reads, so a burst of them is one round on any replica; and not before
-    /// the cards on their way of the turns it tells of have come, or waited
-    /// long enough ([`super::digest::awaiting`]).
+    /// When a fresh round of `c` is owed on `pending`, oldest first: never
+    /// while all of it only rides along ([`super::notices::wakes`]), but at
+    /// once when that fills a round, as what wakes it may wait behind; at once,
+    /// unless every one that wakes it only settles and a round would not be
+    /// full, when the oldest of those has waited [`Hands::settle`], as the
+    /// store's clock reads, so a burst of them is one round on any replica;
+    /// and not before the cards on their way of the turns it tells of have
+    /// come, or waited long enough ([`super::digest::awaiting`]).
     async fn due(&self, c: &Conversation, pending: &[Notice]) -> Result<Owed> {
-        let Some(oldest) = pending.first() else {
-            return Ok(Owed::Nothing);
+        let waking: Vec<&Notice> = pending
+            .iter()
+            .filter(|n| super::notices::wakes(&n.notice))
+            .collect();
+        let Some(oldest) = waking.first() else {
+            return Ok(match pending.len() < ROUND_NOTICES {
+                true => Owed::Nothing,
+                false => Owed::Now,
+            });
         };
         let store = self.bosses.store.as_ref();
         let settle = self.hands.settle(c);
         let settles = !settle.is_zero()
             && pending.len() < ROUND_NOTICES
-            && pending.iter().all(|n| super::notices::settles(&n.notice));
+            && waking.iter().all(|n| super::notices::settles(&n.notice));
         let settled = match settles {
             false => None,
             true => {
@@ -1102,6 +1111,7 @@ fn timed(
         conversation = %c.id,
         main = c.child.is_none(),
         notices = batch.len(),
+        kinds = %kinds(batch),
         person = person.count(),
         waited_ms = since(heard, Some(begun)),
         built_ms = since(Some(building), Some(begun)),
@@ -1112,6 +1122,27 @@ fn timed(
         ended = how,
         "a boss turn ended"
     );
+}
+
+/// How many of `batch` are of each kind, a channel's by the event it tells
+/// of, as `channel.needs=2,person=1`.
+fn kinds(batch: &[Notice]) -> String {
+    batch
+        .iter()
+        .map(|n| match super::channels::event_of(&n.notice.dedupe) {
+            Some(event) if n.notice.kind == NoticeKind::Channel => {
+                format!("{}.{}", n.notice.kind.as_str(), event.as_str())
+            }
+            _ => n.notice.kind.as_str().to_string(),
+        })
+        .fold(BTreeMap::<String, usize>::new(), |mut counts, kind| {
+            *counts.entry(kind).or_default() += 1;
+            counts
+        })
+        .into_iter()
+        .map(|(kind, n)| format!("{kind}={n}"))
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 /// What is owed again to a round of `c` when its context

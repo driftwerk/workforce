@@ -239,6 +239,14 @@ fn only_what_needs_the_person_or_changes_the_plan_reaches_main() {
             },
             Some(Event::Followed),
         ),
+        (
+            at(Outcome::Finished, false, false),
+            Heed {
+                done: true,
+                followed: true,
+            },
+            Some(Event::Followed),
+        ),
     ];
     for (n, (d, heed, want)) in cases.into_iter().enumerate() {
         assert_eq!(escalation(&d, heed), want, "case {n}");

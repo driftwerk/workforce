@@ -521,13 +521,38 @@ impl Event {
             | Self::Followed => Weight::Important,
         }
     }
+
+    /// Whether main is woken for it: not for what needs nothing of main
+    /// ([`RIDING`]), which waits for main's next round.
+    pub(crate) fn wakes(self) -> bool {
+        !RIDING.contains(&self)
+    }
+
+    /// Whether it waits main's settling time for others like it, so a
+    /// burst of them is one round of main's.
+    pub(crate) fn settles(self) -> bool {
+        matches!(
+            self,
+            Self::Failing | Self::Says | Self::Blocked | Self::Followed
+        )
+    }
 }
 
-/// What the dedupe of a pending `channel` notice no sweep wakes main for is
-/// like, in SQL's `LIKE`: a channel's opening, which is routine and waits
-/// for main's next turn.
-pub(crate) fn unwoken() -> String {
-    format!("channel:%:{}:%", Event::Opened.as_str())
+/// What a channel tells main that needs nothing of main, and rides along
+/// with its next round: an opening, what the person was told already, and
+/// work closed, which the board shows.
+const RIDING: [Event; 3] = [Event::Opened, Event::Told, Event::Closed];
+
+/// The events, as a `channel` notice's dedupe names them, that no sweep
+/// wakes main for ([`Event::wakes`]).
+pub(crate) fn unwoken() -> Vec<&'static str> {
+    RIDING.iter().map(|e| e.as_str()).collect()
+}
+
+/// Whether a `channel` notice known by `dedupe` wakes main: as the event it
+/// tells of does; it does when it tells of none.
+pub(crate) fn wakes(dedupe: &str) -> bool {
+    event_of(dedupe).is_none_or(Event::wakes)
 }
 
 /// The event a `channel` notice known by `dedupe` tells of, if one.
@@ -580,7 +605,7 @@ pub(crate) async fn tell_main_as(
         at: store.now().await?,
         digest: None,
     };
-    if store.record(&notice).await?.is_some() && event.weight() == Weight::Important {
+    if store.record(&notice).await?.is_some() && event.wakes() {
         bosses.bus.kick(notice.conversation).await;
     }
     Ok(())
