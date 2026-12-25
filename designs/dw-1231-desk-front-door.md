@@ -92,14 +92,15 @@ The live evidence is metadata only, from `~/Library/Application Support/Desk/log
 |---|---|---|
 | Desk's instructions make every turn do all the work itself. "Then act on each notice now, yourself, to the end of the work" (rule 1). "Before you tell the person something is done, check it with your tools" (rule 4). Nothing says to hand long work off and end the turn. | B/prompt.rs `LOOP` | yes |
 | Main runs one turn at a time, and everything is in it: his words, escalations, roundups and its own checks. Children (channels, Watch, threads) run beside it in up to 3 slots, but main never hands its own work to them. | B/runner.rs `claimed`: `slots = 0` for main, `CHANNELS_PARALLEL` for children | yes |
-| The Claude Code round has no background mechanism. It runs with `--tools ToolSearch` alone, so the CLI's Agent tool, `run_in_background` and its task notifications don't exist. Every tool is a hub MCP call that holds the turn until it returns. The process is also ended when its turn ends, so CLI-side background work could not outlive it. | H/agent_turn/round.rs `config` (`Contained { tools: [TOOL_SEARCH] }`); H/claude_code.rs `--tools`; log: "claude's run is over but it did not exit — killing its process" ×10 | yes |
+| The Claude Code round has no background mechanism. It runs with `--tools ToolSearch` alone, so the CLI's Agent tool, `run_in_background` and its task notifications don't exist. Every tool is a hub MCP call that holds the turn until it returns. The process is also ended when its turn ends: once the stdin keeper says the run is over and its grace has passed, the hub kills the whole process group. So CLI-side background work could not outlive the turn. | H/agent_turn/round.rs `config` (`Contained { tools: [TOOL_SEARCH] }`); H/claude_code.rs `--tools`; H/claude_code.rs `await_exit` → `kill_and_reap(Ended::AfterResult)` (~2603–2630); log: "claude's run is over but it did not exit — killing its process group" ×10 | yes |
 | The hub's `subagent` tool can't report back to a boss. Its result is injected only into a runner still live in the same process (`active_runners`). A boss turn is not one of them, and once the turn ends there is nowhere to deliver it. `NoticeKind` has no kind for a helper's result. | H/serve/compose.rs `JobSessionInjector`; B/store.rs `NoticeKind` | yes |
 | Prefer sessions refuses capable helpers. It lets commands run, but `Doing::Helper` is refused for every style but Do it myself, so only the read-only cheap "worker" profile is allowed. | H/sessions_only.rs `refusal_for` (`PreferSessions => doing != Doing::Command`) | yes |
 | New words mid-turn are **not** dropped and don't cut the turn. They join it as a follow-up at its next step (stdin, proven by the H2 spike). A long call, though, holds them until it returns. | B/runner.rs `follow_up`; B/liveness.rs header (DW-1098); ../designs/boss-h2-stdin-spike.md | yes, by design |
 | The early reply was a light model guessing at the answer from the last 16K characters. At 15 s by default and 3 s in main, it answered rather than acknowledged, which is why he found it "utterly useless". | H/quick_reply.rs `SYSTEM` | fixed on the DW-1230 branch, not merged |
 | On .293, three signals are missing: "typing" said only after the turn's setup; no quick reply at all when Desk was idle; no turn timings in the log. | hub 5b75feb8 has neither DW-1205 PR 1 nor PR 2; hub.log has no `boss::timing` or `quick_reply` lines | fixed on main, not installed |
 | One reply can answer for several requests. `crew.tell_person done: true` closes every ask given in that turn. The quick-reply watch counts any tell as answering every held word. So answering A can close B, or silence B's acknowledgement. | B/prompt.rs rule 2; H/quick_reply.rs `waiting_words` | yes |
-| A turn that hears nothing for 3 minutes is cut. Main was cut as stalled twice on 25 Dec (01:32, 08:12), and as "went silent" 13 times on 23–24 Dec. | B/liveness.rs `STALL`; B/hands.rs `watch` | yes, as a safety net |
+| A turn that hears nothing for 3 minutes, with no tool running, is cut as stalled. Main was cut so twice on 25 Dec (01:32, 08:12). | B/liveness.rs `STALL`; B/hands.rs `watch` | yes, a safety net, and rare |
+| The 13 "went silent and was cut" lines of 23–24 Dec were from the older rule that cut a turn for the person's waiting words. That rule was removed by "typing to a working agent never stops it" (DW-1098, `c4a0dfaed`), which .293 carries. They aren't today's behaviour. | `git merge-base --is-ancestor c4a0dfaed 5b75feb8`; main's B/hands.rs has no such line | no |
 
 **About the tool counts in the ticket.** Between 09:20 and 09:46 on 25 Dec, Desk made 264 `crew.*` calls, 70 `exec.*` and 54 `github.*`. The policy log lines have no session id, so these counts cover main **together with** its channels, Watch and threads, not main alone. Over the whole log, `crew.work` (5,334), `crew.read` (2,791), `crew.channel` (2,040) and `crew.send` (1,729) far outnumber lookups. So keeping turns short is not only about moving lookups away: main's own bookkeeping must leave its turn too (§2.5).
 
@@ -199,11 +200,19 @@ Its tool calls are the same MCP calls main makes, so everything the hub enforces
 
 ### 2.2 What a helper is
 
-- **Identity.** A helper is a `Child` whose `item` is a work item of kind `ask`. The person's every message is already an ask on main's work list, by its handle (B/work.rs). So a helper needs no new table and no migration.
+- **Identity.** A helper is a `Child` whose `item` is a work item of kind `ask`. The person's every message is already an ask on main's work list, by its handle (B/work.rs). So a helper needs no new table and no column.
+  - It is the thread child on its anchor, found or made by `child_on`. Its id is the thread session's, as every child's is.
+  - The existing unique index `conversations_child_item (parent, item)` makes one helper per ask across replicas.
+  - When a thread already exists on that row (the person or Desk talked there), `start` adopts it. `BossStore::set_child_item(child, ask)` runs `UPDATE … SET item = $2 WHERE id = $1 AND item IS NULL`, so the thread's history is the helper's and nothing is made twice.
   - `Child::helps()` is `item` of kind `ask`.
   - `BossStore::children` already joins the item, and gains its `kind` in the same query.
   - Today, `spread` can open a channel for an ask a session holds. Under this change, a child for an ask is always a helper, and `spread` opens channels only for `goal` and `task` items.
 - **Its anchor** is the DM row of the person's words it answers: `person::row_id(main, words.id)`, read from the ask's `source`. Its Desk view is therefore the thread under his own message, which Desk already draws (§6.3).
+  - Words said in a thread, or in Slack, have no row of their own in main's DM. Their helper hangs on the row of main's acknowledgement on that ask, which rule 1 makes main send first. If none is there, `start` is refused with "tell the person you're on it first".
+- **Where helpers exist.** In every family's main conversation. Helpers are threads, and "threads of the DM are children whatever the channels setting says" (B/channels.rs `FEATURE`), so the channels setting doesn't gate them.
+- **How Desk lists them.** The channel listing (B/channels.rs `listed`) sends a helper with `item: null` and a new `helps: ‹ask›`.
+  - Every Desk's `isChannel` (A src/rooms/workList.ts:36) therefore keeps it out of the Work column, and an older Desk draws it as the ordinary thread it is.
+  - A newer Desk draws the helper chip (§6.3).
 - **Its brief** (`begun`), all through the existing renderers:
   - the ask's words verbatim, fenced as the person's (`quoted_own`);
   - `said(…, SeedScope::Main)`: main's recent conversation;
@@ -240,7 +249,7 @@ One tool with four calls, in the shape of the CLI's Agent tool:
 | `stop` | `helper`, `why` | The helper is paused and closed. Its ask goes back to main, open. `{stopped: true}` |
 | `list` | none | Every open helper: title, ask, state, since, last line |
 
-- `start` is idempotent per ask. The child's id is `Uuid::new_v5(&main, "helper:{ask}")` through `ensured`, so a second start, or a race between replicas, finds the same helper.
+- `start` is idempotent per ask. A second start, or a race between replicas, finds the same helper through `child_on` and the `(parent, item)` index.
 - Starting hands the ask to it (`store.hand(ask, helper)`), so the board shows the ask as being worked by it.
 - It is refused when main has `MAX_OPEN` children (`FULL`), or when the ask is already done.
 - It routes through `desk_crew/conversing/route.rs` like `crew.channel`, with `own_fields`, and is advertised to main only. A helper never starts helpers: the tool is absent from its round's tool list.
@@ -272,12 +281,13 @@ One tool with four calls, in the shape of the CLI's Agent tool:
    - gives every request its own helper, and steers a running one with `crew.helper tell` when the person adds to it.
 
    "Before you tell the person something is done, check it with your tools" stays, and moves to the helper's paragraph: the helper checks before it answers.
-2. **A long tool can't run in main.** The MCP gate (H/mcp_gate.rs, where the boss's toolset is served) refuses at once, in main only, any call to a tool marked `Long`. The refusal says: "This runs long: give it to a helper with crew.helper start, so you stay free for the person. Quick checks you may do yourself."
-   - `Long` is a pure classifier, `front::long(tool, input) -> bool`, in a new B/front.rs. It covers `exec.*`, `code.*` and `coding.*` working calls, `investigate`, `research_report`, `subagent`, `web.research`, and `github.*` listing or search calls past one page.
-   - Everything else stays main's to call: reads, `crew.*`, a single `github.*`, `linear.*` or `memory.*` lookup.
-   - Helpers and channels are never refused by it.
+2. **Main does quick work itself, and long work can't hold it.** The MCP gate (H/mcp_gate.rs, where the boss's toolset is served) weighs each call of main by a pure classifier, `front::weigh(tool, input) -> Weight`, in a new B/front.rs. Helpers and channels are never weighed.
+   - **`Quick`** runs as today: reads, `crew.*`, single `github.*`, `linear.*` or `memory.*` lookups, and the like.
+   - **`Capped`** runs under `FRONT_CALL = 20 s`. This covers `exec.*` (a quick command, as Prefer sessions allows), `github.*` listing or search calls, and `web.*` fetches. A call still running at the cap is ended through the tool's own cancellation (exec's process-group kill, as its timeout does), and its result says: "This ran past 20 s in your front, so it was stopped: give it to a helper with crew.helper start."
+   - **`Long`** is refused at once with that wording: `code.*` and `coding.*` working calls, `investigate`, `research_report`, `subagent` and `web.research`. These never finish in seconds.
+   - Under Only in sessions, the work-style refusal (`refusal_for`) still comes first, as today.
 3. **Main's bookkeeping leaves its turn.**
-   - A roundup is written by the hub's plain roundup (B/roundup.rs `assemble`, posted by `sweep`) and never given to main as a notice. Main keeps the `roundup` kind for one the person asked for now.
+   - A roundup's notice goes to Watch, which already holds the sessions it reports on, wherever the family has Watch, and to main only where it hasn't. The hub's plain roundup (B/roundup.rs `assemble`, posted by `sweep`) stays the fallback when it isn't written in time. Watch's `crew.tell_person kind: roundup` posts in main's DM as today.
    - Routine escalations (`Event::Answered`, `Opened`) update the board without waking main.
    - Session notices stay with Watch and the channels (DW-1180).
 4. **A turn that runs long is told so, never cut.** When main's turn has run `FRONT_SOFT = 45 s` since its last tell, the runner gives it one follow-up through the existing `follow_up` path: "You have been on this turn 45 s. Hand what is left to a helper and end the turn." `STALL` stays as the safety net.
@@ -312,15 +322,25 @@ One tool with four calls, in the shape of the CLI's Agent tool:
 ### 3.1 The list (hub)
 
 `CrewHub::needs_listed` (H/desk_crew/needs_you.rs) becomes the one list of everything waiting on the person, for the Mac and the phone alike.
-- **The sessions' approvals and questions join it** as derived `NeedsItem`s, built by a pure `needs_you::of_floor(&FloorNeed) -> NeedsItem` in D/needs_you.rs:
-  - kind `approval` for a permission, kind `question` (new) for a question;
-  - choices Allow / Don't allow, or the question's options;
-  - `session` set;
-  - their id `Uuid::new_v5(&FLOOR_NS, need.key)`, so the same need is the same item everywhere.
-
-  They are derived on every read from the live session state. They are never stored, so they can't go stale, and no migration is needed.
+- **The sessions' approvals and questions join it as stored items**, kept in step the way approval cards already are (H/desk_crew/needs_approvals.rs `sync_approvals`).
+  - A new `sync_session_needs` keeps a `boss_open_items` row with `needs` set for each session prompt that waits on the person and has none. It closes each one whose prompt no longer waits, and settles its popups.
+  - The rows are keyed `session-need:{machine}/{session}:{prompt}`.
+  - Their kind is `approval` for a permission, or `question`, a new `NeedsKind` value (`needs` is free text, so no migration is needed).
+  - Their choices are Allow / Don't allow, or the question's options as text. `session` is set.
+  - Stored rows get everything list items have:
+    - snooze, dismiss and "you decide, Desk", settled on the hub, so the Mac and the phone agree;
+    - nudges and their one live popup (H/desk_crew/needs_nudge.rs);
+    - the popup when the item opens (H/desk_crew/needs_you.rs `popup_key`).
+  - That popup is now how a session's approval or question alerts him, in place of the Mac-only banner.
+  - Prompts a boss answers itself (at Act fully) never wait on the person, so they get no row, as the Floor shows them today.
+  - The sync runs in the same sweep as `sync_approvals`, reads Postgres alone, and is idempotent across replicas.
 - **Duplicates.** An approval card already synced into the list (DW-972 §6) and its session need are one item. The rule is the phone's `sameThing`, moved to the hub as `needs_you::same(&NeedsItem, &NeedsItem)`. M's `waitingOn` then reads the hub's list alone, and the duplicate code goes.
-- **Not-for-the-person notifications ("to know").** An unseen `notify` notice that isn't a Needs you item's popup joins the list as kind `notice`. It has no choices, and its `open` is the notice's own. It expires `NOTICE_KEPT = 24 h` after it was sent, or when it is opened or dismissed. The ledger (H/notices) stays the store and its states stay as they are. Only its separate Desk list goes away.
+- **Notifications that need no answer ("to know").** An unseen `notify` notice that isn't a Needs you item's popup joins the list as kind `notice`.
+  - It has no choices, and its `open` is the notice's own.
+  - It expires `NOTICE_KEPT = 24 h` after it was sent, or when it is opened, seen or dismissed.
+  - The ledger (H/notices) stays the store, and its states keep their meaning: `seen` is the person's, never the popup's (§4.1 rule 6).
+  - Only its separate Desk list goes away.
+  - "X is done" is no longer a Mac-local banner. Finished work reaches him as the boss's `crew.tell_person kind: finished` (sent at once by his settings), which pops up as an answer does (§4.1 rule 7).
 - **Every item's target is resolved on the hub,** by a pure `needs_you::target(&NeedsItem, &Lookup) -> Option<Target>`:
   - `Thread { conversation, anchor }` for its channel or thread;
   - `Session { machine, id }`;
@@ -328,9 +348,10 @@ One tool with four calls, in the shape of the CLI's Agent tool:
   - `Message { conversation, id }`.
 
   It is sent with the item. An item whose target no longer exists (session closed, row gone) is settled by `settle_alerts`, not listed.
-- **The answer route** stays `POST /api/desk/needs-you/{id}/{act}`. For a derived session item, `answer` maps to the hub's decide (`desk_floor::answer`), so one route answers everything, on the Mac and on the phone.
-  - A question's option is answered through `Choice::Option(index)`, a new decide choice, where the session's engine takes structured answers: Claude Code and Codex questions that reach the hub as structured prompts.
-  - A terminal menu that only the terminal can answer keeps its options as plain text. Its one click is Open, which goes to the session's terminal at that prompt, and the item says so: "Answer it in its terminal".
+- **The answer route** stays `POST /api/desk/needs-you/{id}/{act}`. For a session approval item, `answer` maps to the hub's decide (`desk_floor::answer`), so one route answers everything, on the Mac and on the phone.
+  - **A question's options can't be answered from here today.** Neither the hub's decide (`Choice` is Allow, Deny, Allow for session or Cancel, H/desk_floor.rs:1003) nor Desk has a path that answers a session's question option, and the terminal is the only place that can (A src/ui/OptionChips.tsx:2).
+  - This design doesn't invent one. A question item's one click is Open, which goes to the session's terminal at that prompt, and the item says so: "Answer it in its terminal on ‹machine›".
+  - Its options are shown as text, so he can decide before he gets there.
 
 ### 3.2 On the Mac (A)
 
@@ -365,8 +386,8 @@ One tool with four calls, in the shape of the CLI's Agent tool:
 
 - **The Needs list cards carry their answers inline:** `ItemAnswers` moves onto the card (Needs.tsx). The card body still opens the detail page.
 - **Approvals** are one tap: Allow once / Don't allow on the card. Scroll-to-end stays only for requests longer than the card shows (`Need.tsx` `long`), and the card then says "Read it first".
-- **Question options** are buttons where `Choice::Option` serves them. Otherwise the card says "Answer it in its terminal on ‹machine›".
-- **Session, plan, talk and draft items** answer on the phone wherever the hub's decide serves them, which, with §3.1, is every kind but terminal menus. "Answer this in Desk" stays only for those.
+- **Question items** say "Answer it in its terminal on ‹machine›", with their options as text (§3.1).
+- **Session approvals, and plan, talk and draft items,** answer on the phone through the same route as on the Mac, which already lets phones post it (H/desk_phones/routes.rs:82). "Answer this in Desk" stays only for questions.
 - It follows ../designs/desk-mobile-mockups/needs.dc.html, with the answer row of decision.dc.html put on the card.
 
 ---
@@ -381,13 +402,14 @@ One tool with four calls, in the shape of the CLI's Agent tool:
    - Roundups are posted as one message and never pop up per item.
 3. **Deduplicated on the hub,** by the ledger's key. `popup_key(item)` is already one per item, and a nudge reuses it. So an item has one live popup, which a nudge raises again rather than adding a second.
 4. **Coalesced on Desk.** Popups that arrive within `COALESCE_MS = 3_000` of each other become one: "3 things need you". It lists the titles, and each title opens its own target.
-5. **Only live on Desk.** A popup is raised only when:
+5. **Only live on Desk.** A popup is raised one by one only when:
    - its notification is younger than `LIVE_MS = 120_000` when Desk hears of it; and
    - its item is open in the list read at that moment.
 
    Anything older is in Needs you and does not pop. `MISSED_MS` and the "silent missed" popups go. `restoreAlarms` applies the same check.
-6. **Dedupe that survives a restart.** A raised popup marks its ledger row `seen` on the hub (the existing `Action::Seen`), so every replica and every Desk knows it rang. `rung` stays only as the in-flight guard of one drain.
-7. **One path.** Desk's own alarm windows are the only popups.
+   **On wake or reconnect**, Desk never replays the backlog. It reads the list and raises **one** popup, "While you were away: ‹n› things need you", built from the items open now that are blocking or loud and were not raised before. Each title opens its own target. A blocking item that came while the Mac slept therefore still reaches him, and nothing settled does.
+6. **Dedupe that survives a restart.** A raised popup is marked on the hub by a new ledger column, `notices.raised_at` (migrations_notices V005, additive: `ALTER TABLE notices ADD COLUMN IF NOT EXISTS raised_at TIMESTAMPTZ`), through a new `Action::Raised`. The first mark wins, so every replica and every Desk knows it rang. `seen` stays the person's own, so To know still lists what popped. `rung` stays only as the in-flight guard of one drain.
+7. **One path.** Desk's own alarm windows are the only popups. Besides Needs you items and `notify` notices, one more kind pops: an answer to the person's own message (a delivery whose `in_reply_to` is theirs, from main or a helper), when Desk's window isn't in front. It says "Desk answered: ‹first line›", opens the reply, and coalesces like any other. That keeps today's DM banner for answers (A src/hubs/follow.ts:141–151) without its noise.
    - The macOS banner path (`src/shell/notify.ts`, and `notifyPlace` for session states) goes. Session states that matter (blocked, asking) are already Needs you items with their own alert, and "X is done" is a To know item.
    - An alarm window shows over other apps, so nothing is lost when Desk isn't in front.
 8. **Exact target.** The popup's Open calls `targetRoute`. When the target is gone, the item is settled and the popup closes, with no page opened. A popup's choices are its one-click answers, as in the sidebar.
@@ -463,7 +485,10 @@ A helper's thread hangs on the person's own message row. Its chip shows the help
 
 Nothing new lives in one process.
 
-**Migrations:** none. Helpers reuse `conversations` and `work_items`. Derived items aren't stored, and `CardView` and `Target` travel in JSON. If a later need arises, it gets a new additive file in `migrations_boss`.
+**Migrations:** one, additive: `crates/hub/migrations_notices/V005__raised.sql` adds `notices.raised_at`.
+- Helpers reuse `conversations` and `work_items`.
+- Session needs reuse `boss_open_items`; `needs` is free text.
+- `CardView` and `Target` travel in JSON.
 
 **Features**, advertised in H/gateway.rs beside `boss.work_channels`:
 - `boss.helpers`
@@ -522,14 +547,21 @@ Kingsley then reviews the Needs you section and channels on screen, and they are
 All boss tests run on the hub's test rig with its scripted `claude` (`hub(claude_first)`, `claude_login`, as B/tests/transcripts.rs does), so they cover the Claude Code boss path.
 
 **PR 1: helpers.**
-- `front::long`, table-driven: exec, code working calls, investigate, subagent and a paged github listing are long; a crew call, a single github read, linear and memory are not.
+- `front::weigh`, table-driven:
+  - Long: code working calls, investigate, research_report, subagent and web.research;
+  - Capped: exec, a paged github listing and a web fetch;
+  - Quick: a crew call, a single github read, linear and memory.
 - On the CLI path (B/tests/helpers.rs, new):
   - **Main stays free.** Main's scripted CLI, given "check the vellev PRs", calls `crew_tell_person` ("On it") and `crew_helper start`, then ends. Main's turn ends before the helper's first call. The helper's scripted CLI calls `github` three times and `crew_tell_person` with `done`. The answer row is a reply to the person's message, the ask is closed, and main's inbox gets one Routine `channel` notice and no turn.
   - **Two helpers run at once.** Two asks a second apart start two helpers. Both run in parallel on distinct helper slots. A slow first (its tool blocks) never delays the second's answer, and each tell closes only its own ask.
   - **No starvation either way.** With three busy channels holding every channel slot, a helper still starts. With four helpers running, a channel still starts.
   - **Steering and stopping.** `crew.helper tell` reaches a running helper's turn as a follow-up. `stop` closes it alone, and its ask is open in main again.
   - **Failure.** A helper whose CLI fails sends `Failing` to main, which wakes. Its sessions go back to main.
-  - **Long calls.** Main's call to `exec.run` is refused with the helper wording and runs nothing. A helper's same call runs.
+  - **Long and capped calls.**
+    - Main's `investigate` is refused with the helper wording and runs nothing.
+    - Main's quick `exec.run` (1 s) runs and returns.
+    - Main's `exec.run` of 60 s is ended at 20 s, its process group gone, with the helper wording.
+    - A helper's same calls run to the end.
   - **The soft limit.** A main turn past `FRONT_SOFT` is given the hand-over follow-up once and is not cut.
 - **Answers keyed to asks.** `done` with two asks open in the turn and none named is refused with both handles, and naming one closes only that one.
 - **Two replicas** (B/tests.rs, two runners on one Postgres). Racing `crew.helper start` for one ask makes one helper. A helper whose replica dies resumes on the other from its transcript, and answers once.
@@ -541,14 +573,20 @@ All boss tests run on the hub's test rig with its scripted `claude` (`hub(claude
 - spoken words wait 1.5 s.
 
 **PR 3: one list and live alerts.**
-- `needs_you::of_floor` maps an approval and a question.
+- `sync_session_needs`:
+  - opens one item for a waiting approval and one for a question;
+  - makes none for a prompt the boss answers;
+  - closes both, and settles their popups, once the prompts are gone;
+  - opens one item when two replicas sync at once;
+  - lets a snoozed or dismissed session item stay so on the next sync.
 - `same` dedupes a synced card against its session need.
 - `target` resolves every kind, and returns `None` for a closed session or a missing row.
 - `needs_listed` includes session needs and unseen notices, and expires notices after 24 h.
-- The answer route answers a session approval through decide, and `Choice::Option` reaches a structured question.
+- The answer route answers a session approval through decide. A question item offers Open alone, its target the session at its prompt.
 - `send` with a settled, snoozed or gone item sends nothing and logs `why`.
 - Ten items due in quiet hours make one alert at quiet end, taken by one of two replicas.
-- `Action::Seen` on raise is idempotent.
+- `Action::Raised` is idempotent and leaves `seen` unset, so a raised notice stays in To know.
+- On reconnect, the list read builds one "while you were away" alert from open, unraised, loud items only.
 
 **PR 5: channels.** `listed` carries `detail`, the stand line, sessions and PR state. A digest notice row's `DeskMark.card` equals the digest's fields. `spread` opens no channel for an ask.
 
@@ -563,7 +601,9 @@ All boss tests run on the hub's test rig with its scripted `claude` (`hub(claude
   - one whose item settled doesn't pop;
   - three in 3 s make one coalesced popup whose titles each open their own target;
   - Open on a gone target settles it and opens nothing;
-  - a restart doesn't ring again what was seen;
+  - a restart doesn't ring again what was raised;
+  - a wake with a blocking item still open, and two settled, raises one "while you were away" popup naming only the open one;
+  - an answer delivery replying to the person's message pops "Desk answered" only while the window isn't in front;
   - no `sendNotification` is called anywhere (`notify.ts` is gone).
 - Unread totals exclude session needs. The Notifications row is gone, and To know lists unseen notices.
 
@@ -573,7 +613,7 @@ All boss tests run on the hub's test rig with its scripted `claude` (`hub(claude
 
 **PR 7: the phone** (M, vitest).
 - A Needs card answers a list item and an approval in one tap.
-- Question options post `Option` when served.
+- A question card shows its options as text and opens nothing but its terminal's place.
 - A terminal menu says where to answer.
 - `waitingOn` reads the hub list alone.
 
@@ -584,9 +624,9 @@ All boss tests run on the hub's test rig with its scripted `claude` (`hub(claude
 | # | Repo | What | Relief |
 |---|---|---|---|
 | 0 | workforce-desk | The next nightly pins hub main, which carries DW-1205 (typing at once, the quick reply when idle, turn timings), with DW-1230 once merged. No code. | The ready light stops lying, and acknowledgements say "On it" |
-| 1 | workforce-public | **Helpers**: `crew.helper`, B/front.rs (`long`), the `LOOP` rewrite and `HELPERS`, `tell_person ask`, `Event::Answered`, helper slots, the board's helper rows, the roundup off main, `FRONT_SOFT`, `boss::helpers` logs, feature `boss.helpers`. Desk PR 0 pins it. | **Desk stays free and works in parallel** |
+| 1 | workforce-public | **Helpers**: `crew.helper`, B/front.rs (`long`), the `LOOP` rewrite and `HELPERS`, `tell_person ask`, `Event::Answered`, helper slots, the board's helper rows, the roundup off main, `FRONT_SOFT`, `boss::helpers` logs, feature `boss.helpers`. Then a Desk `hub.ref` bump to it, shipped in the next nightly. | **Desk stays free and works in parallel** |
 | 2 | workforce-public | Acknowledgements per ask in H/quick_reply.rs, after DW-1230 merges | Each request gets its own "On it" |
-| 3 | workforce-public | **One list and live alerts**: derived session items, `same`, `target`, the To know notices, `Choice::Option`, the live check in `send`, quiet-end coalescing, `workforce_hub::alerts` logs, features `desk.needs_one` and `desk.alerts_live` | The hub half of Needs you and alerts |
+| 3 | workforce-public | **One list and live alerts**: `same`, `target`, `sync_session_needs`, the To know notices, the `raised_at` migration and `Action::Raised`, the live check in `send`, quiet-end coalescing, `workforce_hub::alerts` logs, features `desk.needs_one` and `desk.alerts_live` | The hub half of Needs you and alerts |
 | 4 | workforce-desk | **One Needs you on the Mac, and live popups**: the section always shown, one-click rows, `targetRoute`, Unread and Notifications folded in, `notify.ts` removed, live-only and coalesced popups, `log_alert`. Built on #626. | Needs you appears and can be answered; no stale bursts; Open always lands |
 | 5 | both | **Channels explain themselves**: listing fields and `DeskMark.card` on the hub; the header card, `TurnCard` and the one work list on Desk | Channels are understandable |
 | 6 | workforce-desk | Helper threads under messages, and `ActivityLine` helpers | He sees what Desk is doing for each request |
@@ -594,4 +634,5 @@ All boss tests run on the hub's test rig with its scripted `claude` (`hub(claude
 
 - PR 1 and PR 3 can be built in parallel. PR 4 needs PR 3, and PR 6 needs PR 1. PR 5 and PR 7 are independent of the others once PR 3 is up.
 - Each PR is reviewed once with Kingsley's three prompts and merges on green CI.
+- Each hub PR reaches his Mac only through a Desk `hub.ref` bump, so every hub PR is followed by one, in the next nightly. A Desk PR that needs a hub PR (4 needs 3, 6 needs 1) pins it in the same change.
 - Each Desk PR ships in a nightly. Installing it on his Mac is asked first, never done unasked.
