@@ -8,8 +8,8 @@
 //! keeps what it said between its calls as its notes, for the turn given
 //! its notices again to see.
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use chrono::{DateTime, Utc};
 use parking_lot::Mutex;
@@ -62,6 +62,10 @@ pub(crate) struct BossTurn {
     first_words: Mutex<Option<DateTime<Utc>>>,
     /// How long, in bytes, the situation board its input carries is.
     board: Mutex<Option<usize>>,
+    /// The round it is in, from its progress.
+    round: AtomicU32,
+    /// The most rounds it runs, once its run is set up.
+    most_rounds: OnceLock<u32>,
 }
 
 /// The person's words a turn was given, by their notice's key, and the
@@ -168,6 +172,8 @@ impl BossTurn {
             steps: Mutex::default(),
             first_words: Mutex::default(),
             board: Mutex::default(),
+            round: AtomicU32::default(),
+            most_rounds: OnceLock::new(),
         }
     }
 
@@ -203,6 +209,20 @@ impl BossTurn {
     /// Notes that its input carries a situation board of `len` bytes.
     pub(crate) fn carries_board(&self, len: usize) {
         *self.board.lock() = Some(len);
+    }
+
+    /// Notes that it runs `most` rounds at most.
+    pub(crate) fn capped(&self, most: u32) {
+        let _ = self.most_rounds.set(most);
+    }
+
+    /// Whether half its rounds are spent, so what it was given already may
+    /// need the rest: a notice taken in now could be left half done at its
+    /// cap, and settled as if it weren't.
+    pub(crate) fn winds_down(&self) -> bool {
+        self.most_rounds
+            .get()
+            .is_some_and(|most| self.round.load(Ordering::Relaxed) >= most.div_ceil(2))
     }
 
     /// The thread of the person's DM it answers them in, if any.
@@ -364,9 +384,10 @@ impl BossTurn {
     /// progress: a run of words is said between its calls once a call, or a
     /// further round taking its place, follows it, or the turn takes in a
     /// follow-up. Words the turn takes back are none.
-    fn hear(&self, event: &ProgressEvent) {
+    pub(super) fn hear(&self, event: &ProgressEvent) {
         self.liveness.lock().hear(event, Utc::now());
         match event {
+            ProgressEvent::LlmCall { round } => self.round.store(*round, Ordering::Relaxed),
             ProgressEvent::ToolStart { name, .. } => self.steps.lock().started(name),
             ProgressEvent::ToolEnd { name, success, .. } => {
                 self.steps.lock().finished(name, *success)

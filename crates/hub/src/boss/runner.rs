@@ -985,7 +985,9 @@ impl Runner {
 
     /// Gives what is pending for `id` to its turn running here, as a
     /// follow-up it takes at its next step (Claude Code) or its next round
-    /// (Codex, once its run ends).
+    /// (Codex, once its run ends). A turn that winds down is given the
+    /// person's words alone: the rest waits for the next, which begins as
+    /// this one ends.
     async fn follow_up(&self, id: Uuid, gives: &tokio::sync::Mutex<Gives>) -> Result<()> {
         let store = self.bosses.store.as_ref();
         let mut gives = gives.lock().await;
@@ -996,7 +998,10 @@ impl Runner {
         let Some(c) = store.conversation(id).await? else {
             return Ok(());
         };
-        let pending = store.pending(id, ROUND_NOTICES).await?;
+        let mut pending = store.pending(id, ROUND_NOTICES).await?;
+        if turn.winds_down() {
+            pending.retain(|n| n.notice.kind == NoticeKind::Person);
+        }
         let pending = self.alike(&pending, turn.phones()).await;
         let give = format!("{turn_id}:{}", gives.follow_ups.len() + 1);
         let batch = self.give(&c, &pending, &give).await?;

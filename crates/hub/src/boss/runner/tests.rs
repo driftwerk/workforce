@@ -9,6 +9,7 @@ use crate::boss::limit::tests::{read, Install};
 use crate::boss::limit::Limits;
 use crate::boss::store::{Holder, ItemState, MemoryBossStore, NewNotice, NoticeKind, WorkItem};
 use crate::boss::{BossKey, BossStore};
+use workforce_agent::runner::ProgressEvent;
 use workforce_common::work_use::WorkClass;
 
 /// The key of the person's words an unsaid turn leaves without a reply.
@@ -83,6 +84,8 @@ struct Fake {
     settle: Mutex<Duration>,
     /// The phones that may not run things.
     limited_phones: Mutex<HashSet<Uuid>>,
+    /// The round its turns are in, and the most they run.
+    rounds: Mutex<Option<(u32, u32)>>,
 }
 
 impl Fake {
@@ -112,6 +115,7 @@ impl Fake {
             idle_compacts: Mutex::new(false),
             settle: Mutex::new(Duration::ZERO),
             limited_phones: Mutex::default(),
+            rounds: Mutex::default(),
         })
     }
 
@@ -208,7 +212,11 @@ impl Hands for Fake {
         Ok(())
     }
 
-    async fn run(&self, _: &Conversation, input: &str, _: &Arc<BossTurn>, work: Work) -> Ended {
+    async fn run(&self, _: &Conversation, input: &str, turn: &Arc<BossTurn>, work: Work) -> Ended {
+        if let Some((round, most)) = *self.rounds.lock() {
+            turn.capped(most);
+            turn.hear(&ProgressEvent::LlmCall { round });
+        }
         self.works.lock().push(work);
         self.inputs.lock().push(input.to_string());
         let gate = self.gate.notified();
@@ -419,6 +427,45 @@ pub(super) async fn what_arrives_mid_run_goes_into_the_running_turn(store: Arc<d
         "no second turn: it was taken mid-run"
     );
     assert!(store.pending(c.id, 10).await.unwrap().is_empty());
+}
+
+/// DW-943: a turn capped at 16 rounds that took in notice after notice hit
+/// its cap with the last one's work undone, that notice settled as done.
+pub(super) async fn a_turn_past_half_its_rounds_leaves_all_but_the_persons_words_to_the_next(
+    store: Arc<dyn BossStore>,
+) {
+    for (round, winds_down) in [(7, false), (8, true)] {
+        let fleet = Fleet::default();
+        let fake = Fake::new(&fleet, true, []);
+        *fake.rounds.lock() = Some((round, 16));
+        let r = runner(&store, &fake);
+        let c = conversation(store.as_ref()).await;
+        notice(store.as_ref(), &c, "Ticket 1 finished.").await;
+        fake.hold();
+        let task = begun(&r, &fake, &c).await;
+        notice(store.as_ref(), &c, "PR #618 is green.").await;
+        r.woken(c.id).await.unwrap();
+        assert_eq!(fake.followed.lock().len(), usize::from(!winds_down));
+        person(store.as_ref(), &c, "dm:m1", "how is it going?").await;
+        r.woken(c.id).await.unwrap();
+        let followed = fake.followed.lock().clone();
+        let words = followed.last().unwrap();
+        assert!(words.contains("how is it going?"), "{followed:?}");
+        assert!(!words.contains("PR #618"), "{followed:?}");
+        fake.open();
+        task.await.unwrap();
+
+        let inputs = fake.inputs();
+        assert_eq!(inputs.len(), 1 + usize::from(winds_down), "{inputs:?}");
+        if winds_down {
+            assert!(inputs[1].contains("PR #618 is green."), "{inputs:?}");
+            assert!(
+                !inputs[1].contains("(again"),
+                "never given before: {inputs:?}"
+            );
+        }
+        assert!(store.pending(c.id, 10).await.unwrap().is_empty());
+    }
 }
 
 pub(super) async fn a_limited_phones_words_have_a_turn_of_their_own(store: Arc<dyn BossStore>) {
@@ -1604,6 +1651,7 @@ contract!(
     a_context_started_over_is_given_the_board_whole,
     notices_are_given_oldest_first_and_done_once_kept,
     what_arrives_mid_run_goes_into_the_running_turn,
+    a_turn_past_half_its_rounds_leaves_all_but_the_persons_words_to_the_next,
     a_limited_phones_words_have_a_turn_of_their_own,
     a_codex_boss_is_given_what_came_mid_run_once_its_run_ends,
     a_cancelled_runner_begins_no_turn_and_leaves_its_notices_to_the_next,
