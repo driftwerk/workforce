@@ -2192,7 +2192,7 @@ async fn a_fresh_opening_of_main_stays_under_30k_tokens_beside_its_tool_names() 
     let preferences: Vec<Memory> = (0..30)
         .map(|n| {
             Memory::new(
-                &format!(
+                format!(
                     "Preference {n}: {}",
                     "keep the person told of what you do ".repeat(13)
                 ),

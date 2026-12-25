@@ -6,7 +6,6 @@ use super::super::rich::NAME;
 use super::*;
 use crate::mcp_turn::{ClientTimeout, McpExposure, RoundTools};
 use workforce_agent::runner::{SessionContext, CURRENT_SESSION_ID};
-use workforce_agent::tools::Tool as _;
 use workforce_common::rich::RichFeatures;
 
 const WATCH: &str = "[oversight]\nenabled = true\nlevel = \"watch\"\n";
