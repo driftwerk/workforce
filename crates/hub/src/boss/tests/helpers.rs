@@ -528,8 +528,10 @@ fn front_door(
             ),
         ));
     }
+    // Main's quick answer, in a turn of its own or in a round its live
+    // turn was given the words in, as a follow-up without the front's words.
     script.push_str(&format!(
-        "if grep -qF '{quick}' \"$dir/$n.stdin\" && mkdir \"$dir/acked-quick\" 2>/dev/null; then\n{}fi\nfi\n",
+        "fi\nif grep -qF '{quick}' \"$dir/$n.stdin\" && mkdir \"$dir/acked-quick\" 2>/dev/null; then\n{}fi\n",
         mcp_call(
             1,
             "crew_tell_person",
