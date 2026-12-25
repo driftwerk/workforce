@@ -22,7 +22,9 @@ use workforce_agent::turn_journal::TurnJournal;
 use workforce_common::session::{EngineSlot, Session};
 use workforce_common::subscription::Served;
 
-use super::conversation::{answered, keeps_passages, opening, Conversation, Reading, Transcript};
+use super::conversation::{
+    answered, keeps_passages, opening, read_out, Conversation, Reading, Transcript,
+};
 use super::kept::{transcript_file, Kept, TranscriptKeeper};
 use super::pulse::{Pulse, Tap};
 use super::round::{continued, drain, Round, RoundEnd, RoundInput};
@@ -729,6 +731,15 @@ impl AgentTurnRig {
                 turn.max_turns,
             )
         };
+        if let Some(c) = conversation.filter(|c| c.session.is_boss_conversation()) {
+            read_out(
+                &instructions.text,
+                afresh.as_deref(),
+                &turn.task,
+                &transcript,
+                c,
+            );
+        }
         let mut input = opening_of(&transcript, &tally, stopping);
         let mut recovered = false;
         let mut produced = false;

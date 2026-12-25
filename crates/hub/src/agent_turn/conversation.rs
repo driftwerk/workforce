@@ -127,6 +127,47 @@ pub(super) fn opening(
         .collect()
 }
 
+/// How many characters each text block of `blocks` holds, in order, as
+/// `24000,1800,9000`.
+pub(super) fn sized(blocks: &[ContentBlock]) -> String {
+    blocks
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text { text } => Some(text.chars().count().to_string()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Logs, under [`crate::boss::TIMING`], how big each part of a boss
+/// conversation's turn opens: its system prompt, what it is owed whole on a
+/// fresh transcript, its catch-up and each block of its task. Sizes alone,
+/// never text.
+pub(super) fn read_out(
+    system: &str,
+    afresh: Option<&str>,
+    task: &[ContentBlock],
+    transcript: &Transcript,
+    conversation: &Conversation<'_>,
+) {
+    let catch_up = catch_up(
+        conversation.session,
+        transcript.resumed(),
+        conversation.replay,
+    );
+    tracing::info!(
+        target: crate::boss::TIMING,
+        session = %conversation.session.id,
+        resumed = transcript.resume,
+        system_chars = system.chars().count(),
+        owed_chars = afresh.filter(|_| !transcript.resume).map_or(0, |a| a.chars().count()),
+        catch_up_chars = catch_up.as_deref().map_or(0, |c| c.chars().count()),
+        task_chars = %sized(task),
+        "a boss turn's opening"
+    );
+}
+
 /// What a turn's CLI said of the transcript it answered in.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Reading {
@@ -370,6 +411,17 @@ mod tests {
     use super::*;
 
     const CREW: &str = "desk:checkin:boss";
+
+    #[test]
+    fn an_opening_is_sized_by_its_text_blocks_alone() {
+        let text = |t: &str| ContentBlock::Text { text: t.into() };
+        let image = ContentBlock::image_base64("image/png", "AAAA".into());
+        assert_eq!(
+            sized(&[text("ünï"), image, text(""), text("abcd")]),
+            "3,0,4"
+        );
+        assert_eq!(sized(&[]), "");
+    }
     const MODEL: &str = "claude-opus-5-6";
 
     fn long(word: &str) -> String {
