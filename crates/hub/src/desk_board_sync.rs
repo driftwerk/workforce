@@ -56,6 +56,7 @@ use workforce_desk::board_sync::{self as sync, Remote, RemoteError, RemoteState}
 use workforce_desk::github_sync as gh;
 use workforce_desk::{Desk, DeskError, LinkBoard};
 use workforce_mcp_client::{McpClient, McpError, McpLimits, StaticBearer};
+use workforce_skills::adapters::github::allowance::{reading, Reader};
 
 use crate::gateway::{resolve_caller_context, AuthFailure, CallerContext, GatewayState};
 use crate::vault::Vault;
@@ -66,6 +67,8 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The longest a call to a hub may take.
 const CALL_TIMEOUT: Duration = Duration::from_secs(60);
+/// Who a board's sync passes read GitHub as: Desk's own, in the background.
+const BOARDS: Reader = Reader::background("boards", Duration::ZERO);
 
 // ── The token ────────────────────────────────────────────────────────────
 
@@ -608,7 +611,7 @@ impl BoardSync {
     }
 
     /// The loop: every board's turn every [`sync::PULL_EVERY`], a kicked
-    /// board's at once, until `cancel`.
+    /// board's at once, until `cancel`, its GitHub reads Desk's own.
     pub fn start(self: &Arc<Self>, cancel: CancellationToken) {
         let me = Arc::clone(self);
         tokio::spawn(async move {
@@ -618,7 +621,7 @@ impl BoardSync {
                     _ = me.wake.notified() => {}
                     _ = tokio::time::sleep(Duration::from_secs(30)) => {}
                 }
-                me.pass().await;
+                reading(BOARDS, me.pass()).await;
             }
         });
     }

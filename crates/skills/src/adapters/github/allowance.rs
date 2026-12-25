@@ -4,13 +4,18 @@
 //!
 //! - **Read from GitHub's answers.** Each answer's `x-ratelimit-*` headers
 //!   say what is left of its allowance (`core`, `search`, `graphql`, …)
-//!   until when; `rate_limit` is never asked.
-//! - **Held off.** An allowance GitHub said is spent, or a `Retry-After`,
-//!   sends nothing until it resets, a few seconds' spread past it: a
-//!   refused caller is told when to try, never sent again meanwhile.
-//! - **Slowed.** Below half of its limit, background readers are spaced so
-//!   what is left above [`RESERVE`] lasts until the reset; at the reserve
-//!   they wait for the reset, which is left to people's own turns.
+//!   until when; `rate_limit` is never asked. An answer come late, of an
+//!   earlier window or saying more is left than one before it, never raises
+//!   what is left.
+//! - **Held off.** An allowance GitHub said is spent, or a refusal for its
+//!   rate limit (until its `Retry-After`, else [`REFUSED_MS`]), sends
+//!   nothing until it is over, a spent one a few seconds' spread past its
+//!   reset: a refused caller is told when to try, never sent again
+//!   meanwhile.
+//! - **Slowed.** Below half of its limit, background readers are paced so
+//!   what is left above [`RESERVE`] lasts until the reset, up to [`BURST`]
+//!   at once so one read of several requests is whole; at the reserve they
+//!   wait for the reset, which is left to people's own turns.
 //! - **Conditional.** A GET goes with its last answer's ETag, and a 304,
 //!   which GitHub doesn't count, is answered with that answer.
 //! - **Shared.** A background reader may take an answer up to its
@@ -29,19 +34,24 @@ use std::time::Duration;
 
 use parking_lot::Mutex;
 use reqwest::header::HeaderMap;
-use serde_json::Value;
 use workforce_agent::tools::RateLimitedError;
-
-use crate::adapters::utils::retry_after_secs;
 
 /// Below this share of its limit (one in ten), an allowance is left to
 /// people's own turns.
 const RESERVE: u64 = 10;
 /// Below this share of its limit (one in two), background readers are
-/// spaced out.
+/// paced.
 const SLOW: u64 = 2;
+/// How many background requests may go at once while they are paced: one
+/// read of a pull request is a few.
+const BURST: i64 = 8;
 /// How far past a reset the wait is spread, in milliseconds.
 const SPREAD_MS: i64 = 5_000;
+/// How long a refusal for the rate limit that names no wait holds, in
+/// milliseconds: GitHub asks for at least a minute.
+const REFUSED_MS: i64 = 60_000;
+/// How long past its reset an allowance is remembered, in milliseconds.
+const FORGOTTEN_MS: i64 = 60 * 60_000;
 /// The most answers kept by their ETags, and their most bytes.
 const KEPT_MOST: usize = 1_024;
 const KEPT_BYTES: usize = 32 * 1024 * 1024;
@@ -110,7 +120,7 @@ pub(crate) fn reader() -> Reader {
 pub(crate) fn resource_of(path: &str) -> &'static str {
     let path = path.split('?').next().unwrap_or_default();
     match path {
-        p if p.ends_with("/graphql") || p == "/graphql" => "graphql",
+        p if p.ends_with("/graphql") => "graphql",
         p if p.starts_with("/search/code") => "code_search",
         p if p.starts_with("/search/") => "search",
         _ => "core",
@@ -126,13 +136,15 @@ pub(crate) struct Window {
     reset_ms: i64,
     /// Nothing is sent before then: GitHub said to wait.
     held_until_ms: Option<i64>,
-    /// No background read is sent before then.
+    /// When the next background request is due at the pace, in Unix
+    /// milliseconds.
     next_background_ms: i64,
 }
 
 impl Window {
-    /// Whether a request by `reader` may be sent at `now_ms`, the next
-    /// background one spaced when it may; else how many seconds to wait.
+    /// Whether a request by `reader` may be sent at `now_ms`, counted
+    /// against the background pace when it is one; else how many seconds
+    /// to wait.
     fn admit(&mut self, reader: Reader, now_ms: i64) -> Result<(), u64> {
         let wait = |until_ms: i64| ((until_ms - now_ms).max(0) as u64).div_ceil(1_000);
         let resets = self.reset_ms > now_ms;
@@ -153,44 +165,62 @@ impl Window {
         if self.remaining >= self.limit / SLOW {
             return Ok(());
         }
-        if self.next_background_ms > now_ms {
-            return Err(wait(self.next_background_ms));
+        let pace = (self.reset_ms - now_ms) / (self.remaining - reserve) as i64;
+        let due = self.next_background_ms.max(now_ms);
+        let ahead = (BURST - 1) * pace;
+        if due - now_ms > ahead {
+            return Err(wait(due - ahead));
         }
-        self.next_background_ms =
-            now_ms + (self.reset_ms - now_ms) / (self.remaining - reserve) as i64;
+        self.next_background_ms = due + pace;
         Ok(())
     }
 
-    /// The window after an answer at `now_ms` with `status` and `headers`:
-    /// what they say of the allowance, and how long GitHub said to wait.
-    fn after(self, status: u16, headers: &HeaderMap, now_ms: i64) -> Self {
+    /// The window after an answer with `headers`: what they say of the
+    /// allowance, unless they are of an earlier window or say more is left
+    /// of this one than was.
+    fn after(self, headers: &HeaderMap) -> Self {
         let number = |name: &str| {
             headers
                 .get(name)
                 .and_then(|v| v.to_str().ok())
                 .and_then(|v| v.trim().parse::<u64>().ok())
         };
-        let said = match (
-            number("x-ratelimit-limit"),
-            number("x-ratelimit-remaining"),
-            number("x-ratelimit-reset"),
-        ) {
-            (limit, Some(remaining), Some(reset)) => Self {
-                limit: limit.unwrap_or(self.limit),
-                remaining,
-                reset_ms: reset as i64 * 1_000,
+        let (Some(remaining), Some(reset)) =
+            (number("x-ratelimit-remaining"), number("x-ratelimit-reset"))
+        else {
+            return self;
+        };
+        let limit = number("x-ratelimit-limit").unwrap_or(self.limit);
+        let reset_ms = reset as i64 * 1_000;
+        match reset_ms.cmp(&self.reset_ms) {
+            std::cmp::Ordering::Less => self,
+            std::cmp::Ordering::Equal => Self {
+                limit,
+                remaining: remaining.min(self.remaining),
                 ..self
             },
-            _ => self,
-        };
-        let refused = matches!(status, 403 | 429);
-        match retry_after_secs(headers).filter(|_| refused) {
-            Some(secs) => Self {
-                held_until_ms: Some(now_ms + secs as i64 * 1_000),
-                ..said
+            std::cmp::Ordering::Greater => Self {
+                limit,
+                remaining,
+                reset_ms,
+                ..self
             },
-            None => said,
         }
+    }
+
+    /// The window once GitHub refused a request at `now_ms` for its rate
+    /// limit, saying to wait `secs` (else [`REFUSED_MS`]).
+    fn refused(self, secs: Option<u64>, now_ms: i64) -> Self {
+        let until = now_ms + secs.map_or(REFUSED_MS, |s| s as i64 * 1_000);
+        Self {
+            held_until_ms: Some(self.held_until_ms.map_or(until, |u| u.max(until))),
+            ..self
+        }
+    }
+
+    /// Whether it is still worth remembering at `now_ms`.
+    fn remembered(&self, now_ms: i64) -> bool {
+        self.reset_ms + FORGOTTEN_MS > now_ms || self.held_until_ms.is_some_and(|u| u > now_ms)
     }
 }
 
@@ -226,16 +256,25 @@ impl Target {
     }
 }
 
+/// An answer's body as GitHub sent it.
+pub(crate) type Body = Arc<[u8]>;
+
 /// An answer kept by its ETag.
 #[derive(Debug, Clone)]
 struct Kept {
     etag: String,
-    body: Value,
-    bytes: usize,
+    body: Body,
     /// When GitHub last said it, in Unix milliseconds.
     at_ms: i64,
     /// When it was last given.
     used: u64,
+}
+
+/// When a key last wrote: by the ledger's tick, and in Unix milliseconds.
+#[derive(Debug, Clone, Copy)]
+struct Wrote {
+    tick: u64,
+    at_ms: i64,
 }
 
 #[derive(Debug, Default)]
@@ -243,7 +282,8 @@ struct State {
     windows: HashMap<(String, &'static str), Window>,
     kept: HashMap<String, Kept>,
     kept_bytes: usize,
-    used: u64,
+    wrote: HashMap<String, Wrote>,
+    tick: u64,
     counts: BTreeMap<&'static str, Count>,
 }
 
@@ -252,16 +292,26 @@ impl State {
         f(self.counts.entry(caller).or_default());
     }
 
+    fn tick(&mut self) -> u64 {
+        self.tick += 1;
+        self.tick
+    }
+
+    fn forget(&mut self, id: &str) {
+        if let Some(gone) = self.kept.remove(id) {
+            self.kept_bytes -= gone.body.len();
+        }
+    }
+
     /// Keeps `kept` under `id`, the least lately given going past
     /// [`KEPT_MOST`] or [`KEPT_BYTES`].
     fn keep(&mut self, id: String, kept: Kept) {
-        if kept.bytes > KEPT_BYTES / 4 {
+        if kept.body.len() > KEPT_BYTES / 4 {
             return;
         }
-        self.kept_bytes += kept.bytes;
-        if let Some(old) = self.kept.insert(id, kept) {
-            self.kept_bytes -= old.bytes;
-        }
+        self.forget(&id);
+        self.kept_bytes += kept.body.len();
+        self.kept.insert(id, kept);
         while self.kept.len() > KEPT_MOST || self.kept_bytes > KEPT_BYTES {
             let Some(oldest) = self
                 .kept
@@ -271,9 +321,7 @@ impl State {
             else {
                 break;
             };
-            if let Some(gone) = self.kept.remove(&oldest) {
-                self.kept_bytes -= gone.bytes;
-            }
+            self.forget(&oldest);
         }
     }
 }
@@ -290,6 +338,26 @@ static SHARED: LazyLock<Arc<Ledger>> = LazyLock::new(Default::default);
 
 fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
+}
+
+/// The one read of a URL being made: its turn, given up however the read
+/// ends.
+struct Turn<'a> {
+    ledger: &'a Ledger,
+    id: String,
+    turn: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        let mut reading = self.ledger.reading.lock();
+        if reading
+            .get(&self.id)
+            .is_some_and(|t| Arc::ptr_eq(t, &self.turn) && Arc::strong_count(t) <= 2)
+        {
+            reading.remove(&self.id);
+        }
+    }
 }
 
 impl Ledger {
@@ -329,8 +397,11 @@ impl Ledger {
             .and_then(|v| v.to_str().ok());
         let mut state = self.state.lock();
         if named.is_none_or(|r| r == at.resource) {
+            if !state.windows.contains_key(&at.window()) {
+                state.windows.retain(|_, w| w.remembered(now));
+            }
             let window = state.windows.entry(at.window()).or_default();
-            *window = window.after(status, headers, now);
+            *window = window.after(headers);
         }
         state.count(reader.caller, |c| match status {
             304 => c.unchanged += 1,
@@ -338,23 +409,37 @@ impl Ledger {
         });
     }
 
+    /// GitHub refused a request to `at` for its rate limit, saying to wait
+    /// `secs`: nothing more goes to its allowance until then.
+    pub(crate) fn refused(&self, at: &Target, secs: Option<u64>) {
+        let now = now_ms();
+        let mut state = self.state.lock();
+        let window = state.windows.entry(at.window()).or_default();
+        *window = window.refused(secs, now);
+    }
+
+    /// A mark of when a read was asked, for [`Self::keep`] to tell whether
+    /// its key wrote since.
+    pub(crate) fn asked(&self) -> u64 {
+        self.state.lock().tick()
+    }
+
     /// The ETag and answer kept for `at`, given to `reader` as is when it
     /// is within its `max_age`.
     pub(crate) fn kept(&self, at: &Target, reader: Reader) -> Found {
         let now = now_ms();
         let mut state = self.state.lock();
-        state.used += 1;
-        let used = state.used;
+        let used = state.tick();
         let Some(kept) = state.kept.get_mut(&at.kept()) else {
             return Found::None;
         };
         kept.used = used;
         let age = Duration::from_millis((now - kept.at_ms).max(0) as u64);
         let found = match age < reader.max_age {
-            true => Found::Fresh(kept.body.clone()),
+            true => Found::Fresh(Arc::clone(&kept.body)),
             false => Found::Stale {
                 etag: kept.etag.clone(),
-                body: kept.body.clone(),
+                body: Arc::clone(&kept.body),
             },
         };
         if matches!(found, Found::Fresh(_)) {
@@ -363,16 +448,18 @@ impl Ledger {
         found
     }
 
-    /// Keeps GitHub's answer `body` (of `bytes`) to `at`, with its `etag`.
-    pub(crate) fn keep(&self, at: &Target, etag: String, body: Value, bytes: usize) {
+    /// Keeps GitHub's answer `body` to `at`, with its `etag`, unless its
+    /// key wrote after it was `asked`.
+    pub(crate) fn keep(&self, at: &Target, asked: u64, etag: String, body: Body) {
         let mut state = self.state.lock();
-        state.used += 1;
+        if state.wrote.get(&at.key).is_some_and(|w| w.tick > asked) {
+            return;
+        }
         let kept = Kept {
             etag,
             body,
-            bytes,
             at_ms: now_ms(),
-            used: state.used,
+            used: state.tick(),
         };
         state.keep(at.kept(), kept);
     }
@@ -384,9 +471,16 @@ impl Ledger {
         }
     }
 
-    /// Forgets every answer kept for `key`: it wrote, so they may be old.
+    /// Forgets every answer kept for `key`, and any being read meanwhile:
+    /// it wrote, so they may be old.
     pub(crate) fn wrote(&self, key: &str) {
+        let now = now_ms();
         let mut state = self.state.lock();
+        let tick = state.tick();
+        state.wrote.retain(|_, w| w.at_ms + FORGOTTEN_MS > now);
+        state
+            .wrote
+            .insert(key.to_string(), Wrote { tick, at_ms: now });
         let prefix = format!("{key} ");
         let gone: Vec<String> = state
             .kept
@@ -395,9 +489,7 @@ impl Ledger {
             .cloned()
             .collect();
         for id in gone {
-            if let Some(k) = state.kept.remove(&id) {
-                state.kept_bytes -= k.bytes;
-            }
+            state.forget(&id);
         }
     }
 
@@ -410,18 +502,13 @@ impl Ledger {
     ) -> T {
         let id = at.kept();
         let turn = Arc::clone(self.reading.lock().entry(id.clone()).or_default());
-        let out = {
-            let _held = turn.lock().await;
-            read().await
+        let turn = Turn {
+            ledger: self,
+            id,
+            turn,
         };
-        let mut reading = self.reading.lock();
-        if reading
-            .get(&id)
-            .is_some_and(|t| Arc::ptr_eq(t, &turn) && Arc::strong_count(t) <= 2)
-        {
-            reading.remove(&id);
-        }
-        out
+        let _held = turn.turn.lock().await;
+        read().await
     }
 
     /// Every caller's requests since this was last asked, starting afresh.
@@ -452,12 +539,12 @@ impl Ledger {
 pub(crate) enum Found {
     None,
     /// Within the reader's age: given as is, nothing sent.
-    Fresh(Value),
+    Fresh(Body),
     /// Older: asked again with its ETag, and given when GitHub says it
     /// holds.
     Stale {
         etag: String,
-        body: Value,
+        body: Body,
     },
 }
 
@@ -489,6 +576,10 @@ mod tests {
             .collect()
     }
 
+    fn body(text: &str) -> Body {
+        Arc::from(text.as_bytes())
+    }
+
     const BACKGROUND: Reader = Reader::background("watches", Duration::ZERO);
 
     #[test]
@@ -503,13 +594,16 @@ mod tests {
     }
 
     #[test]
-    fn a_retry_after_holds_everyone_until_it_passes() {
+    fn a_refusal_holds_everyone_for_its_wait_else_a_minute() {
         let now = 1_000 * MIN;
-        let mut held = Window::default().after(429, &headers(&[("retry-after", "30")]), now);
-        assert_eq!(held.admit(Reader::AGENTS, now), Err(30));
-        assert_eq!(held.admit(Reader::AGENTS, now + 30_000), Ok(()));
-        let ok = Window::default().after(200, &headers(&[("retry-after", "30")]), now);
-        assert_eq!(ok.held_until_ms, None, "only a refusal says to wait");
+        let mut told = Window::default().refused(Some(30), now);
+        assert_eq!(told.admit(Reader::AGENTS, now), Err(30));
+        assert_eq!(told.admit(Reader::AGENTS, now + 30_000), Ok(()));
+        let mut untold = Window::default().refused(None, now);
+        assert_eq!(untold.admit(Reader::AGENTS, now + 59_000), Err(1));
+        assert_eq!(untold.admit(Reader::AGENTS, now + MIN), Ok(()));
+        let longer = told.refused(Some(5), now);
+        assert_eq!(longer.held_until_ms, Some(now + 30_000), "never shortened");
     }
 
     #[test]
@@ -521,15 +615,21 @@ mod tests {
     }
 
     #[test]
-    fn below_half_background_reads_are_spaced_to_last_until_the_reset() {
+    fn below_half_background_reads_are_paced_to_last_until_the_reset_a_few_at_once() {
         let now = 1_000 * MIN;
         let mut w = window(5_000, 2_000, now + 30 * MIN);
-        assert_eq!(w.admit(BACKGROUND, now), Ok(()));
-        let spacing = 30 * MIN / 1_500;
-        assert_eq!(w.next_background_ms, now + spacing);
-        assert_eq!(w.admit(BACKGROUND, now + 1), Err(2));
-        assert_eq!(w.admit(Reader::AGENTS, now + 1), Ok(()));
-        assert_eq!(w.admit(BACKGROUND, now + spacing), Ok(()));
+        let pace = 30 * MIN / 1_500;
+        for _ in 0..BURST {
+            assert_eq!(w.admit(BACKGROUND, now), Ok(()), "one read's requests");
+        }
+        assert_eq!(w.admit(BACKGROUND, now), Err(2));
+        assert_eq!(w.admit(Reader::AGENTS, now), Ok(()));
+        assert_eq!(
+            w.admit(BACKGROUND, now + 2 * pace),
+            Ok(()),
+            "as the pace frees one"
+        );
+        assert!(w.admit(BACKGROUND, now + 2 * pace).is_err());
         let mut plenty = window(5_000, 4_000, now + 30 * MIN);
         for _ in 0..100 {
             assert_eq!(plenty.admit(BACKGROUND, now), Ok(()));
@@ -537,19 +637,28 @@ mod tests {
     }
 
     #[test]
-    fn an_answer_says_what_is_left_until_when() {
-        let w = Window::default().after(
-            200,
-            &headers(&[
+    fn an_answer_says_what_is_left_until_when_never_more_than_was_said() {
+        let said = |remaining: &str, reset: &str| {
+            headers(&[
                 ("x-ratelimit-limit", "5000"),
-                ("x-ratelimit-remaining", "4321"),
-                ("x-ratelimit-reset", "1798212406"),
-            ]),
-            0,
-        );
+                ("x-ratelimit-remaining", remaining),
+                ("x-ratelimit-reset", reset),
+            ])
+        };
+        let w = Window::default().after(&said("4321", "1798212406"));
         assert_eq!(w, window(5_000, 4_321, 1_798_212_406_000));
-        let unsaid = w.after(200, &HeaderMap::new(), 0);
-        assert_eq!(unsaid, w, "an answer without them changes nothing");
+        assert_eq!(w.after(&HeaderMap::new()), w, "an answer without them");
+        assert_eq!(
+            w.after(&said("4400", "1798212406")),
+            w,
+            "an answer come late"
+        );
+        assert_eq!(w.after(&said("10", "1798208806")), w, "an earlier window's");
+        assert_eq!(
+            w.after(&said("4999", "1798216006")),
+            window(5_000, 4_999, 1_798_216_006_000),
+            "the next window"
+        );
     }
 
     #[test]
@@ -619,19 +728,16 @@ mod tests {
         let ledger = Ledger::default();
         let at = target("k", "core", "https://x/repos/a/b/pulls/1");
         assert_eq!(ledger.kept(&at, Reader::AGENTS), Found::None);
-        ledger.keep(&at, "\"e1\"".into(), serde_json::json!({"n": 1}), 10);
+        ledger.keep(&at, ledger.asked(), "\"e1\"".into(), body("1"));
         assert_eq!(
             ledger.kept(&at, Reader::AGENTS),
             Found::Stale {
                 etag: "\"e1\"".into(),
-                body: serde_json::json!({"n": 1})
+                body: body("1")
             }
         );
         let watches = Reader::background("watches", Duration::from_secs(60));
-        assert_eq!(
-            ledger.kept(&at, watches),
-            Found::Fresh(serde_json::json!({"n": 1}))
-        );
+        assert_eq!(ledger.kept(&at, watches), Found::Fresh(body("1")));
         let elsewhere = target("other key", "core", "https://x/repos/a/b/pulls/1");
         assert_eq!(ledger.kept(&elsewhere, watches), Found::None);
         ledger.wrote("k");
@@ -644,22 +750,59 @@ mod tests {
     }
 
     #[test]
+    fn an_answer_asked_before_its_key_wrote_is_never_kept() {
+        let ledger = Ledger::default();
+        let at = target("k", "core", "https://x/repos/a/b/labels");
+        let asked = ledger.asked();
+        ledger.wrote("k");
+        ledger.keep(&at, asked, "\"e1\"".into(), body("[]"));
+        assert_eq!(ledger.kept(&at, Reader::AGENTS), Found::None);
+        ledger.keep(&at, ledger.asked(), "\"e2\"".into(), body("[]"));
+        assert!(matches!(
+            ledger.kept(&at, Reader::AGENTS),
+            Found::Stale { .. }
+        ));
+    }
+
+    #[test]
     fn the_least_lately_given_go_past_what_is_kept() {
         let mut state = State::default();
         for n in 0..=KEPT_MOST {
-            state.used += 1;
             let kept = Kept {
                 etag: String::new(),
-                body: Value::Null,
-                bytes: 1,
+                body: body("1"),
                 at_ms: 0,
-                used: state.used,
+                used: state.tick(),
             };
             state.keep(n.to_string(), kept);
         }
         assert_eq!(state.kept.len(), KEPT_MOST);
         assert!(!state.kept.contains_key("0"));
         assert_eq!(state.kept_bytes, KEPT_MOST);
+    }
+
+    #[test]
+    fn an_allowance_long_since_reset_is_forgotten() {
+        let ledger = Ledger::default();
+        let said = |reset: i64| {
+            headers(&[
+                ("x-ratelimit-limit", "5000"),
+                ("x-ratelimit-remaining", "0"),
+                ("x-ratelimit-reset", &reset.to_string()),
+            ])
+        };
+        let now = chrono::Utc::now().timestamp();
+        let old = target("old key", "core", "u");
+        ledger.answered(&old, Reader::AGENTS, 200, &said(now - 2 * 3_600));
+        ledger.answered(
+            &target("new key", "core", "u"),
+            Reader::AGENTS,
+            200,
+            &said(now + 60),
+        );
+        let state = ledger.state.lock();
+        assert!(!state.windows.contains_key(&old.window()));
+        assert_eq!(state.windows.len(), 1);
     }
 
     #[test]
@@ -676,6 +819,21 @@ mod tests {
         ledger.answered(&target("a", "core", "u"), Reader::AGENTS, 200, &left("900"));
         ledger.answered(&target("b", "core", "u"), Reader::AGENTS, 200, &left("40"));
         assert_eq!(ledger.lowest().get("core"), Some(&(40, 5_000)));
+    }
+
+    #[tokio::test]
+    async fn a_read_given_up_gives_up_its_turn() {
+        let ledger = Ledger::default();
+        let at = target("k", "core", "https://x/repos/a/b");
+        let given_up = tokio::time::timeout(
+            Duration::from_millis(10),
+            ledger.one_at_a_time(&at, || std::future::pending::<()>()),
+        )
+        .await;
+        assert!(given_up.is_err());
+        assert!(ledger.reading.lock().is_empty());
+        assert_eq!(ledger.one_at_a_time(&at, || async { 7 }).await, 7);
+        assert!(ledger.reading.lock().is_empty());
     }
 
     #[tokio::test]

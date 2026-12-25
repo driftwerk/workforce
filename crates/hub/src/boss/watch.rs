@@ -48,8 +48,8 @@ const EVERY: chrono::Duration = chrono::Duration::minutes(2);
 /// How often a pull request whose checks are done is read while it waits
 /// to merge.
 const SETTLED: chrono::Duration = chrono::Duration::minutes(5);
-/// How often a draft is read: no one merges it while it is one, and it is
-/// read on to see it lifted.
+/// How often a draft watched until it merges is read: no one merges it
+/// while it is one, and it is read on to see it lifted.
 const DRAFT: chrono::Duration = chrono::Duration::minutes(10);
 /// How long after a failed read the next is.
 const BACKOFF: chrono::Duration = chrono::Duration::minutes(5);
@@ -263,12 +263,13 @@ fn checks_done(got: &Value) -> bool {
 }
 
 /// How long until `w` is read again after GitHub said `said` of it (as the
-/// boss reads it): soon while what it waits on moves, longer once all that
-/// is left of a pull request is its merge, longest while it is a draft.
+/// boss reads it): soon while what it waits on moves; for a pull request
+/// watched until it merges, longer once its checks are done, longest while
+/// it is a draft.
 fn next_read(w: &Watch, said: &Value) -> chrono::Duration {
     match w.kind {
-        WatchKind::Pr if said["draft"].as_bool() == Some(true) => DRAFT,
-        WatchKind::Pr if checks_done(said) => SETTLED,
+        WatchKind::Pr if w.until_merged && said["draft"].as_bool() == Some(true) => DRAFT,
+        WatchKind::Pr if w.until_merged && checks_done(said) => SETTLED,
         _ => EVERY,
     }
 }

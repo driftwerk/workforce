@@ -217,7 +217,12 @@ fn a_pull_request_is_read_less_often_once_only_its_merge_is_left_least_as_a_draf
     assert_eq!(next(green()), again(5), "only its merge is left");
     let mut draft = pending();
     draft["draft"] = json!(true);
-    assert_eq!(next(draft), again(10), "a draft no one merges yet");
+    assert_eq!(next(draft.clone()), again(10), "a draft no one merges yet");
+    assert_eq!(
+        judged(&watch(WatchKind::Pr), at(1), github::PR, Ok(draft)).0,
+        again(2),
+        "a draft's checks watched"
+    );
     assert_eq!(
         judged(
             &watch(WatchKind::Run),

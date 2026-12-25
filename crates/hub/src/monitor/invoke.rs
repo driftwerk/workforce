@@ -41,10 +41,14 @@ use workforce_agent::tools::registry::ToolRegistry;
 use workforce_common::session::TurnPrincipal;
 use workforce_common::settings::WorkforceConfig;
 use workforce_policy::engine::PolicyEngine;
+use workforce_skills::adapters::github::allowance::{reading_or, Reader};
 use workforce_wasm_runtime::manifest::is_denied_tool;
 
 /// What a tool a monitor calls is told it descends from.
 const MONITOR_ORIGIN: &str = "monitor";
+/// Who a monitor's own GitHub reads are counted as: in the background,
+/// held first as the allowance runs low.
+const MONITORS: Reader = Reader::background("monitors", std::time::Duration::ZERO);
 
 /// How a monitor's missing tool is loaded: the agent's own path to it.
 const ENABLE_SKILL: &str = "system.enable_skill";
@@ -646,7 +650,7 @@ impl ToolInvoke for GovernedInvoker {
         self.resolve_for(call.tool, call.owner, call.actor)
             .await
             .map_err(InvokeError::Unavailable)?;
-        self.run_resolved(call).await
+        reading_or(MONITORS, self.run_resolved(call)).await
     }
 }
 

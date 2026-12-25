@@ -292,6 +292,19 @@ impl DeskStore {
         Ok(())
     }
 
+    /// Notes that watch `id` was asked for but not read, GitHub's rate
+    /// limit holding it: its failed reads in a row stay as they were.
+    pub async fn watch_waited(&self, id: Uuid) -> Result<()> {
+        let client = self.pool().get().await?;
+        client
+            .execute(
+                "UPDATE boss_watches SET polled_at = now() WHERE id = $1 AND ended_at IS NULL",
+                &[&id],
+            )
+            .await?;
+        Ok(())
+    }
+
     /// Ends watch `id` with `outcome`, once: the watch when this ended it.
     pub async fn watch_end(&self, id: Uuid, outcome: &str) -> Result<Option<Watch>> {
         let client = self.pool().get().await?;
@@ -455,6 +468,13 @@ mod tests {
             let failing = store.watches_open("desk", "sam").await.unwrap();
             assert_eq!(
                 failing.iter().find(|w| w.id == first.id).unwrap().failures,
+                2
+            );
+            // Held by the rate limit, they stay as they were.
+            store.watch_waited(first.id).await.unwrap();
+            let waited = store.watches_open("desk", "sam").await.unwrap();
+            assert_eq!(
+                waited.iter().find(|w| w.id == first.id).unwrap().failures,
                 2
             );
             store.watch_polled(first.id, false).await.unwrap();

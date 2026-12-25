@@ -19,8 +19,15 @@ use super::app_auth::{
 use crate::adapters::auth::{field_paths, host_for, resolve_credential};
 use crate::adapters::utils::retry_after_secs;
 
-/// The connections every client of the process reuses.
-static HTTP: LazyLock<reqwest::Client> = LazyLock::new(reqwest::Client::new);
+/// The connections every client of the process reuses: a request that
+/// hangs gives up, so no reader waiting on it is held for ever.
+static HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(120))
+        .build()
+        .unwrap_or_default()
+});
 
 /// Thin wrapper around `reqwest::Client` with GitHub API authentication.
 ///
@@ -28,8 +35,9 @@ static HTTP: LazyLock<reqwest::Client> = LazyLock::new(reqwest::Client::new);
 /// [`GithubClient::with_store`] to resolve
 /// `skills/github/workspaces/{workspace}/token` per request — falls back
 /// to the bare `skills/github/token` path used by `projects/tools.rs`.
-/// Every request is admitted, counted and kept by its ETag through the
-/// process's [`Ledger`].
+/// Every request with its key is admitted, counted and kept by its ETag
+/// through the process's [`Ledger`]; what it asks as its GitHub App counts
+/// against the App's own allowance.
 pub struct GithubClient {
     client: reqwest::Client,
     ledger: Arc<Ledger>,
@@ -250,7 +258,8 @@ impl GithubClient {
             url.query_pairs_mut().extend_pairs(query);
         }
         let target = Target {
-            key: key_digest(&headers, &base_url).unwrap_or_default(),
+            key: key_digest(&headers, &base_url)
+                .ok_or_else(|| eyre!("GitHub request without a key"))?,
             resource: allowance::resource_of(path),
             url: url.to_string(),
         };
@@ -280,10 +289,11 @@ impl GithubClient {
         let reader = allowance::reader();
         let read = || async {
             let (etag, kept) = match self.ledger.kept(&at, reader) {
-                Found::Fresh(body) => return Ok(body),
+                Found::Fresh(body) => return Ok(serde_json::from_slice::<Value>(&body)?),
                 Found::Stale { etag, body } => (Some(etag), Some(body)),
                 Found::None => (None, None),
             };
+            let asked = self.ledger.asked();
             let request = self.client.get(url.clone()).headers(headers.clone());
             let request = match &etag {
                 Some(etag) => request.header(IF_NONE_MATCH, etag.as_str()),
@@ -293,9 +303,9 @@ impl GithubClient {
             match (response.status(), kept) {
                 (reqwest::StatusCode::NOT_MODIFIED, Some(body)) => {
                     self.ledger.still(&at);
-                    Ok(body)
+                    Ok(serde_json::from_slice::<Value>(&body)?)
                 }
-                _ => self.kept_answer(&at, response).await,
+                _ => self.kept_answer(&at, asked, response).await,
             }
         };
         match reader.max_age.is_zero() {
@@ -304,11 +314,17 @@ impl GithubClient {
         }
     }
 
-    /// A GET's answer, kept by its ETag when it has one.
-    async fn kept_answer(&self, at: &Target, response: reqwest::Response) -> Result<Value> {
+    /// A GET's answer, `asked` as the ledger marks it, kept by its ETag
+    /// when it has one.
+    async fn kept_answer(
+        &self,
+        at: &Target,
+        asked: u64,
+        response: reqwest::Response,
+    ) -> Result<Value> {
         let status = response.status();
         if !status.is_success() {
-            return Err(Self::failure(response).await);
+            return Err(self.failure_at(at, response).await);
         }
         if status == reqwest::StatusCode::NO_CONTENT {
             return Ok(Value::Null);
@@ -321,9 +337,28 @@ impl GithubClient {
         let bytes = response.bytes().await?;
         let body: Value = serde_json::from_slice(&bytes)?;
         if let Some(etag) = etag {
-            self.ledger.keep(at, etag, body.clone(), bytes.len());
+            self.ledger.keep(at, asked, etag, Arc::from(&bytes[..]));
         }
         Ok(body)
+    }
+
+    /// GitHub's answer to `at`: its body, or its failure, a refusal for the
+    /// rate limit taken in by the ledger.
+    async fn answer(&self, at: &Target, response: reqwest::Response) -> Result<Value> {
+        match response.status().is_success() {
+            true => Self::handle_response(response).await,
+            false => Err(self.failure_at(at, response).await),
+        }
+    }
+
+    /// [`Self::failure`] of an answer to `at`: a refusal for the rate limit
+    /// holds the ledger's allowance for as long as GitHub said.
+    async fn failure_at(&self, at: &Target, response: reqwest::Response) -> eyre::Report {
+        let failure = Self::failure(response).await;
+        if let Some(limited) = failure.downcast_ref::<RateLimitedError>() {
+            self.ledger.refused(at, limited.retry_after_secs);
+        }
+        failure
     }
 
     /// A request that writes: what is kept for this key is forgotten, as
@@ -342,7 +377,7 @@ impl GithubClient {
         };
         let response = self.send(&at, request).await;
         self.ledger.wrote(&at.key);
-        Self::handle_response(response?).await
+        self.answer(&at, response?).await
     }
 
     /// GET request to a GitHub API endpoint.
@@ -392,7 +427,8 @@ impl GithubClient {
     async fn graphql_with(&self, query: &str, variables: Value, gone_ok: bool) -> Result<Value> {
         let (headers, base_url) = self.build_request()?;
         let at = Target {
-            key: key_digest(&headers, &base_url).unwrap_or_default(),
+            key: key_digest(&headers, &base_url)
+                .ok_or_else(|| eyre!("GitHub request without a key"))?,
             resource: "graphql",
             url: graphql_url(&base_url),
         };
@@ -401,9 +437,13 @@ impl GithubClient {
             .post(&at.url)
             .headers(headers)
             .json(&serde_json::json!({ "query": query, "variables": variables }));
-        let response = self.send(&at, request).await?;
+        let response = self.send(&at, request).await;
+        if query.trim_start().starts_with("mutation") {
+            self.ledger.wrote(&at.key);
+        }
+        let response = response?;
         if !response.status().is_success() {
-            return Self::handle_response(response).await;
+            return self.answer(&at, response).await;
         }
         let headers = response.headers();
         let exhausted = header_u64(headers, "x-ratelimit-remaining") == Some(0);
@@ -430,6 +470,7 @@ impl GithubClient {
             return Ok(body["data"].take());
         }
         if exhausted || types.contains(&"RATE_LIMITED") {
+            self.ledger.refused(&at, retry_after);
             return Err(RateLimitedError::new(
                 format!("GitHub GraphQL rate limited: {message}"),
                 retry_after,
@@ -465,7 +506,7 @@ impl GithubClient {
         if status.is_success() {
             Ok(response.text().await?)
         } else {
-            Err(Self::failure(response).await)
+            Err(self.failure_at(&at, response).await)
         }
     }
 
@@ -502,6 +543,9 @@ impl GithubClient {
                 retry_after,
             )
             .into(),
+            (403, None) if message.to_lowercase().contains("secondary rate limit") => {
+                RateLimitedError::new(format!("GitHub API rate limited: {}", message), None).into()
+            }
             (403, None) => eyre!("Forbidden (rate limit or permissions): {}", message),
             (404, _) => eyre!("Not found: {}", message),
             (422, _) => eyre!("Validation error: {}", message),
@@ -1094,6 +1138,98 @@ mod tests {
                 .await
                 .unwrap();
             reading(WATCHES, gh.get("/repos/a/b/labels")).await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn a_graphql_mutation_forgets_what_was_kept_for_its_key() {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/repos/a/b/issues/1"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("etag", "\"e5\"")
+                        .set_body_json(json!({"number": 1})),
+                )
+                .expect(2)
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path("/graphql"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": {}})))
+                .expect(2)
+                .mount(&server)
+                .await;
+            let ledger = Arc::new(Ledger::default());
+            let gh = client("ghp_a", &server, &ledger);
+            let read = || reading(WATCHES, gh.get("/repos/a/b/issues/1"));
+            read().await.unwrap();
+            gh.graphql("query { viewer { login } }", json!({}))
+                .await
+                .unwrap();
+            read().await.unwrap();
+            gh.graphql(
+                "mutation { closeIssue(input: {}) { clientMutationId } }",
+                json!({}),
+            )
+            .await
+            .unwrap();
+            read().await.unwrap();
+            assert_eq!(
+                ledger.take_counts()["watches"].shared,
+                1,
+                "only past a query"
+            );
+        }
+
+        #[tokio::test]
+        async fn below_half_one_background_read_of_several_requests_is_whole() {
+            let server = MockServer::start().await;
+            let reset = (Utc::now().timestamp() + 1_800).to_string();
+            Mock::given(method("GET"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("x-ratelimit-limit", "5000")
+                        .insert_header("x-ratelimit-remaining", "2000")
+                        .insert_header("x-ratelimit-reset", reset.as_str())
+                        .set_body_json(json!({})),
+                )
+                .expect(4)
+                .mount(&server)
+                .await;
+            let ledger = Arc::new(Ledger::default());
+            let gh = client("ghp_a", &server, &ledger);
+            let pull = Reader::background("pull requests", Duration::ZERO);
+            reading(pull, async {
+                for part in ["", "/files", "/reviews", "/commits/abc/check-runs"] {
+                    gh.get(&format!("/repos/a/b/pulls/1{part}")).await.unwrap();
+                }
+            })
+            .await;
+        }
+
+        #[tokio::test]
+        async fn a_secondary_limit_naming_no_wait_holds_the_key_a_minute() {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .respond_with(
+                    ResponseTemplate::new(403).set_body_json(
+                        json!({"message": "You have exceeded a secondary rate limit."}),
+                    ),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+            let ledger = Arc::new(Ledger::default());
+            let gh = client("ghp_a", &server, &ledger);
+            let sent = gh.get("/repos/a/b").await.unwrap_err();
+            assert!(sent.downcast_ref::<RateLimitedError>().is_some(), "{sent}");
+            let held = gh.get("/repos/a/c").await.unwrap_err();
+            let held = held
+                .downcast_ref::<RateLimitedError>()
+                .expect("held as a rate limit");
+            assert!(held
+                .retry_after_secs
+                .is_some_and(|s| (55..=60).contains(&s)));
         }
     }
 

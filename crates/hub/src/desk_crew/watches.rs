@@ -498,8 +498,8 @@ impl CrewHub {
                 return Some(("GitHub isn't connected for the person, so it can't be watched: tell them \"Connect GitHub to let me check.\"".into(), None));
             }
             Err(super::github::GithubError::RateLimited { retry_after, .. }) => {
-                tracing::info!(watch = %w.id, ?retry_after, "GitHub couldn't be read for a watch for its rate limit; it waits");
-                if let Err(e) = self.desk.store().watch_polled(w.id, false).await {
+                tracing::debug!(watch = %w.id, ?retry_after, "GitHub couldn't be read for a watch for its rate limit; it waits");
+                if let Err(e) = self.desk.store().watch_waited(w.id).await {
                     tracing::warn!(error = %format!("{e:#}"), "a watch's read wasn't noted");
                 }
                 return None;
