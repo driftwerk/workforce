@@ -5720,7 +5720,9 @@ pub(crate) async fn list_phone_agents(
         let crew = crate::desk_crew::for_state(&state);
         let reach = crew.map(|crew| Reach::new(&state, &crew, &allowed));
         for agent in &mut listed.agents {
-            let takes = reach.as_ref().is_some_and(|r| r.takes_messages(&agent.id));
+            let takes = reach
+                .as_ref()
+                .is_some_and(|r| r.talks_with(&agent.id).is_ok());
             agent.takes_phone_messages = Some(takes);
         }
     }

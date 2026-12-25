@@ -1206,6 +1206,7 @@ async fn a_waiting_message_is_refused_once_its_phone_doesnt_reach_the_agent() {
         ),
         ("", true, Meanwhile::Removed, refused(PhoneRefused::Removed)),
         ("", true, Meanwhile::KeptFromScout, Unreached::Unseen),
+        (boss, false, Meanwhile::KeptFromScout, Unreached::Unseen),
         (
             boss,
             false,

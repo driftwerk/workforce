@@ -240,13 +240,13 @@ impl CrewHub {
 
     /// Offers `message` to the turn running in its DM, when its phone may
     /// run things: whether that turn has it. An error, [`Unreached`], when
-    /// the phone doesn't reach the agent now.
+    /// the agent doesn't take the phone's messages now.
     async fn phone_steers(&self, message: &Message<'_>) -> Result<bool> {
         let holds = crate::desk_phones::holds(&self.state);
         let allowed = phone::allowed(&self.desk, message.phone, &holds)
             .await
             .map_err(Unreached::Refused)?;
-        Reach::new(&self.state, self, &allowed).to(message.service.agent_id.as_str())?;
+        Reach::new(&self.state, self, &allowed).talks_with(message.service.agent_id.as_str())?;
         Ok(allowed.may_run
             && self
                 .offered(message.service, message.owner, message.mark, message.text)

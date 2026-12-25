@@ -88,9 +88,14 @@ impl<'a> Reach<'a> {
         }
     }
 
-    /// Whether `agent` takes the phone's messages: it reaches it, and the
-    /// agent's access policy lets its person talk with it.
-    pub(crate) fn takes_messages(&self, agent: &str) -> bool {
-        self.to(agent).is_ok() && self.viewer.access_allows(agent)
+    /// Whether `agent` takes the phone's messages, or why not: the phone
+    /// reaches it, and its access policy lets the phone's person talk with
+    /// it.
+    pub(crate) fn talks_with(&self, agent: &str) -> Result<(), Unreached> {
+        self.to(agent)?;
+        match self.viewer.access_allows(agent) {
+            true => Ok(()),
+            false => Err(Unreached::Unseen),
+        }
     }
 }
