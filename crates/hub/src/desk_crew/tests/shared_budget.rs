@@ -103,7 +103,7 @@ async fn one_budget_is_counted_across_the_mac_and_every_machine_and_ends_act_ful
         assert_eq!(
             d.full_budget_of("desk").unwrap().spent_usd,
             Some(10.0),
-            "the Floor shows the one budget's spend"
+            "Desk shows the one budget's spend"
         );
         // Kept, so a restart doesn't forget an offline machine's spend.
         let kept = d.store().machine_spent_all().await.unwrap();

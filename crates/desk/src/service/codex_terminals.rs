@@ -557,7 +557,7 @@ mod tests {
             );
             assert!(
                 d.view(first.0).unwrap().live,
-                "on the Floor and in the sidebar as running"
+                "in the sidebar as running"
             );
 
             // It finishes its turn, then the person quits it.

@@ -515,7 +515,7 @@ impl HubSkillToolInvoker {
             .and_then(|approvals| approvals.registry.get())
             .and_then(std::sync::Weak::upgrade)
         else {
-            tracing::warn!(request = %request_id, "a skill's routed ask has no delivery; it waits on the floor");
+            tracing::warn!(request = %request_id, "a skill's routed ask has no delivery; it waits in Needs you");
             return;
         };
         let local = |key: &'static tokio::task::LocalKey<String>| {

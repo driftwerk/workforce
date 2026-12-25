@@ -280,7 +280,7 @@ fn a_card_goes_with_the_roundup_however_kept_unless_needs_you_is_off() {
     assert_eq!(item_of(&cards[2]), Some(listed));
     assert_eq!(item_of(&cards[1]), None);
 
-    let (goes, waiting) = on_floor(&hourly(), cards.clone(), &shown);
+    let (goes, waiting) = waiting_aside(&hourly(), cards.clone(), &shown);
     assert_eq!((goes.len(), waiting), (3, 0));
     let a = assemble(at(12, 0), &goes[..2], &[], &Aside::default(), None, &link);
     assert_eq!(a.roundup.sections[0].key, SectionKey::UpToYou);
@@ -292,7 +292,7 @@ fn a_card_goes_with_the_roundup_however_kept_unless_needs_you_is_off() {
         needs_you: Route::Ask,
         ..hourly()
     };
-    let (goes, waiting) = on_floor(&off, cards, &shown);
+    let (goes, waiting) = waiting_aside(&off, cards, &shown);
     assert!(goes.is_empty());
     assert_eq!(
         waiting, 2,
@@ -311,9 +311,9 @@ fn a_card_goes_with_the_roundup_however_kept_unless_needs_you_is_off() {
     let a = assemble(at(12, 0), &goes, &[], &aside, None, &link);
     assert_eq!(
         a.roundup.sections[0].lines[0].headline,
-        "2 things wait on you · on the Floor"
+        "2 things wait on you · in Needs you"
     );
-    assert!(a.folded.is_empty(), "they stay waiting on the Floor");
+    assert!(a.folded.is_empty(), "they stay waiting in Needs you");
 }
 
 #[test]

@@ -464,7 +464,7 @@ async fn a_routed_approval_needs_its_approver_alone_and_is_decided_once_and_a_ne
             card_won || card_decided["results"][0]["status"] == json!("already_resolved"),
             "{card_decided}"
         );
-        assert_eq!(floor_decided.0, 204, "the Floor resolved the rest at least");
+        assert_eq!(floor_decided.0, 204, "Desk resolved the rest at least");
         let (_, card) = read(token_for(&alice)).await;
         assert_eq!(card["pending"], json!(0));
         assert_eq!(
