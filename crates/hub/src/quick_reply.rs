@@ -595,7 +595,7 @@ mod tests {
             .await;
         assert_eq!(
             to.waiting(&turn.untaken()),
-            [taken.clone()],
+            std::slice::from_ref(&taken),
             "held and untaken, it waits once"
         );
         holds.lock().clear();
