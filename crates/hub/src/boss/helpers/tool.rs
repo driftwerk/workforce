@@ -75,7 +75,7 @@ impl HelperTool {
             return Err("You are a helper: do this request's work here; only main starts or steers helpers.".into());
         }
         if main.child.is_some() {
-            return Err("Only your main conversation starts and steers helpers: tell it what you need with crew.channel tell.".into());
+            return Err("Only your main conversation starts and steers helpers: tell it what you need with crew.channel tell and wake: true.".into());
         }
         let r = Reached {
             crew: &crew,
@@ -109,7 +109,7 @@ async fn started(r: &Reached<'_>, input: &Value) -> Result<Value, String> {
     if let Some(other) = holder.filter(|h| !is_helper(h)) {
         let held = channels::name_of(store, other.id).await.map_err(unread)?;
         return Err(format!(
-            "Not started: {held} acts on “{}”; tell it with crew.channel tell.",
+            "Not started: {held} acts on “{}”; tell it with crew.channel tell and wake: true.",
             ask.title
         ));
     }

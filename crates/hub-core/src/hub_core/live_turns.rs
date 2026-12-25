@@ -553,6 +553,14 @@ impl LiveTurns {
         ))
     }
 
+    /// Forgets the turn live for `session_id`, as a hub that died with it
+    /// would: the turn itself runs on unseen, so a test can start another
+    /// hub on the same agent as though this process had gone.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn forget(&self, session_id: &str) {
+        self.turns.lock().remove(session_id);
+    }
+
     /// Whether a turn is live for `session_id` on this instance.
     pub fn running(&self, session_id: &str) -> bool {
         self.turns.lock().contains_key(session_id)

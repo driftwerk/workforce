@@ -94,6 +94,15 @@ impl Drop for Front {
     }
 }
 
+/// Whether `session` is a main conversation whose turn is running here:
+/// such a turn takes no slot of the hub's CLI turn pool, so its helpers
+/// filling the pool never keep the person's front door shut.
+pub(crate) fn is_front(session: &str) -> bool {
+    session
+        .parse::<Uuid>()
+        .is_ok_and(|id| FRONTS.lock().contains(&id))
+}
+
 /// The main conversation whose turn running here the call in scope is
 /// one of, if any.
 fn in_front() -> Option<Uuid> {

@@ -786,7 +786,10 @@ async fn a_helper_lost_with_its_hub_mid_turn_goes_on_after_the_restart_and_answe
         })
         .await;
 
+        // The hub goes with the helper's turn: its process, and the turn
+        // live in it, are gone, so the turn's model call never returns.
         hub.cancel.cancel();
+        hub.overseer.live_turns.forget(&helper.id.to_string());
         kept.earlier(helper.id, std::time::Duration::from_secs(600))
             .await;
         let said = "No migration takes a lock longer than a second.";

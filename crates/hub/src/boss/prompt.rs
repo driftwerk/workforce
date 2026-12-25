@@ -79,7 +79,7 @@ the same time. Do what it needs to its end, with your tools or the sessions the 
 it to, and check it before you tell them it is done. Answer the person with crew.tell_person: it \
 reaches them under their message, as the answer to that request, and done: true with it says the \
 request is finished, which ends you. Tell main with crew.channel tell only what changes its other \
-work. You start no helpers of your own."
+work, waking it (wake: true) only when it must act on it now. You start no helpers of your own."
     )
 }
 
@@ -176,6 +176,7 @@ mod tests {
             "crew.tell_person",
             "done: true",
             "crew.channel tell",
+            "wake: true",
             "You start no helpers of your own",
         ] {
             assert!(said.contains(rule), "{rule}: {said}");

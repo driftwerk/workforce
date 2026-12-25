@@ -38,7 +38,7 @@ use crate::coding_sandbox::{
 use crate::mcp_turn::{ClientTimeout, McpExposure, RoundTools};
 use crate::serve::AgentService;
 use crate::subscription::completion::failure_of;
-use crate::subscription::pools::{HeldSlot, TurnSlot};
+use crate::subscription::pools::{HeldSlot, Pool, TurnSlot};
 use crate::subscription::{Login, SubscriptionError};
 use crate::turn_loop::tools::TurnTools;
 
@@ -521,10 +521,19 @@ impl AgentTurnRig {
         };
         let started = Instant::now();
         let deadline = started + turn.timeout;
+        // Main's turn with the person is their front door: it never queues
+        // for a slot behind other CLI turns, its own helpers' included
+        // (DW-1231 §2), and is bounded by its front's time instead.
+        let front = Pool::new(0);
+        let pool = if conversation.is_some_and(|c| crate::boss::front::is_front(&c.session.id)) {
+            &front
+        } else {
+            service.subscriptions().pools().turns()
+        };
         let slot = match tokio::time::timeout_at(
             deadline,
             TurnSlot::acquire(
-                service.subscriptions().pools().turns(),
+                pool,
                 &turn.cancel,
                 waiting(turn.cli, turn.progress.as_ref(), "waiting for a free slot"),
             ),
