@@ -417,11 +417,14 @@ async fn an_answer_posted_before_its_hub_went_is_posted_once_and_closes_its_requ
         done(kept.store.as_ref(), ask.id).await;
         assert_eq!(hub.posted(first), 1);
         assert_eq!(hub.posted(again), 0, "posted once");
-        assert!(hub
-            .sent()
-            .await
-            .iter()
-            .any(|b| b.contains("Told the person already")));
+        eventually("the helper told it was posted already", async || {
+            hub.sent()
+                .await
+                .iter()
+                .any(|b| b.contains("Told the person already"))
+                .then_some(())
+        })
+        .await;
     })
     .await;
 }
