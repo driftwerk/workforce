@@ -17,7 +17,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
-use workforce_common::oversight::{Cadence, CHANNELS_PARALLEL};
+use workforce_common::oversight::Cadence;
 use workforce_common::session::BOARD_HEAD;
 use workforce_desk::update::MentionedUpdate;
 use workforce_desk::update_cadence::Saying;
@@ -498,16 +498,21 @@ impl Runner {
         }
     }
 
-    /// When a fresh round of `c` is owed on `pending`, oldest first: at once,
-    /// unless every one of them only settles and a round would not be full,
-    /// when the oldest has waited [`Hands::settle`], as the store's clock
-    /// reads, so a burst of them is one round on any replica; and not before
-    /// the cards on their way of the turns it tells of have come, or waited
-    /// long enough ([`super::digest::awaiting`]).
+    /// When a fresh round of `c` is owed on `pending`, oldest first: never
+    /// for its children's routine words alone ([`super::channels::wakes`]),
+    /// which wait for the next; else at once, unless every one of them only
+    /// settles and a round would not be full, when the oldest has waited
+    /// [`Hands::settle`], as the store's clock reads, so a burst of them is
+    /// one round on any replica; and not before the cards on their way of
+    /// the turns it tells of have come, or waited long enough
+    /// ([`super::digest::awaiting`]).
     async fn due(&self, c: &Conversation, pending: &[Notice]) -> Result<Owed> {
         let Some(oldest) = pending.first() else {
             return Ok(Owed::Nothing);
         };
+        if !pending.iter().any(|n| super::channels::wakes(&n.notice)) {
+            return Ok(Owed::Nothing);
+        }
         let store = self.bosses.store.as_ref();
         let settle = self.hands.settle(c);
         let settles = !settle.is_zero()
@@ -545,11 +550,13 @@ impl Runner {
         if !self.hands.conversing(&c) {
             return Ok(false);
         }
-        let slots = match c.child {
+        let slots = match &c.child {
             None => 0,
-            Some(_) => super::updates::settings(store, self.hands.as_ref(), &c)
+            Some(child) => super::updates::settings(store, self.hands.as_ref(), &c)
                 .await
-                .map_or(CHANNELS_PARALLEL, |(cadence, _)| cadence.max_parallel),
+                .map(|(cadence, _)| cadence)
+                .unwrap_or_default()
+                .slots(child.helper),
         };
         let Some(claim) = self.hands.claim(&c, slots)? else {
             return Ok(false);
@@ -935,6 +942,10 @@ impl Runner {
     /// `c`'s turn failed with `error`: it waits longer each time, and the
     /// person is told once it keeps failing.
     async fn failed(&self, c: &Conversation, error: &str) -> Result<()> {
+        if super::helpers::is_helper(c) {
+            tracing::warn!(conversation = %c.id, error, "a helper's turn failed");
+            return super::helpers::failed(&self.bosses, c, error).await;
+        }
         let failures = self.bosses.store.failed(c.id, error).await?;
         self.back_off(c, error, failures, backoff(failures))
             .await
@@ -1101,6 +1112,7 @@ fn timed(
         target: super::TIMING,
         conversation = %c.id,
         main = c.child.is_none(),
+        role = role_of(c),
         notices = batch.len(),
         person = person.count(),
         waited_ms = since(heard, Some(begun)),
@@ -1112,6 +1124,17 @@ fn timed(
         ended = how,
         "a boss turn ended"
     );
+}
+
+/// What `c` is to its family, as its turns' timings say.
+fn role_of(c: &Conversation) -> &'static str {
+    match &c.child {
+        None => "main",
+        Some(child) if child.helper => "helper",
+        Some(child) if child.watch => "watch",
+        Some(child) if child.is_thread() => "thread",
+        Some(_) => "channel",
+    }
 }
 
 /// What is owed again to a round of `c` when its context
@@ -1210,7 +1233,8 @@ fn own_again(words: &[Notice], carried: Option<&str>, tz: Tz) -> Option<String> 
 }
 
 /// What `c`'s boss waits to tell its person: the promises `c` made, or its
-/// whole family's when it is main, their times read in `tz`; `Some(None)`
+/// whole family's when it is main or a helper (main itself at work on one
+/// request), their times read in `tz`; `Some(None)`
 /// when none waits, and `None` when the hub keeps no notifications or they
 /// couldn't be read, which leaves them as the boss was last given them,
 /// never the round undone: they wait in `store` all the same.
@@ -1221,6 +1245,7 @@ pub(crate) async fn promised(
 ) -> Option<Option<String>> {
     let made_in = c
         .anchor()
+        .filter(|_| !super::helpers::is_helper(c))
         .map(|thread| super::person::told_target(Some(thread.to_string())).place);
     let lines = open_lines(store?, &c.key.agent, &c.key.person, made_in.as_ref(), tz)
         .await

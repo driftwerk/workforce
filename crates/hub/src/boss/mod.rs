@@ -15,8 +15,11 @@ pub(crate) mod deliver;
 pub(crate) mod digest;
 #[cfg(feature = "postgres")]
 pub(crate) mod dm;
+pub(crate) mod front;
 #[cfg(feature = "postgres")]
 pub(crate) mod hands;
+#[cfg(feature = "postgres")]
+pub(crate) mod helpers;
 pub mod inbox;
 #[cfg(feature = "postgres")]
 pub mod limit;
@@ -60,6 +63,11 @@ use std::sync::Arc;
 /// The log target of how long a boss's turns and their parts take, and how
 /// big the context its engine reads is, kept at info by the default filter.
 pub(crate) const TIMING: &str = "workforce_hub::boss::timing";
+
+/// The log target of Desk's helpers (DW-1231): each started, answered,
+/// stopped or failed, and each call main's front refused or stopped, its
+/// metadata alone, kept at info by the default filter.
+pub(crate) const HELPERS: &str = "workforce_hub::boss::helpers";
 
 pub use bus::BossBus;
 pub use store::BossStore;

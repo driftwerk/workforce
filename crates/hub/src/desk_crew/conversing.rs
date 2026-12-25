@@ -43,6 +43,21 @@ pub(crate) use route::{
     all_in_its_words, cleans_up, in_its_words, plainly, route, schema, Call, PLANNED,
 };
 
+/// What the boss tells the person with `crew.tell_person`: `text`, in the
+/// thread of its DM `place` names, or the DM; of `kind` when it isn't their
+/// answer; finishing what they asked when `done`, those of their messages
+/// `asks` names by their handles when it names any.
+pub(crate) struct Telling<'a> {
+    pub text: &'a str,
+    pub place: Option<&'a str>,
+    pub kind: Option<EventKind>,
+    pub done: bool,
+    pub asks: &'a [String],
+}
+
+/// What a tell Desk couldn't post just now is answered with.
+const UNTOLD: &str = "Not told: Desk couldn't post it just now; try again in a moment.";
+
 /// A boss's call read into what it would do, and what the level table
 /// weighs it by.
 pub(crate) struct Weighed {
@@ -973,26 +988,36 @@ impl CrewHub {
         true
     }
 
-    /// Posts `text` to the person of `c`, the boss `b`'s conversation, in
-    /// its own words, as their update settings let it: its answer to them
-    /// always, a report of `kind` (progress unsaid) right away, held for the
-    /// roundup or kept for when they ask. In its Desk DM, or the thread of
-    /// it `place` names, by default the one the person's words this turn
-    /// answers were said in last; then in its Slack thread when they have it
-    /// there. The asks given this turn where it is told are closed as
-    /// answered when `done` says it finishes them.
+    /// Posts `told`'s words to the person of `c`, the boss `b`'s
+    /// conversation, in its own words, as their update settings let it: its
+    /// answer to them always, a report of its kind (progress unsaid) right
+    /// away, held for the roundup or kept for when they ask. In its Desk DM,
+    /// or the thread of it `told` names, by default the one the person's
+    /// words this turn answers were said in last; then in its Slack thread
+    /// when they have it there. The asks given this turn where it is told,
+    /// those it names alone when it names any, are closed as answered when
+    /// it says it finishes them; with several open and none named, nothing
+    /// is told, so one answer never closes another. A helper's words are its
+    /// answer, under the person's message ([`Self::helper_tells`]).
     pub(crate) async fn tell_person(
         &self,
         b: &Bound,
         c: &Conversation,
-        text: &str,
-        place: Option<&str>,
-        kind: Option<EventKind>,
-        done: bool,
+        told: Telling<'_>,
     ) -> Result<Value, String> {
-        const UNTOLD: &str = "Not told: Desk couldn't post it just now; try again in a moment.";
+        let Telling {
+            text,
+            place,
+            kind,
+            done,
+            asks,
+        } = told;
         let bosses = self.bosses().ok_or("Not told: Desk is not running.")?;
         let store = bosses.store.as_ref();
+        let named = crate::boss::helpers::asks_named(store, c, asks).await?;
+        if crate::boss::helpers::is_helper(c) {
+            return self.helper_tells(b, c, text, done, &named).await;
+        }
         let given = crate::boss::dm::last_given(store, c.id, place)
             .await
             .map_err(|e| {
@@ -1005,6 +1030,10 @@ impl CrewHub {
         let thread = given
             .as_ref()
             .and_then(|n| person::thread_of(&n.notice.dedupe));
+        let answered = thread.clone().unwrap_or_else(|| person::DM.to_string());
+        if done && named.is_empty() {
+            crate::boss::helpers::one_answer(store, c, &answered).await?;
+        }
         let answers = given
             .as_ref()
             .is_some_and(|n| crate::boss::work::asks::given_this_turn(c, n));
@@ -1064,10 +1093,78 @@ impl CrewHub {
         }
         let slack = slack::post(self, c, slack::Post::Text(text)).await;
         let said = slack::said_with(told, slack);
-        let answered = thread.as_deref().unwrap_or(person::DM);
         Ok(json!(
-            crate::boss::work::asks::told_with(store, c, said, done, Some(answered)).await
+            crate::boss::work::asks::told_naming(store, c, said, done, Some(&answered), &named)
+                .await
         ))
+    }
+
+    /// Posts `text`, the helper `c`'s answer, to the person under their
+    /// message it answers, in main's DM, as their update settings let an
+    /// answer; then in main's Slack thread when they have it there. It
+    /// answers the asks `named`, else its own, closing them when `done`
+    /// says it finishes them, and main hears it answered without being
+    /// woken.
+    async fn helper_tells(
+        &self,
+        b: &Bound,
+        c: &Conversation,
+        text: &str,
+        done: bool,
+        named: &[uuid::Uuid],
+    ) -> Result<Value, String> {
+        use crate::boss::helpers;
+        let bosses = self.bosses().ok_or("Not told: Desk is not running.")?;
+        let store = bosses.store.as_ref();
+        let main = store
+            .conversation(c.root())
+            .await
+            .ok()
+            .flatten()
+            .ok_or(UNTOLD)?;
+        let (target, row) = helpers::told_at(c);
+        let word = Word {
+            text: text.to_string(),
+            thread: None,
+            saying: Saying::Answer,
+            event: c.latest_turn(),
+        };
+        let tz = self.desk().timezone();
+        let delivered = deliver::deliver(
+            store,
+            c,
+            &b.oversight.updates.cadence,
+            tz,
+            &word,
+            |stamp| async {
+                let delivery = crate::desk_surface::Delivery::told(text, Some(c.latest_turn()))
+                    .stamped(stamp)
+                    .replying_to(row);
+                crate::desk_surface::deliver(&b.service, &c.key.person, &target, delivery)
+                    .await
+                    .map(drop)
+            },
+        )
+        .await
+        .map_err(|e| {
+            tracing::warn!(error = %format!("{e:#}"), "a helper's post to the person failed");
+            UNTOLD.to_string()
+        })?;
+        if let Some(unsent) = delivered.unsent(tz) {
+            return Ok(deliver::unsent_answer(unsent));
+        }
+        let closed = helpers::answered(bosses, c, named, done, text)
+            .await
+            .map_err(|e| {
+                tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the asks a helper answered couldn't be kept");
+                "Told the person, under their message, but what it answered wasn't kept: say done again.".to_string()
+            })?;
+        let slack = slack::post(self, &main, slack::Post::Text(text)).await;
+        let said = slack::said_with("Told the person, under their message.", slack);
+        Ok(json!(match closed.is_empty() {
+            true => said,
+            false => format!("{said} Closed as answered: ask {}.", closed.join(", ")),
+        }))
     }
 
     /// Reacts with `emoji` on the person's message the boss `b`'s

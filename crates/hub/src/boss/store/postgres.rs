@@ -48,6 +48,8 @@ const OPEN_ITEM: &str = "state NOT IN ('done', 'dropped')";
 
 /// What a conversation's `role` says of its family's Watch.
 const WATCH_ROLE: &str = "watch";
+/// What a conversation's `role` says of a helper.
+const HELPER_ROLE: &str = "helper";
 
 const BY_KEY: &str = "SELECT * FROM conversations WHERE agent = $1 AND person = $2 AND scope = $3";
 
@@ -330,6 +332,7 @@ fn child_of(row: &Row) -> Result<Option<Child>> {
                 done_at: row.try_get("done_at")?,
                 archived_at: row.try_get("archived_at")?,
                 watch: row.try_get::<_, Option<String>>("role")?.as_deref() == Some(WATCH_ROLE),
+                helper: row.try_get::<_, Option<String>>("role")?.as_deref() == Some(HELPER_ROLE),
             })
         })
         .transpose()
@@ -658,7 +661,8 @@ impl BossStore for PostgresBossStore {
              SELECT $1, $2, $3, $4, $5, $6, $7, 'open' \
              WHERE EXISTS (SELECT 1 FROM conversations WHERE id = $5 AND parent IS NULL) \
                AND (SELECT count(*) FROM conversations \
-                   WHERE parent = $5 AND channel_state = 'open' AND role IS NULL) < $8 \
+                   WHERE parent = $5 AND channel_state = 'open' \
+                     AND role IS DISTINCT FROM 'watch') < $8 \
              ON CONFLICT DO NOTHING",
             &[
                 &id,
@@ -692,6 +696,76 @@ impl BossStore for PostgresBossStore {
         match made.child.as_ref().map(|c| c.parent) == Some(parent.id) {
             true => Ok(made),
             false => Err(eyre!("boss conversation {} is another's child", made.id)),
+        }
+    }
+
+    async fn ensure_helper(
+        &self,
+        id: Uuid,
+        parent: &Conversation,
+        ask: Uuid,
+        anchor: &str,
+    ) -> Result<Conversation> {
+        if parent.child.is_some() {
+            return Err(eyre!("boss conversation {} is a child itself", parent.id));
+        }
+        let key = parent.key.child(Some(ask), anchor);
+        let mut client = self.pool.get().await?;
+        let tx = client.transaction().await?;
+        stops_locked(&tx, &key.person).await?;
+        tx.execute(
+            "SELECT 1 FROM conversations WHERE id = $1 AND parent IS NULL FOR UPDATE",
+            &[&parent.id],
+        )
+        .await?;
+        tx.execute(
+            "UPDATE conversations SET item = $3, role = $4 \
+             WHERE id = $1 AND parent = $2 AND item IS NULL AND role IS NULL \
+               AND channel_state = 'open' \
+               AND NOT EXISTS (SELECT 1 FROM conversations o WHERE o.parent = $2 AND o.item = $3)",
+            &[&id, &parent.id, &ask, &HELPER_ROLE],
+        )
+        .await?;
+        tx.execute(
+            "INSERT INTO conversations (id, agent, person, scope, parent, item, anchor, \
+                 channel_state, role) \
+             SELECT $1, $2, $3, $4, $5, $6, $7, 'open', $8 \
+             WHERE EXISTS (SELECT 1 FROM conversations WHERE id = $5 AND parent IS NULL) \
+               AND (SELECT count(*) FROM conversations \
+                   WHERE parent = $5 AND channel_state = 'open' \
+                     AND role IS DISTINCT FROM 'watch') < $9 \
+             ON CONFLICT DO NOTHING",
+            &[
+                &id,
+                &key.agent,
+                &key.person,
+                &key.scope,
+                &parent.id,
+                &ask,
+                &anchor,
+                &HELPER_ROLE,
+                &i64::try_from(MAX_OPEN)?,
+            ],
+        )
+        .await?;
+        stop_kept(&tx, &key.person).await?;
+        let made = tx
+            .query_opt(
+                "SELECT * FROM conversations WHERE parent = $1 AND item = $2",
+                &[&parent.id, &ask],
+            )
+            .await?
+            .ok_or_else(|| {
+                eyre!(
+                    "boss conversation {} is no main one or has {MAX_OPEN} children open, or {id} is another's",
+                    parent.id
+                )
+            })
+            .and_then(|row| conversation_of(&row))?;
+        tx.commit().await?;
+        match made.child.as_ref().is_some_and(|c| c.helper) {
+            true => Ok(made),
+            false => Err(eyre!("ask {ask} has a channel of its own, {}", made.id)),
         }
     }
 
@@ -1299,7 +1373,7 @@ impl BossStore for PostgresBossStore {
                  FROM inbox i WHERE i.conversation = c.id \
                  AND CASE i.state WHEN 'pending' THEN i.recorded_at WHEN 'given' THEN i.given_at END \
                      < now() - make_interval(secs => $1::double precision) \
-                 AND NOT (i.state = 'pending' AND i.kind = 'channel' AND i.dedupe LIKE $2)) \
+                 AND NOT (i.state = 'pending' AND i.kind = 'channel' AND i.dedupe LIKE ANY($2))) \
              ORDER BY c.created_at, c.id",
             &[&age.as_secs_f64(), &crate::boss::channels::unwoken()],
             conversation_of,
@@ -2107,15 +2181,20 @@ impl BossStore for PostgresBossStore {
         due_at: DateTime<Utc>,
         notice: Option<&NewNotice>,
     ) -> Result<bool> {
-        if notice.is_some_and(|n| n.conversation != conversation) {
-            return Err(eyre!("roundup {slot}'s notice is for another conversation"));
-        }
         let state = match notice {
             Some(_) => RoundupState::Due,
             None => RoundupState::Skipped,
         };
         let mut client = self.pool.get().await?;
         let tx = client.transaction().await?;
+        if let Some(n) = notice.filter(|n| n.conversation != conversation) {
+            tx.query_opt(
+                "SELECT 1 FROM conversations WHERE id = $1 AND parent = $2",
+                &[&n.conversation, &conversation],
+            )
+            .await?
+            .ok_or_else(|| eyre!("roundup {slot}'s notice is for another conversation"))?;
+        }
         tx.execute(
             "SELECT pg_advisory_xact_lock(hashtextextended('boss.roundups:' || $1::uuid::text, 0))",
             &[&conversation],

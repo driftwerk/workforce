@@ -159,7 +159,8 @@ fn clock(at: DateTime<Utc>, now: DateTime<Utc>, tz: Tz) -> String {
 }
 
 /// The board of `c`'s family at `now`, times read in `tz`, when `c` is a
-/// main conversation, its asks of the person open while `needs` says so.
+/// main conversation or a helper (main itself at work on one request), its
+/// asks of the person open while `needs` says so.
 pub(crate) async fn of<F, Fut>(
     store: &dyn BossStore,
     c: &Conversation,
@@ -171,10 +172,15 @@ where
     F: Fn(String) -> Fut,
     Fut: Future<Output = bool>,
 {
-    if c.child.is_some() {
-        return Ok(None);
-    }
-    Ok(render(&rows(store, c, needs, now).await?, now, tz))
+    let main = match &c.child {
+        None => c.clone(),
+        Some(child) if child.helper => match store.conversation(child.parent).await? {
+            Some(main) => main,
+            None => return Ok(None),
+        },
+        Some(_) => return Ok(None),
+    };
+    Ok(render(&rows(store, &main, needs, now).await?, now, tz))
 }
 
 /// The lines of `main`'s family at `now`: each channel open or closed
@@ -277,9 +283,13 @@ where
         .min()
         .unwrap_or(Stands::Idle),
     };
+    let handle = match child.helps() {
+        Some(ask) => format!("helper {} · for ask {}", c.id, super::work::handle(ask)),
+        None => c.id.to_string(),
+    };
     Ok(BoardRow {
         name: named(store, c).await?,
-        handle: c.id.to_string(),
+        handle,
         state,
         headline: paused.or_else(|| turn.as_ref().map(|d| headline_of(d).to_string())),
         since: since(work.map(|w| w.updated_at), turn.as_ref())

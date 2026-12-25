@@ -549,31 +549,40 @@ pub(crate) fn assemble(
 }
 
 /// Makes `c`'s roundup when one has come and the last is told: due now,
-/// with a notice for its boss when there is something to tell, else
-/// skipped. Whether it is to be woken.
+/// with a notice for its writer ([`writer`]) when there is something to
+/// tell, else skipped. Who is to be woken for it.
 async fn open(
     store: &dyn BossStore,
     hands: &dyn Hands,
     c: &Conversation,
     now: DateTime<Utc>,
-) -> Result<bool> {
+) -> Result<Option<Uuid>> {
     let Some((cadence, tz)) = super::updates::settings(store, hands, c).await else {
-        return Ok(false);
+        return Ok(None);
     };
     let Some(last) = settled(store, c).await? else {
-        return Ok(false);
+        return Ok(None);
     };
     let held = store.held(c.id).await?;
     let Some(due) =
         due(&cadence, last, now, &tz).or_else(|| flush(&cadence, &held, last, now, &tz))
     else {
-        return Ok(false);
+        return Ok(None);
     };
     let notice = notice_of(store, hands, c, (&cadence, &tz), &due, held, now).await?;
     let made = store
         .open_roundup(c.id, &due.slot, now, notice.as_ref())
         .await?;
-    Ok(made && notice.is_some())
+    Ok(notice.filter(|_| made).map(|n| n.conversation))
+}
+
+/// Who of `c`'s family writes its roundup: its Watch, which holds the
+/// sessions it tells of, so main's turns stay the person's; main where it
+/// has none.
+async fn writer(store: &dyn BossStore, c: &Conversation) -> Result<Uuid> {
+    Ok(super::channels::watching(store, c.id)
+        .await?
+        .map_or(c.id, |watch| watch.id))
 }
 
 /// When `c`'s last roundup was due, once it went: `None` while one is
@@ -635,8 +644,9 @@ async fn notice_of(
     let activity = store.activity(c.id, due.since, now).await?;
     let says = !activity.is_empty() || g.held.iter().any(for_roundup) || g.aside.says();
     let link = |s: &str| hands.session_link(c, s);
+    let to = writer(store, c).await?;
     Ok(says.then(|| NewNotice {
-        conversation: c.id,
+        conversation: to,
         kind: NoticeKind::Roundup,
         source: "hub".into(),
         about: None,
@@ -690,12 +700,13 @@ pub(crate) async fn now(
     Ok(Asked::Coming)
 }
 
-/// The person asks for `c`'s roundup now, as [`now`], its boss woken when
-/// one comes, on whichever replica runs it.
+/// The person asks for `c`'s roundup now, as [`now`], its writer woken
+/// when one is made, on whichever replica runs it.
 pub(crate) async fn asked(bosses: &Bosses, hands: &dyn Hands, c: &Conversation) -> Result<Asked> {
-    let asked = now(bosses.store.as_ref(), hands, c).await?;
+    let store = bosses.store.as_ref();
+    let asked = now(store, hands, c).await?;
     if asked == Asked::Coming {
-        bosses.bus.kick(c.id).await;
+        bosses.bus.kick(writer(store, c).await?).await;
     }
     Ok(asked)
 }
@@ -811,8 +822,8 @@ pub(crate) async fn sweep(store: &dyn BossStore, hands: &dyn Hands) -> Result<Ve
     let mut woken = Vec::new();
     for c in store.owing_roundups().await? {
         match open(store, hands, &c, now).await {
-            Ok(true) => woken.push(c.id),
-            Ok(false) => {}
+            Ok(Some(to)) => woken.push(to),
+            Ok(None) => {}
             Err(e) => {
                 tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "a boss conversation's roundup couldn't be made");
             }

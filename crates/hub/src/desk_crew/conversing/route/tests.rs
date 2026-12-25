@@ -145,7 +145,8 @@ fn reads_and_its_own_bookkeeping_are_never_weighed_as_acting() {
             text: "done".into(),
             thread: None,
             kind: None,
-            done: false
+            done: false,
+            asks: Vec::new()
         })
     );
     assert_eq!(
@@ -157,7 +158,8 @@ fn reads_and_its_own_bookkeeping_are_never_weighed_as_acting() {
             text: "Lint fails.".into(),
             thread: None,
             kind: Some(EventKind::Problem),
-            done: false
+            done: false,
+            asks: Vec::new()
         })
     );
     assert!(route(
@@ -214,9 +216,37 @@ fn reads_and_its_own_bookkeeping_are_never_weighed_as_acting() {
             text: "All 12 closed.".into(),
             thread: Some("t-1".into()),
             kind: None,
-            done: true
+            done: true,
+            asks: Vec::new()
         })
     );
+    assert_eq!(
+        route(
+            "crew.tell_person",
+            &json!({ "text": "Both merged.", "done": true, "ask": [" a1b2c3 ", "d4e5f6"] })
+        ),
+        Ok(Call::Tell {
+            text: "Both merged.".into(),
+            thread: None,
+            kind: None,
+            done: true,
+            asks: vec!["a1b2c3".into(), "d4e5f6".into()]
+        })
+    );
+    assert_eq!(
+        route(
+            "crew.tell_person",
+            &json!({ "text": "On it.", "ask": "a1b2c3" })
+        ),
+        Ok(Call::Tell {
+            text: "On it.".into(),
+            thread: None,
+            kind: None,
+            done: false,
+            asks: vec!["a1b2c3".into()]
+        })
+    );
+    assert!(route("crew.tell_person", &json!({ "text": "x", "ask": 3 })).is_err());
     for emoji in ["👍", "🙏🏽", "👨‍👩‍👧", "✅", "❤️", "🇬🇧", "1️⃣", "🏴󠁧󠁢󠁳󠁣󠁴󠁿"]
     {
         assert_eq!(

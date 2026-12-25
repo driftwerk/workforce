@@ -46,6 +46,11 @@ pub fn is_ask(item: &WorkItem) -> bool {
         .is_some_and(|s| s.starts_with(SOURCE))
 }
 
+/// The key of the notice of the person's words `ask` is the ask of.
+pub fn words_key(ask: &WorkItem) -> Option<&str> {
+    ask.source.as_deref()?.strip_prefix(SOURCE)
+}
+
 /// The thread of the person's DM the words of `ask` were said in, if any:
 /// where what is said of it goes.
 pub fn thread(ask: &WorkItem) -> Option<String> {
@@ -102,7 +107,7 @@ pub async fn track(store: &dyn BossStore, c: &Conversation, given: &[Notice]) ->
 }
 
 /// Whether `item` is an ask the boss holds itself, open or taken on.
-fn the_boss_holds(item: &WorkItem) -> bool {
+pub(crate) fn the_boss_holds(item: &WorkItem) -> bool {
     is_ask(item)
         && matches!(item.state, ItemState::Open | ItemState::Doing)
         && item.holder == Holder::Boss
@@ -175,7 +180,7 @@ fn asked_of<'a>(c: &Conversation, item: &'a WorkItem) -> Option<Via<'a>> {
 }
 
 /// Saves `ask` done at `now`, shown by `evidence`.
-async fn close(
+pub(crate) async fn close(
     store: &dyn BossStore,
     ask: WorkItem,
     evidence: &str,
@@ -225,15 +230,18 @@ pub(crate) fn given_this_turn(c: &Conversation, n: &Notice) -> bool {
     given_to(&answering(c), n)
 }
 
-/// Closes as answered the asks of the person's words given to `c`'s
-/// running turn, or to the turn it was given to answer, that the boss
-/// holds, said where it named `place` ([`Via::said_in`]) or anywhere when it
-/// named none, now it has told the person there it is done with them; their
-/// handles.
-async fn told(store: &dyn BossStore, c: &Conversation, place: Option<&str>) -> Result<Vec<String>> {
+/// The open asks of the person's words given to `c`'s running turn, or to
+/// the turn it was given to answer, that `c` holds itself, said where it
+/// named `place` ([`Via::said_in`]) or anywhere when it named none: what a
+/// tell of its there answers.
+pub(crate) async fn given_open(
+    store: &dyn BossStore,
+    c: &Conversation,
+    place: Option<&str>,
+) -> Result<Vec<WorkItem>> {
     let turns = answering(c);
     let now = store.now().await?;
-    let mut closed = Vec::new();
+    let mut open = Vec::new();
     for n in store
         .person_words(c.id, now - GIVEN_WITHIN)
         .await?
@@ -245,14 +253,33 @@ async fn told(store: &dyn BossStore, c: &Conversation, place: Option<&str>) -> R
             })
         })
     {
-        let open = store
+        let held = store
             .item(ask_id(c.id, &n.notice.dedupe))
             .await?
-            .filter(|i| i.conversation == c.root() && the_boss_holds(i));
-        if let Some(ask) = open {
-            closed.push(handle(ask.id));
-            close(store, ask, ANSWERED, now).await?;
-        }
+            .filter(|i| i.conversation == c.root() && i.held_by == c.holds() && the_boss_holds(i));
+        open.extend(held);
+    }
+    Ok(open)
+}
+
+/// Closes as answered the asks [`given_open`] gives, those `named` alone
+/// when it names any, now `c`'s boss has told the person there it is done
+/// with them; their handles.
+async fn told(
+    store: &dyn BossStore,
+    c: &Conversation,
+    place: Option<&str>,
+    named: &[Uuid],
+) -> Result<Vec<String>> {
+    let now = store.now().await?;
+    let mut closed = Vec::new();
+    for ask in given_open(store, c, place)
+        .await?
+        .into_iter()
+        .filter(|a| named.is_empty() || named.contains(&a.id))
+    {
+        closed.push(handle(ask.id));
+        close(store, ask, ANSWERED, now).await?;
     }
     Ok(closed)
 }
@@ -268,13 +295,26 @@ pub async fn told_with(
     done: bool,
     place: Option<&str>,
 ) -> String {
+    told_naming(store, c, said, done, place, &[]).await
+}
+
+/// [`told_with`], closing those of the asks it answers `named` alone when
+/// it names any.
+pub async fn told_naming(
+    store: &dyn BossStore,
+    c: &Conversation,
+    said: String,
+    done: bool,
+    place: Option<&str>,
+    named: &[Uuid],
+) -> String {
     if let Err(e) = replied(store, c, place).await {
         tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "a boss's reply to the person wasn't kept on their asks");
     }
     if !done {
         return said;
     }
-    match told(store, c, place).await {
+    match told(store, c, place, named).await {
         Ok(closed) if !closed.is_empty() => {
             format!("{said} Closed as answered: ask {}.", closed.join(", "))
         }

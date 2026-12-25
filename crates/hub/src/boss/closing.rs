@@ -572,8 +572,9 @@ impl BossTurn {
     }
 
     /// How the turn of `c` that left `result` closed toward the person, as
-    /// `store` keeps their asks: unanswered when an ask of words it heard
-    /// waits on a reply. Asks that can't be read are left to come back as
+    /// `store` keeps their asks: unanswered when an ask of words it heard,
+    /// still its own, waits on a reply; one it handed to a helper is the
+    /// helper's to answer. Asks that can't be read are left to come back as
     /// any open ask does ([`asks::after_turn`]).
     pub(crate) async fn closing(
         &self,
@@ -584,7 +585,9 @@ impl BossTurn {
         let mut owed = Vec::new();
         for dedupe in self.heard(result) {
             match store.item(asks::ask_id(c.id, &dedupe)).await {
-                Ok(Some(ask)) if asks::unreplied(&ask) => owed.push(dedupe),
+                Ok(Some(ask)) if asks::unreplied(&ask) && ask.held_by == c.holds() => {
+                    owed.push(dedupe)
+                }
                 Ok(_) => {}
                 Err(e) => {
                     tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "whether a boss replied to the person couldn't be read");

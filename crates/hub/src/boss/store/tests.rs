@@ -2486,6 +2486,7 @@ pub(super) async fn children(store: &dyn BossStore) {
             done_at: None,
             archived_at: None,
             watch: false,
+            helper: false,
         })
     );
     assert_eq!(
@@ -3287,6 +3288,86 @@ async fn watch_children(store: &dyn BossStore) {
         .contains(&watch));
 }
 
+async fn helper_children(store: &dyn BossStore) {
+    let main = conversation(store, &unique("kingsley"), "main").await;
+    let (ask, other) = (Uuid::new_v4(), Uuid::new_v4());
+    let id = Uuid::new_v4();
+    let helper = store.ensure_helper(id, &main, ask, "row-1").await.unwrap();
+    assert_eq!(helper.id, id);
+    let child = helper.child.clone().unwrap();
+    assert!(child.helper && !child.is_thread() && !child.is_channel());
+    assert_eq!((child.parent, child.helps()), (main.id, Some(ask)));
+    assert_eq!(
+        store
+            .ensure_helper(Uuid::new_v4(), &main, ask, "row-1")
+            .await
+            .unwrap(),
+        helper,
+        "one helper an ask"
+    );
+    assert_eq!(
+        store.conversation(id).await.unwrap().unwrap(),
+        helper,
+        "read back a helper"
+    );
+
+    let thread = store
+        .ensure_child(Uuid::new_v4(), &main, None, "row-2")
+        .await
+        .unwrap();
+    let adopted = store
+        .ensure_helper(thread.id, &main, other, "row-2")
+        .await
+        .unwrap();
+    assert_eq!(adopted.id, thread.id, "the thread on its row is adopted");
+    assert_eq!(adopted.child.unwrap().helps(), Some(other));
+
+    let work = Uuid::new_v4();
+    store
+        .ensure_child(Uuid::new_v4(), &main, Some(work), "row-3")
+        .await
+        .unwrap();
+    assert!(
+        store
+            .ensure_helper(Uuid::new_v4(), &main, work, "row-4")
+            .await
+            .is_err(),
+        "a channel's work has no helper"
+    );
+    assert!(
+        store
+            .ensure_helper(Uuid::new_v4(), &helper, Uuid::new_v4(), "row-5")
+            .await
+            .is_err(),
+        "a helper starts none"
+    );
+    let open = store.children(main.id, false).await.unwrap().len();
+    for n in open..crate::boss::channels::MAX_OPEN {
+        store
+            .ensure_helper(Uuid::new_v4(), &main, Uuid::new_v4(), &format!("full-{n}"))
+            .await
+            .unwrap();
+    }
+    assert!(
+        store
+            .ensure_helper(Uuid::new_v4(), &main, Uuid::new_v4(), "row-over")
+            .await
+            .is_err(),
+        "helpers count toward the cap while open"
+    );
+    store
+        .set_channel_state(helper.id, ChannelState::Archived)
+        .await
+        .unwrap();
+    assert!(
+        store
+            .ensure_helper(Uuid::new_v4(), &main, Uuid::new_v4(), "row-after")
+            .await
+            .is_ok(),
+        "a closed one counts no more"
+    );
+}
+
 mod memory {
     use super::*;
 
@@ -3328,7 +3409,8 @@ mod memory {
         archiving,
         charges,
         digests,
-        watch_children
+        watch_children,
+        helper_children
     );
 
     #[tokio::test]
@@ -3444,7 +3526,8 @@ mod postgres {
         archiving,
         charges,
         digests,
-        watch_children
+        watch_children,
+        helper_children
     );
 
     #[tokio::test(flavor = "multi_thread")]
@@ -3477,6 +3560,13 @@ mod postgres {
                 b.ensure_watch(Uuid::new_v4(), &main, "watch-row"),
             );
             assert_eq!(x.unwrap(), y.unwrap(), "one Watch");
+
+            let ask = Uuid::new_v4();
+            let (x, y) = tokio::join!(
+                a.ensure_helper(Uuid::new_v4(), &main, ask, "row-1"),
+                b.ensure_helper(Uuid::new_v4(), &main, ask, "row-1"),
+            );
+            assert_eq!(x.unwrap(), y.unwrap(), "one helper an ask");
         })
         .await;
     }

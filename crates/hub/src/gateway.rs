@@ -1881,6 +1881,8 @@ pub(crate) fn desk_features(of_a_person: bool) -> Vec<String> {
         // A boss's channels are threads of its DM, kept where they are.
         .chain(deliveries.then_some(crate::boss::channels::FEATURE))
         .chain(deliveries.then_some(crate::boss::channels::RESUME_FEATURE))
+        // A boss's helpers are threads under the person's messages.
+        .chain(deliveries.then_some(crate::boss::helpers::FEATURE))
         // A boss's quick replies reach the person while its turn runs, by
         // voice as soon as words.
         .chain(deliveries.then_some(crate::boss::quick::FEATURE))
@@ -1947,6 +1949,7 @@ const DM_ALONE: &[&str] = &[
     DESK_DM_THREADS,
     crate::boss::channels::FEATURE,
     crate::boss::channels::RESUME_FEATURE,
+    crate::boss::helpers::FEATURE,
     DESK_THREAD_STARTS,
     DESK_DELETE,
     DESK_EDIT,

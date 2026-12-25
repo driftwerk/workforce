@@ -497,6 +497,7 @@ impl Hands for HubHands {
             origin: None,
             broadcast: crew.broadcast_tx(),
             free_within: crew.timing().free_within,
+            front_soft: Some(crew.timing().front_soft),
             crew: Some(Arc::downgrade(&crew)),
         };
         let _running = crew.running_turn(c.id, turn);
@@ -709,7 +710,7 @@ fn claim_in(
     }
     let slot = (0..slots)
         .find_map(|n| {
-            let key = super::channels::slot_key(c.root(), n);
+            let key = super::channels::slot_key(c, n);
             let here = InFlightGuard::claim(&SLOTS_HERE, key.clone())?;
             take(&key)
                 .transpose()
@@ -748,6 +749,9 @@ pub(crate) struct Seat {
     pub broadcast: tokio::sync::broadcast::Sender<crate::broadcast::BroadcastMessage>,
     /// How long a turn waits for its session to be free of another.
     pub free_within: std::time::Duration,
+    /// How long main's turn runs before it is told to hand what is left to
+    /// a helper ([`super::front::FRONT_SOFT`]), when it is told at all.
+    pub front_soft: Option<std::time::Duration>,
     /// The crew whose asks of the person its quick replies weigh as open,
     /// when on this hub's own Desk.
     pub crew: Option<Weak<CrewHub>>,
@@ -820,20 +824,53 @@ impl Turns {
         text: String,
         external_id: String,
     ) -> bool {
-        if !self.live.lock().contains(&c.id) {
-            return false;
-        }
-        let message = InjectedMessage::UserMessage {
-            text,
-            user: c.key.person.clone(),
-            external_id: Some(external_id),
-        };
-        service
-            .live_turns
-            .apply(&c.id.to_string(), Control::Inject(message))
-            .await
-            == Applied::Injected
+        injected(&self.live, service, c, text, external_id).await
     }
+}
+
+/// Gives `text` to `c`'s own turn, while `live` says it runs here, as
+/// `external_id`.
+async fn injected(
+    live: &Mutex<HashSet<Uuid>>,
+    service: &AgentService,
+    c: &Conversation,
+    text: String,
+    external_id: String,
+) -> bool {
+    if !live.lock().contains(&c.id) {
+        return false;
+    }
+    let message = InjectedMessage::UserMessage {
+        text,
+        user: c.key.person.clone(),
+        external_id: Some(external_id),
+    };
+    service
+        .live_turns
+        .apply(&c.id.to_string(), Control::Inject(message))
+        .await
+        == Applied::Injected
+}
+
+/// Tells main's turn `c`, live here, once it has run `after`, to hand what
+/// is left to a helper: told once, never cut. Nothing for a child.
+fn running_long(
+    live: &Arc<Mutex<HashSet<Uuid>>>,
+    service: &Arc<AgentService>,
+    c: &Conversation,
+    after: Option<std::time::Duration>,
+) -> Option<tokio_util::task::AbortOnDropHandle<()>> {
+    let after = after.filter(|_| c.child.is_none())?;
+    let (live, service, c) = (Arc::clone(live), Arc::clone(service), c.clone());
+    Some(tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
+        async move {
+            tokio::time::sleep(after).await;
+            let id = format!("front-soft:{}", c.latest_turn());
+            if injected(&live, &service, &c, super::front::RUNNING_LONG.into(), id).await {
+                tracing::info!(target: super::HELPERS, main = %c.id, "main told it runs long");
+            }
+        },
+    )))
 }
 
 /// A conversation's own turn live here, for as long as it is.
@@ -882,6 +919,8 @@ async fn attempt(
         super::conversation::mark(service.sessions.as_ref(), sid, &c.key)?;
     }
     let ours = Own::mark(&turns.live, c.id);
+    let _front = c.child.is_none().then(|| super::front::Front::mark(c.id));
+    let _long = running_long(&turns.live, service, c, seat.front_soft);
     turn.live(Utc::now());
     let shown = Shown::of(&seat.broadcast, service, sid);
     shown.say(sid, ChatProgress::Typing).await;

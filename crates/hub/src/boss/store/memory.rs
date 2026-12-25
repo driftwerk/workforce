@@ -276,6 +276,24 @@ impl Rows {
             .filter(|(l, until)| until.is_some() && l.holder == holder)
     }
 
+    /// Whether `parent` has room for one more open child: an error when
+    /// [`MAX_OPEN`] are open beside it.
+    fn room_for(&self, parent: Uuid) -> Result<()> {
+        let open = self
+            .conversations
+            .values()
+            .filter(|c| {
+                c.child.as_ref().is_some_and(|c| {
+                    c.parent == parent && c.state == ChannelState::Open && !c.watch
+                })
+            })
+            .count();
+        match open < MAX_OPEN {
+            true => Ok(()),
+            false => Err(eyre!("boss conversation {parent} has {open} children open")),
+        }
+    }
+
     fn drop_conversation(&mut self, id: Uuid) {
         let children: Vec<Uuid> = self
             .conversations
@@ -358,13 +376,8 @@ impl BossStore for MemoryBossStore {
         }
         let key = parent.key.child(item, anchor);
         let child = Child {
-            parent: parent.id,
             item,
-            anchor: anchor.into(),
-            state: ChannelState::Open,
-            done_at: None,
-            archived_at: None,
-            watch: false,
+            ..opened(parent.id, anchor)
         };
         let mut rows = self.rows.lock();
         rows.conversation(parent.id)?;
@@ -386,36 +399,53 @@ impl BossStore for MemoryBossStore {
         if rows.conversations.contains_key(&id) {
             return Err(eyre!("boss conversation {id} is another key's"));
         }
-        let open = rows
-            .conversations
-            .values()
-            .filter(|c| {
-                c.child.as_ref().is_some_and(|c| {
-                    c.parent == parent.id && c.state == ChannelState::Open && !c.watch
-                })
-            })
-            .count();
-        if open >= MAX_OPEN {
-            return Err(eyre!(
-                "boss conversation {} has {open} children open",
-                parent.id
-            ));
+        rows.room_for(parent.id)?;
+        rows.conversations.insert(id, fresh(id, key.clone(), child));
+        rows.stop_kept(&key.person);
+        Ok(rows.conversation(id)?.clone())
+    }
+
+    async fn ensure_helper(
+        &self,
+        id: Uuid,
+        parent: &Conversation,
+        ask: Uuid,
+        anchor: &str,
+    ) -> Result<Conversation> {
+        if parent.child.is_some() {
+            return Err(eyre!("boss conversation {} is a child itself", parent.id));
         }
-        let made = Conversation {
-            id,
-            key: key.clone(),
-            created_at: Utc::now(),
-            turns: 0,
-            pause: None,
-            beneath: None,
-            go_on_until: None,
-            failures: 0,
-            last_failure: None,
-            reseed: false,
-            imported_at: None,
-            child: Some(child),
+        let mut rows = self.rows.lock();
+        rows.conversation(parent.id)?;
+        if let Some(there) = rows.conversations.values().find(|c| {
+            c.child
+                .as_ref()
+                .is_some_and(|c| c.parent == parent.id && c.item == Some(ask))
+        }) {
+            return match there.child.as_ref().is_some_and(|c| c.helper) {
+                true => Ok(there.clone()),
+                false => Err(eyre!("ask {ask} has a channel of its own, {}", there.id)),
+            };
+        }
+        if let Some(there) = rows.conversations.get_mut(&id) {
+            let thread = there.child.as_mut().filter(|c| {
+                c.parent == parent.id && c.is_thread() && c.state == ChannelState::Open
+            });
+            let Some(thread) = thread else {
+                return Err(eyre!("boss conversation {id} is another's"));
+            };
+            thread.item = Some(ask);
+            thread.helper = true;
+            return Ok(there.clone());
+        }
+        rows.room_for(parent.id)?;
+        let key = parent.key.child(Some(ask), anchor);
+        let child = Child {
+            item: Some(ask),
+            helper: true,
+            ..opened(parent.id, anchor)
         };
-        rows.conversations.insert(id, made);
+        rows.conversations.insert(id, fresh(id, key.clone(), child));
         rows.stop_kept(&key.person);
         Ok(rows.conversation(id)?.clone())
     }
@@ -442,31 +472,11 @@ impl BossStore for MemoryBossStore {
         if rows.conversations.contains_key(&id) || rows.of(&key).is_some() {
             return Err(eyre!("boss conversation {id} is another key's"));
         }
-        rows.conversations.insert(
-            id,
-            Conversation {
-                id,
-                key: key.clone(),
-                created_at: Utc::now(),
-                turns: 0,
-                pause: None,
-                beneath: None,
-                go_on_until: None,
-                failures: 0,
-                last_failure: None,
-                reseed: false,
-                imported_at: None,
-                child: Some(Child {
-                    parent: parent.id,
-                    item: None,
-                    anchor: anchor.into(),
-                    state: ChannelState::Open,
-                    done_at: None,
-                    archived_at: None,
-                    watch: true,
-                }),
-            },
-        );
+        let child = Child {
+            watch: true,
+            ..opened(parent.id, anchor)
+        };
+        rows.conversations.insert(id, fresh(id, key.clone(), child));
         rows.stop_kept(&key.person);
         Ok(rows.conversation(id)?.clone())
     }
@@ -1826,11 +1836,19 @@ impl BossStore for MemoryBossStore {
         due_at: DateTime<Utc>,
         notice: Option<&NewNotice>,
     ) -> Result<bool> {
-        if notice.is_some_and(|n| n.conversation != conversation) {
-            return Err(eyre!("roundup {slot}'s notice is for another conversation"));
-        }
         let mut rows = self.rows.lock();
         rows.conversation(conversation)?;
+        let theirs = |n: &NewNotice| {
+            n.conversation == conversation
+                || rows
+                    .conversations
+                    .get(&n.conversation)
+                    .and_then(|c| c.child.as_ref())
+                    .is_some_and(|c| c.parent == conversation)
+        };
+        if notice.is_some_and(|n| !theirs(n)) {
+            return Err(eyre!("roundup {slot}'s notice is for another conversation"));
+        }
         if rows.roundups.values().any(|r| {
             r.conversation == conversation
                 && (r.slot == slot || matches!(r.state, RoundupState::Due | RoundupState::Posting))
@@ -2263,5 +2281,37 @@ impl BossStore for MemoryBossStore {
             .filter(|c| !held.contains(c))
             .collect();
         Ok(waiting.into_iter().collect())
+    }
+}
+
+/// A child of `parent` on its DM's row `anchor`, open: a thread until said.
+fn opened(parent: Uuid, anchor: &str) -> Child {
+    Child {
+        parent,
+        item: None,
+        anchor: anchor.into(),
+        state: ChannelState::Open,
+        done_at: None,
+        archived_at: None,
+        watch: false,
+        helper: false,
+    }
+}
+
+/// The conversation `id` for `key`, just made, `child` beside its main.
+fn fresh(id: Uuid, key: BossKey, child: Child) -> Conversation {
+    Conversation {
+        id,
+        key,
+        created_at: Utc::now(),
+        turns: 0,
+        pause: None,
+        beneath: None,
+        go_on_until: None,
+        failures: 0,
+        last_failure: None,
+        reseed: false,
+        imported_at: None,
+        child: Some(child),
     }
 }

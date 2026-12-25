@@ -232,11 +232,12 @@ text_enum!(ChannelState {
 });
 
 /// A conversation beside the person's main one, running its own turns: a
-/// channel for one piece of work, or a thread of main's DM.
+/// channel for one piece of work, a helper for one of the person's asks, or
+/// a thread of main's DM.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Child {
     pub parent: Uuid,
-    /// The work it is for: none for a thread.
+    /// The work it is for, or the ask a helper answers: none for a thread.
     pub item: Option<Uuid>,
     /// The row of main's DM it hangs on.
     pub anchor: String,
@@ -246,12 +247,26 @@ pub struct Child {
     /// It is its family's Watch: the standing child that hears of the
     /// sessions no channel holds.
     pub watch: bool,
+    /// It is a helper (DW-1231): main itself, at work on its ask `item`
+    /// beside it.
+    pub helper: bool,
 }
 
 impl Child {
-    /// Whether it is a thread of main's DM: neither a channel nor Watch.
+    /// Whether it is a thread of main's DM: neither a channel, a helper nor
+    /// Watch.
     pub fn is_thread(&self) -> bool {
         self.item.is_none() && !self.watch
+    }
+
+    /// Whether it is the channel for a piece of work.
+    pub fn is_channel(&self) -> bool {
+        self.item.is_some() && !self.helper
+    }
+
+    /// The ask it answers, when it is a helper.
+    pub fn helps(&self) -> Option<Uuid> {
+        self.item.filter(|_| self.helper)
     }
 }
 
@@ -883,6 +898,18 @@ pub trait BossStore: Send + Sync {
         item: Option<Uuid>,
         anchor: &str,
     ) -> Result<Conversation>;
+    /// The helper of `parent`, a main conversation, for its ask `ask`, its
+    /// view the thread on `anchor`: made with `id` when there is none, or
+    /// the open thread `id` is, adopted. An error when `parent` is a child,
+    /// `ask` has a channel, `id` is another's, or [`MAX_OPEN`](crate::boss::channels::MAX_OPEN)
+    /// are open beside it: one helper an ask however many replicas start it.
+    async fn ensure_helper(
+        &self,
+        id: Uuid,
+        parent: &Conversation,
+        ask: Uuid,
+        anchor: &str,
+    ) -> Result<Conversation>;
     /// The Watch of `parent`, a main conversation, on `anchor`, made with
     /// `id` when it has none: never counted among its open children.
     async fn ensure_watch(
@@ -1274,8 +1301,8 @@ pub trait BossStore: Send + Sync {
 
     /// Makes the conversation's roundup `slot`, due at `due_at`, unless it
     /// is made already or another of its roundups is still to go: due with
-    /// `notice` recorded with it, at once, or skipped with none. Whether
-    /// this call made it.
+    /// `notice`, for it or one of its children, recorded with it, at once,
+    /// or skipped with none. Whether this call made it.
     async fn open_roundup(
         &self,
         conversation: Uuid,

@@ -2,7 +2,7 @@
 //! with work of its own pauses, and once its turn is over gives its work
 //! and the sessions on it back to main, which is told. On again, each takes
 //! back what main still holds of it, is told what main said meanwhile, and
-//! goes on. Threads of the DM are untouched. Every step is read from the
+//! goes on. Threads of the DM and helpers are untouched. Every step is read from the
 //! settings and the store on each pass and taken by one caller, so any
 //! replica, any number of times, leaves the family the same.
 
@@ -34,8 +34,8 @@ pub(crate) async fn switched(
     let children = bosses.store.children(main.id, false).await?;
     for child in &children {
         match (child.child.as_ref(), on) {
-            (Some(c), true) if c.item.is_some() => back(bosses, sessions, child).await?,
-            (Some(c), false) if c.item.is_some() => off(bosses, child).await?,
+            (Some(c), true) if c.is_channel() => back(bosses, sessions, child).await?,
+            (Some(c), false) if c.is_channel() => off(bosses, child).await?,
             (Some(c), true) if c.watch => watch_back(bosses, child).await?,
             (Some(c), false) if c.watch => watch_off(bosses, child).await?,
             _ => {}

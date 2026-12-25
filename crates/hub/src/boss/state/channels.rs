@@ -38,6 +38,10 @@ struct ShownSession {
 struct ShownChannel {
     conversation: Uuid,
     item: Option<Uuid>,
+    /// The person's message a helper answers, by its ask: a helper is a
+    /// thread under it, never a piece of work, so its `item` is none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    helps: Option<Uuid>,
     handle: Option<String>,
     anchor: String,
     title: String,
@@ -219,7 +223,10 @@ async fn shown_channel(
 ) -> eyre::Result<ShownChannel> {
     let store = found.bosses.store.as_ref();
     let child = c.child.as_ref().ok_or_else(|| eyre::eyre!("not a child"))?;
-    let item = child.item.and_then(|id| items.iter().find(|i| i.id == id));
+    let item = child
+        .item
+        .filter(|_| !child.helper)
+        .and_then(|id| items.iter().find(|i| i.id == id));
     let tally = store.tally(c.id).await?;
     let (read, unread) = floor.map_or((None, None), |floor| {
         crate::desk_reads::unread_on(
@@ -260,6 +267,7 @@ async fn shown_channel(
     Ok(ShownChannel {
         conversation: c.id,
         item: item.map(|i| i.id),
+        helps: child.helps(),
         handle: item.map(|i| work::handle(i.id)),
         anchor: child.anchor.clone(),
         title: match (item, child.watch) {
