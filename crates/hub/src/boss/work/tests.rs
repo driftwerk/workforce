@@ -1787,13 +1787,13 @@ fn sized_list(at_limits: bool) -> Vec<WorkItem> {
 }
 
 #[test]
-fn a_full_list_is_given_again_as_a_bounded_index_of_its_open_items() {
+fn a_full_list_is_given_again_as_a_bounded_index_of_what_presses_first() {
     for at_limits in [false, true] {
         let items = sized_list(at_limits);
         let given = regiven(&items);
         let tokens = workforce_common::session::estimate_tokens(&given);
         assert!(
-            given.chars().count() <= INDEX_CHARS && tokens <= 8_000,
+            given.chars().count() <= INDEX_CHARS && tokens <= 2_000,
             "{} characters, {tokens} tokens",
             given.chars().count()
         );
@@ -1815,9 +1815,25 @@ fn a_full_list_is_given_again_as_a_bounded_index_of_its_open_items() {
                 .all(|i| resolved(&items, &handle(i.id)) == Ok(i.id)),
             "each handle shown names its item"
         );
-        assert_eq!(shown.len(), 200, "every open item");
-        assert_eq!(given.matches(" · 7 closed").count(), 25, "{given}");
-        assert!(!given.contains("not shown"));
+        let pressing = items.iter().filter(|i| i.state.is_open() && presses(i));
+        assert!(
+            shown.iter().all(|i| presses(i))
+                || pressing.clone().all(|i| shown.iter().any(|s| s.id == i.id)),
+            "nothing else is shown before all that presses is"
+        );
+        assert!(pressing.count() > 0 && shown.iter().any(|i| presses(i)));
+        assert_eq!(
+            given.matches(" · 7 closed").count(),
+            shown.iter().filter(|i| i.kind == ItemKind::Goal).count(),
+            "{given}"
+        );
+        assert!(
+            given.contains(&format!(
+                "{} more open items not shown: crew.work list reads them.",
+                200 - shown.len()
+            )),
+            "{given}"
+        );
         assert_eq!(regiven(&items), given, "the same every time");
     }
 }
@@ -1832,7 +1848,7 @@ fn an_index_past_its_bounds_is_cut_in_its_order_and_says_how_many_more() {
     assert!(given.chars().count() <= INDEX_CHARS);
     assert!(given.contains(&handle(many[0].id)) && !given.contains(&handle(many[OPEN_MAX].id)));
     assert!(
-        given.contains("50 more open items not shown: crew.work list reads them."),
+        given.contains("more open items not shown: crew.work list reads them."),
         "{given}"
     );
     let entries = || ["one", "two", "three"].map(String::from).to_vec();
@@ -1846,6 +1862,52 @@ fn an_index_past_its_bounds_is_cut_in_its_order_and_says_how_many_more() {
         "each with its newline"
     );
     assert_eq!(cut(entries(), 9, 3), (Vec::<String>::new(), 3));
+    let marked = || {
+        [
+            (false, "one"),
+            (true, "two"),
+            (false, "three"),
+            (true, "four"),
+        ]
+        .map(|(presses, e)| (presses, e.to_string()))
+        .to_vec()
+    };
+    assert_eq!(
+        pressing_first(marked(), 9, 14),
+        ["one", "two", "four"].map(String::from),
+        "what presses first, then the rest that fits, in their order"
+    );
+    assert_eq!(
+        pressing_first(marked(), 2, 99),
+        ["two", "four"].map(String::from)
+    );
+}
+
+#[test]
+fn the_person_s_asks_and_promises_and_what_waits_on_them_press() {
+    let c = Uuid::new_v4();
+    let plain = item(c, "Tidy the docs", None, 0);
+    assert!(!presses(&plain));
+    for pressing in [
+        WorkItem {
+            kind: ItemKind::Ask,
+            ..plain.clone()
+        },
+        WorkItem {
+            kind: ItemKind::Promise,
+            ..plain.clone()
+        },
+        WorkItem {
+            state: ItemState::Doing,
+            ..plain.clone()
+        },
+        WorkItem {
+            holder: Holder::Person,
+            ..plain.clone()
+        },
+    ] {
+        assert!(presses(&pressing), "{pressing:?}");
+    }
 }
 
 #[test]

@@ -1677,7 +1677,11 @@ pub(crate) async fn build_enhanced_prompt_with_context(
         if let Ok(prefs) =
             crate::preferences::recent_preferences(store.as_ref(), &service.agent_id, uid).await
         {
-            prompt.push_str(&crate::preferences::format_preferences_for_prompt(&prefs));
+            let most = match crate::memory_fence::in_boss_conversation() {
+                true => BOSS_PREFERENCES,
+                false => usize::MAX,
+            };
+            prompt.push_str(&crate::preferences::format_preferences_within(&prefs, most));
         }
     }
 
@@ -1690,6 +1694,7 @@ pub(crate) async fn build_enhanced_prompt_with_context(
     // prompt above is byte-identical from one turn to the next.
     let stable = prompt;
     let mut turn_context = String::new();
+    let mut parts: Vec<(&str, usize)> = Vec::new();
 
     // ── Your Relationship With This User (reflective, strictly per-user) ──
     // When relationship tracking is on, surface the rolled-up dynamic so the
@@ -1722,6 +1727,8 @@ pub(crate) async fn build_enhanced_prompt_with_context(
     // the duration of the (network) store reads so concurrent turns for
     // the same agent don't serialise behind our round-trips; re-acquire to
     // render the rest of the dynamic context.
+    parts.push(("relationship", turn_context.len()));
+
     let mut identity = service.identity.write().await;
     let recent_daily_notes = if let Some(ref store) = service.memory_store {
         let slots = identity.daily_note_window(is_new_session);
@@ -1780,6 +1787,8 @@ pub(crate) async fn build_enhanced_prompt_with_context(
     turn_context.push_str(&dynamic);
     turn_context.extend(sign_ins);
 
+    parts.push(("notes", turn_context.len()));
+
     // ── [DESK WORK] (Sees K4) ──────────────────────────────────────
     // What the person's Desk shares with this agent, as a short block, in
     // their own conversation alone, as they asked for it (live, or once a
@@ -1798,6 +1807,8 @@ pub(crate) async fn build_enhanced_prompt_with_context(
             turn_context.push('\n');
         }
     }
+
+    parts.push(("desk_work", turn_context.len()));
 
     // ── Context-Aware Memories (Layer 2) ──────────────────────────
     // See `recall_injection_suppressed` for why steps and recap
@@ -1932,6 +1943,8 @@ pub(crate) async fn build_enhanced_prompt_with_context(
         }
     }
 
+    parts.push(("lessons", turn_context.len()));
+
     if let Some(msg) = user_message.filter(|_| !suppress_recall_injection) {
         if let (Some(ref training_store), Some(ref mem_store)) =
             (&service.training_store, &service.memory_store)
@@ -1987,6 +2000,8 @@ pub(crate) async fn build_enhanced_prompt_with_context(
     let in_curation = crate::self_learning::SELF_LEARNING_CURATION
         .try_with(|_| ())
         .is_ok();
+    parts.push(("training", turn_context.len()));
+
     if !in_curation {
         if let Some(msg) = user_message.filter(|_| !suppress_recall_injection) {
             if let (Some(store), Some(mem_store)) =
@@ -2031,6 +2046,8 @@ pub(crate) async fn build_enhanced_prompt_with_context(
     // `## Deep Expertise` — the knowledge-TREE counterpart to the block above,
     // its own `deep_expertise`-tagged top-k so a node's large body never
     // pollutes the atomic block. Same curation suppression and config knobs.
+    parts.push(("self_learned", turn_context.len()));
+
     if !in_curation {
         if let Some(msg) = user_message.filter(|_| !suppress_recall_injection) {
             if let (Some(store), Some(mem_store)) =
@@ -2071,6 +2088,8 @@ pub(crate) async fn build_enhanced_prompt_with_context(
             }
         }
     }
+
+    parts.push(("deep_expertise", turn_context.len()));
 
     if let Some(msg) = user_message.filter(|_| !suppress_recall_injection) {
         if let Some(ref store) = service.memory_store {
@@ -2187,6 +2206,8 @@ pub(crate) async fn build_enhanced_prompt_with_context(
         }
     }
 
+    parts.push(("memories", turn_context.len()));
+
     // ── Cross-Session Awareness ─────────────────────────────────────
     if let Some(current_sid) = session_id {
         let summary = build_cross_session_summary(service, current_sid);
@@ -2195,6 +2216,8 @@ pub(crate) async fn build_enhanced_prompt_with_context(
             turn_context.push_str(&summary);
         }
     }
+
+    parts.push(("other_sessions", turn_context.len()));
 
     // ── Pending Agent Messages ───────────────────────────────────────
     // (agent_inbox is optional — only present when multi-agent messaging is wired)
@@ -2296,6 +2319,8 @@ pub(crate) async fn build_enhanced_prompt_with_context(
     turn_context.push_str("\n\n");
     turn_context.push_str(&meta_lines.join("\n"));
 
+    parts.push(("runtime", turn_context.len()));
+
     // Every turn of a boss, in its DM and on a session's line (where its
     // line and work turns run), is given the same block of what Desk keeps
     // of its crew and what it told the person lately.
@@ -2308,6 +2333,8 @@ pub(crate) async fn build_enhanced_prompt_with_context(
             turn_context.push_str(&block);
         }
     }
+
+    parts.push(("crew", turn_context.len()));
 
     // ── Voice Mode Directive ──────────────────────────────────────────
     // When this turn arrived over voice, inject formatting rules so the
@@ -2350,6 +2377,16 @@ pub(crate) async fn build_enhanced_prompt_with_context(
             turn_context.push_str("\n\n");
             turn_context.push_str(DICTATED_TURN_NOTE);
         }
+    }
+
+    parts.push(("voice", turn_context.len()));
+    if crate::memory_fence::in_boss_conversation() {
+        tracing::info!(
+            target: crate::boss::TIMING,
+            chars = turn_context.len(),
+            parts = %context_parts(&parts),
+            "a boss turn's context"
+        );
     }
 
     TurnPrompt {
@@ -3090,6 +3127,27 @@ pub(crate) fn note_surfaced_lessons(
 /// How many times a compaction apart from a turn tries to save itself onto
 /// a session that is written to as it saves.
 const COMPACTION_SAVES: usize = 5;
+
+/// How many characters each named part of a turn's context took, as
+/// `notes=8000,crew=2400`, from where each part ended in `marks`; the parts
+/// that took none left out.
+fn context_parts(marks: &[(&str, usize)]) -> String {
+    marks
+        .iter()
+        .scan(0, |was, &(name, at)| {
+            let took = at.saturating_sub(*was);
+            *was = at;
+            Some((name, took))
+        })
+        .filter(|(_, took)| *took > 0)
+        .map(|(name, took)| format!("{name}={took}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// The most of the person's preferences a boss conversation's prompt
+/// shows; the rest are read with `remember_preference`.
+const BOSS_PREFERENCES: usize = 20;
 
 /// How a compaction apart from a turn compacts its session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

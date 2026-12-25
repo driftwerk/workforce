@@ -46,7 +46,7 @@ pub const OPEN_MAX: usize = 200;
 const SPACE_SHORT: usize = OPEN_MAX * 9 / 10;
 /// The most characters the index of the list given again takes, all told,
 /// and the most a list read takes.
-const INDEX_CHARS: usize = 32_000;
+const INDEX_CHARS: usize = 6_000;
 const LIST_CHARS: usize = 40_000;
 /// What the index's header, fence and closing lines are given of it.
 const INDEX_FRAME: usize = 1_000;
@@ -673,7 +673,7 @@ fn fenced(text: &str) -> String {
 /// turn): its open items as a tree in their order, each by its handle,
 /// state, title and holder, with how many closed items stand under it;
 /// never the closed items themselves, and never past [`OPEN_MAX`] items or
-/// [`INDEX_CHARS`] characters.
+/// [`INDEX_CHARS`] characters, what presses ([`presses`]) kept first.
 pub fn regiven(items: &[WorkItem]) -> String {
     let open: Vec<&WorkItem> = items.iter().filter(|i| i.state.is_open()).collect();
     let open_ids: HashSet<Uuid> = open.iter().map(|i| i.id).collect();
@@ -687,9 +687,14 @@ pub fn regiven(items: &[WorkItem]) -> String {
         });
     let entries = in_order(&by_parent(open.iter().copied()))
         .into_iter()
-        .map(|(depth, item)| indexed(depth, item, closed_under.get(&item.id).copied()))
+        .map(|(depth, item)| {
+            (
+                presses(item),
+                indexed(depth, item, closed_under.get(&item.id).copied()),
+            )
+        })
         .collect();
-    let (shown, _) = cut(entries, OPEN_MAX, INDEX_CHARS - INDEX_FRAME);
+    let shown = pressing_first(entries, OPEN_MAX, INDEX_CHARS - INDEX_FRAME);
     let left = open.len() - shown.len();
     let closed_elsewhere = items.len() - open.len() - closed_under.values().sum::<usize>();
     let listing = match shown.is_empty() {
@@ -713,6 +718,38 @@ pub fn regiven(items: &[WorkItem]) -> String {
         .collect::<Vec<_>>()
         .join("\n");
     format!("{INDEX}\n{INDEX_READS}\n{}", fenced(&body))
+}
+
+/// Whether `item` presses: the person's ask, a promise to them, what is
+/// being done, or what waits on the person.
+fn presses(item: &WorkItem) -> bool {
+    matches!(item.kind, ItemKind::Ask | ItemKind::Promise)
+        || item.state == ItemState::Doing
+        || item.holder == Holder::Person
+}
+
+/// Of `entries`, each marked whether it presses, the most of them within
+/// `most` entries and `chars` characters, each with its newline: those that
+/// press first, then the rest, in their order.
+fn pressing_first(entries: Vec<(bool, String)>, most: usize, chars: usize) -> Vec<String> {
+    let (pressing, rest): (Vec<_>, Vec<_>) = entries
+        .into_iter()
+        .enumerate()
+        .partition(|(_, (presses, _))| *presses);
+    let mut kept: Vec<(usize, String)> = pressing
+        .into_iter()
+        .chain(rest)
+        .take(most)
+        .scan(0, |used, (n, (_, entry))| {
+            let cost = entry.chars().count() + 1;
+            let fits = *used + cost <= chars;
+            *used += if fits { cost } else { 0 };
+            Some(fits.then_some((n, entry)))
+        })
+        .flatten()
+        .collect();
+    kept.sort_by_key(|(n, _)| *n);
+    kept.into_iter().map(|(_, entry)| entry).collect()
 }
 
 /// `n` of `what`, as said.

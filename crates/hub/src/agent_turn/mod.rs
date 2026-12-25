@@ -11,6 +11,7 @@
 mod cli;
 pub mod connect;
 mod conversation;
+pub(crate) use conversation::BOSS_CATCH_UP;
 pub mod kept;
 mod pulse;
 mod relay;

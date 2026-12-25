@@ -3346,3 +3346,19 @@ async fn a_compaction_apart_from_a_turn_saves_over_what_it_read_and_what_was_app
     assert_eq!(moved_on.messages[0].content, "Step 0, said again.");
     assert_eq!(flushed, 0, "nothing flushed for a compaction never saved");
 }
+
+#[test]
+fn a_turn_s_context_is_sized_by_its_named_parts() {
+    let marks = [
+        ("relationship", 0),
+        ("notes", 8_000),
+        ("desk_work", 8_000),
+        ("memories", 9_500),
+        ("crew", 12_000),
+    ];
+    assert_eq!(
+        super::context_parts(&marks),
+        "notes=8000,memories=1500,crew=2500"
+    );
+    assert_eq!(super::context_parts(&[]), "");
+}

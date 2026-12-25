@@ -52,6 +52,9 @@ const OWN_AGAIN_FOR: chrono::Duration = chrono::Duration::days(1);
 const OWN_AGAIN: usize = 12_000;
 /// The most characters of any one of them given again.
 const OWN_AGAIN_EACH: usize = 4_000;
+/// The most characters of open watches, and of open promises, a round is
+/// given again; the rest are counted, and read by their tools.
+const LINES_AGAIN: usize = 2_000;
 /// What the person's own words given again are headed with.
 pub(crate) const OWN_AGAIN_HEAD: &str = "[What the person said to you in the last day, in \
      their own words, oldest first: what they said before, not new asks; your work list says \
@@ -1131,19 +1134,21 @@ pub(crate) async fn owed_again(
         .await?;
     let open = match watches.is_empty() {
         true => "No watch is open.".to_string(),
-        false => watches
-            .iter()
-            .map(|w| {
-                format!(
-                    "- {} (watch_id {}, until {}): {}",
-                    super::watch::what(w),
-                    w.id,
-                    w.expires_at.with_timezone(&tz).format("%Y-%m-%d %H:%M"),
-                    work::clip(&w.note, NOTE_SHOWN)
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n"),
+        false => within(
+            watches
+                .iter()
+                .map(|w| {
+                    format!(
+                        "- {} (watch_id {}, until {}): {}",
+                        super::watch::what(w),
+                        w.id,
+                        w.expires_at.with_timezone(&tz).format("%Y-%m-%d %H:%M"),
+                        work::clip(&w.note, NOTE_SHOWN)
+                    )
+                })
+                .collect(),
+            "more open: crew.watches lists them all",
+        ),
     };
     Ok([
         Some(format!(
@@ -1156,6 +1161,27 @@ pub(crate) async fn owed_again(
     .flatten()
     .collect::<Vec<_>>()
     .join("\n\n"))
+}
+
+/// `lines` within [`LINES_AGAIN`] characters, each with its newline, in
+/// their order, then how many more there are and, as `rest` says, where
+/// they are read.
+fn within(lines: Vec<String>, rest: &str) -> String {
+    let shown: Vec<&str> = lines
+        .iter()
+        .scan(0, |chars, line| {
+            *chars += line.chars().count() + 1;
+            (*chars <= LINES_AGAIN).then_some(line.as_str())
+        })
+        .collect();
+    let more =
+        (shown.len() < lines.len()).then(|| format!("{} {rest}.", lines.len() - shown.len()));
+    shown
+        .into_iter()
+        .map(str::to_string)
+        .chain(more)
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// The person's own words of `words` a turn was given, said to the boss
@@ -1230,7 +1256,7 @@ pub(crate) async fn promised(
         format!(
             "[Your open promises to them, as notify's promises gives them: the hub tells them \
              each, so there is nothing to remember]\n{}",
-            lines.join("\n")
+            within(lines, "more open: notify's promises gives them all")
         )
     }))
 }

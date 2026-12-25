@@ -185,21 +185,33 @@ pub async fn remember_preference(
 /// never emit the header without content. The "say so when you apply one"
 /// instruction lives once in the cached legibility section, not here.
 pub fn format_preferences_for_prompt(prefs: &[Memory]) -> String {
+    format_preferences_within(prefs, usize::MAX)
+}
+
+/// [`format_preferences_for_prompt`] of the first `most` of `prefs`, then
+/// where the rest are read when there are more.
+pub fn format_preferences_within(prefs: &[Memory], most: usize) -> String {
     if prefs.is_empty() {
         return String::new();
     }
-    let mut out = String::from(
+    let lines = prefs.iter().take(most).map(|p| match category_of(p) {
+        Some(cat) => format!("- ({cat}) {}\n", p.content),
+        None => format!("- {}\n", p.content),
+    });
+    let rest = (prefs.len() > most).then_some(PREFERENCES_READ);
+    std::iter::once(
         "\n\n## Your Preferences\n\
          _Standing preferences this user has set. Apply them._\n",
-    );
-    for p in prefs {
-        match category_of(p) {
-            Some(cat) => out.push_str(&format!("- ({cat}) {}\n", p.content)),
-            None => out.push_str(&format!("- {}\n", p.content)),
-        }
-    }
-    out
+    )
+    .map(str::to_string)
+    .chain(lines)
+    .chain(rest.map(str::to_string))
+    .collect()
 }
+
+/// Said under the preferences shown when more are kept.
+const PREFERENCES_READ: &str =
+    "- Their other preferences apply as much: remember_preference with action list reads them all.\n";
 
 /// Remove preferences matching `category` (exact) or `content` (case-insensitive
 /// substring); at least one criterion is required. Returns the removed
@@ -531,6 +543,22 @@ mod tests {
         assert!(block.contains("## Your Preferences"));
         assert!(block.contains("(verbosity) Be terse"));
         assert!(block.contains("- Always show the SQL"));
+        assert!(!block.contains("remember_preference"), "all of them shown");
+    }
+
+    #[test]
+    fn a_held_block_shows_its_first_preferences_and_where_the_rest_are_read() {
+        let agent = AgentId::new("agent");
+        let prefs: Vec<Memory> = (0..5)
+            .map(|n| build_preference(&agent, USER, &format!("Preference {n}"), None))
+            .collect();
+        let block = format_preferences_within(&prefs, 3);
+        assert!(block.contains("- Preference 2\n") && !block.contains("Preference 3"));
+        assert!(block.ends_with(PREFERENCES_READ), "{block}");
+        assert_eq!(
+            format_preferences_within(&prefs, 5),
+            format_preferences_for_prompt(&prefs)
+        );
     }
 
     #[tokio::test]

@@ -18,6 +18,10 @@ use crate::serve::{build_prior_messages, SharedReplay};
 
 /// The most history a catch-up block carries, from the newest back.
 const CATCH_UP_BUDGET: usize = 24_000;
+/// The most a boss conversation's catch-up carries: its work list, the
+/// person's own words and the board come with its rounds besides, and the
+/// rest of its history is read with its tools.
+pub(crate) const BOSS_CATCH_UP: usize = 12_000;
 
 /// The shortest passage of a turn's input left out when its transcript
 /// already holds it: shorter ones (headings, one-line notes) cost less than
@@ -276,7 +280,8 @@ fn readable(block: &ContentBlock) -> ContentBlock {
 
 /// The conversation since `resumed`, the transcript a turn continues, last
 /// saw it, up to the message being answered, scoped to what `replay`'s
-/// viewer may see, newest kept first within [`CATCH_UP_BUDGET`]: from the
+/// viewer may see, newest kept first within [`CATCH_UP_BUDGET`], or
+/// [`BOSS_CATCH_UP`] for a boss conversation: from the
 /// last message it saw, or the ones saved after it once a compaction removed
 /// it; for a fresh transcript, from the last compaction summary. "After" is
 /// by each message's own saved time: a session's messages are stamped by the
@@ -288,6 +293,10 @@ pub(crate) fn catch_up(
     replay: Option<&SharedReplay>,
 ) -> Option<String> {
     let messages = &session.messages;
+    let budget = match session.is_boss_conversation() {
+        true => BOSS_CATCH_UP,
+        false => CATCH_UP_BUDGET,
+    };
     let synced = resumed
         .and_then(|slot| slot.synced_through.as_deref())
         .and_then(|id| messages.iter().position(|m| m.id == id));
@@ -313,9 +322,7 @@ pub(crate) fn catch_up(
         .rev()
         .filter_map(render_line)
         .scan(0usize, |spent, line| {
-            let left = CATCH_UP_BUDGET
-                .checked_sub(*spent)
-                .filter(|left| *left > 0)?;
+            let left = budget.checked_sub(*spent).filter(|left| *left > 0)?;
             *spent += line.len().min(left);
             Some(match line.len() > left {
                 true => truncate_with_ellipsis(&line, left),
@@ -498,6 +505,29 @@ mod tests {
                 .is_empty(),
             "one that keeps none"
         );
+    }
+
+    #[test]
+    fn a_boss_conversation_catches_up_on_half_what_another_does_newest_first() {
+        let long = |boss: bool| {
+            let mut session = Session::new(CREW, "person", "boss");
+            if boss {
+                session.metadata_object_mut().insert(
+                    workforce_common::session::BOSS_KEY.into(),
+                    serde_json::json!({}),
+                );
+            }
+            (0..40).for_each(|n| {
+                session.add_user_message(&format!("{n}: {}", "w".repeat(1_000)), None)
+            });
+            session.add_user_message("the newest words", None);
+            catch_up(&session, None, None).unwrap()
+        };
+        let (boss, other) = (long(true), long(false));
+        assert!(boss.len() <= BOSS_CATCH_UP + 400, "{}", boss.len());
+        assert!(other.len() > CATCH_UP_BUDGET - 1_000 && other.len() <= CATCH_UP_BUDGET + 400);
+        assert!(boss.contains("the newest words") && boss.contains("39: "));
+        assert!(!boss.contains("20: ") && other.contains("20: "));
     }
 
     #[test]

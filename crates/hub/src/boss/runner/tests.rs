@@ -2009,3 +2009,100 @@ async fn a_context_started_over_is_given_the_person_s_own_words_again() {
         "the words a fresh transcript's own input carries aren't given twice"
     );
 }
+
+/// What a fresh transcript of main is given beside its round, every
+/// source full: its work list, open watches, open promises, the person's
+/// words of the last day and the board, then the catch-up's budget.
+#[test]
+fn a_fresh_opening_s_own_blocks_stay_small_however_full_their_sources() {
+    use workforce_common::session::estimate_tokens;
+    let c = Uuid::new_v4();
+    let now = Utc::now();
+    let items: Vec<WorkItem> = (0..200)
+        .map(|n| WorkItem {
+            title: format!(
+                "DW-{n} {}",
+                "make the export write its rows in batches ".repeat(3)
+            ),
+            state: match n % 3 {
+                0 => ItemState::Doing,
+                _ => ItemState::Open,
+            },
+            holder: match n % 5 {
+                0 => Holder::Person,
+                _ => Holder::Boss,
+            },
+            position: n,
+            ..crate::boss::work::blank(Uuid::new_v4(), c, now, now)
+        })
+        .collect();
+    let words: Vec<Notice> = (0..40)
+        .map(|n| Notice {
+            seq: n,
+            notice: NewNotice {
+                conversation: c,
+                kind: NoticeKind::Person,
+                source: "desk".into(),
+                about: None,
+                dedupe: format!("dm:m{n}"),
+                text: format!("word {n}: {}", "please ship the export first ".repeat(140)),
+                at: now - chrono::Duration::minutes(60 - n),
+                digest: None,
+            },
+            recorded_at: now,
+            state: crate::boss::store::NoticeState::Done,
+            given_turn: Some(format!("t{n}")),
+            given_at: Some(now),
+            gives: 1,
+            done_at: Some(now),
+            note: None,
+            waited_at: None,
+            wait_claimed_at: None,
+            ended_well: None,
+            phone: None,
+        })
+        .collect();
+    let lines = |what: &str| -> Vec<String> {
+        (0..60)
+            .map(|n| format!("- {what} {n}: {}", "x".repeat(200)))
+            .collect()
+    };
+    let watches = within(lines("watch"), "more open: crew.watches lists them all");
+    let promises = within(
+        lines("promise"),
+        "more open: notify's promises gives them all",
+    );
+    let own = own_again(&words, None, chrono_tz::UTC).unwrap();
+    let blocks = [
+        crate::boss::work::regiven(&items),
+        watches.clone(),
+        promises.clone(),
+        own.clone(),
+        "b".repeat(crate::boss::board::BOARD_CHARS),
+        "c".repeat(crate::agent_turn::BOSS_CATCH_UP),
+    ];
+    let tokens: u32 = blocks.iter().map(|b| estimate_tokens(b)).sum();
+    assert!(tokens <= 12_000, "{tokens} tokens");
+    assert!(
+        watches.ends_with("51 more open: crew.watches lists them all."),
+        "{watches}"
+    );
+    assert!(promises.contains("- promise 0: ") && promises.ends_with("gives them all."));
+    assert!(
+        own.contains("word 39: "),
+        "the newest of the person's words"
+    );
+    assert!(blocks[0].contains("not shown: crew.work list reads them."));
+}
+
+#[test]
+fn lines_given_again_are_held_to_their_budget_and_say_where_the_rest_are() {
+    let lines = |n: usize| -> Vec<String> { (0..n).map(|i| format!("- line {i}")).collect() };
+    assert_eq!(within(lines(2), "more"), "- line 0\n- line 1");
+    assert_eq!(within(Vec::new(), "more"), "");
+    let held = within(vec!["x".repeat(LINES_AGAIN), "y".into()], "more: read them");
+    assert_eq!(
+        held, "2 more: read them.",
+        "what follows a line past the budget is counted too"
+    );
+}
