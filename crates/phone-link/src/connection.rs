@@ -39,6 +39,14 @@ pub enum Welcome {
         protocol: u32,
         #[serde(default)]
         features: Vec<String>,
+        /// What the computer is called, to show the person.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        computer: Option<String>,
+        /// Whether the phone may run things, as it connects. It is for what
+        /// the phone says: the computer decides each request when it comes. A
+        /// welcome that doesn't say is read as no.
+        #[serde(default)]
+        may_run: bool,
         /// What the phone keeps, when this connection paired it and only then.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         paired: Option<Paired>,
@@ -599,6 +607,8 @@ mod tests {
             let ready = Welcome::Ready {
                 protocol: 1,
                 features: Vec::new(),
+                computer: None,
+                may_run: false,
                 paired: Some(paired),
             };
             Frame::Welcome(json(&ready).unwrap())

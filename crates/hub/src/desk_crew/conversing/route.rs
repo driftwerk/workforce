@@ -12,8 +12,8 @@ use workforce_desk::update_write::EventKind;
 use crate::boss::roundup::{Line, Written};
 
 use super::super::{
-    board, closing, directives, find, github, inside, items, machines, notifications, plan,
-    plan_conversing, preferences, tickets, tools, watches,
+    board, closing, digests, directives, find, github, inside, items, machines, notifications,
+    plan, plan_conversing, preferences, tickets, tools, watches,
 };
 
 /// What a tool's call is, as the crew does it.
@@ -158,7 +158,12 @@ fn crew_calls(tool: &str) -> Vec<&'static str> {
     }
     match tool {
         "crew.sessions" => vec!["crew.overview"],
-        "crew.read" => vec!["crew.history", inside::NAME, notifications::NAME],
+        "crew.read" => vec![
+            "crew.history",
+            digests::NAME,
+            inside::NAME,
+            notifications::NAME,
+        ],
         "crew.start" => vec![
             "crew.start_session",
             "crew.assign_ticket",
@@ -235,9 +240,14 @@ pub(crate) fn route(tool: &str, input: &Value) -> Result<Call, String> {
         "crew.sessions" => Call::Sessions {
             logins: input["logins"].as_bool().unwrap_or(false),
         },
-        "crew.read" => match (input["notifications"].as_bool(), text(input, "facet")) {
-            (Some(true), _) => Call::Read(notifications::NAME, input.clone()),
-            (_, Some(_)) => Call::Read(inside::NAME, input.clone()),
+        "crew.read" => match (
+            input["notifications"].as_bool(),
+            text(input, "facet"),
+            text(input, "digest_id").is_some() || !input["turns"].is_null(),
+        ) {
+            (Some(true), _, _) => Call::Read(notifications::NAME, input.clone()),
+            (_, Some(_), _) => Call::Read(inside::NAME, input.clone()),
+            (_, _, true) => Call::Read(digests::NAME, input.clone()),
             _ => Call::Read("crew.history", input.clone()),
         },
         "crew.start" => match (

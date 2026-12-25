@@ -167,22 +167,34 @@ pub fn short_prompt(source: Engine, name: &str, back: bool, tools: bool) -> Stri
     let name: String = name.chars().take(80).collect();
     match (back, tools) {
         (false, true) => format!(
-            "You're continuing work handed over from a {} session, \"{name}\". Call Desk's `brief` tool first: it holds the goal, decisions, current state and the last exchanges. Then carry on from where it stopped.",
+            "{HANDED_OVER}{} session, \"{name}\". Call Desk's `brief` tool first: it holds the goal, decisions, current state and the last exchanges. Then carry on from where it stopped.",
             source.title()
         ),
         (true, true) => format!(
-            "This work was continued in a {} session, \"{name}\", and is handed back to you. Call Desk's `brief` tool first: it holds what happened since you handed it over. Then carry on from there.",
+            "{HANDED_BACK}{} session, \"{name}\", and is handed back to you. Call Desk's `brief` tool first: it holds what happened since you handed it over. Then carry on from there.",
             source.title()
         ),
         (false, false) => format!(
-            "You're continuing work handed over from a {} session, \"{name}\". Desk will give you its brief in a moment: wait for it before you start.",
+            "{HANDED_OVER}{} session, \"{name}\". Desk will give you its brief in a moment: wait for it before you start.",
             source.title()
         ),
         (true, false) => format!(
-            "This work was continued in a {} session, \"{name}\", and is handed back to you. Desk will give you what happened since in a moment: wait for it before you start.",
+            "{HANDED_BACK}{} session, \"{name}\", and is handed back to you. Desk will give you what happened since in a moment: wait for it before you start.",
             source.title()
         ),
     }
+}
+
+const HANDED_OVER: &str = "You're continuing work handed over from a ";
+const HANDED_BACK: &str = "This work was continued in a ";
+const BRIEF_OPENS: &str = "# Handoff brief";
+
+/// Whether `prompt` is Desk's word of a handoff: [`short_prompt`], or the
+/// brief itself.
+pub(crate) fn is_handoff(prompt: &str) -> bool {
+    [HANDED_OVER, HANDED_BACK, BRIEF_OPENS]
+        .iter()
+        .any(|opens| prompt.starts_with(opens))
 }
 
 /// `text` on one line, as a list entry holds it.
@@ -585,12 +597,12 @@ pub fn brief(input: &BriefInput, budget: u32, nonce: &str) -> Brief {
     );
     let mut text = match input.since {
         None => format!(
-            "# Handoff brief\nYou are continuing work handed over to {} at {} from the {from}.\n",
+            "{BRIEF_OPENS}\nYou are continuing work handed over to {} at {} from the {from}.\n",
             input.target.title(),
             input.at.format("%-d %b %H:%M UTC"),
         ),
         Some(since) => format!(
-            "# Handoff brief\nThis work is handed back to you at {} from the {from}, where it continued after you handed it over at {}. This brief holds only what happened there since.\n",
+            "{BRIEF_OPENS}\nThis work is handed back to you at {} from the {from}, where it continued after you handed it over at {}. This brief holds only what happened there since.\n",
             input.at.format("%-d %b %H:%M UTC"),
             since.format("%-d %b %H:%M UTC"),
         ),

@@ -108,7 +108,7 @@ async fn a_channel_opens_once_beside_main_with_its_work_its_sessions_and_a_brief
         Weight::Routine,
         "its opening is routine"
     );
-    let block = index(store, &main, |_| async { true })
+    let block = listed(store, main.id, false, |_| async { true })
         .await
         .unwrap()
         .unwrap();
@@ -126,7 +126,7 @@ async fn a_channel_opens_once_beside_main_with_its_work_its_sessions_and_a_brief
         asked(bosses.store.as_ref(), &channel, item).await.unwrap();
     }
     let open = format!("item:{ask}");
-    let block = index(store, &main, |about| {
+    let block = listed(store, main.id, false, |about| {
         let open = about == open;
         async move { open }
     })
@@ -208,16 +208,23 @@ async fn a_thread_is_a_conversation_of_its_own_in_its_session() {
         1,
         "briefed once"
     );
-    let listed = index(bosses.store.as_ref(), &main, |_| async { true })
+    let listed = listed(bosses.store.as_ref(), main.id, false, |_| async { true })
         .await
         .unwrap()
         .unwrap();
     assert!(listed.contains("- a thread of your DM"), "{listed}");
     assert_eq!(
-        index(bosses.store.as_ref(), &thread, |_| async { true })
-            .await
-            .unwrap(),
-        None
+        crate::boss::board::of(
+            bosses.store.as_ref(),
+            &thread,
+            |_| async { true },
+            Utc::now(),
+            chrono_tz::UTC
+        )
+        .await
+        .unwrap(),
+        None,
+        "a thread is given no board"
     );
 }
 
@@ -432,6 +439,7 @@ async fn what_a_child_acts_on_or_asked_is_told_to_it_and_the_rest_to_main() {
             dedupe: "t1".into(),
             text: "It finished.".into(),
             at: now,
+            digest: None,
         },
     )
     .await;
@@ -1067,6 +1075,7 @@ async fn channels_off_pause_their_work_back_to_main_and_on_again_take_it_back() 
         via: crate::boss::person::Via::Desk,
         files: &[],
         unseen: None,
+        spoken: false,
     };
     crate::boss::person::take(&bosses, &sessions, &at_now(channel.id).await, words)
         .await
@@ -1287,6 +1296,7 @@ async fn a_channel_turning_by_itself_is_pushed_to_its_person_alone() {
             dedupe: dedupe.into(),
             text: "It finished.".into(),
             at: now,
+            digest: None,
         };
         async move {
             store.record(&new).await.unwrap();
@@ -1323,4 +1333,139 @@ async fn a_channel_turning_by_itself_is_pushed_to_its_person_alone() {
     while let Ok(message) = pushed.try_recv() {
         assert!(!turns(&message), "pushed once: {message:?}");
     }
+}
+
+#[tokio::test]
+async fn watch_stands_beside_main_once_hears_the_sessions_no_channel_holds_and_pauses_with_channels_off(
+) {
+    let bosses = Bosses::local(Arc::new(MemoryBossStore::default()));
+    let sessions = InMemorySessionStore::new();
+    let main = main_of(&bosses, &sessions).await;
+    let store = bosses.store.as_ref();
+    let now = Utc::now();
+    let held = Uuid::new_v4();
+    let goal = store
+        .add_item(&WorkItem {
+            title: "Billing export".into(),
+            holder: Holder::Session(held),
+            ..work::blank(Uuid::new_v4(), main.id, now, now)
+        })
+        .await
+        .unwrap();
+    open(&bosses, &sessions, &main, &goal).await.unwrap();
+    for _ in 0..2 {
+        switched(&bosses, &sessions, &main, true).await.unwrap();
+    }
+    let watches: Vec<Conversation> = store
+        .children(main.id, false)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|c| c.child.as_ref().is_some_and(|k| k.watch))
+        .collect();
+    let [watch] = watches.try_into().unwrap();
+    let k = watch.child.clone().unwrap();
+    assert!(!k.is_thread());
+    assert_eq!((k.parent, k.item), (main.id, None));
+    assert_eq!(named(store, &watch).await.unwrap(), "Watch");
+    let rows: Vec<SessionMessage> = sessions
+        .get(&main.id.to_string())
+        .unwrap()
+        .unwrap()
+        .messages
+        .into_iter()
+        .filter(|m| m.id == k.anchor)
+        .collect();
+    assert_eq!(rows.len(), 1, "one row for it in main's DM");
+    assert_eq!(rows[0].content, WATCH_TITLE);
+
+    for n in 0..MAX_OPEN - 1 {
+        let item = store
+            .add_item(&WorkItem {
+                title: format!("Work {n}"),
+                ..work::blank(Uuid::new_v4(), main.id, now, now)
+            })
+            .await
+            .unwrap();
+        open(&bosses, &sessions, &main, &item).await.unwrap();
+    }
+    assert!(
+        !room(store, &main).await.unwrap(),
+        "Watch takes no channel's room"
+    );
+
+    let told = |session: Uuid| NewNotice {
+        conversation: main.id,
+        kind: NoticeKind::TurnEnd,
+        source: "desk".into(),
+        about: Some(format!("session:{session}")),
+        dedupe: format!("t:{session}"),
+        text: "It finished.".into(),
+        at: now,
+        digest: None,
+    };
+    let loose = Uuid::new_v4();
+    assert_eq!(routed(store, told(loose)).await.conversation, watch.id);
+    assert_eq!(
+        routed(store, told(held)).await.conversation,
+        store.item(goal.id).await.unwrap().unwrap().held_by.unwrap(),
+        "a channel's session is its own"
+    );
+    let card = NewNotice {
+        about: Some("card:1".into()),
+        ..told(loose)
+    };
+    assert_eq!(routed(store, card).await.conversation, main.id);
+    assert_eq!(
+        session_held(store, &watch, &loose.to_string())
+            .await
+            .unwrap(),
+        None,
+        "Watch acts on a session no channel holds"
+    );
+
+    switched(&bosses, &sessions, &main, false).await.unwrap();
+    let paused = store.conversation(watch.id).await.unwrap().unwrap().pause;
+    assert_eq!(paused.map(|p| p.why), Some(PauseWhy::Channels));
+    assert_eq!(routed(store, told(loose)).await.conversation, main.id);
+    switched(&bosses, &sessions, &main, true).await.unwrap();
+    assert_eq!(
+        store.conversation(watch.id).await.unwrap().unwrap().pause,
+        None
+    );
+    assert_eq!(routed(store, told(loose)).await.conversation, watch.id);
+}
+
+#[tokio::test]
+async fn watch_tells_main_what_it_must_and_a_thread_never_does() {
+    let bosses = Bosses::local(Arc::new(MemoryBossStore::default()));
+    let sessions = InMemorySessionStore::new();
+    let main = main_of(&bosses, &sessions).await;
+    let store = bosses.store.as_ref();
+    let watch = keep_watch(&bosses, &sessions, &main).await.unwrap();
+    assert_eq!(
+        keep_watch(&bosses, &sessions, &main).await.unwrap().id,
+        watch.id,
+        "made once"
+    );
+    let side = thread(&bosses, &sessions, &main, Uuid::new_v4(), "row-9")
+        .await
+        .unwrap();
+    tell_main(&bosses, &side, Event::Needs, "a", "Ship it?")
+        .await
+        .unwrap();
+    tell_main(&bosses, &watch, Event::Blocked, "b", "CI is down")
+        .await
+        .unwrap();
+    let said: Vec<String> = store
+        .pending(main.id, 50)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|n| n.notice.kind == NoticeKind::Channel)
+        .map(|n| n.notice.text)
+        .collect();
+    let [said] = said.try_into().unwrap();
+    assert!(said.contains("Watch"), "{said}");
+    assert!(said.contains("CI is down"), "{said}");
 }

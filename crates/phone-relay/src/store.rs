@@ -547,6 +547,11 @@ mod tests {
             );
             store.give_up(new).await.unwrap();
             assert_eq!(store.find(ROOM, who, pass).await, Err(Reason::Away));
+
+            let newer = "UPDATE relay_rooms SET epoch = epoch + 100";
+            store.rows("overtake a claim", newer, &[]).await.unwrap();
+            let late = store.claim(ROOM, "a", LEASE).await;
+            assert_eq!(late, Err(Reason::Replaced));
         })
         .await;
     }
@@ -710,6 +715,9 @@ mod tests {
                 }
             };
             age("relay_attempts", "until", "1 day").await;
+            age("relay_passes", "expires_at", "30 minutes").await;
+            let why = "one that is over can't be registered again";
+            assert_eq!(counted().await, (1, 2, 0), "{why}");
             age("relay_passes", "expires_at", "2 hours").await;
             assert_eq!(counted().await, (1, 1, 0));
             store.admit(held, who, pass).await.unwrap();
@@ -723,6 +731,33 @@ mod tests {
             age("relay_rooms", "lease_until", "91 days").await;
             assert_eq!(counted().await, (0, 0, 0));
             assert!(claimed(&store, "a").await.epoch > held.epoch);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn postgres_gives_up_on_a_question_by_itself() {
+        with_store(|store| async move {
+            for pool in [&store.pool, &store.leases] {
+                let given = ask(pool, "ask", "SHOW statement_timeout", &[]).await;
+                assert_eq!(given.unwrap()[0].get::<_, &str>(0), "4s");
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_lease_is_renewed_while_every_other_connection_is_taken() {
+        with_test_database(|config| async move {
+            let one = PostgresConfig {
+                pool_size: 1,
+                ..config
+            };
+            let store = Store::open(&one).await.unwrap();
+            let held = claimed(&store, "a").await;
+            let _taken = store.pool.get().await.unwrap();
+            let renewed = store.renew(&[held], LEASE).await;
+            assert_eq!(renewed, Ok(HashMap::from([(ROOM, false)])));
         })
         .await;
     }

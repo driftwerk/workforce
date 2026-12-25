@@ -26,7 +26,7 @@ use serde_json::json;
 use crate::api::{Authorize, Signed};
 use crate::crew::{
     By, Card, Crew, Filter, GroupBoss, ItemRefused, Kind, ManagerView, NeedsAct, RoundupNow,
-    SuggestionState, UndoRefused,
+    SuggestionState, UndoRefused, REWORDED,
 };
 use crate::preference::{plain_when, PrefScope, PrefState, Preference};
 use crate::preference_store::PrefChange;
@@ -311,6 +311,11 @@ fn item_result(r: Result<String, ItemRefused>) -> Response {
         Ok(done) => Json(json!({ "done": done })).into_response(),
         Err(ItemRefused::NotFound) => error(StatusCode::NOT_FOUND, GONE),
         Err(ItemRefused::Closed) => error(StatusCode::CONFLICT, "That was already settled."),
+        Err(ItemRefused::Reworded) => (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": REWORDED, "code": "item_reworded" })),
+        )
+            .into_response(),
         Err(ItemRefused::Cant(why)) => error(StatusCode::BAD_REQUEST, why),
     }
 }
@@ -350,6 +355,7 @@ fn refused_why(e: &ItemRefused) -> String {
     match e {
         ItemRefused::NotFound => GONE.into(),
         ItemRefused::Closed => "That was already settled.".into(),
+        ItemRefused::Reworded => REWORDED.into(),
         ItemRefused::Cant(why) => why.clone(),
     }
 }
@@ -399,6 +405,9 @@ struct NeedsBody {
     answer: Option<String>,
     #[serde(default)]
     until: Option<String>,
+    /// The item's revision as the person read it.
+    #[serde(default)]
+    revision: Option<String>,
 }
 
 /// What `act`, with `body`, asks of an item; why not, in words.
@@ -438,7 +447,9 @@ async fn needs_you_act(
         Ok(id) => id,
         Err(r) => return r,
     };
-    let act = match needs_act_of(&act, body.map(|Json(b)| b).unwrap_or_default()) {
+    let mut body = body.map(|Json(b)| b).unwrap_or_default();
+    let seen = body.revision.take();
+    let act = match needs_act_of(&act, body) {
         Ok(act) => act,
         Err(why) => return error(StatusCode::BAD_REQUEST, why),
     };
@@ -447,7 +458,7 @@ async fn needs_you_act(
             return refused.into_response();
         }
     }
-    match s.crew.needs_act(id, act).await {
+    match s.crew.needs_act(id, act, seen.as_deref()).await {
         Ok(item) => Json(json!({ "item": item })).into_response(),
         Err(e) => item_result(Err(e)),
     }
@@ -1217,8 +1228,12 @@ mod tests {
             &self,
             id: uuid::Uuid,
             act: NeedsAct,
+            seen: Option<&str>,
         ) -> Result<crate::needs_you::NeedsItem, ItemRefused> {
             self.0.lock().push(format!("{act:?}"));
+            if seen.is_some_and(|seen| seen != needs_item(1).revision) {
+                return Err(ItemRefused::Reworded);
+            }
             match id.as_u128() {
                 1 => Ok(needs_item(1)),
                 2 => Err(ItemRefused::Closed),
@@ -1417,6 +1432,18 @@ mod tests {
                     "Dismiss",
                     "Dismiss",
                 ]
+            );
+            let answer =
+                |revision: &serde_json::Value| json!({ "answer": "Yes", "revision": revision });
+            let read = &listed["items"][0]["revision"];
+            assert_eq!(
+                call_json(&app, &act(1, "answer"), &answer(read)).await.0,
+                StatusCode::OK
+            );
+            let (status, said) = call_json(&app, &act(1, "answer"), &answer(&json!("older"))).await;
+            assert_eq!(
+                (status, said["code"].as_str()),
+                (StatusCode::CONFLICT, Some("item_reworded"))
             );
         })
         .await;

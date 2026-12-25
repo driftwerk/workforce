@@ -24,6 +24,8 @@ const KEPT_SHARE: u32 = 4;
 const MINUTE: Duration = Duration::from_secs(60);
 const HOUR: Duration = Duration::from_secs(60 * 60);
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+/// How many times an hour's new computers an address may bring in a day.
+const HOURS_WORTH_A_DAY: u32 = 5;
 
 /// Adds `cost` to what is paid for until `paid`, and says how long to wait
 /// first when `at_once` of it may run ahead.
@@ -209,6 +211,17 @@ pub(crate) enum Subject {
 }
 
 impl Subject {
+    /// Of a computer never seen before, when `most` such are let in an hour.
+    pub(crate) fn new_room(network: IpNetwork, most: u32) -> [(Self, u32); 2] {
+        [
+            (Self::NewRooms(network), most),
+            (
+                Self::NewRoomsToday(network),
+                most.saturating_mul(HOURS_WORTH_A_DAY),
+            ),
+        ]
+    }
+
     fn window(&self) -> Duration {
         match self {
             Self::NewRooms(_) => HOUR,
@@ -334,6 +347,11 @@ mod tests {
         }
         let took = rested.elapsed().as_secs_f64();
         assert!((0.9..1.1).contains(&took), "rest isn't saved up: {took}");
+        let started = Instant::now();
+        for _ in 0..100 {
+            pace.take(0).await;
+        }
+        assert!(started.elapsed() > Duration::from_secs(5), "none is free");
     }
 
     #[tokio::test(start_paused = true)]
@@ -411,7 +429,8 @@ mod tests {
     #[test]
     fn new_computers_are_counted_by_the_hour_and_by_the_day() {
         let network = "192.0.2.1/32".parse().unwrap();
-        let (hour, day) = (Subject::NewRooms(network), Subject::NewRoomsToday(network));
+        let [(hour, an_hour), (day, a_day)] = Subject::new_room(network, 100);
+        assert_eq!((an_hour, a_day), (100, 500));
         assert_eq!(hour.window(), Duration::from_secs(3600));
         assert_eq!(day.window(), Duration::from_secs(86400));
         assert_ne!(
@@ -432,6 +451,23 @@ mod tests {
         drop(hoards);
         let few: Vec<_> = (0..4).map(|_| enter(1)).collect();
         assert!(few.iter().all(|entered| entered.may_stay(true).is_ok()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_so_many_are_kept_as_over_the_limit() {
+        let attempts = Attempts::new([1; 32]);
+        let flood = |of: u8| {
+            let subject = move |n: usize| [[of; 24].as_slice(), &n.to_be_bytes()].concat();
+            let subjects = (0..=MOST_SPENT).map(subject);
+            attempts.spend(subjects.map(|n| (n.try_into().unwrap(), MINUTE)).collect());
+        };
+        flood(1);
+        assert_eq!(attempts.spent.lock().len(), MOST_SPENT);
+        tokio::time::advance(MINUTE).await;
+        flood(2);
+        let spent = attempts.spent.lock();
+        assert_eq!(spent.len(), MOST_SPENT);
+        assert!(spent.keys().all(|subject| subject[0] == 2));
     }
 
     #[tokio::test(start_paused = true)]

@@ -1801,8 +1801,7 @@ async fn a_delete_erases_desks_activity_and_its_screenshots_at_once() {
 #[cfg(feature = "postgres")]
 #[tokio::test]
 async fn a_merge_moves_a_persons_phones_and_a_delete_erases_them() {
-    use workforce_desk::phone_store::{Known, NewPhone};
-    use workforce_phone_link::{LinkKeys, Secret};
+    use workforce_desk::phone_store::{testing, Known};
     workforce_postgres::test_support::with_test_pool(
         workforce_desk::store::build_pool,
         |pool| async move {
@@ -1818,22 +1817,7 @@ async fn a_merge_moves_a_persons_phones_and_a_delete_erases_them() {
             );
             let admin = hub.admin();
             let paired = async |person: &Identity| {
-                let person = person.id.to_string();
-                let offer = store.phone_offer_put(&person, &Secret::generate()).await;
-                let offer = offer.unwrap().id;
-                store.phone_offer_claim(offer).await.unwrap();
-                let new = NewPhone {
-                    name: "Pocket".into(),
-                    link_key: LinkKeys::generate().unwrap().public(),
-                    approval_key: None,
-                    pass: Secret::generate(),
-                    may_run: false,
-                };
-                store
-                    .phone_pair(&person, offer, &new)
-                    .await
-                    .unwrap()
-                    .unwrap()
+                testing::paired(store, &person.id.to_string(), false).await
             };
             let removed = paired(&alice).await;
             assert!(store

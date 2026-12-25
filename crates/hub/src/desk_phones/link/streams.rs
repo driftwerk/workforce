@@ -467,6 +467,8 @@ mod tests {
             let ready = Welcome::Ready {
                 protocol: 1,
                 features: Vec::new(),
+                computer: None,
+                may_run: false,
                 paired: None,
             };
             answered.welcome(&ready).unwrap();

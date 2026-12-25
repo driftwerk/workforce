@@ -51,9 +51,9 @@ impl CrewHub {
             };
             return self
                 .desk
-                .phone_may_decide(session, approval, decision)
+                .phone_may_decide(session, approval, decision, None)
                 .await
-                .unwrap_or(Ok(()));
+                .map_or(Ok(()), |may| may.map(drop));
         }
         let answer = said.map(str::to_string).or_else(|| {
             choices_of(&item, self.acts_fully(&item.boss))
@@ -76,7 +76,9 @@ impl CrewHub {
         match does(item, answer) {
             Does::Decides(decided) => match (decided.verdict(answer), decided) {
                 (None | Some(Verdict::Deny | Verdict::No), _) => Ok(()),
-                (Some(_), Decided::Plan(_) | Decided::Talk(_)) => Err(PhoneRefused::NeedsFaceId),
+                (Some(_), Decided::Plan(_) | Decided::Talk(_) | Decided::Draft(_)) => {
+                    Err(PhoneRefused::NeedsFaceId)
+                }
                 (Some(_), Decided::Card(at)) => crate::desk_phones::approvals::undoable(
                     &self.state.registry,
                     &self.card_waiting(&at).unwrap_or_default(),

@@ -30,3 +30,10 @@ paths = ['''^crates/agent-runtime/src/llm/testdata/''']
 [[allowlists]]
 description = "Configuration docs: placeholder keys"
 paths = ['''^docs/(CONFIGURATION|FAILOVER)\.md$''']
+
+[[allowlists]]
+description = "A container's user and group in a redaction test, not curl's login"
+targetRules = ["curl-auth-user"]
+condition = "AND"
+paths = ['''^crates/desk/src/shown_request/secrets\.rs$''']
+regexes = ['''^app:staff$''']

@@ -41,7 +41,7 @@ pub struct SlackTool {
 }
 
 /// Gives `service`'s agent the reads of its person's Slack.
-pub fn register(service: &crate::serve::AgentService) {
+pub(super) fn register(service: &crate::serve::AgentService) {
     for name in NAMES {
         if !service.tools.has(name) {
             service.tools.register(Arc::new(SlackTool {
@@ -70,7 +70,11 @@ fn count(input: &Value, key: &str) -> u32 {
 
 /// The workspaces `asked` names (its name or team id) of `all`, every one
 /// when it names none and `any` allows it.
-fn chosen(all: Vec<Workspace>, asked: Option<&str>, any: bool) -> Result<Vec<Workspace>, String> {
+pub(super) fn chosen(
+    all: Vec<Workspace>,
+    asked: Option<&str>,
+    any: bool,
+) -> Result<Vec<Workspace>, String> {
     let names = || {
         all.iter()
             .map(|w| w.name.as_str())

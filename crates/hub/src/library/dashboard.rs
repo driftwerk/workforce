@@ -169,6 +169,18 @@ impl Dashboard {
     }
 }
 
+/// A dashboard of its owner's to keep as `plan`, at the revision it was read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Renewal {
+    pub id: Uuid,
+    pub revision: i32,
+    pub plan: Plan,
+}
+
+/// What an owner's dashboards, given an older edition of the built-in ones,
+/// become.
+pub type Renew = fn(&[Dashboard], i32) -> Option<Renewal>;
+
 /// Why a dashboard's save wasn't kept.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Clash {

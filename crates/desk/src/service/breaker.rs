@@ -626,20 +626,19 @@ impl Desk {
                     _ => None,
                 };
                 Some(Need {
-                    id: format!("breaker:{subject}"),
-                    kind: NeedKind::Approval,
-                    who,
-                    ask: view.ask?,
                     why: view.why,
-                    options: None,
-                    chose: None,
-                    since,
-                    place,
-                    answer: Answer::Decide {
-                        at: DecideRef::Breaker { subject },
-                    },
                     group,
-                    boss: None,
+                    ..Need::new(
+                        format!("breaker:{subject}"),
+                        NeedKind::Approval,
+                        who,
+                        view.ask?,
+                        since,
+                        place,
+                        Answer::Decide {
+                            at: DecideRef::Breaker { subject },
+                        },
+                    )
                 })
             })
             .collect()
@@ -981,6 +980,11 @@ impl Desk {
     }
 
     pub(super) fn person_prompted(&self, id: Uuid, prompt: &str) -> bool {
+        let digest = crate::given::digest(prompt);
+        let _ = self
+            .0
+            .persist
+            .send(super::Persist::Heard(id, digest, Utc::now()));
         let said = prompt.trim();
         if said.is_empty() || said.starts_with('<') {
             return false;

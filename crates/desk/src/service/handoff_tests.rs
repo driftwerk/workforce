@@ -401,6 +401,10 @@ async fn a_handoff_starts_the_target_on_a_short_prompt_and_its_brief_is_read_on_
         until("codex started", async || !started_with(dir.path(), "codex").is_empty()).await;
         let args = started_with(dir.path(), "codex");
         assert!(args.contains("Call Desk's `brief` tool first"), "{args}");
+        let handed = done.session.last_prompt.as_deref().unwrap();
+        let givers = w.store.givers(target).await.unwrap();
+        let whose = givers.whose(handed, chrono::Utc::now(), 0, true);
+        assert_eq!(whose, Some((crate::given::Giver::Desk, handed)));
         assert!(args.contains("from a Claude Code session, \"acme-api\""));
         for never in ["Keep the session token", "HttpOnly", MARKER] {
             assert!(!args.contains(never), "{never} in its arguments");

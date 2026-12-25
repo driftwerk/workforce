@@ -86,6 +86,12 @@ pub struct SpillConfig {
     /// such as `issue_get` — a lone object, never an array — inline.
     #[serde(default = "default_spill_skip_tools")]
     pub skip_tools: Vec<String>,
+    /// The most bytes of any one tool result, a content tool's or a failed
+    /// call's included, that enter an agent's conversation: past it, a
+    /// preview with a handle to read the rest, or a preview alone where no
+    /// tool reads one back. Applies whether or not spilling is enabled.
+    #[serde(default = "default_max_inline_bytes")]
+    pub max_inline_bytes: usize,
 }
 
 /// Whether a session on `session_channel` is on `channel` or a channel under
@@ -101,6 +107,10 @@ fn default_spill_enabled() -> bool {
 }
 
 fn default_spill_threshold_bytes() -> usize {
+    32 * 1024
+}
+
+fn default_max_inline_bytes() -> usize {
     32 * 1024
 }
 
@@ -131,6 +141,7 @@ impl Default for SpillConfig {
             enabled: default_spill_enabled(),
             threshold_bytes: default_spill_threshold_bytes(),
             skip_tools: default_spill_skip_tools(),
+            max_inline_bytes: default_max_inline_bytes(),
         }
     }
 }
@@ -934,12 +945,24 @@ pub struct SessionMessage {
 }
 
 const COMPACTION_SUMMARY_PREFIX: &str = "[Compaction Summary";
+
+/// The first words of the situation board a boss's round carries: a board
+/// a later round carries afresh supersedes it (DW-1180).
+pub const BOARD_HEAD: &str = "[The situation now";
+/// Session metadata key holding the rows that carry a situation board
+/// ([`Session::hold_board`]).
+const BOARDS_KEY: &str = "boards";
+/// What a superseded board is cut to.
+pub const EARLIER_BOARD: &str = "[earlier board]";
 /// The key of a summary's data naming the CLI transcripts that start afresh
 /// from it.
 const RESTARTS: &str = "restarts";
 
 /// Session metadata key holding [`Session::desk_origin`].
 const DESK_ORIGIN_KEY: &str = "desk_origin";
+/// Session metadata key holding the ids of the rows that carry the
+/// person's own words ([`Session::hold_person_words`]).
+const PERSON_WORDS_KEY: &str = "person_words";
 
 /// Session metadata a Desk room's conversation is stamped with once the room
 /// is gone: `{"at", "name", "copied": [message ids]}`.
@@ -1036,6 +1059,71 @@ impl SessionMessage {
     /// went, without the text it delivered.
     pub fn headline(&self) -> &str {
         self.content.lines().next().unwrap_or_default()
+    }
+
+    /// Cuts `content` to its head within `most` tokens, saying how long it
+    /// first was where that fits too; one within them already is left as it
+    /// is. Whether its content was cut.
+    fn clip_to(&mut self, most: u32) -> bool {
+        if self.tokens <= most {
+            return false;
+        }
+        let room = most as usize * 4;
+        let cut = self.content.len() > room;
+        if cut {
+            let (body, was) = before_cut(&self.content);
+            let note = format!("{CUT_NOTE}{was} characters]");
+            self.content = match room.checked_sub(note.len()) {
+                Some(head) => format!("{}{note}", crate::text::truncate_str(body, head)),
+                None => crate::text::truncate_str(body, room).to_string(),
+            };
+        }
+        self.tokens = self.tokens.min(estimate_tokens(&self.content));
+        cut
+    }
+
+    /// Cuts the situation board of `len` bytes its content carries
+    /// ([`BOARD_HEAD`]) to [`EARLIER_BOARD`], the rest kept; whether it
+    /// carried one there to cut.
+    fn cut_board(&mut self, len: usize) -> bool {
+        let Some(at) = self.content.find(BOARD_HEAD) else {
+            return false;
+        };
+        let end = at.saturating_add(len).min(self.content.len());
+        if !self.content.is_char_boundary(end) {
+            return false;
+        }
+        self.content.replace_range(at..end, EARLIER_BOARD);
+        self.tokens = self.tokens.min(estimate_tokens(&self.content));
+        true
+    }
+
+    /// Whether this is `read`, whose situation board is `board` bytes if
+    /// it carries one, as the cuts to fit a turn's context left it: its
+    /// board cut ([`Self::cut_board`]), its words cut to their head
+    /// ([`Self::clip_to`]), or both, all else as it was. Nothing a person
+    /// redacted or shortened reads as one, nor a cut of words that scrubbing
+    /// at rest would still change.
+    fn cut_from(&self, read: &SessionMessage, board: Option<usize>) -> bool {
+        let boarded = board.and_then(|len| {
+            let mut cut = read.clone();
+            cut.cut_board(len).then_some(cut)
+        });
+        let rest_kept = |from: &SessionMessage| {
+            SessionMessage {
+                content: from.content.clone(),
+                tokens: from.tokens,
+                ..self.clone()
+            } == *from
+        };
+        std::iter::once(read)
+            .chain(boarded.as_ref())
+            .filter(|from| rest_kept(from))
+            .any(|from| {
+                self.content == from.content
+                    || (clipped(&self.content, &from.content)
+                        && crate::financial::scrubbed(&from.content) == from.content)
+            })
     }
 
     pub fn is_compaction_summary(&self) -> bool {
@@ -1535,6 +1623,57 @@ impl Session {
         self.metadata
             .get(DESK_ORIGIN_KEY)
             .and_then(|origin| serde_json::from_value(origin.clone()).ok())
+    }
+
+    /// The ids of the rows that carry the person's own words.
+    pub fn person_words(&self) -> HashSet<String> {
+        self.metadata
+            .get(PERSON_WORDS_KEY)
+            .and_then(|ids| serde_json::from_value(ids.clone()).ok())
+            .unwrap_or_default()
+    }
+
+    /// Marks the row `id` as carrying the person's own words, which no cut
+    /// to fit a prompt ([`Self::fit_within`]) ever shortens. Marks of rows
+    /// the session no longer holds are dropped.
+    pub fn hold_person_words(&mut self, id: &str) {
+        let held: BTreeSet<String> = self
+            .person_words()
+            .into_iter()
+            .chain([id.to_string()])
+            .filter(|held| self.messages.iter().any(|m| &m.id == held))
+            .collect();
+        self.metadata_object_mut()
+            .insert(PERSON_WORDS_KEY.to_string(), serde_json::json!(held));
+    }
+
+    /// The rows that carry a situation board ([`BOARD_HEAD`]), by id, with
+    /// the board's length in bytes.
+    pub fn boards(&self) -> BTreeMap<String, usize> {
+        self.metadata
+            .get(BOARDS_KEY)
+            .and_then(|boards| serde_json::from_value(boards.clone()).ok())
+            .unwrap_or_default()
+    }
+
+    /// Marks the row `id` as carrying a situation board of `len` bytes,
+    /// which a board a later row carries supersedes
+    /// ([`Self::cut_superseded_boards`]).
+    pub fn hold_board(&mut self, id: &str, len: usize) {
+        let mut boards = self.boards();
+        boards.insert(id.to_string(), len);
+        self.keep_boards(boards);
+    }
+
+    /// Keeps `boards` as the rows that carry one, those the session no
+    /// longer holds dropped.
+    fn keep_boards(&mut self, boards: BTreeMap<String, usize>) {
+        let held: BTreeMap<String, usize> = boards
+            .into_iter()
+            .filter(|(id, _)| self.messages.iter().any(|m| &m.id == id))
+            .collect();
+        self.metadata_object_mut()
+            .insert(BOARDS_KEY.to_string(), serde_json::json!(held));
     }
 
     /// Record `target` as where the latest Desk turn was asked.
@@ -2125,12 +2264,21 @@ impl Session {
     pub fn record_compaction(&mut self, event: CompactionEvent) {
         let replaced_messages = event.kind != CompactionKind::Pruning;
         self.compaction_history.push(event);
-        if let Some(obj) = self.metadata.as_object_mut().filter(|_| replaced_messages) {
+        if replaced_messages {
+            self.forget_observed_prompt();
+        }
+        self.updated_at = Utc::now();
+    }
+
+    /// Drops what the provider measured of the last prompt
+    /// ([`COMPACTION_OWNED_METADATA`]): once the session has shrunk it
+    /// describes a prompt that is gone, and would trigger compaction again.
+    pub fn forget_observed_prompt(&mut self) {
+        if let Some(obj) = self.metadata.as_object_mut() {
             COMPACTION_OWNED_METADATA.iter().for_each(|key| {
                 obj.remove(*key);
             });
         }
-        self.updated_at = Utc::now();
     }
 
     /// Record the ACTUAL input-token count the provider reported for the last
@@ -2328,6 +2476,94 @@ impl Session {
             Some(h) => format!(" — recover the full output with tool.retrieve(handle=\"{h}\")"),
             None => String::new(),
         }
+    }
+
+    /// The replayed message tokens a prompt with `reserved` may carry and
+    /// stay within `limit`, as [`Self::compaction_pressure_tokens`] weighs
+    /// them: the estimate scaled by this session's calibration.
+    fn message_budget(&self, limit: u32, reserved: ReservedContext) -> u32 {
+        (f64::from(limit.saturating_sub(reserved.total())) / f64::from(self.estimate_calibration()))
+            as u32
+    }
+
+    /// Cuts the replayed person's and agent's messages, the largest first,
+    /// to the one level that brings their tokens within the budget
+    /// ([`clip_level`]), so a prompt with `reserved` fits `limit` by its
+    /// estimate however few messages hold its bulk; how many it cut.
+    /// Everything but a cut message's content and tokens stays as it was.
+    /// The newest replayed person's message is never cut: it is the turn's
+    /// own input, which the model is given whole. Nor is any row that
+    /// carries the person's own words ([`Self::hold_person_words`]), however
+    /// old: in a boss's conversation, a round they spoke in. Nothing
+    /// is cut when it and the reserved context alone fill `limit`: no cut
+    /// could make room.
+    pub fn fit_within(&mut self, limit: u32, reserved: ReservedContext) -> usize {
+        let boards = self.cut_superseded_boards();
+        let latest = self
+            .messages
+            .iter()
+            .rposition(|m| m.is_replayed() && m.role == MessageRole::User);
+        let words = self.person_words();
+        let cuttable = |at: usize, m: &SessionMessage| {
+            m.is_replayed()
+                && matches!(m.role, MessageRole::User | MessageRole::Assistant)
+                && Some(at) != latest
+                && !words.contains(&m.id)
+        };
+        let sizes: Vec<u32> = self
+            .messages
+            .iter()
+            .enumerate()
+            .filter(|(at, m)| cuttable(*at, m))
+            .map(|(_, m)| m.tokens)
+            .collect();
+        let whole = self
+            .non_system_message_tokens()
+            .saturating_sub(sizes.iter().sum());
+        let budget = self.message_budget(limit, reserved);
+        if whole >= budget {
+            return boards;
+        }
+        let Some(level) = clip_level(&sizes, budget - whole) else {
+            return boards;
+        };
+        let cut = self
+            .messages
+            .iter_mut()
+            .enumerate()
+            .filter(|(at, m)| cuttable(*at, m))
+            .fold(0, |cut, (_, m)| cut + usize::from(m.clip_to(level)));
+        self.total_tokens = self.estimated_total_tokens().into();
+        self.updated_at = Utc::now();
+        boards + cut
+    }
+
+    /// Cuts each situation board a row carries ([`Self::hold_board`]) that
+    /// a later row carries afresh to [`EARLIER_BOARD`], the rest of its row
+    /// kept: how many it cut. Only rows marked as carrying one are read.
+    pub fn cut_superseded_boards(&mut self) -> usize {
+        let boards = self.boards();
+        let Some(newest) = self
+            .messages
+            .iter()
+            .rposition(|m| boards.contains_key(&m.id))
+        else {
+            return 0;
+        };
+        let cut = self.messages[..newest]
+            .iter_mut()
+            .filter_map(|m| boards.get(&m.id).map(|len| (m, *len)))
+            .fold(0, |cut, (m, len)| cut + usize::from(m.cut_board(len)));
+        let kept = boards
+            .into_iter()
+            .filter(|(id, _)| *id == self.messages[newest].id)
+            .collect();
+        self.keep_boards(kept);
+        if cut > 0 {
+            self.total_tokens = self.estimated_total_tokens().into();
+            self.updated_at = Utc::now();
+        }
+        cut
     }
 
     /// Prune large tool input/output payloads in-place, replacing content
@@ -2805,17 +3041,25 @@ impl Session {
     /// write changed it since, followed by those `now` appended to `read`;
     /// the metadata keys `owned` as it has them, onto everything else of
     /// `now`'s, at `now`'s revision. None unless `now` holds `read`'s
-    /// messages in their order, each it summarised as it was.
+    /// messages in their order, each it summarised as it was, or as a cut
+    /// to fit a turn's context left it ([`SessionMessage::cut_from`]): what
+    /// the summary says of that row was in it all along.
     pub fn compaction_onto(&self, read: &Session, now: Session, owned: &[&str]) -> Option<Session> {
         let kept: HashSet<&str> = self.messages.iter().map(|m| m.id.as_str()).collect();
         let (was, appended) = now
             .messages
             .split_at_checked(read.messages.len())
             .filter(|_| now.cached_message_count.is_none())?;
+        let boards = read.boards();
         read.messages
             .iter()
             .zip(was)
-            .all(|(r, w)| r.id == w.id && (r == w || kept.contains(r.id.as_str())))
+            .all(|(r, w)| {
+                r.id == w.id
+                    && (r == w
+                        || kept.contains(r.id.as_str())
+                        || w.cut_from(r, boards.get(&r.id).copied()))
+            })
             .then_some(())?;
         let rewritten: HashMap<&str, &SessionMessage> = read
             .messages
@@ -2858,6 +3102,55 @@ impl Session {
         let start = self.messages.len().saturating_sub(n);
         &self.messages[start..]
     }
+}
+
+/// What starts the note on a message [`Session::fit_within`] cut.
+const CUT_NOTE: &str = "\n… [cut to fit the context window: it was ";
+
+/// `content` without the note of an earlier cut, and how many characters
+/// it first had: as it is, its own length, when it was never cut.
+fn before_cut(content: &str) -> (&str, usize) {
+    content
+        .rsplit_once(CUT_NOTE)
+        .and_then(|(body, note)| {
+            let was = note.strip_suffix(" characters]")?.parse().ok()?;
+            Some((body, was))
+        })
+        .unwrap_or((content, content.chars().count()))
+}
+
+/// Whether `now` is `was` cut to its head under [`CUT_NOTE`], saying how
+/// long `was` first was ([`SessionMessage::clip_to`]).
+fn clipped(now: &str, was: &str) -> bool {
+    let (body, length) = before_cut(was);
+    now.rsplit_once(CUT_NOTE).is_some_and(|(head, note)| {
+        note == format!("{length} characters]") && body.starts_with(head)
+    })
+}
+
+/// The level every one of `sizes` over it is cut to so that together they
+/// come within `budget`, the most any is left with; `None` when they fit
+/// already. The largest are cut first: the level sits where those cut and
+/// those left whole together just fit.
+fn clip_level(sizes: &[u32], budget: u32) -> Option<u32> {
+    let total: u64 = sizes.iter().map(|&t| u64::from(t)).sum();
+    if total <= u64::from(budget) {
+        return None;
+    }
+    let mut largest: Vec<u64> = sizes.iter().map(|&t| u64::from(t)).collect();
+    largest.sort_unstable_by(|a, b| b.cmp(a));
+    largest
+        .iter()
+        .scan(total, |left, &size| {
+            *left -= size;
+            Some(*left)
+        })
+        .zip(1u64..)
+        .zip(largest.iter().skip(1).copied().chain(std::iter::once(0)))
+        .find_map(|((whole, cut), next)| {
+            let level = u64::from(budget).saturating_sub(whole) / cut;
+            (level >= next).then(|| u32::try_from(level).unwrap_or(u32::MAX))
+        })
 }
 
 /// Rough token estimate (~4 chars per token).
@@ -11176,6 +11469,331 @@ mod tests {
         assert!(!session.messages[1].is_replayed());
         assert!(!session.messages[2].is_replayed());
         assert!(session.messages[0].is_replayed());
+    }
+
+    #[test]
+    fn the_clip_level_cuts_the_largest_first_to_where_all_just_fit() {
+        assert_eq!(clip_level(&[10, 20, 30], 60), None, "they fit");
+        assert_eq!(clip_level(&[], 0), None);
+        assert_eq!(
+            clip_level(&[10, 10, 1_000], 120),
+            Some(100),
+            "only the giant is cut: to what the rest leave"
+        );
+        assert_eq!(
+            clip_level(&[500, 400, 10], 410),
+            Some(200),
+            "two past the level share what the small one leaves"
+        );
+        assert_eq!(clip_level(&[50, 50, 50], 30), Some(10), "all cut alike");
+        assert_eq!(clip_level(&[50, 50], 0), Some(0));
+    }
+
+    #[test]
+    fn fitting_within_a_limit_cuts_only_the_largest_replayed_messages() {
+        let mut session = Session::new("desk", "u", "boss");
+        session.add_system_message("You are the boss.");
+        session.add_user_message("check the queue", None);
+        session.add_user_message(&"n".repeat(400_000), None);
+        session.add_assistant_message("on it", 2);
+        session.add_tool_message(
+            "crew.read",
+            &serde_json::json!({}),
+            &serde_json::json!("r".repeat(100_000)),
+            true,
+            5,
+            None,
+        );
+        let mut shown = SessionMessage::user(&"s".repeat(200_000), None, None, None);
+        shown.desk = Some(crate::channels::desk::DeskMark {
+            noticed: true,
+            ..Default::default()
+        });
+        session.push_message(shown.clone());
+        session.add_user_message(&"m".repeat(800_000), Some("ext-1"));
+        session.add_user_message("and the PRs?", None);
+        let before = session.clone();
+        let reserved = ReservedContext {
+            system_prompt_tokens: 5_000,
+            ..ReservedContext::default()
+        };
+
+        let cut = session.fit_within(50_000, reserved);
+
+        assert_eq!(cut, 2);
+        assert!(session.compaction_pressure_tokens(reserved) <= 50_000);
+        let ids = |s: &Session| s.messages.iter().map(|m| m.id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(&session), ids(&before), "every message stays, in order");
+        for at in [0, 1, 3, 4, 5, 7] {
+            assert_eq!(
+                session.messages[at], before.messages[at],
+                "message {at} is kept whole"
+            );
+        }
+        for at in [2, 6] {
+            let m = &session.messages[at];
+            assert!(m.tokens < before.messages[at].tokens, "message {at} is cut");
+            assert!(
+                m.content.ends_with(&format!(
+                    "[cut to fit the context window: it was {} characters]",
+                    before.messages[at].content.len()
+                )),
+                "message {at} says so"
+            );
+            assert_eq!(m.tokens, estimate_tokens(&m.content));
+        }
+        assert_eq!(session.messages[6].external_id.as_deref(), Some("ext-1"));
+        assert_eq!(
+            session.messages[2].tokens, session.messages[6].tokens,
+            "both giants share one level"
+        );
+        assert_eq!(
+            session.total_tokens,
+            u64::from(session.estimated_total_tokens())
+        );
+
+        let settled = session.clone();
+        assert_eq!(session.fit_within(50_000, reserved), 0, "it fits now");
+        assert_eq!(session.messages, settled.messages);
+    }
+
+    #[test]
+    fn a_board_a_later_round_carries_afresh_is_cut_first_and_the_newest_stays_whole() {
+        let board = |n: usize| {
+            format!(
+                "{BOARD_HEAD}]\n{}",
+                vec![format!("- work {n}"); 3_000].join("\n")
+            )
+        };
+        let round = |session: &mut Session, board: &str, rest: &str| {
+            let id = session.add_user_message(&format!("{board}{rest}"), None);
+            session.hold_board(&id, board.len());
+        };
+        let mut session = Session::new("desk", "u", "boss");
+        round(&mut session, &board(1), "\n\n[notice] CI went green.");
+        session.add_assistant_message("noted", 1);
+        let quoted = format!("the person pasted {}", board(9));
+        session.add_user_message(&quoted, None);
+        round(&mut session, &board(2), "\n\n[notice] PR merged.");
+        session.add_assistant_message("noted", 1);
+        round(&mut session, &board(3), "");
+        session.add_user_message(&format!("and now? {BOARD_HEAD}"), None);
+        let newest = session.messages[5].clone();
+
+        assert_eq!(session.cut_superseded_boards(), 2);
+        assert_eq!(
+            session.messages[0].content,
+            format!("{EARLIER_BOARD}\n\n[notice] CI went green.")
+        );
+        assert_eq!(
+            session.messages[2].content, quoted,
+            "a row no board was marked on"
+        );
+        assert_eq!(
+            session.messages[3].content,
+            format!("{EARLIER_BOARD}\n\n[notice] PR merged.")
+        );
+        assert_eq!(session.messages[5], newest, "the newest whole");
+        assert_eq!(
+            session.messages[0].tokens,
+            estimate_tokens(&session.messages[0].content)
+        );
+        assert_eq!(
+            session.boards().into_keys().collect::<Vec<_>>(),
+            std::slice::from_ref(&newest.id),
+            "only the newest is still marked"
+        );
+        assert_eq!(session.cut_superseded_boards(), 0, "cut once");
+
+        let mut fitted = Session::new("desk", "u", "boss");
+        round(&mut fitted, &board(1), "");
+        round(&mut fitted, &board(2), "");
+        fitted.add_user_message("and now?", None);
+        let room = fitted.messages[1].tokens + 1_000;
+        assert_eq!(fitted.fit_within(room, ReservedContext::default()), 1);
+        assert_eq!(fitted.messages[0].content, EARLIER_BOARD);
+        assert!(
+            fitted.messages[1].content.starts_with(BOARD_HEAD),
+            "the newest whole"
+        );
+
+        let mut plain = Session::new("coder", "u", "agent");
+        plain.add_user_message(&board(1), None);
+        plain.add_user_message(&board(2), None);
+        let before = plain.messages.clone();
+        assert_eq!(plain.cut_superseded_boards(), 0, "no row marked");
+        assert_eq!(plain.messages, before);
+    }
+
+    #[test]
+    fn a_compaction_lands_over_a_turn_that_cut_rows_it_summarised_to_fit_but_never_over_an_edit() {
+        let mut read = Session::new("desk", "u", "boss");
+        let report = read.add_user_message(&"a long session report ".repeat(2_000), None);
+        let board = format!("{BOARD_HEAD}]\n- work 1 · working");
+        let rest = format!(
+            "\n\n[notice] CI went green. {}",
+            "a long reply ".repeat(1_000)
+        );
+        let round = read.add_user_message(&format!("{board}{rest}"), None);
+        read.hold_board(&round, board.len());
+        for n in 0..4 {
+            read.add_user_message(&format!("Ticket {n} finished."), None);
+        }
+        let mut compacted = read.clone();
+        compacted.compact_with_summary(
+            "A report, and CI went green.",
+            2,
+            CompactionKind::Summarisation,
+        );
+        let carried = |now: &Session| compacted.compaction_onto(&read, now.clone(), &[]);
+
+        let mut turn = read.clone();
+        assert!(turn.messages[0].clip_to(100));
+        assert!(turn.messages[1].cut_board(board.len()));
+        assert!(turn.messages[1].clip_to(100), "its board cut, then clipped");
+        turn.add_user_message("meanwhile", None);
+        let onto = carried(&turn).expect("rows cut to fit hold nothing the summary lacks");
+        assert!(onto.messages.iter().any(|m| m.is_compaction_summary()));
+        assert!(onto
+            .messages
+            .iter()
+            .all(|m| m.id != report && m.id != round));
+        assert_eq!(
+            onto.messages.last().map(|m| m.content.as_str()),
+            Some("meanwhile")
+        );
+
+        let mut boarded = read.clone();
+        assert!(boarded.messages[1].cut_board(board.len()));
+        assert!(carried(&boarded).is_some(), "its board cut alone");
+
+        let mut twice = read.clone();
+        assert!(twice.messages[0].clip_to(400));
+        let once = twice.messages[0].clone();
+        assert!(twice.messages[0].clip_to(100));
+        assert!(
+            twice.messages[0].cut_from(&once, None),
+            "a cut row cut again"
+        );
+
+        let edits: [fn(&mut SessionMessage); 5] = [
+            |m| m.content = m.content.replace("report", "[REDACTED]"),
+            |m| m.content.truncate(40),
+            |m| m.content = format!("{}{CUT_NOTE}9 characters]", "someone else's words"),
+            |m| m.external_id = Some("edited".into()),
+            |m| {
+                let at = m.content.rfind("report").unwrap_or_default();
+                m.content
+                    .replace_range(at..at + "report".len(), "[REDACTED]");
+                m.clip_to(100);
+            },
+        ];
+        for edit in edits {
+            let mut edited = read.clone();
+            edit(&mut edited.messages[0]);
+            assert!(
+                carried(&edited).is_none(),
+                "{:.60}",
+                edited.messages[0].content
+            );
+        }
+        let reworded = |content: String| {
+            let mut now = read.clone();
+            now.messages[1].content = content;
+            carried(&now)
+        };
+        assert!(
+            reworded(format!("{EARLIER_BOARD}\n\n[notice] CI went red.")).is_none(),
+            "a board cut keeps the rest of its row"
+        );
+        assert!(
+            reworded(format!("{EARLIER_BOARD}{}", &rest[4..])).is_none(),
+            "and all of it"
+        );
+    }
+
+    #[test]
+    fn a_message_cut_again_still_says_how_long_it_first_was() {
+        let mut m = SessionMessage::user(&"n".repeat(40_000), None, None, None);
+        assert!(m.clip_to(5_000));
+        assert!(m.clip_to(1_000));
+        assert_eq!(m.content.matches(CUT_NOTE).count(), 1, "{}", m.content);
+        assert!(m.content.ends_with(&format!("{CUT_NOTE}40000 characters]")));
+        assert!(m.tokens <= 1_000);
+        assert!(!m.clip_to(1_000), "within it already");
+
+        let mut overstated = SessionMessage::user("short", None, None, None);
+        overstated.tokens = 500;
+        assert!(!overstated.clip_to(100), "its content is within it");
+        assert_eq!(overstated.content, "short");
+        assert_eq!(overstated.tokens, estimate_tokens("short"));
+    }
+
+    #[test]
+    fn the_persons_latest_message_is_never_cut() {
+        let mut session = Session::new("desk", "u", "boss");
+        session.add_user_message(&"o".repeat(40_000), None);
+        session.add_assistant_message("done", 1);
+        session.add_user_message(&"n".repeat(200_000), Some("ext-latest"));
+        session.add_assistant_message(&"a".repeat(8_000), 2_000);
+        let latest = session.messages[2].clone();
+
+        assert_eq!(session.fit_within(52_000, ReservedContext::default()), 2);
+        assert_eq!(
+            session.messages[2], latest,
+            "kept whole, though the largest"
+        );
+        assert!(session.compaction_pressure_tokens(ReservedContext::default()) <= 52_000);
+
+        let fitted = session.clone();
+        assert_eq!(
+            session.fit_within(40_000, ReservedContext::default()),
+            0,
+            "it alone past the limit leaves nothing a cut could make room for"
+        );
+        assert_eq!(session.messages, fitted.messages);
+    }
+
+    #[test]
+    fn a_row_holding_the_persons_words_is_never_cut_however_old() {
+        let mut session = Session::new("desk", "u", "boss");
+        let spoken = session.add_user_message(&"w".repeat(120_000), None);
+        session.add_assistant_message("on it", 1);
+        let notices = session.add_user_message(&"t".repeat(120_000), None);
+        session.add_assistant_message("noted", 1);
+        session.add_user_message("and now?", None);
+        session.hold_person_words(&spoken);
+        session.hold_person_words("gone");
+        assert_eq!(session.person_words(), HashSet::from([spoken.clone()]));
+        let words = session.messages[0].clone();
+
+        assert_eq!(session.fit_within(40_000, ReservedContext::default()), 1);
+        assert_eq!(session.messages[0], words, "the person's words, whole");
+        let cut = session.messages.iter().find(|m| m.id == notices).unwrap();
+        assert!(cut.content.contains(CUT_NOTE), "the notices' round is cut");
+    }
+
+    #[test]
+    fn fitting_within_a_limit_weighs_messages_as_the_threshold_does() {
+        let mut session = session_with_message_tokens(40_000);
+        session.add_user_message("and now?", None);
+        session.record_estimate_calibration(80_000, ReservedContext::default());
+        assert!(session.estimate_calibration() > 1.2);
+        assert_eq!(session.fit_within(30_000, ReservedContext::default()), 1);
+        assert!(session.compaction_pressure_tokens(ReservedContext::default()) <= 30_000);
+        let fitted = session.clone();
+        assert_eq!(
+            session.fit_within(
+                1_000,
+                ReservedContext {
+                    system_prompt_tokens: 2_000,
+                    ..ReservedContext::default()
+                }
+            ),
+            0,
+            "a reserve past the limit leaves nothing a cut could make room for"
+        );
+        assert_eq!(session.messages, fitted.messages);
     }
 
     #[test]

@@ -189,6 +189,21 @@ where
     }
 }
 
+/// The most of the context main, the person's front conversation, keeps
+/// before it compacts, however wide its window: what it replays each time
+/// the person speaks stays small, so its answer starts in seconds.
+pub(crate) const FRONT_BUDGET: u32 = 60_000;
+
+/// The share of a `window`-token context `c` compacts past: `percent` of
+/// it, and for main no more than [`FRONT_BUDGET`].
+fn share_of(c: &Conversation, percent: u32, window: u32) -> f32 {
+    let share = percent as f32 / 100.0;
+    match c.child {
+        Some(_) => share,
+        None => share.min(FRONT_BUDGET as f32 / window.max(1) as f32),
+    }
+}
+
 /// Compacts `c`, its session `found` with the service it is of, once it
 /// has grown past `percent` of its model's window, or a CLI transcript of
 /// it has, which then starts afresh from the summary; under a claim of its
@@ -211,15 +226,17 @@ async fn compacted(
     percent: u32,
 ) -> Result<()> {
     let (service, session) = found?;
-    let share = percent as f32 / 100.0;
     let model = service.resolve_model(&session, None, None);
     let config = service.compaction_config_for(&model).await;
+    let share = share_of(c, percent, config.max_context_tokens);
     let config = CompactionConfig {
         compaction_threshold: config.compaction_threshold.min(share),
         ..config
     };
     let reserved = ReservedContext::default();
-    let restarting = outgrown(&session, &model, share);
+    let front = c.child.is_none();
+    let restarting = outgrown(&session, &model, percent, front);
+    read_out(c, &session, &model, percent, front, &restarting);
     let pass = match (
         session.needs_compaction(&config, reserved),
         restarting.is_empty(),
@@ -255,31 +272,73 @@ async fn compacted(
 }
 
 /// The CLI transcripts of `session` on `model` past where they start
-/// afresh ([`restart_at`]), which the hub's own context of it is small
-/// beside: a CLI's turns carry that whole transcript, so each starts afresh
-/// from a summary of the session, and its work given again, once the
-/// session is compacted. Those its newest summary starts afresh already are
-/// left out.
-fn outgrown(session: &Session, model: &str, share: f32) -> Vec<Uuid> {
+/// afresh ([`restart_at`]), main's when `front`, which the hub's own
+/// context of it is small beside: a CLI's turns carry that whole
+/// transcript, so each starts afresh from a summary of the session, and its
+/// work given again, once the session is compacted. Those its newest
+/// summary starts afresh already are left out.
+pub(crate) fn outgrown(session: &Session, model: &str, percent: u32, front: bool) -> Vec<Uuid> {
     [CliKind::ClaudeCode, CliKind::Codex]
         .into_iter()
         .filter_map(|cli| session.engine_slot(cli.slot_key()))
         .filter(|slot| {
-            slot.context_tokens > restart_at(slot, model, share)
+            slot.context_tokens > restart_at(slot, model, percent, front)
                 && !session.restarts_transcript(slot.id)
         })
         .map(|slot| slot.id)
         .collect()
 }
 
+/// Logs, under [`super::TIMING`], how big the context of `c`, its session
+/// `session` on `model`, is: what the hub replays of it, and each CLI
+/// transcript of it with where it starts afresh at `percent`, main's when
+/// `front`; of a channel only those `restarting`.
+fn read_out(
+    c: &Conversation,
+    session: &Session,
+    model: &str,
+    percent: u32,
+    front: bool,
+    restarting: &[Uuid],
+) {
+    [CliKind::ClaudeCode, CliKind::Codex]
+        .into_iter()
+        .filter_map(|cli| Some((cli, session.engine_slot(cli.slot_key())?)))
+        .filter(|(_, slot)| front || restarting.contains(&slot.id))
+        .for_each(|(cli, slot)| {
+            tracing::info!(
+                target: super::TIMING,
+                conversation = %c.id,
+                main = front,
+                cli = cli.slot_key(),
+                turns = slot.turns,
+                opened_tokens = slot.opened_tokens,
+                context_tokens = slot.context_tokens,
+                window = ran_in(&slot, model),
+                restart_at = restart_at(&slot, model, percent, front),
+                restarting = restarting.contains(&slot.id),
+                replayed_tokens = session.non_system_message_tokens(),
+                "a boss conversation's transcript"
+            )
+        });
+}
+
 /// The context past which transcript `slot` on `model` starts afresh:
-/// `share` of the window it ran in, never below twice what it opened at,
-/// so a restart frees at least half of it, and never past resuming.
-fn restart_at(slot: &EngineSlot, model: &str, share: f32) -> u64 {
+/// `percent` of the window it ran in; for main, `front`, no more than
+/// [`FRONT_BUDGET`] tokens but never below one and a half times what it
+/// opened at, and for the rest never below twice that, so a restart frees a
+/// third of it or more however much it opens with; never past resuming.
+fn restart_at(slot: &EngineSlot, model: &str, percent: u32, front: bool) -> u64 {
     let window = ran_in(slot, model);
-    let most = (f64::from(window) * f64::from(share)) as u64;
-    most.max(slot.opened_tokens.saturating_mul(2))
-        .min(resumable(window))
+    let set = u64::from(window) * u64::from(percent) / 100;
+    let opened = slot.opened_tokens;
+    let most = match front {
+        true => set
+            .min(u64::from(FRONT_BUDGET))
+            .max(opened.saturating_add(opened / 2)),
+        false => set.max(opened.saturating_mul(2)),
+    };
+    most.min(resumable(window))
 }
 
 /// Keeps the transcripts of `service`'s conversations in `bosses`' store
@@ -438,6 +497,7 @@ impl Hands for HubHands {
             origin: None,
             broadcast: crew.broadcast_tx(),
             free_within: crew.timing().free_within,
+            crew: Some(Arc::downgrade(&crew)),
         };
         let _running = crew.running_turn(c.id, turn);
         self.turns.run(&service, c, input, turn, work, seat).await
@@ -688,6 +748,9 @@ pub(crate) struct Seat {
     pub broadcast: tokio::sync::broadcast::Sender<crate::broadcast::BroadcastMessage>,
     /// How long a turn waits for its session to be free of another.
     pub free_within: std::time::Duration,
+    /// The crew whose asks of the person its quick replies weigh as open,
+    /// when on this hub's own Desk.
+    pub crew: Option<Weak<CrewHub>>,
 }
 
 /// The turns of conversations on this hub: which run here now, so what a
@@ -820,8 +883,52 @@ async fn attempt(
     }
     let ours = Own::mark(&turns.live, c.id);
     turn.live(Utc::now());
+    let shown = Shown::of(&seat.broadcast, service, sid);
+    shown.say(sid, ChatProgress::Typing).await;
+    let quick = QuickTo {
+        service: Arc::clone(service),
+        person: c.key.person.clone(),
+        target: Arc::new({
+            let (c, turn, told) = (c.clone(), Arc::clone(turn), seat.told);
+            move || told(&c, turn.thread())
+        }),
+        words: Arc::new({
+            let turn = Arc::clone(turn);
+            move |heard| {
+                heard
+                    .external_id
+                    .as_deref()
+                    .and_then(|id| turn.person_words_in(id))
+            }
+        }),
+        held: Arc::new({
+            let (turn, person, untaken) = (Arc::clone(turn), c.key.person.clone(), live.untaken());
+            move || turn.waiting_words(&person, &untaken.waiting(), Utc::now())
+        }),
+        after: Arc::new({
+            let (c, turn) = (c.clone(), Arc::clone(turn));
+            move |heard| super::quick::after(&c, turn.spoken_in(heard.external_id.as_deref()))
+        }),
+        context: super::quick::context(
+            turns.bosses.clone(),
+            Arc::clone(service),
+            c.clone(),
+            seat.crew.clone(),
+        ),
+        delivered: Arc::new({
+            let turn = Arc::clone(turn);
+            move |at| turn.replied_quickly(at)
+        }),
+    };
+    if turn.heard_again() {
+        let replied = service.sessions.get(sid).ok().flatten();
+        if let Some(at) = replied.as_ref().and_then(crate::quick_reply::last_replied) {
+            turn.replied_quickly(at);
+        }
+    }
+    let quickly = crate::quick_reply::watch(quick, sid.to_string(), live.untaken());
     let person = c.key.person.as_str();
-    let progress = Box::pin(workforce_agent::runner::with_desk(
+    let setting_up = Box::pin(workforce_agent::runner::with_desk(
         seat.desk.clone(),
         service.process_message_with_progress(
             &seat.channel,
@@ -849,40 +956,35 @@ async fn attempt(
             None,
             None,
         ),
-    ))
-    .await?;
+    ));
+    let progress = match setting_up.await {
+        Ok(progress) => progress,
+        Err(e) => {
+            if !crate::session_turn_claim::held(&e) {
+                let end = workforce_common::channels::desk::TurnEnd {
+                    turn_ref: None,
+                    reply_id: None,
+                    command: false,
+                };
+                shown.say(sid, ChatProgress::TurnEnd(end)).await;
+            }
+            return Err(e);
+        }
+    };
+    turn.ran_from(Utc::now());
     let session_id = progress.session_id.clone();
-    let shown = Shown::of(&seat.broadcast, service, &session_id);
-    shown.say(&session_id, ChatProgress::Typing).await;
     let alive = shown.alive(&session_id, {
         let turn = Arc::clone(turn);
         move || turn.beat(Utc::now())
     });
     let watching = watch(c.id, Arc::clone(turn), live.cancel_token());
     let forward = shown.forward(&session_id);
-    let quick = QuickTo {
-        service: Arc::clone(service),
-        person: c.key.person.clone(),
-        target: Arc::new({
-            let (c, turn, told) = (c.clone(), Arc::clone(turn), seat.told);
-            move || told(&c, turn.thread())
-        }),
-        words: Arc::new({
-            let turn = Arc::clone(turn);
-            move |heard| {
-                heard
-                    .external_id
-                    .as_deref()
-                    .and_then(|id| turn.person_words_in(id))
-            }
-        }),
-    };
     let conducted = crate::live_turns::conduct_handing_over(
         &mut live,
         service,
         progress,
         forward,
-        Some(quick),
+        Some(quickly),
         || turn.handover(),
     )
     .await;
@@ -898,6 +1000,7 @@ async fn attempt(
                     .filter_map(|m| m.external_id.clone())
                     .collect(),
                 closing: turn.closing(turns.bosses.store.as_ref(), c, result).await,
+                out_of_rounds: result.hit_round_cap,
             },
             service
                 .sessions
@@ -974,6 +1077,22 @@ mod tests {
     use crate::boss::closing::tests::said_in;
     use crate::boss::store::MemoryBossStore;
     use crate::boss::BossStore;
+
+    #[tokio::test]
+    async fn main_compacts_within_its_front_budget_whatever_its_window_and_children_as_set() {
+        let store = MemoryBossStore::default();
+        let main = store
+            .ensure(Uuid::new_v4(), &BossKey::main("desk", "kingsley"))
+            .await
+            .unwrap();
+        let child = store
+            .ensure_child(Uuid::new_v4(), &main, None, "row-1")
+            .await
+            .unwrap();
+        assert_eq!(share_of(&main, 80, 1_000_000), 0.06);
+        assert_eq!(share_of(&main, 20, 200_000), 0.2, "set lower already");
+        assert_eq!(share_of(&child, 80, 1_000_000), 0.8);
+    }
 
     #[tokio::test]
     async fn a_familys_children_turn_in_its_slots_while_main_always_turns() {
@@ -1152,10 +1271,10 @@ mod tests {
         let (claude, codex) = (slot(130_000, 0, 0), slot(110_000, 0, 0));
         session.set_engine_slot(CliKind::ClaudeCode.slot_key(), &claude);
         session.set_engine_slot(CliKind::Codex.slot_key(), &codex);
-        assert_eq!(outgrown(&session, model, 0.6), [claude.id]);
-        assert_eq!(outgrown(&session, model, 0.5), [claude.id, codex.id]);
+        assert_eq!(outgrown(&session, model, 60, false), [claude.id]);
+        assert_eq!(outgrown(&session, model, 50, false), [claude.id, codex.id]);
         assert!(
-            outgrown(&session, "opus[1m]", 0.6).is_empty(),
+            outgrown(&session, "opus[1m]", 60, false).is_empty(),
             "a 1M window is far off"
         );
         session.set_engine_slot(CliKind::Codex.slot_key(), &slot(0, 0, 0));
@@ -1163,30 +1282,57 @@ mod tests {
         let said = slot(277_000, 75_000, 1_000_000);
         session.set_engine_slot(CliKind::ClaudeCode.slot_key(), &said);
         assert!(
-            outgrown(&session, model, 0.6).is_empty(),
+            outgrown(&session, model, 60, false).is_empty(),
             "its CLI said it runs in 1M"
         );
         let floored = slot(140_000, 75_000, 0);
         session.set_engine_slot(CliKind::ClaudeCode.slot_key(), &floored);
         assert!(
-            outgrown(&session, model, 0.6).is_empty(),
+            outgrown(&session, model, 60, false).is_empty(),
             "starting afresh at 75k would free less than half of it"
         );
         let high = slot(161_000, 110_000, 0);
         session.set_engine_slot(CliKind::ClaudeCode.slot_key(), &high);
         assert_eq!(
-            outgrown(&session, model, 0.6),
+            outgrown(&session, model, 60, false),
             [high.id],
             "a floor past 200k's resuming is never waited for"
         );
         assert_eq!(
-            outgrown(&session, model, 0.9),
+            outgrown(&session, model, 90, false),
             [high.id],
             "nor a share past it"
         );
         let doubled = slot(151_000, 75_000, 0);
         session.set_engine_slot(CliKind::ClaudeCode.slot_key(), &doubled);
-        assert_eq!(outgrown(&session, model, 0.6), [doubled.id]);
+        assert_eq!(outgrown(&session, model, 60, false), [doubled.id]);
+
+        let front = |percent, context_tokens, opened_tokens, window| {
+            let mut main = session.clone();
+            main.set_engine_slot(
+                CliKind::ClaudeCode.slot_key(),
+                &slot(context_tokens, opened_tokens, window),
+            );
+            !outgrown(&main, model, percent, true).is_empty()
+        };
+        assert!(
+            front(80, 61_000, 30_000, 1_000_000),
+            "main holds to its budget in a 1M window"
+        );
+        assert!(front(80, 61_000, 30_000, 200_000), "and in 200k");
+        assert!(!front(80, 59_000, 30_000, 1_000_000));
+        assert!(
+            !front(80, 74_000, 50_000, 1_000_000) && front(80, 76_000, 50_000, 1_000_000),
+            "a restart frees at least a third of a large opening"
+        );
+        assert!(
+            !front(80, 112_000, 75_000, 0) && front(80, 113_000, 75_000, 0),
+            "in 200k too"
+        );
+        assert!(
+            front(20, 45_000, 10_000, 0) && !front(80, 45_000, 10_000, 0),
+            "a lower share set is kept"
+        );
 
         let config = CompactionConfig {
             enable_memory_flush: false,
@@ -1228,7 +1374,7 @@ mod tests {
         );
         assert!(session.restarts_transcript(doubled.id));
         assert!(
-            outgrown(&session, model, 0.6).is_empty(),
+            outgrown(&session, model, 60, false).is_empty(),
             "a transcript its summary starts afresh already isn't summarised again"
         );
     }

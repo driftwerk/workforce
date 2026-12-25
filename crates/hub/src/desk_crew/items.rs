@@ -1610,6 +1610,17 @@ impl CrewHub {
     /// request; a session's question gets their answer, and anything else
     /// goes to its boss as their message.
     pub(crate) async fn answer_item(&self, id: Uuid, answer: &str) -> Result<String, ItemRefused> {
+        self.answer_item_read(id, answer, None).await
+    }
+
+    /// [`Self::answer_item`], as the person read it at revision `seen` when
+    /// that is said.
+    pub(super) async fn answer_item_read(
+        &self,
+        id: Uuid,
+        answer: &str,
+        seen: Option<&str>,
+    ) -> Result<String, ItemRefused> {
         let store = self.desk.store();
         let item = store
             .open_item(id)
@@ -1621,7 +1632,7 @@ impl CrewHub {
         }
         let does = does(&item, answer);
         match &does {
-            Does::Decides(decided) => return self.decide_item(decided, answer).await,
+            Does::Decides(decided) => return self.decide_item(decided, answer, seen).await,
             // The answer goes to it, and closes it.
             Does::AnswersWait => {
                 self.answer_wait(&item, answer)

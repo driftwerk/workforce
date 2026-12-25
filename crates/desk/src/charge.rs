@@ -592,6 +592,28 @@ pub(crate) fn own_folder(cwd: &Path) -> PathBuf {
     }
 }
 
+/// Where `s`, whose shell `moved` or not, runs its request `pending`: none
+/// when Desk can't tell.
+pub(crate) fn runs_in(
+    engine: Engine,
+    pending: &PendingApproval,
+    s: &SessionView,
+    moved: bool,
+) -> Option<PathBuf> {
+    pending
+        .request
+        .as_ref()
+        .and_then(|r| r.cwd.as_deref())
+        .map(PathBuf::from)
+        .filter(|c| c.is_absolute())
+        // Devin's payloads say no cwd; a command's is its `workdir`. Once
+        // a command has changed directory, whether that `workdir` follows
+        // it (and where its file tools read a relative path from) isn't
+        // known: unknown, as the shell's is.
+        .filter(|_| !(engine == Engine::Devin && moved))
+        .or_else(|| (!moved).then(|| PathBuf::from(&s.cwd)))
+}
+
 /// Session `s`'s request `pending` as a boss's answer reads it, for its
 /// `engine`. Commands (Claude's `Bash`, Codex's command) are read whole as
 /// they run; file changes by every path they name; MCP tools by their
@@ -612,22 +634,7 @@ pub fn facts_of(
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| s.cwd.clone());
-    let said = pending
-        .request
-        .as_ref()
-        .and_then(|r| r.cwd.as_deref())
-        .map(PathBuf::from)
-        .filter(|c| c.is_absolute())
-        // Devin's payloads say no cwd; a command's is its `workdir`. Once
-        // a command has changed directory, whether that `workdir` follows
-        // it (and where its file tools read a relative path from) isn't
-        // known: unknown, as the shell's is.
-        .filter(|_| !(engine == Engine::Devin && moved));
-    let cwd = match (said, moved) {
-        (Some(c), _) => Some(c),
-        (None, false) => Some(session_cwd),
-        (None, true) => None,
-    };
+    let cwd = runs_in(engine, pending, s, moved);
     let what = match &pending.request {
         None => What::Unknown(format!("{} (Desk wasn't sent it in full)", pending.tool)),
         Some(r) => what_of(engine, r, cwd.as_deref(), home),

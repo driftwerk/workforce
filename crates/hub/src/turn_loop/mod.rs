@@ -3100,6 +3100,28 @@ pub(crate) enum Pass {
     Summary,
 }
 
+/// Cuts `session`'s largest replayed messages, whatever compaction did or
+/// deferred and in a boss's round too, so its turn starts within the
+/// urgent share of `config`'s window with `reserved`: never an LLM call, so
+/// a turn never waits on it.
+fn start_within_window(
+    session: &mut workforce_common::session::Session,
+    config: &workforce_common::session::CompactionConfig,
+    reserved: workforce_common::session::ReservedContext,
+) {
+    let boards = session.cut_superseded_boards();
+    let cut = session.fit_within(config.urgent_threshold(), reserved);
+    if cut > 0 {
+        tracing::warn!(
+            session_id = %session.id,
+            cut_messages = cut,
+            boards,
+            replayed_tokens = session.non_system_message_tokens(),
+            "Cut the largest messages so the turn starts within its window"
+        );
+    }
+}
+
 /// What compacts an agent's session apart from a turn, once the turn's answer
 /// is saved: the agent's own model provider, memory and cost tracker.
 #[derive(Clone)]
@@ -3197,7 +3219,7 @@ impl Compactor {
                         "Background compaction complete"
                     );
                 }
-                Ok(None) => tracing::info!(
+                Ok(None) => tracing::warn!(
                     session_id = %read.id,
                     "Background compaction left for the next turn: the session moved on"
                 ),
@@ -3930,7 +3952,9 @@ pub(crate) async fn process_admitted(
     );
     let archive_base = session.messages.len();
 
-    session.add_user_message_with_trust(message, external_id, attachments.clone(), trust_level);
+    let asked =
+        session.add_user_message_with_trust(message, external_id, attachments.clone(), trust_level);
+    crate::boss::closing::mark_round(&mut session, &asked, None);
     let _phoned = crate::desk_crew::phone_words::picked_up(service, &session, message);
     let request = carry_on::taken(
         service,
@@ -4152,6 +4176,7 @@ pub(crate) async fn process_admitted(
             );
         }
     }
+    start_within_window(&mut session, &model_aware_config, reserved);
 
     // Build conversation history from session (filters empty content,
     // merges consecutive same-role messages, skips tool/system messages)
@@ -5554,12 +5579,13 @@ pub(crate) async fn stream_admitted(
         .and_then(|id| unanswered_question(&session, id));
     let archive_base = held.unwrap_or(archive_base);
     if held.is_none() {
-        session.add_user_message_with_trust(
+        let asked = session.add_user_message_with_trust(
             store_content,
             external_id.or(room_message.as_deref()),
             attachments.clone(),
             trust_level,
         );
+        crate::boss::closing::mark_round(&mut session, &asked, None);
     }
     let phoned = crate::desk_crew::phone_words::picked_up(service, &session, message);
     let mut started = None;
@@ -5664,6 +5690,16 @@ pub(crate) async fn stream_admitted(
     let turn_thinking_budget = turn_thinking_budget(service, &session);
     let model_aware_config = service.compaction_config_for(&resolved_model).await;
 
+    let max_rounds = RoundCap::of(
+        step_max_rounds,
+        *service.active_max_rounds.read(),
+        records::Asker::of(user, request.as_ref()),
+        &service.effective_llm,
+    )
+    .logged(service.agent_id.as_str());
+    if let Some(turn) = crate::boss::hands::boss_turn() {
+        turn.capped(max_rounds);
+    }
     let config = RunnerConfig {
         agent_id: service.agent_id.clone(),
         system_prompt: turn_prompt.stable.clone(),
@@ -5674,13 +5710,7 @@ pub(crate) async fn stream_admitted(
                 .read()
                 .unwrap_or(service.effective_llm.max_tokens),
         ),
-        max_rounds: RoundCap::of(
-            step_max_rounds,
-            *service.active_max_rounds.read(),
-            records::Asker::of(user, request.as_ref()),
-            &service.effective_llm,
-        )
-        .logged(service.agent_id.as_str()),
+        max_rounds,
         team_id: None,
         role: None,
         compaction: model_aware_config.clone(),
@@ -5774,6 +5804,7 @@ pub(crate) async fn stream_admitted(
             );
         }
     }
+    start_within_window(&mut session, &model_aware_config, reserved);
 
     // Build conversation history from session (filters empty content,
     // merges consecutive same-role messages, skips tool/system messages)

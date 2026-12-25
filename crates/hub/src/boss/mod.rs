@@ -1,5 +1,7 @@
 //! The boss as one continuous agent conversation per [`BossKey`] (DW-868).
 
+#[cfg(feature = "postgres")]
+pub(crate) mod board;
 pub mod bus;
 #[cfg(feature = "postgres")]
 pub(crate) mod channels;
@@ -9,6 +11,8 @@ pub(crate) mod closing;
 pub(crate) mod conversation;
 #[cfg(feature = "postgres")]
 pub(crate) mod deliver;
+#[cfg(feature = "postgres")]
+pub(crate) mod digest;
 #[cfg(feature = "postgres")]
 pub(crate) mod dm;
 #[cfg(feature = "postgres")]
@@ -25,6 +29,8 @@ pub mod notices;
 pub(crate) mod person;
 #[cfg(feature = "postgres")]
 pub mod prompt;
+#[cfg(feature = "postgres")]
+pub(crate) mod quick;
 #[cfg(feature = "postgres")]
 pub mod remote;
 #[cfg(feature = "postgres")]
@@ -50,6 +56,10 @@ pub mod watch;
 pub mod work;
 
 use std::sync::Arc;
+
+/// The log target of how long a boss's turns and their parts take, and how
+/// big the context its engine reads is, kept at info by the default filter.
+pub(crate) const TIMING: &str = "workforce_hub::boss::timing";
 
 pub use bus::BossBus;
 pub use store::BossStore;

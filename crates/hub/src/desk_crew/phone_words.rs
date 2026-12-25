@@ -20,7 +20,7 @@ use uuid::Uuid;
 use workforce_agent::runner::CURRENT_SESSION_ID;
 use workforce_common::oversight::Runtime;
 use workforce_common::session::{MessageRole, Session};
-use workforce_desk::model::Decision;
+use workforce_desk::model::{Decision, Request};
 use workforce_desk::phone::{self, speaker, PhoneRefused};
 
 use super::conversing::{route, Call};
@@ -244,16 +244,45 @@ impl CrewHub {
     /// scope, when that turn holds words from a phone that may not have it
     /// done. None for every other call.
     pub(crate) fn phone_withholds(&self, agent: &str, tool: &str, input: &Value) -> Option<String> {
-        let service = self.service(agent)?;
+        self.phone_lets(agent, |runtime| doing(runtime, tool, input))
+            .err()
+    }
+
+    /// The request `approval` of `session` as it was judged, when the boss
+    /// `agent` allows it in a turn held to a phone that may allow only what
+    /// Desk judges safe: that is all its Allow is for. Why not, when it may
+    /// not.
+    pub(super) fn phone_judged(
+        &self,
+        agent: &str,
+        session: Uuid,
+        approval: Uuid,
+    ) -> Result<Option<Request>, String> {
+        self.phone_lets(agent, |_| Doing::Allows { session, approval })
+    }
+
+    /// Whether the phones whose words the turn in scope of the boss `agent`
+    /// holds may have it do what `doing` says, and the request they were
+    /// judged on, if one was.
+    fn phone_lets(
+        &self,
+        agent: &str,
+        doing: impl FnOnce(Runtime) -> Doing,
+    ) -> Result<Option<Request>, String> {
+        let Some(service) = self.service(agent) else {
+            return Ok(None);
+        };
         let oversight = self.oversight_of(&service);
         if !oversight.enabled {
-            return None;
+            return Ok(None);
         }
-        let doing = doing(oversight.runtime, tool, input);
+        let doing = doing(oversight.runtime);
         if doing == Doing::Harmless {
-            return None;
+            return Ok(None);
         }
-        let session = CURRENT_SESSION_ID.try_with(String::clone).ok()?;
+        let Ok(session) = CURRENT_SESSION_ID.try_with(String::clone) else {
+            return Ok(None);
+        };
         let mut phones: HashSet<Uuid> = HashSet::new();
         phones.extend(
             self.phone_turns
@@ -271,21 +300,26 @@ impl CrewHub {
                 let given = session.parse::<Uuid>().ok().zip(self.bosses());
                 match given.map(|(id, bosses)| block_on(bosses.store.phones_in(id))) {
                     Some(Ok(given)) => phones.extend(given),
-                    Some(Err(e)) => return Some(unread(agent, &e)),
+                    Some(Err(e)) => return Err(unread(agent, &e)),
                     None => {}
                 }
             }
             (None, Runtime::Classic) => {}
         }
         if phones.is_empty() {
-            return None;
+            return Ok(None);
         }
-        let held = block_on(async { Ok(self.held_to(&phones, doing).await) });
-        held.unwrap_or_else(|e| Some(unread(agent, &e)))
+        let lets = block_on(async { Ok(self.words_let(&phones, doing).await) });
+        lets.unwrap_or_else(|e| Err(unread(agent, &e)))
     }
 
-    /// Why words from `phones` may not have `doing` done.
-    async fn held_to(&self, phones: &HashSet<Uuid>, doing: Doing) -> Option<String> {
+    /// Whether words from `phones` may have `doing` done, and the request
+    /// that was judged, if one was.
+    async fn words_let(
+        &self,
+        phones: &HashSet<Uuid>,
+        doing: Doing,
+    ) -> Result<Option<Request>, String> {
         let (mut limited, mut unknown) = (false, false);
         for id in phones {
             match self.phone_runs(*id).await {
@@ -295,20 +329,24 @@ impl CrewHub {
             }
         }
         if !limited {
-            return unknown.then(|| CANT_CHECK.into());
+            return match unknown {
+                true => Err(CANT_CHECK.into()),
+                false => Ok(None),
+            };
         }
         let Doing::Allows { session, approval } = doing else {
-            return Some(MAY_NOT_RUN.into());
+            return Err(MAY_NOT_RUN.into());
         };
         let may = self
             .desk
-            .phone_may_decide(session, approval, Decision::Allow)
+            .phone_may_decide(session, approval, Decision::Allow, None)
             .await;
         match may {
+            Ok(Ok(judged)) => Ok(judged),
             // One that no longer waits is the approval's own to say.
-            Ok(Ok(())) | Err(_) => None,
-            Ok(Err(PhoneRefused::Unavailable)) => Some(CANT_CHECK.into()),
-            Ok(Err(_)) => Some(MAY_NOT_ALLOW.into()),
+            Err(_) => Ok(None),
+            Ok(Err(PhoneRefused::Unavailable)) => Err(CANT_CHECK.into()),
+            Ok(Err(_)) => Err(MAY_NOT_ALLOW.into()),
         }
     }
 }

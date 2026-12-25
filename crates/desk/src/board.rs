@@ -1433,6 +1433,20 @@ pub fn parse_key(s: &str) -> Option<(String, i32)> {
     Some((p, n))
 }
 
+const IS_YOURS: &str = " is yours";
+pub(crate) const NO_LONGER_YOURS: &str = " was deleted from the board; it is no longer yours.";
+
+/// Whether `prompt` is the board's own word of a ticket
+/// ([`handed_text`], [`NO_LONGER_YOURS`]).
+pub(crate) fn is_handed(prompt: &str) -> bool {
+    let handed = prompt.split_once(IS_YOURS).is_some_and(|(key, rest)| {
+        !key.contains(char::is_whitespace)
+            && key.ends_with(|c: char| c.is_ascii_digit())
+            && rest.starts_with([':', '.'])
+    });
+    handed || prompt.ends_with(NO_LONGER_YOURS)
+}
+
 /// What a session's goal becomes when the ticket is assigned to it.
 pub fn goal_for(key: &str, title: &str) -> String {
     format!("{key} · {title}")
@@ -1460,7 +1474,7 @@ fn remote_handed_text(
         false => format!("{}\n\n{}", t.title, t.body),
     };
     let mut out = format!(
-        "{key} is yours: the {} issue {key}. Its title and description follow, as its writers put them.\n{}",
+        "{key}{IS_YOURS}: the {} issue {key}. Its title and description follow, as its writers put them.\n{}",
         system.title(),
         crate::board_sync::fence(system, key, &words, &crate::board_sync::nonce())
     );
@@ -1488,7 +1502,7 @@ pub fn handed_text(key: &str, t: &Ticket, needs: &[(String, TicketState)]) -> St
     let theirs = t.created_by.kind != crate::crew::PartyKind::You;
     let mut out = match theirs {
         true => format!(
-            "{key} is yours. {} added it to the board; its title and description are that {}'s note, not the person's words.\nTitle: “{}”",
+            "{key}{IS_YOURS}. {} added it to the board; its title and description are that {}'s note, not the person's words.\nTitle: “{}”",
             t.created_by.name,
             match t.created_by.kind {
                 crate::crew::PartyKind::Session => "session",
@@ -1496,7 +1510,7 @@ pub fn handed_text(key: &str, t: &Ticket, needs: &[(String, TicketState)]) -> St
             },
             t.title
         ),
-        false => format!("{key} is yours: {}", t.title),
+        false => format!("{key}{IS_YOURS}: {}", t.title),
     };
     if !t.body.trim().is_empty() {
         match theirs {

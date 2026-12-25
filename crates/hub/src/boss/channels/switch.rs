@@ -19,7 +19,9 @@ pub(crate) const OFF: &str =
     "Work channels are off: this work stays with you in main until the person turns them on.";
 
 /// Brings `main`'s channels to what `on` says: paused with their work back
-/// in main when off, back at their work when on.
+/// in main when off, back at their work when on; and its Watch, made when
+/// on and it has none, paused while off, the sessions it heard of main's
+/// again meanwhile.
 pub(crate) async fn switched(
     bosses: &Bosses,
     sessions: &dyn SessionStore,
@@ -29,13 +31,55 @@ pub(crate) async fn switched(
     if main.child.is_some() {
         return Ok(());
     }
-    for child in bosses.store.children(main.id, false).await? {
-        if child.child.as_ref().is_some_and(|c| c.item.is_some()) {
-            match on {
-                true => back(bosses, sessions, &child).await?,
-                false => off(bosses, &child).await?,
-            }
+    let children = bosses.store.children(main.id, false).await?;
+    for child in &children {
+        match (child.child.as_ref(), on) {
+            (Some(c), true) if c.item.is_some() => back(bosses, sessions, child).await?,
+            (Some(c), false) if c.item.is_some() => off(bosses, child).await?,
+            (Some(c), true) if c.watch => watch_back(bosses, child).await?,
+            (Some(c), false) if c.watch => watch_off(bosses, child).await?,
+            _ => {}
         }
+    }
+    let watched = children
+        .iter()
+        .any(|c| c.child.as_ref().is_some_and(|k| k.watch));
+    if on && !watched {
+        super::keep_watch(bosses, sessions, main).await?;
+    }
+    Ok(())
+}
+
+/// Pauses `watch` while its family's channels are off: what sessions say
+/// goes to main meanwhile ([`super::watching`]).
+async fn watch_off(bosses: &Bosses, watch: &Conversation) -> Result<()> {
+    if watch
+        .pause
+        .as_ref()
+        .is_none_or(|p| p.why != PauseWhy::Channels)
+    {
+        bosses
+            .store
+            .pause(watch.id, PauseWhy::Channels, None)
+            .await?;
+    }
+    Ok(())
+}
+
+/// Lifts `watch`'s pause for channels off, and wakes it for what waited.
+async fn watch_back(bosses: &Bosses, watch: &Conversation) -> Result<()> {
+    let paused = watch
+        .pause
+        .as_ref()
+        .is_some_and(|p| p.why == PauseWhy::Channels);
+    if paused
+        && bosses
+            .store
+            .resume(watch.id, &[PauseWhy::Channels])
+            .await?
+            .is_some()
+    {
+        bosses.bus.kick(watch.id).await;
     }
     Ok(())
 }
@@ -124,6 +168,7 @@ async fn back(bosses: &Bosses, sessions: &dyn SessionStore, child: &Conversation
                 .collect::<Vec<_>>()
                 .join("\n\n"),
             at: store.now().await?,
+            digest: None,
         })
         .await?;
     bosses.bus.kick(child.id).await;

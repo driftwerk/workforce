@@ -16,16 +16,18 @@ use std::time::{Duration, SystemTime};
 use chrono::{DateTime, Utc};
 use regex::Regex;
 use serde::Serialize;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 
 use super::memory::Why;
 use super::Desk;
+use crate::given::Givers;
 use crate::memory::Redactor;
 use crate::model::{Engine, SessionRecord, SessionState, WaitsView};
 use crate::procs::{self, Stat};
 use crate::sight::logs::{self, Logs};
 use crate::sight::procs::{self as sight_procs, Evidence, Said};
-use crate::sight::transcript::{self, Budget, Call, Hit, Ranges};
+use crate::sight::transcript::{self, Budget, Call, Hit, Messages, Ranges};
 use crate::sight::{self, Glance, Growth, Kind, OpenCall, Reading};
 
 /// The most lines of output a sample keeps from each place it reads.
@@ -114,6 +116,47 @@ impl Default for SightOptions {
 pub(super) struct SightRun {
     pass: tokio::sync::Mutex<()>,
     reads: AtomicU64,
+    readers: Readers,
+}
+
+/// How many conversations are read at once, in all and for one phone (or
+/// for who reads without one), and how long a read waits for its turn.
+const READ_AT_ONCE: usize = 6;
+const READ_AT_ONCE_EACH: usize = 2;
+const READ_WAITS: Duration = Duration::from_secs(5);
+
+struct Readers {
+    all: Arc<Semaphore>,
+    each: parking_lot::Mutex<HashMap<Option<Uuid>, Arc<Semaphore>>>,
+}
+
+impl Default for Readers {
+    fn default() -> Self {
+        Self {
+            all: Arc::new(Semaphore::new(READ_AT_ONCE)),
+            each: Default::default(),
+        }
+    }
+}
+
+impl Readers {
+    /// A turn to read for `phone`, held for as long as what it gives is.
+    async fn turn(&self, phone: Option<Uuid>) -> Option<[OwnedSemaphorePermit; 2]> {
+        let own = {
+            let mut each = self.each.lock();
+            each.retain(|_, turns| Arc::strong_count(turns) > 1);
+            Arc::clone(
+                each.entry(phone)
+                    .or_insert_with(|| Arc::new(Semaphore::new(READ_AT_ONCE_EACH))),
+            )
+        };
+        let turn = async {
+            let own = own.acquire_owned().await.ok()?;
+            let all = Arc::clone(&self.all).acquire_owned().await.ok()?;
+            Some([own, all])
+        };
+        tokio::time::timeout(READ_WAITS, turn).await.ok()?
+    }
 }
 
 /// A record as last sampled: its path, length and last write.
@@ -1285,33 +1328,120 @@ fn record_name(i: usize, path: &Path) -> String {
     }
 }
 
-/// What `ask` reads of the record at `path`, an `engine` one.
+/// Why a session's conversation can't be read, as the person is told.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum Unshown {
+    #[error("There's no such session.")]
+    NoSession,
+    #[error("That's an agent's own work: read it in the agent's conversation.")]
+    AgentTurn,
+    #[error("{}'s conversations can't be read here yet.", .0.title())]
+    NoTranscript(Engine),
+    #[error("Desk can't hide secrets on this computer, so it shows no conversations.")]
+    NoRedactor,
+    #[error("The conversation changed since that page: read it from its newest again.")]
+    Replaced,
+    #[error("Its engine no longer has this conversation.")]
+    Gone,
+    #[error("Desk is reading other conversations: try again in a moment.")]
+    Busy,
+    #[error("The conversation couldn't be read.")]
+    Unread,
+}
+
+/// As a boss is told.
+impl From<Unshown> for String {
+    fn from(why: Unshown) -> Self {
+        match why {
+            Unshown::AgentTurn => AGENT_TURN.into(),
+            Unshown::NoTranscript(engine) => {
+                format!("{} keeps no transcript Desk can read.", engine.title())
+            }
+            Unshown::NoRedactor => NO_REDACTOR.into(),
+            Unshown::Replaced => REPLACED.into(),
+            Unshown::Gone | Unshown::Unread => UNREAD.into(),
+            Unshown::NoSession | Unshown::Busy => why.to_string(),
+        }
+    }
+}
+
+/// A session's own transcript.
+struct Own {
+    r: SessionRecord,
+    records: Vec<PathBuf>,
+    /// The folder its engine keeps transcripts in.
+    root: Option<PathBuf>,
+    redactor: Arc<dyn Redactor>,
+}
+
+/// A record opened to be read back from `end`, and what tells it from a
+/// file that took its place.
+struct Opened {
+    id: String,
+    end: u64,
+    ranges: FileRanges,
+}
+
+impl Own {
+    /// Its record at `path`, to be read back from `before`, else its end.
+    fn open(&self, path: &Path, before: Option<&str>) -> Result<Opened, Unshown> {
+        let unread = |e: std::io::Error| unread(self.r.id, &e);
+        std::fs::symlink_metadata(path).map_err(unread)?;
+        let path = self
+            .root
+            .as_deref()
+            .and_then(|root| own_record(root, path))
+            .ok_or_else(|| {
+                tracing::warn!(session = %self.r.id, "a session's transcript isn't a plain file in its engine's folder");
+                Unshown::Unread
+            })?;
+        let mut file = std::fs::File::open(path).map_err(unread)?;
+        let id = file_id(&mut file).map_err(unread)?;
+        let len = file.metadata().map_err(unread)?.len();
+        let end = match before {
+            None => len,
+            Some(c) => transcript::read_cursor(c)
+                .filter(|(of, at)| *of == id && *at <= len)
+                .map(|(_, at)| at)
+                .ok_or(Unshown::Replaced)?,
+        };
+        Ok(Opened {
+            id,
+            end,
+            ranges: FileRanges {
+                file: std::cell::RefCell::new(file),
+                len,
+            },
+        })
+    }
+}
+
+/// Why session `id`'s transcript wasn't read, its error's kind alone logged.
+fn unread(id: Uuid, e: &std::io::Error) -> Unshown {
+    if e.kind() == std::io::ErrorKind::NotFound {
+        return Unshown::Gone;
+    }
+    tracing::warn!(session = %id, kind = ?e.kind(), "a session's transcript couldn't be read");
+    Unshown::Unread
+}
+
+fn scan_budget() -> Budget {
+    Budget {
+        bytes: transcript::SCAN_BYTES,
+        until: Some(std::time::Instant::now() + SCAN_FOR),
+    }
+}
+
+/// What `ask` reads of `record`, an `engine` one.
 fn read_transcript(
-    path: &Path,
+    record: &Opened,
     engine: Engine,
     ask: &TranscriptAsk,
     redactor: &dyn Redactor,
 ) -> Result<Transcript, String> {
-    let mut file = std::fs::File::open(path).map_err(|_| UNREAD.to_string())?;
-    let id = file_id(&mut file).map_err(|_| UNREAD.to_string())?;
-    let len = file.metadata().map_err(|_| UNREAD.to_string())?.len();
-    let end = match &ask.before {
-        None => len,
-        Some(c) => transcript::read_cursor(c)
-            .filter(|(of, at)| *of == id && *at <= len)
-            .map(|(_, at)| at)
-            .ok_or_else(|| REPLACED.to_string())?,
-    };
-    let r = FileRanges {
-        file: std::cell::RefCell::new(file),
-        len,
-    };
-    let budget = Budget {
-        bytes: transcript::SCAN_BYTES,
-        until: Some(std::time::Instant::now() + SCAN_FOR),
-    };
+    let (r, end, budget) = (&record.ranges, record.end, scan_budget());
     let unread = |_| UNREAD.to_string();
-    let cursor = |at: Option<u64>| at.map(|at| transcript::cursor(&id, at));
+    let cursor = |at: Option<u64>| at.map(|at| transcript::cursor(&record.id, at));
     let empty = Transcript {
         records: Vec::new(),
         exchanges: Vec::new(),
@@ -1321,7 +1451,7 @@ fn read_transcript(
         open_call: None,
     };
     match (&ask.step, &ask.query) {
-        (Some(step), _) => transcript::step(&r, engine, end, redactor, step, budget)
+        (Some(step), _) => transcript::step(r, engine, end, redactor, step, budget)
             .map_err(unread)?
             .map(|call| Transcript {
                 step: Some(call),
@@ -1330,7 +1460,7 @@ fn read_transcript(
             .ok_or_else(|| STEP_UNSEEN.to_string()),
         (None, Some(query)) => {
             let found =
-                transcript::search(&r, engine, end, redactor, query, budget).map_err(unread)?;
+                transcript::search(r, engine, end, redactor, query, budget).map_err(unread)?;
             Ok(Transcript {
                 hits: Some(found.hits),
                 before: cursor(found.before),
@@ -1338,7 +1468,7 @@ fn read_transcript(
             })
         }
         (None, None) => {
-            let page = transcript::page(&r, engine, end, redactor, budget).map_err(unread)?;
+            let page = transcript::page(r, engine, end, redactor, budget).map_err(unread)?;
             Ok(Transcript {
                 exchanges: page.exchanges,
                 before: cursor(page.before),
@@ -1346,6 +1476,14 @@ fn read_transcript(
             })
         }
     }
+}
+
+async fn blocking<T: Send + 'static>(
+    read: impl FnOnce() -> Result<T, Unshown> + Send + 'static,
+) -> Result<T, Unshown> {
+    tokio::task::spawn_blocking(read)
+        .await
+        .unwrap_or(Err(Unshown::Unread))
 }
 
 impl Desk {
@@ -1357,26 +1495,9 @@ impl Desk {
         id: Uuid,
         ask: TranscriptAsk,
     ) -> Result<Transcript, String> {
-        let r = self
-            .session_record(id)
-            .await
-            .ok_or_else(|| "There's no such session.".to_string())?;
-        if self.0.opts.hub_internal.holds(Path::new(&r.cwd))
-            || crate::ledger::agent_turn(&r.cwd, &r.name)
-        {
-            return Err(AGENT_TURN.into());
-        }
-        let records = self.records_blocking(&r).await;
-        if records.is_empty() {
-            return Err(format!(
-                "{} keeps no transcript Desk can read.",
-                r.engine.title()
-            ));
-        }
-        let Some(redactor) = self.0.ledger.redactor.clone() else {
-            return Err(NO_REDACTOR.into());
-        };
-        self.readable(&r, &records).await?;
+        let own = self.own_transcript(id).await?;
+        let records = &own.records;
+        self.readable(&own.r, records).await?;
         let path = match ask.record.as_deref() {
             None | Some("main") => records[0].clone(),
             Some(name) => records
@@ -1387,19 +1508,11 @@ impl Desk {
                 .map(|(_, p)| p.clone())
                 .ok_or_else(|| NO_SUCH_RECORD.to_string())?,
         };
-        let root = self
-            .0
-            .env
-            .get("HOME")
-            .and_then(|h| super::lifecycle::transcript_root(Path::new(h), r.engine))
-            .and_then(|root| root.canonicalize().ok());
         let open_call = self.sample(id).and_then(|s| s.open_call);
-        let engine = r.engine;
         tokio::task::spawn_blocking(move || {
-            let path = root
-                .and_then(|root| own_record(&root, &path))
-                .ok_or_else(|| UNREAD.to_string())?;
-            let infos = records
+            let record = own.open(&path, ask.before.as_deref())?;
+            let infos = own
+                .records
                 .iter()
                 .enumerate()
                 .map(|(i, p)| {
@@ -1411,14 +1524,119 @@ impl Desk {
                     }
                 })
                 .collect();
-            read_transcript(&path, engine, &ask, redactor.as_ref()).map(|t| Transcript {
-                records: infos,
-                open_call,
-                ..t
+            read_transcript(&record, own.r.engine, &ask, own.redactor.as_ref()).map(|t| {
+                Transcript {
+                    records: infos,
+                    open_call,
+                    ..t
+                }
             })
         })
         .await
         .unwrap_or_else(|_| Err(UNREAD.into()))
+    }
+
+    /// A page of what was said in session `id`, live or closed, for the
+    /// person themselves: before the cursor `before`, else the newest. What
+    /// Desk may remember of it doesn't matter here, and nothing is kept of
+    /// the read. One that has said nothing yet is empty.
+    pub async fn session_messages(
+        &self,
+        id: Uuid,
+        before: Option<String>,
+        limit: usize,
+    ) -> Result<Messages, Unshown> {
+        if self.0.state.lock().forgotten.contains(&id) {
+            return Err(Unshown::NoSession);
+        }
+        let own = match self.own_transcript(id).await {
+            Err(Unshown::NoTranscript(Engine::Claude | Engine::Codex)) => {
+                return match before.is_none() && self.said_nothing(id).await {
+                    true => Ok(Messages::default()),
+                    false => Err(Unshown::Gone),
+                }
+            }
+            own => own?,
+        };
+        let turn = self
+            .0
+            .sight
+            .readers
+            .turn(crate::phone::speaker())
+            .await
+            .ok_or(Unshown::Busy)?;
+        // Who gave its prompts is read once its end is known, so no line is
+        // read that Desk hadn't kept the giver of.
+        let (own, record, turn) = blocking(move || {
+            let record = own.open(&own.records[0], before.as_deref())?;
+            Ok((own, record, turn))
+        })
+        .await?;
+        let givers = self.0.store.givers(id).await.map_err(|e| {
+            tracing::warn!(session = %id, error = format!("{e:#}"), "couldn't read who gave a session's prompts");
+            Unshown::Unread
+        })?;
+        blocking(move || {
+            let _turn = turn;
+            let (r, engine) = (&record.ranges, own.r.engine);
+            let budget = scan_budget();
+            let (first, budget) = match givers.starter {
+                Some(_) => {
+                    let half = budget.half();
+                    let first = transcript::first_prompt(r, engine, half);
+                    (first.map_err(|e| unread(id, &e))?, half)
+                }
+                None => (None, budget),
+            };
+            transcript::messages(
+                r,
+                engine,
+                &record.id,
+                record.end,
+                limit,
+                &Givers { first, ..givers },
+                own.redactor.as_ref(),
+                budget,
+            )
+            .map_err(|e| unread(id, &e))
+        })
+        .await
+    }
+
+    /// Whether `id`, which has no transcript, never had one to lose: it was
+    /// never asked anything, or its first prompt is still on its way.
+    async fn said_nothing(&self, id: Uuid) -> bool {
+        let live = self.0.state.lock().live.contains_key(&id);
+        self.session_record(id)
+            .await
+            .is_some_and(|r| r.last_reply.is_none() && (live || r.last_prompt.is_none()))
+    }
+
+    /// `id`'s own transcript, where secrets can be hidden.
+    async fn own_transcript(&self, id: Uuid) -> Result<Own, Unshown> {
+        let r = self.session_record(id).await.ok_or(Unshown::NoSession)?;
+        if self.0.opts.hub_internal.holds(Path::new(&r.cwd))
+            || crate::ledger::agent_turn(&r.cwd, &r.name)
+        {
+            return Err(Unshown::AgentTurn);
+        }
+        let records = self.records_blocking(&r).await;
+        if records.is_empty() {
+            return Err(Unshown::NoTranscript(r.engine));
+        }
+        let redactor = self.0.ledger.redactor.clone().ok_or(Unshown::NoRedactor)?;
+        let root = self
+            .0
+            .env
+            .get("HOME")
+            .and_then(|h| super::lifecycle::transcript_root(Path::new(h), r.engine))
+            .and_then(|root| root.canonicalize().ok());
+        Ok(Own {
+            r,
+            records,
+            root,
+            redactor,
+        })
     }
 
     /// `r`'s records, read off the runtime.
@@ -1525,6 +1743,28 @@ mod tests {
     /// `path` as a file not yet read.
     fn unread(path: &Path) -> Tracked {
         Tracked::from(path.to_path_buf(), Some(SystemTime::now()), 0)
+    }
+
+    #[tokio::test]
+    async fn a_phone_reads_a_few_conversations_at_once_and_leaves_turns_for_others() {
+        use futures::FutureExt;
+        let readers = Readers::default();
+        let turn = |phone| readers.turn(Some(phone)).now_or_never().flatten();
+        let (mine, theirs) = (Uuid::new_v4(), Uuid::new_v4());
+        let mut held: Vec<_> = (0..READ_AT_ONCE_EACH)
+            .map(|_| turn(mine).unwrap())
+            .collect();
+        assert!(turn(mine).is_none(), "it waits");
+        assert!(turn(theirs).is_some());
+        held.pop();
+        held.push(turn(mine).unwrap());
+
+        while held.len() < READ_AT_ONCE {
+            held.push(turn(Uuid::new_v4()).unwrap());
+        }
+        assert!(turn(theirs).is_none(), "the hub is full");
+        held.clear();
+        assert!(turn(theirs).is_some());
     }
 
     #[test]

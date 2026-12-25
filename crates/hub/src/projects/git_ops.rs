@@ -19,7 +19,8 @@ use crate::git_hardening::hardened_git;
 /// Backstop timeout for any single `git` invocation. Generous because a clone
 /// or fetch of a large repo over a slow link can legitimately take minutes,
 /// while read-only ops (rev-parse, status) never approach it. Override with
-/// the `WORKFORCE_GIT_TIMEOUT_SECS` env var.
+/// the `WORKFORCE_GIT_TIMEOUT_SECS` env var. A `Fetcher`'s `fetch` has a
+/// lower cap of its own, which this can lower but not raise.
 const DEFAULT_GIT_TIMEOUT_SECS: u64 = 600;
 
 fn resolve_git_timeout(var: Option<&str>) -> Duration {
@@ -30,7 +31,7 @@ fn resolve_git_timeout(var: Option<&str>) -> Duration {
     Duration::from_secs(secs)
 }
 
-fn git_timeout() -> Duration {
+pub(super) fn git_timeout() -> Duration {
     static TIMEOUT: OnceLock<Duration> = OnceLock::new();
     *TIMEOUT.get_or_init(|| {
         resolve_git_timeout(std::env::var("WORKFORCE_GIT_TIMEOUT_SECS").ok().as_deref())
@@ -54,6 +55,11 @@ pub(super) async fn run_git(
         .await
         .map_err(|_| eyre!("git {} timed out after {}s", args[0], timeout.as_secs()))?
         .map_err(|e| eyre!("git {} could not run: {e}", args[0]))?;
+    checked(args, output, token)
+}
+
+/// `output` of a `git` run with `args`, or how it failed, without `token`.
+pub(super) fn checked(args: &[&str], output: Output, token: Option<&str>) -> Result<Output> {
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).to_string();
         let sanitised = match token {

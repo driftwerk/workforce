@@ -12,7 +12,8 @@
 //! `{"type": "channels_changed", "agent_id", "channel"}` when a boss's
 //! work channel or thread begins a turn the person didn't start there,
 //! `{"type": "talks_changed"}` when one of their talks between agents
-//! changed, and `{"type": "pong"}` for each `{"type": "ping"}`.
+//! changed, `{"type": "drafts_changed"}` when one of their Slack drafts or
+//! sending rules changed, and `{"type": "pong"}` for each `{"type": "ping"}`.
 
 use std::sync::Arc;
 
@@ -50,26 +51,31 @@ enum LinkFrame<'a> {
     CalendarsChanged,
     PipelinesChanged,
     TalksChanged,
+    DraftsChanged,
+    AppearanceChanged,
     Pong,
 }
 
 impl<'a> LinkFrame<'a> {
     /// Whether a phone hears it: what it says changed is on a route a phone
-    /// may read ([`crate::desk_phones::routes`]).
+    /// may read ([`crate::desk_phones::routes`]), as its person's Needs you is
+    /// of [`Self::NoticesChanged`].
     fn for_phones(&self) -> bool {
         match self {
             Self::Hello { .. }
             | Self::DeskDelivered(_)
             | Self::FloorChanged
             | Self::ReadChanged { .. }
+            | Self::NoticesChanged
             | Self::ChannelsChanged { .. }
+            | Self::AppearanceChanged
             | Self::Pong => true,
             Self::UsageChanged
-            | Self::NoticesChanged
             | Self::LibraryChanged
             | Self::CalendarsChanged
             | Self::PipelinesChanged
-            | Self::TalksChanged => false,
+            | Self::TalksChanged
+            | Self::DraftsChanged => false,
         }
     }
 
@@ -91,6 +97,8 @@ impl<'a> LinkFrame<'a> {
             DeskSignal::Calendars => Self::CalendarsChanged,
             DeskSignal::Pipelines => Self::PipelinesChanged,
             DeskSignal::Talks => Self::TalksChanged,
+            DeskSignal::Drafts => Self::DraftsChanged,
+            DeskSignal::Appearance => Self::AppearanceChanged,
         }
     }
 }
@@ -421,15 +429,30 @@ mod tests {
     }
 
     #[test]
-    fn a_link_hears_only_its_own_persons_talks() {
-        let theirs = BroadcastMessage::desk_signal(DeskSignal::Talks, Some("person-1"));
-        let hubs = BroadcastMessage::desk_signal(DeskSignal::Talks, None);
+    fn only_the_holders_links_hear_that_desks_theme_changed() {
+        let themed = BroadcastMessage::desk_signal(DeskSignal::Appearance, None);
         assert_eq!(
-            heard(&theirs, &listener("person-1", false)),
-            Some(serde_json::json!({ "type": "talks_changed" }))
+            heard(&themed, &listener("person-1", true)),
+            Some(serde_json::json!({ "type": "appearance_changed" }))
         );
-        assert_eq!(heard(&theirs, &listener("person-2", true)), None);
-        assert_eq!(heard(&hubs, &listener("person-1", true)), None);
+        assert_eq!(heard(&themed, &listener("person-2", false)), None);
+    }
+
+    #[test]
+    fn a_link_hears_only_its_own_persons_talks_and_drafts() {
+        for (signal, frame) in [
+            (DeskSignal::Talks, "talks_changed"),
+            (DeskSignal::Drafts, "drafts_changed"),
+        ] {
+            let theirs = BroadcastMessage::desk_signal(signal, Some("person-1"));
+            let hubs = BroadcastMessage::desk_signal(signal, None);
+            assert_eq!(
+                heard(&theirs, &listener("person-1", false)),
+                Some(serde_json::json!({ "type": frame }))
+            );
+            assert_eq!(heard(&theirs, &listener("person-2", true)), None);
+            assert_eq!(heard(&hubs, &listener("person-1", true)), None);
+        }
     }
 
     #[test]

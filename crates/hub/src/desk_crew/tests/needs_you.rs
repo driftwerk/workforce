@@ -124,8 +124,18 @@ async fn a_sessions_question_is_one_item_one_card_and_one_popup() {
         assert_eq!(shown.state, NeedsState::Open);
         assert_eq!(shown.anchor, item.anchor);
 
+        let unread = NeedsAct::Answer("Yes".into());
+        assert_eq!(
+            crew.needs_act(item.id, unread, Some("before it was reworded"))
+                .await,
+            Err(ItemRefused::Reworded)
+        );
         let after = crew
-            .needs_act(item.id, NeedsAct::Answer("Not yet".into()))
+            .needs_act(
+                item.id,
+                NeedsAct::Answer("Not yet".into()),
+                Some(&shown.revision),
+            )
             .await
             .unwrap();
         assert_eq!(after.state, NeedsState::Answered);
@@ -135,7 +145,7 @@ async fn a_sessions_question_is_one_item_one_card_and_one_popup() {
         let q = d.store().line_message(ask).await.unwrap().unwrap();
         assert_eq!(q.asked, Some(workforce_desk::line::Asked::Answered));
         assert_eq!(
-            crew.needs_act(item.id, NeedsAct::Answer("Yes".into())).await,
+            crew.needs_act(item.id, NeedsAct::Answer("Yes".into()), None).await,
             Err(ItemRefused::Closed)
         );
     })
@@ -192,19 +202,22 @@ async fn snoozing_dismissing_and_undoing_settle_and_keep_the_popup_right() {
         assert!(shown.choices[1].suggested);
 
         let snoozed = crew
-            .needs_act(item.id, NeedsAct::Snooze(Snooze::Hour))
+            .needs_act(item.id, NeedsAct::Snooze(Snooze::Hour), None)
             .await
             .unwrap();
         assert_eq!(snoozed.state, NeedsState::Snoozed);
         assert!(snoozed.snoozed_until.is_some());
         assert_eq!(popups(item.id).await, 0, "a snooze settles its popup");
-        let woken = crew.needs_act(item.id, NeedsAct::Wake).await.unwrap();
+        let woken = crew.needs_act(item.id, NeedsAct::Wake, None).await.unwrap();
         assert_eq!(woken.state, NeedsState::Open);
 
-        let dropped = crew.needs_act(item.id, NeedsAct::Dismiss).await.unwrap();
+        let dropped = crew
+            .needs_act(item.id, NeedsAct::Dismiss, None)
+            .await
+            .unwrap();
         assert_eq!(dropped.state, NeedsState::Dismissed);
         assert!(dropped.undo);
-        let back = crew.needs_act(item.id, NeedsAct::Undo).await.unwrap();
+        let back = crew.needs_act(item.id, NeedsAct::Undo, None).await.unwrap();
         assert_eq!(back.state, NeedsState::Open);
 
         let other = asked(
@@ -269,7 +282,10 @@ async fn you_decide_desk_goes_with_the_suggestion_or_hands_it_to_the_boss() {
             "Dublin",
         )
         .await;
-        let left = crew.needs_act(item.id, NeedsAct::Delegate).await.unwrap();
+        let left = crew
+            .needs_act(item.id, NeedsAct::Delegate, None)
+            .await
+            .unwrap();
         assert_eq!(left.state, NeedsState::Delegated);
         assert_eq!(
             left.result.as_deref(),
@@ -277,7 +293,7 @@ async fn you_decide_desk_goes_with_the_suggestion_or_hands_it_to_the_boss() {
         );
         assert!(!left.undo, "its boss already has the answer");
         assert!(matches!(
-            crew.needs_act(item.id, NeedsAct::Undo).await,
+            crew.needs_act(item.id, NeedsAct::Undo, None).await,
             Err(ItemRefused::Cant(why)) if why.contains("already has your answer")
         ));
         assert_eq!(popups(item.id).await, 0);
@@ -321,12 +337,15 @@ async fn setting_a_sessions_question_aside_dismisses_it_for_good() {
         })
         .await;
 
-        let dropped = crew.needs_act(item.id, NeedsAct::Dismiss).await.unwrap();
+        let dropped = crew
+            .needs_act(item.id, NeedsAct::Dismiss, None)
+            .await
+            .unwrap();
         assert_eq!(dropped.state, NeedsState::Dismissed);
         assert!(!dropped.undo, "the session's question stays set aside");
         assert_eq!(popups(item.id).await, 0);
         assert!(matches!(
-            crew.needs_act(item.id, NeedsAct::Undo).await,
+            crew.needs_act(item.id, NeedsAct::Undo, None).await,
             Err(ItemRefused::Cant(why)) if why.contains("set the session's question aside")
         ));
     })

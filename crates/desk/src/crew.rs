@@ -402,6 +402,9 @@ pub struct By {
     /// The outside content the boss's turn that did it had read, if any:
     /// what it says to a session carries that in.
     pub outside: Option<String>,
+    /// What it tells a session is in Desk's own words, a board's or a plan's
+    /// ticket or a handoff, whoever acts.
+    pub desks_words: bool,
 }
 
 impl By {
@@ -420,6 +423,7 @@ impl By {
             hop: 0,
             preference: None,
             outside: None,
+            desks_words: false,
         }
     }
 
@@ -431,6 +435,7 @@ impl By {
             hop: 0,
             preference: None,
             outside: None,
+            desks_words: false,
         }
     }
 
@@ -442,6 +447,15 @@ impl By {
             hop: 0,
             preference: None,
             outside: None,
+            desks_words: false,
+        }
+    }
+
+    /// The same, telling a session what Desk wrote.
+    pub fn in_desks_words(self) -> Self {
+        Self {
+            desks_words: true,
+            ..self
         }
     }
 
@@ -873,8 +887,13 @@ pub enum ItemRefused {
     NotFound,
     /// Closed already.
     Closed,
+    /// It isn't as the person read it any more ([`crate::needs_you::NeedsItem::revision`]).
+    Reworded,
     Cant(String),
 }
+
+/// What the person is told of [`ItemRefused::Reworded`].
+pub const REWORDED: &str = "This changed since you read it: read it again, then answer.";
 
 /// What the person does with an item of their Needs you list.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1103,12 +1122,13 @@ pub trait Crew: Send + Sync {
     async fn needs_listed(&self) -> Result<Vec<crate::needs_you::NeedsItem>, String> {
         Ok(Vec::new())
     }
-    /// The person does `act` with item `id` of their Needs you list: the
-    /// item as it is now.
+    /// The person does `act` with item `id` of their Needs you list, as they
+    /// read it at revision `seen` when that is said: the item as it is now.
     async fn needs_act(
         &self,
         _id: uuid::Uuid,
         _act: NeedsAct,
+        _seen: Option<&str>,
     ) -> Result<crate::needs_you::NeedsItem, ItemRefused> {
         Err(ItemRefused::Cant("There is no boss here.".into()))
     }

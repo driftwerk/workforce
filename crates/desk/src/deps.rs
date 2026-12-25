@@ -719,18 +719,18 @@ impl Deps {
     pub fn brief(&self) -> String {
         match self {
             Self::Installing { command } => format!(
-                "Desk is installing this folder's dependencies now, with `{command}`, and tells you here when they're in. \
+                "{INSTALLING}{command}`, and tells you here when they're in. \
                  If you need them before that, run `{command}` yourself."
             ),
             Self::Installed { command } => format!(
-                "This folder's dependencies are installed (`{command}`): run its tests and type checks as you go."
+                "{INSTALLED}{command}`): run its tests and type checks as you go."
             ),
             Self::Failed { command, why } => format!(
-                "Desk couldn't install this folder's dependencies: {why}. Run `{command}` in this folder, then its \
+                "{FAILED_TO}{why}. Run `{command}` in this folder, then its \
                  tests and type checks."
             ),
             Self::Left { why } => format!(
-                "Desk didn't install this folder's dependencies: {why}. Install them yourself with the repository's own \
+                "{LEFT}{why}. Install them yourself with the repository's own \
                  package manager, without root (`npx --yes --package=<tool>@<version> -- <tool> install --frozen-lockfile`, \
                  or `npm ci`), before you run its tests."
             ),
@@ -740,11 +740,32 @@ impl Deps {
     /// What the session is told once its install ended.
     pub fn told(&self) -> String {
         match self {
-            Self::Installed { command } => format!(
-                "Desk installed this folder's dependencies (`{command}`): you can run its tests and type checks now."
-            ),
+            Self::Installed { command } => {
+                format!("{TOLD_INSTALLED}{command}`): you can run its tests and type checks now.")
+            }
             other => other.brief(),
         }
+    }
+}
+
+const INSTALLING: &str = "Desk is installing this folder's dependencies now, with `";
+const INSTALLED: &str = "This folder's dependencies are installed (`";
+const LEFT: &str = "Desk didn't install this folder's dependencies: ";
+
+const TOLD_INSTALLED: &str = "Desk installed this folder's dependencies (`";
+const FAILED_TO: &str = "Desk couldn't install this folder's dependencies: ";
+
+/// `prompt` without what Desk says of its folder's dependencies
+/// ([`Deps::brief`], [`Deps::told`]) at its end, if it does.
+pub(crate) fn without_brief(prompt: &str) -> &str {
+    let last = prompt.rfind("\n\n").map_or(0, |at| at + 2);
+    let (own, brief) = prompt.split_at(last);
+    match [INSTALLING, INSTALLED, LEFT, TOLD_INSTALLED, FAILED_TO]
+        .iter()
+        .any(|opens| brief.starts_with(opens))
+    {
+        true => own.trim_end(),
+        false => prompt,
     }
 }
 

@@ -230,6 +230,7 @@ async fn a_person_reads_their_own_conversations_with_that_boss_and_none_set_asid
             dedupe: "dm:1".into(),
             text: "hello".into(),
             at: now(),
+            digest: None,
         })
         .await
         .unwrap();

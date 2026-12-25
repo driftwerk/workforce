@@ -150,7 +150,12 @@ unit?}]}; {kind: bars, label, value, max?} (a bar per row); {kind: chips, label,
 text, text} (markdown from the first row); {kind: stages, name, state, order?} (a pipeline's \
 steps left to right; state passed, running, failed or waiting); {kind: flow, from, to, label?, \
 tone?} (a graph, one edge per row); {kind: agenda, start, end?, title, all_day?, label?, colour?} (events by day in the viewer's time zone; \
-start and end are date columns, all_day a yes/no one, colour a calendar colour 1-8); {kind: custom, html} (your own HTML and script, drawn in a \
+start and end are date columns, all_day a yes/no one, colour a calendar colour 1-8); {kind: timeline, \
+lane, from, to?, label?, state?, tone?, link?} (today in the viewer's time zone, one lane per lane \
+value, a stretch per row from `from` to `to` or now; state names a stretch, link is a desk: or \
+https: link a click on the lane opens); {kind: log, at, text, who?, detail?, tone?, link?, filter?, \
+filters?} (entries newest first under each day; filters lists up to 6 labels offered beside All, \
+filter the column holding the label each row shows under); {kind: custom, html} (your own HTML and script, drawn in a \
 sandbox with no network: it is sent {frames, theme} by postMessage, frames by feed id and theme as \
 the person's colours by CSS variable, and posts {height} back to size itself). Every column must \
 be one its feed gives: library.get on a feed shows them. Colours come from the person's theme. Pass `id` to save a new version of one of \

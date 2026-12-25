@@ -157,8 +157,17 @@ fn held_as(identity: &Identity, kind: &str, device_id: &str) -> bool {
 /// Whether `device_id` was paired as a desktop (Desk) device to the person
 /// holding it.
 pub(crate) fn is_desktop_device(store: &dyn IdentityStore, device_id: &str) -> bool {
-    holder_of(store, device_id)
-        .is_some_and(|identity| held_as(&identity, "desktop_device", device_id))
+    desktop_holder(store, device_id).is_ok_and(|holder| holder.is_some())
+}
+
+/// The person `device_id` was paired with as a desktop (Desk) device, or the
+/// store's error when it couldn't answer.
+pub(crate) fn desktop_holder(
+    store: &dyn IdentityStore,
+    device_id: &str,
+) -> eyre::Result<Option<Identity>> {
+    Ok(try_holder_of(store, device_id)?
+        .filter(|identity| held_as(identity, "desktop_device", device_id)))
 }
 
 /// The identity holding `device_id`, for listing who each device belongs to.

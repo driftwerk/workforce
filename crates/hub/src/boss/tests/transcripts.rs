@@ -4,7 +4,7 @@
 //! whole in that same turn.
 
 use sha2::{Digest, Sha256};
-use workforce_common::session::{EngineSlot, BOSS_KEY};
+use workforce_common::session::{CompactionKind, EngineSlot, Session, BOSS_KEY};
 
 use super::*;
 use crate::agent_turn::tests::{claude_first, hub, Hub as Claude, ALICE};
@@ -35,21 +35,10 @@ async fn conversing_on_claude(
         }));
     claude.ask(ALICE, "Start on the export.").await.unwrap();
     let agent = claude.service.agent_id.as_str().to_string();
-    let sessions = &claude.service.sessions;
-    let dm = sessions.get_or_create("web", ALICE, &agent).unwrap();
+    let dm = boss_main(&claude);
     let slot = dm
         .engine_slot(CliKind::ClaudeCode.slot_key())
         .expect("its first turn's transcript");
-    sessions
-        .merge_metadata(
-            &dm.id,
-            serde_json::Map::from_iter([(
-                BOSS_KEY.to_string(),
-                json!({ "agent": agent, "person": ALICE, "scope": BossKey::MAIN, "runtime": "conversation" }),
-            )]),
-            &[],
-        )
-        .unwrap();
     let c = store
         .ensure(dm.id.parse().unwrap(), &BossKey::main(&agent, ALICE))
         .await
@@ -103,6 +92,24 @@ async fn conversing_on_claude(
         .await
         .unwrap();
     (claude, slot)
+}
+
+/// Alice's web session with the boss, marked its main conversation.
+fn boss_main(claude: &Claude) -> Session {
+    let agent = claude.service.agent_id.as_str();
+    let sessions = &claude.service.sessions;
+    let dm = sessions.get_or_create("web", ALICE, agent).unwrap();
+    sessions
+        .merge_metadata(
+            &dm.id,
+            serde_json::Map::from_iter([(
+                BOSS_KEY.to_string(),
+                json!({ "agent": agent, "person": ALICE, "scope": BossKey::MAIN, "runtime": "conversation" }),
+            )]),
+            &[],
+        )
+        .unwrap();
+    sessions.get(&dm.id).unwrap().expect("its session")
 }
 
 /// Alice's next word to the boss, answered.
@@ -168,4 +175,117 @@ async fn a_damaged_copy_starts_a_fresh_transcript_given_what_it_is_owed_in_that_
         );
     })
     .await;
+}
+
+/// A transcript that starts afresh is given the person's earlier asks in
+/// their own words, beside the work list, on the Claude Code path.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fresh_transcript_is_given_the_person_s_earlier_asks_in_their_own_words() {
+    on_postgres(|_, kept| async move {
+        let (claude, _) = conversing_on_claude(&kept.store, b"{\"type\":\"user\"}\n", true).await;
+        let store = kept.store.as_ref();
+        let c = store
+            .find(&BossKey::main(claude.service.agent_id.as_str(), ALICE))
+            .await
+            .unwrap()
+            .expect("main");
+        let ask = store
+            .record(&crate::boss::store::NewNotice {
+                conversation: c.id,
+                kind: NoticeKind::Person,
+                source: "desk".into(),
+                about: None,
+                dedupe: "dm:m0".into(),
+                text: "Ship the export by Friday, and keep the old CSV columns.".into(),
+                at: Utc::now(),
+                digest: None,
+            })
+            .await
+            .unwrap()
+            .expect("recorded");
+        store.give(c.id, &[ask], "c:0").await.unwrap();
+        claude.claude.script(
+            Some(2),
+            "echo 'No conversation found with session ID: gone' >&2\nexit 1\n",
+        );
+
+        turn(&claude).await;
+
+        let fresh = claude.claude.calls()[2].text();
+        assert!(
+            fresh.contains(crate::boss::runner::OWN_AGAIN_HEAD)
+                && fresh.contains("Ship the export by Friday, and keep the old CSV columns.")
+                && fresh.contains("Ticket B"),
+            "{fresh}"
+        );
+    })
+    .await;
+}
+
+/// One of a Claude Code round's model calls, on a model it runs in a
+/// million tokens, reading `read` tokens.
+fn call(id: &str, read: u64) -> serde_json::Value {
+    json!({
+        "type": "assistant",
+        "message": {
+            "id": id,
+            "model": "claude-opus-5-6",
+            "content": [{ "type": "text", "text": "On it." }],
+            "usage": { "input_tokens": 0, "cache_read_input_tokens": read, "output_tokens": 50 },
+        },
+    })
+}
+
+#[tokio::test]
+async fn mains_claude_code_transcript_starts_afresh_past_its_front_budget_in_a_million_tokens() {
+    let claude = hub(claude_first).await;
+    claude.claude_login(ALICE);
+    claude.claude.reply(
+        None,
+        &[
+            call("msg_1", 30_000),
+            call("msg_2", 64_000),
+            json!({
+                "type": "result",
+                "subtype": "success",
+                "is_error": false,
+                "num_turns": 2,
+                "result": "On it.",
+                "usage": { "input_tokens": 0, "cache_read_input_tokens": 64_000, "output_tokens": 100 },
+                "modelUsage": { "claude-opus-5-6": { "contextWindow": 1_000_000 } },
+            }),
+        ],
+    );
+
+    claude.ask(ALICE, "Start on the export.").await.unwrap();
+
+    let mut session = boss_main(&claude);
+    let slot = session
+        .engine_slot(CliKind::ClaudeCode.slot_key())
+        .expect("its transcript");
+    assert_eq!(
+        (slot.opened_tokens, slot.context_tokens, slot.window),
+        (30_000, 64_000, 1_000_000),
+        "as its CLI read it"
+    );
+    let restarting = crate::boss::hands::outgrown(&session, "sonnet", 80, true);
+    assert_eq!(
+        restarting,
+        [slot.id],
+        "main starts afresh past its budget, however wide the window"
+    );
+    assert!(
+        crate::boss::hands::outgrown(&session, "sonnet", 80, false).is_empty(),
+        "a channel keeps its share of the window"
+    );
+    session.compact_with_summary("Started on the export.", 0, CompactionKind::Summarisation);
+    session.restart_from_summary(None, &restarting);
+    claude.service.sessions.save(&session).unwrap();
+
+    turn(&claude).await;
+
+    assert!(
+        !claude.claude.calls()[1].has("--resume"),
+        "the next turn starts its transcript afresh"
+    );
 }

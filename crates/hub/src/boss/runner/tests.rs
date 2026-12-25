@@ -5,12 +5,12 @@ use tokio::sync::Notify;
 
 use super::*;
 use crate::boss::bus::LocalBus;
+use crate::boss::closing::{GO_ON, OUT_OF_ROUNDS_MOST};
 use crate::boss::limit::tests::{read, Install};
 use crate::boss::limit::Limits;
-use crate::boss::store::{
-    ChannelState, Holder, ItemState, MemoryBossStore, NewNotice, NoticeKind, WorkItem,
-};
+use crate::boss::store::{Holder, ItemState, MemoryBossStore, NewNotice, NoticeKind, WorkItem};
 use crate::boss::{BossKey, BossStore};
+use workforce_agent::runner::ProgressEvent;
 use workforce_common::work_use::WorkClass;
 
 /// The key of the person's words an unsaid turn leaves without a reply.
@@ -25,6 +25,8 @@ enum Turn {
     Unsaid,
     /// Kept, the engine having compacted its context on the way.
     Compacted,
+    /// Kept, having run out of rounds.
+    OutOfRounds,
     /// Kept, taking none of what it was given mid-run.
     TookNothing,
     Failed,
@@ -85,6 +87,10 @@ struct Fake {
     settle: Mutex<Duration>,
     /// The phones that may not run things.
     limited_phones: Mutex<HashSet<Uuid>>,
+    /// The round its turns are in, and the most they run.
+    rounds: Mutex<Option<(u32, u32)>>,
+    /// The phones whose words each turn began on.
+    phones: Mutex<Vec<HashSet<Uuid>>>,
 }
 
 impl Fake {
@@ -114,6 +120,8 @@ impl Fake {
             idle_compacts: Mutex::new(false),
             settle: Mutex::new(Duration::ZERO),
             limited_phones: Mutex::default(),
+            rounds: Mutex::default(),
+            phones: Mutex::default(),
         })
     }
 
@@ -210,8 +218,13 @@ impl Hands for Fake {
         Ok(())
     }
 
-    async fn run(&self, _: &Conversation, input: &str, _: &Arc<BossTurn>, work: Work) -> Ended {
+    async fn run(&self, _: &Conversation, input: &str, turn: &Arc<BossTurn>, work: Work) -> Ended {
+        if let Some((round, most)) = *self.rounds.lock() {
+            turn.capped(most);
+            turn.hear(&ProgressEvent::LlmCall { round });
+        }
         self.works.lock().push(work);
+        self.phones.lock().push(turn.phones());
         self.inputs.lock().push(input.to_string());
         let gate = self.gate.notified();
         self.began.notify_waiters();
@@ -221,6 +234,7 @@ impl Hands for Fake {
         let kept = |closing| Ended::Kept {
             took: self.follow_ups.lock().drain(..).collect(),
             closing,
+            out_of_rounds: false,
         };
         match self.script.lock().pop_front().unwrap_or(Turn::Kept) {
             Turn::Kept => kept(Closing::Answered),
@@ -229,11 +243,17 @@ impl Hands for Fake {
                 self.context.lock()["compactions"] = json!(1);
                 kept(Closing::Answered)
             }
+            Turn::OutOfRounds => Ended::Kept {
+                took: HashSet::new(),
+                closing: Closing::Answered,
+                out_of_rounds: true,
+            },
             Turn::TookNothing => {
                 self.follow_ups.lock().clear();
                 Ended::Kept {
                     took: HashSet::new(),
                     closing: Closing::Answered,
+                    out_of_rounds: false,
                 }
             }
             Turn::Failed => Ended::Failed("the plan's limit was reached".into()),
@@ -335,15 +355,20 @@ async fn conversation(store: &dyn BossStore) -> Conversation {
 }
 
 async fn notice(store: &dyn BossStore, c: &Conversation, text: &str) -> i64 {
+    kind_of(store, c, NoticeKind::TurnEnd, text).await
+}
+
+async fn kind_of(store: &dyn BossStore, c: &Conversation, kind: NoticeKind, text: &str) -> i64 {
     store
         .record(&NewNotice {
             conversation: c.id,
-            kind: NoticeKind::TurnEnd,
+            kind,
             source: "desk".into(),
             about: None,
             dedupe: text.into(),
             text: text.into(),
             at: Utc::now(),
+            digest: None,
         })
         .await
         .unwrap()
@@ -420,6 +445,108 @@ pub(super) async fn what_arrives_mid_run_goes_into_the_running_turn(store: Arc<d
         "no second turn: it was taken mid-run"
     );
     assert!(store.pending(c.id, 10).await.unwrap().is_empty());
+}
+
+/// A turn held at its gate in `round` of 16, having begun on one notice.
+async fn held_in(
+    store: &Arc<dyn BossStore>,
+    round: u32,
+) -> (
+    Arc<Fake>,
+    Arc<Runner>,
+    Conversation,
+    tokio::task::JoinHandle<()>,
+) {
+    let fake = Fake::new(&Fleet::default(), true, []);
+    *fake.rounds.lock() = Some((round, 16));
+    let r = runner(store, &fake);
+    let c = conversation(store.as_ref()).await;
+    notice(store.as_ref(), &c, "Ticket 1 finished.").await;
+    fake.hold();
+    let task = begun(&r, &fake, &c).await;
+    (fake, r, c, task)
+}
+
+/// DW-943: a turn that took in notice after notice ran out of rounds on
+/// the last.
+pub(super) async fn a_turn_past_half_its_rounds_takes_in_only_what_is_waited_on(
+    store: Arc<dyn BossStore>,
+) {
+    for (round, winds_down) in [(7, false), (8, true)] {
+        let (fake, r, c, task) = held_in(&store, round).await;
+        notice(store.as_ref(), &c, "PR #618 is green.").await;
+        r.woken(c.id).await.unwrap();
+        assert_eq!(fake.followed.lock().len(), usize::from(!winds_down));
+        person(store.as_ref(), &c, "dm:m1", "how is it going?").await;
+        kind_of(store.as_ref(), &c, NoticeKind::Asked, "Which bucket?").await;
+        r.woken(c.id).await.unwrap();
+        let followed = fake.followed.lock().clone();
+        let last = followed.last().unwrap();
+        assert!(
+            last.contains("how is it going?") && last.contains("Which bucket?"),
+            "{followed:?}"
+        );
+        assert!(!last.contains("PR #618"), "{followed:?}");
+        assert_eq!(last.contains(HELD), winds_down, "{followed:?}");
+        fake.open();
+        task.await.unwrap();
+
+        let inputs = fake.inputs();
+        assert_eq!(inputs.len(), 1 + usize::from(winds_down), "{inputs:?}");
+        if winds_down {
+            assert!(inputs[1].contains("PR #618 is green."), "{inputs:?}");
+            assert!(!inputs[1].contains("(again"), "never given: {inputs:?}");
+        }
+        assert!(store.pending(c.id, 10).await.unwrap().is_empty());
+    }
+}
+
+pub(super) async fn the_persons_words_reach_a_turn_winding_down_past_all_it_leaves(
+    store: Arc<dyn BossStore>,
+) {
+    let (fake, r, c, task) = held_in(&store, 12).await;
+    for n in 0..=ROUND_NOTICES {
+        notice(store.as_ref(), &c, &format!("Ticket {n} moved.")).await;
+    }
+    person(store.as_ref(), &c, "dm:m1", "how is it going?").await;
+    r.woken(c.id).await.unwrap();
+    let followed = fake.followed.lock().clone();
+    assert!(followed[0].contains("how is it going?"), "{followed:?}");
+    fake.open();
+    task.await.unwrap();
+    assert!(store.pending(c.id, 1).await.unwrap().is_empty());
+}
+
+pub(super) async fn a_turn_out_of_rounds_is_gone_on_from_a_few_times(store: Arc<dyn BossStore>) {
+    let most = usize::try_from(OUT_OF_ROUNDS_MOST).unwrap();
+    for (ran_out, turns) in [(1, 2), (most, most + 1), (most + 2, most + 1)] {
+        let script = std::iter::repeat_n(Turn::OutOfRounds, ran_out);
+        let fake = Fake::new(&Fleet::default(), true, script);
+        let r = runner(&store, &fake);
+        let c = conversation(store.as_ref()).await;
+        notice(store.as_ref(), &c, "Ticket 1 finished.").await;
+        r.woken(c.id).await.unwrap();
+        let inputs = fake.inputs();
+        assert_eq!(inputs.len(), turns, "{ran_out} ran out: {inputs:?}");
+        assert!(inputs[1..].iter().all(|i| i.contains(GO_ON)), "{inputs:?}");
+        assert!(store.pending(c.id, 10).await.unwrap().is_empty());
+    }
+}
+
+pub(super) async fn what_goes_on_from_a_limited_phones_turn_is_held_to_that_phone(
+    store: Arc<dyn BossStore>,
+) {
+    let phone = Uuid::new_v4();
+    let fake = Fake::new(&Fleet::default(), true, [Turn::OutOfRounds]);
+    fake.limited_phones.lock().insert(phone);
+    let r = runner(&store, &fake);
+    let c = conversation(store.as_ref()).await;
+    let words = notice(store.as_ref(), &c, "ship it");
+    workforce_desk::phone::speaking(Some(phone), words).await;
+    r.woken(c.id).await.unwrap();
+    assert_eq!(fake.inputs().len(), 2);
+    let phones: Vec<_> = fake.phones.lock().clone();
+    assert_eq!(phones, [HashSet::from([phone]), HashSet::from([phone])]);
 }
 
 pub(super) async fn a_limited_phones_words_have_a_turn_of_their_own(store: Arc<dyn BossStore>) {
@@ -1043,6 +1170,7 @@ async fn person(store: &dyn BossStore, c: &Conversation, dedupe: &str, words: &s
             dedupe: dedupe.into(),
             text: words.into(),
             at: Utc::now(),
+            digest: None,
         })
         .await
         .unwrap()
@@ -1293,6 +1421,7 @@ pub(super) async fn what_needs_the_boss_or_the_person_never_waits_to_settle(
             dedupe: "asked:1".into(),
             text: "Session 1 asks which branch to use.".into(),
             at: Utc::now(),
+            digest: None,
         })
         .await
         .unwrap();
@@ -1343,27 +1472,45 @@ pub(super) async fn a_busy_conversation_compacts_between_its_rounds(store: Arc<d
     until(|| async { *fake.compactions.lock() == 2 && r.compacting.lock().is_empty() }).await;
 }
 
-pub(super) async fn the_channels_are_given_again_only_once_they_change(store: Arc<dyn BossStore>) {
+/// A piece of work at the top of `c`'s list, titled `title`.
+async fn on_the_list(store: &dyn BossStore, c: &Conversation, title: &str) -> WorkItem {
+    let now = Utc::now();
+    store
+        .add_item(&WorkItem {
+            title: title.into(),
+            ..work::blank(Uuid::new_v4(), c.id, now, now)
+        })
+        .await
+        .unwrap()
+}
+
+pub(super) async fn the_board_is_given_again_only_once_it_changes(store: Arc<dyn BossStore>) {
     let fleet = Fleet::default();
     let fake = Fake::new(&fleet, true, []);
     let r = runner(&store, &fake);
     let c = conversation(store.as_ref()).await;
-    let thread = store
-        .ensure_child(Uuid::new_v4(), &c, None, "thread-1")
-        .await
-        .unwrap();
+    let item = on_the_list(store.as_ref(), &c, "Billing export").await;
     for n in 1..=2 {
         notice(store.as_ref(), &c, &format!("Ticket {n} finished.")).await;
         r.woken(c.id).await.unwrap();
     }
-    notice(store.as_ref(), &thread, "For the thread.").await;
+    store
+        .save_item(&WorkItem {
+            state: ItemState::Doing,
+            ..item.clone()
+        })
+        .await
+        .unwrap();
     notice(store.as_ref(), &c, "Ticket 3 finished.").await;
     r.woken(c.id).await.unwrap();
-    let elsewhere = Fake::new(&fleet, true, []);
-    runner(&store, &elsewhere).woken(thread.id).await.unwrap();
-    assert!(store.pending(thread.id, 10).await.unwrap().is_empty());
+    let long_ago = Utc::now() - chrono::Duration::days(2);
     store
-        .set_channel_state(thread.id, ChannelState::Archived)
+        .save_item(&WorkItem {
+            state: ItemState::Done,
+            done_at: Some(long_ago),
+            updated_at: long_ago,
+            ..item
+        })
         .await
         .unwrap();
     notice(store.as_ref(), &c, "Ticket 4 finished.").await;
@@ -1373,8 +1520,8 @@ pub(super) async fn the_channels_are_given_again_only_once_they_change(store: Ar
         .iter()
         .map(|i| {
             (
-                i.contains("[Your channels, each"),
-                i.contains(CHANNELS_GONE),
+                i.contains("- Billing export ["),
+                i.contains(super::super::board::BOARD_GONE),
             )
         })
         .collect();
@@ -1383,17 +1530,18 @@ pub(super) async fn the_channels_are_given_again_only_once_they_change(store: Ar
         [(true, false), (false, false), (true, false), (false, true)],
         "first, not again unchanged, again once it changed, and said gone"
     );
+    assert!(
+        fake.inputs().iter().all(|i| !i.contains(CHANNELS_GONE)),
+        "a channels block never given is never said gone"
+    );
 }
 
-pub(super) async fn a_context_started_over_is_given_the_channels_whole(store: Arc<dyn BossStore>) {
+pub(super) async fn a_context_started_over_is_given_the_board_whole(store: Arc<dyn BossStore>) {
     let fleet = Fleet::default();
     let fake = Fake::new(&fleet, true, [Turn::Kept, Turn::Compacted]);
     let r = runner(&store, &fake);
     let c = conversation(store.as_ref()).await;
-    store
-        .ensure_child(Uuid::new_v4(), &c, None, "thread-1")
-        .await
-        .unwrap();
+    on_the_list(store.as_ref(), &c, "Billing export").await;
     for n in 1..=4 {
         notice(store.as_ref(), &c, &format!("Ticket {n} finished.")).await;
         r.woken(c.id).await.unwrap();
@@ -1401,7 +1549,7 @@ pub(super) async fn a_context_started_over_is_given_the_channels_whole(store: Ar
     let given: Vec<bool> = fake
         .inputs()
         .iter()
-        .map(|i| i.contains("[Your channels, each"))
+        .map(|i| i.contains("- Billing export ["))
         .collect();
     assert_eq!(
         given,
@@ -1580,10 +1728,14 @@ contract!(
     what_needs_the_boss_or_the_person_never_waits_to_settle,
     a_turn_running_takes_what_settles_at_once,
     a_busy_conversation_compacts_between_its_rounds,
-    the_channels_are_given_again_only_once_they_change,
-    a_context_started_over_is_given_the_channels_whole,
+    the_board_is_given_again_only_once_it_changes,
+    a_context_started_over_is_given_the_board_whole,
     notices_are_given_oldest_first_and_done_once_kept,
     what_arrives_mid_run_goes_into_the_running_turn,
+    a_turn_past_half_its_rounds_takes_in_only_what_is_waited_on,
+    the_persons_words_reach_a_turn_winding_down_past_all_it_leaves,
+    a_turn_out_of_rounds_is_gone_on_from_a_few_times,
+    what_goes_on_from_a_limited_phones_turn_is_held_to_that_phone,
     a_limited_phones_words_have_a_turn_of_their_own,
     a_codex_boss_is_given_what_came_mid_run_once_its_run_ends,
     a_cancelled_runner_begins_no_turn_and_leaves_its_notices_to_the_next,
@@ -1616,6 +1768,7 @@ fn only_turn_ends_and_stops_settle() {
         dedupe: dedupe.into(),
         text: String::new(),
         at: Utc::now(),
+        digest: None,
     };
     let settles = |kind, dedupe| crate::boss::notices::settles(&of(kind, dedupe));
     assert!(settles(NoticeKind::TurnEnd, "turn_end:s:1"));
@@ -1670,4 +1823,189 @@ fn a_context_kept_before_blocks_were_owes_them_all() {
     )));
     assert_eq!(kept.context, Some(mark));
     assert_eq!(kept.given.get("channels").map(String::as_str), Some("d"));
+}
+
+/// A light model that cards every turn alike.
+struct Steady;
+
+#[async_trait]
+impl crate::boss::digest::Carding for Steady {
+    async fn card(&self, _: &BossKey, _: &str) -> Option<crate::boss::store::Digest> {
+        Some(crate::boss::store::Digest {
+            headline: "It moved on.".into(),
+            ..crate::boss::store::Digest::default()
+        })
+    }
+}
+
+/// With thirty sessions busy, a hundred turn ends of 20,000 characters
+/// each reach Watch, and main, asked by the person every tenth, replays
+/// its board and what needs it alone: within its front budget all told.
+#[tokio::test]
+async fn main_stays_within_its_front_budget_through_a_hundred_turn_ends_of_thirty_sessions() {
+    use crate::boss::store::{Facts, NewDigest, Outcome};
+    let store: Arc<dyn BossStore> = Arc::new(MemoryBossStore::default());
+    let fleet = Fleet::default();
+    let fake = Fake::new(&fleet, true, []);
+    let r = runner(&store, &fake);
+    let main = conversation(store.as_ref()).await;
+    let watch = store
+        .ensure_watch(Uuid::new_v4(), &main, "watch-row")
+        .await
+        .unwrap();
+    let digester = crate::boss::digest::Digester::new(
+        Bosses {
+            store: Arc::clone(&store),
+            bus: Arc::new(LocalBus::default()),
+        },
+        Arc::new(Steady),
+        CancellationToken::new(),
+    );
+    let sessions: Vec<Uuid> = (0..30).map(|_| Uuid::new_v4()).collect();
+    let started = Utc::now();
+    for n in 0..100_i64 {
+        let session = sessions[usize::try_from(n).unwrap() % sessions.len()];
+        let ended = started + chrono::Duration::milliseconds(n);
+        let reply = format!("Turn {n} is done.\n{}", "x".repeat(20_000));
+        let d = NewDigest {
+            id: NewDigest::id_of(session, ended),
+            session,
+            ended_at: ended,
+            outcome: match n % 25 {
+                0 => Outcome::Failed,
+                _ => Outcome::Finished,
+            },
+            facts: Facts {
+                label: format!("Session {}", n % 30),
+                headline: format!("Turn {n} is done."),
+                ..Facts::default()
+            },
+            reply,
+        };
+        store.record_digest(&d).await.unwrap();
+        let routed = crate::boss::channels::routed(
+            store.as_ref(),
+            NewNotice {
+                conversation: main.id,
+                kind: NoticeKind::TurnEnd,
+                source: "desk".into(),
+                about: Some(format!("session:{session}")),
+                dedupe: format!("turn_end:{}", d.id),
+                text: crate::boss::digest::stub("It ended.", &d),
+                at: ended,
+                digest: Some(d.id),
+            },
+        )
+        .await;
+        assert_eq!(routed.conversation, watch.id);
+        store.record(&routed).await.unwrap();
+        if n % 10 == 9 {
+            while digester.pass().await.unwrap() > 0 {}
+            person(
+                store.as_ref(),
+                &main,
+                &format!("dm:m{n}"),
+                "how is it going?",
+            )
+            .await;
+            r.woken(main.id).await.unwrap();
+        }
+    }
+
+    let inputs = fake.inputs();
+    assert_eq!(inputs.len(), 10, "a round each time the person spoke");
+    let replayed: u32 = inputs
+        .iter()
+        .map(|i| workforce_common::session::estimate_tokens(i))
+        .sum();
+    assert!(
+        replayed < crate::boss::hands::FRONT_BUDGET,
+        "main replayed {replayed} tokens"
+    );
+    assert!(
+        inputs.iter().all(|i| !i.contains("xxxxxxxxxx")),
+        "no session's reply reaches main"
+    );
+    assert!(
+        inputs[0].contains(workforce_common::session::BOARD_HEAD),
+        "{}",
+        inputs[0]
+    );
+    let failed = inputs
+        .iter()
+        .filter(|i| i.contains(" failed (crew.read"))
+        .count();
+    assert!(failed >= 4, "each failed turn is told: {failed}");
+    assert_eq!(store.pending(watch.id, 200).await.unwrap().len(), 100);
+}
+
+/// A context that starts over is given again the person's own words of the
+/// last day that turns were given, oldest first, the newest whole within
+/// its budget, and how many earlier ones only the summary holds; their
+/// words still pending are the round's own, and words of before are not.
+#[tokio::test]
+async fn a_context_started_over_is_given_the_person_s_own_words_again() {
+    let store = MemoryBossStore::default();
+    let c = conversation(&store).await;
+    let alone = owed_again(&store, &c, None, chrono_tz::UTC).await.unwrap();
+    assert!(!alone.contains(OWN_AGAIN_HEAD), "{alone}");
+
+    let asks = [
+        "Ship the export by Friday.",
+        "Keep the old CSV columns.",
+        "Is the deploy done?",
+    ];
+    let mut seqs = Vec::new();
+    for ask in asks {
+        seqs.push(kind_of(&store, &c, NoticeKind::Person, ask).await);
+    }
+    let pending = kind_of(&store, &c, NoticeKind::Person, "and the PRs?").await;
+    store.give(c.id, &seqs, "c:1").await.unwrap();
+    let owed = owed_again(&store, &c, None, chrono_tz::UTC).await.unwrap();
+    let own = &owed[owed.find(OWN_AGAIN_HEAD).expect("given again")..];
+    let at = |text: &str| own.find(text).unwrap_or_else(|| panic!("{text} in {own}"));
+    assert!(
+        at(asks[0]) < at(asks[1]) && at(asks[1]) < at(asks[2]),
+        "{own}"
+    );
+    assert!(!own.contains("and the PRs?"), "pending, it is this round's");
+    assert!(!own.contains("earlier of their messages"), "{own}");
+    assert!(owed.contains(work::INDEX), "beside the work list");
+
+    let long = "a long brief ".repeat(1_000);
+    let briefs: Vec<String> = (0..5).map(|n| format!("{n} {long}")).collect();
+    let many: Vec<i64> = futures::future::join_all(
+        briefs
+            .iter()
+            .map(|brief| kind_of(&store, &c, NoticeKind::Person, brief)),
+    )
+    .await;
+    store.give(c.id, &[pending], "c:2").await.unwrap();
+    store.give(c.id, &many, "c:3").await.unwrap();
+    let owed = owed_again(&store, &c, None, chrono_tz::UTC).await.unwrap();
+    let own = &owed[owed.find(OWN_AGAIN_HEAD).unwrap()..];
+    assert!(
+        own.chars().count() <= OWN_AGAIN + OWN_AGAIN_HEAD.len() + 300,
+        "{}",
+        own.len()
+    );
+    assert!(
+        own.contains("earlier of their messages in the last day") && own.contains(work::NAME),
+        "{own}"
+    );
+    let newest = own.rsplit("\n- ").next().unwrap_or_default();
+    assert!(
+        newest.contains("a long brief")
+            && newest.contains(&format!("(its last {OWN_AGAIN_EACH} of"))
+            && newest.trim_end().ends_with(">>>"),
+        "cut to its end, and fenced whole as theirs: {newest}"
+    );
+
+    let carried = owed_again(&store, &c, Some("c:3"), chrono_tz::UTC)
+        .await
+        .unwrap();
+    assert!(
+        !carried.contains("a long brief") && carried.contains(asks[2]),
+        "the words a fresh transcript's own input carries aren't given twice"
+    );
 }

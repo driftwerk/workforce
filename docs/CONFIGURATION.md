@@ -172,6 +172,25 @@ config or `WORKFORCE_NATS_URL` names a url (or with `enabled = true`), since
 port 4222 on a person's computer may be another project's server.
 `[cluster] expected = true` with NATS off is refused at startup.
 
+### `[desk.phones]` — The Person's Phones (optional)
+
+How phones reach a hub that runs Desk. Only Desk itself can pair one, in its
+Settings.
+
+```toml
+[desk.phones]
+relay = "https://relay.example.com"
+computer = "Studio Mac"
+```
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `relay` | Option\<String\> | None | The `https` address of the relay the hub and its phones meet at. It passes on their encrypted messages and can't read them. It is the default: Desk's Settings can name another relay or turn phones off, which counts from then on without a restart. With none named in either place no phone reaches this hub, and nothing is dialed. A phone keeps the address it was paired with: after a change, pair it again. A wait the earlier relay asked for, at most half an hour, still counts after a change here; making a code in Settings ends it. |
+| `computer` | Option\<String\> | the system's name | What phones call this computer. Set it where the hub runs in a container or in WSL, whose own name says nothing. |
+
+A field this section doesn't have stops the hub from starting. Both are read
+when it starts.
+
 ### `[weaviate]` — Vector Memory
 
 ```toml
@@ -510,6 +529,7 @@ See [COMPACTION.md](COMPACTION.md) for the full compaction algorithm.
 enabled = true            # Spill large tabular tool outputs to the artifact store
 threshold_bytes = 32768   # Outputs at/above this size are candidates (32 KB)
 skip_tools = ["memory", "knowledge", "sessions", "session", "notes", "context", "jira", "linear", "github"]
+max_inline_bytes = 32768  # The most of any one result that enters a conversation (32 KB)
 ```
 
 | Field | Type | Default |
@@ -517,6 +537,7 @@ skip_tools = ["memory", "knowledge", "sessions", "session", "notes", "context", 
 | `enabled` | bool | `true` |
 | `threshold_bytes` | usize | `32768` |
 | `skip_tools` | Vec\<String\> | content-tool prefixes above |
+| `max_inline_bytes` | usize | `32768` |
 
 Any tool output (built-in, adapter, or MCP) at/above the threshold that parses as a row
 table is staged as a `tabular_artifact` and replaced with a digest envelope before it
@@ -524,6 +545,12 @@ reaches context, persistence, or traces — the model transforms it via `data.qu
 exports via `export_xlsx` instead of reading rows. `skip_tools` prefixes (matched against
 `name`, `name.…`, `name_…`) exempt content tools whose output the model must read
 verbatim. Hot-reloads; watch `workforce.tool_output.spilled{tool}` after changes.
+
+`max_inline_bytes` holds every agent to one ceiling per tool result, whatever skipped
+staging (a content tool, a failed call, spilling disabled, no artifact store): a result
+past it is staged whole as a blob behind a preview where `tool.retrieve` reads it back,
+else cut to its head with a note of how long it was. Watch
+`workforce.tool_output.capped{tool,staged}`.
 
 
 ### `[budget]` — Mandatory LLM Spend Governance

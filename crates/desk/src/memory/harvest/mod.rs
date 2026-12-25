@@ -6,12 +6,26 @@ mod claude;
 mod codex;
 
 pub use claude::claude_part;
+pub(crate) use claude::claude_said;
 pub use codex::{codex_part, CodexParts};
 
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 
-use super::record::Asker;
+use super::record::{Asker, Part};
+
+/// One record line as its conversation reads it.
+#[derive(Debug, Default)]
+pub(crate) struct Said {
+    pub at: Option<DateTime<Utc>>,
+    pub parts: Vec<Part>,
+    /// Nothing in it says its prompt is anyone's but the person's.
+    pub theirs: bool,
+    /// Its prompt may be written once more, as a turn of its own.
+    pub again: bool,
+    /// A slash or shell command the person typed, or what it printed.
+    pub command: bool,
+}
 
 pub(crate) fn time(v: &Value, pointer: &str) -> Option<DateTime<Utc>> {
     v.pointer(pointer)
@@ -53,7 +67,7 @@ fn one_line(v: &Value) -> String {
 mod tests {
     use super::*;
     use crate::memory::record::tests::Plain;
-    use crate::memory::record::{fold, Exchange, Part};
+    use crate::memory::record::{fold, Exchange};
 
     /// The ledger's fixtures, carried on with more of the same conversations.
     const CLAUDE: &str = concat!(

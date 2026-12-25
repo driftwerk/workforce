@@ -14,7 +14,7 @@ use workforce_common::session::{estimate_tokens, MessageRole, SessionMessage, Se
 use workforce_desk::update_cadence::{gate, quiet_now, Gate, Roundup, Saying};
 
 use super::{named, Event, LINE_SHOWN};
-use crate::boss::store::{BossStore, Conversation, NoticeKind};
+use crate::boss::store::{BossStore, Child, Conversation, NoticeKind};
 use crate::boss::{dm, person, work};
 use crate::desk_surface::Outbox;
 
@@ -65,7 +65,7 @@ pub(crate) async fn point(
             gate(said.saying, cadence, quiet_now(cadence, now, &tz)),
             Gate::Now { .. }
         );
-    if child.child.as_ref().is_none_or(|c| c.item.is_none()) || !now_shown {
+    if child.child.as_ref().is_none_or(Child::is_thread) || !now_shown {
         return Ok(None);
     }
     let name = named(store, child).await?;

@@ -9,7 +9,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use axum::http::{HeaderMap, StatusCode};
+use axum::body::to_bytes;
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::json;
@@ -19,9 +20,11 @@ use uuid::Uuid;
 
 use crate::api::{Authorize, Signed};
 use crate::line::LineMessage;
-use crate::model::Decision;
+use crate::model::{Decision, PendingApproval, Request};
+use crate::needs_you::hide_in_items;
 use crate::phone_store::Standing;
 use crate::service::{Desk, DeskError, ALREADY_ANSWERED};
+use crate::shown_request::{hide_in, Hide};
 
 tokio::task_local! {
     /// The phone whose words or doing what runs here carries out, if one's.
@@ -59,6 +62,11 @@ pub enum PhoneRefused {
     NotAllowed,
     MayNotRun,
     NeedsFaceId,
+    /// What it asks can't be shown whole on the phone, or its app didn't say
+    /// it showed it.
+    NotShown,
+    /// It asks something else than the phone was shown.
+    AskedAnew,
     Unavailable,
 }
 
@@ -69,15 +77,20 @@ impl PhoneRefused {
             Self::NotAllowed => "phone_not_allowed",
             Self::MayNotRun => "phone_may_not_run",
             Self::NeedsFaceId => "phone_needs_face_id",
+            Self::NotShown => "phone_request_not_shown",
+            Self::AskedAnew => "phone_request_changed",
             Self::Unavailable => "phone_unavailable",
         }
     }
 
     pub const fn status(self) -> StatusCode {
         match self {
-            Self::Removed | Self::NotAllowed | Self::MayNotRun | Self::NeedsFaceId => {
-                StatusCode::FORBIDDEN
-            }
+            Self::Removed
+            | Self::NotAllowed
+            | Self::MayNotRun
+            | Self::NeedsFaceId
+            | Self::NotShown => StatusCode::FORBIDDEN,
+            Self::AskedAnew => StatusCode::CONFLICT,
             Self::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
         }
     }
@@ -95,6 +108,11 @@ impl PhoneRefused {
                 "This can't be undone, or Desk can't tell what it does, so it can't be allowed \
                  from a phone yet. Allow it in Desk on your computer."
             }
+            Self::NotShown => {
+                "The phone didn't show all of what this does, so it can't be allowed from there. \
+                 Read it whole and allow it in Desk on your computer."
+            }
+            Self::AskedAnew => "This changed since you read it: read it again, then answer.",
             Self::Unavailable => "Desk couldn't check this phone just now. Try again.",
         }
     }
@@ -152,6 +170,31 @@ pub struct Phone {
     holds: HoldsHub,
     now: watch::Receiver<Now>,
     views: Arc<Semaphore>,
+}
+
+/// Where Desk's sessions are read and acted on.
+const SESSIONS: &str = "/api/desk/sessions";
+
+/// What of a session's is given as it is: its line's messages, as they were
+/// written, and its conversation, which hides its own secrets.
+const AS_IT_IS: [&str; 2] = ["/line", "/conversation"];
+
+/// Where the person's Needs you list is read and acted on.
+const NEEDS_YOU: &str = "/api/desk/needs-you";
+
+/// What hides the secrets in what Desk answers a phone at `path`; none for
+/// what is given as it is.
+fn hiding(path: &str) -> Option<Hide> {
+    let of_sessions = path
+        .strip_prefix(SESSIONS)
+        .is_some_and(|rest| !AS_IT_IS.iter().any(|end| rest.ends_with(end)));
+    if of_sessions {
+        Some(hide_in)
+    } else if path.starts_with(NEEDS_YOU) {
+        Some(hide_in_items)
+    } else {
+        None
+    }
 }
 
 impl Phone {
@@ -294,6 +337,38 @@ async fn follow(
     }
 }
 
+impl Phone {
+    /// `answer`, Desk's to a request of this phone's at `path`, as the phone
+    /// reads it: under [`SESSIONS`] and [`NEEDS_YOU`], with the secrets in it
+    /// hidden. Every answer goes through here, so a route added to either
+    /// later is hidden too, unless [`AS_IT_IS`] names it; what others say is
+    /// left as it is.
+    pub async fn reads(&self, path: &str, answer: Response) -> Response {
+        let json = answer
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .is_some_and(|of| of.as_bytes().starts_with(b"application/json"));
+        let Some(hide) = hiding(path).filter(|_| json) else {
+            return answer;
+        };
+        let (mut parts, body) = answer.into_parts();
+        let hidden = async {
+            let body = to_bytes(body, usize::MAX)
+                .await
+                .map_err(eyre::Report::from)?;
+            let said = move || serde_json::from_slice(&body);
+            self.desk.told_to_phone(said, hide).await
+        };
+        match hidden.await {
+            Ok(said) => {
+                parts.headers.remove(header::CONTENT_LENGTH);
+                Response::from_parts(parts, said.into())
+            }
+            Err(e) => e.into_response(),
+        }
+    }
+}
+
 #[async_trait]
 impl Authorize for Phone {
     async fn authorize(
@@ -344,14 +419,20 @@ impl Desk {
     /// a protected branch), it may; anything else, and allowing more than
     /// the one request, it may not. A question's Allow only shows it in its
     /// terminal.
+    ///
+    /// It allows only what it was shown whole: `revision` is that of what its
+    /// app showed ([`crate::shown_request`]); without one, its app shows no
+    /// more than the approval's one line. Given back is the request judged,
+    /// for [`Self::decide_judged`].
     pub async fn phone_may_decide(
         &self,
         id: Uuid,
         approval: Uuid,
         decision: Decision,
-    ) -> Result<Result<(), PhoneRefused>, DeskError> {
+        revision: Option<&str>,
+    ) -> Result<Result<Option<Request>, PhoneRefused>, DeskError> {
         match decision {
-            Decision::Deny | Decision::Cancel | Decision::Terminal => return Ok(Ok(())),
+            Decision::Deny | Decision::Cancel | Decision::Terminal => return Ok(Ok(None)),
             Decision::AllowForSession => return Ok(Err(PhoneRefused::NeedsFaceId)),
             Decision::Allow => {}
         }
@@ -359,20 +440,43 @@ impl Desk {
             .pending_of(id, approval)
             .ok_or_else(|| DeskError::Conflict(ALREADY_ANSWERED.into()))?;
         if pending.options.is_some() {
-            return Ok(Ok(()));
+            return Ok(Ok(None));
         }
-        // Reads the repository with git.
-        let desk = self.clone();
-        let safe = tokio::task::spawn_blocking(move || {
-            desk.boss_answerable(id, approval, UNGRANTED).is_ok()
-                && desk.risk_why(id, approval, UNGRANTED).is_none()
+        let (desk, revision) = (self.clone(), revision.map(str::to_owned));
+        tokio::task::spawn_blocking(move || desk.judged(id, pending, revision.as_deref()))
+            .await
+            .unwrap_or(Ok(Err(PhoneRefused::NeedsFaceId)))
+    }
+
+    /// `pending`, session `id`'s request, if a phone that read it at
+    /// `revision` may allow it. Off the async threads: it is looked through
+    /// for secrets, and judged with git.
+    fn judged(
+        &self,
+        id: Uuid,
+        pending: PendingApproval,
+        revision: Option<&str>,
+    ) -> Result<Result<Option<Request>, PhoneRefused>, DeskError> {
+        let view = self.view(id)?;
+        let shown = self.shown_request(&view, &pending);
+        let refused = match revision {
+            Some(read) if read != shown.revision => Some(PhoneRefused::AskedAnew),
+            _ if !shown.whole => Some(PhoneRefused::NotShown),
+            None if !shown.said_by(&pending.detail, &view.cwd) => Some(PhoneRefused::NotShown),
+            _ => None,
+        };
+        Ok(match refused {
+            Some(refused) => Err(refused),
+            None if self.safe_unsigned(id, pending.id) => Ok(pending.request),
+            None => Err(PhoneRefused::NeedsFaceId),
         })
-        .await
-        .unwrap_or(false);
-        Ok(match safe {
-            true => Ok(()),
-            false => Err(PhoneRefused::NeedsFaceId),
-        })
+    }
+
+    /// Whether Desk judges session `id`'s request `approval` safe for a boss
+    /// it granted nothing. Reads the repository with git.
+    pub(crate) fn safe_unsigned(&self, id: Uuid, approval: Uuid) -> bool {
+        self.boss_answerable(id, approval, UNGRANTED).is_ok()
+            && self.risk_why(id, approval, UNGRANTED).is_none()
     }
 }
 

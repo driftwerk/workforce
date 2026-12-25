@@ -1,6 +1,8 @@
 //! `/api/desk/phones`: the phones paired with this computer, for its Desk's
-//! Settings. The hub holder's own, on their computer: no phone reads or
-//! changes them, its own row neither.
+//! Settings. The hub holder's own: no phone reads or changes them, its own
+//! row neither. They list, rename, hold back and remove a phone from wherever
+//! they are signed in, as someone who lost one must; only their Desk lets a
+//! phone do more.
 
 use std::sync::Arc;
 
@@ -13,13 +15,15 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
-use workforce_phone_link::phone_name;
+use workforce_phone_link::shown_name;
 
-use crate::api::{holder_guard, Authorize, TokenQuery};
+use crate::api::{header_only, holder_guard, Authorize, TokenQuery, CANT_TELL};
 use crate::phone_store::Phone;
 use crate::service::{Desk, DeskError};
 
 const ONLY_YOU: &str = "Only the person whose Desk this is, at their computer, changes its phones.";
+const ONLY_DESK: &str =
+    "Only Desk itself, on your computer, adds a phone, lets one run things or changes the relay.";
 
 struct PhoneApi {
     desk: Desk,
@@ -42,22 +46,47 @@ async fn settle(desk: &Desk) {
 }
 
 /// The person whose phones these are.
-async fn holder(s: &PhoneApi, h: &HeaderMap, q: &TokenQuery) -> Result<String, Response> {
-    holder_guard(&*s.auth, h, q, ONLY_YOU)
-        .await?
-        .ok_or_else(|| {
-            let body = json!({ "error": ONLY_YOU });
-            (StatusCode::FORBIDDEN, Json(body)).into_response()
-        })
+pub async fn holder(
+    auth: &dyn Authorize,
+    h: &HeaderMap,
+    q: &TokenQuery,
+) -> Result<String, Response> {
+    holder_guard(auth, h, q, ONLY_YOU).await?.ok_or_else(|| {
+        let body = json!({ "error": ONLY_YOU });
+        (StatusCode::FORBIDDEN, Json(body)).into_response()
+    })
 }
 
-macro_rules! holder {
-    ($s:expr, $h:expr, $q:expr) => {
-        match holder(&$s, &$h, &$q).await {
-            Ok(person) => person,
-            Err(r) => return r,
+/// The person whose phones these are, asking from their own Desk: what lets a
+/// phone in, or do more, is never done by anything else of theirs.
+pub async fn at_desk(
+    auth: &dyn Authorize,
+    h: &HeaderMap,
+    q: &TokenQuery,
+) -> Result<String, Response> {
+    header_only(q)?;
+    auth.authorize_desk(h).await.map_err(|status| {
+        let (error, code) = match status {
+            StatusCode::SERVICE_UNAVAILABLE => (CANT_TELL, "unavailable"),
+            _ => (ONLY_DESK, "desk_only"),
+        };
+        let body = json!({ "error": error, "code": code });
+        (status, Json(body)).into_response()
+    })
+}
+
+impl PhoneApi {
+    async fn holder(&self, h: &HeaderMap, q: &TokenQuery) -> Result<String, Response> {
+        holder(&*self.auth, h, q).await
+    }
+
+    /// Who asks to switch whether phones may run things: on, only at Desk.
+    async fn switcher(&self, on: bool, h: &HeaderMap, q: &TokenQuery) -> Result<String, Response> {
+        match on {
+            true => at_desk(&*self.auth, h, q).await,
+            false => self.holder(h, q).await,
         }
-    };
+    }
 }
 
 /// A phone as Settings shows it.
@@ -87,16 +116,17 @@ impl From<Phone> for PhoneView {
     }
 }
 
-async fn list(State(s): S, h: HeaderMap, Query(q): Q) -> Response {
-    let person = holder!(s, h, q);
+fn failed(why: eyre::Report) -> Response {
+    DeskError::from(why).into_response()
+}
+
+async fn list(State(s): S, h: HeaderMap, Query(q): Q) -> Result<Response, Response> {
+    let person = s.holder(&h, &q).await?;
     let store = s.desk.store();
-    match tokio::try_join!(store.phones(&person), store.phones_may_run(&person)) {
-        Ok((phones, may_run)) => {
-            let phones: Vec<PhoneView> = phones.into_iter().map(Into::into).collect();
-            Json(json!({ "mayRun": may_run, "phones": phones })).into_response()
-        }
-        Err(e) => DeskError::from(e).into_response(),
-    }
+    let (phones, may_run) =
+        tokio::try_join!(store.phones(&person), store.phones_may_run(&person)).map_err(failed)?;
+    let phones: Vec<PhoneView> = phones.into_iter().map(Into::into).collect();
+    Ok(Json(json!({ "mayRun": may_run, "phones": phones })).into_response())
 }
 
 #[derive(Deserialize)]
@@ -114,40 +144,40 @@ async fn change(
     Query(q): Q,
     Path(id): Path<Uuid>,
     Json(change): Json<Change>,
-) -> Response {
-    let person = holder!(s, h, q);
-    if let Some(Err(e)) = change.name.as_deref().map(phone_name) {
-        return DeskError::Invalid(e.to_string()).into_response();
+) -> Result<Response, Response> {
+    let on = change.may_run == Some(true);
+    let person = s.switcher(on, &h, &q).await?;
+    let invalid = |why: String| DeskError::Invalid(why).into_response();
+    if let Some(Err(e)) = change.name.as_deref().map(shown_name) {
+        return Err(invalid(e.to_string()));
     }
     if change.name.is_none() && change.may_run.is_none() {
-        return DeskError::Invalid("Nothing to change: give a name or mayRun.".into())
-            .into_response();
+        return Err(invalid("Nothing to change: give a name or mayRun.".into()));
     }
-    match s
+    let phone = s
         .desk
         .store()
         .phone_change(&person, id, change.name.as_deref(), change.may_run)
         .await
-    {
-        Ok(Some(phone)) => {
-            settle(&s.desk).await;
-            Json(PhoneView::from(phone)).into_response()
-        }
-        Ok(None) => no_phone(),
-        Err(e) => DeskError::from(e).into_response(),
-    }
+        .map_err(failed)?
+        .ok_or_else(no_phone)?;
+    settle(&s.desk).await;
+    Ok(Json(PhoneView::from(phone)).into_response())
 }
 
-async fn remove(State(s): S, h: HeaderMap, Query(q): Q, Path(id): Path<Uuid>) -> Response {
-    let person = holder!(s, h, q);
-    match s.desk.store().phone_remove(&person, id).await {
-        Ok(true) => {
-            settle(&s.desk).await;
-            StatusCode::NO_CONTENT.into_response()
-        }
-        Ok(false) => no_phone(),
-        Err(e) => DeskError::from(e).into_response(),
+async fn remove(
+    State(s): S,
+    h: HeaderMap,
+    Query(q): Q,
+    Path(id): Path<Uuid>,
+) -> Result<StatusCode, Response> {
+    let person = s.holder(&h, &q).await?;
+    let store = s.desk.store();
+    if !store.phone_remove(&person, id).await.map_err(failed)? {
+        return Err(no_phone());
     }
+    settle(&s.desk).await;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize)]
@@ -156,15 +186,18 @@ struct MayRun {
     may_run: bool,
 }
 
-async fn may_run(State(s): S, h: HeaderMap, Query(q): Q, Json(on): Json<MayRun>) -> Response {
-    let person = holder!(s, h, q);
-    match s.desk.store().set_phones_may_run(&person, on.may_run).await {
-        Ok(()) => {
-            settle(&s.desk).await;
-            StatusCode::NO_CONTENT.into_response()
-        }
-        Err(e) => DeskError::from(e).into_response(),
-    }
+async fn may_run(
+    State(s): S,
+    h: HeaderMap,
+    Query(q): Q,
+    Json(on): Json<MayRun>,
+) -> Result<StatusCode, Response> {
+    let person = s.switcher(on.may_run, &h, &q).await?;
+    let store = s.desk.store();
+    let kept = store.set_phones_may_run(&person, on.may_run).await;
+    kept.map_err(failed)?;
+    settle(&s.desk).await;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 fn no_phone() -> Response {
@@ -189,9 +222,11 @@ mod tests {
     use workforce_postgres::test_support::with_test_pool;
 
     use super::*;
-    use crate::phone_store::Known;
+    use crate::phone_store::{Known, Standing};
     use crate::store::build_pool;
-    use crate::testing::{allow_all, desk_on, identified, not_holder, paired_phone};
+    use crate::testing::{
+        allow_all, at_desk, desk_on, identified, not_holder, not_looked_up, paired_phone,
+    };
 
     async fn call(app: &Router, method: &str, path: &str, body: Value) -> (u16, Value) {
         let request = Request::builder()
@@ -213,7 +248,7 @@ mod tests {
             let desk = desk_on(pool, dir.path()).await;
             let id = paired_phone(desk.store(), "person-1", true).await.id;
             let theirs = paired_phone(desk.store(), "person-2", true).await;
-            let app = phone_router(desk.clone(), identified("person-1"));
+            let app = phone_router(desk.clone(), at_desk("person-1"));
             let one = format!("/{id}");
 
             let (status, listed) = call(&app, "GET", "", Value::Null).await;
@@ -273,6 +308,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_desk_lets_a_phone_run_things_and_the_holder_stops_it_from_anywhere() {
+        with_test_pool(build_pool, |pool| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let desk = desk_on(pool, dir.path()).await;
+            let store = desk.store();
+            let id = paired_phone(store, "person-1", true).await.id;
+            let one = format!("/{id}");
+            let elsewhere = phone_router(desk.clone(), identified("person-1"));
+            let at_desk = phone_router(desk.clone(), at_desk("person-1"));
+            for (path, method) in [(one.as_str(), "PATCH"), ("/may-run", "PUT")] {
+                let run = async |app, on| {
+                    let (status, said) = call(app, method, path, json!({ "mayRun": on })).await;
+                    let may = store.phone_standing(id).await.unwrap();
+                    let may = matches!(may, Some(Standing::Paired { may_run: true, .. }));
+                    (status, said["code"].as_str() == Some("desk_only"), may)
+                };
+                let off = run(&elsewhere, false).await;
+                assert!(off.0 < 300 && !off.2, "{method}: {off:?}");
+                assert_eq!(run(&elsewhere, true).await, (403, true, false), "{method}");
+                let on = run(&at_desk, true).await;
+                assert!(on.0 < 300 && on.2, "{method}: {on:?}");
+            }
+            let both = json!({ "name": "Mine", "mayRun": true });
+            assert_eq!(call(&elsewhere, "PATCH", &one, both).await.0, 403);
+            assert_eq!(store.phones("person-1").await.unwrap()[0].name, "Pocket");
+            assert_eq!(
+                call(
+                    &at_desk,
+                    "PUT",
+                    "/may-run?token=t",
+                    json!({ "mayRun": true })
+                )
+                .await
+                .0,
+                400
+            );
+            let renamed = call(&elsewhere, "PATCH", &one, json!({ "name": "Mine" })).await;
+            assert_eq!(renamed.0, 200);
+            assert_eq!(call(&elsewhere, "DELETE", &one, Value::Null).await.0, 204);
+        })
+        .await;
+    }
+
+    #[tokio::test]
     async fn no_one_but_the_holder_reads_or_changes_phones() {
         with_test_pool(build_pool, |pool| async move {
             let dir = tempfile::tempdir().unwrap();
@@ -291,6 +370,12 @@ mod tests {
                     403,
                     "{method} {path}"
                 );
+            }
+            let unknown = phone_router(desk.clone(), not_looked_up());
+            for (on, code) in [(true, json!("unavailable")), (false, Value::Null)] {
+                let (status, said) = call(&unknown, "PATCH", &one, json!({ "mayRun": on })).await;
+                assert_eq!((status, &said["code"]), (503, &code));
+                assert_eq!(said["error"], CANT_TELL);
             }
             let nameless = phone_router(desk.clone(), allow_all());
             assert_eq!(call(&nameless, "GET", "", Value::Null).await.0, 403);

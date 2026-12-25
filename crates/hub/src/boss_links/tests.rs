@@ -4122,6 +4122,7 @@ mod uplink_tests {
                         via: Via::Desk,
                         files: &[],
                         unseen: None,
+                        spoken: false,
                     },
                 )
                 .await
@@ -4242,6 +4243,7 @@ mod uplink_tests {
             via: Via::Desk,
             files: &[],
             unseen: None,
+            spoken: false,
         };
         let session = c.id.to_string();
         let owner = sam.id.to_string();

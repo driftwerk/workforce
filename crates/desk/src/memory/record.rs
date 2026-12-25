@@ -160,7 +160,7 @@ impl Harvested {
 /// binary said as its size, and any NUL, which Postgres can't store, made a
 /// replacement character. What of it reads as instructions to a model goes
 /// in `flagged`, when it is scanned.
-fn cleaned(
+pub(crate) fn cleaned(
     r: &dyn Redactor,
     text: &str,
     count: &mut u32,

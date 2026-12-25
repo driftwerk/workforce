@@ -708,27 +708,28 @@ pub async fn dashboards(store: &dyn LibraryStore, owner: &str) -> Result<Vec<Das
     store.dashboards(owner).await.map_err(|e| unreadable(&e))
 }
 
-/// The owner's dashboards, starting them with the Overview when they never
-/// had any.
+/// The owner's dashboards, giving them the Overview when they never had it,
+/// else giving their Overview what the built-in widgets' edition adds once.
 pub async fn dashboards_from_overview(
     store: &dyn LibraryStore,
     owner: &str,
 ) -> Result<Vec<Dashboard>, Refusal> {
-    let theirs = dashboards(store, owner).await?;
-    if !theirs.is_empty() {
-        return Ok(theirs);
-    }
-    match store
-        .start_dashboards(owner, &builtin::overview(), Utc::now())
+    let now = Utc::now();
+    let changed = match store
+        .start_dashboards(owner, &builtin::overview(), now)
         .await
         .map_err(|e| unreadable(&e))?
     {
-        Some(started) => {
-            super::changed(&[owner.to_string()]).await;
-            Ok(vec![started])
-        }
-        None => dashboards(store, owner).await,
+        Some(given) => Some(given),
+        None => store
+            .renew_dashboards(owner, builtin::EDITION, builtin::renewal, now)
+            .await
+            .map_err(|e| unreadable(&e))?,
+    };
+    if changed.is_some() {
+        super::changed(&[owner.to_string()]).await;
     }
+    dashboards(store, owner).await
 }
 
 pub async fn dashboard(

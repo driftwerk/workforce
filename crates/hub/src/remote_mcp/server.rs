@@ -460,6 +460,7 @@ impl workforce_agent::runner::CapabilityGate for NoPrivilegedCalls {
 fn remote_spill_config(agent: SpillConfig) -> SpillConfig {
     SpillConfig {
         threshold_bytes: agent.threshold_bytes.max(RESULT_SPILL_BYTES),
+        max_inline_bytes: agent.max_inline_bytes.max(RESULT_SPILL_BYTES),
         ..agent
     }
 }

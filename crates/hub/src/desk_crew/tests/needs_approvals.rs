@@ -237,19 +237,19 @@ async fn a_card_of_asks_is_one_item_decided_only_by_its_decisions() {
         for act in [NeedsAct::Dismiss, NeedsAct::Delegate] {
             assert!(
                 matches!(
-                    crew.needs_act(item.id, act).await,
+                    crew.needs_act(item.id, act, None).await,
                     Err(ItemRefused::Cant(_))
                 ),
                 "only a decision settles it"
             );
         }
         assert!(matches!(
-            crew.needs_act(item.id, NeedsAct::Answer("Only the first".into()))
+            crew.needs_act(item.id, NeedsAct::Answer("Only the first".into()), None)
                 .await,
             Err(ItemRefused::Cant(_))
         ));
         let answered = crew
-            .needs_act(item.id, NeedsAct::Answer(APPROVE_ALL.into()))
+            .needs_act(item.id, NeedsAct::Answer(APPROVE_ALL.into()), None)
             .await
             .unwrap();
         assert_eq!(answered.state, NeedsState::Answered);
@@ -267,7 +267,7 @@ async fn a_card_of_asks_is_one_item_decided_only_by_its_decisions() {
             );
         }
         assert!(matches!(
-            crew.needs_act(item.id, NeedsAct::Undo).await,
+            crew.needs_act(item.id, NeedsAct::Undo, None).await,
             Err(ItemRefused::Cant(_))
         ));
 
@@ -342,14 +342,14 @@ async fn a_grant_ask_raised_in_a_conversation_lands_in_needs_you_with_its_answer
             .expect("in the list");
         assert_eq!((n.kind, n.state), (NeedsKind::Approval, NeedsState::Open));
         assert!(
-            crew.needs_act(item.id, NeedsAct::Answer(ALLOW_EVERYONE.into()))
+            crew.needs_act(item.id, NeedsAct::Answer(ALLOW_EVERYONE.into()), None)
                 .await
                 .is_err(),
             "an answer its item doesn't offer them decides nothing"
         );
         assert!(
             matches!(
-                crew.needs_act(item.id, NeedsAct::Answer(APPROVE_ALL.into())).await,
+                crew.needs_act(item.id, NeedsAct::Answer(APPROVE_ALL.into()), None).await,
                 Err(ItemRefused::Cant(why)) if why == GRANT_REFUSAL
             ),
             "a request card's answer doesn't answer a grant"
@@ -369,7 +369,7 @@ async fn a_grant_ask_raised_in_a_conversation_lands_in_needs_you_with_its_answer
         assert_eq!(on_the_phone(NO).await, Ok(()));
         assert!(store.get(&row.request_id).unwrap().unwrap().is_pending());
         let answered = crew
-            .needs_act(item.id, NeedsAct::Answer(NO.into()))
+            .needs_act(item.id, NeedsAct::Answer(NO.into()), None)
             .await
             .unwrap();
         assert_eq!(answered.state, NeedsState::Answered);
@@ -516,7 +516,7 @@ async fn a_plan_waiting_on_the_person_is_an_item_answered_with_the_plans_decisio
         );
         assert_eq!(item.options, [APPROVE_PLAN]);
         let answered = crew
-            .needs_act(item.id, NeedsAct::Answer(APPROVE_PLAN.into()))
+            .needs_act(item.id, NeedsAct::Answer(APPROVE_PLAN.into()), None)
             .await
             .unwrap();
         assert_eq!(
@@ -586,21 +586,9 @@ async fn a_plans_card_in_the_boss_dm_is_its_items_card() {
 
 /// A phone of `person`'s, connected, that may not run things.
 async fn connected(d: &Desk, person: &str) -> workforce_desk::phone::Phone {
-    use workforce_phone_link::{LinkKeys, Secret};
-    let store = d.store();
-    let secret = Secret::generate();
-    let offer = store.phone_offer_put(person, &secret).await.unwrap().id;
-    store.phone_offer_claim(offer).await.unwrap();
-    let new = workforce_desk::phone_store::NewPhone {
-        name: "Pocket".into(),
-        link_key: LinkKeys::generate().unwrap().public(),
-        approval_key: None,
-        pass: Secret::generate(),
-        may_run: false,
-    };
-    let phone = store.phone_pair(person, offer, &new).await.unwrap();
+    let phone = workforce_desk::phone_store::testing::paired(d.store(), person, false).await;
     let holds: workforce_desk::phone::HoldsHub = Arc::new(|_: &str| Ok(true));
-    workforce_desk::phone::Phone::connect(d.clone(), phone.unwrap().id, holds)
+    workforce_desk::phone::Phone::connect(d.clone(), phone.id, holds)
         .await
         .unwrap()
 }
@@ -651,13 +639,32 @@ async fn a_phone_approves_only_what_is_known_to_be_undoable() {
             }));
         assert_eq!(says(item, APPROVE_ALL).await, Ok(()));
 
-        // One that can't be taken back joins the card after it was checked:
-        // what is decided is checked again.
+        // One that can't be taken back joins the card after it was read:
+        // what is decided is what was read, and is checked again.
+        let revision = async || {
+            let listed = crew.needs_listed().await.unwrap();
+            listed.into_iter().find(|n| n.id == item).unwrap().revision
+        };
+        let read = revision().await;
         asked_for(store.as_ref(), &person, "r2", "ledger.entry_delete");
         carded(store.as_ref(), "books1", "r2", "desk", &person);
-        let approve = NeedsAct::Answer(APPROVE_ALL.into());
-        let decided =
-            workforce_desk::phone::speaking(Some(phone.id()), crew.needs_act(item, approve)).await;
+        let approves = async |seen: Option<&str>| {
+            let approve = NeedsAct::Answer(APPROVE_ALL.into());
+            let act = crew.needs_act(item, approve, seen);
+            workforce_desk::phone::speaking(Some(phone.id()), act).await
+        };
+        assert_eq!(approves(None).await, Err(ItemRefused::Reworded));
+        assert_eq!(approves(Some(&read)).await, Err(ItemRefused::Reworded));
+        let row = d.store().open_item(item).await.unwrap().unwrap();
+        let card = Decided::of(&row.dedupe_key).unwrap();
+        assert_eq!(
+            crew.decide_item(&card, APPROVE_ALL, Some(&read)).await,
+            Err(ItemRefused::Reworded),
+            "held to the very requests it decides"
+        );
+        let now = revision().await;
+        assert_ne!(now, read);
+        let decided = approves(Some(&now)).await;
         assert!(
             matches!(&decided, Err(ItemRefused::Cant(why)) if why == PhoneRefused::NeedsFaceId.said()),
             "{decided:?}"

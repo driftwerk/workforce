@@ -34,6 +34,8 @@ fn ready() -> Welcome {
     Welcome::Ready {
         protocol: 1,
         features: Vec::new(),
+        computer: None,
+        may_run: false,
         paired: None,
     }
 }
@@ -161,6 +163,8 @@ fn a_phone_pairs_and_both_screens_show_the_same_words() {
         .welcome(&Welcome::Ready {
             protocol: 1,
             features: Vec::new(),
+            computer: None,
+            may_run: false,
             paired: Some(Paired {
                 phone: id,
                 pass: pass.clone(),
@@ -250,6 +254,8 @@ fn a_paired_phone_comes_back() {
     let paired = Welcome::Ready {
         protocol: 1,
         features: Vec::new(),
+        computer: None,
+        may_run: false,
         paired: Some(Paired {
             phone: Uuid::new_v4(),
             pass: Secret::generate(),
@@ -435,4 +441,15 @@ fn one_bad_message_ends_it() {
     );
     assert_eq!(computer.send(stream, "late".into()), Err(LinkError::Over));
     assert_eq!(computer.outgoing(Instant::now()), Ok(None));
+}
+
+#[test]
+fn a_welcome_that_doesnt_say_a_phone_may_run_things_is_read_as_no() {
+    let Welcome::Ready {
+        computer, may_run, ..
+    } = serde_json::from_str(r#"{"kind":"ready","protocol":1}"#).unwrap()
+    else {
+        panic!("it is ready");
+    };
+    assert_eq!((computer, may_run), (None, false));
 }

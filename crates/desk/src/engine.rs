@@ -269,7 +269,8 @@ pub fn attaches(words: &str) -> bool {
     let mut chars = words.chars().peekable();
     while let Some(c) = chars.next() {
         let named = chars.peek().is_some_and(|next| !next.is_whitespace());
-        if c == '@' && named && !before.is_some_and(char::is_alphanumeric) {
+        let in_word = before.is_some_and(|b: char| b.is_alphanumeric() && !unseen(b));
+        if c == '@' && named && !in_word {
             return true;
         }
         before = Some(c);
@@ -934,6 +935,10 @@ mod tests {
             }
             assert!(acts_on(engine, "look at @src/a.ts"));
             assert!(acts_on(engine, "(@~/.zshrc)"));
+            for blank in ['\u{115f}', '\u{1160}', '\u{3164}', '\u{ffa0}'] {
+                let words = format!("look at {blank}@src/a.ts");
+                assert!(acts_on(engine, &words), "{engine:?} {words:?}");
+            }
         }
         let read = [
             "try the other one",

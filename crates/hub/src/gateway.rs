@@ -1881,6 +1881,9 @@ pub(crate) fn desk_features(of_a_person: bool) -> Vec<String> {
         // A boss's channels are threads of its DM, kept where they are.
         .chain(deliveries.then_some(crate::boss::channels::FEATURE))
         .chain(deliveries.then_some(crate::boss::channels::RESUME_FEATURE))
+        // A boss's quick replies reach the person while its turn runs, by
+        // voice as soon as words.
+        .chain(deliveries.then_some(crate::boss::quick::FEATURE))
         .chain(deliveries.then(|| workforce_common::channels::desk::DeskSignal::Channels.feature()))
         .chain(deliveries.then_some(DESK_DELIVERIES))
         .chain(deliveries.then(|| workforce_common::channels::desk::DeskSignal::Notices.feature()))
@@ -1890,6 +1893,8 @@ pub(crate) fn desk_features(of_a_person: bool) -> Vec<String> {
                 [
                     workforce_desk::needs_you::FEATURE,
                     workforce_desk::needs_you::SOURCES_FEATURE,
+                    workforce_desk::sight::transcript::FEATURE,
+                    workforce_common::channels::desk::DeskSignal::Appearance.feature(),
                 ]
                 .into_iter(),
             )
@@ -1922,6 +1927,10 @@ pub(crate) fn desk_features(of_a_person: bool) -> Vec<String> {
         .chain(
             (deliveries && talks_kept())
                 .then(|| workforce_common::channels::desk::DeskSignal::Talks.feature()),
+        )
+        .chain(
+            (deliveries && slack_drafts_kept())
+                .then(|| workforce_common::channels::desk::DeskSignal::Drafts.feature()),
         )
         .chain(signals)
         .chain(reads)
@@ -1960,6 +1969,18 @@ fn talks_kept() -> bool {
     #[cfg(feature = "postgres")]
     {
         crate::agent_talks::installed().is_some()
+    }
+    #[cfg(not(feature = "postgres"))]
+    {
+        false
+    }
+}
+
+/// Whether this hub keeps its people's Slack drafts.
+fn slack_drafts_kept() -> bool {
+    #[cfg(feature = "postgres")]
+    {
+        crate::slack_reading::installed().is_some()
     }
     #[cfg(not(feature = "postgres"))]
     {
@@ -3477,6 +3498,7 @@ async fn handle_ws(
                                     via: crate::boss::person::Via::desk(&d.turn.place),
                                     files: &files,
                                     unseen: None,
+                                    spoken: d.turn.spoken,
                                 };
                                 let given = crate::boss::person::given(
                                     &state,

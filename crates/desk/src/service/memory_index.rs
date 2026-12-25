@@ -704,25 +704,20 @@ impl Desk {
 /// A need of Desk Memory's own: said, with nothing to click but what the
 /// words say to do.
 fn desk_memory_need(id: &str, ask: &str, since: DateTime<Utc>) -> Need {
-    Need {
-        id: id.into(),
-        kind: NeedKind::Question,
-        who: Who {
+    Need::new(
+        id,
+        NeedKind::Question,
+        Who {
             kind: crate::crew::PartyKind::Desk,
             id: "memory".into(),
             name: "Desk Memory".into(),
             engine: None,
         },
-        ask: ask.into(),
-        why: None,
-        options: None,
-        chose: None,
+        ask,
         since,
-        place: Place::Elsewhere,
-        answer: Answer::Reply,
-        group: None,
-        boss: None,
-    }
+        Place::Elsewhere,
+        Answer::Reply,
+    )
 }
 
 #[cfg(test)]

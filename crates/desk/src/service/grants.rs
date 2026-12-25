@@ -373,6 +373,7 @@ impl Desk {
                 &party.name,
                 "The person approved its plan; Desk started its ticket for it.",
             )
+            .in_desks_words()
         };
         self.start_session(new, id, Some(&party), Some(by), true, deps)
             .await

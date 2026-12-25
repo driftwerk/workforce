@@ -523,7 +523,14 @@ impl Desk {
             review_of: None,
         };
         let view = match self
-            .start_session(new, Some(to), None, Some(by.clone()), true, false)
+            .start_session(
+                new,
+                Some(to),
+                None,
+                Some(by.clone().in_desks_words()),
+                true,
+                false,
+            )
             .await
         {
             Ok(view) => view,

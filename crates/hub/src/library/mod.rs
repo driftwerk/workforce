@@ -37,7 +37,7 @@ use uuid::Uuid;
 use workforce_common::channels::desk::DeskSignal;
 use workforce_common::settings::WorkforceConfig;
 
-pub use dashboard::{Clash, Dashboard, Plan};
+pub use dashboard::{Clash, Dashboard, Plan, Renew};
 pub use frame::Frame;
 pub use memory::MemoryLibrary;
 
@@ -350,14 +350,27 @@ pub trait LibraryStore: crate::identity_lifecycle::OwnedRows {
         plan: &Plan,
         at: DateTime<Utc>,
     ) -> Result<Result<Dashboard, Clash>>;
-    /// Keeps `plan` at `at` as the owner's first dashboard, unless they
-    /// ever had one: a new dashboard marks its owner started, so this keeps
-    /// at most one per person, on every replica, and never after they
-    /// removed theirs. The dashboard kept, if one was.
+    /// Gives the owner `plan` at `at` as their Overview, once, on every
+    /// replica: never again after they were given it, even once they removed
+    /// it, and a dashboard of theirs already called by its name, in any case,
+    /// is kept as it is and counts as given. The dashboard kept, if one was.
     async fn start_dashboards(
         &self,
         owner: &str,
         plan: &Plan,
+        at: DateTime<Utc>,
+    ) -> Result<Option<Dashboard>>;
+    /// Brings the owner up to edition `edition` of the built-in dashboards,
+    /// once, on every replica: when they were marked at an older one, what
+    /// `renew` makes of the Overview they were given from it is kept at the
+    /// revision it was read at, and they're marked at `edition` either way.
+    /// Nothing for someone never started, nor for an Overview of their own
+    /// making. The dashboard renewed, if one was.
+    async fn renew_dashboards(
+        &self,
+        owner: &str,
+        edition: i32,
+        renew: Renew,
         at: DateTime<Utc>,
     ) -> Result<Option<Dashboard>>;
     /// Removes the owner's dashboard `id`; whether it was there.

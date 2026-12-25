@@ -1,0 +1,18 @@
+{
+  "input": {
+    "parts": [
+      {
+        "feed": "6f1c2a9e-3b4d-4e5f-8a7b-1c2d3e4f5a6b",
+        "view": {
+          "kind": "timeline",
+          "from": "from",
+          "to": "to"
+        }
+      }
+    ]
+  },
+  "result": {
+    "ok": false,
+    "error": "part 1: a timeline view needs \"lane\", the key of a column"
+  }
+}

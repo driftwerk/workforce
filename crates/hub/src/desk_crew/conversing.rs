@@ -1391,6 +1391,7 @@ impl CrewHub {
             dedupe,
             text,
             at: chrono::Utc::now(),
+            digest: None,
         };
         match bosses.store.record(&notice).await {
             Ok(recorded) => {

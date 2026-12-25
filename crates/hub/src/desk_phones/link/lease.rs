@@ -40,7 +40,7 @@ impl<'a> Lease<'a> {
             Ok(Ok(taken)) => taken.then_some(lease),
             // It may have been taken all the same.
             Ok(Err(_)) | Err(_) => {
-                lease.give_up(Duration::ZERO).await;
+                lease.give_up(Duration::ZERO, None).await;
                 None
             }
         }
@@ -55,9 +55,7 @@ impl<'a> Lease<'a> {
             sleep_until(next).await;
             let asked = Instant::now();
             let left = (since + lasts).saturating_duration_since(asked);
-            let renewed = self
-                .store
-                .phone_link_take(self.copy, self.timing.lease, false);
+            let renewed = self.store.phone_link_renew(self.copy, self.timing.lease);
             match timeout(left, renewed).await {
                 Ok(Ok(true)) => {
                     since = asked;
@@ -72,11 +70,12 @@ impl<'a> Lease<'a> {
         }
     }
 
-    /// Lets any copy have it, once `wait` is over.
-    pub(super) async fn give_up(self, wait: Duration) {
+    /// Lets any copy have it once `wait` is over, and says what was `wrong`
+    /// for the person.
+    pub(super) async fn give_up(self, wait: Duration, wrong: Option<&str>) {
         let given = timeout(
             self.timing.lease_margin,
-            self.store.phone_link_give_up(self.copy, wait),
+            self.store.phone_link_give_up(self.copy, wait, wrong),
         )
         .await;
         if !matches!(given, Ok(Ok(()))) {

@@ -8,8 +8,8 @@
 //! keeps what it said between its calls as its notes, for the turn given
 //! its notices again to see.
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use chrono::{DateTime, Utc};
 use parking_lot::Mutex;
@@ -21,9 +21,10 @@ use workforce_common::channels::desk::{DeskMark, Weight};
 use workforce_common::session::{estimate_tokens, MessageRole, Session, SessionMessage};
 
 use super::liveness::Liveness;
-use super::store::{BossStore, Conversation, Notice, NoticeKind};
+use super::store::{BossStore, Conversation, NewNotice, Notice, NoticeKind};
 use super::work::asks;
 use crate::desk_crew::conversing::{route, Call};
+use crate::hub_core::live_turns::Heard as LiveHeard;
 use crate::live_turns::{Beat, Handover};
 use crate::serve::TurnSteps;
 
@@ -57,6 +58,25 @@ pub(crate) struct BossTurn {
     stalled: AtomicBool,
     /// The tools it finished and those it still runs.
     steps: Mutex<TurnSteps>,
+    /// When the person was first sent words of it: told, or a quick reply.
+    first_words: Mutex<Option<DateTime<Utc>>>,
+    /// When it last told the person something ([`TELLS`]).
+    told: Mutex<Option<DateTime<Utc>>>,
+    /// When the person was last sent a quick reply in its DM.
+    quick: Mutex<Option<DateTime<Utc>>>,
+    /// When its run was set up and handed to its engine.
+    set_up: OnceLock<DateTime<Utc>>,
+    /// When its engine first called its model.
+    first_call: OnceLock<DateTime<Utc>>,
+    /// How long, in bytes, the situation board its input carries is.
+    board: Mutex<Option<usize>>,
+    /// The round it is in, from its progress.
+    round: AtomicU32,
+    /// The most rounds it runs, once its run is set up.
+    most_rounds: OnceLock<u32>,
+    /// How many turns in a row ran out of rounds before it, when all it was
+    /// given is to go on from them.
+    out_of_rounds: AtomicU32,
 }
 
 /// The person's words a turn was given, by their notice's key, and the
@@ -66,7 +86,19 @@ struct Heard {
     dedupe: String,
     text: String,
     follow_up: Option<String>,
+    spoken: bool,
+    /// When they said it.
+    at: DateTime<Utc>,
+    /// When the turn took them in: at its start, or once a follow-up no
+    /// longer waits untaken.
+    taken: Option<DateTime<Utc>>,
+    /// Whether an earlier turn was given them too.
+    again: bool,
 }
+
+/// The boss's tools whose success reaches the person: only its words told
+/// them, and a reaction that is the whole answer.
+const TELLS: [&str; 2] = ["crew.tell_person", "crew.react"];
 
 /// How many of a boss turn's progress events wait to be heard.
 const HEARD_BUFFER: usize = 64;
@@ -160,6 +192,15 @@ impl BossTurn {
             liveness: Mutex::new(Liveness::new(Utc::now())),
             stalled: AtomicBool::default(),
             steps: Mutex::default(),
+            first_words: Mutex::default(),
+            told: Mutex::default(),
+            quick: Mutex::default(),
+            set_up: OnceLock::new(),
+            first_call: OnceLock::new(),
+            board: Mutex::default(),
+            round: AtomicU32::default(),
+            most_rounds: OnceLock::new(),
+            out_of_rounds: AtomicU32::default(),
         }
     }
 
@@ -173,12 +214,80 @@ impl BossTurn {
             heard_at: Mutex::new(unanswered.heard_at()),
             phones: Mutex::new(unanswered.phones()),
             given_important: AtomicBool::new(unanswered.given_important.load(Ordering::Relaxed)),
+            out_of_rounds: AtomicU32::new(unanswered.out_of_rounds.load(Ordering::Relaxed)),
             ..Self::bare(id)
         })
     }
 
     pub(crate) fn id(&self) -> &str {
         &self.id
+    }
+
+    /// Notes that the person was sent a quick reply in its DM at `at`.
+    pub(crate) fn replied_quickly(&self, at: DateTime<Utc>) {
+        self.first_words.lock().get_or_insert(at);
+        *self.quick.lock() = Some(at);
+    }
+
+    /// Notes that it told the person something at `at`.
+    fn told(&self, at: DateTime<Utc>) {
+        self.first_words.lock().get_or_insert(at);
+        *self.told.lock() = Some(at);
+    }
+
+    /// Whether an earlier turn was given any of the person's words it was.
+    pub(crate) fn heard_again(&self) -> bool {
+        self.heard.lock().iter().any(|h| h.again)
+    }
+
+    /// When the person was first sent words of it.
+    pub(crate) fn first_words(&self) -> Option<DateTime<Utc>> {
+        *self.first_words.lock()
+    }
+
+    /// Notes that its run was set up at `at`.
+    pub(crate) fn ran_from(&self, at: DateTime<Utc>) {
+        let _ = self.set_up.set(at);
+    }
+
+    /// When its run was set up, and when its engine first called its model.
+    pub(crate) fn under_way(&self) -> (Option<DateTime<Utc>>, Option<DateTime<Utc>>) {
+        (self.set_up.get().copied(), self.first_call.get().copied())
+    }
+
+    /// Notes that its input carries a situation board of `len` bytes.
+    pub(crate) fn carries_board(&self, len: usize) {
+        *self.board.lock() = Some(len);
+    }
+
+    /// Notes that it runs `most` rounds at most.
+    pub(crate) fn capped(&self, most: u32) {
+        let _ = self.most_rounds.set(most);
+    }
+
+    /// Whether half its rounds are spent: what it was given already may need
+    /// the rest.
+    pub(crate) fn winds_down(&self) -> bool {
+        self.most_rounds
+            .get()
+            .is_some_and(|most| self.round.load(Ordering::Relaxed) >= most.div_ceil(2))
+    }
+
+    /// What `conversation` is owed now that the turn ran out of rounds, for
+    /// its next turn to go on with what this one left; none once
+    /// [`OUT_OF_ROUNDS_MOST`] in a row did.
+    pub(crate) fn goes_on(&self, conversation: Uuid) -> Option<NewNotice> {
+        let time = self.out_of_rounds.load(Ordering::Relaxed) + 1;
+        (time <= OUT_OF_ROUNDS_MOST).then(|| NewNotice {
+            conversation,
+            kind: NoticeKind::CarryOn,
+            source: "hub".into(),
+            about: None,
+            dedupe: format!("{OUT_OF_ROUNDS}{time}:{}", self.id),
+            text: GO_ON.into(),
+            at: Utc::now(),
+            digest: None,
+        })
     }
 
     /// The thread of the person's DM it answers them in, if any.
@@ -291,11 +400,88 @@ impl BossTurn {
         (!words.is_empty()).then(|| words.join("\n\n"))
     }
 
+    /// Whether the person said aloud any of their words given to the turn
+    /// in the follow-up known as `follow_up`, or at its start when that is
+    /// `None`.
+    pub(crate) fn spoken_in(&self, follow_up: Option<&str>) -> bool {
+        self.heard
+            .lock()
+            .iter()
+            .any(|h| h.follow_up.as_deref() == follow_up && h.spoken)
+    }
+
+    /// The person's words, `person`'s, it took in and has told them nothing
+    /// since, as a quick reply hears them at `now`: those of its start, and
+    /// of each follow-up by its id, together, as of when the first of them
+    /// was said. A follow-up's are taken once `untaken` no longer holds
+    /// them; words an earlier turn was given wait only while no quick reply
+    /// came after them.
+    pub(crate) fn waiting_words(
+        &self,
+        person: &str,
+        untaken: &[LiveHeard],
+        now: DateTime<Utc>,
+    ) -> Vec<LiveHeard> {
+        let (told, quick) = (*self.told.lock(), *self.quick.lock());
+        let mut heard = self.heard.lock();
+        heard
+            .iter_mut()
+            .filter(|h| h.taken.is_none() && !untaken.iter().any(|u| u.external_id == h.follow_up))
+            .for_each(|h| h.taken = Some(now));
+        let waiting: Vec<&Heard> = heard
+            .iter()
+            .filter(|h| {
+                h.taken
+                    .is_some_and(|taken| told.is_none_or(|told| told < taken))
+            })
+            .filter(|h| !h.again || quick.is_none_or(|quick| quick < h.at))
+            .collect();
+        let carried = waiting.iter().fold(Vec::new(), |mut carried, h| {
+            if !carried.contains(&h.follow_up.as_deref()) {
+                carried.push(h.follow_up.as_deref());
+            }
+            carried
+        });
+        carried
+            .into_iter()
+            .filter_map(|follow_up| {
+                let of: Vec<&&Heard> = waiting
+                    .iter()
+                    .filter(|h| h.follow_up.as_deref() == follow_up)
+                    .collect();
+                Some(LiveHeard {
+                    text: of
+                        .iter()
+                        .map(|h| h.text.trim())
+                        .collect::<Vec<_>>()
+                        .join("\n\n"),
+                    user: person.to_string(),
+                    external_id: follow_up.map(str::to_string),
+                    at: of.iter().map(|h| h.at).min()?,
+                })
+            })
+            .collect()
+    }
+
+    /// Whether it was given the person's words in the follow-up known as
+    /// `follow_up`, or at its start when that is `None`.
+    fn given_words(&self, follow_up: Option<&str>) -> bool {
+        self.heard
+            .lock()
+            .iter()
+            .any(|h| h.follow_up.as_deref() == follow_up)
+    }
+
     /// Notes the person's words in `given`, given to it in the follow-up
     /// `follow_up` names or at its start, where it answers them, and
     /// whether it carries a notice that matters.
     fn given(&self, follow_up: Option<&str>, given: &[Notice]) {
         self.spoken_from(given);
+        let times = given
+            .iter()
+            .try_fold(0, |most, n| Some(out_of_rounds(&n.notice)?.max(most)));
+        self.out_of_rounds
+            .store(times.unwrap_or_default(), Ordering::Relaxed);
         let person: Vec<&Notice> = given
             .iter()
             .filter(|n| n.notice.kind == NoticeKind::Person)
@@ -304,6 +490,10 @@ impl BossTurn {
             dedupe: n.notice.dedupe.clone(),
             text: n.notice.text.clone(),
             follow_up: follow_up.map(str::to_string),
+            spoken: n.notice.source == super::person::SPOKEN,
+            at: n.notice.at,
+            taken: follow_up.is_none().then(Utc::now),
+            again: n.gives > 0,
         }));
         if let Some(last) = person.last() {
             *self.thread.lock() = super::person::thread_of(&last.notice.dedupe);
@@ -321,12 +511,19 @@ impl BossTurn {
     /// progress: a run of words is said between its calls once a call, or a
     /// further round taking its place, follows it, or the turn takes in a
     /// follow-up. Words the turn takes back are none.
-    fn hear(&self, event: &ProgressEvent) {
+    pub(super) fn hear(&self, event: &ProgressEvent) {
         self.liveness.lock().hear(event, Utc::now());
         match event {
+            ProgressEvent::LlmCall { round } => {
+                let _ = self.first_call.set(Utc::now());
+                self.round.store(*round, Ordering::Relaxed);
+            }
             ProgressEvent::ToolStart { name, .. } => self.steps.lock().started(name),
             ProgressEvent::ToolEnd { name, success, .. } => {
-                self.steps.lock().finished(name, *success)
+                self.steps.lock().finished(name, *success);
+                if *success && TELLS.contains(&name.as_str()) {
+                    self.told(Utc::now());
+                }
             }
             _ => {}
         }
@@ -470,10 +667,45 @@ pub(crate) fn unanswered(c: &Conversation, owed: &[String]) -> String {
     )
 }
 
+/// How many turns in a row may run out of rounds and still be gone on from.
+pub(crate) const OUT_OF_ROUNDS_MOST: u32 = 3;
+/// What leads the key of a notice that a turn ran out of rounds, before how
+/// many in a row have.
+const OUT_OF_ROUNDS: &str = "out_of_rounds:";
+/// What the turn after one that ran out of rounds is told.
+pub(crate) const GO_ON: &str =
+    "An earlier turn of yours used up its rounds or its time, so what it \
+     called at the very end may not have run. Check what was done before you repeat any of it, \
+     then do what is left of what that turn was given; when nothing is, there is nothing to do.";
+
+/// How many turns in a row had run out of rounds when `notice` was kept, if
+/// it says one did.
+fn out_of_rounds(notice: &NewNotice) -> Option<u32> {
+    let (times, _) = notice.dedupe.strip_prefix(OUT_OF_ROUNDS)?.split_once(':')?;
+    times.parse().ok()
+}
+
 /// What the person is told when a turn left their words unanswered and the
 /// one given to answer them didn't either.
 pub(crate) const UNFINISHED: &str = "I didn't finish answering you: I worked on it but stopped \
      before telling you what I found. It's still on my work list, so I'll come back to it.";
+
+/// Marks `session`'s row `id`, which carries the input of the boss turn in
+/// scope at its start (`follow_up` is `None`) or the follow-up known as
+/// `follow_up`: as holding the person's words when it was given them there,
+/// which no cut to fit a prompt ever shortens; and at its start, as
+/// carrying its situation board, which a later one supersedes.
+pub(crate) fn mark_round(session: &mut Session, id: &str, follow_up: Option<&str>) {
+    let Some(turn) = super::hands::boss_turn() else {
+        return;
+    };
+    if turn.given_words(follow_up) {
+        session.hold_person_words(id);
+    }
+    if let Some(len) = follow_up.is_none().then(|| *turn.board.lock()).flatten() {
+        session.hold_board(id, len);
+    }
+}
 
 /// Weighs the closing words of the turn in scope that `result` left, just
 /// saved last in `session`, as the working note they are ([`note_weight`]).
@@ -516,13 +748,15 @@ fn acts(tool: &str, input: &serde_json::Value) -> bool {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::slice::from_ref;
+
     use super::*;
     use workforce_agent::runner::InjectedUserMessage;
 
     use uuid::Uuid;
 
     use crate::boss::store::MemoryBossStore;
-    use crate::boss::store::{ItemState, NewNotice, NoticeState, WorkItem};
+    use crate::boss::store::{ItemState, NoticeState, WorkItem};
     use crate::boss::BossKey;
 
     fn notice(kind: NoticeKind) -> Notice {
@@ -536,6 +770,7 @@ pub(crate) mod tests {
                 dedupe: "a".into(),
                 text: "can you summarise the board?".into(),
                 at: chrono::Utc::now(),
+                digest: None,
             },
             recorded_at: chrono::Utc::now(),
             state: NoticeState::Pending,
@@ -549,6 +784,41 @@ pub(crate) mod tests {
             ended_well: None,
             phone: None,
         }
+    }
+
+    #[test]
+    fn a_turn_given_new_work_beside_what_it_goes_on_with_counts_afresh() {
+        let went = |given: &[Notice]| {
+            BossTurn::new("t".into(), given)
+                .goes_on(Uuid::nil())
+                .map(|owed| Notice {
+                    notice: owed,
+                    ..notice(NoticeKind::CarryOn)
+                })
+        };
+        let new = notice(NoticeKind::WatchEnd);
+        let first = went(from_ref(&new)).unwrap();
+        let second = went(from_ref(&first)).unwrap();
+        let third = went(from_ref(&second)).unwrap();
+        assert_eq!(out_of_rounds(&third.notice), Some(OUT_OF_ROUNDS_MOST));
+        assert!(went(from_ref(&third)).is_none());
+        let afresh = went(&[third, new]).unwrap();
+        assert_eq!(out_of_rounds(&afresh.notice), Some(1));
+    }
+
+    #[test]
+    fn a_turn_answering_for_another_leaves_its_own_notice_to_go_on() {
+        let new = notice(NoticeKind::WatchEnd);
+        let unanswered = BossTurn::new("t:1".into(), from_ref(&new));
+        let answering = BossTurn::answering_for("t:2".into(), &unanswered, Vec::new());
+        let left = unanswered.goes_on(Uuid::nil()).unwrap();
+        let goes_on = Notice {
+            notice: left.clone(),
+            ..notice(NoticeKind::CarryOn)
+        };
+        answering.followed_up("boss:t:2:1", &[goes_on, new]);
+        let own = answering.goes_on(Uuid::nil()).unwrap();
+        assert_ne!(own.dedupe, left.dedupe);
     }
 
     /// The person's words, in the place their notice's key `dedupe` names.
@@ -754,6 +1024,108 @@ pub(crate) mod tests {
         assert!(said.contains("crew.tell_person"), "{said}");
     }
 
+    /// The person's words a turn took in wait for a quick reply until it
+    /// tells them something: those it opened on and each follow-up's once
+    /// taken, apart, as of when they were said. Its working notes and a
+    /// failed tell answer nothing; words an earlier turn was given wait only
+    /// while no quick reply came after them.
+    #[test]
+    fn the_person_s_words_wait_on_a_turn_until_it_tells_them_something() {
+        let t0 = Utc::now() - chrono::TimeDelta::seconds(10);
+        let at = |dedupe: &str, secs: i64, text: &str| {
+            let mut n = said_in(dedupe);
+            n.notice.at = t0 + chrono::TimeDelta::seconds(secs);
+            n.notice.text = text.into();
+            n
+        };
+        let tool = |name: &str, success: bool| ProgressEvent::ToolEnd {
+            name: name.into(),
+            success,
+            duration_ms: 1,
+            round: 1,
+        };
+        let turn = BossTurn::new(
+            "c:1".into(),
+            &[
+                at("dm:m1", 0, "what's the status?"),
+                at("dm:m2", 1, "and the PRs?"),
+            ],
+        );
+        let waiting = turn.waiting_words("kingsley", &[], Utc::now());
+        assert_eq!(waiting.len(), 1, "its opening together");
+        assert_eq!(waiting[0].text, "what's the status?\n\nand the PRs?");
+        assert_eq!(
+            (
+                waiting[0].external_id.as_deref(),
+                waiting[0].at,
+                waiting[0].user.as_str()
+            ),
+            (None, t0, "kingsley")
+        );
+        assert!(!turn.spoken_in(None));
+
+        turn.hear(&ProgressEvent::StreamDelta {
+            text: "Let me look.".into(),
+        });
+        turn.hear(&tool("crew.tell_person", false));
+        assert_eq!(
+            turn.waiting_words("kingsley", &[], Utc::now()).len(),
+            1,
+            "a working note and a tell that failed answer nothing"
+        );
+        turn.hear(&tool("crew.tell_person", true));
+        assert!(
+            turn.waiting_words("kingsley", &[], Utc::now()).is_empty(),
+            "told"
+        );
+        assert!(turn.first_words().is_some());
+
+        let mut spoken = at("dm:m3", 3, "is the deploy done?");
+        spoken.notice.source = super::super::person::SPOKEN.into();
+        turn.followed_up("c:1:1", &[notice(NoticeKind::TurnEnd), spoken]);
+        let untaken = LiveHeard {
+            text: "is the deploy done?".into(),
+            user: "kingsley".into(),
+            external_id: Some("c:1:1".into()),
+            at: t0,
+        };
+        assert!(
+            turn.waiting_words("kingsley", &[untaken], Utc::now())
+                .is_empty(),
+            "untaken, it waits as untaken"
+        );
+        let waiting = turn.waiting_words("kingsley", &[], Utc::now());
+        assert_eq!(
+            waiting
+                .iter()
+                .map(|h| (h.external_id.as_deref(), h.text.as_str()))
+                .collect::<Vec<_>>(),
+            [(Some("c:1:1"), "is the deploy done?")],
+            "taken after the turn last told them, it waits"
+        );
+        assert!(turn.spoken_in(Some("c:1:1")));
+        turn.hear(&tool("crew.react", true));
+        assert!(turn.waiting_words("kingsley", &[], Utc::now()).is_empty());
+
+        let mut again = at("dm:m4", 4, "and now?");
+        again.gives = 1;
+        let given_again = BossTurn::new("c:2".into(), &[again]);
+        assert!(given_again.heard_again());
+        given_again.replied_quickly(t0 + chrono::TimeDelta::seconds(3));
+        assert_eq!(
+            given_again.waiting_words("kingsley", &[], Utc::now()).len(),
+            1,
+            "a quick reply before them answers nothing"
+        );
+        given_again.replied_quickly(t0 + chrono::TimeDelta::seconds(5));
+        assert!(
+            given_again
+                .waiting_words("kingsley", &[], Utc::now())
+                .is_empty(),
+            "an earlier turn's quick reply answered them"
+        );
+    }
+
     /// What a cut turn said between its calls, and what it was saying, are
     /// kept as its notes; what it took back is not.
     #[test]
@@ -888,6 +1260,56 @@ pub(crate) mod tests {
         let (onward, _shown) = mpsc::channel(1);
         let (_, outside) = Hearing::tap(onward);
         outside.caught_up().await;
+    }
+
+    /// The rows that carry the person's words, at a round's start or in a
+    /// follow-up, are held from every cut; a round of notices alone, or a
+    /// row outside a boss turn, is not.
+    #[tokio::test]
+    async fn the_rows_a_round_gave_the_persons_words_in_are_held_from_every_cut() {
+        let held = |turn: Option<Arc<BossTurn>>, follow_up: Option<&'static str>| {
+            crate::boss::hands::within_boss_turn(turn, async move {
+                let mut session = Session::new("desk", "kingsley", "desk");
+                let row = session.add_user_message("the round", follow_up);
+                mark_round(&mut session, &row, follow_up);
+                session.person_words().contains(&row)
+            })
+        };
+        let spoken = || Some(BossTurn::new("c:1".into(), &[notice(NoticeKind::Person)]));
+        assert!(held(spoken(), None).await);
+        assert!(
+            !held(spoken(), Some("f:1")).await,
+            "not given in that follow-up"
+        );
+        assert!(
+            !held(
+                Some(BossTurn::new("c:2".into(), &[notice(NoticeKind::TurnEnd)])),
+                None
+            )
+            .await
+        );
+        assert!(!held(None, None).await, "no boss turn in scope");
+
+        let turn = BossTurn::new("c:3".into(), &[notice(NoticeKind::TurnEnd)]);
+        turn.followed_up("f:1", &[notice(NoticeKind::Person)]);
+        assert!(held(Some(Arc::clone(&turn)), Some("f:1")).await);
+        assert!(
+            !held(Some(turn), None).await,
+            "its start carried notices alone"
+        );
+
+        let boarded = |follow_up: Option<&'static str>| {
+            let turn = BossTurn::new("c:4".into(), &[notice(NoticeKind::TurnEnd)]);
+            turn.carries_board(42);
+            crate::boss::hands::within_boss_turn(Some(turn), async move {
+                let mut session = Session::new("desk", "kingsley", "desk");
+                let row = session.add_user_message("the round", follow_up);
+                mark_round(&mut session, &row, follow_up);
+                session.boards().get(&row).copied()
+            })
+        };
+        assert_eq!(boarded(None).await, Some(42), "its start carries the board");
+        assert_eq!(boarded(Some("f:1")).await, None, "a follow-up carries none");
     }
 
     /// Closing words are a working note always, whatever they say: weighed,
