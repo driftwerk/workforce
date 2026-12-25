@@ -1118,7 +1118,7 @@ impl SessionMessage {
         };
         std::iter::once(read)
             .chain(boarded.as_ref())
-            .filter(|from| rest_kept(*from))
+            .filter(|from| rest_kept(from))
             .any(|from| {
                 self.content == from.content
                     || (clipped(&self.content, &from.content)
