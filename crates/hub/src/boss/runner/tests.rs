@@ -1988,7 +1988,7 @@ fn a_turn_s_notices_are_counted_by_kind_and_a_channel_s_by_event() {
         needs(),
         notice(NoticeKind::Channel, "channel:brief".into()),
     ];
-    assert_eq!(kinds(&batch), "channel.needs=2,channel=1,person=1");
+    assert_eq!(kinds(&batch), "channel=1,channel.needs=2,person=1");
     assert_eq!(kinds(&[]), "");
 }
 
