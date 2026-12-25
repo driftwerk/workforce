@@ -656,6 +656,25 @@ mod tests {
     }
 
     #[test]
+    fn a_draft_holds_while_its_words_do_however_the_turn_holds_them() {
+        let t0 = Utc::now();
+        let id = |text: &str, external: &str| Heard {
+            external_id: Some(external.into()),
+            ..heard(text, t0)
+        };
+        assert!(alike(
+            &[id("is it out?", "m1")],
+            &[id("[Kingsley] is it out?", "m1")]
+        ));
+        assert!(!alike(&[id("is it out?", "m1")], &[id("is it out?", "m2")]));
+        assert!(!alike(
+            &[id("is it out?", "m1")],
+            &[id("is it out?", "m1"), id("and the docs?", "m2")]
+        ));
+        assert!(alike(&[], &[]));
+    }
+
+    #[test]
     fn a_quick_reply_is_begun_its_writing_time_before_it_is_owed() {
         let t0 = Utc::now();
         let at = |ms: i64| t0 + chrono::TimeDelta::milliseconds(ms);
