@@ -17,7 +17,7 @@ use workforce_agent::runner::{with_served_log, InjectedMessage};
 use workforce_agent::security::monitor::carries_fence;
 use workforce_common::channels::desk::{DeliveryKind, DeskTarget};
 use workforce_common::cost::{CostEntry, TokenCounts};
-use workforce_common::session::{MessageRole, SessionMessage};
+use workforce_common::session::{MessageRole, Session, SessionMessage};
 use workforce_common::subscription::Origin;
 
 use crate::desk_surface::{Delivery, Stamp};
@@ -190,6 +190,8 @@ enum Replied {
     Sent,
     /// What it reads couldn't be read.
     NoContext,
+    /// Its person has no route for the light model.
+    NoRoute,
     /// The light model gave no answer.
     NoAnswer,
     /// The turn answered the words, or took them in, meanwhile.
@@ -202,6 +204,7 @@ impl Replied {
         match self {
             Self::Sent => "sent",
             Self::NoContext => "skipped: no context",
+            Self::NoRoute => "skipped: no route",
             Self::NoAnswer => "skipped: no answer",
             Self::Overtaken => "skipped: the turn answered first",
             Self::Undeliverable => "skipped: undeliverable",
@@ -218,8 +221,9 @@ async fn reply(to: &QuickTo, session_id: &str, untaken: &Untaken, words: &[Heard
         return Replied::NoContext;
     };
     let outside = carries_fence(&asked);
-    let Some(text) = answer(service, &to.person, asked).await else {
-        return Replied::NoAnswer;
+    let text = match answer(service, &to.person, asked).await {
+        Ok(text) => text,
+        Err(skipped) => return skipped,
     };
     let waiting = to.waiting(untaken);
     if !words
@@ -317,9 +321,9 @@ pub(crate) fn waiting(words: &[Heard]) -> String {
 }
 
 /// `service`'s quick reply to `person`, `asked` what it reads of their
-/// words, on its light model and their plan: none without a route or an
-/// answer.
-async fn answer(service: &AgentService, person: &str, asked: String) -> Option<String> {
+/// words, on its light model and their plan: why none, without a route or
+/// an answer.
+async fn answer(service: &AgentService, person: &str, asked: String) -> Result<String, Replied> {
     let model = crate::turn_loop::cheap_model(service);
     let messages = [LlmMessage::user(asked)];
     let call = with_served_log(with_reasoning_suppressed(service.llm.create_message(
@@ -334,10 +338,16 @@ async fn answer(service: &AgentService, person: &str, asked: String) -> Option<S
     crate::desk_calls::counted(service, &principal, async {
         let (response, served) = service
             .in_background(&principal, Route::Model(Some(&model)), call)
-            .await?;
-        let response = response
-            .inspect_err(|e| tracing::info!(agent = %service.agent_id, error = %format!("{e:#}"), "a quick reply failed"))
-            .ok()?;
+            .await
+            .ok_or(Replied::NoRoute)?;
+        let response = response.map_err(|e| {
+            tracing::warn!(
+                agent = %service.agent_id,
+                error = %workforce_common::redact::redact_secrets(&format!("{e:#}")),
+                "a quick reply failed"
+            );
+            Replied::NoAnswer
+        })?;
         service.cost_tracker.record(CostEntry {
             task_type: Some("quick_reply"),
             identity_id: principal.billing(),
@@ -354,8 +364,18 @@ async fn answer(service: &AgentService, person: &str, asked: String) -> Option<S
             .all_text()
             .map(|text| text.trim().to_string())
             .filter(|text| !text.is_empty())
+            .ok_or(Replied::NoAnswer)
     })
     .await
+}
+
+/// When the person was last sent a quick reply in `session`.
+pub(crate) fn last_replied(session: &Session) -> Option<DateTime<Utc>> {
+    session
+        .messages
+        .iter()
+        .rfind(|m| m.desk.as_ref().and_then(|d| d.delivery) == Some(DeliveryKind::QuickReply))
+        .map(|m| m.timestamp)
 }
 
 #[cfg(test)]

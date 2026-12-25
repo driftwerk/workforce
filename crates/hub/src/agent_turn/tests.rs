@@ -2523,6 +2523,47 @@ fn held(answer: &str) -> bool {
         .unwrap_or_else(|| panic!("an MCP answer: {answer}"))
 }
 
+/// A boss's turn on Claude Code has answered the person's words only once
+/// its tell reaches them over the CLI's MCP: what it streams between its
+/// calls is a working note, and a quick reply still owes them an answer.
+#[tokio::test]
+async fn a_boss_turn_on_claude_code_answers_the_person_by_its_tell_not_by_what_it_streams() {
+    let hub = Arc::new(hub(claude_first).await);
+    hub.claude_login(ALICE);
+    let tell = Canned::new("crew.tell_person", json!({ "told": true }), false);
+    hub.service
+        .tools
+        .register(Arc::clone(&tell) as Arc<dyn workforce_agent::tools::Tool>);
+    let turn = crate::boss::closing::BossTurn::new(
+        "c:1".into(),
+        &[crate::boss::closing::tests::said_in("dm:m1")],
+    );
+    let round = |message: &'static str| {
+        let hub = Arc::clone(&hub);
+        crate::boss::hands::within_boss_turn(Some(Arc::clone(&turn)), async move {
+            hub.stream(ALICE, message, None, None).await.1.unwrap();
+        })
+    };
+    let waiting = || turn.waiting_words(ALICE, &[], chrono::Utc::now()).len();
+
+    hub.claude.script(None, &print(&answer("Looking into it.")));
+    round("What's the status?").await;
+    assert_eq!(waiting(), 1, "what it streamed answers nothing");
+    assert!(turn.first_words().is_none());
+
+    hub.claude.script(
+        None,
+        &calling(
+            &[("crew_tell_person", json!({ "text": "Both PRs are green." }))],
+            "Told them.",
+        ),
+    );
+    round("Tell them.").await;
+    assert_eq!(tell.runs(), 1, "{}", hub.claude.file("2.mcp1"));
+    assert_eq!(waiting(), 0, "its tell over MCP answered them");
+    assert!(turn.first_words().is_some());
+}
+
 /// A person's own turn on a CLI engine is guarded as a runner's turn is:
 /// once a call returns outside content, a post somewhere it wasn't asked
 /// to is held.
