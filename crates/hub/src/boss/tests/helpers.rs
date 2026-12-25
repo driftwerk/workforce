@@ -595,6 +595,7 @@ async fn on_claude_until(
 #[tokio::test(flavor = "multi_thread")]
 async fn on_claude_code_a_flood_of_requests_is_each_acknowledged_at_once_and_answered_by_its_own_helper(
 ) {
+    super::chained::logged();
     on_postgres(|pool, kept| async move {
         let dir = tempfile::tempdir().unwrap();
         let claude = crate::agent_turn::tests::hub(crate::agent_turn::tests::claude_first).await;
@@ -667,6 +668,7 @@ async fn on_claude_code_a_flood_of_requests_is_each_acknowledged_at_once_and_ans
 
 #[tokio::test(flavor = "multi_thread")]
 async fn on_claude_code_main_is_refused_a_long_call_its_helper_makes() {
+    super::chained::logged();
     on_postgres(|pool, kept| async move {
         let dir = tempfile::tempdir().unwrap();
         let claude = crate::agent_turn::tests::hub(crate::agent_turn::tests::claude_first).await;
