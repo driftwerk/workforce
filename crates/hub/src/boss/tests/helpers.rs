@@ -247,6 +247,23 @@ async fn main_answers_at_once_while_a_helper_works_and_another_answers_beside_it
             done(store, ask_of(&c, answered)).await;
         }
 
+        let more = "Look at the indexes too.";
+        hub.calls(
+            more,
+            "crew.helper",
+            json!({ "action": "tell", "helper": busy.id.to_string(), "text": "Check its indexes too." }),
+        )
+        .await;
+        says(&hub, &c, more, true).await;
+        eventually("the running helper told", async || {
+            kept.texts(busy.id, "handed")
+                .await
+                .iter()
+                .any(|t| t.contains("Main: Check its indexes too."))
+                .then_some(())
+        })
+        .await;
+
         let stop = "Stop the migration audit.";
         hub.calls(
             stop,
@@ -439,6 +456,205 @@ async fn helpers_past_their_pool_wait_their_turn_while_main_stays_free() {
             sent_brief(&second_handle).await.then_some(())
         })
         .await;
+    })
+    .await;
+}
+
+/// How main acknowledges the person's request `words` on Claude Code.
+fn ack_of(words: &str) -> String {
+    format!("On it: {words}")
+}
+
+/// How the helper on the request `words` answers it on Claude Code.
+fn answer_of(words: &str) -> String {
+    format!("Done: {words}")
+}
+
+/// What main answers the quick question with on Claude Code.
+const QUICK: &str = "The standup is at 10:00.";
+
+/// One scripted `claude` for main and its helpers on Claude Code, each
+/// round told apart by its system prompt. Main makes `first` (its answer
+/// kept in `<n>.front<i>`), then acknowledges each of the requests `slow`
+/// it is given once, naming it, and starts a helper on it; it answers
+/// `quick` itself. Each helper makes `first` too (`<n>.helped`), shows it
+/// runs (`running-<i>`), waits for `release`, and answers its request.
+fn front_door(
+    c: &Conversation,
+    slow: &[&str],
+    quick: &str,
+    first: Option<(&str, Value)>,
+) -> String {
+    use crate::agent_turn::tests::{mcp_call, MCP_CONFIG};
+    use crate::claude_code::tests::scripted::{answer, print};
+    let first_call = |kept: &str| {
+        first
+            .as_ref()
+            .map(|(tool, input)| mcp_call(9, tool, input, kept))
+            .unwrap_or_default()
+    };
+    let mut script = String::from(MCP_CONFIG);
+    for (i, words) in slow.iter().enumerate() {
+        script.push_str(&format!(
+            "if grep -qF 'ask {}, while main' \"$dir/$n.prompt\"; then\n{}echo 1 > \"$dir/running-{i}\"\nwhile [ ! -f \"$dir/release\" ]; do sleep 0.05; done\n{}{}exit 0\nfi\n",
+            handle_of(c, words),
+            first_call("helped"),
+            mcp_call(
+                1,
+                "crew_tell_person",
+                &json!({ "text": answer_of(words), "done": true }),
+                "told"
+            ),
+            print(&answer("Answered."))
+        ));
+    }
+    script.push_str("if grep -qF \"You are the person's front\" \"$dir/$n.prompt\"; then\n");
+    for (i, words) in slow.iter().enumerate() {
+        let handle = handle_of(c, words);
+        script.push_str(&format!(
+            "if grep -qF '{words}' \"$dir/$n.stdin\" && mkdir \"$dir/acked-{i}\" 2>/dev/null; then\n{}{}{}fi\n",
+            first_call(&format!("front{i}")),
+            mcp_call(
+                1,
+                "crew_tell_person",
+                &json!({ "text": ack_of(words), "ask": handle }),
+                &format!("ack{i}")
+            ),
+            mcp_call(
+                2,
+                "crew_helper",
+                &json!({ "action": "start", "ask": handle }),
+                &format!("start{i}")
+            ),
+        ));
+    }
+    script.push_str(&format!(
+        "if grep -qF '{quick}' \"$dir/$n.stdin\" && mkdir \"$dir/acked-quick\" 2>/dev/null; then\n{}fi\nfi\n",
+        mcp_call(
+            1,
+            "crew_tell_person",
+            &json!({ "text": QUICK, "done": true, "ask": handle_of(c, quick) }),
+            "quick"
+        ),
+    ));
+    script.push_str(&print(&answer("On it.")));
+    script
+}
+
+/// How many of the helpers on `slow` are at work on Claude Code.
+fn running(claude: &crate::agent_turn::tests::Hub, slow: &[&str]) -> usize {
+    (0..slow.len())
+        .filter(|i| !claude.claude.file(&format!("running-{i}")).is_empty())
+        .count()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn on_claude_code_a_flood_of_requests_is_each_acknowledged_at_once_and_answered_by_its_own_helper(
+) {
+    on_postgres(|pool, kept| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let claude = crate::agent_turn::tests::hub(crate::agent_turn::tests::claude_first).await;
+        let hub = Hub::on_claude(dir.path(), pool, &kept, &conversing(""), &claude).await;
+        let store = kept.store.as_ref();
+        let c = hub.conversation().await;
+        let slow = [
+            "Audit the export queries.",
+            "Find the flaky login test.",
+            "Check the nightly build.",
+            "Review the open dependency bumps.",
+            "Trace the slow search page.",
+            "Sum up the last incident.",
+        ];
+        let quick = "What time is the standup?";
+        claude
+            .claude
+            .script(None, &front_door(&c, &slow, quick, None));
+
+        for words in slow {
+            says(&hub, &c, words, true).await;
+        }
+
+        for words in slow {
+            eventually("each acknowledged at once", async || {
+                (hub.posted(&ack_of(words)) == 1).then_some(())
+            })
+            .await;
+        }
+        let pool_of = workforce_common::oversight::HELPERS_PARALLEL as usize;
+        eventually("the helpers' pool full", async || {
+            (running(&claude, &slow) == pool_of).then_some(())
+        })
+        .await;
+        says(&hub, &c, quick, true).await;
+        eventually("main answers while every helper works", async || {
+            (hub.posted(QUICK) == 1).then_some(())
+        })
+        .await;
+        done(store, ask_of(&c, quick)).await;
+        assert_eq!(
+            running(&claude, &slow),
+            pool_of,
+            "no more at once than the pool"
+        );
+        for words in slow {
+            let ask = store.item(ask_of(&c, words)).await.unwrap().unwrap();
+            assert!(ask.state.is_open(), "{words}: no other answer closed it");
+        }
+
+        claude.claude.put("release", "1");
+
+        for words in slow {
+            eventually("each answered under its own request", async || {
+                (hub.posted(&answer_of(words)) == 1).then_some(())
+            })
+            .await;
+            assert_eq!(
+                replying_to(&hub, &answer_of(words)),
+                Some(row_of(&c, words)),
+                "{words}"
+            );
+            done(store, ask_of(&c, words)).await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn on_claude_code_main_is_refused_a_long_call_its_helper_makes() {
+    on_postgres(|pool, kept| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let claude = crate::agent_turn::tests::hub(crate::agent_turn::tests::claude_first).await;
+        let long =
+            crate::agent_turn::tests::Canned::new("investigate", json!({ "found": true }), false);
+        claude
+            .service
+            .tools
+            .register(Arc::clone(&long) as Arc<dyn workforce_agent::tools::Tool>);
+        let hub = Hub::on_claude(dir.path(), pool, &kept, &conversing(""), &claude).await;
+        let c = hub.conversation().await;
+        let asked = "Why is the export slow?";
+        let call = ("investigate", json!({ "question": asked }));
+        claude.claude.script(
+            None,
+            &front_door(&c, &[asked], "What time is it?", Some(call)),
+        );
+        claude.claude.put("release", "1");
+
+        says(&hub, &c, asked, true).await;
+
+        eventually("its helper answers", async || {
+            (hub.posted(&answer_of(asked)) == 1).then_some(())
+        })
+        .await;
+        let refused = (1..=claude.claude.runs())
+            .map(|n| claude.claude.recorded(n, "front0"))
+            .find(|a| !a.is_empty())
+            .expect("main made the call");
+        assert!(
+            refused.contains("crew.helper start") && refused.contains("isError"),
+            "refused in main's front: {refused}"
+        );
+        assert_eq!(long.runs(), 1, "made by its helper alone");
     })
     .await;
 }

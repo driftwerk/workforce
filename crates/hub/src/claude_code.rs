@@ -3823,7 +3823,7 @@ pub(crate) mod tests {
         /// scripted for its number, else the default one. A run whose stdin
         /// is held, as `--replay-user-messages` says, reads its first line
         /// alone and echoes it as taken, as Claude Code does; the reply may
-        /// read on.
+        /// read on. Runs side by side are numbered one at a time.
         pub(crate) struct ScriptedCli {
             dir: tempfile::TempDir,
             name: &'static str,
@@ -3838,8 +3838,10 @@ pub(crate) mod tests {
                 let script = format!(
                     r#"#!/bin/sh
         dir='{}'
+        until mkdir "$dir/numbering" 2>/dev/null; do sleep 0.01; done
         n=$(( $(cat "$dir/count" 2>/dev/null || echo 0) + 1 ))
         echo "$n" > "$dir/count"
+        rmdir "$dir/numbering"
         printf '%s\n' "$@" > "$dir/$n.args"
         pwd > "$dir/$n.cwd"
         {records}
@@ -3872,6 +3874,12 @@ pub(crate) mod tests {
             pub(crate) fn script(&self, round: Option<usize>, script: &str) {
                 let name = round.map_or("reply".to_string(), |n| format!("reply-{n}"));
                 std::fs::write(self.dir.path().join(name), script).unwrap();
+            }
+
+            /// Leaves `text` in `name` of the script's directory, for its
+            /// runs to read.
+            pub(crate) fn put(&self, name: &str, text: &str) {
+                std::fs::write(self.dir.path().join(name), text).unwrap();
             }
 
             /// What a run left in `name` of the script's directory.

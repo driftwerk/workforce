@@ -2442,7 +2442,7 @@ async fn model_coding_engine_on_claude_code_primary_runs_on_the_cli() {
 
 /// A tool that answers `output`, counting its runs, and says it posts to
 /// the `channel` it is given when `posts`.
-struct Canned {
+pub(crate) struct Canned {
     name: &'static str,
     output: Value,
     posts: bool,
@@ -2450,7 +2450,7 @@ struct Canned {
 }
 
 impl Canned {
-    fn new(name: &'static str, output: Value, posts: bool) -> Arc<Self> {
+    pub(crate) fn new(name: &'static str, output: Value, posts: bool) -> Arc<Self> {
         Arc::new(Self {
             name,
             output,
@@ -2459,7 +2459,7 @@ impl Canned {
         })
     }
 
-    fn runs(&self) -> usize {
+    pub(crate) fn runs(&self) -> usize {
         self.runs.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
@@ -2491,24 +2491,32 @@ impl workforce_agent::tools::Tool for Canned {
     }
 }
 
+/// What a CLI round's script runs first to call the hub's tools over its
+/// MCP config: where they are served, and its bearer.
+pub(crate) const MCP_CONFIG: &str = r#"cfg=$(awk 'prev=="--mcp-config"{print} {prev=$0}' "$dir/$n.args")
+url=$(sed -n 's/.*"url": *"\([^"]*\)".*/\1/p' "$cfg")
+auth=$(sed -n 's/.*"Authorization": *"\([^"]*\)".*/\1/p' "$cfg")
+"#;
+
+/// A CLI round's script line calling the hub's `tool` with `arguments`
+/// over its MCP config, its answer kept in `<n>.<kept>`.
+pub(crate) fn mcp_call(id: usize, tool: &str, arguments: &Value, kept: &str) -> String {
+    let call = json!({
+        "jsonrpc": "2.0", "id": id, "method": "tools/call",
+        "params": { "name": tool, "arguments": arguments },
+    });
+    format!(
+        "curl -s -X POST \"$url\" -H \"Authorization: $auth\" -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' --data '{}' > \"$dir/$n.{kept}\"\n",
+        call.to_string().replace('\'', "'\\''")
+    )
+}
+
 /// A CLI round's script that calls the hub's tools `calls` in order over
 /// its MCP config, each answer kept in `<n>.mcp<i>`, then answers `said`.
 fn calling(calls: &[(&str, Value)], said: &str) -> String {
-    let mut script = String::from(
-        r#"cfg=$(awk 'prev=="--mcp-config"{print} {prev=$0}' "$dir/$n.args")
-url=$(sed -n 's/.*"url": *"\([^"]*\)".*/\1/p' "$cfg")
-auth=$(sed -n 's/.*"Authorization": *"\([^"]*\)".*/\1/p' "$cfg")
-"#,
-    );
+    let mut script = String::from(MCP_CONFIG);
     for (i, (tool, arguments)) in calls.iter().enumerate() {
-        let call = json!({
-            "jsonrpc": "2.0", "id": i + 1, "method": "tools/call",
-            "params": { "name": tool, "arguments": arguments },
-        });
-        script.push_str(&format!(
-            "curl -s -X POST \"$url\" -H \"Authorization: $auth\" -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' --data '{call}' > \"$dir/$n.mcp{}\"\n",
-            i + 1
-        ));
+        script.push_str(&mcp_call(i + 1, tool, arguments, &format!("mcp{}", i + 1)));
     }
     script.push_str(&print(&answer(said)));
     script
