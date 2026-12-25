@@ -474,7 +474,7 @@ fn answer_of(words: &str) -> String {
 const QUICK: &str = "The standup is at 10:00.";
 
 /// One scripted `claude` for main and its helpers on Claude Code, each
-/// round told apart by its system prompt. Main makes `first` (its answer
+/// round told apart by the boss's words it is given with its message. Main makes `first` (its answer
 /// kept in `<n>.front<i>`), then acknowledges each of the requests `slow`
 /// it is given once, naming it, and starts a helper on it; it answers
 /// `quick` itself. Each helper makes `first` too (`<n>.helped`), shows it
@@ -496,7 +496,7 @@ fn front_door(
     let mut script = String::from(MCP_CONFIG);
     for (i, words) in slow.iter().enumerate() {
         script.push_str(&format!(
-            "if grep -qF 'ask {}, while main' \"$dir/$n.prompt\"; then\n{}echo 1 > \"$dir/running-{i}\"\nwhile [ ! -f \"$dir/release\" ]; do sleep 0.05; done\n{}{}exit 0\nfi\n",
+            "if grep -qF 'ask {}, while main' \"$dir/$n.stdin\"; then\n{}echo 1 > \"$dir/running-{i}\"\nwhile [ ! -f \"$dir/release\" ]; do sleep 0.05; done\n{}{}exit 0\nfi\n",
             handle_of(c, words),
             first_call("helped"),
             mcp_call(
@@ -508,7 +508,7 @@ fn front_door(
             print(&answer("Answered."))
         ));
     }
-    script.push_str("if grep -qF \"You are the person's front\" \"$dir/$n.prompt\"; then\n");
+    script.push_str("if grep -qF \"You are the person's front\" \"$dir/$n.stdin\"; then\n");
     for (i, words) in slow.iter().enumerate() {
         let handle = handle_of(c, words);
         script.push_str(&format!(
@@ -554,23 +554,23 @@ fn seen(claude: &crate::agent_turn::tests::Hub) -> String {
     let clip = |text: String| text.chars().take(400).collect::<String>();
     (1..=claude.claude.runs())
         .map(|n| {
-            let prompt = claude.claude.recorded(n, "prompt");
+            let given = claude.claude.recorded(n, "stdin");
             let left = ["ack0", "start0", "front0", "helped", "told", "quick"]
                 .iter()
                 .map(|f| format!("{f}={}", clip(claude.claude.recorded(n, f))))
                 .collect::<Vec<_>>()
                 .join(" ");
             format!(
-                "run {n}: args {:?}\n prompt {} chars, front {}, helper {}\n stdin {}\n {left}",
+                "run {n}: args {:?}\n given {} chars, front {}, helper {}\n stdin {}\n {left}",
                 claude
                     .claude
                     .recorded(n, "args")
                     .lines()
                     .collect::<Vec<_>>(),
-                prompt.len(),
-                prompt.contains("You are the person's front"),
-                prompt.contains("You are a helper"),
-                clip(claude.claude.recorded(n, "stdin")),
+                given.len(),
+                given.contains("You are the person's front"),
+                given.contains("You are a helper"),
+                clip(given.clone()),
             )
         })
         .collect::<Vec<_>>()
@@ -703,6 +703,127 @@ async fn on_claude_code_main_is_refused_a_long_call_its_helper_makes() {
             "refused in main's front: {refused}"
         );
         assert_eq!(long.runs(), 1, "made by its helper alone");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_helper_whose_turn_fails_hands_its_request_back_and_wakes_main() {
+    on_postgres(|pool, kept| async move {
+        use wiremock::matchers::{body_string_contains, method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::start(dir.path(), pool, &kept, &conversing("")).await;
+        let store = kept.store.as_ref();
+        let c = hub.conversation().await;
+        let asked = "Find why the export is slow.";
+        let handle = handle_of(&c, asked);
+        hub.calls(
+            asked,
+            "crew.helper",
+            json!({ "action": "start", "ask": handle }),
+        )
+        .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(body_string_contains(brief_of(&handle)))
+            .respond_with(ResponseTemplate::new(400).set_body_json(
+                json!({ "error": { "message": "this request can't be served", "type": "invalid_request_error" } }),
+            ))
+            .with_priority(1)
+            .mount(&hub.llm)
+            .await;
+
+        says(&hub, &c, asked, true).await;
+
+        let helper = helper_on(&kept, &c, asked).await;
+        eventually("archived, its request main's again", async || {
+            let now = store.conversation(helper.id).await.unwrap().unwrap();
+            let ask = store.item(ask_of(&c, asked)).await.unwrap().unwrap();
+            (now.child.unwrap().state == ChannelState::Archived
+                && ask.state.is_open()
+                && ask.held_by == c.holds())
+            .then_some(())
+        })
+        .await;
+        eventually("main woken to tell the person", async || {
+            hub.sent()
+                .await
+                .iter()
+                .any(|b| b.contains("Its request is yours again"))
+                .then_some(())
+        })
+        .await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_helper_lost_with_its_hub_mid_turn_goes_on_after_the_restart_and_answers_once() {
+    on_postgres(|pool, kept| async move {
+        super::chained::logged();
+        let (first, second) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let hub = Hub::start(first.path(), pool.clone(), &kept, &conversing("")).await;
+        let store = kept.store.as_ref();
+        let c = hub.conversation().await;
+        let asked = "Audit every migration for locks.";
+        let handle = handle_of(&c, asked);
+        hub.calls(
+            asked,
+            "crew.helper",
+            json!({ "action": "start", "ask": handle }),
+        )
+        .await;
+        hub.stalls(&brief_of(&handle)).await;
+        says(&hub, &c, asked, true).await;
+        let helper = helper_on(&kept, &c, asked).await;
+        eventually("its helper at work", async || {
+            hub.sent()
+                .await
+                .iter()
+                .any(|b| b.contains(&brief_of(&handle)))
+                .then_some(())
+        })
+        .await;
+
+        hub.cancel.cancel();
+        kept.earlier(helper.id, std::time::Duration::from_secs(600))
+            .await;
+        let said = "No migration takes a lock longer than a second.";
+        hub.calls(
+            &brief_of(&handle),
+            "crew.tell_person",
+            json!({ "text": said, "done": true }),
+        )
+        .await;
+        let hub = hub.again(second.path(), pool, &kept).await;
+
+        eventually("the helper goes on and answers", async || {
+            (hub.posted(said) == 1).then_some(())
+        })
+        .await;
+        done(store, ask_of(&c, asked)).await;
+        eventually("archived once answered", async || {
+            let now = store.conversation(helper.id).await.unwrap().unwrap();
+            (now.child.unwrap().state == ChannelState::Archived).then_some(())
+        })
+        .await;
+        hub.replica()
+            .swept(std::time::Duration::ZERO)
+            .await
+            .unwrap();
+        assert_eq!(hub.posted(said), 1, "answered once");
+        assert_eq!(
+            store
+                .children(c.id, true)
+                .await
+                .unwrap()
+                .iter()
+                .filter(|h| h.child.as_ref().and_then(|k| k.helps()).is_some())
+                .count(),
+            1,
+            "one helper for the request"
+        );
     })
     .await;
 }
