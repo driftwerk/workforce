@@ -150,7 +150,7 @@ fn a_branch_ends_when_a_pull_request_is_opened_from_it() {
         judged(&w, at(1), github::BRANCH, Ok(none)).0,
         Step::Again {
             failures: 0,
-            at: at(2)
+            at: at(3)
         }
     );
     let open_before = json!({ "pulls": [{ "number": 4, "head": "fix-retry", "state": "open",
@@ -203,6 +203,39 @@ fn a_watch_expires_and_a_time_ends_when_it_comes() {
 }
 
 #[test]
+fn a_pull_request_is_read_less_often_once_only_its_merge_is_left_least_as_a_draft() {
+    let w = Watch {
+        until_merged: true,
+        ..watch(WatchKind::Pr)
+    };
+    let next = |got: Value| judged(&w, at(1), github::PR, Ok(got)).0;
+    let again = |minutes: i64| Step::Again {
+        failures: 0,
+        at: at(1 + minutes),
+    };
+    assert_eq!(next(pending()), again(2), "its checks still run");
+    assert_eq!(next(green()), again(5), "only its merge is left");
+    let mut draft = pending();
+    draft["draft"] = json!(true);
+    assert_eq!(next(draft.clone()), again(10), "a draft no one merges yet");
+    assert_eq!(
+        judged(&watch(WatchKind::Pr), at(1), github::PR, Ok(draft)).0,
+        again(2),
+        "a draft's checks watched"
+    );
+    assert_eq!(
+        judged(
+            &watch(WatchKind::Run),
+            at(1),
+            github::CI,
+            Ok(json!({ "run": { "status": "in_progress" } }))
+        )
+        .0,
+        again(2)
+    );
+}
+
+#[test]
 fn a_failed_read_backs_off_and_ends_the_watch_only_after_many() {
     let w = watch(WatchKind::Pr);
     assert_eq!(
@@ -241,9 +274,9 @@ fn a_failed_read_backs_off_and_ends_the_watch_only_after_many() {
         judged(&w, at(1), github::PR, at_once).0,
         Step::Again {
             failures: 0,
-            at: at(2)
+            at: at(3)
         },
-        "never sooner than its minute"
+        "never sooner than its usual wait"
     );
     let Step::End(unconnected) = judged(
         &w,

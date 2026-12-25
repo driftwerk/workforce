@@ -56,6 +56,7 @@ use workforce_desk::board_sync::{self as sync, Remote, RemoteError, RemoteState}
 use workforce_desk::github_sync as gh;
 use workforce_desk::{Desk, DeskError, LinkBoard};
 use workforce_mcp_client::{McpClient, McpError, McpLimits, StaticBearer};
+use workforce_skills::adapters::github::allowance::{reading, Reader};
 
 use crate::gateway::{resolve_caller_context, AuthFailure, CallerContext, GatewayState};
 use crate::vault::Vault;
@@ -66,6 +67,10 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The longest a call to a hub may take.
 const CALL_TIMEOUT: Duration = Duration::from_secs(60);
+/// Who a board's sync pass reads GitHub as: Desk's own, in the background,
+/// unless the person asked for it now.
+const BOARDS: Reader = Reader::background("boards", Duration::ZERO);
+const KICKED: Reader = Reader::foreground("boards");
 
 // ── The token ────────────────────────────────────────────────────────────
 
@@ -635,7 +640,12 @@ impl BoardSync {
         let kicked: std::collections::HashSet<Uuid> =
             std::mem::take(&mut *self.kicked.lock().unwrap_or_else(|e| e.into_inner()));
         for id in boards {
-            if let Err(e) = self.pass_board(id, kicked.contains(&id)).await {
+            let now = kicked.contains(&id);
+            let reader = match now {
+                true => KICKED,
+                false => BOARDS,
+            };
+            if let Err(e) = reading(reader, self.pass_board(id, now)).await {
                 tracing::warn!(board = %id, error = %e, "a board's sync pass failed");
             }
         }

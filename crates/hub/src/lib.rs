@@ -175,6 +175,7 @@ pub mod games_driver;
 pub mod gateway;
 pub mod git_hardening;
 pub mod github_local;
+pub mod github_usage;
 pub mod google_oauth_callback;
 pub mod handoff;
 pub mod health_gauges;
