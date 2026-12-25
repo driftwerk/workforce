@@ -299,7 +299,7 @@ impl BossTurn {
 
     /// The rows of the person's DM its input gives again whole.
     pub(crate) fn owed_rows(&self) -> &[String] {
-        self.owed_rows.get().map_or(&[], Vec::as_slice)
+        self.owed_rows.get().map_or(&[][..], Vec::as_slice)
     }
 
     /// Notes that it runs `most` rounds at most.

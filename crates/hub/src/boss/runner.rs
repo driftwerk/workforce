@@ -1139,7 +1139,7 @@ pub(crate) async fn owed_again(
     c: &Conversation,
     carried: Option<&str>,
     tz: Tz,
-) -> Result<Owed> {
+) -> Result<OwedAgain> {
     let items = store.items(c.root(), false).await?;
     let watches = store.watches(c.id).await?;
     let words = store
@@ -1178,11 +1178,11 @@ pub(crate) async fn owed_again(
     .flatten()
     .collect::<Vec<_>>()
     .join("\n\n");
-    Ok(Owed { text, rows })
+    Ok(OwedAgain { text, rows })
 }
 
 /// What [`owed_again`] gives a round whose context started over.
-pub(crate) struct Owed {
+pub(crate) struct OwedAgain {
     pub(crate) text: String,
     /// The rows of the person's DM its own words of the last day are.
     pub(crate) rows: Vec<String>,

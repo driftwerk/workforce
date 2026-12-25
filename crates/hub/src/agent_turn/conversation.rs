@@ -336,12 +336,12 @@ pub(crate) fn catch_up(
         (None, None, _) => (0, None),
     };
     let is_owed = |m: &SessionMessage| m.role == MessageRole::User && owed.contains(&m.id);
-    let owed_here: Vec<&SessionMessage> = messages[from..].iter().filter(|m| is_owed(m)).collect();
+    let owed_here: Vec<&SessionMessage> = messages[from..].iter().filter(|&m| is_owed(m)).collect();
     let seen: std::borrow::Cow<'_, [SessionMessage]> = match owed_here.is_empty() {
         true => std::borrow::Cow::Borrowed(&messages[from..]),
         false => messages[from..]
             .iter()
-            .filter(|m| !is_owed(m))
+            .filter(|&m| !is_owed(m))
             .cloned()
             .collect(),
     };

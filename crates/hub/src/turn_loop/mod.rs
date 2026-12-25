@@ -1472,7 +1472,7 @@ pub(crate) async fn build_enhanced_prompt_with_context(
     let offered = |name: &str| service.tools.has(name) && surface.admits(&[name]);
     let guide = held::RICH_GUIDES
         .into_iter()
-        .find(|(tool, _)| boss_round && offered(tool))
+        .find(|&(tool, _)| boss_round && offered(tool))
         .map(|(_, call)| call);
     if let Some(block) = session
         .as_ref()
