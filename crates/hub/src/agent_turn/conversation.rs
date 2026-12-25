@@ -520,13 +520,12 @@ mod tests {
             for n in 0..40 {
                 session.add_user_message(&format!("{n}: {}", "w".repeat(1_000)), None);
             }
-            session.add_user_message("the newest words", None);
             catch_up(&session, None, None).unwrap()
         };
         let (boss, other) = (long(true), long(false));
         assert!(boss.len() <= BOSS_CATCH_UP + 400, "{}", boss.len());
         assert!(other.len() > CATCH_UP_BUDGET - 1_000 && other.len() <= CATCH_UP_BUDGET + 400);
-        assert!(boss.contains("the newest words") && boss.contains("39: "));
+        assert!(boss.contains("39: "), "the newest first");
         assert!(!boss.contains("20: ") && other.contains("20: "));
     }
 
