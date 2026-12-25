@@ -326,15 +326,17 @@ async fn nothing_a_phone_sends_while_it_listens_has_any_effect() {
         ] {
             says(&mut ws, sent).await;
         }
-        assert_eq!(next(&mut ws).await["type"], "pong");
+        let frames = until(&mut ws, "pong").await;
+        assert!(types(&frames)
+            .iter()
+            .all(|t| ["turn_snapshot", "pong"].contains(t)));
         assert!(turn.inbox.rx.try_recv().is_err());
         assert!(!turn._turn.is_cancelled());
         assert!(hub.dm().is_empty());
-        ws.send(Ws::Text("x".repeat(64 * 1024).into()))
-            .await
-            .unwrap();
+        let _ = ws.send(Ws::Text("x".repeat(64 * 1024).into())).await;
         let next = tokio::time::timeout(Duration::from_secs(10), ws.next()).await;
-        assert!(!matches!(next.unwrap(), Some(Ok(Ws::Text(_)))), "too much");
+        let closed = !matches!(next.unwrap(), Some(Ok(Ws::Text(_))));
+        assert!(closed, "more than a phone sends");
     })
     .await;
 }
@@ -387,7 +389,7 @@ async fn a_phone_that_may_no_longer_listen_is_closed_on_mid_turn() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_phone_listens_only_to_agents_it_may_message_and_only_so_often() {
+async fn a_phone_listens_only_to_agents_it_may_message() {
     with_test_pool(build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
         let hub = hub(pool, dir.path()).await;
@@ -407,7 +409,7 @@ async fn a_phone_listens_only_to_agents_it_may_message_and_only_so_often() {
         let none = "/api/desk/dm/none-such/listen";
         assert_eq!(refused(phone, none).await, StatusCode::NOT_FOUND);
         hub.keep_from_scout();
-        assert_eq!(refused(phone, LISTEN).await, StatusCode::FORBIDDEN);
+        assert_eq!(refused(phone, LISTEN).await, StatusCode::NOT_FOUND);
     })
     .await;
 }

@@ -596,8 +596,10 @@ mod tests {
     /// The sockets a phone may open. What each takes from one is said by the
     /// `needs` of the frames it reads (`workforce_desk::phone::Needs`):
     /// `Control` and `TYPED` for a terminal, `LinkRequest` for the hub link;
-    /// the events take nothing, and a call's sound needs nothing.
-    const SOCKETS: [&str; 5] = [
+    /// the events take nothing, a DM listened to only a ping, and a call's
+    /// sound needs nothing.
+    const SOCKETS: [&str; 6] = [
+        "/api/desk/dm/{agent}/listen",
         "/api/desk/events",
         "/api/desk/sessions/{id}/pty",
         "/api/desk/terminals/{id}/pty",

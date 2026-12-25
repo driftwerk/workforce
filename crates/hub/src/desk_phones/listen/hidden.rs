@@ -101,7 +101,8 @@ fn settled(raw: &str) -> usize {
         }
         upto = start;
     }
-    opened(raw).map_or(upto, |at| upto.min(at))
+    // Judged by what would be told: an end that is held back hasn't come.
+    opened(&raw[..upto]).unwrap_or(upto)
 }
 
 /// Where the word `text` ends in starts; its end when it ends in none.
@@ -210,7 +211,7 @@ mod tests {
         let (mut answer, told) = Answer::so_far(&format!("Use {}", &KEY[..12]), false);
         assert_eq!(told, "Use ");
         assert_eq!(answer.goes_on(&KEY[12..]), More::Text(String::new()));
-        let More::Text(rest) = answer.goes_on(" now.") else {
+        let More::Text(rest) = answer.goes_on(" now, please") else {
             panic!("nothing told before changed");
         };
         assert!(rest.starts_with("[REDACTED"), "{rest}");
