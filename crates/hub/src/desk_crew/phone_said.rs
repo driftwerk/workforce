@@ -1,9 +1,10 @@
-//! What the person says from a phone to a boss whose DM runs in turns of
+//! What the person says from a phone to an agent whose DM runs in turns of
 //! its own. A phone that may run things says it into the turn running, as
 //! the person's computer does; one that may not waits for a turn of its own,
-//! which is what holds the boss to what that phone may have done. The
+//! which is what holds the agent to what that phone may have done. The
 //! messages waiting on a DM each get their turn in the order they came, and
-//! one sent again while it waits is the same message.
+//! one sent again while it waits is the same message. Whether the phone
+//! still reaches the agent is looked at again as each turn is about to begin.
 //!
 //! What waits is kept in this process alone: its sender is told it isn't
 //! kept yet, and sends it again until it is.
@@ -16,13 +17,14 @@ use tokio::sync::{watch, Mutex};
 use uuid::Uuid;
 use workforce_common::channels::DESK_CHANNEL;
 use workforce_common::session::SessionStore;
-use workforce_desk::phone::speaking;
+use workforce_desk::phone::{self, speaking};
 
 use super::deliver::{theirs_mark, told_when_asked};
 use super::CrewHub;
+use crate::desk_phones::reach::{Reach, Unreached};
 use crate::hub_core::live_turns::TurnBusy;
 use crate::live_turns::Unfreed;
-use crate::serve::AgentService;
+use crate::serve::{chat_turn, AgentService};
 use crate::shutdown::Settling;
 
 /// The most messages one DM has waiting.
@@ -37,6 +39,8 @@ pub(crate) enum Said {
     Waiting,
     /// In the DM.
     Kept,
+    /// Its phone no longer reaches the agent.
+    Refused(Unreached),
     /// It couldn't be said.
     Lost,
 }
@@ -97,7 +101,7 @@ fn holds(sessions: &dyn SessionStore, head: &str, mark: &str) -> Result<bool> {
     Ok(false)
 }
 
-/// A message from a phone on its way to a boss.
+/// A message from a phone on its way to an agent.
 struct Message<'a> {
     service: &'a Arc<AgentService>,
     owner: &'a str,
@@ -117,7 +121,7 @@ impl Message<'_> {
 }
 
 impl CrewHub {
-    /// Has the boss of `service` answer `text`, which `owner` sent it from
+    /// Has the agent of `service` answer `text`, which `owner` sent it from
     /// `phone` as message `id`: where it is, as that changes. One already on
     /// its way is that one. None when too many wait on its DM.
     pub(crate) fn phone_said(
@@ -161,15 +165,20 @@ impl CrewHub {
                 mark: &mark,
                 text: &text,
             };
-            if let Err(e) = crew.phone_answered(&message, &turn, &at).await {
-                tracing::warn!(agent_id = %service.agent_id, error = %format!("{e:#}"), "a phone's message to a boss wasn't answered");
-            }
-            at.send_if_modified(|at| {
-                let lost = *at == Said::Waiting;
-                if lost {
-                    *at = Said::Lost;
+            let unsaid = match crew.phone_answered(&message, &turn, &at).await {
+                Ok(()) => Said::Lost,
+                Err(e) => {
+                    tracing::warn!(agent_id = %service.agent_id, error = %format!("{e:#}"), "a phone's message to an agent wasn't answered");
+                    let unreached = e.downcast_ref::<Unreached>();
+                    unreached.copied().map_or(Said::Lost, Said::Refused)
                 }
-                lost
+            };
+            at.send_if_modified(|at| {
+                let waited = *at == Said::Waiting;
+                if waited {
+                    *at = unsaid;
+                }
+                waited
             });
         }));
         Some(seen)
@@ -178,7 +187,7 @@ impl CrewHub {
     /// Has `message` answered: in the turn running when its phone may run
     /// things, else, or when that turn never read it, in one of its own once
     /// it is its `turn` and the DM is free. One the DM holds isn't said
-    /// again, nor any of a phone removed meanwhile.
+    /// again, nor any whose phone no longer reaches the agent.
     async fn phone_answered(
         &self,
         message: &Message<'_>,
@@ -211,12 +220,12 @@ impl CrewHub {
                 let (asked, heard) = tokio::sync::oneshot::channel();
                 let turn = told_when_asked(
                     asked,
-                    self.run_dm_turn_as(
+                    chat_turn(self.run_dm_turn_as(
                         message.service,
                         message.owner,
                         message.text,
                         message.id.to_string(),
-                    ),
+                    )),
                 );
                 let told = async {
                     if heard.await.is_ok() {
@@ -230,14 +239,15 @@ impl CrewHub {
     }
 
     /// Offers `message` to the turn running in its DM, when its phone may
-    /// run things: whether that turn has it. An error when the phone may do
-    /// nothing now.
+    /// run things: whether that turn has it. An error, [`Unreached`], when
+    /// the phone doesn't reach the agent now.
     async fn phone_steers(&self, message: &Message<'_>) -> Result<bool> {
-        let runs = self
-            .phone_runs(message.phone)
+        let holds = crate::desk_phones::holds(&self.state);
+        let allowed = phone::allowed(&self.desk, message.phone, &holds)
             .await
-            .map_err(|why| eyre::eyre!("{}", why.said()))?;
-        Ok(runs
+            .map_err(Unreached::Refused)?;
+        Reach::new(&self.state, self, &allowed).to(message.service.agent_id.as_str())?;
+        Ok(allowed.may_run
             && self
                 .offered(message.service, message.owner, message.mark, message.text)
                 .await)

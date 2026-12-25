@@ -1,8 +1,8 @@
-//! What the person writes their boss from a phone, whatever the phone may do:
-//! kept in their DM as theirs, marked with the phone it came from, which
-//! holds the boss to what that phone may have done. The reply is read in the
-//! conversation, as any other. Stopping what their boss does is any phone's
-//! too; letting it go on again is not.
+//! What the person writes an agent of theirs from a phone that reaches it
+//! ([`super::reach`]): kept in their DM as theirs, marked with the phone it
+//! came from, which holds the agent to what that phone may have done. The
+//! reply is read in the conversation, as any other. A phone stops whichever
+//! agents it may message; letting a boss go on again is no phone's.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -20,8 +20,9 @@ use workforce_common::channels::DESK_CHANNEL;
 use workforce_common::redact::tokenize_secrets;
 use workforce_common::secret_marker::SecretSource;
 use workforce_common::trust::TrustLevel;
-use workforce_desk::phone::{Phone, PhoneRefused};
+use workforce_desk::phone::{Allowed, Phone, PhoneRefused};
 
+use super::reach::{Reach, Unreached};
 use crate::boss::person::{given, Via, Words, UNKEPT};
 use crate::boss::state::{pause_words, pause_words_on_phone};
 use crate::desk_crew::deliver::theirs_mark;
@@ -34,7 +35,7 @@ use crate::serve::AgentService;
 /// The most characters one message holds.
 const TEXT_MAX: usize = 20_000;
 /// How long a message waits to be kept before the phone is told it isn't
-/// yet: its boss is in the middle of a turn.
+/// yet: its agent is in the middle of a turn.
 const KEPT_WITHIN: Duration = Duration::from_secs(10);
 
 /// A message, by the id its app gave it: sent again under it, it is said
@@ -50,20 +51,21 @@ fn refused(status: StatusCode, why: &str) -> Response {
     (status, Json(json!({ "error": why }))).into_response()
 }
 
-/// The boss `agent` of this hub's Desk, with its crew.
-fn boss(state: &Arc<GatewayState>, agent: &str) -> Option<(Arc<CrewHub>, Arc<AgentService>)> {
-    let crew = crate::desk_crew::for_state(state)?;
-    let (service, _) = crew.overseer_named(agent)?;
-    Some((crew, service))
+/// The agent `agent` of this hub's Desk, with its crew, if a phone that is
+/// `allowed` so much reaches it.
+fn reached(
+    state: &Arc<GatewayState>,
+    agent: &str,
+    allowed: &Allowed,
+) -> Result<(Arc<CrewHub>, Arc<AgentService>), Unreached> {
+    let crew = crate::desk_crew::for_state(state).ok_or(Unreached::Unseen)?;
+    let service = Reach::new(state, &crew, allowed).to(agent)?;
+    Ok((crew, service))
 }
 
-fn no_boss() -> Response {
-    refused(StatusCode::NOT_FOUND, "There is no such boss on this Desk.")
-}
-
-/// Says the message to the boss `agent`: 200 with `kept` true once their DM
-/// holds it, and why in `paused` when the boss won't answer yet. A 202 with
-/// `kept` false is a message this hub holds in memory only, while the boss
+/// Says the message to the agent `agent`: 200 with `kept` true once their DM
+/// holds it, and why in `paused` when a boss won't answer yet. A 202 with
+/// `kept` false is a message this hub holds in memory only, while the agent
 /// is busy: the app shows it as on its way and sends it again, under the
 /// same id, until `kept` is true.
 pub(super) async fn say(
@@ -71,8 +73,8 @@ pub(super) async fn say(
     Path(agent): Path<String>,
     Json(Say { id, text }): Json<Say>,
 ) -> Response {
-    let person = match phone.standing().await {
-        Ok(allowed) => allowed.person,
+    let allowed = match phone.standing().await {
+        Ok(allowed) => allowed,
         Err(why) => return why.into_response(),
     };
     let text = text.trim();
@@ -85,10 +87,12 @@ pub(super) async fn say(
     if crate::commands::command_of(text, false).is_some() {
         return PhoneRefused::NotAllowed.into_response();
     }
-    let Some((crew, service)) = boss(&state, &agent) else {
-        return no_boss();
+    let (crew, service) = match reached(&state, &agent, &allowed) {
+        Ok(reached) => reached,
+        Err(why) => return why.into_response(),
     };
-    let caller = super::phone_caller(&phone).await;
+    let person = allowed.person;
+    let caller = super::person_caller(&person);
     if let Some(turned_away) = rest_chat_refusal(&state, &agent, &service, &caller, text).await {
         return turned_away.into_response();
     }
@@ -100,13 +104,15 @@ pub(super) async fn say(
         let Some(mut at) = crew.phone_said(service, person, phone.id(), id, read) else {
             return refused(
                 StatusCode::TOO_MANY_REQUESTS,
-                "Your boss has too many messages waiting: try again once it has answered some.",
+                "Too many of your messages wait here already: try again once some are answered.",
             );
         };
         let settled = at.wait_for(|at| *at != Said::Waiting);
-        return match tokio::time::timeout(KEPT_WITHIN, settled).await {
+        let settled = tokio::time::timeout(KEPT_WITHIN, settled).await;
+        return match settled.map(|at| at.map(|at| *at)) {
             Err(_) => (StatusCode::ACCEPTED, Json(json!({ "kept": false }))).into_response(),
-            Ok(Ok(at)) if *at == Said::Kept => Json(json!({ "kept": true })).into_response(),
+            Ok(Ok(Said::Kept)) => Json(json!({ "kept": true })).into_response(),
+            Ok(Ok(Said::Refused(why))) => why.into_response(),
             Ok(_) => refused(StatusCode::SERVICE_UNAVAILABLE, UNKEPT),
         };
     }
@@ -169,24 +175,25 @@ async fn paused(crew: &CrewHub, phone: &Phone, dm: &str) -> Option<String> {
     })
 }
 
-/// Stops the turn running in the person's DM with the boss `agent`, as Stop
+/// Stops the turn running in the person's DM with the agent `agent`, as Stop
 /// in Desk does: `stopped` is false when none ran.
 pub(super) async fn stop(
     State((state, phone)): State<(Arc<GatewayState>, Phone)>,
     Path(agent): Path<String>,
 ) -> Response {
-    let person = match phone.standing().await {
-        Ok(allowed) => allowed.person,
+    let allowed = match phone.standing().await {
+        Ok(allowed) => allowed,
         Err(why) => return why.into_response(),
     };
-    let Some((_, service)) = boss(&state, &agent) else {
-        return no_boss();
+    let service = match reached(&state, &agent, &allowed) {
+        Ok((_, service)) => service,
+        Err(why) => return why.into_response(),
     };
-    let stopped = match service.sessions.find(DESK_CHANNEL, &person) {
+    let stopped = match service.sessions.find(DESK_CHANNEL, &allowed.person) {
         Ok(Some(dm)) => crate::session_handlers::stop_turn(&state, &service, &dm.id).await,
         Ok(None) => false,
         Err(e) => {
-            tracing::warn!(%agent, error = %format!("{e:#}"), "a boss's DM couldn't be read to stop its turn");
+            tracing::warn!(%agent, error = %format!("{e:#}"), "an agent's DM couldn't be read to stop its turn");
             return refused(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "Desk couldn't stop it just now. Try again.",

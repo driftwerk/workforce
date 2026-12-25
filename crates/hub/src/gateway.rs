@@ -5707,13 +5707,24 @@ async fn list_agents(
 }
 
 /// [`list_agents`] on the routes built for a phone: those its person sees,
-/// whatever the request carries.
+/// whatever the request carries, each with whether the phone may message it.
 #[cfg(feature = "postgres")]
 pub(crate) async fn list_phone_agents(
     State((state, phone)): State<(Arc<GatewayState>, workforce_desk::phone::Phone)>,
 ) -> Result<Json<workforce_gateway_client::AgentsResponse>, StatusCode> {
-    let caller = crate::desk_phones::phone_caller(&phone).await;
-    agents_seen_by(&state, caller).await
+    use crate::desk_phones::reach::Reach;
+    let standing = phone.standing().await;
+    let caller = crate::desk_phones::caller_standing(&standing);
+    let Json(mut listed) = agents_seen_by(&state, caller).await?;
+    if let Ok(allowed) = standing {
+        let crew = crate::desk_crew::for_state(&state);
+        let reach = crew.map(|crew| Reach::new(&state, &crew, &allowed));
+        for agent in &mut listed.agents {
+            let takes = reach.as_ref().is_some_and(|r| r.takes_messages(&agent.id));
+            agent.takes_phone_messages = Some(takes);
+        }
+    }
+    Ok(Json(listed))
 }
 
 async fn agents_seen_by(
@@ -5777,6 +5788,7 @@ async fn agents_seen_by(
             owner_type,
             picture: faces.get(&id_str).map(crate::pictures::Face::info),
             personal_route: None,
+            takes_phone_messages: None,
         };
         agents.push((svc, info));
     }
@@ -6708,7 +6720,7 @@ impl<'a> AgentViewer<'a> {
 
     /// The agent's access-policy verdict for this caller, with the same
     /// `ios_device:<id>` surface fallback the chat ingress applies.
-    fn access_allows(&self, agent_id: &str) -> bool {
+    pub(crate) fn access_allows(&self, agent_id: &str) -> bool {
         let surface_id = self.device_surface_id.as_deref();
         matches!(
             self.state
@@ -7634,6 +7646,7 @@ async fn patch_agent(
             Some(person) => crate::api_handlers::llm_route::shown_route(&service, person).await,
             None => None,
         },
+        takes_phone_messages: None,
     }))
 }
 

@@ -17,6 +17,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
+use workforce_common::channels::desk::DeskSignal;
 use workforce_common::channels::DESK_CHANNEL;
 use workforce_common::oversight::{Level, Oversight, Runtime, Scope};
 use workforce_common::settings::AgentWorkspaceConfig;
@@ -1442,7 +1443,7 @@ impl CrewHub {
             Level::Full if self.fully(s.agent_id.as_str(), o).is_err() => Level::Act,
             l => l,
         };
-        self.desk.set_bosses(
+        let changed = self.desk.set_bosses(
             list.iter()
                 .map(|(s, o)| workforce_desk::Boss {
                     agent: s.agent_id.as_str().to_string(),
@@ -1458,6 +1459,9 @@ impl CrewHub {
                 })
                 .collect(),
         );
+        if changed {
+            crate::floor::signal::changed(DeskSignal::Floor, None);
+        }
         // The cheap model's day for every session's account: the main
         // boss's, the accounts being shared (else the first boss's). Spent
         // and metered, the person may raise it from its card.

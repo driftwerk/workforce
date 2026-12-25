@@ -1860,8 +1860,9 @@ impl CrewHub {
         let taken = crate::gateway::steer(service.nats().as_ref(), service, &dm.id, follow_up)
             .await
             .applied();
-        if taken {
-            self.picture_person_told(service.agent_id.as_str(), message);
+        let agent = service.agent_id.as_str();
+        if taken && self.overseer_named(agent).is_some() {
+            self.picture_person_told(agent, message);
         }
         taken
     }

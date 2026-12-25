@@ -815,6 +815,14 @@ pub struct AgentInfo {
     /// session's own `cmd: model` or a spoken turn's voice model can differ.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub personal_route: Option<PersonalRouteInfo>,
+    /// On a paired phone's own listing: whether that phone may message the
+    /// agent now.
+    #[serde(
+        rename = "takesPhoneMessages",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub takes_phone_messages: Option<bool>,
 }
 
 /// A person's own route as an agent listing shows it to them: the
@@ -1357,6 +1365,16 @@ mod tests {
         assert_eq!(back.request_id.as_deref(), Some("r1"));
         assert_eq!(back.tool_name.as_deref(), Some("memory.write"));
         assert!(back.prompt_options.unwrap().allow_always);
+    }
+
+    #[test]
+    fn only_a_phones_listing_says_whether_an_agent_takes_its_messages() {
+        let listed = serde_json::json!({ "id": "scout", "capabilities": [], "default": false });
+        let mut agent: AgentInfo = serde_json::from_value(listed.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&agent).unwrap(), listed);
+        agent.takes_phone_messages = Some(false);
+        let on_a_phone = serde_json::to_value(&agent).unwrap();
+        assert_eq!(on_a_phone["takesPhoneMessages"], false);
     }
 
     #[test]

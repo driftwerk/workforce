@@ -61,6 +61,8 @@ pub enum PhoneRefused {
     Removed,
     NotAllowed,
     MayNotRun,
+    /// It may not run things, and the agent isn't one of its person's bosses.
+    BossesOnly,
     NeedsFaceId,
     /// What it asks can't be shown whole on the phone, or its app didn't say
     /// it showed it.
@@ -76,6 +78,7 @@ impl PhoneRefused {
             Self::Removed => "phone_removed",
             Self::NotAllowed => "phone_not_allowed",
             Self::MayNotRun => "phone_may_not_run",
+            Self::BossesOnly => "phone_bosses_only",
             Self::NeedsFaceId => "phone_needs_face_id",
             Self::NotShown => "phone_request_not_shown",
             Self::AskedAnew => "phone_request_changed",
@@ -88,6 +91,7 @@ impl PhoneRefused {
             Self::Removed
             | Self::NotAllowed
             | Self::MayNotRun
+            | Self::BossesOnly
             | Self::NeedsFaceId
             | Self::NotShown => StatusCode::FORBIDDEN,
             Self::AskedAnew => StatusCode::CONFLICT,
@@ -103,6 +107,10 @@ impl PhoneRefused {
             Self::MayNotRun => {
                 "This phone may not start work, run commands, open files or type in terminals. \
                  Desk's Settings, Phones turns it on."
+            }
+            Self::BossesOnly => {
+                "This phone may message and stop only your bosses. Letting it run things, in \
+                 Desk's Settings, Phones, opens your other agents to it too."
             }
             Self::NeedsFaceId => {
                 "This can't be undone, or Desk can't tell what it does, so it can't be allowed \
@@ -147,8 +155,9 @@ pub struct Allowed {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Now {
     MayRun,
-    /// It may not run things, or that can't be read.
     LooksOn,
+    /// What it may do can't be read: it looks on until it can.
+    Unread,
     Out,
 }
 
@@ -156,8 +165,18 @@ impl Now {
     fn of(looked: &Result<Allowed, PhoneRefused>) -> Self {
         match looked {
             Ok(Allowed { may_run: true, .. }) => Self::MayRun,
-            Ok(Allowed { may_run: false, .. }) | Err(PhoneRefused::Unavailable) => Self::LooksOn,
+            Ok(Allowed { may_run: false, .. }) => Self::LooksOn,
+            Err(PhoneRefused::Unavailable) => Self::Unread,
             Err(_) => Self::Out,
+        }
+    }
+
+    /// Whether it may run things, where that was read.
+    const fn runs(self) -> Option<bool> {
+        match self {
+            Self::MayRun => Some(true),
+            Self::LooksOn => Some(false),
+            Self::Unread | Self::Out => None,
         }
     }
 }
@@ -228,6 +247,11 @@ impl Phone {
         *self.now.borrow() == Now::MayRun
     }
 
+    /// [`Self::may_run`], or None while that can't be read.
+    pub fn runs(&self) -> Option<bool> {
+        self.now.borrow().runs()
+    }
+
     /// Whether it has what it `needs`, as last read.
     pub fn has(&self, needs: Needs) -> bool {
         match needs {
@@ -266,6 +290,24 @@ impl Phone {
 pub async fn gone(phone: Option<&Phone>) {
     match phone {
         Some(phone) => phone.gone().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Waits until `phone` is read to run things, or not to, other than was
+/// `known`: which it is now. Forever for anyone else.
+pub async fn switched(phone: Option<&Phone>, known: Option<bool>) -> bool {
+    let read = match phone {
+        Some(phone) => {
+            let mut now = phone.now.clone();
+            let other = |now: &Now| now.runs().is_some_and(|runs| known != Some(runs));
+            let read = now.wait_for(other).await.map(|now| now.runs());
+            read.ok().flatten()
+        }
+        None => None,
+    };
+    match read {
+        Some(runs) => runs,
         None => std::future::pending().await,
     }
 }
