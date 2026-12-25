@@ -320,12 +320,18 @@ impl Ledger {
     }
 
     /// Takes in GitHub's answer to `at` with `status` and `headers`,
-    /// counted for `reader`.
+    /// counted for `reader`: what they say of its allowance only when they
+    /// name it as the one `at` was counted against.
     pub(crate) fn answered(&self, at: &Target, reader: Reader, status: u16, headers: &HeaderMap) {
         let now = now_ms();
+        let named = headers
+            .get("x-ratelimit-resource")
+            .and_then(|v| v.to_str().ok());
         let mut state = self.state.lock();
-        let window = state.windows.entry(at.window()).or_default();
-        *window = window.after(status, headers, now);
+        if named.is_none_or(|r| r == at.resource) {
+            let window = state.windows.entry(at.window()).or_default();
+            *window = window.after(status, headers, now);
+        }
         state.count(reader.caller, |c| match status {
             304 => c.unchanged += 1,
             _ => c.sent += 1,
@@ -588,6 +594,24 @@ mod tests {
             })
         );
         assert!(ledger.take_counts().is_empty(), "taken afresh");
+    }
+
+    #[test]
+    fn an_answer_naming_another_allowance_never_holds_this_one() {
+        let ledger = Ledger::default();
+        let reset = (chrono::Utc::now().timestamp() + 60).to_string();
+        let spent = headers(&[
+            ("x-ratelimit-resource", "dependency_snapshots"),
+            ("x-ratelimit-remaining", "0"),
+            ("x-ratelimit-reset", reset.as_str()),
+        ]);
+        let core = target(
+            "k",
+            "core",
+            "https://x/repos/a/b/dependency-graph/snapshots",
+        );
+        ledger.answered(&core, Reader::AGENTS, 403, &spent);
+        assert!(ledger.admit(&core, Reader::AGENTS).is_ok());
     }
 
     #[test]
