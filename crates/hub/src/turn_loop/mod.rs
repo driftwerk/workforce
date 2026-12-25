@@ -1434,17 +1434,15 @@ pub(crate) async fn build_enhanced_prompt_with_context(
     // map directly — prompt assembly runs before ACTIVE_MCP_ENVS is scoped.
     // Neither note in a Desk group's boss conversation: its turns reach no
     // workspace or environment, only the group's engines.
-    let this_session = session_id.and_then(|sid| service.sessions.get(sid).ok().flatten());
-    let boss_turn = this_session.as_ref().is_some_and(|s| s.claims_desk_boss());
+    let session = session_id.and_then(|sid| service.sessions.get(sid).ok().flatten());
+    let boss_turn = session.as_ref().is_some_and(|s| s.claims_desk_boss());
+    let boss_conversation = session.as_ref().is_some_and(|s| s.is_boss_conversation());
     // A boss conversation's rounds, main's among them, are given what can
     // grow without end held small, and told where the rest is read.
-    let boss_round = boss_turn
-        || this_session
-            .as_ref()
-            .is_some_and(|s| s.is_boss_conversation());
+    let boss_round = boss_turn || boss_conversation;
     if workforce_agent::llm::mcp_workspace::any_workspaces() && !boss_turn {
-        let overrides = session_id
-            .and_then(|sid| service.sessions.get(sid).ok().flatten())
+        let overrides = session
+            .as_ref()
             .map(|s| s.active_mcp_envs())
             .unwrap_or_default();
         if let Some(note) = render_mcp_workspace_note(&overrides) {
@@ -1473,7 +1471,7 @@ pub(crate) async fn build_enhanced_prompt_with_context(
     // blocks it may write and where their syntax is.
     let guide = held::RICH_GUIDE;
     let guided = boss_round && service.tools.has(guide) && surface.admits(&[guide]);
-    if let Some(block) = this_session
+    if let Some(block) = session
         .as_ref()
         .filter(|_| !matches!(privacy, PromptPrivacy::Withheld { .. }))
         .and_then(|session| {
@@ -1680,11 +1678,13 @@ pub(crate) async fn build_enhanced_prompt_with_context(
         if let Ok(prefs) =
             crate::preferences::recent_preferences(store.as_ref(), &service.agent_id, uid).await
         {
-            let most = match boss_round {
+            let most = match boss_conversation {
                 true => BOSS_PREFERENCES,
-                false => usize::MAX,
+                false => prefs.len(),
             };
-            prompt.push_str(&crate::preferences::format_preferences_within(&prefs, most));
+            prompt.push_str(&crate::preferences::format_preferences_for_prompt(
+                &prefs, most,
+            ));
         }
     }
 
@@ -1721,6 +1721,8 @@ pub(crate) async fn build_enhanced_prompt_with_context(
         }
     }
 
+    part(&mut parts, "relationship", turn_context.len());
+
     // Resolve the "Recent Daily Notes" window from the episodic store
     // (identity-scoped), with the legacy per-user markdown file as a
     // fallback. This lives here, not in `dynamic_context`, because the
@@ -1731,8 +1733,6 @@ pub(crate) async fn build_enhanced_prompt_with_context(
     // the duration of the (network) store reads so concurrent turns for
     // the same agent don't serialise behind our round-trips; re-acquire to
     // render the rest of the dynamic context.
-    part(&mut parts, "relationship", turn_context.len());
-
     let mut identity = service.identity.write().await;
     let recent_daily_notes = if let Some(ref store) = service.memory_store {
         let slots = identity.daily_note_window(is_new_session);
@@ -2008,6 +2008,8 @@ pub(crate) async fn build_enhanced_prompt_with_context(
         }
     }
 
+    part(&mut parts, "training", turn_context.len());
+
     // `## Self-Learned Knowledge` — below Training, its own small top-k.
     // Suppressed during a curation turn so it can't read its own provisional
     // output back as fact (invariant #2; defensive — curation runs via
@@ -2016,7 +2018,6 @@ pub(crate) async fn build_enhanced_prompt_with_context(
     let in_curation = crate::self_learning::SELF_LEARNING_CURATION
         .try_with(|_| ())
         .is_ok();
-    part(&mut parts, "training", turn_context.len());
 
     if !in_curation {
         if let Some(msg) = user_message.filter(|_| !suppress_recall_injection) {
@@ -2059,11 +2060,11 @@ pub(crate) async fn build_enhanced_prompt_with_context(
         }
     }
 
+    part(&mut parts, "self_learned", turn_context.len());
+
     // `## Deep Expertise` — the knowledge-TREE counterpart to the block above,
     // its own `deep_expertise`-tagged top-k so a node's large body never
     // pollutes the atomic block. Same curation suppression and config knobs.
-    part(&mut parts, "self_learned", turn_context.len());
-
     if !in_curation {
         if let Some(msg) = user_message.filter(|_| !suppress_recall_injection) {
             if let (Some(store), Some(mem_store)) =
@@ -2402,10 +2403,10 @@ pub(crate) async fn build_enhanced_prompt_with_context(
     }
 
     part(&mut parts, "voice", turn_context.len());
-    if boss_round {
+    if boss_conversation {
         tracing::info!(
             target: crate::boss::TIMING,
-            chars = turn_context.len(),
+            bytes = turn_context.len(),
             parts = %context_parts(&parts),
             "a boss turn's context"
         );
@@ -3150,9 +3151,6 @@ pub(crate) fn note_surfaced_lessons(
 /// a session that is written to as it saves.
 const COMPACTION_SAVES: usize = 5;
 
-/// How many characters each named part of a turn's context took, as
-/// `notes=8000,crew=2400`, from where each part ended in `marks`; the parts
-/// that took none left out.
 /// The rich blocks a turn of `session` is taught: those both the agent has
 /// on and its client renders, and of a spoken turn only what works heard.
 pub(crate) fn rich_taught(
@@ -3178,6 +3176,9 @@ fn part(parts: &mut Vec<(&'static str, usize)>, name: &'static str, len: usize) 
     crate::boss::hands::reached(name);
 }
 
+/// How many bytes each named part of a turn's context took, as
+/// `notes=8000,crew=2400`, from the byte offset where each part ended in
+/// `marks`; the parts that took none left out.
 fn context_parts(marks: &[(&str, usize)]) -> String {
     marks
         .iter()

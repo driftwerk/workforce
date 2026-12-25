@@ -52,9 +52,9 @@ const OWN_AGAIN_FOR: chrono::Duration = chrono::Duration::days(1);
 const OWN_AGAIN: usize = 12_000;
 /// The most characters of any one of them given again.
 const OWN_AGAIN_EACH: usize = 4_000;
-/// The most characters of open watches, and of open promises, a round is
-/// given again; the rest are counted, and read by their tools.
-const LINES_AGAIN: usize = 2_000;
+/// The most characters of open watches a round is given again, the newest
+/// first; the rest are counted, and read with crew.watch.
+const WATCHES_AGAIN: usize = 2_000;
 /// What the person's own words given again are headed with.
 pub(crate) const OWN_AGAIN_HEAD: &str = "[What the person said to you in the last day, in \
      their own words, oldest first: what they said before, not new asks; your work list says \
@@ -65,8 +65,8 @@ const OWN_AGAIN_FROM: &str = "the person, earlier in your conversation";
 /// between tries.
 pub(crate) const SAY_FAILING_AT: i32 = 3;
 const MOST_BACKOFF: Duration = Duration::from_secs(15 * 60);
-/// How much of each open watch's note is given again; crew.watches reads
-/// it whole.
+/// How much of each open watch's note is given again; crew.watch's list
+/// reads it whole.
 const NOTE_SHOWN: usize = 300;
 /// What a stalled turn is logged and counted as failing with.
 const STALLED: &str = "it went silent too long, so it was cut";
@@ -1141,6 +1141,7 @@ pub(crate) async fn owed_again(
         false => within(
             watches
                 .iter()
+                .rev()
                 .map(|w| {
                     format!(
                         "- {} (watch_id {}, until {}): {}",
@@ -1151,12 +1152,13 @@ pub(crate) async fn owed_again(
                     )
                 })
                 .collect(),
-            "more open: crew.watches lists them all",
+            "more open: crew.watch with action list lists them all",
         ),
     };
     Ok([
         Some(format!(
-            "{}\n\n[Your open watches, as crew.watches gives them]\n{open}",
+            "{}\n\n[Your open watches, newest first, as crew.watch with action list gives \
+             them]\n{open}",
             work::regiven(&items)
         )),
         own_again(&words, carried, tz),
@@ -1167,23 +1169,14 @@ pub(crate) async fn owed_again(
     .join("\n\n"))
 }
 
-/// `lines` within [`LINES_AGAIN`] characters, each with its newline, in
+/// `lines` within [`WATCHES_AGAIN`] characters, each with its newline, in
 /// their order, then how many more there are and, as `rest` says, where
 /// they are read.
 fn within(lines: Vec<String>, rest: &str) -> String {
-    let shown: Vec<&str> = lines
-        .iter()
-        .scan(0, |chars, line| {
-            *chars += line.chars().count() + 1;
-            (*chars <= LINES_AGAIN).then_some(line.as_str())
-        })
-        .collect();
-    let more =
-        (shown.len() < lines.len()).then(|| format!("{} {rest}.", lines.len() - shown.len()));
+    let (shown, left) = work::cut(lines, usize::MAX, WATCHES_AGAIN);
     shown
         .into_iter()
-        .map(str::to_string)
-        .chain(more)
+        .chain((left > 0).then(|| format!("{left} {rest}.")))
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -1260,7 +1253,7 @@ pub(crate) async fn promised(
         format!(
             "[Your open promises to them, as notify's promises gives them: the hub tells them \
              each, so there is nothing to remember]\n{}",
-            within(lines, "more open: notify's promises gives them all")
+            lines.join("\n")
         )
     }))
 }

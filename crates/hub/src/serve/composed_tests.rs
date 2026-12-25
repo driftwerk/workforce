@@ -760,6 +760,58 @@ async fn a_boss_turn_hears_of_no_environment() {
     assert!(!boss.contains("Active environment"), "{boss}");
 }
 
+/// A boss conversation's prompt shows the person's newest preferences up
+/// to its cap and says where the rest are read, whatever task-locals its
+/// turn runs under; any other conversation's shows them all.
+#[tokio::test]
+async fn a_boss_conversation_s_prompt_holds_its_preferences_and_says_where_the_rest_are() {
+    let tmp = tempfile::tempdir().unwrap();
+    let service = plain_service(tmp.path()).await;
+    let store = service.memory_store.clone().expect("a memory store");
+    for n in 0..25 {
+        crate::preferences::remember_preference(
+            store.as_ref(),
+            &service.agent_id,
+            BOB,
+            &format!("Preference {n}"),
+            Some(format!("c{n}").as_str()),
+        )
+        .await
+        .unwrap();
+    }
+    let prompt = |session: Session| {
+        let service = Arc::clone(&service);
+        async move {
+            service.sessions.save(&session).unwrap();
+            crate::turn_loop::build_enhanced_prompt_with_context(
+                &service,
+                Some(&session.id),
+                Some(BOB),
+                true,
+                Some("hello"),
+                None,
+                PromptPrivacy::Private,
+                false,
+                PromptSurface::Full,
+            )
+            .await
+            .stable
+        }
+    };
+    let shown = |prompt: &str| prompt.matches("\n- (c").count();
+    let mut main = Session::new("desk", BOB, service.agent_id.as_str());
+    main.metadata_object_mut().insert(
+        workforce_common::session::BOSS_KEY.into(),
+        serde_json::json!({ "runtime": "conversation" }),
+    );
+    let main = prompt(main).await;
+    assert_eq!(shown(&main), 20, "{main}");
+    assert!(main.contains("remember_preference with action list reads them all"));
+    let other = prompt(Session::new("desk", BOB, service.agent_id.as_str())).await;
+    assert_eq!(shown(&other), 25, "{other}");
+    assert!(!other.contains("remember_preference with action list"));
+}
+
 /// An MCP host whose one server's sign-in is whatever the test sets.
 #[derive(Default)]
 struct SignInsHost {

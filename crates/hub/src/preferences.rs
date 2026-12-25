@@ -181,16 +181,12 @@ pub async fn remember_preference(
     })
 }
 
-/// Render the always-on preferences block. Empty string when there are none —
-/// never emit the header without content. The "say so when you apply one"
-/// instruction lives once in the cached legibility section, not here.
-pub fn format_preferences_for_prompt(prefs: &[Memory]) -> String {
-    format_preferences_within(prefs, usize::MAX)
-}
-
-/// [`format_preferences_for_prompt`] of the first `most` of `prefs`, then
-/// where the rest are read when there are more.
-pub fn format_preferences_within(prefs: &[Memory], most: usize) -> String {
+/// Render the always-on preferences block of the first `most` of `prefs`,
+/// then where the rest are read when there are more. Empty string when
+/// there are none — never emit the header without content. The "say so
+/// when you apply one" instruction lives once in the cached legibility
+/// section, not here.
+pub fn format_preferences_for_prompt(prefs: &[Memory], most: usize) -> String {
     if prefs.is_empty() {
         return String::new();
     }
@@ -531,7 +527,7 @@ mod tests {
 
     #[test]
     fn format_block_empty_when_no_prefs() {
-        assert!(format_preferences_for_prompt(&[]).is_empty());
+        assert!(format_preferences_for_prompt(&[], 5).is_empty());
     }
 
     #[test]
@@ -539,7 +535,7 @@ mod tests {
         let agent = AgentId::new("agent");
         let with_cat = build_preference(&agent, USER, "Be terse", Some("verbosity"));
         let plain = build_preference(&agent, USER, "Always show the SQL", None);
-        let block = format_preferences_for_prompt(&[with_cat, plain]);
+        let block = format_preferences_for_prompt(&[with_cat, plain], 2);
         assert!(block.contains("## Your Preferences"));
         assert!(block.contains("(verbosity) Be terse"));
         assert!(block.contains("- Always show the SQL"));
@@ -552,13 +548,10 @@ mod tests {
         let prefs: Vec<Memory> = (0..5)
             .map(|n| build_preference(&agent, USER, &format!("Preference {n}"), None))
             .collect();
-        let block = format_preferences_within(&prefs, 3);
+        let block = format_preferences_for_prompt(&prefs, 3);
         assert!(block.contains("- Preference 2\n") && !block.contains("Preference 3"));
         assert!(block.ends_with(PREFERENCES_READ), "{block}");
-        assert_eq!(
-            format_preferences_within(&prefs, 5),
-            format_preferences_for_prompt(&prefs)
-        );
+        assert!(!format_preferences_for_prompt(&prefs, 5).contains(PREFERENCES_READ));
     }
 
     #[tokio::test]

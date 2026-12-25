@@ -35,8 +35,6 @@ These parts are already bounded, so they are not held again here:
 
 The person's words and Desk's promises are never in a held part.
 
-The fence check that held the preferences block to 20 never matched during setup. Neither did the one that logged the context sizes. Both now go by the session instead.
-
 ## Setup step by step
 
 - **Marks.** A boss turn notes each step its setup reaches: `live`, `admitted`, `claimed`, `context`, `tools`, `system`, each named context part, `prompt`, `chain` and `compacted`. On the Claude Code engine it also notes `engine_auth`, `engine_tools` and `engine_started`.

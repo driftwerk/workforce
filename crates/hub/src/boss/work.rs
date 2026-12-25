@@ -504,7 +504,7 @@ fn render(items: &[WorkItem], max: usize) -> Vec<String> {
 
 /// As many of `entries` as `chars` characters and `most` entries hold, in
 /// their order, and how many are left out.
-fn cut(entries: Vec<String>, most: usize, chars: usize) -> (Vec<String>, usize) {
+pub(super) fn cut(entries: Vec<String>, most: usize, chars: usize) -> (Vec<String>, usize) {
     let all = entries.len();
     let kept: Vec<String> = entries
         .into_iter()
@@ -673,7 +673,8 @@ fn fenced(text: &str) -> String {
 /// turn): its open items as a tree in their order, each by its handle,
 /// state, title and holder, with how many closed items stand under it;
 /// never the closed items themselves, and never past [`OPEN_MAX`] items or
-/// [`INDEX_CHARS`] characters, what presses ([`presses`]) kept first.
+/// [`INDEX_CHARS`] characters, kept by [`urgency`] and shown as a tree of
+/// what is kept.
 pub fn regiven(items: &[WorkItem]) -> String {
     let open: Vec<&WorkItem> = items.iter().filter(|i| i.state.is_open()).collect();
     let open_ids: HashSet<Uuid> = open.iter().map(|i| i.id).collect();
@@ -685,16 +686,27 @@ pub fn regiven(items: &[WorkItem]) -> String {
             *counts.entry(parent).or_default() += 1;
             counts
         });
-    let entries = in_order(&by_parent(open.iter().copied()))
-        .into_iter()
-        .map(|(depth, item)| {
-            (
-                presses(item),
-                indexed(depth, item, closed_under.get(&item.id).copied()),
-            )
-        })
+    let entry = |(depth, item): (usize, &WorkItem)| {
+        indexed(depth, item, closed_under.get(&item.id).copied())
+    };
+    let mut ranked = in_order(&by_parent(open.iter().copied()));
+    ranked.sort_by_key(|(_, item)| urgency(item));
+    let (fits, _) = cut(
+        ranked.iter().copied().map(entry).collect(),
+        OPEN_MAX,
+        INDEX_CHARS - INDEX_FRAME,
+    );
+    let kept: HashSet<Uuid> = ranked
+        .iter()
+        .take(fits.len())
+        .map(|(_, item)| item.id)
         .collect();
-    let shown = pressing_first(entries, OPEN_MAX, INDEX_CHARS - INDEX_FRAME);
+    let shown: Vec<String> = in_order(&by_parent(
+        open.iter().copied().filter(|item| kept.contains(&item.id)),
+    ))
+    .into_iter()
+    .map(entry)
+    .collect();
     let left = open.len() - shown.len();
     let closed_elsewhere = items.len() - open.len() - closed_under.values().sum::<usize>();
     let listing = match shown.is_empty() {
@@ -720,36 +732,15 @@ pub fn regiven(items: &[WorkItem]) -> String {
     format!("{INDEX}\n{INDEX_READS}\n{}", fenced(&body))
 }
 
-/// Whether `item` presses: the person's ask, a promise to them, what is
-/// being done, or what waits on the person.
-fn presses(item: &WorkItem) -> bool {
-    matches!(item.kind, ItemKind::Ask | ItemKind::Promise)
-        || item.state == ItemState::Doing
-        || item.holder == Holder::Person
-}
-
-/// Of `entries`, each marked whether it presses, the most of them within
-/// `most` entries and `chars` characters, each with its newline: those that
-/// press first, then the rest, in their order.
-fn pressing_first(entries: Vec<(bool, String)>, most: usize, chars: usize) -> Vec<String> {
-    let (pressing, rest): (Vec<_>, Vec<_>) = entries
-        .into_iter()
-        .enumerate()
-        .partition(|(_, (presses, _))| *presses);
-    let mut kept: Vec<(usize, String)> = pressing
-        .into_iter()
-        .chain(rest)
-        .take(most)
-        .scan(0, |used, (n, (_, entry))| {
-            let cost = entry.chars().count() + 1;
-            let fits = *used + cost <= chars;
-            *used += if fits { cost } else { 0 };
-            Some(fits.then_some((n, entry)))
-        })
-        .flatten()
-        .collect();
-    kept.sort_by_key(|(n, _)| *n);
-    kept.into_iter().map(|(_, entry)| entry).collect()
+/// How soon `item` is to be seen again, the least first: the person's
+/// asks, promises to them and what waits on them, then what is being done,
+/// then the rest.
+fn urgency(item: &WorkItem) -> u8 {
+    match (&item.kind, &item.holder, &item.state) {
+        (ItemKind::Ask | ItemKind::Promise, _, _) | (_, Holder::Person, _) => 0,
+        (_, _, ItemState::Doing) => 1,
+        _ => 2,
+    }
 }
 
 /// `n` of `what`, as said.
