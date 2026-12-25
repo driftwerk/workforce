@@ -15,7 +15,7 @@ name: Dev install
 on:
   workflow_dispatch:
 
-# Each commit started is built once, to the end.
+# Two builds of one commit never run at once, and none is cut short.
 concurrency:
   group: dev-install-${{ github.sha }}
   cancel-in-progress: false
