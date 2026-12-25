@@ -1947,7 +1947,10 @@ async fn main_stays_within_its_front_budget_through_a_hundred_turn_ends_of_thirt
 async fn a_context_started_over_is_given_the_person_s_own_words_again() {
     let store = MemoryBossStore::default();
     let c = conversation(&store).await;
-    let alone = owed_again(&store, &c, None, chrono_tz::UTC).await.unwrap();
+    let alone = owed_again(&store, &c, None, chrono_tz::UTC)
+        .await
+        .unwrap()
+        .text;
     assert!(!alone.contains(OWN_AGAIN_HEAD), "{alone}");
 
     let asks = [
@@ -1961,7 +1964,10 @@ async fn a_context_started_over_is_given_the_person_s_own_words_again() {
     }
     let pending = kind_of(&store, &c, NoticeKind::Person, "and the PRs?").await;
     store.give(c.id, &seqs, "c:1").await.unwrap();
-    let owed = owed_again(&store, &c, None, chrono_tz::UTC).await.unwrap();
+    let owed = owed_again(&store, &c, None, chrono_tz::UTC)
+        .await
+        .unwrap()
+        .text;
     let own = &owed[owed.find(OWN_AGAIN_HEAD).expect("given again")..];
     let at = |text: &str| own.find(text).unwrap_or_else(|| panic!("{text} in {own}"));
     assert!(
@@ -1982,7 +1988,10 @@ async fn a_context_started_over_is_given_the_person_s_own_words_again() {
     .await;
     store.give(c.id, &[pending], "c:2").await.unwrap();
     store.give(c.id, &many, "c:3").await.unwrap();
-    let owed = owed_again(&store, &c, None, chrono_tz::UTC).await.unwrap();
+    let owed = owed_again(&store, &c, None, chrono_tz::UTC)
+        .await
+        .unwrap()
+        .text;
     let own = &owed[owed.find(OWN_AGAIN_HEAD).unwrap()..];
     assert!(
         own.chars().count() <= OWN_AGAIN + OWN_AGAIN_HEAD.len() + 300,
@@ -2003,7 +2012,8 @@ async fn a_context_started_over_is_given_the_person_s_own_words_again() {
 
     let carried = owed_again(&store, &c, Some("c:3"), chrono_tz::UTC)
         .await
-        .unwrap();
+        .unwrap()
+        .text;
     assert!(
         !carried.contains("a long brief") && carried.contains(asks[2]),
         "the words a fresh transcript's own input carries aren't given twice"
@@ -2133,18 +2143,27 @@ fn a_fresh_opening_s_own_blocks_stay_small_however_full_their_sources() {
     assert!(blocks[0].contains("not shown: crew.work list reads them."));
 }
 
-/// A fresh opening of main, from fixtures with every source full: its
-/// system prompt with the person's preferences, its turn's context with
-/// each part that can grow at its hold, its channel's own words, what it is
-/// owed again, its catch-up on a compacted conversation and a round of
-/// notices, all under 30K tokens beside the tool names its engine defers.
-/// The person's words, Desk's promises and where the rest is read stay.
+/// How main's DM rows of the person's words stand to their own words of the
+/// last day: on a real main they are the same messages, each DM row keyed by
+/// its notice ([`crate::boss::person`]'s `row`); the worst case has none of them
+/// alike.
 #[cfg(feature = "postgres")]
-#[tokio::test]
-async fn a_fresh_opening_of_main_stays_under_30k_tokens_beside_its_tool_names() {
+#[derive(Clone, Copy)]
+enum Rows {
+    Shared,
+    Distinct,
+}
+
+/// Each part of a fresh opening of main, from fixtures with every source
+/// full: its system prompt, the person's preferences, its turn's context
+/// with each part that can grow at its hold, its channel's own words, what
+/// it is owed again, its catch-up on a compacted conversation whose DM rows
+/// are as `rows` says, and a round of notices.
+#[cfg(feature = "postgres")]
+async fn a_fresh_opening_of_main(rows: Rows) -> Vec<(&'static str, String)> {
     use crate::turn_loop::held;
     use workforce_common::rich::RichFeatures;
-    use workforce_common::session::{estimate_tokens, Session, BOSS_KEY};
+    use workforce_common::session::{Session, BOSS_KEY};
     use workforce_memory::types::{Memory, MemoryLayer};
 
     let tmp = tempfile::tempdir().unwrap();
@@ -2165,6 +2184,10 @@ async fn a_fresh_opening_of_main_stays_under_30k_tokens_beside_its_tool_names() 
         "person",
         service.agent_id.as_str(),
     );
+    let c = Uuid::new_v4();
+    let now = Utc::now();
+    let words = a_day_of_words(c, now);
+    main.id = c.to_string();
     main.metadata_object_mut()
         .insert(BOSS_KEY.into(), json!({}));
     main.set_rendered_rich(RichFeatures::ALL);
@@ -2172,9 +2195,19 @@ async fn a_fresh_opening_of_main_stays_under_30k_tokens_beside_its_tool_names() 
         "[Compaction Summary — earlier conversation condensed]\n\n{}",
         "What was decided, what is open and what the person asked for. ".repeat(100)
     ));
-    for n in 0..40 {
-        main.add_user_message(&format!("{n}: {}", "w".repeat(1_000)), None);
-        main.add_assistant_message("Noted.", 1);
+    for (n, said) in words.iter().enumerate() {
+        main.add_user_message(
+            &match rows {
+                Rows::Shared => said.notice.text.clone(),
+                Rows::Distinct => format!("{n}: {}", "w".repeat(1_000)),
+            },
+            None,
+        );
+        if let (Rows::Shared, Some(row)) = (rows, main.messages.last_mut()) {
+            let (_, id) = crate::boss::person::Via::of_dedupe(&said.notice.dedupe).unwrap();
+            row.id = crate::boss::person::row_id(c, id);
+        }
+        main.add_assistant_message(&format!("Noted {n}."), 1);
     }
     service.sessions.save(&main).unwrap();
     let opened = crate::turn_loop::build_enhanced_prompt_with_context(
@@ -2225,13 +2258,12 @@ async fn a_fresh_opening_of_main_stays_under_30k_tokens_beside_its_tool_names() 
         held::DESK_WORK_MORE,
     );
 
-    let c = Uuid::new_v4();
-    let now = Utc::now();
     let items = a_full_work_list(c, now);
-    let words = a_day_of_words(c, now);
     let watches = all_watches_given();
     let promises = all_promises_given();
-    let own = own_again(&words, None, chrono_tz::UTC).unwrap();
+    let (kept, earlier) = own_kept(&words, None, chrono_tz::UTC);
+    let own = own_said(&kept, earlier).unwrap();
+    let owed = rows_of(c, &kept);
     let crew_said = "the session finished its step and waits for the next one. ".repeat(7);
     let batch: Vec<Notice> =
         std::iter::once((NoticeKind::Person, "Where is the export now?".to_string()))
@@ -2243,6 +2275,7 @@ async fn a_fresh_opening_of_main_stays_under_30k_tokens_beside_its_tool_names() 
         &service.sessions.get(&main.id).unwrap().unwrap(),
         None,
         None,
+        &owed,
     )
     .unwrap();
     let oversight = workforce_common::oversight::Oversight {
@@ -2250,8 +2283,8 @@ async fn a_fresh_opening_of_main_stays_under_30k_tokens_beside_its_tool_names() 
         ..Default::default()
     };
 
-    let parts = [
-        ("system", opened.stable.clone()),
+    vec![
+        ("system", opened.stable),
         (
             "preferences",
             crate::preferences::format_preferences_for_prompt(
@@ -2259,7 +2292,7 @@ async fn a_fresh_opening_of_main_stays_under_30k_tokens_beside_its_tool_names() 
                 crate::turn_loop::BOSS_PREFERENCES,
             ),
         ),
-        ("context", opened.turn_context.clone()),
+        ("context", opened.turn_context),
         (
             "memories",
             format!("{}{}", recalled.join("\n"), held::MEMORY_MORE),
@@ -2269,35 +2302,72 @@ async fn a_fresh_opening_of_main_stays_under_30k_tokens_beside_its_tool_names() 
         ("crew", "k".repeat(crate::desk_crew::context::CAP_CHARS)),
         ("channel", crate::boss::prompt::system(&oversight)),
         ("work", crate::boss::work::regiven(&items)),
-        ("watches", watches.clone()),
-        ("promises", promises.clone()),
-        ("own_words", own.clone()),
+        ("watches", watches),
+        ("promises", promises),
+        ("own_words", own),
         ("board", "b".repeat(crate::boss::board::BOARD_CHARS)),
-        ("catch_up", caught_up.clone()),
+        ("catch_up", caught_up),
         (
             "round",
             crate::boss::inbox::round(None, &batch, chrono_tz::UTC),
         ),
-    ];
-    let sized: Vec<(&str, u32)> = parts
+    ]
+}
+
+/// A fresh opening of main stays under 30K tokens beside the tool names its
+/// engine defers, its catch-up leaving out the person's words its own block
+/// gives whole. The person's newest words are given once, Desk's replies,
+/// its promises and where the rest is read stay. With none of the DM's rows
+/// alike, the worst case, it is held near the same.
+#[cfg(feature = "postgres")]
+#[tokio::test]
+async fn a_fresh_opening_of_main_stays_under_30k_tokens_beside_its_tool_names() {
+    use workforce_common::session::estimate_tokens;
+    let sized = |parts: &[(&'static str, String)]| -> (u32, Vec<(&'static str, u32)>) {
+        let sized: Vec<(&str, u32)> = parts
+            .iter()
+            .map(|(name, text)| (*name, estimate_tokens(text)))
+            .collect();
+        (sized.iter().map(|(_, t)| t).sum(), sized)
+    };
+    let parts = a_fresh_opening_of_main(Rows::Shared).await;
+    let (tokens, each) = sized(&parts);
+    assert!(tokens < 30_000, "{tokens} tokens: {each:?}");
+    let part = |name: &str| {
+        parts
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, text)| text.as_str())
+            .unwrap()
+    };
+    let opening = parts
         .iter()
-        .map(|(name, text)| (*name, estimate_tokens(text)))
-        .collect();
-    let tokens: u32 = sized.iter().map(|(_, t)| t).sum();
-    assert!(tokens < 30_000, "{tokens} tokens: {sized:?}");
+        .map(|(_, text)| text.as_str())
+        .collect::<String>();
+    assert_eq!(
+        opening.matches("word 39.").count(),
+        1,
+        "the person's newest words, once"
+    );
+    assert!(part("own_words").contains("word 39."));
     assert!(
-        opened.stable.contains(held::RICH_GUIDES[0].1) && !opened.stable.contains("```wf-"),
+        part("catch_up").contains("Noted 39.") && part("catch_up").contains("What was decided")
+    );
+    assert!(
+        part("system").contains(crate::turn_loop::held::RICH_GUIDES[0].1)
+            && !part("system").contains("```wf-"),
         "the rich blocks are read on demand"
     );
-    assert!(own.contains("word 39."), "the person's newest words");
     assert_eq!(
-        promises.lines().count(),
+        part("promises").lines().count(),
         crate::notices::promises::MAX_WAITING,
         "every promise whole"
     );
-    assert!(watches.ends_with("lists them all."), "{watches}");
-    assert!(caught_up.contains("39: ") && caught_up.contains("What was decided"));
-    assert!(parts[14].1.contains("Where is the export now?"));
+    assert!(part("watches").ends_with("lists them all."));
+    assert!(part("round").contains("Where is the export now?"));
+
+    let (worst, each) = sized(&a_fresh_opening_of_main(Rows::Distinct).await);
+    assert!(worst < 32_500, "{worst} tokens: {each:?}");
 }
 
 #[test]
@@ -2333,7 +2403,10 @@ async fn the_newest_open_watches_are_given_again_and_the_rest_counted() {
             .await
             .unwrap();
     }
-    let owed = owed_again(&store, &c, None, chrono_tz::UTC).await.unwrap();
+    let owed = owed_again(&store, &c, None, chrono_tz::UTC)
+        .await
+        .unwrap()
+        .text;
     let at = |w: &crate::boss::store::Watch| owed.find(&w.id.to_string());
     assert!(
         matches!((at(&watches[29]), at(&watches[28])), (Some(newest), Some(next)) if newest < next),

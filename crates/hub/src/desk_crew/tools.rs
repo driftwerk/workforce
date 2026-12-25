@@ -1861,6 +1861,7 @@ mod tests {
                 super::super::assignments::LIST,
                 super::super::machines::MACHINES,
                 super::super::machines::FOLDERS,
+                super::super::rich::NAME,
             ],
             "a crew read that can change something is in KEEPS"
         );

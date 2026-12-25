@@ -76,6 +76,9 @@ pub(crate) struct BossTurn {
     round: AtomicU32,
     /// The most rounds it runs, once its run is set up.
     most_rounds: OnceLock<u32>,
+    /// The rows of the person's DM its input gives again whole, as their
+    /// own words of the last day.
+    owed_rows: OnceLock<Vec<String>>,
     /// How many turns in a row ran out of rounds before it, when all it was
     /// given is to go on from them.
     out_of_rounds: AtomicU32,
@@ -203,6 +206,7 @@ impl BossTurn {
             board: Mutex::default(),
             round: AtomicU32::default(),
             most_rounds: OnceLock::new(),
+            owed_rows: OnceLock::new(),
             out_of_rounds: AtomicU32::default(),
         }
     }
@@ -286,6 +290,16 @@ impl BossTurn {
     /// Notes that its input carries a situation board of `len` bytes.
     pub(crate) fn carries_board(&self, len: usize) {
         *self.board.lock() = Some(len);
+    }
+
+    /// Notes that its input gives the person's DM's `rows` again whole.
+    pub(crate) fn owes(&self, rows: Vec<String>) {
+        let _ = self.owed_rows.set(rows);
+    }
+
+    /// The rows of the person's DM its input gives again whole.
+    pub(crate) fn owed_rows(&self) -> &[String] {
+        self.owed_rows.get().map_or(&[], Vec::as_slice)
     }
 
     /// Notes that it runs `most` rounds at most.
