@@ -1973,8 +1973,11 @@ async fn a_context_started_over_is_given_the_person_s_own_words_again() {
     assert!(owed.contains(work::INDEX), "beside the work list");
 
     let long = "a long brief ".repeat(1_000);
+    let briefs: Vec<String> = (0..5).map(|n| format!("{n} {long}")).collect();
     let many: Vec<i64> = futures::future::join_all(
-        (0..5).map(|n| kind_of(&store, &c, NoticeKind::Person, &format!("{n} {long}"))),
+        briefs
+            .iter()
+            .map(|brief| kind_of(&store, &c, NoticeKind::Person, brief)),
     )
     .await;
     store.give(c.id, &[pending], "c:2").await.unwrap();
