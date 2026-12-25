@@ -1098,19 +1098,32 @@ impl SessionMessage {
         true
     }
 
-    /// Whether this is `read` as a cut to fit the context left it
-    /// ([`Self::clip_to`], [`Self::cut_board`]): all else as it was, and
-    /// its words `read`'s head under the cut's note, or `read`'s with its
-    /// board said to be an earlier one. Nothing a person redacted or
-    /// shortened reads as one.
-    fn cut_from(&self, read: &SessionMessage) -> bool {
-        let rest_kept = SessionMessage {
-            content: read.content.clone(),
-            tokens: read.tokens,
-            ..self.clone()
-        } == *read;
-        rest_kept
-            && (clipped(&self.content, &read.content) || board_cut(&self.content, &read.content))
+    /// Whether this is `read`, whose situation board is `board` bytes if
+    /// it carries one, as the cuts to fit a turn's context left it: its
+    /// board cut ([`Self::cut_board`]), its words cut to their head
+    /// ([`Self::clip_to`]), or both, all else as it was. Nothing a person
+    /// redacted or shortened reads as one, nor a cut of words that scrubbing
+    /// at rest would still change.
+    fn cut_from(&self, read: &SessionMessage, board: Option<usize>) -> bool {
+        let boarded = board.and_then(|len| {
+            let mut cut = read.clone();
+            cut.cut_board(len).then_some(cut)
+        });
+        let rest_kept = |from: &SessionMessage| {
+            SessionMessage {
+                content: from.content.clone(),
+                tokens: from.tokens,
+                ..self.clone()
+            } == *from
+        };
+        std::iter::once(read)
+            .chain(boarded.as_ref())
+            .filter(|from| rest_kept(*from))
+            .any(|from| {
+                self.content == from.content
+                    || (clipped(&self.content, &from.content)
+                        && crate::financial::scrubbed(&from.content) == from.content)
+            })
     }
 
     pub fn is_compaction_summary(&self) -> bool {
@@ -3037,10 +3050,16 @@ impl Session {
             .messages
             .split_at_checked(read.messages.len())
             .filter(|_| now.cached_message_count.is_none())?;
+        let boards = read.boards();
         read.messages
             .iter()
             .zip(was)
-            .all(|(r, w)| r.id == w.id && (r == w || kept.contains(r.id.as_str()) || w.cut_from(r)))
+            .all(|(r, w)| {
+                r.id == w.id
+                    && (r == w
+                        || kept.contains(r.id.as_str())
+                        || w.cut_from(r, boards.get(&r.id).copied()))
+            })
             .then_some(())?;
         let rewritten: HashMap<&str, &SessionMessage> = read
             .messages
@@ -3100,23 +3119,12 @@ fn before_cut(content: &str) -> (&str, usize) {
         .unwrap_or((content, content.chars().count()))
 }
 
-/// Whether `now` is `was` cut to its head under [`CUT_NOTE`]
-/// ([`SessionMessage::clip_to`]).
+/// Whether `now` is `was` cut to its head under [`CUT_NOTE`], saying how
+/// long `was` first was ([`SessionMessage::clip_to`]).
 fn clipped(now: &str, was: &str) -> bool {
-    let cut = now.rsplit_once(CUT_NOTE).filter(|(_, note)| {
-        note.strip_suffix(" characters]")
-            .is_some_and(|n| n.parse::<usize>().is_ok())
-    });
-    cut.is_some_and(|(head, _)| before_cut(was).0.starts_with(head))
-}
-
-/// Whether `now` is `was` with its situation board cut to
-/// [`EARLIER_BOARD`] ([`SessionMessage::cut_board`]).
-fn board_cut(now: &str, was: &str) -> bool {
-    was.find(BOARD_HEAD).is_some_and(|at| {
-        now.strip_prefix(&was[..at])
-            .and_then(|rest| rest.strip_prefix(EARLIER_BOARD))
-            .is_some_and(|after| after.len() <= was.len() - at && was.ends_with(after))
+    let (body, length) = before_cut(was);
+    now.rsplit_once(CUT_NOTE).is_some_and(|(head, note)| {
+        note == format!("{length} characters]") && body.starts_with(head)
     })
 }
 
@@ -11622,7 +11630,11 @@ mod tests {
         let mut read = Session::new("desk", "u", "boss");
         let report = read.add_user_message(&"a long session report ".repeat(2_000), None);
         let board = format!("{BOARD_HEAD}]\n- work 1 · working");
-        let round = read.add_user_message(&format!("{board}\n\n[notice] CI went green."), None);
+        let rest = format!(
+            "\n\n[notice] CI went green. {}",
+            "a long reply ".repeat(1_000)
+        );
+        let round = read.add_user_message(&format!("{board}{rest}"), None);
         read.hold_board(&round, board.len());
         for n in 0..4 {
             read.add_user_message(&format!("Ticket {n} finished."), None);
@@ -11638,6 +11650,7 @@ mod tests {
         let mut turn = read.clone();
         assert!(turn.messages[0].clip_to(100));
         assert!(turn.messages[1].cut_board(board.len()));
+        assert!(turn.messages[1].clip_to(100), "its board cut, then clipped");
         turn.add_user_message("meanwhile", None);
         let onto = carried(&turn).expect("rows cut to fit hold nothing the summary lacks");
         assert!(onto.messages.iter().any(|m| m.is_compaction_summary()));
@@ -11650,17 +11663,30 @@ mod tests {
             Some("meanwhile")
         );
 
+        let mut boarded = read.clone();
+        assert!(boarded.messages[1].cut_board(board.len()));
+        assert!(carried(&boarded).is_some(), "its board cut alone");
+
         let mut twice = read.clone();
         assert!(twice.messages[0].clip_to(400));
         let once = twice.messages[0].clone();
         assert!(twice.messages[0].clip_to(100));
-        assert!(twice.messages[0].cut_from(&once), "a cut row cut again");
+        assert!(
+            twice.messages[0].cut_from(&once, None),
+            "a cut row cut again"
+        );
 
-        let edits: [fn(&mut SessionMessage); 4] = [
+        let edits: [fn(&mut SessionMessage); 5] = [
             |m| m.content = m.content.replace("report", "[REDACTED]"),
             |m| m.content.truncate(40),
             |m| m.content = format!("{}{CUT_NOTE}9 characters]", "someone else's words"),
             |m| m.external_id = Some("edited".into()),
+            |m| {
+                let at = m.content.rfind("report").unwrap_or_default();
+                m.content
+                    .replace_range(at..at + "report".len(), "[REDACTED]");
+                m.clip_to(100);
+            },
         ];
         for edit in edits {
             let mut edited = read.clone();
@@ -11671,11 +11697,18 @@ mod tests {
                 edited.messages[0].content
             );
         }
-        let mut reworded = read.clone();
-        reworded.messages[1].content = format!("{EARLIER_BOARD}\n\n[notice] CI went red.");
+        let reworded = |content: String| {
+            let mut now = read.clone();
+            now.messages[1].content = content;
+            carried(&now)
+        };
         assert!(
-            carried(&reworded).is_none(),
+            reworded(format!("{EARLIER_BOARD}\n\n[notice] CI went red.")).is_none(),
             "a board cut keeps the rest of its row"
+        );
+        assert!(
+            reworded(format!("{EARLIER_BOARD}{}", &rest[4..])).is_none(),
+            "and all of it"
         );
     }
 

@@ -13,7 +13,7 @@ Follows DW-1180 (designs/dw-1163b-desk-stays-on-the-ball.md, hub #839–#841, De
 4. None of this could be measured: the hub's boss code logs at warning level only, so "a boss turn ended" and its timings never reached the log.
 
 **After this change.**
-- Main's transcript starts afresh at 60K tokens, whatever the window, and every restart frees at least 20K.
+- Main's transcript starts afresh at 60K tokens, whatever the window, and every restart frees at least a third of it, however large its opening.
 - A compaction lands even when a turn trimmed rows to fit meanwhile. A real edit or redaction still makes it give way.
 - Desk shows it is on the answer the moment his words are taken. If no words have reached him within 3 seconds (1.5 s for speech), the quick answer comes, whether Desk was idle or busy.
 - Every turn logs how long each part took, and how big the transcript is and where it restarts.
@@ -57,19 +57,19 @@ From the log, on 25 Dec, metadata only:
 ### 2.1 Main's transcript budget (B/hands.rs)
 
 `restart_at(slot, model, percent, front)`:
-- main (`front`): `min(percent of window, FRONT_BUDGET).max(opened + FRONT_ROOM)`, where `FRONT_ROOM = FRONT_BUDGET / 3`;
+- main (`front`): `min(percent of window, FRONT_BUDGET).max(opened × 1.5)`;
 - a child: `max(percent of window, 2 × opened)`, as today;
 - either way, never past `resumable(window)`.
 
-The window is the transcript's own (`ran_in`), so the budget is absolute. `FRONT_ROOM` keeps a large opening from making main restart on every turn. The hub's own session threshold keeps `share_of`, since that one is measured in the hub's window.
+The window is the transcript's own (`ran_in`), so the budget is absolute. The 1.5 × opened floor keeps a large opening from making main restart every few turns: a restart rereads its opening uncached, so each one frees at least a third of the transcript. The hub's own session threshold keeps `share_of`, since that one is measured in the hub's window.
 
 ### 2.2 A compaction lands over a turn's cuts (C/session.rs)
 
-`SessionMessage::cut_from(read)` is true when a row is `read` as `clip_to` or `cut_board` left it:
+`SessionMessage::cut_from(read, board)` is true when a row is `read` as `cut_board`, `clip_to`, or both in that order, left it. The board's length comes from `read.boards()`, and the cut is replayed on a copy of `read`:
 - every field but `content` and `tokens` is equal;
 - and either:
-  - the content is a head of `read`'s body under `CUT_NOTE` with a count (`clipped`), or
-  - it is `read` with its board replaced by `EARLIER_BOARD` and the rest of the row kept (`board_cut`).
+  - the content is `read`'s, or `read`'s with its board cut, exactly; or
+  - it is a head of either under `CUT_NOTE`, and the note's count is that source's whole length (`clipped`), and scrubbing that source at rest would not change it.
 
 `compaction_onto` accepts a folded row that is a `cut_from` of what it read, because the summary was made from the fuller text. An edit, a redaction, a person's truncation, or any change to another field still makes the compaction give way, exactly as today.
 
@@ -116,13 +116,13 @@ The window is the transcript's own (`ran_in`), so the budget is absolute. `FRONT
 PR 1:
 - `restart_at` through `outgrown`, table-driven:
   - main restarts past 60K in a 1M and in a 200K window;
-  - never within `FRONT_ROOM` of its opening;
+  - never below 1.5 × its opening, in 1M and in 200K;
   - a lower set percent is kept;
   - children unchanged.
 - On the Claude Code path (B/tests/transcripts.rs): a real CLI turn's reading (opened 30K, read 64K, window 1M) makes main's transcript outgrown, and a channel's not.
 - `compaction_onto`:
-  - lands over a clipped, re-clipped and board-cut folded row, with the turn's appended row kept after it;
-  - gives way to a redaction, a person's truncation, a forged cut note, another field changed, or a board row reworded.
+  - lands over a clipped, re-clipped, board-cut, and board-cut-then-clipped folded row, with the turn's appended row kept after it;
+  - gives way to a redaction, a redaction past the head then clipped, a person's truncation, a forged cut note, another field changed, or a board row reworded or its rest shortened.
 - The default filter keeps `boss::timing` and `quick_reply` at info, and nothing else of the boss.
 
 PR 2:
