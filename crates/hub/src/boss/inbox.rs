@@ -5,10 +5,14 @@ use std::collections::HashSet;
 
 use chrono_tz::Tz;
 use uuid::Uuid;
+use workforce_common::channels::DESK_CHANNEL;
 
+use super::person::SPOKEN;
 use super::store::{Notice, NoticeKind};
 use super::work::asks::ask_handle;
+use crate::desk_crew::deliver::said_on_phone;
 use crate::desk_surface::CHECK_IN;
+use crate::turn_loop::voice_mode_directive;
 
 /// The most notices one round is given, and the most of their text: the
 /// rest wait for the next round. A session's turn is its card, so the
@@ -17,6 +21,9 @@ pub const ROUND_NOTICES: usize = 40;
 pub const ROUND_CHARS: usize = 48_000;
 
 const HEAD: &str = "[Notices since your last look, oldest first]";
+/// Leads how to answer the person's words said aloud.
+const ALOUD: &str = "[The person spoke to you and hears your answer: what you tell them with \
+     crew.tell_person is read to them. Your working notes aren't.]";
 pub(crate) const AGAIN: &str = "(again: you may have seen this before the last turn ended)";
 /// What the notices a runner gives a running turn are known by there.
 const GIVEN: &str = "boss:";
@@ -80,8 +87,29 @@ pub fn round(regiven: Option<&str>, batch: &[Notice], tz: Tz) -> String {
     std::iter::once(CHECK_IN.to_string())
         .chain(regiven.map(str::to_string))
         .chain(notices)
+        .chain(batch.iter().any(aloud).then(heard))
         .collect::<Vec<_>>()
         .join("\n\n")
+}
+
+/// Whether `n` is the person's words, said aloud.
+fn aloud(n: &Notice) -> bool {
+    n.notice.kind == NoticeKind::Person && n.notice.source == SPOKEN
+}
+
+/// How a boss answers words said aloud: as any agent does on a turn that is
+/// heard, in what it tells the person.
+fn heard() -> String {
+    let turn = said_on_phone(true);
+    let speech = turn.speech();
+    format!(
+        "{ALOUD}\n{}",
+        voice_mode_directive(
+            speech.map_or("", |s| s.provider.as_str()),
+            speech.and_then(|s| s.model.as_deref()),
+            DESK_CHANNEL
+        )
+    )
 }
 
 /// Notice `n` as entry `number`: the person's own words said as theirs,
@@ -94,7 +122,8 @@ fn entry(number: usize, n: &Notice, tz: Tz) -> String {
     };
     match n.notice.kind {
         NoticeKind::Person => format!(
-            "{number}. {at} · the person wrote to you{again}:\n{}{}",
+            "{number}. {at} · the person {} to you{again}:\n{}{}",
+            if aloud(n) { "spoke" } else { "wrote" },
             n.notice.text,
             ask_handle(n)
                 .map(|h| format!("\n(On your work list as ask {h}.)"))
@@ -159,6 +188,30 @@ mod tests {
         let huge = [notice(0, NoticeKind::TurnEnd, &"x".repeat(200_000), 0)];
         assert_eq!(next_batch(&huge), 1, "one too long for a round still goes");
         assert_eq!(next_batch(&[]), 0);
+    }
+
+    #[test]
+    fn a_round_with_words_said_aloud_asks_for_an_answer_that_is_heard_and_no_other_does() {
+        let mut aloud = notice(1, NoticeKind::Person, "Is it out?", 0);
+        aloud.notice.source = SPOKEN.into();
+        let typed = notice(2, NoticeKind::Person, "And the docs?", 0);
+        let ended = notice(3, NoticeKind::TurnEnd, "Ticket 3 finished.", 0);
+        let said = round(None, &[aloud, typed.clone(), ended.clone()], chrono_tz::UTC);
+        assert!(
+            said.contains("the person spoke to you:\nIs it out?"),
+            "{said}"
+        );
+        assert!(
+            said.contains("the person wrote to you:\nAnd the docs?"),
+            "{said}"
+        );
+        let as_any_agent = voice_mode_directive("kokoro", None, DESK_CHANNEL);
+        assert!(said.ends_with(&as_any_agent), "{said}");
+        let read = round(None, &[typed, ended], chrono_tz::UTC);
+        assert!(
+            !read.contains("VOICE MODE") && !read.contains(ALOUD),
+            "{read}"
+        );
     }
 
     #[test]

@@ -1205,6 +1205,27 @@ impl BossStore for PostgresBossStore {
         Ok(given)
     }
 
+    async fn given(&self, conversation: Uuid, turn: &str) -> Result<Vec<Notice>> {
+        self.many(
+            "SELECT * FROM inbox WHERE conversation = $1 \
+             AND (given_turn = $2 OR starts_with(given_turn, $2 || ':')) ORDER BY seq",
+            &[&conversation, &turn],
+            notice_of,
+        )
+        .await
+    }
+
+    async fn take_back(&self, conversation: Uuid, dedupe: &str, note: &str) -> Result<bool> {
+        let taken = self
+            .changed(
+                "UPDATE inbox SET state = 'done', done_at = now(), note = $3 \
+                 WHERE conversation = $1 AND dedupe = $2 AND state = 'pending'",
+                &[&conversation, &dedupe, &note],
+            )
+            .await?;
+        Ok(taken == 1)
+    }
+
     async fn phones_in(&self, conversation: Uuid) -> Result<Vec<Uuid>> {
         self.many(
             "SELECT DISTINCT phone FROM inbox \

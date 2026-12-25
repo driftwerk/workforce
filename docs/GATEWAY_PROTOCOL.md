@@ -134,7 +134,9 @@ arriving right after it closes nothing:
 
 A phone paired with Desk hears its person's DM with one agent, as its turns
 are written, on a WebSocket at `GET /api/desk/dm/{agent}/listen` over its own
-link. There is no query. A hub that has it offers `desk.phone_listen` in the
+link. Its optional query is `messages`: up to 50 `id`s the phone gave messages
+of its own, comma-separated, to be told where they stand; any other value is
+`400`. A hub that has it offers `desk.phone_listen` in the
 `features` of the `hello` it says on that phone's `/ws/desk`; the same hub
 takes `"spoken": true` in `POST /api/desk/dm/{agent}/say`. Without it, a
 phone reads the conversation instead.
@@ -153,11 +155,13 @@ Each frame is an object with `type`, `content`, `session_id` and `speakable`
 | `id` | The message the frame is of, as the conversation has it. On a turn's frames, the answer it is writing |
 | `turn_ref` | The turn: for one a phone began, the `id` it gave its message |
 | `answers` | The `id`s of the person's messages it answers, those that joined the turn included. On `turn_snapshot`, `turn_alive`, `turn_end`, `message` and `image` |
+| `answer` | `true` when the frame is the answer to `answers`, and not beside it. On `stream_delta`, `message` and `image` |
 | `kind` | Why a message came outside the answer: `quick_reply`, `approval`, `reminder` and the like, or `note` for an agent's note to itself |
 
 | `type` | When |
 |--------|------|
-| `connected` | First, with `features` |
+| `connected` | First, with `features` and `messages` |
+| `message_state` | One of the phone's messages stands otherwise now: its fields are those below |
 | `turn_snapshot` | How the running turn stands: `text` so far, `status` and `since`. After joining, a message joining the turn, and `resync`. It replaces what was heard of the answer |
 | `typing`, `stream_start`, `stream_delta`, `stream_end` | The answer as it is written, each `stream_delta` the next piece in `content` |
 | `stream_discard` | What was streamed is taken back |
@@ -170,12 +174,38 @@ Each frame is an object with `type`, `content`, `session_id` and `speakable`
 | `error` | The turn failed |
 | `turn_alive` | A turn without a stream of its own still runs, `since` then |
 | `turn_end` | The turn is over; `id` is the answer as kept |
-| `resync` | Some was missed: read the conversation again. A running turn's `turn_snapshot` follows |
+| `resync` | Some was missed: read the conversation again. It has `messages`. A running turn's `turn_snapshot` follows |
 | `session_rollover` | The DM went on in the session in `content`: read the conversation again |
 
 Text is as the conversation shows it on a phone, its secrets hidden, so a
 word is told once it is whole. An agent that runs as one conversation
 streams notes to itself (`speakable` is false) and answers in `message`s.
+
+Where each message the phone sent the agent stands is an object with its `id`,
+`state`, `kept` (whether the conversation holds it), `by` (`person` or `hub`),
+`why` in words, and `replies`, the `id`s of the conversation's messages that
+answer it. `messages` has those the query named, those not over, and those
+over in the last hour; a change is told within about two seconds, and for an
+agent that streams its answer, after the `turn_end`.
+
+| `state` | Meaning |
+|---------|---------|
+| `unknown` | The hub has no such message |
+| `waiting` | It waits for its turn. While `kept` is false, say it again under the same `id` |
+| `held` | It isn't answered until something lifts: `by` whose doing, and `why` |
+| `answering` | A turn that has it runs |
+| `answered` | Its turn is over, and `replies` answer it |
+| `unanswered` | Its turn is over and told the person nothing. A reply that comes later makes it `answered` |
+| `failed` | Its turn failed. While `kept` is false it may be said again under the same `id` |
+| `stopped` | The person stopped it, and nothing will answer it |
+
+`POST /api/desk/dm/{agent}/stop` with no body stops whatever turn runs in the
+DM. With `{"id": "…"}` it stops that message: one no turn has is taken back,
+one not said yet is never said, and one in a turn stops that turn. The answer
+comes once that is certain: `stopped`, false when the message was answered or
+had failed already, and `message`, where it stands. A turn stopped of an agent
+that runs as one conversation leaves the message `held`, `by` `person`. Saying
+a stopped message again answers `{"kept": false, "stopped": true}`.
 
 The hub closes the socket with `1008` once the phone may no longer hear the
 agent, and with `1013` when it is stopping or the phone can't keep up: the

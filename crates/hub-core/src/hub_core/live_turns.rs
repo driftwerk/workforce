@@ -173,6 +173,8 @@ pub struct Heard {
 #[derive(Debug, Clone, Default)]
 pub struct HeardLog {
     heard: Arc<Mutex<Vec<Heard>>>,
+    /// The clients' ids of all that arrived, those taken out since too.
+    arrived: Arc<Mutex<Vec<String>>>,
     kept: Arc<Kept>,
 }
 
@@ -242,14 +244,16 @@ impl HeardLog {
             return true;
         }
         let sent = send();
-        heard.extend(said.filter(|_| sent));
+        if let Some(said) = said.filter(|_| sent) {
+            self.arrived.lock().extend(said.external_id.clone());
+            heard.push(said);
+        }
         sent
     }
 
     /// The clients' ids of what has arrived so far.
     fn ids(&self) -> Vec<String> {
-        let heard = self.heard.lock();
-        heard.iter().filter_map(|h| h.external_id.clone()).collect()
+        self.arrived.lock().clone()
     }
 
     /// What has arrived so far, taken out of the log.
@@ -690,6 +694,14 @@ impl LiveTurn {
     /// be kept: the session's turn is held until then.
     pub async fn follow_ups_kept(&self) {
         self.entry.heard.settled(SETTLE_WAIT).await;
+    }
+
+    /// How the turn is named to Desk and the ids of the messages that joined
+    /// it, for one asked there.
+    pub fn asked_as(&self) -> Option<(TurnStamp, Vec<String>)> {
+        let desk = self.entry.desk.as_ref()?;
+        let stamp = desk.mirror.lock().stamp.clone();
+        Some((stamp, self.entry.heard.ids()))
     }
 
     pub fn cancel_token(&self) -> CancellationToken {

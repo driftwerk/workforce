@@ -18,13 +18,32 @@ const BOSS: &str = "[oversight]\nenabled = true\n";
 
 type Socket = WebSocketStream<DuplexStream>;
 
-/// The next frame that isn't of `skipped` types.
+/// The next frame of the DM: where the phone's own messages stand comes in
+/// its own time, and is read by [`stands`].
 async fn next(ws: &mut Socket) -> Value {
     loop {
         let frame = heard(ws).await.expect("the socket is open");
-        if frame["type"] != "typing" {
+        if frame["type"] != "typing" && frame["type"] != "message_state" {
             return frame;
         }
+    }
+}
+
+/// Reads on until message `id` stands as `state`: that frame, and the types
+/// of those before it.
+async fn stands(ws: &mut Socket, id: Uuid, state: &str) -> (Value, Vec<String>) {
+    let mut before = Vec::new();
+    loop {
+        let frame = heard(ws).await.expect("the socket is open");
+        let of_it = frame["type"] == "message_state" && frame["id"] == json!(id);
+        if of_it && frame["state"] == state {
+            return (frame, before);
+        }
+        let name = match of_it {
+            true => frame["state"].as_str(),
+            false => frame["type"].as_str(),
+        };
+        before.push(name.unwrap().to_string());
     }
 }
 
@@ -58,12 +77,47 @@ async fn says(ws: &mut Socket, frame: Value) {
 impl Hub {
     /// Phone `id` listening to Scout's DM, once it is told it does.
     async fn listening(&self, id: Uuid) -> Socket {
-        let mut ws = self.opened(id, LISTEN).await;
-        let connected = heard(&mut ws).await.unwrap();
+        self.asking(id, &[]).await.0
+    }
+
+    /// [`Self::listening`], asking after its messages `named`: where they
+    /// and its others stand.
+    async fn asking(&self, id: Uuid, named: &[Uuid]) -> (Socket, Value) {
+        let named: Vec<String> = named.iter().map(Uuid::to_string).collect();
+        let path = format!("{LISTEN}?messages={}", named.join(","));
+        let mut ws = self.opened(id, &path).await;
+        let mut connected = heard(&mut ws).await.unwrap();
         assert_eq!(connected["type"], "connected");
         assert_eq!(connected["session_id"], self.sid());
         assert_eq!(connected["features"], json!([listen::FEATURE]));
-        ws
+        (ws, connected["messages"].take())
+    }
+
+    /// Stops message `id`: whether it is, and where it stands.
+    async fn stops(&self, app: &Router, id: Uuid) -> (bool, Value) {
+        let (status, mut said) = ask(app, "POST", STOP, json!({ "id": id })).await;
+        assert_eq!(status, StatusCode::OK, "{said}");
+        (said["stopped"].as_bool().unwrap(), said["message"].take())
+    }
+
+    /// Whether the DM with Scout holds message `id` of `phone`'s.
+    fn holds(&self, phone: Uuid, id: Uuid) -> bool {
+        let dm = self.scout().sessions.get(&self.sid()).unwrap();
+        let mark = theirs_mark(Some(phone), &id.to_string());
+        dm.is_some_and(|dm| {
+            let held = |m: &SessionMessage| m.external_id.as_deref() == Some(mark.as_str());
+            dm.messages.iter().any(held)
+        })
+    }
+
+    /// Has Scout's model take its time over every answer.
+    async fn thinks(&self) {
+        let slow = wiremock::ResponseTemplate::new(200).set_delay(Duration::from_secs(60));
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(slow)
+            .with_priority(1)
+            .mount(&self._llm)
+            .await;
     }
 
     fn scout(&self) -> Arc<AgentService> {
@@ -181,6 +235,232 @@ async fn a_phone_hears_the_answer_to_what_it_said_and_which_message_it_is() {
         let kept = dm.messages.last().unwrap();
         assert_eq!(kept.content, "Shipped.");
         assert_eq!(end["id"], json!(kept.id));
+        let deltas = frames.iter().filter(|f| f["type"] == "stream_delta");
+        assert!(deltas.clone().count() > 0 && deltas.clone().all(|f| f["answer"] == true));
+
+        let (answered, before) = stands(&mut ws, id, "answered").await;
+        assert!(before.is_empty(), "told as its turn ends: {before:?}");
+        assert_eq!(answered["replies"], json!([kept.id]));
+        let never = Uuid::new_v4();
+        let (_, messages) = hub.asking(phone, &[id, never]).await;
+        let at = |i: usize| {
+            (
+                &messages[i]["id"],
+                &messages[i]["state"],
+                &messages[i]["replies"],
+            )
+        };
+        assert_eq!(at(0), (&json!(id), &json!("answered"), &json!([kept.id])));
+        assert_eq!(at(1), (&json!(never), &json!("unknown"), &json!([])));
+        assert_eq!(hub.stops(&app, id).await, (false, messages[0].clone()));
+    })
+    .await;
+}
+
+/// A message behind another's turn is told of as it waits, and once it is
+/// stopped it is never said, nor when it is sent again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_stopped_before_its_turn_is_never_answered() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub_overseen(pool, dir.path(), BOSS).await;
+        let phone = hub.paired(false).await;
+        let app = hub.app(phone).await;
+        let mut ws = hub.listening(phone).await;
+        let turn = Writing::begins(&hub, &hub.sid(), None).await;
+        let id = Uuid::new_v4();
+        let body = json!({ "id": id, "text": "Is it out?" });
+        let (said, sent) = (app.clone(), body.clone());
+        let said = tokio::spawn(async move { ask(&said, "POST", SAY, sent).await });
+        let (waits, _) = stands(&mut ws, id, "waiting").await;
+        assert_eq!(
+            (&waits["kept"], &waits["by"]),
+            (&json!(false), &Value::Null)
+        );
+
+        let (stopped, message) = hub.stops(&app, id).await;
+        assert!(stopped && !turn._turn.is_cancelled());
+        assert_eq!(
+            (&message["state"], &message["by"]),
+            (&json!("stopped"), &json!("person"))
+        );
+        stands(&mut ws, id, "stopped").await;
+        assert!(hub.stops(&app, id).await.0, "stopped again is stopped");
+        drop(turn);
+        let stopped = (StatusCode::OK, json!({ "kept": false, "stopped": true }));
+        assert_eq!(said.await.unwrap(), stopped);
+        assert_eq!(ask(&app, "POST", SAY, body).await, stopped);
+
+        let early = Uuid::new_v4();
+        assert!(hub.stops(&app, early).await.0);
+        let body = json!({ "id": early, "text": "And the docs?" });
+        assert_eq!(ask(&app, "POST", SAY, body).await, stopped);
+        assert!(!hub.holds(phone, id) && !hub.holds(phone, early));
+    })
+    .await;
+}
+
+/// Stopping the message a turn answers stops that turn, and says so once it
+/// has.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_stopped_in_its_turn_stops_the_turn() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub_overseen(pool, dir.path(), BOSS).await;
+        hub.thinks().await;
+        let phone = hub.paired(false).await;
+        let app = hub.app(phone).await;
+        let mut ws = hub.listening(phone).await;
+        let id = Uuid::new_v4();
+        let body = json!({ "id": id, "text": "Is it out?" });
+        assert_eq!(ask(&app, "POST", SAY, body).await.0, StatusCode::OK);
+        stands(&mut ws, id, "answering").await;
+        let (stopped, message) = hub.stops(&app, id).await;
+        assert!(stopped);
+        assert_eq!(
+            (&message["state"], &message["by"], &message["kept"]),
+            (&json!("stopped"), &json!("person"), &json!(true))
+        );
+        let (_, before) = stands(&mut ws, id, "stopped").await;
+        assert_eq!(before.last().unwrap(), "turn_end");
+    })
+    .await;
+}
+
+/// A message no copy of the hub has on its way any more is told as the
+/// conversation has it: answered, failed, or never kept.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_a_hub_died_on_is_told_as_the_conversation_has_it() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub_overseen(pool.clone(), dir.path(), BOSS).await;
+        let phone = hub.paired(false).await;
+        let ids = [(); 3].map(|()| Uuid::new_v4());
+        let [answered, unanswered, _] = ids;
+        let store = hub.other.store();
+        for id in ids {
+            store.phone_message_said(phone, "scout", id).await.unwrap();
+            let begun = store.phone_message_begins("scout", (phone, id));
+            assert!(begun.await.unwrap());
+        }
+        let scout = hub.scout();
+        let mut dm = scout.sessions.get(&hub.sid()).unwrap().unwrap();
+        for (id, answer) in [(answered, Some("a1")), (unanswered, None)] {
+            let mark = theirs_mark(Some(phone), &id.to_string());
+            dm.push_message(SessionMessage::user("Is it out?", Some(&mark), None, None));
+            if let Some(answer) = answer {
+                let mut row = row(answer, "It is.", DeskMark::default());
+                row.desk = None;
+                dm.push_message(row);
+            }
+        }
+        scout.sessions.save(&dm).unwrap();
+        let states = async || {
+            let (_, messages) = hub.asking(phone, &[]).await;
+            ids.map(|id| {
+                let all = messages.as_array().unwrap();
+                let of = all.iter().find(|m| m["id"] == json!(id)).unwrap();
+                (
+                    of["state"].as_str().unwrap().to_string(),
+                    of["kept"].clone(),
+                    of["replies"].clone(),
+                )
+            })
+        };
+        let on_its_way = || ("answering".to_string(), json!(false), json!([]));
+        assert_eq!(states().await, [on_its_way(), on_its_way(), on_its_way()]);
+
+        let long_ago = "UPDATE desk_phone_messages SET at = now() - interval '5 minutes'";
+        let ages = async || {
+            let client = pool.get().await.unwrap();
+            client.execute(long_ago, &[]).await.unwrap();
+        };
+        ages().await;
+        let turn = Writing::begins(&hub, &hub.sid(), None).await;
+        assert_eq!(states().await[2], on_its_way(), "while a turn runs");
+        drop(turn);
+        ages().await;
+        let failed = |kept: bool| ("failed".to_string(), json!(kept), json!([]));
+        assert_eq!(
+            states().await,
+            [
+                ("answered".to_string(), json!(true), json!(["a1"])),
+                failed(true),
+                failed(false)
+            ]
+        );
+    })
+    .await;
+}
+
+/// Where a message to a boss that runs as one conversation stands is as its
+/// inbox has it, and what holds it back is said with whose doing it is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_conversing_bosss_messages_are_told_as_it_was_given_them() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub_conversing(pool, dir.path()).await;
+        let (conversation, store) = hub.conversation().await;
+        let phone = hub.paired(false).await;
+        let app = hub.app(phone).await;
+        let mut ws = hub.listening(phone).await;
+        let says = async |text: &str| {
+            let id = Uuid::new_v4();
+            let body = json!({ "id": id, "text": text });
+            assert_eq!(ask(&app, "POST", SAY, body).await.1["kept"], true);
+            id
+        };
+        let seq = async |id: Uuid| {
+            let dedupe = format!("dm:{}", theirs_mark(Some(phone), &id.to_string()));
+            let kept = store.noticed(conversation, &dedupe).await.unwrap();
+            kept.unwrap().seq
+        };
+        let first = says("Is it out?").await;
+        assert_eq!(stands(&mut ws, first, "waiting").await.0["kept"], true);
+        for (why, by) in [(PauseWhy::Limit, "hub"), (PauseWhy::Stop, "person")] {
+            store.pause(conversation, why, None).await.unwrap();
+            let (held, _) = stands(&mut ws, first, "held").await;
+            assert_eq!(held["by"], by);
+            assert!(!held["why"].as_str().unwrap().is_empty());
+        }
+        store.resume(conversation, &PauseWhy::ALL).await.unwrap();
+        stands(&mut ws, first, "waiting").await;
+
+        let turn = store.begin_turn(conversation).await.unwrap();
+        let turn = format!("{conversation}:{turn}");
+        let given = [seq(first).await];
+        store.give(conversation, &given, &turn).await.unwrap();
+        stands(&mut ws, first, "answering").await;
+        let phones = hub.other.store();
+        let of = [(phone, first)];
+        let replied = phones.phone_messages_replied("scout", &of, "m1");
+        replied.await.unwrap();
+        store.settle(conversation, &turn).await.unwrap();
+        let (answered, _) = stands(&mut ws, first, "answered").await;
+        assert_eq!(answered["replies"], json!(["m1"]));
+
+        let second = says("And the docs?").await;
+        let (stopped, message) = hub.stops(&app, second).await;
+        assert!(stopped, "{message}");
+        assert!(store.pending(conversation, 10).await.unwrap().is_empty());
+        stands(&mut ws, second, "stopped").await;
+
+        let third = says("And the notes?").await;
+        let given = [seq(third).await];
+        store.give(conversation, &given, "t:3").await.unwrap();
+        let writing = Writing::begins(&hub, &hub.sid(), None).await;
+        let cut = writing._turn.cancel_token();
+        let held = async {
+            cut.cancelled().await;
+            store.release(conversation, Some("t:3")).await.unwrap();
+            store
+                .pause(conversation, PauseWhy::Stop, None)
+                .await
+                .unwrap();
+            drop(writing);
+        };
+        let ((stopped, message), ()) = tokio::join!(hub.stops(&app, third), held);
+        assert!(stopped, "{message}");
     })
     .await;
 }
@@ -206,6 +486,11 @@ async fn a_turn_that_fails_ends_and_says_only_that_it_did() {
         ask(&app, "POST", SAY, body).await;
         let frames = until(&mut ws, "turn_end").await;
         assert_eq!(frames.last().unwrap()["turn_ref"], json!(id));
+        let (failed, _) = stands(&mut ws, id, "failed").await;
+        assert_eq!(
+            (&failed["by"], &failed["kept"], &failed["replies"]),
+            (&json!("hub"), &json!(true), &json!([]))
+        );
         let told = json!(frames).to_string();
         assert!(!told.contains("/etc/model"), "{told}");
     })
@@ -408,6 +693,8 @@ async fn a_phone_listens_only_to_agents_it_may_message() {
         let phone = hub.paired(true).await;
         let none = "/api/desk/dm/none-such/listen";
         assert_eq!(refused(phone, none).await, StatusCode::NOT_FOUND);
+        let unread = format!("{LISTEN}?messages=m1");
+        assert_eq!(refused(phone, &unread).await, StatusCode::BAD_REQUEST);
         hub.keep_from_scout();
         assert_eq!(refused(phone, LISTEN).await, StatusCode::NOT_FOUND);
     })
@@ -428,7 +715,8 @@ async fn a_slow_phone_is_told_it_missed_some_and_holds_nothing_open() {
         for _ in 0..6_000 {
             hub.broadcasts(BroadcastMessage::new(hub.sid(), "message", line.clone()));
         }
-        until(&mut slow, "resync").await;
+        let resynced = until(&mut slow, "resync").await;
+        assert_eq!(resynced.last().unwrap()["messages"], json!([]));
 
         let gone = hub.other.store().phone_remove(&hub.person, phone);
         assert!(gone.await.unwrap());
@@ -505,19 +793,30 @@ async fn a_classic_agents_turn_is_spoken_only_for_a_message_that_was() {
         let hub = hub_overseen(pool, dir.path(), BOSS).await;
         let phone = hub.paired(false).await;
         let app = hub.app(phone).await;
-        for (spoken, body) in [
+        for (spoken, body_text, body) in [
             (
                 true,
+                "Is it out?",
                 json!({ "id": Uuid::new_v4(), "text": "Is it out?", "spoken": true }),
             ),
             (
                 false,
+                "And the docs?",
                 json!({ "id": Uuid::new_v4(), "text": "And the docs?" }),
             ),
         ] {
             assert_eq!(ask(&app, "POST", SAY, body).await.0, StatusCode::OK);
             let dm = hub.scout().sessions.get(&hub.sid()).unwrap().unwrap();
             assert_eq!(dm.is_voice_turn(), spoken);
+            let asked = body_text;
+            let sent = eventually("the model asked", async || {
+                let sent = hub._llm.received_requests().await?;
+                sent.iter()
+                    .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+                    .find(|b| b.contains(asked) && b.contains("\"stream\":true"))
+            })
+            .await;
+            assert_eq!(sent.contains("[VOICE MODE ACTIVE"), spoken);
             assert_eq!(dm.metadata["tts_provider"], "kokoro");
             assert!(!dm.is_dictated_turn());
         }
@@ -611,6 +910,7 @@ async fn a_conversing_boss_is_heard_by_what_it_tells_and_which_message_that_answ
                 "m2",
                 "It is out.",
                 DeskMark {
+                    delivery: Some(DeliveryKind::Update),
                     told: true,
                     ..of(&first)
                 },
@@ -658,6 +958,7 @@ async fn a_conversing_boss_is_heard_by_what_it_tells_and_which_message_that_answ
                 f["speakable"].clone(),
                 f["answers"].clone(),
                 f["request_id"].clone(),
+                f["answer"].clone(),
             )
         };
         let none = || Value::Null;
@@ -669,6 +970,7 @@ async fn a_conversing_boss_is_heard_by_what_it_tells_and_which_message_that_answ
                 json!("quick_reply"),
                 json!(true),
                 json!([spoken]),
+                none(),
                 none()
             )
         );
@@ -680,7 +982,8 @@ async fn a_conversing_boss_is_heard_by_what_it_tells_and_which_message_that_answ
                 none(),
                 json!(true),
                 json!([spoken]),
-                none()
+                none(),
+                json!(true)
             )
         );
         assert_eq!(
@@ -691,6 +994,7 @@ async fn a_conversing_boss_is_heard_by_what_it_tells_and_which_message_that_answ
                 json!("note"),
                 json!(false),
                 json!([typed]),
+                none(),
                 none()
             )
         );
@@ -778,6 +1082,87 @@ async fn a_phone_hears_a_turn_another_copy_of_the_hub_runs() {
             frames.last().unwrap()["id"],
             json!(kept.messages.last().unwrap().id)
         );
+        let (answered, before) = stands(&mut ws, id, "answered").await;
+        assert!(before.is_empty(), "{before:?}");
+        assert_eq!(answered["replies"], json!([frames.last().unwrap()["id"]]));
+
+        // Stopped where it isn't waiting, it isn't said where it is.
+        let turn = Writing::begins(&runs, &runs.sid(), None).await;
+        let id = Uuid::new_v4();
+        let body = json!({ "id": id, "text": "And the docs?" });
+        let said = tokio::spawn(async move { ask(&app, "POST", SAY, body).await });
+        stands(&mut ws, id, "waiting").await;
+        let there = hears.app(phone).await;
+        assert!(hears.stops(&there, id).await.0);
+        drop(turn);
+        assert_eq!(said.await.unwrap().1["stopped"], true);
+        assert!(!runs.holds(phone, id));
+    })
+    .await;
+}
+
+/// What a boss on one copy of the hub tells its person reaches a phone on
+/// another at once, as the answer to what they said.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bosss_answer_reaches_a_phone_on_another_copy_at_once() {
+    let Ok(url) = std::env::var("WORKFORCE_TEST_NATS_URL") else {
+        return;
+    };
+    let nats = async_nats::connect(url).await.unwrap();
+    with_test_pool(build_pool, |pool| async move {
+        let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        let person = Identity::new("Sam", IdentityRole::SystemAdmin);
+        let bosses = Arc::new(MemoryBossStore::default());
+        let copy = async |at: &tempfile::TempDir| {
+            let scout = agent(dirs[0].path(), "scout", "ok").await;
+            scout.0.set_nats(nats.clone());
+            let desk = desk(pool.clone(), at.path()).await;
+            let (on, stop) = (Some(nats.clone()), CancellationToken::new());
+            stop.cancel();
+            let (person, pool) = (person.clone(), pool.clone());
+            let store: Arc<dyn BossStore> = Arc::clone(&bosses) as _;
+            hub_with_store(
+                scout,
+                person,
+                on,
+                desk,
+                pool,
+                at.path(),
+                CONVERSING,
+                stop,
+                store,
+            )
+            .await
+        };
+        let (runs, hears) = (copy(&dirs[0]).await, copy(&dirs[1]).await);
+        let (conversation, store) = runs.conversation().await;
+        let phone = runs.paired(false).await;
+        let mut ws = hears.listening(phone).await;
+        let app = runs.app(phone).await;
+        let id = Uuid::new_v4();
+        let body = json!({ "id": id, "text": "Is it out?", "spoken": true });
+        assert_eq!(ask(&app, "POST", SAY, body).await.0, StatusCode::OK);
+        let pending = store.pending(conversation, 10).await.unwrap();
+        let turn = store.begin_turn(conversation).await.unwrap();
+        let turn = format!("{conversation}:{turn}");
+        store
+            .give(conversation, &[pending[0].seq], &turn)
+            .await
+            .unwrap();
+
+        let asked = std::time::Instant::now();
+        let delivery = crate::desk_surface::Delivery::told("It is out.", Some(turn))
+            .stamped(crate::desk_surface::Stamp::ANSWER);
+        let target = crate::boss::person::told_target(None);
+        crate::desk_surface::deliver(&runs.scout(), &runs.person, &target, delivery)
+            .await
+            .unwrap();
+        let told = until(&mut ws, "message").await.pop().unwrap();
+        assert_eq!(
+            (&told["answer"], &told["answers"], &told["content"]),
+            (&json!(true), &json!([id]), &json!("It is out."))
+        );
+        assert!(asked.elapsed() < Duration::from_secs(1));
     })
     .await;
 }

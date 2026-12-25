@@ -821,3 +821,41 @@ async fn a_phones_turn_knows_its_phone_and_its_message() {
     })
     .await;
 }
+
+/// What a boss tells its person in their DM is kept as the answer to the
+/// message from their phone it was given.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_boss_tells_its_person_is_kept_as_the_answer_to_their_phones_message() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Boss::stopped(dir.path(), pool, store, &conversing("act", "")).await;
+        let (_, phone) = phone_of(&b.crew, &b.d, false).await;
+        let id = Uuid::new_v4();
+        let phones = b.d.store();
+        phones.phone_message_said(phone, "desk", id).await.unwrap();
+        let mark = theirs_mark(Some(phone), &id.to_string());
+        let said = NewNotice {
+            kind: NoticeKind::Person,
+            ..notice(b.conversation, &format!("dm:{mark}"))
+        };
+        let seq = b.store.record(&said).await.unwrap().unwrap();
+        let c = b.store.conversation(b.conversation).await.unwrap().unwrap();
+        let turn = c.latest_turn();
+        b.store.give(c.id, &[seq], &turn).await.unwrap();
+        for text in ["Looking.", "It is out."] {
+            let tell = b.call("crew.tell_person", json!({ "text": text })).await;
+            tell.unwrap();
+        }
+        let dm = b.overseer.sessions.find(DESK_CHANNEL, PERSON).unwrap();
+        let dm = b.overseer.sessions.get(&dm.unwrap().id).unwrap().unwrap();
+        let told = dm.messages.iter().filter(|m| {
+            let mark = m.desk.as_ref();
+            mark.is_some_and(|d| d.told)
+        });
+        let told: Vec<String> = told.map(|m| m.id.clone()).collect();
+        assert_eq!(told.len(), 2);
+        let read = phones.phone_messages(phone, "desk", &[]).await.unwrap();
+        assert_eq!(read[0].replies, told);
+    })
+    .await;
+}

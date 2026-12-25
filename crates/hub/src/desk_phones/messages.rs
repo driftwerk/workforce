@@ -1,0 +1,393 @@
+//! Where each message a phone sent an agent stands: waiting for its turn,
+//! held until something lifts, being answered, or over and how. The turns
+//! keep it as they go ([`workforce_desk::phone_message_store`]); what a boss
+//! that runs as one conversation was given, its inbox says. Told the same by
+//! every copy of the hub.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use chrono::Utc;
+use eyre::Result;
+use serde::Serialize;
+use tokio::time::{sleep, Instant};
+use uuid::Uuid;
+use workforce_common::channels::DESK_CHANNEL;
+use workforce_desk::phone_message_store::{MessageState, Named, PhoneMessage};
+use workforce_nats::chat::TurnControl;
+
+use crate::boss::person::Via;
+use crate::boss::state::{pause_words, pause_words_on_phone};
+use crate::boss::store::{BossStore, Conversation, NoticeState, PauseWhy};
+use crate::boss::work::asks;
+use crate::desk_crew::deliver::theirs_mark;
+use crate::desk_crew::phone_said::answer_kept;
+use crate::desk_crew::plan_limit::at_time;
+use crate::desk_crew::CrewHub;
+use crate::gateway::{steer, GatewayState};
+use crate::serve::AgentService;
+
+/// How long a stop has to show in where the message stands.
+const STOPPED_WITHIN: Duration = Duration::from_secs(10);
+const LOOK_AGAIN: Duration = Duration::from_millis(200);
+/// How soon a boss whose turn left the person's words without a reply is
+/// given another to answer them in.
+const GOES_ON_WITHIN: chrono::Duration = chrono::Duration::seconds(5);
+
+/// How a message stands, in a word the phone's app reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum Stand {
+    /// The hub has no such message.
+    Unknown,
+    Waiting,
+    Held,
+    Answering,
+    Answered,
+    Unanswered,
+    Failed,
+    Stopped,
+}
+
+impl From<MessageState> for Stand {
+    fn from(state: MessageState) -> Self {
+        match state {
+            MessageState::Waiting => Self::Waiting,
+            MessageState::Answering => Self::Answering,
+            MessageState::Answered => Self::Answered,
+            MessageState::Unanswered => Self::Unanswered,
+            MessageState::Failed => Self::Failed,
+            MessageState::Stopped => Self::Stopped,
+        }
+    }
+}
+
+/// Whose doing it is that a message is held, failed or stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum By {
+    Person,
+    Hub,
+}
+
+/// One message, as the phone is told it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(super) struct Message {
+    /// As the phone named it.
+    pub(super) id: Uuid,
+    pub(super) state: Stand,
+    /// Whether the agent's conversation holds it.
+    pub(super) kept: bool,
+    by: Option<By>,
+    why: Option<String>,
+    /// The conversation's messages that answer it.
+    replies: Vec<String>,
+}
+
+impl Message {
+    fn unknown(id: Uuid) -> Self {
+        Self {
+            id,
+            state: Stand::Unknown,
+            kept: false,
+            by: None,
+            why: None,
+            replies: Vec::new(),
+        }
+    }
+
+    /// Whether its turn is over, or it will have none.
+    pub(super) fn over(&self) -> bool {
+        matches!(
+            self.state,
+            Stand::Answered | Stand::Unanswered | Stand::Failed | Stand::Stopped
+        )
+    }
+}
+
+impl From<PhoneMessage> for Message {
+    fn from(kept: PhoneMessage) -> Self {
+        Self {
+            state: kept.state.into(),
+            kept: kept.kept,
+            by: match kept.state {
+                MessageState::Stopped => Some(By::Person),
+                MessageState::Failed => Some(By::Hub),
+                _ => None,
+            },
+            replies: kept.replies,
+            ..Self::unknown(kept.id)
+        }
+    }
+}
+
+/// Why a boss isn't answering, and whose doing it is.
+pub(super) struct Paused {
+    by: By,
+    pub(super) why: String,
+}
+
+/// Why the boss of `c` won't answer yet, when something pauses it, and what
+/// on `phone` or off it lets it go on.
+pub(super) async fn paused(crew: &CrewHub, phone: Uuid, c: &Conversation) -> Option<Paused> {
+    let pause = c.pause.as_ref()?;
+    let at = |at| at_time(at, Utc::now(), crew.desk().timezone());
+    Some(Paused {
+        by: match pause.why {
+            PauseWhy::Stop | PauseWhy::GlobalStop => By::Person,
+            _ => By::Hub,
+        },
+        why: match crew.phone_runs(phone).await {
+            Ok(true) => pause_words(pause, c.failures, at),
+            _ => pause_words_on_phone(pause, c.failures, at),
+        },
+    })
+}
+
+/// A boss that runs as one conversation, and what pauses it.
+struct Boss {
+    store: Arc<dyn BossStore>,
+    conversation: Conversation,
+    paused: Option<Paused>,
+}
+
+/// What a phone sent one agent.
+#[derive(Clone, Copy)]
+pub(super) struct Sent<'a> {
+    pub(super) state: &'a GatewayState,
+    pub(super) crew: &'a CrewHub,
+    pub(super) service: &'a Arc<AgentService>,
+    pub(super) phone: Uuid,
+    pub(super) person: &'a str,
+}
+
+impl Sent<'_> {
+    fn agent(&self) -> &str {
+        self.service.agent_id.as_str()
+    }
+
+    fn of(&self, id: Uuid) -> Named {
+        (self.phone, id)
+    }
+
+    fn mark(&self, id: Uuid) -> String {
+        theirs_mark(Some(self.phone), &id.to_string())
+    }
+
+    /// Where the messages the phone sent stand, oldest first: those `named`,
+    /// those not over and those over lately; then those named that it never
+    /// sent.
+    pub(super) async fn read(&self, named: &[Uuid]) -> Result<Vec<Message>> {
+        let store = self.crew.desk().store();
+        let kept = store.phone_messages(self.phone, self.agent(), named);
+        let kept = kept.await?;
+        let unknown: Vec<Message> = named
+            .iter()
+            .filter(|id| !kept.iter().any(|m| m.id == **id))
+            .map(|id| Message::unknown(*id))
+            .collect();
+        let boss = match kept.iter().any(|m| !m.state.over()) {
+            true => self.boss().await?,
+            false => None,
+        };
+        let mut told = Vec::with_capacity(kept.len() + unknown.len());
+        for message in kept {
+            told.push(match message.state.over() {
+                true => message.into(),
+                false => self.stands(message, boss.as_ref()).await?,
+            });
+        }
+        Ok(told.into_iter().chain(unknown).collect())
+    }
+
+    async fn one(&self, id: Uuid) -> Result<Message> {
+        let read = self.read(&[id]).await?;
+        let found = read.into_iter().find(|m| m.id == id);
+        Ok(found.unwrap_or_else(|| Message::unknown(id)))
+    }
+
+    /// The conversation the agent runs as, when it is a boss that does.
+    async fn boss(&self) -> Result<Option<Boss>> {
+        if self.crew.runs_classic(self.agent()) {
+            return Ok(None);
+        }
+        let bosses = self.crew.bosses().or(self.state.boss.as_ref());
+        let Some(store) = bosses.map(|bosses| Arc::clone(&bosses.store)) else {
+            return Ok(None);
+        };
+        let dm = self.service.sessions.find(DESK_CHANNEL, self.person)?;
+        let Some(id) = dm.and_then(|dm| dm.id.parse().ok()) else {
+            return Ok(None);
+        };
+        let Some(conversation) = store.conversation(id).await? else {
+            return Ok(None);
+        };
+        Ok(Some(Boss {
+            paused: paused(self.crew, self.phone, &conversation).await,
+            store,
+            conversation,
+        }))
+    }
+
+    /// Where `message`, which isn't known to be over, stands.
+    async fn stands(&self, message: PhoneMessage, boss: Option<&Boss>) -> Result<Message> {
+        let Some(boss) = boss else {
+            return match message.quiet {
+                true => self.lost(message).await,
+                false => Ok(message.into()),
+            };
+        };
+        let dedupe = Via::Desk.dedupe(&self.mark(message.id));
+        let given = boss.store.noticed(boss.conversation.id, &dedupe).await?;
+        let as_kept = |state| Message {
+            state,
+            kept: true,
+            ..Message::from(message.clone())
+        };
+        let done_at = given.as_ref().and_then(|n| n.done_at);
+        let may_go_on = match done_at {
+            Some(at) => boss.store.now().await? - at < GOES_ON_WITHIN,
+            None => false,
+        };
+        Ok(match (given.map(|n| n.state), &boss.paused) {
+            (Some(NoticeState::Given), _) => as_kept(Stand::Answering),
+            (Some(NoticeState::Pending), None) => as_kept(Stand::Waiting),
+            (Some(NoticeState::Pending), Some(paused)) => Message {
+                by: Some(paused.by),
+                why: Some(paused.why.clone()),
+                ..as_kept(Stand::Held)
+            },
+            (Some(NoticeState::Done), _) if message.replies.is_empty() && may_go_on => {
+                as_kept(Stand::Answering)
+            }
+            (Some(NoticeState::Done), _) => self.had_its_turn(message).await?,
+            (None, _) if !message.quiet => message.into(),
+            // Its notice, once answered, is kept no longer than others.
+            (None, _) if message.kept => self.had_its_turn(message).await?,
+            (None, _) => {
+                let store = self.crew.desk().store();
+                let of = self.of(message.id);
+                store.phone_message_failed(self.agent(), of).await?;
+                self.now(message).await?
+            }
+        })
+    }
+
+    async fn had_its_turn(&self, message: PhoneMessage) -> Result<Message> {
+        let store = self.crew.desk().store();
+        let over = store.phone_message_over(self.agent(), self.of(message.id));
+        Ok(over.await?.unwrap_or(message).into())
+    }
+
+    /// `message`, as it is kept now.
+    async fn now(&self, message: PhoneMessage) -> Result<Message> {
+        let store = self.crew.desk().store();
+        let id = [message.id];
+        let read = store.phone_messages(self.phone, self.agent(), &id).await?;
+        let now = read.into_iter().find(|m| m.id == message.id);
+        Ok(now.unwrap_or(message).into())
+    }
+
+    /// Where `message`, to an agent whose DM runs in turns of its own, stands
+    /// when no copy of the hub has said for a while that it is on its way: with the turn that runs, if one does, else as
+    /// the conversation shows.
+    async fn lost(&self, message: PhoneMessage) -> Result<Message> {
+        let (store, of) = (self.crew.desk().store(), self.of(message.id));
+        if let Some(dm) = self.service.sessions.find(DESK_CHANNEL, self.person)? {
+            let nats = self.state.nats.as_ref();
+            let runs = steer(nats, self.service, &dm.id, TurnControl::Snapshot).await;
+            if runs.applied() {
+                store.phone_message_stands(self.agent(), of).await?;
+                return Ok(message.into());
+            }
+        }
+        let (service, person) = (Arc::clone(self.service), self.person.to_string());
+        let mark = self.mark(message.id);
+        let kept =
+            tokio::task::spawn_blocking(move || answer_kept(&service, &person, &mark)).await??;
+        match kept {
+            None => store.phone_message_failed(self.agent(), of).await?,
+            Some(answer) => {
+                let state = match answer {
+                    Some(_) => MessageState::Answered,
+                    None => MessageState::Failed,
+                };
+                store
+                    .phone_messages_ended(self.agent(), &[of], state, answer.as_deref())
+                    .await?;
+            }
+        }
+        self.now(message).await
+    }
+
+    /// Stops message `id`: takes it back when no turn has it, else stops the
+    /// turn that does. Where it stands then, once that is certain, and
+    /// whether it is stopped; none when it wasn't in time.
+    pub(super) async fn stop(&self, id: Uuid) -> Result<Option<(bool, Message)>> {
+        let until = Instant::now() + STOPPED_WITHIN;
+        let mut cut = false;
+        loop {
+            let message = self.one(id).await?;
+            let taken_back = match message.state {
+                Stand::Answered | Stand::Unanswered => return Ok(Some((false, message))),
+                Stand::Stopped => return Ok(Some((true, message))),
+                Stand::Failed if message.kept => return Ok(Some((false, message))),
+                Stand::Held if cut && message.by == Some(By::Person) => {
+                    return Ok(Some((true, message)))
+                }
+                Stand::Answering => {
+                    cut |= self.turn_stops().await?;
+                    false
+                }
+                Stand::Unknown | Stand::Waiting | Stand::Held | Stand::Failed => {
+                    self.take_back(id).await?
+                }
+            };
+            if Instant::now() > until {
+                return Ok(None);
+            }
+            if !taken_back {
+                sleep(LOOK_AGAIN).await;
+            }
+        }
+    }
+
+    /// Takes back message `id`, stopped as it was being given to its boss.
+    pub(super) async fn unsay(&self, id: Uuid) -> Result<()> {
+        if !self.take_back(id).await? {
+            self.turn_stops().await?;
+            self.take_back(id).await?;
+        }
+        Ok(())
+    }
+
+    async fn turn_stops(&self) -> Result<bool> {
+        Ok(
+            match self.service.sessions.find(DESK_CHANNEL, self.person)? {
+                Some(dm) => {
+                    crate::session_handlers::stop_turn(self.state, self.service, &dm.id).await
+                }
+                None => false,
+            },
+        )
+    }
+
+    /// Takes message `id` back, unless a turn has it by now: whether it did.
+    async fn take_back(&self, id: Uuid) -> Result<bool> {
+        let mut taken = false;
+        if let Some(boss) = self.boss().await? {
+            let (store, c) = (boss.store.as_ref(), &boss.conversation);
+            let dedupe = Via::Desk.dedupe(&self.mark(id));
+            if store.noticed(c.id, &dedupe).await?.is_some() {
+                if !store.take_back(c.id, &dedupe, asks::TAKEN_BACK).await? {
+                    return Ok(false);
+                }
+                asks::taken_back(store, c, &dedupe).await?;
+                taken = true;
+            }
+        }
+        let phones = self.crew.desk().store();
+        let stopped = phones.phone_message_stops(self.agent(), self.of(id));
+        Ok(stopped.await? || taken)
+    }
+}

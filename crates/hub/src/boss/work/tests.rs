@@ -634,6 +634,15 @@ pub(super) async fn an_ask_left_open_comes_back_until_the_person_is_told(
             "{}",
             back.notice.text
         );
+        let turn = format!("carries:{times_back}");
+        store.give(c.id, &[back.seq], &turn).await.unwrap();
+        let on = asks::messages_of(store.as_ref(), c.id, &turn).await;
+        let asked = ask
+            .source
+            .as_deref()
+            .and_then(|s| s.strip_prefix("asked:dm:"));
+        assert_eq!(on.unwrap(), Vec::from_iter(asked), "what it carries on");
+        store.release(c.id, Some(&turn)).await.unwrap();
     }
     assert!(
         asks::after_turn(store.as_ref(), &c)

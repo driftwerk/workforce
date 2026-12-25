@@ -673,6 +673,13 @@ pub(crate) fn phone_of(mark: &str) -> Option<Uuid> {
         .ok()
 }
 
+/// The phone a DM message kept under `mark` came from and the id it gave
+/// it, if one.
+pub(crate) fn sent_from(mark: &str) -> Option<(Uuid, Uuid)> {
+    let id = mark.rsplit(':').next()?;
+    phone_of(mark).zip(id.parse().ok())
+}
+
 /// A DM session marked as running a relayed message, unmarked when the
 /// turn is done.
 struct Relayed<'a>(

@@ -85,6 +85,9 @@ pub(super) struct Hub {
     _llm: wiremock::MockServer,
 }
 
+/// Scout overseeing in one conversation.
+const CONVERSING: &str = "[oversight]\nenabled = true\nruntime = \"conversation\"\n";
+
 /// What the hub's computer is called.
 pub(super) const COMPUTER: &str = "Studio Mac";
 
@@ -101,10 +104,9 @@ async fn hub_overseen(pool: PostgresPool, dir: &std::path::Path, oversight: &str
 /// [`hub`], Scout overseeing in one conversation, its crew's loops stopped:
 /// no turn of Scout's runs on what the person says.
 async fn hub_conversing(pool: PostgresPool, dir: &std::path::Path) -> Hub {
-    let on = "[oversight]\nenabled = true\nruntime = \"conversation\"\n";
     let stopped = CancellationToken::new();
     stopped.cancel();
-    hub_until(pool, dir, on, stopped).await
+    hub_until(pool, dir, CONVERSING, stopped).await
 }
 
 /// [`hub_overseen`], its crew's loops running until `stop`.
@@ -144,9 +146,37 @@ async fn hub_of(
     oversight: &str,
     stop: CancellationToken,
 ) -> Hub {
+    let bosses = Arc::new(MemoryBossStore::default());
+    hub_with_store(
+        (scout, _llm),
+        person,
+        nats,
+        desk,
+        pool,
+        dir,
+        oversight,
+        stop,
+        bosses,
+    )
+    .await
+}
+
+/// [`hub_of`], its bosses' conversations kept in `bosses`.
+#[allow(clippy::too_many_arguments)]
+async fn hub_with_store(
+    (scout, _llm): (Arc<AgentService>, wiremock::MockServer),
+    person: Identity,
+    nats: Option<async_nats::Client>,
+    desk: Desk,
+    pool: PostgresPool,
+    dir: &std::path::Path,
+    oversight: &str,
+    stop: CancellationToken,
+    bosses: Arc<dyn BossStore>,
+) -> Hub {
     let bosses = (!oversight.is_empty()).then(|| {
         write_config(&scout, oversight);
-        Bosses::local(Arc::new(MemoryBossStore::default()))
+        Bosses::local(bosses)
     });
     let state = Arc::try_unwrap(hub_with(&[scout], bosses))
         .ok()

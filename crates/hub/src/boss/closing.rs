@@ -685,6 +685,13 @@ fn out_of_rounds(notice: &NewNotice) -> Option<u32> {
     times.parse().ok()
 }
 
+/// The turn `notice` has another go on from, if it says one ran out of
+/// rounds.
+pub(crate) fn goes_on_from(notice: &NewNotice) -> Option<&str> {
+    let (_, turn) = notice.dedupe.strip_prefix(OUT_OF_ROUNDS)?.split_once(':')?;
+    Some(turn)
+}
+
 /// What the person is told when a turn left their words unanswered and the
 /// one given to answer them didn't either.
 pub(crate) const UNFINISHED: &str = "I didn't finish answering you: I worked on it but stopped \

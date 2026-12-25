@@ -7,10 +7,9 @@ use serde::Serialize;
 use workforce_common::channels::desk::TurnPhase;
 use workforce_core::subscription::{ConnectPrompt, SubscriptionKind};
 
+use super::super::messages::Message;
 use super::hidden::{hidden, Answer, More};
-use crate::broadcast::{
-    BroadcastMessage, RESYNC, TURN_ALIVE, TURN_END, TURN_SNAPSHOT, USER_MESSAGE,
-};
+use crate::broadcast::{BroadcastMessage, TURN_ALIVE, TURN_END, TURN_SNAPSHOT, USER_MESSAGE};
 use crate::hub_core::live_turns::TURN_STILL_RUNNING;
 
 /// What a turn that failed is told as.
@@ -40,6 +39,9 @@ pub(super) struct Frame {
     /// they were said under.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(super) answers: Vec<String>,
+    /// Whether it is the answer to them, and not beside it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(super) answer: bool,
     /// Why a message came outside the answer (`quick_reply`, `reminder`, …),
     /// or [`NOTE`].
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -63,6 +65,12 @@ pub(super) struct Frame {
     pub(super) connect_prompt: Option<Connect>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(super) features: Vec<&'static str>,
+    /// Where the phone's own messages stand.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) messages: Option<Vec<Message>>,
+    /// The one of them that stands otherwise now.
+    #[serde(flatten)]
+    pub(super) message: Option<Message>,
 }
 
 /// A sign-in the turn needs, which the person does on their computer.
@@ -94,8 +102,12 @@ impl Frame {
         }
     }
 
-    pub(super) fn resync(session_id: &str) -> Self {
-        Self::of(RESYNC, session_id)
+    /// Where one of the phone's messages stands now.
+    pub(super) fn stands(session_id: &str, message: Message) -> Self {
+        Self {
+            message: Some(message),
+            ..Self::of("message_state", session_id)
+        }
     }
 
     /// Whether it says which messages it answers.
@@ -246,6 +258,7 @@ impl Hearing {
                 msg_type: "stream_delta".into(),
                 content: text,
                 speakable: !self.boss,
+                answer: !self.boss,
                 ..self.frame(msg)
             })),
             // No boss's turn can be asked how it stands: its note reads on.
@@ -322,6 +335,7 @@ impl Hearing {
                 told(Frame {
                     content: hidden(&msg.content),
                     speakable: msg.msg_type == "message" && !self.boss,
+                    answer: !self.boss,
                     kind: self.boss.then(|| NOTE.into()),
                     answers: self.turn.answers.clone(),
                     ..self.frame(msg)

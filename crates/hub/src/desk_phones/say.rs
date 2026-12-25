@@ -8,11 +8,11 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use chrono::Utc;
 use serde::Deserialize;
 use serde_json::json;
 use uuid::Uuid;
@@ -22,13 +22,13 @@ use workforce_common::redact::tokenize_secrets;
 use workforce_common::secret_marker::SecretSource;
 use workforce_common::trust::TrustLevel;
 use workforce_desk::phone::{Phone, PhoneRefused};
+use workforce_desk::phone_message_store::MessageState;
 
+use super::messages::{paused, Sent};
 use super::reach::{Reach, Unreached};
 use crate::boss::person::{given, Via, Words, UNKEPT};
-use crate::boss::state::{pause_words, pause_words_on_phone};
 use crate::desk_crew::deliver::{said_on_phone, theirs_mark};
 use crate::desk_crew::phone_said::Said;
-use crate::desk_crew::plan_limit::at_time;
 use crate::desk_crew::CrewHub;
 use crate::gateway::{scope_refusal, GatewayState};
 use crate::serve::AgentService;
@@ -58,7 +58,8 @@ fn refused(status: StatusCode, why: &str) -> Response {
 /// holds it, and why in `paused` when a boss won't answer yet. A 202 with
 /// `kept` false is a message this hub holds in memory only, while the agent
 /// is busy: the app shows it as on its way and sends it again, under the
-/// same id, until `kept` is true.
+/// same id, until `kept` is true. One the person stopped before it was
+/// answered is `stopped`, and never said.
 pub(super) async fn say(
     State((state, phone)): State<(Arc<GatewayState>, Phone)>,
     Path(agent): Path<String>,
@@ -94,11 +95,15 @@ pub(super) async fn say(
         text,
         spoken,
     };
-    let said = match crew.runs_classic(&agent) {
-        true => message.queued().await,
-        false => message.given(&state).await,
-    };
-    said.unwrap_or_else(|turned_away| turned_away)
+    message
+        .said(&state)
+        .await
+        .unwrap_or_else(|turned_away| turned_away)
+}
+
+/// What a message its person took back is answered with.
+fn taken_back() -> Response {
+    Json(json!({ "kept": false, "stopped": true })).into_response()
 }
 
 /// A message to an agent that takes its phone's.
@@ -113,6 +118,26 @@ struct Message<'a> {
 }
 
 impl Message<'_> {
+    /// Says it, keeping for every copy of the hub that it was sent.
+    async fn said(&self, state: &Arc<GatewayState>) -> Result<Response, Response> {
+        let (store, agent) = (self.crew.desk().store(), self.service.agent_id.as_str());
+        let sent = store.phone_message_said(self.phone.id(), agent, self.id);
+        if sent.await.map_err(|e| self.unread(&e))? == MessageState::Stopped {
+            return Ok(taken_back());
+        }
+        let said = match self.crew.runs_classic(agent) {
+            true => self.queued().await,
+            false => self.given(state).await,
+        };
+        if said.is_err() {
+            let of = (self.phone.id(), self.id);
+            if let Err(e) = store.phone_message_failed(agent, of).await {
+                tracing::warn!(%agent, error = %format!("{e:#}"), "that a phone's message wasn't said couldn't be kept");
+            }
+        }
+        said
+    }
+
     /// Its text as it is kept, unless the agent's scope filter, which may ask
     /// a model, turns it away: asked only of a message that is new to this
     /// copy of the hub.
@@ -161,6 +186,7 @@ impl Message<'_> {
         Ok(match settled.map(|at| at.map(|at| at.clone())) {
             Err(_) => (StatusCode::ACCEPTED, Json(json!({ "kept": false }))).into_response(),
             Ok(Ok(Said::Kept)) => Json(json!({ "kept": true })).into_response(),
+            Ok(Ok(Said::TakenBack)) => taken_back(),
             Ok(Ok(Said::Refused(why))) => why.into_response(),
             Ok(_) => refused(StatusCode::SERVICE_UNAVAILABLE, UNKEPT),
         })
@@ -207,58 +233,118 @@ impl Message<'_> {
             .await
             .ok_or_else(unkept)?
             .map_err(|why| refused(StatusCode::SERVICE_UNAVAILABLE, &why))?;
-        let said = match paused(self.crew, self.phone, &dm.id).await {
-            Some(paused) => json!({ "kept": true, "paused": paused }),
+        if !self.stays(state).await.map_err(|e| self.unread(&e))? {
+            return Ok(taken_back());
+        }
+        let said = match self.paused(&dm.id).await {
+            Some(why) => json!({ "kept": true, "paused": why }),
             None => json!({ "kept": true }),
         };
         Ok(Json(said).into_response())
     }
+
+    /// Whether it, kept for its boss now, wasn't stopped meanwhile: one that
+    /// was is stopped there.
+    async fn stays(&self, state: &GatewayState) -> eyre::Result<bool> {
+        let (store, agent) = (self.crew.desk().store(), self.service.agent_id.as_str());
+        let of = (self.phone.id(), self.id);
+        store.phone_message_kept(agent, of).await?;
+        let stopped =
+            store.phone_message_said(of.0, agent, self.id).await? == MessageState::Stopped;
+        if stopped {
+            self.sent(state).unsay(self.id).await?;
+        }
+        Ok(!stopped)
+    }
+
+    fn sent<'a>(&'a self, state: &'a GatewayState) -> Sent<'a> {
+        Sent {
+            state,
+            crew: self.crew,
+            service: self.service,
+            phone: self.phone.id(),
+            person: self.person,
+        }
+    }
+
+    /// Why the boss whose conversation is `dm` won't answer yet, when
+    /// something pauses it.
+    async fn paused(&self, dm: &str) -> Option<String> {
+        let read = self.crew.bosses()?.store.conversation(dm.parse().ok()?);
+        let c = read
+            .await
+            .inspect_err(|e| {
+                tracing::warn!(conversation = %dm, error = %format!("{e:#}"), "whether a boss is paused couldn't be read for a phone");
+            })
+            .ok()??;
+        Some(paused(self.crew, self.phone.id(), &c).await?.why)
+    }
 }
 
-/// Why the boss whose conversation is `dm` won't answer yet, when something
-/// pauses it, and what on this phone or off it lets it go on.
-async fn paused(crew: &CrewHub, phone: &Phone, dm: &str) -> Option<String> {
-    let read = crew.bosses()?.store.conversation(dm.parse().ok()?).await;
-    let c = read
-        .inspect_err(|e| {
-            tracing::warn!(conversation = %dm, error = %format!("{e:#}"), "whether a boss is paused couldn't be read for a phone");
-        })
-        .ok()??;
-    let pause = c.pause.as_ref()?;
-    let at = |at| at_time(at, Utc::now(), crew.desk().timezone());
-    Some(match crew.phone_runs(phone.id()).await {
-        Ok(true) => pause_words(pause, c.failures, at),
-        _ => pause_words_on_phone(pause, c.failures, at),
-    })
+/// What a stop names: one message, by the id it was said under, or whatever
+/// runs.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Stop {
+    id: Option<Uuid>,
 }
 
 /// Stops the turn running in the person's DM with the agent `agent`, as Stop
-/// in Desk does: `stopped` is false when none ran.
+/// in Desk does: `stopped` is false when none ran. With a message's `id`, it
+/// is that message that is stopped, before its turn or in it, and nothing
+/// when it was answered already: answered once that is certain, with where
+/// the `message` stands.
 pub(super) async fn stop(
     State((state, phone)): State<(Arc<GatewayState>, Phone)>,
     Path(agent): Path<String>,
+    body: Bytes,
 ) -> Response {
     let allowed = match phone.standing().await {
         Ok(allowed) => allowed,
         Err(why) => return why.into_response(),
     };
-    let service = crate::desk_crew::for_state(&state)
-        .ok_or(Unreached::Unseen)
-        .and_then(|crew| Reach::new(&state, &crew, &allowed).to(&agent));
-    let service = match service {
+    let named = match body.trim_ascii().is_empty() {
+        true => Ok(Stop::default()),
+        false => serde_json::from_slice(&body),
+    };
+    let Ok(Stop { id }) = named else {
+        return refused(StatusCode::BAD_REQUEST, "That names no message to stop.");
+    };
+    let Some(crew) = crate::desk_crew::for_state(&state) else {
+        return Unreached::Unseen.into_response();
+    };
+    let service = match Reach::new(&state, &crew, &allowed).to(&agent) {
         Ok(service) => service,
         Err(why) => return why.into_response(),
     };
+    let unstopped = |e: Option<eyre::Report>| {
+        let error = e.map(|e| format!("{e:#}"));
+        tracing::warn!(%agent, ?error, "an agent wasn't stopped for a phone");
+        refused(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Desk couldn't stop it just now. Try again.",
+        )
+    };
+    if let Some(id) = id {
+        let sent = Sent {
+            state: &state,
+            crew: &crew,
+            service: &service,
+            phone: phone.id(),
+            person: &allowed.person,
+        };
+        return match sent.stop(id).await {
+            Ok(Some((stopped, message))) => {
+                Json(json!({ "stopped": stopped, "message": message })).into_response()
+            }
+            Ok(None) => unstopped(None),
+            Err(e) => unstopped(Some(e)),
+        };
+    }
     let stopped = match service.sessions.find(DESK_CHANNEL, &allowed.person) {
         Ok(Some(dm)) => crate::session_handlers::stop_turn(&state, &service, &dm.id).await,
         Ok(None) => false,
-        Err(e) => {
-            tracing::warn!(%agent, error = %format!("{e:#}"), "an agent's DM couldn't be read to stop its turn");
-            return refused(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Desk couldn't stop it just now. Try again.",
-            );
-        }
+        Err(e) => return unstopped(Some(e)),
     };
     Json(json!({ "stopped": stopped })).into_response()
 }
