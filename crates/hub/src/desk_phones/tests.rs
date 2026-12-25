@@ -463,7 +463,6 @@ async fn a_phone_reads_its_needs_you_items_with_secrets_hidden_and_acts_on_them_
         let hub = hub(pool, dir.path()).await;
         let id = hub.paired(false).await;
         let app = hub.phones.router(&hub.phones.connect(id).await.unwrap());
-        let scout = hub.phones.state.registry.get("scout").unwrap();
         hub.owns_scout();
         let (said, hidden) = ("Run it --password hunter2", "Run it --password [hidden]");
         let new = NewItem {
