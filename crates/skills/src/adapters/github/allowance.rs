@@ -895,7 +895,7 @@ mod tests {
         let at = target("k", "core", "https://x/repos/a/b");
         let given_up = tokio::time::timeout(
             Duration::from_millis(10),
-            ledger.one_at_a_time(&at, || std::future::pending::<()>()),
+            ledger.one_at_a_time(&at, std::future::pending::<()>),
         )
         .await;
         assert!(given_up.is_err());
