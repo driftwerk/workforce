@@ -606,6 +606,7 @@ mod tests {
                 id
             })
             .collect();
+        boss.add_user_message("Where is the export now?", None);
         let oldest = |text: &str| (0..30usize).find(|n| text.contains(&format!("asked {n}: ")));
         let plain = catch_up(&boss, None, None, &[]).unwrap();
         let owed = catch_up(&boss, None, None, &asked[27..]).unwrap();

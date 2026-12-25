@@ -2209,6 +2209,7 @@ async fn a_fresh_opening_of_main(rows: Rows) -> Vec<(&'static str, String)> {
         }
         main.add_assistant_message(&format!("Noted {n}."), 1);
     }
+    main.add_user_message("Where is the export now?", None);
     service.sessions.save(&main).unwrap();
     let opened = crate::turn_loop::build_enhanced_prompt_with_context(
         &service,
