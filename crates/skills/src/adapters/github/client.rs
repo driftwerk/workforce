@@ -461,7 +461,8 @@ impl GithubClient {
         }
         let headers = response.headers();
         let exhausted = header_u64(headers, "x-ratelimit-remaining") == Some(0);
-        let retry_after = retry_after_secs(headers).or_else(|| reset_in(headers));
+        let stated = retry_after_secs(headers);
+        let retry_after = stated.or_else(|| reset_in(headers));
         let mut body = response.json::<Value>().await?;
         let errors = body["errors"].as_array().filter(|e| !e.is_empty());
         let Some(errors) = errors else {
@@ -484,7 +485,8 @@ impl GithubClient {
             return Ok(body["data"].take());
         }
         if exhausted || types.contains(&"RATE_LIMITED") {
-            self.ledger.refused(&at, retry_after);
+            self.ledger
+                .refused(&at, if exhausted { retry_after } else { stated });
             return Err(RateLimitedError::new(
                 format!("GitHub GraphQL rate limited: {message}"),
                 retry_after,

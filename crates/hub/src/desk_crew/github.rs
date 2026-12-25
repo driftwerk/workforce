@@ -336,19 +336,23 @@ pub(super) struct GithubAccess<'a> {
     pub registry: &'a ToolRegistry,
 }
 
-/// Runs `calls`, each one of [`CALLS`], in order, as the person in scope:
-/// who they are and what each answered. Refused in the boss's words when
-/// GitHub can't be read as them, or one call fails.
+/// Runs `calls`, each one of [`CALLS`], in order, as the person in scope,
+/// one read ([`allowance::reading_or`], as the boss unless a reader is
+/// named): who they are and what each answered. Refused in the boss's
+/// words when GitHub can't be read as them, or one call fails.
 pub(super) async fn calls_as_person(
     access: &GithubAccess<'_>,
     calls: Vec<(&str, Value)>,
 ) -> Result<(String, Vec<Value>), GithubError> {
     let (person, tools) = person_tools(access)?;
-    let mut out = Vec::with_capacity(calls.len());
-    for (call, args) in calls {
-        out.push(call_one(&tools, call, args).await?);
-    }
-    Ok((person, out))
+    let read = async {
+        let mut out = Vec::with_capacity(calls.len());
+        for (call, args) in calls {
+            out.push(call_one(&tools, call, args).await?);
+        }
+        Ok::<_, GithubError>(out)
+    };
+    Ok((person, allowance::reading_or(BOSS, read).await?))
 }
 
 /// Runs `calls` as [`calls_as_person`] does, each answered or failed on its
@@ -359,11 +363,14 @@ pub(super) async fn each_as_person(
     calls: Vec<(&str, Value)>,
 ) -> Result<Vec<Result<Value, GithubError>>, GithubError> {
     let (_, tools) = person_tools(access)?;
-    let mut out = Vec::with_capacity(calls.len());
-    for (call, args) in calls {
-        out.push(call_one(&tools, call, args).await);
-    }
-    Ok(out)
+    let read = async {
+        let mut out = Vec::with_capacity(calls.len());
+        for (call, args) in calls {
+            out.push(call_one(&tools, call, args).await);
+        }
+        out
+    };
+    Ok(allowance::reading_or(BOSS, read).await)
 }
 
 /// The person in scope and GitHub's tools as their key reaches them.
@@ -390,9 +397,8 @@ fn person_tools(access: &GithubAccess<'_>) -> Result<(String, Vec<Arc<dyn Tool>>
     Ok((person, skill.tools()))
 }
 
-/// What `call`, one of [`CALLS`], answers `args` with among `tools`: as
-/// the boss unless a reader is named; a pull request without its files,
-/// which Desk never reads.
+/// What `call`, one of [`CALLS`], answers `args` with among `tools`: a
+/// pull request without its files, which Desk never reads.
 async fn call_one(
     tools: &[Arc<dyn Tool>],
     call: &str,
@@ -406,8 +412,7 @@ async fn call_one(
     if call == "github.get_pull" {
         args["files"] = json!(false);
     }
-    let executed = allowance::reading_or(BOSS, tool.execute(args)).await;
-    let r = executed.map_err(|e| {
+    let r = tool.execute(args).await.map_err(|e| {
         let limited = e
             .chain()
             .find_map(|e| e.downcast_ref::<RateLimitedError>())

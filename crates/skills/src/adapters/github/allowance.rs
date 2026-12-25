@@ -194,11 +194,10 @@ impl Window {
         let wait = |until_ms: i64| ((until_ms - now_ms).max(0) as u64).div_ceil(1_000);
         let resets = self.reset_ms > now_ms;
         let spread = self.reset_ms + now_ms.rem_euclid(SPREAD_MS);
-        if let Some(until) = self.held_until_ms.filter(|u| *u > now_ms) {
+        let held = self.held_until_ms.filter(|u| *u > now_ms);
+        let spent = (self.remaining == 0 && resets).then_some(spread);
+        if let Some(until) = held.max(spent) {
             return Err(wait(until));
-        }
-        if self.remaining == 0 && resets {
-            return Err(wait(spread));
         }
         if !reader.background || self.limit == 0 || !resets {
             return Ok(());
@@ -655,6 +654,9 @@ mod tests {
         assert_eq!(untold.admit(Reader::AGENTS, false, now + MIN), Ok(()));
         let longer = told.refused(Some(5), now);
         assert_eq!(longer.held_until_ms, Some(now + 30_000), "never shortened");
+        let mut spent = window(5_000, 0, now + 2 * MIN + 1_000).refused(Some(121), now);
+        let secs = spent.admit(Reader::AGENTS, false, now).unwrap_err();
+        assert!((121..=126).contains(&secs), "spread past its reset: {secs}");
     }
 
     #[test]
