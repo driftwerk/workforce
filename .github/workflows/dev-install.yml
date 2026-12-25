@@ -36,7 +36,9 @@ jobs:
     name: Build the hub for macOS (arm64)
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: macos-15
-    timeout-minutes: 90
+    # Longer than a build takes (about 90 minutes, and growing), so that only a
+    # stuck one is stopped: one stopped here leaves neither a binary nor a cache.
+    timeout-minutes: 180
     permissions:
       contents: read
     env:
