@@ -15,6 +15,7 @@ use crate::cli_session::{
     outruns, transcript_window, workspace_lost, RotationPolicy, RotationReason,
 };
 use crate::serve::{build_prior_messages, SharedReplay};
+use crate::turn_prompt::TURN_CONTEXT_HEADER;
 
 /// The most history a catch-up block carries, from the newest back.
 const CATCH_UP_BUDGET: usize = 24_000;
@@ -140,10 +141,20 @@ pub(super) fn sized(blocks: &[ContentBlock]) -> String {
         .join(",")
 }
 
+/// How many characters each `## ` section of `text` holds, in order, the
+/// lead before the first counted first.
+pub(super) fn sectioned(text: &str) -> String {
+    text.split("\n## ")
+        .map(|section| section.chars().count().to_string())
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 /// Logs, under [`crate::boss::TIMING`], how big each part of a boss
-/// conversation's turn opens: its system prompt, what it is owed whole on a
-/// fresh transcript, its catch-up and each block of its task. Sizes alone,
-/// never text.
+/// conversation's turn opens: its system prompt and each of its sections,
+/// what it is owed whole on a fresh transcript, its catch-up, each block of
+/// its task, and each section of the hub's per-turn context among them.
+/// Sizes alone, never text.
 pub(super) fn read_out(
     system: &str,
     afresh: Option<&str>,
@@ -161,9 +172,19 @@ pub(super) fn read_out(
         session = %conversation.session.id,
         resumed = transcript.resume,
         system_chars = system.chars().count(),
+        system_sections = %sectioned(system),
         owed_chars = afresh.filter(|_| !transcript.resume).map_or(0, |a| a.chars().count()),
         catch_up_chars = catch_up.as_deref().map_or(0, |c| c.chars().count()),
         task_chars = %sized(task),
+        context_sections = %task
+            .iter()
+            .find_map(|block| match block {
+                ContentBlock::Text { text } if text.starts_with(TURN_CONTEXT_HEADER) => {
+                    Some(sectioned(text))
+                }
+                _ => None,
+            })
+            .unwrap_or_default(),
         "a boss turn's opening"
     );
 }
@@ -421,6 +442,13 @@ mod tests {
             "3,0,4"
         );
         assert_eq!(sized(&[]), "");
+    }
+
+    #[test]
+    fn a_prompt_is_sized_by_its_sections_in_order() {
+        assert_eq!(sectioned("lead\n## Één\nab\n## Two"), "4,6,3");
+        assert_eq!(sectioned("no sections"), "11");
+        assert_eq!(sectioned(""), "0");
     }
     const MODEL: &str = "claude-opus-5-6";
 
