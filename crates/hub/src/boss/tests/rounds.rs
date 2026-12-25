@@ -7,6 +7,7 @@ use serde_json::json;
 
 use super::*;
 use crate::boss::closing::GO_ON;
+use crate::boss::newer_word::given_to_turn;
 use crate::desk_crew::tests::{answers_after, hold_session};
 
 #[tokio::test(flavor = "multi_thread")]
@@ -137,7 +138,7 @@ async fn a_turn_knows_its_cap_and_leaves_a_sessions_turn_to_the_next() {
         *hub.overseer.active_max_rounds.write() = Some(2);
         let c = hub.conversation().await;
         let (one, two) = ("Ticket 1 finished.", "Ticket 2 finished.");
-        answers_after(&hub.llm, one, std::time::Duration::from_secs(2)).await;
+        answers_after(&hub.llm, one, std::time::Duration::from_secs(4)).await;
         hub.tell(&c, NoticeKind::TurnEnd, one).await;
         eventually("its first round", async || {
             hub.sent()
@@ -154,8 +155,8 @@ async fn a_turn_knows_its_cap_and_leaves_a_sessions_turn_to_the_next() {
             rows.iter().all(|r| r.state == "done").then_some(())
         })
         .await;
-        let given = kept.given(c.id).await;
-        assert_ne!(given[0], given[1]);
+        let given: Vec<_> = kept.given(c.id).await.into_iter().flatten().collect();
+        assert!(!given_to_turn(&given[1], &given[0]), "{given:?}");
         assert!(!hub.sent().await.iter().any(|b| b.contains("[FOLLOW-UP")));
     })
     .await;

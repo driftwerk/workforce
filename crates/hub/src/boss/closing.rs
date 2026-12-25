@@ -66,7 +66,8 @@ pub(crate) struct BossTurn {
     round: AtomicU32,
     /// The most rounds it runs, once its run is set up.
     most_rounds: OnceLock<u32>,
-    /// How many turns in a row ran out of rounds before it, for it to go on.
+    /// How many turns in a row ran out of rounds before it, when all it was
+    /// given is to go on from them.
     out_of_rounds: AtomicU32,
 }
 
@@ -380,9 +381,11 @@ impl BossTurn {
     /// whether it carries a notice that matters.
     fn given(&self, follow_up: Option<&str>, given: &[Notice]) {
         self.spoken_from(given);
-        let times = given.iter().filter_map(|n| out_of_rounds(&n.notice)).max();
+        let times = given
+            .iter()
+            .try_fold(0, |most, n| Some(out_of_rounds(&n.notice)?.max(most)));
         self.out_of_rounds
-            .fetch_max(times.unwrap_or_default(), Ordering::Relaxed);
+            .store(times.unwrap_or_default(), Ordering::Relaxed);
         let person: Vec<&Notice> = given
             .iter()
             .filter(|n| n.notice.kind == NoticeKind::Person)
@@ -568,9 +571,10 @@ pub(crate) const OUT_OF_ROUNDS_MOST: u32 = 3;
 /// many in a row have.
 const OUT_OF_ROUNDS: &str = "out_of_rounds:";
 /// What the turn after one that ran out of rounds is told.
-pub(crate) const GO_ON: &str = "Your last turn ran out of rounds, and the calls it made last were \
-     not run. Go on with whatever it left undone of what it was given; when nothing is, there is \
-     nothing to do.";
+pub(crate) const GO_ON: &str =
+    "An earlier turn of yours used up its rounds or its time, so what it \
+     called at the very end may not have run. Check what was done before you repeat any of it, \
+     then do what is left of what that turn was given; when nothing is, there is nothing to do.";
 
 /// How many turns in a row had run out of rounds when `notice` was kept, if
 /// it says one did.
@@ -642,13 +646,15 @@ fn acts(tool: &str, input: &serde_json::Value) -> bool {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::slice::from_ref;
+
     use super::*;
     use workforce_agent::runner::InjectedUserMessage;
 
     use uuid::Uuid;
 
     use crate::boss::store::MemoryBossStore;
-    use crate::boss::store::{ItemState, NewNotice, NoticeState, WorkItem};
+    use crate::boss::store::{ItemState, NoticeState, WorkItem};
     use crate::boss::BossKey;
 
     fn notice(kind: NoticeKind) -> Notice {
@@ -676,6 +682,26 @@ pub(crate) mod tests {
             ended_well: None,
             phone: None,
         }
+    }
+
+    #[test]
+    fn a_turn_given_new_work_beside_what_it_goes_on_with_counts_afresh() {
+        let went = |given: &[Notice]| {
+            BossTurn::new("t".into(), given)
+                .goes_on(Uuid::nil())
+                .map(|owed| Notice {
+                    notice: owed,
+                    ..notice(NoticeKind::CarryOn)
+                })
+        };
+        let new = notice(NoticeKind::WatchEnd);
+        let first = went(from_ref(&new)).unwrap();
+        let second = went(from_ref(&first)).unwrap();
+        let third = went(from_ref(&second)).unwrap();
+        assert_eq!(out_of_rounds(&third.notice), Some(OUT_OF_ROUNDS_MOST));
+        assert!(went(from_ref(&third)).is_none());
+        let afresh = went(&[third, new]).unwrap();
+        assert_eq!(out_of_rounds(&afresh.notice), Some(1));
     }
 
     /// The person's words, in the place their notice's key `dedupe` names.

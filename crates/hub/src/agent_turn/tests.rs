@@ -1371,6 +1371,7 @@ async fn a_follow_up_taken_by_a_capped_turn_is_given_again_in_the_next_round() {
 
     let result = result.unwrap();
     assert_eq!(result.response, "Staging too.");
+    assert!(result.hit_round_cap && !result.budget_capped);
     assert_eq!(result.injected_user_messages.len(), 1, "given once");
     let calls = hub.claude.calls();
     assert_eq!(calls.len(), 2);
