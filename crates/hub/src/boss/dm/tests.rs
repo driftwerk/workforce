@@ -16,6 +16,7 @@ fn notice(conversation: Uuid, seq: i64, kind: NoticeKind, text: &str) -> Notice 
             dedupe: seq.to_string(),
             text: text.into(),
             at: Utc::now(),
+            digest: None,
         },
         recorded_at: Utc::now(),
         state: NoticeState::Given,

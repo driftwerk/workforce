@@ -785,6 +785,7 @@ async fn the_persons_newer_word_holds_a_send_once_and_is_quoted() {
                 dedupe: "person:1".into(),
                 text: theirs.into(),
                 at: Utc::now(),
+                digest: None,
             })
             .await
             .unwrap();
@@ -1020,6 +1021,7 @@ pub(super) async fn heard(
             dedupe: dedupe.into(),
             text: words.into(),
             at: Utc::now(),
+            digest: None,
         })
         .await
         .unwrap()
@@ -1406,6 +1408,7 @@ async fn a_reply_in_a_thread_of_the_dm_wakes_a_turn_that_acts_and_answers_there(
             via: crate::boss::person::Via::desk(&context.turn.place),
             files: &[],
             unseen: None,
+            spoken: false,
         };
         let given =
             crate::boss::person::given(&crew.state, &overseer, &thread.id, PERSON, &context, words)
@@ -1552,6 +1555,7 @@ async fn a_message_starting_its_thread_is_the_conversations_once_and_answered_th
                     via: crate::boss::person::Via::desk(&context.turn.place),
                     files: attached,
                     unseen: None,
+                    spoken: false,
                 };
                 crate::boss::person::given(
                     &crew.state,
@@ -1891,6 +1895,7 @@ async fn the_persons_go_on_in_the_dm_lifts_a_limits_pause_once() {
                     via: Via::Desk,
                     files: &[],
                     unseen: None,
+                    spoken: false,
                 },
             )
         };

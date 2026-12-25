@@ -45,7 +45,7 @@ pub(crate) const OPTIONS: [&str; 6] = [
 /// The line each conversation made before this release is owed once.
 pub(crate) const FOLLOWING: &str = "updates:v1";
 
-/// The most conversations owed [`FOLLOWING`] read a sweep: those another
+/// The most conversations owed a line read a sweep: those another
 /// replica runs, or whose boss runs classic, stay owed, and the next sweep
 /// reads on past them.
 const FOLLOWING_PER_SWEEP: usize = 500;
@@ -248,6 +248,7 @@ async fn told(bosses: &Bosses, c: &Conversation, cadence: &Cadence) {
             describe(cadence, Runtime::Conversation)
         ),
         at,
+        digest: None,
     };
     let recorded = async {
         let at = bosses.store.now().await?;
@@ -393,7 +394,7 @@ pub(crate) fn changed(cadence: &Cadence) -> Value {
     ))
 }
 
-/// What a sweep told of [`FOLLOWING`].
+/// What a sweep told of a line conversations are owed.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Followed {
     /// The conversations told.
@@ -410,7 +411,20 @@ pub(crate) async fn tell_following(
     hands: &dyn Hands,
     after: Option<Uuid>,
 ) -> Result<Followed> {
-    let owed = store.owed(FOLLOWING, after, FOLLOWING_PER_SWEEP).await?;
+    tell_owed(store, hands, FOLLOWING, after, following).await
+}
+
+/// Says once, in each conversation `hands` runs that is owed `what`, after
+/// `after`, what `said` makes of its person's settings, as a quiet notice
+/// row.
+pub(crate) async fn tell_owed(
+    store: &dyn BossStore,
+    hands: &dyn Hands,
+    what: &'static str,
+    after: Option<Uuid>,
+    said: fn(&Cadence) -> String,
+) -> Result<Followed> {
+    let owed = store.owed(what, after, FOLLOWING_PER_SWEEP).await?;
     let next = (owed.len() == FOLLOWING_PER_SWEEP)
         .then(|| owed.last().map(|c| c.id))
         .flatten();
@@ -425,17 +439,18 @@ pub(crate) async fn tell_following(
                 kind: NoticeKind::Preference,
                 source: "hub".into(),
                 about: None,
-                dedupe: FOLLOWING.into(),
-                text: following(&cadence),
+                dedupe: what.into(),
+                text: said(&cadence),
                 at: store.now().await?,
+                digest: None,
             };
-            store.pay(FOLLOWING, &notice).await
+            store.pay(what, &notice).await
         };
         match paid.await {
             Ok(true) => told.push(c.id),
             Ok(false) => {}
             Err(e) => {
-                tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "a conversation couldn't be told its boss now follows its person's update settings");
+                tracing::warn!(conversation = %c.id, what, error = %format!("{e:#}"), "a conversation couldn't be told a line it is owed");
             }
         }
     }

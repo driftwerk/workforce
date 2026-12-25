@@ -24,12 +24,13 @@ mod embedded {
     refinery::embed_migrations!("migrations_library");
 }
 
-struct Migrations;
+struct Migrations(refinery::Target);
 
 #[async_trait]
 impl MigrationRun for Migrations {
     async fn run(&self, client: &mut tokio_postgres::Client) -> Result<(), PostgresError> {
-        workforce_postgres::run_embedded(embedded::migrations::runner(), client).await?;
+        workforce_postgres::run_embedded(embedded::migrations::runner().set_target(self.0), client)
+            .await?;
         Ok(())
     }
 }
@@ -322,16 +323,20 @@ impl PostgresLibrary {
     }
 
     pub async fn with_pool(pool: PostgresPool) -> Result<Self> {
+        Self::migrate(&pool, refinery::Target::Latest).await?;
+        Ok(Self { pool })
+    }
+
+    pub(super) async fn migrate(pool: &PostgresPool, to: refinery::Target) -> Result<()> {
         MigrationRunner::run(
-            &pool,
+            pool,
             &[MigrationSet::new(
                 Self::SCHEMA,
-                Box::new(Migrations) as Box<dyn MigrationRun>,
+                Box::new(Migrations(to)) as Box<dyn MigrationRun>,
             )],
         )
         .await
-        .context("running the Library's migrations")?;
-        Ok(Self { pool })
+        .context("running the Library's migrations")
     }
 }
 
@@ -845,20 +850,31 @@ impl LibraryStore for PostgresLibrary {
         plan: &Plan,
         at: DateTime<Utc>,
     ) -> Result<Option<Dashboard>> {
+        const GIVEN: &str = "SELECT 1 FROM dashboards_started WHERE owner = $1 AND given";
         let mut conn = self.pool.get().await?;
+        if conn.query_opt(GIVEN, &[&owner]).await?.is_some() {
+            return Ok(None);
+        }
         let tx = conn.transaction().await?;
         saver(&tx, &[owner]).await?;
-        let started = tx
-            .query_opt(
-                "SELECT 1 FROM dashboards_started WHERE owner = $1",
-                &[&owner],
-            )
-            .await?
-            .is_some();
-        if started {
+        if tx.query_opt(GIVEN, &[&owner]).await?.is_some() {
             return Ok(None);
         }
         let kept = keep_dashboard(&tx, owner, None, plan, at).await?.ok();
+        if let Some(given) = &kept {
+            tx.execute(
+                "UPDATE dashboards SET given = true WHERE id = $1",
+                &[&given.id],
+            )
+            .await?;
+        }
+        tx.execute(
+            "INSERT INTO dashboards_started (owner, at, overview, given) VALUES ($1, $2, $3, true) \
+             ON CONFLICT (owner) DO UPDATE \
+               SET given = true, overview = GREATEST(dashboards_started.overview, EXCLUDED.overview)",
+            &[&owner, &at, &EDITION],
+        )
+        .await?;
         tx.commit().await?;
         Ok(kept)
     }
@@ -883,7 +899,7 @@ impl LibraryStore for PostgresLibrary {
         };
         let rows = tx
             .query(
-                &format!("SELECT {DASHBOARD} FROM dashboards d WHERE d.owner = $1"),
+                &format!("SELECT {DASHBOARD} FROM dashboards d WHERE d.owner = $1 AND d.given"),
                 &[&owner],
             )
             .await?;
@@ -1065,10 +1081,11 @@ impl OwnedRows for PostgresLibrary {
             .await?;
         }
         tx.execute(
-            "INSERT INTO dashboards_started (owner, at, overview) \
-             SELECT $2, at, overview FROM dashboards_started WHERE owner = $1 \
+            "INSERT INTO dashboards_started (owner, at, overview, given) \
+             SELECT $2, at, overview, given FROM dashboards_started WHERE owner = $1 \
              ON CONFLICT (owner) DO UPDATE \
-               SET overview = GREATEST(dashboards_started.overview, EXCLUDED.overview)",
+               SET overview = GREATEST(dashboards_started.overview, EXCLUDED.overview), \
+                   given = dashboards_started.given OR EXCLUDED.given",
             &[&from, &into],
         )
         .await?;

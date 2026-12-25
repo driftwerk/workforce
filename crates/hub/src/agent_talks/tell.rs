@@ -10,7 +10,6 @@ use super::{fenced, Message, Speaker, Talk, TalkState};
 use crate::boss::store::{NewNotice, NoticeKind};
 use crate::desk_surface::{deliver, Delivery, Stamp};
 use crate::gateway::GatewayState;
-use crate::serve::AgentService;
 
 /// What a boss's inbox says of `message`, kept in `talk`: none for the
 /// agent's own words.
@@ -85,6 +84,7 @@ pub async fn told(state: &GatewayState, talk: &Talk, message: &Message) {
                 dedupe: format!("talk:{}:{}", talk.id, message.seq),
                 text,
                 at: message.at,
+                digest: None,
             };
             match bosses.store.record(&notice).await {
                 Ok(Some(_)) => bosses.bus.kick(conversation).await,
@@ -109,7 +109,8 @@ pub async fn in_dm(state: &GatewayState, talk: &Talk, line: String) {
     };
     let dm = DeskTarget::of_turn(&DeskPlace::Dm { thread: None }, DESK_CHANNEL, None, false);
     let delivery = Delivery::talk(DeliveryKind::Notice, line, talk.id);
-    let delivery = match talk.state == TalkState::Asking && carried(&agent).await {
+    let delivery = match talk.state == TalkState::Asking && crate::desk_crew::carried(&agent).await
+    {
         true => delivery.stamped(Stamp::QUIET),
         false => delivery,
     };
@@ -118,14 +119,5 @@ pub async fn in_dm(state: &GatewayState, talk: &Talk, line: String) {
     }
     if talk.state == TalkState::Asking {
         crate::desk_crew::approvals_moved();
-    }
-}
-
-/// Whether `agent`'s person's Needs you list carries what waits on them
-/// from agents.
-async fn carried(agent: &AgentService) -> bool {
-    match crate::desk_crew::for_agent(agent) {
-        Some((crew, _)) => crew.carries_approvals().await,
-        None => false,
     }
 }

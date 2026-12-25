@@ -1,6 +1,6 @@
 //! The Library in this process's memory, for a hub without Postgres.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 use async_trait::async_trait;
@@ -33,9 +33,31 @@ struct Kept {
     watches: HashMap<(Uuid, String), DateTime<Utc>>,
     actions: Vec<(ActionLog, Option<DateTime<Utc>>)>,
     dashboards: Vec<Dashboard>,
-    /// Whoever was ever kept a dashboard, with the edition of the built-in
-    /// ones they were given.
-    started: HashMap<String, i32>,
+    /// Whoever was ever kept a dashboard, as they stand with the built-in
+    /// ones.
+    started: HashMap<String, Started>,
+    /// The Overviews the hub gave, the only dashboards renewed.
+    given: HashSet<Uuid>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Started {
+    edition: i32,
+    given: bool,
+}
+
+impl Started {
+    const NEW: Self = Self {
+        edition: EDITION,
+        given: false,
+    };
+
+    fn with(self, other: Self) -> Self {
+        Self {
+            edition: self.edition.max(other.edition),
+            given: self.given || other.given,
+        }
+    }
 }
 
 impl Kept {
@@ -167,8 +189,16 @@ impl Kept {
         };
         self.dashboards.retain(|d| d.id != saved.id);
         self.dashboards.push(saved.clone());
-        self.started.entry(owner.to_string()).or_insert(EDITION);
+        self.started
+            .entry(owner.to_string())
+            .or_insert(Started::NEW);
         Ok(saved)
+    }
+
+    fn forget_gone(&mut self) {
+        let dashboards = &self.dashboards;
+        self.given
+            .retain(|id| dashboards.iter().any(|d| d.id == *id));
     }
 
     fn remove(&mut self, ids: &[Uuid]) {
@@ -574,10 +604,20 @@ impl LibraryStore for MemoryLibrary {
         at: DateTime<Utc>,
     ) -> Result<Option<Dashboard>> {
         let mut kept = self.kept();
-        Ok(match kept.started.contains_key(owner) {
-            true => None,
-            false => kept.save_dashboard(owner, None, plan, at).ok(),
-        })
+        if kept.started.get(owner).is_some_and(|s| s.given) {
+            return Ok(None);
+        }
+        let started = kept.save_dashboard(owner, None, plan, at).ok();
+        kept.given.extend(started.iter().map(|d| d.id));
+        let had = kept.started.get(owner).copied().unwrap_or(Started::NEW);
+        kept.started.insert(
+            owner.to_string(),
+            had.with(Started {
+                edition: EDITION,
+                given: true,
+            }),
+        );
+        Ok(started)
     }
 
     async fn renew_dashboards(
@@ -591,7 +631,7 @@ impl LibraryStore for MemoryLibrary {
         let Some(had) = kept
             .started
             .get(owner)
-            .copied()
+            .map(|s| s.edition)
             .filter(|had| *had < edition)
         else {
             return Ok(None);
@@ -599,14 +639,16 @@ impl LibraryStore for MemoryLibrary {
         let theirs: Vec<Dashboard> = kept
             .dashboards
             .iter()
-            .filter(|d| d.owner == owner)
+            .filter(|d| d.owner == owner && kept.given.contains(&d.id))
             .cloned()
             .collect();
         let renewed = renew(&theirs, had).and_then(|r| {
             kept.save_dashboard(owner, Some((r.id, r.revision)), &r.plan, at)
                 .ok()
         });
-        kept.started.insert(owner.to_string(), edition);
+        if let Some(s) = kept.started.get_mut(owner) {
+            s.edition = edition;
+        }
         Ok(renewed)
     }
 
@@ -615,6 +657,7 @@ impl LibraryStore for MemoryLibrary {
         let was = kept.dashboards.len();
         kept.dashboards
             .retain(|d| !(d.id == id && d.owner == owner));
+        kept.forget_gone();
         Ok(kept.dashboards.len() < was)
     }
 
@@ -728,11 +771,11 @@ impl OwnedRows for MemoryLibrary {
             }
         }
         if let Some(had) = kept.started.remove(from) {
-            let edition = kept
+            let merged = kept
                 .started
                 .get(into)
-                .map_or(had, |theirs| had.max(*theirs));
-            kept.started.insert(into.to_string(), edition);
+                .map_or(had, |theirs| had.with(*theirs));
+            kept.started.insert(into.to_string(), merged);
         }
         Ok(())
     }
@@ -749,6 +792,7 @@ impl OwnedRows for MemoryLibrary {
         kept.watches.retain(|(_, p), _| p != owner);
         kept.actions.retain(|(log, _)| log.owner != owner);
         kept.dashboards.retain(|d| d.owner != owner);
+        kept.forget_gone();
         kept.started.remove(owner);
         Ok(())
     }

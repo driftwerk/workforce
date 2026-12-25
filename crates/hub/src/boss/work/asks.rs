@@ -322,6 +322,7 @@ fn carry_notice(item: &WorkItem, at: DateTime<Utc>) -> NewNotice {
             )
         ),
         at,
+        digest: None,
     }
 }
 

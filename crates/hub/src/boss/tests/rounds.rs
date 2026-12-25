@@ -1,11 +1,14 @@
 //! §15.3 and §4.2: what a turn was given when its replica went comes back
 //! on another, said to be seen maybe; what a turn never reached the boss
-//! with, as the person's own turn held the DM, comes back unmarked.
+//! with, as the person's own turn held the DM, comes back unmarked. What a
+//! turn that ran out of rounds left is the next one's (DW-943).
 
 use serde_json::json;
 
 use super::*;
-use crate::desk_crew::tests::hold_session;
+use crate::boss::closing::GO_ON;
+use crate::boss::newer_word::given_to_turn;
+use crate::desk_crew::tests::{answers_after, hold_session};
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_turn_lost_with_its_replica_comes_back_on_another_said_so() {
@@ -94,6 +97,67 @@ async fn a_busy_dm_leaves_what_waited_unmarked_and_it_is_given_once_free() {
             (rows[0].state == "done" && rows[0].gives == 1).then_some(())
         })
         .await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_dropped_as_a_turn_ran_out_of_rounds_is_made_by_the_next() {
+    on_postgres(|pool, kept| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::start(dir.path(), pool, &kept, &conversing("")).await;
+        *hub.overseer.active_max_rounds.write() = Some(2);
+        let c = hub.conversation().await;
+        let (one, two) = ("Ticket 1 is done.", "Ticket 2 is done.");
+        for (marker, said) in [("Both finished", one), (one, two), (GO_ON, two)] {
+            hub.calls(marker, "crew.tell_person", json!({ "text": said }))
+                .await;
+        }
+        hub.tell(&c, NoticeKind::TurnEnd, "Both finished.").await;
+
+        eventually("the person told of both", async || {
+            (hub.posted(one) == 1 && hub.posted(two) == 1).then_some(())
+        })
+        .await;
+        let rows = eventually("every notice kept", async || {
+            let rows = kept.inbox(c.id).await;
+            rows.iter().all(|r| r.state == "done").then_some(rows)
+        })
+        .await;
+        assert!(rows.iter().any(|r| r.kind == "carry_on"), "{rows:?}");
+        assert!(rows.iter().all(|r| r.gives == 1), "{rows:?}");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_knows_its_cap_and_leaves_a_sessions_turn_to_the_next() {
+    on_postgres(|pool, kept| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::start(dir.path(), pool, &kept, &conversing("")).await;
+        *hub.overseer.active_max_rounds.write() = Some(2);
+        let c = hub.conversation().await;
+        let (one, two) = ("Ticket 1 finished.", "Ticket 2 finished.");
+        answers_after(&hub.llm, one, std::time::Duration::from_secs(4)).await;
+        hub.tell(&c, NoticeKind::TurnEnd, one).await;
+        eventually("its first round", async || {
+            hub.sent()
+                .await
+                .iter()
+                .any(|b| b.contains(one))
+                .then_some(())
+        })
+        .await;
+        hub.tell(&c, NoticeKind::TurnEnd, two).await;
+
+        eventually("both kept", async || {
+            let rows = kept.inbox(c.id).await;
+            rows.iter().all(|r| r.state == "done").then_some(())
+        })
+        .await;
+        let given: Vec<_> = kept.given(c.id).await.into_iter().flatten().collect();
+        assert!(!given_to_turn(&given[1], &given[0]), "{given:?}");
+        assert!(!hub.sent().await.iter().any(|b| b.contains("[FOLLOW-UP")));
     })
     .await;
 }

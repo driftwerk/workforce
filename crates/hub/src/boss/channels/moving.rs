@@ -88,6 +88,7 @@ pub(crate) async fn moved(
             rows[0].content
         ),
         at: store.now().await?,
+        digest: None,
     };
     // As much the phone's they came from as they were in main.
     let phone = rows[0].external_id.as_deref().and_then(phone_of);

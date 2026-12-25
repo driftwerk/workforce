@@ -8,7 +8,9 @@
 //! words only in a session it runs; of a request only from its decide loop,
 //! at Act fully in force, when Desk's own rules leave it to it. What a
 //! session or a tracker says is fenced as data, cut to its end past
-//! [`REPLY_MAX`]; the person's words are fenced as theirs.
+//! [`REPLY_MAX`], the rest left to read on demand, or past [`ASK_MAX`]
+//! when it asks the boss something; the person's words are fenced as
+//! theirs, cut past [`OWN_MAX`].
 //!
 //! The same changes make the notices of the bosses on other hubs this
 //! engine's links carry them to ([`remote`]), kept in their outbox in the
@@ -38,14 +40,26 @@ use workforce_desk::open_item::OpenItem;
 use workforce_desk::phone::speaking;
 
 use super::bus::BossBus;
-use super::store::postgres::record_in;
-use super::store::{Conversation, NewNotice, NoticeKind};
+use super::store::postgres::{digest_in, record_in};
+use super::store::{Conversation, NewDigest, NewNotice, NoticeKind, Outcome};
 use super::{BossStore, Bosses};
 use crate::desk_crew::{own, reported, tracked, CrewHub};
 use crate::serve::AgentService;
 
-/// The most of any one text a notice quotes: past it, its end.
+/// The most of any one text from a session or a tracker a notice quotes:
+/// past it, its end, the rest read on demand. A turn's reply is quoted so
+/// only to a boss on another hub, which can't read the turn kept here.
 pub const REPLY_MAX: usize = 24_000;
+
+/// The most of what a session asks of the boss a notice quotes: a
+/// question and its options, a request's step, a message on its line. The
+/// boss answers from it, so it is never less than [`REPLY_MAX`].
+pub const ASK_MAX: usize = 24_000;
+
+const _: () = assert!(ASK_MAX >= REPLY_MAX);
+
+/// The most of the person's or the boss's own words a notice quotes.
+pub const OWN_MAX: usize = 24_000;
 
 /// Where these notices come from ([`NewNotice::source`]).
 const SOURCE: &str = "desk";
@@ -251,8 +265,12 @@ struct Listeners {
 impl Listening for Listeners {
     async fn address(&self, noticed: Noticed<'_>) -> Option<Box<dyn Addressed>> {
         let mut inbox = Vec::new();
+        let mut digests: Vec<NewDigest> = Vec::new();
         for l in &self.listeners {
             for d in drafts(&self.crew, noticed, &l.agent, &l.oversight).await {
+                if let Some(digest) = &d.digest {
+                    kept_once(&mut digests, digest);
+                }
                 inbox
                     .push(super::channels::routed(self.store.as_ref(), d.to(l.conversation)).await);
             }
@@ -267,6 +285,7 @@ impl Listening for Listeners {
         };
         (!inbox.is_empty() || !outbox.is_empty()).then(|| {
             Box::new(Inbox {
+                digests,
                 notices: inbox,
                 outbox,
                 bus: Arc::clone(&self.bus),
@@ -277,9 +296,20 @@ impl Listening for Listeners {
     }
 }
 
-/// Notices addressed, written together, and their conversations and
-/// uplinks woken once they are.
+/// Keeps `digest` among `digests` once: a turn heard by more than one boss
+/// is the person's to answer when it is so for any of them.
+fn kept_once(digests: &mut Vec<NewDigest>, digest: &NewDigest) {
+    match digests.iter_mut().find(|kept| kept.id == digest.id) {
+        Some(kept) => kept.facts.persons |= digest.facts.persons,
+        None => digests.push(digest.clone()),
+    }
+}
+
+/// Notices addressed, written together after the turns they tell of, and
+/// their conversations, uplinks and the cards of those turns woken once
+/// they are.
 struct Inbox {
+    digests: Vec<NewDigest>,
     notices: Vec<NewNotice>,
     outbox: Vec<Outgoing>,
     bus: Arc<dyn BossBus>,
@@ -291,6 +321,9 @@ struct Inbox {
 #[async_trait]
 impl Addressed for Inbox {
     async fn record(&self, tx: &Transaction<'_>) -> Result<()> {
+        for d in &self.digests {
+            digest_in(tx, d).await?;
+        }
         speaking(self.phone, async {
             for notice in &self.notices {
                 record_in(tx, notice).await?;
@@ -313,10 +346,14 @@ impl Addressed for Inbox {
         if !self.outbox.is_empty() {
             self.outboxed.send_modify(|n| *n += 1);
         }
+        if !self.digests.is_empty() {
+            super::digest::wake();
+        }
     }
 }
 
-/// A notice before it is addressed to a conversation.
+/// A notice before it is addressed to a conversation, with the turn it
+/// tells of when it keeps one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Draft {
     kind: NoticeKind,
@@ -324,6 +361,7 @@ struct Draft {
     dedupe: String,
     text: String,
     at: DateTime<Utc>,
+    digest: Option<NewDigest>,
 }
 
 impl Draft {
@@ -336,8 +374,18 @@ impl Draft {
             dedupe: self.dedupe,
             text: self.text,
             at: self.at,
+            digest: self.digest.map(|d| d.id),
         }
     }
+}
+
+/// How a notice tells of a session's turn: by the card of the turn kept on
+/// this hub, or, for a boss on another hub that can't read it, by quoting
+/// its reply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Telling {
+    Digested,
+    Quoted,
 }
 
 /// What `noticed` tells the boss `agent`, overseeing with `o`.
@@ -345,7 +393,7 @@ async fn drafts(crew: &CrewHub, noticed: Noticed<'_>, agent: &str, o: &Oversight
     match noticed {
         Noticed::Session(change) => {
             let standing = standing(crew, change, agent, o).await;
-            session_drafts(change, &standing, crew.desk().timezone())
+            session_drafts(change, &standing, crew.desk().timezone(), Telling::Digested)
         }
         Noticed::Line(m) => line_draft(m, agent, &line_standing(crew, m, agent, o))
             .into_iter()
@@ -480,38 +528,60 @@ fn from_session(label: &str) -> String {
 }
 
 /// What `change` tells a boss standing toward its session as `standing`
-/// says, times read in `tz`.
-fn session_drafts(change: &SessionChange, standing: &Standing, tz: Tz) -> Vec<Draft> {
+/// says, times read in `tz`, its turn told as `telling` says.
+fn session_drafts(
+    change: &SessionChange,
+    standing: &Standing,
+    tz: Tz,
+    telling: Telling,
+) -> Vec<Draft> {
     let view = &change.session;
     if !standing.oversees {
         return Vec::new();
     }
     let words = !standing.status_only;
+    let kept = (telling == Telling::Digested && words)
+        .then(|| super::digest::outcome(&change.happened))
+        .flatten()
+        .map(|ended| kept(change, standing, ended));
+    let quoted_reply = change.reply.as_deref().filter(|_| kept.is_none());
+    let told = |head: String| match &kept {
+        Some(d) => super::digest::stub(&head, d),
+        None => head,
+    };
     change
         .happened
         .iter()
         .filter_map(|happened| {
-            let (kind, tag, text) = match happened {
-                Happened::Finished => (
-                    NoticeKind::TurnEnd,
-                    "turn_end",
-                    turn_end(
-                        view,
-                        change.reply.as_deref(),
-                        standing.ticket.as_ref(),
-                        words,
-                    ),
+            let (kind, tag, text, turn) = match happened {
+                Happened::Finished => {
+                    let head = turn_end(view, standing.ticket.as_ref(), words);
+                    let text = match &kept {
+                        Some(_) => told(head),
+                        None => format!(
+                            "{head}\n{}",
+                            shown(words, || final_reply(view, change.reply.as_deref()))
+                        ),
+                    };
+                    (NoticeKind::TurnEnd, "turn_end", text, true)
+                }
+                Happened::Failed => (
+                    NoticeKind::Failed,
+                    "failed",
+                    told(turn_failed(view, tz, words)),
+                    true,
                 ),
-                Happened::Failed => (NoticeKind::Failed, "failed", turn_failed(view, tz, words)),
                 Happened::Asked(q) => (
                     NoticeKind::Asked,
                     "asked",
-                    asked(view, q, change.reply.as_deref(), standing.persons, words),
+                    told(asked(view, q, quoted_reply, standing.persons, words)),
+                    true,
                 ),
                 Happened::Stopped(why) => (
                     NoticeKind::Failed,
                     STOPPED,
-                    format!("{} {why}.", named(view)),
+                    told(format!("{} {why}.", named(view))),
+                    true,
                 ),
                 Happened::PersonSaid(said) if standing.runs => (
                     NoticeKind::PersonElsewhere,
@@ -521,6 +591,7 @@ fn session_drafts(change: &SessionChange, standing: &Standing, tz: Tz) -> Vec<Dr
                         named(view),
                         shown(words, || quoted_own(said, "the person"))
                     ),
+                    false,
                 ),
                 Happened::PersonSaid(_) => return None,
             };
@@ -530,9 +601,38 @@ fn session_drafts(change: &SessionChange, standing: &Standing, tz: Tz) -> Vec<Dr
                 dedupe: format!("{tag}:{}:{}", view.id, view.updated_at.timestamp_micros()),
                 text,
                 at: view.updated_at,
+                digest: kept.clone().filter(|_| turn),
             })
         })
         .collect()
+}
+
+/// The turn `change` ended as `ended`, kept once for every boss that hears
+/// of it: its whole reply, every secret in it hidden, and what it says by
+/// rule, read as `standing` stands toward it.
+fn kept(change: &SessionChange, standing: &Standing, ended: (Outcome, Option<&str>)) -> NewDigest {
+    let view = &change.session;
+    let reply = crate::redact::hide_secrets(
+        change
+            .reply
+            .as_deref()
+            .or(view.last_reply.as_deref())
+            .map_or("", str::trim),
+    );
+    NewDigest {
+        id: NewDigest::id_of(view.id, view.updated_at),
+        session: view.id,
+        ended_at: view.updated_at,
+        outcome: ended.0,
+        facts: super::digest::facts(
+            view,
+            &reply,
+            standing.ticket.as_ref(),
+            ended,
+            standing.persons,
+        ),
+        reply,
+    }
 }
 
 /// `text()` where `words` are shown, else [`UNSHOWN`].
@@ -543,12 +643,9 @@ fn shown(words: bool, text: impl FnOnce() -> String) -> String {
     }
 }
 
-fn turn_end(
-    view: &SessionView,
-    reply: Option<&str>,
-    ticket: Option<&(String, String)>,
-    words: bool,
-) -> String {
+/// The first lines of the notice of `view`'s turn ending: where it works,
+/// on what ticket, and what it still waits on.
+fn turn_end(view: &SessionView, ticket: Option<&(String, String)>, words: bool) -> String {
     let mut lines = vec![format!("{} finished its turn.", named(view))];
     let mut facts = vec![format!("folder {}", view.cwd)];
     let ticket = ticket.filter(|_| words);
@@ -571,7 +668,6 @@ fn turn_end(
         1 => lines.push("It still waits on 1 piece of work it started.".into()),
         n => lines.push(format!("It still waits on {n} pieces of work it started.")),
     }
-    lines.push(shown(words, || final_reply(view, reply)));
     lines.join("\n")
 }
 
@@ -585,7 +681,7 @@ fn final_reply(view: &SessionView, reply: Option<&str>) -> String {
     else {
         return "It ended with no reply Desk heard.".into();
     };
-    let (cut, kept) = clipped(reply);
+    let (cut, kept) = clipped(reply, REPLY_MAX);
     let head = match cut {
         None => "Its final reply:".to_string(),
         Some(length) => format!(
@@ -595,26 +691,37 @@ fn final_reply(view: &SessionView, reply: Option<&str>) -> String {
     format!("{head}\n{}", reported(&kept, &from_session(view.label())))
 }
 
-/// `text`, past [`REPLY_MAX`] characters its end: with its whole length
-/// when it was cut.
-fn clipped(text: &str) -> (Option<usize>, String) {
-    let length = text.chars().count();
-    match length.checked_sub(REPLY_MAX).filter(|cut| *cut > 0) {
-        None => (None, text.to_string()),
-        Some(cut) => (Some(length), text.chars().skip(cut).collect()),
+/// `text`, past `most` characters its end: with its whole length when it
+/// was cut. One that is cut has its credentials redacted first, so its end
+/// never starts inside one, past what any pattern knows.
+fn clipped(text: &str, most: usize) -> (Option<usize>, String) {
+    if text.chars().count() <= most {
+        return (None, text.to_string());
+    }
+    let safe = workforce_common::redact::redact_secrets(text);
+    let length = safe.chars().count();
+    match length.checked_sub(most).filter(|cut| *cut > 0) {
+        None => (None, safe),
+        Some(cut) => (Some(length), safe.chars().skip(cut).collect()),
     }
 }
 
 /// `text` from `from` fenced as outside data, past [`REPLY_MAX`] its end,
 /// said so.
 fn quoted(text: &str, from: &str) -> String {
-    clipped_in(text, |kept| reported(kept, from))
+    clipped_in(text, REPLY_MAX, |kept| reported(kept, from))
+}
+
+/// `text` a session asks the boss, from `from`, fenced as outside data,
+/// past [`ASK_MAX`] its end, said so.
+fn quoted_ask(text: &str, from: &str) -> String {
+    clipped_in(text, ASK_MAX, |kept| reported(kept, from))
 }
 
 /// `text`, the person's or the boss's own, fenced as theirs: past
-/// [`REPLY_MAX`] its end, said so.
+/// [`OWN_MAX`] its end, said so.
 pub(crate) fn quoted_own(text: &str, from: &str) -> String {
-    clipped_in(text, |kept| own(kept, from))
+    clipped_in(text, OWN_MAX, |kept| own(kept, from))
 }
 
 /// `text` of `item`, fenced by where its words came from: as outside data
@@ -627,14 +734,14 @@ pub(crate) fn quoted_item(item: &OpenItem, text: &str, from: &str) -> String {
     }
 }
 
-/// `text` past [`REPLY_MAX`] cut to its end, fenced by `fence`, with how
-/// much of it there was when cut.
-fn clipped_in(text: &str, fence: impl Fn(&str) -> String) -> String {
-    let (cut, kept) = clipped(text);
+/// `text` past `most` characters cut to its end, fenced by `fence`, with
+/// how much of it there was when cut.
+fn clipped_in(text: &str, most: usize, fence: impl Fn(&str) -> String) -> String {
+    let (cut, kept) = clipped(text, most);
     let fenced = fence(&kept);
     match cut {
         None => fenced,
-        Some(length) => format!("(its last {REPLY_MAX} of {length} characters)\n{fenced}"),
+        Some(length) => format!("(its last {most} of {length} characters)\n{fenced}"),
     }
 }
 
@@ -669,13 +776,13 @@ fn asked(
     let label = view.label();
     let mut lines = vec![
         format!("{} ended its turn asking:", named(view)),
-        shown(words, || quoted(&q.text, &from_session(label))),
+        shown(words, || quoted_ask(&q.text, &from_session(label))),
     ];
     lines.extend(
         q.options
             .as_ref()
             .filter(|o| words && !o.is_empty())
-            .map(|o| quoted(&o.join("\n"), &from_session(label)))
+            .map(|o| quoted_ask(&o.join("\n"), &from_session(label)))
             .map(|o| format!("Its options:\n{o}")),
     );
     if words && reply.is_some_and(|r| r.trim() != q.text.trim()) {
@@ -704,6 +811,7 @@ fn request_draft(view: &SessionView, p: &PendingApproval, class: Class) -> Draft
             p.id,
         ),
         at: p.since,
+        digest: None,
     }
 }
 
@@ -731,9 +839,9 @@ fn request_text(
             asker.named,
             class.replace('_', " "),
         ),
-        quoted(detail, &from),
+        quoted_ask(detail, &from),
     ];
-    lines.extend(why.map(|why| format!("Its engine says: {}", quoted(why, &from))));
+    lines.extend(why.map(|why| format!("Its engine says: {}", quoted_ask(why, &from))));
     lines.push(format!(
         "Allow or deny it with crew.decide (request {approval})."
     ));
@@ -793,6 +901,7 @@ fn line_draft(m: &LineMessage, agent: &str, standing: &LineStanding) -> Option<D
         dedupe,
         text,
         at: m.updated_at,
+        digest: None,
     })
 }
 
@@ -829,13 +938,13 @@ fn line_asked(asker: &Asker<'_>, m: &OnLine<'_>, persons: bool) -> String {
     let from = from_session(asker.label);
     let mut lines = vec![
         format!("{} asks you on its line (message {}):", asker.named, m.id),
-        shown(m.words, || quoted(m.text, &from)),
+        shown(m.words, || quoted_ask(m.text, &from)),
     ];
-    lines.extend(m.details.filter(|_| m.words).map(|d| quoted(d, &from)));
+    lines.extend(m.details.filter(|_| m.words).map(|d| quoted_ask(d, &from)));
     lines.extend(m.chose.filter(|_| m.words).map(|c| {
         format!(
             "If no answer comes in time, it goes ahead with: {}",
-            quoted(c, &from)
+            quoted_ask(c, &from)
         )
     }));
     lines.extend(persons.then(|| PERSONS.to_string()));
@@ -876,6 +985,7 @@ fn charge_draft(c: &Charge, agent: &str, label: &str) -> Option<Draft> {
         dedupe: format!("taken_back:{}:{}", c.session, at.timestamp_micros()),
         text: left_alone(&named_as(label, c.session)),
         at,
+        digest: None,
     })
 }
 

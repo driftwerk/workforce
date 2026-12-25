@@ -614,13 +614,13 @@ const CLOUDFLARE_DASH: &str = "https://dash.cloudflare.com";
 const CLOUDFLARE_TOKENS: &str = "https://dash.cloudflare.com/profile/api-tokens";
 
 /// Slack's page that makes Desk's app from its manifest: signing in
-/// through Desk's forwarding page, asking for what reading needs, with
-/// tokens that don't expire.
+/// through Desk's forwarding page, asking for what reading and sending as
+/// the person need, with tokens that don't expire.
 fn slack_new_app() -> String {
     let manifest = json!({
         "display_information": {
             "name": "Desk",
-            "description": "Desk on your computer: your agents read your Slack as you, as you allow.",
+            "description": "Desk on your computer: your agents read your Slack as you, and post for you marked as from Desk, as you allow.",
         },
         "oauth_config": {
             "redirect_urls": [super::app::SLACK_FORWARD],

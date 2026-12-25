@@ -44,8 +44,8 @@ impl Transcript {
     /// for a one-shot turn; else the kept one unless it is due for rotation
     /// (a boss's own conversation also on its size; a boss's one
     /// conversation once the session's newest summary is the one it starts
-    /// afresh from, or once `model` may run it in too small a window) or
-    /// the workspace it describes is gone, when a fresh one starts.
+    /// afresh from, or once it is past resuming in the window `model` runs
+    /// it in) or the workspace it describes is gone, when a fresh one starts.
     pub(super) fn of(
         conversation: Option<&Conversation<'_>>,
         cli: CliKind,
@@ -616,6 +616,31 @@ mod tests {
         );
         assert_ne!(switched.slot.map(|s| s.id), Some(slot.id));
         assert!(of("sonnet[1m]").resume, "one that asks for 1M");
+
+        let near_full = EngineSlot {
+            context_tokens: 170_000,
+            window: 200_000,
+            window_model: "claude-sonnet-5-5".into(),
+            ..slot.clone()
+        };
+        let mut fuller = session.clone();
+        fuller.set_engine_slot(CliKind::ClaudeCode.slot_key(), &near_full);
+        let conversation = Conversation {
+            session: &fuller,
+            replay: None,
+            continuity: Continuity::Session,
+        };
+        assert!(
+            !Transcript::of(
+                Some(&conversation),
+                CliKind::ClaudeCode,
+                "claude-sonnet-5-5",
+                &RotationPolicy::default(),
+                false,
+            )
+            .resume,
+            "past resuming in the window it ran in: afresh before the CLI must compact it"
+        );
     }
 
     /// A session whose transcript saw "old question" and "old answer", then

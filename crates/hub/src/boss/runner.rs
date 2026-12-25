@@ -18,6 +18,7 @@ use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use workforce_common::oversight::{Cadence, CHANNELS_PARALLEL};
+use workforce_common::session::BOARD_HEAD;
 use workforce_desk::update::MentionedUpdate;
 use workforce_desk::update_cadence::Saying;
 use workforce_desk::update_write::SessionLink;
@@ -147,14 +148,21 @@ enum Owed {
     In(Duration),
 }
 
+/// What a turn given only what is waited on is told of the rest.
+pub(crate) const HELD: &str =
+    "[Other notices wait for your next turn, some from before these: what \
+     you know of your sessions may be behind them.]";
+
 /// How a turn ended, for its notices.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Ended {
     /// Answered: what it was given is done but the follow-ups it never
-    /// took, by their external ids; and how it closed toward the person.
+    /// took, by their external ids; how it closed toward the person; and
+    /// whether it ran out of rounds, so may have left some of it undone.
     Kept {
         took: HashSet<String>,
         closing: Closing,
+        out_of_rounds: bool,
     },
     /// The person stopped it: the conversation pauses, its notices wait.
     Stopped,
@@ -191,6 +199,9 @@ pub(crate) struct Runner {
     /// Where the next sweep reads on from of the conversations owed the
     /// line that their boss follows their update settings.
     following: Mutex<Option<Uuid>>,
+    /// The same, of those owed the line that their sessions' turns reach
+    /// them as cards.
+    carding: Mutex<Option<Uuid>>,
     /// Its hub stopping: no turn begins once it is.
     cancel: CancellationToken,
 }
@@ -227,6 +238,7 @@ impl Runner {
             settling: Mutex::default(),
             pruned: Mutex::default(),
             following: Mutex::default(),
+            carding: Mutex::default(),
             cancel,
         })
     }
@@ -316,6 +328,20 @@ impl Runner {
         let followed = super::updates::tell_following(store, self.hands.as_ref(), after).await?;
         *self.following.lock() = followed.next;
         for id in followed.told {
+            self.wake(id);
+        }
+        let after = *self.carding.lock();
+        let carded = super::updates::tell_owed(
+            store,
+            self.hands.as_ref(),
+            super::digest::CARDS,
+            after,
+            super::digest::cards_said,
+        )
+        .await?;
+        *self.carding.lock() = carded.next;
+        for id in carded.told {
+            store.set_reseed(id, true).await?;
             self.wake(id);
         }
         super::channels::archive(store).await?;
@@ -462,25 +488,33 @@ impl Runner {
     /// When a fresh round of `c` is owed on `pending`, oldest first: at once,
     /// unless every one of them only settles and a round would not be full,
     /// when the oldest has waited [`Hands::settle`], as the store's clock
-    /// reads, so a burst of them is one round on any replica.
+    /// reads, so a burst of them is one round on any replica; and not before
+    /// the cards on their way of the turns it tells of have come, or waited
+    /// long enough ([`super::digest::awaiting`]).
     async fn due(&self, c: &Conversation, pending: &[Notice]) -> Result<Owed> {
         let Some(oldest) = pending.first() else {
             return Ok(Owed::Nothing);
         };
+        let store = self.bosses.store.as_ref();
         let settle = self.hands.settle(c);
         let settles = !settle.is_zero()
             && pending.len() < ROUND_NOTICES
             && pending.iter().all(|n| super::notices::settles(&n.notice));
-        if !settles {
-            return Ok(Owed::Now);
-        }
-        let waited = (self.bosses.store.now().await? - oldest.recorded_at)
-            .to_std()
-            .unwrap_or_default();
-        Ok(match settle.checked_sub(waited) {
-            Some(left) if !left.is_zero() => Owed::In(left),
-            _ => Owed::Now,
-        })
+        let settled = match settles {
+            false => None,
+            true => {
+                let waited = (store.now().await? - oldest.recorded_at)
+                    .to_std()
+                    .unwrap_or_default();
+                settle.checked_sub(waited).filter(|left| !left.is_zero())
+            }
+        };
+        let carded = super::digest::awaiting(store, pending).await?;
+        Ok(settled
+            .into_iter()
+            .chain(carded)
+            .min()
+            .map_or(Owed::Now, Owed::In))
     }
 
     /// Takes `id`'s claim and runs its turns while notices are owed;
@@ -598,9 +632,13 @@ impl Runner {
             return Ok(false);
         }
         super::channels::turning(c, &batch).await;
-        let family = super::channels::index(store, c, |about| async move {
-            self.hands.still_needs(c, &about).await
-        })
+        let board = super::board::of(
+            store,
+            c,
+            |about| async move { self.hands.still_needs(c, &about).await },
+            store.now().await?,
+            self.hands.timezone(),
+        )
         .await?;
         let promised = promised(
             crate::notices::installed().as_deref(),
@@ -612,8 +650,13 @@ impl Runner {
             [
                 Regiven {
                     key: "channels",
-                    now: Some(family),
+                    now: Some(None),
                     gone: CHANNELS_GONE,
+                },
+                Regiven {
+                    key: "board",
+                    now: Some(board),
+                    gone: super::board::BOARD_GONE,
                 },
                 Regiven {
                     key: "promises",
@@ -623,13 +666,20 @@ impl Runner {
             ],
             &given,
         );
+        let boarded = changed
+            .iter()
+            .find(|block| block.starts_with(BOARD_HEAD))
+            .map(String::len);
         let regiven = owed_whole.into_iter().chain(changed).collect::<Vec<_>>();
         let regiven = (!regiven.is_empty()).then(|| regiven.join("\n\n"));
         let input = round(regiven.as_deref(), &batch, self.hands.timezone());
         let turn = BossTurn::new(turn, &batch);
+        if let Some(len) = boarded {
+            turn.carries_board(len);
+        }
         let begun = Utc::now();
         let ended = self.ran(c, &input, &turn, gives, work.clone()).await?;
-        timed(c, &batch, begun, &ended);
+        timed(c, &batch, begun, &ended, turn.first_words());
         Ok(match &ended {
             Ended::Kept { closing, .. } => {
                 let stopped = self.closed(c, &turn, closing, gives, work).await?;
@@ -723,6 +773,13 @@ impl Runner {
         };
         let ended = self.hands.run(c, input, turn, work).await;
         let gives = std::mem::take(&mut *gives.lock().await);
+        if let Ended::Kept {
+            out_of_rounds: true,
+            ..
+        } = &ended
+        {
+            self.goes_on(c, turn).await?;
+        }
         for id in std::iter::once(turn.id()).chain(gives.follow_ups.iter().map(String::as_str)) {
             match &ended {
                 Ended::Kept { took, .. } if id == turn.id() || took.contains(&given_as(id)) => {
@@ -738,6 +795,21 @@ impl Runner {
             };
         }
         Ok(ended)
+    }
+
+    /// Keeps for `c`'s next turn that `turn` ran out of rounds, before what
+    /// it was given is done with: as from the phone `turn` was held to, if
+    /// one's, so what goes on may do no more than it might.
+    async fn goes_on(&self, c: &Conversation, turn: &BossTurn) -> Result<()> {
+        let Some(notice) = turn.goes_on(c.id) else {
+            tracing::warn!(conversation = %c.id, turn = turn.id(), "a boss's turns keep running out of rounds: no further one goes on");
+            return Ok(());
+        };
+        let phones = turn.phones();
+        let limited = self.hands.limited(phones.clone()).await;
+        let phone = limited.iter().chain(&phones).next().copied();
+        workforce_desk::phone::speaking(phone, self.bosses.store.record(&notice)).await?;
+        Ok(())
     }
 
     /// Sees that a kept turn of `c` that heard the person replied to them,
@@ -911,24 +983,23 @@ impl Runner {
 
     /// Gives as many of `pending` as one round holds to `give`, the
     /// person's words among them on the work list as asks first; those it
-    /// gave, oldest first.
+    /// gave, oldest first, each turn they tell of shown by its card.
     async fn give(&self, c: &Conversation, pending: &[Notice], give: &str) -> Result<Vec<Notice>> {
         let id = c.id;
+        let store = self.bosses.store.as_ref();
         let batch = &pending[..next_batch(pending)];
-        work::asks::track(self.bosses.store.as_ref(), c, batch).await?;
+        work::asks::track(store, c, batch).await?;
         let seqs: Vec<i64> = batch.iter().map(|n| n.seq).collect();
-        let given: HashSet<i64> = self
-            .bosses
-            .store
-            .give(id, &seqs, give)
-            .await?
-            .into_iter()
-            .collect();
-        Ok(pending
-            .iter()
-            .filter(|n| given.contains(&n.seq))
-            .cloned()
-            .collect())
+        let given: HashSet<i64> = store.give(id, &seqs, give).await?.into_iter().collect();
+        super::digest::carded(
+            store,
+            pending
+                .iter()
+                .filter(|n| given.contains(&n.seq))
+                .cloned()
+                .collect(),
+        )
+        .await
     }
 
     /// Shows `batch`, given to `c`'s `give`, in its DM before the boss has
@@ -943,7 +1014,9 @@ impl Runner {
 
     /// Gives what is pending for `id` to its turn running here, as a
     /// follow-up it takes at its next step (Claude Code) or its next round
-    /// (Codex, once its run ends).
+    /// (Codex, once its run ends). A turn that winds down is given
+    /// only what is waited on ([`NoticeKind::WAITED_ON`]), and told that the
+    /// rest is its next turn's.
     async fn follow_up(&self, id: Uuid, gives: &tokio::sync::Mutex<Gives>) -> Result<()> {
         let store = self.bosses.store.as_ref();
         let mut gives = gives.lock().await;
@@ -955,6 +1028,16 @@ impl Runner {
             return Ok(());
         };
         let pending = store.pending(id, ROUND_NOTICES).await?;
+        let waited_on = NoticeKind::WAITED_ON;
+        let held = turn.winds_down() && pending.iter().any(|n| !waited_on.contains(&n.notice.kind));
+        let pending = match held {
+            true => {
+                store
+                    .pending_of(id, Some(&waited_on), ROUND_NOTICES)
+                    .await?
+            }
+            false => pending,
+        };
         let pending = self.alike(&pending, turn.phones()).await;
         let give = format!("{turn_id}:{}", gives.follow_ups.len() + 1);
         let batch = self.give(&c, &pending, &give).await?;
@@ -963,7 +1046,7 @@ impl Runner {
         }
         self.shown(&c, &batch, &give).await?;
         turn.followed_up(&given_as(&give), &batch);
-        let text = round(None, &batch, self.hands.timezone());
+        let text = round(held.then_some(HELD), &batch, self.hands.timezone());
         match self.hands.follow_up(&c, text, given_as(&give)).await {
             true => gives.follow_ups.push(give),
             false => {
@@ -975,14 +1058,21 @@ impl Runner {
 }
 
 /// Logs how long the turn of `c` given `batch`, begun at `begun`, took to
-/// end as `ended`, and how long the person's words in it waited for it.
-fn timed(c: &Conversation, batch: &[Notice], begun: DateTime<Utc>, ended: &Ended) {
+/// end as `ended`, how long the person's words in it waited for it, and
+/// how long for the first words sent them, `first_words`.
+fn timed(
+    c: &Conversation,
+    batch: &[Notice],
+    begun: DateTime<Utc>,
+    ended: &Ended,
+    first_words: Option<DateTime<Utc>>,
+) {
     let person = batch.iter().filter(|n| n.notice.kind == NoticeKind::Person);
-    let waited_ms = person
-        .clone()
-        .map(|n| n.recorded_at)
-        .min()
-        .map(|at| (begun - at).num_milliseconds().max(0));
+    let heard = person.clone().map(|n| n.recorded_at).min();
+    let waited_ms = heard.map(|at| (begun - at).num_milliseconds().max(0));
+    let first_words_ms = heard
+        .zip(first_words)
+        .map(|(at, first)| (first - at).num_milliseconds().max(0));
     let how = match ended {
         Ended::Kept { .. } => "kept",
         Ended::Stopped => "stopped",
@@ -996,6 +1086,7 @@ fn timed(c: &Conversation, batch: &[Notice], begun: DateTime<Utc>, ended: &Ended
         notices = batch.len(),
         person = person.count(),
         waited_ms,
+        first_words_ms,
         took_ms = (Utc::now() - begun).num_milliseconds(),
         ended = how,
         "a boss turn ended"
@@ -1057,7 +1148,8 @@ pub(crate) async fn promised(
 }
 
 /// Said once the boss's channels, given it before, are all gone.
-const CHANNELS_GONE: &str = "[Your channels] None is open now.";
+const CHANNELS_GONE: &str =
+    "[Your channels] This block is gone: the situation board shows each channel now.";
 /// Said once the promises it was given have all ended.
 const PROMISES_GONE: &str = "[Your open promises to them] None waits now.";
 
