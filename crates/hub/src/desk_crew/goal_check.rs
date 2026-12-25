@@ -45,6 +45,7 @@ use workforce_desk::line::LineMessage;
 use workforce_desk::plan::{Paused, Plan, PlanState};
 use workforce_desk::sight::lasted;
 use workforce_desk::PlanDetail;
+use workforce_skills::adapters::github::allowance::reading;
 
 use super::checkpoint::{readings_of, shows_what};
 use super::github_seen::Pull;
@@ -325,10 +326,8 @@ impl CrewHub {
         }
         let looking = Looking(crew);
         tokio::spawn(async move {
-            if tokio::time::timeout(LOOK_FOR, looking.0.check_goals())
-                .await
-                .is_err()
-            {
+            let checks = reading(super::github::GOALS, looking.0.check_goals());
+            if tokio::time::timeout(LOOK_FOR, checks).await.is_err() {
                 tracing::warn!("a look at the goals took too long; the next starts afresh");
             }
             drop(looking);
