@@ -209,7 +209,7 @@ fn a_pull_request_is_read_less_often_once_only_its_merge_is_left_least_as_a_draf
         ..watch(WatchKind::Pr)
     };
     let next = |got: Value| judged(&w, at(1), github::PR, Ok(got)).0;
-    let again = |minutes| Step::Again {
+    let again = |minutes: i64| Step::Again {
         failures: 0,
         at: at(1 + minutes),
     };
