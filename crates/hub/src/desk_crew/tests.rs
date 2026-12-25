@@ -130,7 +130,7 @@ fn streamed(reply: &str) -> wiremock::ResponseTemplate {
 }
 
 /// The mock model answers each request carrying `marker` `after` it came.
-pub(super) async fn answers_after(server: &wiremock::MockServer, marker: &str, after: Duration) {
+pub(crate) async fn answers_after(server: &wiremock::MockServer, marker: &str, after: Duration) {
     use wiremock::matchers::{body_string_contains, method, path};
     wiremock::Mock::given(method("POST"))
         .and(path("/v1/chat/completions"))

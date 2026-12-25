@@ -148,14 +148,21 @@ enum Owed {
     In(Duration),
 }
 
+/// What a turn given only what is waited on is told of the rest.
+pub(crate) const HELD: &str =
+    "[Other notices wait for your next turn, some from before these: what \
+     you know of your sessions may be behind them.]";
+
 /// How a turn ended, for its notices.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Ended {
     /// Answered: what it was given is done but the follow-ups it never
-    /// took, by their external ids; and how it closed toward the person.
+    /// took, by their external ids; how it closed toward the person; and
+    /// whether it ran out of rounds, so may have left some of it undone.
     Kept {
         took: HashSet<String>,
         closing: Closing,
+        out_of_rounds: bool,
     },
     /// The person stopped it: the conversation pauses, its notices wait.
     Stopped,
@@ -766,6 +773,13 @@ impl Runner {
         };
         let ended = self.hands.run(c, input, turn, work).await;
         let gives = std::mem::take(&mut *gives.lock().await);
+        if let Ended::Kept {
+            out_of_rounds: true,
+            ..
+        } = &ended
+        {
+            self.goes_on(c, turn).await?;
+        }
         for id in std::iter::once(turn.id()).chain(gives.follow_ups.iter().map(String::as_str)) {
             match &ended {
                 Ended::Kept { took, .. } if id == turn.id() || took.contains(&given_as(id)) => {
@@ -781,6 +795,21 @@ impl Runner {
             };
         }
         Ok(ended)
+    }
+
+    /// Keeps for `c`'s next turn that `turn` ran out of rounds, before what
+    /// it was given is done with: as from the phone `turn` was held to, if
+    /// one's, so what goes on may do no more than it might.
+    async fn goes_on(&self, c: &Conversation, turn: &BossTurn) -> Result<()> {
+        let Some(notice) = turn.goes_on(c.id) else {
+            tracing::warn!(conversation = %c.id, turn = turn.id(), "a boss's turns keep running out of rounds: no further one goes on");
+            return Ok(());
+        };
+        let phones = turn.phones();
+        let limited = self.hands.limited(phones.clone()).await;
+        let phone = limited.iter().chain(&phones).next().copied();
+        workforce_desk::phone::speaking(phone, self.bosses.store.record(&notice)).await?;
+        Ok(())
     }
 
     /// Sees that a kept turn of `c` that heard the person replied to them,
@@ -985,9 +1014,9 @@ impl Runner {
 
     /// Gives what is pending for `id` to its turn running here, as a
     /// follow-up it takes at its next step (Claude Code) or its next round
-    /// (Codex, once its run ends). A turn that winds down is given the
-    /// person's words alone: the rest waits for the next, which begins as
-    /// this one ends.
+    /// (Codex, once its run ends). A turn that winds down is given
+    /// only what is waited on ([`NoticeKind::WAITED_ON`]), and told that the
+    /// rest is its next turn's.
     async fn follow_up(&self, id: Uuid, gives: &tokio::sync::Mutex<Gives>) -> Result<()> {
         let store = self.bosses.store.as_ref();
         let mut gives = gives.lock().await;
@@ -998,10 +1027,17 @@ impl Runner {
         let Some(c) = store.conversation(id).await? else {
             return Ok(());
         };
-        let mut pending = store.pending(id, ROUND_NOTICES).await?;
-        if turn.winds_down() {
-            pending.retain(|n| n.notice.kind == NoticeKind::Person);
-        }
+        let pending = store.pending(id, ROUND_NOTICES).await?;
+        let waited_on = NoticeKind::WAITED_ON;
+        let held = turn.winds_down() && pending.iter().any(|n| !waited_on.contains(&n.notice.kind));
+        let pending = match held {
+            true => {
+                store
+                    .pending_of(id, Some(&waited_on), ROUND_NOTICES)
+                    .await?
+            }
+            false => pending,
+        };
         let pending = self.alike(&pending, turn.phones()).await;
         let give = format!("{turn_id}:{}", gives.follow_ups.len() + 1);
         let batch = self.give(&c, &pending, &give).await?;
@@ -1010,7 +1046,7 @@ impl Runner {
         }
         self.shown(&c, &batch, &give).await?;
         turn.followed_up(&given_as(&give), &batch);
-        let text = round(None, &batch, self.hands.timezone());
+        let text = round(held.then_some(HELD), &batch, self.hands.timezone());
         match self.hands.follow_up(&c, text, given_as(&give)).await {
             true => gives.follow_ups.push(give),
             false => {

@@ -5,6 +5,7 @@ use tokio::sync::Notify;
 
 use super::*;
 use crate::boss::bus::LocalBus;
+use crate::boss::closing::{GO_ON, OUT_OF_ROUNDS_MOST};
 use crate::boss::limit::tests::{read, Install};
 use crate::boss::limit::Limits;
 use crate::boss::store::{Holder, ItemState, MemoryBossStore, NewNotice, NoticeKind, WorkItem};
@@ -24,6 +25,8 @@ enum Turn {
     Unsaid,
     /// Kept, the engine having compacted its context on the way.
     Compacted,
+    /// Kept, having run out of rounds.
+    OutOfRounds,
     /// Kept, taking none of what it was given mid-run.
     TookNothing,
     Failed,
@@ -86,6 +89,8 @@ struct Fake {
     limited_phones: Mutex<HashSet<Uuid>>,
     /// The round its turns are in, and the most they run.
     rounds: Mutex<Option<(u32, u32)>>,
+    /// The phones whose words each turn began on.
+    phones: Mutex<Vec<HashSet<Uuid>>>,
 }
 
 impl Fake {
@@ -116,6 +121,7 @@ impl Fake {
             settle: Mutex::new(Duration::ZERO),
             limited_phones: Mutex::default(),
             rounds: Mutex::default(),
+            phones: Mutex::default(),
         })
     }
 
@@ -218,6 +224,7 @@ impl Hands for Fake {
             turn.hear(&ProgressEvent::LlmCall { round });
         }
         self.works.lock().push(work);
+        self.phones.lock().push(turn.phones());
         self.inputs.lock().push(input.to_string());
         let gate = self.gate.notified();
         self.began.notify_waiters();
@@ -227,6 +234,7 @@ impl Hands for Fake {
         let kept = |closing| Ended::Kept {
             took: self.follow_ups.lock().drain(..).collect(),
             closing,
+            out_of_rounds: false,
         };
         match self.script.lock().pop_front().unwrap_or(Turn::Kept) {
             Turn::Kept => kept(Closing::Answered),
@@ -235,11 +243,17 @@ impl Hands for Fake {
                 self.context.lock()["compactions"] = json!(1);
                 kept(Closing::Answered)
             }
+            Turn::OutOfRounds => Ended::Kept {
+                took: HashSet::new(),
+                closing: Closing::Answered,
+                out_of_rounds: true,
+            },
             Turn::TookNothing => {
                 self.follow_ups.lock().clear();
                 Ended::Kept {
                     took: HashSet::new(),
                     closing: Closing::Answered,
+                    out_of_rounds: false,
                 }
             }
             Turn::Failed => Ended::Failed("the plan's limit was reached".into()),
@@ -341,10 +355,14 @@ async fn conversation(store: &dyn BossStore) -> Conversation {
 }
 
 async fn notice(store: &dyn BossStore, c: &Conversation, text: &str) -> i64 {
+    kind_of(store, c, NoticeKind::TurnEnd, text).await
+}
+
+async fn kind_of(store: &dyn BossStore, c: &Conversation, kind: NoticeKind, text: &str) -> i64 {
     store
         .record(&NewNotice {
             conversation: c.id,
-            kind: NoticeKind::TurnEnd,
+            kind,
             source: "desk".into(),
             about: None,
             dedupe: text.into(),
@@ -429,29 +447,47 @@ pub(super) async fn what_arrives_mid_run_goes_into_the_running_turn(store: Arc<d
     assert!(store.pending(c.id, 10).await.unwrap().is_empty());
 }
 
-/// DW-943: a turn capped at 16 rounds that took in notice after notice hit
-/// its cap with the last one's work undone, that notice settled as done.
-pub(super) async fn a_turn_past_half_its_rounds_leaves_all_but_the_persons_words_to_the_next(
+/// A turn held at its gate in `round` of 16, having begun on one notice.
+async fn held_in(
+    store: &Arc<dyn BossStore>,
+    round: u32,
+) -> (
+    Arc<Fake>,
+    Arc<Runner>,
+    Conversation,
+    tokio::task::JoinHandle<()>,
+) {
+    let fake = Fake::new(&Fleet::default(), true, []);
+    *fake.rounds.lock() = Some((round, 16));
+    let r = runner(store, &fake);
+    let c = conversation(store.as_ref()).await;
+    notice(store.as_ref(), &c, "Ticket 1 finished.").await;
+    fake.hold();
+    let task = begun(&r, &fake, &c).await;
+    (fake, r, c, task)
+}
+
+/// DW-943: a turn that took in notice after notice ran out of rounds on
+/// the last.
+pub(super) async fn a_turn_past_half_its_rounds_takes_in_only_what_is_waited_on(
     store: Arc<dyn BossStore>,
 ) {
     for (round, winds_down) in [(7, false), (8, true)] {
-        let fleet = Fleet::default();
-        let fake = Fake::new(&fleet, true, []);
-        *fake.rounds.lock() = Some((round, 16));
-        let r = runner(&store, &fake);
-        let c = conversation(store.as_ref()).await;
-        notice(store.as_ref(), &c, "Ticket 1 finished.").await;
-        fake.hold();
-        let task = begun(&r, &fake, &c).await;
+        let (fake, r, c, task) = held_in(&store, round).await;
         notice(store.as_ref(), &c, "PR #618 is green.").await;
         r.woken(c.id).await.unwrap();
         assert_eq!(fake.followed.lock().len(), usize::from(!winds_down));
         person(store.as_ref(), &c, "dm:m1", "how is it going?").await;
+        kind_of(store.as_ref(), &c, NoticeKind::Asked, "Which bucket?").await;
         r.woken(c.id).await.unwrap();
         let followed = fake.followed.lock().clone();
-        let words = followed.last().unwrap();
-        assert!(words.contains("how is it going?"), "{followed:?}");
-        assert!(!words.contains("PR #618"), "{followed:?}");
+        let last = followed.last().unwrap();
+        assert!(
+            last.contains("how is it going?") && last.contains("Which bucket?"),
+            "{followed:?}"
+        );
+        assert!(!last.contains("PR #618"), "{followed:?}");
+        assert_eq!(last.contains(HELD), winds_down, "{followed:?}");
         fake.open();
         task.await.unwrap();
 
@@ -459,13 +495,58 @@ pub(super) async fn a_turn_past_half_its_rounds_leaves_all_but_the_persons_words
         assert_eq!(inputs.len(), 1 + usize::from(winds_down), "{inputs:?}");
         if winds_down {
             assert!(inputs[1].contains("PR #618 is green."), "{inputs:?}");
-            assert!(
-                !inputs[1].contains("(again"),
-                "never given before: {inputs:?}"
-            );
+            assert!(!inputs[1].contains("(again"), "never given: {inputs:?}");
         }
         assert!(store.pending(c.id, 10).await.unwrap().is_empty());
     }
+}
+
+pub(super) async fn the_persons_words_reach_a_turn_winding_down_past_all_it_leaves(
+    store: Arc<dyn BossStore>,
+) {
+    let (fake, r, c, task) = held_in(&store, 12).await;
+    for n in 0..=ROUND_NOTICES {
+        notice(store.as_ref(), &c, &format!("Ticket {n} moved.")).await;
+    }
+    person(store.as_ref(), &c, "dm:m1", "how is it going?").await;
+    r.woken(c.id).await.unwrap();
+    let followed = fake.followed.lock().clone();
+    assert!(followed[0].contains("how is it going?"), "{followed:?}");
+    fake.open();
+    task.await.unwrap();
+    assert!(store.pending(c.id, 1).await.unwrap().is_empty());
+}
+
+pub(super) async fn a_turn_out_of_rounds_is_gone_on_from_a_few_times(store: Arc<dyn BossStore>) {
+    let most = usize::try_from(OUT_OF_ROUNDS_MOST).unwrap();
+    for (ran_out, turns) in [(1, 2), (most, most + 1), (most + 2, most + 1)] {
+        let script = std::iter::repeat_n(Turn::OutOfRounds, ran_out);
+        let fake = Fake::new(&Fleet::default(), true, script);
+        let r = runner(&store, &fake);
+        let c = conversation(store.as_ref()).await;
+        notice(store.as_ref(), &c, "Ticket 1 finished.").await;
+        r.woken(c.id).await.unwrap();
+        let inputs = fake.inputs();
+        assert_eq!(inputs.len(), turns, "{ran_out} ran out: {inputs:?}");
+        assert!(inputs[1..].iter().all(|i| i.contains(GO_ON)), "{inputs:?}");
+        assert!(store.pending(c.id, 10).await.unwrap().is_empty());
+    }
+}
+
+pub(super) async fn what_goes_on_from_a_limited_phones_turn_is_held_to_that_phone(
+    store: Arc<dyn BossStore>,
+) {
+    let phone = Uuid::new_v4();
+    let fake = Fake::new(&Fleet::default(), true, [Turn::OutOfRounds]);
+    fake.limited_phones.lock().insert(phone);
+    let r = runner(&store, &fake);
+    let c = conversation(store.as_ref()).await;
+    let words = notice(store.as_ref(), &c, "ship it");
+    workforce_desk::phone::speaking(Some(phone), words).await;
+    r.woken(c.id).await.unwrap();
+    assert_eq!(fake.inputs().len(), 2);
+    let phones: Vec<_> = fake.phones.lock().clone();
+    assert_eq!(phones, [HashSet::from([phone]), HashSet::from([phone])]);
 }
 
 pub(super) async fn a_limited_phones_words_have_a_turn_of_their_own(store: Arc<dyn BossStore>) {
@@ -1651,7 +1732,10 @@ contract!(
     a_context_started_over_is_given_the_board_whole,
     notices_are_given_oldest_first_and_done_once_kept,
     what_arrives_mid_run_goes_into_the_running_turn,
-    a_turn_past_half_its_rounds_leaves_all_but_the_persons_words_to_the_next,
+    a_turn_past_half_its_rounds_takes_in_only_what_is_waited_on,
+    the_persons_words_reach_a_turn_winding_down_past_all_it_leaves,
+    a_turn_out_of_rounds_is_gone_on_from_a_few_times,
+    what_goes_on_from_a_limited_phones_turn_is_held_to_that_phone,
     a_limited_phones_words_have_a_turn_of_their_own,
     a_codex_boss_is_given_what_came_mid_run_once_its_run_ends,
     a_cancelled_runner_begins_no_turn_and_leaves_its_notices_to_the_next,

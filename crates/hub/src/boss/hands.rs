@@ -937,6 +937,7 @@ async fn attempt(
                     .filter_map(|m| m.external_id.clone())
                     .collect(),
                 closing: turn.closing(turns.bosses.store.as_ref(), c, result).await,
+                out_of_rounds: result.hit_round_cap,
             },
             service
                 .sessions

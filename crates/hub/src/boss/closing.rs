@@ -21,7 +21,7 @@ use workforce_common::channels::desk::{DeskMark, Weight};
 use workforce_common::session::{estimate_tokens, MessageRole, Session, SessionMessage};
 
 use super::liveness::Liveness;
-use super::store::{BossStore, Conversation, Notice, NoticeKind};
+use super::store::{BossStore, Conversation, NewNotice, Notice, NoticeKind};
 use super::work::asks;
 use crate::desk_crew::conversing::{route, Call};
 use crate::live_turns::{Beat, Handover};
@@ -66,6 +66,8 @@ pub(crate) struct BossTurn {
     round: AtomicU32,
     /// The most rounds it runs, once its run is set up.
     most_rounds: OnceLock<u32>,
+    /// How many turns in a row ran out of rounds before it, for it to go on.
+    out_of_rounds: AtomicU32,
 }
 
 /// The person's words a turn was given, by their notice's key, and the
@@ -174,6 +176,7 @@ impl BossTurn {
             board: Mutex::default(),
             round: AtomicU32::default(),
             most_rounds: OnceLock::new(),
+            out_of_rounds: AtomicU32::default(),
         }
     }
 
@@ -187,6 +190,7 @@ impl BossTurn {
             heard_at: Mutex::new(unanswered.heard_at()),
             phones: Mutex::new(unanswered.phones()),
             given_important: AtomicBool::new(unanswered.given_important.load(Ordering::Relaxed)),
+            out_of_rounds: AtomicU32::new(unanswered.out_of_rounds.load(Ordering::Relaxed)),
             ..Self::bare(id)
         })
     }
@@ -216,13 +220,31 @@ impl BossTurn {
         let _ = self.most_rounds.set(most);
     }
 
-    /// Whether half its rounds are spent, so what it was given already may
-    /// need the rest: a notice taken in now could be left half done at its
-    /// cap, and settled as if it weren't.
+    /// Whether half its rounds are spent: what it was given already may need
+    /// the rest.
     pub(crate) fn winds_down(&self) -> bool {
         self.most_rounds
             .get()
             .is_some_and(|most| self.round.load(Ordering::Relaxed) >= most.div_ceil(2))
+    }
+
+    /// What `conversation` is owed now that the turn ran out of rounds, for
+    /// its next turn to go on with what this one left; none once
+    /// [`OUT_OF_ROUNDS_MOST`] in a row did. One, whether the turn or the one
+    /// that answers for it ran out.
+    pub(crate) fn goes_on(&self, conversation: Uuid) -> Option<NewNotice> {
+        let time = self.out_of_rounds.load(Ordering::Relaxed) + 1;
+        let first = self.answers_for.as_ref().map_or(&self.id, |(id, _)| id);
+        (time <= OUT_OF_ROUNDS_MOST).then(|| NewNotice {
+            conversation,
+            kind: NoticeKind::CarryOn,
+            source: "hub".into(),
+            about: None,
+            dedupe: format!("{OUT_OF_ROUNDS}{time}:{first}"),
+            text: GO_ON.into(),
+            at: Utc::now(),
+            digest: None,
+        })
     }
 
     /// The thread of the person's DM it answers them in, if any.
@@ -358,6 +380,9 @@ impl BossTurn {
     /// whether it carries a notice that matters.
     fn given(&self, follow_up: Option<&str>, given: &[Notice]) {
         self.spoken_from(given);
+        let times = given.iter().filter_map(|n| out_of_rounds(&n.notice)).max();
+        self.out_of_rounds
+            .fetch_max(times.unwrap_or_default(), Ordering::Relaxed);
         let person: Vec<&Notice> = given
             .iter()
             .filter(|n| n.notice.kind == NoticeKind::Person)
@@ -535,6 +560,23 @@ pub(crate) fn unanswered(c: &Conversation, owed: &[String]) -> String {
         crate::desk_surface::CHECK_IN,
         handles.join(", ")
     )
+}
+
+/// How many turns in a row may run out of rounds and still be gone on from.
+pub(crate) const OUT_OF_ROUNDS_MOST: u32 = 3;
+/// What leads the key of a notice that a turn ran out of rounds, before how
+/// many in a row have.
+const OUT_OF_ROUNDS: &str = "out_of_rounds:";
+/// What the turn after one that ran out of rounds is told.
+pub(crate) const GO_ON: &str = "Your last turn ran out of rounds, and the calls it made last were \
+     not run. Go on with whatever it left undone of what it was given; when nothing is, there is \
+     nothing to do.";
+
+/// How many turns in a row had run out of rounds when `notice` was kept, if
+/// it says one did.
+fn out_of_rounds(notice: &NewNotice) -> Option<u32> {
+    let (times, _) = notice.dedupe.strip_prefix(OUT_OF_ROUNDS)?.split_once(':')?;
+    times.parse().ok()
 }
 
 /// What the person is told when a turn left their words unanswered and the

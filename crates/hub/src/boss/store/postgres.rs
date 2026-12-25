@@ -1172,11 +1172,20 @@ impl BossStore for PostgresBossStore {
         .await
     }
 
-    async fn pending(&self, conversation: Uuid, limit: usize) -> Result<Vec<Notice>> {
+    async fn pending_of(
+        &self,
+        conversation: Uuid,
+        kinds: Option<&[NoticeKind]>,
+        limit: usize,
+    ) -> Result<Vec<Notice>> {
+        let kinds = kinds.map_or_else(
+            || NoticeKind::TEXTS.to_vec(),
+            |kinds| kinds.iter().map(|kind| kind.as_str()).collect(),
+        );
         self.many(
             "SELECT * FROM inbox WHERE conversation = $1 AND state = 'pending' \
              AND kind = ANY($3) ORDER BY seq LIMIT $2",
-            &[&conversation, &self::limit(limit), &NoticeKind::TEXTS],
+            &[&conversation, &self::limit(limit), &kinds],
             notice_of,
         )
         .await

@@ -568,6 +568,7 @@ async fn accept_forever(service: Arc<Service>, listener: Held) {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicU16, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
@@ -620,19 +621,19 @@ mod tests {
             .collect()
     }
 
-    fn free_port() -> u16 {
-        std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port()
+    /// A port for a listener that isn't up yet: never the same one twice, and
+    /// below those a system hands out by itself.
+    fn own_port() -> u16 {
+        static TAKEN: AtomicU16 = AtomicU16::new(0);
+        let ours = u16::try_from(std::process::id() % 1_000).unwrap() * 10;
+        20_000 + ours + TAKEN.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// Two free ports, never the same one twice.
-    fn free_ports() -> (u16, u16) {
-        let held = [(); 2].map(|()| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
-        let [one, two] = held.each_ref().map(|l| l.local_addr().unwrap().port());
-        (one, two)
+    /// A backend up already, and its port.
+    async fn served() -> (TcpListener, u16) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        (listener, port)
     }
 
     /// [`echoes`] on `addr`.
@@ -680,7 +681,7 @@ mod tests {
     #[tokio::test]
     async fn nothing_starts_until_a_connection_and_then_once_for_all_of_them() {
         let dir = tempfile::tempdir().unwrap();
-        let (front, back) = free_ports();
+        let (front, back) = (own_port(), own_port());
         // The start brings the backend up only when it runs, as the toolbox's
         // does, so a splice that skipped the start would find nothing there.
         let marker = dir.path().join("may-serve");
@@ -719,10 +720,7 @@ mod tests {
     #[tokio::test]
     async fn a_failed_start_closes_its_connection_and_is_tried_again_later() {
         let dir = tempfile::tempdir().unwrap();
-        // Its backend keeps the port it was given, and connections come in
-        // by a socket of its own: nothing else can take either.
-        let served = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let back = served.local_addr().unwrap().port();
+        let (served, back) = served().await;
         let front = dir.path().join("db.sock");
         let fail_once = dir.path().join("failed");
         let start = start_script(
@@ -760,7 +758,7 @@ mod tests {
     #[tokio::test]
     async fn a_started_service_that_died_is_started_again_for_the_connection_that_found_it() {
         let dir = tempfile::tempdir().unwrap();
-        let (front, back) = free_ports();
+        let (front, back) = (own_port(), own_port());
         let start = start_script(dir.path(), "true");
         let activation: Activation = format!("db=tcp:127.0.0.1:{front}=tcp:127.0.0.1:{back}")
             .parse()
@@ -875,11 +873,11 @@ mod tests {
     #[tokio::test]
     async fn a_unix_socket_is_held_in_place_of_a_stale_one_and_spliced_to_tcp() {
         let dir = tempfile::tempdir().unwrap();
-        let back = free_port();
+        let (served, back) = served().await;
         let socket = dir.path().join("run/docker.sock");
         std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
         std::fs::write(&socket, b"stale").unwrap();
-        tokio::spawn(backend(format!("127.0.0.1:{back}")));
+        tokio::spawn(echoes(served));
         let start = start_script(dir.path(), "true");
         let activation: Activation =
             format!("docker=unix:{}=tcp:127.0.0.1:{back}", socket.display())
