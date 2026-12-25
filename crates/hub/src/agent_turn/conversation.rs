@@ -606,7 +606,7 @@ mod tests {
                 id
             })
             .collect();
-        let oldest = |text: &str| (0..30).find(|n| text.contains(&format!("asked {n}: ")));
+        let oldest = |text: &str| (0..30usize).find(|n| text.contains(&format!("asked {n}: ")));
         let plain = catch_up(&boss, None, None, &[]).unwrap();
         let owed = catch_up(&boss, None, None, &asked[27..]).unwrap();
         for n in 27..30 {
