@@ -18,6 +18,7 @@ use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use workforce_common::oversight::{Cadence, CHANNELS_PARALLEL};
+use workforce_common::session::BOARD_HEAD;
 use workforce_desk::update::MentionedUpdate;
 use workforce_desk::update_cadence::Saying;
 use workforce_desk::update_write::SessionLink;
@@ -624,9 +625,13 @@ impl Runner {
             return Ok(false);
         }
         super::channels::turning(c, &batch).await;
-        let family = super::channels::index(store, c, |about| async move {
-            self.hands.still_needs(c, &about).await
-        })
+        let board = super::board::of(
+            store,
+            c,
+            |about| async move { self.hands.still_needs(c, &about).await },
+            store.now().await?,
+            self.hands.timezone(),
+        )
         .await?;
         let promised = promised(
             crate::notices::installed().as_deref(),
@@ -638,8 +643,13 @@ impl Runner {
             [
                 Regiven {
                     key: "channels",
-                    now: Some(family),
+                    now: Some(None),
                     gone: CHANNELS_GONE,
+                },
+                Regiven {
+                    key: "board",
+                    now: Some(board),
+                    gone: super::board::BOARD_GONE,
                 },
                 Regiven {
                     key: "promises",
@@ -649,13 +659,20 @@ impl Runner {
             ],
             &given,
         );
+        let boarded = changed
+            .iter()
+            .find(|block| block.starts_with(BOARD_HEAD))
+            .map(String::len);
         let regiven = owed_whole.into_iter().chain(changed).collect::<Vec<_>>();
         let regiven = (!regiven.is_empty()).then(|| regiven.join("\n\n"));
         let input = round(regiven.as_deref(), &batch, self.hands.timezone());
         let turn = BossTurn::new(turn, &batch);
+        if let Some(len) = boarded {
+            turn.carries_board(len);
+        }
         let begun = Utc::now();
         let ended = self.ran(c, &input, &turn, gives, work.clone()).await?;
-        timed(c, &batch, begun, &ended);
+        timed(c, &batch, begun, &ended, turn.first_words());
         Ok(match &ended {
             Ended::Kept { closing, .. } => {
                 let stopped = self.closed(c, &turn, closing, gives, work).await?;
@@ -1000,14 +1017,21 @@ impl Runner {
 }
 
 /// Logs how long the turn of `c` given `batch`, begun at `begun`, took to
-/// end as `ended`, and how long the person's words in it waited for it.
-fn timed(c: &Conversation, batch: &[Notice], begun: DateTime<Utc>, ended: &Ended) {
+/// end as `ended`, how long the person's words in it waited for it, and
+/// how long for the first words sent them, `first_words`.
+fn timed(
+    c: &Conversation,
+    batch: &[Notice],
+    begun: DateTime<Utc>,
+    ended: &Ended,
+    first_words: Option<DateTime<Utc>>,
+) {
     let person = batch.iter().filter(|n| n.notice.kind == NoticeKind::Person);
-    let waited_ms = person
-        .clone()
-        .map(|n| n.recorded_at)
-        .min()
-        .map(|at| (begun - at).num_milliseconds().max(0));
+    let heard = person.clone().map(|n| n.recorded_at).min();
+    let waited_ms = heard.map(|at| (begun - at).num_milliseconds().max(0));
+    let first_words_ms = heard
+        .zip(first_words)
+        .map(|(at, first)| (first - at).num_milliseconds().max(0));
     let how = match ended {
         Ended::Kept { .. } => "kept",
         Ended::Stopped => "stopped",
@@ -1021,6 +1045,7 @@ fn timed(c: &Conversation, batch: &[Notice], begun: DateTime<Utc>, ended: &Ended
         notices = batch.len(),
         person = person.count(),
         waited_ms,
+        first_words_ms,
         took_ms = (Utc::now() - begun).num_milliseconds(),
         ended = how,
         "a boss turn ended"
@@ -1082,7 +1107,8 @@ pub(crate) async fn promised(
 }
 
 /// Said once the boss's channels, given it before, are all gone.
-const CHANNELS_GONE: &str = "[Your channels] None is open now.";
+const CHANNELS_GONE: &str =
+    "[Your channels] This block is gone: the situation board shows each channel now.";
 /// Said once the promises it was given have all ended.
 const PROMISES_GONE: &str = "[Your open promises to them] None waits now.";
 

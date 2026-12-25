@@ -57,6 +57,11 @@ pub(crate) struct BossTurn {
     stalled: AtomicBool,
     /// The tools it finished and those it still runs.
     steps: Mutex<TurnSteps>,
+    /// When the person was first sent words of it: its own streamed, or a
+    /// quick reply.
+    first_words: Mutex<Option<DateTime<Utc>>>,
+    /// How long, in bytes, the situation board its input carries is.
+    board: Mutex<Option<usize>>,
 }
 
 /// The person's words a turn was given, by their notice's key, and the
@@ -66,6 +71,7 @@ struct Heard {
     dedupe: String,
     text: String,
     follow_up: Option<String>,
+    spoken: bool,
 }
 
 /// How many of a boss turn's progress events wait to be heard.
@@ -160,6 +166,8 @@ impl BossTurn {
             liveness: Mutex::new(Liveness::new(Utc::now())),
             stalled: AtomicBool::default(),
             steps: Mutex::default(),
+            first_words: Mutex::default(),
+            board: Mutex::default(),
         }
     }
 
@@ -179,6 +187,22 @@ impl BossTurn {
 
     pub(crate) fn id(&self) -> &str {
         &self.id
+    }
+
+    /// Notes that the person was sent words of it at `at`, the first such
+    /// time kept.
+    pub(crate) fn worded(&self, at: DateTime<Utc>) {
+        self.first_words.lock().get_or_insert(at);
+    }
+
+    /// When the person was first sent words of it.
+    pub(crate) fn first_words(&self) -> Option<DateTime<Utc>> {
+        *self.first_words.lock()
+    }
+
+    /// Notes that its input carries a situation board of `len` bytes.
+    pub(crate) fn carries_board(&self, len: usize) {
+        *self.board.lock() = Some(len);
     }
 
     /// The thread of the person's DM it answers them in, if any.
@@ -291,6 +315,15 @@ impl BossTurn {
         (!words.is_empty()).then(|| words.join("\n\n"))
     }
 
+    /// Whether the person said aloud any of their words given to the turn
+    /// in the follow-up known as `external_id`.
+    pub(crate) fn spoken_in(&self, external_id: &str) -> bool {
+        self.heard
+            .lock()
+            .iter()
+            .any(|h| h.follow_up.as_deref() == Some(external_id) && h.spoken)
+    }
+
     /// Whether it was given the person's words in the follow-up known as
     /// `follow_up`, or at its start when that is `None`.
     fn given_words(&self, follow_up: Option<&str>) -> bool {
@@ -313,6 +346,7 @@ impl BossTurn {
             dedupe: n.notice.dedupe.clone(),
             text: n.notice.text.clone(),
             follow_up: follow_up.map(str::to_string),
+            spoken: n.notice.source == super::person::SPOKEN,
         }));
         if let Some(last) = person.last() {
             *self.thread.lock() = super::person::thread_of(&last.notice.dedupe);
@@ -340,7 +374,10 @@ impl BossTurn {
             _ => {}
         }
         match event {
-            ProgressEvent::StreamDelta { text } => self.saying.lock().push_str(text),
+            ProgressEvent::StreamDelta { text } => {
+                self.worded(Utc::now());
+                self.saying.lock().push_str(text);
+            }
             ProgressEvent::StreamDiscard {
                 reason: StreamDiscardReason::Superseded,
             }
@@ -484,13 +521,20 @@ pub(crate) fn unanswered(c: &Conversation, owed: &[String]) -> String {
 pub(crate) const UNFINISHED: &str = "I didn't finish answering you: I worked on it but stopped \
      before telling you what I found. It's still on my work list, so I'll come back to it.";
 
-/// Marks `session`'s row `id` as holding the person's words when the boss
-/// turn in scope was given them there: at its start (`follow_up` is `None`)
-/// or in the follow-up known as `follow_up`. No cut to fit a prompt ever
-/// shortens it.
-pub(crate) fn hold_words(session: &mut Session, id: &str, follow_up: Option<&str>) {
-    if super::hands::boss_turn().is_some_and(|turn| turn.given_words(follow_up)) {
+/// Marks `session`'s row `id`, which carries the input of the boss turn in
+/// scope at its start (`follow_up` is `None`) or the follow-up known as
+/// `follow_up`: as holding the person's words when it was given them there,
+/// which no cut to fit a prompt ever shortens; and at its start, as
+/// carrying its situation board, which a later one supersedes.
+pub(crate) fn mark_round(session: &mut Session, id: &str, follow_up: Option<&str>) {
+    let Some(turn) = super::hands::boss_turn() else {
+        return;
+    };
+    if turn.given_words(follow_up) {
         session.hold_person_words(id);
+    }
+    if let Some(len) = follow_up.is_none().then(|| *turn.board.lock()).flatten() {
+        session.hold_board(id, len);
     }
 }
 
@@ -919,7 +963,7 @@ pub(crate) mod tests {
             crate::boss::hands::within_boss_turn(turn, async move {
                 let mut session = Session::new("desk", "kingsley", "desk");
                 let row = session.add_user_message("the round", follow_up);
-                hold_words(&mut session, &row, follow_up);
+                mark_round(&mut session, &row, follow_up);
                 session.person_words().contains(&row)
             })
         };
@@ -945,6 +989,19 @@ pub(crate) mod tests {
             !held(Some(turn), None).await,
             "its start carried notices alone"
         );
+
+        let boarded = |follow_up: Option<&'static str>| {
+            let turn = BossTurn::new("c:4".into(), &[notice(NoticeKind::TurnEnd)]);
+            turn.carries_board(42);
+            crate::boss::hands::within_boss_turn(Some(turn), async move {
+                let mut session = Session::new("desk", "kingsley", "desk");
+                let row = session.add_user_message("the round", follow_up);
+                mark_round(&mut session, &row, follow_up);
+                session.boards().get(&row).copied()
+            })
+        };
+        assert_eq!(boarded(None).await, Some(42), "its start carries the board");
+        assert_eq!(boarded(Some("f:1")).await, None, "a follow-up carries none");
     }
 
     /// Closing words are a working note always, whatever they say: weighed,

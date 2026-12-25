@@ -1450,6 +1450,22 @@ impl BossStore for PostgresBossStore {
         .await
     }
 
+    async fn heard_digests(
+        &self,
+        conversation: Uuid,
+        since: DateTime<Utc>,
+    ) -> Result<Vec<TurnDigest>> {
+        self.many(
+            "SELECT DISTINCT ON (d.session) d.* FROM turn_digests d \
+             JOIN inbox i ON i.digest = d.id \
+             WHERE i.conversation = $1 AND i.recorded_at > $2 AND d.ended_at > $2 \
+             ORDER BY d.session, d.ended_at DESC",
+            &[&conversation, &since],
+            digest_of,
+        )
+        .await
+    }
+
     async fn claim_digests(&self, limit: usize, stale: Duration) -> Result<Vec<TurnDigest>> {
         self.many(
             "UPDATE turn_digests SET state = 'digesting', claimed_at = clock_timestamp(), \

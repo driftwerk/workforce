@@ -29,6 +29,8 @@ mod digester;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+pub(crate) use digester::Carding;
 pub(crate) use digester::{wake, Digester, HubCarding};
 
 /// How long a round waits for a card on its way before it shows the facts.
@@ -310,6 +312,15 @@ fn waited_for(
                 .filter(|left| !left.is_zero())
         })
         .min()
+}
+
+/// The card of the turn kept as `d`: the light model's once it is ready,
+/// else its facts'.
+pub(crate) fn card_of(d: &TurnDigest) -> String {
+    card(
+        &d.turn.facts,
+        d.digest.as_ref().filter(|_| d.state == DigestState::Ready),
+    )
 }
 
 /// The card of a turn whose facts are `facts`, from the light model's

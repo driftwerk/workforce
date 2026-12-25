@@ -1881,6 +1881,9 @@ pub(crate) fn desk_features(of_a_person: bool) -> Vec<String> {
         // A boss's channels are threads of its DM, kept where they are.
         .chain(deliveries.then_some(crate::boss::channels::FEATURE))
         .chain(deliveries.then_some(crate::boss::channels::RESUME_FEATURE))
+        // A boss's quick replies reach the person while its turn runs, by
+        // voice as soon as words.
+        .chain(deliveries.then_some(crate::boss::quick::FEATURE))
         .chain(deliveries.then(|| workforce_common::channels::desk::DeskSignal::Channels.feature()))
         .chain(deliveries.then_some(DESK_DELIVERIES))
         .chain(deliveries.then(|| workforce_common::channels::desk::DeskSignal::Notices.feature()))
@@ -3495,6 +3498,7 @@ async fn handle_ws(
                                     via: crate::boss::person::Via::desk(&d.turn.place),
                                     files: &files,
                                     unseen: None,
+                                    spoken: d.turn.spoken,
                                 };
                                 let given = crate::boss::person::given(
                                     &state,

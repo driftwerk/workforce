@@ -215,6 +215,7 @@ impl Hands for RemoteHands {
             origin: Some(crate::boss_links::wake::ORIGIN),
             broadcast: state.broadcast_tx.clone(),
             free_within: FREE_WITHIN,
+            crew: None,
         };
         self.turns.run(&service, c, input, turn, work, seat).await
     }

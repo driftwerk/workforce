@@ -945,6 +945,15 @@ pub struct SessionMessage {
 }
 
 const COMPACTION_SUMMARY_PREFIX: &str = "[Compaction Summary";
+
+/// The first words of the situation board a boss's round carries: a board
+/// a later round carries afresh supersedes it (DW-1180).
+pub const BOARD_HEAD: &str = "[The situation now";
+/// Session metadata key holding the rows that carry a situation board
+/// ([`Session::hold_board`]).
+const BOARDS_KEY: &str = "boards";
+/// What a superseded board is cut to.
+pub const EARLIER_BOARD: &str = "[earlier board]";
 /// The key of a summary's data naming the CLI transcripts that start afresh
 /// from it.
 const RESTARTS: &str = "restarts";
@@ -1071,6 +1080,22 @@ impl SessionMessage {
         }
         self.tokens = self.tokens.min(estimate_tokens(&self.content));
         cut
+    }
+
+    /// Cuts the situation board of `len` bytes its content carries
+    /// ([`BOARD_HEAD`]) to [`EARLIER_BOARD`], the rest kept; whether it
+    /// carried one there to cut.
+    fn cut_board(&mut self, len: usize) -> bool {
+        let Some(at) = self.content.find(BOARD_HEAD) else {
+            return false;
+        };
+        let end = at.saturating_add(len).min(self.content.len());
+        if !self.content.is_char_boundary(end) {
+            return false;
+        }
+        self.content.replace_range(at..end, EARLIER_BOARD);
+        self.tokens = self.tokens.min(estimate_tokens(&self.content));
+        true
     }
 
     pub fn is_compaction_summary(&self) -> bool {
@@ -1592,6 +1617,35 @@ impl Session {
             .collect();
         self.metadata_object_mut()
             .insert(PERSON_WORDS_KEY.to_string(), serde_json::json!(held));
+    }
+
+    /// The rows that carry a situation board ([`BOARD_HEAD`]), by id, with
+    /// the board's length in bytes.
+    pub fn boards(&self) -> BTreeMap<String, usize> {
+        self.metadata
+            .get(BOARDS_KEY)
+            .and_then(|boards| serde_json::from_value(boards.clone()).ok())
+            .unwrap_or_default()
+    }
+
+    /// Marks the row `id` as carrying a situation board of `len` bytes,
+    /// which a board a later row carries supersedes
+    /// ([`Self::cut_superseded_boards`]).
+    pub fn hold_board(&mut self, id: &str, len: usize) {
+        let mut boards = self.boards();
+        boards.insert(id.to_string(), len);
+        self.keep_boards(boards);
+    }
+
+    /// Keeps `boards` as the rows that carry one, those the session no
+    /// longer holds dropped.
+    fn keep_boards(&mut self, boards: BTreeMap<String, usize>) {
+        let held: BTreeMap<String, usize> = boards
+            .into_iter()
+            .filter(|(id, _)| self.messages.iter().any(|m| &m.id == id))
+            .collect();
+        self.metadata_object_mut()
+            .insert(BOARDS_KEY.to_string(), serde_json::json!(held));
     }
 
     /// Record `target` as where the latest Desk turn was asked.
@@ -2416,6 +2470,7 @@ impl Session {
     /// is cut when it and the reserved context alone fill `limit`: no cut
     /// could make room.
     pub fn fit_within(&mut self, limit: u32, reserved: ReservedContext) -> usize {
+        let boards = self.cut_superseded_boards();
         let latest = self
             .messages
             .iter()
@@ -2439,10 +2494,10 @@ impl Session {
             .saturating_sub(sizes.iter().sum());
         let budget = self.message_budget(limit, reserved);
         if whole >= budget {
-            return 0;
+            return boards;
         }
         let Some(level) = clip_level(&sizes, budget - whole) else {
-            return 0;
+            return boards;
         };
         let cut = self
             .messages
@@ -2452,6 +2507,34 @@ impl Session {
             .fold(0, |cut, (_, m)| cut + usize::from(m.clip_to(level)));
         self.total_tokens = self.estimated_total_tokens().into();
         self.updated_at = Utc::now();
+        boards + cut
+    }
+
+    /// Cuts each situation board a row carries ([`Self::hold_board`]) that
+    /// a later row carries afresh to [`EARLIER_BOARD`], the rest of its row
+    /// kept: how many it cut. Only rows marked as carrying one are read.
+    pub fn cut_superseded_boards(&mut self) -> usize {
+        let boards = self.boards();
+        let Some(newest) = self
+            .messages
+            .iter()
+            .rposition(|m| boards.contains_key(&m.id))
+        else {
+            return 0;
+        };
+        let cut = self.messages[..newest]
+            .iter_mut()
+            .filter_map(|m| boards.get(&m.id).map(|len| (m, *len)))
+            .fold(0, |cut, (m, len)| cut + usize::from(m.cut_board(len)));
+        let kept = boards
+            .into_iter()
+            .filter(|(id, _)| *id == self.messages[newest].id)
+            .collect();
+        self.keep_boards(kept);
+        if cut > 0 {
+            self.total_tokens = self.estimated_total_tokens().into();
+            self.updated_at = Utc::now();
+        }
         cut
     }
 
@@ -11427,6 +11510,74 @@ mod tests {
         let settled = session.clone();
         assert_eq!(session.fit_within(50_000, reserved), 0, "it fits now");
         assert_eq!(session.messages, settled.messages);
+    }
+
+    #[test]
+    fn a_board_a_later_round_carries_afresh_is_cut_first_and_the_newest_stays_whole() {
+        let board = |n: usize| {
+            format!(
+                "{BOARD_HEAD}]\n{}",
+                vec![format!("- work {n}"); 3_000].join("\n")
+            )
+        };
+        let round = |session: &mut Session, board: &str, rest: &str| {
+            let id = session.add_user_message(&format!("{board}{rest}"), None);
+            session.hold_board(&id, board.len());
+        };
+        let mut session = Session::new("desk", "u", "boss");
+        round(&mut session, &board(1), "\n\n[notice] CI went green.");
+        session.add_assistant_message("noted", 1);
+        let quoted = format!("the person pasted {}", board(9));
+        session.add_user_message(&quoted, None);
+        round(&mut session, &board(2), "\n\n[notice] PR merged.");
+        session.add_assistant_message("noted", 1);
+        round(&mut session, &board(3), "");
+        session.add_user_message(&format!("and now? {BOARD_HEAD}"), None);
+        let newest = session.messages[5].clone();
+
+        assert_eq!(session.cut_superseded_boards(), 2);
+        assert_eq!(
+            session.messages[0].content,
+            format!("{EARLIER_BOARD}\n\n[notice] CI went green.")
+        );
+        assert_eq!(
+            session.messages[2].content, quoted,
+            "a row no board was marked on"
+        );
+        assert_eq!(
+            session.messages[3].content,
+            format!("{EARLIER_BOARD}\n\n[notice] PR merged.")
+        );
+        assert_eq!(session.messages[5], newest, "the newest whole");
+        assert_eq!(
+            session.messages[0].tokens,
+            estimate_tokens(&session.messages[0].content)
+        );
+        assert_eq!(
+            session.boards().into_keys().collect::<Vec<_>>(),
+            std::slice::from_ref(&newest.id),
+            "only the newest is still marked"
+        );
+        assert_eq!(session.cut_superseded_boards(), 0, "cut once");
+
+        let mut fitted = Session::new("desk", "u", "boss");
+        round(&mut fitted, &board(1), "");
+        round(&mut fitted, &board(2), "");
+        fitted.add_user_message("and now?", None);
+        let room = fitted.messages[1].tokens + 1_000;
+        assert_eq!(fitted.fit_within(room, ReservedContext::default()), 1);
+        assert_eq!(fitted.messages[0].content, EARLIER_BOARD);
+        assert!(
+            fitted.messages[1].content.starts_with(BOARD_HEAD),
+            "the newest whole"
+        );
+
+        let mut plain = Session::new("coder", "u", "agent");
+        plain.add_user_message(&board(1), None);
+        plain.add_user_message(&board(2), None);
+        let before = plain.messages.clone();
+        assert_eq!(plain.cut_superseded_boards(), 0, "no row marked");
+        assert_eq!(plain.messages, before);
     }
 
     #[test]

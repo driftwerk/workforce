@@ -36,6 +36,7 @@ fn words<'a>(id: &str, text: &'a str) -> Words<'a> {
         via: Via::Desk,
         files: &[],
         unseen: None,
+        spoken: false,
     }
 }
 
