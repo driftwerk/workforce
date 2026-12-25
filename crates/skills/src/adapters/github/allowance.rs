@@ -785,10 +785,11 @@ mod tests {
     fn an_allowance_long_since_reset_is_forgotten() {
         let ledger = Ledger::default();
         let said = |reset: i64| {
+            let reset = reset.to_string();
             headers(&[
                 ("x-ratelimit-limit", "5000"),
                 ("x-ratelimit-remaining", "0"),
-                ("x-ratelimit-reset", &reset.to_string()),
+                ("x-ratelimit-reset", reset.as_str()),
             ])
         };
         let now = chrono::Utc::now().timestamp();
