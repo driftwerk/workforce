@@ -517,9 +517,9 @@ mod tests {
                     serde_json::json!({}),
                 );
             }
-            (0..40).for_each(|n| {
-                session.add_user_message(&format!("{n}: {}", "w".repeat(1_000)), None)
-            });
+            for n in 0..40 {
+                session.add_user_message(&format!("{n}: {}", "w".repeat(1_000)), None);
+            }
             session.add_user_message("the newest words", None);
             catch_up(&session, None, None).unwrap()
         };
