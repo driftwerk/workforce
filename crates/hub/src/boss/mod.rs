@@ -57,6 +57,10 @@ pub mod work;
 
 use std::sync::Arc;
 
+/// The log target of how long a boss's turns and their parts take, and how
+/// big the context its engine reads is, kept at info by the default filter.
+pub(crate) const TIMING: &str = "workforce_hub::boss::timing";
+
 pub use bus::BossBus;
 pub use store::BossStore;
 use uuid::Uuid;

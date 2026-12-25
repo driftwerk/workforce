@@ -1098,6 +1098,21 @@ impl SessionMessage {
         true
     }
 
+    /// Whether this is `read` as a cut to fit the context left it
+    /// ([`Self::clip_to`], [`Self::cut_board`]): all else as it was, and
+    /// its words `read`'s head under the cut's note, or `read`'s with its
+    /// board said to be an earlier one. Nothing a person redacted or
+    /// shortened reads as one.
+    fn cut_from(&self, read: &SessionMessage) -> bool {
+        let rest_kept = SessionMessage {
+            content: read.content.clone(),
+            tokens: read.tokens,
+            ..self.clone()
+        } == *read;
+        rest_kept
+            && (clipped(&self.content, &read.content) || board_cut(&self.content, &read.content))
+    }
+
     pub fn is_compaction_summary(&self) -> bool {
         self.role == MessageRole::System && self.content.starts_with(COMPACTION_SUMMARY_PREFIX)
     }
@@ -3013,7 +3028,9 @@ impl Session {
     /// write changed it since, followed by those `now` appended to `read`;
     /// the metadata keys `owned` as it has them, onto everything else of
     /// `now`'s, at `now`'s revision. None unless `now` holds `read`'s
-    /// messages in their order, each it summarised as it was.
+    /// messages in their order, each it summarised as it was, or as a cut
+    /// to fit a turn's context left it ([`SessionMessage::cut_from`]): what
+    /// the summary says of that row was in it all along.
     pub fn compaction_onto(&self, read: &Session, now: Session, owned: &[&str]) -> Option<Session> {
         let kept: HashSet<&str> = self.messages.iter().map(|m| m.id.as_str()).collect();
         let (was, appended) = now
@@ -3023,7 +3040,7 @@ impl Session {
         read.messages
             .iter()
             .zip(was)
-            .all(|(r, w)| r.id == w.id && (r == w || kept.contains(r.id.as_str())))
+            .all(|(r, w)| r.id == w.id && (r == w || kept.contains(r.id.as_str()) || w.cut_from(r)))
             .then_some(())?;
         let rewritten: HashMap<&str, &SessionMessage> = read
             .messages
@@ -3081,6 +3098,26 @@ fn before_cut(content: &str) -> (&str, usize) {
             Some((body, was))
         })
         .unwrap_or((content, content.chars().count()))
+}
+
+/// Whether `now` is `was` cut to its head under [`CUT_NOTE`]
+/// ([`SessionMessage::clip_to`]).
+fn clipped(now: &str, was: &str) -> bool {
+    let cut = now.rsplit_once(CUT_NOTE).filter(|(_, note)| {
+        note.strip_suffix(" characters]")
+            .is_some_and(|n| n.parse::<usize>().is_ok())
+    });
+    cut.is_some_and(|(head, _)| before_cut(was).0.starts_with(head))
+}
+
+/// Whether `now` is `was` with its situation board cut to
+/// [`EARLIER_BOARD`] ([`SessionMessage::cut_board`]).
+fn board_cut(now: &str, was: &str) -> bool {
+    was.find(BOARD_HEAD).is_some_and(|at| {
+        now.strip_prefix(&was[..at])
+            .and_then(|rest| rest.strip_prefix(EARLIER_BOARD))
+            .is_some_and(|after| after.len() <= was.len() - at && was.ends_with(after))
+    })
 }
 
 /// The level every one of `sizes` over it is cut to so that together they
@@ -11578,6 +11615,68 @@ mod tests {
         let before = plain.messages.clone();
         assert_eq!(plain.cut_superseded_boards(), 0, "no row marked");
         assert_eq!(plain.messages, before);
+    }
+
+    #[test]
+    fn a_compaction_lands_over_a_turn_that_cut_rows_it_summarised_to_fit_but_never_over_an_edit() {
+        let mut read = Session::new("desk", "u", "boss");
+        let report = read.add_user_message(&"a long session report ".repeat(2_000), None);
+        let board = format!("{BOARD_HEAD}]\n- work 1 · working");
+        let round = read.add_user_message(&format!("{board}\n\n[notice] CI went green."), None);
+        read.hold_board(&round, board.len());
+        for n in 0..4 {
+            read.add_user_message(&format!("Ticket {n} finished."), None);
+        }
+        let mut compacted = read.clone();
+        compacted.compact_with_summary(
+            "A report, and CI went green.",
+            2,
+            CompactionKind::Summarisation,
+        );
+        let carried = |now: &Session| compacted.compaction_onto(&read, now.clone(), &[]);
+
+        let mut turn = read.clone();
+        assert!(turn.messages[0].clip_to(100));
+        assert!(turn.messages[1].cut_board(board.len()));
+        turn.add_user_message("meanwhile", None);
+        let onto = carried(&turn).expect("rows cut to fit hold nothing the summary lacks");
+        assert!(onto.messages.iter().any(|m| m.is_compaction_summary()));
+        assert!(onto
+            .messages
+            .iter()
+            .all(|m| m.id != report && m.id != round));
+        assert_eq!(
+            onto.messages.last().map(|m| m.content.as_str()),
+            Some("meanwhile")
+        );
+
+        let mut twice = read.clone();
+        assert!(twice.messages[0].clip_to(400));
+        let once = twice.messages[0].clone();
+        assert!(twice.messages[0].clip_to(100));
+        assert!(twice.messages[0].cut_from(&once), "a cut row cut again");
+
+        let edits: [fn(&mut SessionMessage); 4] = [
+            |m| m.content = m.content.replace("report", "[REDACTED]"),
+            |m| m.content.truncate(40),
+            |m| m.content = format!("{}{CUT_NOTE}9 characters]", "someone else's words"),
+            |m| m.external_id = Some("edited".into()),
+        ];
+        for edit in edits {
+            let mut edited = read.clone();
+            edit(&mut edited.messages[0]);
+            assert!(
+                carried(&edited).is_none(),
+                "{:.60}",
+                edited.messages[0].content
+            );
+        }
+        let mut reworded = read.clone();
+        reworded.messages[1].content = format!("{EARLIER_BOARD}\n\n[notice] CI went red.");
+        assert!(
+            carried(&reworded).is_none(),
+            "a board cut keeps the rest of its row"
+        );
     }
 
     #[test]

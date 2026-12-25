@@ -169,3 +169,65 @@ async fn a_damaged_copy_starts_a_fresh_transcript_given_what_it_is_owed_in_that_
     })
     .await;
 }
+
+/// One of a Claude Code round's model calls, on a model it runs in a
+/// million tokens, reading `read` tokens.
+fn call(id: &str, read: u64) -> serde_json::Value {
+    json!({
+        "type": "assistant",
+        "message": {
+            "id": id,
+            "model": "claude-opus-5-6",
+            "content": [{ "type": "text", "text": "On it." }],
+            "usage": { "input_tokens": 0, "cache_read_input_tokens": read, "output_tokens": 50 },
+        },
+    })
+}
+
+#[tokio::test]
+async fn mains_claude_code_transcript_starts_afresh_past_its_front_budget_in_a_million_tokens() {
+    let claude = hub(claude_first).await;
+    claude.claude_login(ALICE);
+    claude.claude.reply(
+        None,
+        &[
+            call("msg_1", 30_000),
+            call("msg_2", 64_000),
+            json!({
+                "type": "result",
+                "subtype": "success",
+                "is_error": false,
+                "num_turns": 2,
+                "result": "On it.",
+                "usage": { "input_tokens": 0, "cache_read_input_tokens": 64_000, "output_tokens": 100 },
+                "modelUsage": { "claude-opus-5-6": { "contextWindow": 1_000_000 } },
+            }),
+        ],
+    );
+
+    claude.ask(ALICE, "Start on the export.").await.unwrap();
+
+    let agent = claude.service.agent_id.as_str().to_string();
+    let session = claude
+        .service
+        .sessions
+        .get_or_create("web", ALICE, &agent)
+        .unwrap();
+    let slot = session
+        .engine_slot(CliKind::ClaudeCode.slot_key())
+        .expect("its transcript");
+    assert_eq!(
+        (slot.opened_tokens, slot.context_tokens, slot.window),
+        (30_000, 64_000, 1_000_000),
+        "as its CLI read it"
+    );
+    assert_eq!(
+        crate::boss::hands::outgrown(&session, "sonnet", 80, true),
+        [slot.id],
+        "main starts afresh past its budget, however wide the window"
+    );
+    assert!(
+        crate::boss::hands::outgrown(&session, "sonnet", 80, false).is_empty(),
+        "a channel keeps its share of the window"
+    );
+}

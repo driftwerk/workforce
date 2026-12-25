@@ -60,6 +60,10 @@ pub(crate) struct BossTurn {
     /// When the person was first sent words of it: its own streamed, or a
     /// quick reply.
     first_words: Mutex<Option<DateTime<Utc>>>,
+    /// When its run was set up and handed to its engine.
+    set_up: OnceLock<DateTime<Utc>>,
+    /// When its engine first called its model.
+    first_call: OnceLock<DateTime<Utc>>,
     /// How long, in bytes, the situation board its input carries is.
     board: Mutex<Option<usize>>,
     /// The round it is in, from its progress.
@@ -174,6 +178,8 @@ impl BossTurn {
             stalled: AtomicBool::default(),
             steps: Mutex::default(),
             first_words: Mutex::default(),
+            set_up: OnceLock::new(),
+            first_call: OnceLock::new(),
             board: Mutex::default(),
             round: AtomicU32::default(),
             most_rounds: OnceLock::new(),
@@ -209,6 +215,16 @@ impl BossTurn {
     /// When the person was first sent words of it.
     pub(crate) fn first_words(&self) -> Option<DateTime<Utc>> {
         *self.first_words.lock()
+    }
+
+    /// Notes that its run was set up at `at`.
+    pub(crate) fn ran_from(&self, at: DateTime<Utc>) {
+        let _ = self.set_up.set(at);
+    }
+
+    /// When its run was set up, and when its engine first called its model.
+    pub(crate) fn under_way(&self) -> (Option<DateTime<Utc>>, Option<DateTime<Utc>>) {
+        (self.set_up.get().copied(), self.first_call.get().copied())
     }
 
     /// Notes that its input carries a situation board of `len` bytes.
@@ -413,7 +429,10 @@ impl BossTurn {
     pub(super) fn hear(&self, event: &ProgressEvent) {
         self.liveness.lock().hear(event, Utc::now());
         match event {
-            ProgressEvent::LlmCall { round } => self.round.store(*round, Ordering::Relaxed),
+            ProgressEvent::LlmCall { round } => {
+                let _ = self.first_call.set(Utc::now());
+                self.round.store(*round, Ordering::Relaxed);
+            }
             ProgressEvent::ToolStart { name, .. } => self.steps.lock().started(name),
             ProgressEvent::ToolEnd { name, success, .. } => {
                 self.steps.lock().finished(name, *success)
