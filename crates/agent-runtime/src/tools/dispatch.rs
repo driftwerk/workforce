@@ -1065,14 +1065,9 @@ pub fn apply_surface_gate(
             let preview: String = preview_of(input).chars().take(PREVIEW_CHARS).collect();
             PolicyResponse {
                 decision: PolicyDecision::RequireApproval {
-                    reason: match scope.from_phone() {
-                        true => format!(
-                            "Posting outside Desk, to {platform} {destination}, {NOT_FROM_A_PHONE}: \"{preview}\""
-                        ),
-                        false => format!(
-                            "Posts outside Desk, to {platform} {destination}: \"{preview}\""
-                        ),
-                    },
+                    reason: format!(
+                        "Posts outside Desk, to {platform} {destination}: \"{preview}\""
+                    ),
                     allow_save_allow: kept == Kept::NotYet,
                 },
                 ..response
@@ -1097,9 +1092,6 @@ fn held_for_approval(response: PolicyResponse, held: String) -> PolicyResponse {
         ..response
     }
 }
-
-/// Why a phone's turn is refused what needs the person's say.
-const NOT_FROM_A_PHONE: &str = "can't be done from a phone yet: ask for it in Desk on the computer";
 
 /// Besides a write off Desk, what a turn relayed to an agent (the
 /// overseer's nudges and tasks, the person's words from a phone) never does
@@ -1138,7 +1130,7 @@ pub fn apply_relayed_gate(
             PolicyResponse {
                 decision: PolicyDecision::RequireApproval {
                     reason: match scope.from_phone() {
-                        true => format!("{tool_name} {NOT_FROM_A_PHONE}"),
+                        true => format!("{tool_name} was asked for from the person's phone"),
                         false => format!(
                             "{tool_name} was asked for by a message relayed to this agent, not by the person"
                         ),
@@ -2673,40 +2665,27 @@ mod tests {
         }
     }
 
-    /// What a phone's turn may not do is refused as something for the
-    /// computer: the person did ask for it.
+    /// What a phone's turn asks for is the person's own ask, and held as
+    /// such: whoever may approve it reads that.
     #[test]
-    fn a_phone_s_turn_is_refused_as_one_from_a_phone() {
-        let post = SurfaceEffect::Writes {
-            platform: "slack".into(),
-            destination: "C1".into(),
-        };
-        let input = serde_json::json!({"channel": "C1", "text": "shipped"});
-        let held = |relayed_by: Option<Relayer>| {
+    fn what_a_phone_s_turn_holds_is_said_to_be_asked_from_the_phone() {
+        let reason = |relayed_by| {
             let scope = workforce_common::channels::desk::DeskScope {
                 relayed: true,
                 relayed_by,
                 ..desk(true)
             };
-            let kept = || Kept::Allowed;
-            let gated = [
-                apply_relayed_gate(allowed(), "fs.remove", Some(&scope), false),
-                apply_relayed_gate(allowed(), "memory.forget", Some(&scope), true),
-                apply_surface_gate(allowed(), Some(&post), Some(&scope), &input, false, kept),
-            ];
-            gated.map(|gated| match gated.decision {
+            match apply_relayed_gate(allowed(), "fs.remove", Some(&scope), true).decision {
                 PolicyDecision::RequireApproval { reason, .. } => reason,
                 other => panic!("held, not {other:?}"),
-            })
-        };
-        for reason in held(Some(Relayer::Phone)) {
-            assert!(reason.contains(NOT_FROM_A_PHONE), "{reason}");
-            assert!(!reason.contains("not by the person"), "{reason}");
-        }
-        for by in [None, Some(Relayer::Boss("desk".into()))] {
-            for reason in held(by) {
-                assert!(!reason.contains(NOT_FROM_A_PHONE), "{reason}");
             }
+        };
+        assert_eq!(
+            reason(Some(Relayer::Phone)),
+            "fs.remove was asked for from the person's phone"
+        );
+        for by in [None, Some(Relayer::Boss("desk".into()))] {
+            assert!(reason(by).ends_with("not by the person"));
         }
     }
 

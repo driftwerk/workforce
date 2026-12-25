@@ -246,6 +246,12 @@ impl CrewHub {
                 if self.phone_steers(message).await? {
                     return Err(TurnBusy.into());
                 }
+                // A turn on another copy may have taken it in, saved it and
+                // ended since.
+                if message.held()? {
+                    at.send_replace(Said::Kept);
+                    return Ok(());
+                }
                 let (asked, heard) = tokio::sync::oneshot::channel();
                 let turn = told_when_asked(
                     asked,

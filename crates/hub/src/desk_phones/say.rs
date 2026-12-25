@@ -109,7 +109,8 @@ struct Message<'a> {
 
 impl Message<'_> {
     /// Its text as it is kept, unless the agent's scope filter, which may ask
-    /// a model, turns it away: asked of a message that is new alone.
+    /// a model, turns it away: asked only of a message that is new to this
+    /// copy of the hub.
     async fn admitted(&self) -> Result<String, Response> {
         let caller = super::person_caller(self.person);
         let agent = self.service.agent_id.as_str();

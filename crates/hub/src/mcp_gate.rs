@@ -1005,7 +1005,8 @@ impl GatedExecutor {
             if refusal == Refusal::Unattended {
                 tell_guard_refused(&site.gates, tools, name, input);
             }
-            Held::refused(refusal.told(&reason), reason)
+            let desk = workforce_agent::runner::current_desk();
+            Held::refused(refusal.told(&reason, desk.as_ref()), reason)
         };
         let Some(ledger) = &turn.approvals else {
             return refused(Refusal::Unattended, reason);
