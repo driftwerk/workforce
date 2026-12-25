@@ -199,7 +199,8 @@ impl Hub {
     }
 
     /// [`Hub::timed`], its boss's turns run as Claude Code rounds on
-    /// `claude`'s scripted `claude`, on the person's own login.
+    /// `claude`'s scripted `claude`, on the Claude login the agent shares:
+    /// the person here has no id a login of their own is kept under.
     async fn on_claude(
         dir: &Path,
         pool: PostgresPool,
@@ -207,8 +208,16 @@ impl Hub {
         oversight: &str,
         claude: &crate::agent_turn::tests::Hub,
     ) -> Self {
-        claude.claude_login(PERSON);
         let overseer = Arc::clone(&claude.service);
+        overseer
+            .vault
+            .as_ref()
+            .expect("its vault")
+            .set(
+                workforce_common::subscription::SubscriptionKind::Claude.vault_key(),
+                &format!("shared-{}", Uuid::new_v4()),
+            )
+            .unwrap();
         std::fs::create_dir_all(&overseer.workspace).unwrap();
         write_config(&overseer, oversight);
         let unused = wiremock::MockServer::start().await;

@@ -3823,7 +3823,7 @@ pub(crate) mod tests {
         /// scripted for its number, else the default one. A run whose stdin
         /// is held, as `--replay-user-messages` says, reads its first line
         /// alone and echoes it as taken, as Claude Code does; the reply may
-        /// read on. Runs side by side are numbered one at a time.
+        /// read on. Runs side by side each claim a number of their own.
         pub(crate) struct ScriptedCli {
             dir: tempfile::TempDir,
             name: &'static str,
@@ -3838,10 +3838,8 @@ pub(crate) mod tests {
                 let script = format!(
                     r#"#!/bin/sh
         dir='{}'
-        until mkdir "$dir/numbering" 2>/dev/null; do sleep 0.01; done
-        n=$(( $(cat "$dir/count" 2>/dev/null || echo 0) + 1 ))
-        echo "$n" > "$dir/count"
-        rmdir "$dir/numbering"
+        n=1
+        until mkdir "$dir/run-$n" 2>/dev/null; do n=$((n + 1)); done
         printf '%s\n' "$@" > "$dir/$n.args"
         pwd > "$dir/$n.cwd"
         {records}
@@ -3894,7 +3892,7 @@ pub(crate) mod tests {
 
             /// How many times the CLI has run.
             pub(crate) fn runs(&self) -> usize {
-                self.file("count").trim().parse().unwrap_or(0)
+                begun(self.dir.path())
             }
 
             /// Until the scripted CLI has begun its `n`th run.
@@ -3902,19 +3900,24 @@ pub(crate) mod tests {
                 &self,
                 n: usize,
             ) -> impl std::future::Future<Output = ()> + Send + 'static {
-                let count = self.dir.path().join("count");
+                let dir = self.dir.path().to_path_buf();
                 async move {
-                    let runs = || {
-                        std::fs::read_to_string(&count)
-                            .ok()
-                            .and_then(|runs| runs.trim().parse::<usize>().ok())
-                            .unwrap_or(0)
-                    };
-                    while runs() < n {
+                    while begun(&dir) < n {
                         tokio::time::sleep(Duration::from_millis(10)).await;
                     }
                 }
             }
+        }
+
+        /// How many runs of the scripted CLI in `dir` have begun: each claims
+        /// its number by making its own `run-<n>`.
+        fn begun(dir: &std::path::Path) -> usize {
+            std::fs::read_dir(dir).map_or(0, |entries| {
+                entries
+                    .flatten()
+                    .filter(|e| e.file_name().to_string_lossy().starts_with("run-"))
+                    .count()
+            })
         }
 
         /// A scripted `claude`, recording besides each run's system prompt,
