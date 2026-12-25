@@ -1947,7 +1947,7 @@ async fn main_stays_within_its_front_budget_through_a_hundred_turn_ends_of_thirt
 async fn a_context_started_over_is_given_the_person_s_own_words_again() {
     let store = MemoryBossStore::default();
     let c = conversation(&store).await;
-    let alone = owed_again(&store, &c, chrono_tz::UTC).await.unwrap();
+    let alone = owed_again(&store, &c, None, chrono_tz::UTC).await.unwrap();
     assert!(!alone.contains(OWN_AGAIN_HEAD), "{alone}");
 
     let asks = [
@@ -1961,7 +1961,7 @@ async fn a_context_started_over_is_given_the_person_s_own_words_again() {
     }
     let pending = kind_of(&store, &c, NoticeKind::Person, "and the PRs?").await;
     store.give(c.id, &seqs, "c:1").await.unwrap();
-    let owed = owed_again(&store, &c, chrono_tz::UTC).await.unwrap();
+    let owed = owed_again(&store, &c, None, chrono_tz::UTC).await.unwrap();
     let own = &owed[owed.find(OWN_AGAIN_HEAD).expect("given again")..];
     let at = |text: &str| own.find(text).unwrap_or_else(|| panic!("{text} in {own}"));
     assert!(
@@ -1979,15 +1979,30 @@ async fn a_context_started_over_is_given_the_person_s_own_words_again() {
     .await;
     store.give(c.id, &[pending], "c:2").await.unwrap();
     store.give(c.id, &many, "c:3").await.unwrap();
-    let owed = owed_again(&store, &c, chrono_tz::UTC).await.unwrap();
+    let owed = owed_again(&store, &c, None, chrono_tz::UTC).await.unwrap();
     let own = &owed[owed.find(OWN_AGAIN_HEAD).unwrap()..];
-    assert!(own.chars().count() <= OWN_AGAIN + 400, "{}", own.len());
     assert!(
-        own.contains("earlier of their messages in the last day"),
+        own.chars().count() <= OWN_AGAIN + OWN_AGAIN_HEAD.len() + 300,
+        "{}",
+        own.len()
+    );
+    assert!(
+        own.contains("earlier of their messages in the last day") && own.contains(work::NAME),
         "{own}"
     );
-    assert!(own
-        .lines()
-        .last()
-        .is_some_and(|l| l.contains("a long brief")));
+    let newest = own.rsplit("\n- ").next().unwrap_or_default();
+    assert!(
+        newest.contains("a long brief")
+            && newest.contains(&format!("(its last {OWN_AGAIN_EACH} of"))
+            && newest.trim_end().ends_with(">>>"),
+        "cut to its end, and fenced whole as theirs: {newest}"
+    );
+
+    let carried = owed_again(&store, &c, Some("c:3"), chrono_tz::UTC)
+        .await
+        .unwrap();
+    assert!(
+        !carried.contains("a long brief") && carried.contains(asks[2]),
+        "the words a fresh transcript's own input carries aren't given twice"
+    );
 }

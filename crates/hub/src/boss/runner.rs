@@ -53,8 +53,11 @@ const OWN_AGAIN: usize = 12_000;
 /// The most characters of any one of them given again.
 const OWN_AGAIN_EACH: usize = 4_000;
 /// What the person's own words given again are headed with.
-pub(crate) const OWN_AGAIN_HEAD: &str =
-    "[What the person said to you in the last day, in their own words, oldest first]";
+pub(crate) const OWN_AGAIN_HEAD: &str = "[What the person said to you in the last day, in \
+     their own words, oldest first: what they said before, not new asks; your work list says \
+     what is still open]";
+/// Where the person's own words given again are from, as they are fenced.
+const OWN_AGAIN_FROM: &str = "the person, earlier in your conversation";
 /// Failed turns in a row before the person is told, and the longest wait
 /// between tries.
 pub(crate) const SAY_FAILING_AT: i32 = 3;
@@ -624,7 +627,7 @@ impl Runner {
             false => kept.given,
         };
         let owed_whole = match owed {
-            true => Some(owed_again(store, c, self.hands.timezone()).await?),
+            true => Some(owed_again(store, c, None, self.hands.timezone()).await?),
             false => None,
         };
         let turn = super::newer_word::turn_id(c.id, store.begin_turn(c.id).await?);
@@ -1112,9 +1115,15 @@ fn timed(
 }
 
 /// What is owed again to a round of `c` when its context
-/// started over: the index of its family's work list and its open watches,
-/// their times read in `tz`.
-pub(crate) async fn owed_again(store: &dyn BossStore, c: &Conversation, tz: Tz) -> Result<String> {
+/// started over: the index of its family's work list, its open watches and
+/// the person's own words of the last day but those of the turn `carried`
+/// whose input holds them already, their times read in `tz`.
+pub(crate) async fn owed_again(
+    store: &dyn BossStore,
+    c: &Conversation,
+    carried: Option<&str>,
+    tz: Tz,
+) -> Result<String> {
     let items = store.items(c.root(), false).await?;
     let watches = store.watches(c.id).await?;
     let words = store
@@ -1141,7 +1150,7 @@ pub(crate) async fn owed_again(store: &dyn BossStore, c: &Conversation, tz: Tz) 
             "{}\n\n[Your open watches, as crew.watches gives them]\n{open}",
             work::regiven(&items)
         )),
-        own_again(&words, tz),
+        own_again(&words, carried, tz),
     ]
     .into_iter()
     .flatten()
@@ -1150,20 +1159,26 @@ pub(crate) async fn owed_again(store: &dyn BossStore, c: &Conversation, tz: Tz) 
 }
 
 /// The person's own words of `words` a turn was given, said to the boss
-/// before its context started over, as given again: oldest first, the
-/// newest within [`OWN_AGAIN`] characters, each within [`OWN_AGAIN_EACH`],
-/// their times read in `tz`; how many earlier ones are only in the summary.
-/// None when there are none.
-fn own_again(words: &[Notice], tz: Tz) -> Option<String> {
-    let mut given: Vec<&Notice> = words.iter().filter(|n| n.given_at.is_some()).collect();
+/// before its context started over, but those of the turn `carried`, as
+/// given again: oldest first, the newest within [`OWN_AGAIN`] characters,
+/// each within [`OWN_AGAIN_EACH`] and fenced as theirs, their times read in
+/// `tz`; how many earlier ones there are, and where they are read. None
+/// when there are none.
+fn own_again(words: &[Notice], carried: Option<&str>, tz: Tz) -> Option<String> {
+    let mut given: Vec<&Notice> = words
+        .iter()
+        .filter(|n| {
+            n.given_at.is_some() && carried.is_none_or(|turn| n.given_turn.as_deref() != Some(turn))
+        })
+        .collect();
     given.sort_by_key(|n| n.notice.at);
     let lines: Vec<String> = given
         .iter()
         .map(|n| {
             format!(
-                "- {}: {}",
+                "- {}:\n{}",
                 n.notice.at.with_timezone(&tz).format("%a %H:%M"),
-                work::clip(n.notice.text.trim(), OWN_AGAIN_EACH)
+                super::notices::refenced(n.notice.text.trim(), OWN_AGAIN_EACH, OWN_AGAIN_FROM)
             )
         })
         .collect();
@@ -1179,7 +1194,10 @@ fn own_again(words: &[Notice], tz: Tz) -> Option<String> {
     let earlier = match lines.len() - kept.len() {
         0 => None,
         n => Some(format!(
-            "({n} earlier of their messages in the last day are only in this conversation's summary.)"
+            "({n} earlier of their messages in the last day aren't repeated here: this \
+             conversation's summary holds them, and each ask of them is on your work list, \
+             {} by its handle.)",
+            work::NAME
         )),
     };
     (!lines.is_empty()).then(|| {

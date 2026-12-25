@@ -24,6 +24,8 @@ use chrono_tz::Tz;
 use eyre::Result;
 use tokio_postgres::Transaction;
 use uuid::Uuid;
+use workforce_agent::security::external_content::unfenced;
+use workforce_agent::security::monitor::carries_fence;
 use workforce_common::oversight::Oversight;
 use workforce_desk::board::Ticket;
 use workforce_desk::boss_notice::{
@@ -732,6 +734,20 @@ pub(crate) fn quoted_item(item: &OpenItem, text: &str, from: &str) -> String {
         true => quoted(text, from),
         false => quoted_own(text, from),
     }
+}
+
+/// `text`, a notice's, fenced already: within `most` characters as it is;
+/// past them, what it fences cut to its end and fenced again as from
+/// `from`, as outside data when any of it was.
+pub(crate) fn refenced(text: &str, most: usize, from: &str) -> String {
+    if text.chars().count() <= most {
+        return text.to_string();
+    }
+    let outside = carries_fence(text);
+    clipped_in(&unfenced(text), most, |kept| match outside {
+        true => reported(kept, from),
+        false => own(kept, from),
+    })
 }
 
 /// `text` past `most` characters cut to its end, fenced by `fence`, with
