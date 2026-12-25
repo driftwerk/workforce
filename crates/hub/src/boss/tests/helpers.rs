@@ -6,7 +6,7 @@
 use serde_json::json;
 
 use super::*;
-use crate::boss::store::ChannelState;
+use crate::boss::store::{ChannelState, PauseWhy};
 use crate::boss::work::{self, asks};
 
 /// The id of the person's message `text` in main's DM.
@@ -348,6 +348,19 @@ async fn two_replicas_starting_a_helper_on_one_request_make_one_briefed_once() {
         assert_eq!(
             kept.store.item(ask.id).await.unwrap().unwrap().held_by,
             Some(one.id)
+        );
+
+        kept.store.begin_turn(one.id).await.unwrap();
+        let held = kept.store.item(ask.id).await.unwrap().unwrap();
+        let again =
+            crate::boss::helpers::start(&hub.bosses, sessions, &c, &held, "", chrono_tz::UTC)
+                .await
+                .unwrap();
+        assert_eq!(again.id, one.id);
+        assert_eq!(
+            kept.texts(one.id, "handed").await.len(),
+            1,
+            "a helper at work is never briefed again"
         );
     })
     .await;
@@ -756,6 +769,20 @@ async fn a_helper_whose_turn_fails_hands_its_request_back_and_wakes_main() {
                 .then_some(())
         })
         .await;
+
+        kept.earlier(helper.id, std::time::Duration::from_secs(600))
+            .await;
+        let ended = store.conversation(helper.id).await.unwrap().unwrap();
+        assert_eq!(ended.pause.map(|p| p.why), Some(PauseWhy::Stop), "ended");
+        assert!(
+            !store
+                .waiting(std::time::Duration::ZERO)
+                .await
+                .unwrap()
+                .iter()
+                .any(|w| w.id == helper.id),
+            "no sweep wakes it again"
+        );
     })
     .await;
 }

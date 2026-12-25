@@ -256,15 +256,15 @@ pub(crate) async fn given_open(
         let held = store
             .item(ask_id(c.id, &n.notice.dedupe))
             .await?
-            .filter(|i| i.conversation == c.root() && i.held_by == c.holds() && the_boss_holds(i));
+            .filter(|i| holds(c, i));
         open.extend(held);
     }
     Ok(open)
 }
 
-/// Closes as answered the asks [`given_open`] gives, those `named` alone
-/// when it names any, now `c`'s boss has told the person there it is done
-/// with them; their handles.
+/// Closes as answered the asks `named` that `c` holds open, or those
+/// [`given_open`] gives when it names none, now `c`'s boss has told the
+/// person it is done with them; their handles.
 async fn told(
     store: &dyn BossStore,
     c: &Conversation,
@@ -272,16 +272,27 @@ async fn told(
     named: &[Uuid],
 ) -> Result<Vec<String>> {
     let now = store.now().await?;
+    let open = match named {
+        [] => given_open(store, c, place).await?,
+        named => {
+            let mut held = Vec::with_capacity(named.len());
+            for id in named {
+                held.extend(store.item(*id).await?.filter(|i| holds(c, i)));
+            }
+            held
+        }
+    };
     let mut closed = Vec::new();
-    for ask in given_open(store, c, place)
-        .await?
-        .into_iter()
-        .filter(|a| named.is_empty() || named.contains(&a.id))
-    {
+    for ask in open {
         closed.push(handle(ask.id));
         close(store, ask, ANSWERED, now).await?;
     }
     Ok(closed)
+}
+
+/// Whether `ask` is one of the person's that `c` holds open itself.
+fn holds(c: &Conversation, ask: &WorkItem) -> bool {
+    ask.conversation == c.root() && ask.held_by == c.holds() && the_boss_holds(ask)
 }
 
 /// `said`, what a post of the boss's to the person of `c` that reached

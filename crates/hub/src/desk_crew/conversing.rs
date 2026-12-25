@@ -35,7 +35,7 @@ use crate::boss::channels::{Event, Said};
 use crate::boss::deliver::{self, Word};
 use crate::boss::roundup::Asked;
 use crate::boss::runner::Hands;
-use crate::boss::store::{BossStore, Conversation, SetBy};
+use crate::boss::store::{BossStore, Conversation, PauseWhy, SetBy};
 use crate::boss::tools::allowed::{allowed, Acting, Allowed, Control, Recipient, Ticket};
 use crate::boss::{newer_word, person, slack};
 
@@ -1016,7 +1016,7 @@ impl CrewHub {
         let store = bosses.store.as_ref();
         let named = crate::boss::helpers::asks_named(store, c, asks).await?;
         if crate::boss::helpers::is_helper(c) {
-            return self.helper_tells(b, c, text, done, &named).await;
+            return self.helper_tells(b, c, text, kind, done, &named).await;
         }
         let given = crate::boss::dm::last_given(store, c.id, place)
             .await
@@ -1099,40 +1099,45 @@ impl CrewHub {
         ))
     }
 
-    /// Posts `text`, the helper `c`'s answer, to the person under their
-    /// message it answers, in main's DM, as their update settings let an
-    /// answer; then in main's Slack thread when they have it there. It
-    /// answers the asks `named`, else its own, closing them when `done`
-    /// says it finishes them, and main hears it answered without being
-    /// woken.
+    /// Posts `text`, the helper `c`'s answer unless it is a report of
+    /// `kind`, to the person under their message it answers, in main's DM, as
+    /// their update settings let it; then in main's Slack thread when they
+    /// have it there. It answers the asks `named` it holds, else all it
+    /// holds, closing them when `done` says it finishes them, and main hears it
+    /// answered without being woken. Nothing is told by a helper stopped or
+    /// ended meanwhile.
     async fn helper_tells(
         &self,
         b: &Bound,
         c: &Conversation,
         text: &str,
+        kind: Option<EventKind>,
         done: bool,
         named: &[uuid::Uuid],
     ) -> Result<Value, String> {
         use crate::boss::helpers;
+        const ENDED: &str =
+            "Not told: you have ended, and what you held is main's again; end your turn.";
         let bosses = self.bosses().ok_or("Not told: Desk is not running.")?;
         let store = bosses.store.as_ref();
-        let main = store
-            .conversation(c.root())
-            .await
-            .ok()
-            .flatten()
-            .ok_or(UNTOLD)?;
-        let (target, row) = helpers::told_at(c);
+        let read = |id| async move { store.conversation(id).await.ok().flatten() };
+        let c = read(c.id).await.ok_or(UNTOLD)?;
+        if c.pause.as_ref().is_some_and(|p| p.why == PauseWhy::Stop) {
+            return Err(ENDED.into());
+        }
+        let main = read(c.root()).await.ok_or(UNTOLD)?;
+        let answers = helpers::answering(store, &c, named).await?;
+        let (target, row) = helpers::told_at(&c);
         let word = Word {
             text: text.to_string(),
             thread: None,
-            saying: Saying::Answer,
+            saying: deliver::telling(kind.is_none(), kind),
             event: c.latest_turn(),
         };
         let tz = self.desk().timezone();
         let delivered = deliver::deliver(
             store,
-            c,
+            &c,
             &b.oversight.updates.cadence,
             tz,
             &word,
@@ -1153,18 +1158,20 @@ impl CrewHub {
         if let Some(unsent) = delivered.unsent(tz) {
             return Ok(deliver::unsent_answer(unsent));
         }
-        let closed = helpers::answered(bosses, c, named, done, text)
-            .await
-            .map_err(|e| {
-                tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the asks a helper answered couldn't be kept");
-                "Told the person, under their message, but what it answered wasn't kept: say done again.".to_string()
-            })?;
         let slack = slack::post(self, &main, slack::Post::Text(text)).await;
         let said = slack::said_with("Told the person, under their message.", slack);
-        Ok(json!(match closed.is_empty() {
-            true => said,
-            false => format!("{said} Closed as answered: ask {}.", closed.join(", ")),
-        }))
+        Ok(json!(
+            match helpers::answered(bosses, &c, &answers, done, text).await {
+                Ok(closed) if !closed.is_empty() => {
+                    format!("{said} Closed as answered: ask {}.", closed.join(", "))
+                }
+                Ok(_) => said,
+                Err(e) => {
+                    tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the asks a helper answered couldn't be kept");
+                    format!("{said} What it answered wasn't kept: don't tell them again; close it with crew.work done.")
+                }
+            }
+        ))
     }
 
     /// Reacts with `emoji` on the person's message the boss `b`'s

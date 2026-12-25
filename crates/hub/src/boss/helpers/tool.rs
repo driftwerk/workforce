@@ -102,17 +102,10 @@ async fn started(r: &Reached<'_>, input: &Value) -> Result<Value, String> {
             ask.state.as_str()
         ));
     }
-    let holder = match ask.held_by {
-        Some(id) => store.conversation(id).await.map_err(unread)?,
-        None => None,
-    };
-    if let Some(other) = holder.filter(|h| !is_helper(h)) {
-        let held = channels::name_of(store, other.id).await.map_err(unread)?;
-        return Err(format!(
-            "Not started: {held} acts on “{}”; tell it with crew.channel tell and wake: true.",
-            ask.title
-        ));
-    }
+    held_elsewhere(r, &ask, "Not started", |h| {
+        h.child.as_ref().and_then(|c| c.helps()) == Some(ask.id)
+    })
+    .await?;
     if ask.held_by.is_none() && !channels::room(store, &r.main).await.map_err(unread)? {
         return Err(format!("Not started: {FULL}"));
     }
@@ -146,7 +139,18 @@ async fn told(r: &Reached<'_>, input: &Value) -> Result<Value, String> {
     let helper = helper(r, input).await?;
     let said = text(input, "text").ok_or("Say what to tell it, in text.")?;
     let handed = match text(input, "ask") {
-        Some(_) => Some(ask(r, input).await?).filter(|a| a.state.is_open()),
+        Some(_) => {
+            let ask = ask(r, input).await?;
+            if !ask.state.is_open() {
+                return Err(format!(
+                    "Not told: “{}” is {} already.",
+                    ask.title,
+                    ask.state.as_str()
+                ));
+            }
+            held_elsewhere(r, &ask, "Not told", |h| h.id == helper.id).await?;
+            Some(ask)
+        }
         None => None,
     };
     super::tell(r.bosses, &r.main, &helper, said, handed.as_ref())
@@ -199,6 +203,33 @@ async fn listed(r: &Reached<'_>) -> Result<String, String> {
         ));
     }
     Ok(lines.join("\n"))
+}
+
+/// Nothing when main holds `ask` or `ours` does; else why not, `not` done,
+/// naming the conversation that acts on it.
+async fn held_elsewhere(
+    r: &Reached<'_>,
+    ask: &WorkItem,
+    not: &str,
+    ours: impl Fn(&Conversation) -> bool,
+) -> Result<(), String> {
+    let store = r.bosses.store.as_ref();
+    let holder = match ask.held_by {
+        Some(id) => store.conversation(id).await.map_err(unread)?,
+        None => None,
+    };
+    let Some(other) = holder.filter(|h| !ours(h)) else {
+        return Ok(());
+    };
+    let held = channels::name_of(store, other.id).await.map_err(unread)?;
+    let tool = match is_helper(&other) {
+        true => format!("{NAME} tell"),
+        false => "crew.channel tell and wake: true".into(),
+    };
+    Err(format!(
+        "{not}: {held} acts on “{}”; tell it with {tool}.",
+        ask.title
+    ))
 }
 
 /// The ask of the person's `input` names, on main's list.

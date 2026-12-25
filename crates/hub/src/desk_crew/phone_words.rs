@@ -71,7 +71,7 @@ fn doing(runtime: Runtime, tool: &str, input: &Value) -> Doing {
     match own {
         Some(crate::boss::work::NAME) => harmless(["list", "done", "drop"].contains(&action)),
         Some(crate::boss::channels::NAME) => harmless(["list", "read"].contains(&action)),
-        Some(crate::boss::helpers::NAME) => harmless(["list", "tell", "stop"].contains(&action)),
+        Some(crate::boss::helpers::NAME) => harmless(["list", "stop"].contains(&action)),
         Some(name) => match route(name, input) {
             // Its own refusal says what is wrong with it.
             Err(_)
@@ -512,6 +512,12 @@ mod tests {
                 "crew.helper",
                 json!({ "action": "stop" }),
                 Doing::Harmless,
+            ),
+            (
+                Runtime::Conversation,
+                "crew.helper",
+                json!({ "action": "tell" }),
+                Doing::Runs,
             ),
             (
                 Runtime::Classic,

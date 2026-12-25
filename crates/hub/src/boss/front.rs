@@ -43,14 +43,19 @@ pub(crate) enum Weight {
     Long,
 }
 
-/// The tools whose every call is long work.
-const LONG: [&str; 4] = ["investigate", "research_report", "subagent", "web.research"];
+/// The tools whose every call is long work: a clone among them, as one
+/// stopped part way would leave its token in a half-made checkout.
+const LONG: [&str; 5] = [
+    "github.clone",
+    "investigate",
+    "research_report",
+    "subagent",
+    "web.research",
+];
 
 /// The words in a GitHub tool's name that say it lists, searches or reads
-/// at length, or clones.
-const GITHUB_PAGED: [&str; 7] = [
-    "list", "search", "logs", "diff", "compare", "changed", "clone",
-];
+/// at length.
+const GITHUB_PAGED: [&str; 6] = ["list", "search", "logs", "diff", "compare", "changed"];
 
 /// The tools of the web that fetch.
 const WEB_FETCHES: [&str; 2] = ["web.fetch", "web.search"];
@@ -95,8 +100,10 @@ impl Drop for Front {
 }
 
 /// Whether `session` is a main conversation whose turn is running here:
-/// such a turn takes no slot of the hub's CLI turn pool, so its helpers
-/// filling the pool never keep the person's front door shut.
+/// such a turn takes its CLI slot from the fronts' own pool
+/// ([`SubscriptionPools::fronts`](crate::subscription::SubscriptionPools::fronts)),
+/// so its helpers filling the others never keep the person's front door
+/// shut.
 pub(crate) fn is_front(session: &str) -> bool {
     session
         .parse::<Uuid>()
@@ -202,7 +209,7 @@ mod tests {
             ("exec.run", json!({"command": "ls"}), Weight::Capped),
             ("github.pr_list", none.clone(), Weight::Capped),
             ("github.search_issues", none.clone(), Weight::Capped),
-            ("github.repo_clone", none.clone(), Weight::Capped),
+            ("github.clone", none.clone(), Weight::Long),
             ("web.fetch", none.clone(), Weight::Capped),
             ("web.search", none.clone(), Weight::Capped),
             ("crew.sessions", none.clone(), Weight::Quick),

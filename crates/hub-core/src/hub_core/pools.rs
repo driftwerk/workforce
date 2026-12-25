@@ -40,6 +40,7 @@ impl Pool {
 pub struct SubscriptionPools {
     completions: Pool,
     turns: Pool,
+    fronts: Pool,
 }
 
 impl SubscriptionPools {
@@ -47,6 +48,7 @@ impl SubscriptionPools {
         Self {
             completions: Pool::new(config.max_concurrent_completions),
             turns: Pool::new(config.max_concurrent_cli_turns),
+            fronts: Pool::new(config.max_concurrent_cli_turns),
         }
     }
 
@@ -58,6 +60,13 @@ impl SubscriptionPools {
     /// Agent turns on a CLI route.
     pub fn turns(&self) -> &Pool {
         &self.turns
+    }
+
+    /// Desk's main turns with the person on a CLI route, apart from
+    /// [`Self::turns`] and as many, so their front door never waits behind
+    /// other turns, their own helpers' included.
+    pub fn fronts(&self) -> &Pool {
+        &self.fronts
     }
 }
 
@@ -221,6 +230,26 @@ mod tests {
         .await
         .expect("the wait to take the permit back ends with the turn");
         drop(other);
+    }
+
+    #[tokio::test]
+    async fn fronts_have_as_many_slots_of_their_own_as_turns() {
+        let pools = SubscriptionPools::new(&SubscriptionConfig {
+            max_concurrent_cli_turns: 1,
+            ..Default::default()
+        });
+        let turn = pools.turns().acquire(None).await.unwrap();
+        let front = pools.fronts().acquire(None).await.unwrap();
+        assert!(
+            turn.is_some() && front.is_some(),
+            "a front never waits on turns"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), pools.fronts().acquire(None))
+                .await
+                .is_err(),
+            "fronts are bounded as turns are"
+        );
     }
 
     #[tokio::test]

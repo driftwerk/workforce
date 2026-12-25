@@ -64,7 +64,8 @@ pub(crate) fn is_helper(c: &Conversation) -> bool {
 /// the ask's words, `brief` (main's own words of what to do), main's
 /// recent conversation, its work list and the person's words of the last
 /// day, their times read in `tz`, and woken. Each step is idempotent, so a
-/// replica that stops half way, or another racing it, makes one helper.
+/// replica that stops half way, or another racing it, makes one helper; one
+/// already at work on `ask` is left to it, unbriefed again.
 pub(crate) async fn start(
     bosses: &Bosses,
     sessions: &dyn SessionStore,
@@ -87,6 +88,9 @@ pub(crate) async fn start(
         )
     })?;
     let mut helper = store.ensure_helper(id, main, ask.id, &anchor).await?;
+    if at_work(&helper, ask) {
+        return Ok(helper);
+    }
     super::conversation::mark(sessions, &session.id, &helper.key)?;
     if helper
         .child
@@ -127,6 +131,17 @@ pub(crate) async fn start(
     .await?;
     logged(main.id, &helper, ask, "helper started");
     Ok(helper)
+}
+
+/// Whether `helper` is open and at work on `ask` already: it holds it and
+/// has begun on its brief.
+fn at_work(helper: &Conversation, ask: &WorkItem) -> bool {
+    helper.turns > 0
+        && ask.held_by == Some(helper.id)
+        && helper
+            .child
+            .as_ref()
+            .is_some_and(|c| c.state == ChannelState::Open)
 }
 
 /// The person's words of `ask`: whole as it keeps them when its title
@@ -193,8 +208,8 @@ pub(crate) async fn tell(
     Ok(())
 }
 
-/// Stops `helper`, `service`'s, at once wherever its turn runs: paused,
-/// closed and archived, what it held handed back to main, open.
+/// Stops `helper`, `service`'s, at once wherever its turn runs: ended
+/// ([`ended`]), what it held handed back to main, open.
 pub(crate) async fn stop(
     bosses: &Bosses,
     service: &AgentService,
@@ -210,9 +225,7 @@ pub(crate) async fn stop(
     )
     .await;
     let ask = handed_back(store, helper).await?;
-    store
-        .set_channel_state(helper.id, ChannelState::Archived)
-        .await?;
+    ended(store, helper).await?;
     if let Some(ask) = ask {
         logged(helper.root(), helper, &ask, "helper stopped");
     }
@@ -231,8 +244,22 @@ async fn handed_back(store: &dyn BossStore, helper: &Conversation) -> Result<Opt
     }
 }
 
+/// What an ended helper's notices not yet done are left as.
+const ENDED: &str = "the helper ended";
+
+/// Ends `helper`: what waits for it left done, paused and archived, so no
+/// sweep wakes it again; [`start`] opens it again.
+async fn ended(store: &dyn BossStore, helper: &Conversation) -> Result<()> {
+    store.hand_back(helper.id, ENDED).await?;
+    store.pause(helper.id, PauseWhy::Stop, None).await?;
+    store
+        .set_channel_state(helper.id, ChannelState::Archived)
+        .await
+        .map(drop)
+}
+
 /// `helper`, its ask `ask` closed: what else it held handed back to main,
-/// archived at once (its whole history is the thread under the person's
+/// ended at once (its whole history is the thread under the person's
 /// message), and main told it answered, once, without being woken.
 pub(crate) async fn closed(bosses: &Bosses, helper: &Conversation, ask: &WorkItem) -> Result<()> {
     let store = bosses.store.as_ref();
@@ -241,22 +268,25 @@ pub(crate) async fn closed(bosses: &Bosses, helper: &Conversation, ask: &WorkIte
         let said = format!("“{}” is done.", ask.title);
         channels::tell_main(bosses, helper, Event::Answered, &ask.id.to_string(), &said).await?;
     }
-    store
-        .set_channel_state(helper.id, ChannelState::Archived)
-        .await?;
+    ended(store, helper).await?;
     logged(helper.root(), helper, ask, "helper answered");
     Ok(())
 }
 
-/// `helper`, whose turn failed with `error`: what it held handed back to
-/// main, open, closed and archived, and main woken to tell the person and
-/// start it again if it should.
+/// `helper`, whose turn failed with `error`: closed as answered when its
+/// ask is, else what it held handed back to main, open, the helper ended,
+/// and main woken to tell the person and start it again if it should.
 pub(crate) async fn failed(bosses: &Bosses, helper: &Conversation, error: &str) -> Result<()> {
     let store = bosses.store.as_ref();
+    let own = match helper.child.as_ref().and_then(|c| c.helps()) {
+        Some(ask) => store.item(ask).await?,
+        None => None,
+    };
+    if let Some(answered) = own.filter(|a| !a.state.is_open()) {
+        return closed(bosses, helper, &answered).await;
+    }
     let ask = handed_back(store, helper).await?;
-    store
-        .set_channel_state(helper.id, ChannelState::Archived)
-        .await?;
+    ended(store, helper).await?;
     let said = format!(
         "{error}. Its request is yours again: tell the person, and start a helper on it again with {NAME} start if it should go on."
     );
@@ -274,39 +304,54 @@ pub(crate) fn told_at(helper: &Conversation) -> (DeskTarget, Option<Uuid>) {
     (person::told_target(None), row)
 }
 
-/// What `helper`'s tell `text` to the person answers: the asks `named`,
-/// else its own, kept as replied to now, and closed when it said it is
-/// `done` with them, main told each it answered, once, without being
-/// woken: the handles of those it closed.
+/// The open asks of the person's that `helper` holds and its tell answers:
+/// those `named`, each its own, else every one it holds. Why not, said to
+/// the helper, when one named is no open ask of its.
+pub(crate) async fn answering(
+    store: &dyn BossStore,
+    helper: &Conversation,
+    named: &[Uuid],
+) -> std::result::Result<Vec<WorkItem>, String> {
+    let held: Vec<WorkItem> = work::held(store, helper)
+        .await
+        .map_err(|_| {
+            "Not told: the requests you hold couldn't be read just now; try again.".to_string()
+        })?
+        .into_iter()
+        .filter(|a| asks::is_ask(a) && a.state.is_open())
+        .collect();
+    match named.iter().find(|id| !held.iter().any(|a| a.id == **id)) {
+        Some(other) => Err(format!(
+            "Not told: ask {} is no open request of yours; name those you hold, or none to answer all of them.",
+            work::handle(*other)
+        )),
+        None => Ok(held
+            .into_iter()
+            .filter(|a| named.is_empty() || named.contains(&a.id))
+            .collect()),
+    }
+}
+
+/// `helper`'s tell `text` to the person told, answering `answers`: kept as
+/// replied to now, and closed when it said it is `done` with them, main
+/// told each it answered, once, without being woken: the handles of those
+/// it closed.
 pub(crate) async fn answered(
     bosses: &Bosses,
     helper: &Conversation,
-    named: &[Uuid],
+    answers: &[WorkItem],
     done: bool,
     text: &str,
 ) -> Result<Vec<String>> {
     let store = bosses.store.as_ref();
-    let own: Vec<Uuid> = helper
-        .child
-        .as_ref()
-        .and_then(|c| c.helps())
-        .into_iter()
-        .collect();
-    let answers = match named.is_empty() {
-        true => own.as_slice(),
-        false => named,
-    };
     let now = store.now().await?;
-    store.replied(answers, now).await?;
+    let ids: Vec<Uuid> = answers.iter().map(|a| a.id).collect();
+    store.replied(&ids, now).await?;
     if !done {
         return Ok(Vec::new());
     }
     let mut closed = Vec::new();
-    for id in answers {
-        let open = store.item(*id).await?.filter(|i| {
-            i.state.is_open() && i.held_by == helper.holds() && asks::the_boss_holds(i)
-        });
-        let Some(ask) = open else { continue };
+    for ask in answers.iter().filter(|a| asks::the_boss_holds(a)) {
         asks::close(store, ask.clone(), ANSWERED, now).await?;
         channels::tell_main(bosses, helper, Event::Answered, &ask.id.to_string(), text).await?;
         closed.push(work::handle(ask.id));
