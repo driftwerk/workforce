@@ -766,7 +766,7 @@ pub(crate) async fn turn_of(store: &dyn BossStore, c: &Conversation) -> Result<T
 
 /// What a channel refused for what another acts on is told to do instead.
 const ASK_MAIN: &str =
-    "tell main with crew.channel tell, which can hand it to you or tell the one acting on it.";
+    "tell main with crew.channel tell and wake: true, so it can hand it to you or tell the one acting on it.";
 /// What a thread refused so is told to do instead: it tells main nothing.
 const ASK_THERE: &str = "tell the person it is in hand there.";
 

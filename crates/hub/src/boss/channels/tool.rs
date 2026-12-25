@@ -134,7 +134,7 @@ impl ChannelTool {
             (Act::List, _) => list(&r, input).await,
             (Act::Tell, true) => tell_main_of(&r, input).await,
             (Act::Read, true) => read(&r, r.main.id, SeedScope::Main, input),
-            (_, true) => Err("Only your main conversation does that: tell it what you need with crew.channel tell.".into()),
+            (_, true) => Err("Only your main conversation does that: tell it what you need with crew.channel tell and wake: true.".into()),
             (Act::Open, false) => opened(&r, input).await,
             (Act::Hand, false) => handed(&r, input).await,
             (Act::Take, false) => taken(&r, input).await,
