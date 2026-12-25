@@ -180,8 +180,31 @@ fn alike(a: &[Heard], b: &[Heard]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same(a, b))
 }
 
-/// A quick reply being written for the words it holds.
-type Draft = (Vec<Heard>, tokio_util::task::AbortOnDropHandle<Written>);
+/// A quick reply being written for `words`, its writing aborted when dropped.
+struct Draft {
+    words: Vec<Heard>,
+    writing: tokio_util::task::AbortOnDropHandle<Written>,
+}
+
+impl Draft {
+    /// The quick reply through `to` to `words`, of the turn of `session_id`,
+    /// begun.
+    fn begun(to: &QuickTo, session_id: &str, words: Vec<Heard>) -> Self {
+        let (to, session_id, drafted) = (to.clone(), session_id.to_string(), words.clone());
+        let writing = tokio::spawn(async move { written(&to, &session_id, &drafted).await });
+        Self {
+            words,
+            writing: tokio_util::task::AbortOnDropHandle::new(writing),
+        }
+    }
+
+    /// The quick reply as written, [`CHECKING`] when its writing failed.
+    async fn written(self) -> Written {
+        self.writing
+            .await
+            .unwrap_or_else(|_| Written::checking(Replied::NoAnswer))
+    }
+}
 
 /// Watches what `untaken` says waits on the turn of `session_id` until
 /// dropped, and replies quickly through `to` to what has waited too long,
@@ -201,16 +224,8 @@ pub(crate) fn watch(
             tick.tick().await;
             let (waiting, now) = (to.waiting(&untaken), Utc::now());
             let ahead = begun(&waiting, &replied, now, &*to.after);
-            if draft
-                .as_ref()
-                .is_none_or(|(words, _)| !alike(words, &ahead))
-            {
-                draft = (!ahead.is_empty()).then(|| {
-                    let (to, session_id, words) = (to.clone(), session_id.clone(), ahead.clone());
-                    let writing =
-                        tokio::spawn(async move { written(&to, &session_id, &words).await });
-                    (ahead, tokio_util::task::AbortOnDropHandle::new(writing))
-                });
+            if draft.as_ref().is_none_or(|d| !alike(&d.words, &ahead)) {
+                draft = (!ahead.is_empty()).then(|| Draft::begun(&to, &session_id, ahead));
             }
             let words = owed(&waiting, &replied, now, &*to.after);
             if words.is_empty() {
@@ -218,9 +233,7 @@ pub(crate) fn watch(
             }
             replied.extend(words.iter().cloned());
             let ready = match draft.take() {
-                Some((drafted, writing)) if alike(&drafted, &words) => writing
-                    .await
-                    .unwrap_or_else(|_| (CHECKING.to_string(), Replied::NoAnswer, false)),
+                Some(d) if alike(&d.words, &words) => d.written().await,
                 _ => written(&to, &session_id, &words).await,
             };
             let outcome = sent(&to, &session_id, &untaken, &words, ready).await;
@@ -275,9 +288,25 @@ impl Replied {
     }
 }
 
-/// A quick reply as written: its text, what is said of it once sent, and
-/// whether it was written from outside content.
-type Written = (String, Replied, bool);
+/// A quick reply as written.
+struct Written {
+    text: String,
+    /// What is said of it once sent.
+    replied: Replied,
+    /// Whether it was written from outside content.
+    outside: bool,
+}
+
+impl Written {
+    /// [`CHECKING`], in place of a line not written for `why`.
+    fn checking(why: Replied) -> Self {
+        Self {
+            text: CHECKING.to_string(),
+            replied: why,
+            outside: false,
+        }
+    }
+}
 
 /// The quick reply through `to` to `words`, of the turn of `session_id`:
 /// the light model's acknowledgement within [`WRITE_WITHIN`], else
@@ -296,9 +325,13 @@ async fn written(to: &QuickTo, session_id: &str, words: &[Heard]) -> Written {
         .await
         .unwrap_or(Err(Replied::Slow))
     {
-        Ok((text, outside)) if acknowledges(&text) => (text, Replied::Sent, outside),
-        Ok(_) => (CHECKING.to_string(), Replied::Checking, false),
-        Err(why) => (CHECKING.to_string(), why, false),
+        Ok((text, outside)) if acknowledges(&text) => Written {
+            text,
+            replied: Replied::Sent,
+            outside,
+        },
+        Ok(_) => Written::checking(Replied::Checking),
+        Err(why) => Written::checking(why),
     }
 }
 
@@ -310,7 +343,11 @@ async fn sent(
     session_id: &str,
     untaken: &Untaken,
     words: &[Heard],
-    (text, sent, outside): Written,
+    Written {
+        text,
+        replied,
+        outside,
+    }: Written,
 ) -> Replied {
     let service = &to.service;
     let waiting = to.waiting(untaken);
@@ -345,7 +382,7 @@ async fn sent(
         .live_turns
         .apply(session_id, Control::Inject(told))
         .await;
-    sent
+    replied
 }
 
 /// What a quick reply reads of the conversation of the session named: its
@@ -755,6 +792,85 @@ mod tests {
         );
         tokio::time::sleep(LOOK * 3).await;
         assert_eq!(quick_replies(), 1, "once");
+    }
+
+    /// Newer words begin the draft again, so a burst gets one reply written
+    /// knowing all of it, and a draft whose words the turn answers while it
+    /// is written is never sent.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_burst_is_replied_to_once_and_words_answered_first_never() {
+        use workforce_agent::tools::approval::SelfServe;
+        use workforce_common::channels::desk::DeskPlace;
+        use workforce_common::channels::DESK_CHANNEL;
+        let dir = tempfile::tempdir().unwrap();
+        let (service, _llm) = crate::serve::testing::service_on_mock_llm(dir.path()).await;
+        let person = uuid::Uuid::new_v4().to_string();
+        let dm = DeskTarget::of_turn(&DeskPlace::Dm { thread: None }, DESK_CHANNEL, None, false);
+        let session = service
+            .sessions
+            .get_or_create(DESK_CHANNEL, &person, service.agent_id.as_str())
+            .unwrap();
+        let (turn, _inbox) = service
+            .begin_live_turn(&session.id, SelfServe::Unanswerable, None)
+            .await
+            .unwrap();
+        let heard = |text: &str| Heard {
+            text: text.into(),
+            user: person.clone(),
+            external_id: None,
+            at: Utc::now(),
+        };
+        let holds = Arc::new(parking_lot::Mutex::new(vec![heard("is it out yet?")]));
+        let read = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let to = QuickTo {
+            held: Arc::new({
+                let holds = Arc::clone(&holds);
+                move || holds.lock().clone()
+            }),
+            after: Arc::new(|_| Duration::from_secs(1)),
+            context: Arc::new({
+                let read = Arc::clone(&read);
+                move |_, words: Vec<Heard>| {
+                    read.lock().push(words.len());
+                    Box::pin(async move {
+                        tokio::time::sleep(Duration::from_secs(3)).await;
+                        Some(waiting(&words))
+                    })
+                }
+            }),
+            ..QuickTo::at(Arc::clone(&service), &person, dm)
+        };
+        let quick_replies = || {
+            let kept = service.sessions.get(&session.id).unwrap().unwrap();
+            kept.messages
+                .iter()
+                .filter(|m| {
+                    m.desk.as_ref().and_then(|d| d.delivery) == Some(DeliveryKind::QuickReply)
+                })
+                .count()
+        };
+
+        let watching = watch(to.clone(), session.id.clone(), turn.untaken());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        holds.lock().push(heard("and the docs?"));
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while quick_replies() == 0 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("answered quickly");
+        tokio::time::sleep(LOOK * 3).await;
+        assert_eq!(quick_replies(), 1, "one reply to the burst");
+        assert_eq!(read.lock().last(), Some(&2), "written knowing all of it");
+        drop(watching);
+
+        *holds.lock() = vec![heard("and the PRs?")];
+        let _watching = watch(to, session.id.clone(), turn.untaken());
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        holds.lock().clear();
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert_eq!(quick_replies(), 1, "answered while it was written");
     }
 
     #[tokio::test(flavor = "multi_thread")]
