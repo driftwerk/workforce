@@ -12,10 +12,12 @@
 //!   nothing until it is over, a spent one a few seconds' spread past its
 //!   reset: a refused caller is told when to try, never sent again
 //!   meanwhile.
-//! - **Slowed.** Below half of its limit, background readers are paced so
+//! - **Slowed.** Below half of its limit, background reads are paced so
 //!   what is left above [`RESERVE`] lasts until the reset, up to [`BURST`]
-//!   at once so one read of several requests is whole; at the reserve they
-//!   wait for the reset, which is left to people's own turns.
+//!   requests ahead. The pace holds a read back only before it starts
+//!   ([`reading`]), so one read of several requests is whole or never
+//!   sent. At the reserve, background requests wait for the reset, which is
+//!   left to people's own turns. A write is never held for either.
 //! - **Conditional.** A GET goes with its last answer's ETag, and a 304,
 //!   which GitHub doesn't count, is answered with that answer.
 //! - **Shared.** A background reader may take an answer up to its
@@ -29,6 +31,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
@@ -47,6 +50,9 @@ const SLOW: u64 = 2;
 const BURST: i64 = 8;
 /// How far past a reset the wait is spread, in milliseconds.
 const SPREAD_MS: i64 = 5_000;
+/// How far apart two answers may say an allowance resets and still speak
+/// of one window, in milliseconds.
+const SAME_WINDOW_MS: i64 = 5_000;
 /// How long a refusal for the rate limit that names no wait holds, in
 /// milliseconds: GitHub asks for at least a minute.
 const REFUSED_MS: i64 = 60_000;
@@ -91,28 +97,67 @@ impl Reader {
             max_age,
         }
     }
+
+    /// The reader writing: never held for the reserve or the pace, as what
+    /// it does was asked for, and counted as it is.
+    pub(crate) const fn writing(self) -> Self {
+        Self {
+            background: false,
+            ..self
+        }
+    }
+}
+
+/// One read of a task's: who makes it, and whether a request of it was
+/// sent yet, past which the pace never holds it.
+struct Reading {
+    reader: Reader,
+    started: AtomicBool,
 }
 
 tokio::task_local! {
-    static READER: Reader;
+    static READING: Reading;
 }
 
-/// Runs `f` with its GitHub requests made as `reader`.
+/// Runs `f`, one read, with its GitHub requests made as `reader`.
 pub async fn reading<F: Future>(reader: Reader, f: F) -> F::Output {
-    READER.scope(reader, f).await
+    let read = Reading {
+        reader,
+        started: AtomicBool::new(false),
+    };
+    READING.scope(read, f).await
 }
 
-/// Runs `f` as `reader` unless a reader is already named.
+/// Runs `f`, one read, as the reader already named, else as `reader`.
 pub async fn reading_or<F: Future>(reader: Reader, f: F) -> F::Output {
-    match READER.try_with(|_| ()) {
-        Ok(()) => f.await,
-        Err(_) => reading(reader, f).await,
-    }
+    let named = READING.try_with(|r| r.reader).unwrap_or(reader);
+    reading(named, f).await
 }
 
 /// Who this task reads GitHub as.
 pub(crate) fn reader() -> Reader {
-    READER.try_with(|r| *r).unwrap_or(Reader::AGENTS)
+    READING.try_with(|r| r.reader).unwrap_or(Reader::AGENTS)
+}
+
+/// Whether this task's read has sent a request already.
+fn started() -> bool {
+    READING
+        .try_with(|r| r.started.load(Ordering::Relaxed))
+        .unwrap_or(false)
+}
+
+/// Notes that this task's read has sent a request.
+fn start() {
+    let _ = READING.try_with(|r| r.started.store(true, Ordering::Relaxed));
+}
+
+/// Whether `headers` speak of the allowance `at` is counted against: they
+/// name none, or name it.
+pub(crate) fn speaks_of(at: &Target, headers: &HeaderMap) -> bool {
+    headers
+        .get("x-ratelimit-resource")
+        .and_then(|v| v.to_str().ok())
+        .is_none_or(|r| r == at.resource)
 }
 
 /// The allowance a request to `path` (under the API's base) is counted
@@ -143,9 +188,9 @@ pub(crate) struct Window {
 
 impl Window {
     /// Whether a request by `reader` may be sent at `now_ms`, counted
-    /// against the background pace when it is one; else how many seconds
-    /// to wait.
-    fn admit(&mut self, reader: Reader, now_ms: i64) -> Result<(), u64> {
+    /// against the background pace when it is one and held to it unless
+    /// its read is `started`; else how many seconds to wait.
+    fn admit(&mut self, reader: Reader, started: bool, now_ms: i64) -> Result<(), u64> {
         let wait = |until_ms: i64| ((until_ms - now_ms).max(0) as u64).div_ceil(1_000);
         let resets = self.reset_ms > now_ms;
         let spread = self.reset_ms + now_ms.rem_euclid(SPREAD_MS);
@@ -168,7 +213,7 @@ impl Window {
         let pace = (self.reset_ms - now_ms) / (self.remaining - reserve) as i64;
         let due = self.next_background_ms.max(now_ms);
         let ahead = (BURST - 1) * pace;
-        if due - now_ms > ahead {
+        if !started && due - now_ms > ahead {
             return Err(wait(due - ahead));
         }
         self.next_background_ms = due + pace;
@@ -177,7 +222,7 @@ impl Window {
 
     /// The window after an answer with `headers`: what they say of the
     /// allowance, unless they are of an earlier window or say more is left
-    /// of this one than was.
+    /// of this one than was; a new window starts its pace afresh.
     fn after(self, headers: &HeaderMap) -> Self {
         let number = |name: &str| {
             headers
@@ -192,17 +237,18 @@ impl Window {
         };
         let limit = number("x-ratelimit-limit").unwrap_or(self.limit);
         let reset_ms = reset as i64 * 1_000;
-        match reset_ms.cmp(&self.reset_ms) {
-            std::cmp::Ordering::Less => self,
-            std::cmp::Ordering::Equal => Self {
+        match reset_ms - self.reset_ms {
+            gap if gap.abs() <= SAME_WINDOW_MS => Self {
                 limit,
                 remaining: remaining.min(self.remaining),
                 ..self
             },
-            std::cmp::Ordering::Greater => Self {
+            gap if gap < 0 => self,
+            _ => Self {
                 limit,
                 remaining,
                 reset_ms,
+                next_background_ms: 0,
                 ..self
             },
         }
@@ -366,14 +412,19 @@ impl Ledger {
         Arc::clone(&SHARED)
     }
 
-    /// Whether `reader` may send a request to `at` now: refused as a rate
-    /// limit, with how long to wait, when it may not.
+    /// Whether `reader` may send a request to `at` now, as part of this
+    /// task's read: refused as a rate limit, with how long to wait, when it
+    /// may not.
     pub(crate) fn admit(&self, at: &Target, reader: Reader) -> Result<(), RateLimitedError> {
+        let started = started();
         let mut state = self.state.lock();
         let admitted = state
             .windows
             .get_mut(&at.window())
-            .map_or(Ok(()), |w| w.admit(reader, now_ms()));
+            .map_or(Ok(()), |w| w.admit(reader, started, now_ms()));
+        if admitted.is_ok() {
+            start();
+        }
         admitted.map_err(|secs| {
             state.count(reader.caller, |c| c.held += 1);
             let why = match reader.background {
@@ -392,11 +443,8 @@ impl Ledger {
     /// name it as the one `at` was counted against.
     pub(crate) fn answered(&self, at: &Target, reader: Reader, status: u16, headers: &HeaderMap) {
         let now = now_ms();
-        let named = headers
-            .get("x-ratelimit-resource")
-            .and_then(|v| v.to_str().ok());
         let mut state = self.state.lock();
-        if named.is_none_or(|r| r == at.resource) {
+        if speaks_of(at, headers) {
             if !state.windows.contains_key(&at.window()) {
                 state.windows.retain(|_, w| w.remembered(now));
             }
@@ -587,21 +635,24 @@ mod tests {
         let now = 1_000 * MIN;
         let mut w = window(5_000, 0, now + 2 * MIN);
         for reader in [Reader::AGENTS, BACKGROUND] {
-            let secs = w.admit(reader, now).unwrap_err();
+            let secs = w.admit(reader, false, now).unwrap_err();
             assert!((120..=125).contains(&secs), "{secs}");
         }
-        assert_eq!(w.admit(Reader::AGENTS, now + 2 * MIN + 5_000), Ok(()));
+        assert_eq!(
+            w.admit(Reader::AGENTS, false, now + 2 * MIN + 5_000),
+            Ok(())
+        );
     }
 
     #[test]
     fn a_refusal_holds_everyone_for_its_wait_else_a_minute() {
         let now = 1_000 * MIN;
         let mut told = Window::default().refused(Some(30), now);
-        assert_eq!(told.admit(Reader::AGENTS, now), Err(30));
-        assert_eq!(told.admit(Reader::AGENTS, now + 30_000), Ok(()));
+        assert_eq!(told.admit(Reader::AGENTS, false, now), Err(30));
+        assert_eq!(told.admit(Reader::AGENTS, false, now + 30_000), Ok(()));
         let mut untold = Window::default().refused(None, now);
-        assert_eq!(untold.admit(Reader::AGENTS, now + 59_000), Err(1));
-        assert_eq!(untold.admit(Reader::AGENTS, now + MIN), Ok(()));
+        assert_eq!(untold.admit(Reader::AGENTS, false, now + 59_000), Err(1));
+        assert_eq!(untold.admit(Reader::AGENTS, false, now + MIN), Ok(()));
         let longer = told.refused(Some(5), now);
         assert_eq!(longer.held_until_ms, Some(now + 30_000), "never shortened");
     }
@@ -610,8 +661,8 @@ mod tests {
     fn the_reserve_is_kept_for_peoples_turns() {
         let now = 1_000 * MIN;
         let mut w = window(5_000, 500, now + 30 * MIN);
-        assert!(w.admit(BACKGROUND, now).is_err());
-        assert_eq!(w.admit(Reader::AGENTS, now), Ok(()));
+        assert!(w.admit(BACKGROUND, false, now).is_err());
+        assert_eq!(w.admit(Reader::AGENTS, false, now), Ok(()));
     }
 
     #[test]
@@ -620,19 +671,33 @@ mod tests {
         let mut w = window(5_000, 2_000, now + 30 * MIN);
         let pace = 30 * MIN / 1_500;
         for _ in 0..BURST {
-            assert_eq!(w.admit(BACKGROUND, now), Ok(()), "one read's requests");
+            assert_eq!(w.admit(BACKGROUND, false, now), Ok(()), "a few at once");
         }
-        assert_eq!(w.admit(BACKGROUND, now), Err(2));
-        assert_eq!(w.admit(Reader::AGENTS, now), Ok(()));
+        assert_eq!(w.admit(BACKGROUND, false, now), Err(2));
+        assert_eq!(w.admit(Reader::AGENTS, false, now), Ok(()));
         assert_eq!(
-            w.admit(BACKGROUND, now + 2 * pace),
+            w.admit(BACKGROUND, false, now + 2 * pace),
             Ok(()),
             "as the pace frees one"
         );
-        assert!(w.admit(BACKGROUND, now + 2 * pace).is_err());
+        assert!(w.admit(BACKGROUND, false, now + 2 * pace).is_err());
+        assert_eq!(
+            w.admit(BACKGROUND, true, now + 2 * pace),
+            Ok(()),
+            "a read under way is never cut short"
+        );
+        assert!(
+            w.admit(BACKGROUND, false, now + 3 * pace).is_err(),
+            "it counted"
+        );
+        let mut low = window(5_000, 400, now + 30 * MIN);
+        assert!(
+            low.admit(BACKGROUND, true, now).is_err(),
+            "the reserve holds all"
+        );
         let mut plenty = window(5_000, 4_000, now + 30 * MIN);
         for _ in 0..100 {
-            assert_eq!(plenty.admit(BACKGROUND, now), Ok(()));
+            assert_eq!(plenty.admit(BACKGROUND, false, now), Ok(()));
         }
     }
 
@@ -835,6 +900,32 @@ mod tests {
         assert!(ledger.reading.lock().is_empty());
         assert_eq!(ledger.one_at_a_time(&at, || async { 7 }).await, 7);
         assert!(ledger.reading.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_pace_holds_a_read_back_only_before_it_starts() {
+        let ledger = Ledger::default();
+        let at = target("k", "core", "https://x/repos/a/b/pulls/1");
+        let reset = (chrono::Utc::now().timestamp() + 1_800).to_string();
+        let low = headers(&[
+            ("x-ratelimit-limit", "5000"),
+            ("x-ratelimit-remaining", "2000"),
+            ("x-ratelimit-reset", reset.as_str()),
+        ]);
+        ledger.answered(&at, BACKGROUND, 200, &low);
+        let next = reading(BACKGROUND, async {
+            for _ in 0..=BURST {
+                ledger.admit(&at, BACKGROUND).expect("a read under way");
+            }
+            reading_or(BACKGROUND, async { ledger.admit(&at, BACKGROUND) }).await
+        })
+        .await;
+        assert!(next.is_err(), "the next read waits for the pace");
+        let write = reading(BACKGROUND, async {
+            ledger.admit(&at, BACKGROUND.writing())
+        })
+        .await;
+        assert!(write.is_ok(), "a write never waits for it");
     }
 
     #[tokio::test]

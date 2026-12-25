@@ -67,8 +67,10 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The longest a call to a hub may take.
 const CALL_TIMEOUT: Duration = Duration::from_secs(60);
-/// Who a board's sync passes read GitHub as: Desk's own, in the background.
+/// Who a board's sync pass reads GitHub as: Desk's own, in the background,
+/// unless the person asked for it now.
 const BOARDS: Reader = Reader::background("boards", Duration::ZERO);
+const KICKED: Reader = Reader::foreground("boards");
 
 // ── The token ────────────────────────────────────────────────────────────
 
@@ -611,7 +613,7 @@ impl BoardSync {
     }
 
     /// The loop: every board's turn every [`sync::PULL_EVERY`], a kicked
-    /// board's at once, until `cancel`, its GitHub reads Desk's own.
+    /// board's at once, until `cancel`.
     pub fn start(self: &Arc<Self>, cancel: CancellationToken) {
         let me = Arc::clone(self);
         tokio::spawn(async move {
@@ -621,7 +623,7 @@ impl BoardSync {
                     _ = me.wake.notified() => {}
                     _ = tokio::time::sleep(Duration::from_secs(30)) => {}
                 }
-                reading(BOARDS, me.pass()).await;
+                me.pass().await;
             }
         });
     }
@@ -638,7 +640,12 @@ impl BoardSync {
         let kicked: std::collections::HashSet<Uuid> =
             std::mem::take(&mut *self.kicked.lock().unwrap_or_else(|e| e.into_inner()));
         for id in boards {
-            if let Err(e) = self.pass_board(id, kicked.contains(&id)).await {
+            let now = kicked.contains(&id);
+            let reader = match now {
+                true => KICKED,
+                false => BOARDS,
+            };
+            if let Err(e) = reading(reader, self.pass_board(id, now)).await {
                 tracing::warn!(board = %id, error = %e, "a board's sync pass failed");
             }
         }

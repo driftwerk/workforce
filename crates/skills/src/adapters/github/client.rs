@@ -222,6 +222,9 @@ impl GithubClient {
                 reminted = true;
                 continue;
             }
+            if let Some(key) = self.key_id() {
+                self.ledger.wrote(&key);
+            }
             return Ok(Some(Self::handle_response(response).await?));
         }
     }
@@ -266,14 +269,19 @@ impl GithubClient {
         Ok((headers, url, target))
     }
 
-    /// Sends `request` to `at` as this task's reader, unless the ledger
-    /// holds it off; what GitHub answers is taken in.
+    /// Sends `request` to `at` as this task's reader, writing when
+    /// `writes`, unless the ledger holds it off; what GitHub answers is
+    /// taken in.
     async fn send(
         &self,
         at: &Target,
         request: reqwest::RequestBuilder,
+        writes: bool,
     ) -> Result<reqwest::Response> {
-        let reader = allowance::reader();
+        let reader = match writes {
+            true => allowance::reader().writing(),
+            false => allowance::reader(),
+        };
         self.ledger.admit(at, reader)?;
         let response = request.send().await?;
         self.ledger
@@ -299,7 +307,7 @@ impl GithubClient {
                 Some(etag) => request.header(IF_NONE_MATCH, etag.as_str()),
                 None => request,
             };
-            let response = self.send(&at, request).await?;
+            let response = self.send(&at, request, false).await?;
             match (response.status(), kept) {
                 (reqwest::StatusCode::NOT_MODIFIED, Some(body)) => {
                     self.ledger.still(&at);
@@ -352,10 +360,15 @@ impl GithubClient {
     }
 
     /// [`Self::failure`] of an answer to `at`: a refusal for the rate limit
-    /// holds the ledger's allowance for as long as GitHub said.
+    /// of the allowance `at` counts against holds it for as long as GitHub
+    /// said.
     async fn failure_at(&self, at: &Target, response: reqwest::Response) -> eyre::Report {
+        let its_own = allowance::speaks_of(at, response.headers());
         let failure = Self::failure(response).await;
-        if let Some(limited) = failure.downcast_ref::<RateLimitedError>() {
+        if let Some(limited) = failure
+            .downcast_ref::<RateLimitedError>()
+            .filter(|_| its_own)
+        {
             self.ledger.refused(at, limited.retry_after_secs);
         }
         failure
@@ -375,7 +388,7 @@ impl GithubClient {
             Some(body) => request.json(body),
             None => request,
         };
-        let response = self.send(&at, request).await;
+        let response = self.send(&at, request, true).await;
         self.ledger.wrote(&at.key);
         self.answer(&at, response?).await
     }
@@ -437,8 +450,9 @@ impl GithubClient {
             .post(&at.url)
             .headers(headers)
             .json(&serde_json::json!({ "query": query, "variables": variables }));
-        let response = self.send(&at, request).await;
-        if query.trim_start().starts_with("mutation") {
+        let mutation = query.trim_start().starts_with("mutation");
+        let response = self.send(&at, request, mutation).await;
+        if mutation {
             self.ledger.wrote(&at.key);
         }
         let response = response?;
@@ -500,7 +514,7 @@ impl GithubClient {
     pub async fn get_text(&self, path: &str) -> Result<String> {
         let (headers, url, at) = self.target(path, &[])?;
         let response = self
-            .send(&at, self.client.get(url).headers(headers))
+            .send(&at, self.client.get(url).headers(headers), false)
             .await?;
         let status = response.status();
         if status.is_success() {
@@ -1205,6 +1219,84 @@ mod tests {
                 }
             })
             .await;
+        }
+
+        #[tokio::test]
+        async fn a_refusal_naming_another_allowance_never_holds_this_one() {
+            let server = MockServer::start().await;
+            let reset = (Utc::now().timestamp() + 120).to_string();
+            Mock::given(method("POST"))
+                .and(path("/repos/a/b/dependency-graph/snapshots"))
+                .respond_with(
+                    ResponseTemplate::new(403)
+                        .insert_header("x-ratelimit-resource", "dependency_snapshots")
+                        .insert_header("x-ratelimit-remaining", "0")
+                        .insert_header("x-ratelimit-reset", reset.as_str())
+                        .set_body_json(json!({"message": "API rate limit exceeded"})),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/repos/a/b"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let ledger = Arc::new(Ledger::default());
+            let gh = client("ghp_a", &server, &ledger);
+            let refused = gh
+                .post("/repos/a/b/dependency-graph/snapshots", &json!({}))
+                .await
+                .unwrap_err();
+            assert!(refused.downcast_ref::<RateLimitedError>().is_some());
+            gh.get("/repos/a/b").await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn a_few_background_reads_at_once_below_half_are_each_whole_or_never_sent() {
+            let server = MockServer::start().await;
+            let reset = (Utc::now().timestamp() + 1_800).to_string();
+            Mock::given(method("GET"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("x-ratelimit-limit", "5000")
+                        .insert_header("x-ratelimit-remaining", "2000")
+                        .insert_header("x-ratelimit-reset", reset.as_str())
+                        .set_body_json(json!({})),
+                )
+                .mount(&server)
+                .await;
+            let ledger = Arc::new(Ledger::default());
+            let gh = client("ghp_a", &server, &ledger);
+            gh.get("/rate").await.unwrap();
+            let pull = Reader::background("pull requests", Duration::ZERO);
+            let read = |n: u64| {
+                let gh = &gh;
+                reading(pull, async move {
+                    for part in ["", "/files", "/reviews", "/check-runs"] {
+                        gh.get(&format!("/repos/a/b/pulls/{n}{part}")).await?;
+                    }
+                    Ok::<(), eyre::Report>(())
+                })
+            };
+            let (one, two, three, four, five, six) =
+                tokio::join!(read(1), read(2), read(3), read(4), read(5), read(6));
+            let asked = server.received_requests().await.unwrap();
+            for (n, read) in (1..=6).zip([one, two, three, four, five, six]) {
+                let prefix = format!("/repos/a/b/pulls/{n}");
+                let sent = asked
+                    .iter()
+                    .filter(|r| r.url.path().starts_with(&prefix))
+                    .count();
+                match read {
+                    Ok(()) => assert_eq!(sent, 4, "read {n} whole"),
+                    Err(e) => {
+                        assert!(e.downcast_ref::<RateLimitedError>().is_some(), "{e}");
+                        assert_eq!(sent, 0, "read {n} never sent");
+                    }
+                }
+            }
         }
 
         #[tokio::test]

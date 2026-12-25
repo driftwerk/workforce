@@ -320,12 +320,19 @@ impl Gate {
         Ok(())
     }
 
-    /// Takes in how a read made at `now` went: GitHub connected or not.
+    /// Takes in how a read made at `now` went: GitHub connected or not; a
+    /// read the rate limit held gives its place in the pace back, as
+    /// nothing was read.
     fn learn(&mut self, got: &Result<Value, GithubError>, now: Instant) {
         match got {
             Ok(_) => self.not_connected_at = None,
             Err(GithubError::NotConnected) => self.not_connected_at = Some(now),
-            Err(_) => {}
+            Err(GithubError::RateLimited { .. }) => {
+                if let Some(at) = self.reads.iter().rposition(|at| *at == now) {
+                    self.reads.remove(at);
+                }
+            }
+            Err(GithubError::NotFound | GithubError::Other(_)) => {}
         }
     }
 }
@@ -1397,6 +1404,21 @@ mod tests {
             },
         )
         .await;
+    }
+
+    #[test]
+    fn reads_the_rate_limit_held_never_use_up_the_pace() {
+        let mut gate = Gate::default();
+        let now = Instant::now();
+        let held: Result<Value, GithubError> = Err(GithubError::RateLimited {
+            retry_after: Some(MINUTE),
+            said: String::new(),
+        });
+        for _ in 0..PACE * 2 {
+            assert_eq!(gate.open(now), Ok(()));
+            gate.learn(&held, now);
+        }
+        assert_eq!(gate.open(now), Ok(()), "a turn's read still goes");
     }
 
     #[tokio::test]

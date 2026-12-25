@@ -46,9 +46,10 @@ use workforce_wasm_runtime::manifest::is_denied_tool;
 
 /// What a tool a monitor calls is told it descends from.
 const MONITOR_ORIGIN: &str = "monitor";
-/// Who a monitor's own GitHub reads are counted as: in the background,
-/// held first as the allowance runs low.
-const MONITORS: Reader = Reader::background("monitors", std::time::Duration::ZERO);
+/// Who a monitor's GitHub requests are counted as: its owner's own watch,
+/// never held for the reserve, as a poll held would count towards turning
+/// it off.
+const MONITORS: Reader = Reader::foreground("monitors");
 
 /// How a monitor's missing tool is loaded: the agent's own path to it.
 const ENABLE_SKILL: &str = "system.enable_skill";
