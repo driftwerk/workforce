@@ -1437,7 +1437,7 @@ async fn told_main(store: &dyn BossStore, c: &Conversation, event: Event, text: 
             kind: NoticeKind::Channel,
             source: "hub".into(),
             about: None,
-            dedupe: format!("channel:{}:{}:{text}", Uuid::new_v4(), event.as_str()),
+            dedupe: format!("channel:{}:{}:k", Uuid::new_v4(), event.as_str()),
             text: text.into(),
             at: Utc::now(),
             digest: None,
@@ -1487,6 +1487,53 @@ pub(super) async fn what_needs_nothing_of_main_rides_along_with_its_next_round(
         assert!(inputs[0].contains(said), "{said}: {inputs:?}");
     }
     assert!(store.pending(c.id, 10).await.unwrap().is_empty());
+}
+
+pub(super) async fn the_person_s_words_lead_the_round_they_wake_whatever_rides_before_them(
+    store: Arc<dyn BossStore>,
+) {
+    let fleet = Fleet::default();
+    let fake = Fake::new(&fleet, true, []);
+    let r = runner(&store, &fake);
+    let c = conversation(store.as_ref()).await;
+    let long = "x".repeat(2_000);
+    for n in 0..30 {
+        told_main(
+            store.as_ref(),
+            &c,
+            Event::Notes,
+            &format!("note {n} {long}"),
+        )
+        .await;
+    }
+    person(store.as_ref(), &c, "dm:m1", "Anything new?").await;
+    r.woken(c.id).await.unwrap();
+    let inputs = fake.inputs();
+    assert!(inputs[0].contains("Anything new?"), "{inputs:?}");
+
+    let phone = Uuid::new_v4();
+    let fleet = Fleet::default();
+    let fake = Fake::new(&fleet, true, []);
+    fake.limited_phones.lock().insert(phone);
+    let r = runner(&store, &fake);
+    let c = conversation(store.as_ref()).await;
+    told_main(
+        store.as_ref(),
+        &c,
+        Event::Notes,
+        "Billing notes the window moved.",
+    )
+    .await;
+    workforce_desk::phone::speaking(
+        Some(phone),
+        person(store.as_ref(), &c, "dm:m2", "Ship it by phone."),
+    )
+    .await;
+    r.woken(c.id).await.unwrap();
+    let inputs = fake.inputs();
+    assert_eq!(inputs.len(), 1, "{inputs:?}");
+    assert!(inputs[0].contains("Ship it by phone."), "{inputs:?}");
+    assert_eq!(fake.phones.lock().clone(), [HashSet::from([phone])]);
 }
 
 pub(super) async fn what_a_channel_needs_of_main_wakes_it_and_a_burst_settles(
@@ -1820,6 +1867,7 @@ contract!(
     what_needs_the_boss_or_the_person_never_waits_to_settle,
     what_needs_nothing_of_main_rides_along_with_its_next_round,
     what_a_channel_needs_of_main_wakes_it_and_a_burst_settles,
+    the_person_s_words_lead_the_round_they_wake_whatever_rides_before_them,
     a_turn_running_takes_what_settles_at_once,
     a_busy_conversation_compacts_between_its_rounds,
     the_board_is_given_again_only_once_it_changes,

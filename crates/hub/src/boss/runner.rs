@@ -500,13 +500,13 @@ impl Runner {
 
     /// When a fresh round of `c` is owed on `pending`, oldest first: never
     /// for its children's routine words alone ([`super::channels::wakes`]),
-    /// which wait for the next, but at
-    /// once when that fills a round, as what wakes it may wait behind; at once,
-    /// unless every one that wakes it only settles and a round would not be
-    /// full, when the oldest of those has waited [`Hands::settle`], as the
-    /// store's clock reads, so a burst of them is one round on any replica;
-    /// and not before the cards on their way of the turns it tells of have
-    /// come, or waited long enough ([`super::digest::awaiting`]).
+    /// which wait for the next, but at once when they fill a round, as what
+    /// wakes it may wait behind them; else at once, unless every one that
+    /// wakes it only settles and a round would not be full, when the oldest
+    /// of those has waited [`Hands::settle`], as the store's clock reads, so
+    /// a burst of them is one round on any replica; and not before the cards
+    /// on their way of the turns it tells of have come, or waited long
+    /// enough ([`super::digest::awaiting`]).
     async fn due(&self, c: &Conversation, pending: &[Notice]) -> Result<Owed> {
         let waking: Vec<&Notice> = pending
             .iter()
@@ -641,7 +641,11 @@ impl Runner {
             false => None,
         };
         let turn = super::newer_word::turn_id(c.id, store.begin_turn(c.id).await?);
-        let oldest = super::inbox::phones(&pending[..pending.len().min(1)]);
+        let first = pending
+            .iter()
+            .find(|n| super::channels::wakes(&n.notice))
+            .or(pending.first());
+        let oldest = super::inbox::phones(first.map(std::slice::from_ref).unwrap_or_default());
         let pending = self.alike(pending, oldest).await;
         let batch = self.give(c, &pending, &turn).await?;
         if batch.is_empty() {
@@ -1005,13 +1009,18 @@ impl Runner {
         super::inbox::alike(pending, &phones, &limited)
     }
 
-    /// Gives as many of `pending` as one round holds to `give`, the
-    /// person's words among them on the work list as asks first; those it
-    /// gave, oldest first, each turn they tell of shown by its card.
+    /// Gives as many of `pending` as one round holds to `give`, what wakes
+    /// it before what rides along ([`super::channels::wakes`]), the person's
+    /// words among them on the work list as asks first; those it gave,
+    /// oldest first, each turn they tell of shown by its card.
     async fn give(&self, c: &Conversation, pending: &[Notice], give: &str) -> Result<Vec<Notice>> {
         let id = c.id;
         let store = self.bosses.store.as_ref();
-        let batch = &pending[..next_batch(pending)];
+        let (waking, riding): (Vec<&Notice>, Vec<&Notice>) = pending
+            .iter()
+            .partition(|n| super::channels::wakes(&n.notice));
+        let ordered: Vec<Notice> = waking.into_iter().chain(riding).cloned().collect();
+        let batch = &ordered[..next_batch(&ordered)];
         work::asks::track(store, c, batch).await?;
         let seqs: Vec<i64> = batch.iter().map(|n| n.seq).collect();
         let given: HashSet<i64> = store.give(id, &seqs, give).await?.into_iter().collect();

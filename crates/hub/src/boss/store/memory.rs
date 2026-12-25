@@ -6,7 +6,6 @@ use chrono::{DateTime, Utc};
 use eyre::{eyre, Result};
 use parking_lot::Mutex;
 use uuid::Uuid;
-use workforce_common::channels::desk::Weight;
 use workforce_common::session::{reassigned_channel, SessionAttachment};
 
 use super::{
@@ -1056,10 +1055,7 @@ impl BossStore for MemoryBossStore {
                     n.notice.conversation == c.id
                         && match n.state {
                             NoticeState::Pending => {
-                                n.recorded_at < before
-                                    && !(n.notice.kind == NoticeKind::Channel
-                                        && crate::boss::channels::weight(&n.notice.dedupe)
-                                            == Weight::Routine)
+                                n.recorded_at < before && crate::boss::channels::wakes(&n.notice)
                             }
                             NoticeState::Given => n.given_at.is_some_and(|at| at < before),
                             NoticeState::Done => false,
