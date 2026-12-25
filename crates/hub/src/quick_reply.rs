@@ -54,6 +54,9 @@ don't repeat it, add only what your work changes]";
 /// What of a follow-up the person wrote, if anything.
 pub(crate) type PersonWords = Arc<dyn Fn(&Heard) -> Option<String> + Send + Sync>;
 
+/// The person's words a turn holds that it has sent them nothing since.
+pub(crate) type Held = Arc<dyn Fn() -> Vec<Heard> + Send + Sync>;
+
 /// How long the person's words a follow-up carries may wait for the turn
 /// before they are answered quickly.
 pub(crate) type QuickAfter = Arc<dyn Fn(&Heard) -> Duration + Send + Sync>;
@@ -72,6 +75,9 @@ pub(crate) struct QuickTo {
     pub(crate) person: String,
     pub(crate) target: Arc<dyn Fn() -> DeskTarget + Send + Sync>,
     pub(crate) words: PersonWords,
+    /// The person's words the turn holds, its own input or taken in, that
+    /// it has sent them nothing since.
+    pub(crate) held: Held,
     pub(crate) after: QuickAfter,
     pub(crate) context: Context,
     /// Told when a quick reply was delivered.
@@ -88,18 +94,35 @@ impl QuickTo {
             person: person.to_string(),
             target: Arc::new(move || target.clone()),
             words: Arc::new(|heard| Some(heard.text.clone())),
+            held: Arc::new(Vec::new),
             after: Arc::new(|_| QUICK_AFTER),
             delivered: Arc::new(|_| {}),
         }
     }
 
-    /// Of what waits on the turn, the person's words, oldest first.
+    /// Of what waits on the turn, the person's words, oldest first: those
+    /// it holds unanswered ([`Self::held`]) and those it hasn't taken in,
+    /// each once.
     fn waiting(&self, untaken: &Untaken) -> Vec<Heard> {
-        untaken
+        let held = (self.held)();
+        let untaken: Vec<Heard> = untaken
             .waiting()
             .into_iter()
+            .filter(|heard| !held.iter().any(|h| same(h, heard)))
             .filter_map(|heard| (self.words)(&heard).map(|text| Heard { text, ..heard }))
-            .collect()
+            .collect();
+        let mut waiting: Vec<Heard> = held.into_iter().chain(untaken).collect();
+        waiting.sort_by_key(|h| h.at);
+        waiting
+    }
+}
+
+/// Whether `a` and `b` are the same words: by the client's id for them when
+/// they have one, however the turn holds them, else as they are.
+fn same(a: &Heard, b: &Heard) -> bool {
+    match &a.external_id {
+        Some(id) => b.external_id.as_ref() == Some(id),
+        None => a == b,
     }
 }
 
@@ -113,7 +136,7 @@ fn owed(
 ) -> Vec<Heard> {
     let unreplied: Vec<Heard> = waiting
         .iter()
-        .filter(|h| !replied.contains(h))
+        .filter(|h| !replied.iter().any(|r| same(r, h)))
         .cloned()
         .collect();
     let due = unreplied.first().is_some_and(|oldest| {
@@ -146,26 +169,64 @@ pub(crate) fn watch(
                 continue;
             }
             replied.extend(words.iter().cloned());
-            reply(&to, &session_id, &untaken, &words).await;
+            let outcome = reply(&to, &session_id, &untaken, &words).await;
+            let waited_ms = words
+                .first()
+                .map(|oldest| (Utc::now() - oldest.at).num_milliseconds());
+            tracing::info!(
+                session_id = %session_id,
+                words = words.len(),
+                waited_ms,
+                outcome = outcome.as_str(),
+                "a quick reply was owed"
+            );
         }
     }))
+}
+
+/// What came of a quick reply owed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Replied {
+    Sent,
+    /// What it reads couldn't be read.
+    NoContext,
+    /// The light model gave no answer.
+    NoAnswer,
+    /// The turn answered the words, or took them in, meanwhile.
+    Overtaken,
+    Undeliverable,
+}
+
+impl Replied {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Sent => "sent",
+            Self::NoContext => "skipped: no context",
+            Self::NoAnswer => "skipped: no answer",
+            Self::Overtaken => "skipped: the turn answered first",
+            Self::Undeliverable => "skipped: undeliverable",
+        }
+    }
 }
 
 /// Replies quickly through `to` to `words`, waiting on the turn of
 /// `session_id` as `untaken` says, unless the turn took them in meanwhile,
 /// and tells the turn what it replied.
-async fn reply(to: &QuickTo, session_id: &str, untaken: &Untaken, words: &[Heard]) {
+async fn reply(to: &QuickTo, session_id: &str, untaken: &Untaken, words: &[Heard]) -> Replied {
     let service = &to.service;
     let Some(asked) = (to.context)(session_id.to_string(), words.to_vec()).await else {
-        return;
+        return Replied::NoContext;
     };
     let outside = carries_fence(&asked);
     let Some(text) = answer(service, &to.person, asked).await else {
-        return;
+        return Replied::NoAnswer;
     };
     let waiting = to.waiting(untaken);
-    if !words.iter().all(|word| waiting.contains(word)) {
-        return;
+    if !words
+        .iter()
+        .all(|word| waiting.iter().any(|w| same(w, word)))
+    {
+        return Replied::Overtaken;
     }
     let delivered = crate::desk_surface::deliver(
         service.as_ref(),
@@ -176,7 +237,7 @@ async fn reply(to: &QuickTo, session_id: &str, untaken: &Untaken, words: &[Heard
     .await;
     if let Err(e) = delivered {
         tracing::warn!(session_id, error = %format!("{e:#}"), "a quick reply couldn't be delivered");
-        return;
+        return Replied::Undeliverable;
     }
     (to.delivered)(Utc::now());
     let said = match outside {
@@ -192,6 +253,7 @@ async fn reply(to: &QuickTo, session_id: &str, untaken: &Untaken, words: &[Heard
         .live_turns
         .apply(session_id, Control::Inject(told))
         .await;
+    Replied::Sent
 }
 
 /// What a quick reply reads of the conversation of the session named: its
@@ -433,6 +495,96 @@ mod tests {
             given,
             ["is it out yet?".to_string(), format!("{REPLIED}\ndone")]
         );
+    }
+
+    /// Words that opened a turn, or that it took in, are owed a quick reply
+    /// while it has sent the person nothing since: within their wait of
+    /// being said, once, and never once the turn has answered them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn words_a_turn_holds_unanswered_are_replied_to_quickly_too() {
+        use workforce_agent::tools::approval::SelfServe;
+        use workforce_common::channels::desk::DeskPlace;
+        use workforce_common::channels::DESK_CHANNEL;
+        let dir = tempfile::tempdir().unwrap();
+        let (service, _llm) = crate::serve::testing::service_on_mock_llm(dir.path()).await;
+        let person = uuid::Uuid::new_v4().to_string();
+        let dm = DeskTarget::of_turn(&DeskPlace::Dm { thread: None }, DESK_CHANNEL, None, false);
+        let session = service
+            .sessions
+            .get_or_create(DESK_CHANNEL, &person, service.agent_id.as_str())
+            .unwrap();
+        let (turn, _inbox) = service
+            .begin_live_turn(&session.id, SelfServe::Unanswerable, None)
+            .await
+            .unwrap();
+        let heard = |text: &str, external_id: Option<&str>| Heard {
+            text: text.into(),
+            user: person.clone(),
+            external_id: external_id.map(str::to_string),
+            at: Utc::now(),
+        };
+        let holds = Arc::new(parking_lot::Mutex::new(vec![heard("is it out yet?", None)]));
+        let to = QuickTo {
+            held: Arc::new({
+                let holds = Arc::clone(&holds);
+                move || holds.lock().clone()
+            }),
+            after: Arc::new(|_| Duration::from_millis(1_500)),
+            ..QuickTo::at(Arc::clone(&service), &person, dm)
+        };
+        let quick_replies = || {
+            let kept = service.sessions.get(&session.id).unwrap().unwrap();
+            kept.messages
+                .iter()
+                .filter(|m| {
+                    m.desk.as_ref().and_then(|d| d.delivery) == Some(DeliveryKind::QuickReply)
+                })
+                .count()
+        };
+
+        let began = std::time::Instant::now();
+        let watching = watch(to.clone(), session.id.clone(), turn.untaken());
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while quick_replies() == 0 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the words the turn opened on are answered quickly");
+        assert!(
+            began.elapsed() >= Duration::from_millis(1_400),
+            "{:?}",
+            began.elapsed()
+        );
+        tokio::time::sleep(LOOK * 3).await;
+        assert_eq!(quick_replies(), 1, "once");
+        drop(watching);
+
+        let taken = heard("and the PRs?", Some("given:c:1:1"));
+        *holds.lock() = vec![taken.clone()];
+        service
+            .live_turns
+            .apply(
+                &session.id,
+                Control::Inject(InjectedMessage::UserMessage {
+                    text: "and the PRs?".into(),
+                    user: person.clone(),
+                    external_id: Some("given:c:1:1".into()),
+                }),
+            )
+            .await;
+        assert_eq!(
+            to.waiting(&turn.untaken()),
+            [taken.clone()],
+            "held and untaken, it waits once"
+        );
+        holds.lock().clear();
+        assert_eq!(
+            reply(&to, &session.id, &Untaken::default(), &[taken]).await,
+            Replied::Overtaken,
+            "the turn answered meanwhile"
+        );
+        assert_eq!(quick_replies(), 1);
     }
 
     /// A boss's main, thirty sessions busy beside it: the person's words

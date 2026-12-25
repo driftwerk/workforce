@@ -24,6 +24,7 @@ use super::liveness::Liveness;
 use super::store::{BossStore, Conversation, NewNotice, Notice, NoticeKind};
 use super::work::asks;
 use crate::desk_crew::conversing::{route, Call};
+use crate::hub_core::live_turns::Heard as LiveHeard;
 use crate::live_turns::{Beat, Handover};
 use crate::serve::TurnSteps;
 
@@ -60,6 +61,8 @@ pub(crate) struct BossTurn {
     /// When the person was first sent words of it: its own streamed, or a
     /// quick reply.
     first_words: Mutex<Option<DateTime<Utc>>>,
+    /// When the person was last sent words of it.
+    last_words: Mutex<Option<DateTime<Utc>>>,
     /// When its run was set up and handed to its engine.
     set_up: OnceLock<DateTime<Utc>>,
     /// When its engine first called its model.
@@ -83,6 +86,8 @@ struct Heard {
     text: String,
     follow_up: Option<String>,
     spoken: bool,
+    /// When they said it.
+    at: DateTime<Utc>,
 }
 
 /// How many of a boss turn's progress events wait to be heard.
@@ -178,6 +183,7 @@ impl BossTurn {
             stalled: AtomicBool::default(),
             steps: Mutex::default(),
             first_words: Mutex::default(),
+            last_words: Mutex::default(),
             set_up: OnceLock::new(),
             first_call: OnceLock::new(),
             board: Mutex::default(),
@@ -206,10 +212,11 @@ impl BossTurn {
         &self.id
     }
 
-    /// Notes that the person was sent words of it at `at`, the first such
-    /// time kept.
+    /// Notes that the person was sent words of it at `at`: the first such
+    /// time kept, and the last.
     pub(crate) fn worded(&self, at: DateTime<Utc>) {
         self.first_words.lock().get_or_insert(at);
+        *self.last_words.lock() = Some(at);
     }
 
     /// When the person was first sent words of it.
@@ -373,12 +380,51 @@ impl BossTurn {
     }
 
     /// Whether the person said aloud any of their words given to the turn
-    /// in the follow-up known as `external_id`.
-    pub(crate) fn spoken_in(&self, external_id: &str) -> bool {
+    /// in the follow-up known as `follow_up`, or at its start when that is
+    /// `None`.
+    pub(crate) fn spoken_in(&self, follow_up: Option<&str>) -> bool {
         self.heard
             .lock()
             .iter()
-            .any(|h| h.follow_up.as_deref() == Some(external_id) && h.spoken)
+            .any(|h| h.follow_up.as_deref() == follow_up && h.spoken)
+    }
+
+    /// The person's words, `person`'s, it was given and has sent them
+    /// nothing since, as a quick reply hears them: those of its start, and
+    /// of each follow-up by its id, together, as of when the first of them
+    /// was said.
+    pub(crate) fn waiting_words(&self, person: &str) -> Vec<LiveHeard> {
+        let last = *self.last_words.lock();
+        let heard = self.heard.lock();
+        let waiting: Vec<&Heard> = heard
+            .iter()
+            .filter(|h| last.is_none_or(|sent| sent < h.at))
+            .collect();
+        let carried = waiting.iter().fold(Vec::new(), |mut carried, h| {
+            if !carried.contains(&h.follow_up.as_deref()) {
+                carried.push(h.follow_up.as_deref());
+            }
+            carried
+        });
+        carried
+            .into_iter()
+            .filter_map(|follow_up| {
+                let of: Vec<&&Heard> = waiting
+                    .iter()
+                    .filter(|h| h.follow_up.as_deref() == follow_up)
+                    .collect();
+                Some(LiveHeard {
+                    text: of
+                        .iter()
+                        .map(|h| h.text.trim())
+                        .collect::<Vec<_>>()
+                        .join("\n\n"),
+                    user: person.to_string(),
+                    external_id: follow_up.map(str::to_string),
+                    at: of.iter().map(|h| h.at).min()?,
+                })
+            })
+            .collect()
     }
 
     /// Whether it was given the person's words in the follow-up known as
@@ -409,6 +455,7 @@ impl BossTurn {
             text: n.notice.text.clone(),
             follow_up: follow_up.map(str::to_string),
             spoken: n.notice.source == super::person::SPOKEN,
+            at: n.notice.at,
         }));
         if let Some(last) = person.last() {
             *self.thread.lock() = super::person::thread_of(&last.notice.dedupe);
@@ -937,6 +984,57 @@ pub(crate) mod tests {
             assert!(said.contains(&handle), "{said}");
         }
         assert!(said.contains("crew.tell_person"), "{said}");
+    }
+
+    /// The person's words a turn holds wait for a quick reply until it sends
+    /// them words: those it opened on and each follow-up's, apart, as of
+    /// when they were said; none once it said something after them.
+    #[test]
+    fn the_person_s_words_wait_on_a_turn_until_it_sends_them_words() {
+        let t0 = Utc::now() - chrono::TimeDelta::seconds(10);
+        let at = |dedupe: &str, secs: i64, text: &str| {
+            let mut n = said_in(dedupe);
+            n.notice.at = t0 + chrono::TimeDelta::seconds(secs);
+            n.notice.text = text.into();
+            n
+        };
+        let turn = BossTurn::new(
+            "c:1".into(),
+            &[
+                at("dm:m1", 0, "what's the status?"),
+                at("dm:m2", 1, "and the PRs?"),
+            ],
+        );
+        let waiting = turn.waiting_words("kingsley");
+        assert_eq!(waiting.len(), 1, "its opening together");
+        assert_eq!(waiting[0].text, "what's the status?\n\nand the PRs?");
+        assert_eq!(
+            (
+                waiting[0].external_id.as_deref(),
+                waiting[0].at,
+                waiting[0].user.as_str()
+            ),
+            (None, t0, "kingsley")
+        );
+        assert!(!turn.spoken_in(None));
+
+        turn.worded(t0 + chrono::TimeDelta::seconds(2));
+        assert!(turn.waiting_words("kingsley").is_empty(), "answered");
+
+        let mut spoken = at("dm:m3", 3, "is the deploy done?");
+        spoken.notice.source = super::super::person::SPOKEN.into();
+        turn.followed_up("c:1:1", &[notice(NoticeKind::TurnEnd), spoken]);
+        let waiting = turn.waiting_words("kingsley");
+        assert_eq!(
+            waiting
+                .iter()
+                .map(|h| (h.external_id.as_deref(), h.text.as_str()))
+                .collect::<Vec<_>>(),
+            [(Some("c:1:1"), "is the deploy done?")]
+        );
+        assert!(turn.spoken_in(Some("c:1:1")));
+        turn.worded(t0 + chrono::TimeDelta::seconds(4));
+        assert!(turn.waiting_words("kingsley").is_empty());
     }
 
     /// What a cut turn said between its calls, and what it was saying, are
