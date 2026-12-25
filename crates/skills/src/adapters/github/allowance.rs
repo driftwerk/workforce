@@ -39,6 +39,8 @@ use parking_lot::Mutex;
 use reqwest::header::HeaderMap;
 use workforce_agent::tools::RateLimitedError;
 
+use super::client::header_u64;
+
 /// Below this share of its limit (one in ten), an allowance is left to
 /// people's own turns.
 const RESERVE: u64 = 10;
@@ -95,6 +97,15 @@ impl Reader {
             caller,
             background: true,
             max_age,
+        }
+    }
+
+    /// The reader given nothing kept longer than `age` ago, nor longer ago
+    /// than it already takes.
+    pub fn within(self, age: Duration) -> Self {
+        Self {
+            max_age: self.max_age.min(age),
+            ..self
         }
     }
 
@@ -165,7 +176,7 @@ pub(crate) fn speaks_of(at: &Target, headers: &HeaderMap) -> bool {
 pub(crate) fn resource_of(path: &str) -> &'static str {
     let path = path.split('?').next().unwrap_or_default();
     match path {
-        p if p.ends_with("/graphql") => "graphql",
+        "/graphql" => "graphql",
         p if p.starts_with("/search/code") => "code_search",
         p if p.starts_with("/search/") => "search",
         _ => "core",
@@ -223,12 +234,7 @@ impl Window {
     /// allowance, unless they are of an earlier window or say more is left
     /// of this one than was; a new window starts its pace afresh.
     fn after(self, headers: &HeaderMap) -> Self {
-        let number = |name: &str| {
-            headers
-                .get(name)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.trim().parse::<u64>().ok())
-        };
+        let number = |name: &str| header_u64(headers, name);
         let (Some(remaining), Some(reset)) =
             (number("x-ratelimit-remaining"), number("x-ratelimit-reset"))
         else {
@@ -734,7 +740,8 @@ mod tests {
         assert_eq!(resource_of("/search/issues?q=x"), "search");
         assert_eq!(resource_of("/search/code"), "code_search");
         assert_eq!(resource_of("/graphql"), "graphql");
-        assert_eq!(resource_of("/api/graphql"), "graphql");
+        assert_eq!(resource_of("/repos/a/graphql"), "core");
+        assert_eq!(resource_of("/repos/a/b/contents/src/graphql"), "core");
     }
 
     fn target(key: &str, resource: &'static str, url: &str) -> Target {
@@ -805,6 +812,13 @@ mod tests {
         );
         let watches = Reader::background("watches", Duration::from_secs(60));
         assert_eq!(ledger.kept(&at, watches), Found::Fresh(body("1")));
+        assert!(
+            matches!(
+                ledger.kept(&at, watches.within(Duration::ZERO)),
+                Found::Stale { .. }
+            ),
+            "nothing kept from before the reader began"
+        );
         let elsewhere = target("other key", "core", "https://x/repos/a/b/pulls/1");
         assert_eq!(ledger.kept(&elsewhere, watches), Found::None);
         ledger.wrote("k");

@@ -11,7 +11,8 @@
 //!   ([`Freshness::Settled`]) believes only what is settled, and
 //!   [`Freshness::Now`] reads it again whatever is kept.
 //! - **Paced.** At most [`PACE`] reads a minute, the rest answered from
-//!   what is kept, said with when it was read.
+//!   what is kept, said with when it was read; the boss's own check on its
+//!   turn is counted but never held to it.
 //! - **Held off.** Not connected, nothing is read for
 //!   [`NOT_CONNECTED_FOR`]. GitHub's rate limit is held by the allowance
 //!   ledger ([`workforce_skills::adapters::github::allowance`]), the
@@ -298,8 +299,9 @@ struct Gate {
 }
 
 impl Gate {
-    /// Whether GitHub may be read at `now`, counted when it may.
-    fn open(&mut self, now: Instant) -> Result<(), Unseen> {
+    /// Whether GitHub may be read at `now`, counted when it may: held to
+    /// the pace only when `paced`.
+    fn open(&mut self, now: Instant, paced: bool) -> Result<(), Unseen> {
         if self
             .not_connected_at
             .is_some_and(|at| now.saturating_duration_since(at) < NOT_CONNECTED_FOR)
@@ -313,7 +315,7 @@ impl Gate {
         {
             self.reads.pop_front();
         }
-        if self.reads.len() >= PACE {
+        if paced && self.reads.len() >= PACE {
             return Err(Unseen::Held(Held::Paced));
         }
         self.reads.push_back(now);
@@ -338,12 +340,14 @@ impl Gate {
 }
 
 /// What `key` answers at `now`: what is kept when it is `fresh`, else
-/// nothing when GitHub may be read now, else what is kept, said held.
+/// nothing when GitHub may be read now (held to the pace when `paced`),
+/// else what is kept, said held.
 fn kept_or_read<K: Eq + Hash, T: Clone>(
     kept: &mut HashMap<K, Kept<T>>,
     gate: &mut Gate,
     key: &K,
     fresh: impl Fn(&Kept<T>) -> bool,
+    paced: bool,
     now: Instant,
 ) -> Result<Option<Seen<T>>, Unseen> {
     match kept.get_mut(key) {
@@ -351,7 +355,7 @@ fn kept_or_read<K: Eq + Hash, T: Clone>(
             k.used = now;
             Ok(Some(k.seen(None)))
         }
-        found => match (gate.open(now), found) {
+        found => match (gate.open(now, paced), found) {
             (Ok(()), _) => Ok(None),
             (Err(Unseen::Held(h)), Some(k)) => {
                 k.used = now;
@@ -431,10 +435,10 @@ fn found<T>(seen: Seen<Option<T>>) -> Answer<T> {
 
 /// What `key` answers through `seen`, `on` its kind's shelf: what is kept
 /// when it is `fresh`, else what `read` gets, made a `T` by `of`, when
-/// GitHub may be read now, else what is kept, said held. GitHub having
-/// nothing there is kept too. One read of `key` at a time: whoever asks
-/// meanwhile is given its answer, and reads again when it is dropped
-/// unanswered.
+/// GitHub may be read now (held to the pace when `paced`), else what is
+/// kept, said held. GitHub having nothing there is kept too. One read of
+/// `key` at a time: whoever asks meanwhile is given its answer, and reads
+/// again when it is dropped unanswered.
 async fn through<K, T, F>(
     seen: &Mutex<GithubSeen>,
     on: Side<K, T>,
@@ -442,6 +446,7 @@ async fn through<K, T, F>(
     fresh: impl Fn(&Kept<Option<T>>) -> bool,
     read: impl FnOnce() -> F,
     of: impl FnOnce(&Value) -> T,
+    paced: bool,
     now: Instant,
 ) -> Answer<T>
 where
@@ -456,7 +461,9 @@ where
             match shelf.reading.get(&key) {
                 Some(waiting) => waiting.clone(),
                 None => {
-                    if let Some(answer) = kept_or_read(&mut shelf.kept, gate, &key, &fresh, now)? {
+                    if let Some(answer) =
+                        kept_or_read(&mut shelf.kept, gate, &key, &fresh, paced, now)?
+                    {
                         return found(answer);
                     }
                     let (answer, waiting) = watch::channel(None);
@@ -539,6 +546,7 @@ where
         fresh,
         || read(github::PR, json!({ "repo": repo, "number": n })),
         |got| Pull::of(n, got),
+        freshness == Freshness::Kept,
         now,
     )
     .await
@@ -565,6 +573,7 @@ where
         fresh,
         || read(github::BRANCH, json!({ "repo": repo, "branch": branch })),
         listed_of,
+        true,
         now,
     )
     .await?;
@@ -1415,10 +1424,26 @@ mod tests {
             said: String::new(),
         });
         for _ in 0..PACE * 2 {
-            assert_eq!(gate.open(now), Ok(()));
+            assert_eq!(gate.open(now, true), Ok(()));
             gate.learn(&held, now);
         }
-        assert_eq!(gate.open(now), Ok(()), "a turn's read still goes");
+        assert_eq!(gate.open(now, true), Ok(()), "a turn's read still goes");
+    }
+
+    #[test]
+    fn the_boss_checking_on_its_turn_is_never_held_to_the_pace() {
+        let mut gate = Gate::default();
+        let now = Instant::now();
+        for _ in 1..PACE {
+            assert_eq!(gate.open(now, true), Ok(()));
+        }
+        assert_eq!(gate.open(now, false), Ok(()), "the boss's own check");
+        assert_eq!(
+            gate.open(now, true),
+            Err(Unseen::Held(Held::Paced)),
+            "counted all the same"
+        );
+        assert_eq!(gate.open(now, false), Ok(()), "and still never held");
     }
 
     #[tokio::test]

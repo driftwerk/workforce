@@ -28,7 +28,7 @@ use super::store::{BossStore, Conversation, NewNotice, NoticeKind, Opened, Watch
 use super::{BossBus, BossKey, Bosses};
 use crate::agent_registry::AgentRegistry;
 use crate::desk_crew::github::{self, GithubError};
-use workforce_skills::adapters::github::allowance::reading;
+use workforce_skills::adapters::github::allowance::{reading, reading_or};
 
 pub(crate) const WATCH: &str = "crew.watch";
 pub(crate) const WATCHES: &str = "crew.watches";
@@ -548,7 +548,7 @@ impl Github for AsPerson {
             input,
         );
         CURRENT_USER_ID
-            .scope(key.person.clone(), reading(github::WATCHES, fetch))
+            .scope(key.person.clone(), reading_or(github::WATCHES, fetch))
             .await
             .map_err(Unread::Github)
     }
@@ -618,7 +618,8 @@ impl Poller {
         let (step, said) = match look(&w, now) {
             Look::Decided(step) => (step, None),
             Look::Read { name, input } => {
-                let read = self.read(w.conversation, name, &input).await?;
+                let reader = github::since(github::WATCHES, w.created_at);
+                let read = reading(reader, self.read(w.conversation, name, &input)).await?;
                 if let Err(e) = &read {
                     tracing::info!(watch = %w.id, error = ?e, "a boss's watch's read failed");
                 }

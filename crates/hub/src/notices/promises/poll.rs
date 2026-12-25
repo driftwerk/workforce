@@ -16,7 +16,7 @@ use futures::StreamExt;
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 use workforce_agent::runner::CURRENT_USER_ID;
-use workforce_skills::adapters::github::allowance::reading;
+use workforce_skills::adapters::github::allowance::{reading, reading_or};
 
 use super::{
     finish, finish_agentless, unreachable, Condition, Ending, Promise, PromiseState, Tracker,
@@ -156,7 +156,7 @@ impl Readers for AsPerson {
             &input,
         );
         CURRENT_USER_ID
-            .scope(owner.to_string(), reading(github::PROMISES, fetch))
+            .scope(owner.to_string(), reading_or(github::PROMISES, fetch))
             .await
             .map_err(unread)
     }
@@ -545,10 +545,11 @@ impl Poller {
         let step = match now >= p.expires_at {
             true => Step::End(Ending::Expired),
             false => {
-                let found =
-                    tokio::time::timeout(READ_FOR, read(self.readers.as_ref(), &service, &p, now))
-                        .await
-                        .unwrap_or_else(|_| Err(Unread::Other("it didn't answer in time".into())));
+                let reader = github::since(github::PROMISES, p.created_at);
+                let looked = reading(reader, read(self.readers.as_ref(), &service, &p, now));
+                let found = tokio::time::timeout(READ_FOR, looked)
+                    .await
+                    .unwrap_or_else(|_| Err(Unread::Other("it didn't answer in time".into())));
                 if let Err(e) = &found {
                     tracing::info!(target: "notices", promise = %p.id, error = ?e, "a promise's read failed");
                 }

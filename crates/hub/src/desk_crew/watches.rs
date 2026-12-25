@@ -489,8 +489,9 @@ impl CrewHub {
             name,
             &input,
         );
+        let reader = super::github::since(super::github::WATCHES, w.created_at);
         let read = workforce_agent::runner::CURRENT_USER_ID
-            .scope(w.person.clone(), reading(super::github::WATCHES, read))
+            .scope(w.person.clone(), reading(reader, read))
             .await;
         let got = match read {
             Ok(v) => v,

@@ -20,11 +20,15 @@ use crate::adapters::auth::{field_paths, host_for, resolve_credential};
 use crate::adapters::utils::retry_after_secs;
 
 /// The connections every client of the process reuses: a request that
-/// hangs gives up, so no reader waiting on it is held for ever.
+/// hangs gives up, and a connection gone dead is closed, so no reader
+/// waiting on it is held for ever.
 static HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
     reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(10))
         .timeout(std::time::Duration::from_secs(120))
+        .tcp_keepalive(std::time::Duration::from_secs(60))
+        .http2_keep_alive_interval(std::time::Duration::from_secs(30))
+        .http2_keep_alive_timeout(std::time::Duration::from_secs(10))
         .build()
         .unwrap_or_default()
 });
@@ -215,15 +219,16 @@ impl GithubClient {
                 .headers(Self::headers_with(Self::bearer(&token.token)?))
                 .json(body)
                 .send()
-                .await?;
+                .await;
+            if let Some(key) = self.key_id() {
+                self.ledger.wrote(&key);
+            }
+            let response = response?;
             if response.status() == reqwest::StatusCode::UNAUTHORIZED && !reminted {
                 self.installation_tokens
                     .forget(&token_key(&app, owner, repo));
                 reminted = true;
                 continue;
-            }
-            if let Some(key) = self.key_id() {
-                self.ledger.wrote(&key);
             }
             return Ok(Some(Self::handle_response(response).await?));
         }
@@ -576,7 +581,7 @@ impl GithubClient {
 }
 
 /// The header `name` as a number, when it is one.
-fn header_u64(headers: &HeaderMap, name: &str) -> Option<u64> {
+pub(super) fn header_u64(headers: &HeaderMap, name: &str) -> Option<u64> {
     headers
         .get(name)
         .and_then(|v| v.to_str().ok())

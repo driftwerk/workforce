@@ -56,6 +56,13 @@ pub(crate) const PROMISES: Reader = Reader::background("promises", SHARED_FOR);
 pub(crate) const GOALS: Reader = Reader::background("goals", std::time::Duration::ZERO);
 pub(crate) const BOSS: Reader = Reader::foreground("boss");
 
+/// `reader` for a watch or promise asked for at `asked`: never given an
+/// answer kept from before then, so what GitHub said before it began never
+/// ends it.
+pub(crate) fn since(reader: Reader, asked: chrono::DateTime<chrono::Utc>) -> Reader {
+    reader.within((chrono::Utc::now() - asked).to_std().unwrap_or_default())
+}
+
 /// What the boss is told when GitHub can't be read as the person.
 pub(super) const NOT_CONNECTED: &str = "GitHub isn't connected for the person here, so this \
     can't be checked. Don't say it merged or passed: tell the person plainly \"Connect GitHub to \
@@ -890,6 +897,22 @@ pub(super) mod tests {
             .await
             .unwrap_err();
         assert_eq!(e, NOT_CONNECTED);
+    }
+
+    #[test]
+    fn a_watch_is_never_given_an_answer_kept_from_before_it_began() {
+        let now = chrono::Utc::now();
+        assert_eq!(
+            since(WATCHES, now + chrono::Duration::seconds(5)).max_age,
+            std::time::Duration::ZERO,
+            "asked for later, by another clock"
+        );
+        let lately = since(WATCHES, now - chrono::Duration::seconds(10)).max_age;
+        assert!((10..=11).contains(&lately.as_secs()), "{lately:?}");
+        assert_eq!(
+            since(WATCHES, now - chrono::Duration::hours(1)).max_age,
+            SHARED_FOR
+        );
     }
 
     /// A rate limit is told apart, with when to try again, and the boss
