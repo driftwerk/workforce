@@ -2045,7 +2045,7 @@ fn a_fresh_opening_s_own_blocks_stay_small_however_full_their_sources() {
                 source: "desk".into(),
                 about: None,
                 dedupe: format!("dm:m{n}"),
-                text: format!("word {n}: {}", "please ship the export first ".repeat(140)),
+                text: format!("{}word {n}.", "please ship the export first ".repeat(140)),
                 at: now - chrono::Duration::minutes(60 - n),
                 digest: None,
             },
@@ -2088,10 +2088,7 @@ fn a_fresh_opening_s_own_blocks_stay_small_however_full_their_sources() {
         "{watches}"
     );
     assert!(promises.contains("- promise 0: ") && promises.ends_with("gives them all."));
-    assert!(
-        own.contains("word 39: "),
-        "the newest of the person's words"
-    );
+    assert!(own.contains("word 39."), "the newest of the person's words");
     assert!(blocks[0].contains("not shown: crew.work list reads them."));
 }
 
