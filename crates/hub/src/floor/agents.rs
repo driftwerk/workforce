@@ -135,7 +135,7 @@ pub(crate) fn briefed(
         agent_id,
         session_id,
         agent_id.to_string(),
-        Place::Dm,
+        Place::DM,
         at,
     );
     turn.task = Some(purpose.to_string());
@@ -390,7 +390,7 @@ pub(crate) mod tests {
         assert!(*by_person);
         assert_eq!(begun.id.to_string(), token);
         assert_eq!(begun.owner.as_deref(), Some("u1"));
-        assert_eq!(begun.place, Place::Dm);
+        assert_eq!(begun.place, Place::DM);
         assert_eq!(begun.task.as_deref(), Some("Deploy main."));
         assert_eq!(begun.token.as_deref(), Some(token.as_str()));
         turn.end(Ok("Built it. Deploy to staging?"));

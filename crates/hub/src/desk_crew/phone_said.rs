@@ -34,7 +34,7 @@ const WAITING_MAX: usize = 20;
 const EARLIER_SESSIONS: usize = 5;
 
 /// Where a message from a phone is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Said {
     Waiting,
     /// In the DM.
@@ -101,6 +101,14 @@ fn holds(sessions: &dyn SessionStore, head: &str, mark: &str) -> Result<bool> {
     Ok(false)
 }
 
+/// Whether the DM of `owner` with the agent of `service` holds the message
+/// kept under `mark`.
+fn dm_holds(service: &AgentService, owner: &str, mark: &str) -> Result<bool> {
+    let sessions = service.sessions.as_ref();
+    let dm = sessions.get_or_create(DESK_CHANNEL, owner, service.agent_id.as_str())?;
+    holds(sessions, &dm.id, mark)
+}
+
 /// A message from a phone on its way to an agent.
 struct Message<'a> {
     service: &'a Arc<AgentService>,
@@ -113,14 +121,35 @@ struct Message<'a> {
 
 impl Message<'_> {
     fn held(&self) -> Result<bool> {
-        let sessions = self.service.sessions.as_ref();
-        let dm =
-            sessions.get_or_create(DESK_CHANNEL, self.owner, self.service.agent_id.as_str())?;
-        holds(sessions, &dm.id, self.mark)
+        dm_holds(self.service, self.owner, self.mark)
     }
 }
 
 impl CrewHub {
+    /// Where the message `id` that `owner` sent the agent of `service` from
+    /// `phone` is, as that changes, when it came before: on its way through
+    /// this copy of the hub, or in the DM. None for one that is new here.
+    pub(crate) fn phone_sent(
+        &self,
+        service: &AgentService,
+        owner: &str,
+        phone: Uuid,
+        id: Uuid,
+    ) -> Result<Option<watch::Receiver<Said>>> {
+        let mark = theirs_mark(Some(phone), &id.to_string());
+        let dm = (service.agent_id.as_str().to_string(), owner.to_string());
+        let on_its_way = self
+            .phone_lines
+            .lock()
+            .get(&dm)
+            .and_then(|line| line.said.get(&mark).cloned());
+        if on_its_way.is_some() {
+            return Ok(on_its_way);
+        }
+        let held = dm_holds(service, owner, &mark)?;
+        Ok(held.then(|| watch::channel(Said::Kept).1))
+    }
+
     /// Has the agent of `service` answer `text`, which `owner` sent it from
     /// `phone` as message `id`: where it is, as that changes. One already on
     /// its way is that one. None when too many wait on its DM.
@@ -170,7 +199,7 @@ impl CrewHub {
                 Err(e) => {
                     tracing::warn!(agent_id = %service.agent_id, error = %format!("{e:#}"), "a phone's message to an agent wasn't answered");
                     let unreached = e.downcast_ref::<Unreached>();
-                    unreached.copied().map_or(Said::Lost, Said::Refused)
+                    unreached.cloned().map_or(Said::Lost, Said::Refused)
                 }
             };
             at.send_if_modified(|at| {

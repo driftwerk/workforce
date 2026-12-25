@@ -87,7 +87,11 @@ impl Subject {
     rename_all_fields = "camelCase"
 )]
 pub enum Place {
-    Dm,
+    Dm {
+        /// The id of the DM message the thread is on; none for the DM.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread: Option<String>,
+    },
     Room {
         room: Uuid,
         thread: Option<Uuid>,
@@ -100,6 +104,11 @@ pub enum Place {
         thread: Option<String>,
     },
     Elsewhere,
+}
+
+impl Place {
+    /// A DM itself, on none of its threads.
+    pub const DM: Self = Self::Dm { thread: None };
 }
 
 text_enum!(Outcome {
@@ -1465,7 +1474,7 @@ mod tests {
             owner: owner.map(str::to_string),
             subject,
             name: "Scout".into(),
-            place: Place::Dm,
+            place: Place::DM,
             task: Some("Compare spend.".into()),
             doing: None,
             started_at: at(from),
@@ -2045,6 +2054,16 @@ mod tests {
             .unwrap(),
             json!({"kind": "slack", "team": null, "channel": "C1", "thread": "1.2"})
         );
+        let threaded = Place::Dm {
+            thread: Some("m1".into()),
+        };
+        for (place, read) in [
+            (Place::DM, json!({"kind": "dm"})),
+            (threaded, json!({"kind": "dm", "thread": "m1"})),
+        ] {
+            assert_eq!(serde_json::to_value(&place).unwrap(), read);
+            assert_eq!(serde_json::from_value::<Place>(read).unwrap(), place);
+        }
         let span = Span {
             kind: SpanKind::Waiting,
             from: at("2026-10-29T16:30:00Z"),
@@ -2057,7 +2076,7 @@ mod tests {
         let work = Work {
             who: agent("scout", "dm").who("Scout"),
             what: "● Bash cargo test".into(),
-            place: Place::Dm,
+            place: Place::DM,
             since: at("2026-10-29T16:00:00Z"),
             heard_at: at("2026-10-29T16:01:00Z"),
             ended_at: None,

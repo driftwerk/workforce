@@ -26,7 +26,7 @@ fn turn(owner: &str, agent: &str, started: DateTime<Utc>) -> Turn {
             session_id: Uuid::new_v4().to_string(),
         },
         name: agent.into(),
-        place: Place::Dm,
+        place: Place::DM,
         task: Some("Compare spend.".into()),
         doing: None,
         started_at: started,

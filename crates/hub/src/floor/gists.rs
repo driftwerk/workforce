@@ -1592,7 +1592,7 @@ mod tests {
                 session_id: "dm".into(),
             },
             name: "Scout".into(),
-            place: Place::Dm,
+            place: Place::DM,
             task: Some("Look at #12 and land it".into()),
             doing: None,
             started_at: at,

@@ -21,6 +21,7 @@ use crate::boss::store::{NewNotice, NoticeKind};
 use crate::desk_crew::deliver::{sent_on_mark, theirs_mark, Phoned};
 use crate::desk_crew::phone_said::Said;
 use crate::desk_crew::phone_words::{phone_asked, picked_up};
+use crate::hub_core::live_turns::{Applied, LiveTurns};
 use crate::slack_manager::RESUME_PROMPT;
 
 /// A phone of a person who holds `crew`'s hub, and that person.
@@ -740,6 +741,82 @@ async fn a_bosss_picture_leaves_out_what_a_limited_phone_said() {
             .await
             .unwrap();
         assert!(picture().contains("Restart the billing service"));
+    })
+    .await;
+}
+
+/// Sends the turn it is called in the message kept under `mark` again.
+struct SentAgain {
+    turns: Arc<LiveTurns>,
+    mark: String,
+    taken: Arc<parking_lot::Mutex<Option<Applied>>>,
+}
+
+#[async_trait::async_trait]
+impl workforce_agent::tools::Tool for SentAgain {
+    fn name(&self) -> &str {
+        "probe.again"
+    }
+    fn description(&self) -> &str {
+        "the turn's message sent again"
+    }
+    fn input_schema(&self) -> Value {
+        json!({"type": "object"})
+    }
+    async fn execute(&self, _input: Value) -> eyre::Result<workforce_agent::tools::ToolResult> {
+        let follow_up = workforce_nats::chat::TurnControl::FollowUp {
+            text: "sent again".into(),
+            user: PERSON.into(),
+            place: None,
+            queue: false,
+            id: Some(self.mark.clone()),
+        };
+        let session = CURRENT_SESSION_ID.with(String::clone);
+        let taken = self.turns.apply(&session, follow_up.into()).await;
+        *self.taken.lock() = Some(taken);
+        Ok(workforce_agent::tools::ToolResult::success(json!({}), 0))
+    }
+}
+
+/// A turn on what the person said from their phone is known as that phone's,
+/// and by the message it is on: sent again, that is no follow-up.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phones_turn_knows_its_phone_and_its_message() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = [
+            ("WHERE-PHONE", "probe_where"),
+            ("AGAIN-PHONE", "probe_again"),
+        ];
+        let (scout, _s) = agent_calling(dir.path(), "scout", "Done.", &calls).await;
+        let on = "[oversight]\nenabled = true\n";
+        let (_overseer, crew, d, _llm) =
+            overseeing(dir.path(), pool, "ok", on, &[Arc::clone(&scout)]).await;
+        let (_, phone) = phone_of(&crew, &d, true).await;
+        let (seen, taken) = (Arc::default(), Arc::default());
+        scout.tools.register(Arc::new(Where(Arc::clone(&seen))));
+        scout.tools.register(Arc::new(SentAgain {
+            turns: Arc::clone(&scout.live_turns),
+            mark: theirs_mark(Some(phone), "m2"),
+            taken: Arc::clone(&taken),
+        }));
+        for (id, text) in [("m1", "WHERE-PHONE?"), ("m2", "AGAIN-PHONE?")] {
+            let turn = crew.run_dm_turn_as(&scout, PERSON, text, id.into());
+            speaking(Some(phone), turn).await.unwrap();
+        }
+
+        let (place, _) = seen.lock().take().unwrap();
+        let from = format!("Dm {{ thread: None }} for {PERSON}, relayed from a phone");
+        assert_eq!(place, Some(from));
+        assert_eq!(taken.lock().take(), Some(Applied::Injected));
+        let dm = scout.sessions.find(DESK_CHANNEL, PERSON).unwrap().unwrap();
+        let said: Vec<_> = dm
+            .messages
+            .iter()
+            .filter(|m| m.role == MessageRole::User)
+            .map(|m| m.content.as_str())
+            .collect();
+        assert_eq!(said, ["WHERE-PHONE?", "AGAIN-PHONE?"]);
     })
     .await;
 }

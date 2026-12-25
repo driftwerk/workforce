@@ -1984,7 +1984,7 @@ async fn refuse(
     refusal: Refusal,
     reason: String,
 ) -> ToolOutcome {
-    let exec = ToolExecution::blocked(refusal.tool_result().to_string(), reason);
+    let exec = ToolExecution::blocked(refusal.told(&reason), reason);
     conclude(
         ptx,
         round,
@@ -17821,7 +17821,7 @@ issue?"#;
             fn refused_as(&self, refusal: Refusal) -> usize {
                 self.failures()
                     .iter()
-                    .filter(|failure| **failure == refusal.tool_result())
+                    .filter(|failure| failure.starts_with(refusal.tool_result()))
                     .count()
             }
         }

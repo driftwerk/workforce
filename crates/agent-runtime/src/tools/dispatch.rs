@@ -947,7 +947,7 @@ fn acts_fully_in(
 ) -> bool {
     acts_fully(gates)
         || desk
-            .and_then(|d| d.relayed_by.as_deref())
+            .and_then(|d| d.relaying_boss())
             .zip(gates.computer_gate.as_deref())
             .is_some_and(|(boss, g)| g.boss_acts_fully(boss))
 }
@@ -1065,9 +1065,14 @@ pub fn apply_surface_gate(
             let preview: String = preview_of(input).chars().take(PREVIEW_CHARS).collect();
             PolicyResponse {
                 decision: PolicyDecision::RequireApproval {
-                    reason: format!(
-                        "Posts outside Desk, to {platform} {destination}: \"{preview}\""
-                    ),
+                    reason: match scope.from_phone() {
+                        true => format!(
+                            "Posting outside Desk, to {platform} {destination}, {NOT_FROM_A_PHONE}: \"{preview}\""
+                        ),
+                        false => format!(
+                            "Posts outside Desk, to {platform} {destination}: \"{preview}\""
+                        ),
+                    },
                     allow_save_allow: kept == Kept::NotYet,
                 },
                 ..response
@@ -1093,11 +1098,15 @@ fn held_for_approval(response: PolicyResponse, held: String) -> PolicyResponse {
     }
 }
 
+/// Why a phone's turn is refused what needs the person's say.
+const NOT_FROM_A_PHONE: &str = "can't be done from a phone yet: ask for it in Desk on the computer";
+
 /// Besides a write off Desk, what a turn relayed to an agent (the
-/// overseer's nudges and tasks) never does without the person: delete
-/// anything (any tool [`is_destructive`] names, built-in, skill or MCP, and
-/// what the agent remembers), and, unless the agent or the boss that relayed
-/// the turn acts fully, add to what it remembers or hand work on. Other tools run under the agent's own
+/// overseer's nudges and tasks, the person's words from a phone) never does
+/// without the person there: delete anything (any tool [`is_destructive`]
+/// names, built-in, skill or MCP, and what the agent remembers), and, unless
+/// the agent or the boss that relayed the turn acts fully, add to what it
+/// remembers or hand work on. Other tools run under the agent's own
 /// permissions, as in any turn.
 ///
 /// [`is_destructive`]: workforce_policy::rules::is_destructive
@@ -1128,9 +1137,12 @@ pub fn apply_relayed_gate(
         {
             PolicyResponse {
                 decision: PolicyDecision::RequireApproval {
-                    reason: format!(
-                        "{tool_name} was asked for by a message relayed to this agent, not by the person"
-                    ),
+                    reason: match scope.from_phone() {
+                        true => format!("{tool_name} {NOT_FROM_A_PHONE}"),
+                        false => format!(
+                            "{tool_name} was asked for by a message relayed to this agent, not by the person"
+                        ),
+                    },
                     allow_save_allow: false,
                 },
                 ..response
@@ -1442,6 +1454,8 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
+
+    use workforce_common::channels::desk::Relayer;
 
     use super::*;
     use crate::runner::CascadeState;
@@ -2656,6 +2670,43 @@ mod tests {
                 PolicyDecision::Allow,
                 "{tool}"
             );
+        }
+    }
+
+    /// What a phone's turn may not do is refused as something for the
+    /// computer: the person did ask for it.
+    #[test]
+    fn a_phone_s_turn_is_refused_as_one_from_a_phone() {
+        let post = SurfaceEffect::Writes {
+            platform: "slack".into(),
+            destination: "C1".into(),
+        };
+        let input = serde_json::json!({"channel": "C1", "text": "shipped"});
+        let held = |relayed_by: Option<Relayer>| {
+            let scope = workforce_common::channels::desk::DeskScope {
+                relayed: true,
+                relayed_by,
+                ..desk(true)
+            };
+            let kept = || Kept::Allowed;
+            let gated = [
+                apply_relayed_gate(allowed(), "fs.remove", Some(&scope), false),
+                apply_relayed_gate(allowed(), "memory.forget", Some(&scope), true),
+                apply_surface_gate(allowed(), Some(&post), Some(&scope), &input, false, kept),
+            ];
+            gated.map(|gated| match gated.decision {
+                PolicyDecision::RequireApproval { reason, .. } => reason,
+                other => panic!("held, not {other:?}"),
+            })
+        };
+        for reason in held(Some(Relayer::Phone)) {
+            assert!(reason.contains(NOT_FROM_A_PHONE), "{reason}");
+            assert!(!reason.contains("not by the person"), "{reason}");
+        }
+        for by in [None, Some(Relayer::Boss("desk".into()))] {
+            for reason in held(by) {
+                assert!(!reason.contains(NOT_FROM_A_PHONE), "{reason}");
+            }
         }
     }
 
@@ -3931,7 +3982,7 @@ mod tests {
             let runs = move |by: Option<&str>, tool: &'static str| {
                 let scope = workforce_common::channels::desk::DeskScope {
                     relayed: true,
-                    relayed_by: by.map(str::to_string),
+                    relayed_by: by.map(|boss| Relayer::Boss(boss.into())),
                     ..super::desk(true)
                 };
                 let g = gated.clone();

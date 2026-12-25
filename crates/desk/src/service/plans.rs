@@ -809,7 +809,7 @@ impl Desk {
                 },
                 ask,
                 summary.map_or(p.updated_at, |r| r.at),
-                Place::Dm,
+                Place::DM,
                 Answer::Decide {
                     at: DecideRef::Plan {
                         plan: p.id,

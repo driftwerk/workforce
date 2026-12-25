@@ -74,7 +74,7 @@ impl<'a> Via<'a> {
 
     /// Their notice's key, by the id the place they said them in gives them,
     /// and the thread they are in.
-    pub(super) fn dedupe(self, id: &str) -> String {
+    pub(crate) fn dedupe(self, id: &str) -> String {
         match self {
             Self::Desk => format!("dm:{id}"),
             Self::Thread(parent) => format!("thread:{parent}:{id}"),

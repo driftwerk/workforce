@@ -5551,10 +5551,25 @@ pub(crate) async fn rest_chat_refusal(
             reason = %reason,
             "Access denied by agent access policy"
         );
-        return Some(RestChatRefusal::Denied(message.unwrap_or_else(|| {
-            "Access denied by this agent's policy.".to_string()
-        })));
+        return Some(RestChatRefusal::Denied(access_denied(message)));
     }
+    scope_refusal(agent_id, service, caller, message).await
+}
+
+/// What someone an agent's access policy turns away is told: `message`, the
+/// policy's own, else that it did.
+fn access_denied(message: Option<String>) -> String {
+    message.unwrap_or_else(|| "Access denied by this agent's policy.".to_string())
+}
+
+/// Why the agent's scope filter turns `caller`'s `message` away, if it does:
+/// it may ask a model.
+pub(crate) async fn scope_refusal(
+    agent_id: &str,
+    service: &Arc<crate::serve::AgentService>,
+    caller: &CallerContext,
+    message: &str,
+) -> Option<RestChatRefusal> {
     let scope = service
         .scope_gate
         .read()
@@ -6722,19 +6737,35 @@ impl<'a> AgentViewer<'a> {
 
     /// The agent's access-policy verdict for this caller, with the same
     /// `ios_device:<id>` surface fallback the chat ingress applies.
-    pub(crate) fn access_allows(&self, agent_id: &str) -> bool {
+    fn access(&self, agent_id: &str) -> workforce_common::settings::AccessDecision {
         let surface_id = self.device_surface_id.as_deref();
+        self.state
+            .access_gate
+            .check(crate::access_gate::AccessRequest {
+                agent_id,
+                identity_id: self.caller.identity_id.as_deref(),
+                surface_ids: surface_id.as_slice(),
+                is_external: false,
+            })
+    }
+
+    fn access_allows(&self, agent_id: &str) -> bool {
         matches!(
-            self.state
-                .access_gate
-                .check(crate::access_gate::AccessRequest {
-                    agent_id,
-                    identity_id: self.caller.identity_id.as_deref(),
-                    surface_ids: surface_id.as_slice(),
-                    is_external: false,
-                }),
+            self.access(agent_id),
             workforce_common::settings::AccessDecision::Allow
         )
+    }
+
+    /// What this caller is told when the agent's access policy keeps them
+    /// from talking with it, as the chat ingress says it.
+    #[cfg(feature = "postgres")]
+    pub(crate) fn access_refusal(&self, agent_id: &str) -> Option<String> {
+        match self.access(agent_id) {
+            workforce_common::settings::AccessDecision::Allow => None,
+            workforce_common::settings::AccessDecision::Deny { message, .. } => {
+                Some(access_denied(message))
+            }
+        }
     }
 }
 

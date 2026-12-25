@@ -1999,7 +1999,7 @@ mod tests {
     async fn only_the_persons_own_desk_turns_use_their_chrome() {
         with_test_pool(workforce_desk::store::build_pool, |pool| async move {
             use workforce_agent::runner::CURRENT_AUTOMATED_ORIGIN;
-            use workforce_common::channels::desk::{DeskPlace, DeskScope, DeskTarget};
+            use workforce_common::channels::desk::{DeskPlace, DeskScope, DeskTarget, Relayer};
             let store = Arc::new(DeskStore::with_pool(pool).await.unwrap());
             let hub = hub();
             let config = hub.subject.workspace.join("config.toml");
@@ -2060,7 +2060,7 @@ mod tests {
             let relayed = as_user("sarah", &|| {
                 workforce_agent::runner::CURRENT_DESK.sync_scope(
                     Some(DeskScope {
-                        relayed_by: Some("boss".into()),
+                        relayed_by: Some(Relayer::Boss("boss".into())),
                         ..desk_of("sarah", true)
                     }),
                     || decided(&default),

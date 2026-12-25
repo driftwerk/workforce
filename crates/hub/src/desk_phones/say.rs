@@ -20,7 +20,7 @@ use workforce_common::channels::DESK_CHANNEL;
 use workforce_common::redact::tokenize_secrets;
 use workforce_common::secret_marker::SecretSource;
 use workforce_common::trust::TrustLevel;
-use workforce_desk::phone::{Allowed, Phone, PhoneRefused};
+use workforce_desk::phone::{Phone, PhoneRefused};
 
 use super::reach::{Reach, Unreached};
 use crate::boss::person::{given, Via, Words, UNKEPT};
@@ -29,7 +29,7 @@ use crate::desk_crew::deliver::theirs_mark;
 use crate::desk_crew::phone_said::Said;
 use crate::desk_crew::plan_limit::at_time;
 use crate::desk_crew::CrewHub;
-use crate::gateway::{rest_chat_refusal, GatewayState};
+use crate::gateway::{scope_refusal, GatewayState};
 use crate::serve::AgentService;
 
 /// The most characters one message holds.
@@ -49,18 +49,6 @@ pub(super) struct Say {
 
 fn refused(status: StatusCode, why: &str) -> Response {
     (status, Json(json!({ "error": why }))).into_response()
-}
-
-/// The agent `agent` of this hub's Desk, with its crew, if a phone that is
-/// `allowed` so much reaches it.
-fn reached(
-    state: &Arc<GatewayState>,
-    agent: &str,
-    allowed: &Allowed,
-) -> Result<(Arc<CrewHub>, Arc<AgentService>), Unreached> {
-    let crew = crate::desk_crew::for_state(state).ok_or(Unreached::Unseen)?;
-    let service = Reach::new(state, &crew, allowed).to(agent)?;
-    Ok((crew, service))
 }
 
 /// Says the message to the agent `agent`: 200 with `kept` true once their DM
@@ -87,74 +75,137 @@ pub(super) async fn say(
     if crate::commands::command_of(text, false).is_some() {
         return PhoneRefused::NotAllowed.into_response();
     }
-    let (crew, service) = match reached(&state, &agent, &allowed) {
-        Ok(reached) => reached,
+    let Some(crew) = crate::desk_crew::for_state(&state) else {
+        return Unreached::Unseen.into_response();
+    };
+    let service = match Reach::new(&state, &crew, &allowed).talks_with(&agent) {
+        Ok(service) => service,
         Err(why) => return why.into_response(),
     };
-    let person = allowed.person;
-    let caller = super::person_caller(&person);
-    if let Some(turned_away) = rest_chat_refusal(&state, &agent, &service, &caller, text).await {
-        return turned_away.into_response();
-    }
-    let source = SecretSource::WebGateway {
-        user: person.clone(),
+    let message = Message {
+        crew: &crew,
+        phone: &phone,
+        service: &service,
+        person: &allowed.person,
+        id,
+        text,
     };
-    let read = tokenize_secrets(text, DESK_CHANNEL, source).0;
-    if crew.runs_classic(&agent) {
-        let Some(mut at) = crew.phone_said(service, person, phone.id(), id, read) else {
-            return refused(
+    let said = match crew.runs_classic(&agent) {
+        true => message.queued().await,
+        false => message.given(&state).await,
+    };
+    said.unwrap_or_else(|turned_away| turned_away)
+}
+
+/// A message to an agent that takes its phone's.
+struct Message<'a> {
+    crew: &'a CrewHub,
+    phone: &'a Phone,
+    service: &'a Arc<AgentService>,
+    person: &'a str,
+    id: Uuid,
+    text: &'a str,
+}
+
+impl Message<'_> {
+    /// Its text as it is kept, unless the agent's scope filter, which may ask
+    /// a model, turns it away: asked of a message that is new alone.
+    async fn admitted(&self) -> Result<String, Response> {
+        let caller = super::person_caller(self.person);
+        let agent = self.service.agent_id.as_str();
+        match scope_refusal(agent, self.service, &caller, self.text).await {
+            Some(turned_away) => Err(turned_away.into_response()),
+            None => Ok(self.read()),
+        }
+    }
+
+    fn read(&self) -> String {
+        let source = SecretSource::WebGateway {
+            user: self.person.to_string(),
+        };
+        tokenize_secrets(self.text, DESK_CHANNEL, source).0
+    }
+
+    fn unread(&self, e: &eyre::Report) -> Response {
+        tracing::warn!(agent = %self.service.agent_id, error = %format!("{e:#}"), "whether an agent has a phone's message couldn't be read");
+        refused(StatusCode::SERVICE_UNAVAILABLE, UNKEPT)
+    }
+
+    /// Said to an agent whose DM runs in turns of its own, and where it is
+    /// after at most [`KEPT_WITHIN`].
+    async fn queued(&self) -> Result<Response, Response> {
+        let (crew, phone) = (self.crew, self.phone.id());
+        let sent = crew.phone_sent(self.service, self.person, phone, self.id);
+        let at = match sent.map_err(|e| self.unread(&e))? {
+            Some(at) => Some(at),
+            None => {
+                let (service, person) = (Arc::clone(self.service), self.person.to_string());
+                let read = self.admitted().await?;
+                crew.phone_said(service, person, phone, self.id, read)
+            }
+        };
+        let mut at = at.ok_or_else(|| {
+            refused(
                 StatusCode::TOO_MANY_REQUESTS,
                 "Too many of your messages wait here already: try again once some are answered.",
-            );
-        };
+            )
+        })?;
         let settled = at.wait_for(|at| *at != Said::Waiting);
         let settled = tokio::time::timeout(KEPT_WITHIN, settled).await;
-        return match settled.map(|at| at.map(|at| *at)) {
+        Ok(match settled.map(|at| at.map(|at| at.clone())) {
             Err(_) => (StatusCode::ACCEPTED, Json(json!({ "kept": false }))).into_response(),
             Ok(Ok(Said::Kept)) => Json(json!({ "kept": true })).into_response(),
             Ok(Ok(Said::Refused(why))) => why.into_response(),
             Ok(_) => refused(StatusCode::SERVICE_UNAVAILABLE, UNKEPT),
-        };
+        })
     }
-    let Some(turn) = DeskTurn::legacy(DESK_CHANNEL) else {
-        return refused(StatusCode::SERVICE_UNAVAILABLE, UNKEPT);
-    };
-    let turn = DeskTurn {
-        message: Some(id),
-        ..turn
-    };
-    let dm = match service
-        .sessions
-        .get_or_create(DESK_CHANNEL, &person, &agent)
-    {
-        Ok(dm) => dm,
-        Err(e) => {
-            tracing::warn!(%agent, error = %format!("{e:#}"), "a boss's DM couldn't be read for a phone's message");
-            return refused(StatusCode::SERVICE_UNAVAILABLE, UNKEPT);
-        }
-    };
-    let context = DeskTurnContext::new(turn, DESK_CHANNEL, None, false, None, id.to_string());
-    let words = Words {
-        id: theirs_mark(Some(phone.id()), &id.to_string()),
-        text: &read,
-        shown: text,
-        mark: context.turn.mark(),
-        trust: Some(TrustLevel::Paired),
-        via: Via::desk(&context.turn.place),
-        files: &[],
-        unseen: None,
-        spoken: false,
-    };
-    match given(&state, &service, &dm.id, &person, &context, words).await {
-        Some(Ok(())) => {
-            let said = match paused(&crew, &phone, &dm.id).await {
-                Some(paused) => json!({ "kept": true, "paused": paused }),
-                None => json!({ "kept": true }),
-            };
-            Json(said).into_response()
-        }
-        Some(Err(why)) => refused(StatusCode::SERVICE_UNAVAILABLE, &why),
-        None => refused(StatusCode::SERVICE_UNAVAILABLE, UNKEPT),
+
+    /// Said to a boss that runs as one conversation.
+    async fn given(&self, state: &GatewayState) -> Result<Response, Response> {
+        let unkept = || refused(StatusCode::SERVICE_UNAVAILABLE, UNKEPT);
+        let turn = DeskTurn {
+            message: Some(self.id),
+            ..DeskTurn::legacy(DESK_CHANNEL).ok_or_else(unkept)?
+        };
+        let agent = self.service.agent_id.as_str();
+        let sessions = &self.service.sessions;
+        let dm = sessions
+            .get_or_create(DESK_CHANNEL, self.person, agent)
+            .map_err(|e| self.unread(&e))?;
+        let id = self.id.to_string();
+        let context = DeskTurnContext::new(turn, DESK_CHANNEL, None, false, None, id.clone());
+        let (mark, via) = (
+            theirs_mark(Some(self.phone.id()), &id),
+            Via::desk(&context.turn.place),
+        );
+        let noticed = match self.crew.bosses().zip(dm.id.parse::<Uuid>().ok()) {
+            Some((bosses, c)) => bosses.store.noticed(c, &via.dedupe(&mark)).await,
+            None => Ok(None),
+        };
+        let read = match noticed.map_err(|e| self.unread(&e))? {
+            Some(_) => self.read(),
+            None => self.admitted().await?,
+        };
+        let words = Words {
+            id: mark,
+            text: &read,
+            shown: self.text,
+            mark: context.turn.mark(),
+            trust: Some(TrustLevel::Paired),
+            via,
+            files: &[],
+            unseen: None,
+            spoken: false,
+        };
+        given(state, self.service, &dm.id, self.person, &context, words)
+            .await
+            .ok_or_else(unkept)?
+            .map_err(|why| refused(StatusCode::SERVICE_UNAVAILABLE, &why))?;
+        let said = match paused(self.crew, self.phone, &dm.id).await {
+            Some(paused) => json!({ "kept": true, "paused": paused }),
+            None => json!({ "kept": true }),
+        };
+        Ok(Json(said).into_response())
     }
 }
 
@@ -185,8 +236,11 @@ pub(super) async fn stop(
         Ok(allowed) => allowed,
         Err(why) => return why.into_response(),
     };
-    let service = match reached(&state, &agent, &allowed) {
-        Ok((_, service)) => service,
+    let service = crate::desk_crew::for_state(&state)
+        .ok_or(Unreached::Unseen)
+        .and_then(|crew| Reach::new(&state, &crew, &allowed).to(&agent));
+    let service = match service {
+        Ok(service) => service,
         Err(why) => return why.into_response(),
     };
     let stopped = match service.sessions.find(DESK_CHANNEL, &allowed.person) {

@@ -30,6 +30,10 @@ const SKILL_IN_BOSS: &str = "A skill never reads the person's bank in an oversee
 const SKILL_RELAYED: &str = "A skill reads the person's bank only on a turn they started themselves, never one relayed to you.";
 const SKILL_UNNAMED: &str = "Work nobody is watching runs a skill that reads the person's bank only when its `tools` name that skill, with nothing beside it but the bank's own tools and `memory`, and it answers in their Desk DM.";
 
+/// What a turn on the person's words from their phone is told in place of
+/// why it isn't theirs.
+const FROM_PHONE: &str = "What is private to the person isn't read or forgotten from their phone yet: tell them to ask for it in Desk on the computer.";
+
 /// What a job that reads the person's bank is told when it wouldn't answer
 /// in their own Desk conversation.
 pub const JOB_OFF_DESK: &str =
@@ -76,10 +80,10 @@ fn why_not(names: impl Fn(&str) -> bool) -> Option<&'static str> {
         return None;
     }
     let Some(whitelist) = workforce_agent::runner::tool_whitelist() else {
-        return Some(UNNAMED);
+        return Some(said_of(&desk, UNNAMED));
     };
     match whitelist.tools.iter().any(|entry| names(entry)) {
-        false => Some(UNNAMED),
+        false => Some(said_of(&desk, UNNAMED)),
         true => beside_the_bank(&whitelist.tools).then_some(ONLY_BANK),
     }
 }
@@ -100,7 +104,7 @@ pub fn skill_refusal(skill: &str) -> Option<&'static str> {
         return Some(IN_ROOM);
     }
     if desk.relayed {
-        return Some(SKILL_RELAYED);
+        return Some(said_of(&desk, SKILL_RELAYED));
     }
     if watched(&desk) {
         return None;
@@ -136,6 +140,15 @@ pub fn kept_from_skills() -> Scopes {
 /// from automation.
 fn watched(desk: &DeskScope) -> bool {
     desk.attended && !desk.relayed && crate::hub_core::origins::automated_origin().is_none()
+}
+
+/// `why` the turn in `desk` is refused, unless it is on the person's words
+/// from their phone.
+fn said_of(desk: &DeskScope, why: &'static str) -> &'static str {
+    match desk.from_phone() {
+        true => FROM_PHONE,
+        false => why,
+    }
 }
 
 /// Whether `tools` holds anything but the bank's own tools and memory.
@@ -182,11 +195,13 @@ pub fn attended_refusal() -> Option<&'static str> {
     if crate::memory_fence::in_boss_conversation() {
         return Some(IN_BOSS);
     }
-    let there = match workforce_agent::runner::current_desk() {
-        None => in_slack_dm(),
-        Some(desk) => is_private(&desk.target.place) && watched(&desk),
-    };
-    (!there).then_some(UNATTENDED)
+    match workforce_agent::runner::current_desk() {
+        None => (!in_slack_dm()).then_some(UNATTENDED),
+        Some(desk) => {
+            let there = is_private(&desk.target.place) && watched(&desk);
+            (!there).then(|| said_of(&desk, UNATTENDED))
+        }
+    }
 }
 
 /// Why `scope` can't be read in the run in hand: a private connector's
@@ -210,9 +225,9 @@ fn private_refusal() -> Option<&'static str> {
         None => (!in_slack_dm()).then_some(NOT_PRIVATE),
         Some(desk) if !is_private(&desk.target.place) => Some(NOT_PRIVATE),
         Some(desk) if watched(&desk) => None,
-        Some(_) => match workforce_agent::runner::tool_whitelist() {
+        Some(desk) => match workforce_agent::runner::tool_whitelist() {
             Some(w) if !w.tools.is_empty() && w.tools.iter().all(|t| names_memory(t)) => None,
-            _ => Some(PRIVATE_UNNAMED),
+            _ => Some(said_of(&desk, PRIVATE_UNNAMED)),
         },
     }
 }
@@ -271,7 +286,7 @@ impl ToolAccess for PersonalDataAccess {
 mod tests {
     use super::*;
     use workforce_agent::runner::{with_desk, with_tool_whitelist, ToolWhitelist};
-    use workforce_common::channels::desk::{DeskScope, DeskTarget};
+    use workforce_common::channels::desk::{DeskScope, DeskTarget, Relayer};
 
     fn desk_at(place: DeskPlace, attended: bool, relayed: bool) -> Option<DeskScope> {
         Some(DeskScope {
@@ -376,6 +391,25 @@ mod tests {
             with_desk(relayed, naming_bank(async { refusal("bank.balances") })).await,
             None
         );
+    }
+
+    /// A phone's turn is refused what any relayed one is, as something for
+    /// the computer: the person did ask for it.
+    #[tokio::test]
+    async fn a_phone_s_turn_is_told_to_ask_on_the_computer() {
+        let phoned = desk_at(DeskPlace::Dm { thread: None }, true, true).map(|desk| DeskScope {
+            relayed_by: Some(Relayer::Phone),
+            ..desk
+        });
+        let refused = with_desk(phoned, async {
+            [
+                refusal("bank.balances"),
+                skill_refusal("expenses"),
+                seal_refusal(&Scopes::from([PRIVATE.to_string()])),
+                attended_refusal(),
+            ]
+        });
+        assert_eq!(refused.await, [Some(FROM_PHONE); 4]);
     }
 
     #[tokio::test]

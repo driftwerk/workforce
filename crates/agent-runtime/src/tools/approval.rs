@@ -54,6 +54,15 @@ impl Refusal {
             }
         }
     }
+
+    /// [`Self::tool_result`] for a call held for `reason`, which the model is
+    /// told when nobody could be asked, so it can say so.
+    pub fn told(self, reason: &str) -> String {
+        match self {
+            Self::Unattended => format!("{} Why: {reason}", self.tool_result()),
+            _ => self.tool_result().to_string(),
+        }
+    }
 }
 
 /// A prompt raised for one call, waiting for the person's answer.
