@@ -175,6 +175,11 @@ fn begun(
     })
 }
 
+/// Whether `a` and `b` are the same words, in order ([`same`]).
+fn alike(a: &[Heard], b: &[Heard]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same(a, b))
+}
+
 /// A quick reply being written for the words it holds.
 type Draft = (Vec<Heard>, tokio_util::task::AbortOnDropHandle<Written>);
 
@@ -196,7 +201,10 @@ pub(crate) fn watch(
             tick.tick().await;
             let (waiting, now) = (to.waiting(&untaken), Utc::now());
             let ahead = begun(&waiting, &replied, now, &*to.after);
-            if draft.as_ref().is_none_or(|(words, _)| *words != ahead) {
+            if draft
+                .as_ref()
+                .is_none_or(|(words, _)| !alike(words, &ahead))
+            {
                 draft = (!ahead.is_empty()).then(|| {
                     let (to, session_id, words) = (to.clone(), session_id.clone(), ahead.clone());
                     let writing =
@@ -210,7 +218,7 @@ pub(crate) fn watch(
             }
             replied.extend(words.iter().cloned());
             let ready = match draft.take() {
-                Some((drafted, writing)) if drafted == words => writing
+                Some((drafted, writing)) if alike(&drafted, &words) => writing
                     .await
                     .unwrap_or_else(|_| (CHECKING.to_string(), Replied::NoAnswer, false)),
                 _ => written(&to, &session_id, &words).await,
@@ -690,10 +698,10 @@ mod tests {
             external_id: None,
             at: Utc::now(),
         }];
-        let read = Duration::from_millis(2_000);
+        let read = Duration::from_millis(3_000);
         let to = QuickTo {
             held: Arc::new(move || words.clone()),
-            after: Arc::new(|_| Duration::from_millis(1_500)),
+            after: Arc::new(|_| Duration::from_millis(2_500)),
             context: Arc::new(move |_, words| {
                 Box::pin(async move {
                     tokio::time::sleep(read).await;
@@ -723,7 +731,7 @@ mod tests {
         .expect("answered quickly");
         let took = began.elapsed();
         assert!(
-            took >= read && took < read + Duration::from_millis(1_200),
+            took >= read && took < read + Duration::from_millis(2_000),
             "written within the wait, not after it: {took:?}"
         );
         tokio::time::sleep(LOOK * 3).await;
