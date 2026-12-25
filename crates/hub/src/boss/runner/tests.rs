@@ -1913,7 +1913,7 @@ fn only_what_a_channel_tells_main_that_needs_nothing_of_it_rides_along() {
         digest: None,
     };
     let wakes = |event: Event| {
-        crate::boss::notices::wakes(&of(
+        crate::boss::channels::wakes(&of(
             NoticeKind::Channel,
             format!("channel:{}:{}:k", Uuid::nil(), event.as_str()),
         ))
@@ -1933,7 +1933,7 @@ fn only_what_a_channel_tells_main_that_needs_nothing_of_it_rides_along() {
     ] {
         assert!(wakes(event), "{event:?}");
     }
-    assert!(crate::boss::notices::wakes(&of(
+    assert!(crate::boss::channels::wakes(&of(
         NoticeKind::Channel,
         "channel:brief".into()
     )));
@@ -1943,7 +1943,7 @@ fn only_what_a_channel_tells_main_that_needs_nothing_of_it_rides_along() {
         NoticeKind::Preference,
     ] {
         assert!(
-            crate::boss::notices::wakes(&of(kind, "x:1".into())),
+            crate::boss::channels::wakes(&of(kind, "x:1".into())),
             "{kind:?}"
         );
     }

@@ -167,7 +167,7 @@ async fn main_opens_tells_takes_back_and_closes_a_channel_that_tells_it_back() {
         .await;
         assert!(
             noted.notice.text.contains("notes for you")
-                && !crate::boss::notices::wakes(&noted.notice),
+                && !crate::boss::channels::wakes(&noted.notice),
             "news main need not act on now rides along: {noted:?}"
         );
 

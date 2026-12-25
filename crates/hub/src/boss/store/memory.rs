@@ -6,6 +6,7 @@ use chrono::{DateTime, Utc};
 use eyre::{eyre, Result};
 use parking_lot::Mutex;
 use uuid::Uuid;
+use workforce_common::channels::desk::Weight;
 use workforce_common::session::{reassigned_channel, SessionAttachment};
 
 use super::{
@@ -1056,8 +1057,9 @@ impl BossStore for MemoryBossStore {
                         && match n.state {
                             NoticeState::Pending => {
                                 n.recorded_at < before
-                                    && (n.notice.kind != NoticeKind::Channel
-                                        || crate::boss::channels::wakes(&n.notice.dedupe))
+                                    && !(n.notice.kind == NoticeKind::Channel
+                                        && crate::boss::channels::weight(&n.notice.dedupe)
+                                            == Weight::Routine)
                             }
                             NoticeState::Given => n.given_at.is_some_and(|at| at < before),
                             NoticeState::Done => false,
@@ -1124,7 +1126,7 @@ impl BossStore for MemoryBossStore {
             )
         };
         Ok(Tally {
-            pending: notices(NoticeState::Pending, crate::boss::notices::wakes),
+            pending: notices(NoticeState::Pending, crate::boss::channels::wakes),
             given: notices(NoticeState::Given, |_| true),
             open_work: count(
                 rows.items

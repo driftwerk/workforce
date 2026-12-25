@@ -63,18 +63,18 @@ B = `crates/hub/src/boss`.
 
 | Where | Change |
 |---|---|
-| B/channels.rs | A new event, `Notes` (`notes`), for what a channel tells main that it need not act on now. `Event::wakes`: every event but those in `RIDING` (`Opened`, `Told`, `Notes`). `Event::settles`: `Failing`, `Closed`, `Says`, `Blocked` and `Followed` wait to batch. `wakes(dedupe)` reads a notice's event. `tell_main_as` kicks main only for an event that wakes it. `unwoken()` returns the riding events' names. |
+| B/channels.rs | It extends the existing rule (and the one "Desk's helpers" (DW-1231, hub #849) grows, with the same `unwoken` and `wakes`): a channel's routine-weighted lines ride along. A new event, `Notes` (`notes`), is routine, for what a channel tells main that it need not act on now. `Told` becomes routine: the person has read it already. `unwoken()` gives the `LIKE` patterns of every routine event, and `wakes(notice)` is false only for a routine channel line. `Event::settles`: `Failing`, `Closed`, `Says`, `Blocked` and `Followed` wait to batch. |
 | B/channels/tool.rs `tell` | From a channel, `wake: true` tells main as `Says`, which wakes it; otherwise as `Notes`, which rides along. The tool, Watch's prompt and a channel's own prompt say when to wake main. |
 | B/store `tally` | `pending` counts only the notices that wake, so main's banner and the board don't show main starting on what came in while riding notices wait. |
-| B/notices.rs | `wakes(notice)`: false only for a channel notice whose event rides along. `settles` also takes the channel events that settle. |
+| B/notices.rs | `settles` also takes the channel events that settle. |
 | B/runner.rs `due` | A round is owed only for the notices that wake. If none wakes, nothing is owed, except when a full page of riding notices could hide a waking one behind it: then a round drains them. Settling is judged on the waking notices alone. |
-| B/store/postgres.rs `waiting` | Leaves out pending `channel` notices whose event, `split_part(dedupe, ':', 3)`, is one of `unwoken()`. The memory store does the same through `channels::wakes`. |
+| B/store/postgres.rs `waiting` | Leaves out pending `channel` notices whose dedupe is `LIKE ANY(unwoken())`, as #849 does. The memory store already leaves out routine channel lines. |
 | B/digest.rs `escalation` | `Followed` is checked before `Closed`, so finished work the person follows is told as such. |
 | B/runner.rs `timed`, `follow_up` | Log `kinds`, for example `channel.needs=2,person=1`: kinds and event names only, never text. A follow-up logs "a boss turn was followed up". |
 
 ### What stays, and why that is safe
 
-- `weight` is unchanged, so the DM shows rows exactly as before.
+- Only `Told` changes weight, to routine, so main's DM shows "told the person" lines as routine rows. The person read those words in the channel already.
 - A riding notice is still recorded, shown in main's DM, and given to main's next round, whether that round is a turn or a follow-up. So main knows every line it knew before, just later.
 - Nothing is dropped:
   - The person's words never wait.

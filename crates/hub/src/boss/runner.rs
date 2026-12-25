@@ -499,7 +499,8 @@ impl Runner {
     }
 
     /// When a fresh round of `c` is owed on `pending`, oldest first: never
-    /// while all of it only rides along ([`super::notices::wakes`]), but at
+    /// for its children's routine words alone ([`super::channels::wakes`]),
+    /// which wait for the next, but at
     /// once when that fills a round, as what wakes it may wait behind; at once,
     /// unless every one that wakes it only settles and a round would not be
     /// full, when the oldest of those has waited [`Hands::settle`], as the
@@ -509,7 +510,7 @@ impl Runner {
     async fn due(&self, c: &Conversation, pending: &[Notice]) -> Result<Owed> {
         let waking: Vec<&Notice> = pending
             .iter()
-            .filter(|n| super::notices::wakes(&n.notice))
+            .filter(|n| super::channels::wakes(&n.notice))
             .collect();
         let Some(oldest) = waking.first() else {
             return Ok(match pending.len() < ROUND_NOTICES {

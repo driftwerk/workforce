@@ -1299,8 +1299,7 @@ impl BossStore for PostgresBossStore {
                  FROM inbox i WHERE i.conversation = c.id \
                  AND CASE i.state WHEN 'pending' THEN i.recorded_at WHEN 'given' THEN i.given_at END \
                      < now() - make_interval(secs => $1::double precision) \
-                 AND NOT (i.state = 'pending' AND i.kind = 'channel' \
-                     AND split_part(i.dedupe, ':', 3) = ANY($2))) \
+                 AND NOT (i.state = 'pending' AND i.kind = 'channel' AND i.dedupe LIKE ANY($2))) \
              ORDER BY c.created_at, c.id",
             &[&age.as_secs_f64(), &crate::boss::channels::unwoken()],
             conversation_of,
@@ -1356,7 +1355,7 @@ impl BossStore for PostgresBossStore {
             .query_one(
                 "SELECT \
                  (SELECT count(*) FROM inbox WHERE conversation = $1 AND state = 'pending' \
-                     AND NOT (kind = 'channel' AND split_part(dedupe, ':', 3) = ANY($2))), \
+                     AND NOT (kind = 'channel' AND dedupe LIKE ANY($2))), \
                  (SELECT count(*) FROM inbox WHERE conversation = $1 AND state = 'given'), \
                  (SELECT count(*) FROM work_items WHERE conversation = $1 \
                      AND state NOT IN ('done', 'dropped')), \

@@ -87,13 +87,6 @@ pub(crate) fn settles(notice: &NewNotice) -> bool {
     }
 }
 
-/// Whether `notice` owes its conversation a round: all but what a channel
-/// tells main that needs nothing of it ([`Event::wakes`]), which rides
-/// along with the next round that is owed.
-pub(crate) fn wakes(notice: &NewNotice) -> bool {
-    notice.kind != NoticeKind::Channel || channels::wakes(&notice.dedupe)
-}
-
 /// Said in place of what a session or the person said, to a boss that sees
 /// its sessions' status alone.
 const UNSHOWN: &str = "Its words aren't shown: this Desk shows you its sessions' status alone.";
