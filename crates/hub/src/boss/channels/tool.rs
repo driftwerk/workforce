@@ -27,7 +27,7 @@ use crate::desk_crew::CrewHub;
 
 pub const NAME: &str = "crew.channel";
 
-const DESCRIPTION: &str = "Your channels: conversations of your own beside your main one with the person, each a channel for one piece of work or a thread of your DM, every one running at the same time as you. From main: list them (all: the archived too), open one for a piece of work at the top of your work list (item), hand an item to a channel (item, channel) or take it back into main (item), tell a channel something it should act on (channel, text), read what was said there lately (channel, since), close one whose work is closed (channel), make a thread the channel for a piece of work (channel, item), or move the person's words in main that are about one channel's work there with your answer to them (message: their message's id, channel), as their settings say: offered on a card, moved, or kept in main. From a channel: tell main what spans other work (text), or read main (since); a thread reads main but tells it nothing. A channel is named by the channel id the Channels block gives, an item by its handle or id.";
+const DESCRIPTION: &str = "Your channels: conversations of your own beside your main one with the person, each a channel for one piece of work or a thread of your DM, every one running at the same time as you. From main: list them (all: the archived too), open one for a piece of work at the top of your work list (item), hand an item to a channel (item, channel) or take it back into main (item), tell a channel something it should act on (channel, text), read what was said there lately (channel, since), close one whose work is closed (channel), make a thread the channel for a piece of work (channel, item), or move the person's words in main that are about one channel's work there with your answer to them (message: their message's id, channel), as their settings say: offered on a card, moved, or kept in main. From a channel: tell main what spans other work (text; wake: true only when main must act on it now, else it reaches main with its next turn), or read main (since); a thread reads main but tells it nothing. A channel is named by the channel id the Channels block gives, an item by its handle or id.";
 
 text_enum!(Act {
     List => "list",
@@ -257,7 +257,11 @@ async fn tell_main_of(r: &Reached<'_>, input: &Value) -> Result<String, String> 
     }
     let text = words(input)?;
     let key = format!("{}:{}", r.c.latest_turn(), said_once(&r.c, text));
-    tell_main(r.bosses, &r.c, Event::Says, &key, text)
+    let event = match input.get("wake").and_then(Value::as_bool) {
+        Some(true) => Event::Says,
+        _ => Event::Notes,
+    };
+    tell_main(r.bosses, &r.c, event, &key, text)
         .await
         .map_err(unkept)?;
     Ok("Told main.".into())
@@ -502,6 +506,7 @@ impl Tool for ChannelTool {
                 "channel": { "type": "string", "description": "hand, tell, read, close, promote, move: the channel, by its channel id" },
                 "message": { "type": "string", "description": "move: the id of the person's message in your DM" },
                 "text": { "type": "string", "description": "tell: what to tell" },
+                "wake": { "type": "boolean", "description": "tell, from a channel: true when main must act on it now; otherwise it reaches main with its next turn" },
                 "since": { "type": "string", "description": "read: only what was said after this time (RFC 3339)" },
                 "all": { "type": "boolean", "description": "list: the archived channels too" }
             },

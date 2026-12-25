@@ -1068,6 +1068,14 @@ impl Runner {
             return Ok(());
         }
         self.shown(&c, &batch, &give).await?;
+        tracing::info!(
+            target: super::TIMING,
+            conversation = %c.id,
+            main = c.child.is_none(),
+            notices = batch.len(),
+            kinds = %kinds(&batch),
+            "a boss turn was followed up"
+        );
         turn.followed_up(&given_as(&give), &batch);
         let text = round(held.then_some(HELD), &batch, self.hands.timezone());
         match self.hands.follow_up(&c, text, given_as(&give)).await {

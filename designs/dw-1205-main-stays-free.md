@@ -13,11 +13,10 @@ Follows "Desk answers at once" (designs/dw-1205-desk-answers-at-once.md). Sits b
 **Why.**
 1. **Every notice in main's inbox starts a turn of main's,** whatever it is, except "a channel opened". That includes notices that need nothing of main:
    - "the channel told the person …": the person has already read it;
-   - "the channel closed its work": the board shows it;
-   - "a session the person follows finished": this one does need main, but it was told as plain "closed".
+   - most `crew.channel tell` lines: in the window, nearly every main turn began within a second of a channel's `crew.channel tell`. A channel had one way to tell main anything, and that way always woke it, whether the news was "act on this now" or "for your information".
 
-   Blockers, failures, `crew.channel tell` lines and turns of followed sessions are real reasons to wake main. But each one arrived alone, and each started its own turn.
-2. **The ~95K opening is mostly the turn's own input.** It is not tool schemas: Claude Code 2.1.358 defers all 644 MCP tools behind ToolSearch even with the hub's flags, and only their names cost anything, about 7K tokens. The system prompt file is 54–65K characters, about 15K tokens. The rest is the fresh transcript's opening input:
+   "A session the person follows finished" does need main, but it was told as plain "closed". Blockers, failures, closed work (main may be waiting on it) and turns of followed sessions are real reasons to wake main. But each one arrived alone, and each started its own turn.
+2. **The ~95K opening is mostly the turn's own input.** It is not tool schemas. Claude Code 2.1.358, run with the hub's flags in a plain shell (not the hub's environment), defers MCP tools behind ToolSearch, and only their names cost anything: about 7K tokens for 644 tools. The system prompt file is 54–65K characters, about 15K tokens. The rest is the fresh transcript's opening input:
    - the catch-up, up to 24K characters;
    - the whole work list, up to 32K characters;
    - the open watches and the promises, both uncapped;
@@ -25,21 +24,21 @@ Follows "Desk answers at once" (designs/dw-1205-desk-answers-at-once.md). Sits b
    - the board, 6K characters;
    - the round itself, up to 48K characters.
 
-   All of it is dense with ids and handles, which cost far more tokens per character than prose.
-3. **Setup was slowest just when main's background compaction ran.** Main's 11.1 s setup and a channel's 9.0 s setup both began at 14:06:59, one second after main's compaction started. That compaction's memory flush and summary took 16 s.
+   These caps add up to well under the ~70K tokens left over, and the log does not size the parts, so a large share is still unexplained. The per-turn context the turn loop adds (daily notes, recall, lessons, the Desk work digest) is the next suspect. PR 2 logs each part's size before anything is cut.
+3. **Setup was slowest around main's background compaction, but not always.** Main's 11.1 s setup and a channel's 9.0 s setup both began at 14:06:59, one second after main's compaction started; that compaction's memory flush and summary took 16 s. A 7.97 s setup at 14:07:37 began after it ended, so compaction explains only part of it.
 4. **The quick reply only starts to be written once its wait is over.** `quick_reply::watch` waits 3 s, then builds its context and calls the light model. `waited_ms` is logged after delivery, so the light model's 3.5–5.7 s comes on top of the 3 s.
 
 **After this change.**
 - Main wakes only for:
   - the person's words, and questions to them;
   - blockers and failures;
-  - what a channel asks of main;
-  - work the person asked to hear about;
+  - what a channel asks main to act on (`crew.channel tell` with `wake: true`);
+  - closed work, and work the person asked to hear about;
   - its own asks, due times and watches.
 - What needs nothing of main waits in its inbox and comes with its next round, so main still knows it, and nothing is dropped. The person's words always start a round at once.
 - Real escalations that come in bursts wait main's settling time, so a burst is one round.
-- Every turn's log line says which kinds of notice it ran on.
-- Main's fresh opening is cut to well under 30K tokens (PR 2), the quick reply is ready by its 3 s (PR 3), and setup is timed step by step (PR 3).
+- Every turn's log line, and each follow-up's, says which kinds of notice it ran on.
+- The quick reply is written within its wait (PR 3), and each part of a boss turn's opening is sized in the log (PR 2) so the opening can be cut where it is large.
 
 ## Brief
 
@@ -64,12 +63,14 @@ B = `crates/hub/src/boss`.
 
 | Where | Change |
 |---|---|
-| B/channels.rs | `Event::wakes`: every event but those in `RIDING` (`Opened`, `Told`, `Closed`). `Event::settles`: `Failing`, `Says`, `Blocked` and `Followed` wait to batch. `wakes(dedupe)` reads a notice's event. `tell_main_as` kicks main only for an event that wakes it. `unwoken()` returns the riding events' names. |
+| B/channels.rs | A new event, `Notes` (`notes`), for what a channel tells main that it need not act on now. `Event::wakes`: every event but those in `RIDING` (`Opened`, `Told`, `Notes`). `Event::settles`: `Failing`, `Closed`, `Says`, `Blocked` and `Followed` wait to batch. `wakes(dedupe)` reads a notice's event. `tell_main_as` kicks main only for an event that wakes it. `unwoken()` returns the riding events' names. |
+| B/channels/tool.rs `tell` | From a channel, `wake: true` tells main as `Says`, which wakes it; otherwise as `Notes`, which rides along. The tool, Watch's prompt and a channel's own prompt say when to wake main. |
+| B/store `tally` | `pending` counts only the notices that wake, so main's banner and the board don't show main starting on what came in while riding notices wait. |
 | B/notices.rs | `wakes(notice)`: false only for a channel notice whose event rides along. `settles` also takes the channel events that settle. |
 | B/runner.rs `due` | A round is owed only for the notices that wake. If none wakes, nothing is owed, except when a full page of riding notices could hide a waking one behind it: then a round drains them. Settling is judged on the waking notices alone. |
 | B/store/postgres.rs `waiting` | Leaves out pending `channel` notices whose event, `split_part(dedupe, ':', 3)`, is one of `unwoken()`. The memory store does the same through `channels::wakes`. |
-| B/digest.rs `escalation` | `Followed` is checked before `Closed`, so finished work the person follows wakes main. Finished work that no one follows is told as `Closed`, which rides along. |
-| B/runner.rs `timed` | Logs `kinds`, for example `channel.needs=2,person=1`: kinds and event names only, never text. |
+| B/digest.rs `escalation` | `Followed` is checked before `Closed`, so finished work the person follows is told as such. |
+| B/runner.rs `timed`, `follow_up` | Log `kinds`, for example `channel.needs=2,person=1`: kinds and event names only, never text. A follow-up logs "a boss turn was followed up". |
 
 ### What stays, and why that is safe
 
@@ -87,17 +88,20 @@ B = `crates/hub/src/boss`.
 ### Tests
 
 - runner, on both stores:
-  - `what_needs_nothing_of_main_rides_along_with_its_next_round`: told, closed and opened lines start no round and no sweep wakes them. The person's words then start one round that carries all of them.
+  - `what_needs_nothing_of_main_rides_along_with_its_next_round`: told, noted and opened lines start no round and no sweep wakes them. The person's words then start one round that carries all of them.
   - `what_a_channel_needs_of_main_wakes_it_and_a_burst_settles`: a blocked session waits out the settling time, and a question for the person starts a round at once, carrying the rest.
 - runner, pure:
   - `wakes` over every event;
   - `settles` over every event;
   - `kinds` counts notices by kind, and a channel's by its event.
-- channels: `a_channel_wakes_main_only_for_what_needs_it`. A told line and a closed line don't kick main, a question does, and all of them wait in main.
-- store: `waiting` leaves out told, closed and opened lines, and still wakes main for a question.
+- channels: `a_channel_wakes_main_only_for_what_needs_it`. A told line and a noted line don't kick main, a question does, and all of them wait in main.
+- crew tool: a channel's `tell` with `wake: true` is told as `tell_main`, and without it as `notes`, which doesn't wake main.
+- store: `waiting` leaves out told, noted and opened lines, and still wakes main for a question. `tally` counts a noted line out of `pending`.
 - digest: finished work the person follows escalates as `Followed`.
 
-## PR 2: main's opening under 30K tokens
+## PR 2: each part of a boss turn's opening is sized (shipped), then cut
+
+Shipped: every boss conversation's CLI turn logs "a boss turn's opening" under `boss::timing`, with the characters of its system prompt, what a fresh transcript is owed whole, its catch-up, and each block of its task. The cuts below follow once that log says where the bulk is.
 
 Each part of the fresh opening is measured and cut. None of it is removed outright: what goes stays one call away.
 
@@ -116,9 +120,9 @@ Every turn logs each part's size in characters, and never its text, under `boss:
 - Each cap holds, and says where the rest is read.
 - On the Claude Code path, a fresh transcript's first input keeps the person's earlier ask verbatim and keeps the work list's handles.
 
-## PR 3: the quick reply is ready by its 3 s, and setup is timed
+## PR 3: the quick reply is written within its wait, and setup is timed
 
-- **The quick reply.** `quick_reply::watch` starts writing the reply when the words are first seen waiting, not once they have waited. It delivers the reply when `after` passes, and drops it when the turn answered first. The light model's time runs inside the wait, so the reply lands at about 3 s.
+- **The quick reply (shipped).** `quick_reply::watch` begins writing the reply `WRITE_AHEAD` before the words are owed one, which in main is as soon as they are seen. It sends the reply when they are owed, checked against the turn first, and drops the draft when the turn takes the words in. The light model's time runs inside the wait, so the reply lands at the later of 3 s and the light model's time (3.5–5.7 s on .302), not after both.
 - **Setup.** `process_message_with_progress` logs how long each of its steps takes under `boss::timing`: loading the session, building the prompt, waiting for the session's claim, and seating the turn. Those timings show whether main's own compaction holds up the session's load. If it does, the compaction's memory flush runs off the session's claim.
 
 **Tests:**

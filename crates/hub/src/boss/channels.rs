@@ -469,12 +469,14 @@ text_enum!(Event {
     Wrote => "wrote",
     Blocked => "blocked",
     Followed => "followed",
+    Notes => "notes",
 });
 
 /// What a child tells main of itself: that it opened for a piece of work,
 /// asked the person something only they can decide, told them of a problem
 /// or of work finished, closed its work, keeps failing, says something with
-/// `crew.channel tell`, gave its work back with channels off, was written
+/// `crew.channel tell` that main must act on, or notes for it that it need
+/// not act on now, gave its work back with channels off, was written
 /// to by the person meanwhile, or heard a session's turn that is blocked or
 /// that the person follows. Only what main must act on wakes it;
 /// the rest waits for its next round, beside the situation board
@@ -492,6 +494,7 @@ impl Event {
             Self::Closed => "closed its work",
             Self::Failing => "keeps failing",
             Self::Says => "tells you",
+            Self::Notes => "notes for you",
             Self::Off => "paused with channels off",
             Self::Wrote => {
                 "was written to by the person while channels are off; answer them here in main"
@@ -500,7 +503,7 @@ impl Event {
             Self::Followed => "has news the person asked to hear",
         };
         let shown = match self {
-            Self::Says | Self::Wrote => work::clip(text, SAYS_SHOWN),
+            Self::Says | Self::Notes | Self::Wrote => work::clip(text, SAYS_SHOWN),
             _ => work::clip(text.lines().next().unwrap_or_default(), LINE_SHOWN),
         };
         let quoted = quoted_own(&shown, name);
@@ -509,7 +512,7 @@ impl Event {
 
     fn weight(self) -> Weight {
         match self {
-            Self::Opened => Weight::Routine,
+            Self::Opened | Self::Notes => Weight::Routine,
             Self::Needs
             | Self::Told
             | Self::Closed
@@ -533,15 +536,15 @@ impl Event {
     pub(crate) fn settles(self) -> bool {
         matches!(
             self,
-            Self::Failing | Self::Says | Self::Blocked | Self::Followed
+            Self::Failing | Self::Closed | Self::Says | Self::Blocked | Self::Followed
         )
     }
 }
 
 /// What a channel tells main that needs nothing of main, and rides along
 /// with its next round: an opening, what the person was told already, and
-/// work closed, which the board shows.
-const RIDING: [Event; 3] = [Event::Opened, Event::Told, Event::Closed];
+/// notes main need not act on now.
+const RIDING: [Event; 3] = [Event::Opened, Event::Told, Event::Notes];
 
 /// The events, as a `channel` notice's dedupe names them, that no sweep
 /// wakes main for ([`Event::wakes`]).
@@ -922,7 +925,7 @@ fn told(title: Option<&str>) -> String {
         Some(title) => format!("the channel for “{title}”, a conversation of its own beside your main one with the person. Post here about this work"),
         None => "a thread of your DM with the person, a conversation of its own beside your main one. Answer here about what the thread is on".into(),
     };
-    format!("You are {place}; your main conversation and the person's other channels go on at the same time. What spans other work belongs to main: tell it with crew.channel tell.")
+    format!("You are {place}; your main conversation and the person's other channels go on at the same time. What spans other work belongs to main: tell it with crew.channel tell, waking it (wake: true) only when it must act on it now.")
 }
 
 mod moving;

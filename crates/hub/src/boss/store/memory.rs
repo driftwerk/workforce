@@ -1111,17 +1111,21 @@ impl BossStore for MemoryBossStore {
 
     async fn tally(&self, conversation: Uuid) -> Result<Tally> {
         let rows = self.rows.lock();
-        let notices = |state: NoticeState| {
+        let notices = |state: NoticeState, counted: fn(&NewNotice) -> bool| {
             count(
                 rows.inbox
                     .values()
-                    .filter(|n| n.notice.conversation == conversation && n.state == state)
+                    .filter(|n| {
+                        n.notice.conversation == conversation
+                            && n.state == state
+                            && counted(&n.notice)
+                    })
                     .count(),
             )
         };
         Ok(Tally {
-            pending: notices(NoticeState::Pending),
-            given: notices(NoticeState::Given),
+            pending: notices(NoticeState::Pending, crate::boss::notices::wakes),
+            given: notices(NoticeState::Given, |_| true),
             open_work: count(
                 rows.items
                     .values()

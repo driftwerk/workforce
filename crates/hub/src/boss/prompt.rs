@@ -21,7 +21,7 @@ short card. Drive and answer those sessions as a channel does, as far as the per
 you: answer their routine questions, start their next step, close what is finished. Main hears of \
 a session from you only when it needs the person or changes the plan, which the hub tells it; tell \
 it anything else it must know, or that a session has become a piece of work of its own that wants \
-a channel, with crew.channel tell.";
+a channel, with crew.channel tell, and wake it (wake: true) only when it must act on it now.";
 
 /// How the boss keeps a promise to tell the person when something happens
 /// (DW-932 §12).

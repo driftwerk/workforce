@@ -1456,7 +1456,7 @@ pub(super) async fn what_needs_nothing_of_main_rides_along_with_its_next_round(
     let c = conversation(store.as_ref()).await;
     for (event, text) in [
         (Event::Told, "Billing told the person its PR is up."),
-        (Event::Closed, "Billing closed its work."),
+        (Event::Notes, "Billing notes the deploy window moved."),
         (Event::Opened, "Opened Billing."),
     ] {
         told_main(store.as_ref(), &c, event, text).await;
@@ -1481,7 +1481,7 @@ pub(super) async fn what_needs_nothing_of_main_rides_along_with_its_next_round(
     for said in [
         "Anything new?",
         "its PR is up.",
-        "Billing closed its work.",
+        "the deploy window moved.",
         "Opened Billing.",
     ] {
         assert!(inputs[0].contains(said), "{said}: {inputs:?}");
@@ -1870,10 +1870,22 @@ fn only_turn_ends_stops_and_a_channel_s_bursts_settle() {
     assert!(!settles(NoticeKind::Failed, "failed:s:1"));
     assert!(!settles(NoticeKind::Failed, "stoppedx:s:1"));
     let channel = |event: Event| format!("channel:{}:{}:k", Uuid::nil(), event.as_str());
-    for event in [Event::Failing, Event::Says, Event::Blocked, Event::Followed] {
+    for event in [
+        Event::Failing,
+        Event::Closed,
+        Event::Says,
+        Event::Blocked,
+        Event::Followed,
+    ] {
         assert!(settles(NoticeKind::Channel, &channel(event)), "{event:?}");
     }
-    for event in [Event::Needs, Event::Wrote, Event::Off, Event::Told] {
+    for event in [
+        Event::Needs,
+        Event::Wrote,
+        Event::Off,
+        Event::Told,
+        Event::Notes,
+    ] {
         assert!(!settles(NoticeKind::Channel, &channel(event)), "{event:?}");
     }
     for kind in [
@@ -1906,11 +1918,12 @@ fn only_what_a_channel_tells_main_that_needs_nothing_of_it_rides_along() {
             format!("channel:{}:{}:k", Uuid::nil(), event.as_str()),
         ))
     };
-    for event in [Event::Opened, Event::Told, Event::Closed] {
+    for event in [Event::Opened, Event::Told, Event::Notes] {
         assert!(!wakes(event), "{event:?}");
     }
     for event in [
         Event::Needs,
+        Event::Closed,
         Event::Failing,
         Event::Says,
         Event::Off,

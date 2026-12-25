@@ -598,7 +598,7 @@ async fn a_channel_wakes_main_only_for_what_needs_it() {
     let woken =
         |kicks: &mut _| futures::FutureExt::now_or_never(futures::StreamExt::next(kicks)).is_some();
 
-    for (n, event) in [Event::Told, Event::Closed].into_iter().enumerate() {
+    for (n, event) in [Event::Told, Event::Notes].into_iter().enumerate() {
         tell_main(
             &bosses,
             &channel,
