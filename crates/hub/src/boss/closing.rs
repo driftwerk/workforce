@@ -231,17 +231,15 @@ impl BossTurn {
 
     /// What `conversation` is owed now that the turn ran out of rounds, for
     /// its next turn to go on with what this one left; none once
-    /// [`OUT_OF_ROUNDS_MOST`] in a row did. One, whether the turn or the one
-    /// that answers for it ran out.
+    /// [`OUT_OF_ROUNDS_MOST`] in a row did.
     pub(crate) fn goes_on(&self, conversation: Uuid) -> Option<NewNotice> {
         let time = self.out_of_rounds.load(Ordering::Relaxed) + 1;
-        let first = self.answers_for.as_ref().map_or(&self.id, |(id, _)| id);
         (time <= OUT_OF_ROUNDS_MOST).then(|| NewNotice {
             conversation,
             kind: NoticeKind::CarryOn,
             source: "hub".into(),
             about: None,
-            dedupe: format!("{OUT_OF_ROUNDS}{time}:{first}"),
+            dedupe: format!("{OUT_OF_ROUNDS}{time}:{}", self.id),
             text: GO_ON.into(),
             at: Utc::now(),
             digest: None,
@@ -702,6 +700,21 @@ pub(crate) mod tests {
         assert!(went(from_ref(&third)).is_none());
         let afresh = went(&[third, new]).unwrap();
         assert_eq!(out_of_rounds(&afresh.notice), Some(1));
+    }
+
+    #[test]
+    fn a_turn_answering_for_another_leaves_its_own_notice_to_go_on() {
+        let new = notice(NoticeKind::WatchEnd);
+        let unanswered = BossTurn::new("t:1".into(), from_ref(&new));
+        let answering = BossTurn::answering_for("t:2".into(), &unanswered, Vec::new());
+        let left = unanswered.goes_on(Uuid::nil()).unwrap();
+        let goes_on = Notice {
+            notice: left.clone(),
+            ..notice(NoticeKind::CarryOn)
+        };
+        answering.followed_up("boss:t:2:1", &[goes_on, new]);
+        let own = answering.goes_on(Uuid::nil()).unwrap();
+        assert_ne!(own.dedupe, left.dedupe);
     }
 
     /// The person's words, in the place their notice's key `dedupe` names.
