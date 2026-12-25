@@ -628,9 +628,20 @@ mod tests {
             .port()
     }
 
-    /// An echo server on `addr` that upper-cases what it reads.
+    /// Two free ports, never the same one twice.
+    fn free_ports() -> (u16, u16) {
+        let held = [(); 2].map(|()| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
+        let [one, two] = held.each_ref().map(|l| l.local_addr().unwrap().port());
+        (one, two)
+    }
+
+    /// [`echoes`] on `addr`.
     async fn backend(addr: String) {
-        let listener = TcpListener::bind(&addr).await.unwrap();
+        echoes(TcpListener::bind(&addr).await.unwrap()).await
+    }
+
+    /// An echo server on `listener` that upper-cases what it reads.
+    async fn echoes(listener: TcpListener) {
         loop {
             let (mut stream, _) = listener.accept().await.unwrap();
             tokio::spawn(async move {
@@ -669,7 +680,7 @@ mod tests {
     #[tokio::test]
     async fn nothing_starts_until_a_connection_and_then_once_for_all_of_them() {
         let dir = tempfile::tempdir().unwrap();
-        let (front, back) = (free_port(), free_port());
+        let (front, back) = free_ports();
         // The start brings the backend up only when it runs, as the toolbox's
         // does, so a splice that skipped the start would find nothing there.
         let marker = dir.path().join("may-serve");
@@ -708,7 +719,11 @@ mod tests {
     #[tokio::test]
     async fn a_failed_start_closes_its_connection_and_is_tried_again_later() {
         let dir = tempfile::tempdir().unwrap();
-        let (front, back) = (free_port(), free_port());
+        // Its backend keeps the port it was given, and connections come in
+        // by a socket of its own: nothing else can take either.
+        let served = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let back = served.local_addr().unwrap().port();
+        let front = dir.path().join("db.sock");
         let fail_once = dir.path().join("failed");
         let start = start_script(
             dir.path(),
@@ -717,27 +732,27 @@ mod tests {
                 f = fail_once.display()
             ),
         );
-        tokio::spawn(backend(format!("127.0.0.1:{back}")));
-        let activation: Activation = format!("db=tcp:127.0.0.1:{front}=tcp:127.0.0.1:{back}")
+        tokio::spawn(echoes(served));
+        let activation: Activation = format!("db=unix:{}=tcp:127.0.0.1:{back}", front.display())
             .parse()
             .unwrap();
         let ready = dir.path().join("ready");
         tokio::spawn(activate(start, Some(ready.clone()), vec![activation]));
         wait_for(&ready).await;
 
-        let mut first = TcpStream::connect(("127.0.0.1", front)).await.unwrap();
+        let mut first = UnixStream::connect(&front).await.unwrap();
         let mut buf = [0u8; 1];
         assert_eq!(
             first.read(&mut buf).await.unwrap_or(0),
             0,
             "a failed start closes the connection"
         );
-        let mut soon = TcpStream::connect(("127.0.0.1", front)).await.unwrap();
+        let mut soon = UnixStream::connect(&front).await.unwrap();
         assert_eq!(soon.read(&mut buf).await.unwrap_or(0), 0);
         assert_eq!(starts(dir.path()), ["db"], "not retried within the pause");
 
         tokio::time::sleep(RETRY_AFTER).await;
-        let later = TcpStream::connect(("127.0.0.1", front)).await.unwrap();
+        let later = UnixStream::connect(&front).await.unwrap();
         assert_eq!(round_trip(later, b"ok").await, b"OK");
         assert_eq!(starts(dir.path()), ["db", "db"]);
     }
@@ -745,7 +760,7 @@ mod tests {
     #[tokio::test]
     async fn a_started_service_that_died_is_started_again_for_the_connection_that_found_it() {
         let dir = tempfile::tempdir().unwrap();
-        let (front, back) = (free_port(), free_port());
+        let (front, back) = free_ports();
         let start = start_script(dir.path(), "true");
         let activation: Activation = format!("db=tcp:127.0.0.1:{front}=tcp:127.0.0.1:{back}")
             .parse()

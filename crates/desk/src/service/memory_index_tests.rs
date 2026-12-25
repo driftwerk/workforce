@@ -225,15 +225,12 @@ async fn forgetting_and_sweeping_take_out_what_the_index_held() {
             6,
             "the other session's stays"
         );
-        assert_eq!(
-            q::<i64>(
-                &store,
-                "SELECT COUNT(*) FROM memory_purges WHERE done_at IS NULL",
-                &[]
-            )
-            .await,
-            0
-        );
+        // Marked done just after the index let go.
+        until(&d, "the purge done", async || {
+            let undone = "SELECT COUNT(*) FROM memory_purges WHERE done_at IS NULL";
+            q::<i64>(&store, undone, &[]).await == 0
+        })
+        .await;
 
         // Past its keeping: swept from Postgres and then from the index.
         let old = closed(&store, web.id).await[0];
