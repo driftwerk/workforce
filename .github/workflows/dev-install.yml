@@ -1,27 +1,23 @@
 name: Dev install
 
-# Builds the hub (`workforce`) for Apple Silicon Macs from main, so a
-# developer's Mac can download it (~/bin/desk-fetch.sh) instead of compiling
-# it. A commit that was replaced while it waited isn't built. The binary is
+# Builds the hub (`workforce`) for Apple Silicon Macs from the commit it is
+# started on, so a developer's Mac can download it (~/bin/desk-fetch.sh)
+# instead of compiling it. It runs only when started by hand (Actions > Dev
+# install > Run workflow, or `gh workflow run dev-install.yml`): a build holds
+# one of the few Macs the Driftwerk repos share for one to two hours, and Desk
+# installs come from nightlies, built from "Desk binaries". The binary is
 # unsigned: whoever downloads it signs it. It is a workflow artifact, kept for
 # 14 days, named with the full commit sha:
 #   workforce-aarch64-apple-darwin-<sha>   holding workforce-<sha8>, its
 #   .sha256 and COMMIT (the sha it was built from).
-# Nothing here deploys, publishes or uses a secret. A pull request that
-# changes only this file runs it too, to prove an edit builds; it can't write
-# anything but its own artifact.
+# Nothing here deploys, publishes or uses a secret.
 
 on:
-  push:
-    branches: [main]
-  pull_request:
-    paths: [.github/workflows/dev-install.yml]
   workflow_dispatch:
 
-# GitHub gives us few Macs at once. On main one build runs and always finishes,
-# and only the newest commit waits for it. One started by hand has its own turn.
+# Two builds of one commit never run at once, and none is cut short.
 concurrency:
-  group: dev-install-${{ github.event_name == 'push' && 'main' || github.event.pull_request.head.sha || github.sha }}
+  group: dev-install-${{ github.sha }}
   cancel-in-progress: false
 
 permissions: {}
@@ -34,7 +30,6 @@ env:
 jobs:
   build:
     name: Build the hub for macOS (arm64)
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: macos-15
     # Longer than a build takes (about 90 minutes, and growing), so that only a
     # stuck one is stopped: one stopped here leaves neither a binary nor a cache.
@@ -42,7 +37,7 @@ jobs:
     permissions:
       contents: read
     env:
-      SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      SHA: ${{ github.sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

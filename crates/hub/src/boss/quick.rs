@@ -19,8 +19,8 @@ use crate::hub_core::live_turns::Heard;
 use crate::quick_reply::{said, waiting, Context, QUICK_AFTER};
 use crate::serve::AgentService;
 
-/// The hub feature saying a boss's quick replies are worth speaking: its
-/// turn's own answer follows them, adding only what its work changes.
+/// The hub feature saying a boss's quick replies are worth speaking: each
+/// acknowledges what the person said, and its turn's own answer follows.
 pub(crate) const FEATURE: &str = "desk_quick_voice";
 
 /// How long the person's words wait in main before a quick reply, and

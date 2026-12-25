@@ -161,3 +161,36 @@ async fn a_turn_knows_its_cap_and_leaves_a_sessions_turn_to_the_next() {
     })
     .await;
 }
+
+/// A boss's round in its conversation with the person is offered every tool
+/// its agent has, each whole or as a catalogue line it loads, but for the
+/// opt-in refactor tool its config leaves off: what its quick replies are
+/// written without (DW-1230).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_boss_round_is_offered_every_tool_its_agent_has() {
+    on_postgres(|pool, kept| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::start(dir.path(), pool, &kept, &conversing("")).await;
+        let c = hub.conversation().await;
+        let told = "Ticket 3 finished: PR #620 is open.";
+        hub.tell(&c, NoticeKind::TurnEnd, told).await;
+
+        let round = eventually("a round", async || {
+            hub.sent().await.into_iter().find(|b| b.contains(told))
+        })
+        .await;
+        let tools = hub.overseer.tools.names();
+        assert!(tools.iter().any(|t| t.starts_with("crew.")), "{tools:?}");
+        let refactor_off = hub.overseer.refactor().is_none();
+        let missing: Vec<&String> = tools
+            .iter()
+            .filter(|t| !(refactor_off && t.as_str() == crate::code::refactor::TOOL_NAME))
+            .filter(|t| {
+                !round.contains(&workforce_agent::runner::to_llm_name(t))
+                    && !round.contains(t.as_str())
+            })
+            .collect();
+        assert!(missing.is_empty(), "{missing:?}");
+    })
+    .await;
+}
