@@ -1722,10 +1722,14 @@ impl Desk {
         let kept = self.0.store.line_message(named.id).await?;
         let kept = kept.ok_or(Refusal::TookBack)?;
         match kept.delivery {
-            Delivery::Withdrawn | Delivery::Unreceived => Err(Refusal::NeverWentIn.into()),
-            Delivery::Queued | Delivery::Held | Delivery::Handed | Delivery::Delivered => {
-                Ok(Some(kept))
+            Delivery::Refused | Delivery::Withdrawn | Delivery::Unreceived => {
+                Err(Refusal::NeverWentIn.into())
             }
+            Delivery::Queued
+            | Delivery::Held
+            | Delivery::Handed
+            | Delivery::Noted
+            | Delivery::Delivered => Ok(Some(kept)),
         }
     }
 
