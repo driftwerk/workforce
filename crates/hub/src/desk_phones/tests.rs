@@ -2113,7 +2113,8 @@ async fn a_question_set_aside_is_not_back_once_its_session_went_ahead() {
             let before = std::collections::BTreeMap::from([(id, "older")]);
             let why = workforce_desk::needs_aside::Why::NotNeeded;
             let now = chrono::Utc::now();
-            let said = marks.set_aside(&hub.person, &before, why, &[id], now);
+            let ids = [id];
+            let said = marks.set_aside(&hub.person, &before, why, &ids, now);
             said.await.unwrap();
             let back = listed("wentAhead").await;
             assert_eq!(back[0]["id"], id, "it asked something else then");
