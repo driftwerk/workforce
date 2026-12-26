@@ -337,6 +337,11 @@ impl Desk {
         // Heard whole even when its card is as it was: after a restart, Desk
         // holds no reply whole until its tail is read.
         let heard = self.reply_heard(id, tail.said.as_deref(), tail.last_reply.clone());
+        // It worked again between two looks: what it asks now is asked by a
+        // turn of its own.
+        if asked.is_some() && before == Some(SessionState::Asking) {
+            self.change(id, |r, _| r.state = SessionState::Working);
+        }
         if !unchanged {
             self.change(id, |r, l| {
                 if ended_anew || state != SessionState::Asking {
@@ -587,6 +592,22 @@ mod tests {
             assert_eq!(asked.ask, "Should I deploy main or release/4.2?");
             d.track_codex_terminals().await;
             assert_eq!(sessions()[0].3, SessionState::Asking, "read once, it stands");
+            let asked_turn = || d.0.state.lock().asked_turns.get(&first.0).copied();
+            let was = asked_turn();
+            assert!(was.is_some());
+            // It asks again, its whole turn between two looks.
+            ends_on("Deployed main. Should I tag it too?");
+            for _ in 0..200 {
+                d.track_codex_terminals().await;
+                if asked_turn() != was {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let v = d.view(first.0).unwrap();
+            assert_eq!(v.state, SessionState::Asking);
+            assert_eq!(v.asked.unwrap().ask, "Should I tag it too?");
+            assert!(asked_turn().is_some_and(|t| Some(t) != was), "another question");
             ends_on("Deployed main.");
             track_until(|s| s[0].3 == SessionState::Done).await;
             assert_eq!(d.view(first.0).unwrap().asked, None);

@@ -355,9 +355,6 @@ pub(crate) struct Live {
     /// The turn end whose reply the hub's model is reading, while it is:
     /// its turn stays open on the floor until the model says.
     reading: Option<u64>,
-    /// The floor's turn that ended on the question it last asked while it ran
-    /// here.
-    asked_turn: Option<Uuid>,
     /// Ended from Desk: closed, not stopped, once its process has gone.
     closing: bool,
     /// The Codex requests Desk can answer, oldest first: its pending
@@ -884,6 +881,8 @@ struct State {
     answered: Answered,
     /// The turn each session has open in the floor's log.
     turns: HashMap<Uuid, OpenTurn>,
+    /// The turn that ended on the question each session last asked.
+    asked_turns: HashMap<Uuid, Uuid>,
     /// What each running session asks the person, as last kept.
     asks: HashMap<Uuid, Vec<asks::KeptAsk>>,
     /// What Desk last asked its sessions' environment to add.
@@ -2017,18 +2016,23 @@ async fn forget_hub_internal(store: &DeskStore, hub: &HubInternal, turns: Option
     }
 }
 
-/// The turns the floor's log has open for the sessions still at work
-/// across a restart (`records`, once the lost are marked), each session's
-/// latest: the desk carries on with them, so the floor sees them run as the
-/// sidebar does, and writes how they end. A lost session's turn is left
-/// for the floor to settle where it was last heard.
-///
-/// With them, the waits the floor still has open in those turns, for the
-/// desk to show again or close once it knows what its sessions ask.
-async fn reopened_turns(
-    log: &dyn TurnLog,
-    records: &HashMap<Uuid, SessionRecord>,
-) -> (HashMap<Uuid, OpenTurn>, Vec<asks::OpenWaits>) {
+/// What the floor's log holds of the sessions across a restart.
+#[derive(Default)]
+struct Reopened {
+    /// The turns still open of those at work, each session's latest: the
+    /// desk carries on with them, so the floor sees them run as the sidebar
+    /// does, and writes how they end. A lost session's turn is left for the
+    /// floor to settle where it was last heard.
+    turns: HashMap<Uuid, OpenTurn>,
+    /// The waits still open in those turns, for the desk to show again or
+    /// close once it knows what its sessions ask.
+    waits: Vec<asks::OpenWaits>,
+    /// See [`State::asked_turns`].
+    asked: HashMap<Uuid, Uuid>,
+}
+
+/// What `log` holds of `records`, once the lost are marked.
+async fn reopened_turns(log: &dyn TurnLog, records: &HashMap<Uuid, SessionRecord>) -> Reopened {
     let sessions = Scope {
         owner: String::new(),
         personal: true,
@@ -2047,17 +2051,34 @@ async fn reopened_turns(
                     )
                 })
                 .collect();
-            let waits = asks::open_waits(&logged, &turns);
-            (turns, waits)
+            Reopened {
+                waits: asks::open_waits(&logged, &turns),
+                asked: still_asked(&logged),
+                turns,
+            }
         }
         Err(e) => {
             tracing::warn!(
                 error = format!("{e:#}"),
                 "couldn't read the turns the floor has open; running sessions start new ones"
             );
-            (HashMap::new(), Vec::new())
+            Reopened::default()
         }
     }
+}
+
+/// Each session's latest turn that `logged` says ended on a question not
+/// answered yet.
+fn still_asked(logged: &[Turn]) -> HashMap<Uuid, Uuid> {
+    let mut asking: Vec<&Turn> = logged.iter().filter(|t| t.asking()).collect();
+    asking.sort_by_key(|t| t.ended_at);
+    asking
+        .into_iter()
+        .filter_map(|t| match t.subject {
+            Subject::Session { id, .. } => Some((id, t.id)),
+            Subject::Agent { .. } => None,
+        })
+        .collect()
 }
 
 /// For each of `records` at work, the latest of its turns `logged` has open.
@@ -2199,9 +2220,9 @@ impl Desk {
         let (layout, orphaned) = prune_layout(&store, layout, &records).await;
         // Taken up before anything the sessions do is seen, so what they do
         // next carries on the turns they were in.
-        let (turns, open_waits) = match floor.turns.as_deref() {
+        let reopened = match floor.turns.as_deref() {
             Some(log) => reopened_turns(log, &records).await,
-            None => (HashMap::new(), Vec::new()),
+            None => Reopened::default(),
         };
         // What the sessions asked when the last hub stopped.
         let kept_asks = match store.open_asks().await {
@@ -2257,7 +2278,8 @@ impl Desk {
                 state_since,
                 attention,
                 hidden,
-                turns,
+                turns: reopened.turns,
+                asked_turns: reopened.asked,
                 accounts: engine_accounts,
                 links: account_links,
                 own_none,
@@ -2383,7 +2405,7 @@ impl Desk {
         }
         desk.handoffs_recover().await;
         desk.deps_recover().await;
-        desk.carry_asks(kept_asks, open_waits);
+        desk.carry_asks(kept_asks, reopened.waits);
         desk.watch_taken_dialogs(taken);
         // Steered again into the turns still running, once each is heard.
         desk.rush_load().await;
@@ -2723,7 +2745,6 @@ impl Desk {
                     codex_sent: HashMap::new(),
                     held: None,
                     open_question: None,
-                    asked_turn: None,
                     codex_question: None,
                     codex_wait: Default::default(),
                     plan_approved: None,
@@ -2896,8 +2917,8 @@ impl Desk {
             } => Some(*turn),
             _ => None,
         });
-        if let (Some(turn), Some(live)) = (asked, st.live.get_mut(&r.id)) {
-            live.asked_turn = Some(turn);
+        if let Some(turn) = asked {
+            st.asked_turns.insert(r.id, turn);
         }
         self.keep_asks(st, r.id, open_turn, &mut ops);
         let id = r.id;
@@ -5218,6 +5239,7 @@ impl Desk {
             let ops = Self::turn_ops(st, &[Transition::Stopped { closed: false }], &view);
             self.log_turns(ops);
             st.records.remove(&id);
+            st.asked_turns.remove(&id);
             st.forgotten.insert(id);
             st.seen_transcripts.remove(&id);
             st.state_since.remove(&id);
@@ -6036,8 +6058,7 @@ impl Desk {
 
     /// Leaves what a session asked unanswered: it is done. `meant`, the turn
     /// that ended on the question, holds it to that one: a session that asks
-    /// something else by then is left asking. One Desk hasn't heard ask since
-    /// it started still asks what it did.
+    /// something else by then is left asking.
     pub fn dismiss_asked(
         &self,
         id: Uuid,
@@ -6048,7 +6069,7 @@ impl Desk {
         if st.records.get(&id).ok_or(DeskError::NotFound)?.state != SessionState::Asking {
             return Err(DeskError::Conflict("it isn't asking anything".into()));
         }
-        let asks = st.live.get(&id).and_then(|l| l.asked_turn);
+        let asks = st.asked_turns.get(&id).copied();
         if meant.zip(asks).is_some_and(|(meant, asks)| meant != asks) {
             return Err(DeskError::AskedAnew);
         }
@@ -6864,7 +6885,6 @@ impl Desk {
                 codex_sent: HashMap::new(),
                 held: None,
                 open_question: None,
-                asked_turn: None,
                 codex_question: None,
                 codex_wait: Default::default(),
                 plan_approved: None,
@@ -10972,6 +10992,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_dismissal_means_one_question_across_a_hub_restart() {
+        with_test_pool(build_pool, |pool| async move {
+            let (_hdir, socket, holder_cancel) = crate::holder::tests::holder().await;
+            let dir = tempfile::tempdir().unwrap();
+            let mut opts = options(dir.path());
+            opts.holder = Some(HolderOptions {
+                socket: socket.clone(),
+                token: crate::holder::tests::TOKEN.into(),
+            });
+            DeskStore::migrate(&pool).await.unwrap();
+            let logged = Arc::new(Logged::default());
+            let floor = || Floor {
+                turns: Some(logged.clone()),
+                ..Default::default()
+            };
+            let start = |cancel| {
+                Desk::start(
+                    DeskStore::from_pool(pool.clone()),
+                    opts.clone(),
+                    floor(),
+                    cancel,
+                )
+            };
+            let first_cancel = CancellationToken::new();
+            let first = start(first_cancel.clone()).await.unwrap();
+            let s = new_session(&first, dir.path()).await;
+            turn_ending(
+                &first,
+                s.id,
+                "ship it",
+                "It is ready. Should I deploy it to staging?",
+            )
+            .await;
+            turn_ending(
+                &first,
+                s.id,
+                "yes",
+                "It is on staging. Should I erase the old records?",
+            )
+            .await;
+            let [older, newer] = asked_turns(&logged, 2).await[..] else {
+                panic!("two questions")
+            };
+            let port = first.0.hook_port;
+            first.persisted().await;
+            first_cancel.cancel();
+            eventually("the first hub gone", async || {
+                let released = first.0.holder.lock().is_none();
+                (released && std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()).then_some(())
+            })
+            .await;
+
+            let second = start(CancellationToken::new()).await.unwrap();
+            assert_eq!(second.view(s.id).unwrap().state, SessionState::Asking);
+            assert!(matches!(
+                second.dismiss_asked(s.id, Some(older), None),
+                Err(DeskError::AskedAnew)
+            ));
+            second.dismiss_asked(s.id, Some(newer), None).unwrap();
+            assert_eq!(second.view(s.id).unwrap().state, SessionState::Done);
+            second.stop(s.id, None).unwrap();
+            holder_cancel.cancel();
+        })
+        .await;
+    }
+
+    #[tokio::test]
     async fn a_held_session_recorded_as_another_terminals_is_never_closed_after_a_restart() {
         with_test_pool(build_pool, |pool| async move {
             let (_hdir, socket, holder_cancel) = crate::holder::tests::holder().await;
@@ -13861,19 +13948,6 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let (d, logged) = logged_desk(pool, dir.path(), fake_cli(dir.path())).await;
             let s = new_session(&d, dir.path()).await;
-            let asked = |logged: &Logged| -> Vec<Uuid> {
-                let ops = logged.0.lock();
-                ops.iter()
-                    .filter_map(|op| match op {
-                        TurnOp::End {
-                            turn,
-                            outcome: Outcome::Asked,
-                            ..
-                        } => Some(*turn),
-                        _ => None,
-                    })
-                    .collect()
-            };
             turn_ending(
                 &d,
                 s.id,
@@ -13881,10 +13955,6 @@ mod tests {
                 "It is ready. Should I deploy it to staging?",
             )
             .await;
-            assert!(logs(&logged, |ops| last_question(ops).is_some()).await);
-            let [first] = asked(&logged)[..] else {
-                panic!("one question")
-            };
             turn_ending(
                 &d,
                 s.id,
@@ -13892,13 +13962,7 @@ mod tests {
                 "It is on staging. Should I erase the old records?",
             )
             .await;
-            for _ in 0..200 {
-                if asked(&logged).len() == 2 {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            let [_, second] = asked(&logged)[..] else {
+            let [first, second] = asked_turns(&logged, 2).await[..] else {
                 panic!("two questions")
             };
 
@@ -14073,6 +14137,25 @@ mod tests {
             );
         })
         .await;
+    }
+
+    /// The turns `logged` says ended on a question, once there are `count`.
+    async fn asked_turns(logged: &Logged, count: usize) -> Vec<Uuid> {
+        let asked = |ops: &[TurnOp]| -> Vec<Uuid> {
+            ops.iter()
+                .filter_map(|op| match op {
+                    TurnOp::End {
+                        turn,
+                        outcome: Outcome::Asked,
+                        ..
+                    } => Some(*turn),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert!(logs(logged, |ops| asked(ops).len() == count).await);
+        let ops = logged.0.lock();
+        asked(&ops)
     }
 
     /// Ends a turn on `reply`, after a prompt.
