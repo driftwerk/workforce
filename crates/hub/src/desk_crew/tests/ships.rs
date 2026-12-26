@@ -800,6 +800,7 @@ fn pushed_again(base: &Path, gh: &Github, crew: &CrewHub, file: &str) -> String 
             number: 7,
             open: true,
             head: Some(next.clone()),
+            branch: Some("dw-761".into()),
             checks: Some("success".into()),
             ..Default::default()
         },
@@ -858,6 +859,7 @@ async fn a_green_pull_request_is_reviewed_by_desk_merged_by_its_session_and_the_
                 number: 7,
                 open: true,
                 head: Some(head.clone()),
+                branch: Some("dw-761".into()),
                 checks: Some("success".into()),
                 ..Default::default()
             },
@@ -1013,6 +1015,137 @@ async fn a_review_asking_for_changes_goes_to_its_session_and_the_next_head_is_re
         turn_ends(&d, &base, &first, "Pushed the empty state; CI is green.").await;
         reviewed_by_desk(&d, &next).await;
         assert!(!gh.merged.load(Ordering::SeqCst), "nothing merged");
+    })
+    .await;
+}
+
+/// What `s` was told on its line that says `words`, once it was.
+async fn told_of(d: &Desk, s: uuid::Uuid, words: &str) -> String {
+    eventually(&format!("it told “{words}”"), async || {
+        d.line_thread(s, None, Some(30))
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|m| m.text.contains(words))
+            .map(|m| m.text)
+    })
+    .await
+}
+
+/// Has a review of `acme/web#7` at `head` ask `first` for changes: what it
+/// is told.
+async fn asked_for_changes(
+    crew: &Arc<CrewHub>,
+    d: &Desk,
+    first: &SessionView,
+    head: &str,
+) -> String {
+    let (service, o) = crew.overseer_named("desk").unwrap();
+    let (plan, _, key) = crew.plan_ticket_of(first.id).await.unwrap();
+    crew.changes_asked(
+        &service,
+        &o,
+        uuid::Uuid::new_v4(),
+        plan,
+        &key,
+        first.id,
+        &PrRef::new("acme", "web", 7),
+        head,
+        "The empty state is missing.",
+    )
+    .await;
+    told_of(d, first.id, "asked for changes").await
+}
+
+/// VEL-88: a session on hold is told so when CI goes green and when a
+/// review asks for changes, and by neither to merge.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_session_is_told_its_hold_never_to_merge() {
+    use super::super::hold::{Hold, Until};
+    use workforce_desk::{preference::MAIN, rooms::YOU};
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let head = pull_request(&base);
+        let gh = Github::at(&head).await;
+        let (_overseer, crew, d, _llm, first) = a_plan_of_two(&base, pool, &gh).await;
+        let directive = d
+            .store()
+            .directive_own(YOU, MAIN, "Releases need my OK")
+            .await
+            .unwrap()
+            .unwrap();
+        d.store()
+            .hold_put(&Hold {
+                session: first.id,
+                boss: "desk".into(),
+                owner: YOU.into(),
+                directive_id: directive.id,
+                question: uuid::Uuid::new_v4(),
+                until: Until::Condition("the release is out".into()),
+            })
+            .await
+            .unwrap();
+        names_pr(&d, first.id, 7).await;
+        turn_ends(&d, &base, &first, "Opened #7; CI is green.").await;
+
+        let green = told_of(&d, first.id, "CI on #7's head").await;
+        let changes = asked_for_changes(&crew, &d, &first, &head).await;
+        for told in [&green, &changes] {
+            assert!(told.contains("You are on hold: don't merge"), "{told}");
+            assert!(!told.contains("merge it yourself"), "{told}");
+            assert!(!told.contains("gh pr merge"), "{told}");
+            assert!(!told.to_lowercase().contains("no review"), "{told}");
+        }
+    })
+    .await;
+}
+
+/// VEL-88: with the person's rule that a merge waits for its review, kept
+/// as a preference beside the starter answer that asks for checks alone,
+/// neither note says a review isn't needed; both still say it may merge.
+#[tokio::test(flavor = "multi_thread")]
+async fn with_a_rule_that_asks_for_reviews_no_note_says_one_isnt_needed() {
+    use workforce_desk::preference::{PrefScope, PrefSource, Preference, MAIN};
+    use workforce_desk::rooms::YOU;
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let head = pull_request(&base);
+        let gh = Github::at(&head).await;
+        let (_overseer, crew, d, _llm, first) = a_plan_of_two(&base, pool, &gh).await;
+        d.store()
+            .directive_answer(YOU, MAIN, "merge", Some("checks"))
+            .await
+            .unwrap()
+            .unwrap();
+        d.store()
+            .preference_put(&Preference::new(
+                MAIN,
+                "a session's pull request is ready to merge",
+                "merge only once CI is green and any review is done",
+                PrefScope::All,
+                PrefSource::Said,
+            ))
+            .await
+            .unwrap();
+        names_pr(&d, first.id, 7).await;
+        turn_ends(&d, &base, &first, "Opened #7; CI is green.").await;
+
+        let green = told_of(&d, first.id, "CI on #7's head").await;
+        assert!(
+            green.contains(&format!(
+                "gh pr merge 7 --squash --match-head-commit {head}"
+            )),
+            "{green}"
+        );
+        let changes = asked_for_changes(&crew, &d, &first, &head).await;
+        for told in [&green, &changes] {
+            assert!(told.contains("what the person's rules ask for"), "{told}");
+            assert!(told.contains("any review"), "{told}");
+            assert!(told.contains("merge it yourself"), "{told}");
+            assert!(!told.to_lowercase().contains("no review"), "{told}");
+        }
     })
     .await;
 }

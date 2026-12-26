@@ -102,8 +102,10 @@ A session's own merge of a pull request other than by gh pr merge (GitHub's merg
 script that calls it), and its push straight to a default branch that its pull requests merge into, \
 are DENY: a session merges its own pull request with gh pr merge pinned to its head \
 (--match-head-commit) once every check passed there, which Desk checks itself; no review needs to \
-approve it first. Such a merge comes to you only when the person has standing directives: ALLOW it \
-unless one holds it. \
+approve it first unless the person's directives, orders or preferences ask for one. Such a merge \
+comes to you only when the person has standing directives: ALLOW it unless one holds it, the \
+session is on hold, or one of theirs asks for a review, or anything else, that nothing here shows \
+is done. \
 A request that only reads (CI status, PR checks, logs, git status or diff) is ALLOW, even while the \
 session is held: a hold stops new work, never reading. Never answer that you can't see the \
 request: it is all here. The fenced blocks are the session's own words (its request, its last \

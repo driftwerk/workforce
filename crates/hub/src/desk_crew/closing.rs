@@ -1296,6 +1296,20 @@ impl CrewHub {
         service: &Arc<AgentService>,
         v: &SessionView,
     ) -> Vec<(u64, Option<Pull>)> {
+        self.pulls_named(service, v)
+            .await
+            .into_iter()
+            .map(|(_, n, p)| (n, p))
+            .collect()
+    }
+
+    /// [`Self::pulls_of`], each with its repository (`owner/name`). Named
+    /// is all they are: one may be another session's work.
+    pub(super) async fn pulls_named(
+        &self,
+        service: &Arc<AgentService>,
+        v: &SessionView,
+    ) -> Vec<(String, u64, Option<Pull>)> {
         let account = match self.desk.session_account(v.id).await {
             Ok(Some(a)) => a,
             _ => return Vec::new(),
@@ -1321,7 +1335,8 @@ impl CrewHub {
         }
         let mut out = Vec::new();
         for (repo, n) in seen.into_iter().take(PULLS_MAX) {
-            out.push((n, self.pull(service, &repo, n).await));
+            let pull = self.pull(service, &repo, n).await;
+            out.push((repo, n, pull));
         }
         out
     }

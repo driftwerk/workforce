@@ -4234,13 +4234,14 @@ async fn a_session_is_told_its_bosss_level_as_it_joins_and_again_when_it_changes
         let _crew = sarah_at(&d, "watch", true);
         let s = new_session(&d, dir.path()).await;
         idle(&d, s.id).await;
-        let stance = d.line_stance_told(s.id);
+        let stance = d.line_stance_told(s.id).await;
         assert_eq!(
             stance,
             Some(Stance::Boss {
                 name: "Sarah".into(),
                 level: Level::Watch,
                 takes_questions: true,
+                merging: None,
             })
         );
         let ask = d
@@ -4286,6 +4287,127 @@ async fn a_session_is_told_its_bosss_level_as_it_joins_and_again_when_it_changes
             .as_str()
             .unwrap()
             .starts_with("Desk's boss, Sarah, is on Act"));
+    })
+    .await;
+}
+
+/// VEL-88 (26 Dec): at Act fully the line told a session on hold to merge
+/// with no review, over the person's own rule. It follows the hold, then
+/// the strictest of their rules, and says so as either changes.
+#[tokio::test]
+async fn at_act_fully_a_session_is_told_of_merging_as_its_hold_and_the_persons_rules_say() {
+    use crate::hold_store::{Hold, Until};
+    use crate::merging::Merging;
+    use crate::preference::{PrefScope, PrefSource, PrefState, Preference, MAIN};
+    use crate::rooms::YOU;
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk(pool, dir.path()).await;
+        let _crew = sarah_at(&d, "full", true);
+        let s = new_session(&d, dir.path()).await;
+        idle(&d, s.id).await;
+        let now_said = || {
+            let d = d.clone();
+            async move {
+                let r = d.line_call(s.id, "inbox", &json!({}), None).await.unwrap();
+                r["desk_now"].as_str().map(str::to_string)
+            }
+        };
+
+        // No hold, no rule: it may merge its own.
+        let free = d.line_stance_told(s.id).await.unwrap().said();
+        assert!(
+            free.contains("Merge your own pull request yourself once its checks pass"),
+            "{free}"
+        );
+        assert!(
+            free.contains("no review needs to approve it first"),
+            "{free}"
+        );
+        assert_eq!(now_said().await, None, "told as it joined");
+
+        // Kingsley's pair: the starter answer asks for checks alone, a
+        // preference for the review too. The stricter wins.
+        let store = d.store();
+        store
+            .directive_answer(YOU, MAIN, "merge", Some("checks"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(d.merging(s.id, "sarah").await, Merging::Own);
+        let rule = Preference::new(
+            MAIN,
+            "a session's pull request is ready to merge",
+            "merge only once CI is green and any review is done",
+            PrefScope::All,
+            PrefSource::Said,
+        );
+        store.preference_put(&rule).await.unwrap();
+        let ruled = now_said().await.expect("said as it changed");
+        assert!(ruled.contains("any review included"), "{ruled}");
+        assert!(!ruled.contains("no review needs"), "{ruled}");
+        assert_eq!(now_said().await, None, "said once");
+
+        // On hold, over any rule, until the hold ends.
+        let directive = store
+            .directive_own(YOU, MAIN, "Releases need my OK")
+            .await
+            .unwrap()
+            .unwrap();
+        store
+            .hold_put(&Hold {
+                session: s.id,
+                boss: "sarah".into(),
+                owner: YOU.into(),
+                directive_id: directive.id,
+                question: Uuid::new_v4(),
+                until: Until::Condition("the release is out".into()),
+            })
+            .await
+            .unwrap();
+        let held = now_said().await.expect("its hold said");
+        assert!(held.contains("You are on hold: don't merge"), "{held}");
+        assert!(!held.contains("Merge your own pull request"), "{held}");
+        let peers = d.line_call(s.id, "peers", &json!({}), None).await.unwrap();
+        assert!(peers["desk"].as_str().unwrap().contains("You are on hold"));
+        // Its directive withdrawn, the hold is over.
+        store
+            .preference_set_state(directive.id, PrefState::Retired)
+            .await
+            .unwrap();
+        assert_eq!(d.merging(s.id, "sarah").await, Merging::Rules);
+        assert_eq!(store.hold_of(s.id).await.unwrap(), None);
+
+        // The rule forgotten, it may merge its own again; one for another
+        // repository, or of theirs alone, is read for what it covers.
+        store
+            .preference_set_state(rule.id, PrefState::Retired)
+            .await
+            .unwrap();
+        assert_eq!(d.merging(s.id, "sarah").await, Merging::Own);
+        let elsewhere = Preference::new(
+            MAIN,
+            "a pull request is ready",
+            "have it reviewed first",
+            PrefScope::Repo("globex/api".into()),
+            PrefSource::Said,
+        );
+        store.preference_put(&elsewhere).await.unwrap();
+        assert_eq!(d.merging(s.id, "sarah").await, Merging::Own);
+        store
+            .directive_own(YOU, MAIN, "Every PR gets an independent review")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(d.merging(s.id, "sarah").await, Merging::Rules);
+        store
+            .directive_answer(YOU, MAIN, "merge", Some("no"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(d.merging(s.id, "sarah").await, Merging::Persons);
+        // A boss on another computer keeps the rules and holds there.
+        assert_eq!(d.merging(s.id, "home/desk").await, Merging::Rules);
     })
     .await;
 }

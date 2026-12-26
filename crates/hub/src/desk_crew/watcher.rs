@@ -410,7 +410,7 @@ pub(crate) use end_state;
 /// the session whose work it is, once its checks pass.
 macro_rules! who_merges {
     () => {
-        "The session whose work a pull request is merges it itself once every check passes at its head, pinned to that head; no review needs to approve it first, and Desk never merges it"
+        "The session whose work a pull request is merges it itself once every check passes at its head, pinned to that head; no review needs to approve it first unless the person's directives, orders or preferences ask for one, a session on hold merges nothing, and Desk never merges it"
     };
 }
 pub(crate) use who_merges;

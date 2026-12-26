@@ -18,7 +18,7 @@
 //!   is stuck however busy it looks, said to the person once and to the
 //!   plan's turn once, from what Desk sees alone.
 
-use super::act_fully::repo;
+use super::act_fully::{git, repo};
 use super::goal_checks::{checking, fast_ci, goal_running, mantis, CI, STALLED};
 use super::goals::{boss_on, run};
 use super::plans::{hub_on, hub_with, started, ACTS};
@@ -348,6 +348,107 @@ async fn a_session_waiting_on_ci_is_told_when_it_lands_once_a_head_and_outcome()
             (told("CI on #191's head e1f2a3b is red (2 failed checks)").await == 1).then_some(())
         })
         .await;
+    })
+    .await;
+}
+
+/// How many of the messages on `s`'s line say `words`.
+async fn told_times(d: &Desk, s: uuid::Uuid, words: &str) -> usize {
+    d.line_thread(s, None, Some(30))
+        .await
+        .unwrap()
+        .iter()
+        .filter(|m| m.text.contains(words))
+        .count()
+}
+
+/// `branch`'s open pull request, green at `head`.
+fn green(branch: &str, head: &str) -> Pull {
+    Pull {
+        open: true,
+        head: Some(head.into()),
+        branch: Some(branch.into()),
+        checks: Some("success".into()),
+        ..Default::default()
+    }
+}
+
+/// VEL-88: HOP-19 was told of the checks of Mantis #1487, HOP-7's pull
+/// request that it only named. The one whose folder is on its branch is
+/// told; one that names it isn't.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_naming_anothers_pull_request_isnt_told_of_its_checks() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let folder = base.join("vellev");
+        repo(&folder, "git@github.com:acme/vellev.git");
+        let theirs = base.join("vellev-hop-7");
+        repo(&theirs, "git@github.com:acme/vellev.git");
+        git(&theirs, &["checkout", "-q", "-b", "hop-7"]);
+        let (_overseer, state, d, _llm) = hub_with(&base, pool, &watching()).await;
+        let crew = CrewHub::start(state, d.clone(), FAST, CancellationToken::new());
+        *crew.close_settle.lock() = chrono::Duration::zero();
+        new_session(&d, &theirs, "HOP-7").await;
+        let (_id, sessions) = running(&d, &folder, 1).await;
+        let s = &sessions[0];
+        crew.pull_seen(REPO, 1487, green("hop-7", "633bd9a8c0ffee"));
+        names_pr(&d, s.id, 1487).await;
+        turn_ends(&d, &base, s, "I read #1487; it is HOP-7's.").await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+
+        // Its own is told of, so it was looked at all along.
+        crew.pull_seen(REPO, 1490, green("main", "d05e8a4c0ffee"));
+        names_pr(&d, s.id, 1490).await;
+        eventually("it told of its own", async || {
+            (told_times(&d, s.id, "CI on #1490's head d05e8a4 is green").await == 1).then_some(())
+        })
+        .await;
+        assert_eq!(told_times(&d, s.id, "#1487").await, 0);
+    })
+    .await;
+}
+
+/// VEL-88: a head told of before the hub started again isn't told of
+/// after; the next one is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_head_told_of_isnt_told_again_after_the_hub_restarts() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let folder = base.join("vellev");
+        repo(&folder, "git@github.com:acme/vellev.git");
+        let (overseer, state, d, _llm) = hub_with(&base, pool, &watching()).await;
+        let stop = CancellationToken::new();
+        let crew = CrewHub::start(state, d.clone(), FAST, stop.clone());
+        *crew.close_settle.lock() = chrono::Duration::zero();
+        let (_id, sessions) = running(&d, &folder, 1).await;
+        let s = &sessions[0];
+        crew.pull_seen(REPO, 191, green("main", "d05e8a4c0ffee"));
+        names_pr(&d, s.id, 191).await;
+        turn_ends(&d, &base, s, "Opened #191; waiting on CI.").await;
+        eventually("it told once", async || {
+            (told_times(&d, s.id, "head d05e8a4 is green").await == 1).then_some(())
+        })
+        .await;
+
+        stop.cancel();
+        drop(crew);
+        let again = CrewHub::start(
+            hub(std::slice::from_ref(&overseer)),
+            d.clone(),
+            FAST,
+            CancellationToken::new(),
+        );
+        again.pull_seen(REPO, 191, green("main", "d05e8a4c0ffee"));
+        *again.close_settle.lock() = chrono::Duration::zero();
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        again.pull_seen(REPO, 191, green("main", "e1f2a3b4c5d6"));
+        eventually("the next head told", async || {
+            (told_times(&d, s.id, "head e1f2a3b is green").await == 1).then_some(())
+        })
+        .await;
+        assert_eq!(told_times(&d, s.id, "head d05e8a4 is green").await, 1);
     })
     .await;
 }

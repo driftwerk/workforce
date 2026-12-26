@@ -1,6 +1,7 @@
 //! Act fully ships (DW-761) with reviews as advice (DW-841): a pull
 //! request's review is recorded from its review session, as Desk reads it,
-//! and never holds a merge. The session whose work it is merges its own
+//! and never holds a merge unless the person's rules ask for one
+//! ([`workforce_desk::merging`]). The session whose work it is merges its own
 //! pull request once its checks pass; changes a review asks for are given
 //! to it to make.
 //!
@@ -19,6 +20,7 @@
 
 use serde_json::{json, Value};
 use uuid::Uuid;
+use workforce_desk::merging::Merging;
 use workforce_desk::model::SessionState;
 use workforce_desk::plan::{self, PrRef, PrReview};
 use workforce_desk::TranscriptAsk;
@@ -31,7 +33,7 @@ use super::{AgentService, CrewHub};
 
 pub(super) const RECORD: &str = "crew.record_review";
 
-pub(super) const RECORD_DESCRIPTION: &str = "Record the verdict of a review session (session_id), once its turn has ended: Desk reads its final reply's REVIEW line, and checks its folder is at the pull request's head. Desk records the reviews it starts itself; this is for one you started with crew.start_session and review_of. A review is advice: it never holds a merge, which the session whose work it is makes once its checks pass.";
+pub(super) const RECORD_DESCRIPTION: &str = "Record the verdict of a review session (session_id), once its turn has ended: Desk reads its final reply's REVIEW line, and checks its folder is at the pull request's head. Desk records the reviews it starts itself; this is for one you started with crew.start_session and review_of. A review is advice: it never holds a merge unless the person's rules ask for one; the session whose work it is merges.";
 
 /// A review session's final reply with no verdict line.
 pub(crate) const NO_VERDICT: &str = "Its final reply has no REVIEW line: nudge it to end with `REVIEW: clean|changes <sha>`, then record again.";
@@ -188,24 +190,28 @@ pub(crate) fn goal(pr: &PrRef, head: &str, key: &str) -> String {
 }
 
 /// What a plan's turn is told once `pr`'s review at `head` asked for
-/// changes, which Desk gave ticket `key`'s session.
-pub(crate) fn changes_line(key: &str, pr: &PrRef, head: &str) -> String {
+/// changes, which Desk gave ticket `key`'s session, and what `merging`
+/// leaves it to do then.
+pub(crate) fn changes_line(key: &str, pr: &PrRef, head: &str, merging: Merging) -> String {
     format!(
-        "{key}: the review of {} at {} asked for changes; Desk gave them to {key}'s session, which merges once its checks pass.",
+        "{key}: the review of {} at {} asked for changes; Desk gave them to {key}'s session, {}.",
         named(pr),
-        short(head)
+        short(head),
+        merging.told_boss()
     )
 }
 
 /// What ticket `key`'s session is told of the changes its review at
-/// `head` asked for, `said` its reviewer's final reply.
-pub(crate) fn changes_message(pr: &PrRef, head: &str, said: &str) -> String {
+/// `head` asked for, `said` its reviewer's final reply: to make them, and
+/// what `merging` lets it do then.
+pub(crate) fn changes_message(pr: &PrRef, head: &str, said: &str, merging: Merging) -> String {
     let quoted: Vec<String> = said.trim().lines().map(|l| format!("> {l}")).collect();
     format!(
-        "Desk's review of {} at {} asked for changes. Its reviewer said:\n\n{}\n\nMake them and push; once every check passes at your new head, merge it yourself. No review needs to approve it first.",
+        "Desk's review of {} at {} asked for changes. Its reviewer said:\n\n{}\n\n{}",
         named(pr),
         short(head),
-        quoted.join("\n")
+        quoted.join("\n"),
+        merging.once_changed()
     )
 }
 
@@ -617,6 +623,7 @@ pub(super) mod tests {
             &pr(),
             HEAD,
             "The empty state is missing.\nREVIEW: changes x",
+            Merging::Own,
         );
         assert!(
             told.contains(
@@ -625,9 +632,32 @@ pub(super) mod tests {
             "{told}"
         );
         assert!(
-            told.ends_with("merge it yourself. No review needs to approve it first."),
+            told.contains("merge it yourself. No review needs to approve it first."),
             "{told}"
         );
+        // With a rule of the person's on merging, or on hold, neither it
+        // nor its boss is told a review isn't needed.
+        for (merging, says, boss) in [
+            (
+                Merging::Rules,
+                "any review of that head included",
+                "what the person's rules ask for",
+            ),
+            (
+                Merging::Held,
+                "You are on hold: don't merge",
+                "is on hold and merges nothing",
+            ),
+        ] {
+            let told = changes_message(&pr(), HEAD, "It is missing.", merging);
+            assert!(
+                told.contains("> It is missing.") && told.contains(says),
+                "{told}"
+            );
+            assert!(!told.contains("No review needs"), "{told}");
+            let line = changes_line("DES-1", &pr(), HEAD, merging);
+            assert!(line.contains(boss), "{line}");
+        }
     }
 
     /// GitHub as `get_pull`, `get_repo` and its checks read `acme/web#7`

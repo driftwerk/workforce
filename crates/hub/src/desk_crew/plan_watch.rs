@@ -20,7 +20,9 @@
 //! - **Its session's turn ended waiting outside** (its CI, its pull
 //!   request's merge, a scheduled run): what GitHub says of its pull
 //!   requests is read again every few minutes. Its checks finished on its
-//!   head, the session is told the result, once. Every one merged with its
+//!   head, the session whose pull request it is is told the result, once a
+//!   head and outcome, a restart between or not; one that only names it
+//!   isn't ([`Whose`]). Every one merged with its
 //!   ticket still open, its boss is told so in a line of its plan's
 //!   turn, once: whether that was the work (Done, and the close sweep
 //!   closes the session and the next tickets start) or what is left is
@@ -48,6 +50,7 @@ use workforce_common::oversight::{Level, Oversight};
 use workforce_desk::board::TicketState;
 use workforce_desk::charge::How;
 use workforce_desk::crew::PartyKind;
+use workforce_desk::merging::Merging;
 use workforce_desk::model::{Origin, SessionState};
 use workforce_desk::open_item::{NewItem, OpenKind};
 use workforce_desk::open_item_store::Opened;
@@ -190,6 +193,47 @@ pub(crate) fn landed(pulls: &[(u64, Option<Pull>)]) -> Option<Landed> {
         })
         .collect();
     (!merged.is_empty()).then_some(Landed::Merged(merged))
+}
+
+/// Whose an open pull request is that a session's account names: it may
+/// only have read it, or written of it (HOP-19 was told to merge HOP-7's).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Whose {
+    /// The session's: started to work on it, or its folder is on its branch.
+    Own,
+    /// Another session's here, whose folder is on its branch.
+    Anothers,
+    /// Nothing here says.
+    Unsaid,
+}
+
+/// How what a session is told of its pull request `n`'s checks at `head`
+/// opens, `red` or green: said once each, as its line keeps it.
+fn ci_said(n: u64, head: &str, red: bool) -> String {
+    format!(
+        "Desk checked GitHub: CI on #{n}'s head {} is {}",
+        short(head),
+        if red { "red" } else { "green" }
+    )
+}
+
+/// What a session is told once CI is green on pull request `n` at `head`,
+/// with what `merging` lets it do; none when that isn't Desk's to say.
+fn green_message(n: u64, head: &str, merging: Option<Merging>) -> String {
+    let said = ci_said(n, head, false);
+    match merging {
+        Some(Merging::Held) => format!(
+            "{said}. That is CI's result only. {}",
+            Merging::Held.once_green(n, head)
+        ),
+        Some(m) => format!(
+            "{said}. That is CI's result only; carry on with your ticket as it stands. {}",
+            m.once_green(n, head)
+        ),
+        None => {
+            format!("{said}. That is CI's result only; carry on with your ticket as it stands.")
+        }
+    }
 }
 
 /// When the plan last moved: its newest ticket change.
@@ -555,9 +599,61 @@ impl CrewHub {
         }
     }
 
+    /// Whose `pull`, open pull request `n` of `repo` that `v`'s account
+    /// names, is. Another's is looked for once a head.
+    async fn whose(
+        &self,
+        v: &workforce_desk::model::SessionView,
+        repo: &str,
+        n: u64,
+        pull: &Pull,
+    ) -> Whose {
+        let started_for = self.desk.store().session_pull_of(v.id).await;
+        if started_for.is_ok_and(|of| {
+            of.is_some_and(|of| {
+                review::full_name(&of).eq_ignore_ascii_case(repo)
+                    && u64::try_from(of.number) == Ok(n)
+            })
+        }) {
+            return Whose::Own;
+        }
+        let Some(branch) = pull.branch.as_deref() else {
+            return Whose::Unsaid;
+        };
+        if workspace::on_branch(&v.cwd, repo, branch).await {
+            return Whose::Own;
+        }
+        let head = pull.head.as_deref().unwrap_or_default();
+        let anothers = format!("anothers:{}:{repo}#{n}:{head}", v.id);
+        let unsaid = format!("unsaid:{}:{repo}#{n}:{head}", v.id);
+        {
+            let w = self.plan_watch.lock();
+            if w.done.contains(&anothers) {
+                return Whose::Anothers;
+            }
+            if w.done.contains(&unsaid) {
+                return Whose::Unsaid;
+            }
+        }
+        let mut looked = HashSet::from([v.cwd.clone()]);
+        for s in self.desk.list() {
+            if s.state == SessionState::Closed || !looked.insert(s.cwd.clone()) {
+                continue;
+            }
+            if workspace::on_branch(&s.cwd, repo, branch).await {
+                tracing::info!(session = %v.id, other = %s.id, %repo, n, "a pull request a session names is another's: it isn't told of its checks");
+                self.plan_watch.lock().done.insert(anothers);
+                return Whose::Anothers;
+            }
+        }
+        self.plan_watch.lock().done.insert(unsaid);
+        Whose::Unsaid
+    }
+
     /// `v`, ticket `t`'s session, finished its turn with the ticket open:
     /// what its pull requests did since is said, once each; at Act fully
-    /// (`full`), a green one with how to merge it.
+    /// (`full`), a green one of its own with what it may do of its merge
+    /// ([`workforce_desk::Desk::merging`]).
     #[allow(clippy::too_many_arguments)]
     async fn rests_on(
         &self,
@@ -569,7 +665,20 @@ impl CrewHub {
         v: &workforce_desk::model::SessionView,
         full: bool,
     ) {
-        let pulls = self.pulls_of(service, v).await;
+        let mut pulls = Vec::new();
+        let mut own = HashSet::new();
+        for (repo, n, pull) in self.pulls_named(service, v).await {
+            if let Some(open) = pull.as_ref().filter(|p| p.open) {
+                match self.whose(v, &repo, n, open).await {
+                    Whose::Anothers => continue,
+                    Whose::Own => {
+                        own.insert(n);
+                    }
+                    Whose::Unsaid => {}
+                }
+            }
+            pulls.push((n, pull));
+        }
         match landed(&pulls) {
             None => {}
             Some(Landed::Checks { n, head, failed }) => {
@@ -602,21 +711,33 @@ impl CrewHub {
                     Ok(_) => {}
                     Err(_) => return,
                 }
-                if !self.plan_watch.lock().done.insert(once.clone()) {
+                // What it was told before the hub last started is on its
+                // line: not said again (#1487, told of one head three times).
+                let boss = service.agent_id.as_str();
+                let said = ci_said(n, &head, failed > 0);
+                let told = match self.desk.store().line_told(boss, v.id, &said).await {
+                    Ok(told) => told,
+                    Err(e) => {
+                        tracing::info!(session = %v.id, error = %e, "whether a session was told of its CI couldn't be read; looked at again next look");
+                        return;
+                    }
+                };
+                if !self.plan_watch.lock().done.insert(once.clone()) || told {
                     return;
                 }
                 let message = match failed {
-                    0 => format!(
-                        "Desk checked GitHub: CI on #{n}'s head {} is green. That is CI's result only; carry on with your ticket as it stands.{}",
-                        short(&head),
-                        match full {
-                            true => format!(" Once its work is done, merge it yourself, pinned to that head (gh pr merge {n} --squash --match-head-commit {head}); no review needs to approve it first."),
-                            false => String::new(),
-                        }
-                    ),
+                    0 => {
+                        // Its hold is said whoever's it is; how to merge
+                        // only of its own.
+                        let merging = match full {
+                            true => Some(self.desk.merging(v.id, boss).await)
+                                .filter(|m| *m == Merging::Held || own.contains(&n)),
+                            false => None,
+                        };
+                        green_message(n, &head, merging)
+                    }
                     f => format!(
-                        "Desk checked GitHub: CI on #{n}'s head {} is red ({f} failed {}). Look at the failed jobs and fix them.",
-                        short(&head),
+                        "{said} ({f} failed {}). Look at the failed jobs and fix them.",
                         if f == 1 { "check" } else { "checks" }
                     ),
                 };
@@ -1042,14 +1163,15 @@ impl CrewHub {
         {
             return;
         }
+        let merging = self.desk.merging(work, service.agent_id.as_str()).await;
         let action = Action::Nudge {
             to: Target::Session(work),
-            message: review::changes_message(pr, head, said),
+            message: review::changes_message(pr, head, said, merging),
             reply_to: None,
         };
         let by = self.by_at_level(self.by_boss(service, "Its review asked for changes."), o);
         match self.perform(&action, by).await {
-            Ok(_) => self.wake_plan(id, review::changes_line(key, pr, head)),
+            Ok(_) => self.wake_plan(id, review::changes_line(key, pr, head, merging)),
             Err(e) => {
                 tracing::info!(session = %work, error = %e, "a review's changes weren't given to its session");
                 self.wake_plan(

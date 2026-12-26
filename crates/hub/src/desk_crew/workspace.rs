@@ -432,6 +432,19 @@ pub(crate) async fn origin_of(cwd: &str) -> Option<String> {
         .and_then(|u| github_repo(&u))
 }
 
+/// Whether the folder `cwd` is a checkout of GitHub's `repo` with `branch`
+/// checked out now.
+pub(crate) async fn on_branch(cwd: &str, repo: &str, branch: &str) -> bool {
+    let dir = Path::new(cwd);
+    dir.is_dir()
+        && git(dir, &["symbolic-ref", "--short", "-q", "HEAD"])
+            .await
+            .is_ok_and(|b| b == branch)
+        && origin_of(cwd)
+            .await
+            .is_some_and(|o| o.eq_ignore_ascii_case(repo))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

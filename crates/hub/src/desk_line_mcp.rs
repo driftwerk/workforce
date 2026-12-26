@@ -98,9 +98,10 @@ impl LineMcp {
     /// starts its connection (`listing`) says who answers it on "desk",
     /// as it is told it.
     async fn endpoint(&self, caller: Uuid, fresh: bool, listing: bool) -> McpEndpoint {
-        let stance = listing
-            .then(|| self.desk.line_stance_told(caller))
-            .flatten();
+        let stance = match listing {
+            true => self.desk.line_stance_told(caller).await,
+            false => None,
+        };
         let registry = ToolRegistry::new();
         for def in self.tools(caller, fresh).await {
             registry.register(Arc::new(LineToolHandle {

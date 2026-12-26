@@ -77,8 +77,8 @@ pub(super) const LOOP: &str = concat!("This is your own running conversation as 
     reviews a plan ticket's pull request itself once it is green at a new head, records the \
     verdict and tells you; for any other, start a review session with crew.start_session and \
     review_of (the repo and number), and once it has ended record its verdict with \
-    crew.record_review. A review is advice: it never holds a merge, and the changes it asks for \
-    are given to the session to make. ",
+    crew.record_review. A review is advice: it never holds a merge unless the person's rules ask \
+    for one, and the changes it asks for are given to the session to make. ",
     super::watcher::who_merges!(),
     ". Once it has merged, move \
     its ticket to done and start the next ticket; Desk closes the finished session. \

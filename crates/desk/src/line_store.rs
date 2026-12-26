@@ -1161,6 +1161,24 @@ impl DeskStore {
             .collect()
     }
 
+    /// Whether boss `from` ever sent `session` a message on its line that
+    /// says `words`, refused and withdrawn ones aside: what it was told
+    /// once stays told, whatever restarted since.
+    pub async fn line_told(&self, from: &str, session: Uuid, words: &str) -> Result<bool> {
+        let client = self.pool().get().await?;
+        Ok(client
+            .query_one(
+                "SELECT EXISTS (SELECT 1 FROM line_messages \
+                 WHERE sender ->> 'kind' = 'manager' AND sender ->> 'id' = $1 \
+                   AND recipient ->> 'kind' = 'session' AND recipient ->> 'id' = $2 \
+                   AND delivery NOT IN ('refused', 'withdrawn') \
+                   AND strpos(text, $3) > 0)",
+                &[&from, &session.to_string(), &words],
+            )
+            .await?
+            .try_get(0)?)
+    }
+
     /// When boss `from` last sent each of `sessions` a message on its line
     /// after `since`: those it sent none have no row.
     pub async fn line_sent_by(
@@ -1494,6 +1512,44 @@ mod tests {
                 [unreceived.id, withdrawn.id],
                 "delivered, older, another session's and another boss's aren't"
             );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn what_a_boss_told_a_session_is_found_by_its_words() {
+        with_test_pool(crate::store::build_pool, |pool| async move {
+            let store = DeskStore::with_pool(pool).await.unwrap();
+            let boss = Party::manager("sarah", "Sarah");
+            let session = |id: Uuid| Party {
+                kind: crate::crew::PartyKind::Session,
+                id: id.to_string(),
+                ..boss.clone()
+            };
+            let (s, other) = (Uuid::new_v4(), Uuid::new_v4());
+            let green = "CI on #7's head 1a2b3c4 is green";
+            let mut m = LineMessage::new(
+                boss.clone(),
+                session(s),
+                LineKind::Tell,
+                format!("Desk checked GitHub: {green}. Carry on."),
+                1,
+            );
+            m.delivery = Delivery::Withdrawn;
+            store.put_line(&m).await.unwrap();
+            assert!(
+                !store.line_told("sarah", s, green).await.unwrap(),
+                "never reached it"
+            );
+            m.delivery = Delivery::Delivered;
+            store.put_line(&m).await.unwrap();
+            assert!(store.line_told("sarah", s, green).await.unwrap());
+            assert!(!store
+                .line_told("sarah", s, "CI on #7's head 1a2b3c4 is red")
+                .await
+                .unwrap());
+            assert!(!store.line_told("sarah", other, green).await.unwrap());
+            assert!(!store.line_told("ada", s, green).await.unwrap());
         })
         .await;
     }

@@ -114,6 +114,28 @@ impl DeskStore {
             .transpose()
     }
 
+    /// The hold `session` is under now, if any: one whose directive was
+    /// withdrawn, or whose question the person answered when that ends it,
+    /// is over and ended.
+    pub async fn hold_standing(&self, session: Uuid) -> Result<Option<Hold>> {
+        let Some(h) = self.hold_of(session).await? else {
+            return Ok(None);
+        };
+        let withdrawn = matches!(self.directive_of(&h.owner, h.directive_id).await, Ok(None));
+        let answered = h.until == Until::PersonAnswers
+            && self
+                .items_not_closed(Some(&h.boss))
+                .await
+                .is_ok_and(|items| !items.iter().any(|i| i.id == h.question));
+        if withdrawn || answered {
+            if let Err(e) = self.hold_end(session).await {
+                tracing::warn!(%session, error = %format!("{e:#}"), "an ended hold wasn't dropped");
+            }
+            return Ok(None);
+        }
+        Ok(Some(h))
+    }
+
     /// Ends `session`'s hold: the one it ended, if it was held.
     pub async fn hold_end(&self, session: Uuid) -> Result<Option<Hold>> {
         let client = self.pool().get().await?;

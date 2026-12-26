@@ -98,6 +98,7 @@ pub mod memory_carry_store;
 pub mod memory_derive_store;
 pub mod memory_index_store;
 pub mod memory_store;
+pub mod merging;
 pub mod mode;
 pub mod model;
 pub mod monitor_held_store;
