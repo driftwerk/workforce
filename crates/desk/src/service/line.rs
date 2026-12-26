@@ -348,6 +348,17 @@ pub struct Worded {
     asked_turn: Option<Uuid>,
 }
 
+impl Worded {
+    /// In answer to what `asked` its session's person: it goes in only while
+    /// that is what the session asks.
+    pub(super) fn answering(self, asked: Uuid) -> Self {
+        Self {
+            asked_turn: Some(asked),
+            ..self
+        }
+    }
+}
+
 impl From<Sender> for Worded {
     fn from(from: Sender) -> Self {
         from.in_words_of(None)

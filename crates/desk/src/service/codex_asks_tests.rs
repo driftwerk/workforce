@@ -566,6 +566,13 @@ async fn a_codex_question_shows_its_words_until_the_terminal_answers_it() {
         assert!(d.view(s.id).unwrap().pending.is_some_and(|q| q.id == held.id && !q.answerable));
         assert!(d.decide(s.id, held.id, Decision::Deny, boss(r#"{"go": "yes"}"#)).is_err());
 
+        // What it asks to run meanwhile is a request of its own.
+        say(&mut ws, ask(30, None)).await;
+        until(|| d.view(s.id).unwrap().pending.is_some_and(|p| p.answerable)).await;
+        assert_ne!(d.view(s.id).unwrap().pending.map(|p| p.id), Some(held.id));
+        say(&mut ws, json!({"method": "serverRequest/resolved", "params": {"threadId": "t1", "requestId": 30}})).await;
+        until(|| d.view(s.id).unwrap().pending.is_some_and(|p| p.id == held.id)).await;
+
         // They answer it in Desk as well as there, once.
         assert_eq!(d.questions_asked(s.id, held.id).unwrap()[0].question, "Go on?");
         let yes = [Given { text: "yes".into(), ..Default::default() }];

@@ -177,7 +177,7 @@ pub use knows_api::knows_router;
 pub use line_api::IDS_FEATURE as LINE_IDS_FEATURE;
 pub use providers::{AccountError, Accounts, Fields, Serving, Spec, Standing};
 pub use realtime::{KeySource, Provider, Realtime};
-pub use service::questions::FEATURE as QUESTIONS_FEATURE;
+pub use service::questions::{Unanswered, FEATURE as QUESTIONS_FEATURE};
 pub use service::{
     agent_subject, plan_subject, pool_subject, session_subject, AgentSpend, AgentVerdict, Boss,
     BreakerOf, BreakerView, BudgetPatch, BudgetView, BudgetsView, ChargeView, DialogAnswerer,

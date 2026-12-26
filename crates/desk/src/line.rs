@@ -408,7 +408,8 @@ pub struct LineMessage {
     #[serde(skip)]
     pub offered: bool,
     /// The turn that ended on the question it answers, as the person was
-    /// shown it: it goes in only while that is what its session asks.
+    /// shown it, or the request whose dialog must close first, until it has:
+    /// it goes in only while that is what its session asks.
     #[serde(skip)]
     pub asked_turn: Option<Uuid>,
 }

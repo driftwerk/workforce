@@ -159,6 +159,10 @@ impl IntoResponse for DeskError {
                 });
                 return (StatusCode::CONFLICT, Json(body)).into_response();
             }
+            DeskError::Unanswered(why) => {
+                let body = json!({ "error": why.to_string(), "code": why.code() });
+                return (StatusCode::CONFLICT, Json(body)).into_response();
+            }
             DeskError::Invalid(_) => StatusCode::BAD_REQUEST,
             DeskError::TooLong { most, .. } => {
                 let most = *most;

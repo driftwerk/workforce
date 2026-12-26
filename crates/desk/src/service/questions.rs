@@ -3,9 +3,12 @@
 //! question and its options as they are asked, and the person's answers,
 //! given once and only while that very dialog is what the session waits on.
 //! No key but Esc is pressed in a dialog, and no words are typed in one: they
-//! go as the person's message once it is closed.
+//! go as the person's message once it is seen to have closed, as Esc may only
+//! leave the box a person types in there (Claude Code's vim mode).
 
+use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -18,10 +21,46 @@ use super::{
 };
 use crate::crew::{By, Party};
 use crate::line::{LineKind, LineMessage, When};
+use crate::memory::Redactor;
 use crate::model::{Decision, Engine, SessionState, SessionView};
+use crate::phone::{speaker, speaking};
+use crate::shown_request::hide_in;
+use crate::transcript::{self, Ended};
 
 /// What a hub declares that has a session's dialog answered in Desk.
 pub const FEATURE: &str = "desk.questions";
+
+/// How long a dialog has to close once Esc is pressed in it, and how often
+/// its session's transcript is read for that.
+const CLOSES_WITHIN: Duration = Duration::from_secs(5);
+const LOOKS_EVERY: Duration = Duration::from_millis(100);
+
+/// Why a dialog's questions weren't answered from Desk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum Unanswered {
+    #[error("{}", ALREADY_ANSWERED)]
+    Already,
+    #[error("{}", ASKED_IN_TERMINAL)]
+    InTerminal,
+    #[error("the question is still open in its terminal, so your answer wasn't given")]
+    StillOpen,
+    #[error("the question was closed in its terminal, so your answer wasn't given")]
+    Closed,
+    #[error("session is not running")]
+    NotRunning,
+}
+
+impl Unanswered {
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Already => "already_answered",
+            Self::InTerminal => "question_in_terminal",
+            Self::StillOpen => "question_still_open",
+            Self::Closed => "question_closed",
+            Self::NotRunning => "session_not_running",
+        }
+    }
+}
 
 /// One question of a dialog.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -70,7 +109,55 @@ enum Way {
     /// Its call waits at its start, its dialog not open yet.
     Held,
     /// Its dialog is closed, and its answer is the person's next message.
-    Message,
+    Message(Call),
+}
+
+/// The call that opened a dialog, and the transcript its end is read in.
+#[derive(Clone)]
+struct Call {
+    id: String,
+    transcript: String,
+}
+
+impl Call {
+    /// The one session `id` waits on, for its request `approval`.
+    fn asking(st: &State, id: Uuid, approval: Uuid) -> Option<Self> {
+        let held = st.live.get(&id)?.holder()?;
+        Some(Self {
+            id: held.call.clone().filter(|_| held.pending == approval)?,
+            transcript: st.records.get(&id)?.transcript.clone()?,
+        })
+    }
+
+    /// How it ended, once its transcript says so.
+    async fn ended(&self) -> Option<Ended> {
+        let Self { id, transcript } = self.clone();
+        let read = move || transcript::ended(Path::new(&transcript), &id);
+        let read = tokio::task::spawn_blocking(read).await.ok()?;
+        read.ok().flatten()
+    }
+
+    /// How it ends, if it does while its dialog has to close.
+    async fn ends(&self) -> Option<Ended> {
+        let ended = async {
+            loop {
+                if let Some(ended) = self.ended().await {
+                    return ended;
+                }
+                tokio::time::sleep(LOOKS_EVERY).await;
+            }
+        };
+        tokio::time::timeout(CLOSES_WITHIN, ended).await.ok()
+    }
+}
+
+/// How answers were taken.
+enum Taken {
+    /// By what asked, itself: the session as it was seen before, and whether
+    /// that is Codex.
+    Given(Option<Box<SessionView>>, bool),
+    /// A dialog must close first, which no other answer closes from here on.
+    Closing(Call),
 }
 
 impl Question {
@@ -85,6 +172,7 @@ impl Question {
         let options = listed
             .into_iter()
             .flatten()
+            .filter(|o| o.get("preview").is_none_or(Value::is_null))
             .map(|o| {
                 Some(Choice {
                     label: text(o, "label")?,
@@ -92,6 +180,10 @@ impl Question {
                 })
             })
             .collect::<Option<Vec<_>>>()?;
+        // One with a preview isn't whole without it.
+        if options.len() != listed.map_or(0, Vec::len) {
+            return None;
+        }
         Some(Self {
             id: text(asked, "id").unwrap_or_default(),
             question: text(asked, "question").or_else(|| text(asked, "header"))?,
@@ -133,6 +225,11 @@ impl Dialog {
             answering: false,
         })
     }
+
+    /// Whether an answer to `approval` is on its way in to it.
+    pub(super) fn takes(&self, approval: Uuid) -> bool {
+        self.answering && self.approval == approval
+    }
 }
 
 /// Each of `questions` with what `given` answers it.
@@ -156,11 +253,21 @@ fn offered(given: &[Given]) -> bool {
     given.iter().all(|g| g.text.trim().is_empty())
 }
 
-/// The answers as the session reads them, each after its question.
-fn in_words(answers: &[(&Question, Vec<String>)]) -> String {
+/// The answers as the session reads them, each after its question. Its line
+/// keeps them as they are: the secrets in what it asked are hidden here.
+fn in_words(answers: &[(&Question, Vec<String>)], redactor: Option<&dyn Redactor>) -> String {
+    let hidden = |text: &str| {
+        let mut text = json!(text);
+        hide_in(&mut text, redactor);
+        text.as_str().unwrap_or_default().to_string()
+    };
     let told = answers.iter().map(|(q, answers)| {
-        let answers = answers.join(", ");
-        format!("You asked: “{}”\nMy answer: {answers}", q.question)
+        let said = |a: &String| match q.options.iter().any(|o| o.label == *a) {
+            true => hidden(a),
+            false => a.clone(),
+        };
+        let answers = answers.iter().map(said).collect::<Vec<_>>().join(", ");
+        format!("You asked: “{}”\nMy answer: {answers}", hidden(&q.question))
     });
     told.collect::<Vec<_>>().join("\n\n")
 }
@@ -183,22 +290,22 @@ fn open(
     never_typed: bool,
 ) -> Result<(&mut Live, Way), DeskError> {
     let claude = st.records.get(&id).map(|r| r.engine) == Some(Engine::Claude);
-    let live = st
-        .live
-        .get_mut(&id)
-        .ok_or_else(|| DeskError::Conflict("session is not running".into()))?;
+    let call = Call::asking(st, id, approval).filter(|_| claude && never_typed);
+    let live = st.live.get_mut(&id).ok_or(Unanswered::NotRunning)?;
     let answerable = match live.pending.as_ref().filter(|p| p.id == approval) {
         Some(p) => p.answerable,
-        None => return Err(DeskError::Conflict(ALREADY_ANSWERED.into())),
+        None => return Err(Unanswered::Already.into()),
     };
     let asked = live.dialog.as_ref().filter(|d| d.approval == approval);
     let codex = live.codex_question.as_ref();
-    let way = match asked {
-        Some(d) if d.answering => return Err(DeskError::Conflict(ALREADY_ANSWERED.into())),
-        Some(_) if codex.is_some_and(|(_, q)| q.id == approval) => Way::Codex,
-        Some(_) if answerable && live.answer.as_ref().is_some_and(|a| !a.is_closed()) => Way::Held,
-        Some(_) if !answerable && claude && never_typed => Way::Message,
-        _ => return Err(DeskError::Conflict(ASKED_IN_TERMINAL.into())),
+    let way = match (asked, call) {
+        (Some(d), _) if d.answering => return Err(Unanswered::Already.into()),
+        (Some(_), _) if codex.is_some_and(|(_, q)| q.id == approval) => Way::Codex,
+        (Some(_), _) if answerable && live.answer.as_ref().is_some_and(|a| !a.is_closed()) => {
+            Way::Held
+        }
+        (Some(_), Some(call)) if !answerable => Way::Message(call),
+        _ => return Err(Unanswered::InTerminal.into()),
     };
     Ok((live, way))
 }
@@ -211,7 +318,7 @@ impl Desk {
         let mut st = self.0.state.lock();
         let (live, _) = open(&mut st, id, approval, never_typed)?;
         let asked = live.dialog.as_ref().map(|d| Arc::clone(&d.questions));
-        asked.ok_or_else(|| DeskError::Conflict(ASKED_IN_TERMINAL.into()))
+        Ok(asked.ok_or(Unanswered::InTerminal)?)
     }
 
     /// What answering `approval` with `given` says to its session, saying
@@ -223,7 +330,7 @@ impl Desk {
         given: &[Given],
     ) -> Result<LineMessage, DeskError> {
         let questions = self.questions_asked(id, approval)?;
-        let text = in_words(&answered(&questions, given)?);
+        let text = in_words(&answered(&questions, given)?, self.redactor());
         let (you, to) = (Party::you(), Party::session(&self.view(id)?));
         Ok(LineMessage {
             offered: offered(given),
@@ -241,11 +348,20 @@ impl Desk {
     ) -> Result<(), LineError> {
         let questions = self.questions_asked(id, approval)?;
         let answers = answered(&questions, given)?;
-        let text = in_words(&answers);
-        let Some((seen, codex)) = self.answer_now(id, approval, &answers, &text)? else {
-            return self
-                .answer_after_dialog(id, approval, text, offered(given))
-                .await;
+        let text = in_words(&answers, self.redactor());
+        let (seen, codex) = match self.answer_now(id, approval, &answers, &text)? {
+            Taken::Given(seen, codex) => (seen.map(|seen| *seen), codex),
+            // Whole, whether or not who asked for it is still there.
+            Taken::Closing(call) => {
+                let (desk, offered) = (self.clone(), offered(given));
+                let answers = async move {
+                    desk.answer_after_dialog(id, approval, call, text, offered)
+                        .await
+                };
+                return tokio::spawn(speaking(speaker(), answers))
+                    .await
+                    .map_err(eyre::Report::from)?;
+            }
         };
         if codex {
             self.view_after(seen, id)?;
@@ -262,16 +378,14 @@ impl Desk {
         Ok(())
     }
 
-    /// Gives `answers` to what asks `approval` and takes them itself: the
-    /// session as it was seen before, and whether that is Codex. None when a
-    /// dialog must close first, which no other answer closes from here on.
+    /// Gives `answers` to what asks `approval`, if it takes them itself.
     fn answer_now(
         &self,
         id: Uuid,
         approval: Uuid,
         answers: &[(&Question, Vec<String>)],
         text: &str,
-    ) -> Result<Option<(Option<SessionView>, bool)>, DeskError> {
+    ) -> Result<Taken, DeskError> {
         let never_typed = self.plugin_heard(id);
         let mut guard = self.0.state.lock();
         let st = &mut *guard;
@@ -287,7 +401,7 @@ impl Desk {
                 });
                 let sent = live._codex.as_ref().zip(reply);
                 if !sent.is_some_and(|(link, reply)| link.replies.send(reply).is_ok()) {
-                    return Err(DeskError::Conflict(ASKED_IN_TERMINAL.into()));
+                    return Err(Unanswered::InTerminal.into());
                 }
                 live.codex_question = None;
                 true
@@ -302,60 +416,134 @@ impl Desk {
                 }
                 false
             }
-            Way::Message => {
+            Way::Message(call) => {
                 if let Some(dialog) = live.dialog.as_mut() {
                     dialog.answering = true;
                 }
-                return Ok(None);
+                return Ok(Taken::Closing(call));
             }
         };
         st.decided.insert(approval);
         st.answered.keep(approval, Some(&By::you()));
-        Ok(Some((seen, codex)))
+        Ok(Taken::Given(seen.map(Box::new), codex))
     }
 
     /// Closes the dialog that asks `approval`, with `text` waiting as the
-    /// person's message for the prompt behind it: neither, when the dialog
-    /// was answered meanwhile.
+    /// person's message for the prompt behind it: neither, unless the dialog
+    /// is seen to close unanswered.
     async fn answer_after_dialog(
         &self,
         id: Uuid,
         approval: Uuid,
+        call: Call,
         text: String,
         offered: bool,
     ) -> Result<(), LineError> {
         let by = By::you();
-        let person = Sender::Person.offered(offered);
+        // Bound to what it answers until that dialog is closed: should Desk
+        // stop before, it never goes in.
+        let person = Sender::Person.offered(offered).answering(approval);
         let queued = self.person_writes(person, None, id, text, When::Queue);
         let done = match queued.await {
-            Ok(m) => match self.interrupt_when(id, Some(by.clone()), Some(Only::Ask(approval))) {
-                Ok(_) => Ok(()),
-                Err(e) => {
+            Ok(m) => {
+                let closed = self.close_dialog_for(m.id, id, approval, &call).await;
+                if closed.is_err() {
                     if let Err(kept) = self.line_edit(m.id, None).await {
-                        tracing::warn!(session = %id, error = %kept, "an answer to a dialog that was gone couldn't be taken back");
+                        tracing::warn!(session = %id, error = %kept, "an answer that wasn't given couldn't be taken back");
                     }
-                    Err(e.into())
                 }
-            },
+                closed
+            }
             Err(e) => Err(e),
         };
-        let mut st = self.0.state.lock();
-        match &done {
-            Ok(()) => {
+        {
+            let mut st = self.0.state.lock();
+            if done.is_ok() {
                 st.decided.insert(approval);
                 st.answered.keep(approval, Some(&by));
-            }
-            Err(_) => {
-                let live = st.live.get_mut(&id).and_then(|l| l.dialog.as_mut());
-                if let Some(dialog) = live.filter(|d| d.approval == approval) {
-                    dialog.answering = false;
-                }
+            } else if let Some(dialog) = st
+                .live
+                .get_mut(&id)
+                .and_then(|l| l.dialog.as_mut())
+                .filter(|d| d.approval == approval)
+            {
+                dialog.answering = false;
             }
         }
-        drop(st);
         if done.is_ok() {
+            self.dialog_closed(id, approval, &call);
             self.close_item_of(id, approval, answerer(Some(&by)));
         }
         done
+    }
+
+    /// Closes the dialog of `call`, which asks `approval`, with Esc, for the
+    /// message `answer` to go in: done once it is seen closed by that, and
+    /// by no answer given in it.
+    async fn close_dialog_for(
+        &self,
+        answer: Uuid,
+        id: Uuid,
+        approval: Uuid,
+        call: &Call,
+    ) -> Result<(), LineError> {
+        let refused =
+            |why: Unanswered| -> Result<(), LineError> { Err(DeskError::from(why).into()) };
+        match call.ended().await {
+            Some(Ended::Answered) => return refused(Unanswered::Already),
+            // Turned down in its terminal, which no hook says.
+            Some(Ended::Declined) => {
+                self.dialog_closed(id, approval, call);
+                return refused(Unanswered::Closed);
+            }
+            None => {}
+        }
+        if !self.press_interrupt(id, Some(&By::you()), Some(Only::Ask(approval)))? {
+            return refused(Unanswered::InTerminal);
+        }
+        match call.ends().await {
+            Some(Ended::Declined) => Ok(self.0.store.line_unbind(answer).await?),
+            Some(Ended::Answered) => refused(Unanswered::Already),
+            None => {
+                self.dialog_closing(id);
+                refused(Unanswered::StillOpen)
+            }
+        }
+    }
+
+    /// `id`'s wait on `approval` is over, its dialog closed unanswered: what
+    /// waits behind it shows next, else its turn ended there.
+    fn dialog_closed(&self, id: Uuid, approval: Uuid, call: &Call) {
+        self.change(id, |r, l| {
+            let asks = |l: &&mut Live| l.pending.as_ref().map(|p| p.id) == Some(approval);
+            let Some(l) = l.filter(asks) else { return };
+            l.landed(&call.id);
+            l.open_question.take_if(|(q, _)| q.id == approval);
+            l.ask_ended();
+            r.state = match l.pending {
+                Some(_) => SessionState::Blocked,
+                None => SessionState::Done,
+            };
+        });
+    }
+
+    /// Esc was pressed in the question's dialog session `id` shows: its wait
+    /// is over once that is seen to have closed it.
+    pub(super) fn dialog_closing(&self, id: Uuid) {
+        let asking = {
+            let st = self.0.state.lock();
+            let question = st.live.get(&id).and_then(|l| l.open_question.as_ref());
+            question.and_then(|(q, _)| Some((q.id, Call::asking(&st, id, q.id)?)))
+        };
+        let Some(((approval, call), rt)) = asking.zip(tokio::runtime::Handle::try_current().ok())
+        else {
+            return;
+        };
+        let desk = self.clone();
+        rt.spawn(async move {
+            if call.ends().await == Some(Ended::Declined) {
+                desk.dialog_closed(id, approval, &call);
+            }
+        });
     }
 }

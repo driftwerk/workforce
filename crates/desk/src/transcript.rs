@@ -120,6 +120,41 @@ pub fn results_among(
     Ok(results_in(tail_lines(path)?.lines(), ids))
 }
 
+/// How a call that asked the person ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ended {
+    Answered,
+    /// Turned down, as Esc does.
+    Declined,
+}
+
+/// How the result of a call the person turned down starts.
+const TURNED_DOWN: &str = "The user doesn't want to proceed with this tool use";
+
+/// How the call `id` (its `tool_use_id`) ended, once the transcript's tail
+/// has its result.
+pub fn ended(path: &Path, id: &str) -> std::io::Result<Option<Ended>> {
+    let of_call = |v: Value| {
+        let results = v.pointer("/message/content")?.as_array()?;
+        let result = results
+            .iter()
+            .find(|b| b["type"] == "tool_result" && b["tool_use_id"] == id)?;
+        let said = result["content"].as_str().unwrap_or_default();
+        let declined = v["toolDenialKind"] == "user-rejected"
+            || (result["is_error"] == true && said.starts_with(TURNED_DOWN));
+        Some(match declined {
+            true => Ended::Declined,
+            false => Ended::Answered,
+        })
+    };
+    Ok(tail_lines(path)?
+        .lines()
+        .rev()
+        .filter(|l| l.contains("tool_result") && l.contains(id))
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .find_map(of_call))
+}
+
 fn results_in<'a>(
     lines: impl Iterator<Item = &'a str>,
     ids: &std::collections::HashSet<String>,
@@ -704,6 +739,26 @@ mod tests {
     #[test]
     fn a_missing_transcript_is_an_error() {
         assert!(read_tail(Path::new("/nonexistent/x.jsonl")).is_err());
+    }
+
+    #[test]
+    fn a_calls_own_result_says_how_it_ended() {
+        let mut f = tempfile::NamedTempFile::new().unwrap();
+        assert_eq!(ended(f.path(), "toolu_A").unwrap(), None);
+        for line in [
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_A","name":"AskUserQuestion"}]}}"#,
+            r#"{"type":"user","toolDenialKind":"user-rejected","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_B","is_error":true,"content":"no"}]}}"#,
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_C","is_error":true,"content":"The user doesn't want to proceed with this tool use. STOP"}]}}"#,
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_D","content":"Red, not toolu_A's"}]}}"#,
+        ] {
+            writeln!(f, "{line}").unwrap();
+        }
+        let how = |id| ended(f.path(), id).unwrap();
+        assert_eq!(how("toolu_A"), None, "it still asks");
+        assert_eq!(how("toolu_B"), Some(Ended::Declined));
+        assert_eq!(how("toolu_C"), Some(Ended::Declined), "an older one's");
+        assert_eq!(how("toolu_D"), Some(Ended::Answered));
+        assert!(ended(Path::new("/nonexistent/x.jsonl"), "toolu_A").is_err());
     }
 
     #[test]

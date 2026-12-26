@@ -313,6 +313,9 @@ pub enum DeskError {
     /// Answered as a 400 with its own `code` and `mostHours`.
     #[error("{why}")]
     TooLong { most: u32, why: String },
+    /// Answered as a 409 with its own `code`.
+    #[error(transparent)]
+    Unanswered(#[from] questions::Unanswered),
     #[error(transparent)]
     Internal(#[from] eyre::Report),
 }
@@ -1076,9 +1079,10 @@ impl State {
     }
 
     /// Whether session `id` still waits on the person for the question its
-    /// turn `turn` ended on.
+    /// turn `turn` ended on, or in the dialog `turn` that takes an answer now.
     fn asks_at(&self, id: Uuid, turn: Uuid) -> bool {
-        self.asked_turns.get(&id) == Some(&turn)
+        let dialog = self.live.get(&id).and_then(|l| l.dialog.as_ref());
+        self.asked_turns.get(&id) == Some(&turn) || dialog.is_some_and(|d| d.takes(turn))
     }
 }
 
@@ -1709,7 +1713,11 @@ fn codex_asks(r: &mut SessionRecord, l: &mut Live, ask: codex::Ask) {
     let known = l.codex_asks.iter().position(|a| a.request == ask.request);
     let was = match known {
         Some(i) => Some(l.codex_asks[i].pending.clone()),
-        None if l.codex_asks.is_empty() => l.pending.clone().filter(|p| !p.answerable),
+        // Never a question's own, which still waits.
+        None if l.codex_asks.is_empty() => l.pending.clone().filter(|p| {
+            let question = l.codex_question.as_ref().map(|(_, q)| q.id);
+            !p.answerable && question != Some(p.id)
+        }),
         None => None,
     };
     let pending = PendingApproval {
@@ -5910,26 +5918,25 @@ impl Desk {
         self.interrupt_when(id, by, None)
     }
 
-    /// [`Self::interrupt`], only while `id` is where `only` says (when
-    /// given), checked as the keys are sent: never a turn begun since.
-    pub(super) fn interrupt_when(
+    /// Presses what interrupts session `id`, only while it is where `only`
+    /// says (when given), checked as the keys are sent: never a turn begun
+    /// since. Whether there was anything to interrupt.
+    fn press_interrupt(
         &self,
         id: Uuid,
-        by: Option<By>,
+        by: Option<&By>,
         only: Option<Only>,
-    ) -> Result<SessionView, DeskError> {
-        self.boss_holds(id, by.as_ref())?;
+    ) -> Result<bool, DeskError> {
+        self.boss_holds(id, by)?;
         // Esc on a dialog is the person's, or the boss's whose Act fully
         // answers the session while the person isn't in control of it: no
         // other boss, and no agent, Desk or breaker, clears one.
-        let by_boss = by
-            .as_ref()
-            .is_some_and(|b| b.party.kind == crew::PartyKind::Manager);
-        let boss_clears = match by.as_ref().map(|b| b.party.kind) {
+        let by_boss = by.is_some_and(|b| b.party.kind == crew::PartyKind::Manager);
+        let boss_clears = match by.map(|b| b.party.kind) {
             None | Some(crew::PartyKind::You) => true,
-            Some(crew::PartyKind::Manager) => by
-                .as_ref()
-                .is_some_and(|b| self.holds_requests_for(id, &b.party.id)),
+            Some(crew::PartyKind::Manager) => {
+                by.is_some_and(|b| self.holds_requests_for(id, &b.party.id))
+            }
             Some(_) => false,
         };
         let pty = {
@@ -5943,7 +5950,7 @@ impl Desk {
                     return Err(DeskError::Conflict("that turn is over".into()));
                 }
                 Some(Only::Ask(ask)) if live.pending.as_ref().map(|p| p.id) != Some(ask) => {
-                    return Err(DeskError::Conflict(ALREADY_ANSWERED.into()));
+                    return Err(questions::Unanswered::Already.into());
                 }
                 _ => {}
             }
@@ -5965,13 +5972,28 @@ impl Desk {
                     "its terminal's dialog is the person's to clear, or its own boss's".into(),
                 ));
             }
-            keys.filter(|_| working || in_dialog)
+            let there = in_dialog || (working && !matches!(only, Some(Only::Ask(_))));
+            keys.filter(|_| there)
                 .map(|keys| (Arc::clone(&live.pty), keys))
         };
         let Some((pty, keys)) = pty else {
-            return self.view(id);
+            return Ok(false);
         };
         pty.write(keys)?;
+        Ok(true)
+    }
+
+    /// [`Self::interrupt`], only while `id` is where `only` says (when
+    /// given).
+    pub(super) fn interrupt_when(
+        &self,
+        id: Uuid,
+        by: Option<By>,
+        only: Option<Only>,
+    ) -> Result<SessionView, DeskError> {
+        if !self.press_interrupt(id, by.as_ref(), only)? {
+            return self.view(id);
+        }
         // Its turn ends, interrupted: a restart's note it carried was read.
         // Gone before the change below says so.
         {
@@ -5993,9 +6015,8 @@ impl Desk {
         // Claude Code runs no hook for an interrupted turn, nor for a
         // dialog Esc turned down: that wait is over, and what queues
         // behind it shows next (its own notice, for one its terminal asks).
-        // A question's is over at once only where nothing is ever typed:
-        // elsewhere it waits until the session says it is at its prompt.
-        let never_typed = self.plugin_heard(id);
+        // A question's waits until its dialog is seen closed, or the session
+        // says it is at its prompt.
         self.change(id, |r, l| {
             let Some(l) = l else { return };
             if r.state == SessionState::Working {
@@ -6005,9 +6026,6 @@ impl Desk {
             } else if r.state == SessionState::Blocked
                 && l.pending.as_ref().is_some_and(|p| !p.answerable)
             {
-                let shown = l.pending.as_ref().map(|p| p.id);
-                l.open_question
-                    .take_if(|(q, _)| never_typed && Some(q.id) == shown);
                 l.ask_ended();
                 r.state = match l.pending {
                     Some(_) => SessionState::Blocked,
@@ -6015,6 +6033,7 @@ impl Desk {
                 };
             }
         });
+        self.dialog_closing(id);
         // The turn is over: what waited for its next tool call goes in at
         // the idle.
         self.steers_released(id);

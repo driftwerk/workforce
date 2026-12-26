@@ -19,6 +19,7 @@ use uuid::Uuid;
 use workforce_postgres::test_support::with_test_pool;
 use workforce_postgres::PostgresPool;
 
+use super::questions_tests::{at_work, closes, dialog_desk};
 use super::tests::{desk_on, new_session, options, post};
 use super::{Desk, Floor, NewTerminal};
 use crate::api::{sessions_router, Authorize, Signed};
@@ -462,8 +463,9 @@ async fn a_phone_that_may_not_run_things_has_no_session_work_on_its_words() {
 async fn a_phone_that_may_not_run_things_answers_a_dialog_with_its_options_alone() {
     with_test_pool(build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
-        let d = desk(pool, dir.path()).await;
-        let s = new_session(&d, dir.path()).await;
+        let d = dialog_desk(pool, dir.path()).await;
+        let s = at_work(&d, dir.path()).await;
+        closes(dir.path(), "q1", true);
         d.plugin_heard_from(s.id);
         let asks = json!({ "hook_event_name": "PreToolUse", "tool_name": "AskUserQuestion",
             "tool_input": crate::claude::tests::two_questions(), "tool_use_id": "q1" });
@@ -482,8 +484,12 @@ async fn a_phone_that_may_not_run_things_answers_a_dialog_with_its_options_alone
         let offered = json!({ "answers": [{ "options": [0] }, { "options": [1] }] });
         let (status, said) = send(&app, "POST", &at, offered.clone()).await;
         assert_eq!(status, StatusCode::NO_CONTENT, "{said}");
-        let (status, _) = send(&app, "POST", &at, offered).await;
-        assert_eq!(status, StatusCode::CONFLICT, "once");
+        let (status, said) = send(&app, "POST", &at, offered).await;
+        assert_eq!(
+            (status, &said["code"]),
+            (StatusCode::CONFLICT, &json!("already_answered")),
+            "once"
+        );
         d.line_phones_changed().await.unwrap();
         let next = d.line_next(s.id, Duration::from_secs(5)).await;
         assert!(next.is_some(), "it goes in for a phone like that");
