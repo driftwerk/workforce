@@ -3406,12 +3406,14 @@ async fn helper_starts_and_ends(store: &dyn BossStore) {
     let brief = |n: &str| notice(id, NoticeKind::Handed, &format!("brief:{n}"));
     let told = told_main(main.id);
     assert_eq!(starts(&helper), 0);
+    store.pause(id, PauseWhy::Stop, None).await.unwrap();
     let started = store
         .start_helper(id, 0, ask_id, &brief("1"))
         .await
         .unwrap()
         .unwrap();
     assert_eq!((starts(&started), state(&started)), (1, ChannelState::Open));
+    assert!(started.pause.is_none(), "its stop lifted with its start");
     assert_eq!(held_by(store, ask_id).await, Some(id), "handed its request");
     for (seen, why) in [
         (0, "started once from what was read"),
@@ -3550,6 +3552,48 @@ async fn helper_starts_and_ends(store: &dyn BossStore) {
     );
 }
 
+async fn helper_starts_and_ends_racing(store: &dyn BossStore) {
+    let main = conversation(store, &unique("kingsley"), "main").await;
+    let ask = store
+        .add_item(&item(main.id, "Audit the migrations", 0))
+        .await
+        .unwrap();
+    let helper = store
+        .ensure_helper(Uuid::new_v4(), &main, ask.id, "row-1")
+        .await
+        .unwrap();
+    let id = helper.id;
+    let brief = notice(id, NoticeKind::Handed, "brief:1");
+    let (one, two) = tokio::join!(
+        store.start_helper(id, 0, ask.id, &brief),
+        store.start_helper(id, 0, ask.id, &brief)
+    );
+    let started = [one.unwrap(), two.unwrap()];
+    assert_eq!(started.iter().flatten().count(), 1, "started once");
+    let now = store.conversation(id).await.unwrap().unwrap();
+    assert_eq!(now.child.as_ref().unwrap().starts, 1);
+
+    let told = told_main(main.id);
+    for n in 0..8 {
+        let words = notice(id, NoticeKind::Person, &format!("dm:m{n}"));
+        let (recorded, ended) = tokio::join!(
+            store.record(&words),
+            store.end_helper(id, 1, "ended", &told)
+        );
+        recorded.unwrap().unwrap();
+        assert!(ended.unwrap().is_some());
+        store.end_helper(id, 1, "ended", &told).await.unwrap();
+        assert!(
+            store
+                .noticed(main.id, &format!("wrote:dm:m{n}"))
+                .await
+                .unwrap()
+                .is_some(),
+            "the person's words {n}, written as it ended, are main's"
+        );
+    }
+}
+
 mod memory {
     use super::*;
 
@@ -3593,7 +3637,8 @@ mod memory {
         digests,
         watch_children,
         helper_children,
-        helper_starts_and_ends
+        helper_starts_and_ends,
+        helper_starts_and_ends_racing
     );
 
     #[tokio::test]
@@ -3711,7 +3756,8 @@ mod postgres {
         digests,
         watch_children,
         helper_children,
-        helper_starts_and_ends
+        helper_starts_and_ends,
+        helper_starts_and_ends_racing
     );
 
     #[tokio::test(flavor = "multi_thread")]

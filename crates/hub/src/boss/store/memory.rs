@@ -148,6 +148,21 @@ impl Rows {
             .ok_or_else(|| eyre!("no boss conversation {id}"))
     }
 
+    /// Lifts `id`'s pause as [`BossStore::resume`] does.
+    fn resumed(&mut self, id: Uuid, whys: &[PauseWhy]) -> Result<Option<Pause>> {
+        let c = self.conversation(id)?;
+        Ok(match c.pause.as_ref().map(|p| p.why) {
+            Some(PauseWhy::GlobalStop) => {
+                if c.beneath.as_ref().is_some_and(|p| whys.contains(&p.why)) {
+                    c.beneath = None;
+                }
+                None
+            }
+            Some(why) if whys.contains(&why) => c.pause.take(),
+            _ => None,
+        })
+    }
+
     /// Whether `id` is `root` or a child of it.
     fn in_family(&self, root: Uuid, id: Uuid) -> bool {
         id == root
@@ -493,6 +508,7 @@ impl BossStore for MemoryBossStore {
         }
         rows.handed(ask, None, id);
         rows.record(brief)?;
+        rows.resumed(id, &PauseWhy::STARTED)?;
         Ok(Some(rows.conversation(id)?.clone()))
     }
 
@@ -796,18 +812,7 @@ impl BossStore for MemoryBossStore {
     }
 
     async fn resume(&self, id: Uuid, whys: &[PauseWhy]) -> Result<Option<Pause>> {
-        let mut rows = self.rows.lock();
-        let c = rows.conversation(id)?;
-        Ok(match c.pause.as_ref().map(|p| p.why) {
-            Some(PauseWhy::GlobalStop) => {
-                if c.beneath.as_ref().is_some_and(|p| whys.contains(&p.why)) {
-                    c.beneath = None;
-                }
-                None
-            }
-            Some(why) if whys.contains(&why) => c.pause.take(),
-            _ => None,
-        })
+        self.rows.lock().resumed(id, whys)
     }
 
     async fn lapsed(&self) -> Result<Vec<Conversation>> {

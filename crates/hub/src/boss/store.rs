@@ -57,6 +57,10 @@ impl PauseWhy {
         Self::Channels,
     ];
 
+    /// What starting a helper lifts ([`BossStore::start_helper`]): its stop,
+    /// and the pause a build before helpers put on it as a channel.
+    pub const STARTED: [Self; 2] = [Self::Stop, Self::Channels];
+
     /// The person's global stop outranks their stop of one conversation,
     /// which outranks a missing agent or channels off, which outrank a
     /// limit: a pause never replaces one that outranks it, so lifting one
@@ -915,7 +919,8 @@ pub trait BossStore: Send + Sync {
     ) -> Result<Conversation>;
     /// Starts the helper `id` once more, as it stood when it had been
     /// started `starts` times ([`Child::starts`]), in one step: opened, its
-    /// ask `ask` handed to it and `brief` recorded for it. The helper as it
+    /// ask `ask` handed to it, `brief` recorded for it and its pauses of
+    /// [`PauseWhy::STARTED`] lifted. The helper as it
     /// is now, or `None` when another start came first, it is open and at
     /// work on `ask` already (it holds it and has notices not done), or it
     /// is no helper; an error when `ask` can't be handed to it.

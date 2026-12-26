@@ -517,6 +517,50 @@ pub(super) async fn the_persons_words_reach_a_turn_winding_down_past_all_it_leav
     assert!(store.pending(c.id, 1).await.unwrap().is_empty());
 }
 
+/// A child's routine word to main, as [`super::channels::tell_main`] keeps
+/// a helper's answer.
+async fn answered(store: &dyn BossStore, c: &Conversation, n: usize) {
+    store
+        .record(&NewNotice {
+            conversation: c.id,
+            kind: NoticeKind::Channel,
+            source: "hub".into(),
+            about: None,
+            dedupe: format!("channel:{}:answered:{n}", Uuid::new_v4()),
+            text: format!("A helper answered request {n}."),
+            at: Utc::now(),
+            digest: None,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+pub(super) async fn routine_words_take_a_round_only_once_they_fill_one(store: Arc<dyn BossStore>) {
+    let fleet = Fleet::default();
+    let fake = Fake::new(&fleet, true, []);
+    let r = runner(&store, &fake);
+    let c = conversation(store.as_ref()).await;
+    for n in 0..ROUND_NOTICES - 1 {
+        answered(store.as_ref(), &c, n).await;
+    }
+    r.woken(c.id).await.unwrap();
+    assert!(fake.inputs().is_empty(), "short of a round, they wait");
+
+    let over = 3;
+    for n in ROUND_NOTICES - 1..ROUND_NOTICES + over {
+        answered(store.as_ref(), &c, n).await;
+    }
+    r.woken(c.id).await.unwrap();
+    r.woken(c.id).await.unwrap();
+    assert_eq!(fake.inputs().len(), 1, "one round of them, never another");
+    assert_eq!(
+        store.pending(c.id, ROUND_NOTICES).await.unwrap().len(),
+        over,
+        "what is left of them waits for the next"
+    );
+}
+
 pub(super) async fn a_turn_out_of_rounds_is_gone_on_from_a_few_times(store: Arc<dyn BossStore>) {
     let most = usize::try_from(OUT_OF_ROUNDS_MOST).unwrap();
     for (ran_out, turns) in [(1, 2), (most, most + 1), (most + 2, most + 1)] {
@@ -1734,6 +1778,7 @@ contract!(
     what_arrives_mid_run_goes_into_the_running_turn,
     a_turn_past_half_its_rounds_takes_in_only_what_is_waited_on,
     the_persons_words_reach_a_turn_winding_down_past_all_it_leaves,
+    routine_words_take_a_round_only_once_they_fill_one,
     a_turn_out_of_rounds_is_gone_on_from_a_few_times,
     what_goes_on_from_a_limited_phones_turn_is_held_to_that_phone,
     a_limited_phones_words_have_a_turn_of_their_own,

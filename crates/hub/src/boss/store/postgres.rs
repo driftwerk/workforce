@@ -621,6 +621,33 @@ async fn locked_pauses(tx: &Transaction<'_>, id: Uuid) -> Result<(Option<Pause>,
     Ok((pause_of(&row, "paused")?, pause_of(&row, "beneath")?))
 }
 
+/// [`BossStore::resume`], inside the caller's transaction `tx`.
+async fn resumed_in(tx: &Transaction<'_>, id: Uuid, whys: &[PauseWhy]) -> Result<Option<Pause>> {
+    let (pause, beneath) = locked_pauses(tx, id).await?;
+    let held = |p: &Option<Pause>| p.as_ref().is_some_and(|p| whys.contains(&p.why));
+    let (cleared, lifted) = match pause.as_ref().map(|p| p.why) {
+        Some(PauseWhy::GlobalStop) => (
+            held(&beneath).then_some(
+                "UPDATE conversations SET beneath_why = NULL, beneath_at = NULL, \
+                 beneath_until = NULL WHERE id = $1",
+            ),
+            None,
+        ),
+        Some(_) if held(&pause) => (
+            Some(
+                "UPDATE conversations SET paused_why = NULL, paused_at = NULL, \
+                 paused_until = NULL WHERE id = $1",
+            ),
+            pause,
+        ),
+        _ => (None, None),
+    };
+    if let Some(sql) = cleared {
+        tx.execute(sql, &[&id]).await?;
+    }
+    Ok(lifted)
+}
+
 #[async_trait]
 impl BossStore for PostgresBossStore {
     async fn now(&self) -> Result<DateTime<Utc>> {
@@ -726,7 +753,7 @@ impl BossStore for PostgresBossStore {
         let tx = client.transaction().await?;
         stops_locked(&tx, &key.person).await?;
         tx.execute(
-            "SELECT 1 FROM conversations WHERE id = $1 AND parent IS NULL FOR UPDATE",
+            "SELECT 1 FROM conversations WHERE id = $1 AND parent IS NULL FOR NO KEY UPDATE",
             &[&parent.id],
         )
         .await?;
@@ -790,7 +817,7 @@ impl BossStore for PostgresBossStore {
     ) -> Result<Option<Conversation>> {
         let mut client = self.pool.get().await?;
         let tx = client.transaction().await?;
-        let Some(started) = tx
+        if tx
             .query_opt(
                 "UPDATE conversations c SET channel_state = 'open', done_at = NULL, \
                      archived_at = NULL, starts = starts + 1 \
@@ -799,20 +826,23 @@ impl BossStore for PostgresBossStore {
                      AND EXISTS (SELECT 1 FROM work_items w WHERE w.id = $4 AND w.held_by = c.id) \
                      AND EXISTS (SELECT 1 FROM inbox i \
                          WHERE i.conversation = c.id AND i.state <> 'done')) \
-                 RETURNING *",
+                 RETURNING id",
                 &[&id, &HELPER_ROLE, &starts, &ask],
             )
             .await?
-            .as_ref()
-            .map(conversation_of)
-            .transpose()?
-        else {
+            .is_none()
+        {
             return Ok(None);
-        };
+        }
         if !handed_in(&tx, ask, None, id).await? {
             return Err(eyre!("ask {ask} can't be handed to the helper {id}"));
         }
         record_in(&*tx, brief).await?;
+        resumed_in(&tx, id, &PauseWhy::STARTED).await?;
+        let started = conversation_of(
+            &tx.query_one("SELECT * FROM conversations WHERE id = $1", &[&id])
+                .await?,
+        )?;
         tx.commit().await?;
         Ok(Some(started))
     }
@@ -841,29 +871,35 @@ impl BossStore for PostgresBossStore {
             return Ok(None);
         };
         let root = ended.root();
+        let mut left = tx
+            .query(
+                "UPDATE inbox SET state = 'done', done_at = now(), note = $2 \
+                 WHERE conversation = $1 AND state <> 'done' RETURNING *",
+                &[&id, &note],
+            )
+            .await?
+            .iter()
+            .map(notice_of)
+            .collect::<Result<Vec<_>>>()?;
+        left.sort_by_key(|n| n.seq);
         let mut said = false;
+        for words in left.iter().filter(|n| {
+            matches!(
+                n.notice.kind,
+                NoticeKind::Person | NoticeKind::PersonElsewhere
+            )
+        }) {
+            said |= record_in(&*tx, &told(words)).await?.is_some();
+        }
         for row in tx
             .query(
-                "SELECT * FROM inbox WHERE conversation = $1 \
-                 AND kind IN ('person', 'person_elsewhere') AND state <> 'done' ORDER BY seq",
+                "SELECT id FROM work_items WHERE held_by = $1 ORDER BY id",
                 &[&id],
             )
             .await?
         {
-            said |= record_in(&*tx, &told(&notice_of(&row)?)).await?.is_some();
-        }
-        for row in tx
-            .query("SELECT id FROM work_items WHERE held_by = $1", &[&id])
-            .await?
-        {
             handed_in(&tx, row.try_get(0)?, None, root).await?;
         }
-        tx.execute(
-            "UPDATE inbox SET state = 'done', done_at = now(), note = $2 \
-             WHERE conversation = $1 AND state <> 'done'",
-            &[&id, &note],
-        )
-        .await?;
         tx.commit().await?;
         Ok(Some((ended, said)))
     }
@@ -1124,28 +1160,7 @@ impl BossStore for PostgresBossStore {
     async fn resume(&self, id: Uuid, whys: &[PauseWhy]) -> Result<Option<Pause>> {
         let mut client = self.pool.get().await?;
         let tx = client.transaction().await?;
-        let (pause, beneath) = locked_pauses(&tx, id).await?;
-        let held = |p: &Option<Pause>| p.as_ref().is_some_and(|p| whys.contains(&p.why));
-        let (cleared, lifted) = match pause.as_ref().map(|p| p.why) {
-            Some(PauseWhy::GlobalStop) => (
-                held(&beneath).then_some(
-                    "UPDATE conversations SET beneath_why = NULL, beneath_at = NULL, \
-                     beneath_until = NULL WHERE id = $1",
-                ),
-                None,
-            ),
-            Some(_) if held(&pause) => (
-                Some(
-                    "UPDATE conversations SET paused_why = NULL, paused_at = NULL, \
-                     paused_until = NULL WHERE id = $1",
-                ),
-                pause,
-            ),
-            _ => (None, None),
-        };
-        if let Some(sql) = cleared {
-            tx.execute(sql, &[&id]).await?;
-        }
+        let lifted = resumed_in(&tx, id, whys).await?;
         tx.commit().await?;
         Ok(lifted)
     }

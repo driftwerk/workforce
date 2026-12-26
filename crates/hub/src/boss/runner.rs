@@ -951,15 +951,19 @@ impl Runner {
 
     /// `c`'s turn stopped: paused until it is resumed, unless it is a
     /// helper main stopped, which has ended, or one started again since.
+    /// Paused first, as a start lifts the pause in its own step, so a start
+    /// between the two is never left paused.
     async fn stopped(&self, c: &Conversation) -> Result<()> {
         let store = self.bosses.store.as_ref();
+        store.pause(c.id, PauseWhy::Stop, None).await?;
         let starts = |c: &Conversation| c.child.as_ref().map(|k| k.starts);
-        let still = store
-            .conversation(c.id)
-            .await?
-            .is_some_and(|now| !super::helpers::is_ended(&now) && starts(&now) == starts(c));
-        if still {
-            store.pause(c.id, PauseWhy::Stop, None).await?;
+        let gone_on = super::helpers::is_helper(c)
+            && store
+                .conversation(c.id)
+                .await?
+                .is_some_and(|now| super::helpers::is_ended(&now) || starts(&now) != starts(c));
+        if gone_on {
+            store.resume(c.id, &[PauseWhy::Stop]).await?;
         }
         Ok(())
     }

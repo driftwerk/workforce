@@ -66,8 +66,8 @@ pub(crate) fn is_helper(c: &Conversation) -> bool {
 /// day, their times read in `tz`, and woken. Each step is idempotent, so a
 /// replica that stops half way, or another racing it, makes one helper; one
 /// already at work on `ask`, or started by another meanwhile, is left to
-/// it, unbriefed again: started, handed `ask` and briefed in one step. The
-/// helper, and whether it was briefed now.
+/// it, unbriefed again but let run: started, handed `ask`, briefed and let
+/// run in one step. The helper, and whether it was briefed now.
 pub(crate) async fn start(
     bosses: &Bosses,
     sessions: &dyn SessionStore,
@@ -117,15 +117,18 @@ pub(crate) async fn start(
         store.now().await?,
     )
     .ok_or_else(|| eyre!("the helper on ask {} has no brief", work::handle(ask.id)))?;
-    let Some(helper) = store.start_helper(there.id, starts, ask.id, &brief).await? else {
-        return Ok((there, false));
-    };
-    store
-        .resume(helper.id, &[PauseWhy::Stop, PauseWhy::Channels])
-        .await?;
-    bosses.bus.kick(helper.id).await;
-    logged(main.id, &helper, ask, "helper started");
-    Ok((helper, true))
+    let started = store.start_helper(there.id, starts, ask.id, &brief).await?;
+    if started.is_none() {
+        store.resume(there.id, &PauseWhy::STARTED).await?;
+    }
+    bosses.bus.kick(there.id).await;
+    Ok(match started {
+        Some(helper) => {
+            logged(main.id, &helper, ask, "helper started");
+            (helper, true)
+        }
+        None => (there, false),
+    })
 }
 
 /// Whether `c` is a helper that has ended: answered, failed or stopped.
