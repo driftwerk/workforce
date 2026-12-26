@@ -2765,6 +2765,68 @@ struct DeskShows {
     channels: bool,
 }
 
+/// How often an open socket's device is looked at.
+const DEVICE_LOOKED_AT: Duration = Duration::from_secs(10);
+
+/// The paired device that signed a socket in, and whose it then was.
+#[derive(Clone)]
+struct SignedInBy {
+    pairing: Arc<DevicePairingService>,
+    people: Option<Arc<dyn workforce_identity::store::IdentityStore>>,
+    device_id: String,
+    person: Option<String>,
+}
+
+impl SignedInBy {
+    fn new(state: &GatewayState, device_id: String, person: Option<String>) -> Option<Self> {
+        Some(Self {
+            pairing: state.device_pairing.clone()?,
+            people: state.identity_store.clone(),
+            device_id,
+            person,
+        })
+    }
+
+    fn holds(&self) -> eyre::Result<bool> {
+        let device = self.pairing.device(&self.device_id)?;
+        let is_paired = device.is_some_and(|d| {
+            !d.revoked && d.expires_at.is_none_or(|until| until >= chrono::Utc::now())
+        });
+        let Some(people) = self.people.as_deref().filter(|_| is_paired) else {
+            return Ok(is_paired);
+        };
+        Ok(crate::device_link::try_identity_for_device(people, &self.device_id)? == self.person)
+    }
+
+    /// Whether its device is still paired, and the same person's. A store that
+    /// can't be read says nothing of it.
+    async fn still_holds(&self) -> bool {
+        let this = self.clone();
+        let read = tokio::task::spawn_blocking(move || this.holds()).await;
+        let holds = read
+            .map_err(eyre::Report::from)
+            .flatten()
+            .unwrap_or_else(|e| {
+                warn!(error = %e, "An open WebSocket's device couldn't be read");
+                true
+            });
+        if !holds {
+            info!(device_id = %self.device_id, "Closing a WebSocket with its device");
+        }
+        holds
+    }
+
+    /// Returns once it holds no more.
+    async fn over(&self) {
+        loop {
+            tokio::time::sleep(DEVICE_LOOKED_AT).await;
+            if !self.still_holds().await {
+                return;
+            }
+        }
+    }
+}
+
 /// Handle an authenticated WebSocket connection.
 async fn handle_ws(
     socket: WebSocket,
@@ -2789,6 +2851,12 @@ async fn handle_ws(
         token_match,
         identity_role,
     } = caller;
+    // The device whose own token signed the connection in: a person's sign-in
+    // may name one too, and isn't its.
+    let signed_in_by = device_id
+        .clone()
+        .filter(|_| token_match.is_some())
+        .and_then(|device| SignedInBy::new(&state, device, identity_id.clone()));
     let (mut sender, mut receiver) = socket.split();
     let mut broadcast_rx = state.broadcast_tx.subscribe();
 
@@ -3011,6 +3079,7 @@ async fn handle_ws(
     let ws_identity_id = identity_id;
     let ws_identity_role = identity_role;
     let ws_identity_store = state.identity_store.clone();
+    let ws_signed_in_by = signed_in_by.clone();
 
     let mut recv_task = tokio::spawn(async move {
         // Held for the life of the connection; a replacement or the task
@@ -3048,6 +3117,11 @@ async fn handle_ws(
                     }) {
                         info!("Closing a WebSocket whose person is suspended");
                         break;
+                    }
+                    if let Some(by) = &ws_signed_in_by {
+                        if !by.still_holds().await {
+                            break;
+                        }
                     }
 
                     match client_msg.msg_type.as_str() {
@@ -4007,6 +4081,15 @@ async fn handle_ws(
         }
         _ = &mut recv_task => {
             send_task.abort();
+        }
+        () = async {
+            match &signed_in_by {
+                Some(by) => by.over().await,
+                None => std::future::pending().await,
+            }
+        } => {
+            send_task.abort();
+            recv_task.abort();
         }
     }
 
@@ -5092,10 +5175,16 @@ async fn ws_local_agent_handler(
         Ok(slot) => slot,
         Err(refused) => return refused.into_response(),
     };
+    let signed_in_by = SignedInBy {
+        pairing: Arc::clone(pairing),
+        people: state.identity_store.clone(),
+        device_id: device.id,
+        person: Some(identity_id.clone()),
+    };
     crate::socket_limits::bounded(ws, NODE_SOCKET_MAX_MESSAGE)
         .on_upgrade(move |socket| async move {
             let _slot = slot;
-            handle_local_agent_ws(socket, state, identity_id).await
+            handle_local_agent_ws(socket, state, identity_id, signed_in_by).await
         })
         .into_response()
 }
@@ -5111,8 +5200,14 @@ async fn ws_local_agent_handler(
 /// 3. Write loop: forwards serialized JSON messages from the registry to the WS
 /// 4. Read loop: receives `local_exec_result` / `local_exec_progress` /
 ///    `node_tool_result` / `node_tools` / `pong`
-/// 5. On disconnect: deregisters this connection, failing its waiting calls
-async fn handle_local_agent_ws(socket: WebSocket, state: Arc<GatewayState>, identity_id: String) {
+/// 5. On disconnect, or with its device: deregisters this connection, failing
+///    its waiting calls
+async fn handle_local_agent_ws(
+    socket: WebSocket,
+    state: Arc<GatewayState>,
+    identity_id: String,
+    signed_in_by: SignedInBy,
+) {
     let (mut ws_sender, mut ws_receiver) = socket.split();
 
     // Step 1: Wait for the local_agent_hello handshake
@@ -5136,6 +5231,10 @@ async fn handle_local_agent_ws(socket: WebSocket, state: Arc<GatewayState>, iden
             _ => continue,
         }
     };
+
+    if !signed_in_by.still_holds().await {
+        return;
+    }
 
     let agent_id = hello.agent_node_id.clone();
     info!(
@@ -5234,6 +5333,10 @@ async fn handle_local_agent_ws(socket: WebSocket, state: Arc<GatewayState>, iden
         }
         _ = &mut read_task => {
             write_task.abort();
+        }
+        () = signed_in_by.over() => {
+            write_task.abort();
+            read_task.abort();
         }
     }
 
