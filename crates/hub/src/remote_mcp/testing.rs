@@ -226,6 +226,7 @@ pub(crate) fn pair_device_as(
         last_used: None,
         revoked: false,
         expires_at: None,
+        let_in: None,
     };
     workforce_pairing::PairingStore::register_device(devices, &device).expect("device persists");
     person.link_id(

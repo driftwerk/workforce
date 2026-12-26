@@ -204,6 +204,7 @@ fn row_to_approved_device(row: &Row) -> Result<ApprovedDevice> {
         last_used: row.try_get("last_used")?,
         revoked: row.try_get("revoked")?,
         expires_at: row.try_get("expires_at")?,
+        let_in: LetIn::of(row.try_get("let_in_by")?, row.try_get("let_in_for")?),
     })
 }
 
@@ -574,8 +575,8 @@ impl PairingStore for PostgresPairingStore {
             conn.execute(
                 "INSERT INTO approved_devices
                     (id, device_name, scopes, token_hash, created_at, revoked,
-                     expires_at, client_id)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                     expires_at, client_id, let_in_by, let_in_for)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
                  ON CONFLICT (id) DO UPDATE SET
                     device_name = EXCLUDED.device_name,
                     scopes = EXCLUDED.scopes,
@@ -584,7 +585,9 @@ impl PairingStore for PostgresPairingStore {
                     created_at = EXCLUDED.created_at,
                     revoked = EXCLUDED.revoked,
                     expires_at = EXCLUDED.expires_at,
-                    client_id = EXCLUDED.client_id",
+                    client_id = EXCLUDED.client_id,
+                    let_in_by = EXCLUDED.let_in_by,
+                    let_in_for = EXCLUDED.let_in_for",
                 &[
                     &device.id,
                     &device.device_name,
@@ -594,11 +597,43 @@ impl PairingStore for PostgresPairingStore {
                     &device.revoked,
                     &device.expires_at,
                     &device.client_id,
+                    &device.let_in.as_ref().map(|l| &l.by),
+                    &device.let_in.as_ref().map(|l| &l.key),
                 ],
             )
             .await
             .context("upsert approved_devices")?;
             Ok(())
+        })
+    }
+
+    fn repair_device(&self, device: &ApprovedDevice) -> Result<bool> {
+        let device = device.clone();
+        self.block_on(async move {
+            let conn = self.pool.get().await?;
+            let scopes = serde_json::to_value(&device.scopes)?;
+            let changed = conn
+                .execute(
+                    "UPDATE approved_devices
+                     SET device_name = $2, scopes = $3, token_hash = $4, prev_token_hash = NULL,
+                         created_at = $5, last_used = NULL, expires_at = $6, client_id = $7,
+                         let_in_by = $8, let_in_for = $9
+                     WHERE id = $1 AND NOT revoked",
+                    &[
+                        &device.id,
+                        &device.device_name,
+                        &scopes,
+                        &device.token_hash,
+                        &device.created_at,
+                        &device.expires_at,
+                        &device.client_id,
+                        &device.let_in.as_ref().map(|l| &l.by),
+                        &device.let_in.as_ref().map(|l| &l.key),
+                    ],
+                )
+                .await
+                .context("repair approved_devices")?;
+            Ok(changed == 1)
         })
     }
 
@@ -608,9 +643,10 @@ impl PairingStore for PostgresPairingStore {
             let conn = self.pool.get().await?;
             let row = conn
                 .query_opt(
-                    "SELECT id, device_name, scopes, token_hash, created_at, last_used,
-                            revoked, expires_at, client_id
-                     FROM approved_devices WHERE id = $1",
+                    &format!(
+                        "SELECT {DEVICE_COLUMNS} FROM {DEVICES}
+                     WHERE id = $1"
+                    ),
                     &[&id],
                 )
                 .await?;
@@ -627,10 +663,10 @@ impl PairingStore for PostgresPairingStore {
             let conn = self.pool.get().await?;
             let row = conn
                 .query_opt(
-                    "SELECT id, device_name, scopes, token_hash, created_at, last_used,
-                            revoked, expires_at, client_id
-                     FROM approved_devices
-                     WHERE (token_hash = $1 OR prev_token_hash = $1) AND revoked = FALSE",
+                    &format!(
+                        "SELECT {DEVICE_COLUMNS} FROM {DEVICES}
+                     WHERE (token_hash = $1 OR prev_token_hash = $1) AND NOT revoked"
+                    ),
                     &[&token_hash_owned],
                 )
                 .await?;
@@ -656,6 +692,21 @@ impl PairingStore for PostgresPairingStore {
             )
             .await?;
             Ok(())
+        })
+    }
+
+    fn revoke_let_in_by(&self, id: &str) -> Result<usize> {
+        let id = id.to_string();
+        self.block_on(async move {
+            let conn = self.pool.get().await?;
+            let revoked = conn
+                .execute(
+                    "UPDATE approved_devices SET revoked = TRUE
+                     WHERE let_in_by = $1 AND NOT revoked",
+                    &[&id],
+                )
+                .await?;
+            Ok(revoked as usize)
         })
     }
 
@@ -688,11 +739,11 @@ impl PairingStore for PostgresPairingStore {
             let conn = self.pool.get().await?;
             let rows = conn
                 .query(
-                    "SELECT id, device_name, scopes, token_hash, created_at, last_used,
-                            revoked, expires_at, client_id
-                     FROM approved_devices
+                    &format!(
+                        "SELECT {DEVICE_COLUMNS} FROM {DEVICES}
                      WHERE expires_at IS NULL OR expires_at > NOW()
-                     ORDER BY created_at DESC",
+                     ORDER BY created_at DESC"
+                    ),
                     &[],
                 )
                 .await?;
@@ -793,11 +844,11 @@ impl PairingStore for PostgresPairingStore {
             let conn = self.pool.get().await?;
             let row = conn
                 .query_opt(
-                    "SELECT id, device_name, scopes, token_hash, created_at, last_used,
-                            revoked, expires_at, client_id
-                     FROM approved_devices
-                     WHERE client_id = $1 AND revoked = FALSE
-                     ORDER BY created_at DESC LIMIT 1",
+                    &format!(
+                        "SELECT {DEVICE_COLUMNS} FROM {DEVICES}
+                     WHERE client_id = $1 AND NOT revoked
+                     ORDER BY created_at DESC LIMIT 1"
+                    ),
                     &[&client_id],
                 )
                 .await?;
@@ -1131,6 +1182,7 @@ mod tests {
                 last_used: None,
                 revoked: false,
                 expires_at: None,
+                let_in: None,
             };
             s.register_device(&device).unwrap();
 
@@ -1178,6 +1230,25 @@ mod tests {
         .await;
     }
 
+    macro_rules! on_postgres {
+        ($($check:ident)+) => { $(
+            #[tokio::test(flavor = "multi_thread")]
+            async fn $check() {
+                with_embedded_pg(|store| async move {
+                    crate::both_stores::$check(store.as_ref());
+                })
+                .await;
+            }
+        )+ };
+    }
+
+    on_postgres! {
+        a_device_works_only_while_the_one_that_let_it_in_does
+        a_device_past_its_time_keeps_what_it_let_in
+        a_device_paired_again_keeps_what_it_let_in_unless_revoked
+        what_a_device_let_in_can_be_revoked_for_good
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn parity_normalize_device_scopes_heals_devices_and_pending_requests() {
         with_embedded_pg(|store| async move {
@@ -1197,6 +1268,7 @@ mod tests {
                 last_used: None,
                 revoked,
                 expires_at: None,
+                let_in: None,
             };
             s.register_device(&device("wild", vec!["*".to_string()], false))
                 .unwrap();
@@ -1274,6 +1346,7 @@ mod tests {
                 last_used: None,
                 revoked: false,
                 expires_at: None,
+                let_in: None,
             };
             s.register_device(&device).unwrap();
             s.rotate_device_token(&device.id, "tok_b", None).unwrap();
@@ -1313,6 +1386,7 @@ mod tests {
                 last_used: None,
                 revoked: false,
                 expires_at: None,
+                let_in: None,
             };
             s.register_device(&device).unwrap();
 

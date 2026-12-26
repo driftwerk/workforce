@@ -214,6 +214,7 @@ mod tests {
                     last_used: None,
                     revoked: false,
                     expires_at: None,
+                    let_in: None,
                 })
                 .unwrap();
         }

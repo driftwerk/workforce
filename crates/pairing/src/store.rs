@@ -59,6 +59,10 @@ pub trait PairingStore: Send + Sync {
     /// when two approvers race.
     fn claim_device_request(&self, id: &str, approved_by: &str) -> Result<bool>;
     fn register_device(&self, device: &ApprovedDevice) -> Result<()>;
+    /// Approve the device already holding `device.id` again, in one write, so
+    /// what it let in never finds it revoked in between. `Ok(false)` when it
+    /// was revoked meanwhile: nothing changed.
+    fn repair_device(&self, device: &ApprovedDevice) -> Result<bool>;
     fn get_device_by_id(&self, id: &str) -> Result<Option<ApprovedDevice>>;
     /// Look up a device by hashed bearer token. Returns the device plus
     /// [`TokenMatch`] indicating which column matched — `Current` for the
@@ -70,6 +74,8 @@ pub trait PairingStore: Send + Sync {
         token_hash: &str,
     ) -> Result<Option<(ApprovedDevice, TokenMatch)>>;
     fn revoke_device(&self, id: &str) -> Result<()>;
+    /// Revoke for good what device `id` let in, returning how many.
+    fn revoke_let_in_by(&self, id: &str) -> Result<usize>;
     fn list_devices(&self) -> Result<Vec<ApprovedDevice>>;
     fn update_device_last_used(&self, id: &str) -> Result<()>;
     fn rotate_device_token(
@@ -486,6 +492,9 @@ impl SqlitePairingStore {
         // request, which the per-address pending cap counts by.
         let _ =
             conn.execute_batch("ALTER TABLE device_pairing_requests ADD COLUMN requester TEXT;");
+        // Idempotent migration: which device let another in, and as what.
+        let _ = conn.execute_batch("ALTER TABLE approved_devices ADD COLUMN let_in_by TEXT;");
+        let _ = conn.execute_batch("ALTER TABLE approved_devices ADD COLUMN let_in_for TEXT;");
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_device_requests_requester
                 ON device_pairing_requests(requester, status);",
@@ -520,6 +529,23 @@ fn parse_dt(s: &str) -> DateTime<Utc> {
 
 fn parse_optional_dt(s: Option<String>) -> Option<DateTime<Utc>> {
     s.and_then(|v| v.parse::<DateTime<Utc>>().ok())
+}
+
+/// A device read as [`DEVICE_COLUMNS`].
+fn device_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ApprovedDevice> {
+    let scopes_json: String = row.get(2)?;
+    Ok(ApprovedDevice {
+        id: row.get(0)?,
+        device_name: row.get(1)?,
+        client_id: row.get(8)?,
+        scopes: serde_json::from_str(&scopes_json).unwrap_or_default(),
+        token_hash: row.get(3)?,
+        created_at: parse_dt(&row.get::<_, String>(4)?),
+        last_used: parse_optional_dt(row.get(5)?),
+        revoked: row.get(6)?,
+        expires_at: parse_optional_dt(row.get(7)?),
+        let_in: LetIn::of(row.get(9)?, row.get(10)?),
+    })
 }
 
 fn count_live_pending(conn: &Connection, now: &str) -> Result<usize> {
@@ -902,8 +928,9 @@ impl PairingStore for SqlitePairingStore {
         let conn = self.lock()?;
         conn.execute(
             "INSERT OR REPLACE INTO approved_devices
-                (id, device_name, scopes, token_hash, created_at, revoked, expires_at, client_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                (id, device_name, scopes, token_hash, created_at, revoked, expires_at, client_id,
+                 let_in_by, let_in_for)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 device.id,
                 device.device_name,
@@ -913,73 +940,70 @@ impl PairingStore for SqlitePairingStore {
                 device.revoked as i32,
                 device.expires_at.map(|dt| dt.to_rfc3339()),
                 device.client_id,
+                device.let_in.as_ref().map(|l| &l.by),
+                device.let_in.as_ref().map(|l| &l.key),
             ],
         )?;
         Ok(())
     }
 
-    fn get_device_by_id(&self, id: &str) -> Result<Option<ApprovedDevice>> {
+    fn repair_device(&self, device: &ApprovedDevice) -> Result<bool> {
         let conn = self.lock()?;
-        let mut stmt = conn.prepare(
-            "SELECT id, device_name, scopes, token_hash, created_at, last_used, revoked, expires_at, client_id
-             FROM approved_devices WHERE id = ?1",
+        let changed = conn.execute(
+            "UPDATE approved_devices
+             SET device_name = ?2, scopes = ?3, token_hash = ?4, prev_token_hash = NULL,
+                 created_at = ?5, last_used = NULL, expires_at = ?6, client_id = ?7,
+                 let_in_by = ?8, let_in_for = ?9
+             WHERE id = ?1 AND revoked = 0",
+            params![
+                device.id,
+                device.device_name,
+                serde_json::to_string(&device.scopes)?,
+                device.token_hash,
+                device.created_at.to_rfc3339(),
+                device.expires_at.map(|dt| dt.to_rfc3339()),
+                device.client_id,
+                device.let_in.as_ref().map(|l| &l.by),
+                device.let_in.as_ref().map(|l| &l.key),
+            ],
         )?;
-        let mut rows = stmt.query_map(params![id], |row| {
-            let scopes_json: String = row.get(2)?;
-            Ok(ApprovedDevice {
-                id: row.get(0)?,
-                device_name: row.get(1)?,
-                client_id: row.get(8)?,
-                scopes: serde_json::from_str(&scopes_json).unwrap_or_default(),
-                token_hash: row.get(3)?,
-                created_at: parse_dt(&row.get::<_, String>(4)?),
-                last_used: parse_optional_dt(row.get(5)?),
-                revoked: row.get::<_, i32>(6)? != 0,
-                expires_at: parse_optional_dt(row.get(7)?),
-            })
-        })?;
-        match rows.next() {
-            Some(Ok(r)) => Ok(Some(r)),
-            Some(Err(e)) => Err(e.into()),
-            None => Ok(None),
-        }
+        Ok(changed == 1)
+    }
+
+    fn get_device_by_id(&self, id: &str) -> Result<Option<ApprovedDevice>> {
+        self.lock()?
+            .query_row(
+                &format!("SELECT {DEVICE_COLUMNS} FROM {DEVICES} WHERE id = ?1"),
+                params![id],
+                device_from_row,
+            )
+            .optional()
+            .map_err(Into::into)
     }
 
     fn validate_device_token_hash(
         &self,
         token_hash: &str,
     ) -> Result<Option<(ApprovedDevice, TokenMatch)>> {
-        let conn = self.lock()?;
-        let mut stmt = conn.prepare(
-            "SELECT id, device_name, scopes, token_hash, created_at, last_used, revoked, expires_at, client_id
-             FROM approved_devices WHERE (token_hash = ?1 OR prev_token_hash = ?1) AND revoked = 0",
-        )?;
-        let mut rows = stmt.query_map(params![token_hash], |row| {
-            let scopes_json: String = row.get(2)?;
-            Ok(ApprovedDevice {
-                id: row.get(0)?,
-                device_name: row.get(1)?,
-                client_id: row.get(8)?,
-                scopes: serde_json::from_str(&scopes_json).unwrap_or_default(),
-                token_hash: row.get(3)?,
-                created_at: parse_dt(&row.get::<_, String>(4)?),
-                last_used: parse_optional_dt(row.get(5)?),
-                revoked: false,
-                expires_at: parse_optional_dt(row.get(7)?),
-            })
-        })?;
-        match rows.next() {
-            Some(Ok(device)) => {
-                let kind = if device.token_hash == token_hash {
-                    TokenMatch::Current
-                } else {
-                    TokenMatch::Previous
-                };
-                Ok(Some((device, kind)))
-            }
-            Some(Err(e)) => Err(e.into()),
-            None => Ok(None),
-        }
+        let device = self
+            .lock()?
+            .query_row(
+                &format!(
+                    "SELECT {DEVICE_COLUMNS} FROM {DEVICES}
+                     WHERE (token_hash = ?1 OR prev_token_hash = ?1) AND NOT revoked"
+                ),
+                params![token_hash],
+                device_from_row,
+            )
+            .optional()?;
+        Ok(device.map(|device| {
+            let kind = if device.token_hash == token_hash {
+                TokenMatch::Current
+            } else {
+                TokenMatch::Previous
+            };
+            (device, kind)
+        }))
     }
 
     fn revoke_device(&self, id: &str) -> Result<()> {
@@ -989,6 +1013,14 @@ impl PairingStore for SqlitePairingStore {
             params![id],
         )?;
         Ok(())
+    }
+
+    fn revoke_let_in_by(&self, id: &str) -> Result<usize> {
+        let conn = self.lock()?;
+        Ok(conn.execute(
+            "UPDATE approved_devices SET revoked = 1 WHERE let_in_by = ?1 AND revoked = 0",
+            params![id],
+        )?)
     }
 
     fn normalize_device_scopes(&self, canonical: &[String]) -> Result<usize> {
@@ -1010,26 +1042,12 @@ impl PairingStore for SqlitePairingStore {
 
     fn list_devices(&self) -> Result<Vec<ApprovedDevice>> {
         let conn = self.lock()?;
-        let mut stmt = conn.prepare(
-            "SELECT id, device_name, scopes, token_hash, created_at, last_used, revoked, expires_at, client_id
-             FROM approved_devices
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {DEVICE_COLUMNS} FROM {DEVICES}
              WHERE (expires_at IS NULL OR expires_at > datetime('now'))
-             ORDER BY created_at DESC",
-        )?;
-        let rows = stmt.query_map([], |row| {
-            let scopes_json: String = row.get(2)?;
-            Ok(ApprovedDevice {
-                id: row.get(0)?,
-                device_name: row.get(1)?,
-                client_id: row.get(8)?,
-                scopes: serde_json::from_str(&scopes_json).unwrap_or_default(),
-                token_hash: row.get(3)?,
-                created_at: parse_dt(&row.get::<_, String>(4)?),
-                last_used: parse_optional_dt(row.get(5)?),
-                revoked: row.get::<_, i32>(6)? != 0,
-                expires_at: parse_optional_dt(row.get(7)?),
-            })
-        })?;
+             ORDER BY created_at DESC"
+        ))?;
+        let rows = stmt.query_map([], device_from_row)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
@@ -1105,31 +1123,18 @@ impl PairingStore for SqlitePairingStore {
     }
 
     fn find_device_by_client_id(&self, client_id: &str) -> Result<Option<ApprovedDevice>> {
-        let conn = self.lock()?;
-        let mut stmt = conn.prepare(
-            "SELECT id, device_name, scopes, token_hash, created_at, last_used, revoked, expires_at, client_id
-             FROM approved_devices WHERE client_id = ?1 AND revoked = 0
-             ORDER BY created_at DESC LIMIT 1",
-        )?;
-        let mut rows = stmt.query_map(params![client_id], |row| {
-            let scopes_json: String = row.get(2)?;
-            Ok(ApprovedDevice {
-                id: row.get(0)?,
-                device_name: row.get(1)?,
-                client_id: row.get(8)?,
-                scopes: serde_json::from_str(&scopes_json).unwrap_or_default(),
-                token_hash: row.get(3)?,
-                created_at: parse_dt(&row.get::<_, String>(4)?),
-                last_used: parse_optional_dt(row.get(5)?),
-                revoked: false,
-                expires_at: parse_optional_dt(row.get(7)?),
-            })
-        })?;
-        match rows.next() {
-            Some(Ok(r)) => Ok(Some(r)),
-            Some(Err(e)) => Err(e.into()),
-            None => Ok(None),
-        }
+        self.lock()?
+            .query_row(
+                &format!(
+                    "SELECT {DEVICE_COLUMNS} FROM {DEVICES}
+                     WHERE client_id = ?1 AND NOT revoked
+                     ORDER BY created_at DESC LIMIT 1"
+                ),
+                params![client_id],
+                device_from_row,
+            )
+            .optional()
+            .map_err(Into::into)
     }
 
     // ---- Node pairing ----
@@ -1402,6 +1407,7 @@ mod tests {
             last_used: None,
             revoked: false,
             expires_at: None,
+            let_in: None,
         };
         store.register_device(&device).unwrap();
 
@@ -1437,6 +1443,7 @@ mod tests {
             last_used: None,
             revoked: false,
             expires_at: None,
+            let_in: None,
         };
         store.register_device(&device).unwrap();
 
@@ -1488,6 +1495,7 @@ mod tests {
             last_used: None,
             revoked: false,
             expires_at: None,
+            let_in: None,
         };
         store.register_device(&device).unwrap();
         store
@@ -1529,6 +1537,7 @@ mod tests {
             last_used: None,
             revoked,
             expires_at: None,
+            let_in: None,
         };
         store
             .register_device(&device("wild", vec!["*".to_string()], false))

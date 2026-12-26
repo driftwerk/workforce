@@ -316,6 +316,8 @@ pub(crate) async fn approve_and_link(
         }
     };
 
+    let holder = || identity_store.and_then(|store| identity_for_device(store, &device.id));
+    let earlier = holder();
     let link = match choice {
         LinkChoice::FromHint => {
             let link = identity_hint.as_deref().and_then(|hint| {
@@ -364,6 +366,12 @@ pub(crate) async fn approve_and_link(
             Some((identity_id.to_string(), "identity"))
         }
     };
+    // What a device let in was its person's: it doesn't follow it to another.
+    if earlier.is_some() && holder() != earlier {
+        if let Err(e) = pairing.revoke_let_in_by_async(device.id.clone()).await {
+            warn!(device_id = %device.id, error = %e, "Revoking what a moved device had let in failed");
+        }
+    }
 
     Ok(DeviceApproval {
         device,
@@ -687,17 +695,43 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use workforce_identity::sqlite::SqliteIdentityStore;
-    use workforce_pairing::{PairingConfig, SqlitePairingStore};
+    use workforce_pairing::{PairingConfig, PairingStore, SqlitePairingStore};
 
-    fn pairing_with_ttl(code_ttl_secs: u64) -> DevicePairingService {
+    fn pairing_over(devices: Arc<SqlitePairingStore>, code_ttl_secs: u64) -> DevicePairingService {
         DevicePairingService::new(
-            Arc::new(SqlitePairingStore::in_memory().unwrap()),
+            devices,
             PairingConfig {
                 device_pairing_enabled: true,
                 code_ttl_secs,
                 ..Default::default()
             },
         )
+    }
+
+    fn pairing_with_ttl(code_ttl_secs: u64) -> DevicePairingService {
+        pairing_over(
+            Arc::new(SqlitePairingStore::in_memory().unwrap()),
+            code_ttl_secs,
+        )
+    }
+
+    /// A phone `device` let in.
+    fn let_in_by(device: &str) -> ApprovedDevice {
+        ApprovedDevice {
+            id: "phone".to_string(),
+            device_name: "Phone".to_string(),
+            client_id: None,
+            scopes: vec!["chat".to_string()],
+            token_hash: "phone-token".to_string(),
+            created_at: chrono::Utc::now(),
+            last_used: None,
+            revoked: false,
+            expires_at: None,
+            let_in: Some(workforce_pairing::LetIn {
+                by: device.to_string(),
+                key: "acme".to_string(),
+            }),
+        }
     }
 
     fn pairing() -> DevicePairingService {
@@ -962,7 +996,11 @@ mod tests {
 
     #[tokio::test]
     async fn an_admin_moves_a_repaired_device_and_its_old_holder_lets_go() {
-        let (pairing, store) = (pairing(), SqliteIdentityStore::in_memory().unwrap());
+        let devices = Arc::new(SqlitePairingStore::in_memory().unwrap());
+        let (pairing, store) = (
+            pairing_over(devices.clone(), 900),
+            SqliteIdentityStore::in_memory().unwrap(),
+        );
         let before = person(&store, "before@example.com");
         let after = person(&store, "after@example.com");
         let first = request(&pairing, None, None, Some("client-1")).await;
@@ -970,6 +1008,8 @@ mod tests {
             .await
             .unwrap()
             .device;
+
+        devices.register_device(&let_in_by(&device.id)).unwrap();
 
         let again = request(&pairing, None, None, Some("client-1")).await;
         let moved = approve_and_link(
@@ -986,6 +1026,10 @@ mod tests {
         .unwrap();
 
         assert_eq!(moved.device.id, device.id, "a re-pair keeps the device id");
+        assert!(
+            pairing.device("phone").unwrap().unwrap().revoked,
+            "what it let in was its earlier person's"
+        );
         assert_eq!(
             identity_for_device(&store, &device.id),
             Some(after.id.to_string())
@@ -999,14 +1043,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_person_repairs_their_own_device() {
-        let (pairing, store) = (pairing(), SqliteIdentityStore::in_memory().unwrap());
+    async fn a_person_repairs_their_own_device_and_keeps_what_it_let_in() {
+        let devices = Arc::new(SqlitePairingStore::in_memory().unwrap());
+        let (pairing, store) = (
+            pairing_over(devices.clone(), 900),
+            SqliteIdentityStore::in_memory().unwrap(),
+        );
         let kings = person(&store, "kings@example.com");
         for _ in 0..2 {
+            let code = request(&pairing, None, None, Some("client-1")).await;
+            let device =
+                approve_and_link(&pairing, Some(&store), &code, "self", signed_in(kings.id))
+                    .await
+                    .unwrap()
+                    .device;
+            devices.register_device(&let_in_by(&device.id)).unwrap();
             let code = request(&pairing, None, None, Some("client-1")).await;
             approve_and_link(&pairing, Some(&store), &code, "self", signed_in(kings.id))
                 .await
                 .unwrap();
+            assert!(!pairing.device("phone").unwrap().unwrap().revoked);
         }
         assert_eq!(
             store.get_by_id(kings.id).unwrap().unwrap().linked_ids.len(),

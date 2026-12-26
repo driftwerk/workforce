@@ -210,7 +210,42 @@ pub struct ApprovedDevice {
     pub revoked: bool,
     /// Token expiry. `None` means never expires (backward compat).
     pub expires_at: Option<DateTime<Utc>>,
+    /// Set when another device of the same person's let this one in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub let_in: Option<LetIn>,
 }
+
+/// How a device was let in by another: it works only while that one is
+/// approved, whichever way that one is revoked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LetIn {
+    /// The device that let it in.
+    pub by: String,
+    /// An opaque key for what was let in, the same each time it is.
+    #[serde(default, skip_serializing)]
+    pub key: String,
+}
+
+impl LetIn {
+    /// From its two columns, which are set together.
+    pub(crate) fn of(by: Option<String>, key: Option<String>) -> Option<Self> {
+        by.zip(key).map(|(by, key)| Self { by, key })
+    }
+}
+
+/// What a store reads of a device, from [`DEVICES`].
+pub(crate) const DEVICE_COLUMNS: &str = "id, device_name, scopes, token_hash, created_at, \
+     last_used, revoked, expires_at, client_id, let_in_by, let_in_for";
+
+/// The approved devices as every read sees them: one let in by another
+/// counts as revoked once that other is, or is gone.
+pub(crate) const DEVICES: &str = "(SELECT d.id, d.device_name, d.scopes, d.token_hash, \
+     d.prev_token_hash, d.created_at, d.last_used, d.expires_at, d.client_id, d.let_in_by, \
+     d.let_in_for, \
+     (d.revoked OR (d.let_in_by IS NOT NULL AND NOT EXISTS ( \
+         SELECT 1 FROM approved_devices AS by_device \
+         WHERE by_device.id = d.let_in_by AND NOT by_device.revoked))) AS revoked \
+     FROM approved_devices AS d) AS devices";
 
 /// A node pairing request from a compute node wanting to join.
 #[derive(Debug, Clone, Serialize, Deserialize)]

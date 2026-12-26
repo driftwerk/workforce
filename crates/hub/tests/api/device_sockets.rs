@@ -14,7 +14,7 @@ use workforce_identity::sqlite::SqliteIdentityStore;
 use workforce_identity::store::IdentityStore;
 use workforce_identity::types::{Identity, IdentityRole, IdentityStatus};
 use workforce_pairing::{
-    ApprovedDevice, DevicePairingService, PairingConfig, PairingStore, SqlitePairingStore,
+    ApprovedDevice, DevicePairingService, LetIn, PairingConfig, PairingStore, SqlitePairingStore,
 };
 
 use crate::support::{agent_service, serve, token_for, GatewayParts};
@@ -64,6 +64,7 @@ fn device(id: &str, token: &str) -> ApprovedDevice {
         last_used: None,
         revoked: false,
         expires_at: None,
+        let_in: None,
     }
 }
 
@@ -389,4 +390,31 @@ async fn a_desk_that_pings() {
     hub.stores.devices.revoke_device("mac").unwrap();
     let ends = async { while answers_a_ping(&mut mac).await {} };
     assert!(tokio::time::timeout(SOON, ends).await.is_ok());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_and_the_computer_that_let_it_in() {
+    let hub = hub(sqlite()).await;
+    let Stores { devices, people } = &hub.stores;
+    let phone = ApprovedDevice {
+        let_in: Some(LetIn {
+            by: "mac".into(),
+            key: "k".into(),
+        }),
+        ..device("phone", "phone")
+    };
+    devices.register_device(&phone).unwrap();
+    let link = |links: &mut HashMap<_, _>| {
+        links.insert("ios_device:phone".to_string(), "phone".to_string());
+    };
+    assert!(people.change_links(hub.sam.id, &link).unwrap());
+    let (mut used, mut quiet) = (hub.chat("phone").await, hub.chat("phone").await);
+    let mut other = hub.chat("laptop").await;
+    assert!(answers(&mut used).await);
+
+    devices.revoke_device("mac").unwrap();
+
+    assert!(!answers(&mut used).await);
+    assert!(tokio::time::timeout(SOON, over(&mut quiet)).await.is_ok());
+    assert!(answers(&mut other).await);
 }

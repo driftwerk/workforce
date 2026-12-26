@@ -132,6 +132,15 @@ impl DevicePairingService {
         Ok(())
     }
 
+    /// Async-safe: what `device_id` let in is revoked for good, however the
+    /// device itself stands.
+    pub async fn revoke_let_in_by_async(&self, device_id: String) -> Result<usize> {
+        let store = Arc::clone(&self.store);
+        tokio::task::spawn_blocking(move || store.revoke_let_in_by(&device_id))
+            .await
+            .map_err(|e| eyre::eyre!("spawn_blocking join error: {e}"))?
+    }
+
     /// The paired device `device_id`, revoked or not; `None` when there is
     /// no such device.
     pub fn device(&self, device_id: &str) -> Result<Option<ApprovedDevice>> {
@@ -453,36 +462,37 @@ fn approve_in(
         Some(now + Duration::seconds(config.device_token_ttl_secs as i64))
     };
 
-    // If client_id matches an existing device, reuse its id for stable identity
-    let device_id = if let Some(ref cid) = req.client_id {
-        if let Ok(Some(existing)) = store.find_device_by_client_id(cid) {
-            // Remove the old device record so we can re-register with the same id
-            store.revoke_device(&existing.id)?;
-            existing.id
-        } else {
-            req.id.clone()
-        }
-    } else {
-        req.id.clone()
-    };
-
-    let device = ApprovedDevice {
-        id: device_id.clone(),
+    let approved = |id: String| ApprovedDevice {
+        id,
         device_name: req.device_name.clone(),
         client_id: req.client_id.clone(),
         scopes: req.scopes.clone(),
-        token_hash,
+        token_hash: token_hash.clone(),
         created_at: now,
         last_used: None,
         revoked: false,
         expires_at,
+        let_in: None,
     };
-    store.register_device(&device)?;
+    // A client_id naming a device still approved keeps that device's id.
+    let again = req
+        .client_id
+        .as_deref()
+        .and_then(|cid| store.find_device_by_client_id(cid).ok().flatten())
+        .map(|existing| approved(existing.id));
+    let device = match again {
+        Some(device) if store.repair_device(&device)? => device,
+        _ => {
+            let device = approved(req.id.clone());
+            store.register_device(&device)?;
+            device
+        }
+    };
     store.set_device_pending_token(&req.id, &token)?;
 
     info!(
         device_name = req.device_name,
-        device_id = device_id,
+        device_id = device.id,
         "Approved device pairing"
     );
     Ok((device, token))

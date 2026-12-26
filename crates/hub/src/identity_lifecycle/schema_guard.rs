@@ -697,6 +697,24 @@ const CLAIMS: &[(&str, &str, &str, Claim)] = &[
     ),
     (
         "pairing",
+        "approved_devices",
+        "let_in_by",
+        NotPersonal("the device that let another in"),
+    ),
+    (
+        "pairing",
+        "device_invites",
+        "let_in_by",
+        NotPersonal("the device that invites another"),
+    ),
+    (
+        "pairing",
+        "device_invites",
+        "person_id",
+        NotPersonal("whose device gave an invitation, which no one else's account takes up"),
+    ),
+    (
+        "pairing",
         "channel_allowlist",
         "sender_id",
         By(C::ChannelAllowlist),

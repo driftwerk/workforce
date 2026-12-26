@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod both_stores;
 pub mod channel;
 pub mod code;
 pub mod device;
