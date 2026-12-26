@@ -766,10 +766,8 @@ impl ClaudeChatService {
         }
     }
 
-    /// Spawn a background task that re-pulls every project's base
-    /// clones every `interval`, so a `/cc` session starts from recent
-    /// commits without waiting on a fetch. Failures degrade to
-    /// warn-and-continue.
+    /// Spawn a background task that re-pulls every project's working
+    /// clones every `interval`. Failures degrade to warn-and-continue.
     ///
     /// Only the leader refreshes: instances share the data volume, and two
     /// running git in one clone fail each other. Leadership is consulted
