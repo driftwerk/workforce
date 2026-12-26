@@ -2449,7 +2449,7 @@ impl CrewHub {
             match closing {
                 Some(_) => {
                     let line = "Every ticket is done or dropped.".to_string();
-                    self.plan_turn_now(id, vec![line]).await
+                    self.plan_turn_now(id, vec![line]).await;
                 }
                 None => self.closing_over(id),
             }
@@ -3584,35 +3584,46 @@ impl CrewHub {
             && self.plan_ticket_of(session).await.is_some()
     }
 
-    /// One `[Desk plan]` turn of plan `id`'s boss, for `lines`.
+    /// One `[Desk plan]` turn of plan `id`'s boss, for `lines`: what keeps
+    /// them as said stays only once they went through.
     pub(super) async fn plan_turn(&self, id: Uuid, lines: Vec<String>) {
-        self.plan_turn_as(id, self.plan_turn_now(id, lines)).await;
+        let went = self
+            .plan_turn_as(id, self.plan_turn_now(id, lines.clone()))
+            .await
+            .unwrap_or(Went::Dropped);
+        self.lines_went(id, &lines, went);
     }
 
     /// `turn`, about plan `id`, run as its boss's: with nothing else of its
-    /// own deciding at once ([`super::mind`]).
-    async fn plan_turn_as(&self, id: Uuid, turn: impl std::future::Future<Output = ()>) {
+    /// own deciding at once ([`super::mind`]). None when the plan couldn't
+    /// be read.
+    async fn plan_turn_as<T>(
+        &self,
+        id: Uuid,
+        turn: impl std::future::Future<Output = T>,
+    ) -> Option<T> {
         let boss = match self.desk.plan(id).await {
             Ok(detail) => detail.summary.plan.boss,
-            Err(_) => return,
+            Err(_) => return None,
         };
         if !self.runs_classic(&boss) {
-            return turn.await;
+            return Some(turn.await);
         }
         self.yield_to_person(&boss).await;
-        self.with_mind(&boss, "a plan's turn", turn).await;
+        Some(self.with_mind(&boss, "a plan's turn", turn).await)
     }
 
-    pub(super) async fn plan_turn_now(&self, id: Uuid, lines: Vec<String>) {
+    pub(super) async fn plan_turn_now(&self, id: Uuid, lines: Vec<String>) -> Went {
         let Ok(detail) = self.desk.plan(id).await else {
-            return;
+            return Went::Dropped;
         };
         // Finished, it has no turn left: what was gathered for it is moot.
         if matches!(
             detail.summary.plan.state,
             PlanState::Done | PlanState::Dropped
         ) {
-            return self.plan_turns_over(id, "Its plan is finished.").await;
+            self.plan_turns_over(id, "Its plan is finished.").await;
+            return Went::Dropped;
         }
         let boss = self
             .boss_of_plan(&detail.summary.plan)
@@ -3649,13 +3660,13 @@ impl CrewHub {
                 }
                 None => {}
             }
-            return;
+            return Went::Dropped;
         };
         if !self.runs_classic(service.agent_id.as_str()) {
             return self.plan_noticed(&o, &detail, closing, &lines).await;
         }
         if closing.is_none() && !self.spend_boss_turn(&service, &o) {
-            return;
+            return Went::Dropped;
         }
         if closing.is_some() {
             self.closing_started(id);
@@ -3699,16 +3710,22 @@ impl CrewHub {
         )
         .await;
         self.turn_ran(service.agent_id.as_str(), &ran);
-        match &ran {
-            Ok(_) => self.plan_turns_over(id, "Its turns run again.").await,
+        let went = match &ran {
+            Ok(_) => {
+                self.plan_turns_over(id, "Its turns run again.").await;
+                Went::Told
+            }
             Err(e) => {
                 tracing::warn!(plan = %id, error = %format!("{e:#}"), "the boss's plan turn failed");
                 if closing.is_none() && self.unbound(&o) {
                     self.plan_turn_again(&service, &p, lines, &format!("{e:#}"))
                         .await;
+                    Went::Again
+                } else {
+                    Went::Dropped
                 }
             }
-        }
+        };
         let closes = match closing {
             Some(Closing::Now) => true,
             Some(Closing::AfterTurn) => self.nothing_came_of_it(&p).await,
@@ -3721,6 +3738,7 @@ impl CrewHub {
         } else {
             self.closing_over(id);
         }
+        went
     }
 
     /// At Act fully, plan `p`'s turn for `lines` failed, as `why`: told
@@ -4220,6 +4238,17 @@ pub(super) fn moved_on(p: &Plan, lines: &[String]) -> String {
         p.revision,
         reported(&said.join("\n"), "Desk's plan"),
     )
+}
+
+/// What became of the lines a plan's turn was started for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Went {
+    /// Its boss had them, in a turn or a notice kept.
+    Told,
+    /// Its turn failed, and is told again with them after a wait.
+    Again,
+    /// Nobody had them: no turn ran, or no notice was kept.
+    Dropped,
 }
 
 /// What a boss's closing summary of a plan whose goal isn't read met says.

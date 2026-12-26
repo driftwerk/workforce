@@ -18,7 +18,7 @@ use workforce_desk::plan::{Closing, Plan};
 use workforce_desk::PlanDetail;
 
 use super::conversing::in_its_words;
-use super::plan::{ended, moved_on, review_next, settled_unmet, stands, UNMET_SUMMARY};
+use super::plan::{ended, moved_on, review_next, settled_unmet, stands, Went, UNMET_SUMMARY};
 use super::tools::Bound;
 use super::CrewHub;
 use crate::boss::notices::conversation_of;
@@ -142,11 +142,12 @@ impl CrewHub {
         detail: &PlanDetail,
         closing: Option<Closing>,
         lines: &[String],
-    ) {
+    ) -> Went {
         let p = &detail.summary.plan;
         let id = p.id;
         let (Some(bosses), Some(c)) = (self.bosses(), self.plan_conversation(p).await) else {
-            return self.closing_over(id);
+            self.closing_over(id);
+            return Went::Dropped;
         };
         let moved = || {
             format!(
@@ -159,7 +160,7 @@ impl CrewHub {
             (Some(Closing::Now), _) => {
                 let ended = ended(p);
                 if !self.close_plan(p, None, &By::desk(&ended)).await {
-                    return;
+                    return Went::Dropped;
                 }
                 (
                     done_dedupe(id),
@@ -203,10 +204,15 @@ impl CrewHub {
         // read met, or the person's answer moves a settled plan on.
         self.closing_over(id);
         match kept {
-            Ok(Some(_)) => bosses.bus.kick(c.id).await,
-            Ok(None) => {}
+            Ok(Some(_)) => {
+                bosses.bus.kick(c.id).await;
+                Went::Told
+            }
+            // It had that notice before, without these lines.
+            Ok(None) => Went::Dropped,
             Err(e) => {
                 tracing::warn!(plan = %id, error = %format!("{e:#}"), "a plan's notice wasn't kept for its boss");
+                Went::Dropped
             }
         }
     }

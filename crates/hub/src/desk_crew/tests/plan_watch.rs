@@ -27,7 +27,7 @@ use super::stalls::{
     looks_inside_when_told, woken_by, Shape,
 };
 use super::*;
-use workforce_desk::account::{Account, Done, Ref, RefKind};
+use workforce_desk::account::{self, Account, Ref, RefKind, Written};
 use workforce_desk::account_store::Put;
 use workforce_desk::board::TicketState;
 use workforce_desk::crew::Party;
@@ -128,27 +128,28 @@ pub(super) async fn names_pr(d: &Desk, s: uuid::Uuid, n: u64) {
     names_prs(d, s, &[n]).await;
 }
 
-/// `s`'s account names each of `prs`, and no other: written over the one
-/// kept, as a write that doesn't know that one's version is lost.
+/// `s`'s account names each of `prs` too, merged onto the one kept, as its
+/// next writing would be.
 async fn names_prs(d: &Desk, s: uuid::Uuid, prs: &[u64]) {
+    let written = Written {
+        done: prs
+            .iter()
+            .map(|n| {
+                let pr = Ref {
+                    kind: RefKind::Pr,
+                    id: format!("#{n}"),
+                    url: None,
+                };
+                (format!("Opened #{n}"), vec![pr])
+            })
+            .collect(),
+        ..Default::default()
+    };
     eventually("its account kept", async || {
-        let mut a = Account::new(s, "", chrono::Utc::now());
-        a.version = d
-            .store()
-            .session_account(s)
-            .await
-            .unwrap()
-            .map_or(0, |kept| kept.version);
-        a.done.extend(prs.iter().map(|n| Done {
-            text: format!("Opened #{n}"),
-            refs: vec![Ref {
-                kind: RefKind::Pr,
-                id: format!("#{n}"),
-                url: None,
-            }],
-            at: chrono::Utc::now(),
-            restated: false,
-        }));
+        let now = chrono::Utc::now();
+        let kept = d.store().session_account(s).await.unwrap();
+        let kept = kept.unwrap_or_else(|| Account::new(s, "", now));
+        let a = account::merge(&kept, &written, now);
         let put = d.store().session_account_put(&a).await.unwrap();
         matches!(put, Put::Kept(_)).then_some(())
     })
@@ -721,7 +722,8 @@ async fn what_is_kept_as_a_session_s_that_isnt_told_reaches_the_boss() {
 
 /// VEL-88: an owner whose own look stays silent leaves nobody untold: the
 /// boss hears of its checks while its account also names a pull request
-/// GitHub can't return, and of its merge while it names another still open.
+/// GitHub can't return, and of its merge while it names another still open,
+/// from a session that names one of its own still open too.
 #[tokio::test(flavor = "multi_thread")]
 async fn what_an_owner_isnt_told_of_its_own_pull_request_reaches_the_boss() {
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
@@ -741,7 +743,7 @@ async fn what_an_owner_isnt_told_of_its_own_pull_request_reaches_the_boss() {
             sessions.iter().find(|s| s.cwd == cwd).unwrap()
         };
         let (owner, reader) = (at(&theirs), at(&folder));
-        // #1499 was never read, and can't be.
+        // #1499 can't be read.
         crew.pull_seen(REPO, 1487, green("hop-7", "633bd9a8c0ffee"));
         names_prs(&d, owner.id, &[1487, 1499]).await;
         turn_ends(&d, &base, owner, "Opened #1487; waiting on CI.").await;
@@ -754,12 +756,15 @@ async fn what_an_owner_isnt_told_of_its_own_pull_request_reaches_the_boss() {
         })
         .await;
 
-        let pending = Pull {
+        // Each goes on with one of its own, still open: neither's own look
+        // says a merge.
+        let pending = |branch: &str| Pull {
             checks: Some("pending".into()),
-            ..green("hop-7-next", "d05e8a4c0ffee")
+            ..green(branch, "d05e8a4c0ffee")
         };
-        crew.pull_seen(REPO, 1500, pending);
-        names_prs(&d, owner.id, &[1487, 1500]).await;
+        crew.pull_seen(REPO, 1499, pending("hop-7-next"));
+        crew.pull_seen(REPO, 1501, pending("main"));
+        names_pr(&d, reader.id, 1501).await;
         let merged = Pull {
             merged: true,
             branch: Some("hop-7".into()),
@@ -831,9 +836,9 @@ async fn a_merged_pull_request_is_said_of_its_owners_ticket_or_as_one_with_no_kn
         assert_eq!(told_times(&d, reader.id, "#1491 merged").await, 0);
 
         // Its own, one after the other: the second is said without the first.
-        for (prs, n) in [(&[1493][..], 1493), (&[1493, 1494][..], 1494)] {
+        for n in [1493, 1494] {
             crew.pull_seen(REPO, n, merged("main"));
-            names_prs(&d, reader.id, prs).await;
+            names_pr(&d, reader.id, n).await;
             eventually("its own said", async || {
                 (asked_with(&llm, &[of(reader, n).as_str()]).await >= 1).then_some(())
             })
@@ -841,11 +846,68 @@ async fn a_merged_pull_request_is_said_of_its_owners_ticket_or_as_one_with_no_kn
         }
         assert_eq!(asked_with(&llm, &["#1493 merged", "#1494 merged"]).await, 0);
 
-        // Said of its owner's ticket, it isn't said again once that closed.
+        // Another turn done, the reader's own are said again, together. Not
+        // #1487: its owner has closed, so only the record that it was said
+        // of that one's ticket keeps it from being said as nobody's.
         d.end(owner.id, Some(By::you())).await.unwrap();
-        names_pr(&d, reader.id, 1487).await;
+        hook(
+            &hook_url(&base, reader.id).await,
+            json!({"hook_event_name": "UserPromptSubmit", "prompt": "Anything left?"}),
+        )
+        .await;
+        turn_ends(&d, &base, reader, "Nothing left.").await;
+        eventually("its own said again", async || {
+            (asked_with(&llm, &["#1493 merged", "#1494 merged"]).await >= 1).then_some(())
+        })
+        .await;
         tokio::time::sleep(Duration::from_millis(600)).await;
         assert_eq!(asked_with(&llm, &[of(reader, 1487).as_str()]).await, 0);
+        assert_eq!(asked_with(&llm, &[unknown, "#1487 is:"]).await, 0);
+    })
+    .await;
+}
+
+/// VEL-88: a line whose turn never ran isn't kept as said. With its hour's
+/// turns spent, the boss isn't told of a pull request's checks; a later
+/// look tells it, and not every look between tries.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_dropped_turn_didnt_say_is_said_by_a_later_look() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let folder = base.join("vellev");
+        repo(&folder, "git@github.com:acme/vellev.git");
+        let config = format!("{}max_turns_per_hour = 3\n", watching());
+        let (_overseer, state, d, llm) = hub_with(&base, pool, &config).await;
+        let crew = CrewHub::start(state, d.clone(), FAST, CancellationToken::new());
+        *crew.close_settle.lock() = chrono::Duration::zero();
+        let (id, sessions) = running(&d, &folder, 1).await;
+        let s = &sessions[0];
+        turn_ends(&d, &base, s, "I read #1487; it isn't mine.").await;
+        let (service, o) = crew.overseer_named("desk").unwrap();
+        while crew.spend_boss_turn(&service, &o) {}
+        crew.pull_seen(REPO, 1487, green("on-devbox", "633bd9a8c0ffee"));
+        names_pr(&d, s.id, 1487).await;
+
+        let dropped = || {
+            let w = crew.plan_watch.lock();
+            w.times_dropped(id, "CI on #1487's head 633bd9a")
+        };
+        eventually("its turn dropped", async || (dropped() >= 1).then_some(())).await;
+        let ci = "CI on #1487's head 633bd9a is green";
+        assert_eq!(asked_with(&llm, &[ci]).await, 0);
+        let mut most = 0;
+        eventually("the boss told by a later look", async || {
+            most = most.max(dropped());
+            (asked_with(&llm, &[ci]).await >= 1).then_some(())
+        })
+        .await;
+        // It looks each tenth of a second, for the six its hour lasts.
+        assert!(most <= 20, "woken {most} times for one line");
+        eventually("kept as said", async || (dropped() == 0).then_some(())).await;
+        let told = asked_with(&llm, &[ci]).await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert_eq!(asked_with(&llm, &[ci]).await, told, "said once");
     })
     .await;
 }

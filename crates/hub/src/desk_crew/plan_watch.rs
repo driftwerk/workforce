@@ -64,6 +64,7 @@ use workforce_desk::update_write::EventKind;
 
 use super::actions::{Action, Gate, Target};
 use super::github_seen::Pull;
+use super::plan::Went;
 use super::review::{self, short, Reviewing, Step, Unrecorded};
 use super::workspace::{self, Workspace};
 use super::{AgentService, CrewHub};
@@ -79,10 +80,40 @@ const STOPPED_KEY: &str = "plan-stopped:";
 #[derive(Default)]
 pub(crate) struct Watch {
     done: HashSet<String>,
+    /// What keeps each line to a plan's boss as said ([`Self::done`]), by
+    /// its plan and words, till its turn went through or was dropped.
+    saying: HashMap<(Uuid, String), Vec<String>>,
+    /// How many times in a row each such line was dropped.
+    dropped: HashMap<(Uuid, String), u32>,
     /// Each review Desk couldn't record yet, by its session: how many
     /// times it tried, and when it tries again.
     unrecorded: HashMap<Uuid, (u32, std::time::Instant)>,
 }
+
+impl Watch {
+    /// Whether anything done opens with `with`.
+    fn any(&self, with: &str) -> bool {
+        self.done.iter().any(|k| k.starts_with(with))
+    }
+
+    /// How many times in a row plan `id`'s line that says `words` was
+    /// dropped.
+    #[cfg(test)]
+    pub(super) fn times_dropped(&self, id: Uuid, words: &str) -> u32 {
+        let of = self.dropped.iter();
+        of.filter(|((plan, line), _)| *plan == id && line.contains(words))
+            .map(|(_, times)| *times)
+            .max()
+            .unwrap_or(0)
+    }
+}
+
+/// A line to a plan's boss, and what keeps it as said.
+type Line = (String, Vec<String>);
+
+/// The most a line that keeps being dropped waits to be said again, in
+/// minutes.
+const DROPPED_MOST: u32 = 15;
 
 /// How many times Desk tries to record a review it can't before it tells
 /// the boss, once, and leaves it to them.
@@ -214,7 +245,7 @@ struct Unowned {
 }
 
 /// The record that the checks of `repo`'s pull request `n` at `head`,
-/// failed (`red`) or not, were told, to its owner or to `boss`.
+/// failed (`red`) or not, were told to `boss`, or with none to a session.
 fn checks_told(boss: &str, repo: &str, n: u64, head: &str, red: bool) -> String {
     format!("told:{boss}:{}#{n}:{head}:{red}", repo.to_ascii_lowercase())
 }
@@ -685,7 +716,7 @@ impl CrewHub {
     /// back only when it is on record as told: who will be told is never
     /// guessed, as a wrong guess leaves nobody told.
     async fn say_unowned(&self, unowned: Vec<Unowned>) {
-        let mut lines: Vec<(Uuid, Vec<String>)> = Vec::new();
+        let mut lines: Vec<(Uuid, Vec<Line>)> = Vec::new();
         for u in &unowned {
             let line = match u.pull.open {
                 true => self.unowned_checks(u).await,
@@ -694,13 +725,72 @@ impl CrewHub {
             let Some(line) = line else {
                 continue;
             };
+            // Kept at once: another here may name the same one.
+            self.plan_watch.lock().done.extend(line.1.iter().cloned());
             match lines.iter_mut().find(|(plan, _)| *plan == u.plan) {
                 Some((_, of)) => of.push(line),
                 None => lines.push((u.plan, vec![line])),
             }
         }
         for (plan, lines) in lines {
-            self.wake_plan_with(plan, lines);
+            self.say_to_boss(plan, lines);
+        }
+    }
+
+    /// Wakes plan `id`'s boss with `lines` in one turn, each kept as said
+    /// by its records while the turn is under way ([`Self::lines_went`]).
+    fn say_to_boss(&self, id: Uuid, lines: Vec<Line>) {
+        let mut said = Vec::new();
+        {
+            let mut w = self.plan_watch.lock();
+            for (line, records) in lines {
+                w.done.extend(records.iter().cloned());
+                w.saying.insert((id, line.clone()), records);
+                said.push(line);
+            }
+        }
+        self.wake_plan_with(id, said);
+    }
+
+    /// What became of `lines`, plan `id`'s boss's. Dropped, what keeps one
+    /// as said is let go, so that a later look says it again: after a wait,
+    /// longer each time, so that a boss who takes no turn isn't woken on
+    /// every look.
+    pub(super) fn lines_went(&self, id: Uuid, lines: &[String], went: Went) {
+        if went == Went::Again {
+            return;
+        }
+        let mut dropped = Vec::new();
+        {
+            let mut w = self.plan_watch.lock();
+            for line in lines {
+                let key = (id, line.clone());
+                let Some(records) = w.saying.remove(&key) else {
+                    continue;
+                };
+                if went == Went::Told {
+                    w.dropped.remove(&key);
+                    continue;
+                }
+                let times = w.dropped.entry(key).or_default();
+                *times += 1;
+                dropped.push((*times, records));
+            }
+        }
+        for (times, records) in dropped {
+            let minute = self.timing.minute;
+            let wait = super::backoff::after(times, minute, minute * DROPPED_MOST);
+            tracing::info!(plan = %id, times, wait_secs = wait.as_secs(), "a line to a plan's boss was dropped: it is said again after a wait");
+            let me = self.me.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(wait).await;
+                if let Some(crew) = me.upgrade() {
+                    let mut w = crew.plan_watch.lock();
+                    for record in &records {
+                        w.done.remove(record);
+                    }
+                }
+            });
         }
     }
 
@@ -721,7 +811,7 @@ impl CrewHub {
     /// What `u`'s boss is told of its finished checks, at any level: once a
     /// head and outcome, and not when a session was told of them already
     /// (its owner, closed or moved on since or not).
-    async fn unowned_checks(&self, u: &Unowned) -> Option<String> {
+    async fn unowned_checks(&self, u: &Unowned) -> Option<Line> {
         let head = u.pull.head.as_deref()?;
         let (red, outcome) = match (u.pull.checks.as_deref()?, u.pull.failed.max(1)) {
             ("success", _) => (false, "green".to_string()),
@@ -730,21 +820,25 @@ impl CrewHub {
             _ => return None,
         };
         let told = checks_told(&u.boss, &u.repo, u.n, head, red);
-        if self.plan_watch.lock().done.contains(&told) {
-            return None;
+        let to_a_session = checks_told("", &u.repo, u.n, head, red);
+        {
+            let w = self.plan_watch.lock();
+            if w.done.contains(&told) || w.done.contains(&to_a_session) {
+                return None;
+            }
         }
-        // What can't be read is looked at again next look.
+        // By whichever boss. What can't be read is looked at again next look.
         let on_a_line = self
             .desk
             .store()
-            .line_told(&u.boss, None, &ci_said(u.n, head, red))
+            .line_told(None, None, &ci_said(u.n, head, red))
             .await
             .ok()?;
-        let (kept, on) = self.around(u).await?;
-        self.plan_watch.lock().done.insert(told);
         if on_a_line {
+            self.plan_watch.lock().done.insert(to_a_session);
             return None;
         }
+        let (kept, on) = self.around(u).await?;
         let whose = match (kept.is_empty(), &on[..]) {
             (false, _) => "Desk's record has it as another session's work".to_string(),
             (true, []) => {
@@ -760,12 +854,13 @@ impl CrewHub {
                 on.len()
             ),
         };
-        Some(format!(
+        let line = format!(
             "{key}: CI on #{}'s head {} is {outcome} (checked on GitHub). {key}'s session names it. {whose}. Desk has no record of telling a session: tell the one whose work it is (crew.nudge), if one is.",
             u.n,
             short(head),
             key = u.key
-        ))
+        );
+        Some((line, vec![told]))
     }
 
     /// What `u`'s boss is told of its merge. One known to be another
@@ -774,19 +869,18 @@ impl CrewHub {
     /// the branch as it merges, and with nothing said the ticket stands
     /// still (VEL-6, 19 Nov). It is said of each ticket whose session names
     /// it, unless it was said of its owner's.
-    async fn unowned_merge(&self, u: &Unowned) -> Option<String> {
+    async fn unowned_merge(&self, u: &Unowned) -> Option<Line> {
         let said = merge_said(u.session, &u.at, &u.repo, u.n);
         let told = merge_told(&u.boss, &u.repo, u.n);
         let mine = format!("{told}{}", u.session);
-        let (once, any, others) = {
+        let any = {
             let w = self.plan_watch.lock();
-            let mut on_record = w.done.iter().filter(|k| k.starts_with(&told)).peekable();
-            let any = on_record.peek().is_some();
-            (w.done.contains(&said), any, on_record.any(|k| *k != mine))
+            let mut on_record = w.done.iter().filter(|k| k.starts_with(&told));
+            if w.done.contains(&said) || on_record.any(|k| *k != mine) {
+                return None;
+            }
+            w.done.contains(&mine)
         };
-        if once {
-            return None;
-        }
         let (kept, on) = self.around(u).await?;
         let n = u.n;
         let check = format!(
@@ -806,24 +900,15 @@ impl CrewHub {
             )),
             _ => None,
         };
-        {
-            let mut w = self.plan_watch.lock();
-            w.done.insert(said);
-            if others || known.is_some() && any {
-                return None;
-            }
-            if known.is_some() {
-                w.done.insert(mine);
-            }
+        if known.is_some() && any {
+            return None;
         }
+        let mut records = vec![said];
+        records.extend(known.is_some().then_some(mine));
         let whose = known
             .unwrap_or_else(|| format!("Desk couldn't tell whose pull request #{n} is: {check}"));
-        Some(merged_line(
-            &u.key,
-            &self.merged_at(n, &u.pull),
-            u.state,
-            &whose,
-        ))
+        let line = merged_line(&u.key, &self.merged_at(n, &u.pull), u.state, &whose);
+        Some((line, records))
     }
 
     /// "#n merged at 12:04", in the person's time when GitHub says when.
@@ -868,18 +953,31 @@ impl CrewHub {
             n,
             pull: pull.clone(),
         };
-        let (mut pulls, mut repos) = (Vec::new(), Vec::new());
+        let (mut pulls, mut repos, mut merged) = (Vec::new(), Vec::new(), Vec::new());
         for (repo, n, mut pull) in self.pulls_named(service, v).await {
-            // One not shown to be its own: its checks aren't told it, and
-            // being open it still keeps "every one merged" back.
-            if let Some(open) = pull.as_mut().filter(|p| p.open) {
-                if !self.owns(v, &repo, n, open).await {
-                    unowned.push(not_its(&repo, n, open));
-                    open.checks = None;
+            if let Some(p) = pull.as_mut().filter(|p| p.open) {
+                // One not shown to be its own: its checks aren't told it,
+                // and being open it still keeps "every one merged" back.
+                if !self.owns(v, &repo, n, p).await {
+                    unowned.push(not_its(&repo, n, p));
+                    p.checks = None;
+                }
+            } else if let Some(p) = pull.as_ref().filter(|p| p.merged) {
+                let once = merge_said(v.id, &at, &repo, n);
+                if !self.plan_watch.lock().done.contains(&once) {
+                    let its = self.owns(v, &repo, n, p).await;
+                    merged.push((repo.clone(), n, p.clone(), its));
                 }
             }
             pulls.push((n, pull));
             repos.push(repo);
+        }
+        let still = pulls.iter().any(|(_, p)| p.as_ref().is_none_or(|p| p.open));
+        self.merges_to_say(boss, v.id, &at, still, &mut merged);
+        // Another's is passed on whatever else this one names; its own wait
+        // till every one it names merged.
+        for (repo, n, pull, _) in merged.iter().filter(|(.., its)| !its) {
+            unowned.push(not_its(repo, *n, pull));
         }
         match landed(&pulls) {
             None => {}
@@ -916,7 +1014,12 @@ impl CrewHub {
                 // What it was told before the hub last started is on its
                 // line: not said again (#1487, told of one head three times).
                 let said = ci_said(n, &head, failed > 0);
-                let told = match self.desk.store().line_told(boss, Some(v.id), &said).await {
+                let told = match self
+                    .desk
+                    .store()
+                    .line_told(Some(boss), Some(v.id), &said)
+                    .await
+                {
                     Ok(told) => told,
                     Err(e) => {
                         tracing::info!(session = %v.id, error = %e, "whether a session was told of its CI couldn't be read; looked at again next look");
@@ -944,33 +1047,31 @@ impl CrewHub {
                     message,
                     reply_to: None,
                 };
-                let on_record = repos
+                let repo = repos
                     .iter()
                     .zip(&pulls)
                     .find(|(_, (m, p))| {
                         *m == n && p.as_ref().and_then(|p| p.head.as_ref()) == Some(&head)
                     })
-                    .map(|(repo, _)| checks_told(boss, repo, n, &head, failed > 0));
+                    .map(|(repo, _)| repo.as_str());
+                let on_record =
+                    |to: &str| repo.map(|repo| checks_told(to, repo, n, &head, failed > 0));
                 let why = format!("{key}'s session waits on CI, which finished.");
                 if self.gate(&action, o) != Gate::Run {
                     // The boss is told instead, as for the merged.
-                    {
-                        self.plan_watch.lock().done.extend(on_record);
-                        self.wake_plan(
-                            p.summary.plan.id,
-                            format!(
-                                "{key}'s session finished its turn waiting on CI; CI on #{n}'s head {} is now {}. Tell it with crew.nudge.",
-                                short(&head),
-                                if failed == 0 { "green" } else { "red" }
-                            ),
-                        );
-                    }
+                    let line = format!(
+                        "{key}'s session finished its turn waiting on CI; CI on #{n}'s head {} is now {}. Tell it with crew.nudge.",
+                        short(&head),
+                        if failed == 0 { "green" } else { "red" }
+                    );
+                    let records = std::iter::once(once).chain(on_record(boss)).collect();
+                    self.say_to_boss(p.summary.plan.id, vec![(line, records)]);
                     return;
                 }
                 let by = self.by_at_level(self.by_boss(service, &why), o);
                 match self.perform(&action, by).await {
                     Ok(_) => {
-                        self.plan_watch.lock().done.extend(on_record);
+                        self.plan_watch.lock().done.extend(on_record(""));
                         tracing::info!(session = %v.id, n, "a session waiting on CI was told it finished");
                     }
                     Err(e) => {
@@ -980,30 +1081,48 @@ impl CrewHub {
                 }
             }
             Some(Landed::Merged) => {
-                let mut said = Vec::new();
-                for (repo, (n, pull)) in repos.iter().zip(&pulls) {
-                    let Some(pull) = pull.as_ref().filter(|p| p.merged) else {
-                        continue;
-                    };
-                    // Each once: a new one isn't said with the earlier ones.
-                    let once = merge_said(v.id, &at, repo, *n);
-                    if self.plan_watch.lock().done.contains(&once) {
-                        continue;
-                    }
-                    if !self.owns(v, repo, *n, pull).await {
-                        unowned.push(not_its(repo, *n, pull));
-                        continue;
-                    }
-                    let told = format!("{}{}", merge_told(boss, repo, *n), v.id);
-                    self.plan_watch.lock().done.extend([once, told]);
+                let (mut said, mut records) = (Vec::new(), Vec::new());
+                for (repo, n, pull, _) in merged.iter().filter(|(.., its)| *its) {
+                    records.push(merge_said(v.id, &at, repo, *n));
+                    records.push(format!("{}{}", merge_told(boss, repo, *n), v.id));
                     said.push(self.merged_at(*n, pull));
                 }
                 if said.is_empty() {
                     return;
                 }
                 let line = merged_line(key, &said.join(", "), t.ticket.ticket.state, "");
-                self.wake_plan(p.summary.plan.id, line);
+                self.say_to_boss(p.summary.plan.id, vec![(line, records)]);
             }
+        }
+    }
+
+    /// Leaves in `merged` (each with whether it is `session`'s own) those
+    /// to say of `session`'s ticket now. New ones are said without the
+    /// earlier ones. With none new, all are said again once its session
+    /// finished another turn, as its ticket still stands; not while `still`
+    /// one it names is open or unread, as it goes on with that.
+    fn merges_to_say(
+        &self,
+        boss: &str,
+        session: Uuid,
+        at: &str,
+        still: bool,
+        merged: &mut Vec<(String, u64, Pull, bool)>,
+    ) {
+        let w = self.plan_watch.lock();
+        let of = format!("merged:{session}:");
+        let new = |(repo, n, _, its): &(String, u64, Pull, bool)| {
+            let pull = format!(":{repo}#{n}");
+            let said = w
+                .done
+                .iter()
+                .any(|k| k.starts_with(&of) && k.ends_with(&pull));
+            !said && (*its || !w.any(&merge_told(boss, repo, *n)))
+        };
+        if merged.iter().any(new) {
+            merged.retain(new);
+        } else if still || w.any(&format!("{of}{at}:")) {
+            merged.clear();
         }
     }
 
