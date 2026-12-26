@@ -956,7 +956,7 @@ async fn a_boss_answers_to_be_heard_only_the_words_that_were_spoken() {
             let crate::boss::limit::Round::Run(work) = round else {
                 panic!("nothing holds it");
             };
-            let input = crate::boss::inbox::round(None, &batch, chrono_tz::UTC);
+            let (input, _) = crate::boss::inbox::laid_out(None, &batch, chrono_tz::UTC);
             let turn = crate::boss::closing::BossTurn::new(c.latest_turn(), &batch);
             store.give(id, &[seq], turn.id()).await.unwrap();
             let ended = hands.run(&c, &input, &turn, work).await;

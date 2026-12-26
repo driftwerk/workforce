@@ -5,6 +5,7 @@ use std::collections::HashSet;
 
 use chrono_tz::Tz;
 use uuid::Uuid;
+use workforce_common::session::WordsAt;
 
 use super::person::SPOKEN;
 use super::store::{Notice, NoticeKind};
@@ -23,6 +24,8 @@ const HEAD: &str = "[Notices since your last look, oldest first]";
 /// ([`crate::turn_loop::voice_mode_directive`]).
 const ALOUD: &str = "\n(They hear your answer to this: what you tell them with \
      crew.tell_person is read to them.)";
+/// What a round's parts, and its entries, are set apart by.
+const APART: &str = "\n\n";
 pub(crate) const AGAIN: &str = "(again: you may have seen this before the last turn ended)";
 /// What the notices a runner gives a running turn are known by there.
 const GIVEN: &str = "boss:";
@@ -79,21 +82,36 @@ pub fn alike(notices: &[Notice], phones: &HashSet<Uuid>, limited: &HashSet<Uuid>
 }
 
 /// A round's input: Desk's mark that it isn't the person's own message,
-/// what is owed whole first (`regiven`), then `batch` numbered in order.
-pub fn round(regiven: Option<&str>, batch: &[Notice], tz: Tz) -> String {
+/// what is owed whole first (`regiven`), then `batch` numbered in order;
+/// and where each of the person's words in it sits.
+pub fn laid_out(regiven: Option<&str>, batch: &[Notice], tz: Tz) -> (String, Vec<WordsAt>) {
+    let entries: Vec<(String, Option<usize>)> = batch
+        .iter()
+        .enumerate()
+        .map(|(i, n)| entry(i + 1, n, tz))
+        .collect();
+    let words = entries
+        .iter()
+        .zip(batch)
+        .rev()
+        .scan(0, |after, ((line, tail), n)| {
+            let at = tail
+                .map(|tail| WordsAt::new(n.notice.dedupe.clone(), &n.notice.text, *after + tail));
+            *after += line.len() + APART.len();
+            Some(at)
+        })
+        .flatten()
+        .collect();
     let notices = (!batch.is_empty()).then(|| {
-        let lines: Vec<String> = batch
-            .iter()
-            .enumerate()
-            .map(|(i, n)| entry(i + 1, n, tz))
-            .collect();
-        format!("{HEAD}\n\n{}", lines.join("\n\n"))
+        let lines: Vec<String> = entries.into_iter().map(|(line, _)| line).collect();
+        format!("{HEAD}\n\n{}", lines.join(APART))
     });
-    std::iter::once(CHECK_IN.to_string())
+    let text = std::iter::once(CHECK_IN.to_string())
         .chain(regiven.map(str::to_string))
         .chain(notices)
         .collect::<Vec<_>>()
-        .join("\n\n")
+        .join(APART);
+    (text, words)
 }
 
 /// Whether `n` is the person's words, said aloud.
@@ -102,27 +120,36 @@ fn aloud(n: &Notice) -> bool {
 }
 
 /// Notice `n` as entry `number`: the person's own words said as theirs,
-/// with the handle of their ask.
-fn entry(number: usize, n: &Notice, tz: Tz) -> String {
+/// with the handle of their ask, and how many bytes of the entry follow
+/// those words.
+fn entry(number: usize, n: &Notice, tz: Tz) -> (String, Option<usize>) {
     let at = n.notice.at.with_timezone(&tz).format("%H:%M");
     let again = match n.gives > 0 {
         true => format!(" {AGAIN}"),
         false => String::new(),
     };
     match n.notice.kind {
-        NoticeKind::Person => format!(
-            "{number}. {at} · the person {} to you{again}:\n{}{}{}",
-            if aloud(n) { "spoke" } else { "wrote" },
-            n.notice.text,
-            if aloud(n) { ALOUD } else { "" },
-            ask_handle(n)
+        NoticeKind::Person => {
+            let (said, aloud) = match aloud(n) {
+                true => ("spoke", ALOUD),
+                false => ("wrote", ""),
+            };
+            let handle = ask_handle(n)
                 .map(|h| format!("\n(On your work list as ask {h}.)"))
-                .unwrap_or_default()
-        ),
-        kind => format!(
-            "{number}. {at} · {}{again}\n{}",
-            kind.as_str(),
-            n.notice.text
+                .unwrap_or_default();
+            let text = &n.notice.text;
+            (
+                format!("{number}. {at} · the person {said} to you{again}:\n{text}{aloud}{handle}"),
+                Some(aloud.len() + handle.len()),
+            )
+        }
+        kind => (
+            format!(
+                "{number}. {at} · {}{again}\n{}",
+                kind.as_str(),
+                n.notice.text
+            ),
+            None,
         ),
     }
 }
@@ -185,7 +212,7 @@ mod tests {
         let mut spoken = notice(1, NoticeKind::Person, "Is it out?", 0);
         spoken.notice.source = SPOKEN.into();
         let typed = notice(2, NoticeKind::Person, "And the docs?", 0);
-        let said = round(None, &[spoken, typed], chrono_tz::UTC);
+        let (said, words) = laid_out(None, &[spoken, typed], chrono_tz::UTC);
         let aloud = format!("the person spoke to you:\nIs it out?{ALOUD}");
         assert!(said.contains(&aloud), "{said}");
         assert!(
@@ -193,6 +220,15 @@ mod tests {
             "{said}"
         );
         assert_eq!(said.matches(ALOUD).count(), 1);
+        let placed: Vec<&str> = words
+            .iter()
+            .map(|w| &said[w.within(&said).unwrap()])
+            .collect();
+        assert_eq!(
+            placed,
+            ["And the docs?", "Is it out?"],
+            "what is said beside them is none of their words"
+        );
     }
 
     #[test]
@@ -202,7 +238,7 @@ mod tests {
             notice(2, NoticeKind::WatchEnd, "PR #618 is green.", 1),
             notice(3, NoticeKind::Person, "Leave the export alone.", 0),
         ];
-        let said = round(
+        let (said, _) = laid_out(
             Some("[Your work list's open items]"),
             &batch,
             chrono_tz::UTC,
@@ -232,6 +268,26 @@ mod tests {
             !said.contains("1. 14:02 · turn_end\nTicket 3 finished.\n(On"),
             "only the person's words are asks: {said}"
         );
-        assert_eq!(round(None, &[], chrono_tz::UTC), CHECK_IN);
+        assert_eq!(laid_out(None, &[], chrono_tz::UTC).0, CHECK_IN);
+    }
+
+    #[test]
+    fn a_round_says_where_each_of_the_person_s_words_sit_in_it_by_their_key() {
+        let batch = [
+            notice(1, NoticeKind::Person, "Ship the export.", 0),
+            notice(2, NoticeKind::TurnEnd, "Ship the export.", 0),
+            notice(3, NoticeKind::Person, "«and the PRs»", 1),
+        ];
+        let (said, words) = laid_out(Some("[Your work list]"), &batch, chrono_tz::UTC);
+        let placed: Vec<(&str, &str)> = words
+            .iter()
+            .map(|w| (w.key.as_str(), &said[w.within(&said).unwrap()]))
+            .collect();
+        assert_eq!(
+            placed,
+            [("3", "«and the PRs»"), ("1", "Ship the export.")],
+            "the person's alone: {said}"
+        );
+        assert!(laid_out(None, &[], chrono_tz::UTC).1.is_empty());
     }
 }
