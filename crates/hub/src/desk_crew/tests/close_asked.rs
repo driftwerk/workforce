@@ -629,19 +629,31 @@ async fn a_cleanup_looks_again_before_each_close_and_leaves_one_now_asking() {
             (b.d.view(s.id).unwrap().state == SessionState::Asking).then_some(())
         })
         .await;
-        let c = b.store.conversation(b.conversation).await.unwrap().unwrap();
-        heard(&b.store, &c, "dm:m1", "Clean up the finished sessions.").await;
-
-        let mut one = close(&s, true);
-        one["whole_turn"] = json!(true);
-        let left = b.call("crew.control", one).await;
-        assert!(
-            format!("{left:?}").contains("only the person can answer"),
-            "{left:?}"
-        );
+        let close_in_cleanup = super::super::actions::Action::Close {
+            session: s.id,
+            asked: true,
+        };
+        let left = b
+            .crew
+            .perform_with(
+                &close_in_cleanup,
+                By::manager("desk", "Desk", "The person asked to clean up."),
+                &super::super::assignments::Order {
+                    whole_turn: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("it asks the person something");
+        assert!(left.contains("only the person can answer"), "{left}");
         assert!(is_open(&b.d, s.id));
 
-        let named = b.call("crew.control", close(&s, true)).await;
+        // The boss can't make a named close wait as a cleanup's does.
+        let c = b.store.conversation(b.conversation).await.unwrap().unwrap();
+        heard(&b.store, &c, "dm:m1", "Close the asks session.").await;
+        let mut named = close(&s, true);
+        named["whole_turn"] = json!(true);
+        let named = b.call("crew.control", named).await;
         assert!(named.is_ok(), "{named:?}");
         closed(&b.d, s.id).await;
     })

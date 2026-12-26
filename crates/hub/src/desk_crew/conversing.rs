@@ -499,9 +499,29 @@ impl CrewHub {
         tool: &'static str,
         input: &Value,
     ) -> Result<Value, String> {
-        if cleans_up(tool, input) {
-            return self.clean_up(store, c, since, b, input).await;
+        // What Desk alone sets on a cleanup's closes is never the boss's to
+        // say.
+        let mut input = input.clone();
+        if let Some(o) = input.as_object_mut() {
+            o.remove(super::assignments::WHOLE_TURN);
+            o.remove(super::assignments::PERSONS_WORDS);
         }
+        match cleans_up(tool, &input) {
+            true => self.clean_up(store, c, since, b, &input).await,
+            false => self.act_one(store, c, since, b, tool, &input).await,
+        }
+    }
+
+    /// [`Self::act_conversing`] of a call that names what it acts on.
+    async fn act_one(
+        self: &Arc<Self>,
+        store: &dyn BossStore,
+        c: &Conversation,
+        since: chrono::DateTime<chrono::Utc>,
+        b: &Bound,
+        tool: &'static str,
+        input: &Value,
+    ) -> Result<Value, String> {
         let level = self.conversing_level(b);
         let w = match self.weigh(b, level, c, tool, input).await {
             Ok(w) => w,
@@ -654,16 +674,10 @@ impl CrewHub {
                     o.insert(super::assignments::WHOLE_TURN.into(), json!(whole_turn));
                 }
                 async move {
-                    let closed = Box::pin(self.act_conversing(
-                        store,
-                        c,
-                        since,
-                        b,
-                        super::closing::TOOL,
-                        &one,
-                    ))
-                    .await
-                    .map_err(Value::from);
+                    let closed =
+                        Box::pin(self.act_one(store, c, since, b, super::closing::TOOL, &one))
+                            .await
+                            .map_err(Value::from);
                     (id, closed)
                 }
             })
