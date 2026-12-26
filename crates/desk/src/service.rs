@@ -6089,7 +6089,9 @@ impl Desk {
     /// that ended on the question, holds it to that one: a session that asks
     /// something else by then is left asking. One Desk knows of no more (its
     /// log couldn't be read or written) is settled there all the same, so what
-    /// is listed can always be dismissed.
+    /// is listed can always be dismissed. Without it, only what the session
+    /// asks now is dismissed, and nothing by the person while its boss has
+    /// that: they may have meant something else of the session's.
     pub fn dismiss_asked(
         &self,
         id: Uuid,
@@ -6097,11 +6099,19 @@ impl Desk {
         by: Option<By>,
     ) -> Result<SessionView, DeskError> {
         let mut st = self.0.state.lock();
-        let state = st.records.get(&id).ok_or(DeskError::NotFound)?.state;
-        let asking = state == SessionState::Asking;
+        let r = st.records.get(&id).ok_or(DeskError::NotFound)?;
+        let asking = r.state == SessionState::Asking;
         let known = st.asked_turns.contains_key(&id);
-        if !asking && !known && meant.is_none() {
-            return Err(DeskError::Conflict("it isn't asking anything".into()));
+        if meant.is_none() {
+            if !asking {
+                return Err(DeskError::Conflict("it isn't asking anything".into()));
+            }
+            let person = by
+                .as_ref()
+                .is_some_and(|b| b.party.kind == crew::PartyKind::You);
+            if person && Self::view_of(&st, r).boss_has.is_some() {
+                return Err(DeskError::Conflict("its boss has what it asks".into()));
+            }
         }
         if known && meant.is_some_and(|turn| !st.asks_at(id, turn)) {
             return Err(DeskError::AskedAnew);
@@ -14221,12 +14231,16 @@ mod tests {
             assert_eq!(listed(&d, &logged).await, [asked], "its own work answers nothing");
             post(&d, s.id, json!({"hook_event_name": "Stop", "last_assistant_message": "All 214 tests pass.", "background_tasks": []})).await;
             assert_eq!(d.view(s.id).unwrap().state, SessionState::Done);
-            assert_eq!(listed(&d, &logged).await, [asked]);
 
             assert!(matches!(
                 d.dismiss_asked(s.id, Some(Uuid::new_v4()), None),
                 Err(DeskError::AskedAnew)
             ));
+            assert!(matches!(
+                d.dismiss_asked(s.id, None, Some(By::you())),
+                Err(DeskError::Conflict(_))
+            ));
+            assert_eq!(listed(&d, &logged).await, [asked]);
             d.dismiss_asked(s.id, Some(asked), None).unwrap();
             assert_eq!(d.view(s.id).unwrap().state, SessionState::Done);
             assert!(listed(&d, &logged).await.is_empty());
@@ -14234,6 +14248,43 @@ mod tests {
                 d.dismiss_asked(s.id, None, None),
                 Err(DeskError::Conflict(_))
             ));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_question_its_boss_has_is_never_dismissed_unnamed_by_the_person() {
+        with_test_pool(build_pool, |pool| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let d = desk(pool, dir.path()).await;
+            let s = new_session(&d, dir.path()).await;
+            turn_ending(
+                &d,
+                s.id,
+                "ship it",
+                "It is ready. Should I deploy it to staging?",
+            )
+            .await;
+            let boss = crew::Party::manager("sarah", "Sarah");
+            d.take_on(
+                s.id,
+                &boss,
+                crate::charge::How::Handed,
+                &Default::default(),
+                &By::you(),
+            )
+            .await
+            .unwrap();
+            assert!(d.boss_has_it(s.id));
+
+            assert!(matches!(
+                d.dismiss_asked(s.id, None, Some(By::you())),
+                Err(DeskError::Conflict(_))
+            ));
+            assert_eq!(d.view(s.id).unwrap().state, SessionState::Asking);
+            let its_boss = By::manager("sarah", "Sarah", "It no longer applies");
+            d.dismiss_asked(s.id, None, Some(its_boss)).unwrap();
+            assert_eq!(d.view(s.id).unwrap().state, SessionState::Done);
         })
         .await;
     }
