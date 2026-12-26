@@ -1817,10 +1817,6 @@ pub(crate) async fn build_enhanced_prompt_with_context(
         )
         .await
         {
-            let block = match boss_round && offered(held::DESK_WORK_TOOL) {
-                true => held::first_lines(&block, held::DESK_WORK_SHOWN, held::DESK_WORK_MORE),
-                false => block,
-            };
             turn_context.push('\n');
             turn_context.push_str(&block);
             turn_context.push('\n');

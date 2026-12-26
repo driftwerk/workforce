@@ -1047,8 +1047,10 @@ async fn rich_blocks_are_taught_where_the_agent_and_the_client_both_have_them() 
 }
 
 /// A boss conversation that can read the rich blocks whole is told only
-/// which it may write and where their syntax is; one that can't is taught
-/// them all.
+/// which it may write, when, and where their syntax is: main with its
+/// crew.read, one on the classic crew reads with crew.rich_output. One
+/// offered neither, as a Desk group's is on its own turn's surface, is
+/// taught them all.
 #[tokio::test]
 async fn a_boss_conversation_is_pointed_to_the_rich_blocks_it_can_read_whole() {
     use workforce_common::rich::RichFeatures;
@@ -1064,13 +1066,28 @@ async fn a_boss_conversation_is_pointed_to_the_rich_blocks_it_can_read_whole() {
         group.metadata = serde_json::json!({ "desk_boss": { "groupKey": "k" } });
         group
     };
-    let conversations: [(fn(&str) -> Session, &str); 2] =
-        [(main, "crew.read"), (group, "crew.rich_output")];
-    for ((conversation, tool), (offered, call)) in conversations
-        .into_iter()
-        .zip(crate::turn_loop::held::RICH_GUIDES)
-    {
-        assert_eq!(tool, offered);
+    async fn prompt(service: &AgentService, boss: &Session, surface: PromptSurface<'_>) -> String {
+        crate::turn_loop::build_enhanced_prompt_with_context(
+            service,
+            Some(&boss.id),
+            Some("alice"),
+            false,
+            Some("hello"),
+            None,
+            PromptPrivacy::Private,
+            false,
+            surface,
+        )
+        .await
+        .stable
+    }
+    let drawn = |service: &Arc<AgentService>, boss: &mut Session| {
+        boss.set_rendered_rich(RichFeatures::from_names(["tables,charts"]));
+        service.sessions.save(boss).unwrap();
+    };
+    let taught_whole = |text: &str| text.contains("```wf-table") && text.contains("```wf-chart");
+
+    for (tool, call) in crate::turn_loop::held::RICH_GUIDES {
         let tmp = tempfile::tempdir().unwrap();
         let service = plain_service(tmp.path()).await;
         std::fs::write(
@@ -1079,42 +1096,34 @@ async fn a_boss_conversation_is_pointed_to_the_rich_blocks_it_can_read_whole() {
         )
         .unwrap();
         service.reload_config().await.unwrap();
-        let mut boss = conversation(service.agent_id.as_str());
-        boss.set_rendered_rich(RichFeatures::from_names(["tables,charts"]));
-        service.sessions.save(&boss).unwrap();
-        let prompt = || async {
-            crate::turn_loop::build_enhanced_prompt_with_context(
-                &service,
-                Some(&boss.id),
-                Some("alice"),
-                false,
-                Some("hello"),
-                None,
-                PromptPrivacy::Private,
-                false,
-                PromptSurface::Full,
-            )
-            .await
-            .stable
-        };
+        let mut boss = main(service.agent_id.as_str());
+        drawn(&service, &mut boss);
 
-        let whole = prompt().await;
-        assert!(
-            whole.contains("```wf-table") && whole.contains("```wf-chart"),
-            "{tool}: {whole}"
-        );
+        let whole = prompt(&service, &boss, PromptSurface::Full).await;
+        assert!(taught_whole(&whole), "{tool}: {whole}");
 
         service
             .tools
             .register(crate::turn_loop::tools::tests::named(tool));
-        let pointed = prompt().await;
+        let pointed = prompt(&service, &boss, PromptSurface::Full).await;
         assert!(!pointed.contains("```wf-"), "{tool}: {pointed}");
         assert!(
-            pointed.contains("## Rich output\nThis chat draws wf-table, wf-chart from")
+            pointed.contains("## Rich output\nThis chat draws these from fenced blocks of strict JSON:\n- `wf-table` for ")
+                && pointed.contains("\n- `wf-chart` for ")
                 && pointed.contains(&format!("with {call}:")),
             "{tool}: {pointed}"
         );
         assert!(pointed.len() + 2_000 < whole.len(), "{tool}");
+
+        let mut desk_group = group(service.agent_id.as_str());
+        drawn(&service, &mut desk_group);
+        let surface =
+            crate::boss_links::tools::for_turn(&service, &desk_group, Arc::clone(&service.tools));
+        let its_own = prompt(&service, &desk_group, PromptSurface::Exclusive(&surface)).await;
+        assert!(
+            taught_whole(&its_own),
+            "a Desk group's boss beside {tool}: {its_own}"
+        );
     }
 }
 

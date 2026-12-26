@@ -95,7 +95,7 @@ async fn a_conversation_boss_reads_its_own_desk_dm_further_back_than_its_catch_u
             main.add_assistant_message(&format!("answered {n}."), 1);
         }
         b.overseer.sessions.save(&main).unwrap();
-        let caught_up = crate::agent_turn::catch_up(&main, None, None, &[]).unwrap();
+        let caught_up = crate::agent_turn::catch_up(&main, None, None).unwrap();
         assert!(
             !caught_up.contains("asked 0: ")
                 && caught_up

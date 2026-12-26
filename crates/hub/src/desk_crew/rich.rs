@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 
 use crate::serve::AgentService;
 
-pub const NAME: &str = crate::turn_loop::held::RICH_GUIDE;
+pub const NAME: &str = "crew.rich_output";
 
 pub const DESCRIPTION: &str = "The exact syntax, rules and examples of the rich blocks this chat draws (tables, charts, forms and the others your prompt's Rich output names). Read it before you write one: a block that breaks them shows as raw JSON.";
 
@@ -14,7 +14,7 @@ pub fn schema() -> Value {
 }
 
 /// What the conversation the call is made in is taught of its rich blocks.
-pub(super) fn guide(service: &AgentService) -> Value {
+pub(crate) fn guide(service: &AgentService) -> Value {
     let taught = workforce_agent::runner::CURRENT_SESSION_ID
         .try_with(String::clone)
         .ok()

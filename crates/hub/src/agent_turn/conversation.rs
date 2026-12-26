@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use chrono::{DateTime, Utc};
 use workforce_agent::llm::types::{ContentBlock, LlmMessage, Role};
 use workforce_common::channels::{is_crew_channel, DESK_CHANNEL};
-use workforce_common::session::{EngineSlot, MessageRole, Session, SessionMessage};
+use workforce_common::session::{EngineSlot, Session};
 use workforce_common::text::truncate_with_ellipsis;
 
 use super::{CliKind, Continuity};
@@ -26,11 +26,6 @@ pub(crate) const BOSS_CATCH_UP: usize = 12_000;
 /// Said in a boss conversation's catch-up when its older lines are left out.
 const BOSS_HISTORY_READ: &str = "[Older lines of this conversation are left out: crew.read with \
      agent_id set to your own and limit up to 100 reads your Desk DM with the person further back]";
-
-/// Said in a catch-up that leaves out the person's messages its turn's
-/// input gives again whole.
-const OWED_BELOW: &str = "[The person's messages of the last day are not repeated here: they \
-     are given below, whole, as their own words]";
 
 /// The shortest passage of a turn's input left out when its transcript
 /// already holds it: shorter ones (headings, one-line notes) cost less than
@@ -127,10 +122,8 @@ pub(super) fn opening(
 ) -> Vec<ContentBlock> {
     let resumed = transcript.resumed();
     let holds = resumed.map(|slot| &slot.holds);
-    let turn = crate::boss::hands::boss_turn();
-    let owed = turn.as_ref().map_or(&[][..], |turn| turn.owed_rows());
     conversation
-        .and_then(|c| catch_up(c.session, resumed, c.replay, owed))
+        .and_then(|c| catch_up(c.session, resumed, c.replay))
         .map(|text| ContentBlock::Text { text })
         .into_iter()
         .chain(task.iter().map(readable).map(|block| match (block, holds) {
@@ -299,15 +292,10 @@ fn readable(block: &ContentBlock) -> ContentBlock {
 /// by each message's own saved time: a session's messages are stamped by the
 /// one hub that serves it, so the order holds without a clock shared across
 /// hubs; the store keeps no sequence that a compaction doesn't renumber.
-/// The person's messages `owed` names, which the turn's input gives again
-/// whole, are left out and said to be given there, the budget spent on them
-/// all the same, so the catch-up covers the stretch it would have; but
-/// never less than what else was said since the oldest of them.
 pub(crate) fn catch_up(
     session: &Session,
     resumed: Option<&EngineSlot>,
     replay: Option<&SharedReplay>,
-    owed: &[String],
 ) -> Option<String> {
     let messages = &session.messages;
     let boss = session.is_boss_conversation() && session.channel == DESK_CHANNEL;
@@ -335,34 +323,11 @@ pub(crate) fn catch_up(
         (_, Some(summary), _) => (summary + 1, Some(messages[summary].content.as_str())),
         (None, None, _) => (0, None),
     };
-    let is_owed = |m: &SessionMessage| m.role == MessageRole::User && owed.contains(&m.id);
-    let owed_here: Vec<&SessionMessage> = messages[from..].iter().filter(|&m| is_owed(m)).collect();
-    let seen: std::borrow::Cow<'_, [SessionMessage]> = match owed_here.is_empty() {
-        true => std::borrow::Cow::Borrowed(&messages[from..]),
-        false => messages[from..]
-            .iter()
-            .filter(|&m| !is_owed(m))
-            .cloned()
-            .collect(),
-    };
-    let given_below = (!owed_here.is_empty()).then_some(OWED_BELOW);
-    let rendered_of = |shown: &[SessionMessage]| -> Vec<String> {
-        build_prior_messages(shown, replay)
-            .iter()
-            .rev()
-            .filter_map(render_line)
-            .collect()
-    };
-    let rendered = rendered_of(&seen);
-    let budget = match owed_here.iter().map(|m| m.timestamp).min() {
-        None => budget,
-        Some(oldest) => {
-            let since = seen.partition_point(|m| m.timestamp < oldest);
-            let replies: usize = rendered_of(&seen[since..]).iter().map(String::len).sum();
-            let copies: usize = owed_here.iter().map(|m| m.content.len()).sum();
-            budget.saturating_sub(copies).max(replies)
-        }
-    };
+    let rendered: Vec<String> = build_prior_messages(&messages[from..], replay)
+        .iter()
+        .rev()
+        .filter_map(render_line)
+        .collect();
     let left_out = (boss && rendered.iter().map(String::len).sum::<usize>() > budget)
         .then_some(BOSS_HISTORY_READ);
     let lines: Vec<String> = rendered
@@ -389,7 +354,6 @@ pub(crate) fn catch_up(
         .into_iter()
         .chain(summary.map(str::to_string))
         .chain(left_out.map(str::to_string))
-        .chain(given_below.map(str::to_string))
         .chain((!history.is_empty()).then_some(history))
         .collect::<Vec<_>>()
         .join("\n\n"),
@@ -572,10 +536,10 @@ mod tests {
             session
         };
         let boss = long(DESK_CHANNEL, true);
-        let fresh = catch_up(&boss, None, None, &[]).unwrap();
-        let resumed = catch_up(&boss, Some(&EngineSlot::fresh()), None, &[]).unwrap();
-        let other = catch_up(&long(DESK_CHANNEL, false), None, None, &[]).unwrap();
-        let elsewhere = catch_up(&long(CREW, true), None, None, &[]).unwrap();
+        let fresh = catch_up(&boss, None, None).unwrap();
+        let resumed = catch_up(&boss, Some(&EngineSlot::fresh()), None).unwrap();
+        let other = catch_up(&long(DESK_CHANNEL, false), None, None).unwrap();
+        let elsewhere = catch_up(&long(CREW, true), None, None).unwrap();
         assert!(fresh.len() <= BOSS_CATCH_UP + 400, "{}", fresh.len());
         assert!(other.len() > CATCH_UP_BUDGET - 1_000 && other.len() <= CATCH_UP_BUDGET + 400);
         assert!(fresh.contains("39: "), "the newest first");
@@ -589,53 +553,6 @@ mod tests {
         assert!(
             resumed.contains("20: ") && resumed.contains(BOSS_HISTORY_READ),
             "a resumed transcript isn't given its work list again, so it keeps the whole budget"
-        );
-    }
-
-    #[test]
-    fn a_fresh_boss_catch_up_leaves_out_the_person_s_words_given_whole_but_keeps_its_stretch() {
-        let mut boss = Session::new(DESK_CHANNEL, "person", "boss");
-        boss.metadata_object_mut().insert(
-            workforce_common::session::BOSS_KEY.into(),
-            serde_json::json!({}),
-        );
-        let asked: Vec<String> = (0..30)
-            .map(|n| {
-                let id = boss.add_user_message(&format!("asked {n}: {}", "w".repeat(1_000)), None);
-                boss.add_assistant_message(&format!("Noted {n}."), 1);
-                id
-            })
-            .collect();
-        boss.add_user_message("Where is the export now?", None);
-        let oldest = |text: &str| (0..30usize).find(|n| text.contains(&format!("asked {n}: ")));
-        let plain = catch_up(&boss, None, None, &[]).unwrap();
-        let owed = catch_up(&boss, None, None, &asked[27..]).unwrap();
-        for n in 27..30 {
-            assert!(plain.contains(&format!("asked {n}: ")));
-            assert!(!owed.contains(&format!("asked {n}: ")), "given whole below");
-            assert!(
-                owed.contains(&format!("Noted {n}.")),
-                "its own replies stay"
-            );
-        }
-        assert!(owed.contains(OWED_BELOW) && !plain.contains(OWED_BELOW));
-        assert!(owed.contains("asked 26: "), "{owed}");
-        let (plain_from, owed_from) = (oldest(&plain).unwrap(), oldest(&owed).unwrap());
-        assert!(
-            owed_from.abs_diff(plain_from) <= 1,
-            "the same stretch: {plain_from} and {owed_from}"
-        );
-        assert!(
-            owed.len() + 2_500 < plain.len(),
-            "the copies' room isn't refilled"
-        );
-
-        let all = catch_up(&boss, None, None, &asked).unwrap();
-        assert!(
-            (0..30)
-                .all(|n| all.contains(&format!("Noted {n}."))
-                    && !all.contains(&format!("asked {n}: "))),
-            "however much is given whole, every reply since stays: {all}"
         );
     }
 
@@ -849,7 +766,7 @@ mod tests {
         let fresh = of(&session);
         assert!(!fresh.resume, "started afresh from the summary made for it");
         assert_ne!(fresh.slot.map(|s| s.id), Some(slot.id));
-        assert!(catch_up(&session, None, None, &[])
+        assert!(catch_up(&session, None, None)
             .unwrap()
             .contains("All of it."));
     }
@@ -857,7 +774,7 @@ mod tests {
     #[test]
     fn a_resumed_transcript_is_never_given_the_summary_of_what_it_holds() {
         let (session, slot) = compacted_away();
-        let caught = catch_up(&session, Some(&slot), None, &[]).unwrap();
+        let caught = catch_up(&session, Some(&slot), None).unwrap();
         assert!(caught.contains("asked meanwhile"), "{caught}");
         assert!(!caught.contains("What was said before."), "{caught}");
         assert!(!caught.contains("old answer"), "{caught}");
@@ -866,14 +783,14 @@ mod tests {
     #[test]
     fn a_fresh_transcript_or_one_kept_before_its_message_s_time_was_gets_the_summary() {
         let (session, slot) = compacted_away();
-        assert!(catch_up(&session, None, None, &[])
+        assert!(catch_up(&session, None, None)
             .unwrap()
             .contains("What was said before."));
         let older = EngineSlot {
             synced_at: None,
             ..slot
         };
-        assert!(catch_up(&session, Some(&older), None, &[])
+        assert!(catch_up(&session, Some(&older), None)
             .unwrap()
             .contains("What was said before."));
     }

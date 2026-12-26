@@ -109,39 +109,92 @@ impl RichFeatures {
         Some(
             [HEADER, PROSE, TAKEAWAY]
                 .into_iter()
-                .chain(self.taught().map(|(_, section)| section))
+                .chain(self.taught().map(|taught| taught.section))
                 .collect(),
         )
     }
 
-    /// A short block naming the fences of these features and the tool
-    /// `guide` that gives [`Self::system_block`] whole, for a reader to load
-    /// when it is about to write one; `None` when they are all off.
+    /// A short block naming the fences of these features, when each is
+    /// used, and the tool `guide` that gives [`Self::system_block`] whole,
+    /// for a reader to load when it is about to write one; `None` when they
+    /// are all off.
     pub fn pointer_block(self, guide: &str) -> Option<String> {
-        let fences: Vec<&str> = self.taught().map(|(fence, _)| fence).collect();
-        (!fences.is_empty()).then(|| {
+        let uses: Vec<String> = self
+            .taught()
+            .map(|taught| format!("- `{}` for {}", taught.fence, taught.when))
+            .collect();
+        (!uses.is_empty()).then(|| {
             format!(
-                "\n\n## Rich output\nThis chat draws {} from fenced blocks of strict JSON. \
-                 Before you write one, read its exact syntax and examples with {guide}: a \
+                "\n\n## Rich output\nThis chat draws these from fenced blocks of strict JSON:\n\
+                 {}\nBefore you write one, read its exact syntax and examples with {guide}: a \
                  block that breaks them shows as raw JSON. {PROSE}",
-                fences.join(", ")
+                uses.join("\n")
             )
         })
     }
 
-    /// The fence and the section teaching it of each feature that is on.
-    fn taught(self) -> impl Iterator<Item = (&'static str, &'static str)> {
+    /// What is taught of each feature that is on.
+    fn taught(self) -> impl Iterator<Item = Taught> {
         [
-            (self.tables, "wf-table", TABLES),
-            (self.charts, "wf-chart", CHARTS),
-            (self.forms, "wf-form", FORMS),
-            (self.maps, "wf-map", MAPS),
-            (self.diagrams, "wf-diagram", DIAGRAMS),
-            (self.images, "wf-image", IMAGES),
-            (self.learning, "wf-learn", LEARNING),
+            (
+                self.tables,
+                Taught {
+                    fence: "wf-table",
+                    when: "any tabular result of 3 or more rows",
+                    section: TABLES,
+                },
+            ),
+            (
+                self.charts,
+                Taught {
+                    fence: "wf-chart",
+                    when: "a trend, share or comparison clearer as a picture",
+                    section: CHARTS,
+                },
+            ),
+            (
+                self.forms,
+                Taught {
+                    fence: "wf-form",
+                    when: "structured input you need from the person before you act",
+                    section: FORMS,
+                },
+            ),
+            (
+                self.maps,
+                Taught {
+                    fence: "wf-map",
+                    when: "a metric by region, when the geography is the point",
+                    section: MAPS,
+                },
+            ),
+            (
+                self.diagrams,
+                Taught {
+                    fence: "wf-diagram",
+                    when: "a process, decision path, hand-off or ordering of events",
+                    section: DIAGRAMS,
+                },
+            ),
+            (
+                self.images,
+                Taught {
+                    fence: "wf-image",
+                    when: "showing back a picture you were told the artifact_id of",
+                    section: IMAGES,
+                },
+            ),
+            (
+                self.learning,
+                Taught {
+                    fence: "wf-learn",
+                    when: "an exercise for the person to do",
+                    section: LEARNING,
+                },
+            ),
         ]
         .into_iter()
-        .filter_map(|(on, fence, section)| on.then_some((fence, section)))
+        .filter_map(|(on, taught)| on.then_some(taught))
     }
 
     fn flags(self) -> [(&'static str, bool); 8] {
@@ -170,6 +223,13 @@ impl RichFeatures {
             _ => None,
         }
     }
+}
+
+/// A feature's fence, when it is used, and the section teaching it.
+struct Taught {
+    fence: &'static str,
+    when: &'static str,
+    section: &'static str,
 }
 
 /// The fenced examples a block teaches, as `(fence language, JSON text)`.
@@ -493,8 +553,8 @@ mod tests {
         let pointer = some.pointer_block("crew.rich_output").unwrap();
         assert!(pointer.starts_with("\n\n## Rich output\n"), "{pointer}");
         assert!(
-            pointer.contains("draws wf-table, wf-chart from")
-                && pointer.contains("crew.rich_output"),
+            pointer.contains("strict JSON:\n- `wf-table` for any tabular result of 3 or more rows\n- `wf-chart` for ")
+                && pointer.contains("with crew.rich_output:"),
             "{pointer}"
         );
         assert!(
