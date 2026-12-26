@@ -110,9 +110,9 @@ impl<'a> LinkFrame<'a> {
         };
         let a_thread = |channel: &str| workforce_core::desk::dm_thread_parent(channel).is_some();
         match self {
-            Self::ChannelsChanged { agent_id, channel } => Some(of(*agent_id, *channel)),
+            Self::ChannelsChanged { agent_id, channel } => Some(of(agent_id, channel)),
             Self::ReadChanged { agent_id, channel } if a_thread(channel) => {
-                Some(of(*agent_id, *channel))
+                Some(of(agent_id, channel))
             }
             Self::DeskDelivered(d) if a_thread(&d.channel) => Some(of(&d.agent_id, &d.channel)),
             Self::NoticesChanged => Some(Self::ThreadsChanged {
