@@ -938,7 +938,7 @@ pub trait BossStore: Send + Sync {
         id: Uuid,
         starts: i64,
         note: &str,
-        told: &(dyn Fn(&Notice) -> NewNotice + Send + Sync),
+        told: &(dyn for<'n> Fn(&'n Notice) -> NewNotice + Send + Sync),
     ) -> Result<Option<(Conversation, bool)>>;
     /// The Watch of `parent`, a main conversation, on `anchor`, made with
     /// `id` when it has none: never counted among its open children.

@@ -822,7 +822,7 @@ impl BossStore for PostgresBossStore {
         id: Uuid,
         starts: i64,
         note: &str,
-        told: &(dyn Fn(&Notice) -> NewNotice + Send + Sync),
+        told: &(dyn for<'n> Fn(&'n Notice) -> NewNotice + Send + Sync),
     ) -> Result<Option<(Conversation, bool)>> {
         let mut client = self.pool.get().await?;
         let tx = client.transaction().await?;

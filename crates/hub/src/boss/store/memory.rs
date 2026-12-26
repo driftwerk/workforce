@@ -501,7 +501,7 @@ impl BossStore for MemoryBossStore {
         id: Uuid,
         starts: i64,
         note: &str,
-        told: &(dyn Fn(&Notice) -> NewNotice + Send + Sync),
+        told: &(dyn for<'n> Fn(&'n Notice) -> NewNotice + Send + Sync),
     ) -> Result<Option<(Conversation, bool)>> {
         let now = Utc::now();
         let mut rows = self.rows.lock();
