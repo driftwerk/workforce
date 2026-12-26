@@ -1540,25 +1540,28 @@ async fn at_act_fully_the_main_boss_has_each_machine_close_its_finished_sessions
         })
         .await;
         assert_eq!(asked, ["devbox"], "only the machine Desk reaches");
-        let lines = eventually("its update to say what devbox did", async || {
+        let (closed_on, kept_on) = (format!("devbox/{closed}"), format!("devbox/{kept}"));
+        eventually("its update to say what devbox closed and kept open", async || {
             let lines: Vec<(ClosedKind, String, Option<String>)> = said(&overseer, &d)
                 .await
                 .into_iter()
-                .flat_map(|l| l.sessions.into_iter().map(move |s| (l.kind, s.session_id, s.why)))
+                .flat_map(|l| {
+                    l.sessions
+                        .into_iter()
+                        .map(move |s| (l.kind, s.session_id, s.why))
+                })
                 .collect();
-            (lines.len() == 2).then_some(lines)
+            let closed_said = lines
+                .iter()
+                .any(|(k, id, _)| *k == ClosedKind::Closed && *id == closed_on);
+            let kept_said = lines.iter().any(|(k, id, why)| {
+                *k == ClosedKind::KeptOpen
+                    && *id == kept_on
+                    && why.as_deref().is_some_and(|w| w.contains("uncommitted"))
+            });
+            (closed_said && kept_said).then_some(())
         })
         .await;
-        assert!(
-            lines.iter().any(|(k, id, _)| *k == ClosedKind::Closed && *id == format!("devbox/{closed}")),
-            "{lines:?}"
-        );
-        assert!(
-            lines.iter().any(|(k, id, why)| *k == ClosedKind::KeptOpen
-                && *id == format!("devbox/{kept}")
-                && why.as_deref().is_some_and(|w| w.contains("uncommitted"))),
-            "{lines:?}"
-        );
 
         crew.look_at_finished_sessions().await;
         assert_eq!(
