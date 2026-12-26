@@ -1260,7 +1260,11 @@ async fn a_phone_hears_a_turn_another_copy_of_the_hub_runs() {
             let (person, pool) = (person.clone(), pool.clone());
             hub_of(scout, person, on, desk, pool, at.path(), BOSS, stop).await
         };
-        let (runs, hears) = (copy(&dirs[0]).await, copy(&dirs[1]).await);
+        let runs = copy(&dirs[0]).await;
+        // A copy reads which conversations there are as it starts.
+        let sid = runs.sid();
+        let hears = copy(&dirs[1]).await;
+        assert_eq!(hears.sid(), sid);
         let phone = runs.paired(false).await;
         let mut ws = hears.listening(phone).await;
         let app = runs.app(phone).await;
@@ -1329,8 +1333,11 @@ async fn a_bosss_answer_reaches_a_phone_on_another_copy_at_once() {
             )
             .await
         };
-        let (runs, hears) = (copy(&dirs[0]).await, copy(&dirs[1]).await);
+        let runs = copy(&dirs[0]).await;
         let (conversation, store) = runs.conversation().await;
+        // A copy reads which conversations there are as it starts.
+        let hears = copy(&dirs[1]).await;
+        assert_eq!(hears.sid(), conversation.to_string());
         let phone = runs.paired(false).await;
         let mut ws = hears.listening(phone).await;
         let app = runs.app(phone).await;
