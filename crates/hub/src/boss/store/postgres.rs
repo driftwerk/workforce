@@ -16,8 +16,8 @@ use super::{
     owned_by, BossStore, ChannelState, Charge, Child, Conversation, Digest, DigestState, Held,
     HeldKind, Holder, ItemKind, ItemState, Keeping, LineWaits, NewDigest, NewNotice, NewSlackLine,
     Notice, NoticeKind, NoticeState, Opened, Outcome, Pause, PauseWhy, Pausing, RoundupSlot,
-    RoundupState, SetBy, SlackDone, SlackLine, SlackThread, Tally, Transcript, TurnDigest,
-    UpdateSettings, Watch, WatchKind, WorkItem, DIGEST_ATTEMPTS,
+    RoundupState, SameEvent, SetBy, SlackDone, SlackLine, SlackThread, Tally, Transcript,
+    TurnDigest, UpdateSettings, Watch, WatchKind, WorkItem, DIGEST_ATTEMPTS,
 };
 use crate::boss::channels::MAX_OPEN;
 use crate::boss::BossKey;
@@ -1161,6 +1161,37 @@ impl BossStore for PostgresBossStore {
 
     async fn record(&self, notice: &NewNotice) -> Result<Option<i64>> {
         record_in(&**self.pool.get().await?, notice).await
+    }
+
+    async fn record_unless(
+        &self,
+        notice: &NewNotice,
+        prefix: &str,
+        same: &SameEvent<'_>,
+    ) -> Result<Option<i64>> {
+        let mut client = self.pool.get().await?;
+        let tx = client.transaction().await?;
+        tx.execute(
+            "SELECT pg_advisory_xact_lock(hashtextextended('boss.inbox:' || $1::uuid::text, 0))",
+            &[&notice.conversation],
+        )
+        .await?;
+        // Read once the lock is held, so what another replica recorded under
+        // it is seen.
+        let kept = tx
+            .query(
+                "SELECT dedupe FROM inbox WHERE conversation = $1 AND starts_with(dedupe, $2)",
+                &[&notice.conversation, &prefix],
+            )
+            .await?;
+        for row in &kept {
+            if same(row.try_get("dedupe")?) {
+                return Ok(None);
+            }
+        }
+        let seq = record_in(&*tx, notice).await?;
+        tx.commit().await?;
+        Ok(seq)
     }
 
     async fn noticed(&self, conversation: Uuid, dedupe: &str) -> Result<Option<Notice>> {

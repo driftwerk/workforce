@@ -11,8 +11,9 @@ use workforce_common::session::{reassigned_channel, SessionAttachment};
 use super::{
     owned_by, BossStore, ChannelState, Charge, Child, Conversation, Digest, DigestState, Held,
     HeldKind, Holder, LineWaits, NewDigest, NewNotice, NewSlackLine, Notice, NoticeKind,
-    NoticeState, Opened, Pause, PauseWhy, Pausing, RoundupSlot, RoundupState, SetBy, SlackLine,
-    SlackThread, Tally, Transcript, TurnDigest, UpdateSettings, Watch, WorkItem, DIGEST_ATTEMPTS,
+    NoticeState, Opened, Pause, PauseWhy, Pausing, RoundupSlot, RoundupState, SameEvent, SetBy,
+    SlackLine, SlackThread, Tally, Transcript, TurnDigest, UpdateSettings, Watch, WorkItem,
+    DIGEST_ATTEMPTS,
 };
 use crate::boss::channels::MAX_OPEN;
 use crate::boss::BossKey;
@@ -858,6 +859,22 @@ impl BossStore for MemoryBossStore {
             }
         }
         self.rows.lock().record(notice)
+    }
+
+    async fn record_unless(
+        &self,
+        notice: &NewNotice,
+        prefix: &str,
+        same: &SameEvent<'_>,
+    ) -> Result<Option<i64>> {
+        let mut rows = self.rows.lock();
+        let kept = rows
+            .notices(notice.conversation)
+            .any(|n| n.notice.dedupe.starts_with(prefix) && same(&n.notice.dedupe));
+        match kept {
+            true => Ok(None),
+            false => rows.record(notice),
+        }
     }
 
     async fn noticed(&self, conversation: Uuid, dedupe: &str) -> Result<Option<Notice>> {
