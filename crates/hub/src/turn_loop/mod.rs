@@ -26,6 +26,7 @@ pub(crate) mod carry_on;
 pub(crate) mod citations;
 pub(crate) mod extraction;
 pub(crate) mod grounding;
+pub(crate) mod held;
 pub(crate) mod next_turn;
 pub(crate) mod prompt;
 pub(crate) mod recall;
@@ -1433,12 +1434,15 @@ pub(crate) async fn build_enhanced_prompt_with_context(
     // map directly — prompt assembly runs before ACTIVE_MCP_ENVS is scoped.
     // Neither note in a Desk group's boss conversation: its turns reach no
     // workspace or environment, only the group's engines.
-    let boss_turn = session_id
-        .and_then(|sid| service.sessions.get(sid).ok().flatten())
-        .is_some_and(|s| s.claims_desk_boss());
+    let session = session_id.and_then(|sid| service.sessions.get(sid).ok().flatten());
+    let boss_turn = session.as_ref().is_some_and(|s| s.claims_desk_boss());
+    let boss_conversation = session.as_ref().is_some_and(|s| s.is_boss_conversation());
+    // A boss conversation's rounds, main's among them, are given what can
+    // grow without end held small, and told where the rest is read.
+    let boss_round = boss_turn || boss_conversation;
     if workforce_agent::llm::mcp_workspace::any_workspaces() && !boss_turn {
-        let overrides = session_id
-            .and_then(|sid| service.sessions.get(sid).ok().flatten())
+        let overrides = session
+            .as_ref()
             .map(|s| s.active_mcp_envs())
             .unwrap_or_default();
         if let Some(note) = render_mcp_workspace_note(&overrides) {
@@ -1463,22 +1467,22 @@ pub(crate) async fn build_enhanced_prompt_with_context(
     // automated turn, whose output can be delivered where nothing renders
     // them. A spoken turn's directive forbids code blocks and tables, so
     // it keeps only what works heard: exercises, on Desk.
-    if let Some(block) = session_id
+    // A boss conversation that can read them whole is told only which
+    // blocks it may write and where their syntax is.
+    let offered = |name: &str| service.tools.has(name) && surface.admits(&[name]);
+    let guide = held::RICH_GUIDES
+        .into_iter()
+        .find(|&(tool, _)| boss_round && offered(tool))
+        .map(|(_, call)| call);
+    if let Some(block) = session
+        .as_ref()
         .filter(|_| !matches!(privacy, PromptPrivacy::Withheld { .. }))
-        .and_then(|sid| service.sessions.get(sid).ok().flatten())
         .and_then(|session| {
-            let features = service
-                .resolved_snapshot()
-                .rich
-                .intersect(session.rendered_rich());
-            if session.is_voice_turn() {
-                features.when_heard(workforce_common::channels::is_desk_conversation(
-                    &session.channel,
-                ))
-            } else {
-                features
+            let taught = rich_taught(service, session);
+            match guide {
+                Some(guide) => taught.pointer_block(guide),
+                None => taught.system_block(),
             }
-            .system_block()
         })
     {
         prompt.push_str(&block);
@@ -1677,7 +1681,13 @@ pub(crate) async fn build_enhanced_prompt_with_context(
         if let Ok(prefs) =
             crate::preferences::recent_preferences(store.as_ref(), &service.agent_id, uid).await
         {
-            prompt.push_str(&crate::preferences::format_preferences_for_prompt(&prefs));
+            let most = match boss_conversation {
+                true => BOSS_PREFERENCES,
+                false => prefs.len(),
+            };
+            prompt.push_str(&crate::preferences::format_preferences_for_prompt(
+                &prefs, most,
+            ));
         }
     }
 
@@ -1689,7 +1699,9 @@ pub(crate) async fn build_enhanced_prompt_with_context(
     // training, runtime — and travels in the task message so the system
     // prompt above is byte-identical from one turn to the next.
     let stable = prompt;
+    crate::boss::hands::reached("system");
     let mut turn_context = String::new();
+    let mut parts: Vec<(&'static str, usize)> = Vec::new();
 
     // ── Your Relationship With This User (reflective, strictly per-user) ──
     // When relationship tracking is on, surface the rolled-up dynamic so the
@@ -1711,6 +1723,8 @@ pub(crate) async fn build_enhanced_prompt_with_context(
             }
         }
     }
+
+    part(&mut parts, "relationship", turn_context.len());
 
     // Resolve the "Recent Daily Notes" window from the episodic store
     // (identity-scoped), with the legacy per-user markdown file as a
@@ -1769,6 +1783,14 @@ pub(crate) async fn build_enhanced_prompt_with_context(
                 });
             }
 
+            let held_days = boss_round && offered(held::NOTES_TOOL);
+            let contents: Vec<Option<String>> = match held_days {
+                true => contents
+                    .into_iter()
+                    .map(|day| day.map(|day| held::newest(&day, held::DAY_SHOWN, held::DAY_MORE)))
+                    .collect(),
+                false => contents,
+            };
             identity = service.identity.write().await;
             workforce_common::identity::RecentDailyNotes::Resolved(
                 workforce_common::identity::render_recent_daily_notes(&slots, &contents),
@@ -1788,6 +1810,8 @@ pub(crate) async fn build_enhanced_prompt_with_context(
     turn_context.push_str(&dynamic);
     turn_context.extend(sign_ins);
 
+    part(&mut parts, "notes", turn_context.len());
+
     // ── [DESK WORK] (Sees K4) ──────────────────────────────────────
     // What the person's Desk shares with this agent, as a short block, in
     // their own conversation alone, as they asked for it (live, or once a
@@ -1806,6 +1830,8 @@ pub(crate) async fn build_enhanced_prompt_with_context(
             turn_context.push('\n');
         }
     }
+
+    part(&mut parts, "desk_work", turn_context.len());
 
     // ── Context-Aware Memories (Layer 2) ──────────────────────────
     // See `recall_injection_suppressed` for why steps and recap
@@ -1940,6 +1966,8 @@ pub(crate) async fn build_enhanced_prompt_with_context(
         }
     }
 
+    part(&mut parts, "lessons", turn_context.len());
+
     if let Some(msg) = user_message.filter(|_| !suppress_recall_injection) {
         if let (Some(ref training_store), Some(ref mem_store)) =
             (&service.training_store, &service.memory_store)
@@ -1987,6 +2015,8 @@ pub(crate) async fn build_enhanced_prompt_with_context(
         }
     }
 
+    part(&mut parts, "training", turn_context.len());
+
     // `## Self-Learned Knowledge` — below Training, its own small top-k.
     // Suppressed during a curation turn so it can't read its own provisional
     // output back as fact (invariant #2; defensive — curation runs via
@@ -1995,6 +2025,7 @@ pub(crate) async fn build_enhanced_prompt_with_context(
     let in_curation = crate::self_learning::SELF_LEARNING_CURATION
         .try_with(|_| ())
         .is_ok();
+
     if !in_curation {
         if let Some(msg) = user_message.filter(|_| !suppress_recall_injection) {
             if let (Some(store), Some(mem_store)) =
@@ -2035,6 +2066,8 @@ pub(crate) async fn build_enhanced_prompt_with_context(
             }
         }
     }
+
+    part(&mut parts, "self_learned", turn_context.len());
 
     // `## Deep Expertise` — the knowledge-TREE counterpart to the block above,
     // its own `deep_expertise`-tagged top-k so a node's large body never
@@ -2079,6 +2112,8 @@ pub(crate) async fn build_enhanced_prompt_with_context(
             }
         }
     }
+
+    part(&mut parts, "deep_expertise", turn_context.len());
 
     if let Some(msg) = user_message.filter(|_| !suppress_recall_injection) {
         if let Some(ref store) = service.memory_store {
@@ -2170,16 +2205,19 @@ pub(crate) async fn build_enhanced_prompt_with_context(
                         .partial_cmp(&a.score)
                         .unwrap_or(std::cmp::Ordering::Equal)
                 });
-                let memories: Vec<String> = surviving
-                    .into_iter()
-                    .take(8)
+                let most = match boss_round && offered(held::MEMORY_TOOL) {
+                    true => held::MEMORY_SHOWN,
+                    false => usize::MAX,
+                };
+                let recalled: Vec<_> = surviving.into_iter().take(8).collect();
+                let memories: Vec<String> = recalled
+                    .iter()
                     .map(|r| {
                         let age = relative_date(r.memory.created_at, now);
+                        let content = held::head(&r.memory.content, most);
                         match r.memory.origin_label(&service.agent_id) {
-                            Some(label) => {
-                                format!("- ({age}, {label}) {}", r.memory.content)
-                            }
-                            None => format!("- ({age}) {}", r.memory.content),
+                            Some(label) => format!("- ({age}, {label}) {content}"),
+                            None => format!("- ({age}) {content}"),
                         }
                     })
                     .collect();
@@ -2190,10 +2228,15 @@ pub(crate) async fn build_enhanced_prompt_with_context(
                          May not be relevant to the current request._\n",
                     );
                     turn_context.push_str(&memories.join("\n"));
+                    if recalled.iter().any(|r| r.memory.content.len() > most) {
+                        turn_context.push_str(held::MEMORY_MORE);
+                    }
                 }
             }
         }
     }
+
+    part(&mut parts, "memories", turn_context.len());
 
     // ── Cross-Session Awareness ─────────────────────────────────────
     if let Some(current_sid) = session_id {
@@ -2203,6 +2246,8 @@ pub(crate) async fn build_enhanced_prompt_with_context(
             turn_context.push_str(&summary);
         }
     }
+
+    part(&mut parts, "other_sessions", turn_context.len());
 
     // ── Pending Agent Messages ───────────────────────────────────────
     // (agent_inbox is optional — only present when multi-agent messaging is wired)
@@ -2304,6 +2349,8 @@ pub(crate) async fn build_enhanced_prompt_with_context(
     turn_context.push_str("\n\n");
     turn_context.push_str(&meta_lines.join("\n"));
 
+    part(&mut parts, "runtime", turn_context.len());
+
     // Every turn of a boss, in its DM and on a session's line (where its
     // line and work turns run), is given the same block of what Desk keeps
     // of its crew and what it told the person lately.
@@ -2316,6 +2363,8 @@ pub(crate) async fn build_enhanced_prompt_with_context(
             turn_context.push_str(&block);
         }
     }
+
+    part(&mut parts, "crew", turn_context.len());
 
     // ── Voice Mode Directive ──────────────────────────────────────────
     // When this turn arrived over voice, inject formatting rules so the
@@ -2358,6 +2407,16 @@ pub(crate) async fn build_enhanced_prompt_with_context(
             turn_context.push_str("\n\n");
             turn_context.push_str(DICTATED_TURN_NOTE);
         }
+    }
+
+    part(&mut parts, "voice", turn_context.len());
+    if boss_conversation {
+        tracing::info!(
+            target: crate::boss::TIMING,
+            bytes = turn_context.len(),
+            parts = %context_parts(&parts),
+            "a boss turn's context"
+        );
     }
 
     TurnPrompt {
@@ -3100,6 +3159,52 @@ pub(crate) fn note_surfaced_lessons(
 /// How many times a compaction apart from a turn tries to save itself onto
 /// a session that is written to as it saves.
 const COMPACTION_SAVES: usize = 5;
+
+/// The rich blocks a turn of `session` is taught: those both the agent has
+/// on and its client renders, and of a spoken turn only what works heard.
+pub(crate) fn rich_taught(
+    service: &AgentService,
+    session: &workforce_common::session::Session,
+) -> workforce_common::rich::RichFeatures {
+    let features = service
+        .resolved_snapshot()
+        .rich
+        .intersect(session.rendered_rich());
+    match session.is_voice_turn() {
+        true => features.when_heard(workforce_common::channels::is_desk_conversation(
+            &session.channel,
+        )),
+        false => features,
+    }
+}
+
+/// Notes that the turn's context reached its part `name`, ending `len`
+/// bytes in.
+fn part(parts: &mut Vec<(&'static str, usize)>, name: &'static str, len: usize) {
+    parts.push((name, len));
+    crate::boss::hands::reached(name);
+}
+
+/// How many bytes each named part of a turn's context took, as
+/// `notes=8000,crew=2400`, from the byte offset where each part ended in
+/// `marks`; the parts that took none left out.
+fn context_parts(marks: &[(&str, usize)]) -> String {
+    marks
+        .iter()
+        .scan(0, |was, &(name, at)| {
+            let took = at.saturating_sub(*was);
+            *was = at;
+            Some((name, took))
+        })
+        .filter(|(_, took)| *took > 0)
+        .map(|(name, took)| format!("{name}={took}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// The most of the person's preferences a boss conversation's prompt
+/// shows; the rest are read with `remember_preference`.
+pub(crate) const BOSS_PREFERENCES: usize = 20;
 
 /// How a compaction apart from a turn compacts its session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -5196,6 +5301,7 @@ pub(crate) async fn process_message_with_progress(
             served: ServedLog::default(),
         });
     }
+    crate::boss::hands::reached("admitted");
 
     // Everything after admission runs as the principal, as in
     // `process_message`: urgent compaction, attachments and context
@@ -5352,6 +5458,7 @@ pub(crate) async fn stream_admitted(
         &service.sessions,
         &current_session_id,
     )?;
+    crate::boss::hands::reached("claimed");
     // A Desk edit of the person's latest message: under the claim, so no
     // turn adds to the conversation meanwhile, the reply to the old version
     // is set aside and the new version saved in its place in one step, and
@@ -5588,6 +5695,7 @@ pub(crate) async fn stream_admitted(
         );
         code_citations = ctx.citations;
     }
+    crate::boss::hands::reached("context");
     // Moved into the run task: the deterministic grounding line is streamed
     // as the tail of the answer there — interactive turns only, because a
     // workflow step's output is machine-consumed by later steps and must
@@ -5678,6 +5786,7 @@ pub(crate) async fn stream_admitted(
         privacy == PromptPrivacy::Private,
     )
     .await;
+    crate::boss::hands::reached("tools");
     let turn_prompt = build_enhanced_prompt_with_context(
         service,
         Some(&current_session_id),
@@ -5690,6 +5799,7 @@ pub(crate) async fn stream_admitted(
         PromptSurface::of(&turn_tools),
     )
     .await;
+    crate::boss::hands::reached("prompt");
     note_surfaced_lessons(service, &mut session, &turn_prompt);
 
     session.set_system_message(&turn_prompt.stable);
@@ -5782,6 +5892,7 @@ pub(crate) async fn stream_admitted(
         &turn_tools,
     );
     let chain = turn_chain(service, &resolved_model).await;
+    crate::boss::hands::reached("chain");
 
     // Zone-based compaction: only block when urgently needed, defer otherwise
     let reserved = runner
@@ -5830,6 +5941,7 @@ pub(crate) async fn stream_admitted(
             );
         }
     }
+    crate::boss::hands::reached("compacted");
     start_within_window(&mut session, &model_aware_config, reserved);
 
     // Build conversation history from session (filters empty content,

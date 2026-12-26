@@ -42,6 +42,7 @@ use workforce_desk::open_item::OpenItem;
 use workforce_desk::phone::speaking;
 
 use super::bus::BossBus;
+use super::channels::{self, Event};
 use super::store::postgres::{digest_in, record_in};
 use super::store::{Conversation, NewDigest, NewNotice, NoticeKind, Outcome};
 use super::{BossStore, Bosses};
@@ -69,10 +70,11 @@ const SOURCE: &str = "desk";
 /// The tag of a session's stop in its notice's key.
 const STOPPED: &str = "stopped";
 
-/// Whether `notice` is only of a session's turn ending or stopping, which
-/// a round of its boss may wait a little to take with the rest of a burst
-/// ([`workforce_common::oversight::Wake::settle_seconds`]): what needs the
-/// boss, or the person, never waits.
+/// Whether `notice` is only of a session's turn ending or stopping, or of
+/// what a channel tells main that comes in bursts ([`Event::settles`]),
+/// which a round of its boss may wait a little to take with the rest of a
+/// burst ([`workforce_common::oversight::Wake::settle_seconds`]): what needs
+/// the person never waits.
 pub(crate) fn settles(notice: &NewNotice) -> bool {
     match notice.kind {
         NoticeKind::TurnEnd => true,
@@ -80,6 +82,7 @@ pub(crate) fn settles(notice: &NewNotice) -> bool {
             .dedupe
             .strip_prefix(STOPPED)
             .is_some_and(|rest| rest.starts_with(':')),
+        NoticeKind::Channel => channels::event_of(&notice.dedupe).is_some_and(Event::settles),
         _ => false,
     }
 }

@@ -760,6 +760,58 @@ async fn a_boss_turn_hears_of_no_environment() {
     assert!(!boss.contains("Active environment"), "{boss}");
 }
 
+/// A boss conversation's prompt shows the person's newest preferences up
+/// to its cap and says where the rest are read, whatever task-locals its
+/// turn runs under; any other conversation's shows them all.
+#[tokio::test]
+async fn a_boss_conversation_s_prompt_holds_its_preferences_and_says_where_the_rest_are() {
+    let tmp = tempfile::tempdir().unwrap();
+    let service = plain_service(tmp.path()).await;
+    let store = service.memory_store.clone().expect("a memory store");
+    for n in 0..25 {
+        crate::preferences::remember_preference(
+            store.as_ref(),
+            &service.agent_id,
+            BOB,
+            &format!("Preference {n}"),
+            Some(format!("c{n}").as_str()),
+        )
+        .await
+        .unwrap();
+    }
+    let prompt = |session: Session| {
+        let service = Arc::clone(&service);
+        async move {
+            service.sessions.save(&session).unwrap();
+            crate::turn_loop::build_enhanced_prompt_with_context(
+                &service,
+                Some(&session.id),
+                Some(BOB),
+                true,
+                Some("hello"),
+                None,
+                PromptPrivacy::Private,
+                false,
+                PromptSurface::Full,
+            )
+            .await
+            .stable
+        }
+    };
+    let shown = |prompt: &str| prompt.matches("\n- (c").count();
+    let mut main = Session::new("desk", BOB, service.agent_id.as_str());
+    main.metadata_object_mut().insert(
+        workforce_common::session::BOSS_KEY.into(),
+        serde_json::json!({ "runtime": "conversation" }),
+    );
+    let main = prompt(main).await;
+    assert_eq!(shown(&main), 20, "{main}");
+    assert!(main.contains("remember_preference with action list reads them all"));
+    let other = prompt(Session::new("desk", BOB, service.agent_id.as_str())).await;
+    assert_eq!(shown(&other), 25, "{other}");
+    assert!(!other.contains("remember_preference with action list"));
+}
+
 /// An MCP host whose one server's sign-in is whatever the test sets.
 #[derive(Default)]
 struct SignInsHost {
@@ -992,6 +1044,87 @@ async fn rich_blocks_are_taught_where_the_agent_and_the_client_both_have_them() 
         !prompt().await.contains("## Rich output"),
         "a client that renders none"
     );
+}
+
+/// A boss conversation that can read the rich blocks whole is told only
+/// which it may write, when, and where their syntax is: main with its
+/// crew.read, one on the classic crew reads with crew.rich_output. One
+/// offered neither, as a Desk group's is on its own turn's surface, is
+/// taught them all.
+#[tokio::test]
+async fn a_boss_conversation_is_pointed_to_the_rich_blocks_it_can_read_whole() {
+    use workforce_common::rich::RichFeatures;
+    use workforce_common::session::BOSS_KEY;
+
+    let main = |agent: &str| {
+        let mut main = Session::new(workforce_common::channels::DESK_CHANNEL, "alice", agent);
+        main.metadata = serde_json::json!({ (BOSS_KEY): { "runtime": "conversation" } });
+        main
+    };
+    let group = |agent: &str| {
+        let mut group = Session::new("desk:boss:k", "alice", agent);
+        group.metadata = serde_json::json!({ "desk_boss": { "groupKey": "k" } });
+        group
+    };
+    async fn prompt(service: &AgentService, boss: &Session, surface: PromptSurface<'_>) -> String {
+        crate::turn_loop::build_enhanced_prompt_with_context(
+            service,
+            Some(&boss.id),
+            Some("alice"),
+            false,
+            Some("hello"),
+            None,
+            PromptPrivacy::Private,
+            false,
+            surface,
+        )
+        .await
+        .stable
+    }
+    let drawn = |service: &Arc<AgentService>, boss: &mut Session| {
+        boss.set_rendered_rich(RichFeatures::from_names(["tables,charts"]));
+        service.sessions.save(boss).unwrap();
+    };
+    let taught_whole = |text: &str| text.contains("```wf-table") && text.contains("```wf-chart");
+
+    for (tool, call) in crate::turn_loop::held::RICH_GUIDES {
+        let tmp = tempfile::tempdir().unwrap();
+        let service = plain_service(tmp.path()).await;
+        std::fs::write(
+            service.workspace.join("config.toml"),
+            "[rich]\ntables = true\ncharts = true\n",
+        )
+        .unwrap();
+        service.reload_config().await.unwrap();
+        let mut boss = main(service.agent_id.as_str());
+        drawn(&service, &mut boss);
+
+        let whole = prompt(&service, &boss, PromptSurface::Full).await;
+        assert!(taught_whole(&whole), "{tool}: {whole}");
+
+        service
+            .tools
+            .register(crate::turn_loop::tools::tests::named(tool));
+        let pointed = prompt(&service, &boss, PromptSurface::Full).await;
+        assert!(!pointed.contains("```wf-"), "{tool}: {pointed}");
+        assert!(
+            pointed.contains("## Rich output\nThis chat draws these from fenced blocks of strict JSON:\n- `wf-table` for ")
+                && pointed.contains("\n- `wf-chart` for ")
+                && pointed.contains(&format!("with {call}:")),
+            "{tool}: {pointed}"
+        );
+        assert!(pointed.len() + 2_000 < whole.len(), "{tool}");
+
+        let mut desk_group = group(service.agent_id.as_str());
+        drawn(&service, &mut desk_group);
+        let surface =
+            crate::boss_links::tools::for_turn(&service, &desk_group, Arc::clone(&service.tools));
+        let its_own = prompt(&service, &desk_group, PromptSurface::Exclusive(&surface)).await;
+        assert!(
+            taught_whole(&its_own),
+            "a Desk group's boss beside {tool}: {its_own}"
+        );
+    }
 }
 
 #[tokio::test]

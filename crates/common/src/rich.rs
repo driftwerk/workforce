@@ -106,21 +106,95 @@ impl RichFeatures {
         if fences.is_empty() {
             return None;
         }
-        let mut block = String::from(HEADER);
-        for (on, section) in [
-            (self.tables, TABLES),
-            (self.charts, CHARTS),
-            (self.forms, FORMS),
-            (self.maps, MAPS),
-            (self.diagrams, DIAGRAMS),
-            (self.images, IMAGES),
-            (self.learning, LEARNING),
-        ] {
-            if on {
-                block.push_str(section);
-            }
-        }
-        Some(block)
+        Some(
+            [HEADER, PROSE, TAKEAWAY]
+                .into_iter()
+                .chain(self.taught().map(|taught| taught.section))
+                .collect(),
+        )
+    }
+
+    /// A short block naming the fences of these features, when each is
+    /// used, and the tool `guide` that gives [`Self::system_block`] whole,
+    /// for a reader to load when it is about to write one; `None` when they
+    /// are all off.
+    pub fn pointer_block(self, guide: &str) -> Option<String> {
+        let uses: Vec<String> = self
+            .taught()
+            .map(|taught| format!("- `{}` for {}", taught.fence, taught.when))
+            .collect();
+        (!uses.is_empty()).then(|| {
+            format!(
+                "\n\n## Rich output\nThis chat draws these from fenced blocks of strict JSON:\n\
+                 {}\nBefore you write one, read its exact syntax and examples with {guide}: a \
+                 block that breaks them shows as raw JSON. {PROSE}",
+                uses.join("\n")
+            )
+        })
+    }
+
+    /// What is taught of each feature that is on.
+    fn taught(self) -> impl Iterator<Item = Taught> {
+        [
+            (
+                self.tables,
+                Taught {
+                    fence: "wf-table",
+                    when: "any tabular result of 3 or more rows",
+                    section: TABLES,
+                },
+            ),
+            (
+                self.charts,
+                Taught {
+                    fence: "wf-chart",
+                    when: "a trend, share or comparison clearer as a picture",
+                    section: CHARTS,
+                },
+            ),
+            (
+                self.forms,
+                Taught {
+                    fence: "wf-form",
+                    when: "structured input you need from the person before you act",
+                    section: FORMS,
+                },
+            ),
+            (
+                self.maps,
+                Taught {
+                    fence: "wf-map",
+                    when: "a metric by region, when the geography is the point",
+                    section: MAPS,
+                },
+            ),
+            (
+                self.diagrams,
+                Taught {
+                    fence: "wf-diagram",
+                    when: "a process, decision path, hand-off or ordering of events",
+                    section: DIAGRAMS,
+                },
+            ),
+            (
+                self.images,
+                Taught {
+                    fence: "wf-image",
+                    when: "showing back a picture you were told the artifact_id of",
+                    section: IMAGES,
+                },
+            ),
+            (
+                self.learning,
+                Taught {
+                    fence: "wf-learn",
+                    when: "an exercise for the person to do",
+                    section: LEARNING,
+                },
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(on, taught)| on.then_some(taught))
     }
 
     fn flags(self) -> [(&'static str, bool); 8] {
@@ -151,6 +225,13 @@ impl RichFeatures {
     }
 }
 
+/// A feature's fence, when it is used, and the section teaching it.
+struct Taught {
+    fence: &'static str,
+    when: &'static str,
+    section: &'static str,
+}
+
 /// The fenced examples a block teaches, as `(fence language, JSON text)`.
 pub fn fenced_examples(block: &str) -> impl Iterator<Item = (&str, &str)> {
     block.split("```").skip(1).step_by(2).filter_map(|fence| {
@@ -163,10 +244,13 @@ const HEADER: &str = "\n\n## Rich output\n\
     When you present structured data, use the special fenced blocks below. Each block \
     must contain ONLY strict JSON — double-quoted keys and strings, no trailing commas, \
     no comments. Numbers must be JSON numbers, not strings — the chat adds thousands \
-    separators and sensible decimals when it displays them. In prose and plain markdown \
-    tables, write numbers the way a person reads them: `523,797.33`, not `523797.33`. \
-    Never invent or pad data. Add a one-sentence takeaway near the block, and do not \
-    repeat the full data in prose.";
+    separators and sensible decimals when it displays them. ";
+
+const PROSE: &str = "In prose and plain markdown tables, write numbers the way a person reads \
+    them: `523,797.33`, not `523797.33`. Never invent or pad data.";
+
+const TAKEAWAY: &str = " Add a one-sentence takeaway near the block, and do not repeat the \
+    full data in prose.";
 
 const TABLES: &str = "\n\n### Data tables\n\
     For any tabular result (lists of records, comparisons, breakdowns) of 3 or more rows, \
@@ -460,6 +544,40 @@ mod tests {
             assert!(!examples.is_empty(), "{feature} has an example");
             assert!(examples.iter().all(|(lang, _)| *lang == fence), "{feature}");
         }
+    }
+
+    #[test]
+    fn a_pointer_names_the_fences_on_and_the_guide_that_teaches_them() {
+        assert_eq!(RichFeatures::default().pointer_block("guide"), None);
+        let some = RichFeatures::from_names(["tables,charts,chart_specs"]);
+        let pointer = some.pointer_block("crew.rich_output").unwrap();
+        assert!(pointer.starts_with("\n\n## Rich output\n"), "{pointer}");
+        assert!(
+            pointer.contains("strict JSON:\n- `wf-table` for any tabular result of 3 or more rows\n- `wf-chart` for ")
+                && pointer.contains("with crew.rich_output:"),
+            "{pointer}"
+        );
+        assert!(
+            !pointer.contains("wf-form") && !pointer.contains("```"),
+            "{pointer}"
+        );
+        assert!(pointer.ends_with(PROSE), "{pointer}");
+        let all = RichFeatures::ALL.pointer_block("guide").unwrap();
+        for (_, fence) in FENCES {
+            assert!(all.contains(fence), "{fence}");
+        }
+        assert!(all.len() * 10 < RichFeatures::ALL.system_block().unwrap().len());
+    }
+
+    #[test]
+    fn the_whole_block_opens_with_its_rules_for_numbers_and_data() {
+        let block = only("tables").system_block().unwrap();
+        assert!(block.starts_with(HEADER), "{block}");
+        assert!(
+            block.contains("displays them. In prose and plain markdown tables")
+                && block.contains("pad data. Add a one-sentence takeaway near the block"),
+            "{block}"
+        );
     }
 
     #[test]

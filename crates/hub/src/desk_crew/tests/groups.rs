@@ -315,6 +315,8 @@ fn pointed_at(name: &str, mine: Option<&str>, other: &Client, dir: &Path) -> Vec
         "crew.github_branch" => vec![(json!({ "repo": "acme/web", "branch": "main" }), false)],
         "crew.github_ci" => vec![(json!({ "repo": "acme/web", "branch": "main" }), false)],
         "crew.decisions" => vec![(json!({}), false)],
+        // What this chat draws, the same for any scope.
+        super::super::rich::NAME => vec![(json!({}), false)],
         // The person's History, only of the agents it oversees.
         "crew.notifications" => vec![
             (json!({}), false),
