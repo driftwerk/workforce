@@ -9,6 +9,7 @@ use workforce_common::session::{MessageRole, SessionMessage};
 use workforce_desk::crew::NeedsAct;
 use workforce_desk::open_item::{approval_key, NewItem, OpenKind};
 use workforce_desk::phone::{speaking, Phone, PhoneRefused};
+use workforce_desk::phone_message_store::MessageState;
 use workforce_desk::phone_store::testing::paired;
 use workforce_identity::types::{Identity, IdentityRole};
 
@@ -934,6 +935,61 @@ async fn what_a_helper_answers_is_kept_as_the_answer_to_that_message_alone() {
         let read = phones.phone_messages(phone, "desk", &ids).await.unwrap();
         let replies = |id| &read.iter().find(|m| m.id == id).unwrap().replies;
         assert_eq!((replies(ids[0]), replies(ids[1])), (&Vec::new(), &told));
+
+        // Told again, one that wasn't kept as the answer is.
+        for _ in 0..2 {
+            let answer = json!({ "text": "Moved it.", "done": true });
+            b.call("crew.tell_person", answer).await.unwrap();
+            let read = phones.phone_messages(phone, "desk", &ids).await.unwrap();
+            let first = read.iter().find(|m| m.id == ids[0]).unwrap();
+            assert_eq!(first.replies.len(), 1);
+            let row = &first.replies[0];
+            phones.phone_reply_unsaid("desk", row).await.unwrap();
+        }
+    })
+    .await;
+}
+
+/// What a boss tells its person naming an earlier message of theirs, as once
+/// the helper on it failed, is kept as the answer to that one.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_boss_tells_naming_an_earlier_message_is_kept_as_its_answer() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Boss::stopped(dir.path(), pool, store, &conversing("act", "")).await;
+        let (_, phone) = phone_of(&b.crew, &b.d, false).await;
+        let phones = b.d.store();
+        let said = async |id: Uuid| {
+            phones.phone_message_said(phone, "desk", id).await.unwrap();
+            let mark = theirs_mark(Some(phone), &id.to_string());
+            let dedupe = format!("dm:{mark}");
+            let words = NewNotice {
+                kind: NoticeKind::Person,
+                ..notice(b.conversation, &dedupe)
+            };
+            let seq = b.store.record(&words).await.unwrap().unwrap();
+            let c = b.store.conversation(b.conversation).await.unwrap().unwrap();
+            let given = b.store.pending(c.id, 10).await.unwrap();
+            let turn = c.latest_turn();
+            b.store.give(c.id, &[seq], &turn).await.unwrap();
+            asks::track(b.store.as_ref(), &c, &given).await.unwrap();
+            asks::ask_id(c.id, &dedupe)
+        };
+        let ids = [(); 2].map(|()| Uuid::new_v4());
+        let earlier = said(ids[0]).await;
+        let over = phones.phone_message_over("desk", (phone, ids[0])).await;
+        assert_eq!(over.unwrap().unwrap().state, MessageState::Unanswered);
+        b.store.begin_turn(b.conversation).await.unwrap();
+        said(ids[1]).await;
+
+        let answer = json!({ "text": "It is out.", "done": true, "ask": earlier });
+        b.call("crew.tell_person", answer).await.unwrap();
+        let read = phones.phone_messages(phone, "desk", &ids).await.unwrap();
+        let first = read.iter().find(|m| m.id == ids[0]).unwrap();
+        assert_eq!(
+            (first.state, first.replies.len()),
+            (MessageState::Answered, 1)
+        );
     })
     .await;
 }

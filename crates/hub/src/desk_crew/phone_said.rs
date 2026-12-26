@@ -32,6 +32,7 @@ use super::CrewHub;
 use crate::boss::store::{BossStore, Conversation, WorkItem};
 use crate::boss::work::asks::{message_of, messages_of};
 use crate::desk_phones::reach::{Reach, Unreached};
+use crate::desk_surface::message_in_chain;
 use crate::gateway::steer;
 use crate::hub_core::live_turns::TurnBusy;
 use crate::live_turns::{Ending, LiveTurn, PickedUp, Unfreed};
@@ -624,9 +625,41 @@ impl CrewHub {
         noted(agent, kept).await;
     }
 
-    /// Keeps that `row`, which the helper `c` tells the person in their DM,
-    /// answers the messages from phones that `asks` were asked in.
-    pub(super) async fn phone_helped(&self, c: &Conversation, asks: &[WorkItem], row: &str) {
+    /// Posts `row` with `post`, what `c` tells the person in their DM, kept
+    /// before it is announced as the answer to `asks`, so a phone that
+    /// listens hears it as that; and no longer when it was never posted.
+    pub(super) async fn posted_to_phones<T>(
+        &self,
+        service: &AgentService,
+        c: &Conversation,
+        asks: &[WorkItem],
+        row: &str,
+        post: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
+        self.phone_answered(c, asks, row).await;
+        let posted = post.await;
+        if posted.is_err() && !asks.is_empty() {
+            let agent = c.key.agent.as_str();
+            let unsaid = async {
+                // A post may fail once its row is there.
+                let sessions = service.sessions.as_ref();
+                let there = match sessions.find(DESK_CHANNEL, &c.key.person)? {
+                    Some(dm) => message_in_chain(sessions, &dm.id, row)?.is_some(),
+                    None => false,
+                };
+                match there {
+                    true => eyre::Ok(()),
+                    false => self.desk.store().phone_reply_unsaid(agent, row).await,
+                }
+            };
+            noted(agent, unsaid).await;
+        }
+        posted
+    }
+
+    /// Keeps that `row`, which `c` tells the person in their DM, answers the
+    /// messages from phones that `asks` were asked in.
+    pub(super) async fn phone_answered(&self, c: &Conversation, asks: &[WorkItem], row: &str) {
         let agent = c.key.agent.as_str();
         let marks = asks.iter().filter_map(message_of);
         let of: Vec<Named> = marks.filter_map(sent_from).collect();

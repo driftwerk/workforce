@@ -570,8 +570,16 @@ impl Dm {
         let helps = mark.told && mark.in_reply_to.is_some();
         let answers = match (theirs, mark.turn) {
             (true, _) => Vec::new(),
-            (false, Some(_)) if helps => self.answered_by(&said.id).await,
-            (false, Some(turn)) => self.given(Some(turn)).await,
+            (false, Some(turn)) => {
+                let mut answers = self.given(Some(turn)).await;
+                if mark.told {
+                    let named = self.answered_by(&said.id).await;
+                    answers.extend(named);
+                    let mut seen = HashSet::new();
+                    answers.retain(|id| seen.insert(id.clone()));
+                }
+                answers
+            }
             (false, None) if quick => self.hearing.answers().to_vec(),
             (false, None) => Vec::new(),
         };
@@ -601,13 +609,14 @@ impl Dm {
         })
     }
 
-    /// The messages from phones that `row`, a helper's, answers.
+    /// The messages from phones that `row` is kept as the answer to: those a
+    /// helper answers, and those its boss names.
     async fn answered_by(&self, row: &str) -> Vec<String> {
         let store = self.crew.desk().store();
         let read = store.phone_messages_answered_by(&self.agent, row).await;
         let ids = read
             .inspect_err(|e| {
-                tracing::warn!(agent = %self.agent, error = %format!("{e:#}"), "which messages a helper answers couldn't be read for a phone");
+                tracing::warn!(agent = %self.agent, error = %format!("{e:#}"), "which messages a boss's word answers couldn't be read for a phone");
             })
             .unwrap_or_default();
         ids.iter().map(Uuid::to_string).collect()

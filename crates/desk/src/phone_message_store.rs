@@ -362,6 +362,24 @@ impl DeskStore {
         Ok(())
     }
 
+    /// Keeps that `agent`'s message `reply` answers none after all: it was
+    /// never said.
+    pub async fn phone_reply_unsaid(&self, agent: &str, reply: &str) -> Result<()> {
+        let client = self.pool().get().await?;
+        client
+            .execute(
+                "UPDATE desk_phone_messages SET at = now(), \
+                   replies = array_remove(replies, $2::text), \
+                   state = CASE WHEN state = 'answered' AND replies = ARRAY[$2::text] \
+                     THEN 'unanswered' ELSE state END \
+                 WHERE agent = $1 AND $2 = ANY(replies)",
+                &[&agent, &reply],
+            )
+            .await
+            .context("keeping that a reply to a phone's message was never said")?;
+        Ok(())
+    }
+
     /// The messages from phones that `agent`'s message `reply` answers, by
     /// the ids their phones gave them, oldest first.
     pub async fn phone_messages_answered_by(&self, agent: &str, reply: &str) -> Result<Vec<Uuid>> {
@@ -541,6 +559,15 @@ mod tests {
             for (agent, answered) in [("scout", vec![silent.1]), ("other", Vec::new())] {
                 let read = store.phone_messages_answered_by(agent, "r3").await;
                 assert_eq!(read.unwrap(), answered);
+            }
+            for (of, reply) in [(silent, "r3"), (first, "r2")] {
+                store.phone_reply_unsaid("scout", reply).await.unwrap();
+                let left = read(of).await;
+                let expected = match of == silent {
+                    true => (MessageState::Unanswered, vec![]),
+                    false => (MessageState::Answered, vec!["r1".to_string()]),
+                };
+                assert_eq!((left.state, left.replies), expected);
             }
 
             let other = paired(&store, "person-1", true).await.id;

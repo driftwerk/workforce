@@ -6,7 +6,7 @@ use tokio::sync::Notify;
 use super::*;
 use crate::boss::bus::LocalBus;
 use crate::boss::closing::{GO_ON, OUT_OF_ROUNDS_MOST};
-use crate::boss::inbox::{given_as, heard_as};
+use crate::boss::inbox::{given_as, heard_as, AGAIN};
 use crate::boss::limit::tests::{read, Install};
 use crate::boss::limit::Limits;
 use crate::boss::store::{
@@ -40,8 +40,8 @@ enum Turn {
     Failed,
     Stopped,
     /// Stopped for the person's newest message, who says more as it is:
-    /// given to the turn already, or not.
-    StoppedForAMessage(Arc<dyn BossStore>, bool),
+    /// given to the turn already, or not; or says nothing more.
+    StoppedForAMessage(Arc<dyn BossStore>, Option<bool>),
     /// So stopped, then as a whole: by its Stop, or paused by one that found
     /// it ending.
     StoppedAsAWhole(Arc<dyn BossStore>, Whole),
@@ -285,7 +285,7 @@ impl Hands for Fake {
                 Ended::Stopped
             }
             Turn::StoppedAsAWhole(store, whole) => {
-                stopped_for_a_message(store.as_ref(), c, turn, false, Some(whole)).await;
+                stopped_for_a_message(store.as_ref(), c, turn, Some(false), Some(whole)).await;
                 Ended::Stopped
             }
             Turn::Cut => Ended::Cut,
@@ -364,13 +364,13 @@ impl Hands for Fake {
 }
 
 /// Has `turn` of `c` stopped for the newest of the person's words it has,
-/// and them say [`SINCE`] too late for the stop to know, `given` to the turn
-/// or not; then as a `whole`.
+/// and them say [`SINCE`], if anything, too late for the stop to know,
+/// `given` to the turn or not; then as a `whole`.
 async fn stopped_for_a_message(
     store: &dyn BossStore,
     c: &Conversation,
     turn: &BossTurn,
-    given: bool,
+    given: Option<bool>,
     whole: Option<Whole>,
 ) {
     let opening = given_as(turn.id());
@@ -400,6 +400,7 @@ async fn stopped_for_a_message(
     };
     let (applied, ()) = tokio::join!(live.apply("s1", stop), ends);
     assert_eq!(applied, Applied::Settled);
+    let Some(given) = given else { return };
     let since = kind_of(store, c, NoticeKind::Person, SINCE).await;
     if given {
         store.give(c.id, &[since], turn.id()).await.unwrap();
@@ -1980,7 +1981,7 @@ pub(super) async fn a_turn_stopped_for_a_message_goes_on_to_what_was_said_since(
 ) {
     for (answers_for, given) in [(false, false), (false, true), (true, false), (true, true)] {
         let fleet = Fleet::default();
-        let stopped = Turn::StoppedForAMessage(Arc::clone(&store), given);
+        let stopped = Turn::StoppedForAMessage(Arc::clone(&store), Some(given));
         let script = answers_for.then_some(Turn::Unsaid).into_iter();
         let fake = Fake::new(&fleet, true, script.chain([stopped, Turn::Kept]));
         let r = runner(&store, &fake);
@@ -2026,32 +2027,40 @@ pub(super) async fn a_turn_stopped_for_a_message_and_as_a_whole_stays_paused(
     }
 }
 
-/// A message a helper is on isn't taken back when the turn it came in is
-/// stopped for it: the helper answers it still.
+/// A message a helper is on is neither taken back nor held when the turn it
+/// came in is stopped for it, whether the person said more since or not: the
+/// helper answers it still, and nothing is paused.
 pub(super) async fn a_turn_stopped_for_a_message_a_helper_is_on_leaves_it_to_the_helper(
     store: Arc<dyn BossStore>,
 ) {
-    let stopped = Turn::StoppedForAMessage(Arc::clone(&store), false);
-    let fake = Fake::new(&Fleet::default(), true, [stopped, Turn::Kept]);
-    let r = runner(&store, &fake);
-    let c = conversation(store.as_ref()).await;
-    person(store.as_ref(), &c, UNSAID, "Categorise the todo tickets.").await;
-    let said = store.pending(c.id, 1).await.unwrap();
-    work::asks::track(store.as_ref(), &c, &said).await.unwrap();
-    let ask = work::asks::ask_id(c.id, UNSAID);
-    let helper = store
-        .ensure_helper(Uuid::new_v4(), &c, ask, "row-1")
-        .await
-        .unwrap();
-    assert!(store.hand(ask, helper.id).await.unwrap());
-    r.woken(c.id).await.unwrap();
+    for since in [None, Some(false)] {
+        let stopped = Turn::StoppedForAMessage(Arc::clone(&store), since);
+        let fake = Fake::new(&Fleet::default(), true, [stopped, Turn::Kept]);
+        let r = runner(&store, &fake);
+        let c = conversation(store.as_ref()).await;
+        person(store.as_ref(), &c, UNSAID, "Categorise the todo tickets.").await;
+        let said = store.pending(c.id, 1).await.unwrap();
+        work::asks::track(store.as_ref(), &c, &said).await.unwrap();
+        let ask = work::asks::ask_id(c.id, UNSAID);
+        let helper = store
+            .ensure_helper(Uuid::new_v4(), &c, ask, "row-1")
+            .await
+            .unwrap();
+        assert!(store.hand(ask, helper.id).await.unwrap());
+        r.woken(c.id).await.unwrap();
 
-    assert!(fake.inputs().last().unwrap().contains(SINCE));
-    let kept = store.noticed(c.id, UNSAID).await.unwrap().unwrap();
-    assert_eq!((kept.state, kept.note), (NoticeState::Done, None));
-    let ask = store.item(ask).await.unwrap().unwrap();
-    assert!(ask.state.is_open());
-    assert_eq!(ask.held_by, Some(helper.id));
+        let pause = store.conversation(c.id).await.unwrap().unwrap().pause;
+        assert_eq!(pause, None, "{since:?}");
+        let inputs = fake.inputs();
+        assert_eq!(inputs.len(), 2, "{since:?}");
+        assert!(inputs[1].contains(AGAIN), "{since:?}");
+        assert_eq!(inputs[1].contains(SINCE), since.is_some());
+        let kept = store.noticed(c.id, UNSAID).await.unwrap().unwrap();
+        assert_eq!((kept.state, kept.note), (NoticeState::Done, None));
+        let ask = store.item(ask).await.unwrap().unwrap();
+        assert!(ask.state.is_open());
+        assert_eq!(ask.held_by, Some(helper.id));
+    }
 }
 
 contract!(
@@ -2517,7 +2526,7 @@ async fn a_stop_put_on_as_a_boss_goes_on_from_a_message_stays() {
             .await
             .unwrap();
         let fleet = Fleet::default();
-        let stopped = Turn::StoppedForAMessage(Arc::clone(&store), false);
+        let stopped = Turn::StoppedForAMessage(Arc::clone(&store), Some(false));
         let fake = Fake::new(&fleet, true, [stopped, Turn::Kept]);
         let r = runner(&store, &fake);
         let c = conversation(store.as_ref()).await;

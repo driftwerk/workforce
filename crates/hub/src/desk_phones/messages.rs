@@ -92,6 +92,9 @@ pub(super) struct Message {
     why: Option<String>,
     /// The conversation's messages that answer it.
     replies: Vec<String>,
+    /// Whether a helper has it, which no stop of the message reaches.
+    #[serde(skip)]
+    helped: bool,
 }
 
 impl Message {
@@ -103,12 +106,8 @@ impl Message {
             by: None,
             why: None,
             replies: Vec::new(),
+            helped: false,
         }
-    }
-
-    /// Whether a helper has it: that goes on, whatever its boss's turn does.
-    fn is_helped(&self) -> bool {
-        self.state == Stand::Answering && self.why.is_some()
     }
 
     /// Whether its turn is over, or it will have none.
@@ -291,6 +290,11 @@ impl Sent<'_> {
             kept: true,
             ..Message::from(message.clone())
         };
+        let held = |paused: &Paused| Message {
+            by: Some(paused.by),
+            why: Some(paused.why.clone()),
+            ..as_kept(Stand::Held)
+        };
         let done_at = given.as_ref().and_then(|n| n.done_at);
         let may_go_on = match done_at {
             Some(at) => boss.store.now().await? - at < GOES_ON_WITHIN,
@@ -307,20 +311,24 @@ impl Sent<'_> {
                 .await?;
             return self.now(message).await;
         }
-        if helpers::is_on(boss.store.as_ref(), boss.conversation.id, &dedupe).await? {
+        let store = boss.store.as_ref();
+        if let Some(helper) = helpers::on_words(store, boss.conversation.id, &dedupe).await? {
+            let stands = match paused(self.crew, self.phone, &helper).await {
+                Some(paused) => held(&paused),
+                None => Message {
+                    why: Some(HELPED.into()),
+                    ..as_kept(Stand::Answering)
+                },
+            };
             return Ok(Message {
-                why: Some(HELPED.into()),
-                ..as_kept(Stand::Answering)
+                helped: true,
+                ..stands
             });
         }
         Ok(match (given.map(|n| n.state), &boss.paused) {
             (Some(NoticeState::Given), _) => as_kept(Stand::Answering),
             (Some(NoticeState::Pending), None) => as_kept(Stand::Waiting),
-            (Some(NoticeState::Pending), Some(paused)) => Message {
-                by: Some(paused.by),
-                why: Some(paused.why.clone()),
-                ..as_kept(Stand::Held)
-            },
+            (Some(NoticeState::Pending), Some(paused)) => held(paused),
             (Some(NoticeState::Done), _) if message.replies.is_empty() && may_go_on => {
                 as_kept(Stand::Answering)
             }
@@ -435,7 +443,7 @@ impl Sent<'_> {
             let is_a_turns = message.state == Stand::Answering
                 || message.kept && self.crew.runs_classic(self.agent());
             let taken_back = match message.state {
-                _ if message.is_helped() => return Ok(Some((false, message))),
+                _ if message.helped => return Ok(Some((false, message))),
                 Stand::Answered | Stand::Unanswered => return Ok(Some((false, message))),
                 Stand::Stopped => return Ok(Some((true, message))),
                 Stand::Failed if message.kept => return Ok(Some((false, message))),

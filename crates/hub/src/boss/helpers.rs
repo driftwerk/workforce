@@ -302,14 +302,18 @@ pub(crate) async fn closed(bosses: &Bosses, helper: &Conversation, ask: &WorkIte
     }
 }
 
-/// Whether a helper is on the person's words kept under `dedupe` in the
-/// conversation `main`: it holds the ask of them open.
-pub(crate) async fn is_on(store: &dyn BossStore, main: Uuid, dedupe: &str) -> Result<bool> {
+/// The helper on the person's words kept under `dedupe` in the conversation
+/// `main`, if one is: it holds the ask of them open.
+pub(crate) async fn on_words(
+    store: &dyn BossStore,
+    main: Uuid,
+    dedupe: &str,
+) -> Result<Option<Conversation>> {
     let ask = store.item(asks::ask_id(main, dedupe)).await?;
     let holder = ask.filter(|a| a.state.is_open()).and_then(|a| a.held_by);
     Ok(match holder {
-        Some(id) => store.conversation(id).await?.is_some_and(|c| is_helper(&c)),
-        None => false,
+        Some(id) => store.conversation(id).await?.filter(is_helper),
+        None => None,
     })
 }
 

@@ -1695,7 +1695,7 @@ async fn a_conversing_boss_is_heard_by_what_it_tells_and_which_message_that_answ
 
 /// A question a boss hands to a helper is answered by it: heard as the
 /// answer, and nothing else the helper writes is. Stopped meanwhile, the
-/// question isn't, and the phone is told why.
+/// question isn't, and the phone is told why, or what holds the helper.
 #[tokio::test(flavor = "multi_thread")]
 async fn what_a_helper_answers_is_heard_as_the_answer_and_a_stop_leaves_it_be() {
     with_test_pool(build_pool, |pool| async move {
@@ -1730,6 +1730,20 @@ async fn what_a_helper_answers_is_heard_as_the_answer_and_a_stop_leaves_it_be() 
             .unwrap();
         store.settle(conversation, &turn).await.unwrap();
         store.begin_turn(helper.id).await.unwrap();
+
+        store.pause(helper.id, PauseWhy::Stop, None).await.unwrap();
+        let (stopped, message) = hub.stops(&app, id).await;
+        assert!(!stopped, "{message}");
+        assert_eq!(
+            (&message["state"], &message["by"], &message["why"]),
+            (
+                &json!("held"),
+                &json!("person"),
+                &json!("You stopped it. Resume it in Desk on your computer.")
+            )
+        );
+        assert_eq!(message.get("helped"), None);
+        store.resume(helper.id, &[PauseWhy::Stop]).await.unwrap();
 
         let (mut ws, messages) = hub.asking(phone, &[]).await;
         let (stopped, message) = hub.stops(&app, id).await;

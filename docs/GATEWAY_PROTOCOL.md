@@ -209,7 +209,7 @@ is cut: it is given up, `stopped` false and the message still `answering`. A
 turn stopped of an agent that runs as one conversation leaves the message
 `held`, `by` `person`, or `stopped` when the person has said more since, which
 it goes on to. A message a helper is on is not stopped: `stopped` is false, and
-its answer still comes. Saying a stopped message again answers
+its answer still comes, once nothing holds the helper (`held` until then). Saying a stopped message again answers
 `{"kept": false, "stopped": true}`.
 
 While a hub of several copies is updated, a copy that doesn't know the stop of

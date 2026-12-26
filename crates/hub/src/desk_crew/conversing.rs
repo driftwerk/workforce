@@ -1043,6 +1043,12 @@ impl CrewHub {
             saying: deliver::telling(answers, kind),
             event: c.latest_turn(),
         };
+        let in_dm = thread.is_none() && c.child.is_none();
+        let mut asks = Vec::new();
+        for id in named.iter().filter(|_| in_dm) {
+            asks.extend(store.item(*id).await.map_err(|_| UNTOLD)?);
+        }
+        let target = person::told_in(c, thread.clone());
         let tz = self.desk().timezone();
         let row = std::sync::OnceLock::new();
         let delivered = deliver::deliver(
@@ -1054,14 +1060,17 @@ impl CrewHub {
             |stamp| async {
                 let delivery =
                     crate::desk_surface::Delivery::told(text, Some(c.latest_turn())).stamped(stamp);
-                crate::desk_surface::deliver(
+                let id = Uuid::new_v4().to_string();
+                let post = crate::desk_surface::deliver_as(
                     &b.service,
                     &c.key.person,
-                    &person::told_in(c, thread.clone()),
+                    &target,
                     delivery,
-                )
-                .await
-                .map(|told| drop(row.set(told.message_id)))
+                    id.clone(),
+                );
+                self.posted_to_phones(&b.service, c, &asks, &id, post)
+                    .await
+                    .map(|told| drop(row.set(told.message_id)))
             },
         )
         .await
@@ -1069,7 +1078,7 @@ impl CrewHub {
             tracing::warn!(error = %format!("{e:#}"), "a boss's post to the person failed");
             UNTOLD.to_string()
         })?;
-        if let Some(row) = row.get().filter(|_| thread.is_none() && c.child.is_none()) {
+        if let Some(row) = row.get().filter(|_| in_dm) {
             self.phone_replied(store, c, row).await;
         }
         if let Some(unsent) = delivered.unsent(tz) {
@@ -1153,7 +1162,12 @@ impl CrewHub {
             None => false,
         };
         let said = match posted {
-            true => "Told the person already, under their message.".to_string(),
+            true => {
+                if let Some(id) = &once {
+                    self.phone_answered(&c, &answers, id).await;
+                }
+                "Told the person already, under their message.".to_string()
+            }
             false => {
                 let word = Word {
                     text: text.to_string(),
@@ -1174,18 +1188,16 @@ impl CrewHub {
                                 .stamped(stamp)
                                 .replying_to(row);
                         let id = once.clone().unwrap_or_else(|| Uuid::new_v4().to_string());
-                        // Before it is announced, so a phone that listens
-                        // hears it as the answer.
-                        self.phone_helped(&c, &answers, &id).await;
-                        crate::desk_surface::deliver_as(
+                        let post = crate::desk_surface::deliver_as(
                             &b.service,
                             &c.key.person,
                             &target,
                             delivery,
-                            id,
-                        )
-                        .await
-                        .map(drop)
+                            id.clone(),
+                        );
+                        self.posted_to_phones(&b.service, &c, &answers, &id, post)
+                            .await
+                            .map(drop)
                     },
                 )
                 .await
