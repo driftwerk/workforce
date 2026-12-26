@@ -150,6 +150,7 @@ impl Sent<'_> {
             &self.channel,
             &self.uid,
             &self.args.id.to_string(),
+            || self.ctx.turns.talks(&self.channel),
         )
         .map_err(|e| ToolResult::failure(format!("could not read the talk: {e:#}"), 0))?;
         let payload = |status: &str| {

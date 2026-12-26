@@ -108,7 +108,7 @@ pub(crate) async fn start(
         (!brief.trim().is_empty())
             .then(|| format!("What main asks of you:\n{}", quoted_own(brief, "main"))),
         channels::said(sessions, main.id, None, SeedScope::Main)?,
-        Some(super::runner::owed_again(store, main, None, tz).await?),
+        Some(super::runner::owed_again(store, main, None, tz).await?.text),
     ];
     let brief = channels::briefing(
         &there,

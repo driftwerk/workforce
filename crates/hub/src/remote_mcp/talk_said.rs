@@ -144,26 +144,37 @@ fn running(sessions: &dyn SessionStore, session: &str) -> Result<bool> {
 }
 
 /// Where the message `id` of `person`'s talk on `channel` stands, and the
-/// session it is in.
+/// session it is in; `here` says whether a turn of the talk starts or runs on
+/// this replica, which no store tells of until the message is kept.
 pub fn standing(
     sessions: &dyn SessionStore,
     channel: &str,
     person: &str,
     id: &str,
+    here: impl Fn() -> bool,
 ) -> Result<(String, Standing)> {
     let Some(found) = sessions.find(channel, person)? else {
         return Ok((String::new(), Standing::Unsaid));
     };
-    // Asked first: a turn that ends between the two has its reply by then.
-    let runs = running(sessions, &found.id)?;
-    let session = sessions.get(&found.id)?.unwrap_or(found);
-    let standing = match reply_in(sessions, &session, id)? {
-        None => Standing::Unsaid,
-        Some(_) if runs => Standing::Running,
-        Some(Some(reply)) => Standing::Answered(reply),
-        Some(None) => Standing::CutShort,
+    let runs = || Ok::<_, eyre::Report>(here() || running(sessions, &found.id)?);
+    let kept = || {
+        let session = sessions.get(&found.id)?;
+        reply_in(sessions, session.as_ref().unwrap_or(&found), id)
     };
-    Ok((session.id, standing))
+    // Asked first: a turn that ends between the two has its reply by then.
+    let ran = runs()?;
+    let standing = match kept()? {
+        None => Standing::Unsaid,
+        Some(_) if ran => Standing::Running,
+        Some(Some(reply)) => Standing::Answered(reply),
+        // Its turn may have begun between the two: it runs now, or is over
+        // and has its reply.
+        Some(None) if runs()? => Standing::Running,
+        Some(None) => kept()?
+            .flatten()
+            .map_or(Standing::CutShort, Standing::Answered),
+    };
+    Ok((found.id, standing))
 }
 
 /// `session` as it stands now that its turn is claimed, unless it holds the
