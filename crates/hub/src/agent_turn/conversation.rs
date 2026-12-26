@@ -8,7 +8,7 @@ use chrono::{DateTime, Utc};
 use workforce_agent::llm::types::{ContentBlock, LlmMessage, Role};
 use workforce_common::channels::{is_crew_channel, DESK_CHANNEL};
 use workforce_common::session::{EngineSlot, Session, SessionMessage, WordsAt};
-use workforce_common::text::truncate_with_ellipsis;
+use workforce_common::text::{text_hash, truncate_with_ellipsis};
 
 use super::{CliKind, Continuity};
 use crate::claude_code::ClaudeCodeResult;
@@ -244,7 +244,7 @@ fn passages_of(block: &ContentBlock) -> Vec<u64> {
     match block {
         ContentBlock::Text { text } => passages(text)
             .filter(|p| p.chars().count() >= HELD_PASSAGE_CHARS)
-            .map(passage_hash)
+            .map(text_hash)
             .collect(),
         _ => Vec::new(),
     }
@@ -255,11 +255,6 @@ fn passages(text: &str) -> impl Iterator<Item = &str> {
     text.split("\n\n")
 }
 
-fn passage_hash(passage: &str) -> u64 {
-    let digest = blake3::hash(passage.as_bytes());
-    u64::from_le_bytes(digest.as_bytes()[..8].try_into().expect("8 of 32 bytes"))
-}
-
 /// `text` with each long passage `holds` names standing as a line that says
 /// it is unchanged, opening with its own first words. A boss's goals are
 /// given whole every time.
@@ -267,7 +262,7 @@ fn unheld(text: &str, holds: &BTreeSet<u64>) -> String {
     passages(text)
         .map(|p| {
             let held = p.chars().count() >= HELD_PASSAGE_CHARS
-                && holds.contains(&passage_hash(p))
+                && holds.contains(&text_hash(p))
                 && !p.contains(workforce_core::desk::GOALS_MARKER);
             match held {
                 true => format!(
@@ -391,29 +386,34 @@ pub(crate) fn catch_up(
 }
 
 /// `message` with each of the person's words it carries, `at` where they
-/// sit, that `regiven` gives whole again standing as a line saying where.
+/// sit, that `regiven` gives whole again and that are longer than the line
+/// saying where, standing as that line.
 fn given_once(
     message: &SessionMessage,
     at: &[WordsAt],
     regiven: &BTreeMap<String, String>,
 ) -> SessionMessage {
-    let mut placed: Vec<(std::ops::Range<usize>, &str)> = at
+    let mut placed: Vec<(std::ops::Range<usize>, String)> = at
         .iter()
-        .filter_map(|w| Some((w.within(&message.content)?, regiven.get(&w.key)?.as_str())))
+        .filter_map(|w| {
+            let said = format!("[{GIVEN_AGAIN} {}]", regiven.get(&w.key)?);
+            w.within(&message.content)
+                .filter(|words| words.len() > said.len())
+                .map(|words| (words, said))
+        })
         .collect();
-    placed.sort_by_key(|(at, _)| at.start);
-    let (mut content, rest) = placed.into_iter().fold(
-        (String::new(), 0),
-        |(mut content, from), (at, said)| match at.start >= from {
+    placed.sort_by_key(|(words, _)| std::cmp::Reverse(words.start));
+    let (content, _) = placed.into_iter().fold(
+        (message.content.clone(), message.content.len()),
+        |(mut content, before), (words, said)| match words.end <= before {
             true => {
-                content.push_str(&message.content[from..at.start]);
-                content.push_str(&format!("[{GIVEN_AGAIN} {said}]"));
-                (content, at.end)
+                let start = words.start;
+                content.replace_range(words, &said);
+                (content, start)
             }
-            false => (content, from),
+            false => (content, before),
         },
     );
-    content.push_str(&message.content[rest..]);
     SessionMessage {
         content,
         ..message.clone()
@@ -667,26 +667,32 @@ mod tests {
                 ..said
             }
         };
+        let long = |name: &str| {
+            format!(
+                "«{name} words: {}»",
+                "ship the export first — then the PRs ".repeat(4)
+            )
+        };
         let board = |n: usize| format!("{BOARD_HEAD} {n}]\n{}", "b".repeat(300));
         let session = Session::new(DESK_CHANNEL, "person", "boss");
         let session = given_in(
             session,
             Some(board(1)),
-            vec![words("dm:a", "alpha words"), words("dm:b", "bravo words")],
+            vec![words("dm:a", &long("alpha")), words("dm:b", &long("bravo"))],
             None,
         )
         .await;
         let session = given_in(
             session,
             Some(board(2)),
-            vec![words("dm:a", "alpha words")],
+            vec![words("dm:a", &long("alpha"))],
             None,
         )
         .await;
         let mut session = given_in(
             session,
             None,
-            vec![words("dm:c", "charlie words")],
+            vec![words("dm:c", &long("charlie")), words("dm:d", "«yes»")],
             Some("boss:c:1:1"),
         )
         .await;
@@ -700,6 +706,7 @@ mod tests {
         let regiven = BTreeMap::from([
             ("dm:a".to_string(), "Thu 14:02".to_string()),
             ("dm:c".to_string(), "Thu 14:03".to_string()),
+            ("dm:d".to_string(), "Thu 14:03".to_string()),
         ]);
         let caught = catch_up(&session, None, None, &regiven).unwrap();
         assert!(!caught.contains("alpha words"), "{caught}");
@@ -718,6 +725,10 @@ mod tests {
             !caught.contains("charlie words")
                 && caught.contains(&format!("[{GIVEN_AGAIN} Thu 14:03]")),
             "a follow-up's too: {caught}"
+        );
+        assert!(
+            caught.contains("«yes»"),
+            "words no longer than the line saying where stay: {caught}"
         );
         assert!(caught.contains(EARLIER_BOARD) && caught.contains(&board(2)));
         assert!(

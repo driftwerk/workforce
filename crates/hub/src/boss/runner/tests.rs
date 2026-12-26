@@ -2352,22 +2352,17 @@ async fn a_fresh_opening_of_main(
         ("catch_up", caught_up),
         (
             "round",
-            crate::boss::inbox::round(None, &batch, chrono_tz::UTC),
+            crate::boss::inbox::laid_out(None, &batch, chrono_tz::UTC).0,
         ),
     ]
 }
 
 /// A fresh opening of main with every source full, beside the tool names
-/// its engine defers. The person's words are given once: their own block
-/// gives them whole, and the rounds its catch-up replays say so in their
-/// place, but for words past what the block gives whole, which the
-/// catch-up keeps from their start. What that leaves of the catch-up's
-/// budget goes to more of Desk's replies, each whole. Desk's newest reply,
-/// its promises and where the rest is read stay. Its size is said beside
-/// that of a day whose every message is past what the block gives whole,
-/// the worst case, where nothing is left out: about 33,300 and 32,400
-/// tokens, over the 30,000 aimed at, as what the words leave of the
-/// catch-up's budget goes to more of its lines, not off its size.
+/// its engine defers, on an everyday day and on the worst case, where
+/// every message is past what their own block gives whole: about 33,300
+/// and 32,400 tokens. The person's words are given once, and what that
+/// frees of the catch-up's budget goes to more of Desk's replies. Desk's
+/// newest reply, its promises and where the rest is read stay.
 #[cfg(feature = "postgres")]
 #[tokio::test]
 async fn a_fresh_opening_of_main_is_held_beside_its_tool_names() {

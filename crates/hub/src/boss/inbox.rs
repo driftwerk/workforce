@@ -70,12 +70,8 @@ pub fn alike(notices: &[Notice], phones: &HashSet<Uuid>, limited: &HashSet<Uuid>
 }
 
 /// A round's input: Desk's mark that it isn't the person's own message,
-/// what is owed whole first (`regiven`), then `batch` numbered in order.
-pub fn round(regiven: Option<&str>, batch: &[Notice], tz: Tz) -> String {
-    laid_out(regiven, batch, tz).0
-}
-
-/// [`round`], with where each of the person's words in it sits.
+/// what is owed whole first (`regiven`), then `batch` numbered in order;
+/// and where each of the person's words in it sits.
 pub fn laid_out(regiven: Option<&str>, batch: &[Notice], tz: Tz) -> (String, Vec<WordsAt>) {
     let entries: Vec<(String, Option<usize>)> = batch
         .iter()
@@ -199,7 +195,7 @@ mod tests {
             notice(2, NoticeKind::WatchEnd, "PR #618 is green.", 1),
             notice(3, NoticeKind::Person, "Leave the export alone.", 0),
         ];
-        let said = round(
+        let (said, _) = laid_out(
             Some("[Your work list's open items]"),
             &batch,
             chrono_tz::UTC,
@@ -229,7 +225,7 @@ mod tests {
             !said.contains("1. 14:02 · turn_end\nTicket 3 finished.\n(On"),
             "only the person's words are asks: {said}"
         );
-        assert_eq!(round(None, &[], chrono_tz::UTC), CHECK_IN);
+        assert_eq!(laid_out(None, &[], chrono_tz::UTC).0, CHECK_IN);
     }
 
     #[test]
@@ -240,10 +236,6 @@ mod tests {
             notice(3, NoticeKind::Person, "«and the PRs»", 1),
         ];
         let (said, words) = laid_out(Some("[Your work list]"), &batch, chrono_tz::UTC);
-        assert_eq!(
-            said,
-            round(Some("[Your work list]"), &batch, chrono_tz::UTC)
-        );
         let placed: Vec<(&str, &str)> = words
             .iter()
             .map(|w| (w.key.as_str(), &said[w.within(&said).unwrap()]))

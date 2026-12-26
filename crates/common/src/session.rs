@@ -988,7 +988,7 @@ impl WordsAt {
             key,
             len: words.len(),
             after,
-            hash: words_hash(words),
+            hash: crate::text::text_hash(words),
         }
     }
 
@@ -998,14 +998,9 @@ impl WordsAt {
         let at = end.checked_sub(self.len)?..end;
         content
             .get(at.clone())
-            .filter(|words| words_hash(words) == self.hash)
+            .filter(|words| crate::text::text_hash(words) == self.hash)
             .map(|_| at)
     }
-}
-
-fn words_hash(words: &str) -> u64 {
-    let digest = blake3::hash(words.as_bytes());
-    u64::from_le_bytes(digest.as_bytes()[..8].try_into().expect("8 of 32 bytes"))
 }
 
 /// Session metadata a Desk room's conversation is stamped with once the room
