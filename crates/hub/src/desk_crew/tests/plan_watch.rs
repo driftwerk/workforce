@@ -479,6 +479,152 @@ async fn a_pull_request_whose_owner_isnt_known_is_told_to_no_session() {
     .await;
 }
 
+/// VEL-88: with two of the boss's sessions in one folder, its branch shows
+/// neither to own the pull request: neither is told, till only one is
+/// there.
+#[tokio::test(flavor = "multi_thread")]
+async fn of_two_sessions_in_one_folder_neither_is_told_of_its_branchs_checks() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let folder = base.join("vellev");
+        repo(&folder, "git@github.com:acme/vellev.git");
+        let (_overseer, state, d, _llm) = hub_with(&base, pool, &watching()).await;
+        let crew = CrewHub::start(state, d.clone(), FAST, CancellationToken::new());
+        *crew.close_settle.lock() = chrono::Duration::zero();
+        let (_id, sessions) = running(&d, &folder, 1).await;
+        let s = &sessions[0];
+        let beside = new_session(&d, &folder, "HOP-7").await;
+        d.take_on(
+            beside.id,
+            &Party::manager("desk", "Desk"),
+            workforce_desk::charge::How::Taken,
+            &Default::default(),
+            &By::you(),
+        )
+        .await
+        .unwrap();
+        crew.pull_seen(REPO, 1490, green("main", "d05e8a4c0ffee"));
+        names_pr(&d, s.id, 1490).await;
+        turn_ends(&d, &base, s, "I read #1490; it is HOP-7's.").await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert_eq!(told_times(&d, s.id, "CI on #1490").await, 0);
+
+        d.release(beside.id, &By::you()).await.unwrap();
+        let green = eventually("told once it is alone there", async || {
+            d.line_thread(s.id, None, Some(30))
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|m| m.text.contains("CI on #1490's head d05e8a4 is green"))
+        })
+        .await;
+        // Its boss below Act fully: nothing of merging, but its hold stands.
+        assert!(!green.text.contains("merge it yourself"), "{}", green.text);
+        assert!(
+            green.text.contains(workforce_desk::merging::HOLD_STANDS),
+            "{}",
+            green.text
+        );
+    })
+    .await;
+}
+
+/// VEL-88: a merged pull request shown to be another session's isn't said
+/// of the ticket of one that only names it; its own ticket's is, plainly.
+/// One with no known owner is said to the boss, which is told to check.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merged_pull_request_is_said_of_its_owners_ticket_or_as_one_with_no_known_owner() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let folder = base.join("vellev");
+        repo(&folder, "git@github.com:acme/vellev.git");
+        let theirs = base.join("vellev-hop-7");
+        repo(&theirs, "git@github.com:acme/vellev.git");
+        git(&theirs, &["checkout", "-q", "-b", "hop-7"]);
+        let (_overseer, state, d, llm) = hub_with(&base, pool, &watching()).await;
+        let crew = CrewHub::start(state, d.clone(), FAST, CancellationToken::new());
+        *crew.close_settle.lock() = chrono::Duration::zero();
+        let (_id, sessions) = running_in(&d, &[theirs.as_path(), folder.as_path()]).await;
+        let at = |cwd: &Path| {
+            let cwd = cwd.to_string_lossy().into_owned();
+            sessions.iter().find(|s| s.cwd == cwd).unwrap()
+        };
+        let (owner, reader) = (at(&theirs), at(&folder));
+        let merged = |branch: &str| Pull {
+            merged: true,
+            branch: Some(branch.into()),
+            ..Default::default()
+        };
+        crew.pull_seen(REPO, 1487, merged("hop-7"));
+        names_pr(&d, reader.id, 1487).await;
+        turn_ends(&d, &base, reader, "I read #1487; it is HOP-7's.").await;
+        names_pr(&d, owner.id, 1487).await;
+        turn_ends(&d, &base, owner, "Merged #1487.").await;
+        let of = |s: &SessionView, n: u64| format!("{}: #{n} merged", s.name);
+        eventually("its owner's ticket said", async || {
+            (asked_with(&llm, &[of(owner, 1487).as_str()]).await >= 1).then_some(())
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert_eq!(asked_with(&llm, &[of(reader, 1487).as_str()]).await, 0);
+        let unknown = "Desk couldn't tell whose pull request";
+        assert_eq!(asked_with(&llm, &[unknown]).await, 0, "its owner is known");
+
+        crew.pull_seen(REPO, 1491, merged("on-devbox"));
+        names_pr(&d, reader.id, 1491).await;
+        eventually("one with no known owner said, to check", async || {
+            let said = of(reader, 1491);
+            let check = format!("{unknown} #1491 is: check it was this ticket's work");
+            (asked_with(&llm, &[said.as_str(), check.as_str()]).await >= 1).then_some(())
+        })
+        .await;
+        assert_eq!(told_times(&d, reader.id, "#1491 merged").await, 0);
+    })
+    .await;
+}
+
+/// VEL-88: below Act fully a review's changes say nothing of merging.
+#[tokio::test(flavor = "multi_thread")]
+async fn below_act_fully_a_reviews_changes_say_nothing_of_merging() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let folder = base.join("vellev");
+        repo(&folder, "git@github.com:acme/vellev.git");
+        let (_overseer, state, d, _llm) = hub_with(&base, pool, &watching()).await;
+        let crew = CrewHub::start(state, d.clone(), FAST, CancellationToken::new());
+        let (_id, sessions) = running(&d, &folder, 1).await;
+        let s = &sessions[0];
+        let (service, o) = crew.overseer_named("desk").unwrap();
+        let (plan, _, key) = crew.plan_ticket_of(s.id).await.unwrap();
+        crew.changes_asked(
+            &service,
+            &o,
+            uuid::Uuid::new_v4(),
+            plan,
+            &key,
+            s.id,
+            &workforce_desk::plan::PrRef::new("acme", "vellev", 7),
+            "633bd9a8c0ffee",
+            "The empty state is missing.",
+        )
+        .await;
+        let told = eventually("told of the changes", async || {
+            d.line_thread(s.id, None, Some(30))
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|m| m.text.contains("asked for changes"))
+        })
+        .await;
+        assert!(told.text.contains("Make them and push."), "{}", told.text);
+        assert!(!told.text.contains("merge it yourself"), "{}", told.text);
+    })
+    .await;
+}
+
 /// VEL-88: a head told of before the hub started again isn't told of
 /// after; the next one is.
 #[tokio::test(flavor = "multi_thread")]

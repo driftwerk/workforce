@@ -3331,7 +3331,8 @@ mod tests {
         let full = at(Level::Full, true).said();
         assert!(full.contains("no restraints but the person's standing directives"));
         assert!(full.contains("Merge your own pull request yourself once its checks pass"));
-        assert!(full.contains("no review needs to approve it first"));
+        assert!(full.contains("any review the person's rules ask for is done"));
+        assert!(!full.contains("no review needs"));
         // On hold, or with a rule of the person's on merging, it says so;
         // so it does while that wasn't looked up.
         let full_as = |merging| {

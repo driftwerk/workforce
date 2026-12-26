@@ -903,7 +903,8 @@ async fn a_green_pull_request_is_reviewed_by_desk_merged_by_its_session_and_the_
         })
         .await;
         assert!(
-            told.text.contains("no review needs to approve it first"),
+            told.text
+                .contains("any review the person's rules ask for is done too"),
             "{}",
             told.text
         );
@@ -997,7 +998,8 @@ async fn a_review_asking_for_changes_goes_to_its_session_and_the_next_head_is_re
             told.text
         );
         assert!(
-            told.text.contains("No review needs to approve it first."),
+            told.text
+                .contains("any review of it the person's rules ask for is done"),
             "{}",
             told.text
         );
@@ -1146,6 +1148,48 @@ async fn with_a_rule_that_asks_for_reviews_no_note_says_one_isnt_needed() {
             assert!(told.contains("merge it yourself"), "{told}");
             assert!(!told.to_lowercase().contains("no review"), "{told}");
         }
+    })
+    .await;
+}
+
+/// VEL-88: with two of its sessions on the branch, Desk doesn't guess whose
+/// work a review is: it starts none and tells the boss why, and once one is
+/// left the review is kept as that one's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_review_is_started_only_once_one_session_is_shown_to_own_its_pull_request() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let head = pull_request(&base);
+        let gh = Github::at(&head).await;
+        let (overseer, _crew, d, llm, first) = a_plan_of_two(&base, pool, &gh).await;
+        let beside = new_session(&d, &base.join("web"), "beside").await;
+        let boss = Party::manager("desk", &super::super::name_of(&overseer));
+        d.take_on(
+            beside.id,
+            &boss,
+            How::Taken,
+            &Default::default(),
+            &By::you(),
+        )
+        .await
+        .unwrap();
+        turn_ends(&d, &base, &beside, "Looked around.").await;
+        turn_ends(&d, &base, &first, "Opened #7; CI is green.").await;
+        eventually("the boss told why no review started", async || {
+            (asked_with(&llm, &["acme/web#7", "Desk can't tell whose work it is"]).await >= 1)
+                .then_some(())
+        })
+        .await;
+        assert!(d
+            .list()
+            .iter()
+            .all(|v| !v.goal.starts_with("Review acme/web#7")));
+
+        d.release(beside.id, &By::you()).await.unwrap();
+        let review = reviewed_by_desk(&d, &head).await;
+        let link = d.store().pr_review_of(review.id).await.unwrap().unwrap();
+        assert_eq!(link.for_session, Some(first.id));
     })
     .await;
 }

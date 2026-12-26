@@ -1166,13 +1166,18 @@ impl Desk {
     /// ([`crate::merging`]): the strictest of its hold, the person's answer
     /// on merging, and their directives, preferences and open orders that
     /// speak of merging or reviews. A boss served from another computer
-    /// keeps them, and its holds, there: they are the person's rules then,
-    /// as they are when they can't be read.
+    /// keeps them there: they are the person's rules then, as they are when
+    /// they can't be read; a hold kept here is read first either way. A
+    /// group's boss is read with its own preferences alone, not the main
+    /// boss's, as everywhere: one of those only misses the stricter words.
     pub async fn merging(&self, session: Uuid, boss: &str) -> Merging {
-        if crate::grant::is_served(boss) {
-            return Merging::Rules;
-        }
-        match self.merging_read(session, boss).await {
+        let read = match self.store().hold_standing(session).await {
+            Ok(Some(_)) => return Merging::Held,
+            Ok(None) if crate::grant::is_served(boss) => return Merging::Rules,
+            Ok(None) => self.merging_read(session, boss).await,
+            Err(e) => Err(e),
+        };
+        match read {
             Ok(m) => m,
             Err(e) => {
                 tracing::warn!(%session, error = %format!("{e:#}"), "what the person's rules say of merging couldn't be read");
@@ -1181,12 +1186,10 @@ impl Desk {
         }
     }
 
+    /// [`Self::merging`] of a session not held, under a boss of this hub's.
     async fn merging_read(&self, session: Uuid, boss: &str) -> eyre::Result<Merging> {
         use crate::preference::PrefScope;
         let store = self.store();
-        if store.hold_standing(session).await?.is_some() {
-            return Ok(Merging::Held);
-        }
         let you = crate::rooms::YOU;
         let scope = crate::preference::boss_scope_of(self.full_of(boss).group.as_deref());
         let (view, named) = store.directive_view(you, &scope).await?;

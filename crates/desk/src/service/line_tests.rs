@@ -4321,14 +4321,26 @@ async fn at_act_fully_a_session_is_told_of_merging_as_its_hold_and_the_persons_r
             "{free}"
         );
         assert!(
-            free.contains("no review needs to approve it first"),
+            free.contains("any review the person's rules ask for is done"),
             "{free}"
         );
+        assert!(!free.contains("no review needs"), "{free}");
         assert_eq!(now_said().await, None, "told as it joined");
+
+        // One in words Desk doesn't look for isn't found, and isn't denied.
+        let store = d.store();
+        let missed = Preference::new(
+            MAIN,
+            "a PR is ready",
+            "it needs a second pair of eyes",
+            PrefScope::All,
+            PrefSource::Said,
+        );
+        store.preference_put(&missed).await.unwrap();
+        assert_eq!(d.merging(s.id, "sarah").await, Merging::Own);
 
         // The pair that was live: the starter answer asks for checks alone, a
         // preference for the review too. The stricter wins.
-        let store = d.store();
         store
             .directive_answer(YOU, MAIN, "merge", Some("checks"))
             .await
@@ -4370,6 +4382,8 @@ async fn at_act_fully_a_session_is_told_of_merging_as_its_hold_and_the_persons_r
         assert!(!held.contains("Merge your own pull request"), "{held}");
         let peers = d.line_call(s.id, "peers", &json!({}), None).await.unwrap();
         assert!(peers["desk"].as_str().unwrap().contains("You are on hold"));
+        // Kept here, it holds under a boss on another computer too.
+        assert_eq!(d.merging(s.id, "home/desk").await, Merging::Held);
         // Its directive withdrawn, the hold is over.
         store
             .preference_set_state(directive.id, PrefState::Retired)
@@ -4406,7 +4420,7 @@ async fn at_act_fully_a_session_is_told_of_merging_as_its_hold_and_the_persons_r
             .unwrap()
             .unwrap();
         assert_eq!(d.merging(s.id, "sarah").await, Merging::Persons);
-        // A boss on another computer keeps the rules and holds there.
+        // A boss on another computer keeps the rules there.
         assert_eq!(d.merging(s.id, "home/desk").await, Merging::Rules);
     })
     .await;

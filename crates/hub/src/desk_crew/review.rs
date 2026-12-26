@@ -20,7 +20,7 @@
 
 use serde_json::{json, Value};
 use uuid::Uuid;
-use workforce_desk::merging::Merging;
+use workforce_desk::merging::{Merging, HOLD_STANDS};
 use workforce_desk::model::SessionState;
 use workforce_desk::plan::{self, PrRef, PrReview};
 use workforce_desk::TranscriptAsk;
@@ -192,26 +192,35 @@ pub(crate) fn goal(pr: &PrRef, head: &str, key: &str) -> String {
 /// What a plan's turn is told once `pr`'s review at `head` asked for
 /// changes, which Desk gave ticket `key`'s session, and what `merging`
 /// leaves it to do then.
-pub(crate) fn changes_line(key: &str, pr: &PrRef, head: &str, merging: Merging) -> String {
+pub(crate) fn changes_line(key: &str, pr: &PrRef, head: &str, merging: Option<Merging>) -> String {
     format!(
         "{key}: the review of {} at {} asked for changes; Desk gave them to {key}'s session, {}.",
         named(pr),
         short(head),
-        merging.told_boss()
+        merging.map_or("to make", Merging::told_boss)
     )
 }
 
 /// What ticket `key`'s session is told of the changes its review at
 /// `head` asked for, `said` its reviewer's final reply: to make them, and
-/// what `merging` lets it do then.
-pub(crate) fn changes_message(pr: &PrRef, head: &str, said: &str, merging: Merging) -> String {
+/// what `merging` lets it do then; none when its boss doesn't act fully,
+/// and merging isn't spoken of.
+pub(crate) fn changes_message(
+    pr: &PrRef,
+    head: &str,
+    said: &str,
+    merging: Option<Merging>,
+) -> String {
     let quoted: Vec<String> = said.trim().lines().map(|l| format!("> {l}")).collect();
     format!(
         "Desk's review of {} at {} asked for changes. Its reviewer said:\n\n{}\n\n{}",
         named(pr),
         short(head),
         quoted.join("\n"),
-        merging.once_changed()
+        merging.map_or_else(
+            || format!("Make them and push. {HOLD_STANDS}"),
+            Merging::once_changed
+        )
     )
 }
 
@@ -328,16 +337,24 @@ impl CrewHub {
     /// whose ticket names it first when more are; none when that still
     /// leaves more than one.
     async fn reviewed_work(&self, boss: &str, pr: &PrRef, pull: &Value) -> Option<Uuid> {
+        let (repo, branch) = (pull["head_repo"].as_str()?, pull["head"].as_str()?);
+        self.worker_on(boss, pr, repo, branch).await
+    }
+
+    /// The session of `boss`'s whose work `pr`, from `branch` of `repo`, is:
+    /// as [`Self::reviewed_work`] says.
+    pub(super) async fn worker_on(
+        &self,
+        boss: &str,
+        pr: &PrRef,
+        repo: &str,
+        branch: &str,
+    ) -> Option<Uuid> {
         let on: Vec<Uuid> = self
             .sessions_of(boss)
             .await
             .into_iter()
-            .filter(|(_, origin, branch)| {
-                pull["head_repo"]
-                    .as_str()
-                    .is_some_and(|h| h.eq_ignore_ascii_case(origin))
-                    && pull["head"].as_str() == Some(branch.as_str())
-            })
+            .filter(|(_, origin, at)| origin.eq_ignore_ascii_case(repo) && at == branch)
             .map(|(id, ..)| id)
             .collect();
         if let [one] = on[..] {
@@ -623,7 +640,7 @@ pub(super) mod tests {
             &pr(),
             HEAD,
             "The empty state is missing.\nREVIEW: changes x",
-            Merging::Own,
+            Some(Merging::Own),
         );
         assert!(
             told.contains(
@@ -632,8 +649,19 @@ pub(super) mod tests {
             "{told}"
         );
         assert!(
-            told.contains("merge it yourself. No review needs to approve it first."),
+            told.contains("any review of it the person's rules ask for is done, merge it yourself"),
             "{told}"
+        );
+        assert!(!told.contains("No review needs"), "{told}");
+        // Its boss below Act fully, neither is told of merging.
+        let told = changes_message(&pr(), HEAD, "It is missing.", None);
+        assert!(told.contains("Make them and push."), "{told}");
+        assert!(told.contains(HOLD_STANDS), "{told}");
+        assert!(!told.contains("merge it yourself"), "{told}");
+        let line = changes_line("DES-1", &pr(), HEAD, None);
+        assert!(
+            line.ends_with("gave them to DES-1's session, to make."),
+            "{line}"
         );
         // With a rule of the person's on merging, or on hold, neither it
         // nor its boss is told a review isn't needed.
@@ -649,13 +677,13 @@ pub(super) mod tests {
                 "is on hold and merges nothing",
             ),
         ] {
-            let told = changes_message(&pr(), HEAD, "It is missing.", merging);
+            let told = changes_message(&pr(), HEAD, "It is missing.", Some(merging));
             assert!(
                 told.contains("> It is missing.") && told.contains(says),
                 "{told}"
             );
             assert!(!told.contains("No review needs"), "{told}");
-            let line = changes_line("DES-1", &pr(), HEAD, merging);
+            let line = changes_line("DES-1", &pr(), HEAD, Some(merging));
             assert!(line.contains(boss), "{line}");
         }
     }

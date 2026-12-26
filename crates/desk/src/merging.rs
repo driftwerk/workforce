@@ -11,12 +11,17 @@
 //! kept by a turn that had read outside content, and what one asks for is
 //! the boss's to say. A hold given only in words isn't guessed at either:
 //! each note says that one stands.
+//!
+//! No note says a review isn't needed. A rule in words nobody foresaw ("PRs
+//! need a second pair of eyes") isn't found by [`speaks_of_it`], so the note
+//! with no rule found names what the rules may ask for too: finding one only
+//! makes the wording stricter.
 
 use crate::directive;
 
-/// Said with every note that lets a session merge: no automatic note ends
-/// a hold.
-const HOLD_STANDS: &str = "Any hold Desk or the person has given you still stands, whatever an automatic note says: don't merge while it does.";
+/// Said with every automatic note on a pull request's checks or review but
+/// one that says the session is held: none of them ends a hold.
+pub const HOLD_STANDS: &str = "Any hold Desk or the person has given you still stands, whatever an automatic note says: don't merge while it does.";
 
 /// Said to a session Desk keeps a hold on.
 const HELD: &str = "You are on hold: don't merge your pull request, whatever an automatic note says, until Desk tells you the hold is over.";
@@ -30,7 +35,8 @@ const ASK_FIRST: &str = "If you don't know that it is, ask Desk first.";
 /// Whether a session may merge its own pull request, and on what.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Merging {
-    /// Once its checks pass: no rule of the person's asks for more.
+    /// Once its checks pass, and any review the person's rules ask for is
+    /// done: no rule found speaks of merging or reviews.
     Own,
     /// Once its checks pass and what the person's rules ask for is done:
     /// they have some that speak of merging or reviews, or they can't be
@@ -61,7 +67,7 @@ impl Merging {
     /// What its line says of it, after what its boss does.
     pub fn said(self) -> String {
         match self {
-            Self::Own => format!("Merge your own pull request yourself once its checks pass, pinned to that head with --match-head-commit; no review needs to approve it first. {HOLD_STANDS}"),
+            Self::Own => format!("Merge your own pull request yourself once its checks pass and any review the person's rules ask for is done, pinned to that head with --match-head-commit, unless those rules leave the merge to the person. {HOLD_STANDS}"),
             Self::Rules => format!("Merge your own pull request yourself only once its checks pass and what the person's rules ask for before a merge, any review included, is done, pinned to that head with --match-head-commit. {ASK_FIRST} {HOLD_STANDS}"),
             Self::Persons => PERSONS.into(),
             Self::Held => HELD.into(),
@@ -73,7 +79,7 @@ impl Merging {
         let pinned =
             format!("pinned to that head (gh pr merge {n} --squash --match-head-commit {head})");
         match self {
-            Self::Own => format!("Once its work is done, merge it yourself, {pinned}; no review needs to approve it first. {HOLD_STANDS}"),
+            Self::Own => format!("Once its work is done, and any review the person's rules ask for is done too, merge it yourself, {pinned}, unless those rules leave the merge to the person. {HOLD_STANDS}"),
             Self::Rules => format!("Once its work is done, and what the person's rules ask for before a merge, any review included, is done too, merge it yourself, {pinned}. {ASK_FIRST} {HOLD_STANDS}"),
             Self::Persons => PERSONS.into(),
             Self::Held => HELD.into(),
@@ -83,7 +89,7 @@ impl Merging {
     /// What it is told to do with the changes a review asked for.
     pub fn once_changed(self) -> String {
         match self {
-            Self::Own => format!("Make them and push; once every check passes at your new head, merge it yourself. No review needs to approve it first. {HOLD_STANDS}"),
+            Self::Own => format!("Make them and push; once every check passes at your new head, and any review of it the person's rules ask for is done, merge it yourself, unless those rules leave the merge to the person. {HOLD_STANDS}"),
             Self::Rules => format!("Make them and push; once every check passes at your new head, and what the person's rules ask for before a merge, any review of that head included, is done, merge it yourself. {ASK_FIRST} {HOLD_STANDS}"),
             Self::Persons => format!("Make them and push. {PERSONS}"),
             Self::Held => format!("Make them as far as your hold lets you. {HELD}"),
@@ -94,7 +100,7 @@ impl Merging {
     /// session, ".
     pub fn told_boss(self) -> &'static str {
         match self {
-            Self::Own => "which merges once its checks pass",
+            Self::Own => "which merges once its checks pass and any review the person's rules ask for is done",
             Self::Rules => "which merges once its checks pass and what the person's rules ask for before a merge is done",
             Self::Persons => "which leaves the merge to the person",
             Self::Held => "which is on hold and merges nothing until you end that",
@@ -158,9 +164,14 @@ mod tests {
     fn with_no_hold_and_no_rule_it_may_merge_its_own_and_a_hold_in_words_stands() {
         for note in notes(Merging::Own) {
             assert!(note.to_lowercase().contains("merge"), "{note}");
+            assert!(!note.to_lowercase().contains("no review"), "{note}");
+            assert!(note.contains("any review"), "{note}");
             assert!(
-                note.to_lowercase()
-                    .contains("no review needs to approve it first"),
+                note.contains("the person's rules ask for is done"),
+                "{note}"
+            );
+            assert!(
+                note.contains("unless those rules leave the merge to the person"),
                 "{note}"
             );
             assert!(note.contains(HOLD_STANDS), "{note}");
@@ -220,6 +231,8 @@ mod tests {
             "Keep each session's work on its own branch",
             "Releases need my OK",
             "Send me previews of the emerging designs",
+            // Missed, and no harm: no note says a review isn't needed.
+            "PRs need a second pair of eyes",
         ] {
             assert!(!speaks_of_it(rule), "{rule}");
         }

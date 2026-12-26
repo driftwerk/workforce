@@ -1162,8 +1162,9 @@ impl DeskStore {
     }
 
     /// Whether boss `from` ever sent `session` a message on its line that
-    /// says `words`, refused and withdrawn ones aside: what it was told
-    /// once stays told, whatever restarted since.
+    /// says `words`, those that never went in aside (refused, withdrawn or
+    /// unreceived): what it was told once stays told, whatever restarted
+    /// since.
     pub async fn line_told(&self, from: &str, session: Uuid, words: &str) -> Result<bool> {
         let client = self.pool().get().await?;
         Ok(client
@@ -1171,7 +1172,7 @@ impl DeskStore {
                 "SELECT EXISTS (SELECT 1 FROM line_messages \
                  WHERE sender ->> 'kind' = 'manager' AND sender ->> 'id' = $1 \
                    AND recipient ->> 'kind' = 'session' AND recipient ->> 'id' = $2 \
-                   AND delivery NOT IN ('refused', 'withdrawn') \
+                   AND delivery NOT IN ('refused', 'withdrawn', 'unreceived') \
                    AND strpos(text, $3) > 0)",
                 &[&from, &session.to_string(), &words],
             )
@@ -1535,12 +1536,14 @@ mod tests {
                 format!("Desk checked GitHub: {green}. Carry on."),
                 1,
             );
-            m.delivery = Delivery::Withdrawn;
-            store.put_line(&m).await.unwrap();
-            assert!(
-                !store.line_told("sarah", s, green).await.unwrap(),
-                "never reached it"
-            );
+            for never in [Delivery::Refused, Delivery::Withdrawn, Delivery::Unreceived] {
+                m.delivery = never;
+                store.put_line(&m).await.unwrap();
+                assert!(
+                    !store.line_told("sarah", s, green).await.unwrap(),
+                    "never reached it: {never:?}"
+                );
+            }
             m.delivery = Delivery::Delivered;
             store.put_line(&m).await.unwrap();
             assert!(store.line_told("sarah", s, green).await.unwrap());
