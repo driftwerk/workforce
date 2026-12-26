@@ -1816,6 +1816,192 @@ async fn a_phones_floor_says_beforehand_which_needs_wait_for_face_id() {
     .await;
 }
 
+/// Set aside on a phone through one copy of the hub, a need is off the floor
+/// every copy serves, until it is put back through the other.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_need_set_aside_through_one_copy_of_the_hub_is_aside_on_every_other() {
+    use crate::desk_floor::{open_needs, phone_router, FloorCaller, Sources};
+    use crate::floor::postgres::PgFloorStore;
+    use workforce_desk::crew::ItemQuestion;
+    use workforce_desk::floor::{Outcome, Place, Subject, Turn, TurnOp};
+    with_test_pool(build_pool, |pool| async move {
+        with_test_pool(PgFloorStore::build_pool, |floor| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let mut hub = hub(pool, dir.path()).await;
+            let id = hub.paired(false).await;
+            let phone = hub.phones.connect(id).await.unwrap();
+            let copy = async || {
+                let store = PgFloorStore::with_pool(floor.clone()).await.unwrap();
+                Sources::new(crate::floor::Installed::open(store), Arc::new(|| None))
+            };
+            let (first, second) = (copy().await, copy().await);
+            Arc::get_mut(&mut hub.phones).unwrap().floor = Some(first.clone());
+            let state = &hub.phones.state;
+            let elsewhere = phone_router(Arc::clone(state), Some(second.clone()), phone.clone());
+            let app = hub.phones.router(&phone);
+
+            let now = chrono::Utc::now();
+            let turn = Turn {
+                id: Uuid::new_v4(),
+                owner: Some(hub.person.clone()),
+                subject: Subject::Session {
+                    id: Uuid::new_v4(),
+                    engine: workforce_desk::model::Engine::Claude,
+                },
+                name: "acme-web".into(),
+                place: Place::Session,
+                task: Some("Deploy it.".into()),
+                doing: None,
+                started_at: now,
+                heard_at: now,
+                ended_at: None,
+                outcome: None,
+                answer: None,
+                question: None,
+                settled_at: None,
+                waits: vec![],
+                idle: vec![],
+                token: None,
+                instance: None,
+            };
+            let asks = TurnOp::End {
+                turn: turn.id,
+                at: now,
+                outcome: Outcome::Asked,
+                answer: None,
+                question: Some(ItemQuestion {
+                    text: "Deploy --password hunter2?".into(),
+                    options: None,
+                }),
+            };
+            let begins = TurnOp::Begin {
+                turn: Box::new(turn.clone()),
+                by_person: true,
+            };
+            let logged = PgFloorStore::with_pool(floor.clone()).await.unwrap();
+            for op in [begins, asks] {
+                logged.apply(&op).await.unwrap();
+            }
+            let scout = state.registry.get("scout").unwrap();
+            let store: Arc<dyn PendingApprovalStore> =
+                Arc::new(SqlitePendingApprovalStore::in_memory().unwrap());
+            scout.set_pending_approval_store(Arc::clone(&store));
+            let core = workforce_agent::runner::PendingApprovalCore {
+                request_id: Uuid::new_v4().to_string(),
+                agent_id: "scout".into(),
+                tool_name: EXPLAIN.into(),
+                tool_input: json!({ "workspace": "Acme" }),
+                approver_user_ids: vec![hub.person.clone()],
+                ..crate::approvals::store::asked_on_its_own()
+            };
+            let until = now + chrono::Duration::hours(1);
+            store.insert_core(&core, None, None, until).unwrap();
+            store.add_target(&core.request_id, &hub.person, "").unwrap();
+
+            let question = format!("question:{}", turn.id);
+            let approval = format!("routed:{}", core.request_id);
+            let day = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            let path = format!("/api/desk/floor?day={day}");
+            let listed = async |app: &Router| {
+                let (status, floor) = ask(app, "GET", &path, Value::Null).await;
+                assert_eq!(status, StatusCode::OK, "{floor}");
+                let needs = floor["needs"].as_array().unwrap();
+                assert_eq!(floor["counts"]["needsYou"], needs.len());
+                let ids = |of: &Value| -> Vec<String> {
+                    let needs = of.as_array().into_iter().flatten();
+                    let mut ids: Vec<_> = needs
+                        .map(|n| n["id"].as_str().unwrap().to_string())
+                        .collect();
+                    ids.sort();
+                    ids
+                };
+                (ids(&floor["needs"]), ids(&floor["setAside"]), floor)
+            };
+            let (needs, aside, floor) = listed(&app).await;
+            assert_eq!((needs.len(), aside.len()), (2, 0));
+            let need = |id: &str| {
+                let needs = floor["needs"].as_array().unwrap();
+                needs.iter().find(|n| n["id"] == id).unwrap().clone()
+            };
+            let me = FloorCaller {
+                id: hub.person.clone(),
+                personal: false,
+            };
+            let open = async || open_needs(state, &second, &me).await.unwrap();
+            let on_the_mac = open().await;
+            let on_the_mac = on_the_mac.iter().find(|n| n.id == question).unwrap();
+            assert!(on_the_mac.ask.contains("hunter2"));
+            assert_eq!(need(&question)["ask"], "Deploy --password [hidden]");
+            assert_eq!(
+                need(&question)["revision"],
+                on_the_mac.revision.as_str(),
+                "hidden on the phone alone, it is one need"
+            );
+
+            let set = async |id: &str, revision: &Value| {
+                let needs = json!([{ "id": id, "revision": revision }]);
+                let body = json!({ "needs": needs, "why": "not_needed" });
+                let (status, said) = ask(&app, "POST", "/api/desk/needs/aside", body).await;
+                assert_eq!(status, StatusCode::OK, "{said}");
+                assert_eq!(said["needs"][0]["id"], id);
+                said["needs"][0]["outcome"].as_str().unwrap().to_string()
+            };
+            let mut told = crate::session_push::subscribe_for_tests();
+            let mut heard = async || {
+                let heard = async {
+                    loop {
+                        let m = told.recv().await.unwrap();
+                        if m.msg_type == DeskSignal::Floor.frame()
+                            && m.target_identity.as_deref() == Some(hub.person.as_str())
+                        {
+                            return;
+                        }
+                    }
+                };
+                tokio::time::timeout(Duration::from_secs(10), heard)
+                    .await
+                    .expect("their Desks are told");
+            };
+            let revision = |id: &str| need(id)["revision"].clone();
+            assert_eq!(set(&approval, &revision(&approval)).await, "not_offered");
+            assert_eq!(set(&question, &json!("older")).await, "changed");
+            assert_eq!(set("question:none", &json!("any")).await, "gone");
+            assert_eq!(listed(&elsewhere).await.0.len(), 2);
+            for _ in 0..2 {
+                assert_eq!(set(&question, &revision(&question)).await, "aside");
+            }
+            heard().await;
+            for copy in [&app, &elsewhere] {
+                let (needs, aside, floor) = listed(copy).await;
+                assert_eq!((needs, aside), (vec![approval.clone()], vec![question.clone()]));
+                assert_eq!(floor["setAside"][0]["ask"], "Deploy --password [hidden]");
+            }
+            assert_eq!(open().await.len(), 2, "its boss still sees it");
+
+            let undo = json!({ "needs": [question] });
+            let (status, _) = ask(&elsewhere, "POST", "/api/desk/needs/aside/undo", undo).await;
+            assert_eq!(status, StatusCode::NO_CONTENT);
+            heard().await;
+            let (needs, aside, _) = listed(&app).await;
+            assert_eq!((needs.len(), aside.len()), (2, 0));
+
+            assert_eq!(set(&question, &revision(&question)).await, "aside");
+            let conn = floor.get().await.unwrap();
+            conn.batch_execute("ALTER TABLE needs_aside RENAME TO unreadable")
+                .await
+                .unwrap();
+            let (needs, aside, _) = listed(&app).await;
+            assert_eq!(
+                (needs.len(), aside.len()),
+                (2, 0),
+                "too much, never too little"
+            );
+        })
+        .await;
+    })
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_phones_floor_shows_all_a_session_asks_and_its_allow_says_so() {
     use crate::floor::postgres::PgFloorStore;

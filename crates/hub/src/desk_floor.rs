@@ -1,10 +1,11 @@
 //! The floor as the hub composes it for a person: their turns from the
 //! log, live or not by who still runs them, named as they are now; the
-//! needs they make; their plans' readings; and the routes that read and
-//! answer them (`GET /api/desk/floor`, `POST /api/desk/needs/decide`,
-//! `GET /api/desk/usage`, `POST /api/desk/usage/check`).
+//! needs they make, less those they set aside; their plans' readings; and
+//! the routes that read and answer them (`GET /api/desk/floor`,
+//! `POST /api/desk/needs/decide`, `POST /api/desk/needs/aside` and its
+//! `undo`, `GET /api/desk/usage`, `POST /api/desk/usage/check`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use axum::extract::{Query, State};
@@ -17,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
-use workforce_common::channels::desk::{DeskPlace, DeskSpeaker, DeskTurnContext};
+use workforce_common::channels::desk::{DeskPlace, DeskSignal, DeskSpeaker, DeskTurnContext};
 use workforce_common::channels::{is_platform, DESK_CHANNEL};
 use workforce_common::subscription::{is_automated_source, split_per_user_key, SubscriptionKind};
 use workforce_common::usage::{LoginRef, PlanKind, Reading, Window};
@@ -29,6 +30,7 @@ use workforce_desk::floor::{
 };
 use workforce_desk::memory::Redactor;
 use workforce_desk::model::Decision;
+use workforce_desk::needs_aside::{self, Marks, Outcome, Why};
 use workforce_desk::phone::{Phone, PhoneRefused};
 use workforce_desk::shown_request::{hide_in, hide_in_detail};
 use workforce_desk::{Desk, DeskError};
@@ -709,6 +711,7 @@ fn needs_of(
             .chain(line_needs(sources, caller))
             .chain(memory_needs(sources, caller))
             .chain(hand)
+            .map(Need::revised)
             .collect(),
     ))
 }
@@ -716,7 +719,28 @@ fn needs_of(
 /// How far back the floor looks for the last day's finished work.
 const RECENT: Duration = Duration::hours(24);
 
-/// What still needs `caller` now.
+/// `needs` that `caller` left on their floor, and those they set aside to
+/// show with a way back: all of them left on it when what they set aside
+/// can't be read, which shows too much, never too little.
+async fn aside_of(
+    sources: &Sources,
+    caller: &FloorCaller,
+    needs: Vec<Need>,
+    now: DateTime<Utc>,
+) -> (Vec<Need>, Vec<Need>) {
+    let marks = sources
+        .floor
+        .store
+        .aside(&caller.id)
+        .await
+        .unwrap_or_else(|e| {
+            tracing::warn!(target: "floor", error = %format!("{e:#}"), "reading the needs set aside failed");
+            Marks::new()
+        });
+    needs_aside::part(needs, &marks, now)
+}
+
+/// What still needs `caller` now, whether they set it aside or not.
 pub(crate) async fn open_needs(
     state: &GatewayState,
     sources: &Sources,
@@ -767,6 +791,8 @@ pub(crate) fn phone_router(
 fn routes(routes: Routes) -> Router {
     Router::new()
         .route("/api/desk/floor", get(floor_view))
+        .route("/api/desk/needs/aside", post(set_aside))
+        .route("/api/desk/needs/aside/undo", post(put_back))
         .route("/api/desk/needs/decide", post(decide))
         .route("/api/desk/usage", get(usage))
         .route("/api/desk/usage/check", post(check_usage))
@@ -851,9 +877,12 @@ impl<'a> PersonFloor<'a> {
         )
     }
 
-    /// What waits on the person now.
+    /// What waits on the person now, less what they set aside.
     pub(crate) async fn needs(&self) -> eyre::Result<Vec<Need>> {
-        open_needs(self.state, &self.sources, &self.caller).await
+        let open = open_needs(self.state, &self.sources, &self.caller).await?;
+        Ok(aside_of(&self.sources, &self.caller, open, Utc::now())
+            .await
+            .0)
     }
 
     /// Their plans' usage, for the Plans feed.
@@ -947,7 +976,15 @@ fn hide_in_floor(view: &mut Value, redactor: Option<&dyn Redactor>) {
         }
     };
     hide(view, &["/summary/text"]);
-    for list in ["needs", "wentAhead", "working", "done", "lanes", "plans"] {
+    for list in [
+        "needs",
+        "setAside",
+        "wentAhead",
+        "working",
+        "done",
+        "lanes",
+        "plans",
+    ] {
         let items = view.get_mut(list).and_then(Value::as_array_mut);
         for item in items.into_iter().flatten() {
             if list == "plans" {
@@ -955,7 +992,9 @@ fn hide_in_floor(view: &mut Value, redactor: Option<&dyn Redactor>) {
             } else if item["who"]["kind"] == "session" {
                 // What a session needs may be a request's detail.
                 match item.get_mut("ask") {
-                    Some(ask) if list == "needs" => hide_in_detail(ask, redactor),
+                    Some(ask) if matches!(list, "needs" | "setAside") => {
+                        hide_in_detail(ask, redactor)
+                    }
                     Some(ask) => hide_in(ask, redactor),
                     None => {}
                 }
@@ -978,6 +1017,7 @@ async fn view_of(
     let turns = turns(state, sources, caller, day.min(now - RECENT)).await?;
     let hand = hand_needs(sources, caller).await;
     let needs = needs_of(state, sources, caller, &turns, hand, now)?;
+    let (needs, set_aside) = aside_of(sources, caller, needs, now).await;
     let gists = sources
         .floor
         .store
@@ -988,6 +1028,7 @@ async fn view_of(
             floor::Gists::new()
         });
     let mut view = floor::view(&turns, needs, &gists, day, now);
+    view.set_aside = set_aside;
     view.went_ahead = line_went_ahead(sources, caller);
     by_group(sources, caller, &mut view).await;
     // One tile per piece of work: what was handed on is folded under the
@@ -1342,6 +1383,94 @@ async fn decide(
             (StatusCode::UNPROCESSABLE_ENTITY, said).into_response()
         }
         Ok(Err(Unanswered::NotOffered)) => refusal(StatusCode::UNPROCESSABLE_ENTITY, "not_offered"),
+        Err(e) => failed(e),
+    }
+}
+
+/// A need as a page listed it.
+#[derive(Deserialize)]
+struct Listed {
+    id: String,
+    revision: String,
+}
+
+#[derive(Deserialize)]
+struct AsideBody {
+    needs: Vec<Listed>,
+    why: Why,
+}
+
+#[derive(Deserialize)]
+struct UndoBody {
+    needs: Vec<String>,
+}
+
+/// Sets needs aside for the person, each only while it still asks what they
+/// were shown and never one that has to be decided, and says how each went.
+async fn set_aside(
+    State(r): S,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    Json(body): Json<AsideBody>,
+) -> Response {
+    let (caller, sources) = match reader(&r, &headers, q.token.as_deref()).await {
+        Ok(found) => found,
+        Err(refused) => return refused,
+    };
+    let set = async {
+        let open = open_needs(&r.state, &sources, &caller).await?;
+        let went: Vec<_> = body
+            .needs
+            .iter()
+            .map(|n| (n, needs_aside::judge(&open, &n.id, &n.revision)))
+            .collect();
+        let taken: BTreeMap<&str, &str> = went
+            .iter()
+            .filter(|(_, outcome)| *outcome == Outcome::Aside)
+            .map(|(n, _)| (n.id.as_str(), n.revision.as_str()))
+            .collect();
+        if !taken.is_empty() {
+            let open: Vec<&str> = open.iter().map(|n| n.id.as_str()).collect();
+            let store = &sources.floor.store;
+            store
+                .set_aside(&caller.id, &taken, body.why, &open, Utc::now())
+                .await?;
+            sources
+                .floor
+                .signals
+                .send(DeskSignal::Floor, Some(&caller.id));
+        }
+        let went: Vec<Value> = went
+            .iter()
+            .map(|(n, outcome)| json!({ "id": n.id, "outcome": outcome }))
+            .collect();
+        eyre::Ok(Json(json!({ "needs": went })).into_response())
+    };
+    let set: eyre::Result<Response> = set.await;
+    set.unwrap_or_else(failed)
+}
+
+/// Lists again what the person set aside, wherever they did.
+async fn put_back(
+    State(r): S,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    Json(body): Json<UndoBody>,
+) -> Response {
+    let (caller, sources) = match reader(&r, &headers, q.token.as_deref()).await {
+        Ok(found) => found,
+        Err(refused) => return refused,
+    };
+    match sources.floor.store.put_back(&caller.id, &body.needs).await {
+        Ok(back) => {
+            if back {
+                sources
+                    .floor
+                    .signals
+                    .send(DeskSignal::Floor, Some(&caller.id));
+            }
+            StatusCode::NO_CONTENT.into_response()
+        }
         Err(e) => failed(e),
     }
 }
@@ -2380,9 +2509,10 @@ mod tests {
         assert!(told.get("done").is_none());
 
         let asks = json!([{ "who": { "kind": "session" }, "ask": "Token: a b" }]);
-        let mut told = json!({ "needs": asks, "wentAhead": asks });
+        let mut told = json!({ "needs": asks, "setAside": asks, "wentAhead": asks });
         hide_in_floor(&mut told, None);
         assert_eq!(told["needs"][0]["ask"], "Token: [hidden]");
+        assert_eq!(told["setAside"][0]["ask"], "Token: [hidden]");
         assert_eq!(told["wentAhead"][0]["ask"], "Token: a b");
     }
 }

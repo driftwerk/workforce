@@ -104,6 +104,7 @@ pub mod monitor_held_store;
 mod move_api;
 pub mod move_store;
 pub mod moves;
+pub mod needs_aside;
 pub mod needs_you;
 pub mod needs_you_store;
 pub mod never;

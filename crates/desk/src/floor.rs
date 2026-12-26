@@ -744,6 +744,10 @@ pub struct Need {
     /// What a plan's need asks; none for any other need.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan: Option<PlanAsk>,
+    /// What it asks is told apart from what it asked before by
+    /// ([`Need::revised`]); empty from a hub that sets no need aside.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub revision: String,
 }
 
 impl Need {
@@ -773,6 +777,7 @@ impl Need {
             needs_face_id: false,
             request: None,
             plan: None,
+            revision: String::new(),
         }
     }
 }
@@ -892,6 +897,10 @@ pub struct More {
 pub struct FloorView {
     pub as_of: DateTime<Utc>,
     pub needs: Vec<Need>,
+    /// What the person set aside as not needed in the last day and still
+    /// waits, in none of the counts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub set_aside: Vec<Need>,
     /// Questions their sessions went ahead without: they no longer need
     /// the person, who may still look at them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1304,6 +1313,7 @@ pub fn view(
     FloorView {
         as_of: now,
         needs,
+        set_aside: Vec::new(),
         went_ahead: Vec::new(),
         working,
         done: done.into_iter().take(DONE_CAP).collect(),
@@ -1330,7 +1340,7 @@ pub fn stamp(
         let boss = group.as_deref().and_then(&boss_of);
         (group, boss)
     };
-    for n in &mut view.needs {
+    for n in view.needs.iter_mut().chain(&mut view.set_aside) {
         let planned = match &n.answer {
             Answer::Decide {
                 at: DecideRef::Plan { .. },

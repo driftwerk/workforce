@@ -2279,8 +2279,9 @@ impl Crew for CrewHub {
         self.card_answered(suggestion).await;
     }
 
-    /// The needs of `person`, else of the person whose Desk this is, as the
-    /// floor counts them.
+    /// The needs of `person`, else of the person whose Desk this is, those
+    /// they set aside too: "Not needed" is the person's list, never a word
+    /// to who asked.
     async fn open_needs(&self, person: Option<&str>) -> Option<Vec<Need>> {
         let floor = crate::floor::installed()?.clone();
         let desk = self.desk.clone();
