@@ -815,7 +815,7 @@ impl ChatTool {
                 None
             }
             SessionChoice::Resume(id) => {
-                own_session(&service, id, &uid, &channel)?;
+                own_session(&service, id, &uid, |on| on == channel)?;
                 Some(id.to_string())
             }
         };
@@ -861,14 +861,14 @@ pub(super) fn own_session(
     service: &AgentService,
     session_id: &str,
     uid: &str,
-    channel: &str,
+    on: impl Fn(&str) -> bool,
 ) -> Result<workforce_common::session::Session, ToolResult> {
     service
         .sessions
         .get(session_id)
         .ok()
         .flatten()
-        .filter(|s| s.owner == uid && s.channel == channel)
+        .filter(|s| s.owner == uid && on(&s.channel))
         .ok_or_else(|| ToolResult::failure("unknown session", 0))
 }
 
@@ -1017,7 +1017,7 @@ impl HistoryTool {
         let service = reach_agent(&self.ctx, &uid, args.agent_id.as_deref())?;
         let channel = session_channel(&uid);
         let session = match args.session_id.as_deref() {
-            Some(id) => own_session(&service, id, &uid, &channel)?,
+            Some(id) => own_session(&service, id, &uid, |on| on == channel)?,
             None => service
                 .sessions
                 .get_or_create(&channel, &uid, service.agent_id.as_str())
@@ -1153,11 +1153,13 @@ pub(super) mod tests {
             .get_or_create(&channel, "alice", service.agent_id.as_str())
             .unwrap();
 
-        assert!(own_session(&service, &session.id, "alice", &channel).is_ok());
+        assert!(own_session(&service, &session.id, "alice", |on| on == channel).is_ok());
         for other in ["admin", "bob"] {
-            assert!(own_session(&service, &session.id, other, &channel).is_err());
+            assert!(own_session(&service, &session.id, other, |on| on == channel).is_err());
             assert!(
-                own_session(&service, &session.id, other, &session_channel(other)).is_err(),
+                own_session(&service, &session.id, other, |on| on
+                    == session_channel(other))
+                .is_err(),
                 "{other}"
             );
         }
@@ -1412,6 +1414,7 @@ pub(super) mod tests {
         let (inject_tx, inject_rx) = mpsc::channel(4);
         let turn = ChatTurn::spawn(
             ctx,
+            Kind::Chat,
             "alice".into(),
             "agent".into(),
             MessageProgress {

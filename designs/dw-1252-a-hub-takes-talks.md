@@ -37,13 +37,13 @@ Both are closed the same way: what a talk may do is decided by **the turn being 
 
 ## How a talk is known
 
-`agent_runtime::talk` reads the session key in scope. A talk's is `talk:<identity>`.
+`agent_runtime::talk` reads the session key in scope. A talk's is `talk:<identity>:<id>`, with an id of its own.
 
 | In scope | The turn is | What it may do |
 | --- | --- | --- |
 | any other key, or none | not a talk | as today |
-| `talk:<identity>`, and that identity is the turn's person | a talk | held, as below |
-| `talk:` with anyone else, or nobody | unidentified | nothing: every tool is refused |
+| `talk:<identity>:<id>`, and that identity is the turn's person | a talk | held, as below |
+| `talk:` with anyone else, nobody, or no id | unidentified | nothing: every tool is refused |
 
 The key is the session's channel. It follows the turn into the tasks it spawns, into the gated MCP a Claude Code or Codex round calls through, and into a turn resumed after a restart. The person's other turns and Desk's own routes have other keys, or none, so they keep every power while a talk runs.
 
@@ -95,7 +95,7 @@ On the endpoint of the agent they reach (`/mcp/agents/{id}`), acting only on tha
 | `talk.history` | `session_id` | that talk's messages |
 
 - They are offered to any of the person's keys when talks are on, `tools_allow` admits `agent.chat`, and the person's own `agent.chat` to that agent would run now unasked. A hub that denies it or asks first isn't got round.
-- Each talk is a session of its own. `talk.*` can't read or continue an `agent.chat` session, nor the other way round.
+- Each talk is a session on a channel of its own. A person has one open session on a channel, so on a shared one a second talk would close the first and be given what it says next. `talk.*` can't read or continue an `agent.chat` session, nor the other way round.
 - A command (`cmd:`) in a message isn't run.
 - `GET /mcp/agents` says `talks: true` of each agent that takes them.
 - More than one replica: a turn is polled wherever it runs, by an ask of its own (`poll_talk`). A replica from before this change asks only for `agent.chat` turns, and is told a talk's is unknown.

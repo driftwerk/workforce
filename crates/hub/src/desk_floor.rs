@@ -1704,7 +1704,7 @@ mod tests {
         let holds = || holds_the_hub(Some(&store), true, Some(&id));
         let talking = CURRENT_USER_ID.scope(
             id.clone(),
-            CURRENT_SESSION_KEY.scope(workforce_agent::talk::channel(&id), async {
+            CURRENT_SESSION_KEY.scope(workforce_agent::talk::new_channel(&id), async {
                 let first = holds();
                 tokio::task::yield_now().await;
                 (first, holds())

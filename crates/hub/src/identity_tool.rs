@@ -248,7 +248,7 @@ mod tests {
                 CURRENT_SESSION_KEY.scope(channel, tool.execute(json!({}))),
             )
         };
-        let talk = as_in(workforce_agent::talk::channel(&uid))
+        let talk = as_in(workforce_agent::talk::new_channel(&uid))
             .await
             .unwrap()
             .output;

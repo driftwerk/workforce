@@ -64,11 +64,10 @@ pub fn evaluate_without_saved_allows(
     system_rules: &[SystemRule],
     db_rules: &[PermissionRule],
 ) -> PermissionState {
-    collect_admin_state(request, system_rules, db_rules).most_restrictive(evaluate(
-        request,
-        system_rules,
-        db_rules,
-    ))
+    PermissionState::most_restrictive(
+        collect_admin_state(request, system_rules, db_rules),
+        evaluate(request, system_rules, db_rules),
+    )
 }
 
 /// Fold System + Team + Agent rules into a single state using

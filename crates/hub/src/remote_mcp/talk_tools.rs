@@ -20,12 +20,14 @@ use workforce_agent::runner::CURRENT_AGENT_ID;
 use workforce_agent::talk;
 use workforce_agent::tools::approval::SelfServe;
 use workforce_agent::tools::{Tool, ToolResult};
+use workforce_common::session::Session;
 
 use super::agent_tools::{
     caller, history_of, own_session, reach_agent, start_turn, unwrap_or_result, AgentToolsContext,
     Kind, Start, HISTORY_MAX,
 };
 use super::fleet::Ask;
+use crate::serve::AgentService;
 
 pub const SEND: &str = "talk.send";
 pub const POLL: &str = "talk.poll";
@@ -60,6 +62,13 @@ fn parsed<T: serde::de::DeserializeOwned>(input: serde_json::Value) -> Result<T,
         .map_err(|e| ToolResult::failure(format!("invalid arguments: {e}"), 0))
 }
 
+/// `uid`'s talk whose session is `id`.
+fn own_talk(service: &AgentService, id: &str, uid: &str) -> Result<Session, ToolResult> {
+    own_session(service, id, uid, |channel| {
+        talk::person_of(channel) == Some(uid)
+    })
+}
+
 #[derive(Debug, Deserialize)]
 struct SendArgs {
     message: String,
@@ -77,17 +86,24 @@ impl SendTool {
         let args: SendArgs = parsed(input)?;
         let uid = caller()?;
         let service = reach_agent(&self.ctx, &uid, Some(&here()?))?;
-        let channel = talk::channel(&uid);
+        let going_on = match args.session.trim() {
+            NEW => None,
+            id => Some(own_talk(&service, id, &uid)?),
+        };
+        let channel = match &going_on {
+            Some(session) => session.channel.clone(),
+            None => talk::new_channel(&uid),
+        };
         // An agent writes the message, not the person.
         if let Some(why) = crate::commands::not_run(&args.message, &channel, &uid) {
             return Err(ToolResult::failure(why, 0));
         }
         let slot = self.ctx.turns.admit(&uid)?;
-        let session = match args.session.trim() {
-            NEW => service.create_new_session(&channel, &uid).map_err(|e| {
+        let session = match going_on {
+            Some(session) => session.id,
+            None => service.create_new_session(&channel, &uid).map_err(|e| {
                 ToolResult::failure(format!("could not start a new session: {e:#}"), 0)
             })?,
-            id => own_session(&service, id, &uid, &channel)?.id,
         };
         start_turn(
             &self.ctx,
@@ -192,7 +208,7 @@ impl HistoryTool {
         let args: HistoryArgs = parsed(input)?;
         let uid = caller()?;
         let service = reach_agent(&self.ctx, &uid, Some(&here()?))?;
-        let session = own_session(&service, &args.session_id, &uid, &talk::channel(&uid))?;
+        let session = own_talk(&service, &args.session_id, &uid)?;
         Ok(history_of(&session, args.last_n))
     }
 }

@@ -2415,7 +2415,7 @@ async fn a_talk_starts_no_isolated_run() {
         .scope(
             PRINCIPAL.to_string(),
             workforce_agent::runner::CURRENT_SESSION_KEY.scope(
-                workforce_agent::talk::channel(PRINCIPAL),
+                workforce_agent::talk::new_channel(PRINCIPAL),
                 service.run_isolated(
                     "subagent:iso",
                     "summarise the quarter",
@@ -2429,13 +2429,18 @@ async fn a_talk_starts_no_isolated_run() {
             ),
         )
         .await
-        .err()
-        .expect("refused");
+        .expect_err("refused");
     assert!(
         refused.to_string().contains("can't start another run"),
         "{refused:#}"
     );
-    assert!(server.received_requests().await.unwrap().is_empty());
+    let asked = server.received_requests().await.unwrap();
+    assert!(
+        !asked
+            .iter()
+            .any(|r| String::from_utf8_lossy(&r.body).contains("summarise the quarter")),
+        "no model was asked to do it"
+    );
 }
 
 #[tokio::test]

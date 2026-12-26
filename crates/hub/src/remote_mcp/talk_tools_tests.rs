@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use serde_json::{json, Value};
-use workforce_common::settings::RemoteMcpConfig;
+use workforce_common::settings::{RemoteMcpConfig, ToolLoadingMode};
 use workforce_desk::board_sync::{Remote, RemoteError};
 use workforce_identity::store::IdentityStore;
 use workforce_identity::types::IdentityRole;
@@ -13,7 +13,7 @@ use crate::desk_board_sync::tests::{serve_remote, RemoteHub};
 use crate::desk_board_sync::{HubRemote, Secret};
 use crate::mcp_turn::testing::Probe;
 use crate::remote_mcp::testing::fixture_with_devices;
-use crate::serve::testing::service_on_mock_llm;
+use crate::serve::testing::service_on_mock_llm_with;
 use crate::serve::AgentService;
 
 /// A hub whose agent `default` answers "done".
@@ -26,7 +26,10 @@ struct Hub {
 
 async fn hub(configure: impl FnOnce(&mut RemoteMcpConfig), allow: &[&str]) -> Hub {
     let data = tempfile::tempdir().unwrap();
-    let (service, llm) = service_on_mock_llm(data.path()).await;
+    let (service, llm) = service_on_mock_llm_with(data.path(), |config| {
+        config.tools.loading.mode = ToolLoadingMode::Off;
+    })
+    .await;
     let (mut fx, devices) = fixture_with_devices(true);
     let mut state = Arc::try_unwrap(fx.state).ok().expect("the only handle");
     configure(&mut state.remote_mcp);
@@ -67,46 +70,42 @@ impl Hub {
         listed["agents"].as_array().unwrap().clone()
     }
 
-    /// The agent's model answers its next turn by calling `tools`, then as
-    /// ever.
+    /// The agent's model answers its next turn by calling `tools`, one in
+    /// each reply, then as ever.
     async fn calls_once(&self, tools: &[&str]) {
         use wiremock::matchers::{body_partial_json, body_string_contains, method, path};
         let chunk = |body: Value| format!("data: {body}\n\n");
-        let calls: Vec<Value> = tools
-            .iter()
-            .enumerate()
-            .map(|(n, tool)| {
-                json!({"index": n, "id": format!("call_{n}"), "type": "function",
-                    "function": {"name": tool, "arguments": "{}"}})
-            })
-            .collect();
-        let said = [
-            chunk(
-                json!({"id": "c0", "object": "chat.completion.chunk", "model": "mock",
-                "choices": [{"index": 0, "delta": {"role": "assistant", "tool_calls": calls},
-                    "finish_reason": null}]}),
-            ),
-            chunk(
-                json!({"id": "c0", "object": "chat.completion.chunk", "model": "mock",
-                "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
-                "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}}),
-            ),
-            "data: [DONE]\n\n".to_string(),
-        ]
-        .concat();
-        wiremock::Mock::given(method("POST"))
-            .and(path("/v1/chat/completions"))
-            .and(body_string_contains(format!("\"{}\"", tools[0])))
-            .and(body_partial_json(json!({"stream": true})))
-            .respond_with(
-                wiremock::ResponseTemplate::new(200)
-                    .insert_header("content-type", "text/event-stream")
-                    .set_body_string(said),
-            )
-            .up_to_n_times(1)
-            .with_priority(1)
-            .mount(&self.llm)
-            .await;
+        for (n, tool) in tools.iter().enumerate() {
+            let said = [
+                chunk(
+                    json!({"id": "c0", "object": "chat.completion.chunk", "model": "mock",
+                    "choices": [{"index": 0, "delta": {"role": "assistant", "tool_calls": [
+                        {"index": 0, "id": format!("call_{n}"), "type": "function",
+                            "function": {"name": tool, "arguments": "{}"}}]},
+                        "finish_reason": null}]}),
+                ),
+                chunk(
+                    json!({"id": "c0", "object": "chat.completion.chunk", "model": "mock",
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}}),
+                ),
+                "data: [DONE]\n\n".to_string(),
+            ]
+            .concat();
+            wiremock::Mock::given(method("POST"))
+                .and(path("/v1/chat/completions"))
+                .and(body_string_contains(format!("\"{}\"", tools[0])))
+                .and(body_partial_json(json!({"stream": true})))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(200)
+                        .insert_header("content-type", "text/event-stream")
+                        .set_body_string(said),
+                )
+                .up_to_n_times(1)
+                .with_priority(1)
+                .mount(&self.llm)
+                .await;
+        }
     }
 
     /// What the agent's model has been sent.
@@ -117,6 +116,16 @@ impl Hub {
             .unwrap()
             .iter()
             .filter_map(|r| serde_json::from_slice(&r.body).ok())
+            .collect()
+    }
+
+    /// What the agent's model was told its calls came to.
+    async fn told(&self) -> Vec<Value> {
+        self.sent()
+            .await
+            .iter()
+            .flat_map(|body| body["messages"].as_array().cloned().unwrap_or_default())
+            .filter(|message| message["role"] == "tool")
             .collect()
     }
 }
@@ -211,7 +220,7 @@ async fn an_administrators_talk_is_held_to_a_member_and_starts_nothing() {
         .await
         .unwrap();
     assert_eq!(answer["status"], "done", "{answer}");
-    assert_eq!(probe.runs(), 1);
+    assert_eq!(probe.runs(), 1, "{:?}", hub.told().await);
     assert_eq!(
         scheduler.runs(),
         0,
@@ -229,7 +238,7 @@ async fn an_administrators_talk_is_held_to_a_member_and_starts_nothing() {
         !sent.iter().any(|b| offered(b, "scheduler")),
         "never offered"
     );
-    let key = workforce_agent::talk::channel(&hub.remote.person.to_string());
+    let key = format!("talk:{}:", hub.remote.person);
     assert!(
         sent.iter()
             .any(|b| b["messages"].to_string().contains(&key)),
@@ -269,7 +278,7 @@ async fn a_talk_picked_up_after_a_restart_is_still_held() {
     )
     .await
     .unwrap();
-    assert_eq!(probe.runs(), 1);
+    assert_eq!(probe.runs(), 1, "{:?}", hub.told().await);
     assert_eq!(scheduler.runs(), 0, "refused, as before the restart");
 }
 
@@ -295,6 +304,9 @@ async fn a_talk_is_its_own_session_read_back_by_its_person_alone() {
     let said = history["messages"].to_string();
     assert!(said.contains("One") && said.contains("More"), "{said}");
     assert!(!said.contains("Two"), "{said}");
+    let other = device.call("talk.history", read(&second)).await.unwrap();
+    let said = other["messages"].to_string();
+    assert!(said.contains("Two") && !said.contains("More"), "{said}");
 
     let chat = session(
         &own.call("agent.chat", json!({ "message": "Mine" }))

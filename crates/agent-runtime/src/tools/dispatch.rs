@@ -1629,7 +1629,7 @@ mod tests {
             GateOutcome::Blocked { .. }
         ));
         assert!(matches!(
-            as_turn("talk:bob", "alice", || out("notes")),
+            as_turn(&crate::talk::new_channel("bob"), "alice", || out("notes")),
             GateOutcome::Blocked { .. }
         ));
         assert!(matches!(

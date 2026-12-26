@@ -967,15 +967,35 @@ mod tests {
     /// same person's own conversation is asked.
     #[tokio::test]
     async fn a_cli_round_of_a_talk_is_held_at_the_gate() {
+        /// Asks before `TOOL` alone.
+        struct AsksFirst;
+        impl workforce_agent::runner::PermissionGate for AsksFirst {
+            fn evaluate(&self, _: &str, _: &str, tool: &str) -> CascadeState {
+                match tool {
+                    TOOL => CascadeState::Ask,
+                    _ => CascadeState::Allow,
+                }
+            }
+            fn evaluate_without_saved_allows(&self, u: &str, a: &str, t: &str) -> CascadeState {
+                self.evaluate(u, a, t)
+            }
+        }
+        use workforce_agent::runner::CascadeState;
         let codex = ClientTimeout::for_tool(Duration::from_secs(60));
         for timeout in [ClientTimeout::CLAUDE_CODE, codex] {
             let (service, asks, _) = asking().await;
+            service.set_permission_gate(Arc::new(AsksFirst));
             let subagent = Probe::named("subagent");
             let plain = Probe::named("probe.read");
             service.tools.register(subagent.clone());
             service.tools.register(plain.clone());
             let routes = Arc::new(Routes::default());
             service.set_approval_router(routes.clone());
+            let registry = Arc::new(crate::agent_registry::AgentRegistry::single(Arc::clone(
+                &service,
+            )));
+            let weak = Arc::downgrade(&registry);
+            service.agent_registry.set(weak).expect("no registry yet");
             let (progress, mut told) = mpsc::channel(16);
             let bind = |key: String| {
                 let (service, progress) = (Arc::clone(&service), progress.clone());
@@ -996,10 +1016,11 @@ mod tests {
                     }))
                     .await
                     .unwrap()
+                    .adjusted(|t| t.resume = RouteResume::InSession)
                 }
             };
             let entry = serde_json::json!({ "name": "figma" });
-            let talk = bind(workforce_agent::talk::channel("alice")).await;
+            let talk = bind(workforce_agent::talk::new_channel("alice")).await;
             let (refused, why) =
                 text_of(&call(talk.endpoint(), "subagent", serde_json::json!({})).await);
             assert!(refused && why.contains("in a talk"), "{why}");
@@ -1020,7 +1041,9 @@ mod tests {
             assert_eq!(plain.runs(), 1);
 
             let own = bind(KEY.into()).await;
-            call(own.endpoint(), "catalogue_remove_entry", entry).await;
+            let (refused, why) =
+                text_of(&call(own.endpoint(), "catalogue_remove_entry", entry).await);
+            assert!(!refused, "{why}");
             assert_eq!(routes.0.lock().len(), 1, "their own conversation asks");
         }
     }

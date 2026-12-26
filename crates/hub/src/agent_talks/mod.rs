@@ -12,7 +12,7 @@
 //!   always, or until a time. Revoking one stops its pair's open talks.
 //! - Everything is kept in Postgres (schema `talks`), so any replica serves
 //!   any step: the [`driver`] on every replica claims the talks due by a
-//!   lease, sends what waits through the linked hub's `agent.chat`
+//!   lease, sends what waits through the linked hub's `talk.send`
 //!   ([`peers`]), and keeps the replies.
 //! - An agent talks through [`tool`]'s `agents.talk`; a reply wakes the boss
 //!   that asked, or lands in the agent's Desk DM with the person ([`tell`]).

@@ -9,12 +9,23 @@
 
 use crate::runner::{CURRENT_SESSION_KEY, CURRENT_USER_ID};
 
-/// The channel prefix of a person's talks, one session each.
+/// The prefix of a talk's channel, `talk:<person>:<its own id>`.
 pub const CHANNEL_PREFIX: &str = "talk:";
 
-/// The channel `person`'s talks are kept on.
-pub fn channel(person: &str) -> String {
-    format!("{CHANNEL_PREFIX}{person}")
+/// A channel for a new talk of `person`'s. Each has its own, as a person has
+/// one open session on a channel: on a shared one, a second talk would close
+/// the first and be given what the first says next.
+pub fn new_channel(person: &str) -> String {
+    format!("{CHANNEL_PREFIX}{person}:{}", uuid::Uuid::new_v4())
+}
+
+/// Whose talk `channel` is, when it is a talk's.
+pub fn person_of(channel: &str) -> Option<&str> {
+    channel
+        .strip_prefix(CHANNEL_PREFIX)?
+        .rsplit_once(':')
+        .filter(|(person, id)| !person.is_empty() && !id.is_empty())
+        .map(|(person, _)| person)
 }
 
 /// Whether `channel` is a talk's.
@@ -124,14 +135,16 @@ enum Turn {
 
 fn turn() -> Turn {
     CURRENT_SESSION_KEY
-        .try_with(|key| match key.strip_prefix(CHANNEL_PREFIX) {
-            None => Turn::Other,
-            Some(person) => {
-                let theirs = CURRENT_USER_ID.try_with(|user| user == person);
-                match !person.is_empty() && theirs.unwrap_or(false) {
-                    true => Turn::Talk,
-                    false => Turn::Unidentified,
-                }
+        .try_with(|key| {
+            let theirs = || {
+                CURRENT_USER_ID
+                    .try_with(|user| person_of(key) == Some(user.as_str()))
+                    .unwrap_or(false)
+            };
+            match is_channel(key) {
+                false => Turn::Other,
+                true if theirs() => Turn::Talk,
+                true => Turn::Unidentified,
             }
         })
         .unwrap_or(Turn::Other)
@@ -173,7 +186,7 @@ pub mod testing {
 
     /// Runs `f` as `person`'s turn in a talk.
     pub fn in_talk_of<T>(person: &str, f: impl FnOnce() -> T) -> T {
-        as_turn(&channel(person), person, f)
+        as_turn(&new_channel(person), person, f)
     }
 }
 
@@ -194,12 +207,27 @@ mod tests {
 
     #[test]
     fn a_talk_that_isnt_its_persons_may_call_nothing() {
-        for (key, person) in [("talk:sam", "tom"), ("talk:", ""), ("talk:", "sam")] {
+        for (key, person) in [
+            ("talk:sam:1", "tom"),
+            ("talk:sam", "sam"),
+            ("talk:sam:", "sam"),
+            ("talk:", ""),
+            ("talk::1", ""),
+            ("talk:", "sam"),
+        ] {
             assert!(as_turn(key, person, in_talk));
             assert!(as_turn(key, person, || refusal("web.search")).is_some());
         }
-        let nobody = CURRENT_SESSION_KEY.sync_scope("talk:sam".into(), || refusal("web.search"));
+        let nobody = CURRENT_SESSION_KEY.sync_scope(new_channel("sam"), || refusal("web.search"));
         assert!(nobody.is_some());
+    }
+
+    #[test]
+    fn each_talk_has_a_channel_of_its_own() {
+        let (one, two) = (new_channel("sam"), new_channel("sam"));
+        assert_ne!(one, two);
+        assert_eq!(person_of(&one), Some("sam"));
+        assert_eq!(person_of("mcp:sam"), None);
     }
 
     #[test]

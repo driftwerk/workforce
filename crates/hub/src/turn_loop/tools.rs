@@ -1018,7 +1018,7 @@ pub(crate) mod tests {
             service.tools.register(named(name));
         }
         let talk = Session::new(
-            workforce_agent::talk::channel("sam"),
+            &workforce_agent::talk::new_channel("sam"),
             "sam",
             service.agent_id.as_str(),
         );
