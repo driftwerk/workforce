@@ -1072,7 +1072,6 @@ pub fn router(state: Arc<GatewayState>) -> Router {
         .route("/api/identity-lifecycle/orphans/{id}/delete", post(crate::api_handlers::identity_lifecycle::delete_orphan))
         .route("/api/identities/{id}/elevate", post(crate::api_handlers::identity::elevate_identity))
         .route("/api/identities/{id}/set-password", post(crate::api_handlers::identity::set_password))
-        .route("/api/auth/link-device", post(crate::api_handlers::identity::link_device))
         .route("/api/identity/directory", get(crate::api_handlers::identity::list_directory))
         .route("/api/identity/teams", get(crate::api_handlers::identity::list_teams).post(crate::api_handlers::identity::create_team))
         .route("/api/identity/teams/{id}", get(crate::api_handlers::identity::get_team).put(crate::api_handlers::identity::update_team).delete(crate::api_handlers::identity::delete_team))

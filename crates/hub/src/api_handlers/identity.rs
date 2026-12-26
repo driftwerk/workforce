@@ -994,44 +994,6 @@ pub async fn reject_join_request(
     Ok(Json(serde_json::json!({ "status": "rejected" })))
 }
 
-// ── Device-Identity Linking (DW-471) ────────────────────────────────
-
-#[derive(Deserialize)]
-pub struct LinkDeviceRequest {
-    pub device_id: String,
-}
-
-pub async fn link_device(
-    State(state): State<Arc<GatewayState>>,
-    axum::Extension(claims): axum::Extension<crate::jwt::Claims>,
-    Json(req): Json<LinkDeviceRequest>,
-) -> ApiResult<serde_json::Value> {
-    let store = require_store(&state)?;
-
-    let identity_id = claims
-        .identity_id
-        .as_deref()
-        .ok_or_else(|| err(StatusCode::BAD_REQUEST, "No identity_id in session"))?;
-
-    let uuid = uuid::Uuid::parse_str(identity_id)
-        .map_err(|_| err(StatusCode::BAD_REQUEST, "Invalid identity_id"))?;
-
-    let linked = store
-        .change_links(uuid, &|links| {
-            links.insert("ios_device".to_string(), req.device_id.clone());
-        })
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
-    if !linked {
-        return Err(err(StatusCode::NOT_FOUND, "Identity not found"));
-    }
-
-    Ok(Json(serde_json::json!({
-        "status": "linked",
-        "identity_id": identity_id,
-        "device_id": req.device_id,
-    })))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
