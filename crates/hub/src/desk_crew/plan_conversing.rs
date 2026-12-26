@@ -135,7 +135,9 @@ impl CrewHub {
     /// told of `lines` and of its `closing`, as a notice.
     /// A plan with nothing left to do is finished by Desk, which tells the
     /// person; one settled with its goal not read met waits for the boss
-    /// to add work, ask the person, or finish it.
+    /// to add work, ask the person, or finish it. Of one the runner leaves
+    /// to its boss ([`Self::plan_left`]), it is told only what became of its
+    /// sessions' pull requests: nobody else would be.
     pub(super) async fn plan_noticed(
         &self,
         o: &Oversight,
@@ -145,7 +147,16 @@ impl CrewHub {
     ) -> Went {
         let p = &detail.summary.plan;
         let id = p.id;
-        let (Some(bosses), Some(c)) = (self.bosses(), self.plan_conversation(p).await) else {
+        let own = self.plan_conversation(p).await;
+        let landed = match (&own, closing) {
+            (None, None) => self.lines_landed(id, lines),
+            _ => Vec::new(),
+        };
+        let (c, lines) = match landed.is_empty() {
+            true => (own, lines),
+            false => (self.conversation_of_plan(p).await, &landed[..]),
+        };
+        let (Some(bosses), Some(c)) = (self.bosses(), c) else {
             self.closing_over(id);
             return Went::Dropped;
         };

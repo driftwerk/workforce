@@ -2460,6 +2460,7 @@ impl CrewHub {
     /// Forgets what the hub keeps of plan `id`, ended or removed.
     async fn forget_plan(&self, id: Uuid) {
         self.goal_checks_forget(id);
+        self.lines_forget(id);
         self.plan_waiting.lock().retain(|_, w| w.plan != id);
         let failed = {
             let mut failed = self.plan_failed.lock();
@@ -3587,11 +3588,16 @@ impl CrewHub {
     /// One `[Desk plan]` turn of plan `id`'s boss, for `lines`: what keeps
     /// them as said stays only once they went through.
     pub(super) async fn plan_turn(&self, id: Uuid, lines: Vec<String>) {
-        let went = self
-            .plan_turn_as(id, self.plan_turn_now(id, lines.clone()))
-            .await
-            .unwrap_or(Went::Dropped);
-        self.lines_went(id, &lines, went);
+        let mut told = Telling {
+            crew: self,
+            plan: id,
+            lines,
+            went: Went::Dropped,
+        };
+        let turn = self.plan_turn_now(id, told.lines.clone());
+        if let Some(went) = self.plan_turn_as(id, turn).await {
+            told.went = went;
+        }
     }
 
     /// `turn`, about plan `id`, run as its boss's: with nothing else of its
@@ -4249,6 +4255,22 @@ pub(super) enum Went {
     Again,
     /// Nobody had them: no turn ran, or no notice was kept.
     Dropped,
+}
+
+/// A plan's turn under way for `lines`: what became of them is reported as
+/// it ends ([`CrewHub::lines_went`]), dropped when it panicked or was
+/// cancelled.
+struct Telling<'a> {
+    crew: &'a CrewHub,
+    plan: Uuid,
+    lines: Vec<String>,
+    went: Went,
+}
+
+impl Drop for Telling<'_> {
+    fn drop(&mut self) {
+        self.crew.lines_went(self.plan, &self.lines, self.went);
+    }
 }
 
 /// What a boss's closing summary of a plan whose goal isn't read met says.

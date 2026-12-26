@@ -96,6 +96,12 @@ impl Watch {
         self.done.iter().any(|k| k.starts_with(with))
     }
 
+    /// Whether `record` is kept, and how many lines are under way.
+    #[cfg(test)]
+    pub(super) fn keeps(&self, record: &str) -> (bool, usize) {
+        (self.done.contains(record), self.saying.len())
+    }
+
     /// How many times in a row plan `id`'s line that says `words` was
     /// dropped.
     #[cfg(test)]
@@ -739,17 +745,43 @@ impl CrewHub {
 
     /// Wakes plan `id`'s boss with `lines` in one turn, each kept as said
     /// by its records while the turn is under way ([`Self::lines_went`]).
-    fn say_to_boss(&self, id: Uuid, lines: Vec<Line>) {
+    pub(super) fn say_to_boss(&self, id: Uuid, lines: Vec<Line>) {
         let mut said = Vec::new();
         {
             let mut w = self.plan_watch.lock();
             for (line, records) in lines {
                 w.done.extend(records.iter().cloned());
-                w.saying.insert((id, line.clone()), records);
+                // Its words may be under way already, kept by others.
+                let kept = w.saying.entry((id, line.clone())).or_default();
+                kept.extend(records);
                 said.push(line);
             }
         }
         self.wake_plan_with(id, said);
+    }
+
+    /// Those of `lines`, plan `id`'s boss's, that say what became of its
+    /// sessions' pull requests ([`Self::say_to_boss`]).
+    pub(super) fn lines_landed(&self, id: Uuid, lines: &[String]) -> Vec<String> {
+        let w = self.plan_watch.lock();
+        let landed = |l: &&String| w.saying.contains_key(&(id, (*l).clone()));
+        lines.iter().filter(landed).cloned().collect()
+    }
+
+    /// Forgets the lines of plan `id`, ended or removed. Those still under
+    /// way aren't kept as said: another plan may have them to say.
+    pub(super) fn lines_forget(&self, id: Uuid) {
+        let mut w = self.plan_watch.lock();
+        w.dropped.retain(|(plan, _), _| *plan != id);
+        let Watch { done, saying, .. } = &mut *w;
+        saying.retain(|(plan, _), records| {
+            if *plan == id {
+                records.iter().for_each(|r| {
+                    done.remove(r);
+                });
+            }
+            *plan != id
+        });
     }
 
     /// What became of `lines`, plan `id`'s boss's. Dropped, what keeps one
@@ -777,12 +809,16 @@ impl CrewHub {
                 dropped.push((*times, records));
             }
         }
+        // With no runtime left the hub is going, and its records with it.
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
         for (times, records) in dropped {
             let minute = self.timing.minute;
             let wait = super::backoff::after(times, minute, minute * DROPPED_MOST);
             tracing::info!(plan = %id, times, wait_secs = wait.as_secs(), "a line to a plan's boss was dropped: it is said again after a wait");
             let me = self.me.clone();
-            tokio::spawn(async move {
+            runtime.spawn(async move {
                 tokio::time::sleep(wait).await;
                 if let Some(crew) = me.upgrade() {
                     let mut w = crew.plan_watch.lock();

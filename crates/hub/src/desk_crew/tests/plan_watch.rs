@@ -19,6 +19,7 @@
 //!   plan's turn once, from what Desk sees alone.
 
 use super::act_fully::{git, repo};
+use super::conversing::with_stores;
 use super::goal_checks::{checking, fast_ci, goal_running, mantis, CI, STALLED};
 use super::goals::{boss_on, run};
 use super::plans::{hub_on, hub_with, started, ACTS};
@@ -863,6 +864,71 @@ async fn a_merged_pull_request_is_said_of_its_owners_ticket_or_as_one_with_no_kn
         tokio::time::sleep(Duration::from_millis(600)).await;
         assert_eq!(asked_with(&llm, &[of(reader, 1487).as_str()]).await, 0);
         assert_eq!(asked_with(&llm, &[unknown, "#1487 is:"]).await, 0);
+    })
+    .await;
+}
+
+/// VEL-88: a plan from before its boss ran as one conversation is left to
+/// it. What became of a pull request with no known owner that the plan's
+/// session names reaches that conversation, once: its checks, then its merge.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plan_left_to_a_conversation_still_tells_it_what_became_of_a_pull_request() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let folder = base.join("vellev");
+        repo(&folder, "git@github.com:acme/vellev.git");
+        let (cli, none) = (installed_cli(&base), not_installed(&base));
+        let d = desk_running(pool, &base, Default::default(), cli, none).await;
+        let stop = CancellationToken::new();
+        let (overseer, crew, d, _llm) =
+            overseeing_conversing_on(&base, d, &watching(), Arc::clone(&store), stop).await;
+        overseer
+            .sessions
+            .get_or_create(DESK_CHANNEL, PERSON, "desk")
+            .unwrap();
+        *crew.close_settle.lock() = chrono::Duration::zero();
+        let (id, sessions) = running(&d, &folder, 1).await;
+        let s = &sessions[0];
+        turn_ends(&d, &base, s, "I read #1487; it isn't mine.").await;
+
+        // Its boss runs as one conversation from now on.
+        let level = "level = \"act\"\n";
+        let conversing = format!("{level}runtime = \"conversation\"\n");
+        write_config(&overseer, &watching().replacen(level, &conversing, 1));
+        assert!(!crew.runs_classic("desk"));
+        let key = crate::boss::BossKey::main("desk", PERSON);
+        let c = store.ensure(uuid::Uuid::new_v4(), &key).await.unwrap();
+        store.begin_turn(c.id).await.unwrap();
+        let plan = d.plan(id).await.unwrap().summary.plan;
+        assert!(!crew.runs_plan(&plan).await, "left to its boss");
+
+        let noticed = async |words: &str| {
+            let all = store.pending(c.id, 100).await.unwrap();
+            let of = all.iter().filter(|n| n.notice.text.contains(words));
+            of.count()
+        };
+        crew.pull_seen(REPO, 1487, green("on-devbox", "633bd9a8c0ffee"));
+        names_pr(&d, s.id, 1487).await;
+        let ci = "CI on #1487's head 633bd9a is green";
+        eventually("its checks told", async || {
+            (noticed(ci).await >= 1).then_some(())
+        })
+        .await;
+        let merged = Pull {
+            merged: true,
+            branch: Some("on-devbox".into()),
+            ..Default::default()
+        };
+        crew.pull_seen(REPO, 1487, merged);
+        eventually("its merge told", async || {
+            (noticed("#1487 merged").await >= 1).then_some(())
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert_eq!(noticed(ci).await, 1, "once");
+        assert_eq!(noticed("#1487 merged").await, 1, "once");
+        assert_eq!(told_times(&d, s.id, "#1487").await, 0);
     })
     .await;
 }
