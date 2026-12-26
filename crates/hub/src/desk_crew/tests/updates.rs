@@ -5,7 +5,10 @@
 
 use super::super::actions::{Action, Target};
 use super::super::updates::UpdateWriter;
+use super::super::watcher::Trigger;
 use super::*;
+use futures::future::BoxFuture;
+use std::future::Future;
 use workforce_common::channels::desk::{DeliveryKind, DeskPlace, DeskTarget};
 use workforce_desk::account::{Account, Done, Ref, RefKind};
 use workforce_desk::open_item::{NewItem, OpenKind};
@@ -549,6 +552,136 @@ async fn at_suggest_the_check_in_is_the_one_post() {
                 .count(),
             1
         );
+    })
+    .await;
+}
+
+/// A writer that says it began, and answers once let go.
+#[derive(Default)]
+struct Slow {
+    began: tokio::sync::Notify,
+    go: tokio::sync::Notify,
+}
+
+#[async_trait::async_trait]
+impl UpdateWriter for Slow {
+    async fn write(&self, a: &str, b: &str, c: &str, user: &str) -> eyre::Result<String> {
+        self.began.notify_one();
+        self.go.notified().await;
+        self.go.notify_one();
+        Writer(Some("PR #622 is up.".into()))
+            .write(a, b, c, user)
+            .await
+    }
+}
+
+/// At `level`, with an update due: what `wake` does, given a check-in that
+/// carries one thing that happened, leaves one post in the DM, which
+/// carries both.
+async fn one_post_for_an_update_and_a_wake_up<F, Fut>(level: &str, wake: F)
+where
+    F: FnOnce(Arc<CrewHub>, Desk, Arc<Slow>, BoxFuture<'static, bool>) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    let level = level.to_string();
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        // Nothing else wakes it: the one wake-up is the test's.
+        let (overseer, crew, d, _llm) = overseeing(
+            dir.path(),
+            pool,
+            "Here is where things are.",
+            &format!(
+                "[oversight]\nenabled = true\nlevel = \"{level}\"\n\
+                 wake = {{ quiet_minutes = 0, waiting_minutes = 0, on_finish = false }}\n"
+            ),
+            &[],
+        )
+        .await;
+        let slow = Arc::new(Slow::default());
+        crew.set_update_writer(Arc::clone(&slow) as Arc<dyn UpdateWriter>);
+        begun(&crew).await;
+        let s = new_session(&d, dir.path(), "acme-web").await;
+        account(&d, s.id, &["Opened PR #622"], "", "Merge it").await;
+        let (service, o) = crew.overseer_named("desk").unwrap();
+        let told = Trigger::line("the docs build finished".into());
+        let woken = {
+            let crew = Arc::clone(&crew);
+            async move { crew.wake(service, o, vec![told]).await }
+        };
+        wake(Arc::clone(&crew), d.clone(), slow, Box::pin(woken)).await;
+        eventually("the update told", async || {
+            let state = d.store().update_state("desk", chrono::Utc::now()).await;
+            let state = state.unwrap();
+            (state.pending.is_none() && state.last_update_at.is_some()).then_some(())
+        })
+        .await;
+        // The look that wrote it has had its turn since.
+        crew.with_mind("desk", "the test", async {}).await;
+        crew.look_at_updates().await;
+        let dm = overseer
+            .sessions
+            .find(DESK_CHANNEL, PERSON)
+            .unwrap()
+            .unwrap();
+        let posts = dm
+            .messages
+            .iter()
+            .filter(|m| m.content.contains("Here is where things are."))
+            .count();
+        assert_eq!(posts, 1, "one post, not two");
+        assert!(updates(&overseer).is_empty(), "no update of its own");
+        let check_in = d.store().latest_check_in("desk").await.unwrap().unwrap();
+        assert!(
+            check_in.prompt.contains("the docs build finished")
+                && check_in.prompt.contains("Your update to the person is due"),
+            "{}",
+            check_in.prompt
+        );
+    })
+    .await;
+}
+
+/// A wake-up that comes while the update is being written, at `level`.
+async fn a_wake_up_as_an_update_is_written(level: &str) {
+    one_post_for_an_update_and_a_wake_up(level, |crew, _, slow, wake| async move {
+        slow.began.notified().await;
+        let woken = tokio::spawn(async move { crew.with_mind("desk", "a check-in", wake).await });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        slow.go.notify_one();
+        assert!(woken.await.unwrap());
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn at_watch_a_wake_up_as_an_update_is_written_carries_it_as_the_one_post() {
+    a_wake_up_as_an_update_is_written("watch").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn at_suggest_a_wake_up_as_an_update_is_written_carries_it_as_the_one_post() {
+    a_wake_up_as_an_update_is_written("suggest").await;
+}
+
+/// A wake-up that holds the boss's mind takes the update written meanwhile,
+/// whose own check-in waits for that mind and then has nothing left to say.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wake_up_takes_the_update_that_waits_for_the_bosss_mind() {
+    one_post_for_an_update_and_a_wake_up("suggest", |crew, d, slow, wake| async move {
+        slow.began.notified().await;
+        crew.with_mind("desk", "a check-in", async {
+            slow.go.notify_one();
+            eventually("the update written", async || {
+                let state = d.store().update_state("desk", chrono::Utc::now()).await;
+                state.unwrap().pending
+            })
+            .await;
+            // Its look goes on to wait for the mind.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert!(wake.await);
+        })
+        .await;
     })
     .await;
 }
