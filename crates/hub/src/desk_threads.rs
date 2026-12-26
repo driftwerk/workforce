@@ -25,6 +25,7 @@ use workforce_desk::{
 };
 
 use crate::boss::store::{ChannelState, Conversation, Holder, Tally, WorkItem};
+use crate::desk_crew::CrewHub;
 use crate::gateway::GatewayState;
 
 /// Whose threads a listing reads, and where: the person's, with the agent
@@ -190,12 +191,10 @@ fn thread(
 }
 
 /// A person's main conversations with a boss, and what stands on the rows
-/// of their DM: the children hanging on them, the work of each, and what
-/// waits on the person in their Needs you list.
+/// of their DM: the children hanging on them, and the work of each.
 pub(crate) struct Family {
     children: Vec<Conversation>,
     items: Vec<WorkItem>,
-    needs: Vec<NeedsItem>,
 }
 
 impl Family {
@@ -219,11 +218,7 @@ impl Family {
             children.extend(bosses.store.children(main.id, true).await?);
             items.extend(bosses.store.items(main.id, false).await?);
         }
-        Ok(Some(Self {
-            children,
-            items,
-            needs: needs_of(state, owner, agent).await,
-        }))
+        Ok(Some(Self { children, items }))
     }
 
     /// The child hanging on the row `parent`.
@@ -256,19 +251,28 @@ impl Family {
             .collect()
     }
 
-    /// `threads`, every one on a row of main, with what stands on each:
-    /// where it lives, the name of its work, and what it waits on.
+    /// `threads`, every one on a row of `owner`'s main with the boss
+    /// `agent`, with what stands on each: where it lives, the name of its
+    /// work, and what it waits on.
     pub(crate) async fn shown(
         &self,
         state: &GatewayState,
+        owner: &str,
+        agent: &str,
         threads: &mut [Thread],
     ) -> eyre::Result<()> {
+        threads
+            .iter_mut()
+            .for_each(|t| t.origin = ThreadOrigin::Main);
         let Some(bosses) = state.boss.as_ref() else {
             return Ok(());
         };
         let crew = crate::desk_crew::for_state_ref(state);
+        let needs = match &crew {
+            Some(crew) => needs_of(crew, state, owner, agent).await,
+            None => Vec::new(),
+        };
         for t in threads {
-            t.origin = ThreadOrigin::Main;
             let Some(child) = self.child(&t.parent) else {
                 continue;
             };
@@ -294,7 +298,7 @@ impl Family {
                 item,
                 &bosses.store.tally(child.id).await?,
                 &states,
-                waits_on_person(&self.needs, &t.parent, &sessions),
+                waits_on_person(&needs, &t.parent, &sessions),
             );
         }
         Ok(())
@@ -304,10 +308,12 @@ impl Family {
 /// What waits on `owner` from the boss `agent` in their Needs you list, as
 /// `/api/desk/needs-you` lists it, where this hub keeps that list and it is
 /// theirs.
-async fn needs_of(state: &Arc<GatewayState>, owner: &str, agent: &str) -> Vec<NeedsItem> {
-    let Some(crew) = crate::desk_crew::for_state(state) else {
-        return Vec::new();
-    };
+async fn needs_of(
+    crew: &CrewHub,
+    state: &GatewayState,
+    owner: &str,
+    agent: &str,
+) -> Vec<NeedsItem> {
     let theirs = crate::desk_floor::holds_the_hub(
         state.identity_store.as_ref(),
         crate::desk_driver::desk().is_some(),

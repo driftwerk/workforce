@@ -596,7 +596,6 @@ async fn a_search_of_threads_pages_every_agents_threads_as_one() {
             let family = Family {
                 children: vec![child(ChannelState::Done, None)],
                 items: vec![item(3, None, ItemState::Done, Holder::Boss)],
-                needs: Vec::new(),
             };
             let agents = [
                 Searched {

@@ -1056,7 +1056,10 @@ impl Conversations for HubConversations {
             |session| service.live_turns.running(session),
         )?;
         if let Some(family) = &family {
-            if let Err(e) = family.shown(&self.0, &mut listed.threads).await {
+            if let Err(e) = family
+                .shown(&self.0, &owner, agent, &mut listed.threads)
+                .await
+            {
                 tracing::warn!(agent, error = %format!("{e:#}"), "reading what a boss's threads wait on failed");
             }
         }
