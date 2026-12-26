@@ -1172,6 +1172,7 @@ mod tests {
                 ask: "Run cargo test?".into(),
                 answer: Answer::Reply,
                 options: None,
+                permission: false,
             };
             let ops = vec![
                 begin(&first, true),

@@ -1674,6 +1674,11 @@ async fn a_running_hub_says_on_its_holders_phone_that_their_floor_moved() {
             assert_eq!(hello["type"], "hello");
             let offered = hello["features"].as_array().unwrap();
             assert!(offered.contains(&json!("desk.needs.aside")), "{hello}");
+            let offers = |of_a_person| {
+                let features = crate::gateway::desk_features(of_a_person);
+                features.iter().any(|f| f == "desk.needs.aside")
+            };
+            assert_eq!((offers(true), offers(false)), (true, false));
             // What its start says is over.
             tokio::time::sleep(Duration::from_secs(1)).await;
             while pushed.try_recv().is_ok() {}
@@ -2070,6 +2075,7 @@ async fn a_question_set_aside_is_not_back_once_its_session_went_ahead() {
             let mut hub = hub(pool, dir.path()).await;
             let id = hub.paired(false).await;
             let desk = hub.phones.desk.clone();
+            let marks = PgFloorStore::with_pool(floor.clone()).await.unwrap();
             let installed =
                 crate::floor::Installed::open(PgFloorStore::with_pool(floor).await.unwrap());
             let sources = crate::desk_floor::Sources::new(installed, {
@@ -2102,6 +2108,15 @@ async fn a_question_set_aside_is_not_back_once_its_session_went_ahead() {
             asking.await.unwrap().unwrap();
             assert!(listed("setAside").await.is_empty(), "it went ahead");
             assert!(listed("wentAhead").await.is_empty());
+
+            let id = need["id"].as_str().unwrap();
+            let before = std::collections::BTreeMap::from([(id, "older")]);
+            let why = workforce_desk::needs_aside::Why::NotNeeded;
+            let now = chrono::Utc::now();
+            let said = marks.set_aside(&hub.person, &before, why, &[id], now);
+            said.await.unwrap();
+            let back = listed("wentAhead").await;
+            assert_eq!(back[0]["id"], id, "it asked something else then");
 
             let undo = json!({ "needs": [need["id"]] });
             ask(&app, "POST", "/api/desk/needs/aside/undo", undo).await;

@@ -95,7 +95,7 @@ impl KeptAsk {
             why: self.why.clone(),
             options: self.options.clone(),
             request: None,
-            permission: self.permission,
+            permission: self.permission && !self.question,
             call: self.call.clone(),
             agent: self.agent.clone(),
             cli_session: self.cli_session.clone(),
@@ -355,7 +355,10 @@ impl Desk {
                         why: None,
                         options: latest.as_ref().and_then(|w| w.options.clone()),
                         request: None,
-                        permission: true,
+                        // An older wait didn't say; one with options asked.
+                        permission: latest
+                            .as_ref()
+                            .is_none_or(|w| w.permission || w.options.is_none()),
                         call: call.clone(),
                         agent: None,
                         cli_session: cli,
@@ -367,6 +370,7 @@ impl Desk {
                         ask: pending.detail.clone(),
                         answer: Answer::Terminal,
                         options: pending.options.clone(),
+                        permission: pending.permission,
                     };
                     l.held = Some(Raised {
                         pending: pid,

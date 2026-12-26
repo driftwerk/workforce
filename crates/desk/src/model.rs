@@ -154,8 +154,9 @@ pub struct PendingApproval {
     /// wire; none when Desk wasn't sent it whole.
     #[serde(skip)]
     pub request: Option<Request>,
-    /// Its terminal asks to allow something Desk knows only from the CLI's
-    /// notice, so `tool` doesn't say it is no question. Never on the wire.
+    /// It asks to allow something, though it comes as a question would: a
+    /// dialog Desk knows only from the CLI's notice, an MCP server's request,
+    /// a tool call to approve by its options. Never on the wire.
     #[serde(skip)]
     pub permission: bool,
     /// The engine's id for the tool call it asks about (Claude Code's

@@ -384,12 +384,7 @@ pub enum Hook {
     },
     /// Back at its prompt with nothing on screen (`idle_prompt`).
     AtPrompt,
-    /// A dialog waits in its terminal: one asking to allow something, or a
-    /// question.
-    NeedsInput {
-        message: String,
-        permission: bool,
-    },
+    NeedsInput(String),
     /// What a dialog asked was answered (an MCP server's request for input).
     InputAnswered,
     Stop {
@@ -512,16 +507,11 @@ pub fn parse_hook(body: &[u8]) -> eyre::Result<Hook> {
                 }),
         },
         "Notification" => match p.notification_type.as_deref() {
-            // An older CLI says no kind: a dialog, as it only notified then,
-            // which may ask to allow something.
-            None => Hook::NeedsInput {
-                message: p.message.unwrap_or_default(),
-                permission: true,
-            },
-            Some(kind) if WAITING_NOTICES.contains(&kind) => Hook::NeedsInput {
-                message: p.message.unwrap_or_default(),
-                permission: !kind.starts_with("elicitation"),
-            },
+            // An older CLI says no kind: a dialog, as it only notified then.
+            None => Hook::NeedsInput(p.message.unwrap_or_default()),
+            Some(kind) if WAITING_NOTICES.contains(&kind) => {
+                Hook::NeedsInput(p.message.unwrap_or_default())
+            }
             Some(kind) if ANSWERED_NOTICES.contains(&kind) => Hook::InputAnswered,
             Some("idle_prompt") => Hook::AtPrompt,
             // Signed in again inside it (`/login`): it runs on that sign-in.
@@ -1354,10 +1344,7 @@ pub(crate) mod tests {
         let ask = br#"{"hook_event_name":"Notification","notification_type":"permission_prompt","message":"Claude needs your permission"}"#;
         assert_eq!(
             parse_hook(ask).unwrap(),
-            Hook::NeedsInput {
-                message: "Claude needs your permission".into(),
-                permission: true,
-            }
+            Hook::NeedsInput("Claude needs your permission".into())
         );
     }
 
@@ -1456,13 +1443,8 @@ pub(crate) mod tests {
             )
             .unwrap()
         };
-        for (kind, permission) in WAITING_NOTICES.into_iter().zip([true, false, false, true]) {
-            let message = "m".into();
-            let waits = Hook::NeedsInput {
-                message,
-                permission,
-            };
-            assert_eq!(notice(kind), waits, "{kind}");
+        for kind in WAITING_NOTICES {
+            assert_eq!(notice(kind), Hook::NeedsInput("m".into()), "{kind}");
         }
         for kind in ANSWERED_NOTICES {
             assert_eq!(notice(kind), Hook::InputAnswered, "{kind}");
@@ -1488,10 +1470,7 @@ pub(crate) mod tests {
                 br#"{"hook_event_name":"Notification","message":"Claude needs your permission"}"#
             )
             .unwrap(),
-            Hook::NeedsInput {
-                message: "Claude needs your permission".into(),
-                permission: true,
-            },
+            Hook::NeedsInput("Claude needs your permission".into()),
             "an older CLI's"
         );
     }

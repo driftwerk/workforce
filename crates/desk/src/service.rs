@@ -1733,6 +1733,7 @@ fn codex_question(
     l: &mut Live,
     request: Value,
     q: claude::Question,
+    permission: bool,
     asks: Option<Value>,
 ) {
     // The generic wait its status said becomes this question; the same
@@ -1762,7 +1763,7 @@ fn codex_question(
             cwd: Some(r.cwd.clone()),
             read_only: true,
         }),
-        permission: false,
+        permission,
         call: None,
         agent: None,
         cli_session: None,
@@ -8091,10 +8092,7 @@ impl Desk {
                     }
                 }
             }
-            Hook::NeedsInput {
-                message,
-                permission,
-            } => self.change(id, |r, l| {
+            Hook::NeedsInput(message) => self.change(id, |r, l| {
                 if let Some(l) = l.filter(|l| l.pending.is_none()) {
                     r.state = SessionState::Blocked;
                     // What it asks, whole, where Desk can tell which call it
@@ -8131,7 +8129,7 @@ impl Desk {
                         why: None,
                         options: None,
                         request,
-                        permission,
+                        permission: true,
                         call: None,
                         agent: inside.clone(),
                         cli_session: r.cli_session_id.clone(),
@@ -9665,11 +9663,12 @@ impl Desk {
                     CodexEvent::Question {
                         request,
                         question,
+                        permission,
                         asks,
                     } => {
                         if let Some(l) = l {
                             let asks = asks.filter(|_| for_boss);
-                            codex_question(r, l, request, question, asks);
+                            codex_question(r, l, request, question, permission, asks);
                         }
                     }
                     CodexEvent::Resolved(request) => {

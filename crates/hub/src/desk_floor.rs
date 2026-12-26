@@ -1037,7 +1037,8 @@ async fn view_of(
     let mut view = floor::view(&turns, needs, &gists, day, now);
     view.set_aside = set_aside;
     view.went_ahead = line_went_ahead(sources, caller);
-    view.went_ahead.retain(|w| !marks.contains_key(&w.id));
+    view.went_ahead
+        .retain(|w| marks.get(&w.id).is_none_or(|m| m.revision != w.revision));
     by_group(sources, caller, &mut view).await;
     // One tile per piece of work: what was handed on is folded under the
     // session it went on in.
