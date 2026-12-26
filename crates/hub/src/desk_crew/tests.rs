@@ -3185,7 +3185,12 @@ mod floor {
             let now = chrono::Utc::now();
             let asked = workforce_desk::floor::Turn {
                 owner: Some(alice),
-                ..open_turn(&working_elsewhere("acme-web", 1), now)
+                subject: workforce_desk::floor::Subject::Agent {
+                    agent_id: "scout".into(),
+                    session_id: "s1".into(),
+                },
+                place: Place::Dm { thread: None },
+                ..open_turn(&working_elsewhere("scout", 1), now)
             };
             let question = format!("question:{}", asked.id);
             let ends = TurnOp::End {
