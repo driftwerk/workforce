@@ -789,9 +789,6 @@ impl ClaudeChatService {
             tick.tick().await;
             loop {
                 tick.tick().await;
-                if !leader_gate.is_leader() {
-                    continue;
-                }
                 if let Err(e) = svc.refresh_all_projects_once().await {
                     warn!(
                         target: "cc",
