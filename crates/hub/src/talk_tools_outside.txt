@@ -35,9 +35,9 @@ freeagent writes: bank_transaction_explanation_attach bank_transaction_explanati
 freeagent writes: bank_transaction_explanation_delete bank_transaction_explanation_update
 freeagent writes: bill_create bill_delete bill_update contact_create contact_delete
 freeagent writes: contact_update credit_note_create credit_note_delete
-freeagent writes: credit_note_transition credit_note_update estimate_create
+freeagent writes: credit_note_update estimate_create
 freeagent writes: estimate_delete estimate_duplicate estimate_item_create
-freeagent writes: estimate_item_delete estimate_item_update estimate_transition
+freeagent writes: estimate_item_delete estimate_item_update
 freeagent writes: estimate_update expense_create expense_delete expense_update
 freeagent writes: invoice_create invoice_delete invoice_duplicate invoice_update
 freeagent writes: journal_set_create journal_set_delete journal_set_update project_create
@@ -51,7 +51,7 @@ github reads: repos search_code search_commits viewer workflow_run_failed_logs
 github reads: workflow_run_logs workflow_runs workspaces
 github writes: branch_create branch_delete create_issue issue_comment issue_labels
 github writes: issue_update pr_comment pr_create pr_merge pr_review pr_update
-github writes: project_item_add project_item_move workflow_rerun
+github writes: project_item_add project_item_move
 google reads: calendar.calendars calendar.colors calendar.event_get calendar.events
 google reads: calendar.freebusy calendar.search chat.messages_list chat.reactions_list
 google reads: chat.spaces_find chat.spaces_list chat.threads_list

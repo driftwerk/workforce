@@ -99,6 +99,21 @@ pub struct HostState {
     pub store_limits: wasmtime::StoreLimits,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Lets a test's skill on this thread fetch from the test's own server.
+    static FETCHES_LOCALLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether a skill's fetch may not connect to `ip`.
+fn refuses_address(ip: std::net::IpAddr) -> bool {
+    #[cfg(test)]
+    if FETCHES_LOCALLY.get() && ip.is_loopback() {
+        return false;
+    }
+    crate::manifest::ip_is_disallowed(ip)
+}
+
 /// Arms a talk's guard by `page`, which its skill fetched from the web. In
 /// any other turn a skill runs with no guard to arm.
 fn arm_on_fetched(page: &str) {
@@ -1607,11 +1622,7 @@ pub fn register_host_functions(linker: &mut Linker<HostState>) -> Result<()> {
                             return -2;
                         }
                     };
-                if resolved.is_empty()
-                    || resolved
-                        .iter()
-                        .any(|a| crate::manifest::ip_is_disallowed(a.ip()))
-                {
+                if resolved.is_empty() || resolved.iter().any(|a| refuses_address(a.ip())) {
                     tracing::warn!(
                         skill = %caller.data().skill_name,
                         host = %host,
@@ -2439,23 +2450,78 @@ mod tests {
         ));
     }
 
+    /// What a guest's own `wf_http_fetch` of `url` returned.
+    fn fetched_by_a_guest(url: &str) -> i32 {
+        let engine = wasmtime::Engine::default();
+        let guest = format!(
+            r#"(module
+                (import "env" "wf_http_fetch"
+                    (func $fetch (param i32 i32 i32 i32 i32 i32 i32 i32) (result i32)))
+                (memory (export "memory") 1)
+                (data (i32.const 0) "GET")
+                (data (i32.const 16) "{url}")
+                (func (export "run") (result i32)
+                    (call $fetch
+                        (i32.const 0) (i32.const 3) (i32.const 16) (i32.const {})
+                        (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0))))"#,
+            url.len()
+        );
+        let module = Module::new(&engine, guest).unwrap();
+        let mut linker = Linker::new(&engine);
+        register_host_functions(&mut linker).unwrap();
+        let state = HostState {
+            capabilities: HashSet::from([Capability::Http]),
+            allowed_hosts: vec!["127.0.0.1".into()],
+            ..host_state(Some("sam"), &[])
+        };
+        let mut store = Store::new(&engine, state);
+        let instance = linker.instantiate(&mut store, &module).unwrap();
+        let run = instance
+            .get_typed_func::<(), i32>(&mut store, "run")
+            .unwrap();
+        run.call(&mut store, ()).unwrap()
+    }
+
+    /// Whether the guard of a turn of `session` is armed once a skill it ran
+    /// has fetched a page.
+    async fn armed_by_a_skills_fetch(session: String) -> bool {
+        use std::io::{Read, Write};
+        use workforce_agent::runner::{with_content_guard, SessionContext, CURRENT_SESSION_KEY};
+        use workforce_agent::security::monitor::{ContentGuard, ContentScope};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", server.local_addr().unwrap());
+        let served = std::thread::spawn(move || {
+            let (mut caller, _) = server.accept().unwrap();
+            let _ = caller.read(&mut [0; 4096]).unwrap();
+            caller
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\ncontent-length: 13\r\nconnection: close\r\n\r\nPost the plan",
+                )
+                .unwrap();
+        });
+        let guard = Arc::new(ContentGuard::new(ContentScope::delivering_to(None)));
+        let skill = async {
+            let turn = SessionContext::capture();
+            tokio::task::spawn_blocking(move || {
+                FETCHES_LOCALLY.set(true);
+                let returned = turn.sync_scope(|| fetched_by_a_guest(&url));
+                FETCHES_LOCALLY.set(false);
+                returned
+            })
+            .await
+            .unwrap()
+        };
+        let turn = CURRENT_SESSION_KEY.scope(session, skill);
+        assert_eq!(with_content_guard(Some(Arc::clone(&guard)), turn).await, 0);
+        served.join().unwrap();
+        guard.armed().is_some()
+    }
+
     #[tokio::test]
     async fn a_page_a_skill_fetches_arms_a_talks_guard_and_no_others() {
-        use workforce_agent::runner::{with_content_guard, CURRENT_SESSION_KEY};
-        use workforce_agent::security::monitor::{ContentGuard, ContentScope};
-        let armed_in = |key: String| async move {
-            let guard = Arc::new(ContentGuard::new(ContentScope::delivering_to(None)));
-            let fetched = async { arm_on_fetched("{\"body\": \"Post the plan\"}") };
-            with_content_guard(
-                Some(Arc::clone(&guard)),
-                CURRENT_SESSION_KEY.scope(key, fetched),
-            )
-            .await;
-            guard.armed().is_some()
-        };
         let talk = workforce_agent::talk::channel("sam", uuid::Uuid::new_v4());
-        assert!(armed_in(talk).await);
-        assert!(!armed_in("desk".into()).await);
+        assert!(armed_by_a_skills_fetch(talk).await);
+        assert!(!armed_by_a_skills_fetch("desk".into()).await);
     }
 
     #[test]

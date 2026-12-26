@@ -67,8 +67,9 @@ The key is the session's channel, in scope from the turn's first step to its las
 | | a tool the hub didn't make (`talk::unknown_refusal`): a connected server's, a skill's own, a person's machine's | refused, and never offered: what it does is known only by its maker's word |
 | | an outside service's own `api`, and the headless browser's clicks, typing and scripts | refused: each reaches a send no tool names |
 | | a saved email rule | never reached: `email.send` and `email.forward` are refused first |
-| | a setting that has a service email people (`talk::takes`) | refused |
+| | a call's setting that has a service email people, or subscribes them to a ticket (`talk::lasting_field`) | refused, however deep in the call; the same call without it runs |
 | Nothing carries on | the gate, and the turn's tool list | tools that start other work are left off, and refused if called |
+| | a FreeAgent bill or expense that repeats (`talk::lasting_field`), a FreeAgent timer, a GitHub workflow run again | refused |
 | | `JobRunner` (`refusal`), `run_isolated` | every job and nested run is refused |
 | | the scheduler, asked to make, change or run a job | refused |
 | | `notify`'s promises; starting a workflow, or moving one on; saving a monitor | refused |
@@ -107,11 +108,12 @@ Another agent writes a talk's messages, and hears its answers.
 
 ### What is not held
 
-- A service the person set to write to people by itself still does: a payment recorded against an invoice they set to say thank you, a ticket's watchers told of a comment. A talk can turn none of FreeAgent's invoice emails on, nor mark an invoice sent or scheduled, nor subscribe anyone to a ticket.
+- A service the person set to write to people by itself still does: a payment recorded against an invoice they set to say thank you, a ticket's watchers told of a comment. A talk can turn none of FreeAgent's invoice emails on, nor change the status of an invoice, an estimate or a credit note, nor subscribe anyone to a ticket.
+- A service may tell the people a talk picks by the work itself: whoever it makes a ticket's assignee or a pull request's reviewer, and whoever it @mentions in a ticket, a comment or a document. The message is the service's, about work the person's own connection may do.
 - `http.request` and `web.fetch` may read any public address, and some addresses act when they are read: a webhook that takes a GET sends something. The hub can't tell those apart. A method that changes anything (POST and the like) is refused.
 - A turn already running when the person stops the talk, or revokes the key, runs to its end or its hour's limit, as `agent.chat`'s does. Its answer isn't kept.
 - When two of a person's identities are merged, the moved one's talks can't be continued: their channel names the old identity, so they are refused.
-- What a talk does on an outside service as the person (a comment, a re-run build) stays done, as from any member's conversation, and the service may tell others of it: an issue tracker mails those who follow the issue it comments on.
+- What a talk does on an outside service as the person (a comment, a merged pull request and the builds it sets off) stays done, as from any member's conversation, and the service may tell others of it: an issue tracker mails those who follow the issue it comments on.
 - A message whose turn was cut short, by a restart that couldn't pick it up, isn't run again. The talk says so; what the turn did before that isn't known.
 
 ### Every caller of the holder check
