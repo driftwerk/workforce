@@ -3548,6 +3548,76 @@ async fn watch_children(store: &dyn BossStore) {
         .contains(&watch));
 }
 
+async fn work_names(store: &dyn BossStore) {
+    let main = conversation(store, &unique("kingsley"), "main").await;
+    let added = store
+        .add_item(&item(main.id, "Why is the export slow?", 0))
+        .await
+        .unwrap();
+    assert_eq!(added.name, None, "none until it is named");
+    let named = store
+        .name_item(added.id, main.id, "Slow export")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (named.name.as_deref(), named.title.as_str()),
+        (Some("Slow export"), "Why is the export slow?"),
+        "named, its title as it was"
+    );
+    assert_eq!(store.item(added.id).await.unwrap().unwrap(), named);
+    assert_eq!(
+        store
+            .name_item(added.id, Uuid::new_v4(), "Not theirs")
+            .await
+            .unwrap(),
+        None,
+        "another conversation's item is none of its to name"
+    );
+    let renamed = store
+        .save_item(&WorkItem {
+            name: Some("Export speed".into()),
+            ..named.clone()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(renamed.name.as_deref(), Some("Export speed"));
+    let unnamed = store
+        .save_item(&WorkItem {
+            name: None,
+            ..renamed
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(store.item(added.id).await.unwrap().unwrap(), unnamed);
+    assert_eq!(unnamed.name, None);
+    let given = store
+        .add_item(&WorkItem {
+            name: Some("Docs".into()),
+            ..item(main.id, "Write the docs", 1)
+        })
+        .await
+        .unwrap();
+    assert_eq!(given.name.as_deref(), Some("Docs"));
+}
+
+async fn helper_threads(store: &dyn BossStore) {
+    let main = conversation(store, &unique("kingsley"), "main").await;
+    let (ask, another) = (Uuid::new_v4(), Uuid::new_v4());
+    let id = Uuid::new_v4();
+    let helper = store.ensure_helper(id, &main, ask, "row-1").await.unwrap();
+    assert_eq!(
+        store
+            .ensure_helper(id, &main, another, "row-1")
+            .await
+            .unwrap(),
+        helper,
+        "the helper on a thread is its helper for another ask there too"
+    );
+}
+
 async fn helper_children(store: &dyn BossStore) {
     let main = conversation(store, &unique("kingsley"), "main").await;
     let (ask, other) = (Uuid::new_v4(), Uuid::new_v4());
@@ -3952,8 +4022,10 @@ mod memory {
         digests,
         watch_children,
         helper_children,
+        helper_threads,
         helper_starts_and_ends,
-        helper_starts_and_ends_racing
+        helper_starts_and_ends_racing,
+        work_names
     );
 
     #[tokio::test]
@@ -4071,8 +4143,10 @@ mod postgres {
         digests,
         watch_children,
         helper_children,
+        helper_threads,
         helper_starts_and_ends,
-        helper_starts_and_ends_racing
+        helper_starts_and_ends_racing,
+        work_names
     );
 
     #[tokio::test(flavor = "multi_thread")]

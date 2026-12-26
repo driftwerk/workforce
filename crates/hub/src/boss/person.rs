@@ -324,8 +324,10 @@ enum Hears {
 /// `parent`, kept in the session `session`: the helper on that row, found
 /// or started ([`super::helpers::on_row`]), where `helpers` may be started
 /// beside main (DW-1231 §3.1); else its helper's or the Watch's when it is
-/// one's, and main's own for the rest, which answers there. Else why not:
-/// it is another's, or on no row of the DM and not just `started`.
+/// one's, and main's own for the rest, which answers there. A message
+/// that `started` its thread on itself is a new message of the DM, and
+/// main's. Else why not: it is another's, or on no row of the DM and not
+/// just `started`.
 async fn beside(
     bosses: &Bosses,
     service: &AgentService,
@@ -353,7 +355,7 @@ async fn beside(
     let sessions = service.sessions.as_ref();
     let on_a_row =
         started || crate::desk_conversations::parent_in_dm(sessions, dm, &main.key.person, parent)?;
-    Ok(match (on_a_row, helpers) {
+    Ok(match (on_a_row, helpers && !started) {
         (false, _) => Err(NO_PARENT),
         (true, true) => Ok(Hears::Helper(id)),
         (true, false) => Ok(Hears::Now(main.clone())),

@@ -138,6 +138,12 @@ async fn a_helper_answers_under_its_request_and_main_hears_of_it_unwoken() {
             Some(row_of(&c, asked)),
             "under the request it answers"
         );
+        let named = store.item(ask_of(&c, asked)).await.unwrap().unwrap();
+        assert_eq!(
+            (named.name.as_deref(), named.title.as_str()),
+            (Some("Their request"), asked),
+            "named as it started, their words its title"
+        );
         done(store, ask_of(&c, asked)).await;
         let helper = helper_on(&kept, &c, asked).await;
         eventually("archived once answered", async || {
