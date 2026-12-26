@@ -154,6 +154,10 @@ pub struct PendingApproval {
     /// wire; none when Desk wasn't sent it whole.
     #[serde(skip)]
     pub request: Option<Request>,
+    /// Its terminal asks to allow something Desk knows only from the CLI's
+    /// notice, so `tool` doesn't say it is no question. Never on the wire.
+    #[serde(skip)]
+    pub permission: bool,
     /// The engine's id for the tool call it asks about (Claude Code's
     /// `tool_use_id`), when it says: what the call's end, refusal, or the
     /// next call of its thread is matched by.

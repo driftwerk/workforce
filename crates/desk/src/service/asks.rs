@@ -34,6 +34,9 @@ pub(crate) struct KeptAsk {
     pub why: Option<String>,
     #[serde(default)]
     pub options: Option<Vec<String>>,
+    /// One kept before it said so may be one.
+    #[serde(default = "may_be")]
+    pub permission: bool,
     /// The call that raised it (`tool_use_id`).
     #[serde(default)]
     pub call: Option<String>,
@@ -50,6 +53,10 @@ pub(crate) struct KeptAsk {
     pub main_question: bool,
 }
 
+fn may_be() -> bool {
+    true
+}
+
 impl KeptAsk {
     pub(super) fn of(p: &PendingApproval, raised: Option<&Raised>, main_question: bool) -> Self {
         Self {
@@ -60,6 +67,7 @@ impl KeptAsk {
             since: p.since,
             why: p.why.clone(),
             options: p.options.clone(),
+            permission: p.permission,
             call: p
                 .call
                 .clone()
@@ -76,7 +84,7 @@ impl KeptAsk {
 
     /// It, shown again: only its terminal answers it now, as the hook call
     /// that could have was the old hub's.
-    fn pending(&self) -> PendingApproval {
+    pub(super) fn pending(&self) -> PendingApproval {
         PendingApproval {
             id: self.id,
             tool: self.tool.clone(),
@@ -87,6 +95,7 @@ impl KeptAsk {
             why: self.why.clone(),
             options: self.options.clone(),
             request: None,
+            permission: self.permission,
             call: self.call.clone(),
             agent: self.agent.clone(),
             cli_session: self.cli_session.clone(),
@@ -346,6 +355,7 @@ impl Desk {
                         why: None,
                         options: latest.as_ref().and_then(|w| w.options.clone()),
                         request: None,
+                        permission: true,
                         call: call.clone(),
                         agent: None,
                         cli_session: cli,

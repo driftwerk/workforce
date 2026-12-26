@@ -1683,6 +1683,7 @@ fn codex_asks(r: &mut SessionRecord, l: &mut Live, ask: codex::Ask) {
         why: ask.why,
         options: None,
         request: ask.whole,
+        permission: false,
         call: None,
         agent: None,
         cli_session: None,
@@ -1761,6 +1762,7 @@ fn codex_question(
             cwd: Some(r.cwd.clone()),
             read_only: true,
         }),
+        permission: false,
         call: None,
         agent: None,
         cli_session: None,
@@ -7975,6 +7977,7 @@ impl Desk {
                             cwd: Some(r.cwd.clone()),
                             read_only: true,
                         }),
+                        permission: false,
                         call: call.clone(),
                         agent: inside.clone(),
                         cli_session: r.cli_session_id.clone(),
@@ -8088,7 +8091,10 @@ impl Desk {
                     }
                 }
             }
-            Hook::NeedsInput(message) => self.change(id, |r, l| {
+            Hook::NeedsInput {
+                message,
+                permission,
+            } => self.change(id, |r, l| {
                 if let Some(l) = l.filter(|l| l.pending.is_none()) {
                     r.state = SessionState::Blocked;
                     // What it asks, whole, where Desk can tell which call it
@@ -8125,6 +8131,7 @@ impl Desk {
                         why: None,
                         options: None,
                         request,
+                        permission,
                         call: None,
                         agent: inside.clone(),
                         cli_session: r.cli_session_id.clone(),
@@ -9088,6 +9095,7 @@ impl Desk {
             why: None,
             options: None,
             request,
+            permission: false,
             call: call.clone(),
             agent: inside.clone(),
             cli_session,

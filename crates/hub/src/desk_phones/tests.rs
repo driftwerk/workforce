@@ -1672,7 +1672,10 @@ async fn a_running_hub_says_on_its_holders_phone_that_their_floor_moved() {
             people.create(&other).unwrap();
             let id = hub.paired(false).await;
             let mut link = hub.linked(id).await;
-            assert_eq!(heard(&mut link).await.unwrap()["type"], "hello");
+            let hello = heard(&mut link).await.unwrap();
+            assert_eq!(hello["type"], "hello");
+            let offered = hello["features"].as_array().unwrap();
+            assert!(offered.contains(&json!("desk.needs.aside")), "{hello}");
             // What its start says is over.
             tokio::time::sleep(Duration::from_secs(1)).await;
             while pushed.try_recv().is_ok() {}
@@ -1998,7 +2001,7 @@ async fn a_need_set_aside_through_one_copy_of_the_hub_is_aside_on_every_other() 
                 said["needs"][0]["outcome"].as_str().unwrap().to_string()
             };
             let mut told = crate::session_push::subscribe_for_tests();
-            let mut heard = async || {
+            let mut heard = async |within: u64| {
                 let heard = async {
                     loop {
                         let m = told.recv().await.unwrap();
@@ -2009,9 +2012,9 @@ async fn a_need_set_aside_through_one_copy_of_the_hub_is_aside_on_every_other() 
                         }
                     }
                 };
-                tokio::time::timeout(Duration::from_secs(10), heard)
+                tokio::time::timeout(Duration::from_secs(within), heard)
                     .await
-                    .expect("their Desks are told");
+                    .is_ok()
             };
             let revision = |id: &str| need(id)["revision"].clone();
             assert_eq!(set(&approval, &revision(&approval)).await, "not_offered");
@@ -2021,7 +2024,7 @@ async fn a_need_set_aside_through_one_copy_of_the_hub_is_aside_on_every_other() 
             for _ in 0..2 {
                 assert_eq!(set(&question, &revision(&question)).await, "aside");
             }
-            heard().await;
+            assert!(heard(10).await, "their Desks are told");
             for copy in [&app, &elsewhere] {
                 let (needs, aside, floor) = listed(copy).await;
                 assert_eq!(
@@ -2032,10 +2035,12 @@ async fn a_need_set_aside_through_one_copy_of_the_hub_is_aside_on_every_other() 
             }
             assert_eq!(open().await.len(), 2, "its boss still sees it");
 
+            // Told again of the second, up to two seconds after the first.
+            while heard(3).await {}
             let undo = json!({ "needs": [question] });
             let (status, _) = ask(&elsewhere, "POST", "/api/desk/needs/aside/undo", undo).await;
             assert_eq!(status, StatusCode::NO_CONTENT);
-            heard().await;
+            assert!(heard(10).await, "and of its coming back");
             let (needs, aside, _) = listed(&app).await;
             assert_eq!((needs.len(), aside.len()), (2, 0));
 
@@ -2050,6 +2055,59 @@ async fn a_need_set_aside_through_one_copy_of_the_hub_is_aside_on_every_other() 
                 (2, 0),
                 "too much, never too little"
             );
+        })
+        .await;
+    })
+    .await;
+}
+
+/// A session's question set aside stays aside once it went ahead without an
+/// answer: it isn't back among what went ahead.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_set_aside_is_not_back_once_its_session_went_ahead() {
+    use crate::floor::postgres::PgFloorStore;
+    with_test_pool(build_pool, |pool| async move {
+        with_test_pool(PgFloorStore::build_pool, |floor| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let mut hub = hub(pool, dir.path()).await;
+            let id = hub.paired(false).await;
+            let desk = hub.phones.desk.clone();
+            let installed =
+                crate::floor::Installed::open(PgFloorStore::with_pool(floor).await.unwrap());
+            let sources = crate::desk_floor::Sources::new(installed, {
+                let desk = desk.clone();
+                Arc::new(move || Some(desk.clone()))
+            });
+            Arc::get_mut(&mut hub.phones).unwrap().floor = Some(sources);
+            let app = hub.phones.router(&hub.phones.connect(id).await.unwrap());
+            let day = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            let path = format!("/api/desk/floor?day={day}");
+            let listed = async |list: &str| -> Vec<Value> {
+                let (status, floor) = ask(&app, "GET", &path, Value::Null).await;
+                assert_eq!(status, StatusCode::OK, "{floor}");
+                floor[list].as_array().cloned().unwrap_or_default()
+            };
+
+            let s = new_session(&desk, dir.path(), "acme-web").await;
+            let asking = tokio::spawn(async move {
+                let asked = json!({ "to": "you", "text": "Which branch?", "wait_seconds": 6 });
+                desk.line_call(s.id, "ask", &asked, None).await
+            });
+            let need = eventually("its question", async || listed("needs").await.pop()).await;
+            assert_eq!(need["ask"], "Which branch?");
+            let aside = json!({
+                "needs": [{ "id": need["id"], "revision": need["revision"] }],
+                "why": "not_needed",
+            });
+            let (_, said) = ask(&app, "POST", "/api/desk/needs/aside", aside).await;
+            assert_eq!(said["needs"][0]["outcome"], "aside");
+            asking.await.unwrap().unwrap();
+            assert!(listed("setAside").await.is_empty(), "it went ahead");
+            assert!(listed("wentAhead").await.is_empty());
+
+            let undo = json!({ "needs": [need["id"]] });
+            ask(&app, "POST", "/api/desk/needs/aside/undo", undo).await;
+            assert_eq!(listed("wentAhead").await[0]["id"], need["id"]);
         })
         .await;
     })

@@ -1981,6 +1981,25 @@ impl CrewHub {
         self.overseer_for(&Scope::Ungrouped)
     }
 
+    /// What `person`'s floor reads from, else that of the person whose Desk
+    /// this is, and who they are to it.
+    fn floor_of(
+        &self,
+        person: Option<&str>,
+    ) -> Option<(crate::desk_floor::Sources, crate::desk_floor::FloorCaller)> {
+        let floor = crate::floor::installed()?.clone();
+        let desk = self.desk.clone();
+        let sources = crate::desk_floor::Sources::new(floor, Arc::new(move || Some(desk.clone())));
+        let caller = crate::desk_floor::FloorCaller {
+            id: person
+                .map(str::to_string)
+                .or_else(|| self.person(None))
+                .unwrap_or_default(),
+            personal: true,
+        };
+        Some((sources, caller))
+    }
+
     /// The person whose Desk this is: who last spoke with `preferred` on
     /// Desk, else with any agent.
     pub(crate) fn person(&self, preferred: Option<&AgentService>) -> Option<String> {
@@ -2053,6 +2072,15 @@ pub(crate) fn machine_refusal(
         }
         _ => MachineRefused::Refused(why),
     }
+}
+
+/// `needs`, none when they couldn't be read, which is said.
+fn needs_read(needs: eyre::Result<Vec<Need>>) -> Option<Vec<Need>> {
+    needs
+        .inspect_err(|e| {
+            tracing::warn!(target: "floor", error = %format!("{e:#}"), "the floor's needs are unavailable")
+        })
+        .ok()
 }
 
 #[async_trait]
@@ -2289,22 +2317,13 @@ impl Crew for CrewHub {
     /// they set aside too: "Not needed" is the person's list, never a word
     /// to who asked.
     async fn open_needs(&self, person: Option<&str>) -> Option<Vec<Need>> {
-        let floor = crate::floor::installed()?.clone();
-        let desk = self.desk.clone();
-        let sources = crate::desk_floor::Sources::new(floor, Arc::new(move || Some(desk.clone())));
-        let caller = crate::desk_floor::FloorCaller {
-            id: person
-                .map(str::to_string)
-                .or_else(|| self.person(None))
-                .unwrap_or_default(),
-            personal: true,
-        };
-        crate::desk_floor::open_needs(&self.state, &sources, &caller)
-            .await
-            .inspect_err(|e| {
-                tracing::warn!(target: "floor", error = %format!("{e:#}"), "the floor's needs are unavailable")
-            })
-            .ok()
+        let (sources, caller) = self.floor_of(person)?;
+        needs_read(crate::desk_floor::open_needs(&self.state, &sources, &caller).await)
+    }
+
+    async fn listed_needs(&self, person: Option<&str>) -> Option<Vec<Need>> {
+        let (sources, caller) = self.floor_of(person)?;
+        needs_read(crate::desk_floor::listed_needs(&self.state, &sources, &caller).await)
     }
 
     async fn undo_decision(

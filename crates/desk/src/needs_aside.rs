@@ -9,7 +9,7 @@ use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::floor::{Answer, Need};
+use crate::floor::{Answer, Need, NeedKind};
 use crate::needs_you::digest;
 use crate::open_item::STALLED_KEY;
 
@@ -91,8 +91,9 @@ impl Need {
         Self { revision, ..self }
     }
 
+    /// Whether it can only be decided: an approval, wherever it is answered.
     fn decided_only(&self) -> bool {
-        matches!(self.answer, Answer::Decide { .. })
+        self.kind == NeedKind::Approval || matches!(self.answer, Answer::Decide { .. })
     }
 }
 
@@ -129,7 +130,7 @@ pub fn part(needs: Vec<Need>, marks: &Marks, now: DateTime<Utc>) -> (Vec<Need>, 
 mod tests {
     use super::*;
     use crate::crew::PartyKind;
-    use crate::floor::{DecideRef, NeedKind, Place, Who};
+    use crate::floor::{DecideRef, Place, Who};
 
     fn now() -> DateTime<Utc> {
         DateTime::parse_from_rfc3339("2026-12-26T10:00:00Z")
@@ -261,14 +262,37 @@ mod tests {
                 },
             },
             ..need("plan:1", "Run it?")
+        };
+        let in_terminal = Need {
+            kind: NeedKind::Approval,
+            answer: Answer::Terminal,
+            ..need("wait:1:a", "Run git push?")
+        };
+        for need in [plan, in_terminal].map(Need::revised) {
+            assert_eq!(
+                judge(std::slice::from_ref(&need), &need.id, &need.revision),
+                Outcome::NotOffered
+            );
+            let marks = Marks::from([marked(&need, true, Duration::zero())]);
+            let (listed, shown) = part(vec![need.clone()], &marks, now());
+            assert_eq!((ids(&listed), shown.len()), (vec![need.id.as_str()], 0));
+        }
+    }
+
+    #[test]
+    fn a_question_its_terminal_answers_can_be_set_aside() {
+        let asked = Need {
+            answer: Answer::Terminal,
+            options: Some(vec!["Blue".into(), "Red".into()]),
+            ..need("wait:1:q", "Which colour?")
         }
         .revised();
         assert_eq!(
-            judge(std::slice::from_ref(&plan), "plan:1", &plan.revision),
-            Outcome::NotOffered
+            judge(std::slice::from_ref(&asked), &asked.id, &asked.revision),
+            Outcome::Aside
         );
-        let marks = Marks::from([marked(&plan, true, Duration::zero())]);
-        assert_eq!(ids(&part(vec![plan], &marks, now()).0), ["plan:1"]);
+        let marks = Marks::from([marked(&asked, true, Duration::zero())]);
+        assert_eq!(ids(&part(vec![asked], &marks, now()).1), ["wait:1:q"]);
     }
 
     #[test]

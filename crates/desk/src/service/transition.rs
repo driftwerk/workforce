@@ -433,7 +433,7 @@ pub(super) fn wait_of(session: Uuid, p: &PendingApproval) -> Wait {
             None => crew::approval_summary(&p.tool, &p.detail),
         },
         answer: match (p.tool.as_str(), p.answerable) {
-            ("Input", _) => Answer::Reply,
+            ("Input", _) if !p.permission => Answer::Reply,
             (_, true) if !p.choices.is_empty() => Answer::Decide {
                 at: DecideRef::Codex {
                     session_id: session,
@@ -511,6 +511,7 @@ mod tests {
             why: None,
             options: None,
             request: None,
+            permission: false,
             call: None,
             agent: None,
             cli_session: None,
@@ -926,6 +927,15 @@ mod tests {
             Answer::Reply,
             "asking in its terminal is a question"
         );
+        let to_allow = PendingApproval {
+            permission: true,
+            ..input
+        };
+        assert_eq!(
+            wait_of(working.id, &to_allow).answer,
+            Answer::Terminal,
+            "what it asks to be allowed isn't"
+        );
 
         let (o, after) = ops(
             &[Transition::Unblocked {
@@ -1148,6 +1158,7 @@ mod tests {
             why: None,
             options: None,
             request: None,
+            permission: false,
             call: None,
             agent: None,
             cli_session: None,

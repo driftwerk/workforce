@@ -1774,6 +1774,7 @@ async fn a_dialog_on_its_screen_holds_what_waits_at_its_prompt_too() {
                 why: None,
                 options: None,
                 request: None,
+                permission: false,
                 call: None,
                 agent: None,
                 cli_session: None,

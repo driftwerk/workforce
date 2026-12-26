@@ -71,6 +71,7 @@ fn waiting_on(dialog: &Dialog, cwd: &str, since: DateTime<Utc>) -> PendingApprov
         why: Some(dialog.status().into()),
         options: None,
         request: None,
+        permission: false,
         call: None,
         agent: None,
         cli_session: None,

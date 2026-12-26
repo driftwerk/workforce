@@ -719,16 +719,10 @@ fn needs_of(
 /// How far back the floor looks for the last day's finished work.
 const RECENT: Duration = Duration::hours(24);
 
-/// `needs` that `caller` left on their floor, and those they set aside to
-/// show with a way back: all of them left on it when what they set aside
-/// can't be read, which shows too much, never too little.
-async fn aside_of(
-    sources: &Sources,
-    caller: &FloorCaller,
-    needs: Vec<Need>,
-    now: DateTime<Utc>,
-) -> (Vec<Need>, Vec<Need>) {
-    let marks = sources
+/// What `caller` set aside: nothing when it can't be read, which shows them
+/// too much, never too little.
+async fn marks_of(sources: &Sources, caller: &FloorCaller) -> Marks {
+    sources
         .floor
         .store
         .aside(&caller.id)
@@ -736,8 +730,7 @@ async fn aside_of(
         .unwrap_or_else(|e| {
             tracing::warn!(target: "floor", error = %format!("{e:#}"), "reading the needs set aside failed");
             Marks::new()
-        });
-    needs_aside::part(needs, &marks, now)
+        })
 }
 
 /// What still needs `caller` now, whether they set it aside or not.
@@ -755,6 +748,17 @@ pub(crate) async fn open_needs(
         hand_needs(sources, caller).await,
         now,
     )
+}
+
+/// [`open_needs`] less what `caller` set aside.
+pub(crate) async fn listed_needs(
+    state: &GatewayState,
+    sources: &Sources,
+    caller: &FloorCaller,
+) -> eyre::Result<Vec<Need>> {
+    let open = open_needs(state, sources, caller).await?;
+    let marks = marks_of(sources, caller).await;
+    Ok(needs_aside::part(open, &marks, Utc::now()).0)
 }
 
 struct Routes {
@@ -806,6 +810,11 @@ fn refusal(status: StatusCode, error: &str) -> Response {
 
 fn failed(e: eyre::Report) -> Response {
     tracing::warn!(target: "floor", error = %format!("{e:#}"), "reading the floor failed");
+    refusal(StatusCode::INTERNAL_SERVER_ERROR, "unavailable")
+}
+
+fn unsaved(e: eyre::Report) -> Response {
+    tracing::warn!(target: "floor", error = %format!("{e:#}"), "saving what a person set aside failed");
     refusal(StatusCode::INTERNAL_SERVER_ERROR, "unavailable")
 }
 
@@ -879,10 +888,7 @@ impl<'a> PersonFloor<'a> {
 
     /// What waits on the person now, less what they set aside.
     pub(crate) async fn needs(&self) -> eyre::Result<Vec<Need>> {
-        let open = open_needs(self.state, &self.sources, &self.caller).await?;
-        Ok(aside_of(&self.sources, &self.caller, open, Utc::now())
-            .await
-            .0)
+        listed_needs(self.state, &self.sources, &self.caller).await
     }
 
     /// Their plans' usage, for the Plans feed.
@@ -1017,7 +1023,8 @@ async fn view_of(
     let turns = turns(state, sources, caller, day.min(now - RECENT)).await?;
     let hand = hand_needs(sources, caller).await;
     let needs = needs_of(state, sources, caller, &turns, hand, now)?;
-    let (needs, set_aside) = aside_of(sources, caller, needs, now).await;
+    let marks = marks_of(sources, caller).await;
+    let (needs, set_aside) = needs_aside::part(needs, &marks, now);
     let gists = sources
         .floor
         .store
@@ -1030,6 +1037,7 @@ async fn view_of(
     let mut view = floor::view(&turns, needs, &gists, day, now);
     view.set_aside = set_aside;
     view.went_ahead = line_went_ahead(sources, caller);
+    view.went_ahead.retain(|w| !marks.contains_key(&w.id));
     by_group(sources, caller, &mut view).await;
     // One tile per piece of work: what was handed on is folded under the
     // session it went on in.
@@ -1417,37 +1425,37 @@ async fn set_aside(
         Ok(found) => found,
         Err(refused) => return refused,
     };
-    let set = async {
-        let open = open_needs(&r.state, &sources, &caller).await?;
-        let went: Vec<_> = body
-            .needs
-            .iter()
-            .map(|n| (n, needs_aside::judge(&open, &n.id, &n.revision)))
-            .collect();
-        let taken: BTreeMap<&str, &str> = went
-            .iter()
-            .filter(|(_, outcome)| *outcome == Outcome::Aside)
-            .map(|(n, _)| (n.id.as_str(), n.revision.as_str()))
-            .collect();
-        if !taken.is_empty() {
-            let open: Vec<&str> = open.iter().map(|n| n.id.as_str()).collect();
-            let store = &sources.floor.store;
-            store
-                .set_aside(&caller.id, &taken, body.why, &open, Utc::now())
-                .await?;
-            sources
-                .floor
-                .signals
-                .send(DeskSignal::Floor, Some(&caller.id));
-        }
-        let went: Vec<Value> = went
-            .iter()
-            .map(|(n, outcome)| json!({ "id": n.id, "outcome": outcome }))
-            .collect();
-        eyre::Ok(Json(json!({ "needs": went })).into_response())
+    let open = match open_needs(&r.state, &sources, &caller).await {
+        Ok(open) => open,
+        Err(e) => return failed(e),
     };
-    let set: eyre::Result<Response> = set.await;
-    set.unwrap_or_else(failed)
+    let went: Vec<_> = body
+        .needs
+        .iter()
+        .map(|n| (n, needs_aside::judge(&open, &n.id, &n.revision)))
+        .collect();
+    let taken: BTreeMap<&str, &str> = went
+        .iter()
+        .filter(|(_, outcome)| *outcome == Outcome::Aside)
+        .map(|(n, _)| (n.id.as_str(), n.revision.as_str()))
+        .collect();
+    if !taken.is_empty() {
+        let open: Vec<&str> = open.iter().map(|n| n.id.as_str()).collect();
+        let store = &sources.floor.store;
+        let set = store.set_aside(&caller.id, &taken, body.why, &open, Utc::now());
+        if let Err(e) = set.await {
+            return unsaved(e);
+        }
+        sources
+            .floor
+            .signals
+            .send(DeskSignal::Floor, Some(&caller.id));
+    }
+    let went: Vec<Value> = went
+        .iter()
+        .map(|(n, outcome)| json!({ "id": n.id, "outcome": outcome }))
+        .collect();
+    Json(json!({ "needs": went })).into_response()
 }
 
 /// Lists again what the person set aside, wherever they did.
@@ -1471,7 +1479,7 @@ async fn put_back(
             }
             StatusCode::NO_CONTENT.into_response()
         }
-        Err(e) => failed(e),
+        Err(e) => unsaved(e),
     }
 }
 

@@ -18,6 +18,7 @@ use crate::floor::{self, Answer, Outcome, Place, Subject, Turn, TurnOp, Wait};
 use crate::model::{
     Approvals, Engine, NewSession, Origin, SessionRecord, SessionState, SessionView,
 };
+use crate::needs_aside;
 use crate::store::{build_pool, tests::record_fixture, DeskStore};
 
 /// A session whose terminal answers what it asks.
@@ -870,7 +871,7 @@ async fn a_main_turn_starting_or_ending_never_drops_a_sub_agents_held_request() 
 async fn a_prompt_only_the_terminal_shows_carries_the_call_it_is_about() {
     with_test_pool(build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
-        let (d, _logged) = logged_desk(pool, dir.path(), fake_cli(dir.path())).await;
+        let (d, logged) = logged_desk(pool, dir.path(), fake_cli(dir.path())).await;
         let s = asking_session(&d, dir.path()).await;
         prompted(&d, s.id, "ship the migration").await;
         let command = "cd services/leads && git push origin cufflink-7";
@@ -886,6 +887,27 @@ async fn a_prompt_only_the_terminal_shows_carries_the_call_it_is_about() {
         let r = p.request.expect("what it asks, whole");
         assert_eq!(r.tool, "Bash");
         assert_eq!(r.input["command"], command);
+
+        // It is an approval, never set aside, and still one after a restart.
+        assert!(lists(&logged, 1).await);
+        let need = needs(&d, &logged).remove(0).revised();
+        assert_eq!(
+            (need.kind, &need.answer),
+            (floor::NeedKind::Approval, &Answer::Terminal)
+        );
+        assert_eq!(
+            needs_aside::judge(std::slice::from_ref(&need), &need.id, &need.revision),
+            needs_aside::Outcome::NotOffered
+        );
+        let kept = d.0.state.lock().live[&s.id].open_asks();
+        let mut kept = serde_json::to_value(&kept[0]).unwrap();
+        let shown = |kept: &Value| {
+            let kept: super::asks::KeptAsk = serde_json::from_value(kept.clone()).unwrap();
+            super::transition::wait_of(s.id, &kept.pending()).answer
+        };
+        assert_eq!(shown(&kept), Answer::Terminal);
+        kept.as_object_mut().unwrap().remove("permission");
+        assert_eq!(shown(&kept), Answer::Terminal, "one kept before it was said may be one");
 
         // Esc there (the boss clearing it): its wait is over in Desk too.
         d.interrupt(s.id, None).unwrap();
