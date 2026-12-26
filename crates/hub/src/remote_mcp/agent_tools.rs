@@ -548,6 +548,11 @@ impl ChatTurns {
             })
     }
 
+    /// Whether a turn of the talk on `channel` starts or runs here.
+    pub(super) fn talks(&self, channel: &str) -> bool {
+        self.talking.lock().contains(channel)
+    }
+
     /// A slot for one more of `owner`'s turns, taken before the turn starts.
     /// Refused while they already have `per_identity` running: a new turn
     /// never cancels one of theirs.

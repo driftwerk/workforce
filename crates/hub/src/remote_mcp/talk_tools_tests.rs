@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 use workforce_agent::runner::{CURRENT_AGENT_ID, CURRENT_USER_ID};
 use workforce_agent::tools::ToolResult;
-use workforce_common::session::SessionStore;
+use workforce_common::session::{Session, SessionStore};
 use workforce_common::settings::{RemoteMcpConfig, ToolLoadingMode};
 use workforce_desk::board_sync::{Remote, RemoteError};
 use workforce_identity::store::IdentityStore;
@@ -21,7 +21,7 @@ use crate::mcp_gate::PendingCalls;
 use crate::mcp_turn::testing::Probe;
 use crate::remote_mcp::agent_tools::AgentToolsContext;
 use crate::remote_mcp::fleet::{serve, testing::Replicas, Fleet};
-use crate::remote_mcp::talk_said::Said;
+use crate::remote_mcp::talk_said::{standing, Said, Standing};
 use crate::remote_mcp::talk_tools::{talk_tools, POLL, SEND};
 use crate::remote_mcp::testing::{fixture, fixture_with_devices};
 use crate::serve::testing::service_on_mock_llm_with;
@@ -712,6 +712,65 @@ async fn a_message_kept_by_a_hub_that_died_is_not_run_again() {
         "a later reply isn't the first message's"
     );
     assert_eq!(ran.load(Ordering::SeqCst), 1);
+}
+
+/// Sent again while its turn only starts here, the message kept but nothing
+/// saying yet that it runs, it is running and not cut short.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_whose_turn_only_starts_here_is_not_cut_short() {
+    let data = tempfile::tempdir().unwrap();
+    let (service, _llm) = kept_by(data.path()).await;
+    let (sam, talk) = (Uuid::new_v4().to_string(), Uuid::new_v4());
+    let replica = Replica::of(&service);
+    let channel = workforce_agent::talk::channel(&sam, talk);
+    let starts = replica.ctx.turns.talking(&channel).unwrap();
+    let mut session = service
+        .sessions
+        .get_or_create(&channel, &sam, "default")
+        .unwrap();
+    session.add_user_message("One", Some(&format!("{talk}:1")));
+    service.sessions.save(&session).unwrap();
+
+    let sent = replica.send(&sam, say_in(talk, 1, "One")).await;
+    assert_eq!(sent.output["status"], "running", "{:?}", sent.error);
+    drop(starts);
+    let sent = replica.send(&sam, say_in(talk, 1, "One")).await;
+    assert!(sent.error.unwrap().contains("cut short"));
+}
+
+/// A turn that begins after it was asked whether one runs, and before the
+/// session is read, is looked for once more: it runs, or is over by then with
+/// its reply.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_that_begins_as_a_message_is_looked_for_is_not_cut_short() {
+    let data = tempfile::tempdir().unwrap();
+    let (service, _llm) = kept_by(data.path()).await;
+    let sessions = service.sessions.as_ref();
+    let sam = Uuid::new_v4().to_string();
+    let standing_when = |begun: &dyn Fn(&mut Session) -> bool| {
+        let talk = Uuid::new_v4();
+        let (channel, id) = (
+            workforce_agent::talk::channel(&sam, talk),
+            format!("{talk}:1"),
+        );
+        let mut session = sessions.get_or_create(&channel, &sam, "default").unwrap();
+        session.add_user_message("One", Some(&id));
+        sessions.save(&session).unwrap();
+        let asked = AtomicUsize::new(0);
+        let here = || match asked.fetch_add(1, Ordering::SeqCst) {
+            0 => false,
+            _ => begun(&mut sessions.get(&session.id).unwrap().unwrap()),
+        };
+        standing(sessions, &channel, &sam, &id, here).unwrap().1
+    };
+    assert_eq!(standing_when(&|_| true), Standing::Running);
+    let over = |session: &mut Session| {
+        session.add_assistant_message("Reply 1", 0);
+        sessions.save(session).unwrap();
+        false
+    };
+    assert_eq!(standing_when(&over), Standing::Answered("Reply 1".into()));
+    assert_eq!(standing_when(&|_| false), Standing::CutShort);
 }
 
 /// A turn that runs on one replica is found on another by the id the message
