@@ -1036,6 +1036,14 @@ pub fn backed(turns: Vec<Turn>, asks: &HashMap<Uuid, HashSet<String>>) -> Vec<Tu
         .collect()
 }
 
+/// What the need of a question a turn ended on is called, before that turn.
+const QUESTION_KEY: &str = "question:";
+
+/// The turn that ended on the question `need` names, when it names one.
+pub fn asked_turn(need: &str) -> Option<Uuid> {
+    need.strip_prefix(QUESTION_KEY)?.parse().ok()
+}
+
 /// What still needs the person, longest waiting first: every open wait of
 /// an open turn, and every question not yet settled.
 pub fn open_needs(turns: &[Turn]) -> Vec<Need> {
@@ -1064,7 +1072,7 @@ pub fn open_needs(turns: &[Turn]) -> Vec<Need> {
         Some(Need {
             options: q.options.clone(),
             ..Need::new(
-                format!("question:{}", t.id),
+                format!("{QUESTION_KEY}{}", t.id),
                 NeedKind::Question,
                 t.subject.who(&t.name),
                 q.text.clone(),
@@ -1665,6 +1673,8 @@ mod tests {
                 (format!("wait:{}:in", asking.id), NeedKind::Question),
             ]
         );
+        assert_eq!(asked_turn(&needs[0].id), Some(asked.id));
+        assert_eq!(asked_turn(&needs[1].id), None);
         assert_eq!(needs[0].ask, "Ship it?");
         assert_eq!(needs[0].since, at("2026-10-29T08:30:00Z"));
         assert_eq!(needs, open_needs(&turns), "ids are stable");

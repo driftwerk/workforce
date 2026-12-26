@@ -205,13 +205,35 @@ async fn a_message_sent_again_under_its_id_is_the_one_kept() {
         let dir = tempfile::tempdir().unwrap();
         let d = desk(pool, dir.path()).await;
         let s = new_session(&d, dir.path()).await;
-        let says =
-            |id: Uuid, text: &str| d.line_post_as(Some(id), s.id, text.to_string(), When::Queue);
+        let says = async |id: Uuid, text: &str| {
+            let named = Named::message(id, s.id, None, text);
+            d.line_post_as(Some(&named), s.id, text.to_string(), When::Queue, None)
+                .await
+        };
         let id = Uuid::new_v4();
         let (one, two) = tokio::join!(says(id, "run the tests"), says(id, "run the tests"));
         assert_eq!((one.unwrap().id, two.unwrap().id), (id, id));
-        assert_eq!(says(id, "run the tests").await.unwrap().id, id);
+        assert_eq!(says(id, " run the tests\n").await.unwrap().id, id);
         assert_eq!(d.line_thread(s.id, None, None).await.unwrap().len(), 1);
+        let said = d.picture_recent("sarah", s.id, 10);
+        let said = said
+            .iter()
+            .filter(|h| h.what == crate::picture::What::PersonSaid);
+        assert_eq!(said.count(), 1, "the bosses hear of it once");
+
+        // The same id for anything else is no message of its own.
+        let meant = Some(Meant::Turn(Uuid::new_v4()));
+        for other in [
+            Named::message(id, s.id, None, "run the linter"),
+            Named::message(id, Uuid::new_v4(), None, "run the tests"),
+            Named::message(id, s.id, meant, "run the tests"),
+            Named::answer(id, s.id, "run the tests"),
+        ] {
+            assert!(matches!(
+                d.line_sent_as(Some(&other)).await,
+                Err(LineError::Refused(Refusal::IdTaken))
+            ));
+        }
 
         d.line_take_back(id).await.unwrap();
         for _ in 0..2 {
@@ -233,9 +255,19 @@ async fn a_message_sent_again_under_its_id_is_the_one_kept() {
         d.store().put_line(&theirs).await.unwrap();
         assert!(matches!(
             says(theirs.id, "run the tests").await,
-            Err(LineError::Desk(DeskError::Conflict(_)))
+            Err(LineError::Refused(Refusal::IdTaken))
         ));
         assert_eq!(row(&d, theirs.id).await.text, "Built.");
+
+        // One Desk gave up on isn't said to have gone.
+        let id = Uuid::new_v4();
+        let mut lost = says(id, "run the tests").await.unwrap();
+        lost.delivery = Delivery::Unreceived;
+        d.store().put_line(&lost).await.unwrap();
+        assert!(matches!(
+            says(id, "run the tests").await,
+            Err(LineError::Refused(Refusal::NeverWentIn))
+        ));
     })
     .await;
 }
@@ -252,8 +284,10 @@ async fn an_answer_sent_again_under_its_id_is_the_one_that_stands() {
             d.store().put_line(&ask).await.unwrap();
             ask.id
         };
-        let answers = |id: Option<Uuid>, ask: Uuid, text: &str| {
-            d.line_answer_as(id, ask, Sender::Person, text.to_string())
+        let answers = async |id: Option<Uuid>, ask: Uuid, text: &str| {
+            let named = id.map(|id| Named::answer(id, ask, text));
+            d.line_answer_as(named.as_ref(), ask, Sender::Person, text.to_string())
+                .await
         };
         let (ask, id) = (asked().await, Uuid::new_v4());
         let (one, two) = tokio::join!(
@@ -269,10 +303,10 @@ async fn an_answer_sent_again_under_its_id_is_the_one_that_stands() {
             ));
         }
         let another = asked().await;
-        assert_eq!(
-            answers(Some(id), another, "5433").await.unwrap().text,
-            "5432"
-        );
+        assert!(matches!(
+            answers(Some(id), another, "5432").await,
+            Err(LineError::Refused(Refusal::IdTaken))
+        ));
         assert_eq!(row(&d, another).await.asked, Some(Asked::Open));
     })
     .await;
@@ -1476,6 +1510,43 @@ async fn a_bosss_answer_goes_in_only_while_its_session_asks_at_that_turn_end() {
         d.0.state.lock().lines.answers.clear();
         let _ = d.line_next(s.id, Duration::from_millis(300)).await;
         assert_eq!(row(&d, kept.id).await.delivery, Delivery::Withdrawn);
+    })
+    .await;
+}
+
+/// The person answers the question they were shown: one the session has
+/// moved on from is refused, and withdrawn if it waited as it did.
+#[tokio::test]
+async fn the_persons_answer_goes_in_only_while_its_session_asks_that() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk(pool, dir.path()).await;
+        let s = new_session(&d, dir.path()).await;
+        idle(&d, s.id).await;
+        let asked = || d.0.state.lock().asked_turns.get(&s.id).copied();
+        let answers = |turn: Uuid, text: &str| {
+            let meant = Some(Meant::Turn(turn));
+            d.line_post_as(None, s.id, text.to_string(), When::Queue, meant)
+        };
+        ends_asking(&d, s.id, "Should I deploy it to staging?", true).await;
+        let first = asked().expect("it asks");
+        let waits = answers(first, "Yes.").await.unwrap();
+        // It worked on with no prompt seen, and asks something else.
+        let on = "It is on staging. Should I erase the old records?";
+        ends_asking(&d, s.id, on, false).await;
+        until(|| asked() != Some(first)).await;
+        assert_eq!(d.line_next(s.id, Duration::from_millis(300)).await, None);
+        assert_eq!(row(&d, waits.id).await.delivery, Delivery::Withdrawn);
+        assert!(matches!(
+            answers(first, "Yes, do.").await,
+            Err(LineError::Desk(DeskError::AskedAnew))
+        ));
+        assert_eq!(d.line_thread(s.id, None, None).await.unwrap().len(), 1);
+
+        let now = answers(asked().unwrap(), "No, keep them.").await.unwrap();
+        let next = d.line_next(s.id, Duration::from_secs(1)).await.unwrap();
+        assert_eq!(next["id"], json!(now.id));
+        assert_eq!(next["text"], json!("No, keep them."));
     })
     .await;
 }
@@ -3181,9 +3252,17 @@ async fn a_stopped_session_is_one_need_of_the_persons_until_they_speak_to_it() {
         // The refusal says what happens next.
         assert!(Refusal::Budget.to_string().contains("Desk has told the person"));
         // The person speaks to it: the need goes, and so does the item.
-        d.line_post(s.id, "carry on".into(), When::Queue)
-            .await
-            .unwrap();
+        let says = |since| {
+            let meant = Meant::of(s.id, &needs[0].id, Some(since));
+            assert!(meant.is_some());
+            d.line_post_as(None, s.id, "carry on".into(), When::Queue, meant)
+        };
+        assert!(matches!(
+            says(needs[0].since - chrono::Duration::minutes(5)).await,
+            Err(LineError::Desk(DeskError::AskedAnew))
+        ));
+        assert_eq!(d.line_needs().len(), 1, "stopped another time");
+        says(needs[0].since).await.unwrap();
         assert!(d.line_needs().is_empty());
         until_async(|| {
             let d = d.clone();

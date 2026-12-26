@@ -110,19 +110,96 @@ pub enum Words<'a> {
     /// To a session.
     To(Uuid, &'a str),
     /// The answer to a question asked on a line.
-    Answered(Uuid, &'a str),
+    Answered {
+        ask: Uuid,
+        text: &'a str,
+        /// The person's item offers it as an answer.
+        offered: bool,
+    },
     /// What a message of theirs that waits now says.
     Changed(Uuid, &'a str),
     /// A message as it waits.
     Kept(Uuid),
 }
 
-/// What the person says on a line, before it goes.
-#[derive(Debug, Clone)]
-pub struct Said {
-    pub message: LineMessage,
-    /// It is one of the answers its question offers.
-    pub offered: bool,
+/// What the person's words to a session answer, as they were shown it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub enum Meant {
+    /// The question this turn of its ended on.
+    Turn(Uuid),
+    /// That the loop guard stopped it, at this moment.
+    Stall(DateTime<Utc>),
+}
+
+impl Meant {
+    /// What the floor's need `need` of session `id`, waiting since `since`,
+    /// is; None when words sent to the session don't answer it.
+    pub fn of(id: Uuid, need: &str, since: Option<DateTime<Utc>>) -> Option<Self> {
+        match crate::floor::asked_turn(need) {
+            Some(turn) => Some(Self::Turn(turn)),
+            None if need == stall_need(id) => since.map(Self::Stall),
+            None => None,
+        }
+    }
+
+    fn turn(self) -> Option<Uuid> {
+        match self {
+            Self::Turn(turn) => Some(turn),
+            Self::Stall(_) => None,
+        }
+    }
+}
+
+/// What the floor calls the need of session `id` the loop guard stopped.
+fn stall_need(id: Uuid) -> String {
+    format!("stalled:{id}")
+}
+
+/// The id the person's app gave what it sends, and a digest of what it asked
+/// under it: the same id with anything else asked is refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Named {
+    id: Uuid,
+    request: String,
+}
+
+impl Named {
+    /// `text` to session `to`, answering `meant` when that is said.
+    pub fn message(id: Uuid, to: Uuid, meant: Option<Meant>, text: &str) -> Self {
+        Self::of(id, json!(["message", to, meant, masked_text(&typed(text))]))
+    }
+
+    /// `text` in answer to the question `ask`.
+    pub fn answer(id: Uuid, ask: Uuid, text: &str) -> Self {
+        Self::of(id, json!(["answer", ask, masked_text(&typed(text))]))
+    }
+
+    fn of(id: Uuid, asked: Value) -> Self {
+        Self {
+            id,
+            request: crate::needs_you::digest(&asked),
+        }
+    }
+}
+
+/// `text` as a line takes it.
+fn typed(text: &str) -> String {
+    line::typable(text).trim().to_string()
+}
+
+/// Whether `text` is an answer `ask` offers, itself or by the `item` that
+/// asks it of the person, and its session hasn't gone on without one.
+fn offers(ask: &LineMessage, text: &str, item: bool) -> bool {
+    let options = || ask.escalation.iter().flat_map(|e| &e.options);
+    ask.asked != Some(Asked::Lapsed) && (item || options().any(|o| typed(o) == typed(text)))
+}
+
+/// What became of a message sent on a line.
+struct Went {
+    message: LineMessage,
+    rushed: Option<line::Rushed>,
+    /// It was sent now, not under its id before.
+    anew: bool,
 }
 
 /// A question its session waits on.
@@ -234,7 +311,20 @@ pub enum Sender {
 impl Sender {
     /// Sends the words of `giver`, when it is given, as this one.
     pub fn in_words_of(self, words: Option<Giver>) -> Worded {
-        Worded { from: self, words }
+        Worded {
+            from: self,
+            words,
+            offered: false,
+            asked_turn: None,
+        }
+    }
+
+    /// Sends one of the answers its question offers, when it is one.
+    pub fn offered(self, offered: bool) -> Worded {
+        Worded {
+            offered,
+            ..self.into()
+        }
     }
 
     /// Who replies, as [`line::reply_target`] judges a reply.
@@ -252,6 +342,10 @@ impl Sender {
 pub struct Worded {
     from: Sender,
     words: Option<Giver>,
+    /// See [`LineMessage::offered`].
+    offered: bool,
+    /// See [`LineMessage::asked_turn`].
+    asked_turn: Option<Uuid>,
 }
 
 impl From<Sender> for Worded {
@@ -1081,7 +1175,8 @@ impl Desk {
     }
 
     /// Withdraws what phones sent that they may no longer send: a removed
-    /// phone's, and commands of one that may no longer run things.
+    /// phone's, and what has a session work of one that may no longer run
+    /// things.
     pub async fn line_phones_changed(&self) -> eyre::Result<()> {
         let changed = self.0.store.line_withdraw_phones().await?;
         for m in &changed {
@@ -1166,8 +1261,8 @@ impl Desk {
         send: Send,
         urgency: Option<line::Urgency>,
     ) -> Result<(LineMessage, Option<line::Rushed>), LineError> {
-        self.line_send_threaded(from.into(), send, urgency, None, None)
-            .await
+        let went = self.line_send_threaded(from.into(), send, urgency, None, None);
+        went.await.map(|w| (w.message, w.rushed))
     }
 
     /// [`Self::line_send_with`], as a reply to the line message
@@ -1176,12 +1271,17 @@ impl Desk {
     /// is the message kept then ([`Self::line_sent_as`]).
     async fn line_send_threaded(
         &self,
-        Worded { from, words }: Worded,
+        Worded {
+            from,
+            words,
+            offered,
+            asked_turn,
+        }: Worded,
         send: Send,
         urgency: Option<line::Urgency>,
         in_reply_to: Option<Uuid>,
-        named: Option<Uuid>,
-    ) -> Result<(LineMessage, Option<line::Rushed>), LineError> {
+        named: Option<&Named>,
+    ) -> Result<Went, LineError> {
         if urgency.is_some() && !matches!(from, Sender::Overseer(_)) {
             return Err(Refusal::NotYours.into());
         }
@@ -1191,7 +1291,11 @@ impl Desk {
         let (to, text, kind, when) = match send {
             Send::Reply { to, text } => {
                 let from = from.in_words_of(words);
-                return Ok((self.line_answer(to, from, text).await?, None));
+                return Ok(Went {
+                    message: self.line_answer(to, from, text).await?,
+                    rushed: None,
+                    anew: true,
+                });
             }
             Send::Ask { to, text, .. } => (to, text, LineKind::Ask, When::Queue),
             Send::Tell { to, text, when } => (to, text, LineKind::Tell, when),
@@ -1309,9 +1413,11 @@ impl Desk {
             }
         };
         let mut m = LineMessage::new(party, recipient, kind, text, hop);
-        m.id = named.unwrap_or(m.id);
+        m.id = named.map_or(m.id, |n| n.id);
         m.in_reply_to = in_reply_to;
         m.words = words;
+        m.offered = offered;
+        m.asked_turn = asked_turn;
         if let Sender::Overseer(by) = &from {
             m.outside = self.carried_by(by);
         }
@@ -1366,12 +1472,18 @@ impl Desk {
             _ => None,
         };
         let kept = match named {
-            Some(_) => self.0.store.put_line_once(&m).await,
+            Some(n) => self.0.store.put_line_once(&m, &n.request).await,
             None => self.0.store.put_line(&m).await.map(|()| true),
         };
         match kept {
             Ok(true) => {}
-            Ok(false) => return Ok((self.line_kept_as(m.id).await?, None)),
+            Ok(false) => {
+                return Ok(Went {
+                    message: self.line_sent_as(named).await?.ok_or(Refusal::IdTaken)?,
+                    rushed: None,
+                    anew: false,
+                })
+            }
             Err(e) => {
                 self.0.state.lock().lines.answers.remove(&m.id);
                 return Err(e.into());
@@ -1441,7 +1553,11 @@ impl Desk {
                 },
             }
         }
-        Ok((m, rushed))
+        Ok(Went {
+            message: m,
+            rushed,
+            anew: true,
+        })
     }
 
     /// Says the person's `m` into its recipient's running turn now.
@@ -1539,7 +1655,7 @@ impl Desk {
     /// one: sent again under that, it is the answer kept then.
     pub async fn line_answer_as(
         &self,
-        named: Option<Uuid>,
+        named: Option<&Named>,
         ask: Uuid,
         by: impl Into<Worded>,
         text: String,
@@ -1562,27 +1678,29 @@ impl Desk {
         }
     }
 
-    /// The person's message kept under the id `named` they gave it; None
-    /// when nothing was sent under it, or it has none.
-    pub(super) async fn line_sent_as(
+    /// The person's message sent as `named` before; None when nothing was
+    /// sent under its id, or it has none. Refused when something else was,
+    /// and when it never goes in: they took it back, or Desk gave up on it.
+    pub async fn line_sent_as(
         &self,
-        named: Option<Uuid>,
+        named: Option<&Named>,
     ) -> Result<Option<LineMessage>, LineError> {
-        match named {
-            Some(id) if self.0.store.line_was_sent(id).await? => {
-                self.line_kept_as(id).await.map(Some)
-            }
-            _ => Ok(None),
+        let Some(named) = named else {
+            return Ok(None);
+        };
+        let Some(request) = self.0.store.line_sent_for(named.id).await? else {
+            return Ok(None);
+        };
+        if request != named.request {
+            return Err(Refusal::IdTaken.into());
         }
-    }
-
-    /// The person's message `id`, which was sent: refused once they took it
-    /// back, or when the id is somebody else's message's.
-    async fn line_kept_as(&self, id: Uuid) -> Result<LineMessage, LineError> {
-        match self.0.store.line_message(id).await? {
-            Some(m) if m.from.kind == PartyKind::You => Ok(m),
-            Some(_) => Err(DeskError::Conflict("That id is another message's.".into()).into()),
-            None => Err(Refusal::TookBack.into()),
+        let kept = self.0.store.line_message(named.id).await?;
+        let kept = kept.ok_or(Refusal::TookBack)?;
+        match kept.delivery {
+            Delivery::Withdrawn | Delivery::Unreceived => Err(Refusal::NeverWentIn.into()),
+            Delivery::Queued | Delivery::Held | Delivery::Handed | Delivery::Delivered => {
+                Ok(Some(kept))
+            }
         }
     }
 
@@ -1592,7 +1710,7 @@ impl Desk {
     /// rules for any other message between them.
     async fn line_reply_told(
         &self,
-        named: Option<Uuid>,
+        named: Option<&Named>,
         to: Uuid,
         by: Worded,
         text: String,
@@ -1618,18 +1736,20 @@ impl Desk {
             when: When::Queue,
         };
         // Boxed: a send of a reply comes back here.
-        Ok(
-            Box::pin(self.line_send_threaded(by, send, None, Some(original.id), named))
-                .await?
-                .0,
-        )
+        let went = Box::pin(self.line_send_threaded(by, send, None, Some(original.id), named));
+        Ok(went.await?.message)
     }
 
     async fn line_answer_ask(
         &self,
-        named: Option<Uuid>,
+        named: Option<&Named>,
         ask: Uuid,
-        Worded { from: by, words }: Worded,
+        Worded {
+            from: by,
+            words,
+            offered,
+            ..
+        }: Worded,
         text: String,
     ) -> Result<LineMessage, LineError> {
         let text = line::typable(&text).trim().to_string();
@@ -1668,6 +1788,7 @@ impl Desk {
             Sender::Person => Party::you(),
             Sender::Session(_) | Sender::Overseer(_) => return Err(Refusal::NoSuchAsk(ask).into()),
         };
+        let offered = offers(&question, &text, offered);
         let mut a = LineMessage::new(
             party,
             question.from.clone(),
@@ -1675,9 +1796,10 @@ impl Desk {
             text,
             question.hop,
         );
-        a.id = named.unwrap_or(a.id);
+        a.id = named.map_or(a.id, |n| n.id);
         a.in_reply_to = Some(question.id);
         a.words = words;
+        a.offered = offered;
         a.group = question.group.clone().or_else(|| self.line_group(&a));
         let asker = question.from_session().and_then(|id| self.view(id).ok());
         match &asker {
@@ -1688,8 +1810,8 @@ impl Desk {
                 a.delivered_at = Some(a.at);
             }
         }
-        let answered = self.0.store.line_answer(question.id, &a, named.is_some());
-        let asked = match answered.await? {
+        let request = named.map(|n| n.request.as_str());
+        let asked = match self.0.store.line_answer(question.id, &a, request).await? {
             Ok(asked) => asked,
             Err(NotAnswered::Already) => return Err(Refusal::Answered.into()),
             Err(NotAnswered::NoSuchAsk) => return Err(Refusal::NoSuchAsk(ask).into()),
@@ -2438,11 +2560,14 @@ impl Desk {
         (m.from.kind == PartyKind::You).then(By::you)
     }
 
-    /// Whether the boss's `taken`, taken to go into session `id`, still
-    /// goes in: what the gate let through can have moved since it looked.
-    /// Its answer to a question that passed doesn't, nor what waits on the
+    /// Whether `taken`, taken to go into session `id`, still goes in: what
+    /// the gate let through can have moved since it looked. An answer to a
+    /// question that passed doesn't, nor what its boss said that waits on the
     /// person's wheel once they have taken it.
     pub(super) fn still_goes_in(&self, id: Uuid, taken: &LineMessage) -> bool {
+        if taken.asked_turn.is_some_and(|turn| !self.asks_at(id, turn)) {
+            return false;
+        }
         if taken.from.kind != PartyKind::Manager {
             return true;
         }
@@ -2452,9 +2577,9 @@ impl Desk {
         !(passed || wheel)
     }
 
-    /// The boss's `taken` (`how`) to go into session `id`, which no longer
-    /// goes in ([`Self::still_goes_in`]): back in the queue, and withdrawn
-    /// there when what it answered has passed. Whether it was withdrawn.
+    /// `taken` (`how`) to go into session `id`, which no longer goes in
+    /// ([`Self::still_goes_in`]): back in the queue, and withdrawn there when
+    /// what it answered has passed. Whether it was withdrawn.
     pub(super) async fn put_back(
         &self,
         id: Uuid,
@@ -3269,20 +3394,26 @@ impl Desk {
         text: String,
         when: When,
     ) -> Result<LineMessage, LineError> {
-        self.line_post_as(None, id, text, when).await
+        self.line_post_as(None, id, text, when, None).await
     }
 
     /// [`Self::line_post`], under the id `named` when their app gave it one:
     /// sent again under that, it is the message kept then, and goes in once.
+    /// In answer to what is `meant`, when that is said, it is refused once
+    /// that has passed.
     pub async fn line_post_as(
         &self,
-        named: Option<Uuid>,
+        named: Option<&Named>,
         id: Uuid,
         text: String,
         when: When,
+        meant: Option<Meant>,
     ) -> Result<LineMessage, LineError> {
         if let Some(sent) = self.line_sent_as(named).await? {
             return Ok(sent);
+        }
+        if meant.is_some_and(|meant| !self.still_meant(id, meant)) {
+            return Err(DeskError::AskedAnew.into());
         }
         // Theirs before it is queued: a boss's message waiting for the same
         // idle can't go in ahead of it, and in the bosses' picture before
@@ -3295,48 +3426,61 @@ impl Desk {
             text,
             when,
         };
-        let person = Sender::Person.into();
-        let (m, _) = self
+        let person = Worded {
+            asked_turn: meant.and_then(Meant::turn),
+            ..Sender::Person.into()
+        };
+        let went = self
             .line_send_threaded(person, tell, None, None, named)
             .await?;
-        // Taken (a refused one isn't their word to it).
-        self.picture_person_said(id, &m.text);
-        Ok(m)
+        // Taken (a refused one isn't their word to it), and once.
+        if went.anew {
+            self.picture_person_said(id, &went.message.text);
+        }
+        Ok(went.message)
+    }
+
+    /// Whether session `id` still waits on what is `meant`.
+    fn still_meant(&self, id: Uuid, meant: Meant) -> bool {
+        match meant {
+            Meant::Turn(turn) => self.asks_at(id, turn),
+            Meant::Stall(since) => {
+                let st = self.0.state.lock();
+                st.lines
+                    .stalled
+                    .get(&id)
+                    .is_some_and(|s| s.since.timestamp_millis() == since.timestamp_millis())
+            }
+        }
     }
 
     /// The line message `saying` would send, sending nothing: what a phone
     /// is let send it by. None when there is nothing it says it to.
-    pub async fn line_as_said(&self, saying: Words<'_>) -> Result<Option<Said>, LineError> {
+    pub async fn line_as_said(&self, saying: Words<'_>) -> Result<Option<LineMessage>, LineError> {
         let row = async |id| self.0.store.line_message(id).await;
-        let typed = |text: &str| line::typable(text).trim().to_string();
-        let own = |message| Said {
-            message,
-            offered: false,
-        };
         Ok(match saying {
-            Words::To(id, text) => Some(own(LineMessage::new(
+            Words::To(id, text) => Some(LineMessage::new(
                 Party::you(),
                 Party::session(&self.view(id)?),
                 LineKind::Tell,
                 typed(text),
                 0,
-            ))),
-            Words::Answered(ask, text) => row(ask).await?.map(|ask| {
-                let (kind, text) = (LineKind::Answer, typed(text));
-                let offered = ask
-                    .escalation
-                    .is_some_and(|e| e.options.iter().any(|o| typed(o) == text));
-                let mut message = LineMessage::new(Party::you(), ask.from, kind, text, ask.hop);
-                message.in_reply_to = Some(ask.id);
-                Said { message, offered }
+            )),
+            Words::Answered { ask, text, offered } => row(ask).await?.map(|ask| {
+                let offered = offers(&ask, text, offered);
+                let kind = LineKind::Answer;
+                let mut a = LineMessage::new(Party::you(), ask.from, kind, typed(text), ask.hop);
+                a.in_reply_to = Some(ask.id);
+                a.offered = offered;
+                a
             }),
-            Words::Changed(id, text) => row(id).await?.map(|m| {
-                own(LineMessage {
-                    text: typed(text),
-                    ..m
-                })
+            Words::Changed(id, text) => row(id).await?.map(|m| LineMessage {
+                text: typed(text),
+                words: None,
+                offered: false,
+                ..m
             }),
-            Words::Kept(id) => row(id).await?.map(own),
+            Words::Kept(id) => row(id).await?,
         })
     }
 
@@ -3461,7 +3605,7 @@ impl Desk {
         let stalled = st.lines.stalled.iter().map(|(id, s)| {
             let view = st.records.get(id).map(|r| Self::view_of(&st, r));
             crate::floor::Need::new(
-                format!("stalled:{id}"),
+                stall_need(*id),
                 crate::floor::NeedKind::Question,
                 crate::floor::Who {
                     kind: PartyKind::Session,

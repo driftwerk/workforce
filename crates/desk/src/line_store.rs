@@ -18,11 +18,11 @@ use crate::store::{record_notices, DeskStore};
 
 const COLUMNS: &str = "id, at, sender, recipient, kind, text, in_reply_to, hop, delivery, \
     asked, escalation, group_id, delivered_at, handed_at, updated_at, chose, about, why, details, \
-    urgency, outside, via, words";
+    urgency, outside, via, words, offered, asked_turn";
 
 /// Whether a row's words may go in now: a phone's only while it is paired,
-/// and those its session would act on only while it may run things
-/// ([`LineMessage::acts`]).
+/// and those that have its session work (`acts`) only while it may run things
+/// ([`LineMessage::runs`]).
 const MAY_GO: &str = "(line_messages.via IS NULL OR EXISTS (\
     SELECT 1 FROM desk_phones p LEFT JOIN desk_phone_switches s USING (person) \
     WHERE p.id = line_messages.via AND p.removed_at IS NULL \
@@ -85,6 +85,8 @@ fn message(row: &Row) -> Result<LineMessage> {
             .try_get::<_, Option<&str>>("words")?
             .map(Giver::parse)
             .transpose()?,
+        offered: row.try_get("offered")?,
+        asked_turn: row.try_get("asked_turn")?,
     };
     m.shape();
     Ok(m)
@@ -107,7 +109,7 @@ async fn put_line_on(client: &(impl GenericClient + Sync), m: &LineMessage) -> R
         .execute(
             &format!(
                 "INSERT INTO line_messages ({COLUMNS}, acts) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26) \
                  ON CONFLICT (id) DO UPDATE SET recipient = EXCLUDED.recipient, \
                  text = EXCLUDED.text, delivery = EXCLUDED.delivery, \
                  asked = EXCLUDED.asked, escalation = EXCLUDED.escalation, \
@@ -141,22 +143,24 @@ async fn put_line_on(client: &(impl GenericClient + Sync), m: &LineMessage) -> R
                 &m.outside,
                 &m.via,
                 &m.words.map(Giver::as_str),
-                &(m.via.is_some() && m.acts()),
+                &m.offered,
+                &m.asked_turn,
+                &(m.via.is_some() && m.runs()),
             ],
         )
         .await?;
     Ok(())
 }
 
-/// Takes `id` for the one message sent under it: false when it was taken
-/// before, or is another message's.
-async fn take_id_on(client: &(impl GenericClient + Sync), id: Uuid) -> Result<bool> {
+/// Takes `id` for the one message sent under it, which `request` tells
+/// apart: false when it was taken before, or is another message's.
+async fn take_id_on(client: &(impl GenericClient + Sync), id: Uuid, request: &str) -> Result<bool> {
     let taken = client
         .execute(
-            "INSERT INTO line_sent (id) SELECT $1::uuid \
+            "INSERT INTO line_sent (id, request) SELECT $1::uuid, $2 \
              WHERE NOT EXISTS (SELECT 1 FROM line_messages WHERE id = $1) \
              ON CONFLICT DO NOTHING",
-            &[&id],
+            &[&id, &request],
         )
         .await?;
     Ok(taken == 1)
@@ -202,13 +206,13 @@ impl DeskStore {
         }
     }
 
-    /// Writes `m`, new, under the id its sender gave it: false, writing
-    /// nothing, when a message was sent under that id before.
-    pub async fn put_line_once(&self, m: &LineMessage) -> Result<bool> {
+    /// Writes `m`, new, under the id its sender gave it for `request`: false,
+    /// writing nothing, when a message was sent under that id before.
+    pub async fn put_line_once(&self, m: &LineMessage, request: &str) -> Result<bool> {
         let listening = self.listening().await;
         let mut client = self.pool().get().await?;
         let mut tx = client.transaction().await?;
-        if !take_id_on(&*tx, m.id).await? {
+        if !take_id_on(&*tx, m.id, request).await? {
             return Ok(false);
         }
         put_line_on(&*tx, m).await?;
@@ -218,16 +222,14 @@ impl DeskStore {
         Ok(true)
     }
 
-    /// Whether a message was sent under the id `id`, kept still or not.
-    pub async fn line_was_sent(&self, id: Uuid) -> Result<bool> {
+    /// The request a message was sent for under the id `id`, kept still or
+    /// not.
+    pub async fn line_sent_for(&self, id: Uuid) -> Result<Option<String>> {
         let client = self.pool().get().await?;
         let row = client
-            .query_one(
-                "SELECT EXISTS (SELECT 1 FROM line_sent WHERE id = $1)",
-                &[&id],
-            )
+            .query_opt("SELECT request FROM line_sent WHERE id = $1", &[&id])
             .await?;
-        Ok(row.try_get(0)?)
+        Ok(row.map(|r| r.try_get(0)).transpose()?)
     }
 
     /// Runs `sql`, which changes line rows and returns them, with the
@@ -374,11 +376,12 @@ impl DeskStore {
     }
 
     /// Withdraws the one message `id` a boss sent a session (a tell, or its
-    /// answer to the session's question) while it is queued or held: it
+    /// answer to the session's question), or the person in answer to what its
+    /// turn ended on, while it is queued or held: it
     /// never goes in. An answer taken back puts its question back with the
     /// person, as `escalation` says. The message as it now is, and the
-    /// question put back; `None` when it had already gone in (or isn't a
-    /// boss's).
+    /// question put back; `None` when it had already gone in (or is any
+    /// other).
     pub async fn line_withdraw_one(
         &self,
         id: Uuid,
@@ -391,7 +394,8 @@ impl DeskStore {
             .query_opt(
                 &format!(
                     "UPDATE line_messages SET delivery = 'withdrawn', updated_at = now() \
-                     WHERE id = $1 AND sender ->> 'kind' = 'manager' AND kind IN ('tell', 'answer') \
+                     WHERE id = $1 AND kind IN ('tell', 'answer') \
+                     AND (sender ->> 'kind' = 'manager' OR asked_turn IS NOT NULL) \
                      AND delivery IN ('queued', 'held') RETURNING {COLUMNS}"
                 ),
                 &[&id],
@@ -1065,13 +1069,13 @@ impl DeskStore {
     }
 
     /// Answers `ask` with `answer`, in one transaction: the first answer
-    /// stands, a second is refused, as is one whose id its sender `named`
-    /// and sent something under before.
+    /// stands, a second is refused, as is one whose id its sender gave it for
+    /// `request` and sent something under before.
     pub async fn line_answer(
         &self,
         ask: Uuid,
         answer: &LineMessage,
-        named: bool,
+        request: Option<&str>,
     ) -> Result<Result<LineMessage, NotAnswered>> {
         let listening = self.listening().await;
         let mut client = self.pool().get().await?;
@@ -1095,8 +1099,10 @@ impl DeskStore {
         ) {
             return Ok(Err(NotAnswered::Already));
         }
-        if named && !take_id_on(&*tx, answer.id).await? {
-            return Ok(Err(NotAnswered::Already));
+        if let Some(request) = request {
+            if !take_id_on(&*tx, answer.id, request).await? {
+                return Ok(Err(NotAnswered::Already));
+            }
         }
         put_line_on(&*tx, answer).await?;
         tx.execute(
@@ -1138,7 +1144,7 @@ impl DeskStore {
         let Some(row) = tx
             .query_opt(
                 &format!(
-                    "UPDATE line_messages SET text = $2, via = $3, words = NULL, updated_at = now() \
+                    "UPDATE line_messages SET text = $2, via = $3, words = NULL, offered = false, updated_at = now() \
                      WHERE id = $1 AND sender ->> 'kind' = 'you' \
                      AND delivery IN ('queued', 'held') RETURNING {COLUMNS}"
                 ),
@@ -1386,17 +1392,17 @@ mod tests {
                 a
             };
             let asked = s
-                .line_answer(q.id, &reply("5433"), false)
+                .line_answer(q.id, &reply("5433"), None)
                 .await
                 .unwrap()
                 .unwrap();
             assert_eq!(asked.asked, Some(Asked::Answered));
             assert_eq!(
-                s.line_answer(q.id, &reply("5432"), false).await.unwrap(),
+                s.line_answer(q.id, &reply("5432"), None).await.unwrap(),
                 Err(NotAnswered::Already)
             );
             assert_eq!(
-                s.line_answer(Uuid::new_v4(), &reply("x"), false)
+                s.line_answer(Uuid::new_v4(), &reply("x"), None)
                     .await
                     .unwrap(),
                 Err(NotAnswered::NoSuchAsk)
