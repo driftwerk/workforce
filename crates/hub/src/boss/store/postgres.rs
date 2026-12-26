@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -63,6 +63,13 @@ impl PostgresBossStore {
     async fn handed(&self, item: Uuid, from: Option<Option<Uuid>>, to: Uuid) -> Result<bool> {
         let mut client = self.pool.get().await?;
         let tx = client.transaction().await?;
+        // A close of `to` under way is waited for, so what is read next is
+        // whether it is open still, and none starts before this commits.
+        tx.execute(
+            "SELECT 1 FROM conversations WHERE id = $1 FOR KEY SHARE",
+            &[&to],
+        )
+        .await?;
         let Some(root) = tx
             .query_opt(
                 "SELECT w.conversation FROM work_items w JOIN conversations c \
@@ -79,7 +86,7 @@ impl PostgresBossStore {
             return Ok(false);
         };
         let held_by = (to != root).then_some(to);
-        let sessions: Vec<String> = tx
+        let rows = tx
             .query(
                 "WITH RECURSIVE under AS ( \
                      SELECT id FROM work_items WHERE id = $1 \
@@ -89,19 +96,8 @@ impl PostgresBossStore {
                  RETURNING CASE WHEN holder LIKE 'session:%' THEN substr(holder, 9) END",
                 &[&item, &root, &held_by],
             )
-            .await?
-            .iter()
-            .filter_map(|row| row.get::<_, Option<String>>(0))
-            .collect();
-        tx.execute(
-            "INSERT INTO charges (session, conversation, root) \
-             SELECT unnest($1::text[]), $2, $3 \
-             ON CONFLICT (session) DO UPDATE SET conversation = EXCLUDED.conversation, \
-                 since = now() \
-             WHERE charges.root = EXCLUDED.root",
-            &[&sessions, &to, &root],
-        )
-        .await?;
+            .await?;
+        recharged(&tx, &rows, to, root).await?;
         tx.commit().await?;
         Ok(true)
     }
@@ -259,6 +255,28 @@ fn digest_of(row: &Row) -> Result<TurnDigest> {
         attempts: row.try_get("attempts")?,
         recorded_at: row.try_get("recorded_at")?,
     })
+}
+
+/// Charges `to`, of the family of `root`, with the sessions the first
+/// column of `rows` names, those of work just handed to it.
+async fn recharged(tx: &Transaction<'_>, rows: &[Row], to: Uuid, root: Uuid) -> Result<()> {
+    // Each session once, however many of the items it holds: one
+    // INSERT ... ON CONFLICT may not change a row twice.
+    let sessions: BTreeSet<String> = rows
+        .iter()
+        .filter_map(|row| row.get::<_, Option<String>>(0))
+        .collect();
+    let sessions: Vec<String> = sessions.into_iter().collect();
+    tx.execute(
+        "INSERT INTO charges (session, conversation, root) \
+         SELECT unnest($1::text[]), $2, $3 \
+         ON CONFLICT (session) DO UPDATE SET conversation = EXCLUDED.conversation, \
+             since = now() \
+         WHERE charges.root = EXCLUDED.root",
+        &[&sessions, &to, &root],
+    )
+    .await?;
+    Ok(())
 }
 
 fn missing(id: Uuid) -> eyre::Report {
@@ -822,6 +840,52 @@ impl BossStore for PostgresBossStore {
         )
         .await?;
         Ok(())
+    }
+
+    async fn close(&self, id: Uuid) -> Result<Option<WorkItem>> {
+        let mut client = self.pool.get().await?;
+        let tx = client.transaction().await?;
+        // Conflicts with the key lock every hand to it holds.
+        let child = tx
+            .query_opt(
+                "SELECT parent, item FROM conversations \
+                 WHERE id = $1 AND parent IS NOT NULL FOR UPDATE",
+                &[&id],
+            )
+            .await?
+            .ok_or_else(|| missing(id))?;
+        let (root, own): (Uuid, Option<Uuid>) = (child.try_get(0)?, child.try_get(1)?);
+        let open = tx
+            .query_opt(
+                &format!("SELECT * FROM work_items WHERE id = $1 AND held_by = $2 AND {OPEN_ITEM}"),
+                &[&own, &id],
+            )
+            .await?;
+        if let Some(open) = open {
+            return item_of(&open).map(Some);
+        }
+        let rows = tx
+            .query(
+                &format!(
+                    "WITH RECURSIVE under AS ( \
+                         SELECT id FROM work_items WHERE held_by = $1 AND {OPEN_ITEM} \
+                         UNION SELECT w.id FROM work_items w JOIN under ON w.parent = under.id \
+                             AND w.held_by = $1) \
+                     UPDATE work_items SET held_by = NULL WHERE id IN (SELECT id FROM under) \
+                     RETURNING CASE WHEN holder LIKE 'session:%' THEN substr(holder, 9) END"
+                ),
+                &[&id],
+            )
+            .await?;
+        recharged(&tx, &rows, root, root).await?;
+        tx.execute(
+            "UPDATE conversations SET channel_state = 'done', \
+                 done_at = COALESCE(done_at, now()), archived_at = NULL WHERE id = $1",
+            &[&id],
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(None)
     }
 
     async fn hand(&self, item: Uuid, to: Uuid) -> Result<bool> {

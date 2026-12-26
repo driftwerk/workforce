@@ -60,39 +60,7 @@ impl MemoryBossStore {
             );
             at += 1;
         }
-        let sessions: Vec<String> = under
-            .iter()
-            .filter_map(|i| match rows.items[i].holder {
-                Holder::Session(s) => Some(s.to_string()),
-                _ => None,
-            })
-            .collect();
-        for i in under {
-            if let Some(i) = rows.items.get_mut(&i) {
-                i.held_by = (to != root).then_some(to);
-            }
-        }
-        let now = Utc::now();
-        for session in sessions {
-            match rows.charges.get_mut(&session) {
-                Some(charge) if charge.root != root => {}
-                Some(charge) => {
-                    charge.conversation = to;
-                    charge.since = now;
-                }
-                None => {
-                    rows.charges.insert(
-                        session.clone(),
-                        Charge {
-                            session,
-                            conversation: to,
-                            root,
-                            since: now,
-                        },
-                    );
-                }
-            }
-        }
+        rows.give(&under, to, root);
         Ok(true)
     }
 }
@@ -155,6 +123,35 @@ impl Rows {
                 .conversations
                 .get(&id)
                 .is_some_and(|c| c.child.as_ref().is_some_and(|c| c.parent == root))
+    }
+
+    /// Has `to`, of the family of `root`, act on `items` and the sessions
+    /// holding them.
+    fn give(&mut self, items: &[Uuid], to: Uuid, root: Uuid) {
+        let now = Utc::now();
+        for id in items {
+            let Some(item) = self.items.get_mut(id) else {
+                continue;
+            };
+            item.held_by = (to != root).then_some(to);
+            let Holder::Session(session) = &item.holder else {
+                continue;
+            };
+            let session = session.to_string();
+            let charge = self
+                .charges
+                .entry(session.clone())
+                .or_insert_with(|| Charge {
+                    session,
+                    conversation: to,
+                    root,
+                    since: now,
+                });
+            if charge.root == root {
+                charge.conversation = to;
+                charge.since = now;
+            }
+        }
     }
 
     fn of(&self, key: &BossKey) -> Option<&Conversation> {
@@ -577,6 +574,45 @@ impl BossStore for MemoryBossStore {
             child.done_at = Some(Utc::now());
         }
         Ok(())
+    }
+
+    async fn close(&self, id: Uuid) -> Result<Option<WorkItem>> {
+        let mut rows = self.rows.lock();
+        let child = rows
+            .conversation(id)?
+            .child
+            .clone()
+            .ok_or_else(|| eyre!("boss conversation {id} is no child"))?;
+        let own = child.item.and_then(|own| rows.items.get(&own));
+        if let Some(open) = own.filter(|i| i.held_by == Some(id) && i.state.is_open()) {
+            return Ok(Some(open.clone()));
+        }
+        let mut back: Vec<Uuid> = rows
+            .items
+            .values()
+            .filter(|i| i.held_by == Some(id) && i.state.is_open())
+            .map(|i| i.id)
+            .collect();
+        let mut at = 0;
+        while let Some(parent) = back.get(at).copied() {
+            let under: Vec<Uuid> = rows
+                .items
+                .values()
+                .filter(|i| i.parent == Some(parent) && i.held_by == Some(id))
+                .map(|i| i.id)
+                .filter(|i| !back.contains(i))
+                .collect();
+            back.extend(under);
+            at += 1;
+        }
+        rows.give(&back, child.parent, child.parent);
+        rows.conversation(id)?.child = Some(Child {
+            state: ChannelState::Done,
+            done_at: child.done_at.or(Some(Utc::now())),
+            archived_at: None,
+            ..child
+        });
+        Ok(None)
     }
 
     async fn hand(&self, item: Uuid, to: Uuid) -> Result<bool> {

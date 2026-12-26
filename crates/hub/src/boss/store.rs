@@ -912,6 +912,12 @@ pub trait BossStore: Send + Sync {
     /// Starts the done child `id`'s archive clock again, from now: its
     /// family's channels are back on.
     async fn done_again(&self, id: Uuid) -> Result<()>;
+    /// Closes the child `id` in one step: done, the open work it acts on,
+    /// what it holds under that and their sessions its root's again. One
+    /// still acting on its own open work stays as it is: that work. A
+    /// [`hand`](Self::hand) to it under way is waited for, and one after
+    /// finds it closed.
+    async fn close(&self, id: Uuid) -> Result<Option<WorkItem>>;
     /// Has `to`, the root of `item`'s family or an open child of it, act on
     /// `item`, everything under it and the sessions holding any of them, at
     /// once. Whether it did: not when there is no such item, or `to` is
