@@ -1378,6 +1378,40 @@ async fn a_channel_turning_by_itself_is_pushed_to_its_person_alone() {
     }
 }
 
+/// A child's turn ending is pushed whoever started it, so its thread's
+/// replies and mark are read again.
+#[tokio::test]
+async fn a_childs_turn_ending_is_pushed_to_its_person() {
+    let mut pushed = crate::session_push::subscribe_for_tests();
+    let bosses = Bosses::local(Arc::new(MemoryBossStore::default()));
+    let sessions = InMemorySessionStore::new();
+    let main = main_of(&bosses, &sessions).await;
+    let now = Utc::now();
+    let goal = bosses
+        .store
+        .add_item(&WorkItem {
+            kind: ItemKind::Goal,
+            title: "Billing export".into(),
+            ..work::blank(Uuid::new_v4(), main.id, now, now)
+        })
+        .await
+        .unwrap();
+    let channel = open(&bosses, &sessions, &main, &goal).await.unwrap();
+    let thread = dm_thread_channel(&channel.child.as_ref().unwrap().anchor);
+    changed(&main).await;
+    changed(&channel).await;
+    let message = loop {
+        let message = pushed.recv().await.unwrap();
+        if message.msg_type == "channels_changed" && message.content == thread {
+            break message;
+        }
+    };
+    assert_eq!(
+        message.target_identity.as_deref(),
+        Some(main.key.person.as_str())
+    );
+}
+
 #[tokio::test]
 async fn watch_stands_beside_main_once_hears_the_sessions_no_channel_holds_and_pauses_with_channels_off(
 ) {

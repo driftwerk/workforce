@@ -160,6 +160,8 @@ pub(crate) mod desk_reads;
 pub mod desk_reminders;
 pub(crate) mod desk_speech;
 pub(crate) mod desk_surface;
+#[cfg(feature = "postgres")]
+pub(crate) mod desk_threads;
 pub mod desk_themes;
 #[cfg(feature = "postgres")]
 pub mod desk_ticket_comments;

@@ -47,7 +47,7 @@ enum Relayed {
         channel: String,
     },
     /// `owner`'s work channel or thread with `agent_id` on `thread` began a
-    /// turn they didn't start there.
+    /// turn they didn't start there, or ended one.
     ChannelTurning {
         owner: String,
         agent_id: String,
@@ -205,7 +205,7 @@ impl SessionPush {
 
     /// Tell every Desk hub link of `owner`'s, on every replica, that their
     /// work channel or thread with `agent` on `thread` began a turn they
-    /// didn't start there.
+    /// didn't start there, or ended one.
     pub async fn channel_turning(&self, owner: &str, agent: &str, thread: &str) {
         self.relay(Relayed::ChannelTurning {
             owner: owner.to_string(),

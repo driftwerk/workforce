@@ -711,7 +711,7 @@ impl Runner {
         let begun = Utc::now();
         let ended = self.ran(c, &input, &turn, gives, work.clone()).await?;
         timed(c, &batch, [building, begun], &ended, &turn);
-        Ok(match &ended {
+        let went_on = match &ended {
             Ended::Kept { closing, .. } => {
                 let stopped = self.closed(c, &turn, closing, gives, work).await?;
                 let after = self.hands.context(c).await?;
@@ -755,7 +755,9 @@ impl Runner {
                 self.failed(c, error).await?;
                 false
             }
-        })
+        };
+        super::channels::changed(c).await;
+        Ok(went_on)
     }
 
     /// `c`'s `turn` stalled: counted as failing, started again at once the

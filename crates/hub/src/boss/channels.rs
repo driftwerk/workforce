@@ -421,12 +421,18 @@ async fn ensured(
 /// Tells the person's Desks, on every replica, that `c`, a child, begins a
 /// turn on `batch` they didn't start there: none of it is their words.
 pub(crate) async fn turning(c: &Conversation, batch: &[Notice]) {
+    if !batch.iter().any(|n| n.notice.kind == NoticeKind::Person) {
+        changed(c).await;
+    }
+}
+
+/// Tells the person's Desks, on every replica, that what `c`, a child,
+/// stands at moved: its turn ended, so its thread's replies and mark may
+/// have.
+pub(crate) async fn changed(c: &Conversation) {
     let (Some(anchor), Some(push)) = (c.anchor(), crate::session_push::installed()) else {
         return;
     };
-    if batch.iter().any(|n| n.notice.kind == NoticeKind::Person) {
-        return;
-    }
     push.channel_turning(&c.key.person, &c.key.agent, &dm_thread_channel(anchor))
         .await;
 }

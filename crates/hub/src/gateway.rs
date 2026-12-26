@@ -1762,6 +1762,11 @@ const DESK_SEARCH: &str = "desk.search";
 /// a reply in one also sent to the DM by
 /// `POST /api/desk/conversations/{agent}/messages`.
 const DESK_DM_THREADS: &str = "desk.dm_threads";
+/// The DM's threads are listed for the Threads view: a page at a time
+/// (`before=`, `limit=`), each with its name, latest reply, unread and, on
+/// a boss's, what it waits on; the hub link says `threads_changed` when a
+/// thread's replies, mark or unread move.
+const DESK_THREADS: &str = "desk.threads";
 /// A message in a DM may start the thread on itself
 /// ([`workforce_common::channels::desk::DeskTurn::starts_thread`]): sent on
 /// the thread's channel under the id the thread names, it is kept in the DM
@@ -1877,6 +1882,7 @@ pub(crate) fn desk_features(of_a_person: bool) -> Vec<String> {
         // Searching is too.
         .chain(deliveries.then_some(DESK_SEARCH))
         .chain(deliveries.then_some(DESK_DM_THREADS))
+        .chain(deliveries.then_some(DESK_THREADS))
         .chain(deliveries.then_some(DESK_THREAD_STARTS))
         // A boss's channels are threads of its DM, kept where they are.
         .chain(deliveries.then_some(crate::boss::channels::FEATURE))
@@ -1945,6 +1951,7 @@ pub(crate) fn desk_features(of_a_person: bool) -> Vec<String> {
 const DM_ALONE: &[&str] = &[
     DESK_SEARCH,
     DESK_DM_THREADS,
+    DESK_THREADS,
     crate::boss::channels::FEATURE,
     crate::boss::channels::RESUME_FEATURE,
     DESK_THREAD_STARTS,

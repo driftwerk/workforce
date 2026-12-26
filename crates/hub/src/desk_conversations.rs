@@ -22,7 +22,7 @@ use workforce_desk::attachments::{Attachment, MAX_PER_MESSAGE};
 use workforce_desk::phone::Phone;
 use workforce_desk::{
     Active, Author, Close, Closed, ConversationError, ConversationRead, Conversations, Copied,
-    CopyToChat, Cursor, Match, Matches, Page, PutRead, Said, Speaker, Thread, Threads,
+    CopyToChat, Cursor, Match, Matches, Page, PutRead, Said, Speaker, Threads, ThreadsPage,
 };
 
 use crate::desk_phones::caller_of;
@@ -623,9 +623,6 @@ pub(crate) fn phone_router(state: Arc<GatewayState>, phone: Phone) -> axum::Rout
     workforce_desk::conversations::router(Arc::new(HubConversations(state, Some(phone))))
 }
 
-/// The most threads one listing holds: the ones with the newest replies.
-const THREADS_MAX: usize = 200;
-
 /// Parents already found in a person's DM, by person, DM and message: a
 /// message stays in its conversation until it is deleted (which forgets it
 /// here), so a listing needn't walk the chain for it again. Only found ones are kept; a stray thread is looked for every time.
@@ -664,91 +661,6 @@ pub(crate) fn parent_in_dm(
         }
     }
     Ok(found)
-}
-
-/// The threads on messages of `owner`'s DM with `service`'s agent: each
-/// thread's conversation is a session of its own on its channel.
-fn threads_of(
-    store: &dyn SessionStore,
-    speaker: &Speaker,
-    owner: &str,
-    running: impl Fn(&str) -> bool,
-) -> Result<Threads, ConversationError> {
-    let internal = |e: eyre::Report| ConversationError::Internal(format!("{e:#}"));
-    let mut heads: Vec<Session> = crate::desk_surface::dm_threads(store, owner, 10_000)
-        .map_err(internal)?
-        .into_iter()
-        .filter(|s| !s.is_sealed())
-        .collect();
-    heads.sort_by_key(|s| std::cmp::Reverse(s.updated_at));
-    // A thread is on a message of the DM: one whose parent the DM doesn't
-    // hold is no thread of it.
-    let dm = store.find(DESK_CHANNEL, owner).map_err(internal)?;
-    let mut held = Vec::new();
-    for head in heads {
-        let parent = workforce_core::desk::dm_thread_parent(&head.channel).unwrap_or_default();
-        let on_a_message = match &dm {
-            Some(dm) => parent_in_dm(store, &dm.id, owner, parent).map_err(internal)?,
-            None => false,
-        };
-        if on_a_message {
-            held.push(head);
-        }
-        if held.len() == THREADS_MAX {
-            break;
-        }
-    }
-    let heads = held;
-    let mut threads = Vec::new();
-    for head in heads {
-        let Some(parent) = workforce_core::desk::dm_thread_parent(&head.channel) else {
-            continue;
-        };
-        let (page, _) = read(
-            store,
-            speaker,
-            owner,
-            &head.channel,
-            Cursor::Newest,
-            workforce_desk::conversations::PAGE_MAX,
-        )?;
-        let working = running(&head.id);
-        // A boss's reaction is on a reply, never one.
-        let replies: Vec<_> = page
-            .messages
-            .iter()
-            .filter(|m| m.mark.as_ref().is_none_or(|d| d.reacts_to.is_none()))
-            .collect();
-        let Some(last) = replies.last() else {
-            // A thread its parent started shows no replies until its first
-            // turn answers; it is listed while that turn runs.
-            if working {
-                threads.push(Thread {
-                    parent: parent.to_string(),
-                    replies: 0,
-                    last_at: head.updated_at,
-                    authors: Vec::new(),
-                    working,
-                });
-            }
-            continue;
-        };
-        let mut authors = Vec::new();
-        for said in &replies {
-            if !authors.contains(&said.from) {
-                authors.push(said.from);
-            }
-        }
-        threads.push(Thread {
-            parent: parent.to_string(),
-            replies: replies.len(),
-            last_at: last.at,
-            authors,
-            working,
-        });
-    }
-    threads.sort_by_key(|t| std::cmp::Reverse(t.last_at));
-    Ok(Threads { threads })
 }
 
 /// Appends the person's reply in a thread to their DM, in its transcript and
@@ -1096,11 +1008,15 @@ impl Conversations for HubConversations {
         )
     }
 
+    /// A boss's threads say what each waits on, read from its family as it
+    /// stands in the store every replica shares; when that can't be read
+    /// they are listed as any DM's are.
     async fn threads(
         &self,
         headers: &HeaderMap,
         token: Option<&str>,
         agent: &str,
+        page: ThreadsPage,
     ) -> Result<Threads, ConversationError> {
         let owner = self.person(headers, token).await?;
         let service = self.agent(agent)?;
@@ -1108,9 +1024,35 @@ impl Conversations for HubConversations {
             agent,
             &service.display_name().unwrap_or_else(|| agent.to_string()),
         );
-        threads_of(service.sessions.as_ref(), &speaker, &owner, |session| {
-            service.live_turns.running(session)
-        })
+        let family = crate::desk_threads::Family::of(&self.0, &owner, agent)
+            .await
+            .unwrap_or_else(|e| {
+                tracing::warn!(agent, error = %format!("{e:#}"), "reading a boss's family for its threads failed");
+                None
+            });
+        let store = service.sessions.as_ref();
+        let floor = store.desk_read_floor(&owner).unwrap_or_else(|e| {
+            tracing::warn!(agent, error = %e, "reading where a person's reads begin failed");
+            None
+        });
+        let reading = crate::desk_threads::Reading {
+            store,
+            speaker: &speaker,
+            owner: &owner,
+            floor,
+        };
+        let mut listed = crate::desk_threads::listed(
+            &reading,
+            &page,
+            |parent| family.as_ref().is_some_and(|f| f.child(parent).is_some()),
+            |session| service.live_turns.running(session),
+        )?;
+        if let Some(family) = &family {
+            if let Err(e) = family.shown(&self.0, &mut listed.threads).await {
+                tracing::warn!(agent, error = %format!("{e:#}"), "reading what a boss's threads wait on failed");
+            }
+        }
+        Ok(listed)
     }
 
     async fn copy_to_chat(
@@ -1277,6 +1219,21 @@ mod tests {
     use super::*;
 
     use workforce_common::session::{InMemorySessionStore, JsonlSessionStore, SessionMessage};
+
+    fn threads_of(
+        store: &dyn SessionStore,
+        speaker: &Speaker,
+        owner: &str,
+        running: impl Fn(&str) -> bool,
+    ) -> Result<Threads, ConversationError> {
+        let reading = crate::desk_threads::Reading {
+            store,
+            speaker,
+            owner,
+            floor: None,
+        };
+        crate::desk_threads::listed(&reading, &ThreadsPage::default(), |_| false, running)
+    }
 
     #[test]
     fn a_dms_threads_are_listed_with_their_replies_and_a_reply_is_copied_to_the_dm() {

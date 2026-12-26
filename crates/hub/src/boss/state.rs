@@ -247,7 +247,7 @@ pub struct OnTheFloor {
 
 /// The person's main conversations with the boss `agent` its banner reads,
 /// of `scope` alone when it names one: none set aside.
-async fn theirs(
+pub(crate) async fn theirs(
     bosses: &Bosses,
     person: &str,
     agent: &str,
