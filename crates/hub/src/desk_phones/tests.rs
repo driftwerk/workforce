@@ -1649,10 +1649,8 @@ async fn a_phones_hub_link_says_when_what_it_may_do_changes() {
 async fn a_running_hub_says_on_its_holders_phone_that_their_floor_moved() {
     use crate::desk_surface::link::heard_by;
     with_test_database(|floor| async move {
-        let config = WorkforceConfig {
-            postgres: Some(floor),
-            ..Default::default()
-        };
+        let mut config = WorkforceConfig::default();
+        config.postgres = Some(floor);
         crate::floor::install(&config).await;
         with_test_pool(build_pool, |pool| async move {
             let dir = tempfile::tempdir().unwrap();
