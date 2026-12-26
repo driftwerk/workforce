@@ -96,7 +96,7 @@ pub struct Given {
 
 /// The questions the request `approval` asks, as its session raised it.
 pub(super) struct Dialog {
-    approval: Uuid,
+    pub(super) approval: Uuid,
     questions: Arc<[Question]>,
     /// An answer to it is on its way in.
     answering: bool,
