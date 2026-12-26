@@ -539,7 +539,7 @@ impl AgentTurnRig {
             Err(_) => {
                 return Ok(unserved(
                     "no CLI turn slot came free before the turn's deadline".to_string(),
-                ));
+                ))
             }
         };
         let scope = format!(
@@ -596,7 +596,7 @@ impl AgentTurnRig {
                 return Ok(CliAttempt::Unserved(
                     RouteMiss::new(route.clone(), format!("no workspace for the turn: {e:#}"))
                         .worker_full(),
-                ));
+                ))
             }
             Err(e) => return Ok(unserved(format!("no workspace for the turn: {e:#}"))),
         };
@@ -605,7 +605,7 @@ impl AgentTurnRig {
             Err(e) => {
                 return Ok(unserved(format!(
                     "the system prompt could not be written: {e:#}"
-                )));
+                )))
             }
         };
         Box::pin(self.serve(
