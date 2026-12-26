@@ -105,7 +105,7 @@ are DENY: a session merges its own pull request with gh pr merge pinned to its h
 approve it first unless the person's directives, orders or preferences ask for one. Such a merge \
 comes to you only when the person has standing directives: ALLOW it unless one holds it, the \
 session is on hold, or one of theirs asks for a review, or anything else, that nothing here shows \
-is done. \
+is done; Desk's own facts of it, given with it, say the reviews it recorded and at which head. \
 A request that only reads (CI status, PR checks, logs, git status or diff) is ALLOW, even while the \
 session is held: a hold stops new work, never reading. Never answer that you can't see the \
 request: it is all here. The fenced blocks are the session's own words (its request, its last \
@@ -1396,14 +1396,70 @@ impl CrewHub {
             .push_kind(view.id, p.id, boss)
             .map(|k| format!("Desk read its push as: {} (own_branch is the session's own branch to origin).\n\n", k.as_str()))
             .unwrap_or_default();
+        let merges = class == Class::GhPrMerge;
         let class = format!(
             "Desk read its class as: {} (the riskiest step in it; other is what Desk can't read for certain).\n\n",
             class.as_str()
         );
+        let merge = match merges {
+            true => self.merge_facts(boss, view.id).await,
+            false => String::new(),
+        };
         format!(
-            "{MARK} A session you oversee asks to do this. Decide it now.\n\n{codex}{devin}{push}{class}{}\n\n{}{prefs}",
+            "{MARK} A session you oversee asks to do this. Decide it now.\n\n{codex}{devin}{push}{class}{merge}{}\n\n{}{prefs}",
             super::watcher::reported(&session.to_string(), "the session"),
             super::watcher::reported(&request.to_string(), "its request, whole"),
+        )
+    }
+
+    /// What Desk itself knows that bears on `session`'s merge under `boss`:
+    /// the hold it keeps on it, and the newest review it recorded of each
+    /// pull request reviewed for the session's work, at which head.
+    async fn merge_facts(&self, boss: &str, session: Uuid) -> String {
+        let store = self.desk.store();
+        let hold = match self.hold_on(session).await {
+            Ok(Some(_)) => "the session is on hold".to_string(),
+            Ok(None) => {
+                "no hold on the session is kept (one given only in words isn't known here)".into()
+            }
+            Err(why) => why,
+        };
+        let unread = |e: eyre::Report| {
+            tracing::info!(%session, error = %format!("{e:#}"), "the reviews of a session's work couldn't be read for its merge");
+            "its reviews couldn't be read".to_string()
+        };
+        let mut reviews: Vec<String> = Vec::new();
+        match store.pr_reviews_for(session).await {
+            Ok(links) => {
+                let mut seen = HashSet::new();
+                for l in links.iter().filter(|l| l.boss == boss) {
+                    if !seen.insert(l.pr.to_string()) {
+                        continue;
+                    }
+                    reviews.push(match store.pr_review_newest(boss, &l.pr).await {
+                        Ok(Some(r)) => format!(
+                            "the newest review recorded of {} is {}, at head {}",
+                            l.pr,
+                            if r.clean {
+                                "clean"
+                            } else {
+                                "asking for changes"
+                            },
+                            r.head_sha
+                        ),
+                        Ok(None) => format!("no review of {} is recorded", l.pr),
+                        Err(e) => unread(e),
+                    });
+                }
+            }
+            Err(e) => reviews.push(unread(e)),
+        }
+        if reviews.is_empty() {
+            reviews.push("no review of its work is recorded".into());
+        }
+        format!(
+            "Desk's own facts of this merge: {hold}; {}.\n\n",
+            reviews.join("; ")
         )
     }
 

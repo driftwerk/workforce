@@ -1307,10 +1307,48 @@ async fn a_sessions_own_merge_is_decided_at_once_by_the_checks_at_its_pinned_hea
         let held = decided(pinned(&head)).await;
         assert_eq!(behavior(&held), "deny", "{held}");
         assert!(message(&held).contains("order holds every merge"), "{held}");
-        assert_eq!(
-            calls_about(&llm, "gh pr merge").await.len(),
-            1,
-            "decided by it"
+        let calls = calls_about(&llm, "gh pr merge").await;
+        assert_eq!(calls.len(), 1, "decided by it");
+        assert!(
+            calls[0].contains("no review of its work is recorded"),
+            "{}",
+            calls[0]
+        );
+
+        // Reviewed clean at that head, the boss is told so as it decides.
+        let pr = PrRef::new("acme", "web", 7);
+        let review = uuid::Uuid::new_v4();
+        d.store()
+            .pr_review_link(
+                review,
+                "desk",
+                &workforce_desk::plan::ReviewOf {
+                    pr: pr.clone(),
+                    head_sha: head.clone(),
+                    for_session: Some(web.id),
+                },
+            )
+            .await
+            .unwrap();
+        d.store()
+            .pr_review_put(&workforce_desk::plan::PrReview {
+                boss: "desk".into(),
+                pr,
+                head_sha: head.clone(),
+                clean: true,
+                by_session: review,
+                at: chrono::Utc::now(),
+            })
+            .await
+            .unwrap();
+        decided(pinned(&head)).await;
+        let facts = format!("the newest review recorded of acme/web#7 is clean, at head {head}");
+        assert!(
+            calls_about(&llm, "gh pr merge")
+                .await
+                .iter()
+                .any(|c| c.contains(&facts)),
+            "{facts}"
         );
     })
     .await;

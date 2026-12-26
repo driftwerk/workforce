@@ -170,6 +170,24 @@ mod tests {
         )));
     }
 
+    /// A note is its boss's message to the session: none reads as waiting
+    /// on an answer, which would wake the boss or ask the person.
+    #[test]
+    fn no_note_reads_as_waiting_on_an_answer() {
+        for m in [
+            Merging::Own,
+            Merging::Rules,
+            Merging::Persons,
+            Merging::Held,
+        ] {
+            for note in notes(m) {
+                assert!(!crate::line::holds(&note, "Desk"), "{note}");
+                assert!(!crate::line::holds(&note, "Sarah"), "{note}");
+                assert!(!crate::line::holds_for_person(&note), "{note}");
+            }
+        }
+    }
+
     #[test]
     fn an_answer_is_read_by_the_rule_kept_for_it() {
         let d = directive::find("merge").unwrap();
