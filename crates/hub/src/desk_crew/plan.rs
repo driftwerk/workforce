@@ -632,6 +632,7 @@ fn plain(e: workforce_desk::DeskError) -> String {
         | workforce_desk::DeskError::WorktreeTaken { why, .. } => why,
         e @ (workforce_desk::DeskError::AskedAnew
         | workforce_desk::DeskError::CrossesBoss
+        | workforce_desk::DeskError::Unanswered(_)
         | workforce_desk::DeskError::TooLong { .. }) => e.to_string(),
         workforce_desk::DeskError::NotFound => "There's no such plan.".into(),
         workforce_desk::DeskError::Internal(e) => {

@@ -24,7 +24,7 @@ use crate::codex::{self, AppServer, CodexEvent, Seen};
 use crate::crew::{self, By, Event, Kind, Party};
 use crate::engine::{self, Installed, SignIns, View};
 use crate::first_run;
-use crate::floor::{Outcome, Scope, Subject, SubjectKey, Turn, TurnLog, TurnOp};
+use crate::floor::{Outcome, Scope, Subject, SubjectKey, Target, Turn, TurnLog, TurnOp};
 use crate::given::{self, Given, Giver};
 use crate::holder::{Held, Holder};
 use crate::model::{
@@ -102,6 +102,9 @@ mod machine_memory_tests;
 #[cfg(test)]
 mod phone_tests;
 mod picture;
+pub(crate) mod questions;
+#[cfg(test)]
+mod questions_tests;
 pub use lifecycle::{Clearing, Closing, Hidden, KeptSession, Removal, Removed};
 #[cfg(test)]
 mod accounts_tests;
@@ -181,7 +184,7 @@ pub use breaker::{
     BreakerOf, BreakerView, BudgetPatch, BudgetView, BudgetsView, NewBudget, Rules,
 };
 pub use ledger::{LedgerPage, SpendQuery};
-pub use line::{LineError, Sender, SessionMcp, Words};
+pub use line::{LineError, Meant, Named, Sender, SessionMcp, Worded, Words};
 pub use memory::{
     GroupMemoryChange, MemoryHitView, MemorySearch, MemorySettingsChange, SessionMemory,
 };
@@ -310,6 +313,9 @@ pub enum DeskError {
     /// Answered as a 400 with its own `code` and `mostHours`.
     #[error("{why}")]
     TooLong { most: u32, why: String },
+    /// Answered as a 409 with its own `code`.
+    #[error(transparent)]
+    Unanswered(#[from] questions::Unanswered),
     #[error(transparent)]
     Internal(#[from] eyre::Report),
 }
@@ -379,6 +385,8 @@ pub(crate) struct Live {
     /// an MCP server's request), by its request's id: only the terminal
     /// answers it.
     codex_question: Option<(Value, PendingApproval)>,
+    /// What its latest question's dialog asks, whole ([`questions`]).
+    dialog: Option<questions::Dialog>,
     /// What Codex waits on that Desk doesn't answer.
     codex_wait: codex_wait::CodexWait,
     /// Its boss approved the plan it presents (that plan, in full, and
@@ -803,6 +811,14 @@ impl Drop for CodexLink {
     }
 }
 
+/// What an interrupt is for: nothing else is.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Only {
+    Turn(crate::line::TurnMark),
+    /// The dialog that asks this.
+    Ask(Uuid),
+}
+
 /// Who closes the open item of a request answered here, and why.
 pub type Answerer = (crate::open_item::ClosedBy, String);
 
@@ -881,6 +897,9 @@ struct State {
     answered: Answered,
     /// The turn each session has open in the floor's log.
     turns: HashMap<Uuid, OpenTurn>,
+    /// The turn that ended on the question each session still waits on the
+    /// person for, as the floor lists it ([`State::asked_after`]).
+    asked_turns: HashMap<Uuid, Uuid>,
     /// What each running session asks the person, as last kept.
     asks: HashMap<Uuid, Vec<asks::KeptAsk>>,
     /// What Desk last asked its sessions' environment to add.
@@ -1041,6 +1060,30 @@ struct State {
     lines: line::Lines,
     /// Which boss runs which session, and the person's input to each.
     charges: charge::Charges,
+}
+
+impl State {
+    /// Keeps which question session `id` still waits on the person for, as
+    /// `ops` leave it in the floor's log: by the log's own rule for when one
+    /// is over, whatever state the session is in.
+    fn asked_after(&mut self, id: Uuid, ops: &[TurnOp]) {
+        for settling in ops.iter().filter_map(crate::floor::settles) {
+            match settling.target {
+                Target::EarlierThan(turn) => self.asked_turns.insert(id, turn),
+                Target::Subject { only, .. } => match only {
+                    Some(turn) if !self.asks_at(id, turn) => None,
+                    _ => self.asked_turns.remove(&id),
+                },
+            };
+        }
+    }
+
+    /// Whether session `id` still waits on the person for the question its
+    /// turn `turn` ended on, or in the dialog `turn` that takes an answer now.
+    fn asks_at(&self, id: Uuid, turn: Uuid) -> bool {
+        let dialog = self.live.get(&id).and_then(|l| l.dialog.as_ref());
+        self.asked_turns.get(&id) == Some(&turn) || dialog.is_some_and(|d| d.takes(turn))
+    }
 }
 
 /// The most readings of the CLI's own sign-in held until it is first read.
@@ -1670,7 +1713,11 @@ fn codex_asks(r: &mut SessionRecord, l: &mut Live, ask: codex::Ask) {
     let known = l.codex_asks.iter().position(|a| a.request == ask.request);
     let was = match known {
         Some(i) => Some(l.codex_asks[i].pending.clone()),
-        None if l.codex_asks.is_empty() => l.pending.clone().filter(|p| !p.answerable),
+        // Never a question's own, which still waits.
+        None if l.codex_asks.is_empty() => l.pending.clone().filter(|p| {
+            let question = l.codex_question.as_ref().map(|(_, q)| q.id);
+            !p.answerable && question != Some(p.id)
+        }),
         None => None,
     };
     let pending = PendingApproval {
@@ -1683,6 +1730,7 @@ fn codex_asks(r: &mut SessionRecord, l: &mut Live, ask: codex::Ask) {
         why: ask.why,
         options: None,
         request: ask.whole,
+        permission: false,
         call: None,
         agent: None,
         cli_session: None,
@@ -1725,14 +1773,16 @@ fn codex_front(r: &mut SessionRecord, l: &mut Live) {
 }
 
 /// Codex asks the person something its terminal answers: shown with its
-/// words and options, after what Desk can answer. With `asks` (its
-/// questions whole), its boss answers it in the person's place.
+/// words and options, after what Desk can answer. `asks` is its questions
+/// whole; held `for_boss`, its boss answers them in the person's place.
 fn codex_question(
     r: &mut SessionRecord,
     l: &mut Live,
     request: Value,
     q: claude::Question,
+    permission: bool,
     asks: Option<Value>,
+    for_boss: bool,
 ) {
     // The generic wait its status said becomes this question; the same
     // question asked again (sent again as Desk follows it again) stays it.
@@ -1751,20 +1801,26 @@ fn codex_question(
         since: was.as_ref().map_or_else(Utc::now, |p| p.since),
         tool: q.tool,
         detail: q.detail,
-        answerable: asks.is_some(),
+        answerable: for_boss && asks.is_some(),
         choices: Vec::new(),
         why: q.why,
         options: q.options,
-        request: asks.map(|questions| crate::model::Request {
-            tool: claude::DIALOG_TOOL.into(),
-            input: serde_json::json!({ "questions": questions, "codex": true }),
-            cwd: Some(r.cwd.clone()),
-            read_only: true,
-        }),
+        request: asks
+            .as_ref()
+            .filter(|_| for_boss)
+            .map(|questions| crate::model::Request {
+                tool: claude::DIALOG_TOOL.into(),
+                input: serde_json::json!({ "questions": questions, "codex": true }),
+                cwd: Some(r.cwd.clone()),
+                read_only: true,
+            }),
+        permission,
         call: None,
         agent: None,
         cli_session: None,
     };
+    let asks = asks.as_ref().filter(|_| !permission);
+    l.dialog = questions::Dialog::of(pending.id, asks, Engine::Codex);
     l.codex_question = Some((request, pending));
     if l.codex_asks.is_empty() {
         codex_front(r, l);
@@ -2011,18 +2067,23 @@ async fn forget_hub_internal(store: &DeskStore, hub: &HubInternal, turns: Option
     }
 }
 
-/// The turns the floor's log has open for the sessions still at work
-/// across a restart (`records`, once the lost are marked), each session's
-/// latest: the desk carries on with them, so the floor sees them run as the
-/// sidebar does, and writes how they end. A lost session's turn is left
-/// for the floor to settle where it was last heard.
-///
-/// With them, the waits the floor still has open in those turns, for the
-/// desk to show again or close once it knows what its sessions ask.
-async fn reopened_turns(
-    log: &dyn TurnLog,
-    records: &HashMap<Uuid, SessionRecord>,
-) -> (HashMap<Uuid, OpenTurn>, Vec<asks::OpenWaits>) {
+/// What the floor's log holds of the sessions across a restart.
+#[derive(Default)]
+struct Reopened {
+    /// The turns still open of those at work, each session's latest: the
+    /// desk carries on with them, so the floor sees them run as the sidebar
+    /// does, and writes how they end. A lost session's turn is left for the
+    /// floor to settle where it was last heard.
+    turns: HashMap<Uuid, OpenTurn>,
+    /// The waits still open in those turns, for the desk to show again or
+    /// close once it knows what its sessions ask.
+    waits: Vec<asks::OpenWaits>,
+    /// See [`State::asked_turns`].
+    asked: HashMap<Uuid, Uuid>,
+}
+
+/// What `log` holds of `records`, once the lost are marked.
+async fn reopened_turns(log: &dyn TurnLog, records: &HashMap<Uuid, SessionRecord>) -> Reopened {
     let sessions = Scope {
         owner: String::new(),
         personal: true,
@@ -2041,17 +2102,34 @@ async fn reopened_turns(
                     )
                 })
                 .collect();
-            let waits = asks::open_waits(&logged, &turns);
-            (turns, waits)
+            Reopened {
+                waits: asks::open_waits(&logged, &turns),
+                asked: still_asked(&logged),
+                turns,
+            }
         }
         Err(e) => {
             tracing::warn!(
                 error = format!("{e:#}"),
                 "couldn't read the turns the floor has open; running sessions start new ones"
             );
-            (HashMap::new(), Vec::new())
+            Reopened::default()
         }
     }
+}
+
+/// Each session's latest turn that `logged` says ended on a question not
+/// answered yet.
+fn still_asked(logged: &[Turn]) -> HashMap<Uuid, Uuid> {
+    let mut asking: Vec<&Turn> = logged.iter().filter(|t| t.asking()).collect();
+    asking.sort_by_key(|t| t.ended_at);
+    asking
+        .into_iter()
+        .filter_map(|t| match t.subject {
+            Subject::Session { id, .. } => Some((id, t.id)),
+            Subject::Agent { .. } => None,
+        })
+        .collect()
 }
 
 /// For each of `records` at work, the latest of its turns `logged` has open.
@@ -2193,9 +2271,9 @@ impl Desk {
         let (layout, orphaned) = prune_layout(&store, layout, &records).await;
         // Taken up before anything the sessions do is seen, so what they do
         // next carries on the turns they were in.
-        let (turns, open_waits) = match floor.turns.as_deref() {
+        let reopened = match floor.turns.as_deref() {
             Some(log) => reopened_turns(log, &records).await,
-            None => (HashMap::new(), Vec::new()),
+            None => Reopened::default(),
         };
         // What the sessions asked when the last hub stopped.
         let kept_asks = match store.open_asks().await {
@@ -2251,7 +2329,8 @@ impl Desk {
                 state_since,
                 attention,
                 hidden,
-                turns,
+                turns: reopened.turns,
+                asked_turns: reopened.asked,
                 accounts: engine_accounts,
                 links: account_links,
                 own_none,
@@ -2377,7 +2456,7 @@ impl Desk {
         }
         desk.handoffs_recover().await;
         desk.deps_recover().await;
-        desk.carry_asks(kept_asks, open_waits);
+        desk.carry_asks(kept_asks, reopened.waits);
         desk.watch_taken_dialogs(taken);
         // Steered again into the turns still running, once each is heard.
         desk.rush_load().await;
@@ -2718,6 +2797,7 @@ impl Desk {
                     held: None,
                     open_question: None,
                     codex_question: None,
+                    dialog: None,
                     codex_wait: Default::default(),
                     plan_approved: None,
                     flights: HashMap::new(),
@@ -2882,6 +2962,7 @@ impl Desk {
         let open_turn = st.turns.get(&r.id).map(|o| o.id);
         let mut ops = Self::turn_ops(st, &transitions, &view);
         self.keep_asks(st, r.id, open_turn, &mut ops);
+        st.asked_after(r.id, &ops);
         let id = r.id;
         // A switch of account that waited for its turn to end.
         let turn_over = transitions.iter().any(|t| {
@@ -3784,6 +3865,27 @@ impl Desk {
         r.updated_at = Utc::now();
         let r = r.clone();
         self.saved(st, Some(before), r);
+    }
+
+    /// Session `id` ends a turn on `asked`, its reply kept as `heard`: one
+    /// still asking worked again with none of it seen, so what it asks now is
+    /// asked by a turn of its own. The end of one turn may be said twice: only
+    /// a reply other than the last, or another call refused, is another
+    /// turn's.
+    fn asks_anew(&self, id: Uuid, heard: Option<&str>, asked: &Asked) {
+        let mut st = self.0.state.lock();
+        let another = st.records.get(&id).is_some_and(|r| {
+            let said_other = heard.is_some() && r.last_reply.as_deref() != heard;
+            let was = r.asked.as_ref().and_then(Asked::refused_call);
+            let refused_other = asked.refused_call().is_some_and(|call| was != Some(call));
+            r.state == SessionState::Asking && (said_other || refused_other)
+        });
+        if another {
+            self.change_in(&mut st, None, id, |r, _| {
+                r.state = SessionState::Working;
+                r.asked = None;
+            });
+        }
     }
 
     /// Applies `f` to what Desk keeps of a session beside its record: kept
@@ -5200,6 +5302,7 @@ impl Desk {
             let ops = Self::turn_ops(st, &[Transition::Stopped { closed: false }], &view);
             self.log_turns(ops);
             st.records.remove(&id);
+            st.asked_turns.remove(&id);
             st.forgotten.insert(id);
             st.seen_transcripts.remove(&id);
             st.state_since.remove(&id);
@@ -5300,6 +5403,13 @@ impl Desk {
     ) -> Result<SessionView, DeskError> {
         let (closer, why) = answerer(by.as_ref());
         let view = self.decide_now(id, approval, decision, by, judged)?;
+        self.close_item_of(id, approval, (closer, why));
+        Ok(view)
+    }
+
+    /// Closes what is owed the person on session `id`'s request `approval`,
+    /// as answered by `closer`.
+    fn close_item_of(&self, id: Uuid, approval: Uuid, (closer, why): Answerer) {
         let key = crate::open_item::approval_key(&id.to_string(), &approval.to_string());
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             let d = self.clone();
@@ -5309,7 +5419,6 @@ impl Desk {
                 }
             });
         }
-        Ok(view)
     }
 
     /// Who answered request `approval` here lately, as its open item
@@ -5809,26 +5918,25 @@ impl Desk {
         self.interrupt_when(id, by, None)
     }
 
-    /// [`Self::interrupt`], only while `id` is in the turn `mark` (when
-    /// given), checked as the keys are sent: never a turn begun since.
-    pub(super) fn interrupt_when(
+    /// Presses what interrupts session `id`, only while it is where `only`
+    /// says (when given), checked as the keys are sent: never a turn begun
+    /// since. Whether there was anything to interrupt.
+    fn press_interrupt(
         &self,
         id: Uuid,
-        by: Option<By>,
-        mark: Option<crate::line::TurnMark>,
-    ) -> Result<SessionView, DeskError> {
-        self.boss_holds(id, by.as_ref())?;
+        by: Option<&By>,
+        only: Option<Only>,
+    ) -> Result<bool, DeskError> {
+        self.boss_holds(id, by)?;
         // Esc on a dialog is the person's, or the boss's whose Act fully
         // answers the session while the person isn't in control of it: no
         // other boss, and no agent, Desk or breaker, clears one.
-        let by_boss = by
-            .as_ref()
-            .is_some_and(|b| b.party.kind == crew::PartyKind::Manager);
-        let boss_clears = match by.as_ref().map(|b| b.party.kind) {
+        let by_boss = by.is_some_and(|b| b.party.kind == crew::PartyKind::Manager);
+        let boss_clears = match by.map(|b| b.party.kind) {
             None | Some(crew::PartyKind::You) => true,
-            Some(crew::PartyKind::Manager) => by
-                .as_ref()
-                .is_some_and(|b| self.holds_requests_for(id, &b.party.id)),
+            Some(crew::PartyKind::Manager) => {
+                by.is_some_and(|b| self.holds_requests_for(id, &b.party.id))
+            }
             Some(_) => false,
         };
         let pty = {
@@ -5837,8 +5945,14 @@ impl Desk {
                 .live
                 .get(&id)
                 .ok_or_else(|| DeskError::Conflict("session is not running".into()))?;
-            if mark.is_some_and(|m| Self::mark_in(&st, id) != Some(m)) {
-                return Err(DeskError::Conflict("that turn is over".into()));
+            match only {
+                Some(Only::Turn(mark)) if Self::mark_in(&st, id) != Some(mark) => {
+                    return Err(DeskError::Conflict("that turn is over".into()));
+                }
+                Some(Only::Ask(ask)) if live.pending.as_ref().map(|p| p.id) != Some(ask) => {
+                    return Err(questions::Unanswered::Already.into());
+                }
+                _ => {}
             }
             dialogs::keys_refused(live)?;
             let record = st.records.get(&id);
@@ -5858,13 +5972,28 @@ impl Desk {
                     "its terminal's dialog is the person's to clear, or its own boss's".into(),
                 ));
             }
-            keys.filter(|_| working || in_dialog)
+            let there = in_dialog || (working && !matches!(only, Some(Only::Ask(_))));
+            keys.filter(|_| there)
                 .map(|keys| (Arc::clone(&live.pty), keys))
         };
         let Some((pty, keys)) = pty else {
-            return self.view(id);
+            return Ok(false);
         };
         pty.write(keys)?;
+        Ok(true)
+    }
+
+    /// [`Self::interrupt`], only while `id` is where `only` says (when
+    /// given).
+    pub(super) fn interrupt_when(
+        &self,
+        id: Uuid,
+        by: Option<By>,
+        only: Option<Only>,
+    ) -> Result<SessionView, DeskError> {
+        if !self.press_interrupt(id, by.as_ref(), only)? {
+            return self.view(id);
+        }
         // Its turn ends, interrupted: a restart's note it carried was read.
         // Gone before the change below says so.
         {
@@ -5886,6 +6015,8 @@ impl Desk {
         // Claude Code runs no hook for an interrupted turn, nor for a
         // dialog Esc turned down: that wait is over, and what queues
         // behind it shows next (its own notice, for one its terminal asks).
+        // A question's waits until its dialog is seen closed, or the session
+        // says it is at its prompt.
         self.change(id, |r, l| {
             let Some(l) = l else { return };
             if r.state == SessionState::Working {
@@ -5902,6 +6033,7 @@ impl Desk {
                 };
             }
         });
+        self.dialog_closing(id);
         // The turn is over: what waited for its next tool call goes in at
         // the idle.
         self.steers_released(id);
@@ -6016,18 +6148,62 @@ impl Desk {
         Ok(view)
     }
 
-    /// Leaves what a session asked unanswered: it is done.
-    pub fn dismiss_asked(&self, id: Uuid, by: Option<By>) -> Result<SessionView, DeskError> {
-        if self.record(id)?.state != SessionState::Asking {
-            return Err(DeskError::Conflict("it isn't asking anything".into()));
+    /// Leaves what a session asked unanswered: one still asking is done, and
+    /// one that worked on or stopped since stays as it is. `meant`, the turn
+    /// that ended on the question, holds it to that one: a session that asks
+    /// something else by then is left asking. One Desk knows of no more (its
+    /// log couldn't be read or written) is settled there all the same, and
+    /// nothing else with it: what is listed can always be dismissed, and what
+    /// the session may have asked since stays. Without it, only what the session
+    /// asks now is dismissed, and nothing by the person while its boss has
+    /// that: they may have meant something else of the session's.
+    pub fn dismiss_asked(
+        &self,
+        id: Uuid,
+        meant: Option<Uuid>,
+        by: Option<By>,
+    ) -> Result<SessionView, DeskError> {
+        let mut st = self.0.state.lock();
+        let r = st.records.get(&id).ok_or(DeskError::NotFound)?;
+        let asking = r.state == SessionState::Asking;
+        let known = st.asked_turns.contains_key(&id);
+        if meant.is_none() {
+            if !asking {
+                return Err(DeskError::Conflict("it isn't asking anything".into()));
+            }
+            let person = by
+                .as_ref()
+                .is_some_and(|b| b.party.kind == crew::PartyKind::You);
+            if person && Self::view_of(&st, r).boss_has.is_some() {
+                return Err(DeskError::Conflict("its boss has what it asks".into()));
+            }
         }
-        self.change(id, |r, _| {
-            r.state = SessionState::Done;
-            r.asked = None;
-        });
+        if known && meant.is_some_and(|turn| !st.asks_at(id, turn)) {
+            return Err(DeskError::AskedAnew);
+        }
+        let unknown = meant.is_some() && !known;
+        if !(asking && unknown) {
+            self.change_in(&mut st, None, id, |r, _| {
+                if asking {
+                    r.state = SessionState::Done;
+                }
+                r.asked = None;
+            });
+        }
+        if !asking || unknown {
+            let over = [TurnOp::Settle {
+                subject: SubjectKey::session(id),
+                owner: None,
+                turn: meant,
+                at: Utc::now(),
+            }];
+            st.asked_after(id, &over);
+            self.log_turns(over.into());
+        }
+        drop(st);
         self.tell_kept_cut_off(id);
         let view = self.view(id)?;
-        if let Some(by) = by {
+        if let Some(by) = by.filter(|_| !unknown) {
             self.note(by.event(
                 Kind::Dismissed,
                 Some(Party::session(&view)),
@@ -6833,6 +7009,7 @@ impl Desk {
                 held: None,
                 open_question: None,
                 codex_question: None,
+                dialog: None,
                 codex_wait: Default::default(),
                 plan_approved: None,
                 flights: HashMap::new(),
@@ -7975,6 +8152,7 @@ impl Desk {
                             cwd: Some(r.cwd.clone()),
                             read_only: true,
                         }),
+                        permission: false,
                         call: call.clone(),
                         agent: inside.clone(),
                         cli_session: r.cli_session_id.clone(),
@@ -7998,6 +8176,9 @@ impl Desk {
                     if hold.is_some() {
                         held = Some(pending.id);
                     }
+                    let asks = asks.as_ref().filter(|_| !plan);
+                    let asks = asks.and_then(|asks| asks.get("questions"));
+                    l.dialog = questions::Dialog::of(pending.id, asks, r.engine);
                     l.pending = Some(pending);
                     l.answer = held.is_some().then_some(tx);
                 });
@@ -8059,7 +8240,9 @@ impl Desk {
                                 call.is_none() || h.call.is_none() || h.call == call
                             });
                         if ends_question || esc {
-                            l.open_question = None;
+                            let ended = l.open_question.take().map(|(q, _)| q.id);
+                            // Over in its terminal: no answer goes in to it.
+                            l.dialog.take_if(|d| Some(d.approval) == ended);
                         }
                         if esc {
                             // What shows behind is shown below.
@@ -8125,6 +8308,7 @@ impl Desk {
                         why: None,
                         options: None,
                         request,
+                        permission: true,
                         call: None,
                         agent: inside.clone(),
                         cli_session: r.cli_session_id.clone(),
@@ -8494,6 +8678,9 @@ impl Desk {
         let heard = said
             .as_deref()
             .and_then(|reply| self.reply_heard(id, Some(reply), None));
+        if let Some(asked) = &asked {
+            self.asks_anew(id, heard.as_deref(), asked);
+        }
         self.change(id, |r, mut l| {
             // The person spoke while it was read: that answers it.
             let asked = asked.filter(|_| l.as_ref().is_some_and(|l| l.prompts == prompts));
@@ -9088,6 +9275,7 @@ impl Desk {
             why: None,
             options: None,
             request,
+            permission: false,
             call: call.clone(),
             agent: inside.clone(),
             cli_session,
@@ -9556,6 +9744,9 @@ impl Desk {
                 }
                 _ => None,
             };
+            if let Some(asked) = &asked {
+                self.asks_anew(id, heard.as_deref(), asked);
+            }
             self.change(id, |r, mut l| {
                 r.cli_session_id.get_or_insert_with(|| thread.clone());
                 match event {
@@ -9657,11 +9848,11 @@ impl Desk {
                     CodexEvent::Question {
                         request,
                         question,
+                        permission,
                         asks,
                     } => {
                         if let Some(l) = l {
-                            let asks = asks.filter(|_| for_boss);
-                            codex_question(r, l, request, question, asks);
+                            codex_question(r, l, request, question, permission, asks, for_boss);
                         }
                     }
                     CodexEvent::Resolved(request) => {
@@ -10929,6 +11120,73 @@ mod tests {
                 .unwrap();
             tokio::time::sleep(Duration::from_millis(100)).await;
             assert!(h.list().await.unwrap().is_empty());
+            holder_cancel.cancel();
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_dismissal_means_one_question_across_a_hub_restart() {
+        with_test_pool(build_pool, |pool| async move {
+            let (_hdir, socket, holder_cancel) = crate::holder::tests::holder().await;
+            let dir = tempfile::tempdir().unwrap();
+            let mut opts = options(dir.path());
+            opts.holder = Some(HolderOptions {
+                socket: socket.clone(),
+                token: crate::holder::tests::TOKEN.into(),
+            });
+            DeskStore::migrate(&pool).await.unwrap();
+            let logged = Arc::new(Logged::default());
+            let floor = || Floor {
+                turns: Some(logged.clone()),
+                ..Default::default()
+            };
+            let start = |cancel| {
+                Desk::start(
+                    DeskStore::from_pool(pool.clone()),
+                    opts.clone(),
+                    floor(),
+                    cancel,
+                )
+            };
+            let first_cancel = CancellationToken::new();
+            let first = start(first_cancel.clone()).await.unwrap();
+            let s = new_session(&first, dir.path()).await;
+            turn_ending(
+                &first,
+                s.id,
+                "ship it",
+                "It is ready. Should I deploy it to staging?",
+            )
+            .await;
+            turn_ending(
+                &first,
+                s.id,
+                "yes",
+                "It is on staging. Should I erase the old records?",
+            )
+            .await;
+            let [older, newer] = asked_turns(&logged, 2).await[..] else {
+                panic!("two questions")
+            };
+            let port = first.0.hook_port;
+            first.persisted().await;
+            first_cancel.cancel();
+            eventually("the first hub gone", async || {
+                let released = first.0.holder.lock().is_none();
+                (released && std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()).then_some(())
+            })
+            .await;
+
+            let second = start(CancellationToken::new()).await.unwrap();
+            assert_eq!(second.view(s.id).unwrap().state, SessionState::Asking);
+            assert!(matches!(
+                second.dismiss_asked(s.id, Some(older), None),
+                Err(DeskError::AskedAnew)
+            ));
+            second.dismiss_asked(s.id, Some(newer), None).unwrap();
+            assert_eq!(second.view(s.id).unwrap().state, SessionState::Done);
+            second.stop(s.id, None).unwrap();
             holder_cancel.cancel();
         })
         .await;
@@ -13786,7 +14044,7 @@ mod tests {
             let denied = v.asked.unwrap().denied.unwrap();
             assert!(!denied.allowable, "only the person can get past a safety check");
             assert!(d.allow_asked(s.id, None).is_err());
-            d.dismiss_asked(s.id, Some(By::you())).unwrap();
+            d.dismiss_asked(s.id, None, Some(By::you())).unwrap();
             let v = d.view(s.id).unwrap();
             assert_eq!((v.state, v.asked), (SessionState::Done, None));
         })
@@ -13814,6 +14072,45 @@ mod tests {
             let v = d.view(s.id).unwrap();
             assert_eq!((v.state, v.asked), (SessionState::Done, None));
             assert!(logs(&logged, |ops| last_question(ops) == Some((Outcome::Finished, None))).await);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_dismissal_leaves_be_what_a_session_asks_by_then_instead() {
+        with_test_pool(build_pool, |pool| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let (d, logged) = logged_desk(pool, dir.path(), fake_cli(dir.path())).await;
+            let s = new_session(&d, dir.path()).await;
+            turn_ending(
+                &d,
+                s.id,
+                "ship it",
+                "It is ready. Should I deploy it to staging?",
+            )
+            .await;
+            turn_ending(
+                &d,
+                s.id,
+                "yes",
+                "It is on staging. Should I erase the old records?",
+            )
+            .await;
+            let [first, second] = asked_turns(&logged, 2).await[..] else {
+                panic!("two questions")
+            };
+
+            let was = d.view(s.id).unwrap();
+            assert!(matches!(
+                d.dismiss_asked(s.id, Some(first), None),
+                Err(DeskError::AskedAnew)
+            ));
+            let v = d.view(s.id).unwrap();
+            assert_eq!((v.state, &v.asked), (SessionState::Asking, &was.asked));
+
+            d.dismiss_asked(s.id, Some(second), None).unwrap();
+            let v = d.view(s.id).unwrap();
+            assert_eq!((v.state, v.asked), (SessionState::Done, None));
         })
         .await;
     }
@@ -13966,7 +14263,7 @@ mod tests {
             );
             assert_ne!(item.detail.as_deref(), Some("Waiting on 1 background task"));
 
-            d.dismiss_asked(s.id, None).unwrap();
+            d.dismiss_asked(s.id, None, None).unwrap();
             assert_eq!(
                 d.view(s.id).unwrap().waiting_on(),
                 1,
@@ -13974,6 +14271,263 @@ mod tests {
             );
         })
         .await;
+    }
+
+    /// The questions `logged` lists as waiting on the person.
+    async fn listed(d: &Desk, logged: &Logged) -> Vec<Uuid> {
+        d.persisted().await;
+        let sessions = Scope {
+            owner: String::new(),
+            personal: true,
+        };
+        let turns = logged.relevant(&sessions, Utc::now()).await.unwrap();
+        crate::floor::open_needs(&turns)
+            .iter()
+            .filter_map(|n| crate::floor::asked_turn(&n.id))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_question_its_session_worked_on_past_is_dismissed_as_long_as_it_is_listed() {
+        with_test_pool(build_pool, |pool| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let (d, logged) = logged_desk(pool, dir.path(), fake_cli(dir.path())).await;
+            let s = new_session(&d, dir.path()).await;
+            post(&d, s.id, json!({"hook_event_name": "UserPromptSubmit", "prompt": "ship it"})).await;
+            post(&d, s.id, json!({"hook_event_name": "Stop", "last_assistant_message": "It is ready. Should I deploy it to staging?",
+                "background_tasks": [{"id": "a1", "type": "subagent", "status": "running"}]})).await;
+            assert_eq!(d.view(s.id).unwrap().state, SessionState::Asking);
+            let [asked] = asked_turns(&logged, 1).await[..] else {
+                panic!("one question")
+            };
+            post(&d, s.id, json!({"hook_event_name": "SubagentStop", "agent_id": "a1"})).await;
+            assert_eq!(d.view(s.id).unwrap().state, SessionState::Working);
+            assert_eq!(listed(&d, &logged).await, [asked], "its own work answers nothing");
+            post(&d, s.id, json!({"hook_event_name": "Stop", "last_assistant_message": "All 214 tests pass.", "background_tasks": []})).await;
+            assert_eq!(d.view(s.id).unwrap().state, SessionState::Done);
+
+            assert!(matches!(
+                d.dismiss_asked(s.id, Some(Uuid::new_v4()), None),
+                Err(DeskError::AskedAnew)
+            ));
+            assert!(matches!(
+                d.dismiss_asked(s.id, None, Some(By::you())),
+                Err(DeskError::Conflict(_))
+            ));
+            assert_eq!(listed(&d, &logged).await, [asked]);
+            d.dismiss_asked(s.id, Some(asked), None).unwrap();
+            assert_eq!(d.view(s.id).unwrap().state, SessionState::Done);
+            assert!(listed(&d, &logged).await.is_empty());
+            assert!(matches!(
+                d.dismiss_asked(s.id, None, None),
+                Err(DeskError::Conflict(_))
+            ));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_question_its_boss_has_is_never_dismissed_unnamed_by_the_person() {
+        with_test_pool(build_pool, |pool| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let d = desk(pool, dir.path()).await;
+            let s = new_session(&d, dir.path()).await;
+            turn_ending(
+                &d,
+                s.id,
+                "ship it",
+                "It is ready. Should I deploy it to staging?",
+            )
+            .await;
+            let boss = crew::Party::manager("sarah", "Sarah");
+            d.take_on(
+                s.id,
+                &boss,
+                crate::charge::How::Handed,
+                &Default::default(),
+                &By::you(),
+            )
+            .await
+            .unwrap();
+            assert!(d.boss_has_it(s.id));
+
+            assert!(matches!(
+                d.dismiss_asked(s.id, None, Some(By::you())),
+                Err(DeskError::Conflict(_))
+            ));
+            assert_eq!(d.view(s.id).unwrap().state, SessionState::Asking);
+            let its_boss = By::manager("sarah", "Sarah", "It no longer applies");
+            d.dismiss_asked(s.id, None, Some(its_boss)).unwrap();
+            assert_eq!(d.view(s.id).unwrap().state, SessionState::Done);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_question_whose_session_a_restart_lost_is_dismissed_as_long_as_it_is_listed() {
+        with_test_pool(build_pool, |pool| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let (first, logged) = logged_desk(pool.clone(), dir.path(), fake_cli(dir.path())).await;
+            let s = new_session(&first, dir.path()).await;
+            turn_ending(
+                &first,
+                s.id,
+                "ship it",
+                "It is ready. Should I deploy it to staging?",
+            )
+            .await;
+            let asked = listed(&first, &logged).await;
+            assert_eq!(asked.len(), 1);
+
+            let floor = Floor {
+                turns: Some(logged.clone()),
+                ..Default::default()
+            };
+            let second = Desk::start(
+                DeskStore::from_pool(pool),
+                options(dir.path()),
+                floor,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(second.view(s.id).unwrap().state, SessionState::Stopped);
+            assert_eq!(listed(&second, &logged).await, asked);
+            // As after a log that couldn't be read at start.
+            second.0.state.lock().asked_turns.clear();
+            second.dismiss_asked(s.id, Some(asked[0]), None).unwrap();
+            let v = second.view(s.id).unwrap();
+            assert_eq!((v.state, v.asked), (SessionState::Stopped, None));
+            assert!(listed(&second, &logged).await.is_empty());
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn dismissing_a_question_desk_knows_no_more_of_leaves_a_newer_one_and_notes_nothing() {
+        with_test_pool(build_pool, |pool| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let (d, logged) = logged_desk(pool, dir.path(), fake_cli(dir.path())).await;
+            let s = new_session(&d, dir.path()).await;
+            turn_ending(&d, s.id, "ship it", "Should I deploy it to staging?").await;
+            turn_ending(&d, s.id, "yes", "Should I erase the old records?").await;
+            let [older, newer] = asked_turns(&logged, 2).await[..] else {
+                panic!("two questions")
+            };
+            let dismissals = async || {
+                d.persisted().await;
+                let page = d.activity(crew::Filter::All, None, 100).await.unwrap();
+                let is_one = |e: &&Event| e.kind == Kind::Dismissed;
+                page.events.iter().filter(is_one).count()
+            };
+            // As after a log that couldn't be read at start.
+            d.0.state.lock().asked_turns.clear();
+            d.dismiss_asked(s.id, Some(older), Some(By::you())).unwrap();
+            assert_eq!(d.view(s.id).unwrap().state, SessionState::Asking);
+            assert_eq!(listed(&d, &logged).await, [newer]);
+            assert_eq!(dismissals().await, 0);
+
+            d.dismiss_asked(s.id, None, Some(By::you())).unwrap();
+            assert!(listed(&d, &logged).await.is_empty());
+            assert_eq!(dismissals().await, 1);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn each_refused_call_a_session_stops_on_without_a_word_is_its_own_question() {
+        with_test_pool(build_pool, |pool| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let (d, logged) = logged_desk(pool, dir.path(), fake_cli(dir.path())).await;
+            let s = new_session(&d, dir.path()).await;
+            post(
+                &d,
+                s.id,
+                json!({"hook_event_name": "UserPromptSubmit", "prompt": "tidy up"}),
+            )
+            .await;
+            let stopped_on = async |command: &str| {
+                let denied = json!({"hook_event_name": "PermissionDenied", "tool_name": "Bash",
+                    "tool_input": {"command": command}, "reason": "[Destructive]"});
+                post(&d, s.id, denied).await;
+                post(&d, s.id, json!({"hook_event_name": "Stop"})).await;
+                assert_eq!(d.view(s.id).unwrap().state, SessionState::Asking);
+                listed(&d, &logged).await
+            };
+            let first = stopped_on("rm -rf build").await;
+            assert_eq!(first.len(), 1);
+            assert_eq!(stopped_on("rm -rf build").await, first, "said twice");
+            let second = stopped_on("rm -rf dist").await;
+            assert_eq!(second.len(), 1);
+            assert_ne!(second, first);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn what_a_session_asks_next_is_its_own_question_with_no_work_seen_between() {
+        with_test_pool(build_pool, |pool| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let (d, logged) = logged_desk(pool, dir.path(), fake_cli(dir.path())).await;
+            let s = new_session(&d, dir.path()).await;
+            let deploy = "It is ready. Should I deploy it to staging?";
+            turn_ending(&d, s.id, "ship it", deploy).await;
+            let [first] = listed(&d, &logged).await[..] else {
+                panic!("one question")
+            };
+            let erase = "It is on staging. Should I erase the old records?";
+            post(&d, s.id, json!({"hook_event_name": "Stop", "last_assistant_message": erase})).await;
+            let [second] = listed(&d, &logged).await[..] else {
+                panic!("one question")
+            };
+            assert_ne!(first, second);
+            post(&d, s.id, json!({"hook_event_name": "Stop", "last_assistant_message": erase})).await;
+            assert_eq!(listed(&d, &logged).await, [second], "one end, said twice");
+
+            // Codex, followed over its server: idle on a reply it left.
+            let rollout = dir.path().join("rollout.jsonl");
+            let thread = d.record(s.id).unwrap().cli_session_id;
+            let thread = thread.expect("a thread of its own");
+            let idle_on = async |said: &str| {
+                let end = json!({"type": "event_msg", "payload": {"type": "task_complete", "last_agent_message": said}});
+                std::fs::write(&rollout, format!("{end}\n")).unwrap();
+                d.change(s.id, |r, _| r.transcript = Some(rollout.display().to_string()));
+                let (tx, rx) = mpsc::channel(1);
+                let idle = Seen {
+                    thread: thread.clone(),
+                    event: CodexEvent::Idle,
+                };
+                tx.send(idle).await.unwrap();
+                drop(tx);
+                d.clone().codex_loop(s.id, rx).await;
+                listed(&d, &logged).await
+            };
+            assert_eq!(idle_on(erase).await, [second], "the same turn, said again");
+            let [third] = idle_on("Erased them. Should I tag the release?").await[..] else {
+                panic!("one question")
+            };
+            assert_ne!(second, third);
+        })
+        .await;
+    }
+
+    /// The turns `logged` says ended on a question, once there are `count`.
+    async fn asked_turns(logged: &Logged, count: usize) -> Vec<Uuid> {
+        let asked = |ops: &[TurnOp]| -> Vec<Uuid> {
+            ops.iter()
+                .filter_map(|op| match op {
+                    TurnOp::End {
+                        turn,
+                        outcome: Outcome::Asked,
+                        ..
+                    } => Some(*turn),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert!(logs(logged, |ops| asked(ops).len() == count).await);
+        let ops = logged.0.lock();
+        asked(&ops)
     }
 
     /// Ends a turn on `reply`, after a prompt.

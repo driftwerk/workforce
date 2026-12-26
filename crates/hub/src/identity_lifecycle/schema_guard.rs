@@ -619,6 +619,7 @@ const CLAIMS: &[(&str, &str, &str, Claim)] = &[
         NotPersonal("the Desk session whose memory the person had forgotten"),
     ),
     ("hub", "summaries", "owner", By(C::Signals)),
+    ("hub", "needs_aside", "owner", By(C::Signals)),
     ("hub", "allows", "person", By(C::PermissionRules)),
     ("hub", "reading", "person", By(C::PermissionRules)),
     ("hub", "quotes", "person", By(C::PermissionRules)),

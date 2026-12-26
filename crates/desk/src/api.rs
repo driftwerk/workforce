@@ -28,6 +28,7 @@ use crate::providers::{self, AccountError, Accounts, Catalog, ConnectBody, Entry
 use crate::pty::Frame;
 use crate::realtime::{Engine, Realtime, RealtimeError};
 use crate::rooms::{Bound, NewMessage, NewRoom, Page, RoomPatch, SearchFilters};
+use crate::service::questions::Given;
 use crate::service::{
     Clearing, Desk, DeskError, Import, Layout, NewTerminal, Removal, TerminalPatch,
 };
@@ -156,6 +157,10 @@ impl IntoResponse for DeskError {
                     "code": crate::worktree::TAKEN,
                     "holder": holder,
                 });
+                return (StatusCode::CONFLICT, Json(body)).into_response();
+            }
+            DeskError::Unanswered(why) => {
+                let body = json!({ "error": why.to_string(), "code": why.code() });
                 return (StatusCode::CONFLICT, Json(body)).into_response();
             }
             DeskError::Invalid(_) => StatusCode::BAD_REQUEST,
@@ -1134,6 +1139,49 @@ async fn interrupt(State(s): S, h: HeaderMap, Query(q): Q, Path(id): Path<Uuid>)
         .into_response()
 }
 
+async fn questions(
+    State(s): S,
+    h: HeaderMap,
+    Query(q): Q,
+    Path((id, approval)): Path<(Uuid, Uuid)>,
+) -> Response {
+    guarded!(s, h, q);
+    s.desk
+        .questions_asked(id, approval)
+        .map(|asked| Json(json!({ "questions": &asked[..] })))
+        .into_response()
+}
+
+#[derive(Deserialize)]
+struct QuestionsBody {
+    /// One for each question, in their order.
+    answers: Vec<Given>,
+}
+
+async fn answer_questions(
+    State(s): S,
+    h: HeaderMap,
+    Query(q): Q,
+    Path((id, approval)): Path<(Uuid, Uuid)>,
+    Json(QuestionsBody { answers }): Json<QuestionsBody>,
+) -> Response {
+    guarded!(s, h, q);
+    if let Some(phone) = s.auth.phone() {
+        let said = match s.desk.questions_as_said(id, approval, &answers) {
+            Ok(said) => said,
+            Err(e) => return e.into_response(),
+        };
+        if let Err(refused) = phone.may_send(&said).await {
+            return refused.into_response();
+        }
+    }
+    s.desk
+        .questions_answer(id, approval, &answers)
+        .await
+        .map(|()| StatusCode::NO_CONTENT)
+        .into_response()
+}
+
 async fn allow_asked(State(s): S, h: HeaderMap, Query(q): Q, Path(id): Path<Uuid>) -> Response {
     guarded!(s, h, q);
     if s.auth.phone().is_some() {
@@ -1145,10 +1193,30 @@ async fn allow_asked(State(s): S, h: HeaderMap, Query(q): Q, Path(id): Path<Uuid
         .into_response()
 }
 
-async fn dismiss_asked(State(s): S, h: HeaderMap, Query(q): Q, Path(id): Path<Uuid>) -> Response {
+/// The question a dismissal means, by the need the floor lists it as: without
+/// one (an older Desk), whatever the session asks.
+#[derive(Deserialize)]
+struct Dismissal {
+    need: String,
+}
+
+async fn dismiss_asked(
+    State(s): S,
+    h: HeaderMap,
+    Query(q): Q,
+    Path(id): Path<Uuid>,
+    body: Option<Json<Dismissal>>,
+) -> Response {
     guarded!(s, h, q);
+    let meant = match body.map(|Json(b)| crate::floor::asked_turn(&b.need)) {
+        Some(None) => {
+            return DeskError::Invalid("that isn't a question a session asked".into())
+                .into_response()
+        }
+        meant => meant.flatten(),
+    };
     s.desk
-        .dismiss_asked(id, Some(By::you()))
+        .dismiss_asked(id, meant, Some(By::you()))
         .map(Json)
         .into_response()
 }
@@ -2625,6 +2693,10 @@ pub fn sessions_router(desk: Desk, auth: Arc<dyn Authorize>) -> Router {
         .route("/api/desk/sessions/{id}/closing", get(closing))
         .route("/api/desk/sessions/{id}/stop", post(stop))
         .route("/api/desk/sessions/{id}/interrupt", post(interrupt))
+        .route(
+            "/api/desk/sessions/{id}/questions/{approval}",
+            get(questions).post(answer_questions),
+        )
         .route("/api/desk/sessions/{id}/asked/allow", post(allow_asked))
         .route("/api/desk/sessions/{id}/asked/dismiss", post(dismiss_asked))
         .route("/api/desk/sessions/{id}/resume", post(resume))

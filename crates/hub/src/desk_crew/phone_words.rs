@@ -36,7 +36,7 @@ use crate::serve::AgentService;
 use crate::turn_loop::carry_on::continues;
 
 /// Why such a turn's call isn't made, for the boss to pass on.
-const MAY_NOT_RUN: &str = "Not done: this turn answers words from the person's phone, and that phone isn't allowed to start or run work, so you don't for it: not what it asked, whichever turn you are in. Work they asked for at their computer goes on as before. Tell them so plainly: they can ask for it in Desk on their computer, or let the phone run work in Desk's Settings, Phones. You can still read, answer them, pass plain words to a session, interrupt one, and turn a request down.";
+const MAY_NOT_RUN: &str = "Not done: this turn answers words from the person's phone, and that phone isn't allowed to start or run work, so you don't for it: not what it asked, whichever turn you are in. Work they asked for at their computer goes on as before. Tell them so plainly: they can ask for it in Desk on their computer, or let the phone run work in Desk's Settings, Phones. You can still read, answer them, interrupt a session, and turn a request down.";
 /// Why such a turn's approval isn't given.
 const MAY_NOT_ALLOW: &str = "Not allowed: this turn answers words from the person's phone, and that phone may allow only what Desk knows is safe, once. Leave the request waiting and tell them plainly: they can allow it in Desk on their computer.";
 
@@ -109,11 +109,9 @@ fn crew_doing(tool: &str, input: &Value) -> Doing {
                 _ => Doing::Runs,
             }
         }
-        "crew_deny" | "crew_interrupt" | "crew_escalate" | "crew_ask_person"
-        | "crew_close_item" => Doing::Harmless,
-        // Words the phone could send a session itself; never work for an
-        // agent.
-        "crew_nudge" | "crew_ask_session" => harmless(given("session_id") && !given("agent_id")),
+        "crew_deny" | "crew_interrupt" | "crew_escalate" | "crew_ask_person" => Doing::Harmless,
+        // Its answer goes on to the session that asked.
+        "crew_close_item" => harmless(!given("answer")),
         _ => harmless(only_looks(tool, input)),
     }
 }
@@ -403,7 +401,7 @@ mod tests {
                 Runtime::Conversation,
                 "crew.send",
                 json!({ "session_id": s, "message": "m" }),
-                Doing::Harmless,
+                Doing::Runs,
             ),
             (
                 Runtime::Conversation,
@@ -535,6 +533,24 @@ mod tests {
                 Runtime::Classic,
                 "crew_ask_session",
                 json!({ "session_id": s }),
+                Doing::Runs,
+            ),
+            (
+                Runtime::Classic,
+                "crew.nudge",
+                json!({ "session_id": s, "message": "m" }),
+                Doing::Runs,
+            ),
+            (
+                Runtime::Classic,
+                "crew.close_item",
+                json!({ "item_id": s, "answer": "Yes" }),
+                Doing::Runs,
+            ),
+            (
+                Runtime::Classic,
+                "crew.close_item",
+                json!({ "item_id": s, "why": "It no longer applies." }),
                 Doing::Harmless,
             ),
             (

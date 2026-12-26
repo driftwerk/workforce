@@ -1087,7 +1087,9 @@ impl Desk {
             from: SubjectKey::session(from.id),
             to: SubjectKey::session(to.id),
         }]);
-        // Its line: what waits for it goes to where its work is.
+        // Its line: what waits for it goes to where its work is, but for
+        // the answer to a question nobody there asks.
+        self.withdraw_answers(from.id).await;
         match self
             .0
             .store

@@ -728,6 +728,7 @@ pub(super) fn charge_plain(e: workforce_desk::DeskError) -> String {
         | workforce_desk::DeskError::WorktreeTaken { why, .. } => why,
         e @ (workforce_desk::DeskError::AskedAnew
         | workforce_desk::DeskError::CrossesBoss
+        | workforce_desk::DeskError::Unanswered(_)
         | workforce_desk::DeskError::TooLong { .. }) => e.to_string(),
         workforce_desk::DeskError::NotFound => "That session isn’t there any more.".into(),
         workforce_desk::DeskError::Internal(e) => {
@@ -810,6 +811,7 @@ pub(super) fn board_plain(e: workforce_desk::DeskError) -> String {
         | workforce_desk::DeskError::WorktreeTaken { why, .. } => why,
         e @ (workforce_desk::DeskError::AskedAnew
         | workforce_desk::DeskError::CrossesBoss
+        | workforce_desk::DeskError::Unanswered(_)
         | workforce_desk::DeskError::TooLong { .. }) => e.to_string(),
         workforce_desk::DeskError::NotFound => "That ticket isn’t there any more.".into(),
         workforce_desk::DeskError::Internal(e) => {

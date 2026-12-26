@@ -404,6 +404,14 @@ pub struct LineMessage {
     /// Whose words it holds, when they aren't its sender's.
     #[serde(skip)]
     pub words: Option<Giver>,
+    /// It is one of the answers its question offers.
+    #[serde(skip)]
+    pub offered: bool,
+    /// The turn that ended on the question it answers, as the person was
+    /// shown it, or the request whose dialog must close first, until it has:
+    /// it goes in only while that is what its session asks.
+    #[serde(skip)]
+    pub asked_turn: Option<Uuid>,
 }
 
 impl LineMessage {
@@ -440,6 +448,8 @@ impl LineMessage {
             late: false,
             outside: None,
             words: None,
+            offered: false,
+            asked_turn: None,
         }
     }
 
@@ -506,6 +516,16 @@ impl LineMessage {
             (LineKind::Answer, Some(_)) => crate::engine::attaches(&self.text),
             _ => crate::engine::acts_on(self.to.engine.unwrap_or(Engine::Custom), &self.text),
         }
+    }
+
+    /// Whether only a phone that may run things sends it: words to a session
+    /// have it work. Any phone gives an answer its question offers, and has
+    /// Desk say what it did or undid, unless the session would do more with that
+    /// than read it ([`Self::acts`]).
+    pub fn runs(&self) -> bool {
+        let of_desk = self.from.kind == PartyKind::Desk || self.words == Some(Giver::Desk);
+        let read_only = self.offered || of_desk;
+        self.to.kind == PartyKind::Session && (!read_only || self.acts())
     }
 
     /// Whether it still waits to go out.
@@ -1042,6 +1062,15 @@ pub enum Refusal {
     WentAhead,
     #[error("The person set that question aside.")]
     SetAside,
+    /// The person's own, sent again after they took it back.
+    #[error("You took this message back, so it wasn't sent.")]
+    TookBack,
+    /// The person's own, sent again after Desk gave up on it.
+    #[error("This message never reached its session. Send it again as a new one.")]
+    NeverWentIn,
+    /// The id the person's app gave it is of something else it sent.
+    #[error("That id is another message's.")]
+    IdTaken,
     #[error("That question isn't waiting on you.")]
     NotWaitingOnYou,
     #[error("{0} can't take a message in the middle of its turn; send it to wait for the turn's end instead.")]
@@ -1058,6 +1087,35 @@ pub enum Refusal {
     NoSuchSession(String),
     #[error("More than one session is called {0:?}; use its id from peers.")]
     Ambiguous(String),
+}
+
+impl Refusal {
+    /// What an app tells it apart by.
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::Hops => "line_hops",
+            Self::Budget => "line_budget",
+            Self::Ceiling => "line_ceiling",
+            Self::Peers => "line_peers",
+            Self::Unreachable(..) => "line_unreachable",
+            Self::Gone(_) => "line_gone",
+            Self::NoSuchAsk(_) => "line_no_such_ask",
+            Self::Answered => "line_answered",
+            Self::Passed => "line_passed",
+            Self::WentAhead => "line_went_ahead",
+            Self::SetAside => "line_set_aside",
+            Self::TookBack => "line_took_back",
+            Self::NeverWentIn => "line_never_went_in",
+            Self::IdTaken => "line_id_taken",
+            Self::NotWaitingOnYou => "line_not_waiting_on_you",
+            Self::NoSteer(_) => "line_no_steer",
+            Self::NotYours => "line_not_yours",
+            Self::Missing(_) => "line_missing",
+            Self::TakenBack(_) => "line_taken_back",
+            Self::NoSuchSession(_) => "line_no_such_session",
+            Self::Ambiguous(_) => "line_ambiguous",
+        }
+    }
 }
 
 /// What the line knows of its sender's current run of turns: the highest
@@ -2758,6 +2816,7 @@ mod tests {
             why: None,
             options: None,
             request: None,
+            permission: false,
             call: None,
             agent: None,
             cli_session: None,

@@ -1235,6 +1235,10 @@ pub trait Crew: Send + Sync {
     async fn open_needs(&self, _person: Option<&str>) -> Option<Vec<Need>> {
         None
     }
+    /// [`Self::open_needs`] less what they set aside: what is shown to them.
+    async fn listed_needs(&self, person: Option<&str>) -> Option<Vec<Need>> {
+        self.open_needs(person).await
+    }
     /// Whether a session's last reply asks the person to decide, answer,
     /// approve or do something, as a cheap model reads it: the model of the
     /// overseer whose scope the session's `group` is in, so no other scope's

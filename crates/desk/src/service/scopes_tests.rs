@@ -662,6 +662,7 @@ fn floor_of(whos: &[crate::floor::Who]) -> crate::floor::FloorView {
                 )
             })
             .collect(),
+        set_aside: vec![],
         went_ahead: vec![],
         working: whos
             .iter()
