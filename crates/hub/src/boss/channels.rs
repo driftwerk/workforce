@@ -69,6 +69,9 @@ const RETIRED_NOTE: &str = "its channel was retired";
 /// each child is retired by one call. The children retired now.
 pub(crate) async fn retire(bosses: &Bosses, main: Uuid) -> Result<Vec<Conversation>> {
     let store = bosses.store.as_ref();
+    if !store.retire_due(main).await? {
+        return Ok(Vec::new());
+    }
     let items = store.items(main, false).await?;
     let at = store.now().await?;
     let told = |child: &Conversation, left: &Notice| {
@@ -538,8 +541,12 @@ pub(crate) async fn left_for_main(
     Ok(move |left: &Notice| left_told(&child, &name, by_main, at, left))
 }
 
+/// What the person's words in main an earlier build moved to a channel were
+/// kept there by, before the row they were moved from.
+const MOVED: &str = "moved:";
+
 /// What [`left_for_main`] tells `child`'s main of `left`, `child` named
-/// `name`, at `at`.
+/// `name`, at `at`: the person's words, moved to it from main too, as theirs.
 fn left_told(
     child: &Conversation,
     name: &str,
@@ -553,6 +560,7 @@ fn left_told(
     };
     match left.notice.kind {
         NoticeKind::Person | NoticeKind::PersonElsewhere => Some(told(Event::Wrote)),
+        NoticeKind::Handed if left.notice.dedupe.starts_with(MOVED) => Some(told(Event::Wrote)),
         NoticeKind::Handed if super::helpers::from_main(&left.notice) => {
             (!by_main).then(|| told(Event::Unheard))
         }

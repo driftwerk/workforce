@@ -987,6 +987,9 @@ pub trait BossStore: Send + Sync {
     /// `parent`'s children, oldest first: those archived too when
     /// `archived`.
     async fn children(&self, parent: Uuid, archived: bool) -> Result<Vec<Conversation>>;
+    /// Whether [`retire`](Self::retire) has a child of `main`'s to retire,
+    /// read without a lock.
+    async fn retire_due(&self, main: Uuid) -> Result<bool>;
     /// Retires `main`'s channels and plain threads (DW-1231 §3.5) in one
     /// step, under its family's hand lock, so however many replicas retire
     /// it at once each is retired once: each child neither a helper nor the
@@ -995,11 +998,13 @@ pub trait BossStore: Send + Sync {
     /// [`Child::retired_item`] and let go of so a helper may take it up;
     /// what it acts on handed back to main with the sessions on it, and its
     /// charges main's; each notice of its not done that `told` words for
-    /// main recorded there, oldest first, and left done with `note`; and,
-    /// retired for the first time, not archived already, with a Slack
-    /// thread, owed [`CLOSING_LINE`]. Then the notice `back` words of the open work that
-    /// came back, when it words one, recorded in main. The children it
-    /// retired, as they are now: none when there were none to retire.
+    /// main recorded there, oldest first, from the phone it came from, and
+    /// left done with `note`; and, retired for the first time, not archived
+    /// already, with a Slack thread, owed [`CLOSING_LINE`]. Then the notice
+    /// `back` words of the open work that came back, but for what is under
+    /// other open work that came back, when it words one, recorded in main.
+    /// The children it retired, as they are now: none when there were none
+    /// to retire.
     async fn retire(
         &self,
         main: Uuid,
@@ -1019,9 +1024,6 @@ pub trait BossStore: Send + Sync {
     /// work, with a ticket, closed, or the child done before `done_before`;
     /// never one paused while its family's channels are off. How many.
     async fn archive_due(&self, done_before: DateTime<Utc>) -> Result<u64>;
-    /// Starts the done child `id`'s archive clock again, from now: its
-    /// family's channels are back on.
-    async fn done_again(&self, id: Uuid) -> Result<()>;
     /// Has `to`, the root of `item`'s family or an open child of it, act on
     /// `item`, everything under it and the sessions holding any of them, at
     /// once. Whether it did: not when there is no such item, or `to` is

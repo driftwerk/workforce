@@ -439,19 +439,22 @@ async fn closed(crew: &CrewHub, store: &dyn BossStore, c: &Conversation) -> eyre
         None => return Ok(()),
     };
     let thread = store.slack_thread(c.id).await?.filter(|t| t.ts.is_some());
+    let tried_since = store.now().await? - CLOSING_TRIED_FOR;
     if !store.claim_owed(c.id, CLOSING_LINE).await? {
         return Ok(());
     }
     let (Some(service), Some(t)) = (service, thread) else {
         return Ok(());
     };
-    let tried_since = chrono::Utc::now() - CLOSING_TRIED_FOR;
+    if send(&service, &t, CLOSING, Vec::new()).await.is_ok() {
+        return Ok(());
+    }
     let retrying = c
         .child
         .as_ref()
         .and_then(|k| k.retired_at)
         .is_some_and(|at| at > tried_since);
-    if send(&service, &t, CLOSING, Vec::new()).await.is_err() && retrying {
+    if retrying {
         store.owe_again(c.id, CLOSING_LINE).await?;
     }
     Ok(())

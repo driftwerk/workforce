@@ -1127,6 +1127,39 @@ async fn the_persons_words_left_for_a_retired_channel_reach_main_and_so_do_those
 }
 
 #[tokio::test]
+async fn words_an_earlier_build_moved_to_a_channel_reach_main_when_it_is_retired() {
+    let bosses = Bosses::local(Arc::new(MemoryBossStore::default()));
+    let sessions = InMemorySessionStore::new();
+    let main = main_of(&bosses, &sessions).await;
+    let store = bosses.store.as_ref();
+    let channel = legacy(&bosses, &sessions, &main, None, "row-9").await;
+    let moved = NewNotice {
+        conversation: channel.id,
+        kind: NoticeKind::Handed,
+        source: "hub".into(),
+        about: Some(about(main.id)),
+        dedupe: format!("{MOVED}m-1"),
+        text: "The person wrote this in main, and it was moved here for you: Use the EU bucket."
+            .into(),
+        at: Utc::now(),
+        digest: None,
+    };
+    store.record(&moved).await.unwrap().unwrap();
+
+    assert_eq!(retired_ids(&bosses, main.id).await, [channel.id]);
+    let wrote: Vec<String> = store
+        .pending(main.id, 50)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|n| event_of(&n.notice.dedupe) == Some(Event::Wrote))
+        .map(|n| n.notice.text)
+        .collect();
+    assert_eq!(wrote.len(), 1, "{wrote:?}");
+    assert!(wrote[0].contains("Use the EU bucket."), "{wrote:?}");
+}
+
+#[tokio::test]
 async fn a_plain_thread_is_retired_too_and_main_hears_only_of_open_work_that_came_back() {
     let bosses = Bosses::local(Arc::new(MemoryBossStore::default()));
     let sessions = InMemorySessionStore::new();

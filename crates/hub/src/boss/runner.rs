@@ -141,6 +141,10 @@ pub(crate) trait Hands: Send + Sync {
     /// Whether what `about` names still needs `c`'s person: an item still
     /// open, a card still unanswered.
     async fn still_needs(&self, c: &Conversation, about: &str) -> bool;
+    /// Stops the turn of each of `retired`, children just retired
+    /// ([`super::channels::retire`]), wherever it runs, and tells their
+    /// person's Desks.
+    async fn stop_retired(&self, retired: &[Conversation]);
     /// Compacts `c`'s context ahead of its next round, between its rounds
     /// or while it is idle, when it has grown enough to: apart from its
     /// turns, which run meanwhile as ever.
@@ -596,7 +600,8 @@ impl Runner {
                 }
             }
             if let Some(main) = retired(&c) {
-                super::channels::retire(&self.bosses, main).await?;
+                let retired = super::channels::retire(&self.bosses, main).await?;
+                self.hands.stop_retired(&retired).await;
                 return Ok(true);
             }
             if c.pause.is_some() {

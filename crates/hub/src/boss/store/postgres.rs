@@ -230,7 +230,8 @@ async fn handed_in(
 }
 
 /// Leaves every notice of `id`'s not done done with `note`, recording
-/// first, oldest first, each one `told` words for its main: whether any was.
+/// first, oldest first, each one `told` words for its main, from the phone
+/// it came from: whether any was.
 async fn left_in(
     tx: &Transaction<'_>,
     id: Uuid,
@@ -251,39 +252,45 @@ async fn left_in(
         .collect::<Result<Vec<_>>>()?;
     left.sort_by_key(|n| n.seq);
     let mut said = false;
-    for (notice, well) in left
+    for (notice, n) in left
         .iter()
-        .filter_map(|n| told(n).map(|notice| (notice, n.ended_well)))
+        .filter_map(|n| told(n).map(|notice| (notice, n)))
     {
-        said |= record_ended_in(tx, &notice, well).await?.is_some();
+        let recorded = record_ended_in(tx, &notice, n.ended_well);
+        said |= workforce_desk::phone::speaking(n.phone, recorded)
+            .await?
+            .is_some();
     }
     Ok(said)
 }
 
 /// Hands what the child `id` acts on back to its main `root`, with the
 /// sessions on it, under the family's [`hands_locked`] the caller holds:
-/// the items it handed back, each at the top of what it held.
+/// every item it acted on.
 async fn given_back_in(tx: &Transaction<'_>, id: Uuid, root: Uuid) -> Result<Vec<Uuid>> {
-    let held: Vec<Uuid> = tx
+    let held = tx
         .query(
-            "SELECT w.id FROM work_items w WHERE w.held_by = $1 \
-                 AND NOT EXISTS (SELECT 1 FROM work_items p \
-                     WHERE p.conversation = w.conversation AND p.id = w.parent \
-                       AND p.held_by = $1) \
-             ORDER BY w.id",
-            &[&id],
+            "SELECT id, parent FROM work_items WHERE held_by = $1 AND conversation = $2 \
+             ORDER BY id",
+            &[&id, &root],
         )
         .await?
         .iter()
-        .map(|row| row.try_get(0))
-        .collect::<Result<_, _>>()?;
-    let mut back = Vec::with_capacity(held.len());
-    for item in held {
-        if handed_in(tx, item, Some(Some(id)), root).await? {
-            back.push(item);
-        }
+        .map(|row| {
+            Ok((
+                row.try_get::<_, Uuid>(0)?,
+                row.try_get::<_, Option<Uuid>>(1)?,
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let ids: Vec<Uuid> = held.iter().map(|(item, _)| *item).collect();
+    for (item, _) in held
+        .iter()
+        .filter(|(_, parent)| parent.is_none_or(|p| !ids.contains(&p)))
+    {
+        handed_in(tx, *item, Some(Some(id)), root).await?;
     }
-    Ok(back)
+    Ok(ids)
 }
 
 /// Which of a main `$1`'s children [`BossStore::retire`] retires: those
@@ -291,8 +298,8 @@ async fn given_back_in(tx: &Transaction<'_>, id: Uuid, root: Uuid) -> Result<Vec
 /// sent a notice since.
 const RETIRING: &str = "c.parent = $1 AND c.role IS NULL AND (c.retired_at IS NULL \
      OR c.channel_state <> 'archived' \
-     OR EXISTS (SELECT 1 FROM inbox i WHERE i.conversation = c.id AND i.state <> 'done') \
-     OR EXISTS (SELECT 1 FROM work_items w WHERE w.conversation = c.parent AND w.held_by = c.id))";
+     OR EXISTS (SELECT 1 FROM inbox i WHERE i.conversation = c.id AND i.state IN ('pending', 'given')) \
+     OR EXISTS (SELECT 1 FROM work_items w WHERE w.held_by = c.id AND w.conversation = c.parent))";
 
 /// Records `notice` in `tx` as [`record_in`] does, the watch it tells of
 /// having ended `well` when said.
@@ -1084,6 +1091,19 @@ impl BossStore for PostgresBossStore {
         .await
     }
 
+    async fn retire_due(&self, main: Uuid) -> Result<bool> {
+        Ok(self
+            .pool
+            .get()
+            .await?
+            .query_one(
+                &format!("SELECT EXISTS (SELECT 1 FROM conversations c WHERE {RETIRING})"),
+                &[&main],
+            )
+            .await?
+            .try_get(0)?)
+    }
+
     async fn retire(
         &self,
         main: Uuid,
@@ -1092,16 +1112,6 @@ impl BossStore for PostgresBossStore {
         back: &(dyn Fn(&[WorkItem]) -> Option<NewNotice> + Send + Sync),
     ) -> Result<Vec<Conversation>> {
         let mut client = self.pool.get().await?;
-        let due: bool = client
-            .query_one(
-                &format!("SELECT EXISTS (SELECT 1 FROM conversations c WHERE {RETIRING})"),
-                &[&main],
-            )
-            .await?
-            .try_get(0)?;
-        if !due {
-            return Ok(Vec::new());
-        }
         let tx = client.transaction().await?;
         hands_locked(&tx, main).await?;
         let rows = tx
@@ -1151,8 +1161,10 @@ impl BossStore for PostgresBossStore {
         let open: Vec<WorkItem> = tx
             .query(
                 &format!(
-                    "SELECT * FROM work_items WHERE id = ANY($1) AND {OPEN_ITEM} \
-                     ORDER BY created_at, id"
+                    "SELECT * FROM work_items w WHERE w.id = ANY($1) AND {OPEN_ITEM} \
+                         AND NOT EXISTS (SELECT 1 FROM work_items p WHERE p.id = w.parent \
+                             AND p.id = ANY($1) AND {OPEN_ITEM}) \
+                     ORDER BY w.created_at, w.id"
                 ),
                 &[&back_items],
             )
@@ -1195,16 +1207,6 @@ impl BossStore for PostgresBossStore {
             &[&done_before],
         )
         .await
-    }
-
-    async fn done_again(&self, id: Uuid) -> Result<()> {
-        self.changed(
-            "UPDATE conversations SET done_at = now() \
-             WHERE id = $1 AND parent IS NOT NULL AND channel_state = 'done'",
-            &[&id],
-        )
-        .await?;
-        Ok(())
     }
 
     async fn hand(&self, item: Uuid, to: Uuid) -> Result<bool> {

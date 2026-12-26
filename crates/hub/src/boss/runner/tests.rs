@@ -91,6 +91,8 @@ struct Fake {
     rounds: Mutex<Option<(u32, u32)>>,
     /// The phones whose words each turn began on.
     phones: Mutex<Vec<HashSet<Uuid>>>,
+    /// The retired children whose turns it stopped.
+    stopped: Mutex<Vec<Uuid>>,
 }
 
 impl Fake {
@@ -122,6 +124,7 @@ impl Fake {
             limited_phones: Mutex::default(),
             rounds: Mutex::default(),
             phones: Mutex::default(),
+            stopped: Mutex::default(),
         })
     }
 
@@ -324,6 +327,10 @@ impl Hands for Fake {
 
     async fn still_needs(&self, _: &Conversation, _: &str) -> bool {
         true
+    }
+
+    async fn stop_retired(&self, retired: &[Conversation]) {
+        self.stopped.lock().extend(retired.iter().map(|c| c.id));
     }
 
     fn timezone(&self) -> Tz {
@@ -1928,6 +1935,11 @@ pub(super) async fn a_child_retired_mid_turn_takes_no_more_and_what_it_was_given
     person(store.as_ref(), &child, "thread:row-1:m2", "And the docs?").await;
     r.woken(child.id).await.unwrap();
     assert_eq!(fake.inputs().len(), 1, "no turn after it was retired");
+    assert_eq!(
+        *fake.stopped.lock(),
+        [child.id],
+        "retired again for what reached it, its turn stopped"
+    );
     let now = store.conversation(child.id).await.unwrap().unwrap();
     assert!(now.pause.is_none(), "its stop pauses nothing");
     assert_eq!(store.tally(child.id).await.unwrap().pending, 0);
