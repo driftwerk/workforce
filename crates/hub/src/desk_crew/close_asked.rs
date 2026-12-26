@@ -7,9 +7,14 @@
 //!
 //! - **At rest**, it closes now: its review is settled, its hold ended,
 //!   and what it waits on the person for closed with it, and any card to
-//!   close it withdrawn ([`CrewHub::clear_for_close`]). Work in its folder
-//!   keeps it among the closed sessions instead of removed; nothing is
-//!   lost.
+//!   close it withdrawn ([`CrewHub::clear_for_close`]). It is removed from
+//!   the sidebar as their Remove does, its conversation and folder kept;
+//!   what its folder still holds is said, never a reason to keep it.
+//! - **A cleanup with no names** they asked for in their own words closes
+//!   and removes every session at rest the boss's scope sees, whoever
+//!   started it, the closed ones not yet removed among them ([`Reach`]),
+//!   and on their machines too; one the boss's word alone asked for reaches
+//!   only what it runs. Each one left open is named, with why.
 //! - **Mid-turn**, it closes at once, its turn ended with it, unless a
 //!   tool call is under way: then as soon as that call ends, or once
 //!   [`TOOL_WAIT`] has passed whatever it runs. Kept in Postgres
@@ -17,9 +22,10 @@
 //!   end, so the boss never asks again. The person typing into it after
 //!   asking takes it back. One that still can't close is told to the
 //!   person, never dropped in silence.
-//! - **Only real limits stay** ([`kept_open`]): a session in the person's
-//!   own Desk terminal, or running in another terminal, where closing it
-//!   would cut off what they are typing into.
+//! - **Only real limits stay** ([`kept_open`]): a session still running in
+//!   the person's own Desk terminal, or in another terminal, where closing
+//!   it would cut off what they are typing into; and, for a cleanup, one
+//!   asking them something, or mid-turn in a session the boss doesn't run.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -34,6 +40,7 @@ use workforce_desk::close_asked_store::CloseAsked;
 use workforce_desk::crew::{By, MachineSession};
 use workforce_desk::model::{DeskEvent, Origin, SessionState, SessionView};
 use workforce_desk::open_item::{ClosedBy, OpenKind};
+use workforce_desk::scope::Seen;
 
 use super::actions::Action;
 use super::assignments::Order;
@@ -54,13 +61,14 @@ pub(super) fn in_tool_call(v: &SessionView) -> bool {
     mid_turn(v.state) && (v.current_tool.is_some() || v.background.is_some())
 }
 
-/// Why `v` stays open even though the person asked it closed: closing it
-/// would cut off the terminal they may be typing into.
-pub(super) fn kept_open(v: &SessionView) -> Option<&'static str> {
-    if v.terminal_id.is_some() {
+/// Why `v`, running now or not (`runs`), stays open even though the person
+/// asked it closed: closing it would cut off the terminal they may be
+/// typing into. One whose CLI has ended there cuts nothing off.
+pub(super) fn kept_open(v: &SessionView, runs: bool) -> Option<&'static str> {
+    if v.terminal_id.is_some() && runs {
         return Some("Not closed: it runs in the person's own Desk terminal, and closing it would close the shell they may be typing into. Tell them it stays open there.");
     }
-    (v.origin == Origin::External && v.state.is_running()).then_some(
+    (v.origin == Origin::External && runs).then_some(
         "Not closed: it is running in another terminal, outside Desk, and closing it would cut off what the person may be typing there. Tell them it stays open there.",
     )
 }
@@ -77,20 +85,41 @@ const KEPT_FOR: chrono::Duration = chrono::Duration::days(1);
 /// whether it happened: [`TOOL_WAIT`], and a while for the close itself.
 const LOOKED_AFTER: std::time::Duration = std::time::Duration::from_secs(7 * 60);
 
-/// Why a cleanup with no names leaves `v` open, if it does: it could cut
-/// off the person, or it asks something only they can answer. One
-/// mid-turn closes once its turn ends.
-fn left_by_cleanup(v: &SessionView) -> Option<&'static str> {
-    kept_open(v).or_else(|| {
-        (v.asked.is_some()
-            || v.pending.is_some()
-            || matches!(v.state, SessionState::Asking | SessionState::Blocked))
-        .then_some("It asks something only the person can answer; it stays open for them.")
-    })
+/// Why a cleanup with no names leaves `v`, running now or not (`runs`),
+/// open, if it does: it could cut off the person, or it asks something
+/// only they can answer, or it is in the middle of a turn of a session
+/// the boss doesn't run (`own`): the person may be watching that turn.
+/// One of its own mid-turn closes once its turn ends.
+fn left_by_cleanup(v: &SessionView, runs: bool, own: bool) -> Option<&'static str> {
+    kept_open(v, runs)
+        .or_else(|| {
+            (v.asked.is_some()
+                || v.pending.is_some()
+                || matches!(v.state, SessionState::Asking | SessionState::Blocked))
+            .then_some("It asks something only the person can answer; it stays open for them.")
+        })
+        .or_else(|| {
+            (mid_turn(v.state) && !own).then_some(
+                "It is in the middle of a turn, which the person may be watching; it stays open. Ask the person whether to close it once that turn ends.",
+            )
+        })
+}
+
+/// Which sessions a cleanup with no names reaches.
+pub(crate) enum Reach {
+    /// Those its boss still has: a cleanup its boss's word alone asked for.
+    Own,
+    /// Every one its boss's scope sees, whoever started it: the person
+    /// asked a group's boss.
+    Seen(Seen),
+    /// Every one here, whoever started it: the person asked the main
+    /// overseer, or the home's boss under a grant (its own filter).
+    All,
 }
 
 /// What a cleanup the person asked for with no names does: the sessions
-/// it closes, and those it leaves open, each with why.
+/// it closes (removing those already closed), and those it leaves open,
+/// each with why.
 #[derive(Debug, Default)]
 pub(crate) struct Cleanup {
     pub(crate) close: Vec<Uuid>,
@@ -393,32 +422,155 @@ impl CrewHub {
         });
     }
 
-    /// What a cleanup the person asked `boss` for with no names does: every
-    /// session it still has, however it came to run it, closed but for what
+    /// What a cleanup `boss` was asked for with no names does over the
+    /// sessions `reach` gives it: every one at rest closed and removed,
+    /// the closed ones not yet removed among them, but for what
     /// [`left_by_cleanup`] leaves open.
-    pub(crate) fn cleanup_of(&self, boss: &str) -> Cleanup {
+    pub(crate) async fn cleanup_of(&self, boss: &str, reach: &Reach) -> Cleanup {
+        let own = |id: Uuid| {
+            self.desk
+                .charge_of(id)
+                .is_some_and(|c| c.boss == boss && c.kept_by_boss())
+        };
+        let closed = match reach {
+            Reach::Own => Vec::new(),
+            Reach::Seen(_) | Reach::All => self.closed_not_removed().await,
+        };
         self.desk
             .list()
             .into_iter()
-            .filter(|v| v.state != SessionState::Closed)
-            .filter(|v| {
-                self.desk
-                    .charge_of(v.id)
-                    .is_some_and(|c| c.boss == boss && c.kept_by_boss())
+            .chain(closed)
+            .filter(|v| match reach {
+                Reach::Own => own(v.id),
+                Reach::Seen(seen) => seen.sees(v.group.as_ref().map(|g| g.id.as_str())),
+                Reach::All => true,
             })
             .fold(Cleanup::default(), |mut c, v| {
-                match left_by_cleanup(&v) {
+                match left_by_cleanup(&v, self.desk.runs_now(v.id), own(v.id)) {
                     Some(why) => c.left.push((v.id, why)),
                     None => c.close.push(v.id),
                 }
                 c
             })
     }
+
+    /// The closed sessions still among Desk's closed ones, each held by
+    /// this hub again so it can be removed.
+    async fn closed_not_removed(&self) -> Vec<SessionView> {
+        let closed = match self.desk.closed_sessions().await {
+            Ok(closed) => closed,
+            Err(e) => {
+                tracing::warn!(error = %e, "the closed sessions couldn't be read for a cleanup");
+                return Vec::new();
+            }
+        };
+        futures::future::join_all(closed.iter().map(|v| self.desk.view_loaded(v.id)))
+            .await
+            .into_iter()
+            .filter_map(Result::ok)
+            .collect()
+    }
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+    use workforce_desk::model::{Approvals, Engine, SessionRecord, View};
+
+    /// A session in `state`, as Desk shows it, running (`live`) or not.
+    pub(in crate::desk_crew) fn view(state: SessionState, live: bool) -> SessionView {
+        let now = Utc::now() - chrono::Duration::days(2);
+        let r = SessionRecord {
+            id: Uuid::new_v4(),
+            engine: Engine::Claude,
+            view: View::Terminal,
+            engine_version: None,
+            approve_for_me: false,
+            fast: false,
+            model: None,
+            account: None,
+            name: "acme-web".into(),
+            goal: String::new(),
+            cwd: "/tmp/repo".into(),
+            branch: None,
+            origin: Origin::Desk,
+            state,
+            approvals: Approvals::Desk,
+            cli_session_id: Some("cli".into()),
+            transcript: None,
+            last_prompt: None,
+            last_reply: None,
+            external_pid: None,
+            restore_offer: false,
+            terminal_id: None,
+            display_name: None,
+            folder_chosen: false,
+            asked: None,
+            created_at: now,
+            updated_at: now,
+        };
+        SessionView::new(&r, live, None, None)
+    }
+
+    #[test]
+    fn only_a_terminal_still_running_is_kept_open_for_the_person() {
+        let mut v = view(SessionState::Done, true);
+        assert_eq!(kept_open(&v, true), None, "in no terminal");
+        v.terminal_id = Some(Uuid::new_v4());
+        assert!(
+            kept_open(&v, true).is_some(),
+            "its CLI runs in their terminal"
+        );
+        for state in [
+            SessionState::Done,
+            SessionState::Stopped,
+            SessionState::Closed,
+        ] {
+            v.state = state;
+            assert_eq!(kept_open(&v, false), None, "{state:?}: its CLI ended there");
+        }
+        let mut other = view(SessionState::Done, false);
+        other.origin = Origin::External;
+        assert!(
+            kept_open(&other, true).is_some(),
+            "running in another terminal"
+        );
+        assert_eq!(kept_open(&other, false), None, "its process is gone");
+    }
+
+    #[test]
+    fn a_cleanup_leaves_only_a_running_terminal_a_question_and_a_turn_not_its_own() {
+        for state in [
+            SessionState::Done,
+            SessionState::Idle,
+            SessionState::Interrupted,
+            SessionState::Stopped,
+            SessionState::Closed,
+        ] {
+            assert_eq!(
+                left_by_cleanup(&view(state, false), false, false),
+                None,
+                "{state:?}"
+            );
+        }
+        assert!(left_by_cleanup(&view(SessionState::Asking, true), true, true).is_some());
+        assert!(left_by_cleanup(&view(SessionState::Blocked, true), true, true).is_some());
+        let working = view(SessionState::Working, true);
+        assert!(
+            left_by_cleanup(&working, true, false)
+                .is_some_and(|why| why.contains("middle of a turn")),
+            "someone else's turn the person may be watching"
+        );
+        assert_eq!(
+            left_by_cleanup(&working, true, true),
+            None,
+            "its own closes once its turn ends"
+        );
+        let mut terminal = view(SessionState::Done, true);
+        terminal.terminal_id = Some(Uuid::new_v4());
+        assert!(left_by_cleanup(&terminal, true, true).is_some());
+        assert_eq!(left_by_cleanup(&terminal, false, true), None);
+    }
 
     #[test]
     fn only_a_turn_under_way_holds_a_close_the_person_asked_for() {

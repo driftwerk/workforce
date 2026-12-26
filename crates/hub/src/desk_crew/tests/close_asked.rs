@@ -5,17 +5,20 @@
 //! already answered, a hold on their directive), then told them to close
 //! it by hand.
 //!
-//! - Asked by the person, a session closes whatever its own close would
-//!   wait for, and whoever runs it, and what it waited on them for closes
-//!   with it; work in its folder keeps it among the closed sessions.
+//! - Asked by the person, a session closes and leaves the sidebar whatever
+//!   its own close would wait for, and whoever runs it, and what it waited
+//!   on them for closes with it; work in its folder stays there, said.
 //! - Mid-turn, it closes at once; in a tool call, by itself once that call
 //!   ends, or once the wait for it is over whatever it runs, unless the
 //!   person typed into it since.
 //! - Below Act, the person's ask in the words the boss's turn was given
 //!   closes it all the same; the boss's word alone that they asked doesn't.
-//! - With no names, a cleanup closes every session the boss still has,
-//!   those in a tool call once it ends, and says what became of each and
-//!   what it left open.
+//! - With no names, a cleanup the boss's word alone asked for closes every
+//!   session it still has, those in a tool call once it ends; one the
+//!   person asked for in their words closes and removes every session at
+//!   rest, whoever started it, the closed ones among them, and leaves only
+//!   what asks them something or is mid-turn in a session the boss doesn't
+//!   run, each named with why.
 //! - The boss settles a question the person answered anywhere, and the
 //!   session no longer shows waiting on them.
 
@@ -475,7 +478,8 @@ async fn asked_by_the_person_a_session_the_boss_took_on_or_never_ran_closes() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn asked_by_the_person_a_session_with_work_in_its_folder_stays_among_the_closed() {
+async fn asked_by_the_person_a_session_with_work_in_its_folder_leaves_the_sidebar_and_its_work_is_said(
+) {
     with_stores(|pool, store| async move {
         let dir = tempfile::tempdir().unwrap();
         let base = std::fs::canonicalize(dir.path()).unwrap();
@@ -486,9 +490,76 @@ async fn asked_by_the_person_a_session_with_work_in_its_folder_stays_among_the_c
         std::fs::write(dirty.join("half-done.ts"), "export {};\n").unwrap();
 
         let r = b.call("crew.control", close(&s, true)).await.unwrap();
-        assert!(r.to_string().contains("stays among the closed"), "{r}");
-        assert_eq!(b.d.view(s.id).unwrap().state, SessionState::Closed);
-        assert!(dirty.join("half-done.ts").exists());
+        let said = r.to_string();
+        assert!(said.contains("closed and removed"), "{r}");
+        assert!(said.contains("1 uncommitted file"), "{r}");
+        assert!(b.d.view(s.id).is_err(), "gone from the sidebar");
+        assert!(
+            dirty.join("half-done.ts").exists(),
+            "its work stays where it ran"
+        );
+    })
+    .await;
+}
+
+/// The person asks, in their own words, to clean up: every session at rest
+/// goes, whoever started it, the closed one still listed among them; the
+/// turn of a session the boss doesn't run stays, named with why.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cleanup_the_person_asked_for_in_their_words_removes_every_session_at_rest_whoever_started_it(
+) {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let b = boss(&base, pool, store).await;
+        let own = rested(&b, &base, "web").await;
+        let theirs = rested_in(&b, &base, &base, "theirs", None).await;
+        let taken = rested_in(&b, &base, &base, "taken", Some(How::Taken)).await;
+        let closed_by_them = rested_in(&b, &base, &base, "closed", None).await;
+        b.d.end(closed_by_them.id, Some(By::you())).await.unwrap();
+        assert_eq!(
+            b.d.view(closed_by_them.id).unwrap().state,
+            SessionState::Closed
+        );
+        let watched = rested_in(&b, &base, &base, "watched", None).await;
+        prompted(&b, &base, &watched).await;
+        let c = b.store.conversation(b.conversation).await.unwrap().unwrap();
+        heard(&b.store, &c, "dm:m1", "Clean up the finished sessions.").await;
+
+        let r = b
+            .call(
+                "crew.control",
+                json!({ "action": "close", "person_asked": true,
+                    "reason": "The person asked to clean up the finished sessions." }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r["not_done"], json!([]), "{r}");
+        for s in [&own, &theirs, &taken, &closed_by_them] {
+            eventually("it gone from the sidebar", async || {
+                b.d.view(s.id).is_err().then_some(())
+            })
+            .await;
+        }
+        let left: Vec<(String, String)> = r["left_open"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| {
+                (
+                    l["session_id"].as_str().unwrap().to_string(),
+                    l["why"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect();
+        let why_of = |s: &SessionView| {
+            left.iter()
+                .find(|(id, _)| *id == s.id.to_string())
+                .map(|(_, why)| why.clone())
+                .unwrap_or_default()
+        };
+        assert!(why_of(&watched).contains("middle of a turn"), "{r}");
+        assert_eq!(b.d.view(watched.id).unwrap().state, SessionState::Working);
     })
     .await;
 }

@@ -1,4 +1,4 @@
-//! The boss closes the sessions it runs once their work is done
+//! The boss closes the finished sessions in its scope once their work is done
 //! (`[oversight.work] close_finished`, on unless the person turns it off),
 //! so they leave the grid and the sidebar instead of hanging around: each
 //! is closed in Desk (`Desk::end`) and removed from it as the person's
@@ -9,7 +9,7 @@
 //!   the person reads it, [`super::github`]) with none still open, or every
 //!   ticket it was given done, or its boss judged its last turn done at Act
 //!   fully ([`super::idle`]; kept past a restart while nothing happened in
-//!   it since), or it sat a day with nothing open.
+//!   it since), or it sat a day with nothing open, whoever started it.
 //! - **Started for a pull request** ([`StartedFor`]): one started to review
 //!   it is done once its verdict is recorded (by the plan watch, or by its
 //!   boss with `crew.record_review`), or the pull request merged, closed or
@@ -17,27 +17,36 @@
 //!   merged or closed. What a review wrote in the worktree Desk made it read
 //!   in and never committed is its report: never work left, it is filed in
 //!   the repository's git folder as the worktree goes.
-//! - **Never the person's.** Only sessions in a boss's charge that it
-//!   started, or (at Act fully) that the person handed it: never one it
-//!   took on by itself, one the person typed into lately or holds the
-//!   wheel of, one in a Desk terminal or another terminal, or one asking
-//!   or waiting on anything. At Act fully, what one it started still asks
-//!   the person once its pull request's work is done no longer applies: it
-//!   is cleared, and the session closed the look after.
+//! - **Whoever started it.** Each finished session has one closer
+//!   ([`closer_of`]): the boss that runs it, else its scope's overseer,
+//!   whether the person started it, another boss let it go, or no boss
+//!   ever ran it. Only these stay open: one the person typed into in the
+//!   last [`HANDS_OFF_HOURS`] hours or holds the wheel of, one asking or
+//!   waiting on anything, and one still running in a Desk terminal or
+//!   another terminal. At Act fully, what one it started still asks the
+//!   person once its pull request's work is done no longer applies: it is
+//!   cleared, and the session closed the look after.
+//! - **On the person's machines** no boss looks at their finished
+//!   sessions, so the main overseer at Act fully has each machine Desk
+//!   reaches close those at rest a day there, every hour, under the same
+//!   rules ([`CrewHub::close_finished_here`]).
 //! - **Nothing lost.** Its folder is checked first: uncommitted files or
 //!   commits on no remote (one whose merged pull request's head is its
 //!   HEAD is pushed) keep it open, and the boss says so once.
 //! - **Said why.** Why a session at rest that it may close stays open is
 //!   said in the hub's log, once a session and reason ([`CrewHub::kept_open`]).
 //! - **Levels.** At Act fully it closes; at Act it closes the ones it
-//!   started and suggests the rest; below, it suggests. Each close is a
-//!   decision whose Undo brings it back and resumes it, and the boss's next
-//!   update says them in one line ([`workforce_desk::update::closed_line`]).
+//!   started and suggests the rest; below, it suggests; at Watch it only
+//!   looks. Each close is a decision whose Undo brings it back and resumes
+//!   it, and the boss's next update says them in one line
+//!   ([`workforce_desk::update::closed_line`]).
 //! - **Asked.** The person asking it to close what is finished, the boss
 //!   closes and removes with `crew.close_session` ([`TOOL`]): at Act fully
 //!   one it may end runs, anything else is a suggestion. Every close of a
 //!   boss's own is held by [`CrewHub::close_held`]; one the person asked
-//!   for (`person_asked`) goes ahead ([`super::close_asked`]).
+//!   for (`person_asked`) goes ahead, and a cleanup they asked for closes
+//!   and removes every session at rest, whoever started it, here and on
+//!   their machines ([`super::close_asked`]).
 //! - **At start.** The first look is as soon as Desk knows whose sessions
 //!   are whose, so what was left finished is closed as the hub starts.
 
@@ -48,10 +57,10 @@ use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
-use workforce_common::oversight::{Level, Oversight};
+use workforce_common::oversight::{Level, Oversight, Scope};
 use workforce_desk::account::RefKind;
 use workforce_desk::board::TicketState;
-use workforce_desk::charge::How;
+use workforce_desk::charge::{Charge, How};
 use workforce_desk::crew::{By, MentionedSuggestion};
 use workforce_desk::decision::{BossDecision, How as Decided, Need};
 use workforce_desk::model::{Origin, SessionState, SessionView};
@@ -78,6 +87,12 @@ const IDLE_HOURS: i64 = 24;
 const HANDS_OFF_HOURS: i64 = 2;
 /// The most pull requests one session's account names that are read.
 const PULLS_MAX: usize = 5;
+/// How often the person's machines are asked to close their finished
+/// sessions.
+const MACHINES_EVERY: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+/// Why the closer at the person's home has a machine close its finished
+/// sessions, as Activity there says it.
+const MACHINE_FINISHED: &str = "Its work is finished: it sat a day at rest with nothing open.";
 
 /// Why a session's work is done, as the person reads it after a dash.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -243,6 +258,12 @@ pub(crate) struct Closing {
     /// The sessions a close the person asked for waits on the turn of, as
     /// this hub last read them ([`super::close_asked`]).
     pub(super) asked: HashSet<Uuid>,
+    /// How long a session sits quiet before it is closed as done: a test's
+    /// own; [`IDLE_HOURS`] else.
+    idle_rest: Option<chrono::Duration>,
+    /// When the person's machines were last asked to close their finished
+    /// sessions; none before this hub's first look.
+    machines_asked: Option<std::time::Instant>,
 }
 
 /// What the boss does with a finished session, by how it came to run it
@@ -253,21 +274,39 @@ pub(crate) enum Do {
     Suggest,
 }
 
-/// The table: one it started is closed at Act and Act fully, one handed
-/// to it only at Act fully, and suggested where it isn't closed; one it
-/// took on by itself is the person's own, never closed; at Watch it only
-/// looks.
+/// The table: one it started is closed at Act and Act fully; any other,
+/// whoever started it, only at Act fully, and suggested where it isn't
+/// closed; at Watch it only looks.
 pub(crate) fn what_to_do(level: Level, how: How) -> Option<Do> {
     match (how, level) {
-        (_, Level::Watch) | (How::Taken, _) => None,
-        (How::Started, Level::Act | Level::Full) | (How::Handed, Level::Full) => Some(Do::Close),
-        (How::Started | How::Handed, _) => Some(Do::Suggest),
+        (_, Level::Watch) => None,
+        (How::Started, Level::Act | Level::Full) | (How::Handed | How::Taken, Level::Full) => {
+            Some(Do::Close)
+        }
+        (How::Started | How::Handed | How::Taken, _) => Some(Do::Suggest),
     }
 }
 
-/// Whether a session in `v`'s state may be closed now: at rest, started
-/// by Desk and not in a terminal, nothing asked or waiting, rested
-/// `settle` ([`SETTLE`]).
+/// How `boss` came to have a finished session whose charge is `charge`,
+/// as its closer weighs it, when it is `boss`'s to close: one it runs is
+/// its own, as it came to run it; one no boss of `bosses` runs now
+/// (never charged, let go, or charged to a boss that no longer oversees
+/// here) is its scope's overseer's (`sees`), as one handed to it, whoever
+/// started it. Each finished session has exactly one closer.
+pub(crate) fn closer_of(
+    boss: &str,
+    charge: Option<&Charge>,
+    bosses: &HashSet<&str>,
+    sees: bool,
+) -> Option<How> {
+    match charge.filter(|c| c.live() && bosses.contains(c.boss.as_str())) {
+        Some(c) => (c.boss == boss).then_some(c.how),
+        None => sees.then_some(How::Handed),
+    }
+}
+
+/// Whether a session in `v`'s state may be closed now: at rest, running
+/// in no terminal, nothing asked or waiting, rested `settle` ([`SETTLE`]).
 pub(crate) fn at_rest(v: &SessionView, now: DateTime<Utc>, settle: chrono::Duration) -> bool {
     rested(v, now, settle) && !asking(v)
 }
@@ -281,10 +320,16 @@ fn rested(v: &SessionView, now: DateTime<Utc>, settle: chrono::Duration) -> bool
             | SessionState::Stopped
             | SessionState::Interrupted
             | SessionState::Asking
-    ) && v.origin == Origin::Desk
-        && v.terminal_id.is_none()
+    ) && !in_a_terminal(v)
         && v.pending.is_none()
         && now - v.updated_at >= settle
+}
+
+/// Whether `v` runs in a terminal the person may be typing into: their own
+/// Desk terminal, or another one outside Desk. One whose CLI ended there
+/// cuts nothing off as it closes.
+fn in_a_terminal(v: &SessionView) -> bool {
+    (v.terminal_id.is_some() && v.live) || (v.origin == Origin::External && v.state.is_running())
 }
 
 /// Whether `v`'s turn ended asking the person something of its own.
@@ -397,6 +442,20 @@ impl CrewHub {
         c.restart_rest = Some(rest);
     }
 
+    /// As if a session sat quiet a day once it has sat `rest`.
+    #[cfg(test)]
+    pub(super) fn idle_after(&self, rest: chrono::Duration) {
+        self.closing.lock().idle_rest = Some(rest);
+    }
+
+    /// How long a session sits quiet before it is closed as done.
+    fn a_day(&self) -> chrono::Duration {
+        self.closing
+            .lock()
+            .idle_rest
+            .unwrap_or_else(|| chrono::Duration::hours(IDLE_HOURS))
+    }
+
     /// What `v`'s boss said of its work being done: this run's word, at the
     /// turn it is at, or the word kept before the hub started again, while
     /// nothing has happened in it since.
@@ -484,25 +543,31 @@ impl CrewHub {
                 .retain(|id, (prompts, _)| open.get(id) == Some(prompts));
             c.told.retain(|(id, _)| open.contains_key(id));
         }
-        for (service, o) in self.overseers() {
+        let overseers = self.overseers();
+        let bosses: HashSet<&str> = overseers.iter().map(|(s, _)| s.agent_id.as_str()).collect();
+        for (service, o) in &overseers {
             let boss = service.agent_id.as_str().to_string();
-            let level = self.level_now(&boss, &o).0;
+            let level = self.level_now(&boss, o).0;
+            let sees = self.desk.seen_by(&o.scope);
             let mut mine: Vec<(&SessionView, Do, How)> = Vec::new();
             for v in &views {
-                let Some(c) = self.desk.charge_of(v.id) else {
-                    continue;
-                };
-                // The person's own, taken on by itself, is never its to
-                // close: nothing to say.
-                if !(c.live() && c.boss == boss && rested(v, now, settle)) || c.how == How::Taken {
+                if !rested(v, now, settle) {
                     continue;
                 }
+                let Some(how) = closer_of(
+                    &boss,
+                    self.desk.charge_of(v.id).as_ref(),
+                    &bosses,
+                    sees.sees(v.group.as_ref().map(|g| g.id.as_str())),
+                ) else {
+                    continue;
+                };
                 if !o.work.close_finished {
                     self.kept_open(&boss, v, "its boss's close_finished setting is off");
                     continue;
                 }
-                match what_to_do(level, c.how) {
-                    Some(d) => mine.push((v, d, c.how)),
+                match what_to_do(level, how) {
+                    Some(d) => mine.push((v, d, how)),
                     None => {
                         self.kept_open(
                             &boss,
@@ -535,9 +600,180 @@ impl CrewHub {
                     );
                     continue;
                 }
-                self.look_at_done(&service, &o, v, what, how, asks).await;
+                self.look_at_done(service, o, v, what, asks).await;
             }
         }
+        if self.machines_due() {
+            for (service, o) in &overseers {
+                self.close_finished_on_machines(service, o).await;
+            }
+        }
+    }
+
+    /// Whether the person's machines are asked to close their finished
+    /// sessions this look: [`MACHINES_EVERY`] after they last were, the
+    /// first time that long after this hub's first look. What they close
+    /// has sat a day, so no look sooner finds more.
+    fn machines_due(&self) -> bool {
+        let mut c = self.closing.lock();
+        let now = std::time::Instant::now();
+        let last = *c.machines_asked.get_or_insert(now);
+        let due = now.duration_since(last) >= MACHINES_EVERY;
+        if due {
+            c.machines_asked = Some(now);
+        }
+        due
+    }
+
+    /// Has each of the person's machines Desk reaches close its finished
+    /// sessions, for the main overseer at Act fully with `close_finished`
+    /// on ([`super::relay::FINISHED_CLOSE`]): no boss there looks at them.
+    /// Each one closed is said in its next update; one a machine left open
+    /// is in the hub's log.
+    async fn close_finished_on_machines(&self, service: &Arc<AgentService>, o: &Oversight) {
+        let boss = service.agent_id.as_str();
+        let fully = self.level_now(boss, o).0 == Level::Full;
+        if o.scope != Scope::Ungrouped || !o.work.close_finished || !fully || !self.relaying() {
+            return;
+        }
+        let machines = match self.persons_machines(boss).await {
+            Ok(m) => m,
+            Err(e) => {
+                tracing::debug!(error = %e, "the person's machines weren't read for their finished sessions");
+                return;
+            }
+        };
+        let ceiling = self.ceiling_now(boss, o);
+        let input = json!({ "reason": MACHINE_FINISHED });
+        let asks = machines
+            .into_iter()
+            .filter(|(_, reached)| *reached)
+            .map(|(machine, _)| {
+                let (ceiling, input) = (&ceiling, input.clone());
+                async move {
+                    let answer = self
+                        .relay(
+                            &machine,
+                            super::relay::FINISHED_CLOSE,
+                            TOOL,
+                            input,
+                            boss,
+                            ceiling,
+                        )
+                        .await;
+                    (machine, answer)
+                }
+            });
+        for (machine, answer) in futures::future::join_all(asks).await {
+            let body = match answer {
+                Ok(a) if a.status == super::served::ServedStatus::Ok => a.body,
+                Ok(a) => {
+                    tracing::debug!(%machine, body = %a.body, "a machine didn't close its finished sessions");
+                    continue;
+                }
+                Err(e) => {
+                    tracing::debug!(%machine, error = %e, "a machine wasn't asked to close its finished sessions");
+                    continue;
+                }
+            };
+            for s in body["closed"].as_array().into_iter().flatten() {
+                let Some(id) = s["session_id"]
+                    .as_str()
+                    .and_then(|i| i.parse::<Uuid>().ok())
+                else {
+                    continue;
+                };
+                let name = s["name"].as_str().unwrap_or_default().to_string();
+                tracing::info!(%machine, session = %id, %boss, %name, "a boss closed a finished session on a machine");
+                self.note_once(
+                    boss,
+                    id,
+                    "closed",
+                    ClosedKind::Closed,
+                    ClosedSession {
+                        session_id: format!("{machine}/{id}"),
+                        name,
+                        why: Some(format!("it sat a day at rest on {machine}")),
+                        decision_id: None,
+                        undo: None,
+                        suggestion_id: None,
+                    },
+                );
+            }
+            for s in body["kept_open"].as_array().into_iter().flatten() {
+                tracing::debug!(%machine, session = %s["session_id"], why = %s["why"], "a finished session on a machine stays open");
+            }
+        }
+    }
+
+    /// Closes the sessions here whose work is finished, for `by`, the home's
+    /// main overseer at Act fully ([`super::relay::FINISHED_CLOSE`]): each at
+    /// rest a day with nothing asked, the person in none of them lately
+    /// nor at its wheel, no other boss running it, never one whose close
+    /// the person undid, and closed as its closer's own close is, so one
+    /// with work in its folder, or anything else that would hold it, stays
+    /// open, said. What it closed, and what stayed open and why.
+    pub(super) async fn close_finished_here(&self, by: &By) -> Value {
+        let now = Utc::now();
+        let settle = *self.close_settle.lock();
+        let a_day = self.a_day();
+        let hands_off = chrono::Duration::hours(HANDS_OFF_HOURS);
+        let finished: Vec<SessionView> = self
+            .desk
+            .list()
+            .into_iter()
+            .filter(|v| {
+                v.state != SessionState::Closed
+                    && at_rest(v, now, settle)
+                    && now - v.updated_at >= a_day
+                    && self
+                        .desk
+                        .person_input_at(v.id)
+                        .is_none_or(|at| now - at >= a_day)
+                    && !self.person_in_for(v.id, now - hands_off, chrono::Duration::zero())
+                    && self.desk.may_end_finished(v.id, Some(by))
+            })
+            .collect();
+        let order = super::assignments::Order {
+            finished: true,
+            unrecorded: true,
+            ..Default::default()
+        };
+        let closes = finished.iter().map(|v| {
+            let order = &order;
+            async move {
+                let closed = match self.desk.store().close_undone(v.id).await {
+                    Ok(false) => {
+                        let close = Action::Close {
+                            session: v.id,
+                            asked: false,
+                        };
+                        Box::pin(self.perform_with(&close, by.clone(), order)).await
+                    }
+                    Ok(true) => Err("the person undid its close".to_string()),
+                    Err(e) => {
+                        tracing::info!(session = %v.id, error = %format!("{e:#}"), "whether a close of a session was undone couldn't be read; it isn't closed");
+                        Err("whether the person undid its close couldn't be read".to_string())
+                    }
+                };
+                (v, closed)
+            }
+        });
+        let (closed, kept_open) = futures::future::join_all(closes).await.into_iter().fold(
+            (Vec::new(), Vec::new()),
+            |(mut closed, mut kept_open), (v, done)| {
+                let mut one = json!({ "session_id": v.id.to_string(), "name": v.label() });
+                match done {
+                    Ok(_) => closed.push(one),
+                    Err(why) => {
+                        one["why"] = json!(why);
+                        kept_open.push(one);
+                    }
+                }
+                (closed, kept_open)
+            },
+        );
+        json!({ "closed": closed, "kept_open": kept_open })
     }
 
     /// Looks at `v`, one `service` runs, and does `what` when its work is
@@ -549,7 +785,6 @@ impl CrewHub {
         o: &Oversight,
         v: &SessionView,
         what: Do,
-        how: How,
         asks: bool,
     ) {
         let now = Utc::now();
@@ -615,10 +850,8 @@ impl CrewHub {
                     Some((why, _)) => Some(why),
                     None => None,
                 };
-                let a_day = chrono::Duration::hours(IDLE_HOURS);
-                // Only one it started itself is closed for being quiet.
-                let idle = how == How::Started
-                    && now - v.updated_at >= a_day
+                let a_day = self.a_day();
+                let idle = now - v.updated_at >= a_day
                     && self
                         .desk
                         .person_input_at(v.id)
@@ -658,7 +891,7 @@ impl CrewHub {
         }
         // Looked at again just now: still where it was.
         let still = self.desk.view(v.id).is_ok_and(|now_v| {
-            now_v.prompts == v.prompts && now_v.state == v.state && now_v.terminal_id.is_none()
+            now_v.prompts == v.prompts && now_v.state == v.state && !in_a_terminal(&now_v)
         }) && !self.person_in_for(v.id, Utc::now() - hands_off, self.answer_gap(o));
         if !still {
             return;
@@ -723,7 +956,11 @@ impl CrewHub {
                 {
                     self.settle_review(v.id).await;
                 }
-                match self.perform(&action, by).await {
+                let finished = super::assignments::Order {
+                    finished: true,
+                    ..Default::default()
+                };
+                match Box::pin(self.perform_with(&action, by, &finished)).await {
                     Ok(done) => {
                         tracing::info!(session = %v.id, %boss, %done, "a boss closed a finished session");
                         self.closing.lock().said_done.remove(&v.id);
@@ -805,12 +1042,19 @@ impl CrewHub {
     /// None: it may. Whether it is the boss's to close at all (it started
     /// it or was handed it) is Desk's to say, as it ends it.
     pub(super) async fn close_held(&self, v: &SessionView, boss: &str) -> Option<String> {
-        if v.origin != Origin::Desk {
+        if v.origin != Origin::Desk && self.desk.runs_now(v.id) {
             return Some("It runs in another terminal, so it's the person's to close.".into());
         }
-        let Some((service, o)) = self.overseer_named(boss) else {
+        // A boss served here from the person's home has no service of its
+        // own here: what this engine reads alone holds its close.
+        let overseer = self.overseer_named(boss);
+        if overseer.is_none() && !workforce_desk::grant::is_served(boss) {
             return Some("No boss runs it now.".into());
-        };
+        }
+        let o = overseer
+            .as_ref()
+            .map(|(_, o)| o.clone())
+            .unwrap_or_default();
         // A review stays open until Desk is done with it: its verdict
         // recorded, or the head it read moved on.
         let of = match self.started_for(v.id).await {
@@ -828,7 +1072,11 @@ impl CrewHub {
             of.review()
                 .is_some_and(|l| l.head_sha.is_some() && !l.settled)
         }) {
-            match pull_finished(of, self.pull_for(&service, of).await.as_ref()) {
+            let pull = match &overseer {
+                Some((service, _)) => self.pull_for(service, of).await,
+                None => None,
+            };
+            match pull_finished(of, pull.as_ref()) {
                 Some(_) => self.settle_review(v.id).await,
                 None => return Some(
                     "Its review isn't recorded yet: it stays open until Desk records it, or its pull request moves past the head it read."
@@ -838,7 +1086,8 @@ impl CrewHub {
         }
         // At Act fully a request the boss decides itself is cancelled as it
         // closes ([`Self::cancel_to_close`]); Desk refuses any other.
-        let cancels = v.pending.is_some() && self.level_now(boss, &o).0 == Level::Full;
+        let cancels =
+            v.pending.is_some() && overseer.is_some() && self.level_now(boss, &o).0 == Level::Full;
         if v.asked.is_some() || v.state == SessionState::Asking {
             return Some(
                 "It's asking something of its own: that's the person's to answer before it is closed."
@@ -902,7 +1151,10 @@ impl CrewHub {
                 return Some("Its tickets couldn't be read, so it stays open for now.".into());
             }
         }
-        let (open, kept) = self.left_behind(&service, v, of.as_ref()).await;
+        let (open, kept) = match &overseer {
+            Some((service, _)) => self.left_behind(service, v, of.as_ref()).await,
+            None => (Vec::new(), held(&folder(&v.cwd).await, &[])),
+        };
         // A newer session carries its ticket, and its pull requests with it.
         let open = match self.superseded(v.id).await {
             true => Vec::new(),
@@ -1332,21 +1584,78 @@ mod tests {
     use super::*;
 
     #[test]
-    fn it_closes_what_it_started_at_act_and_what_it_was_handed_only_at_act_fully() {
+    fn it_closes_what_it_started_at_act_and_anything_else_only_at_act_fully() {
         use How::*;
-        assert_eq!(what_to_do(Level::Full, Started), Some(Do::Close));
-        assert_eq!(what_to_do(Level::Full, Handed), Some(Do::Close));
         assert_eq!(what_to_do(Level::Act, Started), Some(Do::Close));
-        assert_eq!(what_to_do(Level::Act, Handed), Some(Do::Suggest));
-        assert_eq!(what_to_do(Level::Suggest, Started), Some(Do::Suggest));
-        assert_eq!(what_to_do(Level::Suggest, Handed), Some(Do::Suggest));
-        // The person's own sessions, taken on by itself, never; and at
-        // Watch it only looks.
-        for level in [Level::Watch, Level::Suggest, Level::Act, Level::Full] {
-            assert_eq!(what_to_do(level, Taken), None, "{level:?}");
+        for how in [Started, Handed, Taken] {
+            assert_eq!(what_to_do(Level::Full, how), Some(Do::Close), "{how:?}");
+            assert_eq!(
+                what_to_do(Level::Suggest, how),
+                Some(Do::Suggest),
+                "{how:?}"
+            );
+            assert_eq!(
+                what_to_do(Level::Watch, how),
+                None,
+                "{how:?}: it only looks"
+            );
         }
-        assert_eq!(what_to_do(Level::Watch, Started), None);
-        assert_eq!(what_to_do(Level::Watch, Handed), None);
+        assert_eq!(what_to_do(Level::Act, Handed), Some(Do::Suggest));
+        assert_eq!(what_to_do(Level::Act, Taken), Some(Do::Suggest));
+    }
+
+    #[test]
+    fn each_finished_session_has_one_closer_whoever_started_it() {
+        let id = Uuid::new_v4();
+        let bosses: HashSet<&str> = ["sarah", "mia"].into_iter().collect();
+        let sarahs = Charge::new(id, "sarah", How::Taken, None);
+        assert_eq!(
+            closer_of("sarah", Some(&sarahs), &bosses, false),
+            Some(How::Taken)
+        );
+        assert_eq!(
+            closer_of("mia", Some(&sarahs), &bosses, true),
+            None,
+            "sarah runs it"
+        );
+        // Never charged, let go, or its boss no longer oversees here: its
+        // scope's overseer's alone.
+        let mut let_go = sarahs.clone();
+        let_go.released_at = Some(Utc::now());
+        let gone = Charge::new(id, "lena", How::Started, None);
+        for charge in [None, Some(&let_go), Some(&gone)] {
+            assert_eq!(
+                closer_of("mia", charge, &bosses, true),
+                Some(How::Handed),
+                "{charge:?}"
+            );
+            assert_eq!(
+                closer_of("sarah", charge, &bosses, false),
+                None,
+                "{charge:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_session_whose_cli_ended_in_a_terminal_rests_and_one_running_there_doesnt() {
+        use super::super::close_asked::tests::view;
+        let now = Utc::now();
+        let ended = view(SessionState::Stopped, false);
+        assert!(rested(&ended, now, SETTLE));
+        let mut terminal = view(SessionState::Done, false);
+        terminal.terminal_id = Some(Uuid::new_v4());
+        assert!(rested(&terminal, now, SETTLE), "its CLI ended there");
+        terminal.live = true;
+        assert!(
+            !rested(&terminal, now, SETTLE),
+            "its CLI runs in their terminal"
+        );
+        let mut other = view(SessionState::Stopped, false);
+        other.origin = Origin::External;
+        assert!(rested(&other, now, SETTLE), "gone from the other terminal");
+        other.state = SessionState::Done;
+        assert!(!rested(&other, now, SETTLE), "it may still run there");
     }
 
     fn pull(open: bool, merged: bool) -> Option<Pull> {

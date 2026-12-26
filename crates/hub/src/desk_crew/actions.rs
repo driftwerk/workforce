@@ -2506,9 +2506,11 @@ impl CrewHub {
                 let was = d.view(*session).map_err(plain)?;
                 let boss = by.party.kind == crew::PartyKind::Manager;
                 let asked = *asked && boss;
+                let finished = order.finished && boss && !asked;
+                let runs = d.runs_now(*session);
                 if asked {
                     // Only what would cut off the person where they are.
-                    if let Some(why) = super::close_asked::kept_open(&was) {
+                    if let Some(why) = super::close_asked::kept_open(&was, runs) {
                         return Err(why.into());
                     }
                     if super::close_asked::in_tool_call(&was) && !order.urgent {
@@ -2519,13 +2521,17 @@ impl CrewHub {
                     }
                 } else {
                     // The shell a tracked session runs in is the person's.
-                    if was.terminal_id.is_some() {
+                    if was.terminal_id.is_some() && runs {
                         return Err("That session runs in the person's own Desk terminal, so it can't be closed from here.".into());
                     }
                     // A boss's own: only one it may end, at rest, nobody's
                     // now and with nothing to lose.
                     if boss {
-                        if !d.may_end(*session, Some(&by)) {
+                        let may = match finished {
+                            true => d.may_end_finished(*session, Some(&by)),
+                            false => d.may_end(*session, Some(&by)),
+                        };
+                        if !may {
                             return Err(format!("Only the person closes {NOT_ITS}."));
                         }
                         if let Some(why) = apart(|| self.close_held(&was, &by.party.id)).await {
@@ -2537,16 +2543,23 @@ impl CrewHub {
                         apart(|| self.cancel_to_close(&was, &by)).await?;
                     }
                 }
-                // The person's yes to a suggestion made a while ago, or their
-                // ask: what has changed since is closed as they said, but
-                // removed only when it still has nothing to lose.
-                let removable =
+                // A boss's own close was held for what would be lost. What
+                // the folder of one the person asked closed holds stays
+                // where it ran, said: their ask removes it all the same.
+                let nothing_lost =
                     (boss && !asked) || apart(|| super::closing::nothing_to_lose(&was)).await;
+                let left_in_folder = match asked && !nothing_lost {
+                    true => super::workspace::held(&super::workspace::folder(&was.cwd).await, &[]),
+                    false => None,
+                };
+                let removable = asked || nothing_lost;
                 done.resumable = was.cli_session_id.is_some();
                 let name = was.label().to_string();
-                let ended = match asked {
-                    true => apart(|| d.end_asked(*session, by)).await,
-                    false => apart(|| d.end(*session, Some(by))).await,
+                let ended = match (was.state == SessionState::Closed, asked, finished) {
+                    (true, ..) => Ok(was.clone()),
+                    (false, true, _) => apart(|| d.end_asked(*session, by)).await,
+                    (false, false, true) => apart(|| d.end_finished(*session, by)).await,
+                    (false, false, false) => apart(|| d.end(*session, Some(by))).await,
                 };
                 match ended {
                     Ok(_) => {}
@@ -2577,24 +2590,46 @@ impl CrewHub {
                         "closed {name}; it stays among the closed sessions, as it has work in its folder or was busy"
                     ));
                 }
-                // A review's worktree Desk made goes with it, whoever closed it.
-                if let Ok(Some(l)) = d.store().pr_review_of(*session).await {
-                    if let Some(head) = l.head_sha.as_deref() {
-                        super::review::drop_worktree(&was, &l.pr, head).await;
+                // A review's worktree Desk made goes with it, whoever closed
+                // it, while it holds nothing that would be lost.
+                if nothing_lost {
+                    if let Ok(Some(l)) = d.store().pr_review_of(*session).await {
+                        if let Some(head) = l.head_sha.as_deref() {
+                            super::review::drop_worktree(&was, &l.pr, head).await;
+                        }
                     }
                 }
+                let kept = left_in_folder
+                    .map(|k| format!("; its folder still holds work ({k}), kept where it ran, so tell the person"))
+                    .unwrap_or_default();
                 // Gone from Desk as the person's Remove takes it, its
                 // conversation and folder kept: Undo brings it back.
                 match apart(|| d.remove_closed(*session)).await {
-                    Ok(Some(kept)) => {
-                        done.removed = Some(kept);
-                        Ok(format!("closed and removed {name}"))
+                    Ok(Some(kept_session)) => {
+                        done.removed = Some(kept_session);
+                        Ok(format!("closed and removed {name}{kept}"))
                     }
-                    Ok(None) => Ok(format!("closed {name}")),
+                    // Nothing of its engine's to resume: the person's ask
+                    // removes it as their Remove does, but a Devin
+                    // session's, whose files would go with it.
+                    Ok(None) if asked && was.engine == Engine::Devin => Ok(format!(
+                        "closed {name}, which stays among the closed sessions: a Devin session's files go with it once removed, so the person removes it in Desk{kept}"
+                    )),
+                    Ok(None) if asked && was.cli_session_id.is_none() => match apart(|| d.remove(*session, workforce_desk::Removal::default())).await {
+                        Ok(_) => Ok(format!("closed and removed {name}; it never had a conversation to bring back{kept}")),
+                        Err(e) => {
+                            tracing::warn!(%session, error = %e, "a closed session couldn't be removed from Desk");
+                            Ok(format!(
+                                "closed {name}, which stays among the closed sessions: {}{kept}",
+                                plain(e).trim_end_matches('.')
+                            ))
+                        }
+                    },
+                    Ok(None) => Ok(format!("closed {name}{kept}")),
                     Err(e) => {
                         tracing::warn!(%session, error = %e, "a closed session couldn't be removed from Desk");
                         Ok(format!(
-                            "closed {name}, which stays among the closed sessions: {}",
+                            "closed {name}, which stays among the closed sessions: {}{kept}",
                             plain(e).trim_end_matches('.')
                         ))
                     }

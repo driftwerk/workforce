@@ -1696,6 +1696,66 @@ async fn a_boss_ends_what_it_started_or_was_handed_only_while_it_runs_it_or_let_
     .await;
 }
 
+/// A session whose work its boss judged finished is its to end whoever
+/// started it, the person, the boss itself or nobody, and a charge it was
+/// let go from too; never one another boss runs now.
+#[tokio::test]
+async fn a_finished_session_is_any_bosss_to_end_but_one_another_runs() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk(pool, dir.path()).await;
+        let boss = By::manager("sarah", "Sarah", "its work is done");
+        let persons = new_session(&d, dir.path()).await.id;
+        let taken = new_session(&d, dir.path()).await.id;
+        d.take_on(taken, &sarah(), How::Taken, &Default::default(), &By::you())
+            .await
+            .unwrap();
+        let let_go = new_session(&d, dir.path()).await.id;
+        d.take_on(
+            let_go,
+            &Party::manager("mia", "Mia"),
+            How::Started,
+            &Default::default(),
+            &By::you(),
+        )
+        .await
+        .unwrap();
+        d.release(let_go, &By::you()).await.unwrap();
+        let others = new_session(&d, dir.path()).await.id;
+        d.take_on(
+            others,
+            &Party::manager("mia", "Mia"),
+            How::Started,
+            &Default::default(),
+            &By::you(),
+        )
+        .await
+        .unwrap();
+        for (id, ok) in [
+            (persons, true),
+            (taken, true),
+            (let_go, true),
+            (others, false),
+        ] {
+            assert_eq!(d.may_end_finished(id, Some(&boss)), ok, "{id}");
+            assert!(!d.may_end_finished(id, None), "{id}");
+            assert!(d.may_end_finished(id, Some(&By::you())), "{id}");
+        }
+        assert!(
+            !d.may_end(persons, Some(&boss)),
+            "its own close is still held to its own"
+        );
+        d.end_finished(persons, boss.clone()).await.unwrap();
+        assert_eq!(d.view(persons).unwrap().state, SessionState::Closed);
+        assert!(matches!(
+            d.end_finished(others, boss).await,
+            Err(DeskError::Conflict(_))
+        ));
+        assert_ne!(d.view(others).unwrap().state, SessionState::Closed);
+    })
+    .await;
+}
+
 /// A charge its grant stopped letting its boss hold is kept as the
 /// grant's, across a restart, and leaves the session the person's to end.
 #[tokio::test]

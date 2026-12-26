@@ -465,32 +465,21 @@ impl CrewHub {
             }
             read.insert(ANY_MACHINE.to_string(), std::time::Instant::now());
         }
-        let machines = match self
-            .machine_ask(ANY_MACHINE, &boss, "desk.machines", json!({}))
-            .await
-        {
-            Ok(v) => v,
+        let machines = match self.persons_machines(&boss).await {
+            Ok(m) => m,
             Err(e) => {
                 tracing::debug!(error = %e, "the person's machines weren't read");
                 return;
             }
         };
-        let had: BTreeSet<String> = machines["machines"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|m| m["name"].as_str())
-            .filter(|m| super::relay::machine_ok(m))
-            .map(str::to_string)
-            .collect();
-        self.machine_known.lock().retain(|m, _| had.contains(m));
-        let reached: Vec<&str> = machines["machines"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|m| m["reached"].as_bool() == Some(true))
-            .filter_map(|m| m["name"].as_str())
-            .filter(|m| had.contains(*m))
+        let had: BTreeSet<&str> = machines.iter().map(|(m, _)| m.as_str()).collect();
+        self.machine_known
+            .lock()
+            .retain(|m, _| had.contains(m.as_str()));
+        let reached: Vec<&str> = machines
+            .iter()
+            .filter(|(_, reached)| *reached)
+            .map(|(m, _)| m.as_str())
             .collect();
         // Each at once, none waited on past a short while: a slow machine
         // keeps what was last read of it.
@@ -520,6 +509,26 @@ impl CrewHub {
             }
         }
         self.say_unread(&reached, since);
+    }
+
+    /// The person's machines as Desk on this computer knows them, asked as
+    /// `boss`, each with whether Desk reaches it now.
+    pub(crate) async fn persons_machines(
+        &self,
+        boss: &str,
+    ) -> Result<Vec<(String, bool)>, MachineRefused> {
+        let machines = self
+            .machine_ask(ANY_MACHINE, boss, "desk.machines", json!({}))
+            .await?;
+        Ok(machines["machines"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|m| {
+                let name = m["name"].as_str().filter(|n| super::relay::machine_ok(n))?;
+                Some((name.to_string(), m["reached"].as_bool() == Some(true)))
+            })
+            .collect())
     }
 
     /// Says once, in the log and on the Floor, each machine Desk reaches

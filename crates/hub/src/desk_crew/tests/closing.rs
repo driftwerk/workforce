@@ -9,7 +9,8 @@
 //! - Asked to close what is finished, at Act fully it closes and removes
 //!   its own (`crew.close_session`), never one with work left in its
 //!   folder, and only suggests one that isn't its own.
-//! - One the person handed it is only suggested at Act.
+//! - One the person handed it, one it let go, and one it never ran are
+//!   only suggested at Act; at Act fully each is closed, whoever started it.
 //! - One with uncommitted work, or one the person typed into just now,
 //!   stays open; the first is said once.
 //! - One whose close was undone is never closed again.
@@ -517,8 +518,10 @@ async fn asked_to_close_a_boss_ends_what_it_let_go_as_done_and_never_what_it_no_
     .await;
 }
 
+/// One its boss let go is no longer its own: at Act the sweep only
+/// suggests closing it, as any session it didn't start.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_sweep_never_closes_a_session_its_boss_let_go() {
+async fn at_act_the_sweep_closes_what_it_runs_and_only_suggests_one_its_boss_let_go() {
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
         let base = std::fs::canonicalize(dir.path()).unwrap();
@@ -539,6 +542,16 @@ async fn the_sweep_never_closes_a_session_its_boss_let_go() {
         })
         .await;
         assert_eq!(state(&d, let_go.id), SessionState::Done);
+        eventually("closing the let-go one suggested", async || {
+            crew.look_at_finished_sessions().await;
+            d.store()
+                .suggestions(50)
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|s| s.action["input"]["session_id"] == let_go.id.to_string())
+        })
+        .await;
     })
     .await;
 }

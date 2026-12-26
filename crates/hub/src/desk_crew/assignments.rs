@@ -186,6 +186,10 @@ pub(crate) struct Order {
     /// A request allowed with this allows what is like it for the rest of
     /// its session, where its engine offers that.
     pub always: bool,
+    /// A close of a session whose work its boss's closer judged finished:
+    /// whoever started it, unless another boss runs it now
+    /// ([`workforce_desk::Desk::end_finished`]).
+    pub finished: bool,
 }
 
 impl Order {
