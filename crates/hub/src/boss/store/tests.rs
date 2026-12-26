@@ -3549,7 +3549,7 @@ async fn watch_children(store: &dyn BossStore) {
 }
 
 async fn work_names(store: &dyn BossStore) {
-    let main = conversation(store, &unique("kingsley"), "main").await;
+    let main = conversation(store, &unique("ann"), "main").await;
     let added = store
         .add_item(&item(main.id, "Why is the export slow?", 0))
         .await
@@ -3604,7 +3604,7 @@ async fn work_names(store: &dyn BossStore) {
 }
 
 async fn helper_threads(store: &dyn BossStore) {
-    let main = conversation(store, &unique("kingsley"), "main").await;
+    let main = conversation(store, &unique("ann"), "main").await;
     let (ask, another) = (Uuid::new_v4(), Uuid::new_v4());
     let id = Uuid::new_v4();
     let helper = store.ensure_helper(id, &main, ask, "row-1").await.unwrap();

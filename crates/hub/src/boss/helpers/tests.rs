@@ -251,11 +251,11 @@ async fn family() -> Family {
     let bosses = Bosses::local(Arc::new(MemoryBossStore::default()));
     let sessions = InMemorySessionStore::new();
     let dm = sessions
-        .get_or_create(DESK_CHANNEL, "kingsley", "desk")
+        .get_or_create(DESK_CHANNEL, "ann", "desk")
         .unwrap();
     let main = bosses
         .store
-        .ensure(dm.id.parse().unwrap(), &BossKey::main("desk", "kingsley"))
+        .ensure(dm.id.parse().unwrap(), &BossKey::main("desk", "ann"))
         .await
         .unwrap();
     Family {
