@@ -5,11 +5,12 @@
 
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
+use workforce_desk::open_item::{ClosedBy, NewItem, OpenKind};
 
 use super::conversing::{conversing, with_stores};
 use super::*;
 use crate::boss::store::{
-    ChannelState, Conversation, Holder, Notice, NoticeKind, PauseWhy, WorkItem,
+    ChannelState, Conversation, Holder, NewNotice, Notice, NoticeKind, PauseWhy, WorkItem,
 };
 use crate::boss::{BossKey, BossStore};
 
@@ -282,6 +283,118 @@ async fn a_channel_whose_open_work_was_taken_back_is_closed_and_the_work_stays()
                 (None, was.parent, was.due_at)
             );
         }
+    })
+    .await;
+}
+
+/// A channel is archived as it is closed, or once done, when asked: never
+/// while it holds open work or a question unanswered. A plain close leaves
+/// it done; an archived one keeps its messages and opens again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_channel_is_archived_at_once_unless_it_holds_open_work_or_a_question() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (boss, crew, _d, _llm) =
+            overseeing_conversing(dir.path(), pool, &conversing("act", ""), Arc::clone(&store))
+                .await;
+        let dm = boss
+            .sessions
+            .get_or_create(DESK_CHANNEL, PERSON, "desk")
+            .unwrap();
+        crate::boss::channels::shows(boss.sessions.as_ref(), &dm.id).unwrap();
+        let main = store
+            .ensure(dm.id.parse().unwrap(), &BossKey::main("desk", PERSON))
+            .await
+            .unwrap();
+        store.begin_turn(main.id).await.unwrap();
+        let channel = |input: Value| call(&boss, main.id, crate::boss::channels::NAME, input);
+        let now = store.now().await.unwrap();
+        let add = |title: &str| WorkItem {
+            title: title.into(),
+            ..crate::boss::work::blank(Uuid::new_v4(), main.id, now, now)
+        };
+        let goal = store.add_item(&add("Billing export")).await.unwrap();
+        let docs = store.add_item(&add("Docs")).await.unwrap();
+        let on = json!(goal.id.to_string());
+        channel(json!({ "action": "open", "item": on }))
+            .await
+            .unwrap();
+        let billing = child(store.as_ref(), &main).await;
+        let named = json!(billing.id.to_string());
+        let close = || channel(json!({ "action": "close", "channel": named }));
+        let archive = || channel(json!({ "action": "close", "channel": named, "archive": true }));
+        let take = |item: Uuid| channel(json!({ "action": "take", "item": item.to_string() }));
+        let state = || async {
+            child(store.as_ref(), &main)
+                .await
+                .child
+                .map(|c| c.state)
+                .unwrap()
+        };
+        let mut session = boss.sessions.get(&billing.id.to_string()).unwrap().unwrap();
+        session.add_assistant_message("The CSV writer is done.", 6);
+        boss.sessions.save(&session).unwrap();
+
+        assert!(archive().await.unwrap_err().contains("is still open"));
+        assert_eq!(state().await, ChannelState::Open, "its own work is open");
+        take(goal.id).await.unwrap();
+        assert!(store.hand(docs.id, billing.id).await.unwrap());
+        assert!(archive().await.unwrap_err().contains("still holds “Docs”"));
+        assert_eq!(state().await, ChannelState::Open, "other work it holds is");
+        take(docs.id).await.unwrap();
+
+        let desk = crew.desk().store();
+        let new = NewItem::ask("desk", OpenKind::Ask, None, "Commas or semicolons?");
+        let asked = desk.item_open(&new).await.unwrap().item().clone();
+        crate::boss::channels::asked(store.as_ref(), &billing, asked.id)
+            .await
+            .unwrap();
+        assert!(archive().await.unwrap_err().contains("still unanswered"));
+        assert_eq!(state().await, ChannelState::Open, "the person was asked");
+
+        close().await.unwrap();
+        assert_eq!(state().await, ChannelState::Done, "a plain close");
+        assert!(close().await.unwrap().ends_with("is closed already."));
+        assert!(archive().await.unwrap_err().contains("still unanswered"));
+        assert_eq!(state().await, ChannelState::Done, "nor once it is done");
+        desk.item_close(asked.id, ClosedBy::Person, "Semicolons.")
+            .await
+            .unwrap();
+
+        let notice = NewNotice {
+            conversation: billing.id,
+            kind: NoticeKind::Asked,
+            source: "desk".into(),
+            about: None,
+            dedupe: format!("asked:{}:1", Uuid::new_v4()),
+            text: "Which branch?".into(),
+            at: now,
+            digest: None,
+        };
+        let seq = store.record(&notice).await.unwrap().unwrap();
+        assert!(archive().await.unwrap_err().contains("still unanswered"));
+        assert_eq!(state().await, ChannelState::Done, "a session asked it");
+        assert!(store.mark_waited(billing.id, seq).await.unwrap());
+
+        archive().await.unwrap();
+        assert_eq!(state().await, ChannelState::Archived);
+        assert!(archive().await.unwrap().ends_with("is archived already."));
+        let listed = store.children(main.id, false).await.unwrap();
+        assert!(
+            listed.iter().all(|c| c.id != billing.id),
+            "gone from the list"
+        );
+        let read = || channel(json!({ "action": "read", "channel": named }));
+        assert!(read().await.unwrap().contains("The CSV writer is done."));
+
+        channel(json!({ "action": "open", "item": on }))
+            .await
+            .unwrap();
+        assert_eq!(state().await, ChannelState::Open, "opened again");
+        assert!(read().await.unwrap().contains("The CSV writer is done."));
+        take(goal.id).await.unwrap();
+        archive().await.unwrap();
+        assert_eq!(state().await, ChannelState::Archived, "closed and archived");
     })
     .await;
 }

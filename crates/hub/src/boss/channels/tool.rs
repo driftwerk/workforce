@@ -2,6 +2,7 @@
 //! hands work to one or takes it back, tells and reads one, closes one, and
 //! makes a thread a channel; a child tells main and reads it.
 
+use std::collections::HashSet;
 use std::sync::{Arc, Weak};
 use std::time::Instant;
 
@@ -18,16 +19,19 @@ use workforce_desk::open_item::{NewItem, OpenKind};
 use workforce_desk::open_item_store::Opened;
 
 use super::{
-    about, listed, named, open, room, said, tell_main, Event, FULL, KEEP, MOVE, OFF, UNSHOWN,
+    about, ask_key, listed, named, open, room, said, tell_main, Event, FULL, KEEP, MOVE, OFF,
+    UNSHOWN,
 };
-use crate::boss::store::{BossStore, ChannelState, Child, Conversation, NewNotice, NoticeKind};
-use crate::boss::{work, BossKey, Bosses};
+use crate::boss::store::{
+    BossStore, ChannelState, Child, Conversation, NewNotice, NoticeKind, WorkItem,
+};
+use crate::boss::{notices, work, BossKey, Bosses};
 use crate::conversation_seed::SeedScope;
 use crate::desk_crew::CrewHub;
 
 pub const NAME: &str = "crew.channel";
 
-const DESCRIPTION: &str = "Your channels: conversations of your own beside your main one with the person, each a channel for one piece of work or a thread of your DM, every one running at the same time as you. From main: list them (all: the archived too), open one for a piece of work at the top of your work list (item), hand an item to a channel (item, channel) or take it back into main (item), tell a channel something it should act on (channel, text), read what was said there lately (channel, since), close one whose work is closed (channel), make a thread the channel for a piece of work (channel, item), or move the person's words in main that are about one channel's work there with your answer to them (message: their message's id, channel), as their settings say: offered on a card, moved, or kept in main. From a channel: tell main what spans other work (text; wake: true only when main must act on it now, else it reaches main with its next turn), or read main (since); a thread reads main but tells it nothing. A channel is named by the channel id the Channels block gives, an item by its handle or id.";
+const DESCRIPTION: &str = "Your channels: conversations of your own beside your main one with the person, each a channel for one piece of work or a thread of your DM, every one running at the same time as you. From main: list them (all: the archived too), open one for a piece of work at the top of your work list (item), hand an item to a channel (item, channel) or take it back into main (item), tell a channel something it should act on (channel, text), read what was said there lately (channel, since), close one whose work is closed or taken back (channel; archive: true, for one done already too, when the person wants it gone from their list: it leaves it at once, its messages kept), make a thread the channel for a piece of work (channel, item), or move the person's words in main that are about one channel's work there with your answer to them (message: their message's id, channel), as their settings say: offered on a card, moved, or kept in main. From a channel: tell main what spans other work (text; wake: true only when main must act on it now, else it reaches main with its next turn), or read main (since); a thread reads main but tells it nothing. A channel is named by the channel id the Channels block gives, an item by its handle or id.";
 
 text_enum!(Act {
     List => "list",
@@ -284,13 +288,22 @@ fn read(r: &Reached<'_>, id: Uuid, scope: SeedScope, input: &Value) -> Result<St
 
 /// A channel closed: done, what it still acts on handed back to main. Its
 /// own work must be closed, or taken back from it, first: work taken back
-/// stays open where it is.
+/// stays open where it is. With `archive`, one done already too, it is
+/// archived at once, never while it holds open work or an unanswered
+/// question: nothing of it is deleted, and it can be opened again.
 async fn closed(r: &Reached<'_>, input: &Value) -> Result<String, String> {
     let channel = channel(r, input).await?;
     let store = r.bosses.store.as_ref();
     let name = named(store, &channel).await.map_err(unread)?;
-    if is_closed(&channel) {
-        return Ok(format!("{name} is closed already."));
+    let archive = input["archive"].as_bool().unwrap_or(false);
+    match channel.child.as_ref().map(|c| c.state) {
+        Some(ChannelState::Archived) if archive => {
+            return Ok(format!("{name} is archived already."));
+        }
+        Some(ChannelState::Done | ChannelState::Archived) if !archive => {
+            return Ok(format!("{name} is closed already."));
+        }
+        _ => {}
     }
     if channel.child.as_ref().is_some_and(|c| c.watch) {
         return Err(format!(
@@ -307,6 +320,9 @@ async fn closed(r: &Reached<'_>, input: &Value) -> Result<String, String> {
             "Not closed: its work “{}” is still open. Mark it done with crew.work (with its evidence), drop it, or take it back first.",
             open.title
         ));
+    }
+    if archive {
+        return archived(r, &channel, &name, &items).await;
     }
     let held = |id: Option<Uuid>| {
         id.and_then(|id| items.iter().find(|i| i.id == id))
@@ -325,6 +341,58 @@ async fn closed(r: &Reached<'_>, input: &Value) -> Result<String, String> {
     Ok(format!(
         "Closed {name}; what it still held is yours again in main."
     ))
+}
+
+/// `channel`, named `name`, archived, unless it still acts on open work
+/// among `items` or a question asked there is unanswered.
+async fn archived(
+    r: &Reached<'_>,
+    channel: &Conversation,
+    name: &str,
+    items: &[WorkItem],
+) -> Result<String, String> {
+    if let Some(open) = items
+        .iter()
+        .find(|i| i.held_by == Some(channel.id) && i.state.is_open())
+    {
+        return Err(format!(
+            "Not archived: {name} still holds “{}”, which is open. Mark it done with crew.work (with its evidence), drop it, or take it back first.",
+            open.title
+        ));
+    }
+    if unanswered(r, channel).await.map_err(unread)? {
+        return Err(format!(
+            "Not archived: a question asked in {name} is still unanswered. Have it answered or settled first."
+        ));
+    }
+    r.bosses
+        .store
+        .set_channel_state(channel.id, ChannelState::Archived)
+        .await
+        .map_err(unkept)?;
+    Ok(format!(
+        "Archived {name}: it is gone from the person's list, its messages are kept, and it can be opened again."
+    ))
+}
+
+/// Whether a question of `channel`'s waits on an answer: one it asked the
+/// person, one the person was given of a session charged to it, or one such
+/// a session asked it.
+async fn unanswered(r: &Reached<'_>, channel: &Conversation) -> Result<bool> {
+    let store = r.bosses.store.as_ref();
+    let agent = r.service.agent_id.as_str();
+    let charged: HashSet<String> = store
+        .charges_of(channel.id)
+        .await?
+        .into_iter()
+        .map(|c| c.session)
+        .collect();
+    let open = r.crew.desk().store().items_not_closed(Some(agent)).await?;
+    let waits = open.iter().any(|i| {
+        charged.contains(&ask_key(i.id))
+            || (i.waits_on_answer() && i.session.is_some_and(|s| charged.contains(&s.to_string())))
+    });
+    Ok(waits || notices::unanswered_in(r.crew, store, agent, channel.id).await?)
 }
 
 /// A thread made the channel for a piece of work, the work handed to it:
@@ -426,7 +494,7 @@ async fn offered(
 }
 
 /// The item of the family's list `input` names.
-async fn item(r: &Reached<'_>, input: &Value) -> Result<crate::boss::store::WorkItem, String> {
+async fn item(r: &Reached<'_>, input: &Value) -> Result<WorkItem, String> {
     let said = text(input, "item").ok_or("Say which item: its handle or id.")?;
     let items = r
         .bosses
@@ -509,6 +577,7 @@ impl Tool for ChannelTool {
                 "text": { "type": "string", "description": "tell: what to tell" },
                 "wake": { "type": "boolean", "description": "tell, from a channel: true when main must act on it now; otherwise it reaches main with its next turn" },
                 "since": { "type": "string", "description": "read: only what was said after this time (RFC 3339)" },
+                "archive": { "type": "boolean", "description": "close: archive it at once, one done already too, so it leaves the person's list; refused while it holds open work or an unanswered question" },
                 "all": { "type": "boolean", "description": "list: the archived channels too" }
             },
             "required": ["action"]
