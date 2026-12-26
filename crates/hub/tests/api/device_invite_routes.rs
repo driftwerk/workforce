@@ -326,14 +326,17 @@ async fn it_is_off_unless_the_workspace_turns_it_on() {
 }
 
 #[tokio::test]
-async fn an_admin_is_told_which_phones_werent_ended() {
+async fn a_computer_whose_phones_werent_ended_is_nobody_elses() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("pairing.db");
     let hub = hub_over(SqlitePairingStore::open(&path).unwrap(), on()).await;
     hub.phone(1).await;
     workforce_hub::meanwhile::fail_to_end_what_is_let_in(&path);
     let admin = Identity::new("Admin", IdentityRole::SystemAdmin);
-    hub.identities.create(&admin).unwrap();
+    let kim = Identity::new("Kim", IdentityRole::Member);
+    for person in [&admin, &kim] {
+        hub.identities.create(person).unwrap();
+    }
     let answer = reqwest::Client::new()
         .put(format!(
             "http://{}/api/identities/{}",
@@ -348,6 +351,34 @@ async fn an_admin_is_told_which_phones_werent_ended() {
     let said: Value = answer.json().await.unwrap();
     assert!(said["error"].as_str().unwrap().contains("weren't ended"));
     assert!(!hub.sam_now().linked_ids.contains_key("desktop_device:mac"));
+
+    let admin = token_for(&admin);
+    let link = async || {
+        let kims = json!({ "identity_id": kim.id, "device_kind": "desktop_device" });
+        reqwest::Client::new()
+            .post(format!(
+                "http://{}/api/pair/devices/mac/link",
+                hub.copies[0]
+            ))
+            .bearer_auth(&admin)
+            .json(&kims)
+            .send()
+            .await
+            .unwrap()
+            .status()
+    };
+    let kims_links = || {
+        let kim = hub.identities.get_by_id(kim.id).unwrap().unwrap();
+        kim.linked_ids.len()
+    };
+    assert_eq!(link().await, StatusCode::CONFLICT);
+    assert_eq!((kims_links(), hub.let_in().len()), (0, 1));
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch("DROP TRIGGER let_in_stays")
+        .unwrap();
+    assert_eq!(link().await, StatusCode::OK);
+    assert_eq!((kims_links(), hub.let_in().len()), (1, 0));
 }
 
 #[tokio::test]

@@ -732,6 +732,16 @@ pub(crate) async fn link_existing_device(
                 already_linked: true,
             });
         }
+    } else {
+        // What it let in was for whoever had it before.
+        pairing
+            .revoke_let_in_by_async(device_id.to_string())
+            .await
+            .map_err(|e| {
+                warn!(%device_id, error = %e, "Revoking what a device had let in failed");
+                "The phones this computer connected earlier weren't ended, so it isn't \
+                 connected. Revoke them under Devices first."
+            })?;
     }
 
     hold_device(store, target.id, &kind, device_id, true)
@@ -1355,6 +1365,46 @@ mod tests {
         .await
         .unwrap();
         assert!(again.already_linked, "linking twice is a no-op");
+    }
+
+    #[tokio::test]
+    async fn a_device_whose_links_were_given_anew_starts_afresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("identities.db");
+        let devices = Arc::new(SqlitePairingStore::in_memory().unwrap());
+        let (pairing, store) = (
+            pairing_over(devices.clone(), 900),
+            SqliteIdentityStore::new(&path).unwrap(),
+        );
+        let before = person(&store, "before@example.com");
+        let after = person(&store, "after@example.com");
+        let code = request(&pairing, None, Some("desktop_device"), Some("client-1")).await;
+        let device = approve_and_link(&pairing, Some(&store), &code, "self", signed_in(before.id))
+            .await
+            .unwrap()
+            .device;
+        devices.register_device(&let_in_by(&device.id)).unwrap();
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute(
+                "UPDATE identities SET linked_ids = '[]' WHERE id = ?1",
+                [before.id.to_string()],
+            )
+            .unwrap();
+        store
+            .change_people(Whom::Relinked(before.id), &mut |people| {
+                people[0].linked_ids.clear();
+                Ok(true)
+            })
+            .unwrap();
+        assert!(!pairing.device("phone").unwrap().unwrap().revoked);
+
+        let to = after.id.to_string();
+        link_existing_device(&pairing, &store, &device.id, &to, "desktop_device")
+            .await
+            .unwrap();
+        assert!(pairing.device("phone").unwrap().unwrap().revoked);
+        assert_eq!(identity_for_device(&store, &device.id), Some(to));
     }
 
     #[tokio::test]

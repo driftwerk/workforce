@@ -617,6 +617,10 @@ pub async fn update_identity(
         &prior_role,
         identity.effective_role_key(),
     );
+    let holds = crate::device_link::devices_of(&identity);
+    for device_id in had.iter().filter(|id| !holds.contains(id)) {
+        tracing::info!(target: "audit.device_pair", approver = ?caller.identity_id, %device_id, identity_id = %uuid, "Device disconnected from an account");
+    }
     let is_ended = match &state.device_pairing {
         Some(pairing) => crate::device_link::end_what_left_let_in(pairing, had, &identity).await,
         None => true,
