@@ -498,11 +498,13 @@ async fn decisions_and_needs_you_are_laid_out() {
 async fn at_suggest_the_check_in_is_the_one_post() {
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
+        // The session never moves, and would soon be said to have gone
+        // quiet: a check-in of its own, and not what this is about.
         let (overseer, crew, d, _llm) = overseeing(
             dir.path(),
             pool,
             "Here is where things are.",
-            "[oversight]\nenabled = true\nlevel = \"suggest\"\n",
+            "[oversight]\nenabled = true\nlevel = \"suggest\"\nwake = { quiet_minutes = 0 }\n",
             &[],
         )
         .await;
@@ -530,15 +532,8 @@ async fn at_suggest_the_check_in_is_the_one_post() {
         tokio::time::sleep(Duration::from_millis(1500)).await;
         assert!(updates(&overseer).is_empty(), "no update of its own");
         // Told once: the same check-in is still the latest.
-        assert_eq!(
-            d.store()
-                .latest_check_in("desk")
-                .await
-                .unwrap()
-                .map(|c| c.id),
-            Some(check_in.id),
-            "told once"
-        );
+        let latest = d.store().latest_check_in("desk").await.unwrap().unwrap();
+        assert_eq!(latest.id, check_in.id, "told once, then: {}", latest.prompt);
         // Its message, in the DM, is the one post.
         let dm = overseer
             .sessions
