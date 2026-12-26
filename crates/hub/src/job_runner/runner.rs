@@ -408,11 +408,8 @@ impl JobRunner {
         principal: &workforce_common::session::TurnPrincipal,
         timeout_secs: u64,
     ) -> Option<String> {
-        if workforce_agent::talk::in_talk() {
-            return Some(
-                "a talk with an agent on another hub can't start work that carries on after it"
-                    .into(),
-            );
+        if let Some(why) = workforce_agent::talk::lasting_refusal() {
+            return Some(why.into());
         }
         let (tool, params) = match config {
             JobConfig::Tool(t) => (t.tool.as_str(), t.params.clone()),
@@ -2610,6 +2607,12 @@ mod agent_job_tests {
                 tool: "web.fetch".to_string(),
                 params: serde_json::json!({}),
             }),
+            serde_json::from_value(serde_json::json!({
+                "type": "monitor", "tool": "web.fetch", "interval_secs": 60,
+                "until": "true", "max_polls": 3,
+            }))
+            .unwrap(),
+            serde_json::from_value(serde_json::json!({ "type": "agent", "task": "look" })).unwrap(),
         ];
         let sam = workforce_common::session::TurnPrincipal::run_as(Some("sam".into()));
         for config in configs {

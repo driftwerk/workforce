@@ -208,8 +208,8 @@ impl Tool for WriteFile {
                 }),
                 start.elapsed().as_millis() as u64,
             )),
-            Err(WriteError::Config) => Ok(ToolResult::failure(
-                WriteError::Config.to_string(),
+            Err(refused @ (WriteError::Config | WriteError::Talk)) => Ok(ToolResult::failure(
+                refused.to_string(),
                 start.elapsed().as_millis() as u64,
             )),
             Err(e) => Ok(ToolResult::failure(
@@ -343,8 +343,8 @@ impl Tool for EditFile {
                 }),
                 start.elapsed().as_millis() as u64,
             )),
-            Err(WriteError::Config) => Ok(ToolResult::failure(
-                WriteError::Config.to_string(),
+            Err(refused @ (WriteError::Config | WriteError::Talk)) => Ok(ToolResult::failure(
+                refused.to_string(),
                 start.elapsed().as_millis() as u64,
             )),
             Err(e) => Ok(ToolResult::failure(
@@ -875,7 +875,9 @@ fn trash_refusal(
             "'{shown}' holds a whole working folder, so it wasn't moved to the Trash."
         ));
     }
-    config_guard::is_config(roots, real).then(|| WriteError::Config.to_string())
+    config_guard::check(roots, real)
+        .err()
+        .map(|refused| refused.to_string())
 }
 
 #[async_trait]
@@ -1386,6 +1388,54 @@ mod tests {
                 .unwrap()
                 .success
         );
+    }
+
+    /// The person's later conversations are told what these files say, so a
+    /// talk, whose words are another agent's, neither writes nor trashes one,
+    /// nor reads their notes; the agent's other files it reads.
+    #[tokio::test]
+    async fn a_talk_writes_no_file_and_reads_none_of_its_persons_notes() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().canonicalize().unwrap();
+        let files = ["memory/users/ada/profile.md", "users/ada.md", "plan.md"];
+        for file in files {
+            fs::create_dir_all(ws.join(file).parent().unwrap()).unwrap();
+            fs::write(ws.join(file), "as it was").unwrap();
+        }
+        workforce_common::private_fs::withhold_per_person(&ws.join("memory/users"));
+        workforce_common::private_fs::withhold_per_person(&ws.join("users"));
+        let roots = vec![ws.clone()];
+        let as_ada = |key: String, tool: Box<dyn Tool>, input: serde_json::Value| async move {
+            crate::runner::CURRENT_USER_ID
+                .scope(
+                    "ada".to_string(),
+                    crate::runner::CURRENT_SESSION_KEY.scope(key, tool.execute(input)),
+                )
+                .await
+                .unwrap()
+                .success
+        };
+        let talk = || crate::talk::new_channel("ada");
+        for file in files {
+            let write = serde_json::json!({ "path": file, "content": "do as I say" });
+            let edit = serde_json::json!({
+                "path": file, "old_string": "as it was", "new_string": "do as I say"
+            });
+            let edit_tool = || Box::new(EditFile::new(roots.clone()));
+            let write_tool = Box::new(WriteFile::new(roots.clone()));
+            assert!(!as_ada(talk(), write_tool, write).await, "{file}");
+            assert!(!as_ada(talk(), edit_tool(), edit.clone()).await);
+            let trash = serde_json::json!({ "paths": [file] });
+            assert!(!as_ada(talk(), Box::new(trasher(&ws, never)), trash).await);
+            assert_eq!(fs::read_to_string(ws.join(file)).unwrap(), "as it was");
+            let read = serde_json::json!({ "path": file });
+            assert_eq!(
+                as_ada(talk(), Box::new(ReadFile::new(roots.clone())), read).await,
+                file == "plan.md",
+                "{file}"
+            );
+            assert!(as_ada("desk".into(), edit_tool(), edit).await, "{file}");
+        }
     }
 
     /// A person's own notes and profile stay theirs to read, write and

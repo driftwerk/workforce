@@ -2428,7 +2428,8 @@ pub(crate) fn build_fused_recall_query(
 /// Scope is the current session's owner — sessions belonging to other users are
 /// never surfaced. If the current session can't be loaded the section is suppressed.
 /// So is an automated run's: its session is owned by its source, as is every
-/// other run's, whoever each one ran as.
+/// other run's, whoever each one ran as. And so is a talk's: an agent on
+/// another hub hears its answers.
 pub(crate) fn build_cross_session_summary(
     service: &AgentService,
     current_session_id: &str,
@@ -2436,7 +2437,7 @@ pub(crate) fn build_cross_session_summary(
     let Ok(Some(current)) = service.sessions.get(current_session_id) else {
         return String::new();
     };
-    if !is_person(&current.owner) {
+    if !is_person(&current.owner) || workforce_agent::talk::is_channel(&current.channel) {
         return String::new();
     }
 
@@ -2964,7 +2965,7 @@ pub(crate) async fn know_how_block(
     let access = crate::know_how::agent::access(service, Some(session), &person).await;
     let agent = service.agent_id.as_str();
     let shared = !own;
-    match crate::turn_extraction::is_eval_channel(&session.channel) {
+    match crate::turn_extraction::speaks_for_no_one(&session.channel) {
         true => {
             kh.for_eval(agent, &cfg, &person, question, &access, shared)
                 .await
@@ -2977,10 +2978,10 @@ pub(crate) async fn know_how_block(
 }
 
 /// Whether the turn's session is one know-how and turn extraction learn
-/// from: never an eval's, nor one that read the person's bank (which
-/// lessons skip too).
+/// from: never an eval's or a talk's, nor one that read the person's bank
+/// (which lessons skip too).
 pub(crate) fn learns_from(session: &workforce_common::session::Session) -> bool {
-    !crate::turn_extraction::is_eval_channel(&session.channel) && !session.read_personal()
+    !crate::turn_extraction::speaks_for_no_one(&session.channel) && !session.read_personal()
 }
 
 /// Learn from a finished turn in the background (see [`crate::know_how`]).
@@ -3071,14 +3072,15 @@ pub(crate) async fn spawn_know_how(
 
 /// Keep what a turn's prompt surfaced of the agent's lessons: the ids on
 /// the session for the post-turn reinforcement, and one event each for
-/// the lesson statistics. An eval's turn keeps neither: its lessons were
-/// surfaced by a set's question, not by a request anyone made.
+/// the lesson statistics. An eval's turn keeps neither, nor does a talk's:
+/// its lessons were surfaced by a set's question or another agent's, not by
+/// a request the person made.
 pub(crate) fn note_surfaced_lessons(
     service: &AgentService,
     session: &mut workforce_common::session::Session,
     prompt: &TurnPrompt,
 ) {
-    if crate::turn_extraction::is_eval_channel(&session.channel) {
+    if crate::turn_extraction::speaks_for_no_one(&session.channel) {
         return;
     }
     stash_injected_lessons(session, &prompt.injected_lessons);
@@ -3729,7 +3731,9 @@ pub(crate) async fn process_turn(
     // Counted while it runs, and remembering under the scope its agent
     // oversees as it begins (boss-gaps W8), whatever surface started it.
     let _in_flight = crate::memory_fence::TurnInFlight::begin(&service.workspace);
+    let began = SessionContext::capture();
     SessionContext {
+        key: workforce_agent::talk::key_for_turn(channel, began.key.clone()),
         user_id: Some(principal.to_string()),
         agent_id: Some(service.agent_id.as_str().to_string()),
         memory_fence: Some(crate::memory_fence::fence_for_turn(
@@ -3740,7 +3744,7 @@ pub(crate) async fn process_turn(
         )),
         // This turn's own: a turn a chat turn's tools start isn't one.
         chat: crate::serve::in_chat_turn(),
-        ..SessionContext::capture()
+        ..began
     }
     // The turn's own bank flag: its runs mark it, and what keeps the turn
     // after them asks it.
@@ -4007,13 +4011,7 @@ pub(crate) async fn process_admitted(
     // interaction"; writing `now` *before* the build would zero the gap
     // (and the builder suppresses gaps < 60s), so the block would never
     // appear and the agent would confabulate how long it's been.
-    if let Err(e) = workforce_common::temporal::TemporalSidecar::write(
-        &service.workspace,
-        user,
-        chrono::Utc::now(),
-    ) {
-        tracing::warn!(error = %e, "Failed to update temporal sidecar");
-    }
+    note_interaction(service, channel, user);
 
     // Resolve model: explicit override > session > preference > agent > default.
     // The override is used by scheduled jobs that pin a specific model
@@ -5194,12 +5192,14 @@ pub(crate) async fn process_message_with_progress(
     // Everything after admission runs as the principal, as in
     // `process_message`: urgent compaction, attachments and context
     // assembly before the spawn see who the turn is for.
+    let began = SessionContext::capture();
     SessionContext {
+        key: workforce_agent::talk::key_for_turn(channel, began.key.clone()),
         user_id: Some(principal.to_string()),
         agent_id: Some(service.agent_id.as_str().to_string()),
         // This turn's own: a turn a chat turn's tools start isn't one.
         chat: crate::serve::in_chat_turn(),
-        ..SessionContext::capture()
+        ..began
     }
     .scope(Box::pin(stream_admitted(
         service,
@@ -5231,6 +5231,21 @@ pub(crate) async fn process_message_with_progress(
         },
     )))
     .await
+}
+
+/// Notes when `user` last spoke with the agent, which a talk's turn, asked by
+/// another agent, is not.
+fn note_interaction(service: &AgentService, channel: &str, user: &str) {
+    if workforce_agent::talk::is_channel(channel) {
+        return;
+    }
+    if let Err(e) = workforce_common::temporal::TemporalSidecar::write(
+        &service.workspace,
+        user,
+        chrono::Utc::now(),
+    ) {
+        tracing::warn!(error = %e, "Failed to update temporal sidecar");
+    }
 }
 
 /// The body of [`Self::process_message_with_progress`] once the turn is
@@ -5300,6 +5315,11 @@ pub(crate) async fn stream_admitted(
             service
                 .sessions
                 .get_or_create(channel, &owner, service.agent_id.as_str())?
+        }
+        Some(Some(s)) if s.channel != channel && workforce_agent::talk::is_channel(&s.channel) => {
+            eyre::bail!(
+                "this conversation is a talk with an agent on another hub; start one of your own"
+            )
         }
         Some(Some(s)) => s,
         Some(None) => {
@@ -5672,13 +5692,7 @@ pub(crate) async fn stream_admitted(
     // interaction"; writing `now` *before* the build would zero the gap
     // (and the builder suppresses gaps < 60s), so the block would never
     // appear and the agent would confabulate how long it's been.
-    if let Err(e) = workforce_common::temporal::TemporalSidecar::write(
-        &service.workspace,
-        user,
-        chrono::Utc::now(),
-    ) {
-        tracing::warn!(error = %e, "Failed to update temporal sidecar");
-    }
+    note_interaction(service, channel, user);
 
     // Resolve model: step model override > 4-tier priority (session > preference > agent > default)
     let resolved_model = if let Some(model) = step_model {

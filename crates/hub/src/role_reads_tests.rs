@@ -3,7 +3,7 @@
 //! check goes through; a role read anywhere else would hand a talk its
 //! person's own powers, so a new one fails here until it is looked at.
 
-use std::path::{Path, PathBuf};
+use crate::source_scan::{code, crates, sources};
 
 /// The files that read a role, how many times, and why each is right.
 const READS: &[(&str, usize, &str)] = &[
@@ -12,11 +12,17 @@ const READS: &[(&str, usize, &str)] = &[
         5,
         "the shared checks, held in a talk",
     ),
-    ("hub-core/src/cap_gate.rs", 1, "scored through `authorize`"),
+    ("hub-core/src/cap_gate.rs", 2, "scored through `authorize`"),
     ("hub/src/api_handlers/device_pairing.rs", 1, "a route"),
-    ("hub/src/api_handlers/identity.rs", 13, "a route"),
+    ("hub/src/api_handlers/identity.rs", 16, "a route"),
     ("hub/src/api_handlers/identity_lifecycle.rs", 1, "a route"),
     ("hub/src/api_handlers/permissions.rs", 2, "a route"),
+    ("hub/src/api_handlers/stats.rs", 1, "a route"),
+    (
+        "hub/src/approvals/router.rs",
+        1,
+        "which admins are asked, never what the turn may do",
+    ),
     (
         "hub/src/desk_connections/mod.rs",
         1,
@@ -30,14 +36,22 @@ const READS: &[(&str, usize, &str)] = &[
         1,
         "whose login the hub's own calls run on",
     ),
-    ("hub/src/gateway.rs", 5, "routes"),
-    ("hub/src/identity_lifecycle_tool.rs", 1, "refused in a talk"),
+    ("hub/src/gateway.rs", 14, "routes"),
+    ("hub/src/identity_lifecycle_tool.rs", 2, "refused in a talk"),
     ("hub/src/identity_tool.rs", 2, "a member's in a talk"),
+    ("hub/src/jwt.rs", 8, "signing a person in"),
+    ("hub/src/oidc.rs", 1, "signing a person in"),
+    (
+        "hub/src/remote_mcp/agent_tools.rs",
+        2,
+        "how far a message is trusted: a talk's as a member's",
+    ),
     (
         "hub/src/remote_mcp/auth.rs",
-        1,
+        2,
         "a token's caller, before any turn",
     ),
+    ("hub/src/slack_manager.rs", 3, "who a Slack message is from"),
 ];
 
 const READERS: &[&str] = &[
@@ -46,45 +60,20 @@ const READERS: &[&str] = &[
     "can_manage_teams(",
     "effective_role_key(",
     "holder_read(",
+    "identity.role",
+    ".role.as_str()",
+    "IdentityRole::SystemAdmin",
 ];
-
-fn sources(dir: &Path) -> Vec<PathBuf> {
-    std::fs::read_dir(dir)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .flat_map(|path| match path.is_dir() {
-            true => sources(&path),
-            false => vec![path],
-        })
-        .collect()
-}
-
-/// `source` without its test items, and without comments.
-fn code(source: &str) -> String {
-    let mut in_test = false;
-    source
-        .lines()
-        .filter(|line| {
-            let was = in_test;
-            in_test = match was {
-                false => *line == "#[cfg(test)]",
-                true => !(*line == "}" || (line.ends_with(';') && !line.starts_with(' '))),
-            };
-            !was && !in_test && !line.trim_start().starts_with("//")
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
 
 #[test]
 fn a_role_is_read_only_where_a_talk_is_held_or_none_runs() {
-    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let crates = crates();
     let mut found: Vec<(String, usize)> = ["hub/src", "hub-core/src"]
         .iter()
         .flat_map(|dir| sources(&crates.join(dir)))
         .filter(|path| path.extension().is_some_and(|e| e == "rs"))
         .map(|path| {
-            let name = path.strip_prefix(crates).unwrap().display().to_string();
+            let name = path.strip_prefix(&crates).unwrap().display().to_string();
             (name.replace('\\', "/"), path)
         })
         .filter(|(name, _)| !name.contains("test"))

@@ -262,7 +262,7 @@ impl HubSkillToolInvoker {
             ));
         }
 
-        if let Some(why) = workforce_agent::talk::refusal(tool) {
+        if let Some(why) = workforce_agent::talk::refusal(tool, args) {
             tracing::warn!(
                 target: "sentinel.audit",
                 actor = %actor, tool = %tool, user = ?ctx.user_id,
@@ -854,6 +854,37 @@ mod tests {
         })
         .await
         .unwrap()
+    }
+
+    /// In a talk a skill calls no more for it than the talk itself may: not
+    /// a tool it is never offered, nor one that would ask. The same calls run
+    /// or ask as ever in the person's own conversation.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_skill_reaches_nothing_a_talk_may_not() {
+        let registry = Arc::new(ToolRegistry::new());
+        for name in ["notify", "linear.issue_create", "linear.issue_get"] {
+            registry.register(Arc::new(Named(name)));
+        }
+        let invoker = Arc::new(invoker_under(registry, asking_before_writes()));
+        let calls = move |key: String| {
+            let invoker = Arc::clone(&invoker);
+            tokio::task::spawn_blocking(move || {
+                workforce_agent::talk::testing::as_turn(&key, "sam", || {
+                    ["notify", "linear.issue_create", "linear.issue_get"].map(|tool| {
+                        invoker.invoke(&ctx(), &permission(tool, &[]), &serde_json::json!({}))
+                    })
+                })
+            })
+        };
+        let [notify, write, read] = calls(workforce_agent::talk::new_channel("sam"))
+            .await
+            .unwrap();
+        assert!(notify.unwrap_err().contains("isn't available in a talk"));
+        assert!(write.unwrap_err().contains("needs the person's OK"));
+        assert_eq!(read.unwrap()["success"], serde_json::json!(true));
+        let [notify, write, _] = calls("desk".into()).await.unwrap();
+        assert!(notify.is_ok());
+        assert!(!write.unwrap_err().contains("a talk"));
     }
 
     /// A hub whose admin hasn't turned the ask on runs a skill's

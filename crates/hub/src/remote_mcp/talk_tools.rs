@@ -94,11 +94,14 @@ impl SendTool {
             Some(session) => session.channel.clone(),
             None => talk::new_channel(&uid),
         };
-        // An agent writes the message, not the person.
         if let Some(why) = crate::commands::not_run(&args.message, &channel, &uid) {
             return Err(ToolResult::failure(why, 0));
         }
-        let slot = self.ctx.turns.admit(&uid)?;
+        // Counted apart from the person's own turns, which talks never crowd out.
+        let slot = self
+            .ctx
+            .turns
+            .admit(&format!("{}{uid}", talk::CHANNEL_PREFIX))?;
         let session = match going_on {
             Some(session) => session.id,
             None => service.create_new_session(&channel, &uid).map_err(|e| {

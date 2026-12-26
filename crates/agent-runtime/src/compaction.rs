@@ -276,7 +276,7 @@ impl CompactionEngine {
                     );
                     drop(retry);
 
-                    let summary = if self.config.enable_memory_flush {
+                    let summary = if self.flushes(session) {
                         let (flush_result, summary_result) = tokio::join!(
                             self.memory_flush_with_keep(session, adaptive_keep),
                             self.summarise_old_messages_with_keep(session, adaptive_keep),
@@ -372,7 +372,7 @@ impl CompactionEngine {
 
             // 2. Re-compact with minimal keep_recent (3 messages)
             let emergency_keep = 3;
-            let summary = if self.config.enable_memory_flush {
+            let summary = if self.flushes(session) {
                 let (flush_result, summary_result) = tokio::join!(
                     self.memory_flush_with_keep(session, emergency_keep),
                     self.summarise_old_messages_with_keep(session, emergency_keep),
@@ -505,7 +505,7 @@ impl CompactionEngine {
 
         // Run memory flush and summarisation in parallel when both are needed.
         // Both read &Session immutably so this is safe.
-        let summary = if self.config.enable_memory_flush {
+        let summary = if self.flushes(session) {
             let (flush_result, summary_result) = tokio::join!(
                 self.memory_flush(session),
                 self.summarise_old_messages(session),
@@ -548,7 +548,7 @@ impl CompactionEngine {
         );
 
         // Memory flush first
-        if self.config.enable_memory_flush {
+        if self.flushes(session) {
             let flush_result = self.memory_flush(session).await;
             self.persist_flush_result(session, flush_result, "manual compaction")
                 .await;
@@ -572,6 +572,13 @@ impl CompactionEngine {
         );
 
         Ok(event)
+    }
+
+    /// Whether compacting `session` first keeps what was said in it as the
+    /// person's memory: never a [talk](crate::talk)'s, which another agent
+    /// says.
+    fn flushes(&self, session: &Session) -> bool {
+        self.config.enable_memory_flush && !crate::talk::is_channel(&session.channel)
     }
 
     /// Ask the LLM to flush important context to memory.
@@ -2261,6 +2268,34 @@ mod tests {
             "Expected no flush when disabled, got {} entries",
             entries.len()
         );
+    }
+
+    /// Another agent says a talk's words: compacting one keeps none of them
+    /// as the person's memory.
+    #[tokio::test]
+    async fn compacting_a_talk_keeps_nothing_of_it_as_memory() {
+        for (channel, kept) in [
+            ("desk".to_string(), 1),
+            (crate::talk::new_channel("sam"), 0),
+        ] {
+            let llm = Arc::new(MockCompactionLlm::new(vec!["One.", "Two."]));
+            let writer = Arc::new(MockMemoryWriter::new());
+            let config = CompactionConfig {
+                keep_recent_messages: 4,
+                enable_memory_flush: true,
+                ..Default::default()
+            };
+            let engine = CompactionEngine::with_memory_writer(
+                config,
+                llm,
+                None,
+                writer.clone() as Arc<dyn MemoryWriter>,
+            );
+            let mut session = make_large_session(20);
+            session.channel = channel;
+            engine.compact_manual(&mut session).await.unwrap();
+            assert_eq!(writer.flushed_entries().len(), kept, "{}", session.channel);
+        }
     }
 
     #[tokio::test]

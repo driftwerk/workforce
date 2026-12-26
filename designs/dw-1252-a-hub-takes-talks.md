@@ -45,7 +45,7 @@ Both are closed the same way: what a talk may do is decided by **the turn being 
 | `talk:<identity>:<id>`, and that identity is the turn's person | a talk | held, as below |
 | `talk:` with anyone else, nobody, or no id | unidentified | nothing: every tool is refused |
 
-The key is the session's channel. It follows the turn into the tasks it spawns, into the gated MCP a Claude Code or Codex round calls through, and into a turn resumed after a restart. The person's other turns and Desk's own routes have other keys, or none, so they keep every power while a talk runs.
+The key is the session's channel, in scope from the turn's first step to its last (`talk::key_for_turn`). It follows the turn into the tasks it spawns, into the gated MCP a Claude Code or Codex round calls through, and into a turn resumed after a restart. The person's other turns and Desk's own routes have other keys, or none, so they keep every power while a talk runs.
 
 ## What is held, and where
 
@@ -55,6 +55,7 @@ The key is the session's channel. It follows the turn into the tasks it spawns, 
 | | the policy engine's answer (`dispatch::evaluated`) | the same, for rules about a role |
 | | `authz::is_admin`, `make_admin_policy`, `identity.lifecycle` | no |
 | | `holds_the_hub`, `holder_read` | no |
+| | running commands (`Capability::ShellExec`) | no, even where members may: one can leave a process running |
 | | `identity.whoami` | says member, and what would ask as denied |
 | Nothing is asked | the tool gate (`dispatch::gate_with`) | what would ask is refused: no card, no routed approval |
 | | a WASM skill's own calls | the same, and nothing in Needs you |
@@ -64,11 +65,31 @@ The key is the session's channel. It follows the turn into the tasks it spawns, 
 | | a trust for the day | answers only a call that asks, and a talk's never does |
 | Nothing carries on | the gate, and the turn's tool list | tools that start other work are left off, and refused if called |
 | | `JobRunner` (`refusal`), `run_isolated` | every job and nested run is refused |
+| | the scheduler, asked to make, change or run a job | refused |
+| | `notify`'s promises; starting a workflow, or moving one on; saving a monitor | refused |
+| | every file write (`config_guard::check`) | refused: the agent's later conversations read what is in its folder, the person's profile first |
 | | `carry_on::request` | a talk's turn takes no further passes by itself |
 
 The tool gate is one function, called for the hub's own agents, for Claude Code and for Codex, so the refusal is the same for all three.
 
-The tools left off are `talk::DELEGATING` (shared with boss conversations) and `talk::NEVER`: other agents, approvals, secrets and sign-ins, the person's Desk and devices, and what keeps running (environments, index passes, mail rules, refreshing feeds).
+The tools left off are `talk::DELEGATING` (shared with boss conversations) and `talk::NEVER`: other agents, approvals, secrets and sign-ins, the person's Desk and devices and their other conversations, what keeps running (promises, environments, index passes, mail rules, refreshing feeds), and what changes the agent afterwards (skills, servers, settings). Of a few tools with an `action`, only some are taken (`talk::ACTIONS`).
+
+The lists are the first refusal, not the only one: a tool they miss still can't write a file, or start a job, a workflow or a monitor, because the code that does so refuses a talk itself. A test sorts the tools the hub's source names into refused or allowed. The hub's own are named one by one, so a new one fails it until someone sorts it; a family on an outside service is allowed whole. Tools named only as the hub runs (a connected server's, a skill's) are held by the gate and by those refusals.
+
+### Whose words they are
+
+Another agent writes a talk's messages, and hears its answers.
+
+- Nothing is learned from a talk as the person's: no memory (compaction's included), lesson, know-how or relationship note, and the memory tools only read in one.
+- A talk isn't given the digest of the person's recent conversations, their other active sessions or the `sessions` tool, reaches no other session by its id or channel, and is kept out of their own notes and profile files. Nor do the person's other conversations read a talk: it is in no digest or list of active sessions, and `sessions` doesn't find it.
+- A talk's session takes no turn of another channel's, which would run unheld over the other agent's words.
+- It does have the person's profile and what the agent remembers for them, as in any conversation of theirs with it, so its answers may draw on them.
+
+### What is not held
+
+- A turn already running when the person stops the talk, or revokes the key, runs to its end or its hour's limit, as `agent.chat`'s does. Its answer isn't kept.
+- When two of a person's identities are merged, the moved one's talks can't be continued: their channel names the old identity, so they are refused.
+- What a talk does on an outside service as the person (a comment, a re-run build) stays done, as from any member's conversation.
 
 ### Every caller of the holder check
 
@@ -98,10 +119,11 @@ On the endpoint of the agent they reach (`/mcp/agents/{id}`), acting only on tha
 - Each talk is a session on a channel of its own. A person has one open session on a channel, so on a shared one a second talk would close the first and be given what it says next. `talk.*` can't read or continue an `agent.chat` session, nor the other way round.
 - A command (`cmd:`) in a message isn't run.
 - `GET /mcp/agents` says `talks: true` of each agent that takes them.
+- A person's talks have eight turns at once of their own, so they never crowd out the person's.
 - More than one replica: a turn is polled wherever it runs, by an ask of its own (`poll_talk`). A replica from before this change asks only for `agent.chat` turns, and is told a talk's is unknown.
 
 ## The sending side
 
-`HubPeers` calls `talk.*`, and never `agent.chat`, even where the key allows it: that turn would have all the person's powers. So the receiving and sending changes ship together. A hub not yet updated gives the same refusal as today, in clearer words, until it is.
+`HubPeers` calls `talk.*`, and never `agent.chat`, even where the key allows it: that turn would have all the person's powers. So the receiving and sending changes ship together. A hub not yet updated gives the same refusal as today, in clearer words, until it is. A talk already begun there outlasts a rolling update: whatever mix of "takes no talks", "unknown turn" and no answer its hub gives, it is tried again for some eight minutes before it is given up.
 
 Next: the sending hub says before asking the person whether an agent takes talks, and why not; then Desk shows that reason.

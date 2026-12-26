@@ -106,6 +106,12 @@ fn hub_job_id(key: &str, person: &str) -> String {
     format!("hub:{key}:{person}")
 }
 
+/// Refuses to make, change or run a job from a
+/// [talk](workforce_agent::talk): its run would be no part of the talk.
+fn held_to_a_talk() -> Result<(), String> {
+    workforce_agent::talk::lasting_refusal().map_or(Ok(()), |why| Err(why.into()))
+}
+
 /// Why `job` may not stand as it is: one that reads the person's bank
 /// answers only in their own Desk conversation and holds nothing beside it
 /// but reads ([`crate::personal_access::job_refusal`]), however it was made
@@ -673,6 +679,7 @@ impl Scheduler {
         reminder: Reminder,
         editor: &str,
     ) -> Result<Option<ScheduledJob>, String> {
+        held_to_a_talk()?;
         reminder.check()?;
         let now = Utc::now();
         let schedule = reminder.plan.schedule(now)?;
@@ -778,6 +785,7 @@ impl Scheduler {
         alarm: Alarm,
         reminder: Option<ReminderPlan>,
     ) -> Result<String, String> {
+        held_to_a_talk()?;
         let now = Utc::now();
         // Owned jobs (a human or agent principal created them) are floored;
         // creator-less registrations are code-owned cadences.
@@ -891,6 +899,7 @@ impl Scheduler {
         schedule: Schedule,
         payload: JobPayload,
     ) -> Result<String, String> {
+        held_to_a_talk()?;
         let now = Utc::now();
         let mut jobs = self.jobs.write().await;
         self.reload_from_shared_store(&mut jobs).await;
@@ -1057,6 +1066,7 @@ impl Scheduler {
 
     /// Trigger a job to run immediately (regardless of schedule).
     pub async fn run_job_now(&self, job_id: &str) -> Option<JobRunRecord> {
+        held_to_a_talk().ok()?;
         let job = self.get_job(job_id).await?;
         let record = Box::pin(self.execute_job(&job)).await;
         announce_finished(&job);
@@ -1241,6 +1251,7 @@ impl Scheduler {
         edit: JobEdit,
         editor: &str,
     ) -> Result<Option<ScheduledJob>, EditRefused> {
+        held_to_a_talk().map_err(EditRefused::Invalid)?;
         let now = Utc::now();
         let Some(asked_of) = self.get_job(job_id).await else {
             return Ok(None);
@@ -1579,6 +1590,9 @@ impl Scheduler {
     /// Set the creator identity on a job (for per-user scheduled tasks).
     /// Returns `true` if the job was found and updated.
     pub async fn update_job_identity(&self, job_id: &str, identity_id: Option<String>) -> bool {
+        if held_to_a_talk().is_err() {
+            return false;
+        }
         let mut jobs = self.jobs.write().await;
         let snapshot = if let Some(job) = jobs.iter_mut().find(|j| j.id == job_id) {
             job.creator_identity_id = identity_id;
@@ -1603,6 +1617,9 @@ impl Scheduler {
     /// Set the `run_as_identity_id` override on a job. Takes precedence over
     /// `creator_identity_id` when scoping `CURRENT_USER_ID` at job execution.
     pub async fn update_job_run_as(&self, job_id: &str, identity_id: Option<String>) -> bool {
+        if held_to_a_talk().is_err() {
+            return false;
+        }
         let mut jobs = self.jobs.write().await;
         let snapshot = if let Some(job) = jobs.iter_mut().find(|j| j.id == job_id) {
             job.run_as_identity_id = identity_id;
@@ -1628,6 +1645,9 @@ impl Scheduler {
     /// unchanged — the job still runs as `effective_run_as_identity`; only
     /// budget admission and cost attribution move. Returns `true` if found.
     pub async fn update_job_bill_to(&self, job_id: &str, identity_id: Option<String>) -> bool {
+        if held_to_a_talk().is_err() {
+            return false;
+        }
         let mut jobs = self.jobs.write().await;
         let snapshot = if let Some(job) = jobs.iter_mut().find(|j| j.id == job_id) {
             job.bill_to_identity_id = identity_id;
@@ -3639,6 +3659,47 @@ pub(crate) mod tests {
 
     async fn test_scheduler() -> Arc<Scheduler> {
         Arc::new(Scheduler::new(test_service().await))
+    }
+
+    /// Whatever tool asks, a talk makes, changes and runs no job: its run
+    /// would be held to nothing.
+    #[tokio::test]
+    async fn a_talk_makes_changes_and_runs_no_job() {
+        let sched = test_scheduler().await;
+        let id = sched
+            .add_job("digest", hourly(), turn_payload())
+            .await
+            .unwrap();
+        let before = sched.get_job(&id).await.unwrap();
+        workforce_agent::runner::CURRENT_SESSION_KEY
+            .scope(workforce_agent::talk::new_channel("sam"), async {
+                assert!(sched
+                    .add_job("new", hourly(), turn_payload())
+                    .await
+                    .is_err());
+                for name in ["digest", "new"] {
+                    assert!(sched
+                        .upsert_job(name, None, hourly(), reminder_payload())
+                        .await
+                        .is_err());
+                }
+                let renamed = JobEdit {
+                    name: Some("theirs".into()),
+                    ..JobEdit::default()
+                };
+                assert!(sched.update_job(&id, renamed, "sam").await.is_err());
+                assert!(!sched.update_job_run_as(&id, Some("sam".into())).await);
+                assert!(!sched.update_job_identity(&id, Some("sam".into())).await);
+                assert!(!sched.update_job_bill_to(&id, Some("sam".into())).await);
+                assert!(sched.run_job_now(&id).await.is_none());
+            })
+            .await;
+        assert_eq!(sched.list_jobs().await.len(), 1);
+        let after = sched.get_job(&id).await.unwrap();
+        assert_eq!(
+            (after.name, after.run_as_identity_id, after.run_count),
+            (before.name, before.run_as_identity_id, before.run_count)
+        );
     }
 
     /// The hub's own job for a person is added once, theirs, uncapped and

@@ -153,11 +153,14 @@ impl CapabilityMatrix {
     /// suspended-admin residual), and any non-`system_admin` role is hard-denied
     /// every [protected admin capability](is_protected_admin_cap). In a
     /// [talk](workforce_agent::talk), the stricter of that role's and a
-    /// member's.
+    /// member's, and never commands: one can leave a process running after it.
     pub fn decision(&self, role_key: &str, status: IdentityStatus, cap: Capability) -> Decision {
         let own = self.row(role_key, status, cap);
         if !workforce_agent::talk::in_talk() {
             return own;
+        }
+        if cap == Capability::ShellExec {
+            return Decision::Deny;
         }
         match (own, self.row("member", status, cap)) {
             (Decision::Deny, _) | (_, Decision::Deny) => Decision::Deny,
@@ -1300,7 +1303,8 @@ mod tests {
     }
 
     /// Every capability of every role is, in a talk, never more than that
-    /// role's or a member's own; outside one, exactly the role's.
+    /// role's or a member's own; outside one, exactly the role's. Commands
+    /// are run in no talk, even where members may run them.
     #[test]
     fn a_talk_has_the_lower_of_its_persons_powers_and_a_members() {
         let rank = |d: Decision| match d {
@@ -1318,6 +1322,20 @@ mod tests {
                 assert_eq!(held, least, "{role} {cap:?}");
             }
         }
+        let shell = Capability::ShellExec;
+        let granted = CapabilityMatrix::from_overrides(&[CapabilityOverride {
+            capability: shell.key().into(),
+            role: "member".into(),
+            decision: decision_to_stored(Decision::Allow),
+            updated_at: chrono::Utc::now(),
+            updated_by: None,
+        }]);
+        let run = || granted.decision("member", IdentityStatus::Active, shell);
+        assert_eq!(run(), Decision::Allow);
+        assert_eq!(
+            workforce_agent::talk::testing::in_talk_of("sam", run),
+            Decision::Deny
+        );
     }
 
     #[test]

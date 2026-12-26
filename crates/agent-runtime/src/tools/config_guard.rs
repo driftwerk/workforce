@@ -22,6 +22,8 @@ use super::paths::{resolve_real, CanonicalRoots};
 pub enum WriteError {
     /// The target configures the agent.
     Config,
+    /// The turn is a [talk](crate::talk), which writes no file.
+    Talk,
     Io(io::Error),
 }
 
@@ -29,6 +31,9 @@ impl std::fmt::Display for WriteError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Config => f.write_str(config_files::WRITE_REFUSED),
+            Self::Talk => f.write_str(
+                "A talk with an agent on another hub writes no files; answer with the text instead.",
+            ),
             Self::Io(e) => e.fmt(f),
         }
     }
@@ -63,11 +68,13 @@ pub fn reaches_config(workspace: &Path, path: &Path) -> bool {
     is_config(&roots, &resolve_real(path))
 }
 
-/// Refuse `real` when it is one of the agent's configuration files.
+/// Refuse `real` when it is one of the agent's configuration files, and any
+/// file in a talk.
 pub fn check(roots: &CanonicalRoots, real: &Path) -> Result<(), WriteError> {
-    match is_config(roots, real) {
-        true => Err(WriteError::Config),
-        false => Ok(()),
+    match (roots.in_talk(), is_config(roots, real)) {
+        (true, _) => Err(WriteError::Talk),
+        (_, true) => Err(WriteError::Config),
+        _ => Ok(()),
     }
 }
 

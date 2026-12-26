@@ -499,6 +499,32 @@ async fn when_keeps_one_promise_the_agent_lists_and_cancels() {
     assert!(fx.notifications("ann").is_empty(), "a cancel tells nothing");
 }
 
+/// A promise is kept after the turn, a check by a job with all the person's
+/// powers: a talk makes neither, while the person's own turn does.
+#[tokio::test]
+async fn a_talk_promises_nothing_and_leaves_no_job() {
+    let fx = fixture().await;
+    let checked = json!({
+        "action": "when",
+        "title": "The deploy is live",
+        "when": { "check": { "prompt": "Is v2 live on prod?", "every_minutes": 15 } },
+    });
+    for asked in [when_merged("All merged"), checked.clone()] {
+        let refused = workforce_agent::runner::CURRENT_SESSION_KEY
+            .scope(
+                workforce_agent::talk::new_channel("ann"),
+                fx.send("ann", asked),
+            )
+            .await;
+        assert!(!refused.success, "{:?}", refused.output);
+    }
+    let listed = fx.send("ann", json!({ "action": "promises" })).await;
+    assert_eq!(listed.output["promises"], json!([]));
+    assert!(fx.scheduler.list_jobs().await.is_empty());
+    promised(&fx.send("ann", checked).await);
+    assert_eq!(fx.scheduler.list_jobs().await.len(), 1);
+}
+
 #[tokio::test]
 async fn when_checks_what_it_waits_for_before_promising() {
     let fx = fixture().await;

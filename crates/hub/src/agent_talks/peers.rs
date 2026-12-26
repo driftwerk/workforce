@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 use workforce_desk::board_sync::{Remote, RemoteError};
 use workforce_desk::Desk;
 
+use super::{FAILURES_MAX, FAILURES_UPDATING};
 use crate::desk_board_sync::{HubRemote, NO_AGENT_LETS_YOU_IN};
 use crate::gateway::GatewayState;
 
@@ -54,13 +55,25 @@ pub enum PeerError {
     /// if any, is in the session.
     #[error("the remote turn is no longer held")]
     Unknown,
+    /// The hub offers no such agent, or takes no talks. Before a talk began
+    /// there it won't; once one has, a replica not updated yet may have
+    /// answered.
+    #[error("{0}")]
+    Missing(String),
     #[error("{0}")]
     Again(String),
 }
 
 impl PeerError {
-    pub fn fatal(&self) -> bool {
-        matches!(self, Self::Gone(_))
+    /// How many steps in a row may fail like this before the talk does,
+    /// `begun` once its hub has kept a session of it.
+    pub fn most(&self, begun: bool) -> i32 {
+        match self {
+            Self::Gone(_) => 1,
+            _ if begun => FAILURES_UPDATING,
+            Self::Missing(_) => 1,
+            Self::Unknown | Self::Again(_) => FAILURES_MAX,
+        }
     }
 }
 
@@ -147,7 +160,7 @@ pub fn peer_error(e: RemoteError) -> PeerError {
         RemoteError::NoToken => gone("the hub turned the person's token away"),
         RemoteError::Refused(why) if why == NO_AGENT_LETS_YOU_IN => PeerError::Gone(why),
         RemoteError::Missing(_) => {
-            gone("that agent isn't there for the person, or its hub doesn't take talks: it needs updating, or its admin has them off")
+            PeerError::Missing("that agent isn't there for the person, or its hub doesn't take talks: it needs updating, or its admin has them off".into())
         }
         RemoteError::Failed(said) if said.starts_with("unknown turn") => PeerError::Unknown,
         RemoteError::Offline(_) => again("the hub didn't answer"),

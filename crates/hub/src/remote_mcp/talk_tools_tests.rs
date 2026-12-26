@@ -330,6 +330,86 @@ async fn a_talk_is_its_own_session_read_back_by_its_person_alone() {
     }
 }
 
+/// An agent on another hub hears a talk's answers, so its model is told
+/// nothing of the person's other conversations, as their own are.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_talks_model_is_told_nothing_of_the_persons_other_conversations() {
+    let hub = hub(|_| {}, &["*"]).await;
+    let person = hub.remote.person.to_string();
+    let talked = |channel: &str| {
+        let id = hub.service.create_new_session(channel, &person).unwrap();
+        let mut session = hub.service.sessions.get(&id).unwrap().unwrap();
+        session.context_type = Some(workforce_common::session::SessionContextType::Dm);
+        session.label = Some("Closing the Leeds office".into());
+        session.add_user_message("Who loses their job in Leeds?", None);
+        session.add_assistant_message("Nobody is told yet.", 5);
+        hub.service.sessions.save(&session).unwrap();
+        id
+    };
+    talked("web");
+    let answer = hub
+        .with(&hub.remote.device_token)
+        .call("talk.send", say("What are they working on?"))
+        .await
+        .unwrap();
+    assert!(!hub.sent().await.is_empty());
+    for body in hub.sent().await {
+        assert!(!body.to_string().contains("Leeds"), "{body}");
+    }
+    let told = |id: &str| crate::turn_loop::build_cross_session_summary(&hub.service, id);
+    assert_eq!(told(answer["session_id"].as_str().unwrap()), "");
+    assert!(told(&talked("desk")).contains("Leeds"));
+}
+
+/// A talk is continued as one or not at all: a message sent to its session as
+/// another channel's would run with all the person's powers over the other
+/// agent's words.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_talks_session_takes_no_turn_of_another_channels() {
+    let hub = hub(|_| {}, &["*"]).await;
+    let answer = hub
+        .with(&hub.remote.device_token)
+        .call("talk.send", say("Hello"))
+        .await
+        .unwrap();
+    let talk = answer["session_id"].as_str().unwrap();
+    let service = &hub.service;
+    let said = || service.sessions.get(talk).unwrap().unwrap().message_count();
+    let before = said();
+    let person = hub.remote.person.to_string();
+    let turn = service
+        .process_message_with_progress(
+            "web",
+            &person,
+            None,
+            "Carry on",
+            None,
+            Some(talk),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await;
+    let why = turn.err().expect("it is refused").to_string();
+    assert!(why.contains("a talk with an agent on another hub"), "{why}");
+    assert_eq!(said(), before);
+}
+
 /// A command isn't run for an agent: only a person types those.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_command_said_in_a_talk_is_not_run() {

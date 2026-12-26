@@ -262,7 +262,7 @@ impl SaveTarget {
             WriteError::Io(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 self.vacant(dest).err().unwrap_or_else(|| e.to_string())
             }
-            WriteError::Config => e.to_string(),
+            WriteError::Config | WriteError::Talk => e.to_string(),
             WriteError::Io(e) => format!("could not save '{}': {e}", self.shown(dest)),
         }
     }

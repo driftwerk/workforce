@@ -15,7 +15,7 @@ use tokio_util::sync::CancellationToken;
 use workforce_desk::Desk;
 
 use super::peers::{HubPeers, PeerError, Peers, Reach, Turn};
-use super::{outbound, tell, Heard, Message, PgTalks, Talk, TalkError};
+use super::{outbound, tell, Heard, Message, PgTalks, Talk, TalkError, FAILURES_UPDATING};
 use crate::gateway::GatewayState;
 
 /// How often a replica looks for talks due.
@@ -75,7 +75,7 @@ pub async fn step(
     let Some(origin) = talk.origin.as_deref() else {
         return Ok(ended(
             store
-                .failed(talk, "the hub is no longer linked", true, now)
+                .failed(talk, "the hub is no longer linked", 1, now)
                 .await?,
         ));
     };
@@ -106,7 +106,9 @@ pub async fn step(
         Ok(polled) => polled,
         Err(e) => {
             return Ok(ended(
-                store.failed(talk, &e.to_string(), e.fatal(), now).await?,
+                store
+                    .failed(talk, &e.to_string(), e.most(session.is_some()), now)
+                    .await?,
             ))
         }
     };
@@ -154,7 +156,8 @@ enum Polled {
 }
 
 /// Where `talk`'s running remote turn `turn` stands: read from its session
-/// when the remote hub forgot it.
+/// when the remote hub forgot it, and lost only once it stays unanswered, as
+/// a hub that restarted picks its turns up again.
 async fn polled(
     store: &PgTalks,
     peers: &dyn Peers,
@@ -169,6 +172,9 @@ async fn polled(
                 let kept = store.kept_reply(talk.id).await?;
                 Ok(match last.filter(|reply| Some(reply) != kept.as_ref()) {
                     Some(reply) => Polled::Turn(Turn::Done { session, reply }),
+                    None if talk.failures + 1 < FAILURES_UPDATING => {
+                        return Ok(Err(PeerError::Unknown))
+                    }
                     None => Polled::Lost { session },
                 })
             }

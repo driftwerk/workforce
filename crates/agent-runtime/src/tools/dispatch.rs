@@ -241,7 +241,7 @@ fn gate_with(
         }
         false => gates,
     };
-    let withheld = crate::talk::refusal(tool_name).or_else(|| {
+    let withheld = crate::talk::refusal(tool_name, input).or_else(|| {
         gates
             .computer_gate
             .as_deref()
@@ -1587,10 +1587,10 @@ mod tests {
         use crate::talk::testing::in_talk_of;
         let policy = |rules: &str| PolicyEngine::from_yaml(rules).expect("policy parse");
         let admins_only = policy(
-            "rules:\n  - name: admins\n    scope: { role: system_admin }\n    tool: \"notes\"\n    action: allow\n  - name: rest\n    scope: global\n    tool: \"notes\"\n    action: deny\n",
+            "rules:\n  - name: admins\n    scope: { role: system_admin }\n    tool: \"web.search\"\n    action: allow\n  - name: rest\n    scope: global\n    tool: \"web.search\"\n    action: deny\n",
         );
         let held_back = policy(
-            "rules:\n  - name: held\n    scope: { role: guest }\n    tool: \"notes\"\n    action: deny\n  - name: rest\n    scope: global\n    tool: \"*\"\n    action: allow\n",
+            "rules:\n  - name: held\n    scope: { role: guest }\n    tool: \"web.search\"\n    action: deny\n  - name: rest\n    scope: global\n    tool: \"*\"\n    action: allow\n",
         );
         let runs = |policy: &PolicyEngine, role: &str| {
             let gates = ToolGates {
@@ -1598,7 +1598,13 @@ mod tests {
                 ..gates(&Arc::default(), None, CascadeState::Allow)
             };
             matches!(
-                gate_tool_call(&gates, policy, &registry(), "notes", &serde_json::json!({})),
+                gate_tool_call(
+                    &gates,
+                    policy,
+                    &registry(),
+                    "web.search",
+                    &serde_json::json!({})
+                ),
                 GateOutcome::Execute { .. }
             )
         };
@@ -1629,11 +1635,13 @@ mod tests {
             GateOutcome::Blocked { .. }
         ));
         assert!(matches!(
-            as_turn(&crate::talk::new_channel("bob"), "alice", || out("notes")),
+            as_turn(&crate::talk::new_channel("bob"), "alice", || out(
+                "web.search"
+            )),
             GateOutcome::Blocked { .. }
         ));
         assert!(matches!(
-            in_talk_of("alice", || out("notes")),
+            in_talk_of("alice", || out("web.search")),
             GateOutcome::Execute { .. }
         ));
         assert!(calls
@@ -3936,7 +3944,6 @@ mod tests {
                 as_turn("desk", "alice", posted),
                 GateOutcome::RequireApproval { .. }
             ));
-            // `post` runs as alice.
             match in_talk_of("alice", posted) {
                 GateOutcome::Blocked { reason, .. } => {
                     assert!(reason.contains("needs the person's OK"), "{reason}")
@@ -3975,7 +3982,7 @@ mod tests {
                         &gates,
                         &permissive_policy(),
                         &registry(),
-                        "notes",
+                        "web.search",
                         &serde_json::json!({}),
                     )
                 };

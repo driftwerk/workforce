@@ -31,13 +31,15 @@ const DIGEST_HEADER: &str = "[RECENT SESSIONS — this user's other recent conve
      you. Background context only, NOT part of this conversation; reference naturally (\"as we \
      discussed earlier\") when relevant, never dump this list.]";
 
-/// Whether `target` may receive a digest at all (the DM-only target gate).
+/// Whether `target` may receive a digest at all (the DM-only target gate): a
+/// talk never does, as an agent on another hub hears its answers.
 /// Session-open only: a session that already holds genuine dialogue is never
 /// re-digested.
 pub fn digest_target_eligible(target: &Session, user: &str) -> bool {
     target.context_type == Some(SessionContextType::Dm)
         && !target.is_shared_conversation() // sentinel owners fail closed
         && target.owner == user // audience == exactly this user
+        && !workforce_agent::talk::is_channel(&target.channel)
         && !has_real_dialogue(target)
 }
 
@@ -369,6 +371,22 @@ mod tests {
         assert!(!eligible(&asked, &target, default_cutoff()));
         let chatted = source("rest", "alice", "how many orders?", minutes(5));
         assert!(eligible(&chatted, &target, default_cutoff()));
+    }
+
+    /// An agent on another hub hears what a talk's says, and said what its
+    /// person didn't.
+    #[test]
+    fn a_talk_neither_gives_nor_gets_a_digest() {
+        let talk = workforce_agent::talk::new_channel("alice");
+        assert!(!digest_target_eligible(
+            &dm_session(&talk, "alice"),
+            "alice"
+        ));
+        assert!(!eligible(
+            &source(&talk, "alice", "how many orders?", minutes(5)),
+            &dm_session("web", "alice"),
+            default_cutoff()
+        ));
     }
 
     #[test]

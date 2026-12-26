@@ -104,8 +104,12 @@ pub const UNTIL_MAX: TimeDelta = TimeDelta::days(366);
 pub const STOP_AFTER_MINUTES: i32 = 30;
 /// The most of their own hubs a person names.
 pub const OWN_HUBS_MAX: usize = 50;
-/// How many failed steps in a row fail a talk.
+/// How many failed steps in a row fail a talk its hub hasn't begun.
 pub const FAILURES_MAX: i32 = 5;
+/// How many in a row fail one already begun, whatever mix of answers its hub
+/// gives as it restarts: some eight minutes, as long as a rolling update of it
+/// may take.
+pub const FAILURES_UPDATING: i32 = 9;
 /// The longest a failed step waits before it is tried again.
 pub const BACKOFF_MAX: TimeDelta = TimeDelta::minutes(5);
 
@@ -199,6 +203,9 @@ pub struct Talk {
     pub remote_session: Option<String>,
     #[serde(skip)]
     pub remote_turn: Option<String>,
+    /// Its failed steps in a row.
+    #[serde(skip)]
+    pub failures: i32,
     /// The lease of the replica stepping it: each of the step's writes
     /// holds only while it is still the one kept.
     #[serde(skip)]

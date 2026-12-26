@@ -93,11 +93,11 @@ fn describe(e: &Entry) -> serde_json::Value {
     }
 }
 
-/// Every name an entry holds, for matching by words.
-/// Whether the turn in progress was asked by `workforce eval`.
-fn asked_by_an_eval() -> bool {
+/// Whether the turn in progress was asked by nobody: by `workforce eval`, or
+/// by an agent on another hub.
+fn asked_by_no_one() -> bool {
     workforce_agent::runner::CURRENT_SESSION_KEY
-        .try_with(|channel| crate::turn_extraction::is_eval_channel(channel))
+        .try_with(|channel| crate::turn_extraction::speaks_for_no_one(channel))
         .unwrap_or(false)
 }
 
@@ -229,8 +229,8 @@ impl Tool for KnowHowTool {
                  changes: add and review it on that agent.",
                 ms(),
             )),
-            "add" if asked_by_an_eval() => Ok(ToolResult::failure(
-                "An eval's turn adds no know-how: a set's question is not what anyone asked.",
+            "add" if asked_by_no_one() => Ok(ToolResult::failure(
+                "This turn adds no know-how: it was asked by an eval or another hub's agent, not by a person.",
                 ms(),
             )),
             "add" => self.add(input, &identity, &access.sites, ms).await,

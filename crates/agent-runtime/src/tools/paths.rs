@@ -149,6 +149,9 @@ pub struct CanonicalRoots {
     /// The tool's own roots, and what the call's reach withholds past them:
     /// `Some` only when the call reaches past its roots ([`REACH`]).
     reach: Option<(Vec<PathBuf>, Vec<PathBuf>)>,
+    /// Whether they are a [talk](crate::talk)'s, which writes no file and is
+    /// kept out of its person's own notes and profile.
+    in_talk: bool,
 }
 
 /// What a set of roots keeps a tool out of.
@@ -187,7 +190,13 @@ impl CanonicalRoots {
             roots: real,
             withholds: person.map_or(Withholding::PerPerson, Withholding::ForPerson),
             reach,
+            in_talk: crate::talk::in_talk(),
         }
+    }
+
+    /// Whether they are the roots of a talk's turn.
+    pub fn in_talk(&self) -> bool {
+        self.in_talk
     }
 
     /// Whether these roots reach past the tool's own.
@@ -219,6 +228,7 @@ impl CanonicalRoots {
             roots: roots.iter().map(|root| resolve_real(root)).collect(),
             withholds: Withholding::Nothing,
             reach: None,
+            in_talk: false,
         }
     }
 
@@ -228,7 +238,7 @@ impl CanonicalRoots {
             Withholding::Nothing => false,
             Withholding::PerPerson => is_withheld_from_tools(real),
             Withholding::ForPerson(person) => {
-                (is_withheld_from_tools(real) && !is_own_entry(real, person))
+                (is_withheld_from_tools(real) && (self.in_talk || !is_own_entry(real, person)))
                     || is_shared_dated_note(real)
             }
         }

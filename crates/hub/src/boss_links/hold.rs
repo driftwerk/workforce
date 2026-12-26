@@ -35,6 +35,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use workforce_agent::talk::names;
 use workforce_agent::tools::registry::ToolRegistry;
 use workforce_agent::tools::{Requirement, Tool, ToolResult};
 use workforce_core::never::WithoutYou;
@@ -59,7 +60,6 @@ pub const KEPT: &[&str] = &[
     workforce_agent::tools::data::DATA_QUERY_TOOL_NAME,
 ];
 
-use workforce_agent::talk::names;
 /// The tools that hand work to another run. A boss conversation never offers
 /// them, asked or not: one "Allow once" would start a run of its own, with
 /// every tool unheld and outside the group's fence.

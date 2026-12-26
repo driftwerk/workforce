@@ -66,7 +66,6 @@ fn a_persons_message_starts_a_request_and_nothing_else_does() {
         Some(Carrying::asked(now))
     );
 
-    // A talk's turn never carries on after it.
     let talk = Session::new(&workforce_agent::talk::new_channel("u1"), "u1", "allan");
     assert_eq!(request_of(&talk, "u1", "build it"), None);
 

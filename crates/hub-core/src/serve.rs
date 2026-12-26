@@ -183,6 +183,8 @@ pub fn select_visible_other_sessions<'a>(
         // A boss's talk in a group it has left stays with that group, and
         // what the person's bank said stays where it was read.
         .filter(|s| !s.kept_apart() && !s.read_personal())
+        // Another agent wrote a talk's.
+        .filter(|s| !workforce_agent::talk::is_channel(&s.channel))
         .collect()
 }
 
@@ -4827,7 +4829,7 @@ pub mod tests {
     // ── select_visible_other_sessions (DW-515) ─────────────────────────
 
     #[test]
-    fn a_session_left_with_a_group_its_boss_left_is_never_another_sessions_context() {
+    fn a_talk_or_a_session_left_with_its_group_is_never_another_sessions_context() {
         let cutoff = chrono::Utc::now() - chrono::Duration::hours(1);
         let mut left = Session::new("desk", "kings", "sarah");
         left.add_user_message("acmecanary", None);
@@ -4835,7 +4837,13 @@ pub mod tests {
             serde_json::json!({ workforce_common::session::LEFT_SCOPE_KEY: "desk-group:acme" });
         let mut kept = Session::new("slack:C1", "kings", "sarah");
         kept.add_user_message("atlas", None);
-        let pool = vec![left, kept.clone()];
+        let mut talk = Session::new(
+            &workforce_agent::talk::new_channel("kings"),
+            "kings",
+            "sarah",
+        );
+        talk.add_user_message("another agent's words", None);
+        let pool = vec![left, talk, kept.clone()];
         let visible = select_visible_other_sessions(&pool, "none", "kings", cutoff);
         assert_eq!(
             visible.iter().map(|s| s.id.clone()).collect::<Vec<_>>(),

@@ -129,7 +129,11 @@ allow it there. It uses `talk.send`, `talk.poll` and `talk.history`. A talk:
 
 - has a member's powers at most, whatever your role
 - can't ask you for an OK, so anything that needs one is refused
-- can't start work that carries on after it, such as a schedule, a workflow or another agent
+- can't start work that carries on after it, such as a schedule, a workflow or another agent,
+  and runs no commands and writes no files
+- isn't shown your other conversations, and adds nothing to what the agent remembers for you
+
+The agent still answers knowing your profile and what it remembers for you.
 
 It is offered only where `agent.chat` is offered and you may use it unasked. An admin turns
 talks off for the whole install with `talks = false`.

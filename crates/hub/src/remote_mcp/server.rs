@@ -58,6 +58,8 @@ pub struct RemoteMcpState {
     agent_tools: Vec<Arc<dyn Tool>>,
     /// How another hub's agent talks to the ones here ([`takes_talks`]).
     talk_tools: Vec<Arc<dyn Tool>>,
+    /// The `agent.*` tools `tools_allow` admits, for [`takes_talks`].
+    offered_agent_tools: ToolRegistry,
     bridge: Arc<[Arc<dyn Tool>]>,
     pending_calls: Arc<PendingCalls>,
     routed: mpsc::Sender<RoutedApproval>,
@@ -109,10 +111,16 @@ impl RemoteMcpState {
         let talk_tools = talk_tools(Arc::clone(&ctx));
         tools.extend(skill_tools(ctx));
         tools.extend(help_tools());
+        let offered_agent_tools = curated_surface(
+            &ToolRegistry::new(),
+            &tools,
+            &gateway.remote_mcp.tools_allow,
+        );
         Arc::new(Self {
             gateway,
             agent_tools: tools,
             talk_tools,
+            offered_agent_tools,
             bridge,
             pending_calls,
             routed,
@@ -152,15 +160,9 @@ fn takes_talks(
     identity_id: &str,
     as_member: bool,
 ) -> bool {
-    let config = &remote.gateway.remote_mcp;
-    if !config.talks {
+    if !remote.gateway.remote_mcp.talks {
         return false;
     }
-    let chat = curated_surface(
-        &ToolRegistry::new(),
-        &remote.agent_tools,
-        &config.tools_allow,
-    );
     let agent = service.agent_id.to_string();
     let scope = workforce_agent::runner::SessionContext {
         key: Some(session_channel(identity_id)),
@@ -172,7 +174,7 @@ fn takes_talks(
         workforce_agent::tools::dispatch::would_execute(
             &call_gates(service, as_member),
             &service.policy,
-            &chat,
+            &remote.offered_agent_tools,
             &service.tool_access_snapshot(),
             CHAT,
             &serde_json::json!({ "message": "Hello", "agent_id": agent }),

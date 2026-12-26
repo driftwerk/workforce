@@ -16,7 +16,7 @@ use workforce_postgres::{
 use super::{
     backoff, clipped, message_of, refusal, scope_of, By, Choice, Counts, Grant, GrantView, Heard,
     Message, NewTalk, Passing, Scope, Settings, Speaker, Stop, Talk, TalkState, TalkView,
-    ASKING_LASTS, FAILURES_MAX, MESSAGES_MAX, REFUSED_FOR, RESTORE_WITHIN,
+    ASKING_LASTS, MESSAGES_MAX, REFUSED_FOR, RESTORE_WITHIN,
 };
 
 // Own directory, never a subdir of another embed root: refinery's
@@ -94,6 +94,7 @@ fn talk_of(row: &Row) -> Result<Talk> {
         boss: row.try_get("boss")?,
         remote_session: row.try_get("remote_session")?,
         remote_turn: row.try_get("remote_turn")?,
+        failures: row.try_get("failures")?,
         lease_until: row.try_get("lease_until")?,
     })
 }
@@ -1023,13 +1024,13 @@ impl PgTalks {
     }
 
     /// A step of open talk `talk` failed at `now` for `why`: tried again
-    /// after a [`backoff`], or failed for good when `fatal` or after
-    /// [`FAILURES_MAX`] in a row, with the line kept that says so.
+    /// after a [`backoff`], or failed for good once `most` have in a row, with
+    /// the line kept that says so.
     pub async fn failed(
         &self,
         talk: &Talk,
         why: &str,
-        fatal: bool,
+        most: i32,
         now: DateTime<Utc>,
     ) -> Result<Option<Message>> {
         let id = talk.id;
@@ -1039,7 +1040,7 @@ impl PgTalks {
             return Ok(None);
         };
         let failures = row.try_get::<_, i32>(0)? + 1;
-        let line = match fatal || failures >= FAILURES_MAX {
+        let line = match failures >= most {
             true => {
                 tx.execute(
                     "UPDATE talks SET state = 'failed', why = $2, failures = $3, next_at = NULL, \

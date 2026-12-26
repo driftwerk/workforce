@@ -13208,7 +13208,7 @@ mod resume_tests {
             session.channel = channel.to_string();
             resume_verdict(&session, &turn_for(&session, 0))
         };
-        for own in ["ios", "web", "terminal", "mcp:u1", "talk:u1"] {
+        for own in ["ios", "web", "terminal", "mcp:u1", "talk:u1:1"] {
             assert_eq!(
                 on(own),
                 ResumeVerdict::Run(ResumeDelivery::Session),

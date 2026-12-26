@@ -7,6 +7,8 @@
 //! is, so their other conversations keep all their powers while a talk runs,
 //! and a turn resumed on the session is held as the first was.
 
+use serde_json::Value;
+
 use crate::runner::{CURRENT_SESSION_KEY, CURRENT_USER_ID};
 
 /// The prefix of a talk's channel, `talk:<person>:<its own id>`.
@@ -31,6 +33,16 @@ pub fn person_of(channel: &str) -> Option<&str> {
 /// Whether `channel` is a talk's.
 pub fn is_channel(channel: &str) -> bool {
     channel.starts_with(CHANNEL_PREFIX)
+}
+
+/// The session key a turn on `channel` is set up and tidied up under, given
+/// that of whatever `began` it: a talk's own, so it is held from its first
+/// step to its last.
+pub fn key_for_turn(channel: &str, began: Option<String>) -> Option<String> {
+    match is_channel(channel) {
+        true => Some(channel.to_string()),
+        false => began,
+    }
 }
 
 /// Tools that hand work to another run: a sub-agent, another agent, a
@@ -63,6 +75,7 @@ const NEVER: &[&str] = &[
     "talk.*",
     // Ask for, or give, the person's or an admin's OK.
     "approval.*",
+    "email.confirm",
     "policy.*",
     "slack.draft",
     "theme.propose",
@@ -75,6 +88,8 @@ const NEVER: &[&str] = &[
     "claude_code.*",
     "codex.*",
     "connections.*",
+    "browser.sign_in",
+    "browser.signed_in",
     "calendar.connect",
     "email.setup",
     "freeagent.setup",
@@ -86,19 +101,30 @@ const NEVER: &[&str] = &[
     "slack.user_token_clear",
     "slack.user_token_set",
     "spotify.setup",
-    "system.add_account",
-    "system.add_llm_token",
-    "system.remove_account",
-    "system.remove_llm_token",
+    // Read or change the person's other conversations.
+    "relationship_status",
+    "session.set_label",
+    "sessions",
     // Act on the person's Desk and devices.
+    "calendar.change",
+    "calendar.save_view",
     "chrome.*",
     "crew.*",
     "desk.*",
     "desk_work.*",
     "node_invoke",
     "pairing.*",
-    // Leave something running: a job, an environment, an index pass, a rule
-    // or a feed that refreshes by itself.
+    // Write files: the agent's later conversations read what is in its
+    // folder.
+    "code.edit",
+    "code.find_replace",
+    "code.refactor",
+    "filesystem.edit",
+    "filesystem.trash",
+    "filesystem.write",
+    "github.clone",
+    // Leave something running: a job, a promise, an environment, an index
+    // pass, a rule or a feed that refreshes by itself.
     "dashboard.*",
     "email.rules",
     "email.sort_rule_save",
@@ -107,6 +133,59 @@ const NEVER: &[&str] = &[
     "knowledge.index",
     "knowledge.refresh_index",
     "library.*",
+    "notify",
+    "pipeline.*",
+    "projects.*",
+    // Change what the agent is, knows or does in later conversations: its
+    // skills, servers and settings, and what it learned of the person.
+    "deep_expertise.record_node",
+    "identity.jira_choose_me",
+    "identity.linear_choose_me",
+    "knowledge.delete",
+    "mcp.install",
+    "mcp.set_tools",
+    "mcp.uninstall",
+    "mcp.update",
+    "mcp.workspace_add",
+    "messaging.set_mode",
+    "notes",
+    "pricing.update",
+    "read_source.enable",
+    "remember_preference",
+    "role.*",
+    "self_learning.record",
+    "sentinel.integrity",
+    "set_report_theme",
+    "skill.*",
+    "stats.set_model_preference",
+    "store.*",
+    "system.*",
+    "training_add",
+    "voice.speed",
+    "wasm_skill.*",
+];
+
+/// Tools whose `action` decides, and the ones a talk may take. Any other
+/// would teach the agent another agent's words as the person's, read back
+/// their conversations, share for them, or change a setting.
+const ACTIONS: &[(&str, &[&str])] = &[
+    (
+        "artifact",
+        &[
+            "artifact.create",
+            "artifact.read",
+            "artifact.update",
+            "artifact.list",
+            "artifact.search",
+            "artifact.finalize",
+            "decision.list",
+        ],
+    ),
+    ("budget", &["status"]),
+    ("compaction", &["get", "status"]),
+    ("email.sort_rules", &["list"]),
+    ("know_how", &["search", "list"]),
+    ("memory", &["recall", "count", "overview", "timeline"]),
 ];
 
 /// Whether `pattern` (a name, or `family.*`) names `tool`.
@@ -155,17 +234,38 @@ pub fn in_talk() -> bool {
     turn() != Turn::Other
 }
 
-/// Why the turn in scope may not call `tool`, when it is a talk.
-pub fn refusal(tool: &str) -> Option<String> {
+/// Whether a talk's turn may call `tool`, which it is offered, with `input`.
+fn takes(tool: &str, input: &Value) -> bool {
+    ACTIONS
+        .iter()
+        .find(|(name, _)| *name == tool)
+        .is_none_or(|(_, actions)| {
+            input["action"]
+                .as_str()
+                .is_some_and(|action| actions.contains(&action))
+        })
+}
+
+/// Why the turn in scope may not call `tool` with `input`, when it is a talk.
+pub fn refusal(tool: &str, input: &Value) -> Option<String> {
     match turn() {
         Turn::Other => None,
         Turn::Unidentified => {
             Some("this talk can't be tied to the person it runs for, so it may call nothing".into())
         }
-        Turn::Talk => (!offered(tool)).then(|| {
+        Turn::Talk => (!(offered(tool) && takes(tool, input))).then(|| {
             format!("{tool} isn't available in a talk with an agent on another hub; the person can ask for it here themselves")
         }),
     }
+}
+
+/// Why the turn in scope may start nothing that runs on after it, when it is
+/// a talk. Whatever starts or schedules such work asks this itself, so a tool
+/// the lists above miss still can't: the work would run outside the talk's
+/// session, held to nothing.
+pub fn lasting_refusal() -> Option<&'static str> {
+    in_talk()
+        .then_some("a talk with an agent on another hub can't start work that carries on after it")
 }
 
 /// Why `tool`, which would ask the person first, doesn't run in a talk.
@@ -195,13 +295,17 @@ mod tests {
     use super::testing::{as_turn, in_talk_of};
     use super::*;
 
+    fn refused(tool: &str) -> Option<String> {
+        refusal(tool, &Value::Null)
+    }
+
     #[test]
     fn a_talk_is_known_by_its_session_and_never_by_its_person() {
         assert!(!in_talk());
         assert!(in_talk_of("sam", in_talk));
         for key in ["desk", "mcp:sam", "web", "slack:T1:C1:1.0", "talks:sam"] {
             assert!(!as_turn(key, "sam", in_talk), "{key}");
-            assert_eq!(as_turn(key, "sam", || refusal("vault.get")), None, "{key}");
+            assert_eq!(as_turn(key, "sam", || refused("vault.get")), None, "{key}");
         }
     }
 
@@ -216,9 +320,9 @@ mod tests {
             ("talk:", "sam"),
         ] {
             assert!(as_turn(key, person, in_talk));
-            assert!(as_turn(key, person, || refusal("web.search")).is_some());
+            assert!(as_turn(key, person, || refused("web.search")).is_some());
         }
-        let nobody = CURRENT_SESSION_KEY.sync_scope(new_channel("sam"), || refusal("web.search"));
+        let nobody = CURRENT_SESSION_KEY.sync_scope(new_channel("sam"), || refused("web.search"));
         assert!(nobody.is_some());
     }
 
@@ -228,6 +332,17 @@ mod tests {
         assert_ne!(one, two);
         assert_eq!(person_of(&one), Some("sam"));
         assert_eq!(person_of("mcp:sam"), None);
+    }
+
+    #[test]
+    fn only_a_talks_turn_is_set_up_under_its_own_key() {
+        let began = || Some("mcp:sam".to_string());
+        assert_eq!(
+            key_for_turn("talk:sam:1", began()),
+            Some("talk:sam:1".into())
+        );
+        assert_eq!(key_for_turn("desk", began()), began());
+        assert_eq!(key_for_turn("desk", None), None);
     }
 
     #[test]
@@ -253,11 +368,62 @@ mod tests {
             "secret.list",
             "approval.decide",
             "policy.propose",
+            "notify",
+            "email.confirm",
+            "filesystem.write",
+            "code.edit",
+            "session.set_label",
+            "sentinel.integrity",
+            "sessions",
+            "notes",
+            "remember_preference",
+            "system.set_model",
+            "wasm_skill.install",
         ] {
-            assert!(in_talk_of("sam", || refusal(tool)).is_some(), "{tool}");
+            assert!(in_talk_of("sam", || refused(tool)).is_some(), "{tool}");
         }
-        for tool in ["web.search", "memory", "jira.search", "agentic.search"] {
-            assert_eq!(in_talk_of("sam", || refusal(tool)), None, "{tool}");
+        for tool in [
+            "web.search",
+            "filesystem.read",
+            "jira.search",
+            "agentic.search",
+            "mcp.crm.find",
+        ] {
+            assert_eq!(in_talk_of("sam", || refused(tool)), None, "{tool}");
         }
+    }
+
+    /// What the agent knows may be read, never added to: another agent says
+    /// the words. An action missing or unknown is refused.
+    #[test]
+    fn a_talk_reads_what_the_agent_knows_and_teaches_it_nothing() {
+        let refused = |tool: &str, action: &str| {
+            in_talk_of("sam", || {
+                refusal(tool, &serde_json::json!({ "action": action }))
+            })
+        };
+        for (tool, actions) in ACTIONS {
+            assert!(offered(tool), "{tool}");
+            for action in *actions {
+                assert_eq!(refused(tool, action), None, "{tool} {action}");
+            }
+            assert!(refused(tool, "").is_some(), "{tool}");
+        }
+        for action in ["remember", "forget", "pin", "fetch_source", "sealed"] {
+            assert!(refused("memory", action).is_some(), "{action}");
+        }
+        for (tool, action) in [
+            ("know_how", "add"),
+            ("artifact", "artifact.share"),
+            ("artifact", "decision.record"),
+            ("compaction", "set"),
+            ("email.sort_rules", "set_enabled"),
+        ] {
+            assert!(refused(tool, action).is_some(), "{tool} {action}");
+        }
+        let own = as_turn("desk", "sam", || {
+            refusal("memory", &serde_json::json!({ "action": "remember" }))
+        });
+        assert_eq!(own, None);
     }
 }
