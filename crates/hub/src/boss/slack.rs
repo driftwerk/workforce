@@ -439,6 +439,7 @@ async fn closed(crew: &CrewHub, store: &dyn BossStore, c: &Conversation) -> eyre
         None => return Ok(()),
     };
     let thread = store.slack_thread(c.id).await?.filter(|t| t.ts.is_some());
+    let tried_since = store.now().await? - CLOSING_TRIED_FOR;
     if !store.claim_owed(c.id, CLOSING_LINE).await? {
         return Ok(());
     }
@@ -448,7 +449,6 @@ async fn closed(crew: &CrewHub, store: &dyn BossStore, c: &Conversation) -> eyre
     if send(&service, &t, CLOSING, Vec::new()).await.is_ok() {
         return Ok(());
     }
-    let tried_since = store.now().await? - CLOSING_TRIED_FOR;
     let retrying = c
         .child
         .as_ref()

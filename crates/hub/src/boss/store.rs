@@ -992,6 +992,9 @@ pub trait BossStore: Send + Sync {
     /// open work that came back, but for what is under other open work that
     /// came back, when it words one, recorded in main. The children it
     /// retired, as they are now: none when there were none to retire.
+    /// Whether [`retire`](Self::retire) has a child of `main`'s to retire,
+    /// read without a lock.
+    async fn retire_due(&self, main: Uuid) -> Result<bool>;
     async fn retire(
         &self,
         main: Uuid,

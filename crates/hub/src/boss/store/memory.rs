@@ -133,7 +133,7 @@ impl Rows {
         let held: Vec<(Uuid, Option<Uuid>)> = self
             .items
             .values()
-            .filter(|i| i.held_by == Some(id))
+            .filter(|i| i.held_by == Some(id) && i.conversation == root)
             .map(|i| (i.id, i.parent))
             .collect();
         let ids: Vec<Uuid> = held.iter().map(|(item, _)| *item).collect();
@@ -158,7 +158,10 @@ impl Rows {
                         .inbox
                         .values()
                         .any(|n| n.notice.conversation == c.id && n.state != NoticeState::Done)
-                    || self.items.values().any(|i| i.held_by == Some(c.id)))
+                    || self
+                        .items
+                        .values()
+                        .any(|i| i.held_by == Some(c.id) && i.conversation == k.parent))
         })
     }
 }
@@ -674,6 +677,11 @@ impl BossStore for MemoryBossStore {
                 child.parent == parent && (archived || child.state != ChannelState::Archived)
             })
         }))
+    }
+
+    async fn retire_due(&self, main: Uuid) -> Result<bool> {
+        let rows = self.rows.lock();
+        Ok(rows.conversations.values().any(|c| rows.retiring(main, c)))
     }
 
     async fn retire(

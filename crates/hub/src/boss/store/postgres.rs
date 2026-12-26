@@ -266,8 +266,9 @@ async fn left_in(
 async fn given_back_in(tx: &Transaction<'_>, id: Uuid, root: Uuid) -> Result<Vec<Uuid>> {
     let held = tx
         .query(
-            "SELECT id, parent FROM work_items WHERE held_by = $1 ORDER BY id",
-            &[&id],
+            "SELECT id, parent FROM work_items WHERE held_by = $1 AND conversation = $2 \
+             ORDER BY id",
+            &[&id, &root],
         )
         .await?
         .iter()
@@ -294,7 +295,7 @@ async fn given_back_in(tx: &Transaction<'_>, id: Uuid, root: Uuid) -> Result<Vec
 const RETIRING: &str = "c.parent = $1 AND c.role IS NULL AND (c.retired_at IS NULL \
      OR c.channel_state <> 'archived' \
      OR EXISTS (SELECT 1 FROM inbox i WHERE i.conversation = c.id AND i.state IN ('pending', 'given')) \
-     OR EXISTS (SELECT 1 FROM work_items w WHERE w.held_by = c.id))";
+     OR EXISTS (SELECT 1 FROM work_items w WHERE w.held_by = c.id AND w.conversation = c.parent))";
 
 /// Records `notice` in `tx` as [`record_in`] does, the watch it tells of
 /// having ended `well` when said.
@@ -1068,6 +1069,19 @@ impl BossStore for PostgresBossStore {
         .await
     }
 
+    async fn retire_due(&self, main: Uuid) -> Result<bool> {
+        Ok(self
+            .pool
+            .get()
+            .await?
+            .query_one(
+                &format!("SELECT EXISTS (SELECT 1 FROM conversations c WHERE {RETIRING})"),
+                &[&main],
+            )
+            .await?
+            .try_get(0)?)
+    }
+
     async fn retire(
         &self,
         main: Uuid,
@@ -1076,16 +1090,6 @@ impl BossStore for PostgresBossStore {
         back: &(dyn Fn(&[WorkItem]) -> Option<NewNotice> + Send + Sync),
     ) -> Result<Vec<Conversation>> {
         let mut client = self.pool.get().await?;
-        let due: bool = client
-            .query_one(
-                &format!("SELECT EXISTS (SELECT 1 FROM conversations c WHERE {RETIRING})"),
-                &[&main],
-            )
-            .await?
-            .try_get(0)?;
-        if !due {
-            return Ok(Vec::new());
-        }
         let tx = client.transaction().await?;
         hands_locked(&tx, main).await?;
         let rows = tx

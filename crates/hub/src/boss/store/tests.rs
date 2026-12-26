@@ -2731,10 +2731,15 @@ pub(super) async fn retirements(store: &dyn BossStore) {
         assert!(store.open_slack_thread(c.id, claimed, ts).await.unwrap());
     }
 
+    assert!(store.retire_due(main.id).await.unwrap());
     let retired = store
         .retire(main.id, "retired", &told_main, &came_back(main.id))
         .await
         .unwrap();
+    assert!(
+        !store.retire_due(main.id).await.unwrap(),
+        "none left to retire"
+    );
     let ids: HashSet<Uuid> = retired.iter().map(|c| c.id).collect();
     assert_eq!(
         ids,
@@ -2843,6 +2848,10 @@ pub(super) async fn retirements(store: &dyn BossStore) {
         ))
         .await
         .unwrap();
+    assert!(
+        store.retire_due(main.id).await.unwrap(),
+        "what reached it after is due"
+    );
     let drained = store
         .retire(main.id, "retired", &told_main, &came_back(main.id))
         .await
