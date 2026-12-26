@@ -193,10 +193,10 @@ fn row_of(there: Option<&Conversation>, main: Uuid) -> Row {
 /// can be opened by the turn it wakes. The conversation, and whether this
 /// call gave it their words; `None` when main hears them: it heard them
 /// already, a channel no sweep retired yet holds the thread, there is no
-/// room for another helper beside main, or none could be started. However
-/// many replicas take words in that thread at once, it has one helper, and
-/// words heard already are given where they were heard again, never
-/// started on.
+/// room for another helper beside main, or none could be started, the ask
+/// made of them for one forgotten again. However many replicas take words
+/// in that thread at once, it has one helper, and words heard already are
+/// given where they were heard again, never started on.
 pub(crate) async fn on_row(
     bosses: &Bosses,
     sessions: &dyn SessionStore,
@@ -206,11 +206,12 @@ pub(crate) async fn on_row(
     tz: Tz,
 ) -> Result<Option<(Conversation, bool)>> {
     let store = bosses.store.as_ref();
-    if store.noticed(main.id, &heard.dedupe).await?.is_some() {
-        return Ok(None);
-    }
-    let (mut made, mut tried) = (None, false);
+    let (mut made, mut tried, mut mains) = (None, false, false);
     for _ in 0..ROW_TRIES {
+        mains = store.noticed(main.id, &heard.dedupe).await?.is_some();
+        if mains {
+            break;
+        }
         if let Some(c) = heard_in(store, thread, &heard.dedupe).await? {
             return Ok(Some((c, tried)));
         }
@@ -246,13 +247,21 @@ pub(crate) async fn on_row(
             }
         }
     }
-    if let Some(c) = heard_in(store, thread, &heard.dedupe).await? {
-        return Ok(Some((c, tried)));
-    }
     if let Some(ask) = made {
-        store.forget_unheld(ask).await?;
+        if !store.forget_unheld(ask).await? && !mains {
+            let there = store.conversation(thread).await?;
+            if let Some(c) = there.filter(|c| row_of(Some(c), main.id) == Row::Heard) {
+                store.hand(ask, c.id).await?;
+                return Ok(Some((c, tried)));
+            }
+        }
     }
-    Ok(None)
+    if mains {
+        return Ok(None);
+    }
+    Ok(heard_in(store, thread, &heard.dedupe)
+        .await?
+        .map(|c| (c, tried)))
 }
 
 /// The conversation `thread` is, when it heard the person's words keyed

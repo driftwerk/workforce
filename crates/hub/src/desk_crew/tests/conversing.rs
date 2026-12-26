@@ -1759,6 +1759,15 @@ async fn words_in_a_retired_channels_thread_make_it_their_helper() {
         crate::boss::channels::retire(&bosses, main.id)
             .await
             .unwrap();
+        let until = Utc::now() + chrono::Duration::hours(1);
+        store
+            .pause(
+                channel.id,
+                crate::boss::store::PauseWhy::Failing,
+                Some(until),
+            )
+            .await
+            .unwrap();
 
         let thread = workforce_common::channels::desk::dm_thread_channel(&parent);
         let message = Uuid::new_v4();
@@ -1797,6 +1806,10 @@ async fn words_in_a_retired_channels_thread_make_it_their_helper() {
                 &format!("thread:{parent}:{message}")
             )),
             "{adopted:?}"
+        );
+        assert!(
+            adopted.pause.is_none(),
+            "given their words as it started, as a new reply lifts its pause: {adopted:?}"
         );
         let since = Utc::now() - chrono::Duration::days(1);
         let heard = store.person_words(channel.id, since).await.unwrap();

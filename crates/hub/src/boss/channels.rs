@@ -280,7 +280,7 @@ fn watch_anchor(main: Uuid) -> String {
 }
 
 /// What main's DM names its Watch's row.
-pub(crate) const WATCH_TITLE: &str = "Watching the sessions outside your channels";
+pub(crate) const WATCH_TITLE: &str = "Watching the sessions outside your helpers";
 
 /// The Watch of `main`, a main conversation, made the first time: the
 /// thread on its own row of main's DM, told what it is by its system

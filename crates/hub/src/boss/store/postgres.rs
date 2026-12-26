@@ -2175,7 +2175,9 @@ impl BossStore for PostgresBossStore {
             .changed(
                 "DELETE FROM work_items w WHERE w.id = $1 AND w.held_by IS NULL \
                    AND NOT EXISTS (SELECT 1 FROM work_items u \
-                       WHERE u.conversation = w.conversation AND u.parent = w.id)",
+                       WHERE u.conversation = w.conversation AND u.parent = w.id) \
+                   AND NOT EXISTS (SELECT 1 FROM conversations c \
+                       WHERE c.parent = w.conversation AND c.item = w.id)",
                 &[&id],
             )
             .await?

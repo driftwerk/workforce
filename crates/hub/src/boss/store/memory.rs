@@ -1786,7 +1786,11 @@ impl BossStore for MemoryBossStore {
     async fn forget_unheld(&self, id: Uuid) -> Result<bool> {
         let mut rows = self.rows.lock();
         let loose = rows.items.get(&id).is_some_and(|i| i.held_by.is_none())
-            && !rows.items.values().any(|i| i.parent == Some(id));
+            && !rows.items.values().any(|i| i.parent == Some(id))
+            && !rows
+                .conversations
+                .values()
+                .any(|c| c.child.as_ref().is_some_and(|k| k.item == Some(id)));
         if loose {
             rows.items.remove(&id);
         }

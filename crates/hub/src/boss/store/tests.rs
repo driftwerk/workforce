@@ -3643,7 +3643,12 @@ async fn unheld_items_forgotten(store: &dyn BossStore) {
         .unwrap();
     let held = store.add_item(&item(main.id, "Held", 2)).await.unwrap();
     assert!(store.hand(held.id, helper.id).await.unwrap());
-    for kept in [goal.id, held.id] {
+    let helped = store.add_item(&item(main.id, "Helped", 3)).await.unwrap();
+    store
+        .ensure_helper(Uuid::new_v4(), &main, helped.id, "row-2")
+        .await
+        .unwrap();
+    for kept in [goal.id, held.id, helped.id] {
         assert!(!store.forget_unheld(kept).await.unwrap());
         assert!(store.item(kept).await.unwrap().is_some());
     }

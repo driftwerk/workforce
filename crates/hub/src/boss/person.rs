@@ -238,7 +238,9 @@ pub(crate) async fn given(
     }
     let hears = match words.via {
         Via::Thread(parent) => {
-            let helpers = here.is_some() && !super::remote::is_remote(service, &main);
+            let helpers = here.is_some()
+                && !super::remote::is_remote(service, &main)
+                && lets_work(here).await;
             let opened = beside(
                 &bosses,
                 service,
@@ -454,13 +456,7 @@ pub(crate) async fn spoke_after(
         crew.dm_sent(&c.key.agent);
     }
     let said = words.text;
-    // Lifting what holds a boss back runs work: a phone's word does only
-    // while that phone may.
-    let lets = match (speaker(), crew) {
-        (None, _) => true,
-        (Some(phone), Some(crew)) => crew.phone_runs(phone).await == Ok(true),
-        (Some(_), None) => false,
-    };
+    let lets = lets_work(crew).await;
     let new = take_after(bosses, sessions, c, words, waited, lets).await.map_err(|e| {
         tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the person's message to their boss wasn't kept");
         UNKEPT.to_string()
@@ -478,6 +474,17 @@ pub(crate) async fn spoke_after(
         }
     }
     Ok(())
+}
+
+/// Whether the person's words may let work go on, lifting what holds a
+/// boss back or starting a helper: a phone's do only while that phone may
+/// run things, when its boss is of this hub's Desk (`crew`).
+async fn lets_work(crew: Option<&CrewHub>) -> bool {
+    match (speaker(), crew) {
+        (None, _) => true,
+        (Some(phone), Some(crew)) => crew.phone_runs(phone).await == Ok(true),
+        (Some(_), None) => false,
+    }
 }
 
 /// [`take_after`], of words given at once.
@@ -583,7 +590,7 @@ pub(crate) fn kept(
     c: &Conversation,
     id: &str,
 ) -> Option<Vec<SessionAttachment>> {
-    let row = row_id(c.id, id);
+    let row = row_id(c.root(), id);
     sessions
         .get(&c.id.to_string())
         .ok()

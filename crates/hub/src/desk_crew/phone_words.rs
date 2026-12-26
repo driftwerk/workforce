@@ -70,8 +70,13 @@ fn doing(runtime: Runtime, tool: &str, input: &Value) -> Doing {
     let action = input["action"].as_str().map(str::trim).unwrap_or_default();
     match own {
         Some(crate::boss::work::NAME) => harmless(["list", "done", "drop"].contains(&action)),
-        // Only its tell acts; every other action reads or is refused.
-        Some(crate::boss::channels::NAME) => harmless(action != "tell"),
+        // Its retired actions are refused, changing nothing.
+        Some(crate::boss::channels::NAME) => harmless(
+            [
+                "read", "list", "open", "hand", "take", "close", "promote", "move",
+            ]
+            .contains(&action),
+        ),
         Some(crate::boss::helpers::NAME) => harmless(["list", "stop"].contains(&action)),
         Some(name) => match route(name, input) {
             // Its own refusal says what is wrong with it.
