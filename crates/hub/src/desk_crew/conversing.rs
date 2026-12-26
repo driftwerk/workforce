@@ -622,6 +622,7 @@ impl CrewHub {
         let agent = b.service.agent_id.as_str();
         let acting = self.close_acting(person_asked, c).await;
         let persons = acting == Acting::PersonsClose;
+        let whole_turn = named.is_empty();
         let (close, left, machines) = match (named.is_empty(), person_asked) {
             (false, _) => (named, Vec::new(), Vec::new()),
             (true, true) => {
@@ -650,6 +651,7 @@ impl CrewHub {
                 if let Some(o) = one.as_object_mut() {
                     o.remove("session_ids");
                     o.insert("session_id".into(), json!(id));
+                    o.insert(super::assignments::WHOLE_TURN.into(), json!(whole_turn));
                 }
                 async move {
                     let closed = Box::pin(self.act_conversing(
@@ -1488,7 +1490,7 @@ pub(crate) enum Untold {
 }
 
 /// How many sessions a cleanup closes at once.
-const CLOSING_AT_ONCE: usize = 6;
+pub(super) const CLOSING_AT_ONCE: usize = 6;
 /// What a cleanup names the person's machines by when they couldn't be read.
 const MACHINES_UNREAD: &str = "machines";
 const DESK_REFUSES: &str = "Not done: Desk's own rules keep that from you, so it isn't even suggested. Tell the person what you'd want instead.";

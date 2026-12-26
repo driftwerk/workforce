@@ -676,32 +676,45 @@ impl CrewHub {
                     continue;
                 }
             };
-            for s in body["closed"].as_array().into_iter().flatten() {
-                let Some(id) = s["session_id"]
-                    .as_str()
-                    .and_then(|i| i.parse::<Uuid>().ok())
-                else {
-                    continue;
+            let listed = |key: &str, kind: ClosedKind| {
+                body[key]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|s| {
+                        let id = s["session_id"].as_str()?.parse::<Uuid>().ok()?;
+                        let name = s["name"].as_str().unwrap_or_default().to_string();
+                        let why = match kind {
+                            ClosedKind::Closed => format!("it sat a day at rest on {machine}"),
+                            _ => s["why"].as_str().unwrap_or_default().to_string(),
+                        };
+                        Some((id, name, why, kind))
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let said = listed("closed", ClosedKind::Closed)
+                .into_iter()
+                .chain(listed("kept_open", ClosedKind::KeptOpen));
+            for (id, name, why, kind) in said {
+                tracing::info!(%machine, session = %id, %boss, %name, %why, ?kind, "a boss looked at a finished session on a machine");
+                let what = match kind {
+                    ClosedKind::Closed => "closed",
+                    _ => "open",
                 };
-                let name = s["name"].as_str().unwrap_or_default().to_string();
-                tracing::info!(%machine, session = %id, %boss, %name, "a boss closed a finished session on a machine");
                 self.note_once(
                     boss,
                     id,
-                    "closed",
-                    ClosedKind::Closed,
+                    what,
+                    kind,
                     ClosedSession {
                         session_id: format!("{machine}/{id}"),
                         name,
-                        why: Some(format!("it sat a day at rest on {machine}")),
+                        why: Some(why),
                         decision_id: None,
                         undo: None,
                         suggestion_id: None,
                     },
                 );
-            }
-            for s in body["kept_open"].as_array().into_iter().flatten() {
-                tracing::debug!(%machine, session = %s["session_id"], why = %s["why"], "a finished session on a machine stays open");
             }
         }
     }
@@ -714,6 +727,7 @@ impl CrewHub {
     /// with work in its folder, or anything else that would hold it, stays
     /// open, said. What it closed, and what stayed open and why.
     pub(super) async fn close_finished_here(&self, by: &By) -> Value {
+        use futures::StreamExt;
         let now = Utc::now();
         let settle = *self.close_settle.lock();
         let a_day = self.a_day();
@@ -759,20 +773,25 @@ impl CrewHub {
                 (v, closed)
             }
         });
-        let (closed, kept_open) = futures::future::join_all(closes).await.into_iter().fold(
-            (Vec::new(), Vec::new()),
-            |(mut closed, mut kept_open), (v, done)| {
-                let mut one = json!({ "session_id": v.id.to_string(), "name": v.label() });
-                match done {
-                    Ok(_) => closed.push(one),
-                    Err(why) => {
-                        one["why"] = json!(why);
-                        kept_open.push(one);
+        let (closed, kept_open) = futures::stream::iter(closes)
+            .buffer_unordered(super::conversing::CLOSING_AT_ONCE)
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .fold(
+                (Vec::new(), Vec::new()),
+                |(mut closed, mut kept_open), (v, done)| {
+                    let mut one = json!({ "session_id": v.id.to_string(), "name": v.label() });
+                    match done {
+                        Ok(_) => closed.push(one),
+                        Err(why) => {
+                            one["why"] = json!(why);
+                            kept_open.push(one);
+                        }
                     }
-                }
-                (closed, kept_open)
-            },
-        );
+                    (closed, kept_open)
+                },
+            );
         json!({ "closed": closed, "kept_open": kept_open })
     }
 

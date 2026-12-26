@@ -2513,8 +2513,12 @@ impl CrewHub {
                     if let Some(why) = super::close_asked::kept_open(&was, runs) {
                         return Err(why.into());
                     }
-                    if super::close_asked::in_tool_call(&was) && !order.urgent {
-                        return apart(|| self.close_after_tool(&was, &by)).await;
+                    let waits = match order.whole_turn {
+                        true => super::close_asked::mid_turn(was.state),
+                        false => super::close_asked::in_tool_call(&was),
+                    };
+                    if waits && !order.urgent {
+                        return apart(|| self.close_after_tool(&was, &by, order.whole_turn)).await;
                     }
                     if let Err(why) = apart(|| self.cancel_to_close(&was, &by)).await {
                         tracing::info!(session = %was.id, %why, "a request wasn't cancelled before a close the person asked for; it ends with its session");

@@ -14,7 +14,8 @@
 //!   and removes every session at rest the boss's scope sees, whoever
 //!   started it, the closed ones not yet removed among them ([`Reach`]),
 //!   and on their machines too; one the boss's word alone asked for reaches
-//!   only what it runs. Each one left open is named, with why.
+//!   only what it runs. One mid-turn closes once that whole turn ends, kept
+//!   as below. Each one left open is named, with why.
 //! - **Mid-turn**, it closes at once, its turn ended with it, unless a
 //!   tool call is under way: then as soon as that call ends, or once
 //!   [`TOOL_WAIT`] has passed whatever it runs. Kept in Postgres
@@ -25,7 +26,7 @@
 //! - **Only real limits stay** ([`kept_open`]): a session still running in
 //!   the person's own Desk terminal, or in another terminal, where closing
 //!   it would cut off what they are typing into; and, for a cleanup, one
-//!   asking them something, or mid-turn in a session the boss doesn't run.
+//!   asking them something.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -87,22 +88,14 @@ const LOOKED_AFTER: std::time::Duration = std::time::Duration::from_secs(7 * 60)
 
 /// Why a cleanup with no names leaves `v`, running now or not (`runs`),
 /// open, if it does: it could cut off the person, or it asks something
-/// only they can answer, or it is in the middle of a turn of a session
-/// the boss doesn't run (`own`): the person may be watching that turn.
-/// One of its own mid-turn closes once its turn ends.
-fn left_by_cleanup(v: &SessionView, runs: bool, own: bool) -> Option<&'static str> {
-    kept_open(v, runs)
-        .or_else(|| {
-            (v.asked.is_some()
-                || v.pending.is_some()
-                || matches!(v.state, SessionState::Asking | SessionState::Blocked))
-            .then_some("It asks something only the person can answer; it stays open for them.")
-        })
-        .or_else(|| {
-            (mid_turn(v.state) && !own).then_some(
-                "It is in the middle of a turn, which the person may be watching; it stays open. Ask the person whether to close it once that turn ends.",
-            )
-        })
+/// only they can answer. One mid-turn closes once its turn ends.
+fn left_by_cleanup(v: &SessionView, runs: bool) -> Option<&'static str> {
+    kept_open(v, runs).or_else(|| {
+        (v.asked.is_some()
+            || v.pending.is_some()
+            || matches!(v.state, SessionState::Asking | SessionState::Blocked))
+        .then_some("It asks something only the person can answer; it stays open for them.")
+    })
 }
 
 /// Which sessions a cleanup with no names reaches.
@@ -207,16 +200,24 @@ impl CrewHub {
     }
 
     /// Keeps the close the person asked `by` for of `v`, in the middle of
-    /// a tool call, for when that call ends: what the boss is told.
+    /// a tool call, for when that call ends, or of its `whole_turn`, for
+    /// when that turn does: what the boss is told.
     pub(super) async fn close_after_tool(
         &self,
         v: &SessionView,
         by: &By,
+        whole_turn: bool,
     ) -> Result<String, String> {
-        let why = by.reason.as_deref().unwrap_or("The person asked.");
+        let asked = CloseAsked {
+            session: v.id,
+            boss: by.party.id.clone(),
+            why: by.reason.as_deref().unwrap_or("The person asked.").into(),
+            asked_at: Utc::now(),
+            whole_turn,
+        };
         self.desk
             .store()
-            .close_asked_put(v.id, &by.party.id, why, Utc::now())
+            .close_asked_put(&asked)
             .await
             .map_err(|e| {
                 tracing::warn!(session = %v.id, error = %format!("{e:#}"), "a close for after a tool call wasn't kept");
@@ -224,11 +225,17 @@ impl CrewHub {
                     .to_string()
             })?;
         self.closing.lock().asked.insert(v.id);
-        Ok(format!(
-            "{} is in the middle of a tool call: it closes by itself as soon as that call ends, and within {} minutes whatever it runs. Nothing more to do; don't close it again.",
-            v.label(),
-            TOOL_WAIT.num_minutes()
-        ))
+        Ok(match whole_turn {
+            true => format!(
+                "{} is in the middle of a turn: it closes and leaves the sidebar by itself as soon as that turn ends. Nothing more to do; don't close it again.",
+                v.label()
+            ),
+            false => format!(
+                "{} is in the middle of a tool call: it closes by itself as soon as that call ends, and within {} minutes whatever it runs. Nothing more to do; don't close it again.",
+                v.label(),
+                TOOL_WAIT.num_minutes()
+            ),
+        })
     }
 
     /// Whether a close the person asked for waits on `session`, as this
@@ -252,7 +259,8 @@ impl CrewHub {
     }
 
     /// Closes `asked`'s session as the person asked, once its tool call has
-    /// ended or [`TOOL_WAIT`] has passed: left for later while this hub
+    /// ended or [`TOOL_WAIT`] has passed, or, for its whole turn, once that
+    /// turn has ended or [`KEPT_FOR`] has passed: left for later while this hub
     /// doesn't know the session, then taken once, whichever hub gets it;
     /// dropped when it is closed or removed already, or the person typed
     /// into it since asking. A close refused then is told to its boss, to
@@ -262,6 +270,7 @@ impl CrewHub {
         let view = self.desk.view(session).ok();
         let waited = Utc::now() - asked.asked_at;
         let due = match &view {
+            Some(v) if asked.whole_turn => !mid_turn(v.state) || waited > KEPT_FOR,
             Some(v) => !in_tool_call(v) || waited > TOOL_WAIT,
             None => waited > KEPT_FOR,
         };
@@ -427,9 +436,9 @@ impl CrewHub {
     /// the closed ones not yet removed among them, but for what
     /// [`left_by_cleanup`] leaves open.
     pub(crate) async fn cleanup_of(&self, boss: &str, reach: &Reach) -> Cleanup {
-        let own = |id: Uuid| {
+        let own = |v: &SessionView| {
             self.desk
-                .charge_of(id)
+                .charge_of(v.id)
                 .is_some_and(|c| c.boss == boss && c.kept_by_boss())
         };
         let closed = match reach {
@@ -441,12 +450,12 @@ impl CrewHub {
             .into_iter()
             .chain(closed)
             .filter(|v| match reach {
-                Reach::Own => own(v.id),
+                Reach::Own => own(v),
                 Reach::Seen(seen) => seen.sees(v.group.as_ref().map(|g| g.id.as_str())),
                 Reach::All => true,
             })
             .fold(Cleanup::default(), |mut c, v| {
-                match left_by_cleanup(&v, self.desk.runs_now(v.id), own(v.id)) {
+                match left_by_cleanup(&v, self.desk.runs_now(v.id)) {
                     Some(why) => c.left.push((v.id, why)),
                     None => c.close.push(v.id),
                 }
@@ -539,37 +548,27 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn a_cleanup_leaves_only_a_running_terminal_a_question_and_a_turn_not_its_own() {
+    fn a_cleanup_leaves_only_a_running_terminal_and_a_question() {
         for state in [
             SessionState::Done,
             SessionState::Idle,
             SessionState::Interrupted,
             SessionState::Stopped,
             SessionState::Closed,
+            SessionState::Working,
         ] {
             assert_eq!(
-                left_by_cleanup(&view(state, false), false, false),
+                left_by_cleanup(&view(state, false), false),
                 None,
                 "{state:?}"
             );
         }
-        assert!(left_by_cleanup(&view(SessionState::Asking, true), true, true).is_some());
-        assert!(left_by_cleanup(&view(SessionState::Blocked, true), true, true).is_some());
-        let working = view(SessionState::Working, true);
-        assert!(
-            left_by_cleanup(&working, true, false)
-                .is_some_and(|why| why.contains("middle of a turn")),
-            "someone else's turn the person may be watching"
-        );
-        assert_eq!(
-            left_by_cleanup(&working, true, true),
-            None,
-            "its own closes once its turn ends"
-        );
+        assert!(left_by_cleanup(&view(SessionState::Asking, true), true).is_some());
+        assert!(left_by_cleanup(&view(SessionState::Blocked, true), true).is_some());
         let mut terminal = view(SessionState::Done, true);
         terminal.terminal_id = Some(Uuid::new_v4());
-        assert!(left_by_cleanup(&terminal, true, true).is_some());
-        assert_eq!(left_by_cleanup(&terminal, false, true), None);
+        assert!(left_by_cleanup(&terminal, true).is_some());
+        assert_eq!(left_by_cleanup(&terminal, false), None);
     }
 
     #[test]

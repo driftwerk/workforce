@@ -26,6 +26,7 @@ use super::conversing::{conversing, heard, with_stores, Boss};
 use super::*;
 use uuid::Uuid;
 use workforce_desk::charge::How;
+use workforce_desk::close_asked_store::CloseAsked;
 use workforce_desk::crew::{Party, Suggestion, SuggestionState};
 use workforce_desk::hold_store::{Hold, Until};
 use workforce_desk::model::{SessionState, SessionView};
@@ -503,8 +504,8 @@ async fn asked_by_the_person_a_session_with_work_in_its_folder_leaves_the_sideba
 }
 
 /// The person asks, in their own words, to clean up: every session at rest
-/// goes, whoever started it, the closed one still listed among them; the
-/// turn of a session the boss doesn't run stays, named with why.
+/// goes, whoever started it, the closed one still listed among them; one
+/// in the middle of a turn goes once that whole turn ends, never cut off.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cleanup_the_person_asked_for_in_their_words_removes_every_session_at_rest_whoever_started_it(
 ) {
@@ -541,25 +542,18 @@ async fn a_cleanup_the_person_asked_for_in_their_words_removes_every_session_at_
             })
             .await;
         }
-        let left: Vec<(String, String)> = r["left_open"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|l| {
-                (
-                    l["session_id"].as_str().unwrap().to_string(),
-                    l["why"].as_str().unwrap().to_string(),
-                )
-            })
-            .collect();
-        let why_of = |s: &SessionView| {
-            left.iter()
-                .find(|(id, _)| *id == s.id.to_string())
-                .map(|(_, why)| why.clone())
-                .unwrap_or_default()
-        };
-        assert!(why_of(&watched).contains("middle of a turn"), "{r}");
+        assert_eq!(r["left_open"], json!([]), "{r}");
+        assert!(r.to_string().contains("as soon as that turn ends"), "{r}");
         assert_eq!(b.d.view(watched.id).unwrap().state, SessionState::Working);
+        hook(
+            &hook_url(&base, watched.id).await,
+            json!({"hook_event_name": "Stop", "last_assistant_message": "Checked."}),
+        )
+        .await;
+        eventually("the watched one gone once its turn ended", async || {
+            b.d.view(watched.id).is_err().then_some(())
+        })
+        .await;
     })
     .await;
 }
@@ -622,7 +616,13 @@ async fn a_close_kept_for_a_boss_no_longer_served_still_closes_once_its_tool_cal
         let b = boss(&base, pool, store).await;
         let s = rested(&b, &base, "metrics").await;
         b.d.store()
-            .close_asked_put(s.id, "gone", "The person asked.", chrono::Utc::now())
+            .close_asked_put(&CloseAsked {
+                session: s.id,
+                boss: "gone".into(),
+                why: "The person asked.".into(),
+                asked_at: chrono::Utc::now(),
+                whole_turn: false,
+            })
             .await
             .unwrap();
 
@@ -644,7 +644,13 @@ async fn a_close_whose_tool_call_outlasts_the_wait_closes_all_the_same() {
             - super::super::close_asked::TOOL_WAIT
             - chrono::Duration::minutes(1);
         b.d.store()
-            .close_asked_put(s.id, "desk", "The person asked.", waited)
+            .close_asked_put(&CloseAsked {
+                session: s.id,
+                boss: "desk".into(),
+                why: "The person asked.".into(),
+                asked_at: waited,
+                whole_turn: false,
+            })
             .await
             .unwrap();
 

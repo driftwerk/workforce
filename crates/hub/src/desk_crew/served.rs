@@ -32,6 +32,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use futures::StreamExt;
 use serde::Serialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -108,6 +109,28 @@ pub const SERVED_UNSAID: &str = "a boss on another hub, whose turn Desk can't se
 
 /// The most of what a relayed boss's turn had read kept.
 const READ_MOST: usize = 200;
+
+/// How long closing many sessions here waits before it answers, well
+/// within what Desk's courier carries a call for: those still closing go
+/// on.
+const CLEANUP_ANSWERS_WITHIN: std::time::Duration = std::time::Duration::from_secs(12);
+/// What an answer says of the closes still going on once it is given.
+const STILL_CLOSING: &str = "still_closing";
+
+/// What `work`, carried on apart from the call so it is never cut off with
+/// it, came to within [`CLEANUP_ANSWERS_WITHIN`]; none while it goes on.
+async fn answered_within<T: Send + 'static>(
+    work: impl std::future::Future<Output = T> + Send + 'static,
+) -> Option<T> {
+    match tokio::time::timeout(CLEANUP_ANSWERS_WITHIN, tokio::spawn(work)).await {
+        Ok(Ok(done)) => Some(done),
+        Ok(Err(e)) => {
+            tracing::warn!(error = %e, "closes carried on apart from their call stopped");
+            None
+        }
+        Err(_) => None,
+    }
+}
 
 /// What the home's boss's turn had read, as a relayed call says it: one
 /// short line, said as the home's.
@@ -1470,30 +1493,58 @@ impl CrewHub {
 
     /// The person's cleanup with no names, carried under
     /// [`super::relay::PERSONS_CLOSE`]: every session here at rest, whoever
-    /// started it ([`CrewHub::cleanup_of`]), closed and removed at once as
-    /// their close of each is, and what it leaves open, with why;
-    /// `closing` names those it closed or will once their tool call ends,
-    /// for the home to look at again ([`CrewHub::follow_machine_close`]).
+    /// started it ([`CrewHub::cleanup_of`]), closed and removed as their
+    /// close of each is, those mid-turn once their turn ends, and what it
+    /// leaves open, with why; `closing` names those it closed or will, for
+    /// the home to look at again ([`CrewHub::follow_machine_close`]). Its
+    /// closes go on apart from the call: what hasn't closed within
+    /// [`CLEANUP_ANSWERS_WITHIN`] is said to be still closing
+    /// ([`answered_within`]).
     async fn served_persons_cleanup(
         self: &Arc<Self>,
         boss: &str,
         by: &By,
         order: &super::assignments::Order,
     ) -> (ServedStatus, Value) {
-        let cleanup = self.cleanup_of(boss, &super::close_asked::Reach::All).await;
-        let closes = cleanup.close.into_iter().map(|session| {
-            let close = Action::Close {
-                session,
-                asked: true,
-            };
-            let by = by.clone();
+        let super::close_asked::Cleanup { close: ids, left } =
+            self.cleanup_of(boss, &super::close_asked::Reach::All).await;
+        let order = super::assignments::Order {
+            whole_turn: true,
+            ..order.clone()
+        };
+        let work = {
+            let (crew, by, close) = (Arc::clone(self), by.clone(), ids.clone());
             async move {
-                let closed = Box::pin(self.perform_with(&close, by, order)).await;
-                (session, closed.map(Value::from).map_err(Value::from))
+                futures::stream::iter(close)
+                    .map(|session| {
+                        let close = Action::Close {
+                            session,
+                            asked: true,
+                        };
+                        let (crew, by, order) = (&crew, by.clone(), &order);
+                        async move {
+                            let closed = Box::pin(crew.perform_with(&close, by, order)).await;
+                            (session, closed.map(Value::from).map_err(Value::from))
+                        }
+                    })
+                    .buffer_unordered(super::conversing::CLOSING_AT_ONCE)
+                    .collect::<Vec<_>>()
+                    .await
             }
-        });
-        let closes = futures::future::join_all(closes).await;
-        (ServedStatus::Ok, self.cleanup_said(closes, &cleanup.left))
+        };
+        let said = match answered_within(work).await {
+            Some(closes) => self.cleanup_said(closes, &left),
+            None => {
+                let mut said = self.cleared(Vec::new(), &left);
+                said["closing"] = json!(ids.iter().map(Uuid::to_string).collect::<Vec<_>>());
+                said[STILL_CLOSING] = json!(format!(
+                    "{} sessions here are still closing: each leaves the sidebar as it closes, and Desk looks again in a few minutes to say any that didn't.",
+                    ids.len()
+                ));
+                said
+            }
+        };
+        (ServedStatus::Ok, said)
     }
 
     /// What a cleanup on this engine came to, as the home's boss is told
@@ -1543,7 +1594,13 @@ impl CrewHub {
             reason_of(&call.input)?,
             call.outside.clone(),
         );
-        Ok((ServedStatus::Ok, self.close_finished_here(&by).await))
+        let crew = Arc::clone(self);
+        let said = answered_within(async move { crew.close_finished_here(&by).await })
+            .await
+            .unwrap_or_else(|| {
+                json!({ "closed": [], "kept_open": [], STILL_CLOSING: "Its finished sessions are still closing." })
+            });
+        Ok((ServedStatus::Ok, said))
     }
 
     /// A cleanup the person asked the home's boss for with no names: every
@@ -1573,6 +1630,7 @@ impl CrewHub {
             .map(|id| {
                 let mut one = input.clone();
                 one["session_id"] = json!(id.to_string());
+                one[super::assignments::WHOLE_TURN] = json!(true);
                 let outside = outside.clone();
                 async move {
                     let closed = super::apart(|| {
