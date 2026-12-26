@@ -17,6 +17,7 @@ use workforce_common::session::InterruptedTurn;
 use workforce_desk::phone_message_store::{MessageState, Named, PhoneMessage};
 use workforce_nats::chat::TurnControl;
 
+use crate::boss::helpers;
 use crate::boss::inbox::{given_as, heard_as};
 use crate::boss::newer_word::answering;
 use crate::boss::person::Via;
@@ -38,6 +39,9 @@ const LOOK_AGAIN: Duration = Duration::from_millis(200);
 /// How soon a boss whose turn left the person's words without a reply is
 /// given another to answer them in.
 const GOES_ON_WITHIN: chrono::Duration = chrono::Duration::seconds(5);
+
+/// Why a message no turn has is still being answered.
+const HELPED: &str = "A helper is on it.";
 
 /// How a message stands, in a word the phone's app reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -99,6 +103,11 @@ impl Message {
             why: None,
             replies: Vec::new(),
         }
+    }
+
+    /// Whether a helper has it: that goes on, whatever its boss's turn does.
+    fn is_helped(&self) -> bool {
+        self.state == Stand::Answering && self.why.is_some()
     }
 
     /// Whether its turn is over, or it will have none.
@@ -296,6 +305,12 @@ impl Sent<'_> {
                 .await?;
             return self.now(message).await;
         }
+        if helpers::is_on(boss.store.as_ref(), boss.conversation.id, &dedupe).await? {
+            return Ok(Message {
+                why: Some(HELPED.into()),
+                ..as_kept(Stand::Answering)
+            });
+        }
         Ok(match (given.map(|n| n.state), &boss.paused) {
             (Some(NoticeState::Given), _) => as_kept(Stand::Answering),
             (Some(NoticeState::Pending), None) => as_kept(Stand::Waiting),
@@ -406,9 +421,9 @@ impl Sent<'_> {
     }
 
     /// Stops message `id`: takes it back when no turn has it, else stops the
-    /// turn that does, unless newer words of the person's are in it. Where it
-    /// stands then, once that is certain, and whether it is stopped; none
-    /// when it wasn't in time.
+    /// turn that does, unless newer words of the person's are in it. A helper
+    /// that has it goes on. Where it stands then, once that is certain, and
+    /// whether it is stopped; none when it wasn't in time.
     pub(super) async fn stop(&self, id: Uuid) -> Result<Option<(bool, Message)>> {
         let until = Instant::now() + STOPPED_WITHIN;
         let mut cut = false;
@@ -418,6 +433,7 @@ impl Sent<'_> {
             let is_a_turns = message.state == Stand::Answering
                 || message.kept && self.crew.runs_classic(self.agent());
             let taken_back = match message.state {
+                _ if message.is_helped() => return Ok(Some((false, message))),
                 Stand::Answered | Stand::Unanswered => return Ok(Some((false, message))),
                 Stand::Stopped => return Ok(Some((true, message))),
                 Stand::Failed if message.kept => return Ok(Some((false, message))),

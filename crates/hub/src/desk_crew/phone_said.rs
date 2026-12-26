@@ -29,8 +29,8 @@ use workforce_nats::chat::TurnControl;
 
 use super::deliver::{dm_turn_on, sent_from, theirs_mark, told_when_asked};
 use super::CrewHub;
-use crate::boss::store::{BossStore, Conversation};
-use crate::boss::work::asks::messages_of;
+use crate::boss::store::{BossStore, Conversation, WorkItem};
+use crate::boss::work::asks::{message_of, messages_of};
 use crate::desk_phones::reach::{Reach, Unreached};
 use crate::gateway::steer;
 use crate::hub_core::live_turns::TurnBusy;
@@ -622,6 +622,16 @@ impl CrewHub {
             phones.phone_messages_replied(agent, &of, row).await
         };
         noted(agent, kept).await;
+    }
+
+    /// Keeps that `row`, which the helper `c` tells the person in their DM,
+    /// answers the messages from phones that `asks` were asked in.
+    pub(super) async fn phone_helped(&self, c: &Conversation, asks: &[WorkItem], row: &str) {
+        let agent = c.key.agent.as_str();
+        let marks = asks.iter().filter_map(message_of);
+        let of: Vec<Named> = marks.filter_map(sent_from).collect();
+        let phones = self.desk.store();
+        noted(agent, phones.phone_messages_replied(agent, &of, row)).await;
     }
 
     /// Has the turn running in `owner`'s DM with the agent of `service` say

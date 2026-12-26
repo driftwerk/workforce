@@ -193,7 +193,7 @@ agent that streams its answer, after the `turn_end`.
 | `unknown` | The hub has no such message |
 | `waiting` | It waits for its turn. While `kept` is false, say it again under the same `id` |
 | `held` | It isn't answered until something lifts: `by` whose doing, and `why` |
-| `answering` | A turn that has it runs |
+| `answering` | A turn that has it runs, or, as `why` then says, a helper of the agent's is on it |
 | `answered` | Its turn is over, and `replies` answer it |
 | `unanswered` | Its turn is over and told the person nothing. A reply that comes later makes it `answered` |
 | `failed` | Its turn failed. While `kept` is false it may be said again under the same `id`. An answer that comes after all makes it `answered` |
@@ -208,7 +208,8 @@ never cuts a turn the person's newer words have started or joined, judged as it
 is cut: it is given up, `stopped` false and the message still `answering`. A
 turn stopped of an agent that runs as one conversation leaves the message
 `held`, `by` `person`, or `stopped` when the person has said more since, which
-it goes on to. Saying a stopped message again answers
+it goes on to. A message a helper is on is not stopped: `stopped` is false, and
+its answer still comes. Saying a stopped message again answers
 `{"kept": false, "stopped": true}`.
 
 While a hub of several copies is updated, a copy that doesn't know the stop of

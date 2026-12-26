@@ -54,6 +54,15 @@ pub fn words_key(ask: &WorkItem) -> Option<&str> {
     ask.source.as_deref()?.strip_prefix(SOURCE)
 }
 
+/// What the person's DM keeps the message `ask` was asked in under, when it
+/// was asked there and in no thread.
+pub(crate) fn message_of(ask: &WorkItem) -> Option<&str> {
+    match words_key(ask).and_then(Via::of_dedupe) {
+        Some((Via::Desk, mark)) => Some(mark),
+        _ => None,
+    }
+}
+
 /// The thread of the person's DM the words of `ask` were said in, if any:
 /// where what is said of it goes.
 pub fn thread(ask: &WorkItem) -> Option<String> {

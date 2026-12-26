@@ -566,8 +566,11 @@ impl Dm {
         };
         let quick =
             mark.delivery == Some(workforce_common::channels::desk::DeliveryKind::QuickReply);
+        // A helper tells the person in the DM, under what they asked.
+        let helps = mark.told && mark.in_reply_to.is_some();
         let answers = match (theirs, mark.turn) {
             (true, _) => Vec::new(),
+            (false, Some(_)) if helps => self.answered_by(&said.id).await,
             (false, Some(turn)) => self.given(Some(turn)).await,
             (false, None) if quick => self.hearing.answers().to_vec(),
             (false, None) => Vec::new(),
@@ -575,7 +578,7 @@ impl Dm {
         // A boss's own word to the person is kept as an update whichever it
         // is: one that answers them is weighed as no report.
         let answer = match mark.told {
-            true => mark.said.is_none() && !answers.is_empty(),
+            true => mark.said.is_none() && (helps || !answers.is_empty()),
             false => !theirs && kind.is_none(),
         };
         let msg_type = match (theirs, said.attachments.is_empty()) {
@@ -596,6 +599,18 @@ impl Dm {
             request_id: mark.request_id,
             ..Frame::of(msg_type, &self.on.sid)
         })
+    }
+
+    /// The messages from phones that `row`, a helper's, answers.
+    async fn answered_by(&self, row: &str) -> Vec<String> {
+        let store = self.crew.desk().store();
+        let read = store.phone_messages_answered_by(&self.agent, row).await;
+        let ids = read
+            .inspect_err(|e| {
+                tracing::warn!(agent = %self.agent, error = %format!("{e:#}"), "which messages a helper answers couldn't be read for a phone");
+            })
+            .unwrap_or_default();
+        ids.iter().map(Uuid::to_string).collect()
     }
 
     /// The person's messages in the DM that `turn` of the boss's

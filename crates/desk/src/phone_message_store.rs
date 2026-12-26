@@ -362,6 +362,21 @@ impl DeskStore {
         Ok(())
     }
 
+    /// The messages from phones that `agent`'s message `reply` answers, by
+    /// the ids their phones gave them, oldest first.
+    pub async fn phone_messages_answered_by(&self, agent: &str, reply: &str) -> Result<Vec<Uuid>> {
+        let client = self.pool().get().await?;
+        let answered = client
+            .query(
+                "SELECT id FROM desk_phone_messages \
+                 WHERE agent = $1 AND $2 = ANY(replies) ORDER BY said_at, id",
+                &[&agent, &reply],
+            )
+            .await
+            .context("reading which phones' messages a reply answers")?;
+        Ok(answered.iter().map(|row| row.get(0)).collect())
+    }
+
     /// Whether `agent`'s message `reply` answers a message the phone sent it
     /// after `of`.
     pub async fn phone_reply_is_a_laters(
@@ -523,6 +538,10 @@ mod tests {
             let late = read(silent).await;
             assert_eq!((late.state, late.quiet), (MessageState::Answered, false));
             assert_eq!(late.replies, ["r3"]);
+            for (agent, answered) in [("scout", vec![silent.1]), ("other", Vec::new())] {
+                let read = store.phone_messages_answered_by(agent, "r3").await;
+                assert_eq!(read.unwrap(), answered);
+            }
 
             let other = paired(&store, "person-1", true).await.id;
             assert_eq!(

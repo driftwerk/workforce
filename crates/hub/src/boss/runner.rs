@@ -855,8 +855,9 @@ impl Runner {
 
     /// Pauses `c`, the person having stopped `turn`, which was `given` those.
     /// Stopped for one message, it goes on at once to what they have said
-    /// since, without that message: a pause would hold their newer words. A
-    /// helper that has ended, or was started again since, is left as it is.
+    /// since, without that message unless a helper is on it: a pause would
+    /// hold their newer words. A helper that has ended, or was started again
+    /// since, is left as it is.
     async fn stopped(&self, c: &Conversation, turn: &BossTurn, given: &[Notice]) -> Result<()> {
         let store = self.bosses.store.as_ref();
         // Words given to it as it was cut are newer ones too.
@@ -882,6 +883,9 @@ impl Runner {
             return Ok(());
         }
         let dedupe = &on.notice.dedupe;
+        if super::helpers::is_on(store, c.id, dedupe).await? {
+            return Ok(());
+        }
         if store
             .take_back(c.id, dedupe, work::asks::TAKEN_BACK)
             .await?

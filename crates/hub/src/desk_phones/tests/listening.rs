@@ -14,10 +14,11 @@ use workforce_desk::phone_message_store::{Begun, MessageState};
 use workforce_postgres::test_support::with_test_database;
 
 use super::*;
+use crate::boss::helpers;
 use crate::boss::inbox::given_as;
 use crate::boss::person::SPOKEN;
 use crate::boss::store::NewNotice;
-use crate::boss::work::asks::TAKEN_BACK;
+use crate::boss::work::asks::{self, TAKEN_BACK};
 use crate::desk_crew::phone_said::turn_over;
 use crate::desk_crew::tests::{agent_configured, eventually};
 use crate::hub_core::live_turns::{relay, Applied, Control, Ending, LiveTurn};
@@ -1586,6 +1587,16 @@ async fn a_conversing_boss_is_heard_by_what_it_tells_and_which_message_that_answ
                     ..Default::default()
                 },
             ),
+            row(
+                "m6",
+                "The docs are out.",
+                DeskMark {
+                    delivery: Some(DeliveryKind::Update),
+                    told: true,
+                    in_reply_to: Some(Uuid::new_v4()),
+                    ..of(&format!("{}:1", Uuid::new_v4()))
+                },
+            ),
         ];
         rows.iter().for_each(|row| dm.push_message(row.clone()));
         scout.sessions.save(&dm).unwrap();
@@ -1649,6 +1660,12 @@ async fn a_conversing_boss_is_heard_by_what_it_tells_and_which_message_that_answ
             (asks.0, asks.2, asks.5),
             (json!("m5"), json!("approval"), json!("r1"))
         );
+        // A helper's, to what was asked on the computer.
+        let helped = told().await;
+        assert_eq!(
+            (helped.0, helped.2, helped.4, helped.6),
+            (json!("m6"), none(), none(), json!(true))
+        );
 
         let since = chrono::Utc::now();
         hub.broadcasts(BroadcastMessage::turn_alive(
@@ -1670,6 +1687,75 @@ async fn a_conversing_boss_is_heard_by_what_it_tells_and_which_message_that_answ
         };
         hub.broadcasts(BroadcastMessage::turn_end(sid, end));
         assert_eq!(next(&mut ws).await["answers"], json!([typed]));
+    })
+    .await;
+}
+
+/// A question a boss hands to a helper is answered by it: heard as the
+/// answer, and nothing else the helper writes is. Stopped meanwhile, the
+/// question isn't, and the phone is told why.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_helper_answers_is_heard_as_the_answer_and_a_stop_leaves_it_be() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub_conversing(pool, dir.path()).await;
+        hub.gated().await;
+        let shows = hub.phones.state.broadcast_tx.clone();
+        session_push::install(SessionPush::new(None, shows));
+        let (conversation, store) = hub.conversation().await;
+        let phone = hub.paired(false).await;
+        let app = hub.app(phone).await;
+        let id = Uuid::new_v4();
+        let body = json!({ "id": id, "text": "Why is the export slow?", "spoken": true });
+        assert_eq!(ask(&app, "POST", SAY, body).await.0, StatusCode::OK);
+
+        store.begin_turn(conversation).await.unwrap();
+        let main = store.conversation(conversation).await.unwrap().unwrap();
+        let turn = main.latest_turn();
+        let given = store.pending(conversation, 10).await.unwrap();
+        store
+            .give(conversation, &[given[0].seq], &turn)
+            .await
+            .unwrap();
+        asks::track(store.as_ref(), &main, &given).await.unwrap();
+        let asked = asks::ask_id(conversation, &given[0].notice.dedupe);
+        let asked = store.item(asked).await.unwrap().unwrap();
+        let scout = hub.scout();
+        let bosses = hub.phones.state.boss.as_ref().unwrap();
+        let sessions = scout.sessions.as_ref();
+        let (helper, _) = helpers::start(bosses, sessions, &main, &asked, "", chrono_tz::UTC)
+            .await
+            .unwrap();
+        store.settle(conversation, &turn).await.unwrap();
+        store.begin_turn(helper.id).await.unwrap();
+
+        let (mut ws, messages) = hub.asking(phone, &[]).await;
+        let (stopped, message) = hub.stops(&app, id).await;
+        assert!(!stopped, "{message}");
+        for stands in [&messages[0], &message] {
+            assert_eq!(
+                (&stands["state"], &stands["why"]),
+                (&json!("answering"), &json!("A helper is on it."))
+            );
+        }
+
+        let beside =
+            BroadcastMessage::new(helper.id.to_string(), "message", "Reading its queries.");
+        hub.broadcasts(beside);
+        let answer = "It scans every row.";
+        let tell = scout.tools.get("crew.tell_person").unwrap();
+        let tell = tell.execute(json!({ "text": answer, "done": true }));
+        let told = CURRENT_SESSION_ID.scope(helper.id.to_string(), tell).await;
+        let told = told.unwrap();
+        assert!(told.success, "{:?}", told.error);
+        let heard = next(&mut ws).await;
+        assert_eq!(
+            (&heard["content"], &heard["answer"], &heard["answers"]),
+            (&json!(answer), &json!(true), &json!([id]))
+        );
+        let (answered, _) = stands(&mut ws, id, "answered").await;
+        assert_eq!(answered["replies"], json!([heard["id"]]));
+        assert_eq!(answered["why"], Value::Null);
     })
     .await;
 }

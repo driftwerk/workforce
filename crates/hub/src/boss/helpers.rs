@@ -18,7 +18,7 @@ use workforce_nats::chat::TurnControl;
 
 use super::channels::{self, Event};
 use super::notices::quoted_own;
-use super::person::{self, Via};
+use super::person;
 use super::store::{
     BossStore, ChannelState, Conversation, ItemState, NewNotice, NoticeKind, PauseWhy, WorkItem,
 };
@@ -44,9 +44,9 @@ pub(crate) fn name(ask: &WorkItem) -> String {
 /// the person's own message there: words they wrote in the DM are its
 /// row; words from elsewhere get one naming the request.
 fn anchor_of(main: Uuid, ask: &WorkItem) -> (String, bool) {
-    match asks::words_key(ask).and_then(Via::of_dedupe) {
-        Some((Via::Desk, id)) => (person::row_id(main, id), true),
-        _ => (
+    match asks::message_of(ask) {
+        Some(id) => (person::row_id(main, id), true),
+        None => (
             Uuid::new_v5(&main, format!("helper:{}", ask.id).as_bytes()).to_string(),
             false,
         ),
@@ -300,6 +300,17 @@ pub(crate) async fn closed(bosses: &Bosses, helper: &Conversation, ask: &WorkIte
         true => told_main(bosses, helper, ask).await,
         false => finished(bosses, helper, ask).await,
     }
+}
+
+/// Whether a helper is on the person's words kept under `dedupe` in the
+/// conversation `main`: it holds the ask of them open.
+pub(crate) async fn is_on(store: &dyn BossStore, main: Uuid, dedupe: &str) -> Result<bool> {
+    let ask = store.item(asks::ask_id(main, dedupe)).await?;
+    let holder = ask.filter(|a| a.state.is_open()).and_then(|a| a.held_by);
+    Ok(match holder {
+        Some(id) => store.conversation(id).await?.is_some_and(|c| is_helper(&c)),
+        None => false,
+    })
 }
 
 /// Whether `helper` has work still: one of the person's requests it holds

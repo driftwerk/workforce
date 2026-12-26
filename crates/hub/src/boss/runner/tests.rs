@@ -2026,8 +2026,37 @@ pub(super) async fn a_turn_stopped_for_a_message_and_as_a_whole_stays_paused(
     }
 }
 
+/// A message a helper is on isn't taken back when the turn it came in is
+/// stopped for it: the helper answers it still.
+pub(super) async fn a_turn_stopped_for_a_message_a_helper_is_on_leaves_it_to_the_helper(
+    store: Arc<dyn BossStore>,
+) {
+    let stopped = Turn::StoppedForAMessage(Arc::clone(&store), false);
+    let fake = Fake::new(&Fleet::default(), true, [stopped, Turn::Kept]);
+    let r = runner(&store, &fake);
+    let c = conversation(store.as_ref()).await;
+    person(store.as_ref(), &c, UNSAID, "Categorise the todo tickets.").await;
+    let said = store.pending(c.id, 1).await.unwrap();
+    work::asks::track(store.as_ref(), &c, &said).await.unwrap();
+    let ask = work::asks::ask_id(c.id, UNSAID);
+    let helper = store
+        .ensure_helper(Uuid::new_v4(), &c, ask, "row-1")
+        .await
+        .unwrap();
+    assert!(store.hand(ask, helper.id).await.unwrap());
+    r.woken(c.id).await.unwrap();
+
+    assert!(fake.inputs().last().unwrap().contains(SINCE));
+    let kept = store.noticed(c.id, UNSAID).await.unwrap().unwrap();
+    assert_eq!((kept.state, kept.note), (NoticeState::Done, None));
+    let ask = store.item(ask).await.unwrap().unwrap();
+    assert!(ask.state.is_open());
+    assert_eq!(ask.held_by, Some(helper.id));
+}
+
 contract!(
     a_turn_stopped_for_a_message_and_as_a_whole_stays_paused,
+    a_turn_stopped_for_a_message_a_helper_is_on_leaves_it_to_the_helper,
     a_turn_stopped_for_a_message_goes_on_to_what_was_said_since,
     a_turn_that_replied_to_the_person_is_given_no_more,
     a_turn_answering_for_another_is_the_persons_as_that_one_was,

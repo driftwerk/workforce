@@ -1174,6 +1174,9 @@ impl CrewHub {
                                 .stamped(stamp)
                                 .replying_to(row);
                         let id = once.clone().unwrap_or_else(|| Uuid::new_v4().to_string());
+                        // Before it is announced, so a phone that listens
+                        // hears it as the answer.
+                        self.phone_helped(&c, &answers, &id).await;
                         crate::desk_surface::deliver_as(
                             &b.service,
                             &c.key.person,
