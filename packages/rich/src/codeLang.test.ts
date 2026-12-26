@@ -64,7 +64,7 @@ const SOURCES = import.meta.glob<string>("../node_modules/@shikijs/langs/dist/*.
 describe("the grammars in the package", () => {
   // As a host resolves it: what the build has in it, and what it leaves to the
   // host with all that imports in turn.
-  it("have none whose licence isn't on the allowed list", async () => {
+  it("are neither nginx's nor GLSL's, whose licences aren't on the allowed list", async () => {
     const built = await build({ configFile: "vite.config.ts", logLevel: "error", build: { write: false } });
     const { output } = (Array.isArray(built) ? built[0] : built) as Rolldown.RolldownOutput;
     const chunks = output.filter((o) => o.type === "chunk");
@@ -73,7 +73,8 @@ describe("the grammars in the package", () => {
       const source = await SOURCES[`../node_modules/@shikijs/langs/dist/${name}.mjs`]!();
       for (const [, next] of source.matchAll(/from '\.\/([\w-]+)\.mjs'/g)) reached.add(next!);
     }
-    expect([...reached]).toContain("rust");
+    // One a block can be in, and one that only others import.
+    expect([...reached]).toEqual(expect.arrayContaining(["rust", "postcss"]));
     for (const name of ["glsl", "nginx"]) {
       expect([...reached]).not.toContain(name);
       expect(chunks.map((c) => c.code).join("\n")).not.toMatch(new RegExp(`(keyword|storage|support)[\\w.-]*\\.${name}\\b`));
