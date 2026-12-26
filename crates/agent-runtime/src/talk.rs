@@ -351,25 +351,27 @@ fn lasting_field(input: &Value) -> Option<&str> {
     }
 }
 
-/// Whether `input` gives a FreeAgent invoice, estimate or credit note that
-/// `tool` writes another status than Draft: its body goes to FreeAgent as
-/// given, so that would be `*_transition` by another way.
-fn issues_document(tool: &str, input: &Value) -> bool {
+/// Whether `input` changes the status of a FreeAgent invoice, estimate or
+/// credit note that `tool` writes: its body goes to FreeAgent as given, so
+/// that would be `*_transition` by another way. A new one may say it is a
+/// Draft; an update may say nothing, as Draft would take back one sent.
+fn changes_status(tool: &str, input: &Value) -> bool {
     const DOCUMENTS: &[&str] = &[
         "freeagent.credit_note_",
         "freeagent.estimate_",
         "freeagent.invoice_",
     ];
-    fn issued(input: &Value) -> bool {
+    fn changed(input: &Value, new: bool) -> bool {
         match input {
             Value::Object(fields) => fields.iter().any(|(key, value)| {
-                (key == "status" && !value.is_null() && value != "Draft") || issued(value)
+                (key == "status" && !value.is_null() && !(new && value == "Draft"))
+                    || changed(value, new)
             }),
-            Value::Array(items) => items.iter().any(issued),
+            Value::Array(items) => items.iter().any(|item| changed(item, new)),
             _ => false,
         }
     }
-    DOCUMENTS.iter().any(|of| tool.starts_with(of)) && issued(input)
+    DOCUMENTS.iter().any(|of| tool.starts_with(of)) && changed(input, tool.ends_with("_create"))
 }
 
 /// Whether a talk's turn may call `tool`, which it is offered, with `input`.
@@ -394,9 +396,15 @@ pub fn refusal(tool: &str, input: &Value) -> Option<String> {
         Turn::Talk if !(offered(tool) && takes(tool, input)) => Some(format!(
             "{tool} isn't available in a talk with an agent on another hub; the person can ask for it here themselves"
         )),
-        Turn::Talk if issues_document(tool, input) => Some(format!(
-            "{tool} may only leave it a Draft in a talk with an agent on another hub, as its customer may be mailed otherwise; leave `status` out, or the person can ask for it here themselves"
-        )),
+        Turn::Talk if changes_status(tool, input) => {
+            let allowed = match tool.ends_with("_create") {
+                true => "set `status` to Draft or leave it out",
+                false => "leave `status` out",
+            };
+            Some(format!(
+                "{tool} may not change its status in a talk with an agent on another hub, as its customer may be mailed: {allowed}, or the person can ask for it here themselves"
+            ))
+        }
         Turn::Talk => lasting_field(input).map(|field| {
             format!("{tool} can't set `{field}` in a talk with an agent on another hub, as the service would go on acting on it by itself; it may be called without it, or the person can ask for it here themselves")
         }),
@@ -685,7 +693,7 @@ mod tests {
     }
 
     #[test]
-    fn a_talk_leaves_what_it_writes_a_customer_a_draft() {
+    fn a_talk_leaves_the_status_of_what_it_writes_a_customer() {
         for of in ["invoice", "estimate", "credit_note"] {
             for does in ["create", "update"] {
                 let tool = format!("freeagent.{of}_{does}");
@@ -694,9 +702,11 @@ mod tests {
                 };
                 for status in ["Sent", "Approved", "Scheduled To Email"] {
                     let issued = call(serde_json::json!({ "status": status }));
-                    assert!(issued.unwrap().contains("Draft"), "{tool} {status}");
+                    assert!(issued.unwrap().contains("`status`"), "{tool} {status}");
                 }
-                assert_eq!(call(serde_json::json!({ "status": "Draft" })), None);
+                let draft = call(serde_json::json!({ "status": "Draft" }));
+                assert_eq!(draft.is_none(), does == "create", "{tool}: {draft:?}");
+                assert_eq!(call(serde_json::json!({ "status": null })), None);
                 assert_eq!(call(serde_json::json!({ "comments": "Thanks" })), None);
             }
         }
