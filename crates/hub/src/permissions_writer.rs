@@ -160,12 +160,13 @@ impl CascadePermissionGate {
 
 impl CascadePermissionGate {
     /// The cascade's state for a call, by `evaluate` (with or without the
-    /// hub's system rules); Allow when it can't be read.
+    /// hub's system rules); `unread` when it can't be read.
     fn state_by(
         &self,
         user_id: &str,
         agent_id: &str,
         tool_name: &str,
+        unread: CascadeState,
         evaluate: impl Fn(&PermissionEvaluator, &CascadeRequest<'_>) -> Result<PermissionState>,
     ) -> CascadeState {
         let teams = self.team_ids_for(user_id);
@@ -183,9 +184,10 @@ impl CascadePermissionGate {
                     tool = %tool_name,
                     agent = %agent_id,
                     user = %user_id,
-                    "Cascade gate evaluation failed; falling back to Allow",
+                    fallback = unread.as_str(),
+                    "Cascade gate evaluation failed",
                 );
-                CascadeState::Allow
+                unread
             }
         }
     }
@@ -193,7 +195,13 @@ impl CascadePermissionGate {
 
 impl PermissionGate for CascadePermissionGate {
     fn evaluate(&self, user_id: &str, agent_id: &str, tool_name: &str) -> CascadeState {
-        self.state_by(user_id, agent_id, tool_name, PermissionEvaluator::evaluate)
+        self.state_by(
+            user_id,
+            agent_id,
+            tool_name,
+            CascadeState::Allow,
+            PermissionEvaluator::evaluate,
+        )
     }
 
     fn evaluate_rules_people_added(
@@ -206,7 +214,23 @@ impl PermissionGate for CascadePermissionGate {
             user_id,
             agent_id,
             tool_name,
+            CascadeState::Allow,
             PermissionEvaluator::evaluate_without_system_rules,
+        )
+    }
+
+    fn evaluate_without_saved_allows(
+        &self,
+        user_id: &str,
+        agent_id: &str,
+        tool_name: &str,
+    ) -> CascadeState {
+        self.state_by(
+            user_id,
+            agent_id,
+            tool_name,
+            CascadeState::Deny,
+            PermissionEvaluator::evaluate_without_saved_allows,
         )
     }
 }

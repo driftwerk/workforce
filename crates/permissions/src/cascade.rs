@@ -56,6 +56,21 @@ pub fn evaluate(
     overlay_user_choice(admin_state, user_state)
 }
 
+/// [`evaluate`], with a person's own choice only ever tightening: one they
+/// saved to allow a call an admin's rule asks about is left out, and one to
+/// ask or deny still holds. For a turn that may not use their answers.
+pub fn evaluate_without_saved_allows(
+    request: &CascadeRequest<'_>,
+    system_rules: &[SystemRule],
+    db_rules: &[PermissionRule],
+) -> PermissionState {
+    collect_admin_state(request, system_rules, db_rules).most_restrictive(evaluate(
+        request,
+        system_rules,
+        db_rules,
+    ))
+}
+
 /// Fold System + Team + Agent rules into a single state using
 /// `most_restrictive`. Starts from `Allow` so an empty rule set means
 /// "no restriction declared anywhere."

@@ -981,6 +981,10 @@ mod tests {
         fn evaluate(&self, _u: &str, _a: &str, _t: &str) -> CascadeState {
             self.0
         }
+
+        fn evaluate_without_saved_allows(&self, u: &str, a: &str, t: &str) -> CascadeState {
+            self.evaluate(u, a, t)
+        }
     }
 
     /// Everything an executor shares across the calls of one test: parked

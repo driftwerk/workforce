@@ -12044,7 +12044,8 @@ pub fn delivery_for(session: &workforce_common::session::Session) -> Option<Resu
 
 /// A person's own conversation, whose answer they read in the session: the
 /// web and app chats, the terminal, an MCP client, and a talk, whose asker
-/// reads it back. Scheduled, monitoring and other automated sessions deliver elsewhere, as someone else.
+/// reads it back. Scheduled, monitoring and other automated sessions deliver
+/// elsewhere, as someone else.
 fn answered_in_session(channel: &str) -> bool {
     workforce_common::channels::is_conversational(channel)
         || channel.starts_with(crate::remote_mcp::server::MCP_CHANNEL_PREFIX)
@@ -13207,7 +13208,7 @@ mod resume_tests {
             session.channel = channel.to_string();
             resume_verdict(&session, &turn_for(&session, 0))
         };
-        for own in ["ios", "web", "terminal", "mcp:u1"] {
+        for own in ["ios", "web", "terminal", "mcp:u1", "talk:u1"] {
             assert_eq!(
                 on(own),
                 ResumeVerdict::Run(ResumeDelivery::Session),

@@ -731,6 +731,10 @@ pub mod testing {
         fn evaluate(&self, _user_id: &str, _agent_id: &str, _tool_name: &str) -> CascadeState {
             CascadeState::Ask
         }
+
+        fn evaluate_without_saved_allows(&self, u: &str, a: &str, t: &str) -> CascadeState {
+            self.evaluate(u, a, t)
+        }
     }
 
     /// A runner offering only `tool`, under a policy that allows everything

@@ -480,6 +480,12 @@ mod tests {
         let back: Asking = serde_json::from_value(json).unwrap();
         assert_eq!(back.caller, "alice");
         assert!(matches!(back.ask, Ask::Poll { turn_id } if turn_id == "t"));
+
+        let talk = serde_json::to_value(Ask::PollTalk {
+            turn_id: "t".into(),
+        })
+        .unwrap();
+        assert_eq!(talk["ask"], "poll_talk", "never taken for a chat's");
     }
 
     /// The holder answers what is asked of a subject it holds, for as long
@@ -505,6 +511,11 @@ mod tests {
         let held = Holdings::default();
         held.hold(&holder, Key::Turn(turn_id.clone())).await;
         let answered = asker.ask("alice", poll(), &config).await.expect("held");
+        assert_eq!(answered.output["for"], "alice");
+        let talk = Ask::PollTalk {
+            turn_id: turn_id.clone(),
+        };
+        let answered = asker.ask("alice", talk, &config).await.expect("held");
         assert_eq!(answered.output["for"], "alice");
 
         held.release(&Key::Turn(turn_id.clone()));

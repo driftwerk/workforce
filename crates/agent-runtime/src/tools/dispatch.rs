@@ -669,9 +669,12 @@ pub fn apply_cascade_gate(
     };
     // An agent that acts on its own asks only where a person or an admin
     // added a rule: the hub's own `@destructive` baseline is left out.
-    let cascade = match gates.on_its_own {
-        true => gate.evaluate_rules_people_added(&user_id, gates.agent_id.as_str(), tool_name),
-        false => gate.evaluate(&user_id, gates.agent_id.as_str(), tool_name),
+    // A talk uses none of the answers its person saved.
+    let agent = gates.agent_id.as_str();
+    let cascade = match (crate::talk::in_talk(), gates.on_its_own) {
+        (true, _) => gate.evaluate_without_saved_allows(&user_id, agent, tool_name),
+        (false, true) => gate.evaluate_rules_people_added(&user_id, agent, tool_name),
+        (false, false) => gate.evaluate(&user_id, agent, tool_name),
     };
     let before = decision_kind(&response.decision);
     let before_allow_save = decision_allow_save_allow(&response.decision);
@@ -1537,6 +1540,10 @@ mod tests {
         fn evaluate(&self, _u: &str, _a: &str, _t: &str) -> CascadeState {
             self.calls.record("cascade");
             self.state
+        }
+
+        fn evaluate_without_saved_allows(&self, u: &str, a: &str, t: &str) -> CascadeState {
+            self.evaluate(u, a, t)
         }
     }
 
@@ -3257,6 +3264,10 @@ mod tests {
                     false => CascadeState::Allow,
                 }
             }
+
+            fn evaluate_without_saved_allows(&self, u: &str, a: &str, t: &str) -> CascadeState {
+                self.evaluate(u, a, t)
+            }
         }
 
         fn acting(on_its_own: bool) -> ToolGates {
@@ -3931,6 +3942,53 @@ mod tests {
                     assert!(reason.contains("needs the person's OK"), "{reason}")
                 }
                 other => panic!("{other:?}"),
+            }
+        }
+
+        /// "Always allow", saved by the person, lets a call run in their own
+        /// conversations; in a talk it is as if they had never answered.
+        #[test]
+        fn a_saved_always_allow_does_nothing_in_a_talk() {
+            use crate::talk::testing::{as_turn, in_talk_of};
+            struct SavedAllow;
+            impl PermissionGate for SavedAllow {
+                fn evaluate(&self, _u: &str, _a: &str, _t: &str) -> CascadeState {
+                    CascadeState::Allow
+                }
+                fn evaluate_without_saved_allows(
+                    &self,
+                    _u: &str,
+                    _a: &str,
+                    _t: &str,
+                ) -> CascadeState {
+                    CascadeState::Ask
+                }
+            }
+            for on_its_own in [false, true] {
+                let gates = ToolGates {
+                    permission_gate: Some(Arc::new(SavedAllow)),
+                    on_its_own,
+                    ..gates(&Arc::default(), None, CascadeState::Allow)
+                };
+                let out = || {
+                    gate_tool_call(
+                        &gates,
+                        &permissive_policy(),
+                        &registry(),
+                        "notes",
+                        &serde_json::json!({}),
+                    )
+                };
+                assert!(matches!(
+                    as_turn("desk", "alice", out),
+                    GateOutcome::Execute { .. }
+                ));
+                match in_talk_of("alice", out) {
+                    GateOutcome::Blocked { reason, .. } => {
+                        assert!(reason.contains("needs the person's OK"), "{reason}")
+                    }
+                    other => panic!("{other:?}"),
+                }
             }
         }
 

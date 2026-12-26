@@ -31,6 +31,8 @@ On for every hub once it is updated; a hub's admin switches it off with `[remote
 - **A. The administrator checks inside a turn.** Holding the token to a member holds only the call that starts the turn. Inside it, the hub looks up the person again, by identity, in several places: the capability matrix, the inline administrator checks, and whether they hold the hub. An administrator's talk would have had their own powers.
 - **B. An agent that never asks.** "Refuse what needs an OK" does nothing for an agent set to act fully, to act on its own, or never to ask on its computer: nothing there asks, so everything would run.
 
+The same holds for an answer the person saved earlier ("Always allow", a standing grant on the agent's computer, what it does there on its own): it lets a call run where it would have asked. In a talk it is as if they had never answered.
+
 Both are closed the same way: what a talk may do is decided by **the turn being a talk**, read from its session, and never by who the person is or how the agent is set.
 
 ## How a talk is known
@@ -57,6 +59,9 @@ The key is the session's channel. It follows the turn into the tasks it spawns, 
 | Nothing is asked | the tool gate (`dispatch::gate_with`) | what would ask is refused: no card, no routed approval |
 | | a WASM skill's own calls | the same, and nothing in Needs you |
 | | acting fully, acting on its own, never asking | off, so what they skip is refused too |
+| | a saved "Always allow" (`evaluate_without_saved_allows`) | left out; a saved ask or deny still holds, and rules that can't be read refuse |
+| | grants and levels on the agent's computer (`HubComputerGate::facts`) | match nothing, so what they cover is refused |
+| | a trust for the day | answers only a call that asks, and a talk's never does |
 | Nothing carries on | the gate, and the turn's tool list | tools that start other work are left off, and refused if called |
 | | `JobRunner` (`refusal`), `run_isolated` | every job and nested run is refused |
 | | `carry_on::request` | a talk's turn takes no further passes by itself |

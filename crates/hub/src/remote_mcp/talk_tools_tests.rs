@@ -237,6 +237,42 @@ async fn an_administrators_talk_is_held_to_a_member_and_starts_nothing() {
     );
 }
 
+/// A talk's turn cut off by a restart is picked up in its own session, and
+/// is held there as it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_talk_picked_up_after_a_restart_is_still_held() {
+    let hub = hub(|_| {}, &["*"]).await;
+    let probe = Probe::named("talk_probe");
+    let scheduler = Probe::named("scheduler");
+    hub.service.tools.register(probe.clone());
+    hub.service.tools.register(scheduler.clone());
+    let talking = hub
+        .with(&hub.remote.device_token)
+        .call("talk.send", say("Look into it"))
+        .await
+        .unwrap();
+    let id = talking["session_id"].as_str().unwrap();
+    let session = hub.service.sessions.get(id).unwrap().unwrap();
+    let delivery = crate::slack_manager::delivery_for(&session).expect("it is picked up");
+
+    hub.calls_once(&["talk_probe", "scheduler"]).await;
+    let person = hub.remote.person.to_string();
+    crate::slack_manager::resume_turn(
+        &hub.service,
+        &session,
+        &workforce_common::session::TurnPrincipal {
+            run_as: Some(person),
+            bill_to: None,
+        },
+        &delivery,
+        crate::slack_manager::RESUME_PROMPT,
+    )
+    .await
+    .unwrap();
+    assert_eq!(probe.runs(), 1);
+    assert_eq!(scheduler.runs(), 0, "refused, as before the restart");
+}
+
 /// A talk goes on in the session it began, apart from the person's other
 /// talks and from their own `agent.chat`, and is read back by them alone.
 #[tokio::test(flavor = "multi_thread")]

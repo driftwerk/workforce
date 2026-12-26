@@ -2648,6 +2648,16 @@ pub trait PermissionGate: Send + Sync {
     ) -> CascadeState {
         self.evaluate(user_id, agent_id, tool_name)
     }
+
+    /// [`Self::evaluate`] with nothing let through by an answer the person
+    /// saved: what a [talk](crate::talk) is held to. Deny when the rules
+    /// can't be read.
+    fn evaluate_without_saved_allows(
+        &self,
+        user_id: &str,
+        agent_id: &str,
+        tool_name: &str,
+    ) -> CascadeState;
 }
 
 /// Constitutional admin gate the runner consults *before* the cascade and
@@ -8776,6 +8786,10 @@ mod tests {
     impl PermissionGate for FixedGate {
         fn evaluate(&self, _u: &str, _a: &str, _t: &str) -> CascadeState {
             self.0
+        }
+
+        fn evaluate_without_saved_allows(&self, u: &str, a: &str, t: &str) -> CascadeState {
+            self.evaluate(u, a, t)
         }
     }
 
