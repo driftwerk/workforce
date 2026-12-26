@@ -2,7 +2,8 @@
 //! with work of its own pauses, and once its turn is over gives its work
 //! and the sessions on it back to main, which is told. On again, each takes
 //! back what main still holds of it, is told what main said meanwhile, and
-//! goes on. Threads of the DM and helpers are untouched. Every step is read from the
+//! goes on. Threads of the DM and helpers are untouched, but for a helper
+//! a build before helpers paused as a channel. Every step is read from the
 //! settings and the store on each pass and taken by one caller, so any
 //! replica, any number of times, leaves the family the same.
 
@@ -38,6 +39,7 @@ pub(crate) async fn switched(
             (Some(c), false) if c.is_channel() => off(bosses, child).await?,
             (Some(c), true) if c.watch => watch_back(bosses, child).await?,
             (Some(c), false) if c.watch => watch_off(bosses, child).await?,
+            (Some(c), _) if c.helper => helper_back(bosses, child).await?,
             _ => {}
         }
     }
@@ -80,6 +82,39 @@ async fn watch_back(bosses: &Bosses, watch: &Conversation) -> Result<()> {
             .is_some()
     {
         bosses.bus.kick(watch.id).await;
+    }
+    Ok(())
+}
+
+/// Lifts the pause a build before helpers put on `helper` as a channel
+/// while channels were off: it goes on while it holds its ask still, and
+/// is ended once that build gave the ask back to main.
+async fn helper_back(bosses: &Bosses, helper: &Conversation) -> Result<()> {
+    if helper
+        .pause
+        .as_ref()
+        .is_none_or(|p| p.why != PauseWhy::Channels)
+    {
+        return Ok(());
+    }
+    let store = bosses.store.as_ref();
+    let holds = match helper.child.as_ref().and_then(|c| c.helps()) {
+        Some(ask) => store
+            .item(ask)
+            .await?
+            .is_some_and(|a| a.held_by == Some(helper.id)),
+        None => false,
+    };
+    if !holds {
+        crate::boss::helpers::ended(bosses, helper).await?;
+    }
+    if store
+        .resume(helper.id, &[PauseWhy::Channels])
+        .await?
+        .is_some()
+        && holds
+    {
+        bosses.bus.kick(helper.id).await;
     }
     Ok(())
 }

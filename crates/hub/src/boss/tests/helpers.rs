@@ -1114,3 +1114,121 @@ async fn an_answer_told_again_by_a_turn_lost_after_it_closed_its_request_is_post
     })
     .await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_cut_short_is_finished_by_stopping_it_again() {
+    on_postgres(|pool, kept| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::start(dir.path(), pool, &kept, &conversing("")).await;
+        let store = kept.store.as_ref();
+        let c = hub.conversation().await;
+        let asked = "Audit every migration for locks.";
+        let handle = handle_of(&c, asked);
+        hub.calls(
+            asked,
+            "crew.helper",
+            json!({ "action": "start", "ask": handle }),
+        )
+        .await;
+        hub.stalls(&brief_of(&handle)).await;
+        says(&hub, &c, asked, true).await;
+        let helper = helper_on(&kept, &c, asked).await;
+        eventually("its request handed to it", async || {
+            let ask = store.item(ask_of(&c, asked)).await.unwrap().unwrap();
+            (ask.held_by == Some(helper.id)).then_some(())
+        })
+        .await;
+
+        store
+            .pause(helper.id, crate::boss::store::PauseWhy::Stop, None)
+            .await
+            .unwrap();
+        store
+            .set_channel_state(helper.id, ChannelState::Archived)
+            .await
+            .unwrap();
+        let again = "Stop the migration audit.";
+        hub.calls(
+            again,
+            "crew.helper",
+            json!({ "action": "stop", "helper": helper.id.to_string() }),
+        )
+        .await;
+        says(&hub, &c, again, true).await;
+        eventually("its request main's again", async || {
+            let ask = store.item(ask_of(&c, asked)).await.unwrap().unwrap();
+            (ask.held_by == c.holds()).then_some(())
+        })
+        .await;
+        assert!(
+            !hub.sent()
+                .await
+                .iter()
+                .any(|b| b.contains("That helper has ended")),
+            "not refused as ended"
+        );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_helper_an_older_build_paused_as_a_channel_goes_on_or_ends() {
+    on_postgres(|pool, kept| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::start(dir.path(), pool, &kept, &conversing("")).await;
+        let store = kept.store.as_ref();
+        let c = hub.conversation().await;
+        let asked = "Audit every migration for locks.";
+        let handle = handle_of(&c, asked);
+        hub.calls(
+            asked,
+            "crew.helper",
+            json!({ "action": "start", "ask": handle }),
+        )
+        .await;
+        hub.stalls(&brief_of(&handle)).await;
+        says(&hub, &c, asked, true).await;
+        let helper = helper_on(&kept, &c, asked).await;
+        let ask = ask_of(&c, asked);
+        eventually("its request handed to it", async || {
+            let held = store.item(ask).await.unwrap().unwrap().held_by;
+            (held == Some(helper.id)).then_some(())
+        })
+        .await;
+
+        let paused = async |words: &str| {
+            store
+                .pause(helper.id, crate::boss::store::PauseWhy::Channels, None)
+                .await
+                .unwrap();
+            says(&hub, &c, words, true).await;
+        };
+        paused("What else is open?").await;
+        eventually("let go on while it holds its request", async || {
+            let now = store.conversation(helper.id).await.unwrap().unwrap();
+            now.pause.is_none().then_some(())
+        })
+        .await;
+        assert_eq!(
+            store
+                .conversation(helper.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .child
+                .unwrap()
+                .state,
+            ChannelState::Open
+        );
+
+        store.hand(ask, c.id).await.unwrap();
+        paused("Anything new?").await;
+        eventually("ended once its request was given back", async || {
+            let now = store.conversation(helper.id).await.unwrap().unwrap();
+            (now.pause.is_none() && now.child.unwrap().state == ChannelState::Archived)
+                .then_some(())
+        })
+        .await;
+    })
+    .await;
+}

@@ -1130,16 +1130,31 @@ impl CrewHub {
         let main = read(c.root()).await.ok_or(UNTOLD)?;
         let answers = helpers::answering(store, &c, named, done).await?;
         let (target, row) = helpers::told_at(&c);
-        let once = (done && !answers.is_empty()).then(|| {
-            let session = b.service.sessions.get(&c.id.to_string()).ok().flatten();
-            helpers::answer_id(c.id, helpers::started_at(session.as_ref()), &answers)
-        });
-        let posted = once.as_ref().is_some_and(|id| {
-            b.service
-                .sessions
+        let sessions = b.service.sessions.as_ref();
+        let unread = |e: eyre::Report| {
+            tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "whether a helper's answer was posted couldn't be read");
+            UNTOLD
+        };
+        let once = match done && !answers.is_empty() {
+            true => {
+                let session = sessions.get(&c.id.to_string()).map_err(unread)?;
+                Some(helpers::answer_id(
+                    c.id,
+                    helpers::started_at(session.as_ref()),
+                    &answers,
+                ))
+            }
+            false => None,
+        };
+        let posted = match &once {
+            Some(id) => sessions
                 .get_or_create(&target.channel, &c.key.person, &c.key.agent)
-                .is_ok_and(|dm| dm.messages.iter().any(|m| m.id == *id))
-        });
+                .map_err(unread)?
+                .messages
+                .iter()
+                .any(|m| m.id == *id),
+            None => false,
+        };
         let said = match posted {
             true => "Told the person already, under their message.".to_string(),
             false => {

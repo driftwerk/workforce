@@ -118,7 +118,9 @@ pub(crate) async fn start(
             .await?
             .ok_or_else(|| eyre!("the helper {} is gone", helper.id))?;
     }
-    store.resume(helper.id, &[PauseWhy::Stop]).await?;
+    store
+        .resume(helper.id, &[PauseWhy::Stop, PauseWhy::Channels])
+        .await?;
     if !own {
         super::dm::keep_once(
             sessions,
@@ -199,7 +201,8 @@ fn logged(main: Uuid, helper: &Conversation, ask: &WorkItem, what: &str) {
 /// Gives `helper` the words `text` of `main`'s running turn, and the ask
 /// `ask` when it names one, to act on now: given to its running turn as a
 /// follow-up, or to its next; once however often the same turn says them.
-/// Whether it was told: not once it has ended.
+/// Whether it was told: not once it has ended, one that ended meanwhile
+/// ended again.
 pub(crate) async fn tell(
     bosses: &Bosses,
     main: &Conversation,
@@ -236,10 +239,17 @@ pub(crate) async fn tell(
         at: store.now().await?,
         digest: None,
     };
-    if store.record(&notice).await?.is_some() {
-        bosses.bus.kick(helper.id).await;
+    let recorded = store.record(&notice).await?.is_some();
+    match store.conversation(helper.id).await? {
+        Some(now) if !is_ended(&now) => {
+            if recorded {
+                bosses.bus.kick(helper.id).await;
+            }
+            Ok(true)
+        }
+        Some(now) => ended(bosses, &now).await.map(|_| false),
+        None => Ok(false),
     }
-    Ok(true)
 }
 
 /// Stops `helper`, `service`'s, at once wherever its turn runs: ended

@@ -92,8 +92,7 @@ impl ChannelTool {
         let bosses = crew.bosses().ok_or(NOT_RUNNING)?;
         let service = crew.service(&self.agent).ok_or(NOT_RUNNING)?;
         let c = self.conversation().await?;
-        let helps = c.child.as_ref().is_some_and(|k| k.helper);
-        if c.key.family() != BossKey::MAIN && !helps {
+        if c.key.family() != BossKey::MAIN {
             return Err(
                 "Channels are kept beside your main conversation with the person, not a group's."
                     .into(),
