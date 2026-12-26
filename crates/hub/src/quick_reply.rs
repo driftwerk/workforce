@@ -38,6 +38,9 @@ const REPLY_TOKENS: u32 = 80;
 /// How long a quick reply has to be read and written before [`CHECKING`]
 /// is sent in its place.
 const WRITE_WITHIN: Duration = Duration::from_secs(6);
+/// How long before words are owed a quick reply it begins to be written, so
+/// the light model writes it within their wait.
+const WRITE_AHEAD: Duration = WRITE_WITHIN;
 
 const SYSTEM: &str = "You are the agent working for the person in this conversation. They \
 just wrote while your work carries on, and that work, which has all your tools and access, takes \
@@ -159,9 +162,80 @@ fn owed(
     }
 }
 
+/// Of `waiting`, what a quick reply is begun for at `now`: what will be
+/// [`owed`] once [`WRITE_AHEAD`] more has passed.
+fn begun(
+    waiting: &[Heard],
+    replied: &[Heard],
+    now: DateTime<Utc>,
+    after: &dyn Fn(&Heard) -> Duration,
+) -> Vec<Heard> {
+    owed(waiting, replied, now, &|h| {
+        after(h).saturating_sub(WRITE_AHEAD)
+    })
+}
+
+/// Whether `a` and `b` are the same words, in order ([`same`]).
+fn alike(a: &[Heard], b: &[Heard]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same(a, b))
+}
+
+/// Whether the oldest of `words` has waited [`WRITE_WITHIN`] past when it
+/// was owed a quick reply at `now`, so newer words no longer begin its reply
+/// again and keep it from being sent.
+fn overdue(words: &[Heard], now: DateTime<Utc>, after: &dyn Fn(&Heard) -> Duration) -> bool {
+    words.first().is_some_and(|oldest| {
+        (now - oldest.at)
+            .to_std()
+            .is_ok_and(|waited| waited >= after(oldest) + WRITE_WITHIN)
+    })
+}
+
+/// A quick reply being written for `words`, its writing aborted when dropped
+/// and `done` told when it is written.
+struct Draft {
+    words: Vec<Heard>,
+    writing: tokio_util::task::AbortOnDropHandle<Written>,
+    done: Arc<tokio::sync::Notify>,
+}
+
+impl Draft {
+    /// The quick reply through `to` to `words`, of the turn of `session_id`,
+    /// begun.
+    fn begun(to: &QuickTo, session_id: &str, words: Vec<Heard>) -> Self {
+        let done = Arc::new(tokio::sync::Notify::new());
+        let (to, session_id, drafted, told) = (
+            to.clone(),
+            session_id.to_string(),
+            words.clone(),
+            Arc::clone(&done),
+        );
+        let writing = tokio::spawn(async move {
+            let written = written(&to, &session_id, &drafted).await;
+            told.notify_one();
+            written
+        });
+        Self {
+            words,
+            writing: tokio_util::task::AbortOnDropHandle::new(writing),
+            done,
+        }
+    }
+
+    /// The quick reply as written, [`CHECKING`] when its writing failed.
+    async fn written(self) -> Written {
+        self.writing
+            .await
+            .unwrap_or_else(|_| Written::checking(Replied::NoAnswer))
+    }
+}
+
 /// Watches what `untaken` says waits on the turn of `session_id` until
 /// dropped, and replies quickly through `to` to what has waited too long,
-/// once.
+/// once: written from [`WRITE_AHEAD`] before it is owed, begun again for
+/// newer words until it is [`overdue`], so a burst gets one reply, sent once
+/// it is both owed and written, and dropped unsent when the turn takes the
+/// words first.
 pub(crate) fn watch(
     to: QuickTo,
     session_id: String,
@@ -171,14 +245,35 @@ pub(crate) fn watch(
         let mut tick = tokio::time::interval(LOOK);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut replied = Vec::new();
+        let mut draft: Option<Draft> = None;
         loop {
-            tick.tick().await;
-            let words = owed(&to.waiting(&untaken), &replied, Utc::now(), &*to.after);
-            if words.is_empty() {
+            match draft.as_ref().map(|d| Arc::clone(&d.done)) {
+                Some(done) => tokio::select! {
+                    _ = tick.tick() => {}
+                    () = done.notified() => {}
+                },
+                None => {
+                    tick.tick().await;
+                }
+            }
+            let (waiting, now) = (to.waiting(&untaken), Utc::now());
+            let ahead = begun(&waiting, &replied, now, &*to.after);
+            let kept = overdue(&ahead, now, &*to.after);
+            if draft
+                .as_ref()
+                .is_none_or(|d| !kept && !alike(&d.words, &ahead))
+            {
+                draft = (!ahead.is_empty()).then(|| Draft::begun(&to, &session_id, ahead));
+            }
+            if owed(&waiting, &replied, now, &*to.after).is_empty() {
                 continue;
             }
+            let Some(d) = draft.take_if(|d| d.writing.is_finished()) else {
+                continue;
+            };
+            let words = d.words.clone();
             replied.extend(words.iter().cloned());
-            let outcome = reply(&to, &session_id, &untaken, &words).await;
+            let outcome = sent(&to, &session_id, &untaken, &words, d.written().await).await;
             let waited_ms = words
                 .first()
                 .map(|oldest| (Utc::now() - oldest.at).num_milliseconds());
@@ -230,29 +325,68 @@ impl Replied {
     }
 }
 
-/// Replies quickly through `to` to `words`, waiting on the turn of
-/// `session_id` as `untaken` says, unless the turn took them in meanwhile,
-/// and tells the turn what it replied: the light model's acknowledgement,
-/// else [`CHECKING`].
-async fn reply(to: &QuickTo, session_id: &str, untaken: &Untaken, words: &[Heard]) -> Replied {
-    let service = &to.service;
-    let written = async {
+/// A quick reply as written.
+struct Written {
+    text: String,
+    /// What is said of it once sent.
+    replied: Replied,
+    /// Whether it was written from outside content.
+    outside: bool,
+}
+
+impl Written {
+    /// [`CHECKING`], in place of a line not written for `why`.
+    fn checking(why: Replied) -> Self {
+        Self {
+            text: CHECKING.to_string(),
+            replied: why,
+            outside: false,
+        }
+    }
+}
+
+/// The quick reply through `to` to `words`, of the turn of `session_id`:
+/// the light model's acknowledgement within [`WRITE_WITHIN`], else
+/// [`CHECKING`].
+async fn written(to: &QuickTo, session_id: &str, words: &[Heard]) -> Written {
+    let writing = async {
         let asked = (to.context)(session_id.to_string(), words.to_vec())
             .await
             .ok_or(Replied::NoContext)?;
         let outside = carries_fence(&asked);
-        answer(service, &to.person, asked)
+        answer(&to.service, &to.person, asked)
             .await
             .map(|text| (text, outside))
     };
-    let written = tokio::time::timeout(WRITE_WITHIN, written)
+    match tokio::time::timeout(WRITE_WITHIN, writing)
         .await
-        .unwrap_or(Err(Replied::Slow));
-    let (text, sent, outside) = match written {
-        Ok((text, outside)) if acknowledges(&text) => (text, Replied::Sent, outside),
-        Ok(_) => (CHECKING.to_string(), Replied::Checking, false),
-        Err(why) => (CHECKING.to_string(), why, false),
-    };
+        .unwrap_or(Err(Replied::Slow))
+    {
+        Ok((text, outside)) if acknowledges(&text) => Written {
+            text,
+            replied: Replied::Sent,
+            outside,
+        },
+        Ok(_) => Written::checking(Replied::Checking),
+        Err(why) => Written::checking(why),
+    }
+}
+
+/// Sends `to` the quick reply `written` to `words`, waiting on the turn of
+/// `session_id` as `untaken` says, unless the turn took them in meanwhile,
+/// and tells the turn what it replied.
+async fn sent(
+    to: &QuickTo,
+    session_id: &str,
+    untaken: &Untaken,
+    words: &[Heard],
+    Written {
+        text,
+        replied,
+        outside,
+    }: Written,
+) -> Replied {
+    let service = &to.service;
     let waiting = to.waiting(untaken);
     if !words
         .iter()
@@ -285,7 +419,7 @@ async fn reply(to: &QuickTo, session_id: &str, untaken: &Untaken, words: &[Heard
         .live_turns
         .apply(session_id, Control::Inject(told))
         .await;
-    sent
+    replied
 }
 
 /// What a quick reply reads of the conversation of the session named: its
@@ -510,6 +644,19 @@ fn negates(word: &str) -> bool {
 mod tests {
     use super::*;
 
+    /// Replies quickly through `to` to `words`, waiting on the turn of
+    /// `session_id` as `untaken` says ([`written`], then [`sent`]).
+    async fn reply(to: &QuickTo, session_id: &str, untaken: &Untaken, words: &[Heard]) -> Replied {
+        sent(
+            to,
+            session_id,
+            untaken,
+            words,
+            written(to, session_id, words).await,
+        )
+        .await
+    }
+
     fn heard(text: &str, at: DateTime<Utc>) -> Heard {
         Heard {
             text: text.into(),
@@ -580,6 +727,201 @@ mod tests {
             owed(std::slice::from_ref(&typed), &[], at(3_000), &after),
             [typed]
         );
+    }
+
+    #[test]
+    fn a_draft_holds_while_its_words_do_however_the_turn_holds_them() {
+        let t0 = Utc::now();
+        let id = |text: &str, external: &str| Heard {
+            external_id: Some(external.into()),
+            ..heard(text, t0)
+        };
+        assert!(alike(
+            &[id("is it out?", "m1")],
+            &[id("[Kingsley] is it out?", "m1")]
+        ));
+        assert!(!alike(&[id("is it out?", "m1")], &[id("is it out?", "m2")]));
+        assert!(!alike(
+            &[id("is it out?", "m1")],
+            &[id("is it out?", "m1"), id("and the docs?", "m2")]
+        ));
+        assert!(alike(&[], &[]));
+    }
+
+    #[test]
+    fn a_quick_reply_is_begun_its_writing_time_before_it_is_owed() {
+        let t0 = Utc::now();
+        let at = |ms: i64| t0 + chrono::TimeDelta::milliseconds(ms);
+        let words = [heard("is it out?", t0)];
+        let main = |_: &Heard| Duration::from_secs(3);
+        assert_eq!(begun(&words, &[], at(0), &main), words, "at once in main");
+        let ahead = i64::try_from(WRITE_AHEAD.as_millis()).unwrap();
+        let elsewhere = |_: &Heard| QUICK_AFTER;
+        let quick = i64::try_from(QUICK_AFTER.as_millis()).unwrap();
+        assert!(begun(&words, &[], at(quick - ahead - 1), &elsewhere).is_empty());
+        assert_eq!(begun(&words, &[], at(quick - ahead), &elsewhere), words);
+        assert!(
+            begun(&words, &words, at(quick), &elsewhere).is_empty(),
+            "replied"
+        );
+    }
+
+    #[test]
+    fn newer_words_no_longer_begin_a_reply_again_once_it_is_its_writing_time_late() {
+        let t0 = Utc::now();
+        let at = |ms: i64| t0 + chrono::TimeDelta::milliseconds(ms);
+        let words = [heard("is it out?", t0)];
+        let after = |_: &Heard| Duration::from_secs(3);
+        let late = i64::try_from((Duration::from_secs(3) + WRITE_WITHIN).as_millis()).unwrap();
+        assert!(!overdue(&words, at(late - 1), &after));
+        assert!(overdue(&words, at(late), &after));
+        assert!(!overdue(&[], at(late), &after));
+    }
+
+    /// The light model's writing runs inside the words' wait, so the quick
+    /// reply is sent when it is owed rather than that writing after it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_quick_reply_written_within_its_wait_is_sent_as_it_is_owed() {
+        use workforce_agent::tools::approval::SelfServe;
+        use workforce_common::channels::desk::DeskPlace;
+        use workforce_common::channels::DESK_CHANNEL;
+        let dir = tempfile::tempdir().unwrap();
+        let (service, _llm) = crate::serve::testing::service_on_mock_llm(dir.path()).await;
+        let person = uuid::Uuid::new_v4().to_string();
+        let dm = DeskTarget::of_turn(&DeskPlace::Dm { thread: None }, DESK_CHANNEL, None, false);
+        let session = service
+            .sessions
+            .get_or_create(DESK_CHANNEL, &person, service.agent_id.as_str())
+            .unwrap();
+        let (turn, _inbox) = service
+            .begin_live_turn(&session.id, SelfServe::Unanswerable, None)
+            .await
+            .unwrap();
+        let words = vec![Heard {
+            text: "is it out yet?".into(),
+            user: person.clone(),
+            external_id: None,
+            at: Utc::now(),
+        }];
+        let read = Duration::from_millis(3_000);
+        let to = QuickTo {
+            held: Arc::new(move || words.clone()),
+            after: Arc::new(|_| Duration::from_millis(2_500)),
+            context: Arc::new(move |_, words| {
+                Box::pin(async move {
+                    tokio::time::sleep(read).await;
+                    Some(waiting(&words))
+                })
+            }),
+            ..QuickTo::at(Arc::clone(&service), &person, dm)
+        };
+        let quick_replies = || {
+            let kept = service.sessions.get(&session.id).unwrap().unwrap();
+            kept.messages
+                .iter()
+                .filter(|m| {
+                    m.desk.as_ref().and_then(|d| d.delivery) == Some(DeliveryKind::QuickReply)
+                })
+                .count()
+        };
+
+        let began = std::time::Instant::now();
+        let _watching = watch(to, session.id.clone(), turn.untaken());
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while quick_replies() == 0 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("answered quickly");
+        let took = began.elapsed();
+        assert!(
+            took >= read && took < read + Duration::from_millis(2_000),
+            "written within the wait, not after it: {took:?}"
+        );
+        tokio::time::sleep(LOOK * 3).await;
+        assert_eq!(quick_replies(), 1, "once");
+    }
+
+    /// Newer words begin the draft again, before their reply is owed or
+    /// after, so a burst gets one reply written knowing all of it, and a
+    /// draft whose words the turn answers while it is written is never sent.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_burst_is_replied_to_once_and_words_answered_first_never() {
+        use workforce_agent::tools::approval::SelfServe;
+        use workforce_common::channels::desk::DeskPlace;
+        use workforce_common::channels::DESK_CHANNEL;
+        let dir = tempfile::tempdir().unwrap();
+        let (service, _llm) = crate::serve::testing::service_on_mock_llm(dir.path()).await;
+        let person = uuid::Uuid::new_v4().to_string();
+        let dm = DeskTarget::of_turn(&DeskPlace::Dm { thread: None }, DESK_CHANNEL, None, false);
+        let session = service
+            .sessions
+            .get_or_create(DESK_CHANNEL, &person, service.agent_id.as_str())
+            .unwrap();
+        let (turn, _inbox) = service
+            .begin_live_turn(&session.id, SelfServe::Unanswerable, None)
+            .await
+            .unwrap();
+        let heard = |text: &str| Heard {
+            text: text.into(),
+            user: person.clone(),
+            external_id: None,
+            at: Utc::now(),
+        };
+        let holds = Arc::new(parking_lot::Mutex::new(vec![heard("is it out yet?")]));
+        let read = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let to = QuickTo {
+            held: Arc::new({
+                let holds = Arc::clone(&holds);
+                move || holds.lock().clone()
+            }),
+            after: Arc::new(|_| Duration::from_secs(1)),
+            context: Arc::new({
+                let read = Arc::clone(&read);
+                move |_, words: Vec<Heard>| {
+                    read.lock().push(words.len());
+                    Box::pin(async move {
+                        tokio::time::sleep(Duration::from_secs(3)).await;
+                        Some(waiting(&words))
+                    })
+                }
+            }),
+            ..QuickTo::at(Arc::clone(&service), &person, dm)
+        };
+        let quick_replies = || {
+            let kept = service.sessions.get(&session.id).unwrap().unwrap();
+            kept.messages
+                .iter()
+                .filter(|m| {
+                    m.desk.as_ref().and_then(|d| d.delivery) == Some(DeliveryKind::QuickReply)
+                })
+                .count()
+        };
+
+        let watching = watch(to.clone(), session.id.clone(), turn.untaken());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        holds.lock().push(heard("and the docs?"));
+        tokio::time::sleep(Duration::from_millis(1_300)).await;
+        holds.lock().push(heard("and the PR?"));
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while quick_replies() == 0 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("answered quickly");
+        tokio::time::sleep(LOOK * 3).await;
+        assert_eq!(quick_replies(), 1, "one reply to the burst");
+        assert_eq!(read.lock().last(), Some(&3), "written knowing all of it");
+        drop(watching);
+
+        *holds.lock() = vec![heard("and the release?")];
+        let _watching = watch(to, session.id.clone(), turn.untaken());
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        holds.lock().clear();
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert_eq!(quick_replies(), 1, "answered while it was written");
     }
 
     #[tokio::test(flavor = "multi_thread")]

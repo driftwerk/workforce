@@ -29,7 +29,7 @@ pub(super) const CHECK_FIRST_FOCUSED: &str = "Desk marks a summary STALE, with w
 pub(super) const NOTES_SPENT_FOCUSED: &str = "Sessions' summaries are written plainly from their last words for the rest of today: the day's metered cheap calls are spent. Take every summary as possibly out of date.";
 
 /// The block's most, about 3k tokens.
-pub(super) const CAP_CHARS: usize = 12_000;
+pub(crate) const CAP_CHARS: usize = 12_000;
 /// A session's line, about 80 tokens.
 const ENTRY_CHARS: usize = 320;
 /// A quiet session's line once the block is over its cap.

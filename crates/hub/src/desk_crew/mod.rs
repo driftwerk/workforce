@@ -106,6 +106,7 @@ pub(crate) mod relayed_work;
 pub(crate) mod remote_asks;
 pub(crate) mod remote_decide;
 pub(crate) mod review;
+pub(crate) mod rich;
 mod runaway;
 mod scope;
 pub(crate) mod served;
