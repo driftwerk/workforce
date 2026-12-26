@@ -484,6 +484,9 @@ async fn a_phone_that_may_not_run_things_answers_a_dialog_with_its_options_alone
         assert_eq!(status, StatusCode::NO_CONTENT, "{said}");
         let (status, _) = send(&app, "POST", &at, offered).await;
         assert_eq!(status, StatusCode::CONFLICT, "once");
+        d.line_phones_changed().await.unwrap();
+        let next = d.line_next(s.id, Duration::from_secs(5)).await;
+        assert!(next.is_some(), "it goes in for a phone like that");
     })
     .await;
 }

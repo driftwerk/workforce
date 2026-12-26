@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use super::line::Said;
+use super::line::Sender;
 use super::{
     answerer, claude, codex, Desk, DeskError, LineError, Live, Only, State, ALREADY_ANSWERED,
     ASKED_IN_TERMINAL,
@@ -151,6 +151,11 @@ fn answered<'a>(
         .map_err(DeskError::Invalid)
 }
 
+/// Whether `given` is only of what the questions offer.
+fn offered(given: &[Given]) -> bool {
+    given.iter().all(|g| g.text.trim().is_empty())
+}
+
 /// The answers as the session reads them, each after its question.
 fn in_words(answers: &[(&Question, Vec<String>)]) -> String {
     let told = answers.iter().map(|(q, answers)| {
@@ -216,13 +221,13 @@ impl Desk {
         id: Uuid,
         approval: Uuid,
         given: &[Given],
-    ) -> Result<Said, DeskError> {
+    ) -> Result<LineMessage, DeskError> {
         let questions = self.questions_asked(id, approval)?;
         let text = in_words(&answered(&questions, given)?);
         let (you, to) = (Party::you(), Party::session(&self.view(id)?));
-        Ok(Said {
-            message: LineMessage::new(you, to, LineKind::Tell, text, 0),
-            offered: given.iter().all(|g| g.text.trim().is_empty()),
+        Ok(LineMessage {
+            offered: offered(given),
+            ..LineMessage::new(you, to, LineKind::Tell, text, 0)
         })
     }
 
@@ -238,7 +243,9 @@ impl Desk {
         let answers = answered(&questions, given)?;
         let text = in_words(&answers);
         let Some((seen, codex)) = self.answer_now(id, approval, &answers, &text)? else {
-            return self.answer_after_dialog(id, approval, text).await;
+            return self
+                .answer_after_dialog(id, approval, text, offered(given))
+                .await;
         };
         if codex {
             self.view_after(seen, id)?;
@@ -315,9 +322,12 @@ impl Desk {
         id: Uuid,
         approval: Uuid,
         text: String,
+        offered: bool,
     ) -> Result<(), LineError> {
         let by = By::you();
-        let done = match self.line_post(id, text, When::Queue).await {
+        let person = Sender::Person.offered(offered);
+        let queued = self.person_writes(person, None, id, text, When::Queue);
+        let done = match queued.await {
             Ok(m) => match self.interrupt_when(id, Some(by.clone()), Some(Only::Ask(approval))) {
                 Ok(_) => Ok(()),
                 Err(e) => {

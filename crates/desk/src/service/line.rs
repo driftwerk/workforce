@@ -3415,6 +3415,22 @@ impl Desk {
         if meant.is_some_and(|meant| !self.still_meant(id, meant)) {
             return Err(DeskError::AskedAnew.into());
         }
+        let person = Worded {
+            asked_turn: meant.and_then(Meant::turn),
+            ..Sender::Person.into()
+        };
+        self.person_writes(person, named, id, text, when).await
+    }
+
+    /// `text` of the `person`, to session `id`.
+    pub(super) async fn person_writes(
+        &self,
+        person: Worded,
+        named: Option<&Named>,
+        id: Uuid,
+        text: String,
+        when: When,
+    ) -> Result<LineMessage, LineError> {
         // Theirs before it is queued: a boss's message waiting for the same
         // idle can't go in ahead of it, and in the bosses' picture before
         // anything else is done of it. (What Desk writes on the person's
@@ -3425,10 +3441,6 @@ impl Desk {
             to: Target::Session(id),
             text,
             when,
-        };
-        let person = Worded {
-            asked_turn: meant.and_then(Meant::turn),
-            ..Sender::Person.into()
         };
         let went = self
             .line_send_threaded(person, tell, None, None, named)
