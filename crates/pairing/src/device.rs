@@ -138,6 +138,14 @@ impl DevicePairingService {
         self.store.get_device_by_id(device_id)
     }
 
+    /// The device that the token hashed to `token_hash` signs in, without
+    /// noting that it is used.
+    pub fn device_of_token_hash(&self, token_hash: &str) -> Result<Option<ApprovedDevice>> {
+        let found = self.store.validate_device_token_hash(token_hash)?;
+        let live = |d: &ApprovedDevice| d.expires_at.is_none_or(|until| until >= Utc::now());
+        Ok(found.map(|(device, _)| device).filter(live))
+    }
+
     /// List all paired devices.
     pub fn list_devices(&self) -> Result<Vec<ApprovedDevice>> {
         self.store.list_devices()

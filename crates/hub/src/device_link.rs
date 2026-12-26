@@ -107,7 +107,10 @@ fn holder_of(store: &dyn IdentityStore, device_id: &str) -> Option<Identity> {
 
 /// [`holder_of`], telling a store that couldn't answer apart from a device
 /// no one holds.
-fn try_holder_of(store: &dyn IdentityStore, device_id: &str) -> eyre::Result<Option<Identity>> {
+pub(crate) fn try_holder_of(
+    store: &dyn IdentityStore,
+    device_id: &str,
+) -> eyre::Result<Option<Identity>> {
     for key in lookup_kinds()
         .map(|kind| device_link_key(kind, device_id))
         .chain(lookup_kinds().map(str::to_string))

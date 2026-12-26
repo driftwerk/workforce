@@ -28,6 +28,7 @@ pub trait IdentityStore: Send + Sync {
     fn update(&self, identity: &Identity) -> Result<()>;
     /// Make `change` to the links identity `id` has now, in one transaction,
     /// and to nothing else of it. `Ok(false)` when there is no such identity.
+    /// `change` runs while the store is held: it must not use the store.
     fn change_links(&self, id: Uuid, change: LinksChange<'_>) -> Result<bool>;
     fn delete(&self, id: Uuid) -> Result<()>;
     fn list(&self, filter: &IdentityFilter) -> Result<Vec<Identity>>;

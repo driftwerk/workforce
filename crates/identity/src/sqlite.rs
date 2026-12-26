@@ -282,8 +282,9 @@ impl IdentityStore for SqliteIdentityStore {
         let conn = self.lock()?;
         let pattern = format!("%\"{}\":\"{}\"%", platform, platform_id);
         let mut stmt = conn.prepare("SELECT * FROM identities WHERE linked_ids LIKE ?1")?;
-        let result = stmt.query_row(params![pattern], Self::parse_row).ok();
-        Ok(result)
+        Ok(stmt
+            .query_row(params![pattern], Self::parse_row)
+            .optional()?)
     }
 
     fn update(&self, identity: &Identity) -> Result<()> {
@@ -860,6 +861,17 @@ mod tests {
     async fn changing_links() {
         let store = Arc::new(SqliteIdentityStore::in_memory().unwrap());
         crate::store::contract::changing_links(store).await;
+    }
+
+    #[test]
+    fn a_linked_identity_that_cannot_be_read_is_an_error() {
+        let store = make_store();
+        let linked = Identity::new("Sam", IdentityRole::Member).with_linked_id("slack", "U1");
+        store.create(&linked).unwrap();
+        let unreadable = "UPDATE identities SET created_at = x'00'";
+        store.lock().unwrap().execute(unreadable, []).unwrap();
+        assert!(store.get_by_linked_id("slack", "U1").is_err());
+        assert!(store.get_by_linked_id("slack", "U2").unwrap().is_none());
     }
 
     #[test]

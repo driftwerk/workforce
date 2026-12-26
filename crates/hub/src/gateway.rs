@@ -44,6 +44,7 @@ use crate::hub_core::schedules::{
 };
 use crate::local_agent_registry::LocalAgentRegistry;
 use crate::serve::AgentService;
+use crate::signed_in_by::{self, SignedInBy};
 use workforce_agent::security::trust::{classify_trust_with_role, ContentSource, TrustLevel};
 use workforce_common::sentinel_config::SentinelConfig;
 use workforce_orchestrator::workflow_store::RunAsWrite;
@@ -1419,6 +1420,9 @@ pub(crate) struct WsCaller {
     /// Which slot of a device's token chain matched, for `connected`.
     pub(crate) token_match: Option<String>,
     pub(crate) identity_role: String,
+    /// The device whose own token this is: a person's sign-in may name one
+    /// too, and isn't its.
+    pub(crate) signed_in_by: Option<SignedInBy>,
 }
 
 /// The credential a WebSocket handshake presents: its `?token=`, which a
@@ -1555,6 +1559,13 @@ pub(crate) async fn authenticate_ws(
                 if let Some(refused) = suspended_refusal(state, identity_id.as_deref()) {
                     return Err(WsRefusal::Suspended(refused));
                 }
+                let signed_in_by = SignedInBy::new(
+                    pairing,
+                    state.identity_store.as_ref(),
+                    token,
+                    &device.id,
+                    identity_id.as_deref(),
+                );
                 return Ok(WsCaller {
                     device_id: Some(device.id),
                     scopes: Some(device.scopes),
@@ -1568,6 +1579,7 @@ pub(crate) async fn authenticate_ws(
                     ),
                     // Paired devices are the primary user → Owner trust, no wrap.
                     identity_role: "manager".to_string(),
+                    signed_in_by: Some(signed_in_by),
                 });
             }
             Ok(None) => {}
@@ -1600,6 +1612,7 @@ pub(crate) async fn authenticate_ws(
                 identity_id,
                 token_match: None,
                 identity_role: claims.role.as_str().to_string(),
+                signed_in_by: None,
             });
         }
     }
@@ -2764,68 +2777,6 @@ struct DeskShows {
     channels: bool,
 }
 
-/// How often an open socket's device is looked at.
-const DEVICE_LOOKED_AT: Duration = Duration::from_secs(10);
-
-/// The paired device that signed a socket in, and whose it then was.
-#[derive(Clone)]
-struct SignedInBy {
-    pairing: Arc<DevicePairingService>,
-    people: Option<Arc<dyn workforce_identity::store::IdentityStore>>,
-    device_id: String,
-    person: Option<String>,
-}
-
-impl SignedInBy {
-    fn new(state: &GatewayState, device_id: String, person: Option<String>) -> Option<Self> {
-        Some(Self {
-            pairing: state.device_pairing.clone()?,
-            people: state.identity_store.clone(),
-            device_id,
-            person,
-        })
-    }
-
-    fn holds(&self) -> eyre::Result<bool> {
-        let device = self.pairing.device(&self.device_id)?;
-        let is_paired = device.is_some_and(|d| {
-            !d.revoked && d.expires_at.is_none_or(|until| until >= chrono::Utc::now())
-        });
-        let Some(people) = self.people.as_deref().filter(|_| is_paired) else {
-            return Ok(is_paired);
-        };
-        Ok(crate::device_link::try_identity_for_device(people, &self.device_id)? == self.person)
-    }
-
-    /// Whether its device is still paired, and the same person's. A store that
-    /// can't be read says nothing of it.
-    async fn still_holds(&self) -> bool {
-        let this = self.clone();
-        let read = tokio::task::spawn_blocking(move || this.holds()).await;
-        let holds = read
-            .map_err(eyre::Report::from)
-            .flatten()
-            .unwrap_or_else(|e| {
-                warn!(error = %e, "An open WebSocket's device couldn't be read");
-                true
-            });
-        if !holds {
-            info!(device_id = %self.device_id, "Closing a WebSocket with its device");
-        }
-        holds
-    }
-
-    /// Returns once it holds no more.
-    async fn over(&self) {
-        loop {
-            tokio::time::sleep(DEVICE_LOOKED_AT).await;
-            if !self.still_holds().await {
-                return;
-            }
-        }
-    }
-}
-
 /// Handle an authenticated WebSocket connection.
 async fn handle_ws(
     socket: WebSocket,
@@ -2849,13 +2800,8 @@ async fn handle_ws(
         identity_id,
         token_match,
         identity_role,
+        signed_in_by,
     } = caller;
-    // The device whose own token signed the connection in: a person's sign-in
-    // may name one too, and isn't its.
-    let signed_in_by = device_id
-        .clone()
-        .filter(|_| token_match.is_some())
-        .and_then(|device| SignedInBy::new(&state, device, identity_id.clone()));
     let (mut sender, mut receiver) = socket.split();
     let mut broadcast_rx = state.broadcast_tx.subscribe();
 
@@ -4081,12 +4027,7 @@ async fn handle_ws(
         _ = &mut recv_task => {
             send_task.abort();
         }
-        () = async {
-            match &signed_in_by {
-                Some(by) => by.over().await,
-                None => std::future::pending().await,
-            }
-        } => {
+        () = signed_in_by::over(signed_in_by.as_ref()) => {
             send_task.abort();
             recv_task.abort();
         }
@@ -5174,12 +5115,13 @@ async fn ws_local_agent_handler(
         Ok(slot) => slot,
         Err(refused) => return refused.into_response(),
     };
-    let signed_in_by = SignedInBy {
-        pairing: Arc::clone(pairing),
-        people: state.identity_store.clone(),
-        device_id: device.id,
-        person: Some(identity_id.clone()),
-    };
+    let signed_in_by = SignedInBy::new(
+        pairing,
+        state.identity_store.as_ref(),
+        &token,
+        &device.id,
+        Some(&identity_id),
+    );
     crate::socket_limits::bounded(ws, NODE_SOCKET_MAX_MESSAGE)
         .on_upgrade(move |socket| async move {
             let _slot = slot;
@@ -5304,8 +5246,12 @@ async fn handle_local_agent_ws(
     // Step 5: Spawn read loop — receives results from the agent
     let local_agents_read = Arc::clone(&state.local_agents);
     let agent_id_read = agent_id.clone();
+    let read_by = signed_in_by.clone();
     let mut read_task = tokio::spawn(async move {
         while let Some(Ok(msg)) = ws_receiver.next().await {
+            if !read_by.held_lately().await {
+                break;
+            }
             match msg {
                 Message::Text(text) => {
                     let parsed: serde_json::Value = match serde_json::from_str(&text) {
@@ -5333,7 +5279,7 @@ async fn handle_local_agent_ws(
         _ = &mut read_task => {
             write_task.abort();
         }
-        () = signed_in_by.over() => {
+        () = signed_in_by::over(Some(&signed_in_by)) => {
             write_task.abort();
             read_task.abort();
         }

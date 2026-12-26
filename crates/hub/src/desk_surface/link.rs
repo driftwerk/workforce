@@ -32,6 +32,7 @@ use workforce_desk::phone::{gone, switched, Needs, Phone};
 
 use crate::broadcast::{BroadcastMessage, DESK_DELIVERED};
 use crate::gateway::{authenticate_ws, desk_features, ws_token, GatewayState};
+use crate::signed_in_by::{self, SignedInBy};
 use crate::socket_limits::{admit, bounded, Origin};
 
 #[derive(Debug, Deserialize)]
@@ -184,10 +185,14 @@ pub(crate) async fn handler(
         holds: holds(&state, &identity),
         identity,
     };
+    let by = By::Token {
+        token,
+        signed_in_by: caller.signed_in_by,
+    };
     bounded(ws, LINK_MAX_MESSAGE)
         .on_upgrade(move |socket| async move {
             let _slot = slot;
-            run(socket, state, listener, By::Token(token)).await
+            run(socket, state, listener, by).await
         })
         .into_response()
 }
@@ -213,7 +218,10 @@ pub(crate) async fn phone_handler(
 
 /// What a link was admitted with.
 enum By {
-    Token(String),
+    Token {
+        token: String,
+        signed_in_by: Option<SignedInBy>,
+    },
     Phone(Phone),
 }
 
@@ -221,14 +229,22 @@ impl By {
     fn phone(&self) -> Option<&Phone> {
         match self {
             Self::Phone(phone) => Some(phone),
-            Self::Token(_) => None,
+            Self::Token { .. } => None,
+        }
+    }
+
+    /// The device whose own token it is.
+    fn device(&self) -> Option<&SignedInBy> {
+        match self {
+            Self::Token { signed_in_by, .. } => signed_in_by.as_ref(),
+            Self::Phone(_) => None,
         }
     }
 
     /// Whether it still names `person`.
     async fn names(&self, state: &GatewayState, person: &str) -> bool {
         match self {
-            Self::Token(token) => authenticate_ws(state, token)
+            Self::Token { token, .. } => authenticate_ws(state, token)
                 .await
                 .is_ok_and(|caller| caller.identity_id.as_deref() == Some(person)),
             Self::Phone(phone) => phone.standing().await.is_ok_and(|a| a.person == person),
@@ -284,8 +300,14 @@ async fn run(socket: WebSocket, state: Arc<GatewayState>, mut listener: Listener
     if !send(&mut sender, &hello).await {
         return;
     }
+    let over = signed_in_by::over(by.device());
+    tokio::pin!(over);
     loop {
         tokio::select! {
+            () = &mut over => {
+                let _ = sender.send(Message::Close(None)).await;
+                return;
+            }
             () = gone(by.phone()) => {
                 let _ = sender.send(Message::Close(None)).await;
                 return;
