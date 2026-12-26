@@ -11,6 +11,9 @@ CREATE TABLE desk_phone_messages (
     state   TEXT        NOT NULL,
     -- Whether the agent's conversation holds it.
     kept    BOOLEAN     NOT NULL DEFAULT FALSE,
+    -- What the copies of the hub offering it to a turn know it by, until a
+    -- turn has it, or is over without having read it.
+    begun   UUID,
     -- The conversation's messages that answer it.
     replies TEXT[]      NOT NULL DEFAULT '{}',
     said_at TIMESTAMPTZ NOT NULL DEFAULT now(),

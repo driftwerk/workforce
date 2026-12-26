@@ -292,10 +292,7 @@ pub(crate) async fn turn_over(service: &AgentService, turn: &LiveTurn, ending: &
         store
             .phone_messages_ended(agent, &had, state, reply)
             .await?;
-        for of in unread {
-            store.phone_message_waits(agent, of).await?;
-        }
-        eyre::Ok(())
+        store.phone_messages_unread(agent, &unread).await
     };
     noted(agent, kept).await;
 }
@@ -339,7 +336,7 @@ impl<'a> Kept<'a> {
     async fn begins(self) -> Result<Begins<'a>> {
         match self.store.phone_message_begins(self.agent, self.of).await? {
             Begun::Stopped => Err(TakenBack.into()),
-            begun => Ok(Begins(self, begun == Begun::Now)),
+            begun => Ok(Begins(self, begun)),
         }
     }
 
@@ -375,17 +372,18 @@ impl<'a> Kept<'a> {
     }
 }
 
-/// A message whose turn was to begin, and whether it hadn't already: on
-/// another copy of the hub, it is that copy's to say more of.
-struct Begins<'a>(Kept<'a>, bool);
+/// A message whose turn was to begin, and whether it had already: on
+/// another copy of the hub, it is that copy's to say that it didn't.
+#[derive(Clone, Copy)]
+struct Begins<'a>(Kept<'a>, Begun);
 
 impl Begins<'_> {
     /// The turn it was to have didn't take it.
     async fn waits(self) {
-        let Self(Kept { store, agent, of }, true) = self else {
+        let Self(Kept { store, agent, of }, Begun::Now(begun)) = self else {
             return;
         };
-        noted(agent, store.phone_message_waits(agent, of)).await;
+        noted(agent, store.phone_message_waits(agent, of, begun)).await;
     }
 }
 
@@ -549,7 +547,7 @@ impl CrewHub {
                 );
                 let told = async {
                     if heard.await.is_ok() {
-                        self.has_its_turn(message, true).await;
+                        self.has_its_turn(message, begins, true).await;
                         at.send_replace(Said::Kept);
                     }
                 };
@@ -581,7 +579,7 @@ impl CrewHub {
             .await;
         match taken {
             true => {
-                self.has_its_turn(message, false).await;
+                self.has_its_turn(message, begins, false).await;
                 self.shown_anew(message.service, message.owner).await;
             }
             false => begins.waits().await,
@@ -589,14 +587,15 @@ impl CrewHub {
         Ok(taken)
     }
 
-    /// Keeps that a turn has `message`, which the DM `holds` or not yet,
-    /// though another copy of the hub whose turn didn't take it has it wait
-    /// again: that turn is cut when the person took it back meanwhile.
-    async fn has_its_turn(&self, message: &Message<'_>, holds: bool) {
-        let Kept { store, agent, of } = message.kept;
+    /// Keeps that the turn that `begins` has `message`, which the DM `holds`
+    /// or not yet, though another copy of the hub whose turn didn't take it
+    /// has it wait again: that turn is cut when the person took it back
+    /// meanwhile.
+    async fn has_its_turn(&self, message: &Message<'_>, begins: Begins<'_>, holds: bool) {
+        let Begins(Kept { store, agent, of }, begun) = begins;
         let has = async {
-            if store.phone_message_has_turn(agent, of, holds).await? != Some(MessageState::Stopped)
-            {
+            let stands = store.phone_message_has_turn(agent, of, begun.known_by(), holds);
+            if stands.await? != Some(MessageState::Stopped) {
                 return Ok(());
             }
             let service = message.service;

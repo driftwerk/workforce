@@ -38,12 +38,24 @@ impl MessageState {
 /// Whether a turn begins on a message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Begun {
-    /// It does, now.
-    Now,
-    /// One has before, or the message isn't one kept here.
-    Already,
+    /// It does, now, known by this.
+    Now(Uuid),
+    /// One has before, known by this until a turn has the message, or the
+    /// message isn't one kept here.
+    Already(Option<Uuid>),
     /// The person stopped it.
     Stopped,
+}
+
+impl Begun {
+    /// What the turn that begins is known by.
+    pub fn known_by(self) -> Option<Uuid> {
+        match self {
+            Self::Now(begun) => Some(begun),
+            Self::Already(begun) => begun,
+            Self::Stopped => None,
+        }
+    }
 }
 
 /// A phone's message, by the phone and the id it gave it.
@@ -122,41 +134,66 @@ impl DeskStore {
 
     /// Has a turn with `agent` begin on message `of`, waiting for one or
     /// failed until now, or left by a copy of the hub that never gave it.
+    /// Copies that begin one on it before a turn has it know it by the same.
     pub async fn phone_message_begins(&self, agent: &str, of: Named) -> Result<Begun> {
         let client = self.pool().get().await?;
         let begun = client
-            .execute(
+            .query_opt(
                 &format!(
-                    "UPDATE desk_phone_messages SET state = 'answering', at = now() \
+                    "UPDATE desk_phone_messages SET state = 'answering', at = now(), \
+                       begun = COALESCE(begun, gen_random_uuid()) \
                      WHERE phone = $1 AND agent = $2 AND id = $3 \
                        AND (state IN ('waiting', 'failed') \
-                         OR (state = 'answering' AND NOT kept AND {QUIET}))"
+                         OR (state = 'answering' AND NOT kept AND {QUIET})) \
+                     RETURNING begun"
                 ),
                 &[&of.0, &agent, &of.1],
             )
             .await
             .context("keeping that a phone's message has its turn")?;
-        if begun == 1 {
-            return Ok(Begun::Now);
+        if let Some(row) = begun {
+            return Ok(Begun::Now(row.try_get(0)?));
         }
-        let stopped = client
+        let before = client
             .query_opt(
-                "SELECT 1 FROM desk_phone_messages \
-                 WHERE phone = $1 AND agent = $2 AND id = $3 AND state = 'stopped'",
+                "SELECT state = 'stopped', begun FROM desk_phone_messages \
+                 WHERE phone = $1 AND agent = $2 AND id = $3",
                 &[&of.0, &agent, &of.1],
             )
             .await?;
-        Ok(stopped.map_or(Begun::Already, |_| Begun::Stopped))
+        let Some(row) = before else {
+            return Ok(Begun::Already(None));
+        };
+        Ok(match row.try_get(0)? {
+            true => Begun::Stopped,
+            false => Begun::Already(row.try_get(1)?),
+        })
     }
 
-    /// Has message `of` wait for its turn again: the one it was to have
-    /// didn't take it, and the agent's conversation doesn't hold it.
-    pub async fn phone_message_waits(&self, agent: &str, of: Named) -> Result<()> {
-        self.phone_message_set(
+    /// Has message `of` wait for its turn again: the one it was to have,
+    /// known by `begun`, didn't take it, and none has it since.
+    pub async fn phone_message_waits(&self, agent: &str, of: Named, begun: Uuid) -> Result<()> {
+        self.phone_messages_set(
             "state = 'waiting', at = now()",
-            "state = 'answering' AND NOT kept",
+            "m.state = 'answering' AND NOT m.kept AND m.begun = $4",
             agent,
-            of,
+            &[of],
+            &[&begun],
+        )
+        .await
+    }
+
+    /// Has `messages` wait for their turn again: the one that had them is
+    /// over without having read them, whoever says yet that it has them.
+    pub async fn phone_messages_unread(&self, agent: &str, messages: &[Named]) -> Result<()> {
+        self.phone_messages_set(
+            "begun = NULL, \
+             state = CASE WHEN m.state = 'answering' THEN 'waiting' ELSE m.state END, \
+             at = CASE WHEN m.state = 'answering' THEN now() ELSE m.at END",
+            "NOT m.kept",
+            agent,
+            messages,
+            &[],
         )
         .await
     }
@@ -167,23 +204,26 @@ impl DeskStore {
             .await
     }
 
-    /// Keeps that a turn with `agent` has message `of`, which the agent's
-    /// conversation `holds` or not yet: whatever kept it waiting, or failed,
-    /// until now. Where it stands then; none once that turn is over.
+    /// Keeps that a turn with `agent` has message `of`, whatever kept it
+    /// waiting, or failed, until now: one the agent's conversation `holds` it
+    /// in, or one it was offered as `begun`. Where it stands then; none once
+    /// a turn was said to have it, or that turn is over.
     pub async fn phone_message_has_turn(
         &self,
         agent: &str,
         (phone, id): Named,
+        begun: Option<Uuid>,
         holds: bool,
     ) -> Result<Option<MessageState>> {
         let client = self.pool().get().await?;
         client
             .query_opt(
-                "UPDATE desk_phone_messages SET kept = $4, at = now(), \
+                "UPDATE desk_phone_messages SET kept = $4, at = now(), begun = NULL, \
                    state = CASE WHEN state IN ('waiting', 'failed') THEN 'answering' \
                      ELSE state END \
-                 WHERE phone = $1 AND agent = $2 AND id = $3 AND NOT kept RETURNING state",
-                &[&phone, &agent, &id, &holds],
+                 WHERE phone = $1 AND agent = $2 AND id = $3 AND NOT kept \
+                   AND ($4 OR begun = $5) RETURNING state",
+                &[&phone, &agent, &id, &holds, &begun],
             )
             .await
             .context("keeping that a turn has a phone's message")?
@@ -438,11 +478,12 @@ mod tests {
             };
             assert_eq!(said(first).await, MessageState::Waiting);
             let begins = async |of| store.phone_message_begins("scout", of).await.unwrap();
-            assert_eq!(begins(first).await, Begun::Now);
-            assert_eq!(begins(first).await, Begun::Already);
+            let begun = begins(first).await.known_by().unwrap();
+            assert_eq!(begins(first).await, Begun::Already(Some(begun)));
             assert_eq!(said(first).await, MessageState::Answering, "said once");
             assert!(!store.phone_message_stops("scout", first).await.unwrap());
-            store.phone_message_waits("scout", first).await.unwrap();
+            let waits = store.phone_message_waits("scout", first, begun);
+            waits.await.unwrap();
             store.phone_message_failed("scout", first).await.unwrap();
             assert_eq!(said(first).await, MessageState::Waiting, "never kept");
             store.phone_message_kept("scout", first).await.unwrap();
@@ -450,7 +491,7 @@ mod tests {
             said(second).await;
             assert!(store.phone_message_stops("scout", second).await.unwrap());
             assert_eq!(begins(second).await, Begun::Stopped);
-            assert_eq!(begins((phone, Uuid::new_v4())).await, Begun::Already);
+            assert_eq!(begins((phone, Uuid::new_v4())).await, Begun::Already(None));
             assert!(store.phone_message_stops("scout", early).await.unwrap());
             assert_eq!(said(early).await, MessageState::Stopped);
 
@@ -521,13 +562,18 @@ mod tests {
                 .phone_message_said(phone, "scout", of.1)
                 .await
                 .unwrap();
-            assert_eq!(begins().await, Begun::Now);
+            let begun = begins().await.known_by().unwrap();
             ages().await;
-            assert_eq!(begins().await, Begun::Now, "the copy that began it is gone");
+            assert_eq!(
+                begins().await,
+                Begun::Now(begun),
+                "the copy that began it is gone"
+            );
             store.phone_message_kept("scout", of).await.unwrap();
             ages().await;
-            assert_eq!(begins().await, Begun::Already);
-            store.phone_message_waits("scout", of).await.unwrap();
+            assert_eq!(begins().await, Begun::Already(Some(begun)));
+            let waits = store.phone_message_waits("scout", of, begun);
+            waits.await.unwrap();
             assert_eq!(state().await, MessageState::Answering);
             assert!(!store.phone_message_stops("scout", of).await.unwrap());
 
@@ -542,7 +588,7 @@ mod tests {
             assert!(!store.phone_message_stops("scout", of).await.unwrap());
             ends(MessageState::Answered, Some("r1")).await;
             assert_eq!(state().await, MessageState::Answered, "it came after all");
-            assert_eq!(begins().await, Begun::Already);
+            assert!(matches!(begins().await, Begun::Already(_)));
             assert_eq!(state().await, MessageState::Answered);
             let (before, after) = (Uuid::new_v4(), Uuid::new_v4());
             for id in [before, after] {
@@ -565,27 +611,36 @@ mod tests {
     #[tokio::test]
     async fn a_message_a_turn_has_is_answering_whoever_had_it_wait() {
         with_test_pool(crate::store::build_pool, |pool| async move {
-            let store = DeskStore::with_pool(pool.clone()).await.unwrap();
+            let store = DeskStore::with_pool(pool).await.unwrap();
             let phone = paired(&store, "person-1", true).await.id;
-            for holds in [true, false] {
+            for (holds, before) in [(true, true), (true, false), (false, true), (false, false)] {
                 let of = (phone, Uuid::new_v4());
-                let has = async || {
-                    let has = store.phone_message_has_turn("scout", of, holds);
-                    has.await.unwrap()
-                };
                 let stands = async || {
                     let read = store.phone_messages(phone, "scout", &[of.1]).await;
                     let read = read.unwrap().into_iter().find(|m| m.id == of.1);
                     read.map(|m| (m.state, m.kept)).unwrap()
                 };
+                let begins = async || store.phone_message_begins("scout", of).await.unwrap();
                 let said = store.phone_message_said(phone, "scout", of.1);
                 said.await.unwrap();
-                for begun in [Begun::Now, Begun::Already] {
-                    let begins = store.phone_message_begins("scout", of);
-                    assert_eq!(begins.await.unwrap(), begun);
+                let first = begins().await.known_by().unwrap();
+                let other = begins().await;
+                assert_eq!(other, Begun::Already(Some(first)));
+                let gives_up = async || {
+                    let waits = store.phone_message_waits("scout", of, first);
+                    waits.await.unwrap();
+                };
+                let has = async || {
+                    let begun = other.known_by();
+                    let has = store.phone_message_has_turn("scout", of, begun, holds);
+                    has.await.unwrap()
+                };
+                if before {
+                    gives_up().await;
+                    assert_eq!(stands().await, (MessageState::Waiting, false));
                 }
-                store.phone_message_waits("scout", of).await.unwrap();
                 assert_eq!(has().await, Some(MessageState::Answering));
+                gives_up().await;
                 assert_eq!(stands().await, (MessageState::Answering, holds));
 
                 let one = [of];
@@ -594,10 +649,62 @@ mod tests {
                 assert_eq!(has().await, None, "that turn is over");
                 assert_eq!(stands().await.0, MessageState::Failed);
             }
-            let taken = (phone, Uuid::new_v4());
-            assert!(store.phone_message_stops("scout", taken).await.unwrap());
-            let has = store.phone_message_has_turn("scout", taken, true).await;
-            assert_eq!(has.unwrap(), Some(MessageState::Stopped));
+        })
+        .await;
+    }
+
+    /// A message whose turn was over without having read it waits for
+    /// another, though it is said only then that the turn had it. One taken
+    /// back meanwhile stays so.
+    #[tokio::test]
+    async fn a_message_a_turn_never_read_isnt_that_turns_once_it_is_over() {
+        with_test_pool(crate::store::build_pool, |pool| async move {
+            let store = DeskStore::with_pool(pool).await.unwrap();
+            let phone = paired(&store, "person-1", true).await.id;
+            let of = (phone, Uuid::new_v4());
+            let state = async || {
+                let read = store.phone_messages(phone, "scout", &[of.1]).await;
+                read.unwrap()[0].state
+            };
+            let begins = async || {
+                let begun = store.phone_message_begins("scout", of).await.unwrap();
+                begun.known_by().unwrap()
+            };
+            let has = async |begun| {
+                let has = store.phone_message_has_turn("scout", of, Some(begun), false);
+                has.await.unwrap()
+            };
+            let waits = async |begun| {
+                let waits = store.phone_message_waits("scout", of, begun);
+                waits.await.unwrap();
+            };
+            let unread = async || {
+                store.phone_messages_unread("scout", &[of]).await.unwrap();
+            };
+            let said = store.phone_message_said(phone, "scout", of.1);
+            said.await.unwrap();
+            let first = begins().await;
+            unread().await;
+            assert_eq!(has(first).await, None);
+            assert_eq!(state().await, MessageState::Waiting);
+
+            let next = begins().await;
+            waits(first).await;
+            assert_eq!(
+                state().await,
+                MessageState::Answering,
+                "it isn't the first's"
+            );
+            assert_eq!(has(next).await, Some(MessageState::Answering));
+            unread().await;
+            assert_eq!(state().await, MessageState::Waiting);
+
+            let last = begins().await;
+            waits(last).await;
+            assert!(store.phone_message_stops("scout", of).await.unwrap());
+            assert_eq!(has(last).await, Some(MessageState::Stopped));
+            unread().await;
+            assert_eq!(state().await, MessageState::Stopped);
         })
         .await;
     }

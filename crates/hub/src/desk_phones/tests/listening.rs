@@ -201,7 +201,7 @@ impl Hub {
         for id in ids {
             store.phone_message_said(phone, "scout", id).await.unwrap();
             let begun = store.phone_message_begins("scout", (phone, id));
-            assert_eq!(begun.await.unwrap(), Begun::Now);
+            assert!(matches!(begun.await.unwrap(), Begun::Now(_)));
             store
                 .phone_message_kept("scout", (phone, id))
                 .await
@@ -493,7 +493,7 @@ async fn a_message_a_hub_died_on_is_told_as_the_conversation_has_it() {
         for id in ids {
             store.phone_message_said(phone, "scout", id).await.unwrap();
             let begun = store.phone_message_begins("scout", (phone, id));
-            assert_eq!(begun.await.unwrap(), Begun::Now);
+            assert!(matches!(begun.await.unwrap(), Begun::Now(_)));
         }
         let scout = hub.scout();
         let mut dm = scout.sessions.get(&hub.sid()).unwrap().unwrap();
@@ -659,7 +659,7 @@ async fn a_late_stop_never_cuts_the_turn_of_the_persons_newer_words() {
         let answered = async |id: Uuid| {
             store.phone_message_said(phone, "scout", id).await.unwrap();
             let begun = store.phone_message_begins("scout", (phone, id));
-            assert_eq!(begun.await.unwrap(), Begun::Now);
+            assert!(matches!(begun.await.unwrap(), Begun::Now(_)));
             Writing::on(&hub, &mark(id)).await
         };
         let stopping = |id: Uuid| {
@@ -731,7 +731,7 @@ async fn a_stop_is_seen_through_once_the_phone_that_asked_is_gone() {
         let (store, id) = (hub.other.store(), Uuid::new_v4());
         store.phone_message_said(phone, "scout", id).await.unwrap();
         let begun = store.phone_message_begins("scout", (phone, id));
-        assert_eq!(begun.await.unwrap(), Begun::Now);
+        assert!(matches!(begun.await.unwrap(), Begun::Now(_)));
         let stop = stop_of(id);
         let asked = ask(&app, "POST", &stop, Value::Null);
         let hung_up = tokio::time::timeout(Duration::from_millis(500), asked).await;
@@ -818,7 +818,7 @@ async fn a_message_said_again_where_its_turn_isnt_is_still_that_turns() {
         let (store, id) = (hub.other.store(), Uuid::new_v4());
         store.phone_message_said(phone, "scout", id).await.unwrap();
         let begun = store.phone_message_begins("scout", (phone, id));
-        assert_eq!(begun.await.unwrap(), Begun::Now);
+        assert!(matches!(begun.await.unwrap(), Begun::Now(_)));
         let theirs = Writing::on(&hub, &theirs_mark(Some(phone), &id.to_string())).await;
         let again = tokio::spawn({
             let (app, body) = (app.clone(), json!({ "id": id, "text": "Is it out?" }));
@@ -971,11 +971,13 @@ async fn a_message_a_turn_never_read_waits_again_once_that_has_answered() {
         let (store, scout) = (hub.other.store(), hub.scout());
         let ids = [(); 3].map(|()| Uuid::new_v4());
         let marks = ids.map(|id| theirs_mark(Some(phone), &id.to_string()));
+        let mut begun = Vec::new();
         for id in ids {
             store.phone_message_said(phone, "scout", id).await.unwrap();
-            let begun = store.phone_message_begins("scout", (phone, id));
-            assert_eq!(begun.await.unwrap(), Begun::Now);
+            let begins = store.phone_message_begins("scout", (phone, id));
+            begun.push(begins.await.unwrap().known_by());
         }
+        assert!(begun.iter().all(Option::is_some));
         let turn = Writing::begins(&hub, &hub.sid(), None).await;
         let [with, read, unread] = &marks;
         turn._turn.heard_log().begin_with(vec![Some(with.clone())]);
@@ -991,6 +993,9 @@ async fn a_message_a_turn_never_read_waits_again_once_that_has_answered() {
         }
         let result = crate::boss::closing::tests::result("It is.", &[read]);
         turn_over(&scout, &turn._turn, &Ending::Finished(Ok(result))).await;
+        // Said only now that the turn had it.
+        let late = store.phone_message_has_turn("scout", (phone, ids[2]), begun[2], false);
+        assert_eq!(late.await.unwrap(), None);
         let kept = store.phone_messages(phone, "scout", &ids).await.unwrap();
         let state = |id: Uuid| {
             let of = kept.iter().find(|m| m.id == id).unwrap();
