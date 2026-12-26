@@ -13,7 +13,7 @@ use workforce_desk::board_sync::{Remote, RemoteError};
 use workforce_desk::Desk;
 
 use super::{FAILURES_MAX, FAILURES_UPDATING};
-use crate::desk_board_sync::{HubRemote, NO_AGENT_LETS_YOU_IN};
+use crate::desk_board_sync::{hub_http, HubRemote, NO_AGENT_LETS_YOU_IN};
 use crate::gateway::GatewayState;
 
 /// Whom a step reaches: the person's linked `hub`, known by `origin` when
@@ -55,8 +55,8 @@ pub enum PeerError {
     /// if any, is in the session.
     #[error("the remote turn is no longer held")]
     Unknown,
-    /// The hub offers no such agent, or takes no talks. It did as the talk
-    /// was allowed, so a replica of it not updated yet may have answered.
+    /// The hub offers no such agent, or takes no talks. Checked before a talk
+    /// opens, so likely a replica not updated yet.
     #[error("{0}")]
     Missing(String),
     #[error("{0}")]
@@ -186,16 +186,10 @@ pub struct HubPeers {
 
 impl HubPeers {
     pub fn new(state: Arc<GatewayState>, desk: Desk) -> Self {
-        let http = reqwest::Client::builder()
-            .timeout(CALL_TIMEOUT)
-            .connect_timeout(Duration::from_secs(10))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .unwrap_or_default();
         Self {
             state,
             desk,
-            http: Arc::new(http),
+            http: hub_http(CALL_TIMEOUT),
         }
     }
 

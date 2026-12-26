@@ -145,16 +145,18 @@ On the endpoint of the agent they reach (`/mcp/agents/{id}`), acting only on tha
 The sending hub reads `talks` from the other hub's `GET /mcp/agents` (`agent_talks::offers`):
 
 - `peers` tells the agent which agents take talks, or why a hub can't list them.
-- `start` refuses one that takes none, so the person is never asked about a talk that can't happen. A hub not linked yet can't be asked: the person is, and their card links it.
+- `start` refuses one that takes none, so the person is never asked about a talk that can't happen. A hub not linked yet can't be asked: the person is, and their card links it. A pair already allowed is checked too: with its hub down, `start` says so at once and the agent can try again, rather than keep a talk that may never begin.
 - Allowing checks again. If the answer has changed, or the hub was linked only then, it is `409 talks_not_offered` with the reason, and the request still asks: the person can allow it later, or say no, which needs no check.
 
 | `reason` | When |
 |---|---|
 | `takes_no_talks` | the agent is there, but its hub is older, has talks off, or wouldn't let the person's own `agent.chat` to it run unasked |
 | `no_agent` | the hub lists no such agent for the person |
-| `key_refused` | the hub no longer takes the key kept for it |
+| `key_refused` | the hub no longer takes the key kept for it, or it isn't one for Desk |
 | `hub_refused` | the hub turned the person away (an inactive account, say) |
-| `unreachable` | no answer, an error, or asked too often |
+| `unreachable` | no answer, an error, a redirect, or asked too often |
+
+A hub too old to have that route may answer it with its dashboard's page: whatever isn't a list of agents counts as `takes_no_talks`.
 
 The other hub's words are logged, never shown. As every talk is checked before it opens, a "takes no talks" on its first message can only be a replica not updated yet, and is tried again like any later one.
 

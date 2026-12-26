@@ -215,6 +215,22 @@ impl HubRemote {
     }
 }
 
+/// What a key that isn't a Desk's is refused with.
+pub(crate) const NOT_DESKS_KEY: &str = "that token isn't one for Desk; make a new one there";
+
+/// The client linked hubs are asked with: never sent on elsewhere, as it
+/// carries the person's key.
+pub(crate) fn hub_http(timeout: Duration) -> Arc<reqwest::Client> {
+    Arc::new(
+        reqwest::Client::builder()
+            .timeout(timeout)
+            .connect_timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap_or_default(),
+    )
+}
+
 /// Why no agent on a hub serves the person, as a pause keeps it.
 pub const NO_AGENT_LETS_YOU_IN: &str =
     "no agent there lets you in; ask whoever runs it to let you use one";
@@ -232,7 +248,7 @@ fn forbidden(said: &str) -> RemoteError {
     let reason = if said.contains(auth::NOT_ACTIVE) {
         "your account there isn't active; ask whoever runs it to turn it back on".to_string()
     } else if said.contains(auth::OUT_OF_SCOPE) {
-        "that token isn't one for Desk; make a new one there".to_string()
+        NOT_DESKS_KEY.to_string()
     } else if said.contains(server::DEFAULT_NOT_ADMITTED) {
         NO_AGENT_LETS_YOU_IN.to_string()
     } else if said.trim().is_empty() {
@@ -366,15 +382,17 @@ pub async fn listed_agents(
         // An older hub without the route: only its default agent is asked.
         404 | 405 => return Ok(None),
         s if s >= 500 => return Err(RemoteError::Offline(format!("the hub answered {s}"))),
-        s if s >= 400 => return Err(RemoteError::Failed(format!("the hub answered {s}"))),
+        s if s >= 300 => return Err(RemoteError::Failed(format!("the hub answered {s}"))),
         _ => {}
     }
     let body = read_bounded(resp).await?;
     let body: Value = serde_json::from_slice(&body).unwrap_or_default();
-    let mut agents: Vec<(bool, String, bool)> = body["agents"]
-        .as_array()
-        .into_iter()
-        .flatten()
+    // So does one that serves its dashboard's page at every path it lacks.
+    let Some(listed) = body["agents"].as_array() else {
+        return Ok(None);
+    };
+    let mut agents: Vec<(bool, String, bool)> = listed
+        .iter()
         .filter_map(|a| {
             let id = a["id"].as_str().filter(|i| agent_id_ok(i))?;
             Some((
@@ -608,16 +626,10 @@ const REACH_RECHECK: Duration = Duration::from_secs(60);
 
 impl BoardSync {
     pub fn new(state: Arc<GatewayState>, desk: Desk) -> Self {
-        let http = reqwest::Client::builder()
-            .timeout(CALL_TIMEOUT)
-            .connect_timeout(Duration::from_secs(10))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .unwrap_or_default();
         Self {
             state,
             desk,
-            http: Arc::new(http),
+            http: hub_http(CALL_TIMEOUT),
             kicked: Default::default(),
             wake: tokio::sync::Notify::new(),
             adapters: Arc::new(crate::remote_mcp::server::adapter_checks()),

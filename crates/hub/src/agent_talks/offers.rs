@@ -7,7 +7,7 @@ use std::time::Duration;
 use workforce_desk::board_sync::RemoteError;
 
 use super::{Linked, TalkError};
-use crate::desk_board_sync::{listed_agents, ListedAgent};
+use crate::desk_board_sync::{hub_http, listed_agents, ListedAgent, NOT_DESKS_KEY};
 
 /// Why an agent on a linked hub can't be talked to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -35,22 +35,14 @@ impl NotOffered {
     fn of(e: RemoteError) -> Self {
         match e {
             RemoteError::NoToken => Self::KeyRefused,
+            RemoteError::Refused(why) if why == NOT_DESKS_KEY => Self::KeyRefused,
             RemoteError::Refused(_) => Self::HubRefused,
             _ => Self::Unreachable,
         }
     }
 }
 
-static HTTP: LazyLock<Arc<reqwest::Client>> = LazyLock::new(|| {
-    Arc::new(
-        reqwest::Client::builder()
-            .timeout(Duration::from_secs(20))
-            .connect_timeout(Duration::from_secs(10))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .unwrap_or_default(),
-    )
-});
+static HTTP: LazyLock<Arc<reqwest::Client>> = LazyLock::new(|| hub_http(Duration::from_secs(20)));
 
 /// Whether `peer`, among the agents its hub `listed` (none from one too old
 /// to list them), takes talks.
@@ -70,6 +62,7 @@ pub(super) async fn agents(linked: &Linked) -> Result<Option<Vec<ListedAgent>>, 
         .await
         .map_err(|e| {
             tracing::info!(
+                origin = %linked.origin,
                 said = %workforce_common::redact::redact_secrets(&e.to_string()),
                 "a linked hub didn't list its agents for a talk"
             );

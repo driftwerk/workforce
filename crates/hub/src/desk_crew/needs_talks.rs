@@ -245,3 +245,19 @@ fn talk_ref(i: &OpenItem) -> Option<TalkRef> {
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent_talks::NotOffered;
+
+    /// A yes its hub wouldn't take leaves the request open, and says why.
+    #[test]
+    fn a_yes_the_other_hub_wont_take_says_why_and_stays() {
+        let why = NotOffered::TakesNoTalks;
+        assert!(matches!(
+            undecided(TalkError::NotOffered(why)),
+            ItemRefused::Cant(said) if said == why.words()
+        ));
+    }
+}

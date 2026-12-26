@@ -1601,16 +1601,18 @@ mod taking {
 
     use axum::http::StatusCode;
     use chrono::Utc;
+    use serde_json::{json, Value};
     use uuid::Uuid;
     use workforce_postgres::test_support::with_test_pool;
 
     use super::super::offers::offered;
     use super::super::peers::{HubPeers, Peers, Reach, Turn};
+    use super::super::tool::TalkTool;
     use super::super::{decide, link, offers, origin, reach, Choice, NotOffered, PgTalks};
-    use super::super::{NewTalk, Talk, TalkError, TalkState};
+    use super::super::{Linked, NewTalk, Talk, TalkError, TalkState};
     use super::new;
     use crate::desk_board_sync::tests::{close_agent, local_hub, serve_remote};
-    use crate::desk_board_sync::ListedAgent;
+    use crate::desk_board_sync::{ListedAgent, Secret};
     use crate::remote_mcp::testing::fixture_with_devices;
     use crate::serve::testing::service_on_mock_llm;
 
@@ -1630,8 +1632,44 @@ mod taking {
         assert_eq!(offered(None, "atlas"), Err(NotOffered::TakesNoTalks));
     }
 
+    /// What each answer of the other hub means for the person. An older
+    /// hub's is a 404, or its dashboard's page.
+    #[tokio::test]
+    async fn a_hubs_answer_is_told_as_what_the_person_can_do() {
+        use crate::remote_mcp::auth;
+        let page = "<!doctype html><title>Hub</title>";
+        for (status, body, expect) in [
+            (200u16, page, Ok(None)),
+            (404, "", Ok(None)),
+            (200, r#"{"agents":[]}"#, Ok(Some(Vec::new()))),
+            (302, "", Err(NotOffered::Unreachable)),
+            (401, "", Err(NotOffered::KeyRefused)),
+            (403, auth::OUT_OF_SCOPE, Err(NotOffered::KeyRefused)),
+            (403, auth::NOT_ACTIVE, Err(NotOffered::HubRefused)),
+            (429, "", Err(NotOffered::Unreachable)),
+            (503, "", Err(NotOffered::Unreachable)),
+        ] {
+            let app = axum::Router::new().route(
+                "/mcp/agents",
+                axum::routing::get(
+                    move || async move { (StatusCode::from_u16(status).unwrap(), body) },
+                ),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, app).await });
+            let linked = Linked {
+                origin: origin(&url).unwrap(),
+                url,
+                token: Secret::new("wfr_abcdefghijklmnopqrstuvwxyz0123").unwrap(),
+            };
+            assert_eq!(offers::agents(&linked).await, expect, "{status} {body}");
+        }
+    }
+
     /// The person's yes counts only while the agent takes talks: until then
-    /// their request still asks, says why, and can be turned down.
+    /// their request still asks, says why, and can be turned down, and their
+    /// agent asks them for no more.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_yes_waits_until_the_agent_takes_talks() {
         with_test_pool(workforce_desk::store::build_pool, |desk_pool| async move {
@@ -1672,13 +1710,44 @@ mod taking {
                     Err(e) => panic!("{e:?}"),
                     Ok::<Talk, _>(talk) => panic!("{talk:?}"),
                 };
-                let asking = asks().await;
+                let (asking, kept) = (asks().await, asks().await);
+                let desks = TalkTool {
+                    agent: "desk".into(),
+                };
+                let call = |input: Value| {
+                    let input = serde_json::from_value(input).unwrap();
+                    desks.run(input, &person, &store, state, &desk)
+                };
+                let start = |purpose: &str| {
+                    json!({ "action": "start", "hub": "atlas", "peer": "default",
+                        "purpose": purpose, "message": "Hi" })
+                };
 
                 let (status, linked) = local.link_atlas(&hubs[0]).await;
                 assert_eq!(status, StatusCode::OK, "{linked}");
                 assert_eq!(
                     not_offered(answer(asking, Choice::Pair).await),
                     NotOffered::TakesNoTalks
+                );
+                assert_eq!(
+                    not_offered(answer(kept, Choice::Once).await),
+                    NotOffered::TakesNoTalks
+                );
+                let started = call(start("Check the notes")).await;
+                assert!(matches!(
+                    started,
+                    Err(TalkError::NotOffered(NotOffered::TakesNoTalks))
+                ));
+                assert!(
+                    matches!(call(start(" ")).await, Err(TalkError::Refused(_))),
+                    "its own words are checked before the hub is asked"
+                );
+                let all = store.talks(&person, false, Utc::now()).await.unwrap();
+                assert_eq!(all.len(), 2, "nothing was asked of the person");
+                let peers = call(json!({ "action": "peers" })).await.unwrap();
+                assert_eq!(
+                    peers["hubs"][0]["agents"],
+                    json!([{ "id": "default", "talks": false }])
                 );
                 let (talk, _) = store.talk(&person, asking, 0, Utc::now()).await.unwrap();
                 assert_eq!(talk.state, TalkState::Asking);
@@ -1699,6 +1768,8 @@ mod taking {
                         talks: true
                     }]))
                 );
+                let allowed = answer(kept, Choice::Once).await.unwrap();
+                assert_eq!(allowed.state, TalkState::Open);
                 close_agent(&hubs[1].state, "default", true);
                 assert!(matches!(
                     reach(state, &desk, &person, "atlas", "default").await,

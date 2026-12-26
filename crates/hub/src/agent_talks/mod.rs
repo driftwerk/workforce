@@ -559,11 +559,12 @@ pub(crate) async fn decide(
     choice: Choice,
     until: Option<DateTime<Utc>>,
 ) -> Result<Talk, TalkError> {
-    let now = Utc::now();
+    let asked = Utc::now();
+    scope_of(choice, until, asked).map_err(TalkError::Refused)?;
     let origin = match choice {
         Choice::No => None,
         Choice::Once | Choice::Pair => {
-            let (talk, _) = store.talk(person, id, i32::MAX, now).await?;
+            let (talk, _) = store.talk(person, id, i32::MAX, asked).await?;
             match talk.state {
                 TalkState::Asking => reach(state, desk, person, &talk.hub, &talk.peer).await?,
                 _ => return Err(TalkError::Settled(talk.state)),
@@ -571,6 +572,6 @@ pub(crate) async fn decide(
         }
     };
     store
-        .decide(person, id, choice, until, origin.as_deref(), now)
+        .decide(person, id, choice, until, origin.as_deref(), Utc::now())
         .await
 }
