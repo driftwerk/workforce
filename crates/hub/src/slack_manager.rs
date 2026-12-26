@@ -12538,7 +12538,11 @@ pub async fn resume_interrupted_tasks(
                             // re-run — repeating the work we just gave up on.
                             // Losing only the apology is the cheaper crash.
                             crate::serve::end_turn_record(&svc.sessions, session_id, &turn.token);
-                            if delivery == ResumeDelivery::Session {
+                            // A talk's asker would take it for the agent's
+                            // answer; left out, the message reads cut short.
+                            if delivery == ResumeDelivery::Session
+                                && !workforce_agent::talk::is_channel(&session.channel)
+                            {
                                 save_answer(&svc.sessions, session_id, RESUME_APOLOGY);
                             }
                             deliver_resumed(

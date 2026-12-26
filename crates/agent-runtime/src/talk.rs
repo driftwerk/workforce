@@ -10,6 +10,7 @@
 use serde_json::Value;
 
 use crate::runner::{CURRENT_PLATFORM_USER_ID, CURRENT_SESSION_KEY, CURRENT_USER_ID};
+use crate::tools::registry::ToolRegistry;
 use crate::tools::SurfaceEffect;
 
 /// The prefix of a talk's channel, `talk:<person>:<its own id>`.
@@ -122,7 +123,13 @@ const NEVER: &[&str] = &[
     // Write to a chat, a mailbox's correspondents or a shared folder: what
     // the person's own conversation asks them about. The gate refuses such a
     // write by what the tool says of it too ([`send_refusal`]), and leaves
-    // `messaging.send` its one use.
+    // `messaging.send` its one use. A service's own `api` reaches all it
+    // offers, sends included; what Datadog is told mails whoever it names.
+    "datadog.api",
+    "datadog.downtimes_create",
+    "datadog.events_post",
+    "datadog.monitors_create",
+    "datadog.monitors_update",
     "email.forward",
     "email.send",
     "email.unsubscribe",
@@ -130,6 +137,11 @@ const NEVER: &[&str] = &[
     "freeagent.credit_note_send_email",
     "freeagent.estimate_send_email",
     "freeagent.invoice_send_email",
+    // Marking one sent or scheduled may have FreeAgent mail its customer.
+    "freeagent.credit_note_transition",
+    "freeagent.estimate_transition",
+    "freeagent.invoice_transition",
+    "github.api",
     "google.calendar.create",
     "google.calendar.delete",
     "google.calendar.update",
@@ -143,13 +155,23 @@ const NEVER: &[&str] = &[
     "google.gmail.filter_create",
     "google.gmail.send",
     "google.gmail.vacation_set",
+    "grafana.api",
     "hubspot.api",
+    "jira.api",
+    "linear.issue_subscribe",
     "messaging.delete",
     "messaging.edit",
     "messaging.pin",
     "messaging.send_file",
     "messaging.unpin",
     "messaging.upload_file",
+    // A page's form or script sends anything, anywhere.
+    "obscura.click",
+    "obscura.evaluate",
+    "obscura.fill",
+    "obscura.press_key",
+    "obscura.select_option",
+    "obscura.type",
     "postmark.api",
     "postmark.bounce_activate",
     "postmark.email_send",
@@ -199,6 +221,8 @@ const NEVER: &[&str] = &[
     "email.rules",
     "email.sort_rule_save",
     "env.*",
+    "freeagent.timeslip_timer_start",
+    "github.workflow_rerun",
     "jobs",
     "knowledge.index",
     "knowledge.refresh_index",
@@ -263,6 +287,12 @@ pub fn offered(tool: &str) -> bool {
     !DELEGATING.iter().chain(NEVER).any(|p| names(p, tool))
 }
 
+/// Whether a talk's turn is offered `tool` as `tools` holds it: one the hub
+/// made itself ([`crate::tools::Tool::made_elsewhere`]), and [`offered`].
+pub fn offered_from(tools: &ToolRegistry, tool: &str) -> bool {
+    offered(tool) && tools.get(tool).is_some_and(|t| !t.made_elsewhere())
+}
+
 /// Whose talk the turn in scope is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Turn {
@@ -294,30 +324,33 @@ pub fn in_talk() -> bool {
     turn() != Turn::Other
 }
 
-/// The settings of a call that have a service email people by itself.
-const EMAILS: &[&str] = &[
+/// The fields of a call that have a service act by itself after it: email
+/// people, make a bill or an expense again and again, or tell those named of
+/// each change to a ticket.
+const LASTING_FIELDS: &[&str] = &[
+    "recurring",
+    "recurring_end_date",
     "send_new_invoice_emails",
     "send_reminder_emails",
     "send_thank_you_emails",
+    "subscriber_ids",
 ];
 
-/// Whether `input` turns any of [`EMAILS`] on, wherever in it.
-fn emails(input: &Value) -> bool {
+/// The first of [`LASTING_FIELDS`] that `input` sets, wherever in it.
+fn lasting_field(input: &Value) -> Option<&str> {
     match input {
-        Value::Object(fields) => fields.iter().any(|(key, value)| {
-            (EMAILS.contains(&key.as_str()) && !matches!(value, Value::Bool(false) | Value::Null))
-                || emails(value)
+        Value::Object(fields) => fields.iter().find_map(|(key, value)| {
+            let set = LASTING_FIELDS.contains(&key.as_str())
+                && !matches!(value, Value::Bool(false) | Value::Null);
+            set.then_some(key.as_str()).or_else(|| lasting_field(value))
         }),
-        Value::Array(items) => items.iter().any(emails),
-        _ => false,
+        Value::Array(items) => items.iter().find_map(lasting_field),
+        _ => None,
     }
 }
 
 /// Whether a talk's turn may call `tool`, which it is offered, with `input`.
 fn takes(tool: &str, input: &Value) -> bool {
-    if emails(input) {
-        return false;
-    }
     ACTIONS
         .iter()
         .find(|(name, _)| *name == tool)
@@ -335,10 +368,22 @@ pub fn refusal(tool: &str, input: &Value) -> Option<String> {
         Turn::Unidentified => {
             Some("this talk can't be tied to the person it runs for, so it may call nothing".into())
         }
-        Turn::Talk => (!(offered(tool) && takes(tool, input))).then(|| {
-            format!("{tool} isn't available in a talk with an agent on another hub; the person can ask for it here themselves")
+        Turn::Talk if !(offered(tool) && takes(tool, input)) => Some(format!(
+            "{tool} isn't available in a talk with an agent on another hub; the person can ask for it here themselves"
+        )),
+        Turn::Talk => lasting_field(input).map(|field| {
+            format!("{tool} can't set `{field}` in a talk with an agent on another hub, as the service would go on acting on it by itself; it may be called without it, or the person can ask for it here themselves")
         }),
     }
+}
+
+/// Why the turn in scope may not call `tool`, when it is a talk and
+/// something other than the hub made it: a server's or a skill's own word
+/// that a tool only reads is no knowledge of what it does.
+pub fn unknown_refusal(tools: &ToolRegistry, tool: &str) -> Option<String> {
+    (in_talk() && tools.get(tool).is_some_and(|t| t.made_elsewhere())).then(|| {
+        format!("{tool} comes from a connected server, a skill or a person's machine, and this hub can't know that it only reads, so it isn't available in a talk with an agent on another hub; the person can ask for it here themselves")
+    })
 }
 
 /// The tool a talk may message its person with.
@@ -511,6 +556,22 @@ mod tests {
             "remember_preference",
             "system.set_model",
             "wasm_skill.install",
+            "datadog.api",
+            "github.api",
+            "grafana.api",
+            "jira.api",
+            "freeagent.credit_note_transition",
+            "freeagent.estimate_transition",
+            "freeagent.invoice_transition",
+            "freeagent.timeslip_timer_start",
+            "github.workflow_rerun",
+            "linear.issue_subscribe",
+            "datadog.downtimes_create",
+            "datadog.events_post",
+            "datadog.monitors_create",
+            "datadog.monitors_update",
+            "obscura.click",
+            "obscura.evaluate",
         ] {
             assert!(in_talk_of("sam", || refused(tool)).is_some(), "{tool}");
         }
@@ -519,7 +580,6 @@ mod tests {
             "filesystem.read",
             "jira.search",
             "agentic.search",
-            "mcp.crm.find",
         ] {
             assert_eq!(in_talk_of("sam", || refused(tool)), None, "{tool}");
         }
@@ -572,5 +632,37 @@ mod tests {
         assert!(call(true.into()).is_some());
         assert!(call("true".into()).is_some());
         assert!(call(false.into()).is_none());
+    }
+
+    /// A bill or an expense a talk records is that one, never one the
+    /// service makes again after the talk.
+    #[test]
+    fn a_talk_sets_up_no_bill_or_expense_that_repeats() {
+        for (tool, of) in [
+            ("freeagent.bill_create", "bill"),
+            ("freeagent.bill_update", "bill"),
+            ("freeagent.expense_create", "expense"),
+            ("freeagent.expense_update", "expense"),
+        ] {
+            let call = |fields: Value| {
+                in_talk_of("sam", || refusal(tool, &serde_json::json!({ of: fields })))
+            };
+            let monthly = call(serde_json::json!({ "recurring": "Monthly" }));
+            assert!(monthly.unwrap().contains("`recurring`"), "{tool}");
+            let ends = call(serde_json::json!({ "recurring_end_date": "2027-01-01" }));
+            assert!(ends.is_some(), "{tool}");
+            let once = serde_json::json!({ "dated_on": "2026-12-26", "recurring": null });
+            assert_eq!(call(once), None, "{tool}");
+        }
+    }
+
+    #[test]
+    fn a_talk_subscribes_nobody_through_a_ticket_it_writes() {
+        for tool in ["linear.issue_create", "linear.issue_update"] {
+            let call = |input: Value| in_talk_of("sam", || refusal(tool, &input));
+            let subscribed = call(serde_json::json!({ "title": "Plan", "subscriber_ids": ["u1"] }));
+            assert!(subscribed.unwrap().contains("`subscriber_ids`"), "{tool}");
+            assert_eq!(call(serde_json::json!({ "title": "Plan" })), None, "{tool}");
+        }
     }
 }

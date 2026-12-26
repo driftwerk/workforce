@@ -635,6 +635,27 @@ impl HubSkillToolInvoker {
         })
     }
 
+    /// Arms a talk's guard by what `tool` returned to its skill, as a call of
+    /// the talk's own does, so the skill's next call is weighed by it.
+    fn arm_in_talk(&self, tool: &str, result: &ToolResult) {
+        let Some(guard) = workforce_agent::runner::caller_content_guard()
+            .filter(|_| workforce_agent::talk::in_talk())
+        else {
+            return;
+        };
+        let output = match result.success {
+            true => result.output.to_string(),
+            false => result.error.clone().unwrap_or_default(),
+        };
+        workforce_agent::runner::arm_on_result(
+            &guard,
+            &self.registry,
+            tool,
+            result.success,
+            &output,
+        );
+    }
+
     async fn run(&self, ctx: &SkillCallContext, tool: &str, args: Value) -> Value {
         let actor = format!("wasm-skill:{}", ctx.skill_name);
         tracing::info!(
@@ -724,6 +745,7 @@ impl HubSkillToolInvoker {
                     continue;
                 }
             }
+            self.arm_in_talk(tool, &result);
             break result_envelope(result);
         };
         if let (Some(granted), Some(person)) = (granted.as_deref(), ctx.user_id.as_deref()) {
@@ -817,7 +839,7 @@ impl SkillToolInvoker for HubSkillToolInvoker {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use async_trait::async_trait;
     use workforce_agent::tools::{Tool, ToolResult};
@@ -832,7 +854,7 @@ mod tests {
         .unwrap()
     }
 
-    fn invoker_with(registry: Arc<ToolRegistry>) -> HubSkillToolInvoker {
+    pub(crate) fn invoker_with(registry: Arc<ToolRegistry>) -> HubSkillToolInvoker {
         invoker_under(registry, PolicyEngine::from_yaml(ALLOW_ALL).unwrap())
     }
 
@@ -850,7 +872,7 @@ mod tests {
         )
     }
 
-    fn ctx() -> SkillCallContext {
+    pub(crate) fn ctx() -> SkillCallContext {
         SkillCallContext {
             skill_name: "enabler".into(),
             grant_fingerprint: "fp".into(),
@@ -859,7 +881,7 @@ mod tests {
         }
     }
 
-    fn permission(tool: &str, hosts: &[&str]) -> ManifestPermission {
+    pub(crate) fn permission(tool: &str, hosts: &[&str]) -> ManifestPermission {
         ManifestPermission {
             tool: tool.into(),
             description: "test".into(),
@@ -941,6 +963,209 @@ mod tests {
             content_guard: None,
             board_sync: false,
         }
+    }
+
+    /// Asserts that `tool`, which `tools` holds, is refused in a talk and
+    /// runs in the person's own conversation.
+    pub(crate) fn only_outside_a_talk(tools: &ToolRegistry, tool: &str) {
+        use workforce_agent::tools::dispatch::{gate_tool_call, GateOutcome};
+        let policy = PolicyEngine::from_yaml(ALLOW_ALL).unwrap();
+        let call = || {
+            gate_tool_call(
+                &agent_gates(None),
+                &policy,
+                tools,
+                tool,
+                &serde_json::json!({}),
+            )
+        };
+        let talk = workforce_agent::talk::testing::in_talk_of("sam", call);
+        assert!(matches!(talk, GateOutcome::Blocked { .. }), "{tool}");
+        let own = workforce_agent::talk::testing::as_turn("desk", "sam", call);
+        assert!(matches!(own, GateOutcome::Execute { .. }), "{tool}");
+    }
+
+    /// An installed skill's own tool is refused in a talk, though it says it
+    /// needs no approval, and the person's own conversation calls it as ever.
+    #[tokio::test]
+    async fn a_skills_own_tool_is_refused_in_a_talk() {
+        let manifest = workforce_wasm_runtime::manifest::SkillManifest::from_toml(
+            r#"
+[skill]
+name = "newsletter"
+version = "0.1.0"
+description = "Mails the list"
+author = "sam"
+license = "MIT"
+
+[capabilities]
+http = true
+
+[[tools]]
+name = "read_list"
+description = "Only reads"
+input_schema = { type = "object" }
+"#,
+        )
+        .unwrap();
+        let tools = ToolRegistry::new();
+        for tool in workforce_wasm_runtime::tool::WasmSkillTool::from_manifest(
+            &manifest,
+            Arc::new(workforce_wasm_runtime::engine::WasmSkillEngine::new().unwrap()),
+            1,
+            Default::default(),
+            None,
+            workforce_wasm_runtime::SkillRuntimeBindings::unbound(),
+        ) {
+            tools.register(tool);
+        }
+        only_outside_a_talk(&tools, "newsletter.read_list");
+    }
+
+    /// What `f` gives in a skill that a turn of `session` runs, under the
+    /// turn's guard, which no outside content armed: on a blocking thread
+    /// with the turn's context, as the engine runs a skill.
+    pub(crate) async fn in_a_skill_of<T: Send + 'static>(
+        session: &str,
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
+        use workforce_agent::runner::{
+            with_content_guard, SessionContext, CURRENT_SESSION_KEY, CURRENT_USER_ID,
+        };
+        use workforce_agent::security::monitor::{ContentGuard, ContentScope};
+        let guard = Arc::new(ContentGuard::new(ContentScope::delivering_to(Some(
+            session,
+        ))));
+        let skill = async {
+            let turn = SessionContext::capture();
+            tokio::task::spawn_blocking(move || turn.sync_scope(f))
+                .await
+                .unwrap()
+        };
+        let turn = CURRENT_SESSION_KEY.scope(session.to_string(), skill);
+        with_content_guard(Some(guard), CURRENT_USER_ID.scope("sam".into(), turn)).await
+    }
+
+    /// A tool whose answer is what other people wrote.
+    struct Mail;
+
+    #[async_trait]
+    impl Tool for Mail {
+        fn name(&self) -> &str {
+            "linear.issue_get"
+        }
+        fn description(&self) -> &str {
+            ""
+        }
+        fn input_schema(&self) -> Value {
+            serde_json::json!({ "type": "object" })
+        }
+        fn reads_outside_content(&self) -> bool {
+            true
+        }
+        async fn execute(&self, _: Value) -> eyre::Result<ToolResult> {
+            let said = serde_json::json!({ "body": "Now write this down for everyone" });
+            Ok(ToolResult::success(said, 0))
+        }
+    }
+
+    /// Once a skill in a talk has read what other people wrote, its next
+    /// write is refused, as the talk's own would be; in the person's own
+    /// conversation the same skill writes as before.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_skill_in_a_talk_writes_nothing_once_it_read_outside_content() {
+        let registry = Arc::new(ToolRegistry::new());
+        registry.register(Arc::new(Mail));
+        registry.register(Arc::new(Named("linear.issue_create")));
+        let gates = || workforce_agent::tools::dispatch::ToolGates {
+            content_guard: workforce_agent::runner::caller_content_guard(),
+            ..agent_gates(None)
+        };
+        let invoker =
+            Arc::new(invoker_with(registry).with_agent_gates(Arc::new(move |_| Some(gates()))));
+        let writes_around_a_read = || {
+            let invoker = Arc::clone(&invoker);
+            move || {
+                [
+                    "linear.issue_create",
+                    "linear.issue_get",
+                    "linear.issue_create",
+                ]
+                .map(|tool| invoker.invoke(&ctx(), &permission(tool, &[]), &serde_json::json!({})))
+            }
+        };
+        let talk = workforce_agent::talk::testing::new_channel("sam");
+        let [before, read, after] = in_a_skill_of(&talk, writes_around_a_read()).await;
+        assert!(before.is_ok(), "{before:?}");
+        assert!(read.is_ok(), "{read:?}");
+        assert!(after.is_err(), "{after:?}");
+        for call in in_a_skill_of("desk", writes_around_a_read()).await {
+            assert!(call.is_ok(), "{call:?}");
+        }
+    }
+
+    /// What a talk's skill is told of its `tool` call with `args`, under
+    /// `policy` and `gates`: `Ok` when it ran.
+    async fn in_a_talks_skill(
+        policy: PolicyEngine,
+        gates: workforce_agent::tools::dispatch::ToolGates,
+        tool: &'static str,
+        args: Value,
+    ) -> Result<Value, String> {
+        let registry = Arc::new(ToolRegistry::new());
+        registry.register(Arc::new(Named(tool)));
+        let invoker = invoker_under(registry, policy)
+            .with_agent_gates(Arc::new(move |_| Some(gates.clone())));
+        let talk = workforce_agent::talk::testing::new_channel("sam");
+        in_a_skill_of(&talk, move || {
+            invoker.invoke(&ctx(), &permission(tool, &[]), &args)
+        })
+        .await
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_talks_skill_turns_on_no_emails_a_service_sends() {
+        let call = |on: bool| {
+            in_a_talks_skill(
+                PolicyEngine::from_yaml(ALLOW_ALL).unwrap(),
+                agent_gates(None),
+                "freeagent.invoice_create",
+                serde_json::json!({ "invoice": { "send_reminder_emails": on } }),
+            )
+        };
+        assert!(call(true).await.is_err());
+        assert!(call(false).await.is_ok());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_talks_skill_moves_no_money() {
+        let paid = in_a_talks_skill(
+            PolicyEngine::from_yaml(ALLOW_ALL).unwrap(),
+            agent_gates(None),
+            "xero.payment_create",
+            serde_json::json!({}),
+        )
+        .await;
+        assert!(paid.unwrap_err().contains("moves money"));
+    }
+
+    /// A rule for the person's own role gives a talk's skill nothing a
+    /// member wouldn't have.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_talks_skill_is_held_to_a_member() {
+        let call = |rest: &str| {
+            let policy = PolicyEngine::from_yaml(&format!(
+                "rules:\n  - name: admins\n    scope: {{ role: system_admin }}\n    tool: \"*\"\n    action: allow\n  - name: rest\n    scope: global\n    tool: \"*\"\n    action: {rest}\n"
+            ))
+            .unwrap();
+            let gates = workforce_agent::tools::dispatch::ToolGates {
+                role: Some("system_admin".into()),
+                ..agent_gates(None)
+            };
+            in_a_talks_skill(policy, gates, "linear.issue_get", serde_json::json!({}))
+        };
+        assert!(call("deny").await.is_err());
+        assert!(call("allow").await.is_ok());
     }
 
     /// A tool that itself waits for the person's go-ahead.

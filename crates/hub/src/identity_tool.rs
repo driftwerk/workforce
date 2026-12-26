@@ -17,15 +17,22 @@ use uuid::Uuid;
 use workforce_agent::tools::{Tool, ToolResult};
 use workforce_identity::store::IdentityStore;
 
-use crate::authz::capability_summary;
+use crate::authz::{capability_summary, CapabilityMatrixHandle};
 
 pub struct WhoAmIIdentityTool {
     identity_store: Arc<RwLock<Option<Arc<dyn IdentityStore>>>>,
+    matrix: CapabilityMatrixHandle,
 }
 
 impl WhoAmIIdentityTool {
-    pub fn new(identity_store: Arc<RwLock<Option<Arc<dyn IdentityStore>>>>) -> Self {
-        Self { identity_store }
+    pub fn new(
+        identity_store: Arc<RwLock<Option<Arc<dyn IdentityStore>>>>,
+        matrix: CapabilityMatrixHandle,
+    ) -> Self {
+        Self {
+            identity_store,
+            matrix,
+        }
     }
 }
 
@@ -107,7 +114,7 @@ impl Tool for WhoAmIIdentityTool {
             }
         };
 
-        let matrix = crate::authz::capability_matrix();
+        let matrix = self.matrix.read().clone();
         let own = identity.effective_role_key();
         let capabilities = capability_summary(own, identity.status, &matrix);
         let role = match workforce_agent::talk::in_talk() {
@@ -186,7 +193,17 @@ mod tests {
     }
 
     fn make_tool(store: Arc<dyn IdentityStore>) -> WhoAmIIdentityTool {
-        WhoAmIIdentityTool::new(Arc::new(RwLock::new(Some(store))))
+        tool_under(store, Default::default())
+    }
+
+    fn tool_under(
+        store: Arc<dyn IdentityStore>,
+        matrix: crate::authz::CapabilityMatrix,
+    ) -> WhoAmIIdentityTool {
+        WhoAmIIdentityTool::new(
+            Arc::new(RwLock::new(Some(store))),
+            Arc::new(RwLock::new(Arc::new(matrix))),
+        )
     }
 
     fn decision_for(output: &Value, key: &str) -> String {
@@ -264,7 +281,7 @@ mod tests {
     #[tokio::test]
     async fn whoami_in_a_talk_reports_a_role_stricter_than_a_members() {
         use workforce_agent::runner::{CURRENT_SESSION_KEY, CURRENT_USER_ID};
-        crate::authz::set_capability_matrix(crate::authz::CapabilityMatrix::from_overrides(&[
+        let matrix = crate::authz::CapabilityMatrix::from_overrides(&[
             workforce_permissions::capability::CapabilityOverride {
                 capability: "skills_author".into(),
                 role: "guest-of-whoami".into(),
@@ -272,13 +289,13 @@ mod tests {
                 updated_at: chrono::Utc::now(),
                 updated_by: None,
             },
-        ]));
+        ]);
         let store = Arc::new(InMemoryStore::default());
         let mut identity = Identity::new("Guest", IdentityRole::Member);
         identity.role_key = "guest-of-whoami".into();
         let uid = identity.id.to_string();
         store.create(&identity).unwrap();
-        let tool = make_tool(store as Arc<dyn IdentityStore>);
+        let tool = tool_under(store as Arc<dyn IdentityStore>, matrix);
         let talk = CURRENT_USER_ID
             .scope(
                 uid.clone(),
@@ -290,7 +307,6 @@ mod tests {
             .await
             .unwrap()
             .output;
-        crate::authz::set_capability_matrix(Default::default());
         assert_eq!(talk["role"], "guest-of-whoami");
         assert_eq!(decision_for(&talk, "skills_author"), "deny");
         assert_eq!(decision_for(&talk, "own_data_rw"), "allow");

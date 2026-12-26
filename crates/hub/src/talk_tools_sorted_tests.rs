@@ -280,11 +280,15 @@ async fn every_tool_is_left_off_a_talk_or_named_as_one_it_may_call() {
         .flat_map(|source| named(source))
         .chain(service.tools.names())
         .collect();
-    // A field of a tool's answer is `<tool>.<field>`, and no tool.
+    // A field of a tool's answer is `<service>.<tool>.<field>`, and no tool.
+    // A service's own name is none either: some give it as their name.
     let of_specs: Vec<String> = written(&["skills/src"])
         .iter()
         .flat_map(|source| of_families(source, &families))
-        .filter(|name| !all.contains(name.rsplit_once('.').unwrap().0))
+        .filter(|name| {
+            let (of, _) = name.rsplit_once('.').unwrap();
+            !(of.contains('.') && all.contains(of))
+        })
         .collect();
     all.extend(of_specs);
     assert!(all.len() > 600, "the scan finds the tools: {}", all.len());
@@ -295,6 +299,7 @@ async fn every_tool_is_left_off_a_talk_or_named_as_one_it_may_call() {
         "jira.search",
         "google.gmail.send",
         "freeagent.invoice_send_email",
+        "linear.project_create",
     ] {
         assert!(all.contains(known), "{known} is found");
     }

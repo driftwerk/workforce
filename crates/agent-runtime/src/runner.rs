@@ -1183,7 +1183,11 @@ impl SessionContext {
         let desk = self.desk;
         let work = self.work;
         let personal = self.personal;
-        let content_guard = self.content_guard;
+        // A talk's alone: elsewhere a skill runs with no guard, and what it
+        // asks to post in Slack is kept as a draft for the person.
+        let content_guard = self
+            .content_guard
+            .filter(|_| self.key.as_deref().is_some_and(crate::talk::is_channel));
         let layers: [(&'static tokio::task::LocalKey<String>, Option<String>); 11] = [
             (&CURRENT_MEMORY_FENCE, self.memory_fence),
             (&CURRENT_AGENT_ID, self.agent_id),

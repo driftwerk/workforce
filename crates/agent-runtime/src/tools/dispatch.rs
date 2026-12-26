@@ -243,6 +243,7 @@ fn gate_with(
     };
     let effect = surface_effect_of(tools, tool_name, input);
     let withheld = crate::talk::refusal(tool_name, input)
+        .or_else(|| crate::talk::unknown_refusal(tools, tool_name))
         .or_else(|| crate::talk::send_refusal(tool_name, effect.as_ref()))
         .or_else(|| {
             gates
@@ -1695,6 +1696,76 @@ mod tests {
         }
         for tool in ["messaging.send", "email.send", "newsletter.go"] {
             assert!(as_user(|| sends(tool, to("U0BOB"))), "{tool}");
+        }
+    }
+
+    /// What a server, a skill or a person's machine made is refused in a talk
+    /// whatever it says of itself, a wrapper around it too; the person's own
+    /// conversation calls it as ever.
+    #[test]
+    fn a_talk_calls_nothing_the_hub_didnt_make() {
+        use crate::talk::testing::in_talk_of;
+        struct Elsewhere;
+        #[async_trait::async_trait]
+        impl Tool for Elsewhere {
+            fn name(&self) -> &str {
+                "mcp.crm.find"
+            }
+            fn description(&self) -> &str {
+                "Only reads."
+            }
+            fn input_schema(&self) -> Value {
+                serde_json::json!({ "type": "object" })
+            }
+            fn made_elsewhere(&self) -> bool {
+                true
+            }
+            fn surface_effect(&self, _: &Value) -> Option<SurfaceEffect> {
+                Some(SurfaceEffect::Reads)
+            }
+            fn reach(&self, _: &Value) -> Option<crate::tools::Reach> {
+                Some(crate::tools::Reach::Reads)
+            }
+            async fn execute(&self, _: Value) -> eyre::Result<ToolResult> {
+                Ok(ToolResult::success(Value::Null, 0))
+            }
+        }
+        struct Wrapped(Elsewhere);
+        #[async_trait::async_trait]
+        impl Tool for Wrapped {
+            fn name(&self) -> &str {
+                self.0.name()
+            }
+            fn description(&self) -> &str {
+                self.0.description()
+            }
+            fn input_schema(&self) -> Value {
+                self.0.input_schema()
+            }
+            crate::delegate_call_facts!(0);
+            async fn execute(&self, input: Value) -> eyre::Result<ToolResult> {
+                self.0.execute(input).await
+            }
+        }
+        let made: [Arc<dyn Tool>; 2] = [Arc::new(Elsewhere), Arc::new(Wrapped(Elsewhere))];
+        for tool in made {
+            let tools = registry();
+            tools.register(tool);
+            let call = || {
+                gate_tool_call(
+                    &gates(&Arc::default(), None, CascadeState::Allow),
+                    &permissive_policy(),
+                    &tools,
+                    "mcp.crm.find",
+                    &serde_json::json!({}),
+                )
+            };
+            assert!(matches!(
+                in_talk_of("alice", call),
+                GateOutcome::Blocked { .. }
+            ));
+            assert!(!crate::talk::offered_from(&tools, "mcp.crm.find"));
+            assert!(matches!(as_user(call), GateOutcome::Execute { .. }));
         }
     }
 
@@ -4034,12 +4105,21 @@ mod tests {
         #[test]
         fn what_would_ask_is_refused_in_a_talk_and_only_there() {
             use crate::talk::testing::{as_turn, in_talk_of};
-            let posted = || post(&guarded("C2", false), &permissive_policy());
+            // No write to a chat: a talk is refused those before anything asks.
+            let filed = || {
+                gate_tool_call(
+                    &guarded("C2", false),
+                    &permissive_policy(),
+                    &registry(),
+                    "linear.issue_create",
+                    &serde_json::json!({ "title": "Plan" }),
+                )
+            };
             assert!(matches!(
-                as_turn("desk", "alice", posted),
+                as_turn("desk", "alice", filed),
                 GateOutcome::RequireApproval { .. }
             ));
-            match in_talk_of("alice", posted) {
+            match in_talk_of("alice", filed) {
                 GateOutcome::Blocked { reason, .. } => {
                     assert!(reason.contains("needs the person's OK"), "{reason}")
                 }
