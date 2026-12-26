@@ -1310,17 +1310,6 @@ impl CrewHub {
         service: &Arc<AgentService>,
         v: &SessionView,
     ) -> Vec<(String, u64, Option<Pull>)> {
-        let mut out = Vec::new();
-        for (repo, n) in self.pulls_said(v).await {
-            let pull = self.pull(service, &repo, n).await;
-            out.push((repo, n, pull));
-        }
-        out
-    }
-
-    /// The pull requests `v`'s account names, each its repository and
-    /// number, the first [`PULLS_MAX`]: nothing is asked of GitHub.
-    pub(super) async fn pulls_said(&self, v: &SessionView) -> Vec<(String, u64)> {
         let account = match self.desk.session_account(v.id).await {
             Ok(Some(a)) => a,
             _ => return Vec::new(),
@@ -1344,8 +1333,12 @@ impl CrewHub {
                 }
             }
         }
-        seen.truncate(PULLS_MAX);
-        seen
+        let mut out = Vec::new();
+        for (repo, n) in seen.into_iter().take(PULLS_MAX) {
+            let pull = self.pull(service, &repo, n).await;
+            out.push((repo, n, pull));
+        }
+        out
     }
 }
 

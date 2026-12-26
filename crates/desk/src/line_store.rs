@@ -1161,20 +1161,21 @@ impl DeskStore {
             .collect()
     }
 
-    /// Whether boss `from` ever sent `session` a message on its line that
-    /// says `words`, those that never went in aside (refused, withdrawn or
+    /// Whether boss `from` ever sent `session` (any session, closed ones
+    /// too, with none) a message on its line that says `words`, those that never went in aside (refused, withdrawn or
     /// unreceived): what it was told once stays told, whatever restarted
     /// since.
-    pub async fn line_told(&self, from: &str, session: Uuid, words: &str) -> Result<bool> {
+    pub async fn line_told(&self, from: &str, session: Option<Uuid>, words: &str) -> Result<bool> {
         let client = self.pool().get().await?;
         Ok(client
             .query_one(
                 "SELECT EXISTS (SELECT 1 FROM line_messages \
                  WHERE sender ->> 'kind' = 'manager' AND sender ->> 'id' = $1 \
-                   AND recipient ->> 'kind' = 'session' AND recipient ->> 'id' = $2 \
+                   AND recipient ->> 'kind' = 'session' \
+                   AND ($2::text IS NULL OR recipient ->> 'id' = $2) \
                    AND delivery NOT IN ('refused', 'withdrawn', 'unreceived') \
                    AND strpos(text, $3) > 0)",
-                &[&from, &session.to_string(), &words],
+                &[&from, &session.map(|s| s.to_string()), &words],
             )
             .await?
             .try_get(0)?)
@@ -1540,19 +1541,22 @@ mod tests {
                 m.delivery = never;
                 store.put_line(&m).await.unwrap();
                 assert!(
-                    !store.line_told("sarah", s, green).await.unwrap(),
+                    !store.line_told("sarah", Some(s), green).await.unwrap(),
                     "never reached it: {never:?}"
                 );
+                assert!(!store.line_told("sarah", None, green).await.unwrap());
             }
             m.delivery = Delivery::Delivered;
             store.put_line(&m).await.unwrap();
-            assert!(store.line_told("sarah", s, green).await.unwrap());
+            assert!(store.line_told("sarah", Some(s), green).await.unwrap());
+            assert!(store.line_told("sarah", None, green).await.unwrap());
+            assert!(!store.line_told("ada", None, green).await.unwrap());
             assert!(!store
-                .line_told("sarah", s, "CI on #7's head 1a2b3c4 is red")
+                .line_told("sarah", Some(s), "CI on #7's head 1a2b3c4 is red")
                 .await
                 .unwrap());
-            assert!(!store.line_told("sarah", other, green).await.unwrap());
-            assert!(!store.line_told("ada", s, green).await.unwrap());
+            assert!(!store.line_told("sarah", Some(other), green).await.unwrap());
+            assert!(!store.line_told("ada", Some(s), green).await.unwrap());
         })
         .await;
     }

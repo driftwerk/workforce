@@ -1246,10 +1246,26 @@ async fn a_review_the_boss_starts_with_two_sessions_on_the_branch_is_kept_as_nob
         let clean = format!("It reads well.\n\nREVIEW: clean {head}");
         assert!(!crew.changes_unpassed(review.id, &clean).await);
 
+        // Its reply not heard by this Desk (the hub started again since) is
+        // read whole from its transcript, past what its card keeps.
+        let long = format!("{}\n\n{changes}", "The empty state is missing. ".repeat(60));
+        let claude = Claude::started(&base, review.id).await;
+        claude.record(
+            json!({"type": "user", "uuid": uuid::Uuid::new_v4().to_string(),
+            "timestamp": Claude::at(), "message": {"role": "user", "content": "Review it."}}),
+        );
+        claude.record(
+            json!({"type": "assistant", "uuid": uuid::Uuid::new_v4().to_string(),
+            "timestamp": Claude::at(), "message": {"role": "assistant", "stop_reason": "end_turn",
+            "content": [{"type": "text", "text": long}]}}),
+        );
+        assert!(d.reply(review.id).is_none());
+        assert!(crew.ended_unpassed(review.id).await);
+        std::fs::remove_file(&claude.transcript).unwrap();
+
         // A boss in the classic loop is told so, however it hears of the
         // turn's end: a reply whose verdict is past what its card keeps.
         crew.focused_turn_ends();
-        let long = format!("{}\n\n{changes}", "The empty state is missing. ".repeat(60));
         let ended = turn_ends(&d, &base, &review, &long).await;
         let notice = crew.turn_end_notice(&ended).await;
         assert!(notice.contains(UNPASSED), "{notice}");

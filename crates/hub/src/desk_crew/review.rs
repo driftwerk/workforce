@@ -383,13 +383,24 @@ impl CrewHub {
             .is_ok_and(|v| v.state != SessionState::Closed)
     }
 
-    /// [`Self::changes_unpassed`] of what `session` last said, read whole:
-    /// its verdict is its last line, past what its card keeps.
+    /// [`Self::changes_unpassed`] of what `session` last said, read whole,
+    /// as its verdict is its last line: as Desk heard it, else (the hub
+    /// started again since) from its transcript, else as its card keeps it.
     pub(crate) async fn ended_unpassed(&self, session: Uuid) -> bool {
-        let said = self.desk.reply(session).map(|r| r.text).or_else(|| {
-            let view = self.desk.view(session).ok()?;
-            view.last_reply
-        });
+        if !matches!(self.desk.store().pr_review_of(session).await, Ok(Some(_))) {
+            return false;
+        }
+        let said = match self.desk.reply(session) {
+            Some(heard) => Some(heard.text),
+            None => self
+                .desk
+                .transcript_page(session, TranscriptAsk::default())
+                .await
+                .ok()
+                .and_then(|p| Some(p.exchanges.first()?["answer"].as_str()?.to_string()))
+                .filter(|said| !said.trim().is_empty())
+                .or_else(|| self.desk.view(session).ok()?.last_reply),
+        };
         match said {
             Some(said) => self.changes_unpassed(session, &said).await,
             None => false,

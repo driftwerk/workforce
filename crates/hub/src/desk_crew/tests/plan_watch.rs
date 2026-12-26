@@ -28,6 +28,7 @@ use super::stalls::{
 };
 use super::*;
 use workforce_desk::account::{Account, Done, Ref, RefKind};
+use workforce_desk::account_store::Put;
 use workforce_desk::board::TicketState;
 use workforce_desk::crew::Party;
 use workforce_desk::model::{SessionState, SessionView};
@@ -124,18 +125,34 @@ pub(super) async fn turn_ends(d: &Desk, base: &Path, s: &SessionView, said: &str
 
 /// `s`'s account names pull request `n`.
 pub(super) async fn names_pr(d: &Desk, s: uuid::Uuid, n: u64) {
-    let mut a = Account::new(s, "", chrono::Utc::now());
-    a.done.push(Done {
-        text: format!("Opened #{n}"),
-        refs: vec![Ref {
-            kind: RefKind::Pr,
-            id: format!("#{n}"),
-            url: None,
-        }],
-        at: chrono::Utc::now(),
-        restated: false,
-    });
-    d.store().session_account_put(&a).await.unwrap();
+    names_prs(d, s, &[n]).await;
+}
+
+/// `s`'s account names each of `prs`, and no other: written over the one
+/// kept, as a write that doesn't know that one's version is lost.
+async fn names_prs(d: &Desk, s: uuid::Uuid, prs: &[u64]) {
+    eventually("its account kept", async || {
+        let mut a = Account::new(s, "", chrono::Utc::now());
+        a.version = d
+            .store()
+            .session_account(s)
+            .await
+            .unwrap()
+            .map_or(0, |kept| kept.version);
+        a.done.extend(prs.iter().map(|n| Done {
+            text: format!("Opened #{n}"),
+            refs: vec![Ref {
+                kind: RefKind::Pr,
+                id: format!("#{n}"),
+                url: None,
+            }],
+            at: chrono::Utc::now(),
+            restated: false,
+        }));
+        let put = d.store().session_account_put(&a).await.unwrap();
+        matches!(put, Put::Kept(_)).then_some(())
+    })
+    .await;
 }
 
 /// The ticket of plan `id` keyed `key`.
@@ -402,7 +419,7 @@ async fn of_two_sessions_naming_a_pull_request_only_its_owner_is_told_of_its_che
         let theirs = base.join("vellev-hop-7");
         repo(&theirs, "git@github.com:acme/vellev.git");
         git(&theirs, &["checkout", "-q", "-b", "hop-7"]);
-        let (_overseer, state, d, _llm) = hub_with(&base, pool, &watching()).await;
+        let (_overseer, state, d, llm) = hub_with(&base, pool, &watching()).await;
         let crew = CrewHub::start(state, d.clone(), FAST, CancellationToken::new());
         *crew.close_settle.lock() = chrono::Duration::zero();
         let (_id, sessions) = running_in(&d, &[theirs.as_path(), folder.as_path()]).await;
@@ -412,16 +429,30 @@ async fn of_two_sessions_naming_a_pull_request_only_its_owner_is_told_of_its_che
         };
         let (owner, reader) = (at(&theirs), at(&folder));
         crew.pull_seen(REPO, 1487, green("hop-7", "633bd9a8c0ffee"));
-        // The reader rests first, so it is looked at before its owner is.
         names_pr(&d, owner.id, 1487).await;
-        names_pr(&d, reader.id, 1487).await;
-        turn_ends(&d, &base, reader, "I read #1487; it is HOP-7's.").await;
         turn_ends(&d, &base, owner, "Opened #1487; waiting on CI.").await;
         eventually("its owner told", async || {
             (told_times(&d, owner.id, "CI on #1487's head 633bd9a is green").await == 1)
                 .then_some(())
         })
         .await;
+
+        // Its owner told, the boss isn't told too of what the reader names;
+        // nor of a new head, both at rest, whichever is looked at first.
+        names_pr(&d, reader.id, 1487).await;
+        turn_ends(&d, &base, reader, "I read #1487; it is HOP-7's.").await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        crew.pull_seen(REPO, 1487, green("hop-7", "744ce0b9c0ffee"));
+        eventually("its owner told of the new head", async || {
+            (told_times(&d, owner.id, "CI on #1487's head 744ce0b is green").await == 1)
+                .then_some(())
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert_eq!(
+            asked_with(&llm, &["CI on #1487's head", "session names it"]).await,
+            0
+        );
 
         // The reader is told of its own, so it was looked at all along.
         crew.pull_seen(REPO, 1490, green("main", "d05e8a4c0ffee"));
@@ -432,7 +463,7 @@ async fn of_two_sessions_naming_a_pull_request_only_its_owner_is_told_of_its_che
         })
         .await;
         assert_eq!(told_times(&d, reader.id, "CI on #1487").await, 0);
-        assert_eq!(told_times(&d, owner.id, "CI on #1487").await, 1);
+        assert_eq!(told_times(&d, owner.id, "CI on #1487").await, 2);
     })
     .await;
 }
@@ -622,12 +653,13 @@ async fn what_is_kept_as_a_session_s_that_isnt_told_reaches_the_boss() {
         let crew = CrewHub::start(state, d.clone(), FAST, CancellationToken::new());
         *crew.close_settle.lock() = chrono::Duration::zero();
         let (id, sessions) = running(&d, &folder, 1).await;
-        let s = &sessions[0];
+        // The ticket's first session, and the one it is given to after.
+        let before = &sessions[0];
+        let s = new_session(&d, &folder, "DES-1, again").await;
         let fix = new_session(&d, &base, "Fix #1487").await;
-        let before = new_session(&d, &base, "DES-1, before").await;
-        for (kept, n) in [(&fix, 1487), (&before, 1488)] {
+        for taken in [&s, &fix] {
             d.take_on(
-                kept.id,
+                taken.id,
                 &Party::manager("desk", "Desk"),
                 workforce_desk::charge::How::Handed,
                 &Default::default(),
@@ -635,17 +667,17 @@ async fn what_is_kept_as_a_session_s_that_isnt_told_reaches_the_boss() {
             )
             .await
             .unwrap();
+        }
+        for (kept, n) in [(&fix, 1487), (before, 1488)] {
             let pr = workforce_desk::plan::PrRef::new("acme", "vellev", n);
             d.store()
                 .session_pull_link(kept.id, "desk", &pr)
                 .await
                 .unwrap();
         }
-        // The ticket's session before this one, stopped and still open.
-        let ticket = ticket(&d, id, "DES-1").await.ticket.ticket.id;
-        let past = workforce_desk::board::Link::Session { session: before.id };
-        d.store()
-            .put_link(ticket, &past, chrono::Utc::now())
+        let ticket = ticket(&d, id, "DES-1").await.ticket.ticket;
+        assert_eq!(ticket.session(), Some(before.id));
+        d.assign_ticket(ticket.id, Some(AssignTo::Session(s.id)), &By::you())
             .await
             .unwrap();
         d.stop(before.id, Some(By::you())).unwrap();
@@ -657,7 +689,7 @@ async fn what_is_kept_as_a_session_s_that_isnt_told_reaches_the_boss() {
             let kept = "Desk's record has it as another session's work";
             crew.pull_seen(REPO, n, green(branch, head));
             names_pr(&d, s.id, n).await;
-            turn_ends(&d, &base, s, "I read it; it isn't mine.").await;
+            turn_ends(&d, &base, &s, "I read it; it isn't mine.").await;
             let ci = format!("CI on #{n}'s head {} is green", &head[..7]);
             eventually("the boss told of its checks", async || {
                 (asked_with(&llm, &[ci.as_str(), kept]).await >= 1).then_some(())
@@ -682,6 +714,65 @@ async fn what_is_kept_as_a_session_s_that_isnt_told_reaches_the_boss() {
             for session in [s.id, fix.id, before.id] {
                 assert_eq!(told_times(&d, session, &format!("#{n}")).await, 0);
             }
+        }
+    })
+    .await;
+}
+
+/// VEL-88: an owner whose own look stays silent leaves nobody untold: the
+/// boss hears of its checks while its account also names a pull request
+/// GitHub can't return, and of its merge while it names another still open.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_an_owner_isnt_told_of_its_own_pull_request_reaches_the_boss() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let folder = base.join("vellev");
+        repo(&folder, "git@github.com:acme/vellev.git");
+        let theirs = base.join("vellev-hop-7");
+        repo(&theirs, "git@github.com:acme/vellev.git");
+        git(&theirs, &["checkout", "-q", "-b", "hop-7"]);
+        let (_overseer, state, d, llm) = hub_with(&base, pool, &watching()).await;
+        let crew = CrewHub::start(state, d.clone(), FAST, CancellationToken::new());
+        *crew.close_settle.lock() = chrono::Duration::zero();
+        let (_id, sessions) = running_in(&d, &[theirs.as_path(), folder.as_path()]).await;
+        let at = |cwd: &Path| {
+            let cwd = cwd.to_string_lossy().into_owned();
+            sessions.iter().find(|s| s.cwd == cwd).unwrap()
+        };
+        let (owner, reader) = (at(&theirs), at(&folder));
+        // #1499 was never read, and can't be.
+        crew.pull_seen(REPO, 1487, green("hop-7", "633bd9a8c0ffee"));
+        names_prs(&d, owner.id, &[1487, 1499]).await;
+        turn_ends(&d, &base, owner, "Opened #1487; waiting on CI.").await;
+        names_pr(&d, reader.id, 1487).await;
+        turn_ends(&d, &base, reader, "I read #1487; it is HOP-7's.").await;
+        let whose = "the only open session on its branch";
+        eventually("the boss told of its checks", async || {
+            let ci = "CI on #1487's head 633bd9a is green";
+            (asked_with(&llm, &[ci, whose]).await >= 1).then_some(())
+        })
+        .await;
+
+        let pending = Pull {
+            checks: Some("pending".into()),
+            ..green("hop-7-next", "d05e8a4c0ffee")
+        };
+        crew.pull_seen(REPO, 1500, pending);
+        names_prs(&d, owner.id, &[1487, 1500]).await;
+        let merged = Pull {
+            merged: true,
+            branch: Some("hop-7".into()),
+            ..Default::default()
+        };
+        crew.pull_seen(REPO, 1487, merged);
+        eventually("the boss told of its merge", async || {
+            let said = format!("{}: #1487 merged", reader.name);
+            (asked_with(&llm, &[said.as_str(), whose]).await >= 1).then_some(())
+        })
+        .await;
+        for session in [owner, reader] {
+            assert_eq!(told_times(&d, session.id, "#1487").await, 0);
         }
     })
     .await;
@@ -716,14 +807,14 @@ async fn a_merged_pull_request_is_said_of_its_owners_ticket_or_as_one_with_no_kn
         };
         crew.pull_seen(REPO, 1487, merged("hop-7"));
         names_pr(&d, owner.id, 1487).await;
-        names_pr(&d, reader.id, 1487).await;
-        turn_ends(&d, &base, reader, "I read #1487; it is HOP-7's.").await;
         turn_ends(&d, &base, owner, "Merged #1487.").await;
         let of = |s: &SessionView, n: u64| format!("{}: #{n} merged", s.name);
         eventually("its owner's ticket said", async || {
             (asked_with(&llm, &[of(owner, 1487).as_str()]).await >= 1).then_some(())
         })
         .await;
+        names_pr(&d, reader.id, 1487).await;
+        turn_ends(&d, &base, reader, "I read #1487; it is HOP-7's.").await;
         tokio::time::sleep(Duration::from_millis(600)).await;
         assert_eq!(asked_with(&llm, &[of(reader, 1487).as_str()]).await, 0);
         let unknown = "Desk couldn't tell whose pull request";
@@ -738,6 +829,23 @@ async fn a_merged_pull_request_is_said_of_its_owners_ticket_or_as_one_with_no_kn
         })
         .await;
         assert_eq!(told_times(&d, reader.id, "#1491 merged").await, 0);
+
+        // Its own, one after the other: the second is said without the first.
+        for (prs, n) in [(&[1493][..], 1493), (&[1493, 1494][..], 1494)] {
+            crew.pull_seen(REPO, n, merged("main"));
+            names_prs(&d, reader.id, prs).await;
+            eventually("its own said", async || {
+                (asked_with(&llm, &[of(reader, n).as_str()]).await >= 1).then_some(())
+            })
+            .await;
+        }
+        assert_eq!(asked_with(&llm, &["#1493 merged", "#1494 merged"]).await, 0);
+
+        // Said of its owner's ticket, it isn't said again once that closed.
+        d.end(owner.id, Some(By::you())).await.unwrap();
+        names_pr(&d, reader.id, 1487).await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert_eq!(asked_with(&llm, &[of(reader, 1487).as_str()]).await, 0);
     })
     .await;
 }
