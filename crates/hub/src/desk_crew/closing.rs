@@ -594,19 +594,29 @@ impl CrewHub {
             if mine.is_empty() {
                 continue;
             }
-            let asked: HashSet<Uuid> = match self.desk.store().items_not_closed(Some(&boss)).await {
-                Ok(items) => items.iter().filter_map(|i| i.session).collect(),
+            let items = match self.desk.store().items_not_closed(None).await {
+                Ok(items) => items,
                 // What waits on the person isn't known: nothing is closed.
                 Err(e) => {
                     tracing::info!(%boss, error = %format!("{e:#}"), "the open items couldn't be read; no session is closed this time");
                     continue;
                 }
             };
+            // What waits on the person about a session: its boss's own, or
+            // another boss's, which keeps it open.
+            let waits_on = |own: bool| -> HashSet<Uuid> {
+                items
+                    .iter()
+                    .filter(|i| (i.boss == boss) == own)
+                    .filter_map(|i| i.session)
+                    .collect()
+            };
+            let (asked, others) = (waits_on(true), waits_on(false));
             // What its own session asks is its to clear only at Act fully.
             let clears = level == Level::Full;
             for (v, what, how) in mine {
                 let asks = asking(v) || asked.contains(&v.id);
-                if asks && !(clears && how == How::Started) {
+                if others.contains(&v.id) || (asks && !(clears && how == How::Started)) {
                     self.kept_open(
                         &boss,
                         v,
@@ -1156,7 +1166,7 @@ impl CrewHub {
         if self.person_in_for(v.id, Utc::now() - now, self.answer_gap(&o)) {
             return Some("The person is in it now, so it's theirs to close.".into());
         }
-        match self.desk.store().items_not_closed(Some(boss)).await {
+        match self.desk.store().items_not_closed(None).await {
             Ok(items) if items.iter().any(|i| i.session == Some(v.id)) => {
                 return Some(
                     "It waits on the person for something: it stays open until that's answered."

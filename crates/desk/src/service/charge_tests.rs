@@ -1745,6 +1745,15 @@ async fn a_finished_session_is_any_bosss_to_end_but_one_another_runs() {
             !d.may_end(persons, Some(&boss)),
             "its own close is still held to its own"
         );
+        assert!(
+            matches!(
+                d.end_finished(persons, boss.clone()).await,
+                Err(DeskError::Conflict(why)) if why == crate::TURN_BEGUN
+            ),
+            "never cut off in its turn"
+        );
+        assert_ne!(d.view(persons).unwrap().state, SessionState::Closed);
+        d.change(persons, |r, _| r.state = SessionState::Idle);
         d.end_finished(persons, boss.clone()).await.unwrap();
         assert_eq!(d.view(persons).unwrap().state, SessionState::Closed);
         assert!(matches!(

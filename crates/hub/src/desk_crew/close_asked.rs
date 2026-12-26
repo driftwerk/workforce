@@ -124,13 +124,14 @@ const STILL_IN_ITS_TURN: &str =
     "It was still in its turn a day after the cleanup, so it wasn't cut off; it stays open.";
 
 /// Why a cleanup with no names leaves `v` open, if it does: it could cut
-/// off the person, or it asks something only they can answer. One
-/// mid-turn closes once its turn ends.
+/// off the person, or it asks something only they can answer, which one
+/// closed already no longer does. One mid-turn closes once its turn ends.
 pub(super) fn left_by_cleanup(v: &SessionView) -> Option<&'static str> {
     kept_open(v).or_else(|| {
-        (v.asked.is_some()
-            || v.pending.is_some()
-            || matches!(v.state, SessionState::Asking | SessionState::Blocked))
+        (v.state != SessionState::Closed
+            && (v.asked.is_some()
+                || v.pending.is_some()
+                || matches!(v.state, SessionState::Asking | SessionState::Blocked)))
         .then_some("It asks something only the person can answer; it stays open for them.")
     })
 }
@@ -677,6 +678,17 @@ pub(super) mod tests {
         terminal.state = SessionState::Stopped;
         terminal.live = false;
         assert_eq!(left_by_cleanup(&terminal), None);
+        let mut closed_asking = view(SessionState::Asking, false);
+        closed_asking.asked = Some(workforce_desk::asking::Asked::read_by_model(
+            "Which branch should I merge?",
+        ));
+        assert!(left_by_cleanup(&closed_asking).is_some());
+        closed_asking.state = SessionState::Closed;
+        assert_eq!(
+            left_by_cleanup(&closed_asking),
+            None,
+            "closed while it asked: it asks nothing now"
+        );
     }
 
     #[test]

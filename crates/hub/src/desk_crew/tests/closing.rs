@@ -12,7 +12,8 @@
 //! - One the person handed it, one it let go, and one it never ran are
 //!   only suggested at Act; at Act fully each is closed, whoever started it.
 //! - One with uncommitted work, or one the person typed into just now,
-//!   stays open; the first is said once.
+//!   stays open; the first is said once. So does one another boss still
+//!   waits on the person about.
 //! - One whose close was undone is never closed again.
 //! - With the setting off, nothing is closed.
 //! - At Act fully a request the boss decides itself is cancelled, as its
@@ -552,6 +553,55 @@ async fn at_act_the_sweep_closes_what_it_runs_and_only_suggests_one_its_boss_let
                 .find(|s| s.action["input"]["session_id"] == let_go.id.to_string())
         })
         .await;
+    })
+    .await;
+}
+
+/// One its boss let go that another boss still waits on the person about
+/// stays open: its closer never closes, nor suggests closing, what someone
+/// is still asked about it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_let_go_session_another_boss_still_asks_about_stays_open() {
+    use workforce_desk::open_item::{NewItem, OpenKind};
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let (overseer, crew, d, _llm) = overseeing(&base, pool, "ok", ACT, &[]).await;
+        let boss = Party::manager("desk", &super::super::name_of(&overseer));
+        let plain = base.join("notes");
+        std::fs::create_dir_all(&plain).unwrap();
+        let clear = finished(&d, &crew, &base, &plain, "clear", &boss, How::Started).await;
+        let waiting = finished(&d, &crew, &base, &plain, "waiting", &boss, How::Started).await;
+        for s in [&clear, &waiting] {
+            d.release_done(s.id, &By::manager("desk", &boss.name, "Done."))
+                .await
+                .unwrap();
+        }
+        let ask = NewItem::ask(
+            "sarah",
+            OpenKind::Ask,
+            Some(waiting.id),
+            "Ship it to staging?",
+        );
+        d.store().item_open(&ask).await.unwrap();
+        *crew.close_settle.lock() = chrono::Duration::zero();
+        let suggested = |id: uuid::Uuid, all: &[workforce_desk::crew::Suggestion]| {
+            all.iter()
+                .any(|s| s.action["input"]["session_id"] == id.to_string())
+        };
+        eventually("closing the clear one suggested", async || {
+            crew.look_at_finished_sessions().await;
+            let all = d.store().suggestions(50).await.unwrap();
+            suggested(clear.id, &all).then_some(())
+        })
+        .await;
+        crew.look_at_finished_sessions().await;
+        let all = d.store().suggestions(50).await.unwrap();
+        assert!(
+            !suggested(waiting.id, &all),
+            "another boss still asks about it"
+        );
+        assert_eq!(state(&d, waiting.id), SessionState::Done);
     })
     .await;
 }

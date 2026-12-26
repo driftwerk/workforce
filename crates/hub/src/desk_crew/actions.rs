@@ -2564,14 +2564,31 @@ impl CrewHub {
                 done.resumable = was.cli_session_id.is_some();
                 done.closed_before = was.state == SessionState::Closed;
                 let name = was.label().to_string();
+                let cleanup = asked && order.whole_turn;
+                let keeper = cleanup.then(|| by.clone());
                 let ended = match (was.state == SessionState::Closed, asked, finished) {
                     (true, ..) => Ok(was.clone()),
+                    (false, true, _) if cleanup => apart(|| d.end_in_cleanup(*session, by)).await,
                     (false, true, _) => apart(|| d.end_asked(*session, by)).await,
                     (false, false, true) => apart(|| d.end_finished(*session, by)).await,
                     (false, false, false) => apart(|| d.end(*session, Some(by))).await,
                 };
                 match ended {
                     Ok(_) => {}
+                    // A turn began since it was looked at: a cleanup's close
+                    // waits for it to end, never cutting it off.
+                    Err(workforce_desk::DeskError::Conflict(why))
+                        if why == workforce_desk::TURN_BEGUN =>
+                    {
+                        let now = d.view(*session).map_err(plain)?;
+                        return match (keeper, super::close_asked::left_by_cleanup(&now)) {
+                            (Some(by), None) => {
+                                apart(|| self.close_after_tool(&now, &by, order)).await
+                            }
+                            (Some(_), Some(left)) => Err(left.into()),
+                            (None, _) => Err(plain(workforce_desk::DeskError::Conflict(why))),
+                        };
+                    }
                     // Still stopping: it closes once it has.
                     Err(workforce_desk::DeskError::Conflict(why))
                         if why.contains("taking a while to stop") =>

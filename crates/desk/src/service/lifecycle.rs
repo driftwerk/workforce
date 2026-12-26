@@ -220,7 +220,14 @@ enum Ending {
     Finished,
     /// A boss's the person asked.
     Asked,
+    /// A boss's the person asked in a cleanup, which never cuts off a turn.
+    Cleanup,
 }
+
+/// Why a close that never cuts off a turn ([`Desk::end_finished`],
+/// [`Desk::end_in_cleanup`]) doesn't end a session that began one, or came
+/// to ask something, since it was looked at.
+pub const TURN_BEGUN: &str = "it began a turn since it was looked at, so it wasn't cut off";
 
 /// Whether a session just closed may be removed now: still closed, and
 /// not started again.
@@ -857,7 +864,8 @@ impl Desk {
 
     /// Ends a session whose work `by`, a boss, judged finished
     /// ([`Self::end`]): whoever started it, unless another boss runs it now
-    /// ([`super::finish::may_end_finished`]).
+    /// ([`super::finish::may_end_finished`]); refused ([`TURN_BEGUN`]) for
+    /// one in a turn or asking something.
     pub async fn end_finished(&self, id: Uuid, by: By) -> Result<SessionView, DeskError> {
         self.end_as(id, Some(by), Ending::Finished).await
     }
@@ -866,6 +874,12 @@ impl Desk {
     /// may, whoever runs it ([`super::finish::may_end_asked`]).
     pub async fn end_asked(&self, id: Uuid, by: By) -> Result<SessionView, DeskError> {
         self.end_as(id, Some(by), Ending::Asked).await
+    }
+
+    /// [`Self::end_asked`] for a cleanup the person asked for, refused
+    /// ([`TURN_BEGUN`]) for a session in a turn or asking something.
+    pub async fn end_in_cleanup(&self, id: Uuid, by: By) -> Result<SessionView, DeskError> {
+        self.end_as(id, Some(by), Ending::Cleanup).await
     }
 
     async fn end_as(
@@ -878,7 +892,7 @@ impl Desk {
         // Only its finish closes it: the person's, its own boss's, a boss's
         // that judged its work finished, or a boss's the person asked.
         let may = match ending {
-            Ending::Asked => super::finish::may_end_asked(by.as_ref()),
+            Ending::Asked | Ending::Cleanup => super::finish::may_end_asked(by.as_ref()),
             Ending::Finished => self.may_end_finished(id, by.as_ref()),
             Ending::Own => self.may_end(id, by.as_ref()),
         };
@@ -891,6 +905,18 @@ impl Desk {
         let running_here = {
             let mut guard = self.0.state.lock();
             let st = &mut *guard;
+            let busy = st.records.get(&id).is_some_and(|r| {
+                matches!(
+                    r.state,
+                    SessionState::Starting
+                        | SessionState::Working
+                        | SessionState::Blocked
+                        | SessionState::Asking
+                )
+            });
+            if busy && matches!(ending, Ending::Finished | Ending::Cleanup) {
+                return Err(DeskError::Conflict(TURN_BEGUN.into()));
+            }
             match st.live.get_mut(&id) {
                 Some(live) if live.terminal.is_some() => {
                     return Err(DeskError::Conflict(
