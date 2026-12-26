@@ -32,7 +32,7 @@ use workforce_desk::phone_store::{testing, NewPhone};
 use workforce_desk::store::build_pool;
 use workforce_identity::types::{Identity, IdentityRole, IdentityStatus};
 use workforce_phone_link::{LinkKeys, Secret};
-use workforce_postgres::test_support::with_test_pool;
+use workforce_postgres::test_support::{with_test_database, with_test_pool};
 use workforce_postgres::PostgresPool;
 
 use super::*;
@@ -1639,6 +1639,57 @@ async fn a_phones_hub_link_says_when_what_it_may_do_changes() {
             assert_eq!(heard(&mut link).await, Some(changed));
             assert_eq!(takes(&app).await, [("scout".to_string(), json!(may_run))]);
         }
+    })
+    .await;
+}
+
+/// What moves in Desk outside any agent's turn is said by the hub's own
+/// crew, on the links of the person who holds it and on nobody else's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_running_hub_says_on_its_holders_phone_that_their_floor_moved() {
+    use crate::desk_surface::link::heard_by;
+    with_test_database(|floor| async move {
+        let config = WorkforceConfig {
+            postgres: Some(floor),
+            ..Default::default()
+        };
+        crate::floor::install(&config).await;
+        with_test_pool(build_pool, |pool| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let desk = desk(pool.clone(), dir.path()).await;
+            crate::desk_driver::install_desk_for_test(desk.clone());
+            let rule = workforce_desk::knows::Rule::new(&[], false, Default::default()).unwrap();
+            desk.store()
+                .knows_rule_put("local/scout", &rule, chrono::Utc::now())
+                .await
+                .unwrap();
+            let mut pushed = crate::session_push::subscribe_for_tests();
+            let running = CancellationToken::new();
+            let hub = hub_on(desk.clone(), pool, dir.path(), "", running).await;
+            let state = &hub.phones.state;
+            let other = Identity::new("Robin", IdentityRole::Member);
+            let people = state.identity_store.as_ref().unwrap();
+            people.create(&other).unwrap();
+            let id = hub.paired(false).await;
+            let mut link = hub.linked(id).await;
+            assert_eq!(heard(&mut link).await.unwrap()["type"], "hello");
+            // What its start says is over.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            while pushed.try_recv().is_ok() {}
+
+            assert!(desk.hand_say("local/scout", true).await.unwrap());
+            let said = eventually("the hub to say the floor moved", async || {
+                std::iter::from_fn(|| pushed.try_recv().ok())
+                    .find(|m| m.msg_type == DeskSignal::Floor.frame())
+            })
+            .await;
+            assert!(heard_by(state, &hub.person, &said));
+            assert!(!heard_by(state, &other.id.to_string(), &said));
+            state.broadcast_tx.send(said).unwrap();
+            let changed = json!({ "type": "floor_changed" });
+            assert_eq!(heard(&mut link).await, Some(changed));
+        })
+        .await;
     })
     .await;
 }

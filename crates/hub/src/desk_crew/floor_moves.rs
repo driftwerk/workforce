@@ -9,6 +9,7 @@ use tokio_util::sync::CancellationToken;
 use workforce_desk::crew::Kind;
 use workforce_desk::line::LineKind;
 use workforce_desk::model::DeskEvent;
+use workforce_desk::HAND_NEED;
 
 /// Whether `event` may have moved what the floor lists from Desk.
 fn moves_floor(event: &DeskEvent) -> bool {
@@ -18,8 +19,8 @@ fn moves_floor(event: &DeskEvent) -> bool {
         DeskEvent::Breaker { .. }
         | DeskEvent::Plan { .. }
         | DeskEvent::PlanRemoved { .. }
-        | DeskEvent::Removed { .. }
-        | DeskEvent::Setting { .. } => true,
+        | DeskEvent::Removed { .. } => true,
+        DeskEvent::Setting { key } => key.starts_with(HAND_NEED),
         _ => false,
     }
 }

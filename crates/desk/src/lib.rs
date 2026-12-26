@@ -176,7 +176,6 @@ pub use devin_config::person_path as devin_person_config;
 pub use knows_api::knows_router;
 pub use providers::{AccountError, Accounts, Fields, Serving, Spec, Standing};
 pub use realtime::{KeySource, Provider, Realtime};
-pub use service::KnowsGather;
 pub use service::{
     agent_subject, plan_subject, pool_subject, session_subject, AgentSpend, AgentVerdict, Boss,
     BreakerOf, BreakerView, BudgetPatch, BudgetView, BudgetsView, ChargeView, DialogAnswerer,
@@ -204,6 +203,7 @@ pub use service::{CommentPost, FileBytes, PostVia, READ_FRESH};
 pub use service::{EffectView, HandoverView, MoveAsk, MoveCommit, MoveDone, MovePreview, SentNote};
 pub use service::{GrantView, GrantWritten, GrantsView, Native, Paused};
 pub use service::{HandedOff, HandoffPreview, Hop, LineageView};
+pub use service::{KnowsGather, HAND_NEED};
 pub use service::{
     ProcessRow, ProcessTree, Processes, RecordInfo, Sample, SightOptions, Transcript,
     TranscriptAsk, Unshown,

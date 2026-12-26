@@ -124,6 +124,12 @@ async fn missed_events_move_the_floor_and_a_windows_own_do_not() {
         })
         .unwrap();
     moved(&moves, 1, "a session's end said").await;
+    let was = settled(&moves).await;
+    let set = |key: &str| events.send(DeskEvent::Setting { key: key.into() });
+    set("memory_paused").unwrap();
+    assert_eq!(settled(&moves).await, was, "a setting is no need");
+    set("hand:local/desk").unwrap();
+    moved(&moves, was, "what an agent asks said").await;
     for kind in [Kind::NeedsYou, Kind::Resumed] {
         let was = settled(&moves).await;
         let note = workforce_desk::crew::Event::new(
