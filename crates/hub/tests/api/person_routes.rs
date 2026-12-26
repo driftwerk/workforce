@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use reqwest::StatusCode;
 use serde_json::{json, Value};
 use workforce_hub::agent_registry::AgentRegistry;
 use workforce_hub::meanwhile::Meanwhile;
@@ -12,14 +13,14 @@ use workforce_identity::types::{Identity, IdentityRole, IdentityStatus};
 
 use crate::support::{serve, token_for, GatewayParts};
 
-/// Sam, once an admin has asked `route` with `body` and another hub has done
-/// `other` to him as it was asked.
-async fn after(
+/// What an admin was answered who asked `route` with `body`, another hub doing
+/// `other` to Sam as it was asked, and Sam after.
+async fn asked(
     method: reqwest::Method,
     route: &str,
     body: Value,
     other: fn(&mut Identity),
-) -> Identity {
+) -> (StatusCode, Identity) {
     let store: Arc<dyn IdentityStore> = Arc::new(SqliteIdentityStore::in_memory().unwrap());
     let admin = Identity::new("Admin", IdentityRole::SystemAdmin);
     let sam = Identity::new("Sam", IdentityRole::Member)
@@ -52,8 +53,19 @@ async fn after(
         .send()
         .await
         .unwrap();
-    assert!(answer.status().is_success(), "{}", answer.status());
-    store.get_by_id(id).unwrap().unwrap()
+    (answer.status(), store.get_by_id(id).unwrap().unwrap())
+}
+
+/// Sam, once an admin has [`asked`] and it was done.
+async fn after(
+    method: reqwest::Method,
+    route: &str,
+    body: Value,
+    other: fn(&mut Identity),
+) -> Identity {
+    let (status, sam) = asked(method, route, body, other).await;
+    assert!(status.is_success(), "{status}");
+    sam
 }
 
 fn relink(who: &mut Identity) {
@@ -90,6 +102,19 @@ async fn every_link_given_at_once() {
     let sam = after(reqwest::Method::PUT, "", body, |_| {}).await;
     let expected = HashMap::from([("jira".to_string(), "J1".to_string())]);
     assert_eq!(sam.linked_ids, expected);
+}
+
+#[tokio::test]
+async fn links_given_both_ways() {
+    let body = json!({
+        "display_name": "Samira",
+        "linked_ids": { "jira": "J1" },
+        "link_changes": { "slack": null },
+    });
+    let (status, sam) = asked(reqwest::Method::PUT, "", body, relink).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(sam.display_name, "Sam");
+    assert_eq!(sam.linked_ids.len(), 2);
 }
 
 #[tokio::test]

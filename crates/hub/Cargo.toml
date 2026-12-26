@@ -193,7 +193,7 @@ url = { workspace = true }
 default = []
 # Seams a test of a whole hub sets, such as listing Claude models without
 # the CLI. Never on in a release build.
-test-support = []
+test-support = ["workforce-identity/test-support"]
 oidc = ["dep:openidconnect"]
 postgres = [
     "dep:tokio-postgres",

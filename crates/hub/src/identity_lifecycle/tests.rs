@@ -2011,6 +2011,38 @@ async fn a_verified_email_moves_only_with_its_sign_in_and_dies_with_suspension()
         .any(|k| crate::verified_email::is_verified_key(k) || crate::chosen_me::is_chosen_key(k)));
 }
 
+/// `from` as they were when a merge began, who has another phone by now.
+#[test]
+fn a_merge_takes_the_links_there_are_now() {
+    let before = Identity::new("From", IdentityRole::Member)
+        .with_linked_id("slack", "U1")
+        .with_linked_id("ios_device:old", "old");
+    let into = Identity::new("Into", IdentityRole::Member);
+    let took = |source: &Identity| {
+        let mut target = into.clone();
+        let (from, to) = (Person::of(&before), Person::of(&into));
+        super::access::take_links(&from, source, &to, &mut target);
+        let mut keys: Vec<_> = target.linked_ids.into_keys().collect();
+        keys.sort_unstable();
+        keys
+    };
+
+    let mut now = before.clone();
+    now.linked_ids.remove("ios_device:old");
+    now.link_id("ios_device:new", "new");
+    assert_eq!(took(&now), ["ios_device:new", "slack"]);
+
+    now.linked_ids.clear();
+    assert!(took(&now).is_empty());
+    now.status = IdentityStatus::Suspended;
+    let resumed = took(&now);
+    assert_eq!(
+        resumed,
+        ["ios_device:old", "slack"],
+        "taken by an earlier run"
+    );
+}
+
 /// People changed by one hub while another links to them.
 #[tokio::test(flavor = "multi_thread")]
 async fn people_changed_beside_new_links() {

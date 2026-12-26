@@ -28,6 +28,8 @@ refinery = { workspace = true, optional = true }
 
 [features]
 default = []
+# What only a test does to the store. Never on in a release build.
+test-support = []
 postgres = [
     "dep:tokio-postgres",
     "dep:deadpool-postgres",

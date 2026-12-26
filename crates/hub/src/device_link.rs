@@ -15,7 +15,7 @@
 //! [`link_existing_device`] connects a device approved without one.
 
 use tracing::{info, warn};
-use workforce_identity::store::IdentityStore;
+use workforce_identity::store::{IdentityStore, Whom};
 use workforce_identity::types::{Identity, IdentityRole, IdentityStatus, ProvisioningSource};
 use workforce_pairing::types::{
     ApprovedDevice, DevicePairingRequest, PairingStatus, DEFAULT_DEVICE_KIND, DEVICE_KINDS,
@@ -98,9 +98,16 @@ fn lookup_kinds() -> impl Iterator<Item = &'static str> {
     )
 }
 
-/// The identity holding `device_id`, under whichever key it was linked:
-/// its own `{kind}:{device_id}` key, or one kind's single slot as pairing
-/// used to record it (including the `desk` alias Desk once paired under).
+/// Every key `device_id` may be linked under: its own `{kind}:{device_id}`,
+/// or one kind's single slot as pairing used to record it (including the
+/// `desk` alias Desk once paired under).
+fn lookup_keys(device_id: &str) -> impl Iterator<Item = String> + '_ {
+    lookup_kinds()
+        .map(move |kind| device_link_key(kind, device_id))
+        .chain(lookup_kinds().map(str::to_string))
+}
+
+/// The identity holding `device_id`, under whichever key it was linked.
 fn holder_of(store: &dyn IdentityStore, device_id: &str) -> Option<Identity> {
     try_holder_of(store, device_id).ok().flatten()
 }
@@ -111,10 +118,7 @@ pub(crate) fn try_holder_of(
     store: &dyn IdentityStore,
     device_id: &str,
 ) -> eyre::Result<Option<Identity>> {
-    for key in lookup_kinds()
-        .map(|kind| device_link_key(kind, device_id))
-        .chain(lookup_kinds().map(str::to_string))
-    {
+    for key in lookup_keys(device_id) {
         if let Some(identity) = store.get_by_linked_id(&key, device_id)? {
             return Ok(Some(identity));
         }
@@ -179,39 +183,43 @@ pub(crate) fn device_owner(store: &dyn IdentityStore, device_id: &str) -> Option
 }
 
 /// Record `device_id` on `identity` under its own key, as `kind` and nothing
-/// else: any other entry for the same device goes.
-fn record_device(
+/// else, and take it off everyone else, at once: a re-pair reuses a device's
+/// id, and whoever held it before must not go on owning the new token. Where
+/// it `is_new` to people, it is refused instead of taken from anyone.
+fn hold_device(
     store: &dyn IdentityStore,
     identity: uuid::Uuid,
     kind: &str,
     device_id: &str,
+    is_new: bool,
 ) -> eyre::Result<()> {
-    let recorded = store.change_links(identity, &|links| {
-        links.retain(|_, id| id != device_id);
-        links.insert(device_link_key(kind, device_id), device_id.to_string());
+    let keys: Vec<_> = lookup_keys(device_id).collect();
+    let whom = Whom::Linked {
+        linked: device_id,
+        keys: &keys,
+        and: identity,
+    };
+    let holders = store.change_people(whom, &mut |people| {
+        eyre::ensure!(
+            people.iter().any(|who| who.id == identity),
+            "identity {identity} not found"
+        );
+        eyre::ensure!(
+            !is_new || people.len() == 1,
+            "device {device_id} is linked to someone else"
+        );
+        for who in people {
+            who.linked_ids.retain(|_, id| id != device_id);
+            if who.id == identity {
+                who.link_id(device_link_key(kind, device_id), device_id);
+            }
+        }
+        Ok(true)
     })?;
-    eyre::ensure!(recorded, "identity {identity} not found");
-    Ok(())
-}
-
-/// Take `device_id` off every identity but `keep`, so it resolves to one
-/// person only. A re-pair reuses a device's id; whoever held it before must
-/// not go on owning the new token.
-fn release_device(
-    store: &dyn IdentityStore,
-    device_id: &str,
-    keep: uuid::Uuid,
-) -> eyre::Result<()> {
-    // `get_by_linked_id` answers one holder at a time; a device is held by
-    // at most a handful, so this ends after a few rounds.
-    for _ in 0..16 {
-        let Some(holder) = holder_of(store, device_id).filter(|h| h.id != keep) else {
-            return Ok(());
-        };
-        store.change_links(holder.id, &|links| links.retain(|_, id| id != device_id))?;
-        info!(identity_id = %holder.id, device_id = device_id, "Released a device from its earlier holder");
+    for earlier in holders.iter().filter(|who| who.id != identity) {
+        info!(identity_id = %earlier.id, device_id = device_id, "Released a device from its earlier holder");
     }
-    eyre::bail!("device {device_id} is still held after releasing it repeatedly")
+    Ok(())
 }
 
 /// A code as a person typed or pasted it: spaces and dashes dropped,
@@ -416,8 +424,7 @@ fn link_to_identity(
     device_id: &str,
     device_kind: &str,
 ) -> eyre::Result<()> {
-    release_device(store, device_id, identity_id)?;
-    record_device(store, identity_id, device_kind, device_id)?;
+    hold_device(store, identity_id, device_kind, device_id, false)?;
     info!(
         identity_id = %identity_id,
         device_id = device_id,
@@ -455,8 +462,7 @@ pub(crate) fn auto_link_device_to_identity(
         if identity.status == IdentityStatus::Suspended {
             return Ok(None);
         }
-        release_device(store, device_id, identity.id)?;
-        record_device(store, identity.id, device_kind, device_id)?;
+        hold_device(store, identity.id, device_kind, device_id, false)?;
         info!(
             identity_id = %identity.id,
             device_id = device_id,
@@ -473,8 +479,7 @@ pub(crate) fn auto_link_device_to_identity(
         if existing.status == IdentityStatus::Suspended {
             return Ok(None);
         }
-        release_device(store, device_id, existing.id)?;
-        record_device(store, existing.id, device_kind, device_id)?;
+        hold_device(store, existing.id, device_kind, device_id, false)?;
         info!(
             identity_id = %existing.id,
             email = hint,
@@ -487,11 +492,10 @@ pub(crate) fn auto_link_device_to_identity(
     let identity = Identity::new(hint, IdentityRole::Member)
         .with_email(hint)
         .with_status(IdentityStatus::AutoProvisioned)
-        .with_provisioning_source(ProvisioningSource::IosAuto)
-        .with_linked_id(device_link_key(device_kind, device_id), device_id);
-    release_device(store, device_id, identity.id)?;
+        .with_provisioning_source(ProvisioningSource::IosAuto);
     let id_str = identity.id.to_string();
     store.create(&identity)?;
+    hold_device(store, identity.id, device_kind, device_id, false)?;
     info!(
         identity_id = %id_str,
         email = hint,
@@ -637,7 +641,7 @@ pub(crate) async fn link_existing_device(
         }
     }
 
-    record_device(store, target.id, &kind, device_id)
+    hold_device(store, target.id, &kind, device_id, true)
         .map_err(|e| format!("saving the link failed: {e}"))?;
     info!(
         identity_id = %target_id,
@@ -750,6 +754,28 @@ mod tests {
             let key = device_link_key("ios_device", device);
             assert_eq!(linked.get(&key), Some(device), "{linked:?}");
         }
+    }
+
+    #[test]
+    fn one_device_linked_to_many_people() {
+        let store = SqliteIdentityStore::in_memory().unwrap();
+        let people: Vec<_> = (0..8)
+            .map(|n| person(&store, &format!("p{n}@example.com")))
+            .collect();
+        for _ in 0..8 {
+            std::thread::scope(|scope| {
+                for who in &people {
+                    let store = &store;
+                    scope
+                        .spawn(move || link_to_identity(store, who.id, "d", "ios_device").unwrap());
+                }
+            });
+            let holds = |who: &&Identity| holds(&store, who, "ios_device", "d");
+            assert_eq!(people.iter().filter(holds).count(), 1);
+        }
+        let refused =
+            |who: &&Identity| hold_device(&store, who.id, "ios_device", "d", true).is_err();
+        assert_eq!(people.iter().filter(refused).count(), 7);
     }
 
     fn signed_in(id: uuid::Uuid) -> LinkChoice {

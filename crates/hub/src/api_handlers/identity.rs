@@ -529,7 +529,7 @@ pub struct UpdateIdentityRequest {
     pub email: Option<String>,
     pub role: Option<String>,
     pub status: Option<String>,
-    /// Every link, in place of all there are.
+    /// Every link, in place of all there are: not with `link_changes`.
     pub linked_ids: Option<HashMap<String, String>>,
     /// The links to set, and with `null` to remove, leaving the others.
     pub link_changes: Option<HashMap<String, Option<String>>>,
@@ -565,6 +565,12 @@ pub async fn update_identity(
     if let Some(role) = req.role.as_deref() {
         require_known_role_key(role)?;
         guard_system_admin_grant(&caller, role)?;
+    }
+    if req.linked_ids.is_some() && req.link_changes.is_some() {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "Give either linked_ids or link_changes, not both",
+        ));
     }
     let mut prior_role = String::new();
     let mut prior_status = IdentityStatus::Active;

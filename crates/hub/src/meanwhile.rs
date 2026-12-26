@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use eyre::Result;
 use uuid::Uuid;
-use workforce_identity::store::{IdentityChange, IdentityFilter, IdentityStore};
+use workforce_identity::store::{IdentityFilter, IdentityStore, PeopleChange, Whom};
 use workforce_identity::types::Identity;
 
 type Other = Box<dyn FnOnce(&dyn IdentityStore) + Send>;
@@ -49,11 +49,8 @@ impl IdentityStore for Meanwhile {
     fn get_by_linked_id(&self, platform: &str, platform_id: &str) -> Result<Option<Identity>> {
         self.store.get_by_linked_id(platform, platform_id)
     }
-    fn update(&self, identity: &Identity) -> Result<()> {
-        self.written().update(identity)
-    }
-    fn change(&self, id: Uuid, change: IdentityChange<'_>) -> Result<Option<Identity>> {
-        self.written().change(id, change)
+    fn change_people(&self, whom: Whom<'_>, change: PeopleChange<'_>) -> Result<Vec<Identity>> {
+        self.written().change_people(whom, change)
     }
     fn delete(&self, id: Uuid) -> Result<()> {
         self.store.delete(id)
