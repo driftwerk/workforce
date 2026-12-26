@@ -14,11 +14,12 @@ use std::sync::Arc;
 use chrono::{DateTime, SubsecRound, Utc};
 use uuid::Uuid;
 use workforce_common::channels::desk::{dm_thread_channel, DESK_CHANNEL};
-use workforce_common::session::{SessionStore, ThreadHit, ThreadHitCursor, ThreadSearch};
+use workforce_common::session::{Session, SessionStore, ThreadHit, ThreadHitCursor, ThreadSearch};
 use workforce_desk::conversations::{PAGE_MAX, SNIPPET_CHARS, THREAD_NAME_CHARS};
 use workforce_desk::crew::clip;
 use workforce_desk::model::SessionState;
 use workforce_desk::needs_you::{NeedsItem, NeedsState};
+use workforce_desk::rooms::{MATCH_END, MATCH_START};
 use workforce_desk::{
     ConversationError, Cursor, FoundThread, FoundThreads, MatchKind, Said, Snippet, Speaker,
     Thread, ThreadMark, ThreadMatch, ThreadOrigin, Threads, ThreadsPage, ThreadsSearch,
@@ -412,8 +413,10 @@ pub(crate) fn searched(
         .map_err(|_| {
             ConversationError::Invalid("cursor names no place in a search of threads".into())
         })?;
+    let internal = |e: eyre::Report| ConversationError::Internal(format!("{e:#}"));
+    let mut dms = Vec::with_capacity(agents.len());
     let mut found = Vec::new();
-    for agent in agents {
+    for (n, agent) in agents.iter().enumerate() {
         let asked = ThreadSearch {
             query: search.query.clone(),
             by: search.by,
@@ -436,7 +439,11 @@ pub(crate) fn searched(
             .store
             .search_desk_threads(owner, &asked)
             .map_err(|e| ConversationError::Unavailable(format!("{e:#}")))?;
-        found.extend(by_thread(hits).map(|hits| (agent, hits)));
+        dms.push(match hits.is_empty() {
+            true => None,
+            false => agent.store.find(DESK_CHANNEL, owner).map_err(internal)?,
+        });
+        found.extend(by_thread(hits).map(|hits| (n, hits)));
     }
     found.sort_by(|(_, a), (_, b)| placed(&b[0].best, &a[0].best));
     let more = found.len() > search.limit;
@@ -445,102 +452,19 @@ pub(crate) fn searched(
         .last()
         .filter(|_| more)
         .map(|(_, hits)| hits[0].best.to_string());
-    let wanted = Wanted::of(&search.query);
-    let mut threads = Vec::with_capacity(found.len());
-    for (agent, hits) in found {
-        threads.extend(
-            shown_thread(owner, agent, hits, &wanted)
-                .map_err(|e| ConversationError::Internal(format!("{e:#}")))?,
-        );
-    }
+    let threads = found
+        .into_iter()
+        .map(|(n, hits)| shown_thread(owner, &search.query, &agents[n], dms[n].as_ref(), hits))
+        .collect::<eyre::Result<Vec<_>>>()
+        .map_err(internal)?
+        .into_iter()
+        .flatten()
+        .collect();
     Ok(FoundThreads {
         threads,
         more,
         next,
     })
-}
-
-/// What a full-text query wants of a message's text, as a page can be
-/// checked for it: each of its groups has one alternative whose words are
-/// all there. What it excludes is left out, and stems are left as written.
-#[derive(Debug, PartialEq, Eq)]
-struct Wanted(Vec<Vec<Vec<String>>>);
-
-/// A piece of a full-text query: `or`, an exclusion, or a word or phrase.
-enum Term {
-    Or,
-    Not,
-    Words(Vec<String>),
-}
-
-impl Wanted {
-    fn of(query: &str) -> Self {
-        let mut groups: Vec<Vec<Vec<String>>> = Vec::new();
-        let mut join = false;
-        for term in terms(query) {
-            match term {
-                Term::Or => join = !groups.is_empty(),
-                Term::Not => join = false,
-                Term::Words(words) if words.is_empty() => {}
-                Term::Words(words) => {
-                    match (join, groups.last_mut()) {
-                        (true, Some(group)) => group.push(words),
-                        _ => groups.push(vec![words]),
-                    }
-                    join = false;
-                }
-            }
-        }
-        Self(groups)
-    }
-
-    /// Whether `text` holds what this wants.
-    fn shown_in(&self, text: &str) -> bool {
-        let text = text.to_lowercase();
-        self.0.iter().all(|group| {
-            group
-                .iter()
-                .any(|words| words.iter().all(|word| text.contains(word.as_str())))
-        })
-    }
-
-    /// Every word this wants, as an excerpt looks for them.
-    fn words(&self) -> String {
-        self.0
-            .iter()
-            .flatten()
-            .flatten()
-            .map(String::as_str)
-            .collect::<Vec<_>>()
-            .join(" ")
-    }
-}
-
-/// `query` read as a full-text query reads it: words, `"phrases"`, `or`
-/// between them and `-` before what it excludes.
-fn terms(query: &str) -> Vec<Term> {
-    let mut terms = Vec::new();
-    let mut rest = query.trim_start();
-    while !rest.is_empty() {
-        let body = rest.strip_prefix('-').unwrap_or(rest);
-        let quoted = body.strip_prefix('"');
-        let (text, after) = match quoted {
-            Some(phrase) => phrase.split_once('"').unwrap_or((phrase, "")),
-            None => body.split_once(char::is_whitespace).unwrap_or((body, "")),
-        };
-        terms.push(match (body.len() < rest.len(), quoted) {
-            (true, _) => Term::Not,
-            (false, None) if text.eq_ignore_ascii_case("or") => Term::Or,
-            (false, _) => Term::Words(
-                text.split(|c: char| !c.is_alphanumeric())
-                    .filter(|word| !word.is_empty())
-                    .map(str::to_lowercase)
-                    .collect(),
-            ),
-        });
-        rest = after.trim_start();
-    }
-    terms
 }
 
 /// `hits`, a store's answer, by thread: each thread's come together.
@@ -565,55 +489,71 @@ fn placed(a: &ThreadHitCursor, b: &ThreadHitCursor) -> std::cmp::Ordering {
         .then(a.seq.cmp(&b.seq))
 }
 
-/// The thread `hits` are of, as a search shows it: its matches as its
-/// conversation shows them, and none when it shows none of them. Where what
-/// a match shows differs from what was kept (a secret redacted), what the
-/// query wants must be in what it shows, so a search can't find what the
-/// page hides.
+/// The thread `hits` are of, as a search for `query` shows it: its matches
+/// as its conversation shows them, `dm` the head of the person's DM with
+/// the agent, and none when it shows none of them. A match is kept only
+/// while what it shows still holds what `query` asks for (a redacted
+/// secret could have held it), so a search can't find what the page hides.
 fn shown_thread(
     owner: &str,
+    query: &str,
     agent: &Searched,
+    dm: Option<&Session>,
     hits: Vec<ThreadHit>,
-    wanted: &Wanted,
 ) -> eyre::Result<Option<FoundThread>> {
     let store = agent.store.as_ref();
     let parent = hits[0].parent.clone();
     let rank = hits[0].best.rank;
-    let dm = store.find(DESK_CHANNEL, owner)?;
     let thread = store.find(&dm_thread_channel(&parent), owner)?;
-    let words = wanted.words();
-    let mut matches = Vec::new();
-    for hit in hits {
-        let head = match (hit.anchor, &dm, &thread) {
-            (true, Some(head), _) | (false, _, Some(head)) => Some(head.clone()),
-            _ => store.get(&hit.entry.session_id)?,
+    let mut shown = Vec::with_capacity(hits.len());
+    for hit in &hits {
+        let fetched;
+        let head = match (hit.anchor, dm, thread.as_ref()) {
+            (true, Some(head), _) | (false, _, Some(head)) => Some(head),
+            _ => {
+                fetched = store.get(&hit.entry.session_id)?;
+                fetched.as_ref()
+            }
         };
-        let shown = head
-            .as_ref()
-            .and_then(|head| {
+        shown.extend(
+            head.and_then(|head| {
                 crate::desk_conversations::shown_text(&hit.entry, &agent.speaker, head)
             })
-            .filter(|(_, text)| *text == hit.entry.content || wanted.shown_in(text));
-        matches.extend(shown.map(|(said, text)| ThreadMatch {
-            id: said.id,
-            who: said.author,
-            at: said.at,
-            kind: match hit.anchor {
-                true => MatchKind::Anchor,
-                false => MatchKind::Reply,
-            },
-            excerpt: crate::desk_conversations::excerpt(&text, &words),
-        }));
+            .map(|(said, text)| (hit.anchor, said, text)),
+        );
     }
+    if shown.is_empty() {
+        return Ok(None);
+    }
+    let texts: Vec<String> = shown.iter().map(|(_, _, text)| text.clone()).collect();
+    let marked = store.full_text_marked(query, &texts, (MATCH_START, MATCH_END))?;
+    let matches: Vec<ThreadMatch> = shown
+        .into_iter()
+        .zip(marked)
+        .filter_map(|((anchor, said, _), marked)| {
+            let (excerpt, mark) = excerpted(&marked?);
+            Some(ThreadMatch {
+                id: said.id,
+                who: said.author,
+                at: said.at,
+                kind: match anchor {
+                    true => MatchKind::Anchor,
+                    false => MatchKind::Reply,
+                },
+                excerpt,
+                mark,
+            })
+        })
+        .collect();
     if matches.is_empty() {
         return Ok(None);
     }
     let name = match agent.family.as_ref().and_then(|f| f.work_name(&parent)) {
         Some(name) => Some(name),
-        None => match &dm {
-            Some(dm) => parent_named(store, &dm.id, &parent)?,
-            None => None,
-        },
+        None => dm
+            .map(|dm| parent_named(store, &dm.id, &parent))
+            .transpose()?
+            .flatten(),
     };
     Ok(Some(FoundThread {
         agent: agent.speaker.id.clone(),
@@ -622,6 +562,28 @@ fn shown_thread(
         rank,
         matches,
     }))
+}
+
+/// A match's text, `marked` with each word the query matched between
+/// [`MATCH_START`] and [`MATCH_END`], as a search shows it: a few words
+/// around its first match, and the matched words those few hold.
+fn excerpted(marked: &str) -> (String, Vec<String>) {
+    let words: Vec<&str> = marked
+        .split(MATCH_START)
+        .skip(1)
+        .filter_map(|piece| piece.split_once(MATCH_END).map(|(word, _)| word))
+        .collect();
+    let excerpt = crate::desk_conversations::excerpt(
+        &marked.replace(&[MATCH_START, MATCH_END][..], ""),
+        &words.join(" "),
+    );
+    let mark = words.iter().fold(Vec::<String>::new(), |mut mark, word| {
+        if excerpt.contains(*word) && !mark.iter().any(|m| m == word) {
+            mark.push(word.to_string());
+        }
+        mark
+    });
+    (excerpt, mark)
 }
 
 #[cfg(test)]

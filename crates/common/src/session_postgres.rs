@@ -2306,6 +2306,27 @@ impl SessionStore for PostgresSessionStore {
         })
     }
 
+    fn full_text_marked(
+        &self,
+        query: &str,
+        texts: &[String],
+        (start, stop): (char, char),
+    ) -> Result<Vec<Option<String>>> {
+        let query = query.to_string();
+        let texts: Vec<String> = texts
+            .iter()
+            .map(|t| t.replace(&[start, stop][..], ""))
+            .collect();
+        let options = format!("HighlightAll=true, StartSel={start}, StopSel={stop}");
+        self.block_on(async move {
+            let conn = self.pool.get().await?;
+            let rows = conn
+                .query(FULL_TEXT_MARKED, &[&query, &texts, &options])
+                .await?;
+            Ok(rows.iter().map(|r| r.get(0)).collect())
+        })
+    }
+
     /// Each word of `query` matches as the default matches it, a substring
     /// whatever case, or through the archive's full-text index, which also
     /// finds a word by its start or its stem: only among the chain's own rows
@@ -3147,10 +3168,16 @@ fn thread_search_sql() -> String {
          ),
          best AS (
              SELECT parent, rank AS best_rank, ts AS best_ts, seq AS best_seq
-             FROM ranked
+             FROM ranked r
              WHERE nth = 1
                AND ($11::real IS NULL
                     OR (rank, ts, seq) < ($11::real, $12::timestamptz, $13::int8))
+               AND EXISTS (
+                   SELECT 1 FROM sessions d
+                   JOIN session_archive p ON p.session_id = d.id
+                        AND p.tenant_id = d.tenant_id AND p.message_id = r.parent
+                   WHERE d.channel = '{DM}' AND d.agent_id = $1 AND d.owner = $2
+                     AND d.tenant_id = $3)
              ORDER BY rank DESC, ts DESC, seq DESC
              LIMIT $14
          )
@@ -3164,6 +3191,14 @@ fn thread_search_sql() -> String {
         DM = crate::channels::desk::DESK_CHANNEL,
     )
 }
+
+/// What [`PostgresSessionStore::full_text_marked`] runs: `$1` the words,
+/// `$2` the texts and `$3` how `ts_headline` marks a match.
+const FULL_TEXT_MARKED: &str = "SELECT CASE WHEN to_tsvector('english', x.t) @@ q.q \
+         THEN ts_headline('english', x.t, q.q, $3) END \
+     FROM websearch_to_tsquery('english', $1) AS q(q), \
+          unnest($2::text[]) WITH ORDINALITY AS x(t, n) \
+     ORDER BY x.n";
 
 /// What a search of Desk threads reads of an archive row `a`, in the order
 /// [`archive_row_to_entry`] reads it, then its session and its rank.
@@ -5672,6 +5707,16 @@ pub(crate) mod tests {
                 .append_to_archive(&elsewhere.id, &user_msg("quarry on another agent"))
                 .unwrap();
             in_dm(s, "u1", "quarry in the DM on no thread");
+            in_thread(
+                s,
+                "u1",
+                &Uuid::new_v4().to_string(),
+                &[said_as(
+                    MessageRole::Assistant,
+                    "quarry under a parent the DM no longer holds",
+                    None,
+                )],
+            );
 
             let hits = s.search_desk_threads("u1", &search_for("quarry")).unwrap();
             let groups = grouped(&hits);
@@ -5795,6 +5840,41 @@ pub(crate) mod tests {
                     .collect::<Vec<_>>(),
                 [theirs]
             );
+        })
+        .await;
+    }
+
+    /// Texts are marked as the archive's index matches them: by stem, the
+    /// stop words and what is excluded never marked, a text it misses none.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn full_text_marks_are_what_the_index_matches() {
+        with_store(|store| async move {
+            let marks = ('\u{E000}', '\u{E001}');
+            let texts = [
+                "the deploys are slow".to_string(),
+                "nothing here".to_string(),
+                "a forged \u{E000}mark\u{E001} and the deploy".to_string(),
+            ];
+            assert_eq!(
+                store
+                    .full_text_marked("what is the deploying", &texts, marks)
+                    .unwrap(),
+                [
+                    Some("the \u{E000}deploys\u{E001} are slow".to_string()),
+                    None,
+                    Some("a forged mark and the \u{E000}deploy\u{E001}".to_string()),
+                ]
+            );
+            assert_eq!(
+                store
+                    .full_text_marked("deploy -slow", &texts[..1], marks)
+                    .unwrap(),
+                [None]
+            );
+            assert!(store
+                .full_text_marked("deploy", &[], marks)
+                .unwrap()
+                .is_empty());
         })
         .await;
     }

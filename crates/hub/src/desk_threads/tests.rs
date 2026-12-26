@@ -494,24 +494,40 @@ fn the_needs_you_list_marks_the_threads_it_is_about_and_no_other() {
     assert!(!waits_on_person(&[], "row-1", &[s1]));
 }
 
+/// A match is excerpted around the first word its search marked, and
+/// carries the marked words the excerpt holds.
 #[test]
-fn what_a_query_wants_leaves_out_what_it_excludes() {
-    let words = |w: &[&str]| w.iter().map(|w| w.to_string()).collect::<Vec<_>>();
-    assert_eq!(
-        Wanted::of(r#""Rate limit" or deploy -green -"red alert" held"#),
-        Wanted(vec![
-            vec![words(&["rate", "limit"]), words(&["deploy"])],
-            vec![words(&["held"])],
-        ])
+fn a_match_is_excerpted_around_its_marked_words() {
+    let marked = format!(
+        "the {MATCH_START}Deploys{MATCH_END} went out and the {MATCH_START}deploy{MATCH_END} held"
     );
-    assert_eq!(Wanted::of("or a or"), Wanted(vec![vec![words(&["a"])]]));
-    assert_eq!(Wanted::of("-only \"\" -"), Wanted(Vec::new()));
-    let wanted = Wanted::of(r#""rate limit" or deploy held"#);
-    assert!(wanted.shown_in("The deploy HELD"));
-    assert!(wanted.shown_in("the rate limit held"));
-    assert!(!wanted.shown_in("the rate held"));
-    assert!(!wanted.shown_in("deploy [redacted]"));
-    assert_eq!(wanted.words(), "rate limit deploy held");
+    assert_eq!(
+        excerpted(&marked),
+        (
+            "the Deploys went out and the deploy held".to_string(),
+            vec!["Deploys".to_string(), "deploy".to_string()]
+        )
+    );
+    let far = format!(
+        "{} {MATCH_START}harbor{MATCH_END}{}",
+        "lead ".repeat(60),
+        " tail".repeat(60)
+    );
+    let (excerpt, mark) = excerpted(&far);
+    assert!(
+        excerpt.starts_with('…') && excerpt.contains("harbor"),
+        "{excerpt}"
+    );
+    assert_eq!(mark, ["harbor"]);
+    let cut = format!(
+        "{MATCH_START}first{MATCH_END}{} {MATCH_START}last{MATCH_END}",
+        " filler".repeat(80)
+    );
+    assert_eq!(excerpted(&cut).1, ["first"], "a word cut off is not marked");
+    assert_eq!(
+        excerpted("nothing marked"),
+        ("nothing marked".to_string(), Vec::new())
+    );
 }
 
 /// A kept message of `ME`'s, said by `role` under the id `id`.
@@ -638,11 +654,20 @@ async fn a_search_of_threads_pages_every_agents_threads_as_one() {
                 parents.sort();
                 parents
             };
+            let stemmed = searched(ME, &agents, &search("deploying", 10)).unwrap();
             assert_eq!(
-                parents(&searched(ME, &agents, &search("deploying", 10)).unwrap()),
+                parents(&stemmed),
                 ["row-1", "row-3"],
                 "a word is found by its stem"
             );
+            let marks: Vec<(&str, &[String])> = stemmed
+                .threads
+                .iter()
+                .flat_map(|t| &t.matches)
+                .map(|m| (m.excerpt.as_str(), m.mark.as_slice()))
+                .collect();
+            assert!(marks.contains(&("the deploys are slow", &["deploys".to_string()][..])));
+            assert!(marks.contains(&("the quarry deploy held", &["deploy".to_string()][..])));
             assert_eq!(
                 parents(&searched(ME, &agents, &search("rollout or slow", 10)).unwrap()),
                 ["row-2", "row-3"],

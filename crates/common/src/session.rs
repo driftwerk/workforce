@@ -4157,14 +4157,27 @@ pub trait SessionStore: Send + Sync {
     /// grouped by thread: at most [`THREAD_HITS_MAX`] of each of at most
     /// `search.threads + 1` threads, the thread with the best match first,
     /// each thread's best first. A match is what a person or the agent
-    /// said, never a tool row or a turn's failure. Only a store with a
-    /// full-text index searches them.
+    /// said, never a tool row or a turn's failure, in a thread whose parent
+    /// the DM still holds. Only a store with a full-text index searches
+    /// them.
     fn search_desk_threads(
         &self,
         _owner: &str,
         _search: &ThreadSearch,
     ) -> eyre::Result<Vec<ThreadHit>> {
         eyre::bail!("this hub searches Desk threads only when its sessions are in Postgres")
+    }
+
+    /// Each of `texts` as the full-text `query` (web search syntax) reads
+    /// it, as the archive's index does: every word it matches between
+    /// `marks`, or `None` when it matches nothing there.
+    fn full_text_marked(
+        &self,
+        _query: &str,
+        _texts: &[String],
+        _marks: (char, char),
+    ) -> eyre::Result<Vec<Option<String>>> {
+        eyre::bail!("this hub reads full-text matches only when its sessions are in Postgres")
     }
 
     /// The messages of `session_ids` that match `query`, newest first, at
