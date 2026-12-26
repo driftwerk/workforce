@@ -1494,3 +1494,51 @@ async fn an_idle_talk_past_its_time_reads_as_stopped_and_takes_no_more() {
     })
     .await;
 }
+
+mod taking {
+    use std::sync::Arc;
+
+    use axum::http::StatusCode;
+    use workforce_postgres::test_support::with_test_pool;
+
+    use super::super::origin;
+    use super::super::peers::{HubPeers, Peers, Reach, Turn};
+    use crate::desk_board_sync::tests::{local_hub, serve_remote};
+    use crate::remote_mcp::testing::fixture_with_devices;
+    use crate::serve::testing::service_on_mock_llm;
+
+    /// The key Desk keeps for a linked hub is the one a device paired there
+    /// makes for itself: a talk reaches that hub's agent with it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_talk_reaches_an_agent_with_the_key_a_paired_device_makes() {
+        with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let desk = crate::desk_crew::tests::desk(pool, dir.path()).await;
+            let (service, _llm) = service_on_mock_llm(&dir.path().join("remote")).await;
+            let (fx, devices) = fixture_with_devices(true);
+            service.set_identity_store(Arc::clone(&fx.identities) as _);
+            fx.state.registry.insert("default", service);
+            let remote = serve_remote(fx, &["*"], Arc::default(), Some(devices)).await;
+            let local = local_hub(desk.clone(), dir.path());
+            let (status, linked) = local.link_atlas(&remote).await;
+            assert_eq!(status, StatusCode::OK, "{linked}");
+
+            let person = local.person.id.to_string();
+            let origin = origin(&remote.url).unwrap();
+            let at = Reach {
+                person: &person,
+                hub: "atlas",
+                origin: &origin,
+                peer: "default",
+            };
+            let turn = HubPeers::new(Arc::clone(&local.fx.state), desk)
+                .chat(&at, "Hello from Desk", None)
+                .await;
+            assert!(
+                matches!(&turn, Ok(Turn::Done { reply, .. }) if reply == "done"),
+                "{turn:?}"
+            );
+        })
+        .await;
+    }
+}
