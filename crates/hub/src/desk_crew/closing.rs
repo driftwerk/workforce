@@ -29,7 +29,7 @@
 //! - **On the person's machines** no boss looks at their finished
 //!   sessions, so the main overseer at Act fully has each machine Desk
 //!   reaches close those at rest a day there, every hour, under the same
-//!   rules ([`CrewHub::close_finished_here`]).
+//!   rules ([`CrewHub::finished_here`]).
 //! - **Nothing lost.** Its folder is checked first: uncommitted files or
 //!   commits on no remote (one whose merged pull request's head is its
 //!   HEAD is pushed) keep it open, and the boss says so once.
@@ -261,9 +261,15 @@ pub(crate) struct Closing {
     /// How long a session sits quiet before it is closed as done: a test's
     /// own; [`IDLE_HOURS`] else.
     idle_rest: Option<chrono::Duration>,
-    /// When the person's machines were last asked to close their finished
+    /// When the person's machines are next asked to close their finished
     /// sessions; none before this hub's first look.
-    machines_asked: Option<std::time::Instant>,
+    machines_next: Option<std::time::Instant>,
+    /// What the closes of finished sessions on this machine came to, closed
+    /// or not, not yet told to the home ([`CrewHub::said_here`]).
+    said_here: Vec<(bool, Value)>,
+    /// How long closing many sessions here waits before it answers: a
+    /// test's own; [`super::served::CLEANUP_ANSWERS_WITHIN`] else.
+    answers_within: Option<std::time::Duration>,
 }
 
 /// What the boss does with a finished session, by how it came to run it
@@ -448,6 +454,20 @@ impl CrewHub {
         self.closing.lock().idle_rest = Some(rest);
     }
 
+    /// As if closing many sessions here answered after `wait`.
+    #[cfg(test)]
+    pub(super) fn answer_within(&self, wait: std::time::Duration) {
+        self.closing.lock().answers_within = Some(wait);
+    }
+
+    /// How long closing many sessions here waits before it answers.
+    pub(super) fn answers_within(&self) -> std::time::Duration {
+        self.closing
+            .lock()
+            .answers_within
+            .unwrap_or(super::served::CLEANUP_ANSWERS_WITHIN)
+    }
+
     /// How long a session sits quiet before it is closed as done.
     fn a_day(&self) -> chrono::Duration {
         self.closing
@@ -617,12 +637,18 @@ impl CrewHub {
     fn machines_due(&self) -> bool {
         let mut c = self.closing.lock();
         let now = std::time::Instant::now();
-        let last = *c.machines_asked.get_or_insert(now);
-        let due = now.duration_since(last) >= MACHINES_EVERY;
+        let next = *c.machines_next.get_or_insert(now + MACHINES_EVERY);
+        let due = now >= next;
         if due {
-            c.machines_asked = Some(now);
+            c.machines_next = Some(now + MACHINES_EVERY);
         }
         due
+    }
+
+    /// As if the person's machines were due to be asked at the next look.
+    #[cfg(test)]
+    pub(super) fn machines_due_now(&self) {
+        self.closing.lock().machines_next = Some(std::time::Instant::now());
     }
 
     /// Has each of the person's machines Desk reaches close its finished
@@ -719,21 +745,16 @@ impl CrewHub {
         }
     }
 
-    /// Closes the sessions here whose work is finished, for `by`, the home's
-    /// main overseer at Act fully ([`super::relay::FINISHED_CLOSE`]): each at
-    /// rest a day with nothing asked, the person in none of them lately
-    /// nor at its wheel, no other boss running it, never one whose close
-    /// the person undid, and closed as its closer's own close is, so one
-    /// with work in its folder, or anything else that would hold it, stays
-    /// open, said. What it closed, and what stayed open and why.
-    pub(super) async fn close_finished_here(&self, by: &By) -> Value {
-        use futures::StreamExt;
+    /// The sessions here whose work is finished, for `by`, the home's main
+    /// overseer at Act fully ([`super::relay::FINISHED_CLOSE`]): each at rest
+    /// a day with nothing asked, the person in none of them lately nor at
+    /// its wheel, and no other boss running it.
+    pub(super) fn finished_here(&self, by: &By) -> Vec<SessionView> {
         let now = Utc::now();
         let settle = *self.close_settle.lock();
         let a_day = self.a_day();
         let hands_off = chrono::Duration::hours(HANDS_OFF_HOURS);
-        let finished: Vec<SessionView> = self
-            .desk
+        self.desk
             .list()
             .into_iter()
             .filter(|v| {
@@ -747,52 +768,47 @@ impl CrewHub {
                     && !self.person_in_for(v.id, now - hands_off, chrono::Duration::zero())
                     && self.desk.may_end_finished(v.id, Some(by))
             })
-            .collect();
+            .collect()
+    }
+
+    /// Closes `v`, one [`Self::finished_here`] found, as its closer's own
+    /// close is, never one whose close the person undid, so one with work
+    /// in its folder, or anything else that would hold it, stays open; what
+    /// came of it is kept for the home ([`Self::said_here`]).
+    pub(super) async fn close_finished_one(&self, v: &SessionView, by: By) {
         let order = super::assignments::Order {
             finished: true,
             unrecorded: true,
             ..Default::default()
         };
-        let order = &order;
-        let closes: Vec<_> = finished.into_iter().map(|v| {
-            async move {
-                let closed = match self.desk.store().close_undone(v.id).await {
-                    Ok(false) => {
-                        let close = Action::Close {
-                            session: v.id,
-                            asked: false,
-                        };
-                        Box::pin(self.perform_with(&close, by.clone(), order)).await
-                    }
-                    Ok(true) => Err("the person undid its close".to_string()),
-                    Err(e) => {
-                        tracing::info!(session = %v.id, error = %format!("{e:#}"), "whether a close of a session was undone couldn't be read; it isn't closed");
-                        Err("whether the person undid its close couldn't be read".to_string())
-                    }
+        let closed = match self.desk.store().close_undone(v.id).await {
+            Ok(false) => {
+                let close = Action::Close {
+                    session: v.id,
+                    asked: false,
                 };
-                (v, closed)
+                Box::pin(self.perform_with(&close, by, &order)).await
             }
-        }).collect();
-        let (closed, kept_open) = futures::stream::iter(closes)
-            .buffer_unordered(super::conversing::CLOSING_AT_ONCE)
-            .collect::<Vec<_>>()
-            .await
-            .into_iter()
-            .fold(
-                (Vec::new(), Vec::new()),
-                |(mut closed, mut kept_open), (v, done)| {
-                    let mut one = json!({ "session_id": v.id.to_string(), "name": v.label() });
-                    match done {
-                        Ok(_) => closed.push(one),
-                        Err(why) => {
-                            one["why"] = json!(why);
-                            kept_open.push(one);
-                        }
-                    }
-                    (closed, kept_open)
-                },
-            );
-        json!({ "closed": closed, "kept_open": kept_open })
+            Ok(true) => Err("the person undid its close".to_string()),
+            Err(e) => {
+                tracing::info!(session = %v.id, error = %format!("{e:#}"), "whether a close of a session was undone couldn't be read; it isn't closed");
+                Err("whether the person undid its close couldn't be read".to_string())
+            }
+        };
+        let mut one = json!({ "session_id": v.id.to_string(), "name": v.label() });
+        if let Err(why) = &closed {
+            one["why"] = json!(why);
+        }
+        self.closing.lock().said_here.push((closed.is_ok(), one));
+    }
+
+    /// What the closes of finished sessions here came to since the home was
+    /// last told, taken: those closed, and those that stayed open and why.
+    pub(super) fn said_here(&self) -> Value {
+        let said = std::mem::take(&mut self.closing.lock().said_here);
+        let (closed, kept_open): (Vec<_>, Vec<_>) = said.into_iter().partition(|(c, _)| *c);
+        let only = |l: Vec<(bool, Value)>| l.into_iter().map(|(_, v)| v).collect::<Vec<_>>();
+        json!({ "closed": only(closed), "kept_open": only(kept_open) })
     }
 
     /// Looks at `v`, one `service` runs, and does `what` when its work is

@@ -22,7 +22,7 @@
 //!   [`FINISHED_CLOSE`] every hour: no boss on the machine looks at its
 //!   finished sessions, so the machine closes those its rules say are
 //!   finished, as the closer's own close is
-//!   ([`CrewHub::close_finished_here`]).
+//!   ([`CrewHub::finished_here`]).
 //!
 //! Every route here is the hub's own token's alone, from the
 //! `Authorization` header alone (`?token=` is refused), as grants are:

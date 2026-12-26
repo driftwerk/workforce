@@ -1478,3 +1478,94 @@ async fn a_session_a_newer_one_took_its_ticket_from_closes() {
     })
     .await;
 }
+
+/// No boss on the person's machines looks at their finished sessions: at
+/// Act fully the main boss has each machine Desk reaches close those at
+/// rest a day there, and its update says what each closed and kept open.
+#[tokio::test(flavor = "multi_thread")]
+async fn at_act_fully_the_main_boss_has_each_machine_close_its_finished_sessions_and_says_so() {
+    use super::super::relay::{RelayAnswer, RelayCall, FINISHED_CLOSE};
+    use super::super::served::ServedStatus;
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let (overseer, crew, d, _llm) = overseeing(&base, pool, "ok", FULL, &[]).await;
+        let (closed, kept) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        let carried: Arc<parking_lot::Mutex<Vec<RelayCall>>> = Arc::default();
+        let poller = {
+            let (crew, carried) = (Arc::clone(&crew), Arc::clone(&carried));
+            tokio::spawn(async move {
+                loop {
+                    for c in crew.relay_take(Duration::from_millis(200)).await {
+                        carried.lock().push(c.clone());
+                        let body = match (c.group.as_str(), c.tool.as_str()) {
+                            (_, "desk.machines") => json!({"machines": [
+                                {"name": "devbox", "reached": true},
+                                {"name": "laptop", "reached": false},
+                            ]}),
+                            (FINISHED_CLOSE, _) => json!({
+                                "closed": [{"session_id": closed, "name": "vel-61"}],
+                                "kept_open": [{"session_id": kept, "name": "web",
+                                    "why": "It stays open (1 uncommitted file): nothing is closed that would lose work."}],
+                            }),
+                            _ => json!({}),
+                        };
+                        crew.relay_answer(
+                            c.id,
+                            RelayAnswer {
+                                status: ServedStatus::Ok,
+                                body,
+                            },
+                        );
+                    }
+                }
+            })
+        };
+        eventually("Desk to carry calls to machines", async || {
+            crew.relaying().then_some(())
+        })
+        .await;
+        crew.machines_due_now();
+        crew.look_at_finished_sessions().await;
+
+        let asked = eventually("devbox asked to close its finished sessions", async || {
+            let asked: Vec<String> = carried
+                .lock()
+                .iter()
+                .filter(|c| c.group == FINISHED_CLOSE)
+                .map(|c| c.machine.clone())
+                .collect();
+            (!asked.is_empty()).then_some(asked)
+        })
+        .await;
+        assert_eq!(asked, ["devbox"], "only the machine Desk reaches");
+        let lines = eventually("its update to say what devbox did", async || {
+            let lines: Vec<(ClosedKind, String, Option<String>)> = said(&overseer, &d)
+                .await
+                .into_iter()
+                .flat_map(|l| l.sessions.into_iter().map(move |s| (l.kind, s.session_id, s.why)))
+                .collect();
+            (lines.len() == 2).then_some(lines)
+        })
+        .await;
+        assert!(
+            lines.iter().any(|(k, id, _)| *k == ClosedKind::Closed && *id == format!("devbox/{closed}")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|(k, id, why)| *k == ClosedKind::KeptOpen
+                && *id == format!("devbox/{kept}")
+                && why.as_deref().is_some_and(|w| w.contains("uncommitted"))),
+            "{lines:?}"
+        );
+
+        crew.look_at_finished_sessions().await;
+        assert_eq!(
+            carried.lock().iter().filter(|c| c.group == FINISHED_CLOSE).count(),
+            1,
+            "asked again only an hour on"
+        );
+        poller.abort();
+    })
+    .await;
+}

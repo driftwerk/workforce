@@ -133,6 +133,40 @@ fn is_open(d: &Desk, id: Uuid) -> bool {
     d.view(id).is_ok_and(|v| v.state != SessionState::Closed)
 }
 
+/// A Codex session in `base` the person started, stopped.
+async fn stopped_codex(b: &Boss, base: &Path, name: &str) -> SessionView {
+    let s =
+        b.d.create(
+            workforce_desk::model::NewSession {
+                fresh_worktree: false,
+                worktree_beside: false,
+                engine: workforce_desk::model::Engine::Codex,
+                view: None,
+                name: name.into(),
+                cwd: base.to_string_lossy().into_owned(),
+                goal: "Upgrade the date picker".into(),
+                worktree: None,
+                prompt: None,
+                approvals: None,
+                approve_for_me: false,
+                fast: false,
+                model: None,
+                account: None,
+                env: Default::default(),
+                group: None,
+                review_of: None,
+            },
+            Some(By::you()),
+        )
+        .await
+        .unwrap();
+    b.d.stop(s.id, None).unwrap();
+    eventually("it to stop", async || {
+        b.d.view(s.id).ok().filter(|v| !v.live)
+    })
+    .await
+}
+
 /// A question to the person about `s`, still open.
 async fn asked_of_person(d: &Desk, s: &SessionView) -> workforce_desk::open_item::OpenItem {
     d.store()
@@ -522,6 +556,7 @@ async fn a_cleanup_the_person_asked_for_in_their_words_removes_every_session_at_
             b.d.view(closed_by_them.id).unwrap().state,
             SessionState::Closed
         );
+        let codex = stopped_codex(&b, &base, "codex-web").await;
         let watched = rested_in(&b, &base, &base, "watched", None).await;
         prompted(&b, &base, &watched).await;
         let c = b.store.conversation(b.conversation).await.unwrap().unwrap();
@@ -536,7 +571,7 @@ async fn a_cleanup_the_person_asked_for_in_their_words_removes_every_session_at_
             .await
             .unwrap();
         assert_eq!(r["not_done"], json!([]), "{r}");
-        for s in [&own, &theirs, &taken, &closed_by_them] {
+        for s in [&own, &theirs, &taken, &closed_by_them, &codex] {
             eventually("it gone from the sidebar", async || {
                 b.d.view(s.id).is_err().then_some(())
             })
@@ -554,6 +589,44 @@ async fn a_cleanup_the_person_asked_for_in_their_words_removes_every_session_at_
             b.d.view(watched.id).is_err().then_some(())
         })
         .await;
+    })
+    .await;
+}
+
+/// A session a cleanup waits on whose turn ends asking the person
+/// something stays open for them, said to its boss, never closed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_a_cleanup_waits_on_that_ends_its_turn_asking_stays_open() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let b = boss(&base, pool, store).await;
+        let watched = rested_in(&b, &base, &base, "watched", None).await;
+        prompted(&b, &base, &watched).await;
+        let c = b.store.conversation(b.conversation).await.unwrap().unwrap();
+        heard(&b.store, &c, "dm:m1", "Clean up the finished sessions.").await;
+
+        let r = b
+            .call(
+                "crew.control",
+                json!({ "action": "close", "person_asked": true,
+                    "reason": "The person asked to clean up the finished sessions." }),
+            )
+            .await
+            .unwrap();
+        assert!(r.to_string().contains("as soon as that turn ends"), "{r}");
+        hook(
+            &hook_url(&base, watched.id).await,
+            json!({"hook_event_name": "Stop",
+                   "last_assistant_message": "Step 11 is done. Should I run step 12 against production now?"}),
+        )
+        .await;
+        eventually("it asks", async || {
+            (b.d.view(watched.id).unwrap().state == SessionState::Asking).then_some(())
+        })
+        .await;
+        taken(&b.d).await;
+        assert!(is_open(&b.d, watched.id), "it asks the person something");
     })
     .await;
 }

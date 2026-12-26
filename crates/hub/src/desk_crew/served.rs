@@ -113,22 +113,28 @@ const READ_MOST: usize = 200;
 /// How long closing many sessions here waits before it answers, well
 /// within what Desk's courier carries a call for: those still closing go
 /// on.
-const CLEANUP_ANSWERS_WITHIN: std::time::Duration = std::time::Duration::from_secs(12);
+pub(super) const CLEANUP_ANSWERS_WITHIN: std::time::Duration = std::time::Duration::from_secs(12);
 /// What an answer says of the closes still going on once it is given.
 const STILL_CLOSING: &str = "still_closing";
 
-/// What `work`, carried on apart from the call so it is never cut off with
-/// it, came to within [`CLEANUP_ANSWERS_WITHIN`]; none while it goes on.
-async fn answered_within<T: Send + 'static>(
-    work: impl std::future::Future<Output = T> + Send + 'static,
-) -> Option<T> {
-    match tokio::time::timeout(CLEANUP_ANSWERS_WITHIN, tokio::spawn(work)).await {
-        Ok(Ok(done)) => Some(done),
+/// Runs `close` over `ids`, a few at once, apart from the call so none is
+/// cut off with it, each keeping what it came to as it ends; waits
+/// [`CLEANUP_ANSWERS_WITHIN`] at most (a test's own wait, else), and says
+/// whether all ended.
+async fn closing_apart<F, Fut>(ids: Vec<Uuid>, within: std::time::Duration, close: F) -> bool
+where
+    F: Fn(Uuid) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let work =
+        futures::stream::iter(ids).for_each_concurrent(super::conversing::CLOSING_AT_ONCE, close);
+    match tokio::time::timeout(within, tokio::spawn(work)).await {
+        Ok(Ok(())) => true,
         Ok(Err(e)) => {
             tracing::warn!(error = %e, "closes carried on apart from their call stopped");
-            None
+            false
         }
-        Err(_) => None,
+        Err(_) => false,
     }
 }
 
@@ -1499,7 +1505,7 @@ impl CrewHub {
     /// the home to look at again ([`CrewHub::follow_machine_close`]). Its
     /// closes go on apart from the call: what hasn't closed within
     /// [`CLEANUP_ANSWERS_WITHIN`] is said to be still closing
-    /// ([`answered_within`]).
+    /// ([`closing_apart`]).
     async fn served_persons_cleanup(
         self: &Arc<Self>,
         boss: &str,
@@ -1508,42 +1514,48 @@ impl CrewHub {
     ) -> (ServedStatus, Value) {
         let super::close_asked::Cleanup { close: ids, left } =
             self.cleanup_of(boss, &super::close_asked::Reach::All).await;
-        let order = super::assignments::Order {
+        let order = Arc::new(super::assignments::Order {
             whole_turn: true,
             ..order.clone()
+        });
+        let done = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let all = {
+            let (crew, by, done) = (Arc::clone(self), by.clone(), Arc::clone(&done));
+            closing_apart(ids.clone(), self.answers_within(), move |session| {
+                let (crew, by, order, done) = (
+                    Arc::clone(&crew),
+                    by.clone(),
+                    Arc::clone(&order),
+                    Arc::clone(&done),
+                );
+                async move {
+                    let close = Action::Close {
+                        session,
+                        asked: true,
+                    };
+                    let closed = Box::pin(crew.perform_with(&close, by, &order)).await;
+                    done.lock()
+                        .push((session, closed.map(Value::from).map_err(Value::from)));
+                }
+            })
+            .await
         };
-        let work = {
-            let (crew, by, close) = (Arc::clone(self), by.clone(), ids.clone());
-            async move {
-                futures::stream::iter(close)
-                    .map(|session| {
-                        let close = Action::Close {
-                            session,
-                            asked: true,
-                        };
-                        let (crew, by, order) = (&crew, by.clone(), &order);
-                        async move {
-                            let closed = Box::pin(crew.perform_with(&close, by, order)).await;
-                            (session, closed.map(Value::from).map_err(Value::from))
-                        }
-                    })
-                    .buffer_unordered(super::conversing::CLOSING_AT_ONCE)
-                    .collect::<Vec<_>>()
-                    .await
+        let closes: Vec<(Uuid, Result<Value, Value>)> = done.lock().clone();
+        let still: Vec<String> = ids
+            .iter()
+            .filter(|id| closes.iter().all(|(c, _)| c != *id))
+            .map(Uuid::to_string)
+            .collect();
+        let mut said = self.cleanup_said(closes, &left);
+        if !all {
+            if let Some(closing) = said["closing"].as_array_mut() {
+                closing.extend(still.iter().cloned().map(Value::from));
             }
-        };
-        let said = match answered_within(work).await {
-            Some(closes) => self.cleanup_said(closes, &left),
-            None => {
-                let mut said = self.cleared(Vec::new(), &left);
-                said["closing"] = json!(ids.iter().map(Uuid::to_string).collect::<Vec<_>>());
-                said[STILL_CLOSING] = json!(format!(
-                    "{} sessions here are still closing: each leaves the sidebar as it closes, and Desk looks again in a few minutes to say any that didn't.",
-                    ids.len()
-                ));
-                said
-            }
-        };
+            said[STILL_CLOSING] = json!(format!(
+                "{} more sessions here are still closing: each leaves the sidebar as it closes, and Desk looks again in a few minutes to say any that didn't.",
+                still.len()
+            ));
+        }
         (ServedStatus::Ok, said)
     }
 
@@ -1572,7 +1584,7 @@ impl CrewHub {
     /// The main overseer's closer at the person's home, at Act fully,
     /// carried under [`super::relay::FINISHED_CLOSE`]: no boss here looks
     /// at this engine's finished sessions, so it closes those its rules
-    /// say are finished ([`CrewHub::close_finished_here`]). Nothing else
+    /// say are finished ([`CrewHub::finished_here`]). Nothing else
     /// goes this way, and only from Act fully.
     async fn served_finished_close(
         self: &Arc<Self>,
@@ -1594,12 +1606,26 @@ impl CrewHub {
             reason_of(&call.input)?,
             call.outside.clone(),
         );
-        let crew = Arc::clone(self);
-        let said = answered_within(async move { crew.close_finished_here(&by).await })
-            .await
-            .unwrap_or_else(|| {
-                json!({ "closed": [], "kept_open": [], STILL_CLOSING: "Its finished sessions are still closing." })
-            });
+        let finished: HashMap<Uuid, workforce_desk::model::SessionView> = self
+            .finished_here(&by)
+            .into_iter()
+            .map(|v| (v.id, v))
+            .collect();
+        let ids: Vec<Uuid> = finished.keys().copied().collect();
+        let (crew, finished) = (Arc::clone(self), Arc::new(finished));
+        let all = closing_apart(ids, self.answers_within(), move |id| {
+            let (crew, finished, by) = (Arc::clone(&crew), Arc::clone(&finished), by.clone());
+            async move {
+                if let Some(v) = finished.get(&id) {
+                    crew.close_finished_one(v, by).await;
+                }
+            }
+        })
+        .await;
+        let mut said = self.said_here();
+        if !all {
+            said[STILL_CLOSING] = json!("More finished sessions here are still closing: what they come to is said the next time.");
+        }
         Ok((ServedStatus::Ok, said))
     }
 

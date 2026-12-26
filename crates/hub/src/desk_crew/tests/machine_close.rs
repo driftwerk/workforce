@@ -363,6 +363,47 @@ async fn the_persons_cleanup_of_a_machine_removes_every_session_there_at_rest() 
     .await;
 }
 
+/// Many sessions on devbox to clean up: the answer comes before Desk's
+/// courier would give up on it, naming those still closing, and they go
+/// on closing apart from it, each gone from the sidebar.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machines_cleanup_answers_in_time_and_what_is_still_closing_goes_on() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let names: Vec<String> = (0..8).map(|n| format!("vel-{n}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let (crew, d, ids, _llm) = devbox_with(pool, dir.path(), &names).await;
+        crew.answer_within(Duration::ZERO);
+        let app = super::super::relay::routes(Arc::clone(&crew.state), Arc::clone(&crew));
+
+        let out = post(
+            &app,
+            &crew.state.auth_token,
+            relayed(
+                super::super::relay::PERSONS_CLOSE,
+                "watch",
+                json!({"person_asked": true, "reason": "The person asked to clean up devbox."}),
+            ),
+        )
+        .await;
+        assert_eq!(out["status"], "ok", "{out}");
+        assert!(out["body"]["still_closing"].is_string(), "{out}");
+        let mut closing: Vec<String> =
+            serde_json::from_value(out["body"]["closing"].clone()).unwrap();
+        closing.sort();
+        let mut all: Vec<String> = ids.iter().map(|s| s.to_string()).collect();
+        all.sort();
+        assert_eq!(closing, all, "each named, closed or still closing: {out}");
+        for s in &ids {
+            eventually("it gone from the sidebar", async || {
+                d.view(*s).is_err().then_some(())
+            })
+            .await;
+        }
+    })
+    .await;
+}
+
 /// On devbox, no boss of its own looks at its finished sessions: the main
 /// boss at the person's home, at Act fully, has devbox close each at rest
 /// a day there, whoever started it, one a boss no longer there started

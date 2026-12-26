@@ -263,14 +263,21 @@ impl CrewHub {
     /// turn has ended or [`KEPT_FOR`] has passed: left for later while this hub
     /// doesn't know the session, then taken once, whichever hub gets it;
     /// dropped when it is closed or removed already, or the person typed
-    /// into it since asking. A close refused then is told to its boss, to
-    /// tell the person.
+    /// into it since asking. A close refused then, or a whole turn that
+    /// ended asking the person something ([`left_by_cleanup`]), is told to
+    /// its boss, to tell the person.
     pub(super) async fn close_when_tool_ended(&self, asked: CloseAsked) {
         let session = asked.session;
         let view = self.desk.view(session).ok();
         let waited = Utc::now() - asked.asked_at;
         let due = match &view {
-            Some(v) if asked.whole_turn => !mid_turn(v.state) || waited > KEPT_FOR,
+            Some(v) if asked.whole_turn => {
+                let ended = !mid_turn(v.state)
+                    && v.state != SessionState::Blocked
+                    && v.pending.is_none()
+                    && !v.reading;
+                ended || waited > KEPT_FOR
+            }
             Some(v) => !in_tool_call(v) || waited > TOOL_WAIT,
             None => waited > KEPT_FOR,
         };
@@ -295,6 +302,24 @@ impl CrewHub {
             .is_some_and(|at| at > asked.asked_at)
         {
             tracing::info!(%session, boss = %asked.boss, "the person typed into a session after asking it closed; it stays open");
+            return;
+        }
+        let left = asked
+            .whole_turn
+            .then(|| left_by_cleanup(&v, self.desk.runs_now(session)))
+            .flatten();
+        if let Some(why) = left {
+            tracing::info!(%session, boss = %asked.boss, %why, "a session a cleanup waited on ended its turn needing the person; it stays open");
+            self.wake_on(
+                &asked.boss,
+                session,
+                format!(
+                    "{} didn't close with the cleanup the person asked for: {why} Tell the person in plain words.",
+                    v.label()
+                ),
+                format!("close-asked:{session}"),
+                "a close the person asked for",
+            );
             return;
         }
         let by = By::manager(&asked.boss, &self.boss_name_of(&asked.boss), &asked.why);
@@ -356,7 +381,8 @@ impl CrewHub {
     /// the one `input` names, or those its cleanup there closed (`answer`'s
     /// `closing`). One still open is told to the boss, to tell the person,
     /// as one here is ([`Self::close_when_tool_ended`]): no boss on the
-    /// machine hears it there.
+    /// machine hears it there. One a cleanup left to close once its turn
+    /// ends isn't, while that turn goes on.
     pub(super) fn follow_machine_close(
         self: &Arc<Self>,
         machine: &str,
@@ -367,6 +393,7 @@ impl CrewHub {
         if !input["person_asked"].as_bool().unwrap_or(false) {
             return;
         }
+        let cleanup = input["session_id"].as_str().is_none();
         let ids: Vec<String> = match input["session_id"].as_str() {
             Some(id) => vec![id.to_string()],
             None => answer["closing"]
@@ -395,6 +422,7 @@ impl CrewHub {
                 Ok(listed) => listed
                     .into_iter()
                     .filter(|s| ids.contains(&s.id.to_string()) && s.state != "closed")
+                    .filter(|s| !(cleanup && matches!(s.state.as_str(), "starting" | "working")))
                     .map(|s| {
                         let name = s.display_name.unwrap_or(s.name);
                         (
