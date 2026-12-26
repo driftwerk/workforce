@@ -47,6 +47,10 @@ struct ShownChannel {
     handle: Option<String>,
     anchor: String,
     title: String,
+    /// The short name a helper's thread is shown by: its ask's, else the
+    /// start of the ask's title (DW-1231 §2.2).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
     ticket: Option<String>,
     /// Its ticket's title, where this hub's Desk has the ticket.
     ticket_title: Option<String>,
@@ -268,7 +272,10 @@ async fn shown_channel(
             (None, true) => channels::WATCH_TITLE.into(),
             (None, false) => String::new(),
         },
-        ticket: item.and_then(|i| i.ticket.clone()),
+        name: child
+            .helps()
+            .and_then(|id| items.iter().find(|i| i.id == id))
+            .map(work::name_of),
         ticket_title: ticket_title(r, item.and_then(|i| i.ticket.as_deref())).await,
         pr: item.and_then(|i| i.pr.clone()),
         opened_at: c.created_at,
@@ -357,40 +364,92 @@ pub(super) async fn changed(
     }
 }
 
+/// Stops the asker's helper or Watch `id`.
 pub(super) async fn stop(
     State(r): S,
     h: HeaderMap,
     Path((agent, id)): Path<(String, Uuid)>,
     Query(q): Query<Asked>,
 ) -> Response {
-    let (found, channel) = match heard(&r, &h, &q, &agent, id).await {
-        Ok(found) => found,
-        Err(refused) => return refused,
-    };
-    if let Err(e) = found.bosses.store.pause(id, PauseWhy::Stop, None).await {
-        return failed(e);
+    match heard(&r, &h, &q, &agent, id).await {
+        Ok(found) => stopped(&r, &q, &agent, found).await,
+        Err(refused) => refused,
     }
-    if let Some(boss) = boss_of(&r, &found.person, &agent, q.scope.as_deref()) {
-        let nats = r.state.nats.as_ref();
-        crate::gateway::steer(nats, boss.service(), &id.to_string(), TurnControl::Cancel).await;
-    }
-    Json(json!({ "conversation": channel.id, "stopped": true })).into_response()
 }
 
-/// Lifts child `id`'s Stop, or its pause for failing turns, and wakes it:
-/// what was lifted, if anything. A pause the person's stop of everything or
-/// their plan holds it in stays.
+/// Stops the asker's helper `id` (DW-1231 §2.3): the thread's Stop.
+pub(super) async fn stop_helper(
+    State(r): S,
+    h: HeaderMap,
+    Path((agent, id)): Path<(String, Uuid)>,
+    Query(q): Query<Asked>,
+) -> Response {
+    match helper(&r, &h, &q, &agent, id).await {
+        Ok(found) => stopped(&r, &q, &agent, found).await,
+        Err(refused) => refused,
+    }
+}
+
+/// Pauses `child`, found for the asker, with their Stop, and cancels its
+/// turn wherever it runs.
+async fn stopped(
+    r: &Routes,
+    q: &Asked,
+    agent: &str,
+    (found, child): (Reached, Conversation),
+) -> Response {
+    if let Err(e) = found
+        .bosses
+        .store
+        .pause(child.id, PauseWhy::Stop, None)
+        .await
+    {
+        return failed(e);
+    }
+    if let Some(boss) = boss_of(r, &found.person, agent, q.scope.as_deref()) {
+        let nats = r.state.nats.as_ref();
+        crate::gateway::steer(
+            nats,
+            boss.service(),
+            &child.id.to_string(),
+            TurnControl::Cancel,
+        )
+        .await;
+    }
+    Json(json!({ "conversation": child.id, "stopped": true })).into_response()
+}
+
+/// Resumes the asker's helper or Watch `id` ([`resumed`]).
 pub(super) async fn resume(
     State(r): S,
     h: HeaderMap,
     Path((agent, id)): Path<(String, Uuid)>,
     Query(q): Query<Asked>,
 ) -> Response {
-    let (found, channel) = match heard(&r, &h, &q, &agent, id).await {
-        Ok(found) => found,
-        Err(refused) => return refused,
-    };
-    let limits = super::limits_of(&r);
+    match heard(&r, &h, &q, &agent, id).await {
+        Ok(found) => resumed(&r, found).await,
+        Err(refused) => refused,
+    }
+}
+
+/// Resumes the asker's helper `id` ([`resumed`]): the thread's Resume.
+pub(super) async fn resume_helper(
+    State(r): S,
+    h: HeaderMap,
+    Path((agent, id)): Path<(String, Uuid)>,
+    Query(q): Query<Asked>,
+) -> Response {
+    match helper(&r, &h, &q, &agent, id).await {
+        Ok(found) => resumed(&r, found).await,
+        Err(refused) => refused,
+    }
+}
+
+/// Lifts `channel`'s Stop, or its pause for failing turns, found for the
+/// asker, and wakes it: what was lifted, if anything. A pause the person's
+/// stop of everything or their plan holds it in stays.
+async fn resumed(r: &Routes, (found, channel): (Reached, Conversation)) -> Response {
+    let limits = super::limits_of(r);
     match crate::boss::resume::resume(&found.bosses, limits.as_deref(), &channel).await {
         Ok(resumed) => {
             let (lifted, said) = match resumed {
@@ -435,5 +494,20 @@ async fn heard(
     match child.child.as_ref().is_some_and(Child::hears_the_person) {
         true => Ok((found, child)),
         false => Err(gone()),
+    }
+}
+
+/// The asker's main conversations as asked, and their helper `id`.
+async fn helper(
+    r: &Routes,
+    h: &HeaderMap,
+    q: &Asked,
+    agent: &str,
+    id: Uuid,
+) -> Result<(Reached, Conversation), Response> {
+    let (found, child) = mine(r, h, q, agent, id).await?;
+    match crate::boss::helpers::is_helper(&child) {
+        true => Ok((found, child)),
+        false => Err(refusal(StatusCode::NOT_FOUND, "no_helper")),
     }
 }

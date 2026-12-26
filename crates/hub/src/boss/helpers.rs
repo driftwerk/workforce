@@ -183,10 +183,11 @@ fn row_of(there: Option<Conversation>, main: Uuid) -> Row {
 /// `main`'s DM on its row `parent` (DW-1231 §3.1): its helper at work, or
 /// the Watch; else a helper started there, or started again, for the row's
 /// open ask or, with none, the ask of their words, given them as it starts.
-/// `None` when main hears them: a channel no sweep retired yet, no room for
-/// another helper beside main, or none could be started. However many
-/// replicas take words in that thread at once, it has one helper, and words
-/// it heard already are given to it again, not started on.
+/// `None` when main hears them: it heard them already, a channel no sweep
+/// retired yet holds the thread, there is no room for another helper beside
+/// main, or none could be started. However many replicas take words in
+/// that thread at once, it has one helper, and words heard already are
+/// given where they were heard again, never started on.
 pub(crate) async fn on_row(
     bosses: &Bosses,
     sessions: &dyn SessionStore,
@@ -196,6 +197,9 @@ pub(crate) async fn on_row(
     tz: Tz,
 ) -> Result<Option<Conversation>> {
     let store = bosses.store.as_ref();
+    if store.noticed(main.id, &heard.dedupe).await?.is_some() {
+        return Ok(None);
+    }
     let mut made = None;
     for _ in 0..ROW_TRIES {
         let there = store.conversation(thread).await?;
@@ -209,11 +213,11 @@ pub(crate) async fn on_row(
                 }
                 return Ok(Some(c));
             }
-            Row::Main => return Ok(None),
+            Row::Main => break,
             Row::Start => {}
         }
         if !channels::room(store, main).await? {
-            return Ok(None);
+            break;
         }
         let ask = match row_ask(store, main.id, thread, parent).await? {
             Some(ask) => ask,
@@ -231,7 +235,28 @@ pub(crate) async fn on_row(
             }
         }
     }
+    unmade(store, made).await?;
     Ok(None)
+}
+
+/// Drops the ask `made` of the person's reply that no helper took, now main
+/// hears it and makes one of its own: one a helper took meanwhile is left
+/// to it.
+async fn unmade(store: &dyn BossStore, made: Option<Uuid>) -> Result<()> {
+    let Some(id) = made else {
+        return Ok(());
+    };
+    let now = store.now().await?;
+    if let Some(ask) = store.item(id).await?.filter(|a| a.held_by.is_none()) {
+        store
+            .save_item(&WorkItem {
+                state: ItemState::Dropped,
+                done_at: Some(now),
+                ..ask
+            })
+            .await?;
+    }
+    Ok(())
 }
 
 /// The open ask of the person's on `main`'s list whose helper hangs on the

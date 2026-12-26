@@ -460,6 +460,7 @@ fn line_within(item: &WorkItem, max: usize) -> String {
             item.kind.as_str(),
             handle(item.id)
         )),
+        item.name.as_ref().map(|n| format!("named {n}")),
         Some(format!("held by {}", holder_words(&item.holder))),
         item.ticket.as_ref().map(|t| format!("ticket {t}")),
         item.pr.as_ref().map(|p| format!("PR {p}")),
