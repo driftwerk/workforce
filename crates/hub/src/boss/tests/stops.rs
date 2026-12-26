@@ -133,7 +133,11 @@ async fn a_turn_stopped_for_one_message_goes_on_to_what_the_person_said_since() 
         .await;
         let paused = async || store.conversation(c.id).await.unwrap().unwrap().pause;
         assert_eq!(paused().await, None);
-        assert_eq!(kept.inbox(c.id).await[0].state, "done");
+        eventually("that turn over", async || {
+            let rows = kept.inbox(c.id).await;
+            rows.iter().all(|n| n.state == "done").then_some(())
+        })
+        .await;
 
         stops("Write the notes.", None).await;
         eventually("paused", async || paused().await).await;

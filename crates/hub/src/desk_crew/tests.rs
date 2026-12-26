@@ -57,7 +57,7 @@ async fn agent_calling(
 }
 
 /// [`agent_calling`], with `configure` applied to its config last.
-async fn agent_configured(
+pub(crate) async fn agent_configured(
     dir: &Path,
     id: &str,
     reply: &str,

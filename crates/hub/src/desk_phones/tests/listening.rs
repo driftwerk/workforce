@@ -3,18 +3,22 @@
 
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+use tokio_util::task::AbortOnDropHandle;
 use workforce_agent::runner::ProgressEvent;
 use workforce_common::channels::desk::{
     DeliveryKind, DeskMark, DeskPlace, DeskTurn, DeskTurnContext, TurnEnd,
 };
 use workforce_desk::phone_message_store::MessageState;
+use workforce_postgres::test_support::with_test_database;
 
 use super::*;
 use crate::boss::inbox::given_as;
 use crate::boss::person::SPOKEN;
 use crate::boss::work::asks::TAKEN_BACK;
+use crate::desk_crew::tests::agent_configured;
 use crate::hub_core::live_turns::{relay, LiveTurn};
 use crate::serve::TurnInbox;
+use crate::session_push::{self, SessionPush};
 
 const LISTEN: &str = "/api/desk/dm/scout/listen";
 const BOSS: &str = "[oversight]\nenabled = true\n";
@@ -1309,12 +1313,18 @@ async fn a_bosss_answer_reaches_a_phone_on_another_copy_at_once() {
         return;
     };
     let nats = async_nats::connect(url).await.unwrap();
-    with_test_pool(build_pool, |pool| async move {
+    with_test_database(|config| async move {
+        let pool = build_pool(&config).unwrap();
         let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
         let person = Identity::new("Sam", IdentityRole::SystemAdmin);
         let bosses = Arc::new(MemoryBossStore::default());
         let copy = async |at: &tempfile::TempDir| {
-            let scout = agent(dirs[0].path(), "scout", "ok").await;
+            // Each reads what the other says there.
+            let shared = |c: &mut WorkforceConfig| {
+                c.sessions.backend = "postgres".into();
+                c.postgres = Some(config.clone());
+            };
+            let scout = agent_configured(at.path(), "scout", "ok", &[], shared).await;
             scout.0.set_nats(nats.clone());
             let desk = desk(pool.clone(), at.path()).await;
             let (on, stop) = (Some(nats.clone()), CancellationToken::new());
@@ -1334,11 +1344,12 @@ async fn a_bosss_answer_reaches_a_phone_on_another_copy_at_once() {
             )
             .await
         };
-        let runs = copy(&dirs[0]).await;
+        let (runs, hears) = (copy(&dirs[0]).await, copy(&dirs[1]).await);
         let (conversation, store) = runs.conversation().await;
-        // A copy reads which conversations there are as it starts.
-        let hears = copy(&dirs[1]).await;
         assert_eq!(hears.sid(), conversation.to_string());
+        let shows = |hub: &Hub| hub.phones.state.broadcast_tx.clone();
+        session_push::install(SessionPush::new(Some(nats.clone()), shows(&runs)));
+        let _relay = AbortOnDropHandle::new(session_push::spawn_relay(nats.clone(), shows(&hears)));
         let phone = runs.paired(false).await;
         let mut ws = hears.listening(phone).await;
         let app = runs.app(phone).await;
