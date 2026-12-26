@@ -1,4 +1,4 @@
-//! The tools of a boss that runs as one conversation (DW-868 §5.1): eighteen,
+//! The tools of a boss that runs as one conversation (DW-868 §5.1): nineteen,
 //! registered for the boss alone and bound to its scope. Each is written
 //! once over the crew; what it may do is weighed at each call by the level
 //! table ([`allowed`]), and every answer is said in its result, so nothing
@@ -28,8 +28,8 @@ use crate::desk_crew::CrewHub;
 /// answer is told back there.
 pub(crate) const CONVERSATION: &str = "conversation";
 
-/// The eighteen tools' names.
-pub const NAMES: [&str; 18] = [
+/// The nineteen tools' names.
+pub const NAMES: [&str; 19] = [
     "crew.sessions",
     "crew.read",
     "crew.start",
@@ -42,6 +42,7 @@ pub const NAMES: [&str; 18] = [
     "crew.watch",
     super::work::NAME,
     super::channels::NAME,
+    super::helpers::NAME,
     "crew.ask_person",
     "crew.tell_person",
     "crew.react",
@@ -68,6 +69,9 @@ pub fn for_boss(
                     store.clone(),
                     agent,
                 )),
+                super::helpers::NAME => {
+                    Arc::new(super::helpers::HelperTool::new(crew, store.clone(), agent))
+                }
                 _ => Arc::new(BossTool {
                     name,
                     crew: Arc::downgrade(crew),
@@ -121,14 +125,30 @@ impl BossTool {
                 thread,
                 kind,
                 done,
+                asks,
             } => {
                 let c = self.conversation().await?;
-                crew.tell_person(&b, &c, &text, thread.as_deref(), kind, done)
-                    .await
+                let told = crate::desk_crew::conversing::Telling {
+                    text: &text,
+                    place: thread.as_deref(),
+                    kind,
+                    done,
+                    asks: &asks,
+                };
+                crew.tell_person(&b, &c, told).await
             }
             Call::Roundup(written) => {
                 let c = self.conversation().await?;
                 let bosses = crew.bosses().ok_or("Not posted: Desk is not running.")?;
+                let c = match c.child.as_ref().filter(|k| k.watch) {
+                    Some(watch) => self
+                        .store
+                        .conversation(watch.parent)
+                        .await
+                        .map_err(unread)?
+                        .ok_or("Not posted: your main conversation is gone.")?,
+                    None => c,
+                };
                 let hands = super::hands::HubHands::new(&crew, bosses.clone());
                 super::roundup::by_boss(self.store.as_ref(), &hands, &c, &written)
                     .await

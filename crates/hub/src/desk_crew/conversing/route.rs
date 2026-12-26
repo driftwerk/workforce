@@ -38,6 +38,9 @@ pub(crate) enum Call {
         /// What kind of report it is, when it isn't their answer.
         kind: Option<EventKind>,
         done: bool,
+        /// The asks it answers, by their handles: none named, those of the
+        /// turn.
+        asks: Vec<String>,
     },
     /// The boss's roundup, as it wrote it.
     Roundup(Written),
@@ -297,6 +300,7 @@ pub(crate) fn route(tool: &str, input: &Value) -> Result<Call, String> {
                 thread: text(input, "thread").map(str::to_string),
                 kind: kind.map(report_kind).transpose()?,
                 done: input["done"].as_bool().unwrap_or(false),
+                asks: named_asks(&input["ask"])?,
             },
         },
         "crew.react" => Call::React {
@@ -309,6 +313,24 @@ pub(crate) fn route(tool: &str, input: &Value) -> Result<Call, String> {
         "crew.preferences" => preference_call(input)?,
         _ => return Err(format!("{tool} isn't one of your tools.")),
     })
+}
+
+/// The handles `ask` names: one, or a list of them.
+fn named_asks(ask: &Value) -> Result<Vec<String>, String> {
+    const SAY: &str =
+        "Say ask as the handle of the person's message it answers, or a list of them.";
+    let handle = |v: &Value| {
+        v.as_str()
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| SAY.to_string())
+    };
+    match ask {
+        Value::Null => Ok(Vec::new()),
+        Value::Array(all) => all.iter().map(handle).collect(),
+        one => handle(one).map(|h| vec![h]),
+    }
 }
 
 /// The kinds of report a boss's word may be.
@@ -639,7 +661,11 @@ fn own_fields(tool: &str) -> Vec<(&'static str, Value)> {
             ),
             (
                 "done",
-                json!({ "type": "boolean", "description": "true when this finishes what they asked you in this turn, where it is told: their asks given in it there close as answered. Leave it out while the work goes on" }),
+                json!({ "type": "boolean", "description": "true when this finishes what they asked you in this turn, where it is told: their asks given in it there close as answered, those named in ask alone when it names any. Leave it out while the work goes on" }),
+            ),
+            (
+                "ask",
+                json!({ "description": "The handle of the person's message this answers, or a list of them: needed with done when several of theirs are open in this turn. A helper's tell answers its own request unless it names others; with done it names them when it holds several", "oneOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }] }),
             ),
         ],
         "crew.react" => vec![

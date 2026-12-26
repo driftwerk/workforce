@@ -2495,6 +2495,8 @@ pub(super) async fn children(store: &dyn BossStore) {
             done_at: None,
             archived_at: None,
             watch: false,
+            helper: false,
+            starts: 0,
         })
     );
     assert_eq!(
@@ -2926,6 +2928,14 @@ pub(super) async fn charges(store: &dyn BossStore) {
         Some(channel.id),
         "work under it is acted on where it is"
     );
+    let same_session = store
+        .add_item(&WorkItem {
+            parent: Some(task.id),
+            holder: Holder::Session(session),
+            ..item(main.id, "Quote the fields", 2)
+        })
+        .await
+        .unwrap();
     assert_eq!(
         store
             .save_item(&WorkItem {
@@ -3001,9 +3011,20 @@ pub(super) async fn charges(store: &dyn BossStore) {
         .unwrap()
         .is_some());
 
-    assert!(store.hand(goal.id, main.id).await.unwrap());
+    assert!(
+        store.hand(goal.id, main.id).await.unwrap(),
+        "work two of whose items are on one session"
+    );
     assert_eq!(held_by(store, goal.id).await, None);
     assert_eq!(held_by(store, task.id).await, None);
+    assert_eq!(held_by(store, same_session.id).await, None);
+    store
+        .save_item(&WorkItem {
+            state: ItemState::Done,
+            ..store.item(same_session.id).await.unwrap().unwrap()
+        })
+        .await
+        .unwrap();
     assert_eq!(
         store
             .charged_to(&session.to_string())
@@ -3296,6 +3317,367 @@ async fn watch_children(store: &dyn BossStore) {
         .contains(&watch));
 }
 
+async fn helper_children(store: &dyn BossStore) {
+    let main = conversation(store, &unique("kingsley"), "main").await;
+    let (ask, other) = (Uuid::new_v4(), Uuid::new_v4());
+    let id = Uuid::new_v4();
+    let helper = store.ensure_helper(id, &main, ask, "row-1").await.unwrap();
+    assert_eq!(helper.id, id);
+    let child = helper.child.clone().unwrap();
+    assert!(child.helper && !child.is_thread() && !child.is_channel());
+    assert_eq!((child.parent, child.helps()), (main.id, Some(ask)));
+    assert_eq!(helper.key, main.key.helper(ask));
+    assert!(
+        !helper.key.scope.contains("/w:") && !helper.key.scope.contains("/t:"),
+        "a build before helpers finds it of no family it runs: {}",
+        helper.key.scope
+    );
+    assert_eq!(helper.key.family(), main.key.scope);
+    assert_eq!(
+        store
+            .ensure_helper(Uuid::new_v4(), &main, ask, "row-1")
+            .await
+            .unwrap(),
+        helper,
+        "one helper an ask"
+    );
+    assert_eq!(
+        store.conversation(id).await.unwrap().unwrap(),
+        helper,
+        "read back a helper"
+    );
+
+    let thread = store
+        .ensure_child(Uuid::new_v4(), &main, None, "row-2")
+        .await
+        .unwrap();
+    let adopted = store
+        .ensure_helper(thread.id, &main, other, "row-2")
+        .await
+        .unwrap();
+    assert_eq!(adopted.id, thread.id, "the thread on its row is adopted");
+    assert_eq!(adopted.key, main.key.helper(other), "marked as a helper");
+    assert_eq!(
+        store.conversation(thread.id).await.unwrap().unwrap(),
+        adopted
+    );
+    assert_eq!(adopted.child.unwrap().helps(), Some(other));
+
+    let work = Uuid::new_v4();
+    store
+        .ensure_child(Uuid::new_v4(), &main, Some(work), "row-3")
+        .await
+        .unwrap();
+    assert!(
+        store
+            .ensure_helper(Uuid::new_v4(), &main, work, "row-4")
+            .await
+            .is_err(),
+        "a channel's work has no helper"
+    );
+    assert!(
+        store
+            .ensure_helper(Uuid::new_v4(), &helper, Uuid::new_v4(), "row-5")
+            .await
+            .is_err(),
+        "a helper starts none"
+    );
+    let open = store.children(main.id, false).await.unwrap().len();
+    for n in open..crate::boss::channels::MAX_OPEN {
+        store
+            .ensure_helper(Uuid::new_v4(), &main, Uuid::new_v4(), &format!("full-{n}"))
+            .await
+            .unwrap();
+    }
+    assert!(
+        store
+            .ensure_helper(Uuid::new_v4(), &main, Uuid::new_v4(), "row-over")
+            .await
+            .is_err(),
+        "helpers count toward the cap while open"
+    );
+    store
+        .set_channel_state(helper.id, ChannelState::Archived)
+        .await
+        .unwrap();
+    assert!(
+        store
+            .ensure_helper(Uuid::new_v4(), &main, Uuid::new_v4(), "row-after")
+            .await
+            .is_ok(),
+        "a closed one counts no more"
+    );
+}
+
+/// What a helper's end tells main of what it left undone, in a test: all
+/// but its briefs.
+fn told_main(main: Uuid) -> impl Fn(&Notice) -> Option<NewNotice> + Send + Sync {
+    move |n: &Notice| {
+        (!n.notice.dedupe.starts_with("brief:")).then(|| NewNotice {
+            conversation: main,
+            dedupe: format!("wrote:{}", n.notice.dedupe),
+            ..n.notice.clone()
+        })
+    }
+}
+
+async fn helper_starts_and_ends(store: &dyn BossStore) {
+    let main = conversation(store, &unique("kingsley"), "main").await;
+    let ask = store
+        .add_item(&item(main.id, "Audit the migrations", 0))
+        .await
+        .unwrap();
+    let step_of = |title: &str, at| WorkItem {
+        parent: Some(ask.id),
+        ..item(main.id, title, at)
+    };
+    let step = store
+        .add_item(&step_of("List the tables", 0))
+        .await
+        .unwrap();
+    let moved = store.add_item(&step_of("Count the rows", 1)).await.unwrap();
+    let helper = store
+        .ensure_helper(Uuid::new_v4(), &main, ask.id, "row-1")
+        .await
+        .unwrap();
+    let elsewhere = store
+        .ensure_child(Uuid::new_v4(), &main, Some(Uuid::new_v4()), "row-0")
+        .await
+        .unwrap();
+    let (id, ask_id) = (helper.id, ask.id);
+    let starts = |c: &Conversation| c.child.as_ref().unwrap().starts;
+    let state = |c: &Conversation| c.child.as_ref().unwrap().state;
+    let brief = |n: &str| notice(id, NoticeKind::Handed, &format!("brief:{n}"));
+    let told = told_main(main.id);
+    assert_eq!(starts(&helper), 0);
+    store.pause(id, PauseWhy::Stop, None).await.unwrap();
+    let started = store
+        .start_helper(id, 0, ask_id, &brief("1"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((starts(&started), state(&started)), (1, ChannelState::Open));
+    assert!(started.pause.is_none(), "its stop lifted with its start");
+    assert_eq!(held_by(store, ask_id).await, Some(id), "handed its request");
+    assert_eq!(held_by(store, step.id).await, Some(id), "and its steps");
+    for (seen, why) in [
+        (0, "started once from what was read"),
+        (1, "never started again while at work on its request"),
+    ] {
+        assert!(
+            store
+                .start_helper(id, seen, ask_id, &brief("again"))
+                .await
+                .unwrap()
+                .is_none(),
+            "{why}"
+        );
+    }
+    assert!(store.noticed(id, "brief:again").await.unwrap().is_none());
+    store
+        .record(&notice(id, NoticeKind::Person, "dm:m1"))
+        .await
+        .unwrap()
+        .unwrap();
+    store
+        .record(&notice(id, NoticeKind::Handed, "main:t1"))
+        .await
+        .unwrap()
+        .unwrap();
+    let watched = watch(id, Utc::now() + minutes(10));
+    store.open_watch(&watched, 2).await.unwrap();
+    store
+        .end_watch(
+            watched.id,
+            "merged",
+            true,
+            &notice(id, NoticeKind::WatchEnd, "watch_end:w"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(store.hand(moved.id, elsewhere.id).await.unwrap());
+
+    let (ended, said) = store
+        .end_helper(id, 1, "ended", &told)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(state(&ended), ChannelState::Archived);
+    assert!(said, "main told the person's words it left");
+    for (left, carried) in [("dm:m1", true), ("main:t1", true), ("brief:1", false)] {
+        assert_eq!(
+            store
+                .noticed(main.id, &format!("wrote:{left}"))
+                .await
+                .unwrap()
+                .is_some(),
+            carried,
+            "{left} told main as its end words it"
+        );
+    }
+    assert_eq!(
+        held_by(store, ask_id).await,
+        None,
+        "its request main's again"
+    );
+    assert_eq!(held_by(store, step.id).await, None, "and its steps");
+    assert_eq!(
+        held_by(store, moved.id).await,
+        Some(elsewhere.id),
+        "a step handed elsewhere stays there"
+    );
+    assert_eq!(
+        store
+            .noticed(main.id, "wrote:watch_end:w")
+            .await
+            .unwrap()
+            .and_then(|n| n.ended_well),
+        Some(true),
+        "a watch's end told main as well as it ended"
+    );
+    assert!(store.pending(id, 10).await.unwrap().is_empty());
+    let (_, again) = store
+        .end_helper(id, 1, "ended", &told)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!again, "ended again, main told nothing twice");
+
+    let left_be = |why: &'static str| async move {
+        let now = store.conversation(id).await.unwrap().unwrap();
+        assert_eq!(state(&now), ChannelState::Open, "{why}");
+        assert_eq!(held_by(store, ask_id).await, Some(id), "{why}");
+        assert_eq!(store.pending(id, 10).await.unwrap().len(), 1, "{why}");
+        now
+    };
+    store
+        .start_helper(id, 1, ask_id, &brief("2"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        store
+            .end_helper(id, 1, "ended", &told)
+            .await
+            .unwrap()
+            .is_none(),
+        "an end read while it had ended"
+    );
+    let open = left_be("started again after an end read while it had ended").await;
+    store.hand_back(id, "answered").await.unwrap();
+    store
+        .start_helper(id, starts(&open), ask_id, &brief("3"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        store
+            .end_helper(id, starts(&open), "ended", &told)
+            .await
+            .unwrap()
+            .is_none(),
+        "an end read while it was open"
+    );
+    let now = left_be("started again after an end read while it was open").await;
+    assert!(
+        store
+            .start_helper(id, starts(&now), Uuid::new_v4(), &brief("4"))
+            .await
+            .is_err(),
+        "no request to hand it"
+    );
+    assert_eq!(
+        starts(&store.conversation(id).await.unwrap().unwrap()),
+        starts(&now),
+        "left as it was"
+    );
+
+    let channel = store
+        .ensure_child(Uuid::new_v4(), &main, Some(Uuid::new_v4()), "row-2")
+        .await
+        .unwrap();
+    assert!(store
+        .start_helper(channel.id, 0, ask_id, &brief("5"))
+        .await
+        .unwrap()
+        .is_none());
+    assert!(store
+        .end_helper(channel.id, 0, "ended", &told)
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        state(&store.conversation(channel.id).await.unwrap().unwrap()),
+        ChannelState::Open,
+        "a channel is no helper"
+    );
+
+    let other = store
+        .add_item(&item(main.id, "Check the indexes", 1))
+        .await
+        .unwrap();
+    let closed = store
+        .ensure_helper(Uuid::new_v4(), &main, other.id, "row-3")
+        .await
+        .unwrap();
+    store
+        .set_channel_state(closed.id, ChannelState::Done)
+        .await
+        .unwrap();
+    store
+        .archive_due(store.now().await.unwrap() + chrono::Duration::days(1))
+        .await
+        .unwrap();
+    assert_eq!(
+        state(&store.conversation(closed.id).await.unwrap().unwrap()),
+        ChannelState::Done,
+        "a helper an older build closed is left for main to end"
+    );
+}
+
+async fn helper_starts_and_ends_racing(store: &dyn BossStore) {
+    let main = conversation(store, &unique("kingsley"), "main").await;
+    let ask = store
+        .add_item(&item(main.id, "Audit the migrations", 0))
+        .await
+        .unwrap();
+    let helper = store
+        .ensure_helper(Uuid::new_v4(), &main, ask.id, "row-1")
+        .await
+        .unwrap();
+    let id = helper.id;
+    let brief = notice(id, NoticeKind::Handed, "brief:1");
+    let (one, two) = tokio::join!(
+        store.start_helper(id, 0, ask.id, &brief),
+        store.start_helper(id, 0, ask.id, &brief)
+    );
+    let started = [one.unwrap(), two.unwrap()];
+    assert_eq!(started.iter().flatten().count(), 1, "started once");
+    let now = store.conversation(id).await.unwrap().unwrap();
+    assert_eq!(now.child.as_ref().unwrap().starts, 1);
+
+    let told = told_main(main.id);
+    for n in 0..8 {
+        let words = notice(id, NoticeKind::Person, &format!("dm:m{n}"));
+        let (recorded, ended) = tokio::join!(
+            store.record(&words),
+            store.end_helper(id, 1, "ended", &told)
+        );
+        recorded.unwrap().unwrap();
+        assert!(ended.unwrap().is_some());
+        store.end_helper(id, 1, "ended", &told).await.unwrap();
+        assert!(
+            store
+                .noticed(main.id, &format!("wrote:dm:m{n}"))
+                .await
+                .unwrap()
+                .is_some(),
+            "the person's words {n}, written as it ended, are main's"
+        );
+    }
+}
+
 mod memory {
     use super::*;
 
@@ -3337,7 +3719,10 @@ mod memory {
         archiving,
         charges,
         digests,
-        watch_children
+        watch_children,
+        helper_children,
+        helper_starts_and_ends,
+        helper_starts_and_ends_racing
     );
 
     #[tokio::test]
@@ -3453,7 +3838,10 @@ mod postgres {
         archiving,
         charges,
         digests,
-        watch_children
+        watch_children,
+        helper_children,
+        helper_starts_and_ends,
+        helper_starts_and_ends_racing
     );
 
     #[tokio::test(flavor = "multi_thread")]
@@ -3486,6 +3874,13 @@ mod postgres {
                 b.ensure_watch(Uuid::new_v4(), &main, "watch-row"),
             );
             assert_eq!(x.unwrap(), y.unwrap(), "one Watch");
+
+            let ask = Uuid::new_v4();
+            let (x, y) = tokio::join!(
+                a.ensure_helper(Uuid::new_v4(), &main, ask, "row-1"),
+                b.ensure_helper(Uuid::new_v4(), &main, ask, "row-1"),
+            );
+            assert_eq!(x.unwrap(), y.unwrap(), "one helper an ask");
         })
         .await;
     }
@@ -3515,6 +3910,184 @@ mod postgres {
             let (one, two) = (one.unwrap(), two.unwrap());
             assert_eq!(one, two, "one conversation acts on a session");
             assert!([x.id, y.id].contains(&one.conversation));
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_helper_ending_as_its_request_is_taken_never_deadlocks_nor_takes_it_back() {
+        on_postgres(|a, b, _, _| async move {
+            let main = conversation(&*a, &unique("kingsley"), "main").await;
+            let ask = a
+                .add_item(&WorkItem {
+                    id: sorted(0xff),
+                    ..item(main.id, "Audit the migrations", 0)
+                })
+                .await
+                .unwrap();
+            let mut steps = Vec::new();
+            for n in 0..6 {
+                let step = WorkItem {
+                    id: sorted(0),
+                    parent: Some(ask.id),
+                    ..item(main.id, &format!("Step {n}"), n)
+                };
+                steps.push(a.add_item(&step).await.unwrap().id);
+            }
+            let helper = a
+                .ensure_helper(Uuid::new_v4(), &main, ask.id, "row-1")
+                .await
+                .unwrap();
+            let channel = a
+                .ensure_child(Uuid::new_v4(), &main, Some(Uuid::new_v4()), "row-2")
+                .await
+                .unwrap();
+            let told = told_main(main.id);
+            for n in 0..40 {
+                let brief = notice(helper.id, NoticeKind::Handed, &format!("brief:{n}"));
+                a.start_helper(helper.id, n, ask.id, &brief)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let elsewhere = (n % 2 == 1).then_some(channel.id);
+                let (ended, taken) =
+                    tokio::join!(a.end_helper(helper.id, n + 1, "ended", &told), async {
+                        match elsewhere {
+                            Some(to) => b.hand(ask.id, to).await,
+                            None => b.hand_from(ask.id, Some(helper.id), main.id).await,
+                        }
+                    });
+                assert!(ended.unwrap().is_some(), "ended, round {n}");
+                assert!(
+                    taken.unwrap() || elsewhere.is_none(),
+                    "the channel took it, round {n}"
+                );
+                for id in std::iter::once(ask.id).chain(steps.iter().copied()) {
+                    assert_eq!(held_by(&*a, id).await, elsewhere, "round {n}");
+                }
+                a.hand(ask.id, main.id).await.unwrap();
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn hands_of_nested_work_at_once_never_deadlock() {
+        on_postgres(|a, b, _, _| async move {
+            let main = conversation(&*a, &unique("kingsley"), "main").await;
+            let goal = a
+                .add_item(&WorkItem {
+                    id: sorted(0xff),
+                    ..item(main.id, "Billing export", 0)
+                })
+                .await
+                .unwrap();
+            let task = a
+                .add_item(&WorkItem {
+                    id: sorted(0x80),
+                    parent: Some(goal.id),
+                    ..item(main.id, "Semicolons for DE", 0)
+                })
+                .await
+                .unwrap();
+            let mut steps = Vec::new();
+            for n in 0..6 {
+                let step = WorkItem {
+                    id: sorted(0),
+                    parent: Some(task.id),
+                    holder: Holder::Session(Uuid::new_v4()),
+                    ..item(main.id, &format!("Step {n}"), n)
+                };
+                steps.push(a.add_item(&step).await.unwrap().id);
+            }
+            let mut channels = Vec::new();
+            for row in ["row-1", "row-2"] {
+                let channel = a
+                    .ensure_child(Uuid::new_v4(), &main, Some(Uuid::new_v4()), row)
+                    .await
+                    .unwrap();
+                channels.push(channel.id);
+            }
+            for n in 0..40 {
+                let (to_goal, to_task) = (channels[n % 2], channels[1 - n % 2]);
+                let (whole, part) =
+                    tokio::join!(a.hand(goal.id, to_goal), b.hand(task.id, to_task));
+                assert!(whole.unwrap() && part.unwrap(), "both handed, round {n}");
+                let holder = held_by(&*a, task.id).await;
+                for id in &steps {
+                    assert_eq!(held_by(&*a, *id).await, holder, "round {n}");
+                }
+                a.hand(goal.id, main.id).await.unwrap();
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_live_turn_on_a_helpers_inbox_as_it_ends_never_deadlocks() {
+        on_postgres(|a, b, _, _| async move {
+            let main = conversation(&*a, &unique("kingsley"), "main").await;
+            let ask = a
+                .add_item(&item(main.id, "Audit the migrations", 0))
+                .await
+                .unwrap();
+            let helper = a
+                .ensure_helper(Uuid::new_v4(), &main, ask.id, "row-1")
+                .await
+                .unwrap();
+            let id = helper.id;
+            let told = told_main(main.id);
+            for n in 0..ROUNDS {
+                let brief = notice(id, NoticeKind::Handed, &format!("brief:{n}"));
+                let starts = i64::try_from(n).unwrap();
+                a.start_helper(id, starts, ask.id, &brief)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let mut left = Vec::new();
+                for m in 0..8 {
+                    let kind = [NoticeKind::Person, NoticeKind::TurnEnd][m % 2];
+                    let words = notice(id, kind, &format!("left:{n}:{m}"));
+                    let seq = a.record(&words).await.unwrap().unwrap();
+                    left.push((seq, words.dedupe));
+                }
+                let seqs: Vec<i64> = left.iter().map(|(seq, _)| *seq).collect();
+                for seq in seqs.iter().rev() {
+                    a.give(id, &[*seq], "scrambled").await.unwrap();
+                    a.release(id, Some("scrambled")).await.unwrap();
+                }
+
+                let turn = format!("turn-{n}");
+                let (ended, ran) =
+                    tokio::join!(a.end_helper(id, starts + 1, "ended", &told), async {
+                        b.give(id, &seqs, &turn).await?;
+                        match n % 4 {
+                            0 => b.settle(id, &turn).await,
+                            1 => b.release(id, Some(turn.as_str())).await,
+                            2 => b.withdraw(id, &turn).await,
+                            _ => {
+                                b.settle(id, &turn).await?;
+                                b.regive(id, &turn, &format!("{turn}:again")).await
+                            }
+                        }
+                    });
+                assert!(ended.unwrap().is_some(), "ended, round {n}");
+                ran.unwrap();
+                a.end_helper(id, starts + 1, "ended", &told).await.unwrap();
+                for (_, dedupe) in &left {
+                    let notice = a.noticed(id, dedupe).await.unwrap().unwrap();
+                    assert_eq!(notice.state, NoticeState::Done, "{dedupe}");
+                    let to_main = a
+                        .noticed(main.id, &format!("wrote:{dedupe}"))
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        to_main.is_some(),
+                        notice.note.as_deref() == Some("ended"),
+                        "{dedupe} is main's once the end left it done"
+                    );
+                }
+            }
         })
         .await;
     }
@@ -3640,6 +4213,13 @@ mod postgres {
     }
 
     const ROUNDS: usize = 20;
+
+    /// A new id that sorts by `first`.
+    fn sorted(first: u8) -> Uuid {
+        let mut id = *Uuid::new_v4().as_bytes();
+        id[0] = first;
+        Uuid::from_bytes(id)
+    }
 
     /// Runs `once` on both replicas at the same time, `ROUNDS` times; what
     /// each round's two calls returned.

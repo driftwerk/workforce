@@ -29,6 +29,8 @@ fn conversation(child: bool) -> Conversation {
             done_at: None,
             archived_at: None,
             watch: false,
+            helper: false,
+            starts: 0,
         }),
     }
 }

@@ -765,6 +765,9 @@ pub struct Cadence {
     pub channels: bool,
     /// How many of its channels and threads take a turn at once.
     pub max_parallel: u32,
+    /// How many of its helpers, each at work on one of the person's
+    /// requests, take a turn at once, beside its channels (DW-1231).
+    pub max_helpers: u32,
 }
 
 /// When the morning roundup of what needs the person comes, unless said.
@@ -786,6 +789,11 @@ fn clock(x: &str) -> Option<(u32, u32)> {
 pub const CHANNELS_PARALLEL: u32 = 3;
 /// The most that may.
 pub const MAX_CHANNELS_PARALLEL: i64 = 8;
+
+/// How many of a boss's helpers take a turn at once, unless said.
+pub const HELPERS_PARALLEL: u32 = 4;
+/// The most that may.
+pub const MAX_HELPERS_PARALLEL: i64 = 8;
 
 /// The presets, by name, as the card offers them.
 pub const PRESETS: [&str; 4] = ["as_it_happens", "balanced", "roundups_only", "very_quiet"];
@@ -854,7 +862,7 @@ impl Cadence {
     ];
 
     /// Every cadence key of `[oversight.updates]`.
-    pub const KEYS: [&'static str; 17] = [
+    pub const KEYS: [&'static str; 18] = [
         "needs_you",
         "problems",
         "finished",
@@ -872,6 +880,7 @@ impl Cadence {
         "move",
         "channels",
         "max_parallel",
+        "max_helpers",
     ];
 
     /// The preset `name` ([`PRESETS`]): As it happens (all but routine at
@@ -911,6 +920,16 @@ impl Cadence {
             moves: Moves::Propose,
             channels: true,
             max_parallel: CHANNELS_PARALLEL,
+            max_helpers: HELPERS_PARALLEL,
+        }
+    }
+
+    /// How many of a boss's children take a turn at once: of its helpers
+    /// when `helpers`, else of its channels and threads.
+    pub fn slots(&self, helpers: bool) -> u32 {
+        match helpers {
+            true => self.max_helpers,
+            false => self.max_parallel,
         }
     }
 
@@ -966,6 +985,10 @@ impl Cadence {
                 (
                     "max_parallel".into(),
                     Value::from(i64::from(self.max_parallel)),
+                ),
+                (
+                    "max_helpers".into(),
+                    Value::from(i64::from(self.max_helpers)),
                 ),
             ])
             .collect()
@@ -1362,6 +1385,13 @@ fn cadence_of(t: Option<&Table>) -> Result<Cadence, String> {
         1..=MAX_CHANNELS_PARALLEL,
         "How many channels work at once must be a whole number from 1 to 8.",
     )?;
+    let max_helpers = whole(
+        t,
+        "max_helpers",
+        d.max_helpers,
+        1..=MAX_HELPERS_PARALLEL,
+        "How many helpers work at once must be a whole number from 1 to 8.",
+    )?;
     let c = Cadence {
         needs_you: needs_you?,
         problems: problems?,
@@ -1385,6 +1415,7 @@ fn cadence_of(t: Option<&Table>) -> Result<Cadence, String> {
         moves,
         channels,
         max_parallel,
+        max_helpers,
     };
     // A row kept for the roundup, with no roundups, would never be told.
     if c.roundup == RoundupEvery::Never {
@@ -2374,6 +2405,7 @@ mod tests {
         let set = read("channels = \"off\", max_parallel = 8").unwrap();
         assert!(!set.channels);
         assert_eq!(set.max_parallel, 8);
+        assert_eq!(set.max_helpers, HELPERS_PARALLEL);
         assert_eq!(set.preset_name(), Some("balanced"), "not a preset's");
         let quiet = set
             .laid(
@@ -2392,6 +2424,8 @@ mod tests {
             ("max_parallel = 0", "from 1 to 8"),
             ("max_parallel = 9", "from 1 to 8"),
             ("max_parallel = \"3\"", "from 1 to 8"),
+            ("max_helpers = 0", "How many helpers work at once"),
+            ("max_helpers = 9", "How many helpers work at once"),
         ] {
             let e = read(toml).unwrap_err();
             assert!(e.contains(said), "{toml}: {e}");

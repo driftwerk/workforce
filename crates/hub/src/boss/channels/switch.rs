@@ -2,9 +2,10 @@
 //! with work of its own pauses, and once its turn is over gives its work
 //! and the sessions on it back to main, which is told. On again, each takes
 //! back what main still holds of it, is told what main said meanwhile, and
-//! goes on. Threads of the DM are untouched. Every step is read from the
-//! settings and the store on each pass and taken by one caller, so any
-//! replica, any number of times, leaves the family the same.
+//! goes on. Threads of the DM and helpers are untouched, but for a helper
+//! a build before helpers paused or closed as a channel. Every step is
+//! read from the settings and the store on each pass and taken by one
+//! caller, so any replica, any number of times, leaves the family the same.
 
 use eyre::Result;
 use workforce_common::session::SessionStore;
@@ -34,10 +35,11 @@ pub(crate) async fn switched(
     let children = bosses.store.children(main.id, false).await?;
     for child in &children {
         match (child.child.as_ref(), on) {
-            (Some(c), true) if c.item.is_some() => back(bosses, sessions, child).await?,
-            (Some(c), false) if c.item.is_some() => off(bosses, child).await?,
+            (Some(c), true) if c.is_channel() => back(bosses, sessions, child).await?,
+            (Some(c), false) if c.is_channel() => off(bosses, child).await?,
             (Some(c), true) if c.watch => watch_back(bosses, child).await?,
             (Some(c), false) if c.watch => watch_off(bosses, child).await?,
+            (Some(c), _) if c.helper => helper_back(bosses, child).await?,
             _ => {}
         }
     }
@@ -80,6 +82,41 @@ async fn watch_back(bosses: &Bosses, watch: &Conversation) -> Result<()> {
             .is_some()
     {
         bosses.bus.kick(watch.id).await;
+    }
+    Ok(())
+}
+
+/// Takes up `helper` where a build before helpers left it as a channel:
+/// paused while channels were off, it goes on while it holds one of the
+/// person's requests open; closed, or holding none, it is ended once no
+/// turn of its runs, and what it held is main's again.
+async fn helper_back(bosses: &Bosses, helper: &Conversation) -> Result<()> {
+    let paused = helper
+        .pause
+        .as_ref()
+        .is_some_and(|p| p.why == PauseWhy::Channels);
+    let closed = helper
+        .child
+        .as_ref()
+        .is_some_and(|c| c.state == ChannelState::Done);
+    if !paused && !closed {
+        return Ok(());
+    }
+    let store = bosses.store.as_ref();
+    let holds = !closed && crate::boss::helpers::holds_open(store, helper).await?;
+    if !holds {
+        if store.tally(helper.id).await?.given > 0 {
+            return Ok(());
+        }
+        crate::boss::helpers::ended(bosses, helper).await?;
+    }
+    if store
+        .resume(helper.id, &[PauseWhy::Channels])
+        .await?
+        .is_some()
+        && holds
+    {
+        bosses.bus.kick(helper.id).await;
     }
     Ok(())
 }

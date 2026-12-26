@@ -461,7 +461,9 @@ pub(crate) async fn take(
 /// opened, then its `person` notice recorded, and `c` woken; the
 /// first time either is new, their Stop is lifted when they may let work go
 /// on (`lets`). Given again, nothing is kept twice, and a Stop put on since
-/// stays. Whether they were new, or were being given before (`waited`).
+/// stays. Main is told them instead when `c` is a channel paused with
+/// channels off or a helper that ended. Whether they were new, or were
+/// being given before (`waited`).
 async fn take_after(
     bosses: &Bosses,
     sessions: &dyn SessionStore,
@@ -483,6 +485,7 @@ async fn take_after(
     if c.pause
         .as_ref()
         .is_some_and(|p| p.why == PauseWhy::Channels)
+        || super::helpers::is_ended(c)
     {
         let event = super::channels::Event::Wrote;
         super::channels::tell_main(bosses, c, event, &heard.dedupe, text).await?;

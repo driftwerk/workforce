@@ -523,10 +523,15 @@ impl AgentTurnRig {
         };
         let started = Instant::now();
         let deadline = started + turn.timeout;
+        let pools = service.subscriptions().pools();
+        let pool = match conversation.is_some_and(|c| crate::boss::front::is_front(&c.session.id)) {
+            true => pools.fronts(),
+            false => pools.turns(),
+        };
         let slot = match tokio::time::timeout_at(
             deadline,
             TurnSlot::acquire(
-                service.subscriptions().pools().turns(),
+                pool,
                 &turn.cancel,
                 waiting(turn.cli, turn.progress.as_ref(), "waiting for a free slot"),
             ),
