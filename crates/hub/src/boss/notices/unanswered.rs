@@ -129,6 +129,17 @@ fn superseded(asks: &[Notice]) -> HashSet<i64> {
         .collect()
 }
 
+/// How long something the boss `agent` waits on that this hub's Desk can't
+/// show is taken as waiting still.
+pub(crate) fn patience(crew: &CrewHub, agent: &str) -> chrono::Duration {
+    let bound = crew
+        .overseer_named(agent)
+        .map_or_else(chrono::Duration::zero, |(_, o)| {
+            crew.waiting_bound(agent, &o)
+        });
+    bound + crew.minutes(NOT_YET_MINUTES)
+}
+
 /// Whether a question a session asked the boss `agent` in `conversation`
 /// is still unanswered, as far as can be told: one whose session isn't on
 /// this hub's Desk is, until its patience is up.
@@ -141,12 +152,7 @@ pub(crate) async fn unanswered_in(
     let asks = store.open_asks(conversation, usize::MAX).await?;
     let superseded = superseded(&asks);
     let now = store.now().await?;
-    let bound = crew
-        .overseer_named(agent)
-        .map_or_else(chrono::Duration::zero, |(_, o)| {
-            crew.waiting_bound(agent, &o)
-        });
-    let patience = bound + crew.minutes(NOT_YET_MINUTES);
+    let patience = patience(crew, agent);
     for n in asks.iter().filter(|n| !superseded.contains(&n.seq)) {
         let standing = waiting(crew, agent, n).await?;
         let waited = now - n.recorded_at;

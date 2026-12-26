@@ -721,8 +721,6 @@ async fn a_question_on_its_way_to_a_channel_stops_it_being_archived() {
             .await
             .unwrap();
         let named = json!(billing.id.to_string());
-        // Done already: archiving an open one closes it first, which waits
-        // for the question by itself.
         channel(json!({ "action": "close", "channel": named }))
             .await
             .unwrap();
@@ -830,20 +828,6 @@ impl Kept {
 /// A question a session asked that this Desk can't show.
 fn unseen_ask() -> String {
     format!("asked:{}:1", Uuid::new_v4())
-}
-
-/// Two boss stores alike: the memory one, to fail it, over a Desk pool.
-async fn with_memory<F, Fut>(test: F)
-where
-    F: FnOnce(PostgresPool, Arc<crate::boss::store::MemoryBossStore>, Arc<dyn BossStore>) -> Fut,
-    Fut: Future<Output = ()>,
-{
-    with_stores(|pool, _| {
-        let memory = Arc::new(crate::boss::store::MemoryBossStore::default());
-        let store = Arc::clone(&memory) as Arc<dyn BossStore>;
-        test(pool, memory, store)
-    })
-    .await;
 }
 
 /// A question that waited behind a channel's archiving brings it back.
@@ -970,29 +954,132 @@ async fn the_sweep_archives_no_channel_over_a_question_desk_has_open() {
     .await;
 }
 
-/// Asked to archive one archived already that something waits in, it is put
-/// back and that is said.
+/// Asked to archive one the person archived already, its boss leaves it as
+/// it is, whatever is in it: it is never brought back to done.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_channel_archived_already_over_a_question_is_put_back() {
+async fn a_channel_archived_already_stays_archived_when_its_boss_archives_it() {
     with_stores(|pool, store| async move {
         let k = Kept::new(pool, &store).await;
         let ask = k.told(NoticeKind::Asked, &unseen_ask());
-        let seq = store.record(&ask).await.unwrap().unwrap();
-        let archived = ChannelState::Archived;
+        store.record(&ask).await.unwrap().unwrap();
         store
-            .set_channel_state(k.billing.id, archived)
+            .set_channel_state(k.billing.id, ChannelState::Archived)
             .await
             .unwrap();
-        assert!(k
-            .archive()
-            .await
-            .unwrap_err()
-            .contains("a question in or about"));
-        assert_eq!(k.state(store.as_ref()).await, ChannelState::Done);
-        store.mark_waited(k.billing.id, seq).await.unwrap();
-        let said = k.archive().await.unwrap();
-        assert!(said.contains("the person can reopen it in Desk"), "{said}");
         assert!(k.archive().await.unwrap().ends_with("is archived already."));
+        assert_eq!(k.state(store.as_ref()).await, ChannelState::Archived);
+    })
+    .await;
+}
+
+/// The person opening a channel, work handed to it, as its boss archives it
+/// is never undone: it stays open, with that work.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_channel_the_person_opens_as_its_boss_archives_it_stays_open() {
+    with_stores(|pool, store| async move {
+        let k = Kept::new(pool.clone(), &store).await;
+        let docs = store.add_item(&work_of(&k.main, "Docs")).await.unwrap();
+        assert_eq!(store.close(k.billing.id).await.unwrap(), None);
+        let mut client = pool.get().await.unwrap();
+        let tx = client.transaction().await.unwrap();
+        tx.execute(
+            "UPDATE boss.conversations SET channel_state = 'open', done_at = NULL WHERE id = $1",
+            &[&k.billing.id],
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "UPDATE boss.work_items SET held_by = $2 WHERE id = $1",
+            &[&docs.id, &k.billing.id],
+        )
+        .await
+        .unwrap();
+        let refused = crossing(tx, k.archive()).await.unwrap_err();
+        assert!(refused.contains("still holds “Docs”"), "{refused}");
+        assert_eq!(k.state(store.as_ref()).await, ChannelState::Open);
+        let docs = store.item(docs.id).await.unwrap().unwrap();
+        assert_eq!(docs.held_by, Some(k.billing.id));
+    })
+    .await;
+}
+
+/// An open channel its boss may not archive after all, a question on its
+/// way to it, keeps its work, closed work too, and its sessions.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_archive_refused_part_way_leaves_the_channel_all_it_had() {
+    with_stores(|pool, store| async move {
+        let k = Kept::new(pool.clone(), &store).await;
+        let s = new_session(&k.d, k._dir.path(), "billing").await;
+        let docs = WorkItem {
+            holder: Holder::Session(s.id),
+            ..work_of(&k.main, "Docs")
+        };
+        let docs = store.add_item(&docs).await.unwrap();
+        assert!(store.hand(docs.id, k.billing.id).await.unwrap());
+        let done = WorkItem {
+            state: crate::boss::store::ItemState::Done,
+            ..store.item(docs.id).await.unwrap().unwrap()
+        };
+        store.save_item(&done).await.unwrap().unwrap();
+
+        let mut client = pool.get().await.unwrap();
+        let tx = client.transaction().await.unwrap();
+        let ask = k.told(NoticeKind::Asked, &unseen_ask());
+        record_in(&*tx, &ask).await.unwrap().unwrap();
+        let refused = crossing(tx, k.archive()).await.unwrap_err();
+        assert!(refused.contains("still unanswered"), "{refused}");
+        assert_eq!(k.state(store.as_ref()).await, ChannelState::Open);
+        let docs = store.item(docs.id).await.unwrap().unwrap();
+        assert_eq!(docs.held_by, Some(k.billing.id), "its closed work");
+        let charge = store.charged_to(&s.id.to_string()).await.unwrap().unwrap();
+        assert_eq!(charge.conversation, k.billing.id, "its session");
+    })
+    .await;
+}
+
+/// A session that isn't on this hub's Desk may wait on a permission
+/// request: neither the boss nor the sweep archives its channel until it
+/// was charged, and the channel done, a while ago.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_channel_is_not_archived_over_a_session_this_desk_cannot_see_for_a_while() {
+    with_stores(|pool, store| async move {
+        let k = Kept::new(pool.clone(), &store).await;
+        assert_eq!(store.close(k.billing.id).await.unwrap(), None);
+        let elsewhere = Uuid::new_v4().to_string();
+        store
+            .charge(&elsewhere, k.billing.id, k.main.id)
+            .await
+            .unwrap();
+        let bosses = crate::boss::Bosses::local(Arc::clone(&store));
+        let hands = crate::boss::hands::HubHands::new(&k.crew, bosses);
+        let waits = || async {
+            let c = store.conversation(k.billing.id).await.unwrap().unwrap();
+            crate::boss::runner::Hands::awaits(&hands, &c)
+                .await
+                .unwrap()
+        };
+        let long_ago = |sql: &'static str| {
+            let pool = pool.clone();
+            async move {
+                let client = pool.get().await.unwrap();
+                client.execute(sql, &[&k.billing.id]).await.unwrap()
+            }
+        };
+        assert!(waits().await, "charged just now");
+        let refused = k.archive().await.unwrap_err();
+        assert!(refused.contains("isn't on this Desk"), "{refused}");
+        assert_eq!(k.state(store.as_ref()).await, ChannelState::Done);
+
+        long_ago(
+            "UPDATE boss.charges SET since = now() - interval '2 days' WHERE conversation = $1",
+        )
+        .await;
+        assert!(waits().await, "done just now");
+        long_ago("UPDATE boss.conversations SET done_at = now() - interval '2 days' WHERE id = $1")
+            .await;
+        assert!(!waits().await, "its patience is up");
+        k.archive().await.unwrap();
+        assert_eq!(k.state(store.as_ref()).await, ChannelState::Archived);
     })
     .await;
 }
@@ -1026,46 +1113,6 @@ async fn a_channel_is_not_archived_over_a_request_or_words_not_taken_up() {
         let refused = k.archive().await.unwrap_err();
         assert!(refused.contains("permission request"), "{refused}");
         assert_eq!(k.state(store.as_ref()).await, ChannelState::Open);
-    })
-    .await;
-}
-
-/// The look after a channel is archived failing puts it back: whether
-/// something waits in it isn't known.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_channel_whose_second_look_fails_is_put_back() {
-    with_memory(|pool, memory, store| async move {
-        let k = Kept::new(pool, &store).await;
-        memory.fail_archived_asks(true);
-        k.archive().await.unwrap_err();
-        assert_eq!(k.state(store.as_ref()).await, ChannelState::Open);
-        memory.fail_archived_asks(false);
-        k.archive().await.unwrap();
-        assert_eq!(k.state(store.as_ref()).await, ChannelState::Archived);
-    })
-    .await;
-}
-
-/// A channel that couldn't be put back is said to be archived still, and
-/// asking again puts it back.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_channel_that_could_not_be_put_back_is_at_the_next_ask() {
-    with_memory(|pool, memory, store| async move {
-        let k = Kept::new(pool, &store).await;
-        let ask = k.told(NoticeKind::Asked, &unseen_ask());
-        store.record(&ask).await.unwrap().unwrap();
-        let archived = ChannelState::Archived;
-        store
-            .set_channel_state(k.billing.id, archived)
-            .await
-            .unwrap();
-        memory.fail_unarchive();
-        let refused = k.archive().await.unwrap_err();
-        assert!(refused.contains("It is archived all the same"), "{refused}");
-        assert_eq!(k.state(store.as_ref()).await, ChannelState::Archived);
-        let refused = k.archive().await.unwrap_err();
-        assert!(refused.contains("still unanswered"), "{refused}");
-        assert_eq!(k.state(store.as_ref()).await, ChannelState::Done);
     })
     .await;
 }

@@ -257,6 +257,17 @@ impl Child {
     }
 }
 
+/// What was seen of a child found free to be archived at once
+/// ([`BossStore::archive_now`]).
+#[derive(Debug, Clone)]
+pub struct Looked {
+    pub state: ChannelState,
+    /// The questions there, by seq, all settled by then.
+    pub asks: Vec<i64>,
+    /// What it was charged with: sessions, and its asks of the person.
+    pub charges: Vec<String>,
+}
+
 /// The person's own close of a child ([`BossStore::close_for_person`]).
 #[derive(Debug, Clone)]
 pub struct PersonCloses {
@@ -941,12 +952,19 @@ pub trait BossStore: Send + Sync {
     /// Starts the done child `id`'s archive clock again, from now: its
     /// family's channels are back on.
     async fn done_again(&self, id: Uuid) -> Result<()>;
-    /// Puts the child `id` back to `to`, from now, while it is archived:
+    /// Archives the child `id` in one step, closed as
+    /// [`close`](Self::close) does, what is being given it waited for first,
+    /// while it is as `looked` found it: not opened or closed since, acting
+    /// on no open work, charged with nothing more, and nothing in it that
+    /// waits but the questions seen settled. Whether it is archived: when
+    /// not, it, its work and its charges are as they were.
+    async fn archive_now(&self, id: Uuid, looked: &Looked) -> Result<bool>;
+    /// Puts the child `id` back to done, from now, while it is archived:
     /// something came to it that must not wait there unseen. Whether it did.
     /// A question, a request or the person's words
     /// [recorded](Self::record) for it, and open work it acts on, added
     /// again or saved, put it back to done themselves.
-    async fn unarchive(&self, id: Uuid, to: ChannelState) -> Result<bool>;
+    async fn unarchive(&self, id: Uuid) -> Result<bool>;
     /// Closes the child `id` in one step: done, all the work it acts on,
     /// closed or not, and the sessions holding it that it is charged with
     /// its root's again. One still acting on its own open work stays as it

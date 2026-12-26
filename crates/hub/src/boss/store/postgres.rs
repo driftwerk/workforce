@@ -14,10 +14,10 @@ use workforce_postgres::{
 
 use super::{
     owned_by, BossStore, ChannelState, Charge, Child, Conversation, Digest, DigestState, Held,
-    HeldKind, Holder, ItemKind, ItemState, Keeping, LineWaits, NewDigest, NewNotice, NewSlackLine,
-    Notice, NoticeKind, NoticeState, Opened, Outcome, Pause, PauseWhy, Pausing, PersonCloses,
-    RoundupSlot, RoundupState, SetBy, SlackDone, SlackLine, SlackThread, Tally, Transcript,
-    TurnDigest, UpdateSettings, Watch, WatchKind, WorkItem, DIGEST_ATTEMPTS,
+    HeldKind, Holder, ItemKind, ItemState, Keeping, LineWaits, Looked, NewDigest, NewNotice,
+    NewSlackLine, Notice, NoticeKind, NoticeState, Opened, Outcome, Pause, PauseWhy, Pausing,
+    PersonCloses, RoundupSlot, RoundupState, SetBy, SlackDone, SlackLine, SlackThread, Tally,
+    Transcript, TurnDigest, UpdateSettings, Watch, WatchKind, WorkItem, DIGEST_ATTEMPTS,
 };
 use crate::boss::channels::MAX_OPEN;
 use crate::boss::work::asks::ask_of;
@@ -46,18 +46,20 @@ const SEARCH_PATH: &str = "SET search_path TO boss, public";
 const PRUNE_BATCH: i64 = 5_000;
 
 const OPEN_ITEM: &str = "state NOT IN ('done', 'dropped')";
-/// The children `c` whose time to be archived is up by `$1`, with nothing
-/// in them that waits ([`BossStore::archivable`]).
+/// The children `c` whose time to be archived is up by `$1`, unless
+/// something [`KEEPS`] them ([`BossStore::archivable`]).
 const ARCHIVABLE: &str = "c.parent IS NOT NULL AND c.channel_state = 'done' \
      AND 'channels' NOT IN (COALESCE(c.paused_why, ''), COALESCE(c.beneath_why, '')) \
      AND (c.done_at < $1 OR EXISTS (SELECT 1 FROM work_items w \
-         WHERE w.id = c.item AND w.ticket IS NOT NULL AND w.state IN ('done', 'dropped'))) \
-     AND NOT EXISTS (SELECT 1 FROM work_items w \
+         WHERE w.id = c.item AND w.ticket IS NOT NULL AND w.state IN ('done', 'dropped')))";
+/// What keeps the child `c` from being archived: open work it acts on, or
+/// something in it that waits.
+const KEEPS: &str = "(EXISTS (SELECT 1 FROM work_items w \
          WHERE w.held_by = c.id AND w.state NOT IN ('done', 'dropped')) \
-     AND NOT EXISTS (SELECT 1 FROM inbox i WHERE i.conversation = c.id \
+     OR EXISTS (SELECT 1 FROM inbox i WHERE i.conversation = c.id \
          AND ((i.kind = 'asked' AND i.waited_at IS NULL) OR (i.state = 'pending' \
              AND i.kind IN ('request', 'person', 'person_elsewhere')))) \
-     AND NOT EXISTS (SELECT 1 FROM slack_line l WHERE l.conversation = c.id)";
+     OR EXISTS (SELECT 1 FROM slack_line l WHERE l.conversation = c.id))";
 
 /// What a conversation's `role` says of its family's Watch.
 const WATCH_ROLE: &str = "watch";
@@ -233,25 +235,20 @@ pub async fn record_in(
         .await?
         .map(|row| row.get(0));
     if seq.is_some() && notice.kind.calls_back() {
-        put_back(client, notice.conversation, ChannelState::Done).await?;
+        put_back(client, notice.conversation).await?;
     }
     Ok(seq)
 }
 
-/// Puts the child `id` back to `to` when it is archived, in a statement
+/// Puts the child `id` back to done when it is archived, in a statement
 /// after the one that gave it something: that one waited for an archive
 /// under way, which this one then sees. Whether it did.
-async fn put_back(
-    client: &(impl GenericClient + Sync),
-    id: Uuid,
-    to: ChannelState,
-) -> Result<bool> {
+async fn put_back(client: &(impl GenericClient + Sync), id: Uuid) -> Result<bool> {
     let back = client
         .execute(
-            "UPDATE boss.conversations SET channel_state = $2, \
-                 done_at = CASE WHEN $2 = 'open' THEN NULL ELSE now() END, \
+            "UPDATE boss.conversations SET channel_state = 'done', done_at = now(), \
                  archived_at = NULL WHERE id = $1 AND channel_state = 'archived'",
-            &[&id, &to.as_str()],
+            &[&id],
         )
         .await?;
     Ok(back > 0)
@@ -500,7 +497,7 @@ async fn added(tx: &Transaction<'_>, item: &WorkItem) -> Result<WorkItem> {
     };
     let added = owned_by(item_of(&row)?, item.conversation, |i| i.conversation)?;
     if let Some(acting) = added.held_by.filter(|_| added.state.is_open()) {
-        put_back(tx, acting, ChannelState::Done).await?;
+        put_back(tx, acting).await?;
     }
     Ok(added)
 }
@@ -1061,7 +1058,10 @@ impl BossStore for PostgresBossStore {
 
     async fn archivable(&self, done_before: DateTime<Utc>) -> Result<Vec<Conversation>> {
         self.many(
-            &format!("SELECT * FROM conversations c WHERE {ARCHIVABLE} ORDER BY c.done_at, c.id"),
+            &format!(
+                "SELECT * FROM conversations c WHERE {ARCHIVABLE} AND NOT {KEEPS} \
+                 ORDER BY c.done_at, c.id"
+            ),
             &[&done_before],
             conversation_of,
         )
@@ -1082,7 +1082,7 @@ impl BossStore for PostgresBossStore {
             .execute(
                 &format!(
                     "UPDATE conversations c SET channel_state = 'archived', archived_at = now() \
-                     WHERE {ARCHIVABLE} AND c.id = $2"
+                     WHERE {ARCHIVABLE} AND NOT {KEEPS} AND c.id = $2"
                 ),
                 &[&done_before, &id],
             )
@@ -1101,8 +1101,54 @@ impl BossStore for PostgresBossStore {
         Ok(())
     }
 
-    async fn unarchive(&self, id: Uuid, to: ChannelState) -> Result<bool> {
-        put_back(&**self.pool.get().await?, id, to).await
+    async fn archive_now(&self, id: Uuid, looked: &Looked) -> Result<bool> {
+        let mut client = self.pool.get().await?;
+        let tx = client.transaction().await?;
+        let c = child_locked(&tx, id).await?;
+        match c.child.as_ref().map(|c| c.state) {
+            Some(ChannelState::Archived) => return Ok(true),
+            state if state != Some(looked.state) => return Ok(false),
+            _ => {}
+        }
+        // Before the close gives any of it back.
+        let more: bool = tx
+            .query_one(
+                &format!(
+                    "SELECT EXISTS (SELECT 1 FROM work_items WHERE held_by = $1 AND {OPEN_ITEM}) \
+                         OR EXISTS (SELECT 1 FROM charges \
+                             WHERE conversation = $1 AND NOT session = ANY($2))"
+                ),
+                &[&id, &looked.charges],
+            )
+            .await?
+            .try_get(0)?;
+        if more {
+            return Ok(false);
+        }
+        closed(&tx, &c, ChannelState::Archived).await?;
+        tx.execute(
+            "UPDATE inbox SET waited_at = now() \
+             WHERE conversation = $1 AND kind = 'asked' AND waited_at IS NULL AND seq = ANY($2)",
+            &[&id, &looked.asks],
+        )
+        .await?;
+        let kept: bool = tx
+            .query_one(
+                &format!("SELECT {KEEPS} FROM conversations c WHERE c.id = $1"),
+                &[&id],
+            )
+            .await?
+            .try_get(0)?;
+        if kept {
+            // None of it is done.
+            return Ok(false);
+        }
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    async fn unarchive(&self, id: Uuid) -> Result<bool> {
+        put_back(&**self.pool.get().await?, id).await
     }
 
     async fn close(&self, id: Uuid) -> Result<Option<WorkItem>> {
@@ -2112,7 +2158,7 @@ impl BossStore for PostgresBossStore {
             .transpose()?;
         let open = saved.as_ref().filter(|i| i.state.is_open());
         if let Some(acting) = open.and_then(|i| i.held_by) {
-            put_back(&*tx, acting, ChannelState::Done).await?;
+            put_back(&*tx, acting).await?;
         }
         tx.commit().await?;
         Ok(saved)

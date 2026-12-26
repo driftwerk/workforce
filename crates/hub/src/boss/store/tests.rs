@@ -2782,9 +2782,9 @@ pub(super) async fn unarchiving(store: &dyn BossStore) {
         (ChannelState::Done, false),
     ] {
         store.set_channel_state(billing.id, was).await.unwrap();
-        let undone = store.unarchive(billing.id, ChannelState::Open).await;
+        let undone = store.unarchive(billing.id).await;
         assert_eq!(undone.unwrap(), back, "{was:?}");
-        let now = if back { ChannelState::Open } else { was };
+        let now = if back { ChannelState::Done } else { was };
         assert_eq!(state().await, now, "undone only while it is archived");
     }
     let billing = archive().await;
@@ -2818,6 +2818,78 @@ pub(super) async fn unarchiving(store: &dyn BossStore) {
     archive().await;
     assert!(!store.hand(task.id, billing.id).await.unwrap());
     assert_eq!(state().await, ChannelState::Archived, "none is handed it");
+}
+
+/// A child is archived at once only as it was looked at: when not, nothing
+/// of it is changed.
+pub(super) async fn archiving_now(store: &dyn BossStore) {
+    let main = conversation(store, &unique("kingsley"), "main").await;
+    let billing = store
+        .ensure_child(Uuid::new_v4(), &main, None, "row-1")
+        .await
+        .unwrap();
+    let session = Uuid::new_v4();
+    let docs = WorkItem {
+        holder: Holder::Session(session),
+        ..item(main.id, "Docs", 0)
+    };
+    let docs = store.add_item(&docs).await.unwrap();
+    assert!(store.hand(docs.id, billing.id).await.unwrap());
+    let seq = store
+        .record(&notice(billing.id, NoticeKind::Asked, "asked:1"))
+        .await
+        .unwrap()
+        .unwrap();
+    let looked = Looked {
+        state: ChannelState::Open,
+        asks: vec![seq],
+        charges: vec![session.to_string()],
+    };
+    let state = || async {
+        let c = store.conversation(billing.id).await.unwrap().unwrap();
+        c.child.unwrap().state
+    };
+    let charge = || async {
+        let charge = store.charged_to(&session.to_string()).await.unwrap();
+        charge.unwrap().conversation
+    };
+    let refused = |looked: Looked, why: &'static str| async move {
+        assert!(
+            !store.archive_now(billing.id, &looked).await.unwrap(),
+            "{why}"
+        );
+        assert_eq!(state().await, ChannelState::Open, "{why}");
+        assert_eq!(held_by(store, docs.id).await, Some(billing.id), "{why}");
+        assert_eq!(charge().await, billing.id, "{why}");
+        assert_eq!(
+            store.open_asks(billing.id, 10).await.unwrap().len(),
+            1,
+            "{why}"
+        );
+    };
+    refused(looked.clone(), "it acts on open work").await;
+    let done = WorkItem {
+        state: ItemState::Done,
+        ..store.item(docs.id).await.unwrap().unwrap()
+    };
+    store.save_item(&done).await.unwrap().unwrap();
+    let but = |change: fn(&mut Looked)| {
+        let mut looked = looked.clone();
+        change(&mut looked);
+        looked
+    };
+    refused(but(|l| l.asks.clear()), "a question came since").await;
+    refused(but(|l| l.charges.clear()), "a session came since").await;
+    refused(but(|l| l.state = ChannelState::Done), "opened since").await;
+
+    assert!(store.archive_now(billing.id, &looked).await.unwrap());
+    assert_eq!(state().await, ChannelState::Archived);
+    assert_eq!(held_by(store, docs.id).await, None);
+    assert_eq!(charge().await, main.id);
+    assert_eq!(store.open_asks(billing.id, 10).await.unwrap(), Vec::new());
+    let again = store.archive_now(billing.id, &looked).await.unwrap();
+    assert!(again, "archived already");
+    assert!(store.archive_now(main.id, &looked).await.is_err());
 }
 
 async fn held_by(store: &dyn BossStore, item: Uuid) -> Option<Uuid> {
@@ -3776,6 +3848,7 @@ mod memory {
         keeping,
         closing,
         unarchiving,
+        archiving_now,
         closing_for_the_person,
         adding,
         charges,
@@ -3897,6 +3970,7 @@ mod postgres {
         keeping,
         closing,
         unarchiving,
+        archiving_now,
         closing_for_the_person,
         adding,
         charges,

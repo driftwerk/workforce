@@ -21,7 +21,7 @@ use super::{
     about, listed, named, open, room, said, tell_main, Event, FULL, KEEP, MOVE, OFF, UNSHOWN,
 };
 use crate::boss::store::{
-    BossStore, ChannelState, Child, Conversation, NewNotice, NoticeKind, WorkItem,
+    BossStore, ChannelState, Child, Conversation, Looked, NewNotice, NoticeKind, WorkItem,
 };
 use crate::boss::{work, BossKey, Bosses};
 use crate::conversation_seed::SeedScope;
@@ -295,13 +295,9 @@ async fn closed(r: &Reached<'_>, input: &Value) -> Result<String, String> {
     let name = named(store, &channel).await.map_err(unread)?;
     let archive = input["archive"].as_bool().unwrap_or(false);
     match channel.child.as_ref().map(|c| c.state) {
+        // Whoever archived it: what came to it since put it back by itself.
         Some(ChannelState::Archived) if archive => {
-            // What came to it as it was archived, its archiver not back to
-            // look again, or not able to put it back.
-            return match keeping(r, &channel, &name).await? {
-                None => Ok(format!("{name} is archived already.")),
-                Some(why) => Err(put_back(r, &channel, ChannelState::Done, why).await),
-            };
+            return Ok(format!("{name} is archived already."));
         }
         Some(ChannelState::Done | ChannelState::Archived) if !archive => {
             return Ok(format!("{name} is closed already."));
@@ -328,52 +324,42 @@ async fn closed(r: &Reached<'_>, input: &Value) -> Result<String, String> {
 }
 
 /// `channel`, named `name`, archived, unless something keeps it
-/// ([`keeping`]).
+/// ([`keeping`]): then it, its work and its sessions stay as they were.
 async fn archived(r: &Reached<'_>, channel: &Conversation, name: &str) -> Result<String, String> {
+    let store = r.bosses.store.as_ref();
+    // Read before that look, so each of them is one it looked at.
+    let seen = async {
+        let asks = store.open_asks(channel.id, usize::MAX).await?;
+        let charges = store.charges_of(channel.id).await?;
+        eyre::Ok(Looked {
+            state: channel
+                .child
+                .as_ref()
+                .map_or(ChannelState::Done, |c| c.state),
+            asks: asks.into_iter().map(|n| n.seq).collect(),
+            charges: charges.into_iter().map(|c| c.session).collect(),
+        })
+    };
+    let looked = seen.await.map_err(unread)?;
     if let Some(why) = keeping(r, channel, name).await? {
         return Err(why);
     }
-    let store = r.bosses.store.as_ref();
-    let was = channel
-        .child
-        .as_ref()
-        .map_or(ChannelState::Done, |c| c.state);
-    if was == ChannelState::Open {
-        // Closed first, so it is given no more work and keeps none.
-        if let Some(open) = store.close(channel.id).await.map_err(unkept)? {
-            return Err(holds(name, &open));
-        }
-    }
-    store
-        .set_channel_state(channel.id, ChannelState::Archived)
+    // What came since that look stops it. What comes later finds it
+    // archived and puts it back ([`BossStore::unarchive`]).
+    if store
+        .archive_now(channel.id, &looked)
         .await
-        .map_err(unkept)?;
-    // What came to it since that look was saved before it was archived,
-    // which waits for what is being saved, so this look sees it. What comes
-    // later finds it archived and puts it back ([`BossStore::unarchive`]).
-    match keeping(r, channel, name).await {
-        Ok(None) => Ok(format!(
+        .map_err(unkept)?
+    {
+        return Ok(format!(
             "Archived {name}: it is gone from the person's list, its messages are kept, and the person can reopen it in Desk."
-        )),
-        Ok(Some(why)) | Err(why) => Err(put_back(r, channel, was, why).await),
+        ));
     }
-}
-
-/// `why` `channel` can't stay archived, once it is back to `to`, or with
-/// what to do when it couldn't be put back.
-async fn put_back(
-    r: &Reached<'_>,
-    channel: &Conversation,
-    to: ChannelState,
-    why: String,
-) -> String {
-    match r.bosses.store.unarchive(channel.id, to).await {
-        Ok(_) => why,
-        Err(e) => format!(
-            "{why} It is archived all the same, as it couldn't be put back: {} Close it with archive: true again, and it is put back.",
-            unkept(e)
-        ),
-    }
+    Err(keeping(r, channel, name).await?.unwrap_or_else(|| {
+        format!(
+            "Not archived: something came to {name}, or it was opened or closed, just now. Look at it again first."
+        )
+    }))
 }
 
 /// Why `channel`, named `name`, can't be archived now: it still acts on
@@ -402,7 +388,7 @@ async fn keeping(
         .map_err(unread)?
     {
         return Ok(Some(format!(
-            "Not archived: a session of {name} waits on a permission request. Have it allowed or denied first."
+            "Not archived: a session of {name} waits on a permission request, or isn't on this Desk to tell. Have it allowed or denied first, or try again in an hour or so."
         )));
     }
     if super::words_wait(store, channel).await.map_err(unread)? {

@@ -96,6 +96,11 @@ pub(crate) async fn asks_wait(
     agent: &str,
     c: &Conversation,
 ) -> Result<bool> {
+    // Before Desk's items: a question given to the person meanwhile is
+    // looked past there only once its item is open.
+    if notices::unanswered_in(crew, store, agent, c.id).await? {
+        return Ok(true);
+    }
     let charged: HashSet<String> = store
         .charges_of(c.id)
         .await?
@@ -103,27 +108,37 @@ pub(crate) async fn asks_wait(
         .map(|c| c.session)
         .collect();
     let open = crew.desk().store().items_not_closed(Some(agent)).await?;
-    let waits = open.iter().any(|i| {
+    Ok(open.iter().any(|i| {
         charged.contains(&ask_key(i.id))
             || (i.waits_on_answer() && i.session.is_some_and(|s| charged.contains(&s.to_string())))
-    });
-    Ok(waits || notices::unanswered_in(crew, store, agent, c.id).await?)
+    }))
 }
 
 /// Whether a session charged to the child `c` waits on a permission
-/// request, or one was told `c` that no turn has taken up.
+/// request, or one was told `c` that no turn has taken up. One that isn't
+/// on this hub's Desk may: it is taken to until it has been charged, and
+/// `c` done, for as long as an unseen question is waited on.
 pub(crate) async fn requests_wait(
     crew: &CrewHub,
     store: &dyn BossStore,
     c: &Conversation,
 ) -> Result<bool> {
+    let now = store.now().await?;
+    let done_at = c.child.as_ref().and_then(|c| c.done_at);
+    let patience = notices::patience(crew, &c.key.agent);
     for charge in store.charges_of(c.id).await? {
         let Ok(session) = charge.session.parse() else {
             continue;
         };
         match crew.desk().view(session) {
             Ok(view) if view.pending.is_some() => return Ok(true),
-            Ok(_) | Err(workforce_desk::DeskError::NotFound) => {}
+            Ok(_) => {}
+            Err(workforce_desk::DeskError::NotFound) => {
+                let since = done_at.map_or(charge.since, |at| at.max(charge.since));
+                if now - since < patience {
+                    return Ok(true);
+                }
+            }
             Err(e) => return Err(e.into()),
         }
     }
@@ -197,7 +212,7 @@ const ASK: &str = "ask:";
 pub(crate) async fn asked(store: &dyn BossStore, c: &Conversation, item: Uuid) -> Result<()> {
     if c.child.is_some() {
         store.charge(&ask_key(item), c.id, c.root()).await?;
-        store.unarchive(c.id, ChannelState::Done).await?;
+        store.unarchive(c.id).await?;
     }
     Ok(())
 }

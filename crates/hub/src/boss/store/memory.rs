@@ -10,7 +10,7 @@ use workforce_common::session::{reassigned_channel, SessionAttachment};
 
 use super::{
     owned_by, BossStore, ChannelState, Charge, Child, Conversation, Digest, DigestState, Held,
-    HeldKind, Holder, LineWaits, NewDigest, NewNotice, NewSlackLine, Notice, NoticeKind,
+    HeldKind, Holder, LineWaits, Looked, NewDigest, NewNotice, NewSlackLine, Notice, NoticeKind,
     NoticeState, Opened, Pause, PauseWhy, Pausing, PersonCloses, RoundupSlot, RoundupState, SetBy,
     SlackLine, SlackThread, Tally, Transcript, TurnDigest, UpdateSettings, Watch, WorkItem,
     DIGEST_ATTEMPTS,
@@ -28,19 +28,6 @@ pub struct MemoryBossStore {
     /// written to would.
     #[cfg(test)]
     failing: std::sync::atomic::AtomicUsize,
-    /// Whether looks at what sessions asked in an archived child fail.
-    #[cfg(test)]
-    failing_asks: std::sync::atomic::AtomicBool,
-    /// Whether the next putting back of an archived child fails.
-    #[cfg(test)]
-    failing_unarchives: std::sync::atomic::AtomicUsize,
-}
-
-/// Counts `left` down by one: whether that was its last.
-#[cfg(test)]
-fn spent(left: &std::sync::atomic::AtomicUsize) -> bool {
-    use std::sync::atomic::Ordering;
-    left.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)) == Ok(1)
 }
 
 impl MemoryBossStore {
@@ -89,18 +76,6 @@ impl MemoryBossStore {
             .lock()
             .owed
             .insert((conversation, what.to_string()));
-    }
-
-    /// Fails looks at what sessions asked in an archived child, or no more.
-    pub(crate) fn fail_archived_asks(&self, fail: bool) {
-        self.failing_asks
-            .store(fail, std::sync::atomic::Ordering::SeqCst);
-    }
-
-    /// Fails the next putting back of an archived child.
-    pub(crate) fn fail_unarchive(&self) {
-        self.failing_unarchives
-            .store(1, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Fails the next `n` records.
@@ -290,13 +265,13 @@ impl Rows {
             },
         );
         if notice.kind.calls_back() {
-            self.put_back(notice.conversation, ChannelState::Done);
+            self.put_back(notice.conversation);
         }
         Ok(Some(self.seq))
     }
 
-    /// Puts the child `id` back to `to` when it is archived; whether it did.
-    fn put_back(&mut self, id: Uuid, to: ChannelState) -> bool {
+    /// Puts the child `id` back to done when it is archived; whether it did.
+    fn put_back(&mut self, id: Uuid) -> bool {
         let child = self
             .conversations
             .get_mut(&id)
@@ -305,14 +280,15 @@ impl Rows {
         let Some(child) = child else {
             return false;
         };
-        child.state = to;
-        child.done_at = (to != ChannelState::Open).then(Utc::now);
+        child.state = ChannelState::Done;
+        child.done_at = Some(Utc::now());
         child.archived_at = None;
         true
     }
 
-    /// Whether something in the child `id` keeps it from being archived.
-    fn keeps(&self, id: Uuid) -> bool {
+    /// Whether something in the child `id` but the questions `settled` keeps
+    /// it from being archived.
+    fn keeps(&self, id: Uuid, settled: &[i64]) -> bool {
         self.items
             .values()
             .any(|i| i.held_by == Some(id) && i.state.is_open())
@@ -321,7 +297,7 @@ impl Rows {
                 .values()
                 .filter(|n| n.notice.conversation == id)
                 .any(|n| match n.notice.kind {
-                    NoticeKind::Asked => n.waited_at.is_none(),
+                    NoticeKind::Asked => n.waited_at.is_none() && !settled.contains(&n.seq),
                     kind => n.state == NoticeState::Pending && NoticeKind::UNSEEN.contains(&kind),
                 })
             || self
@@ -339,14 +315,14 @@ impl Rows {
             .as_ref()
             .and_then(|child| child.item)
             .and_then(|id| self.items.get(&id));
-        c.archives_at(item, now - done_before, self.keeps(c.id))
+        c.archives_at(item, now - done_before, self.keeps(c.id, &[]))
             .is_some_and(|at| at <= now)
     }
 
     /// Puts back the child that acts on `item`, open work just kept.
     fn kept(&mut self, item: &WorkItem) {
         if let Some(acting) = item.held_by.filter(|_| item.state.is_open()) {
-            self.put_back(acting, ChannelState::Done);
+            self.put_back(acting);
         }
     }
 
@@ -728,12 +704,32 @@ impl BossStore for MemoryBossStore {
         Ok(())
     }
 
-    async fn unarchive(&self, id: Uuid, to: ChannelState) -> Result<bool> {
-        #[cfg(test)]
-        if spent(&self.failing_unarchives) {
-            eyre::bail!("the store can't be written to");
+    async fn archive_now(&self, id: Uuid, looked: &Looked) -> Result<bool> {
+        let mut rows = self.rows.lock();
+        let child = rows.child(id)?;
+        if child.state == ChannelState::Archived {
+            return Ok(true);
         }
-        Ok(self.rows.lock().put_back(id, to))
+        let charged = rows
+            .charges
+            .values()
+            .any(|c| c.conversation == id && !looked.charges.contains(&c.session));
+        if child.state != looked.state || charged || rows.keeps(id, &looked.asks) {
+            return Ok(false);
+        }
+        rows.closed(id, child, ChannelState::Archived)?;
+        let now = Utc::now();
+        for n in rows
+            .notices(id)
+            .filter(|n| n.notice.kind == NoticeKind::Asked && n.waited_at.is_none())
+        {
+            n.waited_at = Some(now);
+        }
+        Ok(true)
+    }
+
+    async fn unarchive(&self, id: Uuid) -> Result<bool> {
+        Ok(self.rows.lock().put_back(id))
     }
 
     async fn close(&self, id: Uuid) -> Result<Option<WorkItem>> {
@@ -1276,18 +1272,6 @@ impl BossStore for MemoryBossStore {
     }
 
     async fn open_asks(&self, conversation: Uuid, limit: usize) -> Result<Vec<Notice>> {
-        #[cfg(test)]
-        if self.failing_asks.load(std::sync::atomic::Ordering::SeqCst)
-            && self
-                .rows
-                .lock()
-                .conversation(conversation)?
-                .child
-                .as_ref()
-                .is_some_and(|c| c.state == ChannelState::Archived)
-        {
-            eyre::bail!("the store can't be read");
-        }
         Ok(self
             .rows
             .lock()
