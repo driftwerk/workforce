@@ -1250,3 +1250,40 @@ async fn a_helper_an_older_build_paused_or_closed_as_a_channel_goes_on_or_ends()
     })
     .await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn main_hears_the_person_behind_a_full_round_of_routine_words() {
+    on_postgres(|pool, kept| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::start(dir.path(), pool, &kept, &conversing("")).await;
+        let c = hub.conversation().await;
+        let helper = hub
+            .bosses
+            .store
+            .ensure_helper(Uuid::new_v4(), &c, Uuid::new_v4(), "row-routine")
+            .await
+            .unwrap();
+        for n in 0..crate::boss::inbox::ROUND_NOTICES {
+            crate::boss::channels::tell_main(
+                &hub.bosses,
+                &helper,
+                crate::boss::channels::Event::Answered,
+                &n.to_string(),
+                &format!("Answered request {n}."),
+            )
+            .await
+            .unwrap();
+        }
+        let asked = "Is the export done yet?";
+        says(&hub, &c, asked, true).await;
+        eventually("main given the person's words behind them", async || {
+            hub.sent()
+                .await
+                .iter()
+                .any(|b| b.contains(asked))
+                .then_some(())
+        })
+        .await;
+    })
+    .await;
+}

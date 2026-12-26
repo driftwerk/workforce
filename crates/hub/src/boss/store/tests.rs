@@ -3390,7 +3390,7 @@ fn told_main(main: Uuid) -> impl Fn(&Notice) -> NewNotice + Send + Sync {
     }
 }
 
-async fn helper_ends(store: &dyn BossStore) {
+async fn helper_starts_and_ends(store: &dyn BossStore) {
     let main = conversation(store, &unique("kingsley"), "main").await;
     let ask = store
         .add_item(&item(main.id, "Audit the migrations", 0))
@@ -3400,30 +3400,41 @@ async fn helper_ends(store: &dyn BossStore) {
         .ensure_helper(Uuid::new_v4(), &main, ask.id, "row-1")
         .await
         .unwrap();
+    let (id, ask_id) = (helper.id, ask.id);
     let starts = |c: &Conversation| c.child.as_ref().unwrap().starts;
     let state = |c: &Conversation| c.child.as_ref().unwrap().state;
+    let brief = |n: &str| notice(id, NoticeKind::Handed, &format!("brief:{n}"));
     let told = told_main(main.id);
     assert_eq!(starts(&helper), 0);
-    let started = store.start_helper(helper.id, 0).await.unwrap().unwrap();
-    assert_eq!((starts(&started), state(&started)), (1, ChannelState::Open));
-    assert!(
-        store.start_helper(helper.id, 0).await.unwrap().is_none(),
-        "started once from what was read"
-    );
-    assert!(store.hand(ask.id, helper.id).await.unwrap());
-    store
-        .record(&notice(helper.id, NoticeKind::Person, "dm:m1"))
+    let started = store
+        .start_helper(id, 0, ask_id, &brief("1"))
         .await
         .unwrap()
         .unwrap();
+    assert_eq!((starts(&started), state(&started)), (1, ChannelState::Open));
+    assert_eq!(held_by(store, ask_id).await, Some(id), "handed its request");
+    for (seen, why) in [
+        (0, "started once from what was read"),
+        (1, "never started again while at work on its request"),
+    ] {
+        assert!(
+            store
+                .start_helper(id, seen, ask_id, &brief("again"))
+                .await
+                .unwrap()
+                .is_none(),
+            "{why}"
+        );
+    }
+    assert!(store.noticed(id, "brief:again").await.unwrap().is_none());
     store
-        .record(&notice(helper.id, NoticeKind::Handed, "brief:1"))
+        .record(&notice(id, NoticeKind::Person, "dm:m1"))
         .await
         .unwrap()
         .unwrap();
 
     let (ended, said) = store
-        .end_helper(helper.id, 1, "ended", &told)
+        .end_helper(id, 1, "ended", &told)
         .await
         .unwrap()
         .unwrap();
@@ -3435,27 +3446,18 @@ async fn helper_ends(store: &dyn BossStore) {
         .unwrap()
         .is_some());
     assert_eq!(
-        held_by(store, ask.id).await,
+        held_by(store, ask_id).await,
         None,
         "its request main's again"
     );
-    assert!(store.pending(helper.id, 10).await.unwrap().is_empty());
+    assert!(store.pending(id, 10).await.unwrap().is_empty());
     let (_, again) = store
-        .end_helper(helper.id, 1, "ended", &told)
+        .end_helper(id, 1, "ended", &told)
         .await
         .unwrap()
         .unwrap();
     assert!(!again, "ended again, main told nothing twice");
 
-    let reopened = store.start_helper(helper.id, 1).await.unwrap().unwrap();
-    assert_eq!(state(&reopened), ChannelState::Open);
-    assert!(store.hand(ask.id, helper.id).await.unwrap());
-    store
-        .record(&notice(helper.id, NoticeKind::Handed, "brief:2"))
-        .await
-        .unwrap()
-        .unwrap();
-    let (id, ask_id) = (helper.id, ask.id);
     let left_be = |why: &'static str| async move {
         let now = store.conversation(id).await.unwrap().unwrap();
         assert_eq!(state(&now), ChannelState::Open, "{why}");
@@ -3463,35 +3465,57 @@ async fn helper_ends(store: &dyn BossStore) {
         assert_eq!(store.pending(id, 10).await.unwrap().len(), 1, "{why}");
         now
     };
+    store
+        .start_helper(id, 1, ask_id, &brief("2"))
+        .await
+        .unwrap()
+        .unwrap();
     assert!(
         store
-            .end_helper(helper.id, 1, "ended", &told)
+            .end_helper(id, 1, "ended", &told)
             .await
             .unwrap()
             .is_none(),
         "an end read while it had ended"
     );
     let open = left_be("started again after an end read while it had ended").await;
+    store.hand_back(id, "answered").await.unwrap();
     store
-        .start_helper(helper.id, starts(&open))
+        .start_helper(id, starts(&open), ask_id, &brief("3"))
         .await
         .unwrap()
         .unwrap();
     assert!(
         store
-            .end_helper(helper.id, starts(&open), "ended", &told)
+            .end_helper(id, starts(&open), "ended", &told)
             .await
             .unwrap()
             .is_none(),
         "an end read while it was open"
     );
-    left_be("started again after an end read while it was open").await;
+    let now = left_be("started again after an end read while it was open").await;
+    assert!(
+        store
+            .start_helper(id, starts(&now), Uuid::new_v4(), &brief("4"))
+            .await
+            .is_err(),
+        "no request to hand it"
+    );
+    assert_eq!(
+        starts(&store.conversation(id).await.unwrap().unwrap()),
+        starts(&now),
+        "left as it was"
+    );
 
     let channel = store
         .ensure_child(Uuid::new_v4(), &main, Some(Uuid::new_v4()), "row-2")
         .await
         .unwrap();
-    assert!(store.start_helper(channel.id, 0).await.unwrap().is_none());
+    assert!(store
+        .start_helper(channel.id, 0, ask_id, &brief("5"))
+        .await
+        .unwrap()
+        .is_none());
     assert!(store
         .end_helper(channel.id, 0, "ended", &told)
         .await
@@ -3501,6 +3525,28 @@ async fn helper_ends(store: &dyn BossStore) {
         state(&store.conversation(channel.id).await.unwrap().unwrap()),
         ChannelState::Open,
         "a channel is no helper"
+    );
+
+    let other = store
+        .add_item(&item(main.id, "Check the indexes", 1))
+        .await
+        .unwrap();
+    let closed = store
+        .ensure_helper(Uuid::new_v4(), &main, other.id, "row-3")
+        .await
+        .unwrap();
+    store
+        .set_channel_state(closed.id, ChannelState::Done)
+        .await
+        .unwrap();
+    store
+        .archive_due(store.now().await.unwrap() + chrono::Duration::days(1))
+        .await
+        .unwrap();
+    assert_eq!(
+        state(&store.conversation(closed.id).await.unwrap().unwrap()),
+        ChannelState::Done,
+        "a helper an older build closed is left for main to end"
     );
 }
 
@@ -3547,7 +3593,7 @@ mod memory {
         digests,
         watch_children,
         helper_children,
-        helper_ends
+        helper_starts_and_ends
     );
 
     #[tokio::test]
@@ -3665,7 +3711,7 @@ mod postgres {
         digests,
         watch_children,
         helper_children,
-        helper_ends
+        helper_starts_and_ends
     );
 
     #[tokio::test(flavor = "multi_thread")]

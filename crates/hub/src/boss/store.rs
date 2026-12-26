@@ -913,10 +913,19 @@ pub trait BossStore: Send + Sync {
         ask: Uuid,
         anchor: &str,
     ) -> Result<Conversation>;
-    /// Opens the helper `id` started once more, as it stood when it had
-    /// been started `starts` times ([`Child::starts`]): the helper as it is
-    /// now, or `None` when another start came first or it is no helper.
-    async fn start_helper(&self, id: Uuid, starts: i64) -> Result<Option<Conversation>>;
+    /// Starts the helper `id` once more, as it stood when it had been
+    /// started `starts` times ([`Child::starts`]), in one step: opened, its
+    /// ask `ask` handed to it and `brief` recorded for it. The helper as it
+    /// is now, or `None` when another start came first, it is open and at
+    /// work on `ask` already (it holds it and has notices not done), or it
+    /// is no helper; an error when `ask` can't be handed to it.
+    async fn start_helper(
+        &self,
+        id: Uuid,
+        starts: i64,
+        ask: Uuid,
+        brief: &NewNotice,
+    ) -> Result<Option<Conversation>>;
     /// Ends the helper `id`, as it stood when it had been started `starts`
     /// times, in one step: archived, the person's words it has not answered
     /// recorded for its main as `told` words them, what it holds handed back

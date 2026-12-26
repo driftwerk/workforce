@@ -78,3 +78,62 @@ fn an_answer_is_known_by_its_helper_and_the_requests_it_finishes() {
     );
     assert_ne!(both, answer_id(Uuid::new_v4(), 0, &[one, two]));
 }
+
+#[tokio::test]
+async fn an_answer_names_the_requests_its_helper_holds_closed_or_open() {
+    let store = crate::boss::store::MemoryBossStore::default();
+    let main = store
+        .ensure(
+            Uuid::new_v4(),
+            &super::super::BossKey::main("desk", "kingsley"),
+        )
+        .await
+        .unwrap();
+    let asked = store
+        .add_item(&ask(main.id, "dm:m1", "Why is the export slow?", ""))
+        .await
+        .unwrap();
+    let helper = store
+        .ensure_helper(Uuid::new_v4(), &main, asked.id, "row-1")
+        .await
+        .unwrap();
+    let brief = NewNotice {
+        conversation: helper.id,
+        kind: NoticeKind::Handed,
+        source: "hub".into(),
+        about: None,
+        dedupe: "helper:brief:1".into(),
+        text: "Find why.".into(),
+        at: Utc::now(),
+        digest: None,
+    };
+    let helper = store
+        .start_helper(helper.id, 0, asked.id, &brief)
+        .await
+        .unwrap()
+        .unwrap();
+    let ids = |answers: Vec<WorkItem>| answers.iter().map(|a| a.id).collect::<Vec<_>>();
+    let answers = answering(&store, &helper, &[], true).await.unwrap();
+    assert_eq!(ids(answers), [asked.id]);
+
+    let held = store.item(asked.id).await.unwrap().unwrap();
+    let done = store
+        .save_item(&WorkItem {
+            state: ItemState::Done,
+            ..held
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let answers = answering(&store, &helper, &[], true).await.unwrap();
+    assert_eq!(ids(answers), [done.id], "the same answer, told again");
+
+    store.hand(done.id, main.id).await.unwrap();
+    assert!(
+        answering(&store, &helper, &[], true)
+            .await
+            .unwrap()
+            .is_empty(),
+        "a later answer is an answer of its own, never taken for the one before"
+    );
+}

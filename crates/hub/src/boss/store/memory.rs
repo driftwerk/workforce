@@ -450,22 +450,50 @@ impl BossStore for MemoryBossStore {
         Ok(rows.conversation(id)?.clone())
     }
 
-    async fn start_helper(&self, id: Uuid, starts: i64) -> Result<Option<Conversation>> {
+    async fn start_helper(
+        &self,
+        id: Uuid,
+        starts: i64,
+        ask: Uuid,
+        brief: &NewNotice,
+    ) -> Result<Option<Conversation>> {
         let mut rows = self.rows.lock();
-        let Some(c) = rows.conversations.get_mut(&id) else {
+        let Some((parent, state)) = rows
+            .conversations
+            .get(&id)
+            .and_then(|c| c.child.as_ref())
+            .filter(|k| k.helper && k.starts == starts)
+            .map(|k| (k.parent, k.state))
+        else {
             return Ok(None);
         };
-        let Some(child) = c.child.as_mut().filter(|k| k.helper && k.starts == starts) else {
+        let held = rows.items.get(&ask).map(|i| (i.conversation, i.held_by));
+        let busy = rows
+            .inbox
+            .values()
+            .any(|n| n.notice.conversation == id && n.state != NoticeState::Done);
+        if state == ChannelState::Open && busy && held.is_some_and(|(_, by)| by == Some(id)) {
             return Ok(None);
-        };
-        *child = Child {
-            state: ChannelState::Open,
-            done_at: None,
-            archived_at: None,
-            starts: starts + 1,
-            ..child.clone()
-        };
-        Ok(Some(c.clone()))
+        }
+        if held.is_none_or(|(root, _)| root != parent) {
+            return Err(eyre!("ask {ask} can't be handed to the helper {id}"));
+        }
+        if let Some(child) = rows
+            .conversations
+            .get_mut(&id)
+            .and_then(|c| c.child.as_mut())
+        {
+            *child = Child {
+                state: ChannelState::Open,
+                done_at: None,
+                archived_at: None,
+                starts: starts + 1,
+                ..child.clone()
+            };
+        }
+        rows.handed(ask, None, id);
+        rows.record(brief)?;
+        Ok(Some(rows.conversation(id)?.clone()))
     }
 
     async fn end_helper(

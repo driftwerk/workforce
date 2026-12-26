@@ -742,7 +742,7 @@ impl Runner {
             }
             Ended::Stopped => {
                 self.stopped(c).await?;
-                false
+                super::helpers::is_helper(c)
             }
             Ended::Cut | Ended::Unrun => false,
             Ended::Stalled => self.stalled(c, &turn).await?,
@@ -753,7 +753,7 @@ impl Runner {
             }
             Ended::Failed(error) => {
                 self.failed(c, error).await?;
-                false
+                super::helpers::is_helper(c)
             }
         })
     }
@@ -949,18 +949,19 @@ impl Runner {
         tokio::spawn(async move { compacting.0.hands.compact(&c).await });
     }
 
-    /// `c`'s turn stopped: paused until it is resumed, or ended as a
-    /// helper main stops is, unless it was started again meanwhile.
+    /// `c`'s turn stopped: paused until it is resumed, unless it is a
+    /// helper main stopped, which has ended, or one started again since.
     async fn stopped(&self, c: &Conversation) -> Result<()> {
-        match super::helpers::is_helper(c) {
-            true => super::helpers::ended(&self.bosses, c).await.map(drop),
-            false => self
-                .bosses
-                .store
-                .pause(c.id, PauseWhy::Stop, None)
-                .await
-                .map(drop),
+        let store = self.bosses.store.as_ref();
+        let starts = |c: &Conversation| c.child.as_ref().map(|k| k.starts);
+        let still = store
+            .conversation(c.id)
+            .await?
+            .is_some_and(|now| !super::helpers::is_ended(&now) && starts(&now) == starts(c));
+        if still {
+            store.pause(c.id, PauseWhy::Stop, None).await?;
         }
+        Ok(())
     }
 
     /// `c`'s turn failed with `error`: it waits longer each time, and the

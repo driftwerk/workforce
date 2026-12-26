@@ -448,28 +448,36 @@ pub(crate) async fn begun(
     brief: impl IntoIterator<Item = Option<String>>,
 ) -> Result<()> {
     let store = bosses.store.as_ref();
-    let at = store.now().await?;
-    let brief: Vec<String> = brief.into_iter().flatten().collect();
-    if !brief.is_empty() {
-        store
-            .record(&NewNotice {
-                conversation: child.id,
-                kind: NoticeKind::Handed,
-                source: "hub".into(),
-                about: child
-                    .child
-                    .as_ref()
-                    .and_then(|c| c.item)
-                    .map(|i| format!("item:{i}")),
-                dedupe: dedupe.into(),
-                text: brief.join("\n\n"),
-                at,
-                digest: None,
-            })
-            .await?;
+    if let Some(notice) = briefing(child, dedupe, brief, store.now().await?) {
+        store.record(&notice).await?;
     }
     bosses.bus.kick(child.id).await;
     Ok(())
+}
+
+/// `child`'s brief, kept once for `dedupe`, of the parts of `brief` there
+/// are, at `at`: `None` when there are none.
+pub(crate) fn briefing(
+    child: &Conversation,
+    dedupe: &str,
+    brief: impl IntoIterator<Item = Option<String>>,
+    at: DateTime<Utc>,
+) -> Option<NewNotice> {
+    let brief: Vec<String> = brief.into_iter().flatten().collect();
+    (!brief.is_empty()).then(|| NewNotice {
+        conversation: child.id,
+        kind: NoticeKind::Handed,
+        source: "hub".into(),
+        about: child
+            .child
+            .as_ref()
+            .and_then(|c| c.item)
+            .map(|i| format!("item:{i}")),
+        dedupe: dedupe.into(),
+        text: brief.join("\n\n"),
+        at,
+        digest: None,
+    })
 }
 
 text_enum!(Event {
@@ -663,8 +671,12 @@ pub(crate) async fn settle(bosses: &Bosses, c: &Conversation) -> Result<()> {
         let Some(closed) = store.item(*item).await?.filter(|i| !i.state.is_open()) else {
             continue;
         };
+        let helper = super::helpers::is_helper(&child);
+        if helper && c.child.is_none() && store.tally(child.id).await?.given > 0 {
+            continue;
+        }
         store.hand(*item, child.root()).await?;
-        if child.child.as_ref().is_some_and(|k| k.helper) {
+        if helper {
             super::helpers::closed(bosses, &child, &closed).await?;
             continue;
         }

@@ -179,22 +179,23 @@ fn asked_of<'a>(c: &Conversation, item: &'a WorkItem) -> Option<Via<'a>> {
     }
 }
 
-/// Saves `ask` done at `now`, shown by `evidence`.
+/// Saves `ask` done at `now`, shown by `evidence`: whether it was, not when
+/// it is gone or another conversation took it meanwhile.
 pub(crate) async fn close(
     store: &dyn BossStore,
     ask: WorkItem,
     evidence: &str,
     now: DateTime<Utc>,
-) -> Result<()> {
-    store
+) -> Result<bool> {
+    Ok(store
         .save_item(&WorkItem {
             state: ItemState::Done,
             evidence: Some(evidence.into()),
             done_at: Some(now),
             ..ask
         })
-        .await?;
-    Ok(())
+        .await?
+        .is_some())
 }
 
 /// How far back the person's words a running turn was given are looked for.
@@ -284,8 +285,10 @@ async fn told(
     };
     let mut closed = Vec::new();
     for ask in open {
-        closed.push(handle(ask.id));
-        close(store, ask, ANSWERED, now).await?;
+        let id = ask.id;
+        if close(store, ask, ANSWERED, now).await? {
+            closed.push(handle(id));
+        }
     }
     Ok(closed)
 }
