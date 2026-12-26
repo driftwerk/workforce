@@ -13,7 +13,7 @@ use chrono_tz::Tz;
 use eyre::{eyre, Result};
 use uuid::Uuid;
 use workforce_common::channels::desk::{dm_thread_channel, DeskTarget};
-use workforce_common::session::SessionStore;
+use workforce_common::session::{SessionMessage, SessionStore};
 use workforce_nats::chat::TurnControl;
 
 use super::channels::{self, Event};
@@ -126,8 +126,14 @@ pub(crate) async fn start(
     .ok_or_else(|| eyre!("the helper on ask {} has no brief", work::handle(ask.id)))?;
     let given: Vec<NewNotice> = std::iter::once(brief).chain(heard.cloned()).collect();
     let started = store.start_helper(there.id, starts, ask.id, &given).await?;
-    if started.is_none() {
-        store.resume(there.id, &PauseWhy::STARTED).await?;
+    match &started {
+        Some(helper) if helper.key != there.key => {
+            super::conversation::mark(sessions, &session.id, &helper.key)?
+        }
+        Some(_) => {}
+        None => {
+            store.resume(there.id, &PauseWhy::STARTED).await?;
+        }
     }
     bosses.bus.kick(there.id).await;
     Ok(match started {
@@ -144,10 +150,10 @@ pub(crate) async fn start(
 const ROW_TRIES: usize = 3;
 
 /// What a thread of main's DM is to the person's reply in it.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Row {
     /// Its helper at work, or the Watch: it hears the reply.
-    Heard(Conversation),
+    Heard,
     /// A channel an earlier build opened that no sweep retired yet, or no
     /// child of main's: main hears the reply.
     Main,
@@ -158,7 +164,7 @@ enum Row {
 
 /// What `there`, the conversation the thread of `main`'s DM is, if any, is
 /// to a reply in it.
-fn row_of(there: Option<Conversation>, main: Uuid) -> Row {
+fn row_of(there: Option<&Conversation>, main: Uuid) -> Row {
     let Some(c) = there else {
         return Row::Start;
     };
@@ -173,7 +179,7 @@ fn row_of(there: Option<Conversation>, main: Uuid) -> Row {
                 )
             });
     match (heard, starts) {
-        (true, _) => Row::Heard(c),
+        (true, _) => Row::Heard,
         (false, true) => Row::Start,
         (false, false) => Row::Main,
     }
@@ -182,7 +188,9 @@ fn row_of(there: Option<Conversation>, main: Uuid) -> Row {
 /// Who hears `heard`, the person's words in the thread `thread` of
 /// `main`'s DM on its row `parent` (DW-1231 §3.1): its helper at work, or
 /// the Watch; else a helper started there, or started again, for the row's
-/// open ask or, with none, the ask of their words, given them as it starts.
+/// open ask or, with none, the ask of their words, given them as it starts,
+/// their message `shown` kept in the thread first so the files it carries
+/// can be opened by the turn it wakes.
 /// `None` when main hears them: it heard them already, a channel no sweep
 /// retired yet holds the thread, there is no room for another helper beside
 /// main, or none could be started. However many replicas take words in
@@ -193,7 +201,7 @@ pub(crate) async fn on_row(
     sessions: &dyn SessionStore,
     main: &Conversation,
     (thread, parent): (Uuid, &str),
-    heard: &NewNotice,
+    (heard, shown): (&NewNotice, &SessionMessage),
     tz: Tz,
 ) -> Result<Option<Conversation>> {
     let store = bosses.store.as_ref();
@@ -206,15 +214,15 @@ pub(crate) async fn on_row(
         if store.noticed(thread, &heard.dedupe).await?.is_some() {
             return Ok(there);
         }
-        match row_of(there, main.id) {
-            Row::Heard(c) => {
+        match (row_of(there.as_ref(), main.id), there) {
+            (Row::Heard, Some(c)) => {
                 if let Some(ask) = made {
                     store.hand(ask, c.id).await?;
                 }
                 return Ok(Some(c));
             }
-            Row::Main => break,
-            Row::Start => {}
+            (Row::Main, _) => break,
+            _ => {}
         }
         if !channels::room(store, main).await? {
             break;
@@ -227,6 +235,7 @@ pub(crate) async fn on_row(
                 ask
             }
         };
+        super::dm::keep_once_where(sessions, main, Via::Thread(parent), shown)?;
         match start(bosses, sessions, main, &ask, "", Some(heard), tz).await {
             Ok((helper, true)) => return Ok(Some(helper)),
             Ok((_, false)) => {}
@@ -274,7 +283,8 @@ async fn row_ask(
 
 /// The ask of `heard`, the person's words in the thread `thread` of
 /// `main`'s DM, on main's list: the one a turn of the helper there would
-/// make of them, made now.
+/// make of them, made now, or open again when an earlier try at them
+/// dropped it ([`unmade`]).
 async fn reply_ask(
     store: &dyn BossStore,
     thread: Uuid,
@@ -283,7 +293,18 @@ async fn reply_ask(
 ) -> Result<WorkItem> {
     let ask = asks::asked(thread, main, heard, store.now().await?)
         .ok_or_else(|| eyre!("the words in thread {thread} are no person's"))?;
-    store.add_item(&ask).await
+    let kept = store.add_item(&ask).await?;
+    match kept.state {
+        ItemState::Dropped => store
+            .save_item(&WorkItem {
+                state: ItemState::Open,
+                done_at: None,
+                ..kept
+            })
+            .await?
+            .ok_or_else(|| eyre!("the ask of the words in thread {thread} was taken meanwhile")),
+        _ => Ok(kept),
+    }
 }
 
 /// Whether `c` is a helper that has ended: answered, failed or stopped.

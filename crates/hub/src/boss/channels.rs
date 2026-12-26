@@ -135,7 +135,7 @@ pub(crate) async fn archive(store: &dyn BossStore) -> Result<u64> {
 pub(crate) const MAX_OPEN: usize = 30;
 
 /// Why a family with [`MAX_OPEN`] children open opens no more.
-pub(crate) const FULL: &str = "Thirty conversations are open beside your main one already: close one first (its work done, or taken back into main).";
+pub(crate) const FULL: &str = "Thirty conversations are open beside your main one already: stop a helper you no longer need with crew.helper stop first.";
 
 /// Whether `main` has room for one more open child.
 pub(crate) async fn room(store: &dyn BossStore, main: &Conversation) -> Result<bool> {

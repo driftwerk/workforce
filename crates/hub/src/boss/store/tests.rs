@@ -4112,6 +4112,102 @@ mod postgres {
         )+};
     }
 
+    /// Two replicas taking the person's replies in a new thread at once,
+    /// the same reply or two first ones, start one helper there, holding
+    /// every ask made of them (DW-1231 §3.1).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn replicas_racing_replies_in_a_thread_start_one_helper() {
+        use workforce_common::channels::desk::dm_thread_channel;
+        use workforce_common::session::{InMemorySessionStore, SessionMessage, SessionStore};
+
+        use crate::boss::{helpers, Bosses};
+
+        on_postgres(|a, b, _, _| async move {
+            let sessions = InMemorySessionStore::new();
+            let main = conversation(&*a, &unique("person"), "main").await;
+            let replicas = [
+                Bosses::local(a.clone() as Arc<dyn BossStore>),
+                Bosses::local(b.clone() as Arc<dyn BossStore>),
+            ];
+            let rounds = 6;
+            for round in 0..rounds {
+                let parent = format!("row-{round}");
+                let thread: Uuid = sessions
+                    .get_or_create(
+                        &dm_thread_channel(&parent),
+                        &main.key.person,
+                        &main.key.agent,
+                    )
+                    .unwrap()
+                    .id
+                    .parse()
+                    .unwrap();
+                let said = |id: &str| {
+                    let text = format!("Reply {id} on {parent}");
+                    (
+                        NewNotice {
+                            conversation: thread,
+                            kind: NoticeKind::Person,
+                            source: "desk".into(),
+                            about: None,
+                            dedupe: format!("thread:{parent}:{id}"),
+                            text: text.clone(),
+                            at: Utc::now(),
+                            digest: None,
+                        },
+                        SessionMessage::user(&text, Some(id), None, None),
+                    )
+                };
+                let (x, y) = match round % 2 {
+                    0 => (said("m1"), said("m1")),
+                    _ => (said("m1"), said("m2")),
+                };
+                let (one, two) = tokio::join!(
+                    helpers::on_row(
+                        &replicas[0],
+                        &sessions,
+                        &main,
+                        (thread, &parent),
+                        (&x.0, &x.1),
+                        chrono_tz::UTC,
+                    ),
+                    helpers::on_row(
+                        &replicas[1],
+                        &sessions,
+                        &main,
+                        (thread, &parent),
+                        (&y.0, &y.1),
+                        chrono_tz::UTC,
+                    ),
+                );
+                assert_eq!(one.unwrap().map(|c| c.id), Some(thread), "{parent}");
+                assert_eq!(two.unwrap().map(|c| c.id), Some(thread), "{parent}");
+                assert!(
+                    a.noticed(thread, &x.0.dedupe).await.unwrap().is_some()
+                        || a.noticed(thread, &y.0.dedupe).await.unwrap().is_some(),
+                    "{parent}: the helper was given a reply as it started"
+                );
+            }
+            let started: Vec<Conversation> = a
+                .children(main.id, true)
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(helpers::is_helper)
+                .collect();
+            assert_eq!(started.len(), rounds, "one a thread: {started:?}");
+            let loose: Vec<WorkItem> = a
+                .items(main.id, true)
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|i| i.held_by.is_none())
+                .collect();
+            assert!(loose.is_empty(), "every ask made is held: {loose:?}");
+        })
+        .await;
+    }
+
     contract!(
         conversations,
         inbox,

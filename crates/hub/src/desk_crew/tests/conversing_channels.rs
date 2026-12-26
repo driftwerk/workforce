@@ -102,9 +102,13 @@ async fn said_to(
 async fn crew_channel_only_tells_main_and_reads_and_answers_the_rest_that_channels_are_retired() {
     with_stores(|pool, store| async move {
         let dir = tempfile::tempdir().unwrap();
-        let (boss, _crew, _d, _llm) =
-            overseeing_conversing(dir.path(), pool, &conversing("act", ""), Arc::clone(&store))
-                .await;
+        let (boss, _crew, _d, _llm) = overseeing_conversing_unswept(
+            dir.path(),
+            pool,
+            &conversing("act", ""),
+            Arc::clone(&store),
+        )
+        .await;
         let main = main_of(&boss, store.as_ref(), PERSON).await;
         store.begin_turn(main.id).await.unwrap();
         let channel = |input: Value| call(&boss, main.id, crate::boss::channels::NAME, input);
@@ -118,11 +122,6 @@ async fn crew_channel_only_tells_main_and_reads_and_answers_the_rest_that_channe
             .await
             .unwrap();
         let named = json!(helper.id.to_string());
-        let notices = |id: Uuid| {
-            let store = Arc::clone(&store);
-            async move { store.pending(id, 100).await.unwrap().len() }
-        };
-        let (main_had, helper_had) = (notices(main.id).await, notices(helper.id).await);
 
         for old in [
             json!({ "action": "list" }),
@@ -151,10 +150,9 @@ async fn crew_channel_only_tells_main_and_reads_and_answers_the_rest_that_channe
             store.conversation(helper.id).await.unwrap().unwrap(),
             helper
         );
-        assert_eq!(
-            (notices(main.id).await, notices(helper.id).await),
-            (main_had, helper_had),
-            "nothing was told anyone"
+        assert!(
+            store.pending(helper.id, 100).await.unwrap().is_empty(),
+            "the helper was told nothing"
         );
 
         let mut kept = session.clone();
@@ -173,7 +171,7 @@ async fn crew_channel_only_tells_main_and_reads_and_answers_the_rest_that_channe
         let beside = |input: Value| call(&boss, helper.id, crate::boss::channels::NAME, input);
         assert_eq!(
             beside(json!({ "action": "open", "item": docs.id.to_string() })).await,
-            Err(crate::boss::channels::RETIRED.to_string())
+            Err("channels are retired; start a helper with crew.helper".to_string())
         );
         assert_eq!(
             beside(
@@ -379,7 +377,17 @@ async fn desk_lists_and_stops_only_the_callers_own_helpers_and_says_channels_are
             crate::boss::channels::legacy(bosses, sessions, &anns, Some(&goal), "row-billing")
                 .await;
         let thread = crate::boss::channels::legacy(bosses, sessions, &anns, None, "row-1").await;
-        let ask = Uuid::new_v4();
+        let now = chrono::Utc::now();
+        let invoices = store
+            .add_item(&crate::boss::store::WorkItem {
+                kind: crate::boss::store::ItemKind::Ask,
+                title: "Can you import last month's invoices?".into(),
+                name: Some("Invoice import".into()),
+                ..crate::boss::work::blank(Uuid::new_v4(), anns.id, now, now)
+            })
+            .await
+            .unwrap();
+        let ask = invoices.id;
         let helper = store
             .ensure_helper(Uuid::new_v4(), &anns, ask, "row-help")
             .await
@@ -395,6 +403,7 @@ async fn desk_lists_and_stops_only_the_callers_own_helpers_and_says_channels_are
                 assert_eq!(shown.len(), 1, "{when}{archived}: {read}");
                 assert_eq!(shown[0]["conversation"], json!(helper.id), "{read}");
                 assert_eq!(shown[0]["helps"], json!(ask), "{read}");
+                assert_eq!(shown[0]["name"], "Invoice import", "{read}");
             }
         };
         the_helper_alone("an earlier build's channels").await;
@@ -472,6 +481,17 @@ async fn desk_lists_and_stops_only_the_callers_own_helpers_and_says_channels_are
         assert_eq!(read["resumed"], "stop");
         assert_eq!(paused().await, None, "its Stop is lifted");
         assert_eq!(resume(helper.id).await.1["resumed"], Value::Null);
+
+        let answered = store.item(ask).await.unwrap().unwrap();
+        store
+            .save_item(&crate::boss::store::WorkItem {
+                state: crate::boss::store::ItemState::Done,
+                ..answered
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        the_helper_alone("its request answered").await;
 
         let helpers = "/api/desk/conversations/desk/helpers".to_string();
         for of in [anns.id, billing.id, thread.id] {

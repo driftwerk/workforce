@@ -256,7 +256,7 @@ pub(crate) async fn given(
                 }
             }
         }
-        Via::Desk | Via::Slack => Hears::Now(main.clone()),
+        Via::Desk | Via::Slack => Hears::Now(Box::new(main.clone())),
     };
     let (files, shown, unopened) = openable(&service.sessions, &main, words.files).await;
     let words = Words {
@@ -286,15 +286,16 @@ pub(crate) async fn given(
         }
     }
     let c = match hears {
-        Hears::Now(c) => c,
+        Hears::Now(c) => *c,
         Hears::Helper(thread) => {
             let tz = here.map_or(chrono_tz::UTC, |crew| crew.desk().timezone());
-            let row = words.via.thread().unwrap_or_default();
+            let on = words.via.thread().unwrap_or_default();
             let sessions = service.sessions.as_ref();
+            let shown = row(thread, words.clone());
             let found = match heard(sessions, thread, main.id, &words) {
                 Ok(heard) => {
-                    super::helpers::on_row(&bosses, sessions, &main, (thread, row), &heard, tz)
-                        .await
+                    let given = (&heard, &shown);
+                    super::helpers::on_row(&bosses, sessions, &main, (thread, on), given, tz).await
                 }
                 Err(e) => Err(e),
             };
@@ -314,7 +315,7 @@ pub(crate) async fn given(
 #[derive(Debug)]
 enum Hears {
     /// This conversation: a helper at work, the Watch, or main.
-    Now(Conversation),
+    Now(Box<Conversation>),
     /// The helper on the row the thread kept in this session is on, started
     /// or started again for them ([`super::helpers::on_row`]).
     Helper(Uuid),
@@ -348,8 +349,8 @@ async fn beside(
         return Ok(match (hears, helpers) {
             (None, _) => Err(NO_PARENT),
             (Some(_), true) => Ok(Hears::Helper(id)),
-            (Some(true), false) => Ok(Hears::Now(c)),
-            (Some(false), false) => Ok(Hears::Now(main.clone())),
+            (Some(true), false) => Ok(Hears::Now(Box::new(c))),
+            (Some(false), false) => Ok(Hears::Now(Box::new(main.clone()))),
         });
     }
     let sessions = service.sessions.as_ref();
@@ -358,7 +359,7 @@ async fn beside(
     Ok(match (on_a_row, helpers && !started) {
         (false, _) => Err(NO_PARENT),
         (true, true) => Ok(Hears::Helper(id)),
-        (true, false) => Ok(Hears::Now(main.clone())),
+        (true, false) => Ok(Hears::Now(Box::new(main.clone()))),
     })
 }
 

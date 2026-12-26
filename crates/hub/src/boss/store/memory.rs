@@ -589,18 +589,21 @@ impl BossStore for MemoryBossStore {
         if held.is_none_or(|(root, _)| root != parent) {
             return Err(eyre!("ask {ask} can't be handed to the helper {id}"));
         }
-        if let Some(child) = rows
-            .conversations
-            .get_mut(&id)
-            .and_then(|c| c.child.as_mut())
-        {
-            *child = Child {
-                state: ChannelState::Open,
-                done_at: None,
-                archived_at: None,
-                starts: starts + 1,
-                ..child.clone()
-            };
+        if let Some(there) = rows.conversations.get_mut(&id) {
+            let reopened = state != ChannelState::Open;
+            if reopened {
+                there.key = there.key.helper_for(ask);
+            }
+            if let Some(child) = there.child.as_mut() {
+                *child = Child {
+                    state: ChannelState::Open,
+                    done_at: None,
+                    archived_at: None,
+                    starts: starts + 1,
+                    item: if reopened { Some(ask) } else { child.item },
+                    ..child.clone()
+                };
+            }
         }
         rows.handed(ask, None, id);
         for notice in given {

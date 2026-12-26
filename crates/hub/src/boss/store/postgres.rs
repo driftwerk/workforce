@@ -945,17 +945,29 @@ impl BossStore for PostgresBossStore {
     ) -> Result<Option<Conversation>> {
         let mut client = self.pool.get().await?;
         let tx = client.transaction().await?;
+        let Some(there) = tx
+            .query_opt("SELECT * FROM conversations WHERE id = $1", &[&id])
+            .await?
+            .as_ref()
+            .map(conversation_of)
+            .transpose()?
+        else {
+            return Ok(None);
+        };
+        let scope = there.key.helper_for(ask).scope;
         if tx
             .query_opt(
                 "UPDATE conversations c SET channel_state = 'open', done_at = NULL, \
-                     archived_at = NULL, starts = starts + 1 \
+                     archived_at = NULL, starts = starts + 1, \
+                     item = CASE WHEN c.channel_state = 'open' THEN c.item ELSE $4 END, \
+                     scope = CASE WHEN c.channel_state = 'open' THEN c.scope ELSE $5 END \
                  WHERE c.id = $1 AND c.role = $2 AND c.starts = $3 \
                    AND NOT (c.channel_state = 'open' \
                      AND EXISTS (SELECT 1 FROM work_items w WHERE w.id = $4 AND w.held_by = c.id) \
                      AND EXISTS (SELECT 1 FROM inbox i \
                          WHERE i.conversation = c.id AND i.state <> 'done')) \
                  RETURNING id",
-                &[&id, &HELPER_ROLE, &starts, &ask],
+                &[&id, &HELPER_ROLE, &starts, &ask, &scope],
             )
             .await?
             .is_none()

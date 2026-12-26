@@ -946,7 +946,8 @@ pub trait BossStore: Send + Sync {
         anchor: &str,
     ) -> Result<Conversation>;
     /// Starts the helper `id` once more, as it stood when it had been
-    /// started `starts` times ([`Child::starts`]), in one step: opened, its
+    /// started `starts` times ([`Child::starts`]), in one step: opened (one
+    /// that ended taken up for `ask`, its key and work moved onto it), its
     /// ask `ask` handed to it, the notices `given` (its brief, and the
     /// person's words that started it) recorded for it and its pauses of
     /// [`PauseWhy::STARTED`] lifted. The helper as it

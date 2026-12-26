@@ -3,7 +3,7 @@ use std::sync::Arc;
 use chrono::Utc;
 use uuid::Uuid;
 use workforce_common::channels::DESK_CHANNEL;
-use workforce_common::session::InMemorySessionStore;
+use workforce_common::session::{InMemorySessionStore, SessionMessage};
 
 use super::*;
 use crate::boss::store::{Child, ItemKind, MemoryBossStore};
@@ -178,66 +178,63 @@ async fn a_reply_in_a_thread_is_heard_by_its_helper_at_work_or_the_watch_else_st
         .ensure_helper(Uuid::new_v4(), &f.main, ask.id, "row-1")
         .await
         .unwrap();
-    let heard = |row: Row| match row {
-        Row::Heard(c) => Some(c.id),
-        _ => None,
-    };
-    assert_eq!(heard(row_of(Some(open.clone()), f.main.id)), Some(open.id));
-    let watch = child_of(&open, |k| Child {
-        watch: true,
-        helper: false,
-        item: None,
-        ..k
-    });
-    assert_eq!(heard(row_of(Some(watch), f.main.id)), Some(open.id));
-    for (starts, what) in [
+    let main = f.main.id;
+    let table = [
+        (Some(open.clone()), main, Row::Heard, "a helper at work"),
         (
-            child_of(&open, |k| Child {
-                state: ChannelState::Done,
+            Some(child_of(&open, |k| Child {
+                watch: true,
+                helper: false,
+                item: None,
                 ..k
-            }),
+            })),
+            main,
+            Row::Heard,
+            "the Watch",
+        ),
+        (
+            Some(child_of(&open, |k| Child {
+                state: ChannelState::Archived,
+                ..k
+            })),
+            main,
+            Row::Start,
             "an ended helper",
         ),
         (
-            child_of(&open, |k| Child {
+            Some(child_of(&open, |k| Child {
                 helper: false,
                 item: None,
                 retired_at: Some(Utc::now()),
                 state: ChannelState::Archived,
                 ..k
-            }),
+            })),
+            main,
+            Row::Start,
             "a retired thread",
         ),
-    ] {
-        assert!(
-            matches!(row_of(Some(starts), f.main.id), Row::Start),
-            "{what}"
-        );
-    }
-    assert!(matches!(row_of(None, f.main.id), Row::Start), "no helper");
-    for (main_s, what) in [
+        (None, main, Row::Start, "no helper"),
         (
-            child_of(&open, |k| Child { helper: false, ..k }),
+            Some(child_of(&open, |k| Child { helper: false, ..k })),
+            main,
+            Row::Main,
             "a channel no sweep retired",
         ),
         (
-            child_of(&open, |k| Child {
+            Some(child_of(&open, |k| Child {
                 helper: false,
                 item: None,
                 ..k
-            }),
+            })),
+            main,
+            Row::Main,
             "a thread no sweep retired",
         ),
-    ] {
-        assert!(
-            matches!(row_of(Some(main_s), f.main.id), Row::Main),
-            "{what}"
-        );
+        (Some(open), Uuid::new_v4(), Row::Main, "another main's"),
+    ];
+    for (there, of, row, what) in table {
+        assert_eq!(row_of(there.as_ref(), of), row, "{what}");
     }
-    assert!(
-        matches!(row_of(Some(open), Uuid::new_v4()), Row::Main),
-        "another main's"
-    );
 }
 
 /// A main conversation, its DM kept, beside nothing yet.
@@ -250,9 +247,7 @@ struct Family {
 async fn family() -> Family {
     let bosses = Bosses::local(Arc::new(MemoryBossStore::default()));
     let sessions = InMemorySessionStore::new();
-    let dm = sessions
-        .get_or_create(DESK_CHANNEL, "ann", "desk")
-        .unwrap();
+    let dm = sessions.get_or_create(DESK_CHANNEL, "ann", "desk").unwrap();
     let main = bosses
         .store
         .ensure(dm.id.parse().unwrap(), &BossKey::main("desk", "ann"))
@@ -299,13 +294,14 @@ impl Family {
     /// row `parent`.
     async fn reply(&self, parent: &str, id: &str, text: &str) -> Option<Conversation> {
         let heard = self.heard(parent, id, text);
+        let shown = SessionMessage::user(text, Some(id), None, None);
         let at = (self.thread(parent), parent);
         on_row(
             &self.bosses,
             &self.sessions,
             &self.main,
             at,
-            &heard,
+            (&heard, &shown),
             chrono_tz::UTC,
         )
         .await
@@ -400,6 +396,42 @@ async fn a_reply_to_an_ended_helper_starts_it_again_on_the_same_thread() {
         .unwrap()
         .is_some());
     assert_eq!(f.helpers().await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_reply_after_its_helper_answered_starts_it_again_on_the_reply_s_own_ask() {
+    let f = family().await;
+    let store = f.bosses.store.as_ref();
+    let helper = f
+        .reply("row-1", "m1", "Why is the export slow?")
+        .await
+        .unwrap();
+    let first = store.item(f.ask_of("row-1", "m1")).await.unwrap().unwrap();
+    store
+        .save_item(&WorkItem {
+            state: ItemState::Done,
+            ..first
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(ended(&f.bosses, &helper).await.unwrap());
+
+    let again = f.reply("row-1", "m2", "And the import?").await.unwrap();
+    let next = f.ask_of("row-1", "m2");
+    assert_eq!(again.id, helper.id, "the same thread");
+    assert_eq!(again.child.as_ref().and_then(|k| k.helps()), Some(next));
+    assert_eq!(again.key, f.main.key.helper(next));
+    assert_eq!(
+        store.conversation(helper.id).await.unwrap().unwrap(),
+        again,
+        "kept so"
+    );
+    assert_eq!(
+        asks::named_for_start(store, &again, None).await,
+        Err(asks::UNNAMED.to_string()),
+        "the reply's request is unnamed"
+    );
 }
 
 #[tokio::test]

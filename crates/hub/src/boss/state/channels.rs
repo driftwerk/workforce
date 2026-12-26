@@ -225,6 +225,10 @@ async fn shown_channel(
         .filter(|_| !child.helper)
         .and_then(|id| items.iter().find(|i| i.id == id));
     let tally = store.tally(c.id).await?;
+    let name = match child.helps() {
+        Some(ask) => store.item(ask).await?.as_ref().map(work::name_of),
+        None => None,
+    };
     let (read, unread) = floor.map_or((None, None), |floor| {
         crate::desk_reads::unread_on(
             found.sessions(),
@@ -272,10 +276,7 @@ async fn shown_channel(
             (None, true) => channels::WATCH_TITLE.into(),
             (None, false) => String::new(),
         },
-        name: child
-            .helps()
-            .and_then(|id| items.iter().find(|i| i.id == id))
-            .map(work::name_of),
+        name,
         ticket_title: ticket_title(r, item.and_then(|i| i.ticket.as_deref())).await,
         pr: item.and_then(|i| i.pr.clone()),
         opened_at: c.created_at,
