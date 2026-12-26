@@ -1094,7 +1094,7 @@ async fn a_phone_reads_its_sessions_with_their_secrets_hidden() {
         let dir = tempfile::tempdir().unwrap();
         let d = desk_showing(pool, dir.path()).await;
         let s = new_session(&d, dir.path()).await;
-        let id = paired_phone(d.store(), PERSON, false).await.id;
+        let id = paired_phone(d.store(), PERSON, true).await.id;
         let app = routes(&d, &connected(&d, id).await);
         let url = served(app.clone()).await;
         let mut events = open(&format!("{url}/api/desk/events")).await;

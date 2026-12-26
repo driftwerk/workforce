@@ -883,7 +883,7 @@ async fn a_phones_words_shown_by_a_codex_session_are_never_told_as_typed_there()
         let (d, id, mut ws) = codex_working(pool, dir.path(), true).await;
         let heard = Heard::default();
         d.store().notice_bosses_with(Arc::new(heard.clone()));
-        let phone = paired_phone(d.store(), "person-1", false).await.id;
+        let phone = paired_phone(d.store(), "person-1", true).await.id;
         let words = "start the deploy";
         let now = d.line_post(id, words.into(), When::Now);
         let sent = crate::phone::speaking(Some(phone), now).await.unwrap();
