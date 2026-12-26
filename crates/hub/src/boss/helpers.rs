@@ -323,7 +323,8 @@ pub(crate) async fn closed(bosses: &Bosses, helper: &Conversation, ask: &WorkIte
         .await?
         .iter()
         .any(|i| asks::is_ask(i) && i.state.is_open());
-    if more || store.tally(helper.id).await?.pending > 0 {
+    let tally = store.tally(helper.id).await?;
+    if more || tally.pending + tally.given > 0 {
         return told_main(bosses, helper, ask).await;
     }
     finished(bosses, helper, ask).await

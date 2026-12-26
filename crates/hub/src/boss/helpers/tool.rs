@@ -17,7 +17,7 @@ use super::{is_ended, is_helper, name};
 use crate::boss::channels::{self, FULL};
 use crate::boss::store::{BossStore, Conversation, WorkItem};
 use crate::boss::work::{self, asks};
-use crate::boss::{BossKey, Bosses};
+use crate::boss::Bosses;
 use crate::desk_crew::CrewHub;
 
 pub const NAME: &str = "crew.helper";
@@ -84,11 +84,9 @@ impl HelperTool {
         if main.child.is_some() {
             return Err("Only your main conversation starts and steers helpers: tell it what you need with crew.channel tell and wake: true.".into());
         }
-        if main.key.family() != BossKey::MAIN {
-            return Err(
-                "Helpers are kept beside your main conversation with the person, not a group's: do this work here."
-                    .into(),
-            );
+        let service = crew.service(&self.agent).ok_or(NOT_RUNNING)?;
+        if crate::boss::remote::is_remote(&service, &main) {
+            return Err("Helpers are kept beside a conversation on the person's own Desk, not a Desk group's elsewhere: do this work here.".into());
         }
         let r = Reached {
             crew: &crew,

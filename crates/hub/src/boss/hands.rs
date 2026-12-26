@@ -750,7 +750,8 @@ pub(crate) struct Seat {
     /// How long a turn waits for its session to be free of another.
     pub free_within: std::time::Duration,
     /// How long main's turn runs before it is told to hand what is left to
-    /// a helper ([`super::front::FRONT_SOFT`]), when it is told at all.
+    /// a helper ([`super::front::FRONT_SOFT`]): `None` for a main with no
+    /// helpers, whose turns are no front.
     pub front_soft: Option<std::time::Duration>,
     /// The crew whose asks of the person its quick replies weigh as open,
     /// when on this hub's own Desk.
@@ -919,7 +920,8 @@ async fn attempt(
         super::conversation::mark(service.sessions.as_ref(), sid, &c.key)?;
     }
     let ours = Own::mark(&turns.live, c.id);
-    let _front = c.child.is_none().then(|| super::front::Front::mark(c.id));
+    let _front =
+        (c.child.is_none() && seat.front_soft.is_some()).then(|| super::front::Front::mark(c.id));
     let _long = running_long(&turns.live, service, c, seat.front_soft);
     turn.live(Utc::now());
     let shown = Shown::of(&seat.broadcast, service, sid);

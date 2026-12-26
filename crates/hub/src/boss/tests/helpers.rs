@@ -1082,6 +1082,18 @@ async fn an_answer_told_again_by_a_turn_lost_after_it_closed_its_request_is_post
         })
         .await;
         assert_eq!(hub.posted(said), 1);
+        assert_eq!(
+            store
+                .conversation(helper.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .child
+                .unwrap()
+                .state,
+            ChannelState::Open,
+            "a helper at work on its turn still is when its request closes"
+        );
 
         hub.cancel.cancel();
         hub.overseer.live_turns.forget(&helper.id.to_string());
