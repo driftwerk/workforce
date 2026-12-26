@@ -254,7 +254,7 @@ impl Family {
 
     /// `threads`, every one on a row of `owner`'s main with the boss
     /// `agent`, with what stands on each: where it lives, the name of its
-    /// work, and what it waits on.
+    /// work, and what it waits on, a Needs you card's own thread too.
     pub(crate) async fn shown(
         &self,
         state: &GatewayState,
@@ -275,6 +275,7 @@ impl Family {
         };
         for t in threads {
             let Some(child) = self.child(&t.parent) else {
+                t.mark = waits_on_person(&needs, &t.parent, &[]).then_some(ThreadMark::Needs);
                 continue;
             };
             let item = self.item_of(child);
