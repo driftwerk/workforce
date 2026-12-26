@@ -146,6 +146,11 @@ impl DevicePairingService {
         Ok(found.map(|(device, _)| device).filter(live))
     }
 
+    /// Note that `device_id` is used now.
+    pub fn note_used(&self, device_id: &str) -> Result<()> {
+        self.store.update_device_last_used(device_id)
+    }
+
     /// List all paired devices.
     pub fn list_devices(&self) -> Result<Vec<ApprovedDevice>> {
         self.store.list_devices()

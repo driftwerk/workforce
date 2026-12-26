@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use parking_lot::Mutex;
 use rand::Rng;
-use tokio::time::{sleep, Instant};
+use tokio::time::{sleep, timeout, Instant};
 use workforce_identity::store::IdentityStore;
 use workforce_identity::types::IdentityStatus;
 use workforce_pairing::DevicePairingService;
@@ -18,6 +18,25 @@ const LOOKED_AT: Duration = Duration::from_secs(10);
 const LATELY: Duration = Duration::from_secs(1);
 /// How long a socket stays open while its device can't be read.
 const UNREAD_FOR: Duration = Duration::from_secs(5 * 60);
+/// How long one look may take.
+const READ_WITHIN: Duration = Duration::from_secs(5);
+
+struct Looks {
+    /// When it was last found to hold.
+    held_at: Instant,
+    /// When a look last ended, even one that read nothing.
+    tried_at: Instant,
+}
+
+impl Looks {
+    fn now() -> Self {
+        let now = Instant::now();
+        Self {
+            held_at: now,
+            tried_at: now,
+        }
+    }
+}
 
 /// The paired device whose token signed a socket in, and whose it then was.
 #[derive(Clone)]
@@ -27,8 +46,9 @@ pub(crate) struct SignedInBy {
     token_hash: String,
     device_id: String,
     person: Option<String>,
-    /// When it was last read.
-    read_at: Arc<Mutex<Instant>>,
+    looks: Arc<Mutex<Looks>>,
+    /// Held by the look under way, for as long as its thread runs.
+    looking: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl std::fmt::Debug for SignedInBy {
@@ -55,7 +75,8 @@ impl SignedInBy {
             token_hash: blake3::hash(token.as_bytes()).to_hex().to_string(),
             device_id: device_id.to_owned(),
             person: person.map(str::to_owned),
-            read_at: Arc::new(Mutex::new(Instant::now())),
+            looks: Arc::new(Mutex::new(Looks::now())),
+            looking: Arc::default(),
         }
     }
 
@@ -80,16 +101,57 @@ impl SignedInBy {
     /// Whether its token still signs in the same device, as the same person's.
     /// A store that can't be read says nothing of it, for so long.
     pub(crate) async fn still_holds(&self) -> bool {
-        let this = self.clone();
-        let read = tokio::task::spawn_blocking(move || this.holds()).await;
-        let holds = match read.map_err(eyre::Report::from).flatten() {
-            Ok(holds) => {
-                *self.read_at.lock() = Instant::now();
-                holds
+        self.look(Self::holds).await
+    }
+
+    /// [`Self::still_holds`], noting that the device is used.
+    pub(crate) async fn still_used(&self) -> bool {
+        self.look(|by| {
+            let holds = by.holds()?;
+            if holds {
+                by.pairing.note_used(&by.device_id)?;
             }
+            Ok(holds)
+        })
+        .await
+    }
+
+    /// [`Self::still_holds`], or did a moment ago.
+    pub(crate) async fn held_lately(&self) -> bool {
+        let is_recent = self.looks.lock().tried_at.elapsed() < LATELY;
+        is_recent || self.still_holds().await
+    }
+
+    /// Whether it was found to hold a moment ago.
+    pub(crate) fn is_read(&self) -> bool {
+        self.looks.lock().held_at.elapsed() < LATELY
+    }
+
+    /// What `read` finds, one at a time: whoever asks meanwhile is told what
+    /// is known.
+    async fn look(&self, read: fn(&Self) -> eyre::Result<bool>) -> bool {
+        let Ok(looking) = Arc::clone(&self.looking).try_lock_owned() else {
+            return self.may_be_unread();
+        };
+        let this = self.clone();
+        let read = tokio::task::spawn_blocking(move || {
+            let _looking = looking;
+            read(&this)
+        });
+        let found = match timeout(READ_WITHIN, read).await {
+            Ok(read) => read.map_err(eyre::Report::from).flatten(),
+            Err(late) => Err(late.into()),
+        };
+        let holds = match found {
+            Ok(true) => {
+                *self.looks.lock() = Looks::now();
+                true
+            }
+            Ok(false) => false,
             Err(e) => {
                 tracing::warn!(error = %e, "An open WebSocket's device couldn't be read");
-                self.read_at.lock().elapsed() < UNREAD_FOR
+                self.looks.lock().tried_at = Instant::now();
+                self.may_be_unread()
             }
         };
         if !holds {
@@ -98,10 +160,8 @@ impl SignedInBy {
         holds
     }
 
-    /// [`Self::still_holds`], or did a moment ago.
-    pub(crate) async fn held_lately(&self) -> bool {
-        let is_recent = self.read_at.lock().elapsed() < LATELY;
-        is_recent || self.still_holds().await
+    fn may_be_unread(&self) -> bool {
+        self.looks.lock().held_at.elapsed() < UNREAD_FOR
     }
 }
 
@@ -309,5 +369,72 @@ mod tests {
         assert!(by.held_lately().await);
         tokio::time::advance(LATELY).await;
         assert!(!by.held_lately().await);
+        assert!(!by.held_lately().await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_try_a_moment_ago_will_do() {
+        let data = tempfile::tempdir().unwrap();
+        let devices = data.path().join("devices.db");
+        let stores = Stores {
+            devices: Arc::new(SqlitePairingStore::open(&devices).unwrap()),
+            people: Arc::new(SqliteIdentityStore::in_memory().unwrap()),
+        };
+        stores.pair("mac", "t1");
+        let by = stores.signed_in("mac", "t1", None);
+        let created_at = |value: &str| {
+            let db = rusqlite::Connection::open(&devices).unwrap();
+            let sql = format!("UPDATE approved_devices SET created_at = {value}");
+            assert_eq!(db.execute(&sql, []).unwrap(), 1);
+        };
+        created_at("x'00'");
+        tokio::time::advance(LATELY).await;
+        assert!(by.held_lately().await && !by.is_read());
+
+        created_at("'2026-01-01T00:00:00Z'");
+        stores.devices.revoke_device("mac").unwrap();
+        assert!(by.held_lately().await);
+        tokio::time::advance(LATELY).await;
+        assert!(!by.held_lately().await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn while_a_read_takes_long() {
+        let stores = Stores {
+            devices: Arc::new(SqlitePairingStore::in_memory().unwrap()),
+            people: Arc::new(SqliteIdentityStore::in_memory().unwrap()),
+        };
+        stores.pair("mac", "t1");
+        let sam = stores.person_with("mac");
+        let by = stores.signed_in("mac", "t1", Some(&sam));
+
+        let (begin, begun) = std::sync::mpsc::channel();
+        let (end, ended) = std::sync::mpsc::channel::<()>();
+        let people = Arc::clone(&stores.people);
+        let busy = std::thread::spawn(move || {
+            people.change_links(sam.id, &|_| {
+                begin.send(()).unwrap();
+                let _ = ended.recv();
+            })
+        });
+        begun.recv().unwrap();
+
+        let time_passes = async {
+            tokio::task::yield_now().await;
+            tokio::time::advance(READ_WITHIN).await;
+        };
+        assert!(tokio::join!(by.still_holds(), time_passes).0);
+        tokio::select! {
+            biased;
+            holds = by.still_holds() => assert!(holds),
+            () = tokio::task::yield_now() => panic!("one look at a time"),
+        }
+        tokio::time::advance(UNREAD_FOR).await;
+        assert!(!by.still_holds().await);
+
+        drop(end);
+        assert!(busy.join().unwrap().unwrap());
+        drop(by.looking.lock().await);
+        assert!(by.still_holds().await);
     }
 }

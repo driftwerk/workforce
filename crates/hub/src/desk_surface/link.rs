@@ -267,8 +267,15 @@ fn holds(state: &GatewayState, identity: &str) -> bool {
 /// Whether what the link was admitted `by` still names `listener`'s person,
 /// read again on each ping so a revoked device, an expired token or a
 /// suspension ends their link; and, when it does, whether they hold the hub
-/// now.
+/// now, or did when that could last be read.
 async fn still_theirs(state: &GatewayState, by: &By, listener: &Listener) -> Option<bool> {
+    if let Some(device) = by.device() {
+        let still = device.still_used().await;
+        return still.then(|| match device.is_read() {
+            true => holds(state, &listener.identity),
+            false => listener.holds,
+        });
+    }
     by.names(state, &listener.identity)
         .await
         .then(|| holds(state, &listener.identity))

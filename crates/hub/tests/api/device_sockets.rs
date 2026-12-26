@@ -139,6 +139,15 @@ impl Hub {
     }
 }
 
+/// Whether a Desk's link answers its ping, or is over.
+async fn answers_a_ping(socket: &mut Socket) -> bool {
+    let ping = Message::Text(r#"{"type":"ping"}"#.into());
+    let _ = socket.send(ping).await;
+    heard(socket)
+        .await
+        .is_some_and(|said| said["type"] == "pong")
+}
+
 /// The next message, none once the connection is over.
 async fn heard(socket: &mut Socket) -> Option<Value> {
     let frame = tokio::time::timeout(Duration::from_secs(10), socket.next())
@@ -349,4 +358,35 @@ async fn sockets_that_are_quiet_on_postgres() {
         })
     };
     tokio::join!(on_postgres(Change::Again), on_postgres(Change::Away));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_desk_that_pings() {
+    let hub = hub(sqlite()).await;
+    let mut mac = hub.desk("mac").await;
+    let last_used = || {
+        let mac = hub.stores.devices.get_device_by_id("mac").unwrap();
+        mac.unwrap().last_used
+    };
+    let at_first = last_used();
+    assert!(answers_a_ping(&mut mac).await);
+    assert!(last_used() > at_first);
+
+    let (begin, begun) = std::sync::mpsc::channel();
+    let (end, ended) = std::sync::mpsc::channel::<()>();
+    let (people, sam) = (Arc::clone(&hub.stores.people), hub.sam.id);
+    let busy = std::thread::spawn(move || {
+        people.change_links(sam, &|_| {
+            begin.send(()).unwrap();
+            let _ = ended.recv();
+        })
+    });
+    begun.recv().unwrap();
+    assert!(answers_a_ping(&mut mac).await);
+    drop(end);
+    assert!(busy.join().unwrap().unwrap());
+
+    hub.stores.devices.revoke_device("mac").unwrap();
+    let ends = async { while answers_a_ping(&mut mac).await {} };
+    assert!(tokio::time::timeout(SOON, ends).await.is_ok());
 }
