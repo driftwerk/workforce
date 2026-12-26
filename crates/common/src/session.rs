@@ -3212,6 +3212,98 @@ pub struct SessionSearchResult {
     pub timestamp: DateTime<Utc>,
 }
 
+/// Who said a message a search of Desk threads asks for: the person, or the
+/// agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaidBy {
+    Person,
+    Agent,
+}
+
+impl SaidBy {
+    /// The role a message of theirs is kept under.
+    pub fn role(self) -> MessageRole {
+        match self {
+            Self::Person => MessageRole::User,
+            Self::Agent => MessageRole::Assistant,
+        }
+    }
+}
+
+/// Where a page of a search of Desk threads starts: just past the thread
+/// whose best match ranked `rank`, said at `at`, archived `seq`th. Written
+/// as `<rank's bits, hex>.<at, µs since the epoch>.<seq>`, so it reads back
+/// exactly.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ThreadHitCursor {
+    pub rank: f32,
+    pub at: DateTime<Utc>,
+    pub seq: i64,
+}
+
+impl std::fmt::Display for ThreadHitCursor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{:08x}.{}.{}",
+            self.rank.to_bits(),
+            self.at.timestamp_micros(),
+            self.seq
+        )
+    }
+}
+
+impl std::str::FromStr for ThreadHitCursor {
+    type Err = eyre::Report;
+
+    fn from_str(s: &str) -> eyre::Result<Self> {
+        let mut parts = s.split('.');
+        let (Some(rank), Some(at), Some(seq), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            eyre::bail!("{s:?} is no place in a search of threads");
+        };
+        Ok(Self {
+            rank: f32::from_bits(u32::from_str_radix(rank, 16)?),
+            at: DateTime::from_timestamp_micros(at.parse()?)
+                .ok_or_else(|| eyre::eyre!("{at:?} is no time"))?,
+            seq: seq.parse()?,
+        })
+    }
+}
+
+/// The most matches of one thread a search of Desk threads gives.
+pub const THREAD_HITS_MAX: usize = 5;
+
+/// What a search of a person's Desk DM threads, and of the messages they
+/// are on, asks for: messages matching `query` (web search syntax), said by
+/// `by`, in the thread on `thread`, before `before` and after `after`, in
+/// no thread on a parent `left_out` names, asides (notes, notices,
+/// reactions) only with `notes`; at most `threads` threads, from `from`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ThreadSearch {
+    pub query: String,
+    pub by: Option<SaidBy>,
+    pub thread: Option<String>,
+    pub before: Option<DateTime<Utc>>,
+    pub after: Option<DateTime<Utc>>,
+    pub left_out: Vec<String>,
+    pub notes: bool,
+    pub threads: usize,
+    pub from: Option<ThreadHitCursor>,
+}
+
+/// A message a search of Desk threads found: of the thread on `parent`, the
+/// parent itself (`anchor`) or one of the thread's own; `best` is where its
+/// thread's best match places the thread.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ThreadHit {
+    pub parent: String,
+    pub anchor: bool,
+    pub entry: TranscriptEntry,
+    pub best: ThreadHitCursor,
+}
+
 /// Outcome of scrubbing one session's stored messages at rest.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RedactionStats {
@@ -4058,6 +4150,21 @@ pub trait SessionStore: Send + Sync {
             messages.extend(slice);
         }
         Ok(ArchivePage { messages, has_more })
+    }
+
+    /// The matches of `search` in `owner`'s Desk DM threads with this
+    /// store's agent and in the messages of their DM those threads are on,
+    /// grouped by thread: at most [`THREAD_HITS_MAX`] of each of at most
+    /// `search.threads + 1` threads, the thread with the best match first,
+    /// each thread's best first. A match is what a person or the agent
+    /// said, never a tool row or a turn's failure. Only a store with a
+    /// full-text index searches them.
+    fn search_desk_threads(
+        &self,
+        _owner: &str,
+        _search: &ThreadSearch,
+    ) -> eyre::Result<Vec<ThreadHit>> {
+        eyre::bail!("this hub searches Desk threads only when its sessions are in Postgres")
     }
 
     /// The messages of `session_ids` that match `query`, newest first, at

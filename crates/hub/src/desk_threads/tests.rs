@@ -491,3 +491,218 @@ fn the_needs_you_list_marks_the_threads_it_is_about_and_no_other() {
     assert!(!waits_on_person(&list, "row-4", &[]));
     assert!(!waits_on_person(&[], "row-1", &[s1]));
 }
+
+#[test]
+fn what_a_query_wants_leaves_out_what_it_excludes() {
+    let words = |w: &[&str]| w.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+    assert_eq!(
+        Wanted::of(r#""Rate limit" or deploy -green -"red alert" held"#),
+        Wanted(vec![
+            vec![words(&["rate", "limit"]), words(&["deploy"])],
+            vec![words(&["held"])],
+        ])
+    );
+    assert_eq!(Wanted::of("or a or"), Wanted(vec![vec![words(&["a"])]]));
+    assert_eq!(Wanted::of("-only \"\" -"), Wanted(Vec::new()));
+    let wanted = Wanted::of(r#""rate limit" or deploy held"#);
+    assert!(wanted.shown_in("The deploy HELD"));
+    assert!(wanted.shown_in("the rate limit held"));
+    assert!(!wanted.shown_in("the rate held"));
+    assert!(!wanted.shown_in("deploy [redacted]"));
+    assert_eq!(wanted.words(), "rate limit deploy held");
+}
+
+/// A kept message of `ME`'s, said by `role` under the id `id`.
+fn kept(id: &str, role: MessageRole, text: &str) -> SessionMessage {
+    SessionMessage {
+        id: id.into(),
+        role,
+        ..SessionMessage::user(text, None, None, None)
+    }
+}
+
+/// The DM row `parent` of `agent`'s, and its thread holding `replies`.
+fn kept_thread(store: &dyn SessionStore, agent: &str, parent: &str, replies: &[&str]) {
+    let dm = store.get_or_create(DESK_CHANNEL, ME, agent).unwrap();
+    store
+        .append_to_archive(
+            &dm.id,
+            &kept(parent, MessageRole::User, &format!("{parent} question")),
+        )
+        .unwrap();
+    let thread = store
+        .get_or_create(&dm_thread_channel(parent), ME, agent)
+        .unwrap();
+    for (n, text) in replies.iter().enumerate() {
+        store
+            .append_to_archive(
+                &thread.id,
+                &kept(&format!("{parent}-{n}"), MessageRole::Assistant, text),
+            )
+            .unwrap();
+    }
+}
+
+fn search(query: &str, limit: usize) -> ThreadsSearch {
+    ThreadsSearch {
+        query: query.into(),
+        by: None,
+        thread: None,
+        before: None,
+        after: None,
+        finished: true,
+        notes: false,
+        limit,
+        cursor: None,
+    }
+}
+
+/// A search runs across every agent's threads as one list: pages hold each
+/// thread once, named by its work or its parent, each match as the thread
+/// shows it, and finished threads left out when asked.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_search_of_threads_pages_every_agents_threads_as_one() {
+    use workforce_common::session_postgres::PostgresSessionStore;
+    workforce_postgres::test_support::with_test_pool(
+        PostgresSessionStore::build_pool,
+        |pool| async move {
+            let scout_store: Arc<dyn SessionStore> =
+                PostgresSessionStore::with_pool(pool.clone(), "scout")
+                    .await
+                    .expect("store");
+            let finch_store: Arc<dyn SessionStore> =
+                PostgresSessionStore::with_shared_pool(pool, "finch");
+            kept_thread(
+                scout_store.as_ref(),
+                "scout",
+                "row-1",
+                &["the quarry deploy held"],
+            );
+            kept_thread(
+                scout_store.as_ref(),
+                "scout",
+                "row-2",
+                &["quarry quarry quarry rollout", "nothing else"],
+            );
+            kept_thread(
+                finch_store.as_ref(),
+                "finch",
+                "row-3",
+                &["a quarry note", "the deploys are slow"],
+            );
+            kept_thread(finch_store.as_ref(), "finch", "row-4", &["unrelated"]);
+            let family = Family {
+                children: vec![child(ChannelState::Done, None)],
+                items: vec![item(3, None, ItemState::Done, Holder::Boss)],
+                needs: Vec::new(),
+            };
+            let agents = [
+                Searched {
+                    speaker: scout(),
+                    store: scout_store,
+                    family: Some(family),
+                },
+                Searched {
+                    speaker: Speaker::agent("finch", "Finch"),
+                    store: finch_store,
+                    family: None,
+                },
+            ];
+
+            let all = searched(ME, &agents, &search("quarry", 10)).unwrap();
+            assert!(!all.more && all.next.is_none());
+            let mut found: Vec<(&str, &str, Option<&str>)> = all
+                .threads
+                .iter()
+                .map(|t| (t.agent.as_str(), t.parent.as_str(), t.name.as_deref()))
+                .collect();
+            found.sort();
+            assert_eq!(
+                found,
+                [
+                    ("finch", "row-3", Some("row-3 question")),
+                    ("scout", "row-1", Some("Larkspur PRs")),
+                    ("scout", "row-2", Some("row-2 question")),
+                ]
+            );
+            let row_2 = all.threads.iter().find(|t| t.parent == "row-2").unwrap();
+            assert_eq!(row_2.matches.len(), 1);
+            assert_eq!(row_2.matches[0].kind, MatchKind::Reply);
+            assert_eq!(row_2.matches[0].who, scout());
+            assert!(row_2.matches[0].excerpt.contains("quarry"));
+
+            let parents = |found: &FoundThreads| {
+                let mut parents: Vec<String> =
+                    found.threads.iter().map(|t| t.parent.clone()).collect();
+                parents.sort();
+                parents
+            };
+            assert_eq!(
+                parents(&searched(ME, &agents, &search("deploying", 10)).unwrap()),
+                ["row-1", "row-3"],
+                "a word is found by its stem"
+            );
+            assert_eq!(
+                parents(&searched(ME, &agents, &search("rollout or slow", 10)).unwrap()),
+                ["row-2", "row-3"],
+                "either side of an or"
+            );
+            assert!(all
+                .threads
+                .windows(2)
+                .all(|pair| pair[0].rank >= pair[1].rank));
+            let mut paged = Vec::new();
+            let mut cursor = None;
+            loop {
+                let page = searched(
+                    ME,
+                    &agents,
+                    &ThreadsSearch {
+                        cursor: cursor.clone(),
+                        ..search("quarry", 1)
+                    },
+                )
+                .unwrap();
+                assert_eq!(page.threads.len(), 1);
+                paged.push(page.threads[0].clone());
+                match page.next {
+                    Some(next) => cursor = Some(next),
+                    None => break,
+                }
+            }
+            assert_eq!(
+                paged, all.threads,
+                "pages, one after another, are the whole list"
+            );
+
+            let open = searched(
+                ME,
+                &agents,
+                &ThreadsSearch {
+                    finished: false,
+                    ..search("quarry", 10)
+                },
+            )
+            .unwrap();
+            assert!(open.threads.iter().all(|t| t.parent != "row-1"));
+            assert_eq!(open.threads.len(), 2);
+
+            assert!(matches!(
+                searched(
+                    ME,
+                    &agents,
+                    &ThreadsSearch {
+                        cursor: Some("nowhere".into()),
+                        ..search("quarry", 10)
+                    },
+                ),
+                Err(ConversationError::Invalid(_))
+            ));
+            assert!(searched("someone-else", &agents, &search("quarry", 10))
+                .unwrap()
+                .threads
+                .is_empty());
+        },
+    )
+    .await;
+}

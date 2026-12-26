@@ -1767,6 +1767,10 @@ const DESK_DM_THREADS: &str = "desk.dm_threads";
 /// a boss's, what it waits on; the hub link says `threads_changed` when a
 /// thread's replies, mark or unread move.
 const DESK_THREADS: &str = "desk.threads";
+/// Every thread of the person's, with every agent here, is searched at once
+/// by `GET /api/desk/threads/search`, through the archive's full-text
+/// index: offered only where sessions are in Postgres.
+const DESK_THREADS_SEARCH: &str = "desk.threads_search";
 /// A message in a DM may start the thread on itself
 /// ([`workforce_common::channels::desk::DeskTurn::starts_thread`]): sent on
 /// the thread's channel under the id the thread names, it is kept in the DM
@@ -1941,6 +1945,7 @@ pub(crate) fn desk_features(of_a_person: bool) -> Vec<String> {
         .chain(signals)
         .chain(reads)
         .chain(in_postgres.then_some(DESK_CLIENT_IDS))
+        .chain(in_postgres.then_some(DESK_THREADS_SEARCH))
         .map(str::to_string)
         .collect()
 }
@@ -1952,6 +1957,7 @@ const DM_ALONE: &[&str] = &[
     DESK_SEARCH,
     DESK_DM_THREADS,
     DESK_THREADS,
+    DESK_THREADS_SEARCH,
     crate::boss::channels::FEATURE,
     crate::boss::channels::RESUME_FEATURE,
     DESK_THREAD_STARTS,

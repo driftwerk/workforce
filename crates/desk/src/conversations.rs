@@ -2,7 +2,8 @@
 //! back: which changed since it last looked (`GET /api/desk/conversations`),
 //! one conversation's messages either side of a cursor or around a message
 //! (`GET /api/desk/conversations/{agent}`), the DM's messages that match words
-//! (`GET /api/desk/conversations/{agent}/search`), and closing a room's
+//! (`GET /api/desk/conversations/{agent}/search`), the matches in every
+//! thread of theirs (`GET /api/desk/threads/search`), and closing a room's
 //! conversation once the room is gone
 //! (`POST /api/desk/conversations/{agent}/close`), and deleting one of the
 //! person's own messages in their DM
@@ -25,6 +26,7 @@ use axum::{Json, Router};
 use chrono::{DateTime, SecondsFormat, SubsecRound, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use workforce_common::session::SaidBy;
 use workforce_core::desk::{DeliveryKind, DeskMark, Mark, ReadPoint, DESK_CHANNEL};
 
 /// The most messages one page holds, and how many a page holds unasked.
@@ -418,6 +420,71 @@ impl ThreadsPage {
     }
 }
 
+/// How many threads a page of a search of threads holds unasked, and the
+/// most it holds.
+pub const FOUND_THREADS_DEFAULT: usize = 50;
+pub const FOUND_THREADS_MAX: usize = 100;
+
+/// What a search of the person's threads asks for: messages matching
+/// `query` (full-text, as a web search reads it) in any thread of theirs
+/// with any agent, and in the messages their threads are on; said by `by`,
+/// in the thread on the message `thread`, before `before` and after
+/// `after`, in finished threads too with `finished`, asides too with
+/// `notes`; at most `limit` threads, from `cursor`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadsSearch {
+    pub query: String,
+    pub by: Option<SaidBy>,
+    pub thread: Option<String>,
+    pub before: Option<DateTime<Utc>>,
+    pub after: Option<DateTime<Utc>>,
+    pub finished: bool,
+    pub notes: bool,
+    pub limit: usize,
+    pub cursor: Option<String>,
+}
+
+/// Whether a match is the message a thread is on, or one of its replies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MatchKind {
+    Anchor,
+    Reply,
+}
+
+/// A message of a thread that matches a search: its id, who said it, when,
+/// what it is to the thread, and a few words of it around the match.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ThreadMatch {
+    pub id: String,
+    pub who: Speaker,
+    pub at: DateTime<Utc>,
+    pub kind: MatchKind,
+    pub excerpt: String,
+}
+
+/// A thread a search found: its agent, its parent, its name, how its best
+/// match ranks (`ts_rank` on English vectors, as a search of rooms ranks
+/// its own) and its matches, the best first.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct FoundThread {
+    pub agent: String,
+    pub parent: String,
+    pub name: Option<String>,
+    pub rank: f32,
+    pub matches: Vec<ThreadMatch>,
+}
+
+/// A page of a search of threads, the thread with the best match first;
+/// `next` is where the page after it starts, when more remain.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct FoundThreads {
+    pub threads: Vec<FoundThread>,
+    pub more: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
+}
+
 /// A reply in a thread, also sent to the DM: its text, and the id of the DM
 /// message the thread is on.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -629,6 +696,19 @@ pub trait Conversations: Send + Sync {
             "this hub does not search conversations".into(),
         ))
     }
+
+    /// A page of the matches of `search` in the caller's threads with every
+    /// agent here, grouped by thread.
+    async fn search_threads(
+        &self,
+        _headers: &HeaderMap,
+        _token: Option<&str>,
+        _search: ThreadsSearch,
+    ) -> Result<FoundThreads, ConversationError> {
+        Err(ConversationError::Unavailable(
+            "this hub does not search threads".into(),
+        ))
+    }
 }
 
 #[derive(Deserialize)]
@@ -696,18 +776,10 @@ async fn search(
     Path(agent): Path<String>,
     Query(q): Query<SearchQuery>,
 ) -> Response {
-    let Some(query) = present(&q.q) else {
-        return ConversationError::Invalid("a search needs words to look for".into())
-            .into_response();
+    let query = match searched(&q.q) {
+        Ok(query) => query,
+        Err(e) => return e.into_response(),
     };
-    let query = query.trim();
-    if query.chars().count() > QUERY_MAX_CHARS || query.split_whitespace().count() > QUERY_MAX_WORDS
-    {
-        return ConversationError::Invalid(format!(
-            "a search is at most {QUERY_MAX_CHARS} characters and {QUERY_MAX_WORDS} words"
-        ))
-        .into_response();
-    }
     let limit = q.limit.unwrap_or(MATCHES_DEFAULT).clamp(1, MATCHES_MAX);
     c.search(
         &headers,
@@ -720,6 +792,76 @@ async fn search(
     .await
     .map(Json)
     .into_response()
+}
+
+/// The words a search asks for: some, and not too many.
+fn searched(q: &Option<String>) -> Result<&str, ConversationError> {
+    let query = present(q)
+        .map(str::trim)
+        .ok_or_else(|| ConversationError::Invalid("a search needs words to look for".into()))?;
+    match query.chars().count() > QUERY_MAX_CHARS
+        || query.split_whitespace().count() > QUERY_MAX_WORDS
+    {
+        true => Err(ConversationError::Invalid(format!(
+            "a search is at most {QUERY_MAX_CHARS} characters and {QUERY_MAX_WORDS} words"
+        ))),
+        false => Ok(query),
+    }
+}
+
+#[derive(Deserialize)]
+struct ThreadsSearchQuery {
+    token: Option<String>,
+    q: Option<String>,
+    from: Option<String>,
+    #[serde(rename = "in")]
+    thread: Option<String>,
+    before: Option<DateTime<Utc>>,
+    after: Option<DateTime<Utc>>,
+    finished: Option<bool>,
+    notes: Option<bool>,
+    limit: Option<usize>,
+    cursor: Option<String>,
+}
+
+async fn search_threads(
+    State(c): State<Arc<dyn Conversations>>,
+    headers: HeaderMap,
+    Query(q): Query<ThreadsSearchQuery>,
+) -> Response {
+    let query = match searched(&q.q) {
+        Ok(query) => query.to_string(),
+        Err(e) => return e.into_response(),
+    };
+    let by = match present(&q.from) {
+        None => None,
+        Some("you") => Some(SaidBy::Person),
+        Some("agent") => Some(SaidBy::Agent),
+        Some(other) => {
+            return ConversationError::Invalid(format!(
+                "{other:?} is no one to search by: say you or agent"
+            ))
+            .into_response()
+        }
+    };
+    let search = ThreadsSearch {
+        query,
+        by,
+        thread: present(&q.thread).map(str::to_string),
+        before: q.before,
+        after: q.after,
+        finished: q.finished.unwrap_or(true),
+        notes: q.notes.unwrap_or(false),
+        limit: q
+            .limit
+            .unwrap_or(FOUND_THREADS_DEFAULT)
+            .clamp(1, FOUND_THREADS_MAX),
+        cursor: present(&q.cursor).map(str::to_string),
+    };
+    c.search_threads(&headers, q.token.as_deref(), search)
+        .await
+        .map(Json)
+        .into_response()
 }
 
 async fn active(
@@ -852,6 +994,7 @@ pub fn router(conversations: Arc<dyn Conversations>) -> Router {
         .route("/api/desk/conversations/{agent}", get(conversation))
         .route("/api/desk/conversations/{agent}/search", get(search))
         .route("/api/desk/conversations/{agent}/threads", get(threads))
+        .route("/api/desk/threads/search", get(search_threads))
         .route(
             "/api/desk/conversations/{agent}/messages",
             post(copy_to_chat),
@@ -893,6 +1036,7 @@ mod tests {
         Memories(String, String),
         Delete(String, String, Delete),
         Threads(String, Option<String>, usize),
+        SearchThreads(ThreadsSearch),
         Copy(String, String, String),
     }
 
@@ -1036,6 +1180,33 @@ mod tests {
                 }],
                 more: true,
                 next: Some("2026-10-28T09:00:00.000000Z/m1".into()),
+            })
+        }
+
+        async fn search_threads(
+            &self,
+            headers: &HeaderMap,
+            token: Option<&str>,
+            search: ThreadsSearch,
+        ) -> Result<FoundThreads, ConversationError> {
+            self.check(headers, token)?;
+            self.0.lock().unwrap().push(Ask::SearchThreads(search));
+            Ok(FoundThreads {
+                threads: vec![FoundThread {
+                    agent: "scout".into(),
+                    parent: "m1".into(),
+                    name: Some("Larkspur PRs".into()),
+                    rank: 0.5,
+                    matches: vec![ThreadMatch {
+                        id: "r1".into(),
+                        who: Speaker::agent("scout", "Scout"),
+                        at: "2026-10-28T09:00:00Z".parse().unwrap(),
+                        kind: MatchKind::Reply,
+                        excerpt: "…the rate limit held".into(),
+                    }],
+                }],
+                more: true,
+                next: Some("3f800000.1761642000000000.7".into()),
             })
         }
 
@@ -1384,6 +1555,95 @@ mod tests {
             let (status, _) = post(bad).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_search_of_threads_answers_them_grouped_and_reads_what_it_asks() {
+        let asked = Arc::new(Asked::default());
+        let auth = Some("Bearer device-token");
+        let (status, body) = get(
+            Arc::clone(&asked),
+            "/api/desk/threads/search?q=rate%20limit",
+            auth,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body,
+            json!({
+                "threads": [{
+                    "agent": "scout", "parent": "m1", "name": "Larkspur PRs", "rank": 0.5,
+                    "matches": [{
+                        "id": "r1",
+                        "who": {"kind": "agent", "id": "scout", "name": "Scout"},
+                        "at": "2026-10-28T09:00:00Z", "kind": "reply",
+                        "excerpt": "…the rate limit held",
+                    }],
+                }],
+                "more": true,
+                "next": "3f800000.1761642000000000.7",
+            })
+        );
+        let plain = ThreadsSearch {
+            query: "rate limit".into(),
+            by: None,
+            thread: None,
+            before: None,
+            after: None,
+            finished: true,
+            notes: false,
+            limit: FOUND_THREADS_DEFAULT,
+            cursor: None,
+        };
+        assert_eq!(asked.last(), Ask::SearchThreads(plain.clone()));
+        let (status, _) = get(
+            Arc::clone(&asked),
+            "/api/desk/threads/search?q=deploy&from=you&in=m1&before=2026-10-28T09:00:00Z\
+             &after=2026-10-01T00:00:00Z&finished=false&notes=true&limit=500&cursor=c1",
+            auth,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            asked.last(),
+            Ask::SearchThreads(ThreadsSearch {
+                query: "deploy".into(),
+                by: Some(SaidBy::Person),
+                thread: Some("m1".into()),
+                before: Some("2026-10-28T09:00:00Z".parse().unwrap()),
+                after: Some("2026-10-01T00:00:00Z".parse().unwrap()),
+                finished: false,
+                notes: true,
+                limit: FOUND_THREADS_MAX,
+                cursor: Some("c1".into()),
+            })
+        );
+        let (_, _) = get(
+            Arc::clone(&asked),
+            "/api/desk/threads/search?q=x&from=agent&limit=0",
+            auth,
+        )
+        .await;
+        assert_eq!(
+            asked.last(),
+            Ask::SearchThreads(ThreadsSearch {
+                query: "x".into(),
+                by: Some(SaidBy::Agent),
+                limit: 1,
+                ..plain
+            })
+        );
+        for bad in [
+            "/api/desk/threads/search",
+            "/api/desk/threads/search?q=%20",
+            "/api/desk/threads/search?q=x&from=everyone",
+            "/api/desk/threads/search?q=x&before=yesterday",
+        ] {
+            let (status, _) = get(Arc::clone(&asked), bad, auth).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+        }
+        let (status, _) = get(asked, "/api/desk/threads/search?q=x", None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]

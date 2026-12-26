@@ -22,7 +22,8 @@ use workforce_desk::attachments::{Attachment, MAX_PER_MESSAGE};
 use workforce_desk::phone::Phone;
 use workforce_desk::{
     Active, Author, Close, Closed, ConversationError, ConversationRead, Conversations, Copied,
-    CopyToChat, Cursor, Match, Matches, Page, PutRead, Said, Speaker, Threads, ThreadsPage,
+    CopyToChat, Cursor, FoundThreads, Match, Matches, Page, PutRead, Said, Speaker, Threads,
+    ThreadsPage, ThreadsSearch,
 };
 
 use crate::desk_phones::caller_of;
@@ -505,21 +506,13 @@ pub(crate) fn search(
 /// what it shows differs from what was kept (a secret redacted), the words
 /// must be in what it shows, so a search can't find what the page hides.
 fn matched(entry: &TranscriptEntry, agent: &Speaker, head: &Session, query: &str) -> Option<Match> {
-    let said = said(entry, agent, None)?;
-    let text = match said.from {
-        Author::Agent => crate::spoken_text::kept_text(head, &said.text).into_owned(),
-        Author::User => said.text,
-    };
-    if text != entry.content {
-        let shown = text.to_lowercase();
-        if !query
+    let (said, text) = shown_text(entry, agent, head)?;
+    let shown = text.to_lowercase();
+    let hides = text != entry.content
+        && !query
             .split_whitespace()
-            .all(|word| shown.contains(&word.to_lowercase()))
-        {
-            return None;
-        }
-    }
-    Some(Match {
+            .all(|word| shown.contains(&word.to_lowercase()));
+    (!hides).then(|| Match {
         id: said.id,
         from: said.from,
         at: said.at,
@@ -527,10 +520,25 @@ fn matched(entry: &TranscriptEntry, agent: &Speaker, head: &Session, query: &str
     })
 }
 
+/// `entry` as the conversation whose head is `head` shows it, and its text
+/// as shown there, when it shows it.
+pub(crate) fn shown_text(
+    entry: &TranscriptEntry,
+    agent: &Speaker,
+    head: &Session,
+) -> Option<(Said, String)> {
+    let said = said(entry, agent, None)?;
+    let text = match said.from {
+        Author::Agent => crate::spoken_text::kept_text(head, &said.text).into_owned(),
+        Author::User => said.text.clone(),
+    };
+    Some((said, text))
+}
+
 /// A few words of `text` on one line, around the first of `query`'s words it
 /// holds (their letters and digits, so `deploy,` finds `deploy`), or from
 /// its start; `…` marks what was cut.
-fn excerpt(text: &str, query: &str) -> String {
+pub(crate) fn excerpt(text: &str, query: &str) -> String {
     let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let lower = line.to_lowercase();
     let hit = query
@@ -1053,6 +1061,40 @@ impl Conversations for HubConversations {
             }
         }
         Ok(listed)
+    }
+
+    /// Every agent here is searched for the caller's own threads alone:
+    /// the person comes from the request, never from what it asks for.
+    async fn search_threads(
+        &self,
+        headers: &HeaderMap,
+        token: Option<&str>,
+        search: ThreadsSearch,
+    ) -> Result<FoundThreads, ConversationError> {
+        let owner = self.person(headers, token).await?;
+        let registry = &self.0.registry;
+        let mut agents = Vec::new();
+        for id in registry.agent_ids() {
+            let agent = id.as_str();
+            let Some(service) = registry.get(agent) else {
+                continue;
+            };
+            let family = crate::desk_threads::Family::of(&self.0, &owner, agent)
+                .await
+                .unwrap_or_else(|e| {
+                    tracing::warn!(agent, error = %format!("{e:#}"), "reading a boss's family for a search of its threads failed");
+                    None
+                });
+            agents.push(crate::desk_threads::Searched {
+                speaker: Speaker::agent(
+                    agent,
+                    &service.display_name().unwrap_or_else(|| agent.to_string()),
+                ),
+                store: Arc::clone(&service.sessions),
+                family,
+            });
+        }
+        crate::desk_threads::searched(&owner, &agents, &search)
     }
 
     async fn copy_to_chat(
