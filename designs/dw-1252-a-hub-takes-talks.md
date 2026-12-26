@@ -72,7 +72,7 @@ The key is the session's channel, in scope from the turn's first step to its las
 
 The tool gate is one function, called for the hub's own agents, for Claude Code and for Codex, so the refusal is the same for all three.
 
-The tools left off are `talk::DELEGATING` (shared with boss conversations) and `talk::NEVER`: other agents, approvals, secrets and sign-ins, the person's Desk and devices and their other conversations, what keeps running (promises, environments, index passes, mail rules, refreshing feeds), and what changes the agent afterwards (skills, servers, settings). Of a few tools with an `action`, only some are taken (`talk::ACTIONS`).
+The tools left off are `talk::DELEGATING` (shared with boss conversations) and `talk::NEVER`: other agents, approvals, secrets and sign-ins, the person's Desk and devices, any browser (it may hold their sign-ins) and their other conversations, making images, speech or video on a paid service, what keeps running (promises, environments, index passes, mail rules, refreshing feeds), and what changes the agent afterwards (skills, servers, settings). Of a few tools with an `action`, only some are taken (`talk::ACTIONS`).
 
 The lists are the first refusal, not the only one: a tool they miss still can't write a file, or start a job, a workflow or a monitor, because the code that does so refuses a talk itself. A test sorts the tools the hub's source names into refused or allowed. The hub's own are named one by one, so a new one fails it until someone sorts it; a family on an outside service is allowed whole. Tools named only as the hub runs (a connected server's, a skill's) are held by the gate and by those refusals.
 

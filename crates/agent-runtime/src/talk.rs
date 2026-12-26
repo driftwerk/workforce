@@ -88,8 +88,6 @@ const NEVER: &[&str] = &[
     "claude_code.*",
     "codex.*",
     "connections.*",
-    "browser.sign_in",
-    "browser.signed_in",
     "calendar.connect",
     "email.setup",
     "freeagent.setup",
@@ -108,7 +106,9 @@ const NEVER: &[&str] = &[
     "relationship_status",
     "session.set_label",
     "sessions",
-    // Act on the person's Desk and devices.
+    // Act on the person's Desk and devices, or in a browser that may hold
+    // their sign-ins.
+    "browser.*",
     "calendar.change",
     "calendar.save_view",
     "chrome.*",
@@ -127,6 +127,10 @@ const NEVER: &[&str] = &[
     "filesystem.write",
     "github.clone",
     "database.execute",
+    // Spend on a paid service beyond the turn's own model.
+    "generate_image",
+    "generate_speech",
+    "generate_video",
     // Leave something running: a job, a promise, an environment, an index
     // pass, a rule or a feed that refreshes by itself.
     "dashboard.*",
@@ -369,6 +373,8 @@ mod tests {
             "session.set_label",
             "sentinel.integrity",
             "bank.transactions",
+            "browser.navigate",
+            "generate_video",
             "activity_history",
             "database.execute",
             "sessions",
