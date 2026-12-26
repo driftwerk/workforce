@@ -199,7 +199,7 @@ pub(crate) async fn tell(
         kind: NoticeKind::Handed,
         source: "boss".into(),
         about: Some(channels::about(main.id)),
-        dedupe: format!("main:{}:{said}", main.latest_turn()),
+        dedupe: format!("{FROM_MAIN}{}:{said}", main.latest_turn()),
         text: words,
         at: store.now().await?,
         digest: None,
@@ -214,6 +214,14 @@ pub(crate) async fn tell(
         bosses.bus.kick(helper.id).await;
     }
     Ok(told)
+}
+
+/// What the words [`tell`] gives a helper are kept by begins with.
+const FROM_MAIN: &str = "main:";
+
+/// Whether `notice` is main's words to a helper ([`tell`]).
+pub(crate) fn from_main(notice: &NewNotice) -> bool {
+    notice.kind == NoticeKind::Handed && notice.dedupe.starts_with(FROM_MAIN)
 }
 
 /// Stops `helper`, `service`'s, at once wherever its turn runs: ended
@@ -253,17 +261,17 @@ const ENDED: &str = "the helper ended";
 
 /// Ends `helper` as it stood when read, in one step, so it takes no turn
 /// again until [`start`] opens it and what comes for it meanwhile goes to
-/// main: archived, the person's words it has not answered told to main,
-/// what it held handed back to main, open, and what else waits for it left
-/// done. One woken after it ended is ended again, so nothing is left
-/// waiting on it. Whether it ended: not when it was started again since it
-/// was read, which that start goes on with.
+/// main: archived, the person's words it has not answered and main's it
+/// has not heard told to main, what it held handed back to main, open, and
+/// what else waits for it left done. One woken after it ended is ended
+/// again, so nothing is left waiting on it. Whether it ended: not when it
+/// was started again since it was read, which that start goes on with.
 pub(crate) async fn ended(bosses: &Bosses, helper: &Conversation) -> Result<bool> {
     let store = bosses.store.as_ref();
     let Some(starts) = helper.child.as_ref().map(|c| c.starts) else {
         return Ok(false);
     };
-    let told = channels::wrote_to_main(store, helper).await?;
+    let told = channels::left_for_main(store, helper).await?;
     let Some((_, said)) = store.end_helper(helper.id, starts, ENDED, &told).await? else {
         return Ok(false);
     };

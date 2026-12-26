@@ -970,6 +970,14 @@ async fn a_helper_whose_turn_fails_hands_its_request_back_and_wakes_main() {
                 .then_some(())
         })
         .await;
+        assert!(
+            store
+                .noticed(c.id, &format!("channel:{}:unheard:main:late", helper.id))
+                .await
+                .unwrap()
+                .is_some(),
+            "main's words it never heard are main's again"
+        );
     })
     .await;
 }

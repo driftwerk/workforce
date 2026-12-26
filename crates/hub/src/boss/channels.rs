@@ -492,6 +492,7 @@ text_enum!(Event {
     Blocked => "blocked",
     Followed => "followed",
     Answered => "answered",
+    Unheard => "unheard",
 });
 
 /// What a child tells main of itself: that it opened for a piece of work,
@@ -500,7 +501,8 @@ text_enum!(Event {
 /// `crew.channel tell`, gave its work back with channels off, was written
 /// to by the person meanwhile, heard a session's turn that is blocked or
 /// that the person follows, or, a helper, answered the person's request it
-/// was for. Only what main must act on wakes it;
+/// was for or ended before it heard what main told it. Only what main must
+/// act on wakes it;
 /// the rest waits for its next round, beside the situation board
 /// ([`super::board`]).
 impl Event {
@@ -523,9 +525,10 @@ impl Event {
             Self::Blocked => "has a session blocked",
             Self::Followed => "has news the person asked to hear",
             Self::Answered => "answered the person",
+            Self::Unheard => "ended before it heard what you told it, which is yours again",
         };
         let shown = match self {
-            Self::Says | Self::Wrote => work::clip(text, SAYS_SHOWN),
+            Self::Says | Self::Wrote | Self::Unheard => work::clip(text, SAYS_SHOWN),
             _ => work::clip(text.lines().next().unwrap_or_default(), LINE_SHOWN),
         };
         let quoted = quoted_own(&shown, name);
@@ -543,7 +546,8 @@ impl Event {
             | Self::Off
             | Self::Wrote
             | Self::Blocked
-            | Self::Followed => Weight::Important,
+            | Self::Followed
+            | Self::Unheard => Weight::Important,
         }
     }
 }
@@ -633,20 +637,27 @@ fn to_main(
     }
 }
 
-/// What tells `child`'s main each of the person's words it can't answer
-/// now, once, as [`tell_main`] tells [`Event::Wrote`]: main is woken for it.
-pub(crate) async fn wrote_to_main(
+/// What tells `child`'s main, once, of a notice it left undone that main
+/// must act on, as [`tell_main`] tells it: the person's words it can't
+/// answer now ([`Event::Wrote`]), or main's own it never heard
+/// ([`Event::Unheard`]); main is woken for either.
+pub(crate) async fn left_for_main(
     store: &dyn BossStore,
     child: &Conversation,
-) -> Result<impl Fn(&Notice) -> NewNotice + Send + Sync> {
+) -> Result<impl Fn(&Notice) -> Option<NewNotice> + Send + Sync> {
     let (name, at, child) = (
         named(store, child).await?,
         store.now().await?,
         child.clone(),
     );
-    Ok(move |words: &Notice| {
-        let text = Event::Wrote.told(&name, &words.notice.text);
-        to_main(&child, Event::Wrote, &words.notice.dedupe, text, at)
+    Ok(move |left: &Notice| {
+        let event = match left.notice.kind {
+            NoticeKind::Person | NoticeKind::PersonElsewhere => Event::Wrote,
+            NoticeKind::Handed if super::helpers::from_main(&left.notice) => Event::Unheard,
+            _ => return None,
+        };
+        let text = event.told(&name, &left.notice.text);
+        Some(to_main(&child, event, &left.notice.dedupe, text, at))
     })
 }
 

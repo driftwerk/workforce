@@ -852,7 +852,7 @@ impl BossStore for PostgresBossStore {
         id: Uuid,
         starts: i64,
         note: &str,
-        told: &(dyn for<'n> Fn(&'n Notice) -> NewNotice + Send + Sync),
+        told: &(dyn for<'n> Fn(&'n Notice) -> Option<NewNotice> + Send + Sync),
     ) -> Result<Option<(Conversation, bool)>> {
         let mut client = self.pool.get().await?;
         let tx = client.transaction().await?;
@@ -874,7 +874,9 @@ impl BossStore for PostgresBossStore {
         let mut left = tx
             .query(
                 "UPDATE inbox SET state = 'done', done_at = now(), note = $2 \
-                 WHERE conversation = $1 AND state <> 'done' RETURNING *",
+                 WHERE seq IN (SELECT seq FROM inbox WHERE conversation = $1 \
+                     AND state <> 'done' ORDER BY seq FOR NO KEY UPDATE) \
+                 RETURNING *",
                 &[&id, &note],
             )
             .await?
@@ -883,22 +885,21 @@ impl BossStore for PostgresBossStore {
             .collect::<Result<Vec<_>>>()?;
         left.sort_by_key(|n| n.seq);
         let mut said = false;
-        for words in left.iter().filter(|n| {
-            matches!(
-                n.notice.kind,
-                NoticeKind::Person | NoticeKind::PersonElsewhere
-            )
-        }) {
-            said |= record_in(&*tx, &told(words)).await?.is_some();
+        for notice in left.iter().filter_map(told) {
+            said |= record_in(&*tx, &notice).await?.is_some();
         }
         for row in tx
             .query(
-                "SELECT id FROM work_items WHERE held_by = $1 ORDER BY id",
+                "SELECT w.id FROM work_items w WHERE w.held_by = $1 \
+                     AND NOT EXISTS (SELECT 1 FROM work_items p \
+                         WHERE p.conversation = w.conversation AND p.id = w.parent \
+                           AND p.held_by = $1) \
+                 ORDER BY w.id",
                 &[&id],
             )
             .await?
         {
-            handed_in(&tx, row.try_get(0)?, None, root).await?;
+            handed_in(&tx, row.try_get(0)?, Some(Some(id)), root).await?;
         }
         tx.commit().await?;
         Ok(Some((ended, said)))

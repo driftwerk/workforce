@@ -3381,12 +3381,15 @@ async fn helper_children(store: &dyn BossStore) {
     );
 }
 
-/// What a helper's end tells main of the person's words `n`, in a test.
-fn told_main(main: Uuid) -> impl Fn(&Notice) -> NewNotice + Send + Sync {
-    move |n: &Notice| NewNotice {
-        conversation: main,
-        dedupe: format!("wrote:{}", n.notice.dedupe),
-        ..n.notice.clone()
+/// What a helper's end tells main of what it left undone, in a test: all
+/// but its briefs.
+fn told_main(main: Uuid) -> impl Fn(&Notice) -> Option<NewNotice> + Send + Sync {
+    move |n: &Notice| {
+        (!n.notice.dedupe.starts_with("brief:")).then(|| NewNotice {
+            conversation: main,
+            dedupe: format!("wrote:{}", n.notice.dedupe),
+            ..n.notice.clone()
+        })
     }
 }
 
@@ -3394,6 +3397,13 @@ async fn helper_starts_and_ends(store: &dyn BossStore) {
     let main = conversation(store, &unique("kingsley"), "main").await;
     let ask = store
         .add_item(&item(main.id, "Audit the migrations", 0))
+        .await
+        .unwrap();
+    let step = store
+        .add_item(&WorkItem {
+            parent: Some(ask.id),
+            ..item(main.id, "List the tables", 0)
+        })
         .await
         .unwrap();
     let helper = store
@@ -3415,6 +3425,7 @@ async fn helper_starts_and_ends(store: &dyn BossStore) {
     assert_eq!((starts(&started), state(&started)), (1, ChannelState::Open));
     assert!(started.pause.is_none(), "its stop lifted with its start");
     assert_eq!(held_by(store, ask_id).await, Some(id), "handed its request");
+    assert_eq!(held_by(store, step.id).await, Some(id), "and its steps");
     for (seen, why) in [
         (0, "started once from what was read"),
         (1, "never started again while at work on its request"),
@@ -3434,6 +3445,11 @@ async fn helper_starts_and_ends(store: &dyn BossStore) {
         .await
         .unwrap()
         .unwrap();
+    store
+        .record(&notice(id, NoticeKind::Handed, "main:t1"))
+        .await
+        .unwrap()
+        .unwrap();
 
     let (ended, said) = store
         .end_helper(id, 1, "ended", &told)
@@ -3442,16 +3458,23 @@ async fn helper_starts_and_ends(store: &dyn BossStore) {
         .unwrap();
     assert_eq!(state(&ended), ChannelState::Archived);
     assert!(said, "main told the person's words it left");
-    assert!(store
-        .noticed(main.id, "wrote:dm:m1")
-        .await
-        .unwrap()
-        .is_some());
+    for (left, carried) in [("dm:m1", true), ("main:t1", true), ("brief:1", false)] {
+        assert_eq!(
+            store
+                .noticed(main.id, &format!("wrote:{left}"))
+                .await
+                .unwrap()
+                .is_some(),
+            carried,
+            "{left} told main as its end words it"
+        );
+    }
     assert_eq!(
         held_by(store, ask_id).await,
         None,
         "its request main's again"
     );
+    assert_eq!(held_by(store, step.id).await, None, "and its steps");
     assert!(store.pending(id, 10).await.unwrap().is_empty());
     let (_, again) = store
         .end_helper(id, 1, "ended", &told)
@@ -3826,6 +3849,68 @@ mod postgres {
             let (one, two) = (one.unwrap(), two.unwrap());
             assert_eq!(one, two, "one conversation acts on a session");
             assert!([x.id, y.id].contains(&one.conversation));
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_helper_ending_as_its_request_is_taken_never_deadlocks_nor_takes_it_back() {
+        on_postgres(|a, b, _, _| async move {
+            let main = conversation(&*a, &unique("kingsley"), "main").await;
+            let sorted = |first: u8| {
+                let mut id = *Uuid::new_v4().as_bytes();
+                id[0] = first;
+                Uuid::from_bytes(id)
+            };
+            let ask = a
+                .add_item(&WorkItem {
+                    id: sorted(0xff),
+                    ..item(main.id, "Audit the migrations", 0)
+                })
+                .await
+                .unwrap();
+            let mut steps = Vec::new();
+            for n in 0..6 {
+                let step = WorkItem {
+                    id: sorted(0),
+                    parent: Some(ask.id),
+                    ..item(main.id, &format!("Step {n}"), n)
+                };
+                steps.push(a.add_item(&step).await.unwrap().id);
+            }
+            let helper = a
+                .ensure_helper(Uuid::new_v4(), &main, ask.id, "row-1")
+                .await
+                .unwrap();
+            let channel = a
+                .ensure_child(Uuid::new_v4(), &main, Some(Uuid::new_v4()), "row-2")
+                .await
+                .unwrap();
+            let told = told_main(main.id);
+            for n in 0..40 {
+                let brief = notice(helper.id, NoticeKind::Handed, &format!("brief:{n}"));
+                a.start_helper(helper.id, n, ask.id, &brief)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let elsewhere = (n % 2 == 1).then_some(channel.id);
+                let (ended, taken) =
+                    tokio::join!(a.end_helper(helper.id, n + 1, "ended", &told), async {
+                        match elsewhere {
+                            Some(to) => b.hand(ask.id, to).await,
+                            None => b.hand_from(ask.id, Some(helper.id), main.id).await,
+                        }
+                    });
+                assert!(ended.unwrap().is_some(), "ended, round {n}");
+                assert!(
+                    taken.unwrap() || elsewhere.is_none(),
+                    "the channel took it, round {n}"
+                );
+                for id in std::iter::once(ask.id).chain(steps.iter().copied()) {
+                    assert_eq!(held_by(&*a, id).await, elsewhere, "round {n}");
+                }
+                a.hand(ask.id, main.id).await.unwrap();
+            }
         })
         .await;
     }

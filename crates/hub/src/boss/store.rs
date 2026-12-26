@@ -932,18 +932,18 @@ pub trait BossStore: Send + Sync {
         brief: &NewNotice,
     ) -> Result<Option<Conversation>>;
     /// Ends the helper `id`, as it stood when it had been started `starts`
-    /// times, in one step: archived, the person's words it has not answered
-    /// recorded for its main as `told` words them, what it holds handed back
-    /// to main with the sessions on it, and every notice of its not done
-    /// left done with `note`. The helper as it is now and whether main was
-    /// told anything, or `None` when it was started again since or is no
-    /// helper.
+    /// times, in one step: archived, each notice of its not done that `told`
+    /// words for its main recorded there, oldest first, what it holds handed
+    /// back to main with the sessions on it, and every notice of its not
+    /// done left done with `note`. The helper as it is now and whether main
+    /// was told anything, or `None` when it was started again since or is
+    /// no helper.
     async fn end_helper(
         &self,
         id: Uuid,
         starts: i64,
         note: &str,
-        told: &(dyn for<'n> Fn(&'n Notice) -> NewNotice + Send + Sync),
+        told: &(dyn for<'n> Fn(&'n Notice) -> Option<NewNotice> + Send + Sync),
     ) -> Result<Option<(Conversation, bool)>>;
     /// The Watch of `parent`, a main conversation, on `anchor`, made with
     /// `id` when it has none: never counted among its open children.

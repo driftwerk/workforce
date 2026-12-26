@@ -517,7 +517,7 @@ impl BossStore for MemoryBossStore {
         id: Uuid,
         starts: i64,
         note: &str,
-        told: &(dyn for<'n> Fn(&'n Notice) -> NewNotice + Send + Sync),
+        told: &(dyn for<'n> Fn(&'n Notice) -> Option<NewNotice> + Send + Sync),
     ) -> Result<Option<(Conversation, bool)>> {
         let now = Utc::now();
         let mut rows = self.rows.lock();
@@ -539,15 +539,8 @@ impl BossStore for MemoryBossStore {
         let words: Vec<NewNotice> = rows
             .inbox
             .values()
-            .filter(|n| {
-                n.notice.conversation == id
-                    && matches!(
-                        n.notice.kind,
-                        NoticeKind::Person | NoticeKind::PersonElsewhere
-                    )
-                    && n.state != NoticeState::Done
-            })
-            .map(told)
+            .filter(|n| n.notice.conversation == id && n.state != NoticeState::Done)
+            .filter_map(told)
             .collect();
         let mut said = false;
         for notice in &words {
@@ -560,7 +553,7 @@ impl BossStore for MemoryBossStore {
             .map(|i| i.id)
             .collect();
         for item in held {
-            rows.handed(item, None, root);
+            rows.handed(item, Some(Some(id)), root);
         }
         for n in rows.notices(id).filter(|n| n.state != NoticeState::Done) {
             n.state = NoticeState::Done;
