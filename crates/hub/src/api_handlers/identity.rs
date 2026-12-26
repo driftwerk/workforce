@@ -164,6 +164,16 @@ fn guard_system_admin_grant(
     Ok(())
 }
 
+/// Whether `caller`, who manages accounts, may change how `who` signs in,
+/// their devices, role or status: a System Admin's are a System Admin's to
+/// change.
+fn may_change_account(caller: &crate::authz::Principal, who: &Identity) -> bool {
+    who.role != IdentityRole::SystemAdmin
+        || crate::authz::is_effective_admin(caller.role, caller.status)
+}
+
+const SYSTEM_ADMINS_ACCOUNT: &str = "Only a System Admin may change a System Admin's account";
+
 /// Allow SystemAdmin or Manager. Used by stats endpoints that expose
 /// other-user data (leaderboards, per-agent breakdowns).
 pub(crate) fn require_admin_or_manager(
@@ -528,6 +538,7 @@ pub async fn update_identity(
         .get_by_id(uuid)
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?
         .ok_or_else(|| err(StatusCode::NOT_FOUND, "Identity not found"))?;
+    let before = identity.clone();
 
     if let Some(name) = req.display_name {
         identity.display_name = name;
@@ -549,6 +560,14 @@ pub async fn update_identity(
         // The verified email is a sign-in's to write, never an edit's.
         crate::verified_email::keep_stored_verified(&identity.linked_ids, &mut linked_ids);
         identity.linked_ids = linked_ids;
+    }
+    if !may_change_account(&caller, &before)
+        && (identity.email != before.email
+            || identity.effective_role_key() != before.effective_role_key()
+            || identity.status != before.status
+            || identity.linked_ids != before.linked_ids)
+    {
+        return Err(err(StatusCode::FORBIDDEN, SYSTEM_ADMINS_ACCOUNT));
     }
     // Suspended here as through the lifecycle: the verified email goes.
     if identity.status == IdentityStatus::Suspended {
