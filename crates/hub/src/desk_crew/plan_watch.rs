@@ -22,7 +22,7 @@
 //!   requests is read again every few minutes. Its checks finished on its
 //!   head, the session whose pull request it is is told the result, once a
 //!   head and outcome, a restart between or not; one that only names it
-//!   isn't ([`Whose`]). Every one merged with its
+//!   isn't, and with no session shown to own it none is ([`CrewHub::owns`]). Every one merged with its
 //!   ticket still open, its boss is told so in a line of its plan's
 //!   turn, once: whether that was the work (Done, and the close sweep
 //!   closes the session and the next tickets start) or what is left is
@@ -193,18 +193,6 @@ pub(crate) fn landed(pulls: &[(u64, Option<Pull>)]) -> Option<Landed> {
         })
         .collect();
     (!merged.is_empty()).then_some(Landed::Merged(merged))
-}
-
-/// Whose an open pull request is that a session's account names: it may
-/// only have read it, or written of it (HOP-19 was told to merge HOP-7's).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Whose {
-    /// The session's: started to work on it, or its folder is on its branch.
-    Own,
-    /// Another session's here, whose folder is on its branch.
-    Anothers,
-    /// Nothing here says.
-    Unsaid,
 }
 
 /// How what a session is told of its pull request `n`'s checks at `head`
@@ -599,60 +587,41 @@ impl CrewHub {
         }
     }
 
-    /// Whose `pull`, open pull request `n` of `repo` that `v`'s account
-    /// names, is. Another's is looked for once a head.
-    async fn whose(
+    /// Whether `pull`, open pull request `n` of `repo` that `v`'s account
+    /// names, is shown to be `v`'s: `v` was started to fix or merge it, a
+    /// review of it was started as `v`'s work, or `v`'s folder is on its
+    /// branch. Named alone it isn't: `v` may only have read it (HOP-19 was
+    /// told to merge HOP-7's #1487).
+    async fn owns(
         &self,
         v: &workforce_desk::model::SessionView,
         repo: &str,
         n: u64,
         pull: &Pull,
-    ) -> Whose {
-        let started_for = self.desk.store().session_pull_of(v.id).await;
-        if started_for.is_ok_and(|of| {
-            of.is_some_and(|of| {
-                review::full_name(&of).eq_ignore_ascii_case(repo)
-                    && u64::try_from(of.number) == Ok(n)
-            })
-        }) {
-            return Whose::Own;
-        }
-        let Some(branch) = pull.branch.as_deref() else {
-            return Whose::Unsaid;
+    ) -> bool {
+        let store = self.desk.store();
+        let is = |of: &PrRef| {
+            review::full_name(of).eq_ignore_ascii_case(repo) && u64::try_from(of.number) == Ok(n)
         };
-        if workspace::on_branch(&v.cwd, repo, branch).await {
-            return Whose::Own;
-        }
-        let head = pull.head.as_deref().unwrap_or_default();
-        let anothers = format!("anothers:{}:{repo}#{n}:{head}", v.id);
-        let unsaid = format!("unsaid:{}:{repo}#{n}:{head}", v.id);
-        {
-            let w = self.plan_watch.lock();
-            if w.done.contains(&anothers) {
-                return Whose::Anothers;
-            }
-            if w.done.contains(&unsaid) {
-                return Whose::Unsaid;
+        if let Ok(Some(of)) = store.session_pull_of(v.id).await {
+            if is(&of) {
+                return true;
             }
         }
-        let mut looked = HashSet::from([v.cwd.clone()]);
-        for s in self.desk.list() {
-            if s.state == SessionState::Closed || !looked.insert(s.cwd.clone()) {
-                continue;
-            }
-            if workspace::on_branch(&s.cwd, repo, branch).await {
-                tracing::info!(session = %v.id, other = %s.id, %repo, n, "a pull request a session names is another's: it isn't told of its checks");
-                self.plan_watch.lock().done.insert(anothers);
-                return Whose::Anothers;
+        if let Ok(reviews) = store.pr_reviews_for(v.id).await {
+            if reviews.iter().any(|l| is(&l.pr)) {
+                return true;
             }
         }
-        self.plan_watch.lock().done.insert(unsaid);
-        Whose::Unsaid
+        match pull.branch.as_deref() {
+            Some(branch) => workspace::on_branch(&v.cwd, repo, branch).await,
+            None => false,
+        }
     }
 
     /// `v`, ticket `t`'s session, finished its turn with the ticket open:
     /// what its pull requests did since is said, once each; at Act fully
-    /// (`full`), a green one of its own with what it may do of its merge
+    /// (`full`), a green one with what it may do of its merge
     /// ([`workforce_desk::Desk::merging`]).
     #[allow(clippy::too_many_arguments)]
     async fn rests_on(
@@ -666,15 +635,12 @@ impl CrewHub {
         full: bool,
     ) {
         let mut pulls = Vec::new();
-        let mut own = HashSet::new();
-        for (repo, n, pull) in self.pulls_named(service, v).await {
-            if let Some(open) = pull.as_ref().filter(|p| p.open) {
-                match self.whose(v, &repo, n, open).await {
-                    Whose::Anothers => continue,
-                    Whose::Own => {
-                        own.insert(n);
-                    }
-                    Whose::Unsaid => {}
+        for (repo, n, mut pull) in self.pulls_named(service, v).await {
+            // One not shown to be its own: its checks aren't told it, and
+            // being open it still keeps "every one merged" back.
+            if let Some(open) = pull.as_mut().filter(|p| p.open) {
+                if !self.owns(v, &repo, n, open).await {
+                    open.checks = None;
                 }
             }
             pulls.push((n, pull));
@@ -727,11 +693,8 @@ impl CrewHub {
                 }
                 let message = match failed {
                     0 => {
-                        // Its hold is said whoever's it is; how to merge
-                        // only of its own.
                         let merging = match full {
-                            true => Some(self.desk.merging(v.id, boss).await)
-                                .filter(|m| *m == Merging::Held || own.contains(&n)),
+                            true => Some(self.desk.merging(v.id, boss).await),
                             false => None,
                         };
                         green_message(n, &head, merging)

@@ -47,13 +47,20 @@ const REPO: &str = "acme/vellev";
 /// A running plan of `n` tickets in `folder`, approved, its sessions
 /// started by the runner.
 async fn running(d: &Desk, folder: &Path, n: usize) -> (uuid::Uuid, Vec<SessionView>) {
+    running_in(d, &vec![folder; n]).await
+}
+
+/// The same, a ticket in each of `folders`, its sessions in any order.
+async fn running_in(d: &Desk, folders: &[&Path]) -> (uuid::Uuid, Vec<SessionView>) {
+    let n = folders.len();
     let p = d
         .propose_plan(
             NewPlan {
                 draft: Draft {
                     goal: "Ship vellev M8".into(),
-                    tickets: (1..=n)
-                        .map(|i| DraftTicket {
+                    tickets: (1..)
+                        .zip(folders)
+                        .map(|(i, folder)| DraftTicket {
                             title: format!("Milestone {i}"),
                             folder: folder.to_string_lossy().into_owned(),
                             ..Default::default()
@@ -298,6 +305,7 @@ async fn a_session_waiting_on_ci_is_told_when_it_lands_once_a_head_and_outcome()
         let open = |checks: &str, failed: u64| Pull {
             open: true,
             head: Some("d05e8a4c0ffee".into()),
+            branch: Some("main".into()),
             checks: Some(checks.into()),
             failed,
             ..Default::default()
@@ -374,10 +382,10 @@ fn green(branch: &str, head: &str) -> Pull {
 }
 
 /// VEL-88: HOP-19 was told of the checks of Mantis #1487, HOP-7's pull
-/// request that it only named. The one whose folder is on its branch is
-/// told; one that names it isn't.
+/// request that it only named. Both name it and both rest: the one whose
+/// folder is on its branch is told, once, and the other isn't.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_session_naming_anothers_pull_request_isnt_told_of_its_checks() {
+async fn of_two_sessions_naming_a_pull_request_only_its_owner_is_told_of_its_checks() {
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
         let base = std::fs::canonicalize(dir.path()).unwrap();
@@ -389,22 +397,84 @@ async fn a_session_naming_anothers_pull_request_isnt_told_of_its_checks() {
         let (_overseer, state, d, _llm) = hub_with(&base, pool, &watching()).await;
         let crew = CrewHub::start(state, d.clone(), FAST, CancellationToken::new());
         *crew.close_settle.lock() = chrono::Duration::zero();
-        new_session(&d, &theirs, "HOP-7").await;
-        let (_id, sessions) = running(&d, &folder, 1).await;
-        let s = &sessions[0];
+        let (_id, sessions) = running_in(&d, &[theirs.as_path(), folder.as_path()]).await;
+        let at = |cwd: &Path| {
+            let cwd = cwd.to_string_lossy().into_owned();
+            sessions.iter().find(|s| s.cwd == cwd).unwrap()
+        };
+        let (owner, reader) = (at(&theirs), at(&folder));
         crew.pull_seen(REPO, 1487, green("hop-7", "633bd9a8c0ffee"));
-        names_pr(&d, s.id, 1487).await;
-        turn_ends(&d, &base, s, "I read #1487; it is HOP-7's.").await;
-        tokio::time::sleep(Duration::from_millis(600)).await;
-
-        // Its own is told of, so it was looked at all along.
-        crew.pull_seen(REPO, 1490, green("main", "d05e8a4c0ffee"));
-        names_pr(&d, s.id, 1490).await;
-        eventually("it told of its own", async || {
-            (told_times(&d, s.id, "CI on #1490's head d05e8a4 is green").await == 1).then_some(())
+        // The reader rests first, so it is looked at before its owner is.
+        names_pr(&d, reader.id, 1487).await;
+        turn_ends(&d, &base, reader, "I read #1487; it is HOP-7's.").await;
+        names_pr(&d, owner.id, 1487).await;
+        turn_ends(&d, &base, owner, "Opened #1487; waiting on CI.").await;
+        eventually("its owner told", async || {
+            (told_times(&d, owner.id, "CI on #1487's head 633bd9a is green").await == 1)
+                .then_some(())
         })
         .await;
-        assert_eq!(told_times(&d, s.id, "#1487").await, 0);
+
+        // The reader is told of its own, so it was looked at all along.
+        crew.pull_seen(REPO, 1490, green("main", "d05e8a4c0ffee"));
+        names_pr(&d, reader.id, 1490).await;
+        eventually("it told of its own", async || {
+            (told_times(&d, reader.id, "CI on #1490's head d05e8a4 is green").await == 1)
+                .then_some(())
+        })
+        .await;
+        assert_eq!(told_times(&d, reader.id, "CI on #1487").await, 0);
+        assert_eq!(told_times(&d, owner.id, "CI on #1487").await, 1);
+    })
+    .await;
+}
+
+/// VEL-88: with its owner's session closed, or on another computer (none
+/// here is on its branch), nothing shows whose a pull request is: a session
+/// that names it is told nothing, till Desk's own record says it is its.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pull_request_whose_owner_isnt_known_is_told_to_no_session() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let folder = base.join("vellev");
+        repo(&folder, "git@github.com:acme/vellev.git");
+        let theirs = base.join("vellev-hop-7");
+        repo(&theirs, "git@github.com:acme/vellev.git");
+        git(&theirs, &["checkout", "-q", "-b", "hop-7"]);
+        let (_overseer, state, d, _llm) = hub_with(&base, pool, &watching()).await;
+        let crew = CrewHub::start(state, d.clone(), FAST, CancellationToken::new());
+        *crew.close_settle.lock() = chrono::Duration::zero();
+        let owner = new_session(&d, &theirs, "HOP-7").await;
+        d.end(owner.id, Some(By::you())).await.unwrap();
+        let (_id, sessions) = running(&d, &folder, 1).await;
+        let s = &sessions[0];
+        // One closed here, and one no folder here was ever on.
+        for (n, branch, head) in [
+            (1487, "hop-7", "633bd9a8c0ffee"),
+            (1488, "on-devbox", "744ce0b9c0ffee"),
+        ] {
+            crew.pull_seen(REPO, n, green(branch, head));
+            names_pr(&d, s.id, n).await;
+            turn_ends(&d, &base, s, "I read it; it isn't mine.").await;
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            assert_eq!(told_times(&d, s.id, &format!("CI on #{n}")).await, 0);
+        }
+
+        // Started to fix it, as Desk recorded: its own, on any branch.
+        d.store()
+            .session_pull_link(
+                s.id,
+                "desk",
+                &workforce_desk::plan::PrRef::new("acme", "vellev", 1488),
+            )
+            .await
+            .unwrap();
+        eventually("told once it is its own", async || {
+            (told_times(&d, s.id, "CI on #1488's head 744ce0b is green").await == 1).then_some(())
+        })
+        .await;
+        assert_eq!(told_times(&d, s.id, "CI on #1487").await, 0);
     })
     .await;
 }
