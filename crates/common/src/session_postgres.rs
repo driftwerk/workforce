@@ -5751,7 +5751,7 @@ pub(crate) mod tests {
                     .into_iter()
                     .map(|(p, _)| p)
                     .collect::<Vec<_>>(),
-                [p2.clone()]
+                std::slice::from_ref(&p2)
             );
             let without = s
                 .search_desk_threads(

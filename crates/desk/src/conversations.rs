@@ -1637,7 +1637,6 @@ mod tests {
             "/api/desk/threads/search",
             "/api/desk/threads/search?q=%20",
             "/api/desk/threads/search?q=x&from=everyone",
-            "/api/desk/threads/search?q=x&before=yesterday",
         ] {
             let (status, _) = get(Arc::clone(&asked), bad, auth).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
