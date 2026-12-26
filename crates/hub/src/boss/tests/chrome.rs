@@ -79,22 +79,8 @@ async fn a_boss_acting_fully_uses_the_persons_chrome_in_its_dm_threads_and_chann
         let sessions = hub.overseer.sessions.as_ref();
         let main = hub.conversation().await;
         crate::boss::channels::shows(sessions, &main.id.to_string()).unwrap();
-        let row = sessions
-            .get_or_create(
-                &workforce_common::channels::desk::dm_thread_channel("row-1"),
-                PERSON,
-                BOSS,
-            )
-            .unwrap();
-        let thread = crate::boss::channels::thread(
-            &hub.bosses,
-            sessions,
-            &main,
-            row.id.parse().unwrap(),
-            "row-1",
-        )
-        .await
-        .unwrap();
+        let thread =
+            crate::boss::channels::legacy(&hub.bosses, sessions, &main, None, "row-1").await;
         let now = Utc::now();
         let item = kept
             .store
@@ -126,9 +112,8 @@ async fn a_boss_acting_fully_uses_the_persons_chrome_in_its_dm_threads_and_chann
             })
             .await
             .unwrap();
-        let channel = crate::boss::channels::open(&hub.bosses, sessions, &main, &item)
-            .await
-            .unwrap();
+        let channel =
+            crate::boss::channels::legacy(&hub.bosses, sessions, &main, Some(&item), "row-2").await;
 
         for (c, marker) in [
             (&main, "Open the mockup from main"),

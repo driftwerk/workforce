@@ -2636,7 +2636,7 @@ fn came_back(main: Uuid) -> impl Fn(&[WorkItem]) -> Option<NewNotice> + Send + S
 }
 
 pub(super) async fn retirements(store: &dyn BossStore) {
-    let main = conversation(store, &unique("kingsley"), "main").await;
+    let main = conversation(store, &unique("person"), "main").await;
     let session = Uuid::new_v4();
     let goal = store
         .add_item(&item(main.id, "Billing export", 0))
@@ -2702,7 +2702,7 @@ pub(super) async fn retirements(store: &dyn BossStore) {
         .unwrap();
     let lapsed_before = store.now().await.unwrap() - minutes(1);
     let claimed = store
-        .claim_slack_thread(channel.id, "T1", &unique("D0KINGSLEY"), lapsed_before)
+        .claim_slack_thread(channel.id, "T1", &unique("D0PERSON"), lapsed_before)
         .await
         .unwrap()
         .unwrap();
@@ -4115,7 +4115,7 @@ mod postgres {
     #[tokio::test(flavor = "multi_thread")]
     async fn two_replicas_retire_a_family_once_and_tell_main_once() {
         on_postgres(|a, b, _, _| async move {
-            let main = conversation(&*a, &unique("kingsley"), "main").await;
+            let main = conversation(&*a, &unique("person"), "main").await;
             let mut held = Vec::new();
             for n in 0..4 {
                 let work = a

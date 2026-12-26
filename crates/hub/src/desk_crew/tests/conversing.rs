@@ -1326,10 +1326,9 @@ async fn a_threads_turn_tells_the_person_in_the_thread_as_its_reply() {
     .await;
 }
 
-/// The person's reply in a thread of the boss's DM is the thread's own
-/// conversation's, beside the main one: the turn it wakes acts as the boss,
-/// starting the session they asked for, and its answer goes into their
-/// thread.
+/// The person's reply in a thread of the boss's DM is main's: the turn it
+/// wakes acts as the boss, starting the session they asked for, and its
+/// answer goes into their thread.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reply_in_a_thread_of_the_dm_wakes_a_turn_that_acts_and_answers_there() {
     use crate::boss::runner::Hands as _;
@@ -1474,11 +1473,10 @@ async fn a_reply_in_a_thread_of_the_dm_wakes_a_turn_that_acts_and_answers_there(
 
 /// With "Always reply in a thread", the person's message starts the thread
 /// on itself: kept in the DM as its parent, out of the model's history, it
-/// is the thread's own conversation's once, beside main, answered in its
-/// thread; a reply in a thread on a message no longer in the DM is refused,
-/// never run on its own.
+/// is main's once, answered in its thread; a reply in a thread on a message
+/// no longer in the DM is refused, never run on its own.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_message_starting_its_thread_is_the_conversations_once_and_answered_there() {
+async fn a_message_starting_its_thread_is_mains_once_and_answered_there() {
     use crate::boss::runner::Hands as _;
     use workforce_common::channels::desk::{dm_thread_channel, DeskTurn, DeskTurnContext};
     with_stores(|pool, store| async move {
@@ -1609,18 +1607,13 @@ async fn a_message_starting_its_thread_is_the_conversations_once_and_answered_th
                     .unwrap()
             }
         };
-        assert!(
-            words_of(c.id).await.is_empty(),
-            "main goes on, never given the thread's words"
-        );
-        let thread = store.conversation(own).await.unwrap().unwrap();
         assert_eq!(
-            thread.root(),
-            c.id,
-            "the thread is a conversation of its own"
+            store.conversation(own).await.unwrap(),
+            None,
+            "the thread is no conversation of its own"
         );
-        let notices = words_of(own).await;
-        assert_eq!(notices.len(), 1, "given once: {notices:?}");
+        let notices = words_of(c.id).await;
+        assert_eq!(notices.len(), 1, "main given it once: {notices:?}");
         assert!(
             notices[0].notice.text.contains(&format!(
                 r#""shot.png" (image/png, id {:?})"#,
@@ -1654,8 +1647,7 @@ async fn a_message_starting_its_thread_is_the_conversations_once_and_answered_th
             Some(Err(crate::boss::person::NO_PARENT.to_string())),
             "a thread on no message of the DM"
         );
-        assert_eq!(words_of(own).await.len(), 1);
-        assert!(words_of(c.id).await.is_empty());
+        assert_eq!(words_of(c.id).await.len(), 1);
     })
     .await;
 }

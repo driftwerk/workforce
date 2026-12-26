@@ -417,9 +417,7 @@ async fn a_card_the_light_model_cant_make_is_left_plain_after_its_attempts_and_a
         .ensure(Uuid::new_v4(), &BossKey::main("desk", "kingsley"))
         .await
         .unwrap();
-    let side = channels::thread(&bosses, &sessions, &main, Uuid::new_v4(), "row-1")
-        .await
-        .unwrap();
+    let side = channels::legacy(&bosses, &sessions, &main, None, "row-1").await;
     let d = turn(Outcome::Failed, "The build broke.");
     heard(store, side.id, &d, NoticeKind::Failed).await;
     let carding = Arc::new(Stub::default());

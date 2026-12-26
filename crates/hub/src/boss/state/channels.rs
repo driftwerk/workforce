@@ -378,8 +378,8 @@ pub(super) async fn stop(
 }
 
 /// Lifts child `id`'s Stop, or its pause for failing turns, and wakes it:
-/// what was lifted, if anything. A pause the person's stop of everything,
-/// their plan or channels off holds it in stays.
+/// what was lifted, if anything. A pause the person's stop of everything or
+/// their plan holds it in stays.
 pub(super) async fn resume(
     State(r): S,
     h: HeaderMap,
