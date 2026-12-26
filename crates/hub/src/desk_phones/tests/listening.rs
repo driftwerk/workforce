@@ -1732,17 +1732,24 @@ async fn what_a_helper_answers_is_heard_as_the_answer_and_a_stop_leaves_it_be() 
         store.begin_turn(helper.id).await.unwrap();
 
         store.pause(helper.id, PauseWhy::Stop, None).await.unwrap();
-        let (stopped, message) = hub.stops(&app, id).await;
-        assert!(!stopped, "{message}");
-        assert_eq!(
-            (&message["state"], &message["by"], &message["why"]),
-            (
-                &json!("held"),
-                &json!("person"),
-                &json!("You stopped it. Resume it in Desk on your computer.")
-            )
-        );
-        assert_eq!(message.get("helped"), None);
+        for may_run in [true, false] {
+            let phones = hub.other.store();
+            phones
+                .phone_change(&hub.person, phone, None, Some(may_run))
+                .await
+                .unwrap();
+            let (stopped, message) = hub.stops(&app, id).await;
+            assert!(!stopped, "{message}");
+            assert_eq!(
+                (&message["state"], &message["by"], &message["why"]),
+                (
+                    &json!("held"),
+                    &json!("person"),
+                    &json!("You stopped it. Resume it in Desk on your computer.")
+                )
+            );
+            assert_eq!(message.get("helped"), None);
+        }
         store.resume(helper.id, &[PauseWhy::Stop]).await.unwrap();
 
         let (mut ws, messages) = hub.asking(phone, &[]).await;

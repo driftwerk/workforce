@@ -146,14 +146,16 @@ pub(super) struct Paused {
 pub(super) async fn paused(crew: &CrewHub, phone: Uuid, c: &Conversation) -> Option<Paused> {
     let pause = c.pause.as_ref()?;
     let at = |at| at_time(at, Utc::now(), crew.desk().timezone());
+    // What the person writes goes to main, so it lifts no helper's pause.
+    let words_lift = !helpers::is_helper(c) && crew.phone_runs(phone).await.is_ok_and(|runs| runs);
     Some(Paused {
         by: match pause.why {
             PauseWhy::Stop | PauseWhy::GlobalStop => By::Person,
             _ => By::Hub,
         },
-        why: match crew.phone_runs(phone).await {
-            Ok(true) => pause_words(pause, c.failures, at),
-            _ => pause_words_on_phone(pause, c.failures, at),
+        why: match words_lift {
+            true => pause_words(pause, c.failures, at),
+            false => pause_words_on_phone(pause, c.failures, at),
         },
     })
 }
