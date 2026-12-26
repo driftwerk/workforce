@@ -2636,7 +2636,13 @@ fn came_back(main: Uuid) -> impl Fn(&[WorkItem]) -> Option<NewNotice> + Send + S
 }
 
 pub(super) async fn retirements(store: &dyn BossStore) {
-    let main = conversation(store, &unique("person"), "main").await;
+    let main = store
+        .ensure(
+            Uuid::new_v4(),
+            &BossKey::main(&unique("unserved"), &unique("person")),
+        )
+        .await
+        .unwrap();
     let session = Uuid::new_v4();
     let goal = store
         .add_item(&item(main.id, "Billing export", 0))
@@ -2701,15 +2707,14 @@ pub(super) async fn retirements(store: &dyn BossStore) {
         .await
         .unwrap();
     let lapsed_before = store.now().await.unwrap() - minutes(1);
-    let claimed = store
-        .claim_slack_thread(channel.id, "T1", &unique("D0PERSON"), lapsed_before)
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(store
-        .open_slack_thread(channel.id, claimed, "1.1")
-        .await
-        .unwrap());
+    for (c, ts) in [(&channel, "1.1"), (&finished, "1.2")] {
+        let claimed = store
+            .claim_slack_thread(c.id, "T1", &unique("D0PERSON"), lapsed_before)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(store.open_slack_thread(c.id, claimed, ts).await.unwrap());
+    }
 
     let retired = store
         .retire(main.id, "retired", &told_main, &came_back(main.id))
@@ -2780,18 +2785,14 @@ pub(super) async fn retirements(store: &dyn BossStore) {
         "Billing export, Invoice mail",
         "one notice of the open work that came back"
     );
-    let owed: Vec<Uuid> = store
-        .owed(CLOSING_LINE, None, 10)
-        .await
-        .unwrap()
-        .iter()
-        .map(|c| c.id)
-        .collect();
-    assert_eq!(
-        owed,
-        vec![channel.id],
-        "a last line where it has a Slack thread"
-    );
+    for (c, closes) in [(&channel, true), (&thread, false), (&finished, false)] {
+        assert_eq!(
+            store.claim_owed(c.id, CLOSING_LINE).await.unwrap(),
+            closes,
+            "a last line owed where an open child has a Slack thread"
+        );
+    }
+    store.owe_again(channel.id, CLOSING_LINE).await.unwrap();
     assert!(store.claim_owed(channel.id, CLOSING_LINE).await.unwrap());
     assert!(
         !store.claim_owed(channel.id, CLOSING_LINE).await.unwrap(),
@@ -2841,10 +2842,12 @@ pub(super) async fn retirements(store: &dyn BossStore) {
         .await
         .unwrap()
         .is_some());
-    assert!(
-        store.owed(CLOSING_LINE, None, 10).await.unwrap().is_empty(),
-        "its last line owed once"
-    );
+    for c in [&channel, &thread] {
+        assert!(
+            !store.claim_owed(c.id, CLOSING_LINE).await.unwrap(),
+            "its last line owed once"
+        );
+    }
 
     let freed = store
         .ensure_helper(Uuid::new_v4(), &main, goal.id, "row-again")

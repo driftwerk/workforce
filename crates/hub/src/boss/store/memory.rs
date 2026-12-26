@@ -696,7 +696,7 @@ impl BossStore for MemoryBossStore {
             let Some(child) = c.child.as_mut() else {
                 continue;
             };
-            let fresh = child.retired_at.is_none();
+            let closes = child.retired_at.is_none() && child.state != ChannelState::Archived;
             *child = Child {
                 state: ChannelState::Archived,
                 done_at: child.done_at.or(Some(now)),
@@ -717,7 +717,7 @@ impl BossStore for MemoryBossStore {
                 charge.conversation = main;
                 charge.since = now;
             }
-            if fresh && rows.slack_threads.get(&id).is_some_and(|t| t.ts.is_some()) {
+            if closes && rows.slack_threads.get(&id).is_some_and(|t| t.ts.is_some()) {
                 rows.owed.insert((id, CLOSING_LINE.to_string()));
             }
             retired.push(c);

@@ -1652,6 +1652,92 @@ async fn a_message_starting_its_thread_is_mains_once_and_answered_there() {
     .await;
 }
 
+/// The person's words in the thread of a retired channel are main's, read
+/// only: the channel is given none of them.
+#[tokio::test(flavor = "multi_thread")]
+async fn words_in_a_retired_channels_thread_are_mains() {
+    use workforce_common::channels::desk::{DeskTurn, DeskTurnContext};
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (overseer, crew, _d, _llm) =
+            overseeing_conversing(dir.path(), pool, &conversing("act", ""), Arc::clone(&store))
+                .await;
+        let dm = overseer
+            .sessions
+            .get_or_create(DESK_CHANNEL, PERSON, "desk")
+            .unwrap();
+        overseer.sessions.save(&dm).unwrap();
+        let bosses = crew.bosses().unwrap().clone();
+        let main = store
+            .ensure(dm.id.parse().unwrap(), &BossKey::main("desk", PERSON))
+            .await
+            .unwrap();
+        let now = Utc::now();
+        let goal = store
+            .add_item(&crate::boss::store::WorkItem {
+                title: "Release 4.2".into(),
+                ..crate::boss::work::blank(Uuid::new_v4(), main.id, now, now)
+            })
+            .await
+            .unwrap();
+        let parent = Uuid::new_v4().to_string();
+        let channel = crate::boss::channels::legacy(
+            &bosses,
+            overseer.sessions.as_ref(),
+            &main,
+            Some(&goal),
+            &parent,
+        )
+        .await;
+        crate::boss::channels::retire(&bosses, main.id)
+            .await
+            .unwrap();
+
+        let thread = workforce_common::channels::desk::dm_thread_channel(&parent);
+        let message = Uuid::new_v4();
+        let turn = DeskTurn {
+            message: Some(message),
+            ..DeskTurn::legacy(&thread).unwrap()
+        };
+        let context = DeskTurnContext::new(turn, &thread, None, false, None, "r-1".into());
+        let asked = "Is the release out?";
+        let words = crate::boss::person::Words {
+            id: message.to_string(),
+            text: asked,
+            shown: asked,
+            mark: context.turn.mark(),
+            trust: None,
+            via: crate::boss::person::Via::desk(&context.turn.place),
+            files: &[],
+            unseen: None,
+            spoken: false,
+        };
+        let given = crate::boss::person::given(
+            &crew.state,
+            &overseer,
+            &channel.id.to_string(),
+            PERSON,
+            &context,
+            words,
+        )
+        .await;
+        assert_eq!(given, Some(Ok(())), "main's to take");
+        let since = Utc::now() - chrono::Duration::days(1);
+        let to_main = store.person_words(main.id, since).await.unwrap();
+        assert_eq!(to_main.len(), 1, "{to_main:?}");
+        assert!(to_main[0].notice.text.contains(asked), "{to_main:?}");
+        assert!(
+            store
+                .person_words(channel.id, since)
+                .await
+                .unwrap()
+                .is_empty(),
+            "the retired channel hears nothing"
+        );
+    })
+    .await;
+}
+
 /// The item id in what `crew.ask_person` said.
 pub(super) fn item_of(said: &Value) -> Uuid {
     let said = said["said"].as_str().unwrap();

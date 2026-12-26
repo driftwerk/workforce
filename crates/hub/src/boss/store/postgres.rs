@@ -1089,21 +1089,21 @@ impl BossStore for PostgresBossStore {
         let rows = tx
             .query(
                 &format!(
-                    "WITH due AS (SELECT c.id, c.retired_at IS NULL AS fresh FROM conversations c \
+                    "WITH due AS (SELECT c.id, c.retired_at IS NULL AND c.channel_state <> 'archived' AS closes FROM conversations c \
                          WHERE {RETIRING} ORDER BY c.id FOR NO KEY UPDATE) \
                      UPDATE conversations c SET channel_state = 'archived', \
                          done_at = COALESCE(c.done_at, now()), \
                          archived_at = COALESCE(c.archived_at, now()), \
                          retired_at = COALESCE(c.retired_at, now()), \
                          retired_item = COALESCE(c.retired_item, c.item), item = NULL \
-                     FROM due WHERE c.id = due.id RETURNING c.*, due.fresh"
+                     FROM due WHERE c.id = due.id RETURNING c.*, due.closes"
                 ),
                 &[&main],
             )
             .await?;
         let mut retired = rows
             .iter()
-            .map(|row| Ok((conversation_of(row)?, row.try_get::<_, bool>("fresh")?)))
+            .map(|row| Ok((conversation_of(row)?, row.try_get::<_, bool>("closes")?)))
             .collect::<Result<Vec<_>>>()?;
         retired.sort_by_key(|(c, _)| (c.created_at, c.id));
         let mut back_items = Vec::new();
@@ -1112,9 +1112,9 @@ impl BossStore for PostgresBossStore {
             back_items.extend(given_back_in(&tx, child.id, main).await?);
         }
         let ids: Vec<Uuid> = retired.iter().map(|(c, _)| c.id).collect();
-        let fresh: Vec<Uuid> = retired
+        let closes: Vec<Uuid> = retired
             .iter()
-            .filter(|(_, fresh)| *fresh)
+            .filter(|(_, closes)| *closes)
             .map(|(c, _)| c.id)
             .collect();
         tx.execute(
@@ -1127,7 +1127,7 @@ impl BossStore for PostgresBossStore {
             "INSERT INTO owed (conversation, what) \
              SELECT conversation, $2::text FROM slack_threads \
              WHERE conversation = ANY($1) AND ts IS NOT NULL ON CONFLICT DO NOTHING",
-            &[&fresh, &CLOSING_LINE],
+            &[&closes, &CLOSING_LINE],
         )
         .await?;
         let open: Vec<WorkItem> = tx

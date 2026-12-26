@@ -398,11 +398,16 @@ pub(crate) const CLOSING: &str = "This work moved to your main conversation with
 /// How many of the children owed [`CLOSING`] are read at once.
 const CLOSING_PER_PAGE: usize = 50;
 
+/// How long after a child is retired [`CLOSING`] is tried again when Slack
+/// doesn't take it: a thread gone or a token revoked never will.
+const CLOSING_TRIED_FOR: chrono::Duration = chrono::Duration::days(1);
+
 /// Says [`CLOSING`] once in the Slack thread of each child retired with one
-/// ([`BossStore::retire`]): owed again when Slack didn't take it, let go
-/// when the thread is gone or its person no longer has their boss in Slack,
-/// kept for later while their boss's config isn't read yet. What the person
-/// writes there after it reaches main ([`bound`]).
+/// ([`BossStore::retire`]): owed again when Slack didn't take it, for
+/// [`CLOSING_TRIED_FOR`]; let go when the thread is gone or its person no
+/// longer has their boss in Slack; kept for later while their boss's config
+/// isn't read yet. What the person writes there after it reaches main
+/// ([`bound`]).
 pub(crate) async fn close_retired(crew: &CrewHub, bosses: &Bosses) {
     let store = bosses.store.as_ref();
     let mut after = None;
@@ -433,14 +438,20 @@ async fn closed(crew: &CrewHub, store: &dyn BossStore, c: &Conversation) -> eyre
         None if crew.oversight_read(&c.key.agent) => None,
         None => return Ok(()),
     };
+    let thread = store.slack_thread(c.id).await?.filter(|t| t.ts.is_some());
     if !store.claim_owed(c.id, CLOSING_LINE).await? {
         return Ok(());
     }
-    let thread = store.slack_thread(c.id).await?.filter(|t| t.ts.is_some());
     let (Some(service), Some(t)) = (service, thread) else {
         return Ok(());
     };
-    if send(&service, &t, CLOSING, Vec::new()).await.is_err() {
+    let tried_since = chrono::Utc::now() - CLOSING_TRIED_FOR;
+    let retrying = c
+        .child
+        .as_ref()
+        .and_then(|k| k.retired_at)
+        .is_some_and(|at| at > tried_since);
+    if send(&service, &t, CLOSING, Vec::new()).await.is_err() && retrying {
         store.owe_again(c.id, CLOSING_LINE).await?;
     }
     Ok(())

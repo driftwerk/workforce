@@ -987,8 +987,8 @@ pub trait BossStore: Send + Sync {
     /// what it acts on handed back to main with the sessions on it, and its
     /// charges main's; each notice of its not done that `told` words for
     /// main recorded there, oldest first, and left done with `note`; and,
-    /// retired for the first time with a Slack thread, owed
-    /// [`CLOSING_LINE`]. Then the notice `back` words of the open work that
+    /// retired for the first time, not archived already, with a Slack
+    /// thread, owed [`CLOSING_LINE`]. Then the notice `back` words of the open work that
     /// came back, when it words one, recorded in main. The children it
     /// retired, as they are now: none when there were none to retire.
     async fn retire(
