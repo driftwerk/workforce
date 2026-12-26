@@ -787,6 +787,8 @@ async fn the_stop_of_a_message_to_a_boss_never_cuts_a_turn_with_newer_words() {
         // once it has it.
         let ended = turn_ended(store.as_ref(), conversation, "It ended.").await;
         log.beside(crate::boss::inbox::heard_as(ended));
+        // Nor is what the hub tells a turn that runs long.
+        log.beside(crate::boss::front::long_as(&turn));
         let dedupe = format!("dm:{}", theirs_mark(Some(phone), &newer.to_string()));
         let ends = async {
             tokio::time::sleep(Duration::from_millis(500)).await;

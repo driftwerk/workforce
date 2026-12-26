@@ -17,6 +17,7 @@ use workforce_common::session::InterruptedTurn;
 use workforce_desk::phone_message_store::{MessageState, Named, PhoneMessage};
 use workforce_nats::chat::TurnControl;
 
+use crate::boss::front::long_as;
 use crate::boss::helpers;
 use crate::boss::inbox::{given_as, heard_as};
 use crate::boss::newer_word::answering;
@@ -190,6 +191,7 @@ pub(crate) fn given_in(
         let given = n.given_turn.as_deref().map(given_as);
         given.into_iter().chain([heard_as(n.seq)])
     });
+    let known = known.chain([long_as(&turn)]);
     Ok(TurnControl::CancelMessage {
         id: given_as(given_under.unwrap_or(&turn)),
         known: known.collect(),

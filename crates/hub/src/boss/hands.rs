@@ -862,21 +862,23 @@ async fn injected(
         == Applied::Injected
 }
 
-/// Tells main's turn `c`, live here, once it has run `after`, to hand what
-/// is left to a helper: told once, never cut. Nothing for a child.
+/// Tells main's `turn` of `c`, live here, once it has run `after`, to hand
+/// what is left to a helper: told once, never cut. Nothing for a child.
 fn running_long(
     live: &Arc<Mutex<HashSet<Uuid>>>,
     service: &Arc<AgentService>,
     c: &Conversation,
+    turn: &str,
     after: Option<std::time::Duration>,
 ) -> Option<tokio_util::task::AbortOnDropHandle<()>> {
     let after = after.filter(|_| c.child.is_none())?;
     let (live, service, c) = (Arc::clone(live), Arc::clone(service), c.clone());
+    let told_as = super::front::long_as(turn);
     Some(tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
         async move {
             tokio::time::sleep(after).await;
-            let id = format!("front-soft:{}", c.latest_turn());
-            if injected(&live, &service, &c, super::front::RUNNING_LONG.into(), id).await {
+            let note = super::front::RUNNING_LONG.to_string();
+            if injected(&live, &service, &c, note, told_as).await {
                 tracing::info!(target: super::HELPERS, main = %c.id, "main told it runs long");
             }
         },
@@ -937,7 +939,7 @@ async fn attempt(
     let ours = Own::mark(&turns.live, c.id);
     let _front =
         (c.child.is_none() && seat.front_soft.is_some()).then(|| super::front::Front::mark(c.id));
-    let _long = running_long(&turns.live, service, c, seat.front_soft);
+    let _long = running_long(&turns.live, service, c, turn.id(), seat.front_soft);
     turn.live(Utc::now(), live.heard_log());
     let shown = Shown::of(&seat.broadcast, service, sid);
     shown.say(sid, ChatProgress::Typing).await;

@@ -25,6 +25,11 @@ pub(crate) const FRONT_SOFT: Duration = Duration::from_secs(45);
 /// What main is told, once, when its turn runs past [`FRONT_SOFT`].
 pub(crate) const RUNNING_LONG: &str = "You have been on this turn 45 s. Hand what is left to a helper with crew.helper start and end the turn.";
 
+/// What [`RUNNING_LONG`] is known by in `turn`.
+pub(crate) fn long_as(turn: &str) -> String {
+    format!("front-soft:{turn}")
+}
+
 /// What a call of main's is answered with when it is refused or stopped as
 /// too long for the front.
 pub(crate) const HAND_IT_OVER: &str = "This ran past 20 s in your front, so it was stopped: give it to a helper with crew.helper start.";
