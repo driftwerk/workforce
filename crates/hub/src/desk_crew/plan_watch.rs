@@ -88,6 +88,9 @@ pub(crate) struct Watch {
     /// Each review Desk couldn't record yet, by its session: how many
     /// times it tried, and when it tries again.
     unrecorded: HashMap<Uuid, (u32, std::time::Instant)>,
+    /// How many looks at the plans finished.
+    #[cfg(test)]
+    pub(super) looks: u64,
 }
 
 impl Watch {
@@ -370,6 +373,10 @@ impl CrewHub {
             self.watch_plan(&service, &o, &detail, &mut unowned).await;
         }
         self.say_unowned(unowned).await;
+        #[cfg(test)]
+        {
+            self.plan_watch.lock().looks += 1;
+        }
         self.spawn_goal_checks();
     }
 

@@ -34,7 +34,7 @@ use workforce_desk::board::TicketState;
 use workforce_desk::crew::Party;
 use workforce_desk::model::{SessionState, SessionView};
 use workforce_desk::open_item::OpenKind;
-use workforce_desk::plan::{Draft, DraftTicket};
+use workforce_desk::plan::{Draft, DraftTicket, Paused};
 use workforce_desk::{AssignTo, Move, NewPlan};
 
 use super::super::github_seen::Pull;
@@ -166,6 +166,25 @@ async fn ticket(d: &Desk, id: uuid::Uuid, key: &str) -> workforce_desk::PlanTick
         .into_iter()
         .find(|t| t.ticket.key.as_deref() == Some(key))
         .unwrap()
+}
+
+/// Makes `change` between two looks at plan `id`, never while one is under
+/// way: a look that read one session before it and the next after sees a
+/// state that never was. The plan is paused for it, till a look begun
+/// since has finished.
+async fn between_looks(d: &Desk, crew: &CrewHub, id: uuid::Uuid, change: impl AsyncFnOnce()) {
+    d.pause_plan(id, Paused::Person, &By::you()).await.unwrap();
+    let looks = || crew.plan_watch.lock().looks;
+    // The first to finish may have begun before the pause.
+    let paused_at = looks();
+    eventually("a look begun since the pause", async || {
+        (looks() >= paused_at + 2).then_some(())
+    })
+    .await;
+    change().await;
+    d.resume_plan(id, &[Paused::Person], &By::you())
+        .await
+        .unwrap();
 }
 
 /// How many of the boss's turns were woken with every one of `words`: in
@@ -424,7 +443,7 @@ async fn of_two_sessions_naming_a_pull_request_only_its_owner_is_told_of_its_che
         let (_overseer, state, d, llm) = hub_with(&base, pool, &watching()).await;
         let crew = CrewHub::start(state, d.clone(), FAST, CancellationToken::new());
         *crew.close_settle.lock() = chrono::Duration::zero();
-        let (_id, sessions) = running_in(&d, &[theirs.as_path(), folder.as_path()]).await;
+        let (id, sessions) = running_in(&d, &[theirs.as_path(), folder.as_path()]).await;
         let at = |cwd: &Path| {
             let cwd = cwd.to_string_lossy().into_owned();
             sessions.iter().find(|s| s.cwd == cwd).unwrap()
@@ -443,18 +462,18 @@ async fn of_two_sessions_naming_a_pull_request_only_its_owner_is_told_of_its_che
         // nor of a new head, both at rest, whichever is looked at first.
         names_pr(&d, reader.id, 1487).await;
         turn_ends(&d, &base, reader, "I read #1487; it is HOP-7's.").await;
-        tokio::time::sleep(Duration::from_millis(600)).await;
-        crew.pull_seen(REPO, 1487, green("hop-7", "744ce0b9c0ffee"));
+        between_looks(&d, &crew, id, async || {
+            crew.pull_seen(REPO, 1487, green("hop-7", "744ce0b9c0ffee"));
+        })
+        .await;
         eventually("its owner told of the new head", async || {
             (told_times(&d, owner.id, "CI on #1487's head 744ce0b is green").await == 1)
                 .then_some(())
         })
         .await;
         tokio::time::sleep(Duration::from_millis(600)).await;
-        assert_eq!(
-            asked_with(&llm, &["CI on #1487's head", "session names it"]).await,
-            0
-        );
+        let names = &["CI on #1487's head", "session names it"];
+        assert_eq!(asked_with(&llm, names).await, 0);
 
         // The reader is told of its own, so it was looked at all along.
         crew.pull_seen(REPO, 1490, green("main", "d05e8a4c0ffee"));
@@ -738,7 +757,7 @@ async fn what_an_owner_isnt_told_of_its_own_pull_request_reaches_the_boss() {
         let (_overseer, state, d, llm) = hub_with(&base, pool, &watching()).await;
         let crew = CrewHub::start(state, d.clone(), FAST, CancellationToken::new());
         *crew.close_settle.lock() = chrono::Duration::zero();
-        let (_id, sessions) = running_in(&d, &[theirs.as_path(), folder.as_path()]).await;
+        let (id, sessions) = running_in(&d, &[theirs.as_path(), folder.as_path()]).await;
         let at = |cwd: &Path| {
             let cwd = cwd.to_string_lossy().into_owned();
             sessions.iter().find(|s| s.cwd == cwd).unwrap()
@@ -763,15 +782,18 @@ async fn what_an_owner_isnt_told_of_its_own_pull_request_reaches_the_boss() {
             checks: Some("pending".into()),
             ..green(branch, "d05e8a4c0ffee")
         };
-        crew.pull_seen(REPO, 1499, pending("hop-7-next"));
-        crew.pull_seen(REPO, 1501, pending("main"));
-        names_pr(&d, reader.id, 1501).await;
         let merged = Pull {
             merged: true,
             branch: Some("hop-7".into()),
             ..Default::default()
         };
-        crew.pull_seen(REPO, 1487, merged);
+        between_looks(&d, &crew, id, async || {
+            crew.pull_seen(REPO, 1499, pending("hop-7-next"));
+            crew.pull_seen(REPO, 1501, pending("main"));
+            names_pr(&d, reader.id, 1501).await;
+            crew.pull_seen(REPO, 1487, merged);
+        })
+        .await;
         eventually("the boss told of its merge", async || {
             let said = format!("{}: #1487 merged", reader.name);
             (asked_with(&llm, &[said.as_str(), whose]).await >= 1).then_some(())

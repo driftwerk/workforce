@@ -1215,6 +1215,9 @@ async fn a_review_the_boss_starts_with_two_sessions_on_the_branch_is_kept_as_nob
         let head = pull_request(&base);
         let gh = Github::at(&head).await;
         let (overseer, crew, d, llm, first) = a_plan_of_two(&base, pool, &gh).await;
+        // Desk records a review's verdict and closes it once it rested this
+        // long: past this test, which ends the review's turn itself.
+        *crew.close_settle.lock() = chrono::Duration::hours(1);
         let beside = new_session(&d, &base.join("web"), "beside").await;
         let boss = Party::manager("desk", &super::super::name_of(&overseer));
         d.take_on(
