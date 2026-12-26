@@ -3057,16 +3057,15 @@ async fn handle_ws(
                     // A connection opened before its person was suspended
                     // carries nothing more from them: no message, stop or
                     // approval answer.
-                    if ws_identity_id.as_deref().is_some_and(|id| {
-                        crate::standing::suspended(ws_identity_store.as_ref(), id).is_some()
-                    }) {
-                        info!("Closing a WebSocket whose person is suspended");
-                        break;
-                    }
                     if let Some(by) = &ws_signed_in_by {
                         if !by.still_holds().await {
                             break;
                         }
+                    } else if ws_identity_id.as_deref().is_some_and(|id| {
+                        crate::standing::suspended(ws_identity_store.as_ref(), id).is_some()
+                    }) {
+                        info!("Closing a WebSocket whose person is suspended");
+                        break;
                     }
 
                     match client_msg.msg_type.as_str() {

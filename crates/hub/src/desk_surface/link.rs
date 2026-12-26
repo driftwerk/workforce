@@ -32,7 +32,7 @@ use workforce_desk::phone::{gone, switched, Needs, Phone};
 
 use crate::broadcast::{BroadcastMessage, DESK_DELIVERED};
 use crate::gateway::{authenticate_ws, desk_features, ws_token, GatewayState};
-use crate::signed_in_by::{self, SignedInBy};
+use crate::signed_in_by::{self, SignedInBy, READ_WITHIN};
 use crate::socket_limits::{admit, bounded, Origin};
 
 #[derive(Debug, Deserialize)]
@@ -269,16 +269,33 @@ fn holds(state: &GatewayState, identity: &str) -> bool {
 /// suspension ends their link; and, when it does, whether they hold the hub
 /// now, or did when that could last be read.
 async fn still_theirs(state: &GatewayState, by: &By, listener: &Listener) -> Option<bool> {
-    if let Some(device) = by.device() {
-        let still = device.still_used().await;
-        return still.then(|| match device.is_read() {
-            true => holds(state, &listener.identity),
-            false => listener.holds,
-        });
+    let still = match by.device() {
+        Some(device) => device.still_used().await,
+        None => by.names(state, &listener.identity).await,
+    };
+    if !still {
+        return None;
     }
-    by.names(state, &listener.identity)
-        .await
-        .then(|| holds(state, &listener.identity))
+    Some(match by.device().is_none_or(SignedInBy::is_read) {
+        true => holds_now(state, listener).await,
+        false => listener.holds,
+    })
+}
+
+/// Whether `listener` holds this hub now, or did when that could last be
+/// read.
+async fn holds_now(state: &GatewayState, listener: &Listener) -> bool {
+    if crate::desk_driver::desk().is_none() {
+        return false;
+    }
+    let (people, person) = (state.identity_store.clone(), listener.identity.clone());
+    let read = tokio::task::spawn_blocking(move || {
+        crate::desk_floor::holder_read(people.as_ref(), Some(&person))
+    });
+    match tokio::time::timeout(READ_WITHIN, read).await {
+        Ok(Ok(Ok(holds))) => holds,
+        _ => listener.holds,
+    }
 }
 
 async fn send(
