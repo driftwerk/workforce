@@ -1641,8 +1641,9 @@ impl CrewHub {
                 return Ok("Sent.".into());
             }
             Does::AnswersAsk(ask) => {
+                let person = self.person_answering(&item, answer);
                 self.desk
-                    .line_answer(*ask, workforce_desk::LineSender::Person, answer.to_string())
+                    .line_answer(*ask, person, answer.to_string())
                     .await
                     .map_err(|e| match e {
                         workforce_desk::LineError::Refused(r) => ItemRefused::Cant(r.to_string()),

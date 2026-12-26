@@ -412,9 +412,10 @@ async fn a_phone_that_may_not_run_things_has_no_session_work_on_its_words() {
             assert!(refused(PhoneRefused::MayNotRun, &answer), "{answer:?}");
         }
 
-        let asks = async |options: &[&str]| {
+        let asks = async |asked: Asked, options: &[&str]| {
             let (from, to) = (Party::session(&s), Party::you());
             let ask = LineMessage {
+                asked: Some(asked),
                 escalation: Some(Escalation {
                     why: "Yours to say.".into(),
                     options: options.iter().map(|o| o.to_string()).collect(),
@@ -425,7 +426,10 @@ async fn a_phone_that_may_not_run_things_has_no_session_work_on_its_words() {
             d.store().put_line(&ask).await.unwrap();
             format!("/api/desk/line/{}/answer", ask.id)
         };
-        let ask = asks(&["The first", "@notes.md"]).await;
+        let late = asks(Asked::Lapsed, &["The first"]).await;
+        let answer = send(&app, "POST", &late, json!({ "text": "The first" })).await;
+        assert!(refused(PhoneRefused::MayNotRun, &answer), "{answer:?}");
+        let ask = asks(Asked::Escalated, &["The first", "@notes.md"]).await;
         for text in ["Neither: start again", "@notes.md"] {
             let answer = send(&app, "POST", &ask, json!({ "text": text })).await;
             assert!(
@@ -441,6 +445,13 @@ async fn a_phone_that_may_not_run_things_has_no_session_work_on_its_words() {
             .await
             .unwrap()
             .unwrap();
+        for (need, code) in [
+            (format!("question:{}", Uuid::new_v4()), StatusCode::CONFLICT),
+            (format!("line:{}", Uuid::new_v4()), StatusCode::BAD_REQUEST),
+        ] {
+            let body = json!({ "text": "yes", "need": need });
+            assert_eq!(send(&app, "POST", &line, body).await.0, code, "{need}");
+        }
         let (status, said) = send(&app, "POST", &line, json!({ "text": "/compact" })).await;
         assert_eq!(status, StatusCode::CREATED, "{said}");
     })
@@ -467,17 +478,52 @@ async fn a_phones_waiting_words_go_in_only_while_it_may_send_them() {
         let store = d.store();
         let delivery = async |id: Uuid| store.line_message(id).await.unwrap().unwrap().delivery;
         let runs = waits(&app, "!touch switched-off").await;
-        let reads = waits(&app, "try the other one").await;
+        let named = json!({ "id": Uuid::new_v4(), "text": "try the other one" });
+        let (status, said) = send(&app, "POST", &line, named.clone()).await;
+        assert_eq!(status, StatusCode::CREATED, "{said}");
+        let plain: Uuid = said["id"].as_str().unwrap().parse().unwrap();
+        let ask = LineMessage {
+            asked: Some(Asked::Escalated),
+            escalation: Some(Escalation {
+                why: "Yours to say.".into(),
+                options: vec!["The first".into()],
+                draft: None,
+            }),
+            ..LineMessage::new(
+                Party::session(&s),
+                Party::you(),
+                LineKind::Ask,
+                "Which one?".into(),
+                0,
+            )
+        };
+        store.put_line(&ask).await.unwrap();
+        let answer = format!("/api/desk/line/{}/answer", ask.id);
+        let (status, said) = send(&app, "POST", &answer, json!({ "text": "The first" })).await;
+        assert_eq!(status, StatusCode::CREATED, "{said}");
+        let offered: Uuid = said["id"].as_str().unwrap().parse().unwrap();
 
         store.set_phones_may_run(PERSON, false).await.unwrap();
+        let (status, said) = send(&app, "POST", &line, named.clone()).await;
+        assert_eq!(status, StatusCode::CREATED, "sent before: {said}");
+        assert_eq!(said["id"], named["id"]);
         let now = format!("/api/desk/line/{runs}/now");
         let answer = send(&app, "POST", &now, json!({})).await;
         assert!(refused(PhoneRefused::MayNotRun, &answer), "{answer:?}");
-        let taken = store.line_take(runs, Delivery::Delivered).await.unwrap();
-        assert!(taken.is_none(), "kept out before it is withdrawn");
+        for id in [runs, plain] {
+            let taken = store.line_take(id, Delivery::Delivered).await.unwrap();
+            assert!(taken.is_none(), "kept out before it is withdrawn");
+        }
         d.line_phones_changed().await.unwrap();
-        assert_eq!(delivery(runs).await, Delivery::Withdrawn);
-        assert_eq!(delivery(reads).await, Delivery::Queued);
+        for id in [runs, plain] {
+            assert_eq!(delivery(id).await, Delivery::Withdrawn);
+        }
+        assert_eq!(delivery(offered).await, Delivery::Queued);
+        let (status, said) = send(&app, "POST", &line, named).await;
+        assert_eq!(
+            (status, &said["code"]),
+            (StatusCode::CONFLICT, &json!("line_never_went_in"))
+        );
 
         store.set_phones_may_run(PERSON, true).await.unwrap();
         let runs = waits(&app, "!touch pwned").await;
@@ -498,7 +544,7 @@ async fn a_phones_waiting_words_go_in_only_while_it_may_send_them() {
             assert!(!seen.contains(never), "{seen}");
         }
         d.line_phones_changed().await.unwrap();
-        for id in [runs, reads] {
+        for id in [runs, offered] {
             assert_eq!(delivery(id).await, Delivery::Withdrawn);
         }
     })
@@ -559,17 +605,12 @@ async fn a_phones_words_are_told_from_the_same_ones_typed_at_the_computer() {
         assert!(d.line_phoned(s.id, both));
         assert!(!d.line_phoned(s.id, "run the tests"), "each once");
 
-        // Turned off as it went: what would run stays out and its words are
-        // no phone's, while plain ones go in.
+        // Turned off as it went: it stays out, and its words are no phone's.
         d.store().set_phones_may_run(PERSON, false).await.unwrap();
-        let kept_out = says(Some(id), "!touch pwned").await;
-        assert_eq!(kept_out.delivery, Delivery::Queued);
-        assert!(!d.line_phoned(s.id, "!touch pwned"));
-        assert_eq!(
-            says(Some(id), "carry on").await.delivery,
-            Delivery::Delivered
-        );
-        assert!(d.line_phoned(s.id, "carry on"));
+        for text in ["!touch pwned", "touch it yourself"] {
+            assert_eq!(says(Some(id), text).await.delivery, Delivery::Queued);
+            assert!(!d.line_phoned(s.id, text));
+        }
         assert!(!d.terminal_text(s.id, 4000).unwrap().contains("touch"));
     })
     .await;
@@ -699,7 +740,7 @@ async fn a_removed_phones_waiting_answer_is_never_heard_and_its_question_is_aske
                     ..LineMessage::new(you, asker, LineKind::Answer, "yes".into(), 0)
                 };
                 store
-                    .line_answer(ask.id, &answer, false)
+                    .line_answer(ask.id, &answer, None)
                     .await
                     .unwrap()
                     .unwrap();

@@ -181,7 +181,7 @@ pub use breaker::{
     BreakerOf, BreakerView, BudgetPatch, BudgetView, BudgetsView, NewBudget, Rules,
 };
 pub use ledger::{LedgerPage, SpendQuery};
-pub use line::{LineError, Said, Sender, SessionMcp, Words};
+pub use line::{LineError, Meant, Named, Sender, SessionMcp, Worded, Words};
 pub use memory::{
     GroupMemoryChange, MemoryHitView, MemorySearch, MemorySettingsChange, SessionMemory,
 };
@@ -881,6 +881,8 @@ struct State {
     answered: Answered,
     /// The turn each session has open in the floor's log.
     turns: HashMap<Uuid, OpenTurn>,
+    /// The turn that ended on the question each session last asked.
+    asked_turns: HashMap<Uuid, Uuid>,
     /// What each running session asks the person, as last kept.
     asks: HashMap<Uuid, Vec<asks::KeptAsk>>,
     /// What Desk last asked its sessions' environment to add.
@@ -2011,18 +2013,23 @@ async fn forget_hub_internal(store: &DeskStore, hub: &HubInternal, turns: Option
     }
 }
 
-/// The turns the floor's log has open for the sessions still at work
-/// across a restart (`records`, once the lost are marked), each session's
-/// latest: the desk carries on with them, so the floor sees them run as the
-/// sidebar does, and writes how they end. A lost session's turn is left
-/// for the floor to settle where it was last heard.
-///
-/// With them, the waits the floor still has open in those turns, for the
-/// desk to show again or close once it knows what its sessions ask.
-async fn reopened_turns(
-    log: &dyn TurnLog,
-    records: &HashMap<Uuid, SessionRecord>,
-) -> (HashMap<Uuid, OpenTurn>, Vec<asks::OpenWaits>) {
+/// What the floor's log holds of the sessions across a restart.
+#[derive(Default)]
+struct Reopened {
+    /// The turns still open of those at work, each session's latest: the
+    /// desk carries on with them, so the floor sees them run as the sidebar
+    /// does, and writes how they end. A lost session's turn is left for the
+    /// floor to settle where it was last heard.
+    turns: HashMap<Uuid, OpenTurn>,
+    /// The waits still open in those turns, for the desk to show again or
+    /// close once it knows what its sessions ask.
+    waits: Vec<asks::OpenWaits>,
+    /// See [`State::asked_turns`].
+    asked: HashMap<Uuid, Uuid>,
+}
+
+/// What `log` holds of `records`, once the lost are marked.
+async fn reopened_turns(log: &dyn TurnLog, records: &HashMap<Uuid, SessionRecord>) -> Reopened {
     let sessions = Scope {
         owner: String::new(),
         personal: true,
@@ -2041,17 +2048,34 @@ async fn reopened_turns(
                     )
                 })
                 .collect();
-            let waits = asks::open_waits(&logged, &turns);
-            (turns, waits)
+            Reopened {
+                waits: asks::open_waits(&logged, &turns),
+                asked: still_asked(&logged),
+                turns,
+            }
         }
         Err(e) => {
             tracing::warn!(
                 error = format!("{e:#}"),
                 "couldn't read the turns the floor has open; running sessions start new ones"
             );
-            (HashMap::new(), Vec::new())
+            Reopened::default()
         }
     }
+}
+
+/// Each session's latest turn that `logged` says ended on a question not
+/// answered yet.
+fn still_asked(logged: &[Turn]) -> HashMap<Uuid, Uuid> {
+    let mut asking: Vec<&Turn> = logged.iter().filter(|t| t.asking()).collect();
+    asking.sort_by_key(|t| t.ended_at);
+    asking
+        .into_iter()
+        .filter_map(|t| match t.subject {
+            Subject::Session { id, .. } => Some((id, t.id)),
+            Subject::Agent { .. } => None,
+        })
+        .collect()
 }
 
 /// For each of `records` at work, the latest of its turns `logged` has open.
@@ -2193,9 +2217,9 @@ impl Desk {
         let (layout, orphaned) = prune_layout(&store, layout, &records).await;
         // Taken up before anything the sessions do is seen, so what they do
         // next carries on the turns they were in.
-        let (turns, open_waits) = match floor.turns.as_deref() {
+        let reopened = match floor.turns.as_deref() {
             Some(log) => reopened_turns(log, &records).await,
-            None => (HashMap::new(), Vec::new()),
+            None => Reopened::default(),
         };
         // What the sessions asked when the last hub stopped.
         let kept_asks = match store.open_asks().await {
@@ -2251,7 +2275,8 @@ impl Desk {
                 state_since,
                 attention,
                 hidden,
-                turns,
+                turns: reopened.turns,
+                asked_turns: reopened.asked,
                 accounts: engine_accounts,
                 links: account_links,
                 own_none,
@@ -2377,7 +2402,7 @@ impl Desk {
         }
         desk.handoffs_recover().await;
         desk.deps_recover().await;
-        desk.carry_asks(kept_asks, open_waits);
+        desk.carry_asks(kept_asks, reopened.waits);
         desk.watch_taken_dialogs(taken);
         // Steered again into the turns still running, once each is heard.
         desk.rush_load().await;
@@ -2881,6 +2906,17 @@ impl Desk {
         let events = Self::session_events(st, &transitions, &view);
         let open_turn = st.turns.get(&r.id).map(|o| o.id);
         let mut ops = Self::turn_ops(st, &transitions, &view);
+        let asked = ops.iter().find_map(|op| match op {
+            TurnOp::End {
+                turn,
+                outcome: crate::floor::Outcome::Asked,
+                ..
+            } => Some(*turn),
+            _ => None,
+        });
+        if let Some(turn) = asked {
+            st.asked_turns.insert(r.id, turn);
+        }
         self.keep_asks(st, r.id, open_turn, &mut ops);
         let id = r.id;
         // A switch of account that waited for its turn to end.
@@ -5200,6 +5236,7 @@ impl Desk {
             let ops = Self::turn_ops(st, &[Transition::Stopped { closed: false }], &view);
             self.log_turns(ops);
             st.records.remove(&id);
+            st.asked_turns.remove(&id);
             st.forgotten.insert(id);
             st.seen_transcripts.remove(&id);
             st.state_since.remove(&id);
@@ -8494,6 +8531,15 @@ impl Desk {
         let heard = said
             .as_deref()
             .and_then(|reply| self.reply_heard(id, Some(reply), None));
+        // It worked on with no prompt seen: what it asks now is asked by a
+        // turn of its own.
+        let asks_on = asked.is_some()
+            && self
+                .record(id)
+                .is_ok_and(|r| r.state == SessionState::Asking);
+        if asks_on {
+            self.change(id, |r, _| r.state = SessionState::Working);
+        }
         self.change(id, |r, mut l| {
             // The person spoke while it was read: that answers it.
             let asked = asked.filter(|_| l.as_ref().is_some_and(|l| l.prompts == prompts));

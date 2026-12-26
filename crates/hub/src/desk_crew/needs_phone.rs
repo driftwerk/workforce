@@ -10,7 +10,7 @@ use workforce_desk::needs_you::approvals::{Decided, Verdict};
 use workforce_desk::needs_you::choices_of;
 use workforce_desk::open_item::OpenItem;
 use workforce_desk::phone::{Phone, PhoneRefused};
-use workforce_desk::{DeskError, LineError, Said, Words};
+use workforce_desk::{DeskError, LineError, LineSender, LineWorded, Words};
 
 use super::answers::{does, Does};
 use super::CrewHub;
@@ -55,13 +55,28 @@ impl CrewHub {
                 .await
                 .map_or(Ok(()), |may| may.map(drop));
         }
-        let choices = choices_of(&item, self.acts_fully(&item.boss));
-        let suggested = || choices.iter().find(|c| c.suggested);
-        let Some(answer) = said.or_else(|| suggested().map(|c| c.label.as_str())) else {
-            return Ok(());
-        };
-        let offered = choices.iter().any(|c| c.label == answer);
-        self.phone_may_answer(phone, &item, answer, offered).await
+        let answer = said.map(str::to_string).or_else(|| {
+            choices_of(&item, self.acts_fully(&item.boss))
+                .into_iter()
+                .find(|c| c.suggested)
+                .map(|c| c.label)
+        });
+        match answer {
+            Some(answer) => self.phone_may_answer(phone, &item, &answer).await,
+            None => Ok(()),
+        }
+    }
+
+    /// The person, giving `answer` to `item`.
+    pub(super) fn person_answering(&self, item: &OpenItem, answer: &str) -> LineWorded {
+        LineSender::Person.offered(self.offers(item, answer))
+    }
+
+    /// Whether `item` offers `answer`.
+    fn offers(&self, item: &OpenItem, answer: &str) -> bool {
+        choices_of(item, self.acts_fully(&item.boss))
+            .iter()
+            .any(|c| c.label == answer)
     }
 
     async fn phone_may_answer(
@@ -69,8 +84,12 @@ impl CrewHub {
         phone: &Phone,
         item: &OpenItem,
         answer: &str,
-        offered: bool,
     ) -> Result<(), PhoneRefused> {
+        let answered = |ask| Words::Answered {
+            ask,
+            text: answer,
+            offered: self.offers(item, answer),
+        };
         match does(item, answer) {
             Does::Decides(decided) => match (decided.verdict(answer), decided) {
                 (None | Some(Verdict::Deny | Verdict::No), _) => Ok(()),
@@ -83,19 +102,11 @@ impl CrewHub {
                 ),
             },
             Does::AnswersWait => match (item.line_message, super::waiting::waits_in(item)) {
-                (Some(ask), _) => {
-                    self.phone_may_say(phone, Words::Answered(ask, answer), offered)
-                        .await
-                }
-                (None, Some(s)) => {
-                    self.phone_may_say(phone, Words::To(s, answer), false).await
-                }
+                (Some(ask), _) => self.phone_may_say(phone, answered(ask)).await,
+                (None, Some(s)) => self.phone_may_say(phone, Words::To(s, answer)).await,
                 (None, None) => Ok(()),
             },
-            Does::AnswersAsk(ask) => {
-                self.phone_may_say(phone, Words::Answered(ask, answer), offered)
-                    .await
-            }
+            Does::AnswersAsk(ask) => self.phone_may_say(phone, answered(ask)).await,
             Does::Limits { raises: true }
             | Does::GoesOn
             | Does::Runaway { resumes: true }
@@ -112,18 +123,9 @@ impl CrewHub {
         }
     }
 
-    /// `offered`: its item offers it as an answer.
-    async fn phone_may_say(
-        &self,
-        phone: &Phone,
-        saying: Words<'_>,
-        offered: bool,
-    ) -> Result<(), PhoneRefused> {
+    async fn phone_may_say(&self, phone: &Phone, saying: Words<'_>) -> Result<(), PhoneRefused> {
         match self.desk.line_as_said(saying).await {
-            Ok(Some(said)) => {
-                let offered = said.offered || offered;
-                phone.may_send(&Said { offered, ..said }).await
-            }
+            Ok(Some(m)) => phone.may_send(&m).await,
             // Nothing takes it: `act` says so.
             Ok(None) | Err(LineError::Desk(DeskError::NotFound)) => Ok(()),
             Err(e) => {
