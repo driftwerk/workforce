@@ -310,69 +310,74 @@ async fn closed(r: &Reached<'_>, input: &Value) -> Result<String, String> {
             "Not closed: {name} stands while channels are on, hearing of the sessions no channel holds."
         ));
     }
-    let items = store.items(r.main.id, false).await.map_err(unread)?;
-    let own = channel.child.as_ref().and_then(|c| c.item);
-    if let Some(open) = items
-        .iter()
-        .find(|i| Some(i.id) == own && i.held_by == Some(channel.id) && i.state.is_open())
-    {
+    if archive {
+        return archived(r, &channel, &name).await;
+    }
+    if let Some(open) = store.close(channel.id).await.map_err(unkept)? {
         return Err(format!(
             "Not closed: its work “{}” is still open. Mark it done with crew.work (with its evidence), drop it, or take it back first.",
             open.title
         ));
     }
-    if archive {
-        return archived(r, &channel, &name, &items).await;
-    }
-    let held = |id: Option<Uuid>| {
-        id.and_then(|id| items.iter().find(|i| i.id == id))
-            .is_some_and(|i| i.held_by == Some(channel.id))
-    };
-    for top in items
-        .iter()
-        .filter(|i| i.held_by == Some(channel.id) && i.state.is_open() && !held(i.parent))
-    {
-        store.hand(top.id, r.main.id).await.map_err(unkept)?;
-    }
-    store
-        .set_channel_state(channel.id, ChannelState::Done)
-        .await
-        .map_err(unkept)?;
     Ok(format!(
         "Closed {name}; what it still held is yours again in main."
     ))
 }
 
-/// `channel`, named `name`, archived, unless it still acts on open work
-/// among `items` or a question asked there is unanswered.
-async fn archived(
-    r: &Reached<'_>,
-    channel: &Conversation,
-    name: &str,
-    items: &[WorkItem],
-) -> Result<String, String> {
-    if let Some(open) = items
-        .iter()
-        .find(|i| i.held_by == Some(channel.id) && i.state.is_open())
-    {
-        return Err(format!(
-            "Not archived: {name} still holds “{}”, which is open. Mark it done with crew.work (with its evidence), drop it, or take it back first.",
-            open.title
-        ));
+/// `channel`, named `name`, archived, unless something keeps it
+/// ([`keeping`]).
+async fn archived(r: &Reached<'_>, channel: &Conversation, name: &str) -> Result<String, String> {
+    if let Some(why) = keeping(r, channel, name).await? {
+        return Err(why);
     }
-    if unanswered(r, channel).await.map_err(unread)? {
-        return Err(format!(
-            "Not archived: a question asked in {name} is still unanswered. Have it answered or settled first."
-        ));
-    }
-    r.bosses
-        .store
+    let store = r.bosses.store.as_ref();
+    store
         .set_channel_state(channel.id, ChannelState::Archived)
         .await
         .map_err(unkept)?;
-    Ok(format!(
-        "Archived {name}: it is gone from the person's list, its messages are kept, and it can be opened again."
-    ))
+    // What came to it since that look was saved before it was archived,
+    // which waits for what is being saved, so this look sees it. What comes
+    // later finds it archived and puts it back ([`BossStore::unarchive`]).
+    let why = match keeping(r, channel, name).await {
+        Ok(None) => {
+            return Ok(format!(
+                "Archived {name}: it is gone from the person's list, its messages are kept, and it can be opened again."
+            ))
+        }
+        Ok(Some(why)) | Err(why) => why,
+    };
+    let was = channel
+        .child
+        .as_ref()
+        .map_or(ChannelState::Done, |c| c.state);
+    store
+        .set_channel_state(channel.id, was)
+        .await
+        .map_err(unkept)?;
+    Err(why)
+}
+
+/// Why `channel`, named `name`, can't be archived now: it still acts on
+/// open work, or a question asked there is unanswered.
+async fn keeping(
+    r: &Reached<'_>,
+    channel: &Conversation,
+    name: &str,
+) -> Result<Option<String>, String> {
+    let store = r.bosses.store.as_ref();
+    let open = store.items(r.main.id, true).await.map_err(unread)?;
+    if let Some(open) = open.iter().find(|i| i.held_by == Some(channel.id)) {
+        return Ok(Some(format!(
+            "Not archived: {name} still holds “{}”, which is open. Mark it done with crew.work (with its evidence), drop it, or take it back first.",
+            open.title
+        )));
+    }
+    let unanswered = unanswered(r, channel).await.map_err(unread)?;
+    Ok(unanswered.then(|| {
+        format!(
+            "Not archived: a question asked in {name} is still unanswered. Have it answered or settled first."
+        )
+    }))
 }
 
 /// Whether a question of `channel`'s waits on an answer: one it asked the
