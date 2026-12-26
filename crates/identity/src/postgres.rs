@@ -159,8 +159,14 @@ fn row_to_identity(row: &Row) -> Result<Identity> {
     })
 }
 
+/// How long a change waits for others that hold the same identities.
+const CHANGE_WAITS: &str = "5s";
+
 /// `whom` as they are now, held until the transaction ends.
 async fn hold_identities(tx: &impl GenericClient, whom: Whom<'_>) -> Result<Vec<Held>> {
+    tx.batch_execute(&format!("SET LOCAL lock_timeout = '{CHANGE_WAITS}'"))
+        .await
+        .context("limit the wait for identities")?;
     // Without this, a link that another change moves meanwhile could be
     // missed on whom it moved to.
     if whom.are_several() {
@@ -173,6 +179,7 @@ async fn hold_identities(tx: &impl GenericClient, whom: Whom<'_>) -> Result<Vec<
     }
     let (ids, links) = match whom {
         Whom::These(ids) => (ids.to_vec(), Vec::new()),
+        Whom::Relinked(id) => (vec![id], Vec::new()),
         Whom::Linked { linked, keys, and } => (
             vec![and],
             keys.iter()
@@ -373,7 +380,7 @@ impl IdentityStore for PostgresIdentityStore {
             let mut conn = self.pool.get().await?;
             let tx = conn.transaction().await?;
             let mut held = hold_identities(&*tx, whom).await?;
-            if change_held(&mut held, change)? {
+            if change_held(whom, &mut held, change)? {
                 for held in &held {
                     save_identity(&*tx, held).await?;
                 }
@@ -1136,6 +1143,7 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(kept.get::<_, serde_json::Value>(0), stored);
+            crate::store::contract::relinked(store.as_ref(), sam.id);
         })
         .await;
     }

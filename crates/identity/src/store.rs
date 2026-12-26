@@ -32,6 +32,8 @@ pub type PeopleChange<'a> = &'a mut dyn FnMut(&mut [Identity]) -> Result<bool>;
 pub enum Whom<'a> {
     /// These, in this order.
     These(&'a [Uuid]),
+    /// This one, whose links the change replaces whole, readable or not.
+    Relinked(Uuid),
     /// Everyone linked to `linked` under one of `keys`, and `and` too.
     Linked {
         linked: &'a str,
@@ -44,7 +46,7 @@ impl Whom<'_> {
     /// Whether this can be more than one identity.
     #[cfg(feature = "postgres")]
     pub(crate) fn are_several(&self) -> bool {
-        !matches!(self, Self::These([] | [_]))
+        !matches!(self, Self::These([] | [_]) | Self::Relinked(_))
     }
 }
 
@@ -56,25 +58,42 @@ pub(crate) struct Held {
     pub has_links_read: bool,
 }
 
-/// Make `change` to `held`, and answer whether to save them. Someone whose
-/// links can't be read can only be suspended.
-pub(crate) fn change_held(held: &mut [Held], change: PeopleChange<'_>) -> Result<bool> {
+impl Held {
+    fn ensure_links_read(&self) -> Result<()> {
+        let id = self.who.id;
+        ensure!(
+            self.has_links_read,
+            "the links of identity {id} can't be read"
+        );
+        Ok(())
+    }
+}
+
+/// Make `change` to `whom`, `held`, and answer whether to save them. Someone
+/// whose links can't be read can only be suspended or [`Whom::Relinked`].
+pub(crate) fn change_held(
+    whom: Whom<'_>,
+    held: &mut [Held],
+    change: PeopleChange<'_>,
+) -> Result<bool> {
+    if let Whom::Relinked(_) = whom {
+        held.iter_mut().for_each(|h| h.has_links_read = true);
+    }
+    if held.len() > 1 {
+        held.iter().try_for_each(Held::ensure_links_read)?;
+    }
     let mut people: Vec<_> = held.iter().map(|h| h.who.clone()).collect();
     if !change(&mut people)? {
         return Ok(false);
     }
-    let is_alone = held.len() == 1;
     let now = Utc::now();
     for (held, mut who) in held.iter_mut().zip(people) {
-        let is_suspension = is_alone
-            && held.who.status != IdentityStatus::Suspended
+        let is_suspension = held.who.status != IdentityStatus::Suspended
             && who.status == IdentityStatus::Suspended
             && who.linked_ids.is_empty();
-        ensure!(
-            held.has_links_read || is_suspension,
-            "the links of identity {} can't be read",
-            held.who.id
-        );
+        if !is_suspension {
+            held.ensure_links_read()?;
+        }
         who.updated_at = now;
         held.who = who;
     }
@@ -408,7 +427,7 @@ pub(crate) mod contract {
         assert!(relinked.is_err());
         let both = store.change_people(Whom::These(&[id, other.id]), &mut |people| {
             people.iter_mut().for_each(suspend);
-            Ok(true)
+            Ok(false)
         });
         assert!(both.is_err());
         let status = |id| store.get_by_id(id).unwrap().unwrap().status;
@@ -422,5 +441,21 @@ pub(crate) mod contract {
         assert!(suspended.unwrap().is_some());
         assert_eq!(status(id), IdentityStatus::Suspended);
         assert!(store.change_links(id, &|links| links.clear()).is_err());
+    }
+
+    /// `id`'s links can't be read, until they are all given.
+    pub(crate) fn relinked(store: &dyn IdentityStore, id: Uuid) {
+        let relinked = store.change_people(Whom::Relinked(id), &mut |people| {
+            people[0].link_id("slack", "U1");
+            Ok(true)
+        });
+        assert_eq!(relinked.unwrap()[0].linked_ids["slack"], "U1");
+        assert!(store
+            .change_links(id, &|links| {
+                links.insert("jira".into(), "J1".into());
+            })
+            .unwrap());
+        let now = store.get_by_id(id).unwrap().unwrap();
+        assert_eq!(now.linked_ids.len(), 2);
     }
 }

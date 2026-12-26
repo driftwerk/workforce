@@ -5,7 +5,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
 use serde::Deserialize;
-use workforce_identity::store::{IdentityFilter, IdentityStore};
+use workforce_identity::store::{IdentityChange, IdentityFilter, IdentityStore, Whom};
 use workforce_identity::team::{Team, TeamStore};
 use workforce_identity::types::{Identity, IdentityRole, IdentityStatus, ProvisioningSource};
 
@@ -506,15 +506,19 @@ pub async fn create_identity(
     })))
 }
 
-/// Identity `id` after `change`, made to it as it is now.
+/// `whom`, one identity, after `change`, made to it as it is now.
 fn change_identity(
     store: &Arc<dyn IdentityStore>,
-    id: uuid::Uuid,
-    change: workforce_identity::store::IdentityChange<'_>,
+    whom: Whom<'_>,
+    change: IdentityChange<'_>,
 ) -> Result<Identity, ApiError> {
     store
-        .change(id, change)
+        .change_people(whom, &mut |people| match people {
+            [who] => change(who),
+            _ => Ok(false),
+        })
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?
+        .pop()
         .ok_or_else(|| err(StatusCode::NOT_FOUND, "Identity not found"))
 }
 
@@ -575,7 +579,12 @@ pub async fn update_identity(
     let mut prior_role = String::new();
     let mut prior_status = IdentityStatus::Active;
     let mut had = Vec::new();
-    let identity = change_identity(store, uuid, &mut |now| {
+    let ids = [uuid];
+    let whom = match req.linked_ids {
+        Some(_) => Whom::Relinked(uuid),
+        None => Whom::These(&ids),
+    };
+    let identity = change_identity(store, whom, &mut |now| {
         had = crate::device_link::devices_of(now);
         prior_role = now.effective_role_key().to_string();
         prior_status = now.status;
@@ -688,7 +697,7 @@ pub async fn elevate_identity(
 
     // F11 (2026-05-15): snapshot pre-change state for the audit trail.
     let mut prior = None;
-    let identity = change_identity(store, uuid, &mut |now| {
+    let identity = change_identity(store, Whom::These(&[uuid]), &mut |now| {
         prior = Some(now.clone());
         now.email = Some(req.email.clone());
         if password_hash.is_some() {
@@ -758,7 +767,7 @@ pub async fn set_password(
     }
 
     let hash = password_hash(&req.password)?;
-    change_identity(store, uuid, &mut |now| {
+    change_identity(store, Whom::These(&[uuid]), &mut |now| {
         now.password_hash = Some(hash.clone());
         Ok(true)
     })?;

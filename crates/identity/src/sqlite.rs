@@ -261,6 +261,7 @@ impl SqliteIdentityStore {
                     .map(|held| held.wrap_err("Failed to read an identity"))
                     .collect()
             }
+            Whom::Relinked(id) => Self::hold(conn, Whom::These(&[id])),
             Whom::Linked { linked, keys, and } => {
                 let mut stmt = conn.prepare(
                     "SELECT * FROM identities
@@ -359,7 +360,7 @@ impl IdentityStore for SqliteIdentityStore {
         let mut conn = self.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut held = Self::hold(&tx, whom)?;
-        if change_held(&mut held, change)? {
+        if change_held(whom, &mut held, change)? {
             held.iter().try_for_each(|held| Self::save(&tx, held))?;
             tx.commit()?;
         }
@@ -935,6 +936,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(kept, STORED);
+        crate::store::contract::relinked(&store, sam.id);
     }
 
     #[test]

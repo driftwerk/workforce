@@ -230,6 +230,10 @@ fn hold_device(
         for who in people {
             who.linked_ids.retain(|_, id| id != device_id);
             if who.id == identity {
+                eyre::ensure!(
+                    who.status != IdentityStatus::Suspended,
+                    "identity {identity} is suspended"
+                );
                 who.link_id(device_link_key(kind, device_id), device_id);
             }
         }
@@ -846,6 +850,16 @@ mod tests {
         let refused =
             |who: &&Identity| hold_device(&store, who.id, "ios_device", "d", true).is_err();
         assert_eq!(people.iter().filter(refused).count(), 7);
+
+        store
+            .change(people[0].id, &mut |who| {
+                who.status = IdentityStatus::Suspended;
+                Ok(true)
+            })
+            .unwrap();
+        let holder = identity_for_device(&store, "d");
+        assert!(link_to_identity(&store, people[0].id, "d", "ios_device").is_err());
+        assert_eq!(identity_for_device(&store, "d"), holder);
     }
 
     #[tokio::test]
