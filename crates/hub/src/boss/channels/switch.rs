@@ -23,13 +23,11 @@ pub(crate) async fn kept_up(
     if main.child.is_some() {
         return Ok(());
     }
-    let children = bosses.store.children(main.id, true).await?;
+    let children = bosses.store.children(main.id, false).await?;
     for child in &children {
         match child.child.as_ref() {
             Some(c) if c.watch => watch_back(bosses, child).await?,
-            Some(c) if c.helper && c.state != ChannelState::Archived => {
-                helper_back(bosses, child).await?
-            }
+            Some(c) if c.helper => helper_back(bosses, child).await?,
             _ => {}
         }
     }

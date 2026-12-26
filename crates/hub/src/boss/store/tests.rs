@@ -2667,6 +2667,20 @@ pub(super) async fn retirements(store: &dyn BossStore) {
         })
         .await
         .unwrap();
+    let shipped = store
+        .add_item(&WorkItem {
+            state: ItemState::Done,
+            ..item(main.id, "Release 4.2", 3)
+        })
+        .await
+        .unwrap();
+    let follow_up = store
+        .add_item(&WorkItem {
+            parent: Some(shipped.id),
+            ..item(main.id, "Release notes", 0)
+        })
+        .await
+        .unwrap();
     let watch = store
         .ensure_watch(Uuid::new_v4(), &main, "watch-row")
         .await
@@ -2682,6 +2696,7 @@ pub(super) async fn retirements(store: &dyn BossStore) {
         .unwrap();
     assert!(store.hand(goal.id, channel.id).await.unwrap());
     assert!(store.hand(extra.id, channel.id).await.unwrap());
+    assert!(store.hand(shipped.id, channel.id).await.unwrap());
     store
         .charge("ask:asked", channel.id, main.id)
         .await
@@ -2745,7 +2760,7 @@ pub(super) async fn retirements(store: &dyn BossStore) {
             "left as it was"
         );
     }
-    for i in [goal.id, task.id, extra.id] {
+    for i in [goal.id, task.id, extra.id, shipped.id, follow_up.id] {
         assert_eq!(
             store.item(i).await.unwrap().unwrap().held_by,
             None,
@@ -2782,8 +2797,8 @@ pub(super) async fn retirements(store: &dyn BossStore) {
             .unwrap()
             .notice
             .text,
-        "Billing export, Invoice mail",
-        "one notice of the open work that came back"
+        "Billing export, Invoice mail, Release notes",
+        "one notice of the open work that came back, what is under other open work in it"
     );
     for (c, closes) in [(&channel, true), (&thread, false), (&finished, false)] {
         assert_eq!(
@@ -2869,6 +2884,15 @@ pub(super) async fn retirements(store: &dyn BossStore) {
         (k.helps(), k.state, k.retired_at, k.archived_at),
         (Some(other), ChannelState::Open, None, None)
     );
+    assert!(
+        store
+            .ensure_helper(main.id, &main, Uuid::new_v4(), "row-main")
+            .await
+            .is_err(),
+        "a main conversation is never adopted"
+    );
+    let still = store.conversation(main.id).await.unwrap().unwrap();
+    assert_eq!((still.key, still.child), (main.key.clone(), None));
     assert!(
         store
             .retire(main.id, "retired", &told_main, &came_back(main.id))
@@ -3060,26 +3084,6 @@ pub(super) async fn archiving(store: &dyn BossStore) {
         state(refunds.id).await.state,
         ChannelState::Done,
         "a child paused while channels are off keeps its place"
-    );
-
-    let was = state(refunds.id).await.done_at.unwrap();
-    store.done_again(refunds.id).await.unwrap();
-    store.done_again(invoices.id).await.unwrap();
-    assert!(state(refunds.id).await.done_at.unwrap() >= was);
-    assert_eq!(
-        state(invoices.id).await.state,
-        ChannelState::Archived,
-        "an archived child stays so"
-    );
-    store
-        .resume(refunds.id, &[PauseWhy::Channels])
-        .await
-        .unwrap();
-    store.archive_due(week_ago).await.unwrap();
-    assert_eq!(
-        state(refunds.id).await.state,
-        ChannelState::Done,
-        "its clock starts again"
     );
 }
 

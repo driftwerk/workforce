@@ -114,20 +114,10 @@ impl HubHands {
     }
 
     /// Retires the channels of `c`, a main conversation of `service`'s
-    /// boss ([`super::channels::retire`]), each one's turn stopped wherever
-    /// it runs and its person's Desks told; then keeps up its Watch and
-    /// helpers ([`super::channels::kept_up`]).
+    /// boss ([`retire`]); then keeps up its Watch and helpers
+    /// ([`super::channels::kept_up`]).
     async fn kept_up(&self, service: &AgentService, c: &Conversation) {
-        match super::channels::retire(&self.bosses, c.id).await {
-            Ok(retired) => {
-                for child in &retired {
-                    stopped_retired(service, child).await;
-                }
-            }
-            Err(e) => {
-                tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "a boss's channels couldn't be retired: the next sweep tries again");
-            }
-        }
+        retire(&self.bosses, service, c.id).await;
         let sessions = service.sessions.as_ref();
         let kept = async {
             let shown = super::channels::kept(sessions, c)?;
@@ -157,24 +147,42 @@ impl HubHands {
     }
 }
 
-/// Stops `child`'s turn, just retired, wherever it runs, and tells its
-/// person's Desks its thread changed.
-async fn stopped_retired(service: &AgentService, child: &Conversation) {
-    crate::gateway::steer(
-        service.nats().as_ref(),
-        service,
-        &child.id.to_string(),
-        workforce_nats::chat::TurnControl::Cancel,
-    )
-    .await;
-    if let (Some(anchor), Some(push)) = (child.anchor(), crate::session_push::installed()) {
-        push.channel_turning(
-            &child.key.person,
-            &child.key.agent,
-            &workforce_common::channels::desk::dm_thread_channel(anchor),
-        )
-        .await;
+/// Retires `main`'s channels ([`super::channels::retire`]), a main
+/// conversation of `service`'s boss, each one's turn stopped
+/// ([`stopped_retired`]): left for the next sweep when they can't be.
+pub(crate) async fn retire(bosses: &Bosses, service: &AgentService, main: Uuid) {
+    match super::channels::retire(bosses, main).await {
+        Ok(retired) => stopped_retired(Some(service), &retired).await,
+        Err(e) => {
+            tracing::warn!(conversation = %main, error = %format!("{e:#}"), "a boss's channels couldn't be retired: the next sweep tries again");
+        }
     }
+}
+
+/// Stops the turn of each of `retired`, children just retired, wherever it
+/// runs for `service`, all at once, and tells their person's Desks their
+/// threads changed.
+pub(crate) async fn stopped_retired(service: Option<&AgentService>, retired: &[Conversation]) {
+    futures::future::join_all(retired.iter().map(|child| async move {
+        if let Some(service) = service {
+            crate::gateway::steer(
+                service.nats().as_ref(),
+                service,
+                &child.id.to_string(),
+                workforce_nats::chat::TurnControl::Cancel,
+            )
+            .await;
+        }
+        if let (Some(anchor), Some(push)) = (child.anchor(), crate::session_push::installed()) {
+            push.channel_turning(
+                &child.key.person,
+                &child.key.agent,
+                &workforce_common::channels::desk::dm_thread_channel(anchor),
+            )
+            .await;
+        }
+    }))
+    .await;
 }
 
 tokio::task_local! {
@@ -656,6 +664,14 @@ impl Hands for HubHands {
             Some(crew) => crew.still_needs(about).await,
             None => true,
         }
+    }
+
+    async fn stop_retired(&self, retired: &[Conversation]) {
+        let service = retired
+            .first()
+            .zip(self.crew.upgrade())
+            .and_then(|(c, crew)| crew.service(&c.key.agent));
+        stopped_retired(service.as_deref(), retired).await;
     }
 
     async fn say(&self, c: &Conversation, word: Word) {
