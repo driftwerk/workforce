@@ -241,12 +241,15 @@ fn gate_with(
         }
         false => gates,
     };
-    let withheld = crate::talk::refusal(tool_name, input).or_else(|| {
-        gates
-            .computer_gate
-            .as_deref()
-            .and_then(|g| g.withholds(tool_name, input))
-    });
+    let effect = surface_effect_of(tools, tool_name, input);
+    let withheld = crate::talk::refusal(tool_name, input)
+        .or_else(|| crate::talk::send_refusal(tool_name, effect.as_ref()))
+        .or_else(|| {
+            gates
+                .computer_gate
+                .as_deref()
+                .and_then(|g| g.withholds(tool_name, input))
+        });
     if let Some(reason) = withheld {
         return GateOutcome::Blocked {
             message: reason.clone(),
@@ -275,7 +278,6 @@ fn gate_with(
     let response = apply_cascade_gate(gates, response, tool_name);
     let response = apply_tool_requirement(gates, tools, response, tool_name, input);
     let policy_asks = asks(&response);
-    let effect = surface_effect_of(tools, tool_name, input);
     let to = effect.as_ref().and_then(SurfaceEffect::destination);
     let mut held = None;
     let asks_nothing = gates
@@ -1614,6 +1616,99 @@ mod tests {
         assert!(in_talk_of("alice", || runs(&held_back, "system_admin")));
     }
 
+    /// A tool that writes to whoever its input's `channel` names.
+    struct Posts(&'static str, &'static str);
+
+    #[async_trait::async_trait]
+    impl Tool for Posts {
+        fn name(&self) -> &str {
+            self.0
+        }
+        fn description(&self) -> &str {
+            ""
+        }
+        fn input_schema(&self) -> Value {
+            serde_json::json!({ "type": "object" })
+        }
+        fn surface_effect(&self, input: &Value) -> Option<SurfaceEffect> {
+            let named = |key: &str| input[key].as_str().unwrap_or_default().to_string();
+            let thread = match named("thread_id").as_str() {
+                "" => String::new(),
+                thread => format!(" › thread {thread}"),
+            };
+            Some(SurfaceEffect::Writes {
+                platform: self.1.to_string(),
+                destination: named("channel") + &thread,
+            })
+        }
+        async fn execute(&self, _: Value) -> eyre::Result<ToolResult> {
+            Ok(ToolResult::success(Value::Null, 0))
+        }
+    }
+
+    /// A talk writes to nobody, on a hub with Desk or none, whatever the
+    /// tool is called, and whatever the person always allows: only to its own
+    /// person, under the Slack id the hub links to them. Their own
+    /// conversation sends as ever.
+    #[test]
+    fn a_talk_messages_nobody_but_its_own_person() {
+        use crate::runner::CURRENT_PLATFORM_USER_ID;
+        use crate::talk::testing::in_talk_of;
+        let tools = registry();
+        for (name, platform) in [
+            ("messaging.send", "slack"),
+            ("email.send", "email"),
+            ("newsletter.go", "email"),
+        ] {
+            tools.register(Arc::new(Posts(name, platform)));
+        }
+        let gates = ToolGates {
+            surface_allows: Some(Arc::new(AllowsAll)),
+            ..gates(&Arc::default(), None, CascadeState::Allow)
+        };
+        let sends = |tool: &str, input: Value| {
+            matches!(
+                gate_tool_call(&gates, &permissive_policy(), &tools, tool, &input),
+                GateOutcome::Execute { .. }
+            )
+        };
+        let to = |channel: &str| serde_json::json!({ "channel": channel, "text": "Hi" });
+        let linked = |id: &str, tool: &str, input: Value| {
+            CURRENT_PLATFORM_USER_ID.sync_scope(id.to_string(), || {
+                in_talk_of("alice", || sends(tool, input))
+            })
+        };
+        assert!(linked("U0ALICE", "messaging.send", to("U0ALICE")));
+        for other in ["U0BOB", "C0GENERAL", "alice", "@alice", ""] {
+            assert!(!linked("U0ALICE", "messaging.send", to(other)), "{other}");
+        }
+        let threaded = serde_json::json!({ "channel": "U0ALICE", "thread_id": "1.2" });
+        assert!(!linked("U0ALICE", "messaging.send", threaded));
+        assert!(!linked("alice", "messaging.send", to("alice")), "no link");
+        assert!(!linked("", "messaging.send", to("")), "no link");
+        assert!(!in_talk_of("alice", || sends(
+            "messaging.send",
+            to("U0ALICE")
+        )));
+        for tool in ["email.send", "newsletter.go", "slack.send", "slack.new"] {
+            assert!(!linked("U0ALICE", tool, to("U0ALICE")), "{tool}");
+        }
+        for tool in ["messaging.send", "email.send", "newsletter.go"] {
+            assert!(as_user(|| sends(tool, to("U0BOB"))), "{tool}");
+        }
+    }
+
+    struct AllowsAll;
+
+    impl SurfaceAllows for AllowsAll {
+        fn allows(&self, _: &str, _: &str, _: &str, _: &Destination) -> bool {
+            true
+        }
+        fn allow(&self, _: &str, _: &str, _: &str, _: &Destination) -> eyre::Result<()> {
+            Ok(())
+        }
+    }
+
     /// A tool that starts other work is refused at the gate, listed or not,
     /// and so is every call of a talk that can't be tied to its person.
     #[test]
@@ -1635,7 +1730,7 @@ mod tests {
             GateOutcome::Blocked { .. }
         ));
         assert!(matches!(
-            as_turn(&crate::talk::new_channel("bob"), "alice", || out(
+            as_turn(&crate::talk::testing::new_channel("bob"), "alice", || out(
                 "web.search"
             )),
             GateOutcome::Blocked { .. }

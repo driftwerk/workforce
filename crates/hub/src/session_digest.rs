@@ -377,7 +377,7 @@ mod tests {
     /// person didn't.
     #[test]
     fn a_talk_neither_gives_nor_gets_a_digest() {
-        let talk = workforce_agent::talk::new_channel("alice");
+        let talk = workforce_agent::talk::testing::new_channel("alice");
         assert!(!digest_target_eligible(
             &dm_session(&talk, "alice"),
             "alice"

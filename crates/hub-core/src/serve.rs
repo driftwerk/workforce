@@ -4838,7 +4838,7 @@ pub mod tests {
         let mut kept = Session::new("slack:C1", "kings", "sarah");
         kept.add_user_message("atlas", None);
         let mut talk = Session::new(
-            &workforce_agent::talk::new_channel("kings"),
+            &workforce_agent::talk::testing::new_channel("kings"),
             "kings",
             "sarah",
         );

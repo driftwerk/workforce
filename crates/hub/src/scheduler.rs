@@ -3672,7 +3672,7 @@ pub(crate) mod tests {
             .unwrap();
         let before = sched.get_job(&id).await.unwrap();
         workforce_agent::runner::CURRENT_SESSION_KEY
-            .scope(workforce_agent::talk::new_channel("sam"), async {
+            .scope(workforce_agent::talk::testing::new_channel("sam"), async {
                 assert!(sched
                     .add_job("new", hourly(), turn_payload())
                     .await

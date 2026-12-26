@@ -12,6 +12,7 @@ use async_trait::async_trait;
 use eyre::Result;
 use serde::Deserialize;
 
+use workforce_agent::runner::SessionContext;
 use workforce_agent::tools::{Tool, ToolResult};
 use workforce_core::types::AgentId;
 use workforce_memory::store::{apply_agent_scope, MemoryStore};
@@ -201,7 +202,7 @@ impl Tool for ContextFuseTool {
             };
             let qe = Arc::clone(self.knowledge.query_engine());
             let query = input.query.clone();
-            Some(tokio::spawn(async move {
+            Some(SessionContext::capture().spawn(async move {
                 match target {
                     Ok(repo) => qe
                         .ask(&repo, &query, None, thorough)
@@ -221,7 +222,7 @@ impl Tool for ContextFuseTool {
             let identity_id = crate::user_config::current_identity_id();
             let scope = self.resolved.snapshot().memory.agent_recall_scope;
             let agent_id = self.agent_id.clone();
-            Some(tokio::spawn(async move {
+            Some(SessionContext::capture().spawn(async move {
                 mem.recall(
                     &query,
                     MemoryFilter {
@@ -345,6 +346,7 @@ impl Tool for ContextFuseTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use workforce_memory::types::{Memory, MemoryId, Visibility};
 
     #[test]
     fn fuse_input_defaults() {
@@ -386,6 +388,10 @@ mod tests {
     /// `context.fuse` over a hub that has `acme/core-api` and `acme/web`
     /// registered, bound to the catalog as `rebind_knowledge_tools` binds it.
     fn fuse_over_two_indexed_repos() -> (tempfile::TempDir, ContextFuseTool) {
+        fuse_over(Arc::new(workforce_memory::in_memory::InMemoryStore::new()))
+    }
+
+    fn fuse_over(memory: Arc<dyn MemoryStore>) -> (tempfile::TempDir, ContextFuseTool) {
         use workforce_common::settings::WorkforceConfig;
         use workforce_projects::sqlite::SqliteProjectStore;
         use workforce_projects::{Project, ProjectRepo, ProjectStore, RepoSource};
@@ -408,7 +414,7 @@ mod tests {
         let workspace = tmp.path().join("ws");
         let tool = ContextFuseTool::new(
             Arc::new(KnowledgeService::in_memory(workspace.clone()).unwrap()),
-            Arc::new(workforce_memory::in_memory::InMemoryStore::new()),
+            memory,
             workspace.clone(),
             AgentId::new("allan"),
             ConfigCell::new(crate::resolved_config::ResolvedConfig::resolve(
@@ -519,5 +525,97 @@ mod tests {
         assert_eq!(input.max_results, 5);
         assert_eq!(input.include.len(), 2);
         assert_eq!(input.path.as_deref(), Some("services/auth"));
+    }
+
+    /// A store that keeps the session its recall ran in, as it sees it.
+    #[derive(Default)]
+    struct Heard(parking_lot::Mutex<Option<String>>);
+
+    #[async_trait::async_trait]
+    impl MemoryStore for Heard {
+        async fn remember(&self, _: Memory) -> Result<MemoryId> {
+            unimplemented!()
+        }
+        async fn recall(
+            &self,
+            _: &str,
+            _: MemoryFilter,
+        ) -> Result<Vec<workforce_memory::types::MemorySearchResult>> {
+            *self.0.lock() = workforce_agent::runner::CURRENT_SESSION_KEY
+                .try_with(Clone::clone)
+                .ok();
+            Ok(Vec::new())
+        }
+        async fn get(&self, _: &MemoryId) -> Result<Option<Memory>> {
+            unimplemented!()
+        }
+        async fn forget(&self, _: &MemoryId) -> Result<()> {
+            unimplemented!()
+        }
+        async fn share(&self, _: &MemoryId, _: Visibility) -> Result<()> {
+            unimplemented!()
+        }
+        async fn count(&self, _: MemoryFilter) -> Result<usize> {
+            unimplemented!()
+        }
+        async fn list(&self, _: MemoryFilter) -> Result<Vec<Memory>> {
+            unimplemented!()
+        }
+        async fn update_tags(&self, _: &MemoryId, _: Vec<String>) -> Result<()> {
+            unimplemented!()
+        }
+        async fn adjust_importance(&self, _: &MemoryId, _: f32) -> Result<f32> {
+            unimplemented!()
+        }
+        async fn identity_memories(
+            &self,
+            _: &workforce_core::types::AgentId,
+            _: &str,
+        ) -> Result<Vec<MemoryId>> {
+            unimplemented!()
+        }
+        async fn identity_counts(
+            &self,
+            _: &workforce_core::types::AgentId,
+        ) -> Result<std::collections::BTreeMap<String, usize>> {
+            unimplemented!()
+        }
+        async fn reassign_identity(
+            &self,
+            _: &workforce_core::types::AgentId,
+            _: &str,
+            _: &str,
+        ) -> Result<usize> {
+            unimplemented!()
+        }
+        async fn purge_identity(
+            &self,
+            _: &workforce_core::types::AgentId,
+            _: &str,
+        ) -> Result<usize> {
+            unimplemented!()
+        }
+        async fn purge_memories(&self, _: &[MemoryId]) -> Result<usize> {
+            unimplemented!()
+        }
+        async fn record_recurrence(&self, _: &MemoryId, _: Vec<String>) -> Result<u32> {
+            unimplemented!()
+        }
+    }
+
+    /// The recall runs in a task of its own, in the turn's session still: a
+    /// talk's is known there for one.
+    #[tokio::test]
+    async fn a_recall_runs_in_its_turns_session() {
+        let heard = Arc::new(Heard::default());
+        let (_tmp, tool) = fuse_over(Arc::clone(&heard) as _);
+        let talk = workforce_agent::talk::testing::new_channel("sam");
+        workforce_agent::runner::CURRENT_SESSION_KEY
+            .scope(
+                talk.clone(),
+                fused(&tool, serde_json::json!({ "query": "auth" })),
+            )
+            .await;
+        assert_eq!(*heard.0.lock(), Some(talk));
     }
 }

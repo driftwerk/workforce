@@ -1183,6 +1183,7 @@ impl SessionContext {
         let desk = self.desk;
         let work = self.work;
         let personal = self.personal;
+        let content_guard = self.content_guard;
         let layers: [(&'static tokio::task::LocalKey<String>, Option<String>); 11] = [
             (&CURRENT_MEMORY_FENCE, self.memory_fence),
             (&CURRENT_AGENT_ID, self.agent_id),
@@ -1219,6 +1220,10 @@ impl SessionContext {
         let outer = move || crate::personal::sync_within(personal, outer);
         let outer = move || CURRENT_DESK.sync_scope(desk, outer);
         let outer = move || workforce_common::work_use::sync_within_opt(work, outer);
+        let outer = move || match content_guard {
+            Some(guard) => CONTENT_GUARD.sync_scope(guard, outer),
+            None => outer(),
+        };
         let outer = move || match artifact_store {
             Some(store) => CURRENT_ARTIFACT_STORE.sync_scope(store, outer),
             None => outer(),

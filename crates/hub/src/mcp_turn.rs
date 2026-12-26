@@ -1020,7 +1020,7 @@ mod tests {
                 }
             };
             let entry = serde_json::json!({ "name": "figma" });
-            let talk = bind(workforce_agent::talk::new_channel("alice")).await;
+            let talk = bind(workforce_agent::talk::testing::new_channel("alice")).await;
             let (refused, why) =
                 text_of(&call(talk.endpoint(), "subagent", serde_json::json!({})).await);
             assert!(refused && why.contains("in a talk"), "{why}");

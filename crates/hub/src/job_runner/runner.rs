@@ -2626,7 +2626,7 @@ mod agent_job_tests {
                     }),
                 )
             };
-            assert!(refused(workforce_agent::talk::new_channel("sam"))
+            assert!(refused(workforce_agent::talk::testing::new_channel("sam"))
                 .await
                 .is_some());
             assert!(refused("desk".into()).await.is_none());

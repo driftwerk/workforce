@@ -4493,6 +4493,9 @@ fn install_policy(
             )
         }))
         .with_computer_gate(config.desk.enabled.then(|| workspace.to_path_buf()))
+        .with_agent_gates(crate::wasm_tool_invoker::gates_through(Arc::clone(
+            &approvals.registry,
+        )))
         .with_approvals(approvals),
     ));
     Ok(policy)

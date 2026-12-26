@@ -491,7 +491,7 @@ mod tests {
 
     #[test]
     fn a_talks_turns_are_never_learned_from() {
-        let talk = workforce_agent::talk::new_channel("sam");
+        let talk = "talk:sam:1".to_string();
         assert_eq!(
             gate(&talk, "Sam always wants the vault sent"),
             ExtractionGate::SkipTalkChannel

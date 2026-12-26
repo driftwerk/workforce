@@ -107,14 +107,12 @@ impl Tool for WhoAmIIdentityTool {
             }
         };
 
-        let capabilities = capability_summary(
-            identity.effective_role_key(),
-            identity.status,
-            &crate::authz::capability_matrix(),
-        );
+        let matrix = crate::authz::capability_matrix();
+        let own = identity.effective_role_key();
+        let capabilities = capability_summary(own, identity.status, &matrix);
         let role = match workforce_agent::talk::in_talk() {
-            true => "member",
-            false => identity.effective_role_key(),
+            true => matrix.role_in_talk(own, identity.status),
+            false => own,
         };
         let verified = crate::verified_email::verified(&identity);
         Ok(ToolResult::success(
@@ -248,7 +246,7 @@ mod tests {
                 CURRENT_SESSION_KEY.scope(channel, tool.execute(json!({}))),
             )
         };
-        let talk = as_in(workforce_agent::talk::new_channel(&uid))
+        let talk = as_in(workforce_agent::talk::testing::new_channel(&uid))
             .await
             .unwrap()
             .output;
@@ -259,6 +257,43 @@ mod tests {
         let own = as_in("desk".into()).await.unwrap().output;
         assert_eq!(own["role"], "system_admin");
         assert_eq!(decision_for(&own, "agents_manage"), "allow");
+    }
+
+    /// A role that holds back what a member has is reported as itself in a
+    /// talk, with the powers it holds back.
+    #[tokio::test]
+    async fn whoami_in_a_talk_reports_a_role_stricter_than_a_members() {
+        use workforce_agent::runner::{CURRENT_SESSION_KEY, CURRENT_USER_ID};
+        crate::authz::set_capability_matrix(crate::authz::CapabilityMatrix::from_overrides(&[
+            workforce_permissions::capability::CapabilityOverride {
+                capability: "skills_author".into(),
+                role: "guest-of-whoami".into(),
+                decision: workforce_permissions::capability::CapabilityDecision::Deny,
+                updated_at: chrono::Utc::now(),
+                updated_by: None,
+            },
+        ]));
+        let store = Arc::new(InMemoryStore::default());
+        let mut identity = Identity::new("Guest", IdentityRole::Member);
+        identity.role_key = "guest-of-whoami".into();
+        let uid = identity.id.to_string();
+        store.create(&identity).unwrap();
+        let tool = make_tool(store as Arc<dyn IdentityStore>);
+        let talk = CURRENT_USER_ID
+            .scope(
+                uid.clone(),
+                CURRENT_SESSION_KEY.scope(
+                    workforce_agent::talk::testing::new_channel(&uid),
+                    tool.execute(json!({})),
+                ),
+            )
+            .await
+            .unwrap()
+            .output;
+        crate::authz::set_capability_matrix(Default::default());
+        assert_eq!(talk["role"], "guest-of-whoami");
+        assert_eq!(decision_for(&talk, "skills_author"), "deny");
+        assert_eq!(decision_for(&talk, "own_data_rw"), "allow");
     }
 
     /// Only the email the sign-in provider verified, lately, is reported;

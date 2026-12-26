@@ -5446,7 +5446,7 @@ pub(crate) async fn stream_admitted(
             .sessions
             .get_or_create(channel, &owner, service.agent_id.as_str())?,
     };
-    let mut session = service.roll_stale_for_resume(channel, session)?;
+    let session = service.roll_stale_for_resume(channel, session)?;
     let current_session_id = session.id.clone();
 
     // One live turn per session across the fleet: the claim is held (and
@@ -5458,6 +5458,12 @@ pub(crate) async fn stream_admitted(
         &service.sessions,
         &current_session_id,
     )?;
+    // A talk's message is taken once: looked for in the session as it stands
+    // now that no other turn can add to it.
+    let mut session = match external_id.filter(|_| workforce_agent::talk::is_channel(channel)) {
+        Some(id) => crate::remote_mcp::talk_said::unsaid(service.sessions.as_ref(), session, id)?,
+        None => session,
+    };
     crate::boss::hands::reached("claimed");
     // A Desk edit of the person's latest message: under the claim, so no
     // turn adds to the conversation meanwhile, the reply to the old version
@@ -5994,6 +6000,11 @@ pub(crate) async fn stream_admitted(
     if held.is_none() {
         for msg in &asked {
             if let Err(e) = service.sessions.append_to_archive(&session.id, msg) {
+                // What tells a talk's message sent again, once the live
+                // transcript is compacted: without it, nothing runs.
+                if workforce_agent::talk::is_channel(channel) {
+                    return Err(e.wrap_err("keeping the talk's message"));
+                }
                 warn!(error = %e, "Failed to archive the turn's question");
             }
         }

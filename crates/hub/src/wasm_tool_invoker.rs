@@ -72,6 +72,21 @@ pub struct HubSkillToolInvoker {
     approvals: Option<Approvals>,
     /// What a bank read is checked against, when not the hub's own.
     bank: Option<crate::skill_bank::SkillBank>,
+    /// The gates the agent's own calls pass, which a talk's skill calls do
+    /// too.
+    gates: Option<AgentGates>,
+}
+
+/// An agent's gates by its id: `None` until it is registered.
+pub type AgentGates =
+    Arc<dyn Fn(&str) -> Option<workforce_agent::tools::dispatch::ToolGates> + Send + Sync>;
+
+/// The gates of the agents `registry` holds, once it is set.
+pub fn gates_through(registry: crate::hosts::RegistryCell) -> AgentGates {
+    Arc::new(move |agent| {
+        let service = registry.get()?.upgrade()?.get(agent)?;
+        Some(service.tool_gates(crate::desk_surface::allows()))
+    })
 }
 
 /// The agent's approval router, late-bound as the service's is, and the
@@ -102,7 +117,15 @@ impl HubSkillToolInvoker {
             workspace: None,
             approvals: None,
             bank: None,
+            gates: None,
         }
+    }
+
+    /// Decides a talk's skill calls by the agent's own gates too: without
+    /// them, a talk's skill calls nothing.
+    pub fn with_agent_gates(mut self, gates: AgentGates) -> Self {
+        self.gates = Some(gates);
+        self
     }
 
     /// Checks a skill's bank reads against `bank` in place of the hub's.
@@ -295,6 +318,10 @@ impl HubSkillToolInvoker {
             }
         }
 
+        if workforce_agent::talk::in_talk() {
+            return self.prepare_in_talk(ctx, tool, args);
+        }
+
         if let Some(cap) = tool_capability(tool, args) {
             let user_id = ctx.user_id.as_deref().unwrap_or("");
             let principal = resolve_principal(self.identity_store.read().as_ref(), user_id)
@@ -395,6 +422,39 @@ impl HubSkillToolInvoker {
         Ok(())
     }
 
+    /// Whether a skill may make this call in a talk: through the gate the
+    /// talk's own calls pass, with the tool loaded, as the gate reads what it
+    /// says of itself. Whatever that gate would ask is refused.
+    fn prepare_in_talk(
+        &self,
+        ctx: &SkillCallContext,
+        tool: &str,
+        args: &Value,
+    ) -> Result<(), String> {
+        use workforce_agent::tools::dispatch::{gate_tool_call, GateOutcome};
+        let gates = self
+            .gates
+            .as_ref()
+            .and_then(|gates| gates(&ctx.agent_id))
+            .ok_or_else(|| format!("{tool} can't be checked for a talk here, so it did not run"))?;
+        if self.resolve(tool).is_none() {
+            return Err(format!("no tool named '{tool}' is registered"));
+        }
+        let refused = match gate_tool_call(&gates, &self.policy, &self.registry, tool, args) {
+            GateOutcome::Execute { .. } => return Ok(()),
+            GateOutcome::Blocked { message, .. } => message,
+            GateOutcome::RequireApproval { reason, .. } => {
+                workforce_agent::talk::unasked(tool, &reason)
+            }
+        };
+        tracing::warn!(
+            target: "sentinel.audit",
+            skill = %ctx.skill_name, tool = %tool, user = ?ctx.user_id, reason = %refused,
+            "skill tool invocation denied: not available in a talk"
+        );
+        Err(refused)
+    }
+
     /// What a skill's inner call that policy asks about does: run where its
     /// person trusts it today; else asked durably, as unattended work's ask
     /// is, of the person whose turn it is, the agent's owner or its rule's
@@ -410,9 +470,6 @@ impl HubSkillToolInvoker {
         reason: &str,
     ) -> Result<(), String> {
         use workforce_agent::runner::RouteResolution;
-        if workforce_agent::talk::in_talk() {
-            return Err(workforce_agent::talk::unasked(tool, reason));
-        }
         let router = self
             .approvals
             .as_ref()
@@ -856,8 +913,62 @@ mod tests {
         .unwrap()
     }
 
-    /// In a talk a skill calls no more for it than the talk itself may: not
-    /// a tool it is never offered, nor one that would ask. The same calls run
+    /// The gates of an agent whose permissions rule out `deny`.
+    fn agent_gates(deny: Option<&'static str>) -> workforce_agent::tools::dispatch::ToolGates {
+        use workforce_agent::runner::{CascadeState, PermissionGate};
+        struct RulesOut(Option<&'static str>);
+        impl PermissionGate for RulesOut {
+            fn evaluate(&self, _: &str, _: &str, tool: &str) -> CascadeState {
+                match self.0 == Some(tool) {
+                    true => CascadeState::Deny,
+                    false => CascadeState::Allow,
+                }
+            }
+            fn evaluate_without_saved_allows(&self, u: &str, a: &str, t: &str) -> CascadeState {
+                self.evaluate(u, a, t)
+            }
+        }
+        workforce_agent::tools::dispatch::ToolGates {
+            agent_id: AgentId::new("allan"),
+            team_id: None,
+            role: None,
+            capability_gate: None,
+            permission_gate: Some(Arc::new(RulesOut(deny))),
+            surface_allows: None,
+            computer_gate: None,
+            on_its_own: false,
+            arguments: Default::default(),
+            content_guard: None,
+            board_sync: false,
+        }
+    }
+
+    /// A tool that itself waits for the person's go-ahead.
+    struct Careful;
+
+    #[async_trait]
+    impl Tool for Careful {
+        fn name(&self) -> &str {
+            "linear.careful"
+        }
+        fn description(&self) -> &str {
+            ""
+        }
+        fn input_schema(&self) -> Value {
+            serde_json::json!({ "type": "object" })
+        }
+        fn approval_requirement(&self) -> Option<String> {
+            Some("it asks first".into())
+        }
+        async fn execute(&self, _: Value) -> eyre::Result<ToolResult> {
+            Ok(ToolResult::success(serde_json::json!({ "ran": true }), 0))
+        }
+    }
+
+    /// In a talk a skill calls no more for it than the talk itself may,
+    /// through the same gate: not a tool it is never offered, one that would
+    /// ask, or one its agent's permissions rule out; and nothing at all where
+    /// that gate can't be reached. The same calls run
     /// or ask as ever in the person's own conversation.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_skill_reaches_nothing_a_talk_may_not() {
@@ -865,7 +976,29 @@ mod tests {
         for name in ["notify", "linear.issue_create", "linear.issue_get"] {
             registry.register(Arc::new(Named(name)));
         }
-        let invoker = Arc::new(invoker_under(registry, asking_before_writes()));
+        registry.register(Arc::new(Careful));
+        let gated = |deny: Option<&'static str>| {
+            invoker_under(Arc::clone(&registry), asking_before_writes())
+                .with_agent_gates(Arc::new(move |_| Some(agent_gates(deny))))
+        };
+        let talking = |invoker: HubSkillToolInvoker, tool: &'static str| async move {
+            tokio::task::spawn_blocking(move || {
+                workforce_agent::talk::testing::in_talk_of("sam", || {
+                    invoker.invoke(&ctx(), &permission(tool, &[]), &serde_json::json!({}))
+                })
+            })
+            .await
+            .unwrap()
+        };
+        let ruled_out = talking(gated(Some("linear.issue_get")), "linear.issue_get").await;
+        assert!(ruled_out.unwrap_err().contains("denied"), "an admin's rule");
+        let careful = talking(gated(None), "linear.careful").await;
+        assert!(careful.unwrap_err().contains("needs the person's OK"));
+        let ungated = invoker_under(Arc::clone(&registry), asking_before_writes());
+        let unchecked = talking(ungated, "linear.issue_get").await;
+        assert!(unchecked.unwrap_err().contains("can't be checked"));
+
+        let invoker = Arc::new(gated(None));
         let calls = move |key: String| {
             let invoker = Arc::clone(&invoker);
             tokio::task::spawn_blocking(move || {
@@ -876,7 +1009,7 @@ mod tests {
                 })
             })
         };
-        let [notify, write, read] = calls(workforce_agent::talk::new_channel("sam"))
+        let [notify, write, read] = calls(workforce_agent::talk::testing::new_channel("sam"))
             .await
             .unwrap();
         assert!(notify.unwrap_err().contains("isn't available in a talk"));

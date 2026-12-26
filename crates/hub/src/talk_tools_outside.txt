@@ -1,0 +1,101 @@
+# The tools of outside services a talk may call, as the person's own connection
+# lets them: `<service> reads|writes: <tools>`. A tool added to one of these
+# services is sorted here, by name, or in `talk::NEVER`, where those that
+# message people are. `fields` are parts of an answer, not tools.
+aws reads: cloudwatch.get_metric_data deploy.status ecr.describe_images
+aws reads: ecr.list_repositories ecs.describe_container_instances ecs.describe_services
+aws reads: ecs.describe_task_definition ecs.describe_tasks ecs.list_clusters
+aws reads: ecs.list_services ecs.list_tasks elbv2.describe_target_health
+aws reads: logs.describe_log_groups logs.filter_events rds.describe_db_clusters
+aws reads: rds.describe_events s3.collect s3.get s3.head s3.list sts.get_caller_identity
+cloudflare reads: accounts_list analytics_query security_events token_verify zones_list
+datadog reads: dashboards_get dashboards_list downtimes_list events_list hosts_list
+datadog reads: incidents_get incidents_list logs_aggregate logs_export logs_search
+datadog reads: metrics_list metrics_metadata metrics_query metrics_scalar monitors_get
+datadog reads: monitors_list monitors_search slos_get slos_list synthetics_list
+datadog writes: api dashboards_create downtimes_cancel downtimes_create events_post
+datadog writes: hosts_mute hosts_unmute monitors_create monitors_delete monitors_mute
+datadog writes: monitors_unmute monitors_update
+github reads: branch_list branch_protection ci_status compare dir_list get_file get_issue
+github reads: get_pull get_repo issues_changed list_issues list_pulls list_repos pr_diff
+github reads: project_get project_item_status project_items projects_list repo_labels repos
+github reads: search_code search_commits viewer workflow_run_failed_logs workflow_run_logs
+github reads: workflow_runs workspaces
+github writes: api branch_create branch_delete create_issue issue_comment issue_labels
+github writes: issue_update pr_comment pr_create pr_merge pr_review pr_update
+github writes: project_item_add project_item_move workflow_rerun
+google reads: calendar.calendars calendar.colors calendar.event_get calendar.events
+google reads: calendar.freebusy calendar.search chat.messages_list chat.reactions_list
+google reads: chat.spaces_find chat.spaces_list chat.threads_list contacts.directory_search
+google reads: contacts.get contacts.list contacts.other_list contacts.search docs.cat
+google reads: docs.info drive.comments_list drive.download drive.drives drive.get drive.ls
+google reads: drive.permissions drive.search gmail.attachment gmail.draft_get
+google reads: gmail.drafts_list gmail.filters_list gmail.forwarding_list gmail.get
+google reads: gmail.history gmail.label_get gmail.labels_list gmail.search gmail.sendas_list
+google reads: gmail.thread_get gmail.vacation_get people.get people.me people.search
+google reads: sheets.get sheets.metadata slides.export slides.info slides.list_slides
+google reads: slides.read_slide tasks.get tasks.list tasks.lists
+google writes: contacts.create contacts.delete contacts.update docs.append docs.batch_update
+google writes: docs.copy docs.create docs.find_replace docs.insert drive.copy drive.delete
+google writes: drive.mkdir drive.move drive.rename drive.upload gmail.archive
+google writes: gmail.batch_modify gmail.draft_create gmail.draft_delete gmail.filter_delete
+google writes: gmail.label_create gmail.label_delete gmail.label_update gmail.mark_read
+google writes: gmail.mark_unread gmail.modify gmail.thread_modify gmail.trash gmail.untrash
+google writes: sheets.add_tab sheets.append sheets.batch_update sheets.clear sheets.create
+google writes: sheets.delete_tab sheets.rename_tab sheets.update slides.add_slide
+google writes: slides.batch_update slides.copy slides.create slides.delete_slide
+google writes: slides.replace_text slides.update_notes tasks.add tasks.clear tasks.delete
+google writes: tasks.done tasks.lists_create tasks.undo tasks.update
+grafana reads: alert_rules_list alerts_list annotations_list dashboard_get dashboards_search
+grafana reads: datasources_list log_patterns loki_export loki_labels_list loki_query
+grafana reads: prometheus_labels_list prometheus_query prometheus_series_list tempo_search
+grafana reads: tempo_trace_get
+grafana writes: api
+http reads: endpoints
+http writes: request
+hubspot reads: association_list company_get company_list company_search contact_get
+hubspot reads: contact_list contact_search crm_search deal_get deal_list deal_search
+hubspot reads: note_get note_list object_batch_read object_get object_list owner_get
+hubspot reads: owner_list pipeline_list property_get property_list ticket_get ticket_list
+hubspot writes: association_create association_delete company_create company_update
+hubspot writes: contact_create contact_update deal_create deal_update note_create note_delete
+hubspot writes: note_update object_create object_delete object_update ticket_create
+hubspot writes: ticket_update
+jira reads: attachment_read board_order dev_status get_attachment get_issue get_project
+jira reads: list_boards list_comments list_fields list_projects list_remote_links
+jira reads: list_sprints list_transitions myself search search_users workspaces
+jira writes: add_attachment add_comment add_worklog api assign_issue create_issue
+jira writes: delete_issue transition_issue update_issue
+linear reads: comment_list issue_children issue_get issue_history issue_list issue_search
+linear reads: members_list states_list teams_list upload_read view_ordering viewer
+linear writes: comment_add issue_create issue_link issue_update
+metabase reads: card_get card_list card_query collection_get collection_items
+metabase reads: collection_list dashboard_get dashboard_list dashboard_query database_list
+metabase reads: database_tables search table_fields
+metabase writes: card_archive card_create card_update collection_create collection_update
+metabase writes: dashboard_add_cards dashboard_archive dashboard_create dashboard_remove_card
+metabase writes: dashboard_update dataset_query_native
+notion reads: block_children block_get comment_list database_get database_query page_get
+notion reads: search user_get user_list
+notion writes: block_append block_delete block_update comment_create database_create
+notion writes: page_archive page_create page_update
+obscura reads: console_messages network_requests snapshot wait
+obscura writes: click evaluate fill navigate press_key select_option type
+postmark reads: bounce_get bounces_list delivery_stats domain_get domains_list
+postmark reads: message_inbound_get message_outbound_dump message_outbound_get
+postmark reads: message_streams_list messages_inbound_search messages_outbound_clicks
+postmark reads: messages_outbound_opens messages_outbound_search servers_list stats_bounces
+postmark reads: stats_clicks stats_opens stats_outbound suppressions_dump template_get
+postmark reads: templates_list
+sendgrid fields: message_get.event template_get.version
+sendgrid reads: domains_list message_get messages_search senders_list stats_categories
+sendgrid reads: stats_global suppression_get suppressions_list template_get templates_list
+sendgrid reads: unsubscribe_groups_list
+spotify reads: devices now_playing
+spotify writes: pause play skip volume
+web reads: fetch search
+xero reads: accounts_list aged_receivables balance_sheet bank_summary bank_transactions_list
+xero reads: budgets_list contacts_list export invoices_list manual_journals_list
+xero reads: organisation profit_and_loss trial_balance
+xero writes: bill_approve contact_create contact_update invoice_create manual_journal_create
+xero writes: payment_create

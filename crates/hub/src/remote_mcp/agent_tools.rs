@@ -3,7 +3,7 @@
 //! agent's own registry. The caller is always the identity in
 //! `CURRENT_USER_ID`, which the remote route scopes before dispatch.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -341,7 +341,7 @@ impl ChatTurn {
     }
 
     /// Answer for `key` across the fleet from now on.
-    async fn hold(&self, key: Key) {
+    pub(super) async fn hold(&self, key: Key) {
         self.held.hold(&self.fleet, key).await;
     }
 
@@ -470,6 +470,29 @@ pub struct TurnSlot {
     owner: String,
     /// The longest its turn may hold it.
     ttl: Duration,
+    /// Its talk, while it is a talk's.
+    talk: Option<TalkTurn>,
+}
+
+impl TurnSlot {
+    /// Held for `talk`'s turn, which lets go of it with this.
+    pub(super) fn of(self, talk: TalkTurn) -> Self {
+        let mut slot = self;
+        slot.talk = Some(talk);
+        slot
+    }
+}
+
+/// A talk's place to run a turn here, one at a time ([`ChatTurns::talking`]).
+pub struct TalkTurn {
+    talking: Arc<Mutex<HashSet<String>>>,
+    channel: String,
+}
+
+impl Drop for TalkTurn {
+    fn drop(&mut self) {
+        self.talking.lock().remove(&self.channel);
+    }
 }
 
 impl Drop for TurnSlot {
@@ -489,6 +512,8 @@ impl Drop for TurnSlot {
 pub struct ChatTurns {
     held: EphemeralRegistry<ChatTurn>,
     running: Arc<Mutex<HashMap<String, usize>>>,
+    /// The channels of the talks with a turn starting or running here.
+    talking: Arc<Mutex<HashSet<String>>>,
     per_identity: usize,
     ttl: Duration,
 }
@@ -504,9 +529,23 @@ impl ChatTurns {
         Self {
             held: EphemeralRegistry::bounded(per_identity, ttl),
             running: Arc::default(),
+            talking: Arc::default(),
             per_identity,
             ttl,
         }
+    }
+
+    /// The place to run a turn of the talk on `channel`, unless one starts or
+    /// runs here already. Across replicas the session's turn claim holds the
+    /// same; within one, that claim is given to whoever asks last.
+    pub(super) fn talking(&self, channel: &str) -> Option<TalkTurn> {
+        self.talking
+            .lock()
+            .insert(channel.to_string())
+            .then(|| TalkTurn {
+                talking: Arc::clone(&self.talking),
+                channel: channel.to_string(),
+            })
     }
 
     /// A slot for one more of `owner`'s turns, taken before the turn starts.
@@ -530,6 +569,7 @@ impl ChatTurns {
             running: Arc::clone(&self.running),
             owner: owner.to_string(),
             ttl: self.ttl,
+            talk: None,
         })
     }
 
@@ -538,6 +578,12 @@ impl ChatTurns {
     /// bounded by [`ChatTurns::admit`].
     pub(super) fn insert(&self, turn: Arc<ChatTurn>) -> String {
         self.held.insert(turn)
+    }
+
+    /// [`ChatTurns::insert`] under `id`, for a turn whose caller can work out
+    /// its id again.
+    pub(super) fn insert_as(&self, id: String, turn: Arc<ChatTurn>) {
+        self.held.insert_as(id, turn);
     }
 
     pub(super) fn get(&self, id: &str, owner: &str) -> Option<Arc<ChatTurn>> {
@@ -732,6 +778,8 @@ pub(super) struct Start {
     pub uid: String,
     pub channel: String,
     pub message: String,
+    /// The caller's own id for the message, where it has one.
+    pub external_id: Option<String>,
     /// The session it continues: the channel's current one when none.
     pub resume: Option<String>,
     /// Whether the caller can answer the turn's prompts.
@@ -747,6 +795,21 @@ pub(super) async fn start_turn(
     service: &Arc<AgentService>,
     start: Start,
 ) -> Result<ToolResult, ToolResult> {
+    let wait_seconds = start.wait_seconds;
+    let turn = begin_turn(ctx, service, start)
+        .await
+        .map_err(|e| ToolResult::failure(format!("could not start the turn: {e:#}"), 0))?;
+    turn.wait(ctx.turn_wait(wait_seconds)).await;
+    Ok(turn_result(ctx, &turn, None).await)
+}
+
+/// Start a turn on `service` and follow it, whoever waits for it: its slot is
+/// held until it settles.
+pub(super) async fn begin_turn(
+    ctx: &AgentToolsContext,
+    service: &Arc<AgentService>,
+    start: Start,
+) -> eyre::Result<Arc<ChatTurn>> {
     let cancel = CancellationToken::new();
     let (inject_tx, inject_rx) = mpsc::channel(INJECT_BUFFER);
     // The person's message, sent through their own client: a chat turn.
@@ -755,7 +818,7 @@ pub(super) async fn start_turn(
         &start.uid,
         None,
         &start.message,
-        None,
+        start.external_id.as_deref(),
         start.resume.as_deref(),
         None,
         None,
@@ -780,9 +843,8 @@ pub(super) async fn start_turn(
         None,
         None,
     ))
-    .await
-    .map_err(|e| ToolResult::failure(format!("could not start the turn: {e:#}"), 0))?;
-    Ok(open_turn(
+    .await?;
+    Ok(ChatTurn::spawn(
         ctx,
         start.kind,
         start.uid,
@@ -790,10 +852,8 @@ pub(super) async fn start_turn(
         progress,
         cancel,
         inject_tx,
-        start.wait_seconds,
         start.slot,
-    )
-    .await)
+    ))
 }
 
 impl ChatTool {
@@ -827,6 +887,7 @@ impl ChatTool {
                 uid,
                 channel,
                 message: args.message,
+                external_id: None,
                 resume,
                 self_serve: workforce_agent::tools::approval::SelfServe::Answerable,
                 wait_seconds: args.wait_seconds,
@@ -835,26 +896,6 @@ impl ChatTool {
         )
         .await
     }
-}
-
-/// Follow a started turn for its caller: collect its progress, wait up to the
-/// caller's patience, and report where it stands. `slot` is the turn's place
-/// among the caller's running turns, held until it settles.
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn open_turn(
-    ctx: &AgentToolsContext,
-    kind: Kind,
-    owner: String,
-    agent_id: String,
-    progress: MessageProgress,
-    cancel: CancellationToken,
-    inject: mpsc::Sender<InjectedMessage>,
-    wait_seconds: Option<u64>,
-    slot: TurnSlot,
-) -> ToolResult {
-    let turn = ChatTurn::spawn(ctx, kind, owner, agent_id, progress, cancel, inject, slot);
-    turn.wait(ctx.turn_wait(wait_seconds)).await;
-    turn_result(ctx, &turn, None).await
 }
 
 pub(super) fn own_session(
@@ -1771,7 +1812,7 @@ pub(super) mod tests {
                 code_citations: Vec::new(),
                 served: Default::default(),
             };
-            open_turn(
+            let turn = ChatTurn::spawn(
                 ctx,
                 Kind::Chat,
                 MEMBER.into(),
@@ -1779,10 +1820,10 @@ pub(super) mod tests {
                 progress,
                 cancel,
                 inject_tx,
-                Some(PATIENCE),
                 ctx.turns.admit(MEMBER).unwrap(),
-            )
-            .await
+            );
+            turn.wait(ctx.turn_wait(Some(PATIENCE))).await;
+            turn_result(ctx, &turn, None).await
         }
 
         fn turn_id(result: &ToolResult) -> &str {

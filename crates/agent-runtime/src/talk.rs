@@ -9,16 +9,18 @@
 
 use serde_json::Value;
 
-use crate::runner::{CURRENT_SESSION_KEY, CURRENT_USER_ID};
+use crate::runner::{CURRENT_PLATFORM_USER_ID, CURRENT_SESSION_KEY, CURRENT_USER_ID};
+use crate::tools::SurfaceEffect;
 
 /// The prefix of a talk's channel, `talk:<person>:<its own id>`.
 pub const CHANNEL_PREFIX: &str = "talk:";
 
-/// A channel for a new talk of `person`'s. Each has its own, as a person has
+/// The channel of `person`'s talk `talk`. Each has its own, as a person has
 /// one open session on a channel: on a shared one, a second talk would close
-/// the first and be given what the first says next.
-pub fn new_channel(person: &str) -> String {
-    format!("{CHANNEL_PREFIX}{person}:{}", uuid::Uuid::new_v4())
+/// the first and be given what the first says next. The same talk always has
+/// the same one, so a message sent again finds the session it began.
+pub fn channel(person: &str, talk: uuid::Uuid) -> String {
+    format!("{CHANNEL_PREFIX}{person}:{talk}")
 }
 
 /// Whose talk `channel` is, when it is a talk's.
@@ -117,6 +119,66 @@ const NEVER: &[&str] = &[
     "desk_work.*",
     "node_invoke",
     "pairing.*",
+    // Write to a chat, a mailbox's correspondents or a shared folder: what
+    // the person's own conversation asks them about. The gate refuses such a
+    // write by what the tool says of it too ([`send_refusal`]), and leaves
+    // `messaging.send` its one use.
+    "email.forward",
+    "email.send",
+    "email.unsubscribe",
+    "freeagent.api",
+    "freeagent.credit_note_send_email",
+    "freeagent.estimate_send_email",
+    "freeagent.invoice_send_email",
+    "google.calendar.create",
+    "google.calendar.delete",
+    "google.calendar.update",
+    "google.chat.dm_send",
+    "google.chat.messages_send",
+    "google.chat.reactions_create",
+    "google.chat.reactions_delete",
+    "google.chat.spaces_create",
+    "google.drive.share",
+    "google.gmail.draft_send",
+    "google.gmail.filter_create",
+    "google.gmail.send",
+    "google.gmail.vacation_set",
+    "hubspot.api",
+    "messaging.delete",
+    "messaging.edit",
+    "messaging.pin",
+    "messaging.send_file",
+    "messaging.unpin",
+    "messaging.upload_file",
+    "postmark.api",
+    "postmark.bounce_activate",
+    "postmark.email_send",
+    "postmark.email_send_batch",
+    "postmark.email_send_template",
+    "postmark.suppressions_add",
+    "postmark.suppressions_delete",
+    "reactions.*",
+    "sendgrid.api",
+    "sendgrid.email_send",
+    "sendgrid.email_send_batch",
+    "sendgrid.suppression_delete",
+    "sendgrid.unsubscribes_add",
+    "slack.archive_channel",
+    "slack.create_channel",
+    "slack.delete_file",
+    "slack.delete_message",
+    "slack.invite_to_channel",
+    "slack.kick_from_channel",
+    "slack.pin_message",
+    "slack.react",
+    "slack.rename_channel",
+    "slack.send",
+    "slack.set_channel_metadata",
+    "slack.unarchive_channel",
+    "slack.unpin_message",
+    "slack.update_message",
+    "slack.upload_file",
+    "xero.invoice_email",
     // Write files, which the agent's later conversations read, or a
     // database.
     "code.edit",
@@ -232,8 +294,30 @@ pub fn in_talk() -> bool {
     turn() != Turn::Other
 }
 
+/// The settings of a call that have a service email people by itself.
+const EMAILS: &[&str] = &[
+    "send_new_invoice_emails",
+    "send_reminder_emails",
+    "send_thank_you_emails",
+];
+
+/// Whether `input` turns any of [`EMAILS`] on, wherever in it.
+fn emails(input: &Value) -> bool {
+    match input {
+        Value::Object(fields) => fields.iter().any(|(key, value)| {
+            (EMAILS.contains(&key.as_str()) && !matches!(value, Value::Bool(false) | Value::Null))
+                || emails(value)
+        }),
+        Value::Array(items) => items.iter().any(emails),
+        _ => false,
+    }
+}
+
 /// Whether a talk's turn may call `tool`, which it is offered, with `input`.
 fn takes(tool: &str, input: &Value) -> bool {
+    if emails(input) {
+        return false;
+    }
     ACTIONS
         .iter()
         .find(|(name, _)| *name == tool)
@@ -257,6 +341,46 @@ pub fn refusal(tool: &str, input: &Value) -> Option<String> {
     }
 }
 
+/// The tool a talk may message its person with.
+const MESSAGE: &str = "messaging.send";
+
+/// Why the turn in scope may not make the write `effect` that `tool` says it
+/// makes, when it is a talk: to anyone but its own person, on Slack, under
+/// the id the hub's identity store links to them
+/// ([`CURRENT_PLATFORM_USER_ID`]). Neither an "always allow" nor a saved
+/// rule of theirs counts: those are for their own words.
+pub fn send_refusal(tool: &str, effect: Option<&SurfaceEffect>) -> Option<String> {
+    let Some(SurfaceEffect::Writes {
+        platform,
+        destination,
+    }) = effect.filter(|_| in_talk())
+    else {
+        return None;
+    };
+    let person = CURRENT_PLATFORM_USER_ID
+        .try_with(Clone::clone)
+        .ok()
+        .filter(|id| is_slack_user(id));
+    let theirs =
+        tool == MESSAGE && platform == "slack" && person.as_deref() == Some(destination.as_str());
+    (!theirs).then(|| {
+        let instead = person
+            .map(|id| format!("; it may message the person themselves: {MESSAGE} on slack with channel \"{id}\", no thread and no workspace"))
+            .unwrap_or_default();
+        format!("{tool} would write to others, which a talk with an agent on another hub can't{instead}")
+    })
+}
+
+/// Whether `id` is shaped as a Slack user's, never a channel's or a name.
+fn is_slack_user(id: &str) -> bool {
+    id.strip_prefix(['U', 'W']).is_some_and(|rest| {
+        !rest.is_empty()
+            && rest
+                .chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+    })
+}
+
 /// Why the turn in scope may start nothing that runs on after it, when it is
 /// a talk. Whatever starts or schedules such work asks this itself, so a tool
 /// the lists above miss still can't: the work would run outside the talk's
@@ -275,6 +399,11 @@ pub fn unasked(tool: &str, reason: &str) -> String {
 pub mod testing {
     use super::*;
 
+    /// A channel for a new talk of `person`'s.
+    pub fn new_channel(person: &str) -> String {
+        channel(person, uuid::Uuid::new_v4())
+    }
+
     /// Runs `f` as `person`'s turn in the session `key`.
     pub fn as_turn<T>(key: &str, person: &str, f: impl FnOnce() -> T) -> T {
         CURRENT_USER_ID.sync_scope(person.to_string(), || {
@@ -290,7 +419,7 @@ pub mod testing {
 
 #[cfg(test)]
 mod tests {
-    use super::testing::{as_turn, in_talk_of};
+    use super::testing::{as_turn, in_talk_of, new_channel};
     use super::*;
 
     fn refused(tool: &str) -> Option<String> {
@@ -430,5 +559,18 @@ mod tests {
             refusal("memory", &serde_json::json!({ "action": "remember" }))
         });
         assert_eq!(own, None);
+    }
+
+    /// A setting that has a service email people by itself is a send too,
+    /// however deep in the call.
+    #[test]
+    fn a_talk_turns_on_no_emails_a_service_sends() {
+        let call = |on: Value| {
+            let input = serde_json::json!({ "invoice": { "send_reminder_emails": on } });
+            in_talk_of("sam", || refusal("freeagent.invoice_create", &input))
+        };
+        assert!(call(true.into()).is_some());
+        assert!(call("true".into()).is_some());
+        assert!(call(false.into()).is_none());
     }
 }

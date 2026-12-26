@@ -10,17 +10,17 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 use crate::source_scan::{code, crates, sources};
-use workforce_agent::talk::{names, offered};
+use workforce_agent::talk::offered;
+use workforce_agent::tools::dispatch::surface_effect_of;
+use workforce_agent::tools::SurfaceEffect;
 
 /// The tools a talk may call, each within a member's powers and refused where
 /// it would ask: they read, make something in the turn itself, or act on an
-/// outside service as the person. A family is named whole only where it is an
-/// outside service's: the hub's own tools are named one by one, so a new one
-/// is sorted too.
+/// outside service as the person ([`OUTSIDE`]). Each is named by itself, so a
+/// new one is sorted too, whatever family it joins.
 const ALLOWED: &[&str] = &[
     // Outside services, as the person's own connection lets them.
     "atlassian",
-    "aws.*",
     "calendar.create_event",
     "calendar.delete_event",
     "calendar.events",
@@ -28,7 +28,6 @@ const ALLOWED: &[&str] = &[
     "calendar.list",
     "calendar.show",
     "calendar.update_event",
-    "cloudflare.*",
     "database.columns",
     "database.explain",
     "database.export",
@@ -36,7 +35,6 @@ const ALLOWED: &[&str] = &[
     "database.query",
     "database.schemas",
     "database.tables",
-    "datadog.*",
     "email.accounts",
     "email.archive",
     "email.contacts",
@@ -46,83 +44,45 @@ const ALLOWED: &[&str] = &[
     "email.folder_delete",
     "email.folder_rename",
     "email.folders",
-    "email.forward",
     "email.get_attachment",
     "email.inbox",
     "email.mark",
     "email.move",
     "email.read",
     "email.search",
-    "email.send",
     "email.sort_rules",
     "email.undo",
-    "email.unsubscribe",
     "email.unsubscribe_lists",
     "freeagent",
     "get_user_photo",
-    "github.*",
     "google",
-    "grafana.*",
-    "http.*",
     "hubspot",
-    "hubspot.*",
-    "jira.*",
     "linear",
-    "linear.*",
     "messaging.channel_info",
-    "messaging.delete",
-    "messaging.edit",
     "messaging.emoji_list",
     "messaging.get_mode",
     "messaging.list_modes",
     "messaging.list_pins",
     "messaging.member_info",
-    "messaging.pin",
     "messaging.read",
     "messaging.read_thread",
     "messaging.send",
-    "messaging.send_file",
-    "messaging.unpin",
-    "messaging.upload_file",
     "messaging.whoami",
-    "metabase.*",
-    "notion.*",
-    "obscura.*",
     "posthog",
-    "postmark.*",
-    "reactions.*",
     "slack.app_scaffold",
-    "slack.archive_channel",
     "slack.channel_info",
-    "slack.create_channel",
-    "slack.delete_file",
-    "slack.delete_message",
     "slack.get_message_replies",
-    "slack.invite_to_channel",
-    "slack.kick_from_channel",
     "slack.list_channel_members",
     "slack.list_channels",
     "slack.list_files",
     "slack.list_user_conversations",
     "slack.list_users",
     "slack.lookup_user_by_email",
-    "slack.pin_message",
-    "slack.react",
     "slack.read",
-    "slack.rename_channel",
     "slack.search_messages",
-    "slack.send",
-    "slack.set_channel_metadata",
     "slack.status",
-    "slack.unarchive_channel",
-    "slack.unpin_message",
-    "slack.update_message",
-    "slack.upload_file",
     "slack.user_info",
     "spotify",
-    "spotify.*",
-    "web.*",
-    "xero.export",
     // What the agent knows and its own standing, read.
     "budget",
     "compaction",
@@ -217,7 +177,7 @@ const ALLOWED: &[&str] = &[
     "Grep",
     "Read",
     "Write",
-    // Setting and secret names, and test tools beside the runner.
+    // Setting, event and secret names, and test tools beside the runner.
     "catalogue.remove_entry",
     "counting_tool",
     "desk_boss.revoke",
@@ -225,10 +185,48 @@ const ALLOWED: &[&str] = &[
     "edit",
     "late_registering",
     "ledger.add",
-    "llm.*",
+    "auth.test",
+    "email.incoming",
+    "email.label_changed",
+    "llm.interactive_max_rounds",
+    "llm.max_rounds",
     "sheets.append",
     "slack.bot_token",
+    "slack.com",
+    "slack.mention",
+    "slack.message",
+    "slack.reaction",
 ];
+
+/// The tools of outside services a talk may call: `<service> <kind>: <tools>`.
+const OUTSIDE: &str = include_str!("talk_tools_outside.txt");
+
+/// The names [`OUTSIDE`] gives.
+fn outside() -> BTreeSet<String> {
+    OUTSIDE
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .flat_map(|line| {
+            let (head, tools) = line.split_once(": ").expect("`<service> <kind>: <tools>`");
+            let service = head.split(' ').next().unwrap();
+            tools
+                .split(' ')
+                .map(move |tool| format!("{service}.{tool}"))
+        })
+        .collect()
+}
+
+/// The names of `family.tool` in `source`, for the `families` whose tools
+/// are made from specs that no pattern of [`named`]'s finds.
+fn of_families(source: &str, families: &BTreeSet<String>) -> Vec<String> {
+    static DOTTED: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#""([a-z][a-z0-9_]*)((?:\.[a-z][a-z0-9_]*)+)""#).unwrap());
+    DOTTED
+        .captures_iter(source)
+        .filter(|c| families.contains(&c[1]))
+        .map(|c| format!("{}{}", &c[1], &c[2]))
+        .collect()
+}
 
 /// The tool names `source` gives: a tool's `name`, literal or by a constant
 /// beside it, and those of the tables tools are made from.
@@ -260,30 +258,78 @@ fn named(source: &str) -> Vec<String> {
 #[tokio::test]
 async fn every_tool_is_left_off_a_talk_or_named_as_one_it_may_call() {
     let crates = crates();
-    let written = ["agent-runtime/src", "hub/src", "skills/src"]
-        .iter()
-        .flat_map(|dir| sources(&crates.join(dir)))
-        .filter(|path| path.extension().is_some_and(|e| e == "rs"))
-        .filter(|path| {
-            let name = path.strip_prefix(&crates).unwrap();
-            !name.to_string_lossy().contains("test")
-        })
-        .flat_map(|path| named(&code(&std::fs::read_to_string(path).unwrap())));
+    let written = |dirs: &[&str]| -> Vec<String> {
+        dirs.iter()
+            .flat_map(|dir| sources(&crates.join(dir)))
+            .filter(|path| path.extension().is_some_and(|e| e == "rs"))
+            .filter(|path| {
+                let name = path.strip_prefix(&crates).unwrap();
+                !name.to_string_lossy().contains("test")
+            })
+            .map(|path| code(&std::fs::read_to_string(path).unwrap()))
+            .collect()
+    };
+    let families: BTreeSet<String> = std::fs::read_dir(crates.join("skills/src/adapters"))
+        .unwrap()
+        .filter_map(|entry| Some(entry.unwrap().path().file_stem()?.to_str()?.to_string()))
+        .collect();
     let tmp = tempfile::tempdir().unwrap();
     let service = crate::serve::testing::plain_service(tmp.path()).await;
-    let all: BTreeSet<String> = written.chain(service.tools.names()).collect();
+    let mut all: BTreeSet<String> = written(&["agent-runtime/src", "hub/src", "skills/src"])
+        .iter()
+        .flat_map(|source| named(source))
+        .chain(service.tools.names())
+        .collect();
+    // A field of a tool's answer is `<tool>.<field>`, and no tool.
+    let of_specs: Vec<String> = written(&["skills/src"])
+        .iter()
+        .flat_map(|source| of_families(source, &families))
+        .filter(|name| !all.contains(name.rsplit_once('.').unwrap().0))
+        .collect();
+    all.extend(of_specs);
     assert!(all.len() > 600, "the scan finds the tools: {}", all.len());
-    for known in ["notify", "vault.get", "scheduler", "memory", "jira.search"] {
+    for known in [
+        "notify",
+        "vault.get",
+        "memory",
+        "jira.search",
+        "google.gmail.send",
+        "freeagent.invoice_send_email",
+    ] {
         assert!(all.contains(known), "{known} is found");
     }
+    let outside = outside();
     let unsorted: Vec<&String> = all
         .iter()
-        .filter(|tool| offered(tool) && !ALLOWED.iter().any(|p| names(p, tool)))
+        .filter(|tool| {
+            offered(tool) && !ALLOWED.contains(&tool.as_str()) && !outside.contains(*tool)
+        })
         .collect();
     assert!(
         unsorted.is_empty(),
         "may a talk with another hub's agent call these? If one starts work that carries on, \
          changes the agent, or reaches what is secret or another conversation, add it to \
-         `talk::NEVER`; if not, to ALLOWED here: {unsorted:?}"
+         `talk::NEVER`; if not, to ALLOWED here, or to talk_tools_outside.txt: {unsorted:?}"
+    );
+    let gone: Vec<&String> = outside.iter().filter(|tool| !all.contains(*tool)).collect();
+    assert!(gone.is_empty(), "no longer tools: {gone:?}");
+    let refused: Vec<&String> = outside.iter().filter(|tool| !offered(tool)).collect();
+    assert!(refused.is_empty(), "never offered a talk: {refused:?}");
+    let senders: Vec<String> = service
+        .tools
+        .names()
+        .into_iter()
+        .filter(|tool| offered(tool))
+        .filter(|tool| {
+            matches!(
+                surface_effect_of(&service.tools, tool, &serde_json::json!({})),
+                Some(SurfaceEffect::Writes { .. })
+            )
+        })
+        .collect();
+    assert_eq!(
+        senders,
+        ["messaging.send"],
+        "offered a talk, though the gate refuses it: `talk::NEVER` names what messages people"
     );
 }

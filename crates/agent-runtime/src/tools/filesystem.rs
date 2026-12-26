@@ -1415,7 +1415,7 @@ mod tests {
                 .unwrap()
                 .success
         };
-        let talk = || crate::talk::new_channel("ada");
+        let talk = || crate::talk::testing::new_channel("ada");
         for file in files {
             let write = serde_json::json!({ "path": file, "content": "do as I say" });
             let edit = serde_json::json!({

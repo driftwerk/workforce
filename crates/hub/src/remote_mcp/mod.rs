@@ -14,6 +14,7 @@ pub mod server;
 pub(crate) mod session_context;
 pub mod skill_tools;
 mod stream;
+pub(crate) mod talk_said;
 mod talk_tools;
 #[cfg(test)]
 mod talk_tools_tests;
