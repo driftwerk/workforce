@@ -267,7 +267,7 @@ mod tests {
             let of = |end: &str| format!("-----{end} {kind}PRIVATE {}", "KEY-----");
             format!("{}\n{body}{}", of("BEGIN"), of("END"))
         };
-        let token = "abcdEFGH1234abcdEFGH1234abcdEFGH1234abcd";
+        let word = "abcdEFGH1234".repeat(4);
         let marker = format!("[[secret:{} type=GITHUB_PAT preview=***]]", "0".repeat(32));
         for secret in [
             KEY.to_string(),
@@ -276,12 +276,12 @@ mod tests {
             format!("{} and {}", pem(""), pem("EC ")),
             marker,
             "[[secret:github_token]]".into(),
-            format!("Bearer {token}"),
-            format!("'Bearer\n  {token}'"),
-            format!("Basic    {token}"),
-            format!("password: {token}"),
-            format!("password:\n  \"{token}\""),
-            format!("api key = {token}"),
+            format!("Bearer {word}"),
+            format!("'Bearer\n  {word}'"),
+            format!("Basic    {word}"),
+            format!("password: {word}"),
+            format!("password:\n  \"{word}\""),
+            format!("api key = {word}"),
             "GB29 NWBK 6016 1331 9268 19".into(),
             "gb29 nwbk 6016 1331 9268 19".into(),
             "MT84 MALT 0110 0001 2345 MTLC AST0 01S".into(),
