@@ -1825,13 +1825,13 @@ async fn a_need_set_aside_through_one_copy_of_the_hub_is_aside_on_every_other() 
     use workforce_desk::crew::ItemQuestion;
     use workforce_desk::floor::{Outcome, Place, Subject, Turn, TurnOp};
     with_test_pool(build_pool, |pool| async move {
-        with_test_pool(PgFloorStore::build_pool, |floor| async move {
+        with_test_pool(PgFloorStore::build_pool, |kept| async move {
             let dir = tempfile::tempdir().unwrap();
             let mut hub = hub(pool, dir.path()).await;
             let id = hub.paired(false).await;
             let phone = hub.phones.connect(id).await.unwrap();
             let copy = async || {
-                let store = PgFloorStore::with_pool(floor.clone()).await.unwrap();
+                let store = PgFloorStore::with_pool(kept.clone()).await.unwrap();
                 Sources::new(crate::floor::Installed::open(store), Arc::new(|| None))
             };
             let (first, second) = (copy().await, copy().await);
@@ -1878,7 +1878,7 @@ async fn a_need_set_aside_through_one_copy_of_the_hub_is_aside_on_every_other() 
                 turn: Box::new(turn.clone()),
                 by_person: true,
             };
-            let logged = PgFloorStore::with_pool(floor.clone()).await.unwrap();
+            let logged = PgFloorStore::with_pool(kept.clone()).await.unwrap();
             for op in [begins, asks] {
                 logged.apply(&op).await.unwrap();
             }
@@ -1973,7 +1973,10 @@ async fn a_need_set_aside_through_one_copy_of_the_hub_is_aside_on_every_other() 
             heard().await;
             for copy in [&app, &elsewhere] {
                 let (needs, aside, floor) = listed(copy).await;
-                assert_eq!((needs, aside), (vec![approval.clone()], vec![question.clone()]));
+                assert_eq!(
+                    (needs, aside),
+                    (vec![approval.clone()], vec![question.clone()])
+                );
                 assert_eq!(floor["setAside"][0]["ask"], "Deploy --password [hidden]");
             }
             assert_eq!(open().await.len(), 2, "its boss still sees it");
@@ -1986,7 +1989,7 @@ async fn a_need_set_aside_through_one_copy_of_the_hub_is_aside_on_every_other() 
             assert_eq!((needs.len(), aside.len()), (2, 0));
 
             assert_eq!(set(&question, &revision(&question)).await, "aside");
-            let conn = floor.get().await.unwrap();
+            let conn = kept.get().await.unwrap();
             conn.batch_execute("ALTER TABLE needs_aside RENAME TO unreadable")
                 .await
                 .unwrap();
