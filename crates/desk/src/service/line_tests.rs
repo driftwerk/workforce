@@ -4326,7 +4326,7 @@ async fn at_act_fully_a_session_is_told_of_merging_as_its_hold_and_the_persons_r
         );
         assert_eq!(now_said().await, None, "told as it joined");
 
-        // Kingsley's pair: the starter answer asks for checks alone, a
+        // The pair that was live: the starter answer asks for checks alone, a
         // preference for the review too. The stricter wins.
         let store = d.store();
         store
