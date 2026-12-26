@@ -17,7 +17,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
-use workforce_common::oversight::{Cadence, CHANNELS_PARALLEL};
+use workforce_common::oversight::Cadence;
 use workforce_common::session::BOARD_HEAD;
 use workforce_desk::update::MentionedUpdate;
 use workforce_desk::update_cadence::Saying;
@@ -489,11 +489,12 @@ impl Runner {
         Ok(())
     }
 
-    /// What `id`, unpaused, is owed of its notices pending.
+    /// What `id`, unpaused and no helper that ended, is owed of its notices
+    /// pending.
     async fn owed(&self, id: Uuid) -> Result<Owed> {
         let store = self.bosses.store.as_ref();
         match store.conversation(id).await? {
-            Some(c) if c.pause.is_none() => {
+            Some(c) if c.pause.is_none() && !super::helpers::is_ended(&c) => {
                 let pending = store.pending(id, ROUND_NOTICES).await?;
                 self.due(&c, &pending).await
             }
@@ -558,11 +559,13 @@ impl Runner {
         if !self.hands.conversing(&c) {
             return Ok(false);
         }
-        let slots = match c.child {
+        let slots = match &c.child {
             None => 0,
-            Some(_) => super::updates::settings(store, self.hands.as_ref(), &c)
+            Some(child) => super::updates::settings(store, self.hands.as_ref(), &c)
                 .await
-                .map_or(CHANNELS_PARALLEL, |(cadence, _)| cadence.max_parallel),
+                .map(|(cadence, _)| cadence)
+                .unwrap_or_default()
+                .slots(child.helper),
         };
         let Some(claim) = self.hands.claim(&c, slots)? else {
             return Ok(false);
@@ -588,6 +591,12 @@ impl Runner {
             let Some(c) = store.conversation(id).await? else {
                 return Ok(true);
             };
+            if super::helpers::is_ended(&c) {
+                match super::helpers::ended(&self.bosses, &c).await? {
+                    true => return Ok(true),
+                    false => continue,
+                }
+            }
             if c.pause.is_some() {
                 return Ok(true);
             }
@@ -741,8 +750,8 @@ impl Runner {
                 true
             }
             Ended::Stopped => {
-                store.pause(c.id, PauseWhy::Stop, None).await?;
-                false
+                self.stopped(c).await?;
+                super::helpers::is_helper(c)
             }
             Ended::Cut | Ended::Unrun => false,
             Ended::Stalled => self.stalled(c, &turn).await?,
@@ -753,7 +762,7 @@ impl Runner {
             }
             Ended::Failed(error) => {
                 self.failed(c, error).await?;
-                false
+                super::helpers::is_helper(c)
             }
         })
     }
@@ -879,7 +888,7 @@ impl Runner {
             Ended::Kept { .. } | Ended::Cut | Ended::Unrun => {}
             Ended::Stalled => self.unfinished(c, &again).await,
             Ended::Stopped => {
-                store.pause(c.id, PauseWhy::Stop, None).await?;
+                self.stopped(c).await?;
                 return Ok(true);
             }
             Ended::Failed(error) => {
@@ -949,9 +958,32 @@ impl Runner {
         tokio::spawn(async move { compacting.0.hands.compact(&c).await });
     }
 
+    /// `c`'s turn stopped: paused until it is resumed, unless it is a
+    /// helper main stopped, which has ended, or one started again since.
+    /// Paused first, as a start lifts the pause in its own step, so a start
+    /// between the two is never left paused.
+    async fn stopped(&self, c: &Conversation) -> Result<()> {
+        let store = self.bosses.store.as_ref();
+        store.pause(c.id, PauseWhy::Stop, None).await?;
+        let starts = |c: &Conversation| c.child.as_ref().map(|k| k.starts);
+        let gone_on = super::helpers::is_helper(c)
+            && store
+                .conversation(c.id)
+                .await?
+                .is_some_and(|now| super::helpers::is_ended(&now) || starts(&now) != starts(c));
+        if gone_on {
+            store.resume(c.id, &[PauseWhy::Stop]).await?;
+        }
+        Ok(())
+    }
+
     /// `c`'s turn failed with `error`: it waits longer each time, and the
     /// person is told once it keeps failing.
     async fn failed(&self, c: &Conversation, error: &str) -> Result<()> {
+        if super::helpers::is_helper(c) {
+            tracing::warn!(conversation = %c.id, error, "a helper's turn failed");
+            return super::helpers::failed(&self.bosses, c, error).await;
+        }
         let failures = self.bosses.store.failed(c.id, error).await?;
         self.back_off(c, error, failures, backoff(failures))
             .await
@@ -1133,6 +1165,7 @@ fn timed(
         target: super::TIMING,
         conversation = %c.id,
         main = c.child.is_none(),
+        role = role_of(c),
         notices = batch.len(),
         kinds = %kinds(batch),
         person = person.count(),
@@ -1147,6 +1180,17 @@ fn timed(
         ended = how,
         "a boss turn ended"
     );
+}
+
+/// What `c` is to its family, as its turns' timings say.
+fn role_of(c: &Conversation) -> &'static str {
+    match &c.child {
+        None => "main",
+        Some(child) if child.helper => "helper",
+        Some(child) if child.watch => "watch",
+        Some(child) if child.is_thread() => "thread",
+        Some(_) => "channel",
+    }
 }
 
 /// How many of `batch` are of each kind, a channel's by the event it tells
@@ -1282,7 +1326,8 @@ fn own_again(words: &[Notice], carried: Option<&str>, tz: Tz) -> Option<String> 
 }
 
 /// What `c`'s boss waits to tell its person: the promises `c` made, or its
-/// whole family's when it is main, their times read in `tz`; `Some(None)`
+/// whole family's when it is main or a helper (main itself at work on one
+/// request), their times read in `tz`; `Some(None)`
 /// when none waits, and `None` when the hub keeps no notifications or they
 /// couldn't be read, which leaves them as the boss was last given them,
 /// never the round undone: they wait in `store` all the same.
@@ -1293,6 +1338,7 @@ pub(crate) async fn promised(
 ) -> Option<Option<String>> {
     let made_in = c
         .anchor()
+        .filter(|_| !super::helpers::is_helper(c))
         .map(|thread| super::person::told_target(Some(thread.to_string())).place);
     let lines = open_lines(store?, &c.key.agent, &c.key.person, made_in.as_ref(), tz)
         .await

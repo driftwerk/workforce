@@ -57,6 +57,10 @@ impl PauseWhy {
         Self::Channels,
     ];
 
+    /// What starting a helper lifts ([`BossStore::start_helper`]): its stop,
+    /// and the pause a build before helpers put on it as a channel.
+    pub const STARTED: [Self; 2] = [Self::Stop, Self::Channels];
+
     /// The person's global stop outranks their stop of one conversation,
     /// which outranks a missing agent or channels off, which outrank a
     /// limit: a pause never replaces one that outranks it, so lifting one
@@ -232,11 +236,12 @@ text_enum!(ChannelState {
 });
 
 /// A conversation beside the person's main one, running its own turns: a
-/// channel for one piece of work, or a thread of main's DM.
+/// channel for one piece of work, a helper for one of the person's asks, or
+/// a thread of main's DM.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Child {
     pub parent: Uuid,
-    /// The work it is for: none for a thread.
+    /// The work it is for, or the ask a helper answers: none for a thread.
     pub item: Option<Uuid>,
     /// The row of main's DM it hangs on.
     pub anchor: String,
@@ -246,12 +251,29 @@ pub struct Child {
     /// It is its family's Watch: the standing child that hears of the
     /// sessions no channel holds.
     pub watch: bool,
+    /// It is a helper (DW-1231): main itself, at work on its ask `item`
+    /// beside it.
+    pub helper: bool,
+    /// How many times it was started as a helper: an end decided on before
+    /// the last start leaves it be.
+    pub starts: i64,
 }
 
 impl Child {
-    /// Whether it is a thread of main's DM: neither a channel nor Watch.
+    /// Whether it is a thread of main's DM: neither a channel, a helper nor
+    /// Watch.
     pub fn is_thread(&self) -> bool {
         self.item.is_none() && !self.watch
+    }
+
+    /// Whether it is the channel for a piece of work.
+    pub fn is_channel(&self) -> bool {
+        self.item.is_some() && !self.helper
+    }
+
+    /// The ask it answers, when it is a helper.
+    pub fn helps(&self) -> Option<Uuid> {
+        self.item.filter(|_| self.helper)
     }
 }
 
@@ -883,6 +905,46 @@ pub trait BossStore: Send + Sync {
         item: Option<Uuid>,
         anchor: &str,
     ) -> Result<Conversation>;
+    /// The helper of `parent`, a main conversation, for its ask `ask`, its
+    /// view the thread on `anchor`: made with `id` when there is none, or
+    /// the open thread `id` is, adopted. An error when `parent` is a child,
+    /// `ask` has a channel, `id` is another's, or [`MAX_OPEN`](crate::boss::channels::MAX_OPEN)
+    /// are open beside it: one helper an ask however many replicas start it.
+    async fn ensure_helper(
+        &self,
+        id: Uuid,
+        parent: &Conversation,
+        ask: Uuid,
+        anchor: &str,
+    ) -> Result<Conversation>;
+    /// Starts the helper `id` once more, as it stood when it had been
+    /// started `starts` times ([`Child::starts`]), in one step: opened, its
+    /// ask `ask` handed to it, `brief` recorded for it and its pauses of
+    /// [`PauseWhy::STARTED`] lifted. The helper as it
+    /// is now, or `None` when another start came first, it is open and at
+    /// work on `ask` already (it holds it and has notices not done), or it
+    /// is no helper; an error when `ask` can't be handed to it.
+    async fn start_helper(
+        &self,
+        id: Uuid,
+        starts: i64,
+        ask: Uuid,
+        brief: &NewNotice,
+    ) -> Result<Option<Conversation>>;
+    /// Ends the helper `id`, as it stood when it had been started `starts`
+    /// times, in one step: archived, each notice of its not done that `told`
+    /// words for its main recorded there, oldest first, each watch's end as
+    /// well as it ended, what it holds handed back to main with the sessions
+    /// on it, and every notice of its not done left done with `note`. The
+    /// helper as it is now and whether main was told anything, or `None`
+    /// when it was started again since or is no helper.
+    async fn end_helper(
+        &self,
+        id: Uuid,
+        starts: i64,
+        note: &str,
+        told: &(dyn for<'n> Fn(&'n Notice) -> Option<NewNotice> + Send + Sync),
+    ) -> Result<Option<(Conversation, bool)>>;
     /// The Watch of `parent`, a main conversation, on `anchor`, made with
     /// `id` when it has none: never counted among its open children.
     async fn ensure_watch(
@@ -918,7 +980,8 @@ pub trait BossStore: Send + Sync {
     /// neither.
     async fn hand(&self, item: Uuid, to: Uuid) -> Result<bool>;
     /// [`hand`](Self::hand), only while `from` acts on `item` (`None`: its
-    /// root), so of two asking at once one hands it: whether it did.
+    /// root), so of two asking at once one hands it, and only what of it
+    /// `from` acts on, so what was handed elsewhere stays: whether it did.
     async fn hand_from(&self, item: Uuid, from: Option<Uuid>, to: Uuid) -> Result<bool>;
     /// Charges `conversation` of the family of `root` with `session` unless
     /// one is already: the charge that holds now.
@@ -1274,8 +1337,8 @@ pub trait BossStore: Send + Sync {
 
     /// Makes the conversation's roundup `slot`, due at `due_at`, unless it
     /// is made already or another of its roundups is still to go: due with
-    /// `notice` recorded with it, at once, or skipped with none. Whether
-    /// this call made it.
+    /// `notice`, for it or one of its children, recorded with it, at once,
+    /// or skipped with none. Whether this call made it.
     async fn open_roundup(
         &self,
         conversation: Uuid,

@@ -1,4 +1,4 @@
-//! A boss that runs as one conversation acts with its eighteen tools
+//! A boss that runs as one conversation acts with its nineteen tools
 //! (DW-868 §5): what it may do is said in each result, by its level and
 //! the person's switches, nothing it sends is dropped unseen, and the
 //! person's newer word holds what it would do on an old picture.
