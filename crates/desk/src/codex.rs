@@ -1231,7 +1231,7 @@ pub fn question_of(method: &str, id: &Value, params: &Value) -> Option<Seen> {
             .map(str::to_string)
     };
     let mut asks = None;
-    let mut permission = false;
+    let permission;
     let question = match method {
         // One the turn goes on past (`isBlocking: false`) doesn't wait.
         "item/tool/requestUserInput"
