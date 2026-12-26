@@ -963,6 +963,50 @@ const DESK_ORIGIN_KEY: &str = "desk_origin";
 /// Session metadata key holding the ids of the rows that carry the
 /// person's own words ([`Session::hold_person_words`]).
 const PERSON_WORDS_KEY: &str = "person_words";
+/// Session metadata key holding where in each row that carries the
+/// person's own words they sit ([`Session::words_at`]).
+const WORDS_AT_KEY: &str = "words_at";
+
+/// The person's words a row carries, by the key of the notice that gave
+/// them: where they sit, counted back from the row's end so a cut before
+/// them ([`SessionMessage::cut_board`]) leaves it right, and their hash, so
+/// a row changed since is never read as holding them where it no longer
+/// does.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WordsAt {
+    pub key: String,
+    len: usize,
+    after: usize,
+    hash: u64,
+}
+
+impl WordsAt {
+    /// `words`, given by the notice keyed `key`, with `after` bytes of
+    /// their row after them.
+    pub fn new(key: String, words: &str, after: usize) -> Self {
+        Self {
+            key,
+            len: words.len(),
+            after,
+            hash: words_hash(words),
+        }
+    }
+
+    /// Where in `content` they sit, when it holds them there still.
+    pub fn within(&self, content: &str) -> Option<std::ops::Range<usize>> {
+        let end = content.len().checked_sub(self.after)?;
+        let at = end.checked_sub(self.len)?..end;
+        content
+            .get(at.clone())
+            .filter(|words| words_hash(words) == self.hash)
+            .map(|_| at)
+    }
+}
+
+fn words_hash(words: &str) -> u64 {
+    let digest = blake3::hash(words.as_bytes());
+    u64::from_le_bytes(digest.as_bytes()[..8].try_into().expect("8 of 32 bytes"))
+}
 
 /// Session metadata a Desk room's conversation is stamped with once the room
 /// is gone: `{"at", "name", "copied": [message ids]}`.
@@ -1633,18 +1677,34 @@ impl Session {
             .unwrap_or_default()
     }
 
-    /// Marks the row `id` as carrying the person's own words, which no cut
-    /// to fit a prompt ([`Self::fit_within`]) ever shortens. Marks of rows
-    /// the session no longer holds are dropped.
-    pub fn hold_person_words(&mut self, id: &str) {
+    /// Where the person's own words sit in each row marked as carrying
+    /// them where that was said, by row id.
+    pub fn words_at(&self) -> BTreeMap<String, Vec<WordsAt>> {
+        self.metadata
+            .get(WORDS_AT_KEY)
+            .and_then(|at| serde_json::from_value(at.clone()).ok())
+            .unwrap_or_default()
+    }
+
+    /// Marks the row `id` as carrying the person's own words, `at` where
+    /// they sit, which no cut to fit a prompt ([`Self::fit_within`]) ever
+    /// shortens. Marks of rows the session no longer holds are dropped.
+    pub fn hold_person_words(&mut self, id: &str, at: Vec<WordsAt>) {
         let held: BTreeSet<String> = self
             .person_words()
             .into_iter()
             .chain([id.to_string()])
             .filter(|held| self.messages.iter().any(|m| &m.id == held))
             .collect();
-        self.metadata_object_mut()
-            .insert(PERSON_WORDS_KEY.to_string(), serde_json::json!(held));
+        let placed: BTreeMap<String, Vec<WordsAt>> = self
+            .words_at()
+            .into_iter()
+            .chain((!at.is_empty()).then(|| (id.to_string(), at)))
+            .filter(|(row, _)| held.contains(row))
+            .collect();
+        let metadata = self.metadata_object_mut();
+        metadata.insert(PERSON_WORDS_KEY.to_string(), serde_json::json!(held));
+        metadata.insert(WORDS_AT_KEY.to_string(), serde_json::json!(placed));
     }
 
     /// The rows that carry a situation board ([`BOARD_HEAD`]), by id, with
@@ -11755,6 +11815,32 @@ mod tests {
     }
 
     #[test]
+    fn where_the_persons_words_sit_holds_past_a_cut_before_them_and_never_past_a_change() {
+        let words = "«ship the export first»";
+        let row =
+            format!("{BOARD_HEAD} of things]\nboard\n\n1. 14:02 · wrote:\n{words}\n(ask a1.)");
+        let at = WordsAt::new("dm:m1".into(), words, "\n(ask a1.)".len());
+        assert_eq!(at.within(&row).map(|r| &row[r]), Some(words));
+
+        let mut message = SessionMessage::user(&row, None, None, None);
+        assert!(message.cut_board(BOARD_HEAD.len() + " of things]\nboard".len()));
+        let cut = &message.content;
+        assert_eq!(
+            at.within(cut).map(|r| &cut[r]),
+            Some(words),
+            "the board cut before them"
+        );
+
+        assert_eq!(
+            at.within(&row.replace("export", "import")),
+            None,
+            "changed since"
+        );
+        assert_eq!(at.within("short"), None, "no longer as long");
+        assert_eq!(at.within(&format!("{row}!")), None, "moved");
+    }
+
+    #[test]
     fn a_row_holding_the_persons_words_is_never_cut_however_old() {
         let mut session = Session::new("desk", "u", "boss");
         let spoken = session.add_user_message(&"w".repeat(120_000), None);
@@ -11762,9 +11848,10 @@ mod tests {
         let notices = session.add_user_message(&"t".repeat(120_000), None);
         session.add_assistant_message("noted", 1);
         session.add_user_message("and now?", None);
-        session.hold_person_words(&spoken);
-        session.hold_person_words("gone");
+        session.hold_person_words(&spoken, Vec::new());
+        session.hold_person_words("gone", vec![WordsAt::new("dm:m1".into(), "w", 0)]);
         assert_eq!(session.person_words(), HashSet::from([spoken.clone()]));
+        assert!(session.words_at().is_empty(), "nor where in a row gone");
         let words = session.messages[0].clone();
 
         assert_eq!(session.fit_within(40_000, ReservedContext::default()), 1);

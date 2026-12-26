@@ -12,7 +12,7 @@ use workforce_common::session::{EngineSlot, Session};
 
 use super::store::Transcript;
 use super::BossStore;
-use crate::agent_turn::kept::{Kept, TranscriptFile, TranscriptKeeper};
+use crate::agent_turn::kept::{Kept, Owed, TranscriptFile, TranscriptKeeper};
 use crate::hub_core::subscriptions::CliKind;
 
 /// The longest transcript kept; a longer one is left, and its conversation
@@ -152,7 +152,7 @@ impl TranscriptKeeper for KeptTranscripts {
     }
 
     #[cfg(feature = "postgres")]
-    async fn afresh(&self, session: &Session, task: &str) -> Result<Option<String>> {
+    async fn afresh(&self, session: &Session, task: &str) -> Result<Option<Owed>> {
         if task.contains(super::work::INDEX) {
             return Ok(None);
         }
@@ -166,12 +166,13 @@ impl TranscriptKeeper for KeptTranscripts {
         let owed = super::runner::owed_again(self.store.as_ref(), &c, Some(&turn), self.tz).await?;
         let promised =
             super::runner::promised(crate::notices::installed().as_deref(), &c, self.tz).await;
-        Ok(Some(
-            std::iter::once(owed)
+        Ok(Some(Owed {
+            text: std::iter::once(owed.text)
                 .chain(promised.flatten())
                 .collect::<Vec<_>>()
                 .join("\n\n"),
-        ))
+            ..owed
+        }))
     }
 }
 

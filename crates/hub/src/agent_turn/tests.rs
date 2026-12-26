@@ -1108,7 +1108,7 @@ async fn catch_up_skips_messages_with_no_text() {
     }
     session.add_user_message("thanks", None);
 
-    let text = conversation::catch_up(&session, None, None).unwrap();
+    let text = conversation::catch_up(&session, None, None, &Default::default()).unwrap();
 
     assert!(text.contains("user: look it up") && text.contains("you: Found it."));
     assert!(

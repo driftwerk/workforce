@@ -2,6 +2,7 @@
 //! the agent's own tools over MCP, answering as the agent on the payer's
 //! plan.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -717,12 +718,19 @@ impl AgentTurnRig {
         took(turn.progress.as_ref(), &follow_ups).await;
         tally.injected.extend(follow_ups);
         let opening_of = |transcript: &Transcript, tally: &Tally, stopping: bool| {
+            let afresh = afresh.as_ref().filter(|_| !transcript.resume);
+            let regiven: BTreeMap<String, String> = afresh
+                .iter()
+                .flat_map(|owed| owed.words.clone())
+                .chain(crate::boss::hands::boss_turn().map_or_else(BTreeMap::new, |t| t.regiven()))
+                .collect();
             RoundInput::of(
                 afresh
-                    .iter()
-                    .filter(|_| !transcript.resume)
-                    .map(|text| ContentBlock::Text { text: text.clone() })
-                    .chain(opening(&turn.task, transcript, conversation))
+                    .map(|owed| ContentBlock::Text {
+                        text: owed.text.clone(),
+                    })
+                    .into_iter()
+                    .chain(opening(&turn.task, transcript, conversation, &regiven))
                     .collect(),
                 &tally.injected,
                 stopping,
