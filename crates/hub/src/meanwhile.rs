@@ -1,4 +1,4 @@
-//! An identity store another hub writes to just before this one does.
+//! Stores another hub writes to just before this one does, or that fail.
 
 use std::sync::{Arc, Mutex};
 
@@ -61,4 +61,18 @@ impl IdentityStore for Meanwhile {
     fn count_filtered(&self, filter: &IdentityFilter) -> Result<usize> {
         self.store.count_filtered(filter)
     }
+}
+
+/// From now on, ending a device that another let in fails in the pairing
+/// store at `path`.
+pub fn fail_to_end_what_is_let_in(path: &std::path::Path) {
+    rusqlite::Connection::open(path)
+        .and_then(|store| {
+            store.execute_batch(
+                "CREATE TRIGGER let_in_stays BEFORE UPDATE ON approved_devices
+                 WHEN OLD.let_in_by IS NOT NULL AND NEW.revoked
+                 BEGIN SELECT RAISE(ABORT, 'the store is down'); END",
+            )
+        })
+        .unwrap();
 }

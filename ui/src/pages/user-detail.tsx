@@ -10,7 +10,7 @@ import {
   type DateRange,
 } from "@/components/ui/date-range-picker";
 import { DataTable, type Column } from "@/components/ui/data-table";
-import { usePairedDevices } from "@/hooks/use-pairing";
+import { useLinkDevice, usePairedDevices } from "@/hooks/use-pairing";
 import type { PairedDevice } from "@/components/pairing/device-list";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
@@ -191,6 +191,7 @@ export default function UserDetailPage() {
   const navigate = useNavigate();
   const { data: user, isLoading, error } = useIdentity(id!);
   const update = useUpdateIdentity();
+  const linkDevice = useLinkDevice();
   const [editName, setEditName] = useState<string | null>(null);
   const [editEmail, setEditEmail] = useState<string | null>(null);
   const [editRole, setEditRole] = useState<string | null>(null);
@@ -398,12 +399,16 @@ export default function UserDetailPage() {
           ))}
           <DeviceLinkSelector
             existingIds={linkedEntries.map(([, id]) => id)}
-            onLink={(deviceId, _name, kind) => {
-              // One key per device, so a person keeps every device they own.
-              update.mutate({ id: user.id, link_changes: { [`${kind}:${deviceId}`]: deviceId } });
-            }}
-            disabled={update.isPending}
+            onLink={(deviceId, _name, kind) =>
+              linkDevice.mutate({ deviceId, identityId: user.id, kind })
+            }
+            disabled={update.isPending || linkDevice.isPending}
           />
+          {(update.error ?? linkDevice.error) && (
+            <p className="text-sm text-destructive">
+              {apiErrorMessage(update.error ?? linkDevice.error)}
+            </p>
+          )}
           <div className="flex gap-2">
             <Input
               placeholder="Platform (e.g. ios_device)"

@@ -437,6 +437,39 @@ async fn only_an_admin_assigns_a_device_to_someone() {
 }
 
 #[tokio::test]
+async fn an_admin_links_a_device_approved_without_an_account() {
+    let hub = hub().await;
+    let (_, member) = hub.person("member@example.com", IdentityRole::Member);
+    let (_, admin) = hub.person("admin@example.com", IdentityRole::SystemAdmin);
+    let (kings, _) = hub.person("kings@example.com", IdentityRole::Member);
+    let (other, _) = hub.person("other@example.com", IdentityRole::Member);
+    let asked = hub
+        .pairing
+        .initiate("Studio Mac", vec![], None, None, None, None)
+        .unwrap();
+    let (device, _) = hub.pairing.approve(&asked.code, "admin").unwrap();
+    let path = format!("/api/pair/devices/{}/link", device.id);
+    let link = async |bearer: &str, who: &Identity| {
+        let body = json!({ "identity_id": who.id.to_string(), "device_kind": "desktop_device" });
+        hub.call(Some(bearer), Method::POST, &path, Some(body))
+            .await
+    };
+    let links = |who: &Identity| {
+        let now = hub.identities.get_by_id(who.id).unwrap().unwrap();
+        now.linked_ids.into_values().collect::<Vec<_>>()
+    };
+
+    assert_eq!(link(&member, &kings).await.0, StatusCode::FORBIDDEN);
+    assert!(links(&kings).is_empty());
+    let (status, linked) = link(&admin, &kings).await;
+    assert_eq!(status, StatusCode::OK, "{linked}");
+    assert_eq!(linked["identity"]["email"], "kings@example.com");
+    assert_eq!(links(&kings), [device.id.clone()]);
+    assert_eq!(link(&admin, &other).await.0, StatusCode::CONFLICT);
+    assert!(links(&other).is_empty());
+}
+
+#[tokio::test]
 async fn a_person_rejects_a_code_from_the_pair_page() {
     let hub = hub().await;
     let (_, token) = hub.person("kings@example.com", IdentityRole::Member);

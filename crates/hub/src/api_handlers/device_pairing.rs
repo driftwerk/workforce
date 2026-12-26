@@ -13,6 +13,8 @@
 //! - `POST /api/pair/device/reject-self` — turn the code down.
 //! - `POST /api/pair/device/approve` — an admin assigns a waiting device to a
 //!   person they choose.
+//! - `POST /api/pair/devices/{id}/link` — whoever manages accounts connects a
+//!   device approved without one to a person.
 //!
 //! `[pairing] who_can_connect = "admins"` limits approving to admins.
 
@@ -285,5 +287,43 @@ pub async fn assign(
         "device_id": approval.device.id,
         "device_name": approval.device.device_name,
         "identity": device_link::identity_summary(&identity),
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct LinkBody {
+    pub identity_id: String,
+    pub device_kind: String,
+}
+
+/// `POST /api/pair/devices/{id}/link {identity_id, device_kind}`.
+pub async fn link(
+    Path(device_id): Path<String>,
+    headers: axum::http::HeaderMap,
+    State(state): State<Arc<GatewayState>>,
+    Json(body): Json<LinkBody>,
+) -> ApiResult<serde_json::Value> {
+    let caller = super::identity::require_roles_assign(&state, &headers).await?;
+    let pairing = device_pairing(&state)?;
+    let store = state.identity_store.as_ref().ok_or_else(|| {
+        err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "This hub has no accounts to connect a device to.",
+        )
+    })?;
+    let linked = device_link::link_existing_device(
+        pairing,
+        store.as_ref(),
+        &device_id,
+        &body.identity_id,
+        &body.device_kind,
+    )
+    .await
+    .map_err(|why| err(StatusCode::CONFLICT, why))?;
+    let actor = caller.identity_id.map(|id| id.to_string());
+    device_link::audit_device_link("admin_link", actor.as_deref(), &device_id, &linked);
+    Ok(Json(serde_json::json!({
+        "linked": true,
+        "identity": device_link::identity_summary(&linked.identity),
     })))
 }

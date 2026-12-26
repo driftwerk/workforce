@@ -14,8 +14,9 @@
 //! The computer's two take its token in `Authorization` with [`NATIVE`],
 //! which Desk's native side sends.
 //!
-//! `[pairing] desk_connects_phones = false` turns it off, and
-//! `who_can_connect` holds as on every other way to connect a device.
+//! Off unless `[pairing] desk_connects_phones = true`: turn it on once every
+//! copy of the hub is updated. `who_can_connect` holds as on every other way
+//! to connect a device.
 
 use std::sync::Arc;
 
@@ -65,11 +66,6 @@ const NOT_DESK: Refused = refused(
     "not_desk",
     "Only Desk on a person's own computer can connect their phone.",
 );
-const OFF: Refused = refused(
-    StatusCode::FORBIDDEN,
-    "off",
-    "This workspace asks each phone to sign in itself.",
-);
 const ONLY_ADMINS: Refused = refused(StatusCode::FORBIDDEN, "admins_only", ADMINS_ONLY);
 const SUSPENDED: Refused = refused(
     StatusCode::FORBIDDEN,
@@ -96,10 +92,10 @@ const TOO_MANY: Refused = refused(
     "too_many",
     "Your computers have connected as many phones as they can here.",
 );
-const NO_PAIRING: Refused = refused(
+const NOT_HERE: Refused = refused(
     StatusCode::NOT_FOUND,
-    "no_pairing",
-    "Device pairing is not enabled on this hub.",
+    "not_here",
+    "This workspace asks each phone to sign in itself.",
 );
 const UNREADABLE: Refused = refused(
     StatusCode::BAD_REQUEST,
@@ -139,9 +135,16 @@ struct Parts<'a> {
 
 fn parts(state: &GatewayState) -> Result<Parts<'_>, Refused> {
     Ok(Parts {
-        pairing: state.device_pairing.as_deref().ok_or(NO_PAIRING)?,
-        identities: state.identity_store.as_deref().ok_or(NO_PAIRING)?,
+        pairing: state.device_pairing.as_deref().ok_or(NOT_HERE)?,
+        identities: state.identity_store.as_deref().ok_or(NOT_HERE)?,
     })
+}
+
+/// [`parts`], where this hub lets phones in this way.
+fn parts_if_on(state: &GatewayState) -> Result<Parts<'_>, Refused> {
+    let parts = parts(state)?;
+    let is_on = parts.pairing.config().desk_connects_phones;
+    is_on.then_some(parts).ok_or(NOT_HERE)
 }
 
 impl Parts<'_> {
@@ -156,9 +159,6 @@ impl Parts<'_> {
         let admin = crate::authz::is_effective_admin(person.role, person.status);
         if person.status == IdentityStatus::Suspended {
             return Err(SUSPENDED);
-        }
-        if !config.desk_connects_phones {
-            return Err(OFF);
         }
         if config.who_can_connect == WhoCanConnect::Admins && !admin {
             return Err(ONLY_ADMINS);
@@ -221,7 +221,7 @@ pub async fn vouch(
     State(state): State<Arc<GatewayState>>,
     Json(asked): Json<Vouch>,
 ) -> Result<Response, Response> {
-    let parts = parts(&state)?;
+    let parts = parts_if_on(&state)?;
     let (computer, person) = parts.computer(&headers).await?;
     parts.may_let_in(&person)?;
     let (secret_hash, key) = (hex(asked.secret_hash)?, hex(asked.r#for)?);
@@ -309,7 +309,7 @@ pub async fn join(
 }
 
 async fn joined(state: &GatewayState, asked: Join) -> Result<(DeviceApproval, Identity), Refused> {
-    let parts = parts(state)?;
+    let parts = parts_if_on(state)?;
     let secret = hex(asked.secret)?;
     let name = asked.device_name.trim();
     if name.is_empty() || name.chars().count() > NAME_MAX || name.chars().any(char::is_control) {

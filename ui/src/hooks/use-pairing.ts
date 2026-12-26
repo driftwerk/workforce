@@ -36,3 +36,16 @@ export function useApproveInto() {
     },
   });
 }
+
+/** Connect a device approved without an account to a person. */
+export function useLinkDevice() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ deviceId, identityId, kind }: { deviceId: string; identityId: string; kind: string }) =>
+      pairingApi.linkDevice(deviceId, identityId, kind),
+    onSettled: () => {
+      qc.invalidateQueries({ queryKey: ["pairing-devices"] });
+      qc.invalidateQueries({ queryKey: ["identities"] });
+    },
+  });
+}

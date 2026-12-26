@@ -59,6 +59,10 @@ fn client(n: u8) -> String {
 }
 
 async fn hub_with(config: PairingConfig) -> Hub {
+    hub_over(SqlitePairingStore::in_memory().unwrap(), config).await
+}
+
+async fn hub_over(devices: SqlitePairingStore, config: PairingConfig) -> Hub {
     let data = tempfile::tempdir().unwrap();
     let identities: Arc<dyn IdentityStore> = Arc::new(SqliteIdentityStore::in_memory().unwrap());
     let sam = Identity::new("Sam", IdentityRole::Member)
@@ -67,7 +71,7 @@ async fn hub_with(config: PairingConfig) -> Hub {
         .with_linked_id("desktop_device:laptop", "laptop")
         .with_linked_id("voice_device:speaker", "speaker");
     identities.create(&sam).unwrap();
-    let devices = Arc::new(SqlitePairingStore::in_memory().unwrap());
+    let devices = Arc::new(devices);
     for id in ["mac", "laptop", "speaker", "no-ones"] {
         devices.register_device(&device(id)).unwrap();
     }
@@ -109,8 +113,15 @@ async fn hub_with(config: PairingConfig) -> Hub {
     }
 }
 
+fn on() -> PairingConfig {
+    PairingConfig {
+        desk_connects_phones: true,
+        ..Default::default()
+    }
+}
+
 async fn hub() -> Hub {
-    hub_with(PairingConfig::default()).await
+    hub_with(on()).await
 }
 
 impl Hub {
@@ -290,16 +301,60 @@ async fn what_can_be_read() {
 }
 
 #[tokio::test]
+async fn it_is_off_unless_the_workspace_turns_it_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pairing.db");
+    let store = || SqlitePairingStore::open(&path).unwrap();
+    let hub = hub_over(store(), on()).await;
+    let phone = hub.phone(1).await;
+    assert_eq!(hub.invite("mac-token", 2, 2).await.0, StatusCode::CREATED);
+
+    // The same stores, once it is off.
+    let off = hub_over(store(), toml::from_str("").unwrap()).await;
+    for token in ["mac-token", "no-ones"] {
+        let asked = off.invite(token, 3, 3).await;
+        assert_eq!(refused(&asked), (404, "not_here"));
+    }
+    for n in [2, 30] {
+        assert_eq!(refused(&off.join(n, n).await), (404, "not_here"));
+    }
+    assert_eq!(off.let_in().len(), 1);
+    let end = json!({ "for": secret(1) });
+    let (status, ended) = off.post(0, "vouch/end", Some("mac-token"), true, end).await;
+    assert_eq!((status, &ended["ended"]), (StatusCode::OK, &json!(1)));
+    assert_eq!(hub.me(0, &phone).await.0, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn an_admin_is_told_which_phones_werent_ended() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pairing.db");
+    let hub = hub_over(SqlitePairingStore::open(&path).unwrap(), on()).await;
+    hub.phone(1).await;
+    workforce_hub::meanwhile::fail_to_end_what_is_let_in(&path);
+    let admin = Identity::new("Admin", IdentityRole::SystemAdmin);
+    hub.identities.create(&admin).unwrap();
+    let answer = reqwest::Client::new()
+        .put(format!(
+            "http://{}/api/identities/{}",
+            hub.copies[0], hub.sam.id
+        ))
+        .bearer_auth(token_for(&admin))
+        .json(&json!({ "link_changes": { "desktop_device:mac": null } }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(answer.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let said: Value = answer.json().await.unwrap();
+    assert!(said["error"].as_str().unwrap().contains("weren't ended"));
+    assert!(!hub.sam_now().linked_ids.contains_key("desktop_device:mac"));
+}
+
+#[tokio::test]
 async fn the_workspace_may_ask_each_phone_to_sign_in() {
-    let off = hub_with(PairingConfig {
-        desk_connects_phones: false,
-        ..Default::default()
-    })
-    .await;
-    assert_eq!(refused(&off.invite("mac-token", 1, 1).await), (403, "off"));
     let admins = hub_with(PairingConfig {
         who_can_connect: WhoCanConnect::Admins,
-        ..Default::default()
+        ..on()
     })
     .await;
     let asked = admins.invite("mac-token", 1, 1).await;

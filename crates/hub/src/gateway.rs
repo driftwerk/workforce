@@ -693,6 +693,10 @@ pub fn router(state: Arc<GatewayState>) -> Router {
         .route("/api/pair/devices", get(pair_list_devices))
         .route("/api/pair/devices/{id}/revoke", post(pair_revoke_device))
         .route("/api/pair/devices/{id}/rotate", post(pair_rotate_device))
+        .route(
+            "/api/pair/devices/{id}/link",
+            post(crate::api_handlers::device_pairing::link),
+        )
         // The document store (see `store_api`). A collection is queried by
         // POSTing to it and a scope is batch-written by POSTing to it; the
         // static tails (`claim`) sit under the document so nothing shadows.

@@ -299,10 +299,10 @@ pub struct PairingConfig {
     #[serde(default)]
     pub who_can_connect: WhoCanConnect,
     /// Whether Desk on a person's computer may connect their phone, once they
-    /// say yes there, without a sign-in on the phone (the default). A
-    /// workspace that asks each device for its own company sign-in turns this
-    /// off: a phone connected this way isn't asked for one.
-    #[serde(default = "default_true")]
+    /// say yes there, without a sign-in on the phone. Off by default: turn it
+    /// on once every copy of the hub is updated. A phone connected this way
+    /// isn't asked for a company sign-in of its own.
+    #[serde(default)]
     pub desk_connects_phones: bool,
 }
 
@@ -330,13 +330,9 @@ impl Default for PairingConfig {
             node_pairing_enabled: false,
             device_token_ttl_secs: default_device_token_ttl(),
             who_can_connect: WhoCanConnect::default(),
-            desk_connects_phones: true,
+            desk_connects_phones: false,
         }
     }
-}
-
-fn default_true() -> bool {
-    true
 }
 
 fn default_code_ttl() -> u64 {

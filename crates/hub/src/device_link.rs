@@ -187,18 +187,22 @@ pub(crate) fn devices_of(person: &Identity) -> Vec<String> {
 }
 
 /// What the computers that left a person had let in was that person's: it
-/// doesn't follow them. `before` is what the person had.
+/// doesn't follow them. `before` is what the person had. Answers whether all
+/// of it was ended.
 pub(crate) async fn end_what_left_let_in(
     pairing: &DevicePairingService,
     before: Vec<String>,
     after: &Identity,
-) {
+) -> bool {
     let kept = devices_of(after);
+    let mut is_ended = true;
     for device_id in before.into_iter().filter(|id| !kept.contains(id)) {
         if let Err(e) = pairing.revoke_let_in_by_async(device_id.clone()).await {
             warn!(%device_id, error = %e, "Revoking what a moved device had let in failed");
+            is_ended = false;
         }
     }
+    is_ended
 }
 
 /// Record `device_id` on `identity` under its own key, as `kind` and nothing
@@ -383,9 +387,24 @@ pub(crate) async fn approve_and_link(
         }
     };
     // What a device let in was its person's: it doesn't follow it to another.
+    // What can't be ended by itself ends with the device.
     if earlier.is_some() && holder() != earlier {
         if let Err(e) = pairing.revoke_let_in_by_async(device.id.clone()).await {
             warn!(device_id = %device.id, error = %e, "Revoking what a moved device had let in failed");
+            return Err(ApproveError::Failed(
+                match pairing.revoke_async(device.id.clone()).await {
+                    Ok(()) => "The phones this computer connected for its earlier person couldn't \
+                               be ended by themselves, so it is disconnected and they are with it. \
+                               Connect it again."
+                        .to_string(),
+                    Err(e) => {
+                        warn!(device_id = %device.id, error = %e, "Revoking the moved device failed");
+                        "The phones this computer connected for its earlier person weren't ended. \
+                         Revoke them and this computer under Devices."
+                            .to_string()
+                    }
+                },
+            ));
         }
     }
 
@@ -613,6 +632,32 @@ pub(crate) fn audit_device_pair(via: &str, approver: Option<&str>, approval: &De
         device_kind = %approval.device_kind,
         identity_id = owner.unwrap_or("-"),
         "Device pairing approved"
+    );
+}
+
+/// Record a link made to an existing device, as [`audit_device_pair`] does an
+/// approval.
+pub(crate) fn audit_device_link(
+    via: &str,
+    actor: Option<&str>,
+    device_id: &str,
+    linked: &ExistingLink,
+) {
+    let owner = linked.identity.id.to_string();
+    workforce_memory::access_audit::emit(workforce_memory::access_audit::AccessAuditEvent::new(
+        workforce_memory::access_audit::AuditOperation::DevicePair,
+        workforce_memory::access_audit::AuditDecision::Allow,
+        actor,
+        Some(&owner),
+        Some(&format!("device:{device_id}")),
+    ));
+    info!(
+        target: "audit.device_pair",
+        via = via,
+        approver = actor.unwrap_or("-"),
+        device_id = %device_id,
+        identity_id = %owner,
+        "Existing device connected to an account"
     );
 }
 
@@ -1101,6 +1146,35 @@ mod tests {
             .unwrap()
             .linked_ids
             .is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_moved_computer_whose_phones_cant_be_ended_is_disconnected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pairing.db");
+        let devices = Arc::new(SqlitePairingStore::open(&path).unwrap());
+        let (pairing, store) = (
+            pairing_over(devices.clone(), 900),
+            SqliteIdentityStore::in_memory().unwrap(),
+        );
+        let before = person(&store, "before@example.com");
+        let after = person(&store, "after@example.com");
+        let first = request(&pairing, None, None, Some("client-1")).await;
+        let device = approve_and_link(&pairing, Some(&store), &first, "self", signed_in(before.id))
+            .await
+            .unwrap()
+            .device;
+        devices.register_device(&let_in_by(&device.id)).unwrap();
+        crate::meanwhile::fail_to_end_what_is_let_in(&path);
+
+        let again = request(&pairing, None, None, Some("client-1")).await;
+        let into = LinkChoice::Identity {
+            id: after.id,
+            by_admin: true,
+        };
+        let moved = approve_and_link(&pairing, Some(&store), &again, "admin", into).await;
+        assert!(matches!(moved, Err(ApproveError::Failed(_))));
+        assert!(pairing.device(&device.id).unwrap().unwrap().revoked);
     }
 
     #[tokio::test]

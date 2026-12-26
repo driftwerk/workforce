@@ -617,10 +617,18 @@ pub async fn update_identity(
         &prior_role,
         identity.effective_role_key(),
     );
-    if let Some(pairing) = &state.device_pairing {
-        crate::device_link::end_what_left_let_in(pairing, had, &identity).await;
-    }
+    let is_ended = match &state.device_pairing {
+        Some(pairing) => crate::device_link::end_what_left_let_in(pairing, had, &identity).await,
+        None => true,
+    };
     follow_standing(caller.identity_id, uuid, prior_status, identity.status).await;
+    if !is_ended {
+        return Err(err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "The change is saved, but the phones that computer connected weren't ended. \
+             Revoke them under Devices.",
+        ));
+    }
 
     Ok(Json(serde_json::json!({ "status": "updated" })))
 }

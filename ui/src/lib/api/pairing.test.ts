@@ -35,4 +35,12 @@ describe("pairingApi browser sign-in", () => {
       identity_id: person,
     });
   });
+
+  it("links a device to a chosen person as its kind", () => {
+    pairingApi.linkDevice("d1", "p1", "desktop_device");
+    expect(post).toHaveBeenCalledWith("/api/pair/devices/d1/link", {
+      identity_id: "p1",
+      device_kind: "desktop_device",
+    });
+  });
 });
