@@ -168,19 +168,26 @@ async fn ticket(d: &Desk, id: uuid::Uuid, key: &str) -> workforce_desk::PlanTick
         .unwrap()
 }
 
+/// Waits till a look at the plans begun after this call has finished: the
+/// second to finish, as the first may have begun before it. That holds only
+/// while looks don't overlap, as the hub's own never do: a test that calls
+/// `look_at_plans` or `look_at_items` itself mustn't use it.
+async fn looked(crew: &CrewHub) {
+    let looks = || crew.plan_watch.lock().looks;
+    let before = looks();
+    eventually("a look begun since", async || {
+        (looks() >= before + 2).then_some(())
+    })
+    .await;
+}
+
 /// Makes `change` between two looks at plan `id`, never while one is under
 /// way: a look that read one session before it and the next after sees a
 /// state that never was. The plan is paused for it, till a look begun
-/// since has finished.
+/// since has finished: as [`looked`], not for a test that looks itself.
 async fn between_looks(d: &Desk, crew: &CrewHub, id: uuid::Uuid, change: impl AsyncFnOnce()) {
     d.pause_plan(id, Paused::Person, &By::you()).await.unwrap();
-    let looks = || crew.plan_watch.lock().looks;
-    // The first to finish may have begun before the pause.
-    let paused_at = looks();
-    eventually("a look begun since the pause", async || {
-        (looks() >= paused_at + 2).then_some(())
-    })
-    .await;
+    looked(crew).await;
     change().await;
     d.resume_plan(id, &[Paused::Person], &By::you())
         .await
@@ -462,6 +469,7 @@ async fn of_two_sessions_naming_a_pull_request_only_its_owner_is_told_of_its_che
         // nor of a new head, both at rest, whichever is looked at first.
         names_pr(&d, reader.id, 1487).await;
         turn_ends(&d, &base, reader, "I read #1487; it is HOP-7's.").await;
+        looked(&crew).await;
         between_looks(&d, &crew, id, async || {
             crew.pull_seen(REPO, 1487, green("hop-7", "744ce0b9c0ffee"));
         })
