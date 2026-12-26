@@ -328,6 +328,10 @@ impl Hands for Fake {
         true
     }
 
+    async fn awaits(&self, _: &Conversation) -> Result<bool> {
+        Ok(false)
+    }
+
     fn timezone(&self) -> Tz {
         chrono_tz::UTC
     }

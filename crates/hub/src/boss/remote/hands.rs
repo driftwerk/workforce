@@ -314,6 +314,12 @@ impl Hands for RemoteHands {
         true
     }
 
+    /// A group's conversation keeps no channels: another's is left to the
+    /// hub whose Desk has it.
+    async fn awaits(&self, _: &Conversation) -> Result<bool> {
+        Ok(true)
+    }
+
     fn timezone(&self) -> Tz {
         chrono_tz::UTC
     }

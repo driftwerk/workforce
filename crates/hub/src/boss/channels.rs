@@ -3,6 +3,8 @@
 //! conversation with its own turns, inbox and transcript, so none of them
 //! waits on another; its Desk view is the thread on a row of main's DM.
 
+use std::collections::HashSet;
+
 use chrono::{DateTime, Utc};
 use eyre::{eyre, Result};
 use uuid::Uuid;
@@ -13,12 +15,14 @@ use workforce_core::text_enum;
 use workforce_desk::crew::Turn;
 
 use super::notices::quoted_own;
+use super::runner::Hands;
 use super::store::{
     BossStore, ChannelState, Child, Conversation, Holder, NewNotice, Notice, NoticeKind, PauseWhy,
     WorkItem,
 };
-use super::{dm, work, Bosses};
+use super::{dm, notices, work, Bosses};
 use crate::conversation_seed::{render, SeedLine, SeedScope};
+use crate::desk_crew::CrewHub;
 
 /// The feature a hub that keeps work channels offers Desk: whether a
 /// person has them is their `channels` setting. Threads of the DM are
@@ -65,8 +69,74 @@ pub(crate) const ARCHIVE_AFTER: chrono::Duration = chrono::Duration::days(7);
 
 /// Archives every family's done children whose time is up, as any replica's
 /// sweep finds them: how many.
-pub(crate) async fn archive(store: &dyn BossStore) -> Result<u64> {
-    store.archive_due(store.now().await? - ARCHIVE_AFTER).await
+///
+/// One whose Desk still has something in it waiting on the person stays, as
+/// `hands` say, which the store alone can't.
+pub(crate) async fn archive(store: &dyn BossStore, hands: &dyn Hands) -> Result<u64> {
+    let done_before = store.now().await? - ARCHIVE_AFTER;
+    let mut archived = 0;
+    for c in store.archivable(done_before).await? {
+        match hands.awaits(&c).await {
+            Ok(true) => {}
+            Ok(false) => archived += u64::from(store.archive_due(c.id, done_before).await?),
+            Err(e) => {
+                tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "whether something in a done channel waits couldn't be read: it is archived later");
+            }
+        }
+    }
+    Ok(archived)
+}
+
+/// Whether a question in or about the child `c` of the boss `agent` waits
+/// on an answer: one it asked the person, one the person was given of a
+/// session charged to it, or one such a session asked it.
+pub(crate) async fn asks_wait(
+    crew: &CrewHub,
+    store: &dyn BossStore,
+    agent: &str,
+    c: &Conversation,
+) -> Result<bool> {
+    let charged: HashSet<String> = store
+        .charges_of(c.id)
+        .await?
+        .into_iter()
+        .map(|c| c.session)
+        .collect();
+    let open = crew.desk().store().items_not_closed(Some(agent)).await?;
+    let waits = open.iter().any(|i| {
+        charged.contains(&ask_key(i.id))
+            || (i.waits_on_answer() && i.session.is_some_and(|s| charged.contains(&s.to_string())))
+    });
+    Ok(waits || notices::unanswered_in(crew, store, agent, c.id).await?)
+}
+
+/// Whether a session charged to the child `c` waits on a permission
+/// request, or one was told `c` that no turn has taken up.
+pub(crate) async fn requests_wait(
+    crew: &CrewHub,
+    store: &dyn BossStore,
+    c: &Conversation,
+) -> Result<bool> {
+    for charge in store.charges_of(c.id).await? {
+        let Ok(session) = charge.session.parse() else {
+            continue;
+        };
+        match crew.desk().view(session) {
+            Ok(view) if view.pending.is_some() => return Ok(true),
+            Ok(_) | Err(workforce_desk::DeskError::NotFound) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let told = store.pending_of(c.id, Some(&[NoticeKind::Request]), 1);
+    Ok(!told.await?.is_empty())
+}
+
+/// Whether the person's words to the child `c`, in Desk or Slack, are not
+/// picked up yet.
+pub(crate) async fn words_wait(store: &dyn BossStore, c: &Conversation) -> Result<bool> {
+    let words = [NoticeKind::Person, NoticeKind::PersonElsewhere];
+    let told = store.pending_of(c.id, Some(&words), 1).await?;
+    Ok(!told.is_empty() || store.line_waits(c.id).await?.is_some())
 }
 
 /// How many children a family keeps open at once.
@@ -127,7 +197,7 @@ const ASK: &str = "ask:";
 pub(crate) async fn asked(store: &dyn BossStore, c: &Conversation, item: Uuid) -> Result<()> {
     if c.child.is_some() {
         store.charge(&ask_key(item), c.id, c.root()).await?;
-        store.unarchive(c.id).await?;
+        store.unarchive(c.id, ChannelState::Done).await?;
     }
     Ok(())
 }

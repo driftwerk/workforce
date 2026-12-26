@@ -26,6 +26,19 @@ pub struct MemoryBossStore {
     /// written to would.
     #[cfg(test)]
     failing: std::sync::atomic::AtomicUsize,
+    /// Whether looks at what sessions asked in an archived child fail.
+    #[cfg(test)]
+    failing_asks: std::sync::atomic::AtomicBool,
+    /// Whether the next putting back of an archived child fails.
+    #[cfg(test)]
+    failing_unarchives: std::sync::atomic::AtomicUsize,
+}
+
+/// Counts `left` down by one: whether that was its last.
+#[cfg(test)]
+fn spent(left: &std::sync::atomic::AtomicUsize) -> bool {
+    use std::sync::atomic::Ordering;
+    left.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)) == Ok(1)
 }
 
 impl MemoryBossStore {
@@ -74,6 +87,18 @@ impl MemoryBossStore {
             .lock()
             .owed
             .insert((conversation, what.to_string()));
+    }
+
+    /// Fails looks at what sessions asked in an archived child, or no more.
+    pub(crate) fn fail_archived_asks(&self, fail: bool) {
+        self.failing_asks
+            .store(fail, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Fails the next putting back of an archived child.
+    pub(crate) fn fail_unarchive(&self) {
+        self.failing_unarchives
+            .store(1, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Fails the next `n` records.
@@ -195,29 +220,64 @@ impl Rows {
                 phone: workforce_desk::phone::speaker(),
             },
         );
-        if notice.kind == NoticeKind::Asked {
-            self.put_back(notice.conversation);
+        if notice.kind.calls_back() {
+            self.put_back(notice.conversation, ChannelState::Done);
         }
         Ok(Some(self.seq))
     }
 
-    /// Puts the child `id` back to done when it is archived.
-    fn put_back(&mut self, id: Uuid) {
+    /// Puts the child `id` back to `to` when it is archived; whether it did.
+    fn put_back(&mut self, id: Uuid, to: ChannelState) -> bool {
         let child = self
             .conversations
             .get_mut(&id)
-            .and_then(|c| c.child.as_mut());
-        if let Some(child) = child.filter(|c| c.state == ChannelState::Archived) {
-            child.state = ChannelState::Done;
-            child.done_at = Some(Utc::now());
-            child.archived_at = None;
-        }
+            .and_then(|c| c.child.as_mut())
+            .filter(|c| c.state == ChannelState::Archived);
+        let Some(child) = child else {
+            return false;
+        };
+        child.state = to;
+        child.done_at = (to != ChannelState::Open).then(Utc::now);
+        child.archived_at = None;
+        true
+    }
+
+    /// Whether something in the child `id` keeps it from being archived.
+    fn keeps(&self, id: Uuid) -> bool {
+        self.items
+            .values()
+            .any(|i| i.held_by == Some(id) && i.state.is_open())
+            || self
+                .inbox
+                .values()
+                .filter(|n| n.notice.conversation == id)
+                .any(|n| match n.notice.kind {
+                    NoticeKind::Asked => n.waited_at.is_none(),
+                    kind => n.state == NoticeState::Pending && NoticeKind::UNSEEN.contains(&kind),
+                })
+            || self
+                .slack_line
+                .values()
+                .any(|(l, _)| l.line.conversation == id)
+    }
+
+    /// Whether the time of the child `c`, done before `done_before` or its
+    /// ticketed work closed, to be archived is up, with nothing keeping it.
+    fn archivable(&self, c: &Conversation, done_before: DateTime<Utc>) -> bool {
+        let now = Utc::now();
+        let item = c
+            .child
+            .as_ref()
+            .and_then(|child| child.item)
+            .and_then(|id| self.items.get(&id));
+        c.archives_at(item, now - done_before, self.keeps(c.id))
+            .is_some_and(|at| at <= now)
     }
 
     /// Puts back the child that acts on `item`, open work just kept.
     fn kept(&mut self, item: &WorkItem) {
         if let Some(acting) = item.held_by.filter(|_| item.state.is_open()) {
-            self.put_back(acting);
+            self.put_back(acting, ChannelState::Done);
         }
     }
 
@@ -564,33 +624,25 @@ impl BossStore for MemoryBossStore {
         Ok(Some(c.clone()))
     }
 
-    async fn archive_due(&self, done_before: DateTime<Utc>) -> Result<u64> {
+    async fn archivable(&self, done_before: DateTime<Utc>) -> Result<Vec<Conversation>> {
+        let rows = self.rows.lock();
+        Ok(rows.sorted(|c| rows.archivable(c, done_before)))
+    }
+
+    async fn archive_due(&self, id: Uuid, done_before: DateTime<Utc>) -> Result<bool> {
         let mut rows = self.rows.lock();
-        let Rows {
-            conversations,
-            items,
-            ..
-        } = &mut *rows;
-        let now = Utc::now();
-        let mut archived = 0;
-        for c in conversations.values_mut() {
-            let item = c
-                .child
-                .as_ref()
-                .and_then(|child| child.item)
-                .and_then(|id| items.get(&id));
-            if c.archives_at(item, now - done_before)
-                .is_none_or(|at| at > now)
-            {
-                continue;
-            }
-            if let Some(child) = c.child.as_mut() {
-                child.state = ChannelState::Archived;
-                child.archived_at = Some(now);
-                archived += 1;
-            }
+        if !rows
+            .conversations
+            .get(&id)
+            .is_some_and(|c| rows.archivable(c, done_before))
+        {
+            return Ok(false);
         }
-        Ok(archived)
+        if let Some(child) = rows.conversation(id)?.child.as_mut() {
+            child.state = ChannelState::Archived;
+            child.archived_at = Some(Utc::now());
+        }
+        Ok(true)
     }
 
     async fn done_again(&self, id: Uuid) -> Result<()> {
@@ -607,9 +659,12 @@ impl BossStore for MemoryBossStore {
         Ok(())
     }
 
-    async fn unarchive(&self, id: Uuid) -> Result<()> {
-        self.rows.lock().put_back(id);
-        Ok(())
+    async fn unarchive(&self, id: Uuid, to: ChannelState) -> Result<bool> {
+        #[cfg(test)]
+        if spent(&self.failing_unarchives) {
+            eyre::bail!("the store can't be written to");
+        }
+        Ok(self.rows.lock().put_back(id, to))
     }
 
     async fn close(&self, id: Uuid, forced: bool) -> Result<Option<WorkItem>> {
@@ -1134,6 +1189,18 @@ impl BossStore for MemoryBossStore {
     }
 
     async fn open_asks(&self, conversation: Uuid, limit: usize) -> Result<Vec<Notice>> {
+        #[cfg(test)]
+        if self.failing_asks.load(std::sync::atomic::Ordering::SeqCst)
+            && self
+                .rows
+                .lock()
+                .conversation(conversation)?
+                .child
+                .as_ref()
+                .is_some_and(|c| c.state == ChannelState::Archived)
+        {
+            eyre::bail!("the store can't be read");
+        }
         Ok(self
             .rows
             .lock()
@@ -1557,7 +1624,9 @@ impl BossStore for MemoryBossStore {
             })
         });
         if let Some(there) = there {
-            return owned_by(there.clone(), item.conversation, |i| i.conversation);
+            let there = owned_by(there.clone(), item.conversation, |i| i.conversation)?;
+            rows.kept(&there);
+            return Ok(there);
         }
         rows.parent_kept(item)?;
         let added = WorkItem {
@@ -1568,7 +1637,6 @@ impl BossStore for MemoryBossStore {
             ..item.clone()
         };
         rows.items.insert(item.id, added.clone());
-        rows.kept(&added);
         Ok(added)
     }
 

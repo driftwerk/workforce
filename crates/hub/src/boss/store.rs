@@ -201,11 +201,13 @@ impl Conversation {
 
     /// When it is archived, a child whose work is `item` done for `after`:
     /// once that work closed, when it had a ticket, else `after` it was
-    /// done. Never unless it is done, nor while it waits with channels off.
+    /// done. Never unless it is done, nor while it waits with channels off
+    /// or something keeps it (`kept`): open work, or what waits on an answer.
     pub fn archives_at(
         &self,
         item: Option<&WorkItem>,
         after: chrono::Duration,
+        kept: bool,
     ) -> Option<DateTime<Utc>> {
         let child = self
             .child
@@ -219,7 +221,7 @@ impl Conversation {
             .filter(|i| i.ticket.is_some() && !i.state.is_open())
             .map(|i| i.done_at.unwrap_or(i.updated_at));
         let lapsed = child.done_at.map(|at| at + after);
-        (!off)
+        (!off && !kept)
             .then(|| closed.into_iter().chain(lapsed).min())
             .flatten()
     }
@@ -298,6 +300,16 @@ text_enum!(NoticeKind {
 });
 
 impl NoticeKind {
+    /// Whether a notice of this kind waits on somebody: it brings back an
+    /// archived child it comes to.
+    pub fn calls_back(self) -> bool {
+        matches!(self, Self::Asked) || Self::UNSEEN.contains(&self)
+    }
+
+    /// The kinds that keep a child from being archived until a turn of its
+    /// boss's has taken them up.
+    pub const UNSEEN: [Self; 3] = [Self::Request, Self::Person, Self::PersonElsewhere];
+
     /// How much a row of this kind matters in the boss's DM: what went
     /// wrong, waits on the person, was handed to them or a channel tells
     /// main of is important; its sessions' turns, its own books, its plans'
@@ -906,18 +918,24 @@ pub trait BossStore: Send + Sync {
         id: Uuid,
         state: ChannelState,
     ) -> Result<Option<Conversation>>;
-    /// Archives, in one statement, each done child whose time is up: its
-    /// work, with a ticket, closed, or the child done before `done_before`;
-    /// never one paused while its family's channels are off. How many.
-    async fn archive_due(&self, done_before: DateTime<Utc>) -> Result<u64>;
+    /// The done children whose time to be archived is up: its work, with a
+    /// ticket, closed, or the child done before `done_before`; none paused
+    /// while its family's channels are off, none acting on open work, and
+    /// none with a question, a request or the person's words in it that
+    /// nobody has seen to.
+    async fn archivable(&self, done_before: DateTime<Utc>) -> Result<Vec<Conversation>>;
+    /// Archives the child `id` while it is [`archivable`](Self::archivable)
+    /// still, what is being given it waited for first. Whether it did.
+    async fn archive_due(&self, id: Uuid, done_before: DateTime<Utc>) -> Result<bool>;
     /// Starts the done child `id`'s archive clock again, from now: its
     /// family's channels are back on.
     async fn done_again(&self, id: Uuid) -> Result<()>;
-    /// Puts the child `id` back to done, from now, when it is archived:
-    /// something came to it that must not wait there unseen. A question
-    /// [recorded](Self::record) for it and open work it acts on, added or
-    /// saved, do so themselves.
-    async fn unarchive(&self, id: Uuid) -> Result<()>;
+    /// Puts the child `id` back to `to`, from now, while it is archived:
+    /// something came to it that must not wait there unseen. Whether it did.
+    /// A question, a request or the person's words
+    /// [recorded](Self::record) for it, and open work it acts on, added
+    /// again or saved, put it back to done themselves.
+    async fn unarchive(&self, id: Uuid, to: ChannelState) -> Result<bool>;
     /// Closes the child `id` in one step: done, all the work it acts on,
     /// closed or not, and the sessions holding it that it is charged with
     /// its root's again. One still acting on its own open work stays as it

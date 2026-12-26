@@ -2,7 +2,6 @@
 //! hands work to one or takes it back, tells and reads one, closes one, and
 //! makes a thread a channel; a child tells main and reads it.
 
-use std::collections::HashSet;
 use std::sync::{Arc, Weak};
 use std::time::Instant;
 
@@ -19,13 +18,12 @@ use workforce_desk::open_item::{NewItem, OpenKind};
 use workforce_desk::open_item_store::Opened;
 
 use super::{
-    about, ask_key, listed, named, open, room, said, tell_main, Event, FULL, KEEP, MOVE, OFF,
-    UNSHOWN,
+    about, listed, named, open, room, said, tell_main, Event, FULL, KEEP, MOVE, OFF, UNSHOWN,
 };
 use crate::boss::store::{
     BossStore, ChannelState, Child, Conversation, NewNotice, NoticeKind, WorkItem,
 };
-use crate::boss::{notices, work, BossKey, Bosses};
+use crate::boss::{work, BossKey, Bosses};
 use crate::conversation_seed::SeedScope;
 use crate::desk_crew::CrewHub;
 
@@ -298,7 +296,12 @@ async fn closed(r: &Reached<'_>, input: &Value) -> Result<String, String> {
     let archive = input["archive"].as_bool().unwrap_or(false);
     match channel.child.as_ref().map(|c| c.state) {
         Some(ChannelState::Archived) if archive => {
-            return Ok(format!("{name} is archived already."));
+            // What came to it as it was archived, its archiver not back to
+            // look again, or not able to put it back.
+            return match keeping(r, &channel, &name).await? {
+                None => Ok(format!("{name} is archived already.")),
+                Some(why) => Err(put_back(r, &channel, ChannelState::Done, why).await),
+            };
         }
         Some(ChannelState::Done | ChannelState::Archived) if !archive => {
             return Ok(format!("{name} is closed already."));
@@ -331,6 +334,16 @@ async fn archived(r: &Reached<'_>, channel: &Conversation, name: &str) -> Result
         return Err(why);
     }
     let store = r.bosses.store.as_ref();
+    let was = channel
+        .child
+        .as_ref()
+        .map_or(ChannelState::Done, |c| c.state);
+    if was == ChannelState::Open {
+        // Closed first, so it is given no more work and keeps none.
+        if let Some(open) = store.close(channel.id, false).await.map_err(unkept)? {
+            return Err(holds(name, &open));
+        }
+    }
     store
         .set_channel_state(channel.id, ChannelState::Archived)
         .await
@@ -338,66 +351,74 @@ async fn archived(r: &Reached<'_>, channel: &Conversation, name: &str) -> Result
     // What came to it since that look was saved before it was archived,
     // which waits for what is being saved, so this look sees it. What comes
     // later finds it archived and puts it back ([`BossStore::unarchive`]).
-    let why = match keeping(r, channel, name).await {
-        Ok(None) => {
-            return Ok(format!(
-                "Archived {name}: it is gone from the person's list, its messages are kept, and it can be opened again."
-            ))
-        }
-        Ok(Some(why)) | Err(why) => why,
-    };
-    let was = channel
-        .child
-        .as_ref()
-        .map_or(ChannelState::Done, |c| c.state);
-    store
-        .set_channel_state(channel.id, was)
-        .await
-        .map_err(unkept)?;
-    Err(why)
+    match keeping(r, channel, name).await {
+        Ok(None) => Ok(format!(
+            "Archived {name}: it is gone from the person's list, its messages are kept, and the person can reopen it in Desk."
+        )),
+        Ok(Some(why)) | Err(why) => Err(put_back(r, channel, was, why).await),
+    }
+}
+
+/// `why` `channel` can't stay archived, once it is back to `to`, or with
+/// what to do when it couldn't be put back.
+async fn put_back(
+    r: &Reached<'_>,
+    channel: &Conversation,
+    to: ChannelState,
+    why: String,
+) -> String {
+    match r.bosses.store.unarchive(channel.id, to).await {
+        Ok(_) => why,
+        Err(e) => format!(
+            "{why} It is archived all the same, as it couldn't be put back: {} Close it with archive: true again, and it is put back.",
+            unkept(e)
+        ),
+    }
 }
 
 /// Why `channel`, named `name`, can't be archived now: it still acts on
-/// open work, or a question asked there is unanswered.
+/// open work, or something in it waits on somebody.
 async fn keeping(
     r: &Reached<'_>,
     channel: &Conversation,
     name: &str,
 ) -> Result<Option<String>, String> {
     let store = r.bosses.store.as_ref();
+    let agent = r.service.agent_id.as_str();
     let open = store.items(r.main.id, true).await.map_err(unread)?;
     if let Some(open) = open.iter().find(|i| i.held_by == Some(channel.id)) {
+        return Ok(Some(holds(name, open)));
+    }
+    if super::asks_wait(r.crew, store, agent, channel)
+        .await
+        .map_err(unread)?
+    {
         return Ok(Some(format!(
-            "Not archived: {name} still holds “{}”, which is open. Mark it done with crew.work (with its evidence), drop it, or take it back first.",
-            open.title
+            "Not archived: a question in or about {name} is still unanswered. Have it answered or settled first."
         )));
     }
-    let unanswered = unanswered(r, channel).await.map_err(unread)?;
-    Ok(unanswered.then(|| {
-        format!(
-            "Not archived: a question asked in {name} is still unanswered. Have it answered or settled first."
-        )
-    }))
+    if super::requests_wait(r.crew, store, channel)
+        .await
+        .map_err(unread)?
+    {
+        return Ok(Some(format!(
+            "Not archived: a session of {name} waits on a permission request. Have it allowed or denied first."
+        )));
+    }
+    if super::words_wait(store, channel).await.map_err(unread)? {
+        return Ok(Some(format!(
+            "Not archived: the person wrote in {name}, and it hasn't been picked up yet. Have it answered first."
+        )));
+    }
+    Ok(None)
 }
 
-/// Whether a question of `channel`'s waits on an answer: one it asked the
-/// person, one the person was given of a session charged to it, or one such
-/// a session asked it.
-async fn unanswered(r: &Reached<'_>, channel: &Conversation) -> Result<bool> {
-    let store = r.bosses.store.as_ref();
-    let agent = r.service.agent_id.as_str();
-    let charged: HashSet<String> = store
-        .charges_of(channel.id)
-        .await?
-        .into_iter()
-        .map(|c| c.session)
-        .collect();
-    let open = r.crew.desk().store().items_not_closed(Some(agent)).await?;
-    let waits = open.iter().any(|i| {
-        charged.contains(&ask_key(i.id))
-            || (i.waits_on_answer() && i.session.is_some_and(|s| charged.contains(&s.to_string())))
-    });
-    Ok(waits || notices::unanswered_in(r.crew, store, agent, channel.id).await?)
+/// That the channel `name` isn't archived while it acts on `open`.
+fn holds(name: &str, open: &WorkItem) -> String {
+    format!(
+        "Not archived: {name} still holds “{}”, which is open. Mark it done with crew.work (with its evidence), drop it, or take it back first.",
+        open.title
+    )
 }
 
 /// A thread made the channel for a piece of work, the work handed to it:

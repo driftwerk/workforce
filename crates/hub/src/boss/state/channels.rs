@@ -21,7 +21,7 @@ use workforce_nats::chat::TurnControl;
 use super::{asker, boss_of, failed, refusal, refused, theirs, Asked, Routes, S};
 use crate::boss::channels::{self, Event, ARCHIVE_AFTER, FULL, OFF};
 use crate::boss::resume::Resumed;
-use crate::boss::store::{ChannelState, Conversation, Holder, PauseWhy, WorkItem};
+use crate::boss::store::{BossStore, ChannelState, Conversation, Holder, PauseWhy, WorkItem};
 use crate::boss::{notices, slack, updates, work, Bosses};
 use crate::serve::AgentService;
 
@@ -208,6 +208,25 @@ pub(super) async fn list(
     }
 }
 
+/// Whether something keeps `c`, a done child of a main whose work is
+/// `items`, from being archived: open work, or what waits on somebody.
+async fn kept(
+    r: &Routes,
+    store: &dyn BossStore,
+    items: &[WorkItem],
+    c: &Conversation,
+) -> eyre::Result<bool> {
+    let works = |i: &WorkItem| i.held_by == Some(c.id) && i.state.is_open();
+    if items.iter().any(works) || channels::words_wait(store, c).await? {
+        return Ok(true);
+    }
+    let Some(crew) = r.crew.as_ref() else {
+        return Ok(!store.open_asks(c.id, 1).await?.is_empty());
+    };
+    Ok(channels::asks_wait(crew, store, &c.key.agent, c).await?
+        || channels::requests_wait(crew, store, c).await?)
+}
+
 /// `c`, a child of a main whose work is `items`, as Desk lists it, read
 /// from `floor` on, when the person's reads are kept.
 async fn shown_channel(
@@ -221,6 +240,7 @@ async fn shown_channel(
     let child = c.child.as_ref().ok_or_else(|| eyre::eyre!("not a child"))?;
     let item = child.item.and_then(|id| items.iter().find(|i| i.id == id));
     let tally = store.tally(c.id).await?;
+    let kept = child.state == ChannelState::Done && kept(r, store, items, c).await?;
     let (read, unread) = floor.map_or((None, None), |floor| {
         crate::desk_reads::unread_on(
             found.sessions(),
@@ -271,7 +291,7 @@ async fn shown_channel(
         ticket_title: ticket_title(r, item.and_then(|i| i.ticket.as_deref())).await,
         pr: item.and_then(|i| i.pr.clone()),
         opened_at: c.created_at,
-        archives_at: c.archives_at(item, ARCHIVE_AFTER),
+        archives_at: c.archives_at(item, ARCHIVE_AFTER, kept),
         slack: slack::permalink(&found.service, store, c)
             .await
             .unwrap_or_else(|e| {

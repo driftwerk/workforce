@@ -45,6 +45,18 @@ const SEARCH_PATH: &str = "SET search_path TO boss, public";
 const PRUNE_BATCH: i64 = 5_000;
 
 const OPEN_ITEM: &str = "state NOT IN ('done', 'dropped')";
+/// The children `c` whose time to be archived is up by `$1`, with nothing
+/// in them that waits ([`BossStore::archivable`]).
+const ARCHIVABLE: &str = "c.parent IS NOT NULL AND c.channel_state = 'done' \
+     AND 'channels' NOT IN (COALESCE(c.paused_why, ''), COALESCE(c.beneath_why, '')) \
+     AND (c.done_at < $1 OR EXISTS (SELECT 1 FROM work_items w \
+         WHERE w.id = c.item AND w.ticket IS NOT NULL AND w.state IN ('done', 'dropped'))) \
+     AND NOT EXISTS (SELECT 1 FROM work_items w \
+         WHERE w.held_by = c.id AND w.state NOT IN ('done', 'dropped')) \
+     AND NOT EXISTS (SELECT 1 FROM inbox i WHERE i.conversation = c.id \
+         AND ((i.kind = 'asked' AND i.waited_at IS NULL) OR (i.state = 'pending' \
+             AND i.kind IN ('request', 'person', 'person_elsewhere')))) \
+     AND NOT EXISTS (SELECT 1 FROM slack_line l WHERE l.conversation = c.id)";
 
 /// What a conversation's `role` says of its family's Watch.
 const WATCH_ROLE: &str = "watch";
@@ -207,24 +219,29 @@ pub async fn record_in(
         )
         .await?
         .map(|row| row.get(0));
-    if seq.is_some() && notice.kind == NoticeKind::Asked {
-        put_back(client, notice.conversation).await?;
+    if seq.is_some() && notice.kind.calls_back() {
+        put_back(client, notice.conversation, ChannelState::Done).await?;
     }
     Ok(seq)
 }
 
-/// Puts the child `id` back to done when it is archived, in a statement
+/// Puts the child `id` back to `to` when it is archived, in a statement
 /// after the one that gave it something: that one waited for an archive
-/// under way, which this one then sees.
-async fn put_back(client: &(impl GenericClient + Sync), id: Uuid) -> Result<()> {
-    client
+/// under way, which this one then sees. Whether it did.
+async fn put_back(
+    client: &(impl GenericClient + Sync),
+    id: Uuid,
+    to: ChannelState,
+) -> Result<bool> {
+    let back = client
         .execute(
-            "UPDATE boss.conversations SET channel_state = 'done', done_at = now(), \
+            "UPDATE boss.conversations SET channel_state = $2, \
+                 done_at = CASE WHEN $2 = 'open' THEN NULL ELSE now() END, \
                  archived_at = NULL WHERE id = $1 AND channel_state = 'archived'",
-            &[&id],
+            &[&id, &to.as_str()],
         )
         .await?;
-    Ok(())
+    Ok(back > 0)
 }
 
 /// Keeps `digest` on `client`, inside the caller's transaction when it is
@@ -901,17 +918,36 @@ impl BossStore for PostgresBossStore {
         Ok(now)
     }
 
-    async fn archive_due(&self, done_before: DateTime<Utc>) -> Result<u64> {
-        self.changed(
-            "UPDATE conversations c SET channel_state = 'archived', archived_at = now() \
-             WHERE c.parent IS NOT NULL AND c.channel_state = 'done' \
-               AND 'channels' NOT IN (COALESCE(c.paused_why, ''), COALESCE(c.beneath_why, '')) \
-               AND (c.done_at < $1 OR EXISTS (SELECT 1 FROM work_items w \
-                   WHERE w.id = c.item AND w.ticket IS NOT NULL \
-                     AND w.state IN ('done', 'dropped')))",
+    async fn archivable(&self, done_before: DateTime<Utc>) -> Result<Vec<Conversation>> {
+        self.many(
+            &format!("SELECT * FROM conversations c WHERE {ARCHIVABLE} ORDER BY c.done_at, c.id"),
             &[&done_before],
+            conversation_of,
         )
         .await
+    }
+
+    async fn archive_due(&self, id: Uuid, done_before: DateTime<Utc>) -> Result<bool> {
+        let mut client = self.pool.get().await?;
+        let tx = client.transaction().await?;
+        // Waits for what is being given it, which the next statement then
+        // sees; what comes after waits for this, and puts it back.
+        tx.execute(
+            "SELECT 1 FROM conversations WHERE id = $1 FOR UPDATE",
+            &[&id],
+        )
+        .await?;
+        let archived = tx
+            .execute(
+                &format!(
+                    "UPDATE conversations c SET channel_state = 'archived', archived_at = now() \
+                     WHERE {ARCHIVABLE} AND c.id = $2"
+                ),
+                &[&done_before, &id],
+            )
+            .await?;
+        tx.commit().await?;
+        Ok(archived > 0)
     }
 
     async fn done_again(&self, id: Uuid) -> Result<()> {
@@ -924,8 +960,8 @@ impl BossStore for PostgresBossStore {
         Ok(())
     }
 
-    async fn unarchive(&self, id: Uuid) -> Result<()> {
-        put_back(&**self.pool.get().await?, id).await
+    async fn unarchive(&self, id: Uuid, to: ChannelState) -> Result<bool> {
+        put_back(&**self.pool.get().await?, id, to).await
     }
 
     async fn close(&self, id: Uuid, forced: bool) -> Result<Option<WorkItem>> {
@@ -1326,7 +1362,11 @@ impl BossStore for PostgresBossStore {
     }
 
     async fn record(&self, notice: &NewNotice) -> Result<Option<i64>> {
-        record_in(&**self.pool.get().await?, notice).await
+        let mut client = self.pool.get().await?;
+        let tx = client.transaction().await?;
+        let seq = record_in(&*tx, notice).await?;
+        tx.commit().await?;
+        Ok(seq)
     }
 
     async fn noticed(&self, conversation: Uuid, dedupe: &str) -> Result<Option<Notice>> {
@@ -1918,15 +1958,20 @@ impl BossStore for PostgresBossStore {
         };
         let added = owned_by(item_of(&row)?, item.conversation, |i| i.conversation)?;
         if let Some(acting) = added.held_by.filter(|_| added.state.is_open()) {
-            put_back(&*tx, acting).await?;
+            put_back(&*tx, acting, ChannelState::Done).await?;
         }
         tx.commit().await?;
         Ok(added)
     }
 
     async fn save_item(&self, item: &WorkItem) -> Result<Option<WorkItem>> {
-        let saved = self
-            .many(
+        let mut client = self.pool.get().await?;
+        let tx = client.transaction().await?;
+        if let Some(acting) = item.held_by {
+            keyed(&tx, acting).await?;
+        }
+        let saved = tx
+            .query_opt(
                 "UPDATE work_items SET parent = $3, position = $4, kind = $5, title = $6, \
                      detail = $7, state = $8, holder = $9, ticket = $10, pr = $11, watch = $12, \
                      waits_on = $13, due_at = $14, evidence = $15, done_at = $16, \
@@ -1952,14 +1997,16 @@ impl BossStore for PostgresBossStore {
                     &item.done_at,
                     &item.held_by,
                 ],
-                item_of,
             )
             .await?
-            .pop();
+            .as_ref()
+            .map(item_of)
+            .transpose()?;
         let open = saved.as_ref().filter(|i| i.state.is_open());
         if let Some(acting) = open.and_then(|i| i.held_by) {
-            self.unarchive(acting).await?;
+            put_back(&*tx, acting, ChannelState::Done).await?;
         }
+        tx.commit().await?;
         Ok(saved)
     }
 

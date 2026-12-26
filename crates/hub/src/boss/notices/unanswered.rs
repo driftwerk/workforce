@@ -131,7 +131,7 @@ fn superseded(asks: &[Notice]) -> HashSet<i64> {
 
 /// Whether a question a session asked the boss `agent` in `conversation`
 /// is still unanswered, as far as can be told: one whose session isn't on
-/// this hub's Desk is.
+/// this hub's Desk is, until its patience is up.
 pub(crate) async fn unanswered_in(
     crew: &CrewHub,
     store: &dyn BossStore,
@@ -140,8 +140,17 @@ pub(crate) async fn unanswered_in(
 ) -> Result<bool> {
     let asks = store.open_asks(conversation, usize::MAX).await?;
     let superseded = superseded(&asks);
+    let now = store.now().await?;
+    let bound = crew
+        .overseer_named(agent)
+        .map_or_else(chrono::Duration::zero, |(_, o)| {
+            crew.waiting_bound(agent, &o)
+        });
+    let patience = bound + crew.minutes(NOT_YET_MINUTES);
     for n in asks.iter().filter(|n| !superseded.contains(&n.seq)) {
-        if !matches!(waiting(crew, agent, n).await?, Unanswered::Settled) {
+        let standing = waiting(crew, agent, n).await?;
+        let waited = now - n.recorded_at;
+        if !matches!(outwaited(standing, waited, patience), Unanswered::Settled) {
             return Ok(true);
         }
     }

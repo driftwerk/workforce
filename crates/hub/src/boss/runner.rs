@@ -140,6 +140,10 @@ pub(crate) trait Hands: Send + Sync {
     /// Whether what `about` names still needs `c`'s person: an item still
     /// open, a card still unanswered.
     async fn still_needs(&self, c: &Conversation, about: &str) -> bool;
+    /// Whether something in the child `c` waits on an answer or a decision,
+    /// as its Desk has it; true, so it is left as it is, where that can't be
+    /// told here.
+    async fn awaits(&self, c: &Conversation) -> Result<bool>;
     /// Opens a channel beside `c`, a main conversation, for each piece of
     /// its work a session took up that has none yet.
     async fn spread(&self, c: &Conversation);
@@ -360,7 +364,7 @@ impl Runner {
             store.set_reseed(id, true).await?;
             self.wake(id);
         }
-        super::channels::archive(store).await?;
+        super::channels::archive(store, self.hands.as_ref()).await?;
         self.prune();
         Ok(())
     }

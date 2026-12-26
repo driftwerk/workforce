@@ -2767,6 +2767,26 @@ pub(super) async fn unarchiving(store: &dyn BossStore) {
         .await
         .unwrap();
     assert_eq!(state().await, ChannelState::Done, "a session asked it");
+    for (kind, dedupe) in [
+        (NoticeKind::Request, "request:1"),
+        (NoticeKind::Person, "dm:1"),
+        (NoticeKind::PersonElsewhere, "person:1"),
+    ] {
+        archive().await;
+        store.record(&told(kind, dedupe)).await.unwrap();
+        assert_eq!(state().await, ChannelState::Done, "a {kind:?} came");
+    }
+    for (was, back) in [
+        (ChannelState::Archived, true),
+        (ChannelState::Open, false),
+        (ChannelState::Done, false),
+    ] {
+        store.set_channel_state(billing.id, was).await.unwrap();
+        let undone = store.unarchive(billing.id, ChannelState::Open).await;
+        assert_eq!(undone.unwrap(), back, "{was:?}");
+        let now = if back { ChannelState::Open } else { was };
+        assert_eq!(state().await, now, "undone only while it is archived");
+    }
     let billing = archive().await;
     store
         .record(&told(NoticeKind::Asked, "asked:1"))
@@ -2929,6 +2949,97 @@ pub(super) async fn adding(store: &dyn BossStore) {
     assert_eq!(held_by(store, late.id).await, None, "kept so");
 }
 
+/// Archives each child whose time is up by `done_before`.
+async fn archive_due(store: &dyn BossStore, done_before: DateTime<Utc>) {
+    for c in store.archivable(done_before).await.unwrap() {
+        store.archive_due(c.id, done_before).await.unwrap();
+    }
+}
+
+pub(super) async fn keeping(store: &dyn BossStore) {
+    let main = conversation(store, &unique("kingsley"), "main").await;
+    let later = store.now().await.unwrap() + minutes(1);
+    let done = |anchor: &'static str| {
+        let main = main.clone();
+        async move {
+            let c = store
+                .ensure_child(Uuid::new_v4(), &main, None, anchor)
+                .await
+                .unwrap();
+            store
+                .set_channel_state(c.id, ChannelState::Done)
+                .await
+                .unwrap()
+                .unwrap()
+        }
+    };
+    let archived = |id: Uuid| async move {
+        archive_due(store, later).await;
+        let forced = store.archive_due(id, later).await.unwrap();
+        assert!(!forced, "not found due, yet archived");
+        let c = store.conversation(id).await.unwrap().unwrap();
+        c.child.unwrap().state == ChannelState::Archived
+    };
+
+    let working = store
+        .ensure_child(Uuid::new_v4(), &main, None, "row-1")
+        .await
+        .unwrap();
+    let docs = store.add_item(&item(main.id, "Docs", 0)).await.unwrap();
+    assert!(store.hand(docs.id, working.id).await.unwrap());
+    store
+        .set_channel_state(working.id, ChannelState::Done)
+        .await
+        .unwrap();
+    assert!(!archived(working.id).await, "over open work");
+    let docs = store.item(docs.id).await.unwrap().unwrap();
+    let docs = WorkItem {
+        state: ItemState::Done,
+        ..docs
+    };
+    store.save_item(&docs).await.unwrap().unwrap();
+    assert!(archived(working.id).await, "once its work is done");
+
+    let asked = done("row-2").await;
+    let seq = store
+        .record(&notice(asked.id, NoticeKind::Asked, "asked:1"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!archived(asked.id).await, "over a question");
+    assert!(store.mark_waited(asked.id, seq).await.unwrap());
+    assert!(archived(asked.id).await, "once it is settled");
+
+    for (anchor, kind) in [
+        ("row-3", NoticeKind::Request),
+        ("row-4", NoticeKind::Person),
+        ("row-5", NoticeKind::PersonElsewhere),
+    ] {
+        let told = done(anchor).await;
+        let seq = store
+            .record(&notice(told.id, kind, "told"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!archived(told.id).await, "over a {kind:?}");
+        store.give(told.id, &[seq], "turn-1").await.unwrap();
+        assert!(archived(told.id).await, "once a turn took it up");
+    }
+
+    let slack = done("row-6").await;
+    let line = slack_wrote(slack.id, "late", Utc::now());
+    assert!(store.put_line(&line).await.unwrap());
+    assert!(
+        !archived(slack.id).await,
+        "over what the person wrote in Slack"
+    );
+
+    let kept = done("row-7").await;
+    let week = chrono::Duration::days(7);
+    assert!(kept.archives_at(None, week, false).is_some());
+    assert_eq!(kept.archives_at(None, week, true), None, "none is shown");
+}
+
 pub(super) async fn archiving(store: &dyn BossStore) {
     let main = conversation(store, &unique("kingsley"), "main").await;
     let ticketed = store
@@ -2973,7 +3084,7 @@ pub(super) async fn archiving(store: &dyn BossStore) {
     };
     let week_ago = store.now().await.unwrap() - chrono::Duration::days(7);
 
-    store.archive_due(week_ago).await.unwrap();
+    archive_due(store, week_ago).await;
     for c in [&billing, &invoices, &thread, &refunds] {
         assert_eq!(
             state(c.id).await.state,
@@ -2991,7 +3102,7 @@ pub(super) async fn archiving(store: &dyn BossStore) {
                 .await
                 .unwrap()
                 .unwrap()
-                .archives_at(Some(&item), week)
+                .archives_at(Some(&item), week, false)
         }
     };
     assert_eq!(
@@ -3020,15 +3131,15 @@ pub(super) async fn archiving(store: &dyn BossStore) {
             .is_some_and(|at| at <= now),
         "due as its ticketed work closed"
     );
-    store.archive_due(week_ago).await.unwrap();
-    store.archive_due(week_ago).await.unwrap();
+    archive_due(store, week_ago).await;
+    archive_due(store, week_ago).await;
     let archived = state(billing.id).await;
     assert_eq!(archived.state, ChannelState::Archived, "its ticket closed");
     assert!(archived.archived_at.is_some());
     assert_eq!(state(invoices.id).await.state, ChannelState::Done);
 
     let later = store.now().await.unwrap() + minutes(1);
-    store.archive_due(later).await.unwrap();
+    archive_due(store, later).await;
     assert_eq!(state(invoices.id).await.state, ChannelState::Archived);
     assert_eq!(state(thread.id).await.state, ChannelState::Archived);
     assert_eq!(
@@ -3050,7 +3161,7 @@ pub(super) async fn archiving(store: &dyn BossStore) {
         .resume(refunds.id, &[PauseWhy::Channels])
         .await
         .unwrap();
-    store.archive_due(week_ago).await.unwrap();
+    archive_due(store, week_ago).await;
     assert_eq!(
         state(refunds.id).await.state,
         ChannelState::Done,
@@ -3570,6 +3681,7 @@ mod memory {
         promotions,
         open_cap,
         archiving,
+        keeping,
         closing,
         unarchiving,
         adding,
@@ -3689,6 +3801,7 @@ mod postgres {
         promotions,
         open_cap,
         archiving,
+        keeping,
         closing,
         unarchiving,
         adding,

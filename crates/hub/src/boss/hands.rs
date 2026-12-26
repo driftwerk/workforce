@@ -635,6 +635,17 @@ impl Hands for HubHands {
         }
     }
 
+    async fn awaits(&self, c: &Conversation) -> Result<bool> {
+        let Some(crew) = self.crew.upgrade() else {
+            return Ok(true);
+        };
+        let store = self.bosses.store.as_ref();
+        Ok(
+            super::channels::asks_wait(&crew, store, &c.key.agent, c).await?
+                || super::channels::requests_wait(&crew, store, c).await?,
+        )
+    }
+
     async fn say(&self, c: &Conversation, word: Word) {
         let Some((crew, service, o)) = self.boss(c) else {
             return;
