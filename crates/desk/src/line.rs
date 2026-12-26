@@ -1042,6 +1042,9 @@ pub enum Refusal {
     WentAhead,
     #[error("The person set that question aside.")]
     SetAside,
+    /// The person's own, sent again after they took it back.
+    #[error("You took this message back, so it wasn't sent.")]
+    TookBack,
     #[error("That question isn't waiting on you.")]
     NotWaitingOnYou,
     #[error("{0} can't take a message in the middle of its turn; send it to wait for the turn's end instead.")]

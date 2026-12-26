@@ -227,8 +227,8 @@ macro_rules! sent {
     ($s:expr, $saying:expr) => {
         if let Some(phone) = $s.auth.phone() {
             let refused = match $s.desk.line_as_said($saying).await {
-                Ok(Some(m)) => phone
-                    .may_send(&m)
+                Ok(Some(said)) => phone
+                    .may_send(&said)
                     .await
                     .err()
                     .map(IntoResponse::into_response),
@@ -265,6 +265,9 @@ async fn thread(
 
 #[derive(Deserialize)]
 struct PostBody {
+    /// The id its app gave it: sent again under that, it goes in once.
+    #[serde(default)]
+    id: Option<Uuid>,
     text: String,
     #[serde(default = "queue")]
     when: When,
@@ -284,7 +287,7 @@ async fn post_line(
     guarded!(s, h, q.token.as_deref());
     sent!(s, Words::To(id, &b.text));
     s.desk
-        .line_post(id, b.text, b.when)
+        .line_post_as(b.id, id, b.text, b.when)
         .await
         .map(|m| (StatusCode::CREATED, Json(m)))
         .into_response()
@@ -338,17 +341,25 @@ async fn send_now(
     s.desk.line_send_now(id).await.map(Json).into_response()
 }
 
+#[derive(Deserialize)]
+struct AnswerBody {
+    /// As a message's ([`PostBody`]).
+    #[serde(default)]
+    id: Option<Uuid>,
+    text: String,
+}
+
 async fn answer(
     State(s): S,
     h: HeaderMap,
     Query(q): Query<TokenQuery>,
     Path(id): Path<Uuid>,
-    Json(b): Json<TextBody>,
+    Json(b): Json<AnswerBody>,
 ) -> Response {
     guarded!(s, h, q.token.as_deref());
     sent!(s, Words::Answered(id, &b.text));
     s.desk
-        .line_answer(id, Sender::Person, b.text)
+        .line_answer_as(b.id, id, Sender::Person, b.text)
         .await
         .map(|m| (StatusCode::CREATED, Json(m)))
         .into_response()

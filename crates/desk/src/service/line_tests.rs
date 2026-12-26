@@ -197,6 +197,87 @@ async fn an_unanswered_question_went_ahead_and_a_later_answer_comes_as_a_message
     .await;
 }
 
+/// The person's app sends again what it heard no answer to, under the id it
+/// gave it: that is the same message, and one they took back stays so.
+#[tokio::test]
+async fn a_message_sent_again_under_its_id_is_the_one_kept() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk(pool, dir.path()).await;
+        let s = new_session(&d, dir.path()).await;
+        let says =
+            |id: Uuid, text: &str| d.line_post_as(Some(id), s.id, text.to_string(), When::Queue);
+        let id = Uuid::new_v4();
+        let (one, two) = tokio::join!(says(id, "run the tests"), says(id, "run the tests"));
+        assert_eq!((one.unwrap().id, two.unwrap().id), (id, id));
+        assert_eq!(says(id, "run the tests").await.unwrap().id, id);
+        assert_eq!(d.line_thread(s.id, None, None).await.unwrap().len(), 1);
+
+        d.line_take_back(id).await.unwrap();
+        for _ in 0..2 {
+            assert!(matches!(
+                says(id, "run the tests").await,
+                Err(LineError::Refused(Refusal::TookBack))
+            ));
+        }
+        assert!(d.line_thread(s.id, None, None).await.unwrap().is_empty());
+
+        // An id that is somebody else's message's changes nothing of it.
+        let theirs = LineMessage::new(
+            Party::session(&s),
+            Party::you(),
+            LineKind::Tell,
+            "Built.".into(),
+            0,
+        );
+        d.store().put_line(&theirs).await.unwrap();
+        assert!(matches!(
+            says(theirs.id, "run the tests").await,
+            Err(LineError::Desk(DeskError::Conflict(_)))
+        ));
+        assert_eq!(row(&d, theirs.id).await.text, "Built.");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_answer_sent_again_under_its_id_is_the_one_that_stands() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk(pool, dir.path()).await;
+        let s = new_session(&d, dir.path()).await;
+        let asked = || async {
+            let (from, to) = (Party::session(&s), Party::you());
+            let ask = LineMessage::new(from, to, LineKind::Ask, "Which port?".into(), 0);
+            d.store().put_line(&ask).await.unwrap();
+            ask.id
+        };
+        let answers = |id: Option<Uuid>, ask: Uuid, text: &str| {
+            d.line_answer_as(id, ask, Sender::Person, text.to_string())
+        };
+        let (ask, id) = (asked().await, Uuid::new_v4());
+        let (one, two) = tokio::join!(
+            answers(Some(id), ask, "5432"),
+            answers(Some(id), ask, "5432")
+        );
+        assert_eq!((one.unwrap().id, two.unwrap().id), (id, id));
+        assert_eq!(answers(Some(id), ask, "5432").await.unwrap().id, id);
+        for other in [None, Some(Uuid::new_v4())] {
+            assert!(matches!(
+                answers(other, ask, "5433").await,
+                Err(LineError::Refused(Refusal::Answered))
+            ));
+        }
+        let another = asked().await;
+        assert_eq!(
+            answers(Some(id), another, "5433").await.unwrap().text,
+            "5432"
+        );
+        assert_eq!(row(&d, another).await.asked, Some(Asked::Open));
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn desks_plugin_is_handed_one_message_at_a_time_and_a_dropped_one_goes_again() {
     with_test_pool(build_pool, |pool| async move {

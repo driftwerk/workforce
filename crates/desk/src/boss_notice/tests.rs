@@ -234,7 +234,7 @@ async fn an_answer_on_the_line_is_addressed_with_it() {
         s.put_line(&ask).await.unwrap();
         let mut answer = LineMessage::new(Party::you(), asker, LineKind::Answer, "main".into(), 1);
         answer.in_reply_to = Some(ask.id);
-        s.line_answer(ask.id, &answer).await.unwrap().unwrap();
+        s.line_answer(ask.id, &answer, false).await.unwrap().unwrap();
         let mut keys = vec![
             format!("line:{}:{}", ask.id, ask.delivery.as_str()),
             format!("line:{}:{}", answer.id, answer.delivery.as_str()),

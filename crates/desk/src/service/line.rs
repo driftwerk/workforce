@@ -117,6 +117,14 @@ pub enum Words<'a> {
     Kept(Uuid),
 }
 
+/// What the person says on a line, before it goes.
+#[derive(Debug, Clone)]
+pub struct Said {
+    pub message: LineMessage,
+    /// It is one of the answers its question offers.
+    pub offered: bool,
+}
+
 /// A question its session waits on.
 #[derive(Debug, Clone, Copy)]
 struct Waited {
@@ -1156,18 +1164,21 @@ impl Desk {
         send: Send,
         urgency: Option<line::Urgency>,
     ) -> Result<(LineMessage, Option<line::Rushed>), LineError> {
-        self.line_send_threaded(from.into(), send, urgency, None)
+        self.line_send_threaded(from.into(), send, urgency, None, None)
             .await
     }
 
     /// [`Self::line_send_with`], as a reply to the line message
-    /// `in_reply_to` when one is given: it says what it replies to.
+    /// `in_reply_to` when one is given: it says what it replies to. Under
+    /// the id `named` when its sender gave it one: sent again under that, it
+    /// is the message kept then ([`Self::line_sent_as`]).
     async fn line_send_threaded(
         &self,
         Worded { from, words }: Worded,
         send: Send,
         urgency: Option<line::Urgency>,
         in_reply_to: Option<Uuid>,
+        named: Option<Uuid>,
     ) -> Result<(LineMessage, Option<line::Rushed>), LineError> {
         if urgency.is_some() && !matches!(from, Sender::Overseer(_)) {
             return Err(Refusal::NotYours.into());
@@ -1296,6 +1307,7 @@ impl Desk {
             }
         };
         let mut m = LineMessage::new(party, recipient, kind, text, hop);
+        m.id = named.unwrap_or(m.id);
         m.in_reply_to = in_reply_to;
         m.words = words;
         if let Sender::Overseer(by) = &from {
@@ -1351,9 +1363,17 @@ impl Desk {
             },
             _ => None,
         };
-        if let Err(e) = self.0.store.put_line(&m).await {
-            self.0.state.lock().lines.answers.remove(&m.id);
-            return Err(e.into());
+        let kept = match named {
+            Some(_) => self.0.store.put_line_once(&m).await,
+            None => self.0.store.put_line(&m).await.map(|()| true),
+        };
+        match kept {
+            Ok(true) => {}
+            Ok(false) => return Ok((self.line_kept_as(m.id).await?, None)),
+            Err(e) => {
+                self.0.state.lock().lines.answers.remove(&m.id);
+                return Err(e.into());
+            }
         }
         let (rushed, mark) = match plan {
             Some(p) => {
@@ -1510,12 +1530,57 @@ impl Desk {
         by: impl Into<Worded>,
         text: String,
     ) -> Result<LineMessage, LineError> {
+        self.line_answer_as(None, ask, by, text).await
+    }
+
+    /// [`Self::line_answer`], under the id `named` when its sender gave it
+    /// one: sent again under that, it is the answer kept then.
+    pub async fn line_answer_as(
+        &self,
+        named: Option<Uuid>,
+        ask: Uuid,
+        by: impl Into<Worded>,
+        text: String,
+    ) -> Result<LineMessage, LineError> {
+        if let Some(sent) = self.line_sent_as(named).await? {
+            return Ok(sent);
+        }
         let by = by.into();
-        match self.line_answer_ask(ask, by.clone(), text.clone()).await {
+        let answered = self.line_answer_ask(named, ask, by.clone(), text.clone());
+        match answered.await {
             Err(LineError::Refused(r)) if line::replies_as_message(&r, by.from.replier()) => {
-                self.line_reply_told(ask, by, text, r).await
+                self.line_reply_told(named, ask, by, text, r).await
             }
+            // The same answer, sent twice at once: the other of them.
+            Err(LineError::Refused(Refusal::Answered)) => match self.line_sent_as(named).await? {
+                Some(sent) => Ok(sent),
+                None => Err(Refusal::Answered.into()),
+            },
             answered => answered,
+        }
+    }
+
+    /// The person's message kept under the id `named` they gave it; None
+    /// when nothing was sent under it, or it has none.
+    pub(super) async fn line_sent_as(
+        &self,
+        named: Option<Uuid>,
+    ) -> Result<Option<LineMessage>, LineError> {
+        match named {
+            Some(id) if self.0.store.line_was_sent(id).await? => {
+                self.line_kept_as(id).await.map(Some)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// The person's message `id`, which was sent: refused once they took it
+    /// back, or when the id is somebody else's message's.
+    async fn line_kept_as(&self, id: Uuid) -> Result<LineMessage, LineError> {
+        match self.0.store.line_message(id).await? {
+            Some(m) if m.from.kind == PartyKind::You => Ok(m),
+            Some(_) => Err(DeskError::Conflict("That id is another message's.".into()).into()),
+            None => Err(Refusal::TookBack.into()),
         }
     }
 
@@ -1525,6 +1590,7 @@ impl Desk {
     /// rules for any other message between them.
     async fn line_reply_told(
         &self,
+        named: Option<Uuid>,
         to: Uuid,
         by: Worded,
         text: String,
@@ -1551,7 +1617,7 @@ impl Desk {
         };
         // Boxed: a send of a reply comes back here.
         Ok(
-            Box::pin(self.line_send_threaded(by, send, None, Some(original.id)))
+            Box::pin(self.line_send_threaded(by, send, None, Some(original.id), named))
                 .await?
                 .0,
         )
@@ -1559,6 +1625,7 @@ impl Desk {
 
     async fn line_answer_ask(
         &self,
+        named: Option<Uuid>,
         ask: Uuid,
         Worded { from: by, words }: Worded,
         text: String,
@@ -1606,6 +1673,7 @@ impl Desk {
             text,
             question.hop,
         );
+        a.id = named.unwrap_or(a.id);
         a.in_reply_to = Some(question.id);
         a.words = words;
         a.group = question.group.clone().or_else(|| self.line_group(&a));
@@ -1618,7 +1686,8 @@ impl Desk {
                 a.delivered_at = Some(a.at);
             }
         }
-        let asked = match self.0.store.line_answer(question.id, &a).await? {
+        let answered = self.0.store.line_answer(question.id, &a, named.is_some());
+        let asked = match answered.await? {
             Ok(asked) => asked,
             Err(NotAnswered::Already) => return Err(Refusal::Answered.into()),
             Err(NotAnswered::NoSuchAsk) => return Err(Refusal::NoSuchAsk(ask).into()),
@@ -3198,21 +3267,35 @@ impl Desk {
         text: String,
         when: When,
     ) -> Result<LineMessage, LineError> {
+        self.line_post_as(None, id, text, when).await
+    }
+
+    /// [`Self::line_post`], under the id `named` when their app gave it one:
+    /// sent again under that, it is the message kept then, and goes in once.
+    pub async fn line_post_as(
+        &self,
+        named: Option<Uuid>,
+        id: Uuid,
+        text: String,
+        when: When,
+    ) -> Result<LineMessage, LineError> {
+        if let Some(sent) = self.line_sent_as(named).await? {
+            return Ok(sent);
+        }
         // Theirs before it is queued: a boss's message waiting for the same
         // idle can't go in ahead of it, and in the bosses' picture before
         // anything else is done of it. (What Desk writes on the person's
         // side, a ticket's notice or an undo, goes through `line_send`
         // and isn't their words.)
         self.person_drove(id);
-        let m = self
-            .line_send(
-                Sender::Person,
-                Send::Tell {
-                    to: Target::Session(id),
-                    text,
-                    when,
-                },
-            )
+        let tell = Send::Tell {
+            to: Target::Session(id),
+            text,
+            when,
+        };
+        let person = Sender::Person.into();
+        let (m, _) = self
+            .line_send_threaded(person, tell, None, None, named)
             .await?;
         // Taken (a refused one isn't their word to it).
         self.picture_person_said(id, &m.text);
@@ -3221,28 +3304,37 @@ impl Desk {
 
     /// The line message `saying` would send, sending nothing: what a phone
     /// is let send it by. None when there is nothing it says it to.
-    pub async fn line_as_said(&self, saying: Words<'_>) -> Result<Option<LineMessage>, LineError> {
+    pub async fn line_as_said(&self, saying: Words<'_>) -> Result<Option<Said>, LineError> {
         let row = async |id| self.0.store.line_message(id).await;
         let typed = |text: &str| line::typable(text).trim().to_string();
+        let own = |message| Said {
+            message,
+            offered: false,
+        };
         Ok(match saying {
-            Words::To(id, text) => Some(LineMessage::new(
+            Words::To(id, text) => Some(own(LineMessage::new(
                 Party::you(),
                 Party::session(&self.view(id)?),
                 LineKind::Tell,
                 typed(text),
                 0,
-            )),
+            ))),
             Words::Answered(ask, text) => row(ask).await?.map(|ask| {
-                let kind = LineKind::Answer;
-                let mut a = LineMessage::new(Party::you(), ask.from, kind, typed(text), ask.hop);
-                a.in_reply_to = Some(ask.id);
-                a
+                let (kind, text) = (LineKind::Answer, typed(text));
+                let offered = ask
+                    .escalation
+                    .is_some_and(|e| e.options.iter().any(|o| typed(o) == text));
+                let mut message = LineMessage::new(Party::you(), ask.from, kind, text, ask.hop);
+                message.in_reply_to = Some(ask.id);
+                Said { message, offered }
             }),
-            Words::Changed(id, text) => row(id).await?.map(|m| LineMessage {
-                text: typed(text),
-                ..m
+            Words::Changed(id, text) => row(id).await?.map(|m| {
+                own(LineMessage {
+                    text: typed(text),
+                    ..m
+                })
             }),
-            Words::Kept(id) => row(id).await?,
+            Words::Kept(id) => row(id).await?.map(own),
         })
     }
 

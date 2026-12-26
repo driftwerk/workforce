@@ -19,11 +19,13 @@ use tokio::time::Instant;
 use uuid::Uuid;
 
 use crate::api::{Authorize, Signed};
+use crate::crew::PartyKind;
+#[cfg(doc)]
 use crate::line::LineMessage;
 use crate::model::{Decision, PendingApproval, Request};
 use crate::needs_you::hide_in_items;
 use crate::phone_store::Standing;
-use crate::service::{Desk, DeskError, ALREADY_ANSWERED};
+use crate::service::{Desk, DeskError, Said, ALREADY_ANSWERED};
 use crate::shown_request::{hide_in, Hide};
 
 tokio::task_local! {
@@ -276,12 +278,18 @@ impl Phone {
         self.now.changed().await.is_ok() && *self.now.borrow_and_update() != Now::Out
     }
 
-    /// Whether it may send `m`: words its session would do more with than
-    /// read are typing in its terminal ([`LineMessage::acts`]).
-    pub async fn may_send(&self, m: &LineMessage) -> Result<(), PhoneRefused> {
-        match m.acts() && !self.standing().await?.may_run {
-            true => Err(PhoneRefused::MayNotRun),
-            false => Ok(()),
+    /// Whether it may send what is `said`: words to a session have it work,
+    /// so only a phone that may run things sends them. Any phone gives an
+    /// answer its question offers, unless its session would do more with it
+    /// than read it ([`LineMessage::acts`]).
+    pub async fn may_send(&self, Said { message, offered }: &Said) -> Result<(), PhoneRefused> {
+        let any_phones = match message.to.kind {
+            PartyKind::Session => *offered && !message.acts(),
+            _ => true,
+        };
+        match any_phones || self.standing().await?.may_run {
+            true => Ok(()),
+            false => Err(PhoneRefused::MayNotRun),
         }
     }
 }

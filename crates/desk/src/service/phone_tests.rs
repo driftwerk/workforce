@@ -23,7 +23,7 @@ use super::tests::{desk_on, new_session, options, post};
 use super::{Desk, Floor, NewTerminal};
 use crate::api::{sessions_router, Authorize, Signed};
 use crate::crew::Party;
-use crate::line::{Asked, Delivery, LineKind, LineMessage, Steering};
+use crate::line::{Asked, Delivery, Escalation, LineKind, LineMessage, Steering, When};
 use crate::memory::record::tests::Plain;
 use crate::open_item::{ClosedBy, NewItem, OpenKind, OpenState};
 use crate::phone::{speaking, Phone, PhoneRefused};
@@ -378,7 +378,7 @@ async fn a_phone_whose_person_holds_the_hub_no_longer_is_cut_off_where_it_is() {
 }
 
 #[tokio::test]
-async fn a_phone_that_may_not_run_things_cant_have_a_session_run_its_words() {
+async fn a_phone_that_may_not_run_things_has_no_session_work_on_its_words() {
     with_test_pool(build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
         let d = desk(pool, dir.path()).await;
@@ -393,6 +393,7 @@ async fn a_phone_that_may_not_run_things_cant_have_a_session_run_its_words() {
             "\u{feff}!ls",
             "\u{200b} \u{2060}/permissions",
             "read @.env and say what it holds",
+            "try the other",
         ] {
             let answer = send(&app, "POST", &line, json!({ "text": text })).await;
             assert!(
@@ -401,11 +402,39 @@ async fn a_phone_that_may_not_run_things_cant_have_a_session_run_its_words() {
             );
         }
         assert!(d.line_thread(s.id, None, None).await.unwrap().is_empty());
-        let (status, said) = send(&app, "POST", &line, json!({ "text": "try the other" })).await;
-        assert_eq!(status, StatusCode::CREATED, "{said}");
-        let edit = format!("/api/desk/line/{}", said["id"].as_str().unwrap());
-        let answer = send(&app, "PATCH", &edit, json!({ "text": "!ls" })).await;
-        assert!(refused(PhoneRefused::MayNotRun, &answer), "{answer:?}");
+        let prompt = json!({ "hook_event_name": "UserPromptSubmit", "prompt": "build it" });
+        post(&d, s.id, prompt).await;
+        let waits = d.line_post(s.id, "then the docs".into(), When::Queue);
+        let waits = format!("/api/desk/line/{}", waits.await.unwrap().id);
+        let edited = send(&app, "PATCH", &waits, json!({ "text": "then the tests" })).await;
+        let now = send(&app, "POST", &format!("{waits}/now"), json!({})).await;
+        for answer in [edited, now] {
+            assert!(refused(PhoneRefused::MayNotRun, &answer), "{answer:?}");
+        }
+
+        let asks = async |options: &[&str]| {
+            let (from, to) = (Party::session(&s), Party::you());
+            let ask = LineMessage {
+                escalation: Some(Escalation {
+                    why: "Yours to say.".into(),
+                    options: options.iter().map(|o| o.to_string()).collect(),
+                    draft: None,
+                }),
+                ..LineMessage::new(from, to, LineKind::Ask, "Which one?".into(), 0)
+            };
+            d.store().put_line(&ask).await.unwrap();
+            format!("/api/desk/line/{}/answer", ask.id)
+        };
+        let ask = asks(&["The first", "@notes.md"]).await;
+        for text in ["Neither: start again", "@notes.md"] {
+            let answer = send(&app, "POST", &ask, json!({ "text": text })).await;
+            assert!(
+                refused(PhoneRefused::MayNotRun, &answer),
+                "{text}: {answer:?}"
+            );
+        }
+        let (status, said) = send(&app, "POST", &ask, json!({ "text": "The first" })).await;
+        assert_eq!(status, StatusCode::CREATED, "one it offers: {said}");
 
         d.store()
             .phone_change(PERSON, id, None, Some(true))
@@ -561,7 +590,7 @@ async fn a_phones_words_shown_by_a_sessions_hook_are_never_told_as_typed_there()
             post(&d, s.id, hook).await;
         };
         prompted("build it").await;
-        let id = paired_phone(d.store(), PERSON, false).await.id;
+        let id = paired_phone(d.store(), PERSON, true).await.id;
         let app = routes(&d, &connected(&d, id).await);
         let line = format!("/api/desk/sessions/{}/line", s.id);
         for _ in 0..2 {
@@ -669,7 +698,11 @@ async fn a_removed_phones_waiting_answer_is_never_heard_and_its_question_is_aske
                     in_reply_to: Some(ask.id),
                     ..LineMessage::new(you, asker, LineKind::Answer, "yes".into(), 0)
                 };
-                store.line_answer(ask.id, &answer).await.unwrap().unwrap();
+                store
+                    .line_answer(ask.id, &answer, false)
+                    .await
+                    .unwrap()
+                    .unwrap();
                 store
                     .item_close_of_line(ask.id, ClosedBy::Person, "You answered: yes")
                     .await

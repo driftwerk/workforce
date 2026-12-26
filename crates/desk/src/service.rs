@@ -181,7 +181,7 @@ pub use breaker::{
     BreakerOf, BreakerView, BudgetPatch, BudgetView, BudgetsView, NewBudget, Rules,
 };
 pub use ledger::{LedgerPage, SpendQuery};
-pub use line::{LineError, Sender, SessionMcp, Words};
+pub use line::{LineError, Said, Sender, SessionMcp, Words};
 pub use memory::{
     GroupMemoryChange, MemoryHitView, MemorySearch, MemorySettingsChange, SessionMemory,
 };

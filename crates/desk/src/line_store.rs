@@ -148,6 +148,20 @@ async fn put_line_on(client: &(impl GenericClient + Sync), m: &LineMessage) -> R
     Ok(())
 }
 
+/// Takes `id` for the one message sent under it: false when it was taken
+/// before, or is another message's.
+async fn take_id_on(client: &(impl GenericClient + Sync), id: Uuid) -> Result<bool> {
+    let taken = client
+        .execute(
+            "INSERT INTO line_sent (id) SELECT $1::uuid \
+             WHERE NOT EXISTS (SELECT 1 FROM line_messages WHERE id = $1) \
+             ON CONFLICT DO NOTHING",
+            &[&id],
+        )
+        .await?;
+    Ok(taken == 1)
+}
+
 /// Records on `tx` the notices each of `rows`, as written there, makes for
 /// the bosses `listening`; what it recorded, to say once `tx` commits.
 async fn notice_lines(
@@ -186,6 +200,34 @@ impl DeskStore {
                     .await
             }
         }
+    }
+
+    /// Writes `m`, new, under the id its sender gave it: false, writing
+    /// nothing, when a message was sent under that id before.
+    pub async fn put_line_once(&self, m: &LineMessage) -> Result<bool> {
+        let listening = self.listening().await;
+        let mut client = self.pool().get().await?;
+        let mut tx = client.transaction().await?;
+        if !take_id_on(&*tx, m.id).await? {
+            return Ok(false);
+        }
+        put_line_on(&*tx, m).await?;
+        let notices = notice_lines(&mut tx, listening.as_deref(), std::slice::from_ref(m)).await?;
+        tx.commit().await?;
+        committed(&notices).await;
+        Ok(true)
+    }
+
+    /// Whether a message was sent under the id `id`, kept still or not.
+    pub async fn line_was_sent(&self, id: Uuid) -> Result<bool> {
+        let client = self.pool().get().await?;
+        let row = client
+            .query_one(
+                "SELECT EXISTS (SELECT 1 FROM line_sent WHERE id = $1)",
+                &[&id],
+            )
+            .await?;
+        Ok(row.try_get(0)?)
     }
 
     /// Runs `sql`, which changes line rows and returns them, with the
@@ -1023,11 +1065,13 @@ impl DeskStore {
     }
 
     /// Answers `ask` with `answer`, in one transaction: the first answer
-    /// stands, a second is refused.
+    /// stands, a second is refused, as is one whose id its sender `named`
+    /// and sent something under before.
     pub async fn line_answer(
         &self,
         ask: Uuid,
         answer: &LineMessage,
+        named: bool,
     ) -> Result<Result<LineMessage, NotAnswered>> {
         let listening = self.listening().await;
         let mut client = self.pool().get().await?;
@@ -1049,6 +1093,9 @@ impl DeskStore {
             asked.asked,
             Some(Asked::Open | Asked::Escalated | Asked::Lapsed)
         ) {
+            return Ok(Err(NotAnswered::Already));
+        }
+        if named && !take_id_on(&*tx, answer.id).await? {
             return Ok(Err(NotAnswered::Already));
         }
         put_line_on(&*tx, answer).await?;
@@ -1338,14 +1385,20 @@ mod tests {
                 a.in_reply_to = Some(q.id);
                 a
             };
-            let asked = s.line_answer(q.id, &reply("5433")).await.unwrap().unwrap();
+            let asked = s
+                .line_answer(q.id, &reply("5433"), false)
+                .await
+                .unwrap()
+                .unwrap();
             assert_eq!(asked.asked, Some(Asked::Answered));
             assert_eq!(
-                s.line_answer(q.id, &reply("5432")).await.unwrap(),
+                s.line_answer(q.id, &reply("5432"), false).await.unwrap(),
                 Err(NotAnswered::Already)
             );
             assert_eq!(
-                s.line_answer(Uuid::new_v4(), &reply("x")).await.unwrap(),
+                s.line_answer(Uuid::new_v4(), &reply("x"), false)
+                    .await
+                    .unwrap(),
                 Err(NotAnswered::NoSuchAsk)
             );
             assert!(s.line_open_asks(None).await.unwrap().is_empty());
