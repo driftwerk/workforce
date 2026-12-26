@@ -315,6 +315,8 @@ fn child(state: ChannelState, pause: Option<PauseWhy>) -> Conversation {
             done_at: None,
             archived_at: None,
             watch: false,
+            helper: false,
+            starts: 0,
         }),
     }
 }
