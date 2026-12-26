@@ -4,6 +4,7 @@
 
 use uuid::Uuid;
 use workforce_agent::runner::CURRENT_SESSION_ID;
+use workforce_agent::tools::approval::SelfServe;
 use workforce_common::session::{MessageRole, SessionMessage};
 use workforce_desk::crew::NeedsAct;
 use workforce_desk::open_item::{approval_key, NewItem, OpenKind};
@@ -17,11 +18,12 @@ use super::plans::person_says;
 use super::*;
 use crate::approvals::resume::APPROVAL_DIRECTIVE;
 use crate::boss::closing::BossTurn;
+use crate::boss::inbox::given_as;
 use crate::boss::store::{NewNotice, NoticeKind};
 use crate::desk_crew::deliver::{sent_on_mark, theirs_mark, Phoned};
-use crate::desk_crew::phone_said::Said;
+use crate::desk_crew::phone_said::{Said, Wording};
 use crate::desk_crew::phone_words::{phone_asked, picked_up};
-use crate::hub_core::live_turns::{Applied, LiveTurns};
+use crate::hub_core::live_turns::{Applied, Control, LiveTurns};
 use crate::slack_manager::RESUME_PROMPT;
 
 /// A phone of a person who holds `crew`'s hub, and that person.
@@ -517,7 +519,10 @@ async fn a_phones_message_is_known_by_its_id_to_each_agent_alone() {
                 person.clone(),
                 phone,
                 id,
-                "How is it going?".into(),
+                Wording {
+                    text: "How is it going?".into(),
+                    ..Default::default()
+                },
             );
             let mut at = said.unwrap();
             let settled = at.wait_for(|at| *at != Said::Waiting);
@@ -654,8 +659,21 @@ async fn a_limited_phones_newer_words_wait_for_their_own_turn() {
             .phone_change(&person, phone, None, Some(true))
             .await
             .unwrap();
+        let live = LiveTurns::new("desk");
+        let opening = given_as("t:1");
+        let begun = live.begin_on("s1", SelfServe::Unanswerable, None, Some(&opening), None);
+        let (running, _inbox) = begun.await.unwrap();
+        let turn = BossTurn::new("t:1".into(), &[]);
+        turn.live(chrono::Utc::now(), running.heard_log());
+        let _running = b.crew.running_turn(b.conversation, &turn);
         assert_eq!(newer().await, Some(1));
         assert!(b.notices().await.is_empty());
+        let stop = Control::CancelMessage {
+            id: opening,
+            known: Vec::new(),
+        };
+        assert_eq!(live.apply("s1", stop).await, Applied::Newer);
+        assert!(!running.is_cancelled(), "they are in the turn by now");
     })
     .await;
 }
@@ -801,7 +819,11 @@ async fn a_phones_turn_knows_its_phone_and_its_message() {
             taken: Arc::clone(&taken),
         }));
         for (id, text) in [("m1", "WHERE-PHONE?"), ("m2", "AGAIN-PHONE?")] {
-            let turn = crew.run_dm_turn_as(&scout, PERSON, text, id.into());
+            let said = Wording {
+                text: text.into(),
+                ..Default::default()
+            };
+            let turn = crew.run_dm_turn_as(&scout, PERSON, id.into(), &said, Vec::new());
             speaking(Some(phone), turn).await.unwrap();
         }
 
@@ -817,6 +839,44 @@ async fn a_phones_turn_knows_its_phone_and_its_message() {
             .map(|m| m.content.as_str())
             .collect();
         assert_eq!(said, ["WHERE-PHONE?", "AGAIN-PHONE?"]);
+    })
+    .await;
+}
+
+/// What a boss tells its person in their DM is kept as the answer to the
+/// message from their phone it was given.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_boss_tells_its_person_is_kept_as_the_answer_to_their_phones_message() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Boss::stopped(dir.path(), pool, store, &conversing("act", "")).await;
+        let (_, phone) = phone_of(&b.crew, &b.d, false).await;
+        let id = Uuid::new_v4();
+        let phones = b.d.store();
+        phones.phone_message_said(phone, "desk", id).await.unwrap();
+        let mark = theirs_mark(Some(phone), &id.to_string());
+        let said = NewNotice {
+            kind: NoticeKind::Person,
+            ..notice(b.conversation, &format!("dm:{mark}"))
+        };
+        let seq = b.store.record(&said).await.unwrap().unwrap();
+        let c = b.store.conversation(b.conversation).await.unwrap().unwrap();
+        let turn = c.latest_turn();
+        b.store.give(c.id, &[seq], &turn).await.unwrap();
+        for text in ["Looking.", "It is out."] {
+            let tell = b.call("crew.tell_person", json!({ "text": text })).await;
+            tell.unwrap();
+        }
+        let dm = b.overseer.sessions.find(DESK_CHANNEL, PERSON).unwrap();
+        let dm = b.overseer.sessions.get(&dm.unwrap().id).unwrap().unwrap();
+        let told = dm.messages.iter().filter(|m| {
+            let mark = m.desk.as_ref();
+            mark.is_some_and(|d| d.told)
+        });
+        let told: Vec<String> = told.map(|m| m.id.clone()).collect();
+        assert_eq!(told.len(), 2);
+        let read = phones.phone_messages(phone, "desk", &[]).await.unwrap();
+        assert_eq!(read[0].replies, told);
     })
     .await;
 }

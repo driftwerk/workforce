@@ -57,7 +57,7 @@ async fn agent_calling(
 }
 
 /// [`agent_calling`], with `configure` applied to its config last.
-async fn agent_configured(
+pub(crate) async fn agent_configured(
     dir: &Path,
     id: &str,
     reply: &str,
@@ -2328,7 +2328,7 @@ async fn relayed_frame(
         if frame.session_id != sid {
             continue;
         }
-        if frame.msg_type == super::deliver::USER_MESSAGE {
+        if frame.msg_type == crate::broadcast::USER_MESSAGE {
             return (frame, before);
         }
         before.push(frame.msg_type);

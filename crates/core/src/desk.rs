@@ -527,6 +527,14 @@ impl DeskTurn {
         };
         Some(Self {
             place,
+            ..Self::in_dm()
+        })
+    }
+
+    /// The person's, in the DM.
+    pub fn in_dm() -> Self {
+        Self {
+            place: DeskPlace::Dm { thread: None },
             speaker: DeskSpeaker::Person,
             hop: 0,
             context: Vec::new(),
@@ -536,7 +544,7 @@ impl DeskTurn {
             members: Vec::new(),
             edit: None,
             starts_thread: false,
-        })
+        }
     }
 
     /// What the message this turn carries is in its conversation: its room
@@ -1378,6 +1386,9 @@ pub struct TurnSnapshot {
     pub since: chrono::DateTime<chrono::Utc>,
     pub status: TurnPhase,
     pub text: String,
+    /// The ids of the messages that joined the turn since it began.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub joined: Vec<String>,
     /// What the turn has done and is doing, for its card.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progress: Option<TurnProgress>,

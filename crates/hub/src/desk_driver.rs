@@ -1451,6 +1451,7 @@ pub async fn mount(
     let app = app.merge(desk_api(phones.desk_routes(Arc::clone(&admins)).merge(
         crate::desk_phones::pairing::router(Arc::clone(&phones), configured.clone(), admins),
     )));
+    crate::desk_phones::files::start(phones.desk.clone(), cancel_phones.clone());
     crate::desk_phones::link::start(phones, configured, cancel_phones);
     // On a machine, Desk's native side reaching it by any route is seen,
     // so a Desk that never asks for its sessions' issue calls is known to

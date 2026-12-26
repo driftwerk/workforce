@@ -7,31 +7,47 @@
 //! still reaches the agent is looked at again as each turn is about to begin.
 //!
 //! What waits is kept in this process alone: its sender is told it isn't
-//! kept yet, and sends it again until it is.
+//! kept yet, and sends it again until it is. Where each stands, and what its
+//! turn came to, is kept for every copy of the hub
+//! ([`workforce_desk::phone_message_store`]).
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 
 use eyre::Result;
 use tokio::sync::{watch, Mutex};
 use uuid::Uuid;
 use workforce_common::channels::DESK_CHANNEL;
-use workforce_common::session::SessionStore;
-use workforce_desk::phone::{self, speaking};
+use workforce_common::session::{MessageRole, Session, SessionMessage, SessionStore};
+use workforce_core::desk::DeliveryKind;
+use workforce_desk::phone::{self, speaker, speaking};
+use workforce_desk::phone_message_store::{Begun, MessageState, Named};
+use workforce_desk::store::DeskStore;
+use workforce_nats::chat::TurnControl;
 
-use super::deliver::{theirs_mark, told_when_asked};
+use super::deliver::{dm_turn_on, sent_from, theirs_mark, told_when_asked};
 use super::CrewHub;
+use crate::boss::store::{BossStore, Conversation};
+use crate::boss::work::asks::messages_of;
+use crate::desk_phones::files::{Carried, Handed};
 use crate::desk_phones::reach::{Reach, Unreached};
+use crate::gateway::steer;
 use crate::hub_core::live_turns::TurnBusy;
-use crate::live_turns::Unfreed;
+use crate::live_turns::{Ending, LiveTurn, PickedUp, Unfreed};
 use crate::serve::{chat_turn, AgentService};
+use crate::session_turn_claim;
 use crate::shutdown::Settling;
+use crate::turn_loop::carry_on::continues;
 
 /// The most messages one DM has waiting.
 const WAITING_MAX: usize = 20;
 /// How many sessions before a DM's own a message sent again is looked for
 /// in: it was sent moments ago, or while the phone was offline.
 const EARLIER_SESSIONS: usize = 5;
+/// How often a message on its way to its turn is said to be.
+const STANDS: Duration = Duration::from_secs(20);
 
 /// Where a message from a phone is.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,7 +59,30 @@ pub(crate) enum Said {
     Refused(Unreached),
     /// It couldn't be said.
     Lost,
+    /// The person took it back before it had its turn.
+    TakenBack,
 }
+
+/// What a message from a phone says.
+#[derive(Debug, Default)]
+pub(crate) struct Wording {
+    pub text: String,
+    pub files: Carried,
+    /// Said aloud, its answer to be heard.
+    pub spoken: bool,
+}
+
+/// What a turn fails to begin with on a message its person took back.
+#[derive(Debug)]
+struct TakenBack;
+
+impl std::fmt::Display for TakenBack {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the person took the message back")
+    }
+}
+
+impl std::error::Error for TakenBack {}
 
 /// The messages phones sent each DM (an agent's, with its person) that
 /// aren't answered yet.
@@ -109,6 +148,195 @@ fn dm_holds(service: &AgentService, owner: &str, mark: &str) -> Result<bool> {
     holds(sessions, &dm.id, mark)
 }
 
+/// Keeps that the attempt `giving` didn't give the agent of `service` the
+/// files of the phone's message kept under `mark`, when the DM of `owner`
+/// doesn't hold it.
+pub(crate) async fn ungiven(
+    store: &DeskStore,
+    service: &AgentService,
+    owner: &str,
+    mark: &str,
+    giving: Uuid,
+) {
+    let agent = service.agent_id.as_str();
+    let ungiven = async {
+        match sent_from(mark) {
+            Some((phone, _)) if !dm_holds(service, owner, mark)? => {
+                store.phone_files_ungiven(agent, phone, giving).await
+            }
+            _ => Ok(()),
+        }
+    };
+    noted(agent, ungiven).await;
+}
+
+/// What answers the message kept under `mark` in the DM of `owner` with the
+/// agent of `service`: none when the DM doesn't hold it, and no row when
+/// nothing does. What comes after words the person said elsewhere may answer
+/// those, and isn't taken for this one's.
+pub(crate) fn answer_kept(
+    service: &AgentService,
+    owner: &str,
+    mark: &str,
+) -> Result<Option<Option<String>>> {
+    if !dm_holds(service, owner, mark)? {
+        return Ok(None);
+    }
+    let dm = service.sessions.find(DESK_CHANNEL, owner)?;
+    let phone_of = |mark: &str| sent_from(mark).map(|(phone, _)| phone);
+    let elsewhere = |m: &&SessionMessage| {
+        let theirs = m.role == MessageRole::User && !continues(&m.content);
+        theirs && m.external_id.as_deref().and_then(phone_of) != phone_of(mark)
+    };
+    let after = dm.iter().flat_map(|dm| {
+        let said = |m: &SessionMessage| m.external_id.as_deref() == Some(mark);
+        let since = dm.messages.iter().skip_while(move |m| !said(m));
+        since.take_while(|m| !elsewhere(m))
+    });
+    let answers = |m: &SessionMessage| {
+        let beside = |kind| kind != DeliveryKind::Resumed;
+        let aside = m
+            .desk
+            .as_ref()
+            .is_some_and(|d| d.delivery.is_some_and(beside));
+        m.role == MessageRole::Assistant && !aside && !m.content.trim().is_empty()
+    };
+    Ok(Some(
+        after.into_iter().find(|m| answers(m)).map(|m| m.id.clone()),
+    ))
+}
+
+/// The messages from a phone, and that phone, that the turn of `session`
+/// begun on its message `id` answered, when it began on one's: those the
+/// person said since are in the turn that goes on with it.
+pub(crate) fn picked_up(session: &Session, id: &str) -> Option<(Uuid, PickedUp)> {
+    let theirs = |m: &&SessionMessage| m.role == MessageRole::User && !continues(&m.content);
+    let began = session.messages.iter().position(|m| m.id == id)?;
+    let began = session.messages[..=began]
+        .iter()
+        .rposition(|m| theirs(&m))?;
+    let mut marks = session.messages[began..]
+        .iter()
+        .filter(theirs)
+        .map(|m| m.external_id.clone());
+    let opening = marks.next().flatten()?;
+    let (phone, id) = sent_from(&opening)?;
+    let picked_up = PickedUp {
+        desk: dm_turn_on(id),
+        opening,
+        joined: marks.collect(),
+    };
+    Some((phone, picked_up))
+}
+
+impl PickedUp {
+    /// What each message is kept under, oldest first.
+    pub(crate) fn marks(&self) -> impl Iterator<Item = Option<&str>> {
+        let joined = self.joined.iter().map(Option::as_deref);
+        std::iter::once(Some(self.opening.as_str())).chain(joined)
+    }
+
+    /// Those that came from phones.
+    pub(crate) fn named(&self) -> Vec<Named> {
+        self.marks().flatten().filter_map(sent_from).collect()
+    }
+}
+
+/// Has the turn going on with `theirs` begin on them: whether it may, which
+/// it may not once the person stopped the one it began on.
+pub(crate) async fn goes_on(service: &AgentService, theirs: &PickedUp) -> bool {
+    let Some((crew, _)) = super::for_agent(service) else {
+        return true;
+    };
+    let (store, agent) = (crew.desk.store(), service.agent_id.as_str());
+    let mut may = true;
+    let begin = async {
+        for (n, of) in theirs.named().into_iter().enumerate() {
+            let begun = store.phone_message_begins(agent, of).await?;
+            may &= n > 0 || begun != Begun::Stopped;
+        }
+        eyre::Ok(())
+    };
+    noted(agent, begin).await;
+    may
+}
+
+/// Keeps that the turn going on with `theirs` never ran, for `why`, or as
+/// the person `stopped` it: they wait for it still while another holds the
+/// session.
+pub(crate) async fn never_ran(
+    service: &AgentService,
+    theirs: &PickedUp,
+    stopped: bool,
+    why: &eyre::Report,
+) {
+    let held = !stopped && session_turn_claim::held(why);
+    let Some((crew, _)) = super::for_agent(service).filter(|_| !held) else {
+        return;
+    };
+    let (store, agent) = (crew.desk.store(), service.agent_id.as_str());
+    let state = match stopped {
+        true => MessageState::Stopped,
+        false => MessageState::Failed,
+    };
+    let of = theirs.named();
+    noted(agent, store.phone_messages_ended(agent, &of, state, None)).await;
+}
+
+/// Keeps what `turn`, ended as `ending` says, came to for the messages from
+/// phones it was asked with: before its end is told. One it never read waits
+/// again, and one the hub cut short as it stops is left as it is, for the
+/// hub that goes on with it.
+pub(crate) async fn turn_over(service: &AgentService, turn: &LiveTurn, ending: &Ending) {
+    let Some((stamp, joined)) = turn.asked_as() else {
+        return;
+    };
+    let asked = speaker().zip(stamp.turn_ref.and_then(|id| id.parse().ok()));
+    let log = turn.heard_log();
+    let read = |mark: &String| match ending {
+        Ending::Finished(Ok(result)) => {
+            let mut taken = result.injected_user_messages.iter();
+            log.begun_with(mark) || taken.any(|m| m.external_id.as_ref() == Some(mark))
+        }
+        _ => true,
+    };
+    let (read, unread): (Vec<String>, Vec<String>) = joined.into_iter().partition(read);
+    let of = |marks: Vec<String>| marks.into_iter().filter_map(|mark| sent_from(&mark));
+    let had: Vec<Named> = asked.into_iter().chain(of(read)).collect();
+    let unread: Vec<Named> = of(unread).collect();
+    if had.is_empty() && unread.is_empty() {
+        return;
+    }
+    let (state, reply) = match ending {
+        Ending::Finished(Ok(result)) if result.response.trim().is_empty() => {
+            (MessageState::Unanswered, None)
+        }
+        Ending::Finished(Ok(_)) => (MessageState::Answered, Some(stamp.reply_id.as_str())),
+        Ending::Stopped if crate::shutdown::in_progress() => return,
+        Ending::Stopped => (MessageState::Stopped, None),
+        Ending::Finished(Err(_)) | Ending::Failed(_) => (MessageState::Failed, None),
+    };
+    let Some((crew, _)) = super::for_agent(service) else {
+        return;
+    };
+    let (store, agent) = (crew.desk.store(), service.agent_id.as_str());
+    let kept = async {
+        store
+            .phone_messages_ended(agent, &had, state, reply)
+            .await?;
+        store.phone_messages_unread(agent, &unread).await
+    };
+    noted(agent, kept).await;
+}
+
+/// Waits for `kept`, which keeps where a phone's messages to `agent` stand:
+/// what couldn't be is found out later from the conversation.
+async fn noted(agent: &str, kept: impl Future<Output = Result<()>>) {
+    if let Err(e) = kept.await {
+        tracing::warn!(%agent, error = %format!("{e:#}"), "where a phone's message to an agent stands wasn't kept");
+    }
+}
+
 /// A message from a phone on its way to an agent.
 struct Message<'a> {
     service: &'a Arc<AgentService>,
@@ -116,12 +344,88 @@ struct Message<'a> {
     phone: Uuid,
     id: &'a str,
     mark: &'a str,
-    text: &'a str,
+    said: &'a Wording,
+    kept: Kept<'a>,
 }
 
 impl Message<'_> {
     fn held(&self) -> Result<bool> {
         dm_holds(self.service, self.owner, self.mark)
+    }
+
+    /// Its files, which its agent has from now on.
+    async fn handed_over(&self, store: &DeskStore) -> Result<Handed> {
+        let agent = self.service.agent_id.as_str();
+        let sessions = &self.service.sessions;
+        let dm = sessions.get_or_create(DESK_CHANNEL, self.owner, agent)?;
+        let files = &self.said.files;
+        files
+            .handed_over(store, self.service, &dm, self.kept.of)
+            .await
+    }
+}
+
+/// A message on its way, as every copy of the hub knows it.
+#[derive(Clone, Copy)]
+struct Kept<'a> {
+    store: &'a DeskStore,
+    agent: &'a str,
+    of: Named,
+}
+
+impl<'a> Kept<'a> {
+    /// Its turn begins: an error, [`TakenBack`], once the person did.
+    async fn begins(self) -> Result<Begins<'a>> {
+        match self.store.phone_message_begins(self.agent, self.of).await? {
+            Begun::Stopped => Err(TakenBack.into()),
+            begun => Ok(Begins(self, begun)),
+        }
+    }
+
+    async fn held(self) {
+        noted(
+            self.agent,
+            self.store.phone_message_kept(self.agent, self.of),
+        )
+        .await;
+    }
+
+    async fn failed(self) {
+        noted(
+            self.agent,
+            self.store.phone_message_failed(self.agent, self.of),
+        )
+        .await;
+    }
+
+    /// `answered`, saying throughout that the message is on its way.
+    async fn while_answered<T>(self, answered: impl Future<Output = T>) -> T {
+        let stands = async {
+            loop {
+                tokio::time::sleep(STANDS).await;
+                let stands = self.store.phone_message_stands(self.agent, self.of);
+                noted(self.agent, stands).await;
+            }
+        };
+        tokio::select! {
+            answered = answered => answered,
+            never = stands => never,
+        }
+    }
+}
+
+/// A message whose turn was to begin, and whether it had already: on
+/// another copy of the hub, it is that copy's to say that it didn't.
+#[derive(Clone, Copy)]
+struct Begins<'a>(Kept<'a>, Begun);
+
+impl Begins<'_> {
+    /// The turn it was to have didn't take it.
+    async fn waits(self) {
+        let Self(Kept { store, agent, of }, Begun::Now(begun)) = self else {
+            return;
+        };
+        noted(agent, store.phone_message_waits(agent, of, begun)).await;
     }
 }
 
@@ -150,8 +454,8 @@ impl CrewHub {
         Ok(held.then(|| watch::channel(Said::Kept).1))
     }
 
-    /// Has the agent of `service` answer `text`, which `owner` sent it from
-    /// `phone` as message `id`: where it is, as that changes. One already on
+    /// Has the agent of `service` answer what `owner` `said` to it from
+    /// `phone` as message `id`: where that is, as it changes. One already on
     /// its way is that one. None when too many wait on its DM.
     pub(crate) fn phone_said(
         &self,
@@ -159,9 +463,9 @@ impl CrewHub {
         owner: String,
         phone: Uuid,
         id: Uuid,
-        text: String,
+        said: Wording,
     ) -> Option<watch::Receiver<Said>> {
-        let id = id.to_string();
+        let (named, id) = (id, id.to_string());
         let mark = theirs_mark(Some(phone), &id);
         let dm = (service.agent_id.as_str().to_string(), owner.clone());
         let (at, seen) = watch::channel(Said::Waiting);
@@ -186,17 +490,29 @@ impl CrewHub {
         let settling = Settling::begin();
         tokio::spawn(speaking(Some(phone), async move {
             let _held = (settling, place);
+            let kept = Kept {
+                store: crew.desk.store(),
+                agent: service.agent_id.as_str(),
+                of: (phone, named),
+            };
             let message = Message {
                 service: &service,
                 owner: &owner,
                 phone,
                 id: &id,
                 mark: &mark,
-                text: &text,
+                said: &said,
+                kept,
             };
-            let unsaid = match crew.phone_answered(&message, &turn, &at).await {
+            let answered = crew.phone_answered(&message, &turn, &at);
+            let unsaid = match kept.while_answered(answered).await {
                 Ok(()) => Said::Lost,
+                Err(e) if e.is::<TakenBack>() => Said::TakenBack,
                 Err(e) => {
+                    let stopping = crew.state.drain_token.is_cancelled();
+                    if !stopping {
+                        kept.failed().await;
+                    }
                     tracing::warn!(agent_id = %service.agent_id, error = %format!("{e:#}"), "a phone's message to an agent wasn't answered");
                     let unreached = e.downcast_ref::<Unreached>();
                     unreached.cloned().map_or(Said::Lost, Said::Refused)
@@ -223,8 +539,12 @@ impl CrewHub {
         turn: &Mutex<()>,
         at: &watch::Sender<Said>,
     ) -> Result<()> {
-        if message.held()? {
+        let kept = || async {
+            message.kept.held().await;
             at.send_replace(Said::Kept);
+        };
+        if message.held()? {
+            kept().await;
             return Ok(());
         }
         let mut taken = self.phone_steers(message).await?;
@@ -240,7 +560,7 @@ impl CrewHub {
                     return Err(TurnBusy.into());
                 }
                 if message.held()? {
-                    at.send_replace(Said::Kept);
+                    kept().await;
                     return Ok(());
                 }
                 if self.phone_steers(message).await? {
@@ -249,32 +569,49 @@ impl CrewHub {
                 // A turn on another copy may have taken it in, saved it and
                 // ended since.
                 if message.held()? {
-                    at.send_replace(Said::Kept);
+                    kept().await;
                     return Ok(());
                 }
+                let begins = message.kept.begins().await?;
+                let store = self.desk.store();
+                let Handed { files, by } = message.handed_over(store).await?;
                 let (asked, heard) = tokio::sync::oneshot::channel();
                 let turn = told_when_asked(
                     asked,
                     chat_turn(self.run_dm_turn_as(
                         message.service,
                         message.owner,
-                        message.text,
                         message.id.to_string(),
+                        message.said,
+                        files,
                     )),
                 );
                 let told = async {
-                    if heard.await.is_ok() {
+                    let has = heard.await.is_ok();
+                    if has {
+                        self.has_its_turn(message, begins, true).await;
                         at.send_replace(Said::Kept);
                     }
+                    has
                 };
-                tokio::join!(turn, told).0.map(drop)
+                let (answered, has) = tokio::join!(turn, told);
+                let answered = answered.map(drop);
+                if !has && !message.said.files.is_empty() {
+                    let (service, owner) = (message.service, message.owner);
+                    ungiven(store, service, owner, message.mark, by).await;
+                }
+                if answered.as_ref().is_err_and(session_turn_claim::held) {
+                    begins.waits().await;
+                }
+                answered
             }
         })
         .await
     }
 
     /// Offers `message` to the turn running in its DM, when its phone may
-    /// run things: whether that turn has it. An error, [`Unreached`], when
+    /// run things and it carries no files, which no running turn takes in:
+    /// whether that turn has it. An error, [`Unreached`], when
     /// the agent doesn't take the phone's messages now.
     async fn phone_steers(&self, message: &Message<'_>) -> Result<bool> {
         let holds = crate::desk_phones::holds(&self.state);
@@ -282,16 +619,78 @@ impl CrewHub {
             .await
             .map_err(Unreached::Refused)?;
         Reach::new(&self.state, self, &allowed).talks_with(message.service.agent_id.as_str())?;
-        Ok(allowed.may_run
-            && self
-                .offered(message.service, message.owner, message.mark, message.text)
-                .await)
+        if !allowed.may_run || !message.said.files.is_empty() {
+            return Ok(false);
+        }
+        let begins = message.kept.begins().await?;
+        let taken = self
+            .offered(
+                message.service,
+                message.owner,
+                message.mark,
+                &message.said.text,
+            )
+            .await;
+        match taken {
+            true => {
+                self.has_its_turn(message, begins, false).await;
+                self.shown_anew(message.service, message.owner).await;
+            }
+            false => begins.waits().await,
+        }
+        Ok(taken)
+    }
+
+    /// Keeps that the turn that `begins` has `message`, which the DM `holds`
+    /// or not yet, though another copy of the hub whose turn didn't take it
+    /// has it wait again: that turn is cut when the person took it back
+    /// meanwhile.
+    async fn has_its_turn(&self, message: &Message<'_>, begins: Begins<'_>, holds: bool) {
+        let Begins(Kept { store, agent, of }, begun) = begins;
+        let has = async {
+            let stands = store.phone_message_has_turn(agent, of, begun.known_by(), holds);
+            if stands.await? != Some(MessageState::Stopped) {
+                return Ok(());
+            }
+            let service = message.service;
+            if let Some(dm) = service.sessions.find(DESK_CHANNEL, message.owner)? {
+                let stop = TurnControl::CancelMessage {
+                    id: message.mark.to_string(),
+                    known: Vec::new(),
+                };
+                steer(service.nats().as_ref(), service, &dm.id, stop).await;
+            }
+            eyre::Ok(())
+        };
+        noted(agent, has).await;
+    }
+
+    /// Keeps that `row`, which the boss of `c` told the person in their DM,
+    /// answers the messages from phones its turn is on.
+    pub(super) async fn phone_replied(&self, store: &dyn BossStore, c: &Conversation, row: &str) {
+        let agent = c.key.agent.as_str();
+        let kept = async {
+            let marks = messages_of(store, c.id, &c.latest_turn()).await?;
+            let of: Vec<Named> = marks.iter().filter_map(|mark| sent_from(mark)).collect();
+            let phones = self.desk.store();
+            phones.phone_messages_replied(agent, &of, row).await
+        };
+        noted(agent, kept).await;
+    }
+
+    /// Has the turn running in `owner`'s DM with the agent of `service` say
+    /// again how it stands, with the messages that joined it.
+    async fn shown_anew(&self, service: &AgentService, owner: &str) {
+        if let Ok(Some(dm)) = service.sessions.find(DESK_CHANNEL, owner) {
+            let nats = service.nats();
+            steer(nats.as_ref(), service, &dm.id, TurnControl::Snapshot).await;
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use workforce_common::session::{JsonlSessionStore, SessionMessage};
+    use workforce_common::session::JsonlSessionStore;
 
     use super::*;
 

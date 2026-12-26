@@ -12,19 +12,14 @@ use futures::StreamExt;
 use tracing::{info, warn};
 use workforce_agent::runner::ProgressEvent;
 use workforce_agent::tools::approval::SelfServe;
+use workforce_common::channels::desk::TurnSnapshot;
+use workforce_common::stream_settled::{More, Settled};
 use workforce_core::types::AgentId;
 use workforce_nats::chat::{ChatProgress, NatsChatRequest};
 use workforce_nats::envelope::Envelope;
 
 use crate::agent_registry::AgentRegistry;
 use crate::live_turns::LiveTurn;
-
-/// Maximum number of bytes carried forward from one stream delta into the
-/// next so the credential scanner can detect tokens whose representation
-/// straddles a chunk boundary. Sized to comfortably exceed the longest
-/// non-PEM secret pattern (Slack/GitHub/Anthropic/etc. token bodies are
-/// 40-60 chars; 80 leaves headroom).
-const STREAM_DELTA_OVERLAP_BYTES: usize = 80;
 
 /// Sanitize agent-controlled UI text for outbound display:
 ///   1. render any `[[secret:…]]` markers as their `preview` form so
@@ -35,7 +30,7 @@ const STREAM_DELTA_OVERLAP_BYTES: usize = 80;
 ///      tokenization), each replaced whole by `[REDACTED <LABEL>]`.
 ///
 /// Used for `ToolStart` detail strings and complete (non-streamed)
-/// `Response` messages where there is no carry-over context.
+/// messages; what streams is told by [`Published`].
 fn scrub_text(text: &str) -> String {
     let rendered = workforce_common::secret_marker::render_markers_as_preview(text);
     if workforce_common::security_scanner::contains_credentials(&rendered) {
@@ -44,50 +39,6 @@ fn scrub_text(text: &str) -> String {
     } else {
         rendered
     }
-}
-
-/// Redact credentials in a streamed response delta, carrying the tail of
-/// the previous delta forward so credentials split across chunk boundaries
-/// are still caught. The mutable `delta_tail` is updated in place to hold
-/// the last [`STREAM_DELTA_OVERLAP_BYTES`] characters of the *original*
-/// delta — using the original (not the redacted) text keeps the boundary
-/// stable for the next iteration.
-///
-/// Known limitation: when a credential is split across two deltas, the
-/// prefix in the first delta has already been published unredacted by the
-/// time we see the second delta. The overlap buffer only catches
-/// credentials whose prefix on its own does not match the regex (e.g. the
-/// `xoxb-` pattern requires 20+ chars after the dash, so a stray `xoxb-`
-/// in chunk N is harmless until chunk N+1 supplies the body).
-fn redact_stream_delta(delta_tail: &mut String, text: &str) -> String {
-    // Render markers first so a leaked `[[secret:…]]` chunk surfaces
-    // as the partial preview. Marker grammar uses `[[`/`]]` delimiters
-    // that no credential pattern matches, so order is independent for
-    // correctness — markers first keeps the tail buffer compact.
-    let scan_window = format!("{delta_tail}{text}");
-    let scan_window = workforce_common::secret_marker::render_markers_as_preview(&scan_window);
-    let rendered_text = workforce_common::secret_marker::render_markers_as_preview(text);
-    let safe_text = if workforce_common::security_scanner::contains_credentials(&scan_window) {
-        tracing::warn!(target: "sentinel", "Credential detected in stream delta — redacting");
-        let redacted = workforce_common::security_scanner::redact_credentials(&scan_window);
-        let rendered_tail = workforce_common::secret_marker::render_markers_as_preview(delta_tail);
-        redacted
-            .strip_prefix(rendered_tail.as_str())
-            .map(str::to_string)
-            .unwrap_or(redacted)
-    } else {
-        rendered_text
-    };
-
-    // Carry the tail of the *original* delta forward; clamp to a char
-    // boundary so we never slice through a UTF-8 sequence.
-    let mut tail_start = text.len().saturating_sub(STREAM_DELTA_OVERLAP_BYTES);
-    while tail_start > 0 && !text.is_char_boundary(tail_start) {
-        tail_start -= 1;
-    }
-    *delta_tail = text[tail_start..].to_string();
-
-    safe_text
 }
 
 /// Spawn one NATS chat worker per registered agent.
@@ -284,7 +235,7 @@ async fn run_chat_turn(
             return (requested, vec![failed], Some(live));
         }
     };
-    let (nats, subject) = (nats.clone(), progress_subject.to_string());
+    let (nats, subjects) = (nats.clone(), vec![progress_subject.to_string()]);
     let desk = request.desk.is_some();
     let quick = request.desk.as_ref().map(|desk| {
         crate::quick_reply::QuickTo::at(Arc::clone(service), &request.user, desk.target.clone())
@@ -293,7 +244,7 @@ async fn run_chat_turn(
         &mut live,
         service,
         progress,
-        move |rx| forward_progress(rx, nats, subject, desk),
+        move |rx| forward_progress(rx, nats, subjects, desk),
         quick,
     )
     .await;
@@ -306,25 +257,146 @@ async fn run_chat_turn(
 pub(crate) async fn forward_progress(
     mut progress_rx: tokio::sync::mpsc::Receiver<ProgressEvent>,
     nats: async_nats::Client,
-    subject: String,
+    subjects: Vec<String>,
     desk: bool,
 ) {
-    let mut delivery = AnswerDelivery::default();
-    let mut delta_tail = String::new();
+    let mut published = Published::for_desk(desk);
     while let Some(event) = progress_rx.recv().await {
-        delivery.note(&event);
-        if let Some(progress) = chat_progress(event, &delivery, &mut delta_tail, desk) {
-            publish_progress(&nats, &subject, progress).await;
+        for progress in published.of(event) {
+            for subject in &subjects {
+                publish_progress(&nats, subject, progress.clone()).await;
+            }
         }
     }
 }
 
-fn chat_progress(
-    event: ProgressEvent,
-    delivery: &AnswerDelivery,
-    delta_tail: &mut String,
+/// A turn's progress as it is published: what it writes told word by word,
+/// each once nothing that follows can make it part of a secret.
+pub(crate) struct Published {
     desk: bool,
-) -> Option<ChatProgress> {
+    delivery: AnswerDelivery,
+    text: Settled,
+    /// The text as it is said aloud, from where that first differs.
+    spoken: Option<Settled>,
+    /// How what comes next is said aloud.
+    speech: Option<String>,
+}
+
+impl Published {
+    pub(crate) fn for_desk(desk: bool) -> Self {
+        Self {
+            desk,
+            delivery: AnswerDelivery::default(),
+            text: Settled::new(crate::desk_surface::shown),
+            spoken: None,
+            speech: None,
+        }
+    }
+
+    /// What `event` has published, in order.
+    pub(crate) fn of(&mut self, event: ProgressEvent) -> Vec<ChatProgress> {
+        self.delivery.note(&event);
+        match event {
+            ProgressEvent::StreamDelta { text } => self.goes_on(&text),
+            // How the text or message that comes next is said.
+            ProgressEvent::Speech { text } => {
+                self.speech = Some(text);
+                Vec::new()
+            }
+            ProgressEvent::StreamStart => self.ends_with(Some(ChatProgress::StreamStart)),
+            ProgressEvent::StreamEnd => self.ends_with(Some(ChatProgress::StreamEnd)),
+            // This stream is not reconciled against a final answer, so all a
+            // settled answer has is what waited of it.
+            ProgressEvent::AnswerSettled => self.ends_with(None),
+            ProgressEvent::StreamDiscard { reason } if reason.retracts() => {
+                self.begins_anew();
+                vec![ChatProgress::StreamDiscard { reason }]
+            }
+            ProgressEvent::Response { text } if self.delivery.delivers_response() => {
+                let message = self.message(&text, false);
+                let mut rest = self.ends_with(None);
+                rest.extend(message);
+                rest
+            }
+            // Periodic progress check-in: a durable message, which may come
+            // while the answer is being written.
+            ProgressEvent::CheckIn { note } => self.message(&note, true),
+            ProgressEvent::Snapshot(snapshot) if self.desk => {
+                vec![ChatProgress::Snapshot(TurnSnapshot {
+                    text: self.told_of(&snapshot.text),
+                    ..snapshot
+                })]
+            }
+            event => chat_progress(event, self.desk).into_iter().collect(),
+        }
+    }
+
+    fn goes_on(&mut self, text: &str) -> Vec<ChatProgress> {
+        let speech = self.speech.take();
+        if speech.is_some() && self.spoken.is_none() {
+            self.spoken = Some(self.text.clone());
+        }
+        let said = speech.as_deref().unwrap_or(text);
+        let spoken = self.spoken.as_mut().map(|spoken| spoken.goes_on(said));
+        piece(self.text.goes_on(text), spoken)
+    }
+
+    /// What waited, now what was being written ends, then `last`.
+    fn ends_with(&mut self, last: Option<ChatProgress>) -> Vec<ChatProgress> {
+        let spoken = self.spoken.as_mut().map(Settled::ends);
+        let mut rest = piece(self.text.ends(), spoken);
+        self.begins_anew();
+        rest.extend(last);
+        rest
+    }
+
+    fn begins_anew(&mut self) {
+        *self = Self {
+            delivery: std::mem::take(&mut self.delivery),
+            ..Self::for_desk(self.desk)
+        };
+    }
+
+    /// A whole message, said aloud as the speech before it says.
+    fn message(&mut self, text: &str, check_in: bool) -> Vec<ChatProgress> {
+        let speech = self.speech.take().map(|speech| ChatProgress::Speech {
+            text: scrub_text(&speech),
+        });
+        let message = ChatProgress::Message {
+            text: scrub_text(text),
+            check_in,
+        };
+        speech.into_iter().chain([message]).collect()
+    }
+
+    /// `text`, what the turn has written so far, less what still waits.
+    fn told_of(&self, text: &str) -> String {
+        match text.strip_suffix(self.text.waiting()) {
+            Some(told) => crate::desk_surface::shown(told),
+            None => Settled::so_far(crate::desk_surface::shown, text).1,
+        }
+    }
+}
+
+/// One more piece of what is written, and how it is said where it differs.
+fn piece(text: More, spoken: Option<More>) -> Vec<ChatProgress> {
+    let text = text.into_text();
+    let spoken = spoken.map(More::into_text).filter(|said| *said != text);
+    if text.is_empty() && spoken.as_ref().is_none_or(String::is_empty) {
+        return Vec::new();
+    }
+    if text.contains("[REDACTED ") {
+        tracing::warn!(target: "sentinel", "Credential detected in a streamed answer — redacting");
+    }
+    let spoken = spoken.map(|text| ChatProgress::Speech { text });
+    spoken
+        .into_iter()
+        .chain([ChatProgress::StreamDelta { text }])
+        .collect()
+}
+
+/// What `event`, none of the turn's own text, is published as.
+fn chat_progress(event: ProgressEvent, desk: bool) -> Option<ChatProgress> {
     match event {
         ProgressEvent::ToolStart { name, detail, .. } => Some(ChatProgress::ToolStart {
             name,
@@ -342,36 +414,16 @@ fn chat_progress(
             detail: String::new(),
         }),
         ProgressEvent::LlmCall { .. } => Some(ChatProgress::Typing),
-        ProgressEvent::StreamStart => {
-            delta_tail.clear();
-            Some(ChatProgress::StreamStart)
-        }
-        ProgressEvent::StreamDelta { text } => Some(ChatProgress::StreamDelta {
-            text: redact_stream_delta(delta_tail, &text),
-        }),
-        // Spoken text is the same words as the delta it goes with, a
-        // credential split between deltas included, so the delta's own tail
-        // won't see it yet: it is scanned with what came before it.
-        ProgressEvent::Speech { text } => Some(ChatProgress::Speech {
-            text: redact_stream_delta(&mut delta_tail.clone(), &text),
-        }),
-        ProgressEvent::StreamEnd => {
-            delta_tail.clear();
-            Some(ChatProgress::StreamEnd)
-        }
-        // This stream is not reconciled against a final answer, so a settled
-        // answer has nothing to retire here.
-        ProgressEvent::AnswerSettled => None,
-        ProgressEvent::StreamDiscard { reason } => reason.retracts().then(|| {
-            delta_tail.clear();
-            ChatProgress::StreamDiscard { reason }
-        }),
-        ProgressEvent::Response { ref text } => {
-            delivery.delivers_response().then(|| ChatProgress::Message {
-                text: scrub_text(text),
-                check_in: false,
-            })
-        }
+        // The turn's own words: [`Published`] tells them, where they are told.
+        ProgressEvent::StreamStart
+        | ProgressEvent::StreamDelta { .. }
+        | ProgressEvent::Speech { .. }
+        | ProgressEvent::StreamEnd
+        | ProgressEvent::AnswerSettled
+        | ProgressEvent::StreamDiscard { .. }
+        | ProgressEvent::Response { .. }
+        | ProgressEvent::CheckIn { .. }
+        | ProgressEvent::Snapshot(_) => None,
         ProgressEvent::CompactStart => Some(ChatProgress::CompactStart),
         ProgressEvent::CompactEnd => Some(ChatProgress::CompactEnd),
         // A chat posts no previews: nothing to mark.
@@ -423,7 +475,6 @@ fn chat_progress(
         ProgressEvent::SlowModelRetry { model } => {
             desk.then_some(ChatProgress::SlowModelRetry { model })
         }
-        ProgressEvent::Snapshot(snapshot) => desk.then_some(ChatProgress::Snapshot(snapshot)),
         ProgressEvent::Progress(progress) => desk.then_some(ChatProgress::Progress(progress)),
         ProgressEvent::Session(_) | ProgressEvent::Usage { .. } | ProgressEvent::Budget { .. } => {
             None
@@ -432,11 +483,6 @@ fn chat_progress(
         ProgressEvent::SecretConsumed { .. } => None,
         ProgressEvent::ApprovalResolved { .. } => None,
         ProgressEvent::ConnectRequired { prompt } => Some(ChatProgress::ConnectPrompt { prompt }),
-        // Periodic progress check-in — surface as a durable message.
-        ProgressEvent::CheckIn { note } => Some(ChatProgress::Message {
-            text: scrub_text(&note),
-            check_in: true,
-        }),
     }
 }
 
@@ -522,118 +568,173 @@ mod redaction_tests {
         assert!(!scrubbed.contains("hsuXPRNx2gSH2zeqI9DufAHv"));
         assert_ne!(scrubbed, FULL_TOKEN);
     }
-
-    #[test]
-    fn redact_delta_passes_clean_text_unchanged() {
-        let mut tail = String::new();
-        let out = redact_stream_delta(&mut tail, PLAIN);
-        assert_eq!(out, PLAIN);
-        assert!(tail.ends_with("ts in it."));
-    }
-
-    #[test]
-    fn redact_delta_redacts_full_credential_in_one_chunk() {
-        let mut tail = String::new();
-        let chunk = format!("here is the token: {FULL_TOKEN} done.");
-        let out = redact_stream_delta(&mut tail, &chunk);
-        assert!(!out.contains("hsuXPRNx2gSH2zeqI9DufAHv"));
-        assert!(out.contains("here is the token"));
-        assert!(out.contains("done."));
-    }
-
-    #[test]
-    fn redact_delta_catches_credential_split_across_two_chunks() {
-        // Split at 10 bytes: `xoxb-20004` — only 5 chars after the dash,
-        // well below the 20-char minimum the Slack regex requires, so the
-        // first chunk on its own does NOT trigger redaction. This is the
-        // case the overlap buffer exists for: the first chunk leaks its
-        // tiny prefix (acceptable per the documented limitation), but the
-        // second chunk MUST redact the rest of the body.
-        let split_at = 10;
-        let (first, second) = FULL_TOKEN.split_at(split_at);
-        let mut tail = String::new();
-
-        let out1 = redact_stream_delta(&mut tail, first);
-        assert_eq!(out1, first, "first-chunk prefix is too short to match");
-        assert_eq!(tail, first);
-
-        let out2 = redact_stream_delta(&mut tail, second);
-        // The body of the token must not appear verbatim in the second
-        // delta — the merged window matched and was redacted.
-        assert!(!out2.contains("hsuXPRNx2gSH2zeqI9DufAHv"));
-        assert_ne!(out2, second);
-    }
-
-    #[test]
-    fn redact_delta_overlap_buffer_truncates_to_window_size() {
-        let mut tail = String::new();
-        let long = "a".repeat(STREAM_DELTA_OVERLAP_BYTES * 3);
-        let _ = redact_stream_delta(&mut tail, &long);
-        assert_eq!(tail.len(), STREAM_DELTA_OVERLAP_BYTES);
-    }
-
-    #[test]
-    fn redact_delta_overlap_buffer_handles_short_input() {
-        let mut tail = "previous-tail".to_string();
-        let _ = redact_stream_delta(&mut tail, "x");
-        // The new tail is just the new input, which is shorter than the window.
-        assert_eq!(tail, "x");
-    }
-
-    #[test]
-    fn redact_delta_handles_utf8_boundary_when_truncating() {
-        let mut tail = String::new();
-        // Build an input where the byte index `len - 80` lands inside a
-        // multi-byte sequence: 78 ASCII bytes followed by a 4-byte emoji.
-        let input = format!("{}{}", "a".repeat(78), "🎯");
-        let _ = redact_stream_delta(&mut tail, &input);
-        // The tail must be valid UTF-8 — the assertion is implicit (panic
-        // would have fired during slicing if not), but we also verify the
-        // emoji was preserved whole.
-        assert!(tail.ends_with('🎯'));
-    }
 }
 
 #[cfg(test)]
-mod stream_discard_tests {
+mod published_tests {
     use super::*;
     use workforce_agent::runner::StreamDiscardReason;
 
-    #[test]
-    fn a_discard_maps_to_chat_progress_and_clears_the_delta_tail() {
-        let delivery = AnswerDelivery::default();
-        let mut tail = "an unfinished credential".to_string();
-        let progress = chat_progress(
-            ProgressEvent::StreamDiscard {
-                reason: StreamDiscardReason::Interrupted,
-            },
-            &delivery,
-            &mut tail,
-            false,
-        );
-        assert!(matches!(
-            progress,
-            Some(ChatProgress::StreamDiscard {
-                reason: StreamDiscardReason::Interrupted
-            })
-        ));
-        assert!(tail.is_empty());
+    const TOKEN: &str = concat!(
+        "xoxb-",
+        "000000000000-00000000000000-EXAMPLEexampleEXAMPLEexa"
+    );
+
+    fn delta(text: &str) -> ProgressEvent {
+        ProgressEvent::StreamDelta { text: text.into() }
+    }
+
+    fn speech(text: &str) -> ProgressEvent {
+        ProgressEvent::Speech { text: text.into() }
+    }
+
+    /// What `events` have published: a piece as its text, with how it is
+    /// said where that differs, and anything else by its name.
+    fn published(events: Vec<ProgressEvent>) -> Vec<String> {
+        let mut published = Published::for_desk(true);
+        let named = |progress| match progress {
+            ChatProgress::StreamDelta { text } => text,
+            ChatProgress::Speech { text } => format!("said:{text}"),
+            ChatProgress::Message { text, .. } => format!("message:{text}"),
+            ChatProgress::Snapshot(snapshot) => format!("snapshot:{}", snapshot.text),
+            other => serde_json::to_value(other).unwrap()["type"]
+                .as_str()
+                .unwrap()
+                .to_string(),
+        };
+        events
+            .into_iter()
+            .flat_map(|event| published.of(event))
+            .map(named)
+            .collect()
     }
 
     #[test]
-    fn a_superseded_discard_publishes_nothing() {
-        let delivery = AnswerDelivery::default();
-        let mut tail = "kept".to_string();
-        let progress = chat_progress(
-            ProgressEvent::StreamDiscard {
-                reason: StreamDiscardReason::Superseded,
-            },
-            &delivery,
-            &mut tail,
-            false,
+    fn words_are_published_as_each_is_done_and_the_last_when_the_stream_ends() {
+        let told = published(vec![
+            ProgressEvent::StreamStart,
+            delta("It wen"),
+            delta("t out."),
+            ProgressEvent::StreamEnd,
+        ]);
+        assert_eq!(told, ["stream_start", "It ", "went ", "out.", "stream_end"]);
+    }
+
+    /// Whatever ends what is being written tells the last of it first.
+    #[test]
+    fn nothing_that_waits_outlasts_what_ends_it() {
+        for (end, then) in [
+            (ProgressEvent::AnswerSettled, None),
+            (ProgressEvent::StreamStart, Some("stream_start")),
+        ] {
+            let told = published(vec![delta("All done"), end]);
+            assert_eq!(told[..2], ["All ", "done"]);
+            assert_eq!(told.get(2).map(String::as_str), then);
+        }
+        let checks_in = ProgressEvent::CheckIn {
+            note: "Still on it.".into(),
+        };
+        let told = published(vec![delta("All do"), checks_in, delta("ne. ")]);
+        assert_eq!(told, ["All ", "message:Still on it.", "done. "]);
+        let stopped = published(vec![delta("All done")]);
+        assert_eq!(stopped, ["All "], "a stopped turn says no more");
+    }
+
+    #[test]
+    fn a_token_in_any_two_pieces_is_published_hidden() {
+        let text = format!("It is {TOKEN} now.");
+        for cut in 1..text.len() {
+            let (first, second) = text.split_at(cut);
+            let told = published(vec![delta(first), delta(second), ProgressEvent::StreamEnd]);
+            let told = told.concat();
+            assert_eq!(told, "It is [REDACTED SLACK_TOKEN] now.stream_end");
+        }
+    }
+
+    /// As a client says it: a piece's speech, or its text where it has none.
+    #[test]
+    fn what_is_said_aloud_is_published_with_its_words_and_hides_what_they_do() {
+        let (half, rest) = TOKEN.split_at(20);
+        let told = published(vec![
+            delta("So: "),
+            speech("(excited) Use "),
+            delta("Use "),
+            delta(half),
+            speech(&format!("{rest} (calm) no")),
+            delta(&format!("{rest} no")),
+            delta("w."),
+            ProgressEvent::StreamEnd,
+        ]);
+        let hidden = "[REDACTED SLACK_TOKEN]";
+        assert_eq!(
+            told,
+            [
+                "So: ",
+                "said:(excited) Use ",
+                "Use ",
+                &format!("said:{hidden} (calm) "),
+                "",
+                "said:now.",
+                &format!("{hidden} now."),
+                "stream_end"
+            ]
         );
-        assert!(progress.is_none());
-        assert_eq!(tail, "kept");
+    }
+
+    #[test]
+    fn a_snapshot_says_what_was_published_and_what_follows_goes_on_from_it() {
+        let snapshot = |text: &str| {
+            ProgressEvent::Snapshot(TurnSnapshot {
+                stamp: workforce_common::channels::desk::TurnStamp {
+                    turn_ref: None,
+                    reply_id: "r".into(),
+                },
+                since: chrono::Utc::now(),
+                status: workforce_common::channels::desk::TurnPhase::Writing,
+                text: text.into(),
+                joined: Vec::new(),
+                progress: None,
+            })
+        };
+        let (half, rest) = TOKEN.split_at(20);
+        let told = published(vec![
+            delta("Looking"),
+            ProgressEvent::StreamEnd,
+            snapshot("Looking"),
+            ProgressEvent::StreamStart,
+            delta(&format!("Use {half}")),
+            snapshot(&format!("LookingUse {half}")),
+            delta(&format!("{rest} now ")),
+        ]);
+        assert_eq!(
+            told,
+            [
+                "Looking",
+                "stream_end",
+                "snapshot:Looking",
+                "stream_start",
+                "Use ",
+                "snapshot:LookingUse ",
+                "[REDACTED SLACK_TOKEN] now "
+            ]
+        );
+    }
+
+    #[test]
+    fn a_retracted_draft_is_taken_back_with_what_waited_of_it() {
+        let discard = |reason| ProgressEvent::StreamDiscard { reason };
+        let told = published(vec![
+            delta("A dra"),
+            discard(StreamDiscardReason::Interrupted),
+            ProgressEvent::StreamEnd,
+        ]);
+        assert_eq!(told, ["A ", "stream_discard", "stream_end"]);
+        let kept = published(vec![
+            delta("A dra"),
+            discard(StreamDiscardReason::Superseded),
+            ProgressEvent::StreamEnd,
+        ]);
+        assert_eq!(kept, ["A ", "dra", "stream_end"]);
     }
 }
 
@@ -700,7 +801,7 @@ mod after_answer_tests {
     /// on the previous build never meets a variant it cannot read.
     #[test]
     fn waits_and_snapshots_are_published_for_desk_turns_only() {
-        let delivery = AnswerDelivery::default();
+        let told = |event, desk| Published::for_desk(desk).of(event);
         let waiting = || ProgressEvent::RateLimited {
             wait_secs: 3,
             attempt: 1,
@@ -718,31 +819,32 @@ mod after_answer_tests {
                 since: chrono::Utc::now(),
                 status: workforce_common::channels::desk::TurnPhase::Thinking,
                 text: String::new(),
+                joined: Vec::new(),
                 progress: None,
             })
         };
         let card = || ProgressEvent::Progress(Default::default());
         for event in [waiting(), switching(), snapshot(), card()] {
-            assert!(chat_progress(event, &delivery, &mut String::new(), false).is_none());
+            assert!(told(event, false).is_empty());
         }
         assert!(matches!(
-            chat_progress(waiting(), &delivery, &mut String::new(), true),
-            Some(ChatProgress::RateLimited {
+            told(waiting(), true)[..],
+            [ChatProgress::RateLimited {
                 wait_secs: 3,
                 attempt: 1
-            })
+            }]
         ));
         assert!(matches!(
-            chat_progress(switching(), &delivery, &mut String::new(), true),
-            Some(ChatProgress::SlowModelFailover { .. })
+            told(switching(), true)[..],
+            [ChatProgress::SlowModelFailover { .. }]
         ));
         assert!(matches!(
-            chat_progress(snapshot(), &delivery, &mut String::new(), true),
-            Some(ChatProgress::Snapshot(_))
+            told(snapshot(), true)[..],
+            [ChatProgress::Snapshot(_)]
         ));
         assert!(matches!(
-            chat_progress(card(), &delivery, &mut String::new(), true),
-            Some(ChatProgress::Progress(_))
+            told(card(), true)[..],
+            [ChatProgress::Progress(_)]
         ));
     }
 
@@ -755,8 +857,8 @@ mod after_answer_tests {
         };
         for desk in [false, true] {
             assert!(matches!(
-                chat_progress(note(), &AnswerDelivery::default(), &mut String::new(), desk),
-                Some(ChatProgress::Message { check_in: true, ref text }) if text == "⏳ Still working"
+                &Published::for_desk(desk).of(note())[..],
+                [ChatProgress::Message { check_in: true, text }] if text == "⏳ Still working"
             ));
         }
     }

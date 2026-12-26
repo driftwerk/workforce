@@ -975,6 +975,99 @@ impl ArtifactStore for NoFilesStore {
     }
 }
 
+/// A store that keeps no files, whose one file is `0`, `1`, `2`, ... and is
+/// asked for in the parts it is `read` in.
+#[derive(Default)]
+struct PartsStore {
+    read: std::sync::Mutex<Vec<(u64, u64)>>,
+}
+
+const PARTED: u64 = 2 * READ_AT_ONCE + 7;
+
+fn byte_at(at: u64) -> u8 {
+    at.to_le_bytes()[0]
+}
+
+impl ArtifactStore for PartsStore {
+    fn write(
+        &self,
+        _agent_id: &str,
+        _descriptor: ArtifactDescriptor,
+        _body: workforce_agent::artifacts::ArtifactBody,
+    ) -> eyre::Result<workforce_agent::artifacts::ArtifactHandle> {
+        unreachable!("nothing is written")
+    }
+
+    fn read(
+        &self,
+        _agent_id: &str,
+        _id: &ArtifactId,
+    ) -> eyre::Result<workforce_agent::artifacts::ArtifactBody> {
+        panic!("a whole file is held in memory")
+    }
+
+    fn metadata(
+        &self,
+        _agent_id: &str,
+        _id: &ArtifactId,
+    ) -> eyre::Result<Option<ArtifactDescriptor>> {
+        Ok(None)
+    }
+
+    fn body_size(&self, _agent_id: &str, _id: &ArtifactId) -> eyre::Result<Option<u64>> {
+        Ok(Some(PARTED))
+    }
+
+    fn read_part(
+        &self,
+        _agent_id: &str,
+        _id: &ArtifactId,
+        first: u64,
+        last: u64,
+    ) -> eyre::Result<Vec<u8>> {
+        self.read.lock().unwrap().push((first, last));
+        Ok((first..=last).map(byte_at).collect())
+    }
+
+    fn purge_expired(&self) -> eyre::Result<usize> {
+        Ok(0)
+    }
+}
+
+#[tokio::test]
+async fn a_file_its_store_has_no_path_to_is_read_as_it_is_sent() {
+    let parted = Arc::new(PartsStore::default());
+    let store: Arc<dyn ArtifactStore> = parted.clone();
+    let descriptor = descriptor_of(Some("sam"), None, "film.mp4");
+    let id = ArtifactId::fresh();
+    let served = async |range: Option<&'static str>| {
+        let range = range.map(HeaderValue::from_static);
+        let answer = serve(&store, "scout", &id, &descriptor, range.as_ref(), false);
+        let status = answer.status();
+        let body = axum::body::to_bytes(answer.into_body(), usize::MAX);
+        (status, body.await.unwrap())
+    };
+    let (status, whole) = served(None).await;
+    assert_eq!((status, whole.len() as u64), (StatusCode::OK, PARTED));
+    assert!((0..PARTED)
+        .zip(&whole)
+        .all(|(at, byte)| byte_at(at) == *byte));
+    let (status, part) = served(Some("bytes=5-7")).await;
+    assert_eq!(
+        (status, &part[..]),
+        (StatusCode::PARTIAL_CONTENT, &[5, 6, 7][..])
+    );
+    assert_eq!(
+        *parted.read.lock().unwrap(),
+        [
+            (0, READ_AT_ONCE - 1),
+            (READ_AT_ONCE, 2 * READ_AT_ONCE - 1),
+            (2 * READ_AT_ONCE, PARTED - 1),
+            (5, 7),
+        ]
+    );
+}
+
 /// A file of `user`'s or filed under `session`, named `name`.
 fn descriptor_of(user: Option<&str>, session: Option<&str>, name: &str) -> ArtifactDescriptor {
     ArtifactDescriptor {
@@ -1716,7 +1809,7 @@ async fn a_video_in_the_workspace_is_delivered_to_a_desk_conversation() {
     let id = ArtifactId::parse(&file.artifact_id).unwrap();
     let descriptor = store().metadata("scout", &id).unwrap().unwrap();
     let seek = HeaderValue::from_static("bytes=0-1");
-    let response = serve(store().as_ref(), "scout", &id, &descriptor, Some(&seek));
+    let response = serve(&store(), "scout", &id, &descriptor, Some(&seek), true);
     assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
     let header_of =
         |name: header::HeaderName| response.headers()[name].to_str().unwrap().to_string();

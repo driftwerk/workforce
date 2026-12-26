@@ -1015,6 +1015,7 @@ impl CrewHub {
             event: c.latest_turn(),
         };
         let tz = self.desk().timezone();
+        let row = std::sync::OnceLock::new();
         let delivered = deliver::deliver(
             store,
             c,
@@ -1031,7 +1032,7 @@ impl CrewHub {
                     delivery,
                 )
                 .await
-                .map(drop)
+                .map(|told| drop(row.set(told.message_id)))
             },
         )
         .await
@@ -1039,6 +1040,9 @@ impl CrewHub {
             tracing::warn!(error = %format!("{e:#}"), "a boss's post to the person failed");
             UNTOLD.to_string()
         })?;
+        if let Some(row) = row.get().filter(|_| thread.is_none() && c.child.is_none()) {
+            self.phone_replied(store, c, row).await;
+        }
         if let Some(unsent) = delivered.unsent(tz) {
             return Ok(deliver::unsent_answer(unsent));
         }

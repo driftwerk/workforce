@@ -2643,6 +2643,7 @@ async fn interrupted_resume_runs_as_recorded_principal() {
             &session,
             &turn.principal,
             delivery,
+            None,
             crate::slack_manager::RESUME_PROMPT,
         )
         .await

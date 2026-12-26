@@ -307,6 +307,7 @@ pub(crate) fn add_redacted_assistant_message(
     session: &mut Session,
     response: &str,
     desk: Option<&workforce_common::channels::desk::DeskTurnContext>,
+    reply_id: Option<&str>,
 ) {
     let masked = workforce_common::financial::scrubbed(response);
     let tokens = estimate_tokens(&masked);
@@ -322,7 +323,8 @@ pub(crate) fn add_redacted_assistant_message(
         false => mark,
     };
     session.add_assistant_message_with_id(
-        id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+        id.or_else(|| reply_id.map(str::to_string))
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
         &masked,
         tokens,
     );
@@ -481,6 +483,7 @@ pub(crate) fn settle_served(
     route: crate::agent_turn::RouteTag,
     reserved: workforce_common::session::ReservedContext,
     desk: Option<&workforce_common::channels::desk::DeskTurnContext>,
+    reply_id: Option<&str>,
 ) -> Option<&'static str> {
     // A spoken reply can be nothing but a direction: said, but with nothing to
     // read, and so nothing to keep. Tools it ran still need their message.
@@ -488,7 +491,7 @@ pub(crate) fn settle_served(
         && result.response.trim().is_empty()
         && result.tool_invocations.is_empty();
     if !nothing_to_read {
-        add_redacted_assistant_message(session, &result.response, desk);
+        add_redacted_assistant_message(session, &result.response, desk, reply_id);
         crate::boss::closing::weigh(session, result);
     }
     if desk.is_some() || session.is_boss_conversation() {

@@ -3307,6 +3307,9 @@ pub struct TurnInbox {
     /// `None` for an inbox fed some other way, whose turn saves what its run
     /// absorbed.
     pub heard: Option<crate::hub_core::live_turns::HeardLog>,
+    /// The id the turn's frames say its answer is kept under, for a live
+    /// turn shown on Desk.
+    pub reply_id: Option<String>,
 }
 
 /// Tool allowlist for [`crate::hub_core::jobs::AgentProfile::Worker`] — read-only

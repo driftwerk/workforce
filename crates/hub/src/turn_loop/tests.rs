@@ -772,6 +772,7 @@ fn assistant_message_is_masked_at_rest() {
             "CDEFGHIJKLMNOPQRSTUVWXYZabcdefghij1234 — keep it safe"
         ),
         None,
+        None,
     );
     let stored = &session.messages.last().expect("message stored").content;
     assert!(!stored.contains("ABCDEFGHIJKLMNOPQRSTUVWXYZ"));
@@ -793,7 +794,7 @@ fn a_boss_conversations_reply_to_its_notices_is_a_note_and_any_other_reply_is_no
             false => Session::new("desk", "u", "agent"),
         };
         session.add_user_message(asked, None);
-        add_redacted_assistant_message(&mut session, "Ticket 3 is merged.", None);
+        add_redacted_assistant_message(&mut session, "Ticket 3 is merged.", None, None);
         session
             .messages
             .last()
@@ -824,7 +825,7 @@ fn a_boss_conversations_reply_to_its_notices_is_a_note_and_any_other_reply_is_no
             None,
         )
     });
-    add_redacted_assistant_message(&mut mid_turn, "Ticket 3 is merged.", None);
+    add_redacted_assistant_message(&mut mid_turn, "Ticket 3 is merged.", None, None);
     assert!(
         mid_turn
             .messages
@@ -842,7 +843,7 @@ fn a_boss_conversations_reply_to_its_notices_is_a_note_and_any_other_reply_is_no
         "[System note: context was compacted. 56 messages were summarised.]",
         None,
     );
-    add_redacted_assistant_message(&mut compacted, "Nothing needs a reply.", None);
+    add_redacted_assistant_message(&mut compacted, "Nothing needs a reply.", None, None);
     assert!(
         compacted
             .messages
@@ -897,6 +898,7 @@ fn settled_proposing(
         &result,
         crate::agent_turn::RouteTag::Runner,
         Default::default(),
+        None,
         None,
     );
     let mark = session.messages.last().unwrap().desk.clone()?;
@@ -2189,8 +2191,17 @@ async fn a_notice_turn_archives_its_answer_once_beside_anothers_notice() {
         .append_to_archive(&turn.id, other.messages.last().unwrap())
         .unwrap();
     let from = turn.messages.len();
-    crate::turn_loop::save_notice_turn(&service, &mut turn, 0, from, "identity-1", "It is.", None)
-        .unwrap();
+    crate::turn_loop::save_notice_turn(
+        &service,
+        &mut turn,
+        0,
+        from,
+        "identity-1",
+        "It is.",
+        None,
+        None,
+    )
+    .unwrap();
 
     let archived: Vec<(String, String)> = sessions
         .read_archive_page(&turn.id, None, 50)
