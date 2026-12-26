@@ -69,7 +69,6 @@ const ALLOWED: &[&str] = &[
     "messaging.send",
     "messaging.whoami",
     "posthog",
-    "slack.app_scaffold",
     "slack.channel_info",
     "slack.get_message_replies",
     "slack.list_channel_members",

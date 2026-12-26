@@ -781,7 +781,9 @@ async fn a_message_folded_away_by_a_compaction_is_answered_for_from_the_archive(
 }
 
 /// The archive is what tells a message sent again once the transcript is
-/// compacted, so a message it can't keep runs nothing.
+/// compacted, so a message it can't keep runs nothing. A link into a folder
+/// that isn't there reads as no archive yet, and can't be written.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_message_the_archive_cant_keep_runs_nothing() {
     let data = tempfile::tempdir().unwrap();
@@ -797,7 +799,8 @@ async fn a_message_the_archive_cant_keep_runs_nothing() {
         .workspace
         .join(format!("sessions/{}.archive.jsonl", session.id));
     let _ = std::fs::remove_file(&archive);
-    std::fs::create_dir_all(&archive).unwrap();
+    std::fs::create_dir_all(archive.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(data.path().join("gone/archive"), &archive).unwrap();
     let sent = Replica::of(&service)
         .send(&sam, say_in(talk, 1, "Pay the invoice"))
         .await;

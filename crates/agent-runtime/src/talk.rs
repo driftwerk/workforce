@@ -97,6 +97,7 @@ const NEVER: &[&str] = &[
     "google.setup",
     "mcp.authorize",
     "slack.app_configure",
+    "slack.app_scaffold",
     "slack.connect",
     "slack.disconnect",
     "slack.user_token_clear",
