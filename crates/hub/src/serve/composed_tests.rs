@@ -2548,7 +2548,7 @@ async fn a_talk_starts_no_isolated_run() {
         .scope(
             PRINCIPAL.to_string(),
             workforce_agent::runner::CURRENT_SESSION_KEY.scope(
-                workforce_agent::talk::new_channel(PRINCIPAL),
+                workforce_agent::talk::testing::new_channel(PRINCIPAL),
                 service.run_isolated(
                     "subagent:iso",
                     "summarise the quarter",

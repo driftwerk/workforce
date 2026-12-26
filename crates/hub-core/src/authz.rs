@@ -152,20 +152,36 @@ impl CapabilityMatrix {
     /// A non-`Active` caller is demoted to the `member` row (the generalized
     /// suspended-admin residual), and any non-`system_admin` role is hard-denied
     /// every [protected admin capability](is_protected_admin_cap). In a
-    /// [talk](workforce_agent::talk), the stricter of that role's and a
-    /// member's, and never commands: one can leave a process running after it.
+    /// [talk](workforce_agent::talk), only what both that role and a member
+    /// hold without being asked, as nobody there can be, and never commands:
+    /// one can leave a process running after it.
     pub fn decision(&self, role_key: &str, status: IdentityStatus, cap: Capability) -> Decision {
         let own = self.row(role_key, status, cap);
         if !workforce_agent::talk::in_talk() {
             return own;
         }
-        if cap == Capability::ShellExec {
-            return Decision::Deny;
+        match (cap, own, self.row("member", status, cap)) {
+            (Capability::ShellExec, ..) => Decision::Deny,
+            (_, Decision::Allow, Decision::Allow) => Decision::Allow,
+            _ => Decision::Deny,
         }
-        match (own, self.row("member", status, cap)) {
-            (Decision::Deny, _) | (_, Decision::Deny) => Decision::Deny,
-            (Decision::Allow, Decision::Allow) => Decision::Allow,
-            _ => Decision::Ask,
+    }
+
+    /// The role a [talk](workforce_agent::talk) of a caller in `role_key`
+    /// acts in: a member's, or their own where it holds something back that
+    /// a member has.
+    pub fn role_in_talk<'a>(&self, role_key: &'a str, status: IdentityStatus) -> &'a str {
+        let rank = |decision| match decision {
+            Decision::Deny => 0,
+            Decision::Ask => 1,
+            Decision::Allow => 2,
+        };
+        let stricter = Capability::ALL.into_iter().any(|cap| {
+            rank(self.row(role_key, status, cap)) < rank(self.row("member", status, cap))
+        });
+        match stricter {
+            true => role_key,
+            false => "member",
         }
     }
 
@@ -818,8 +834,7 @@ pub struct CapabilityDecision {
 /// `system_admin` or a custom-role key). A non-active (suspended) caller scores
 /// through the `member` row — the same demotion [`CapabilityMatrix::decision`]
 /// applies — so whoami / `GET /api/me/capabilities` never report elevated caps
-/// for a suspended user. In a [talk](workforce_agent::talk) what would ask is
-/// reported denied: nobody there can be asked.
+/// for a suspended user, nor a [talk](workforce_agent::talk) more than it has.
 pub fn capability_summary(
     role_key: &str,
     status: IdentityStatus,
@@ -829,10 +844,7 @@ pub fn capability_summary(
         .into_iter()
         .map(|cap| CapabilityDecision {
             capability: cap.key(),
-            decision: match matrix.decision(role_key, status, cap) {
-                Decision::Ask if workforce_agent::talk::in_talk() => Decision::Deny,
-                decision => decision,
-            },
+            decision: matrix.decision(role_key, status, cap),
         })
         .collect();
     CapabilitySummary {
@@ -1302,24 +1314,22 @@ mod tests {
             .decision
     }
 
-    /// Every capability of every role is, in a talk, never more than that
-    /// role's or a member's own; outside one, exactly the role's. Commands
-    /// are run in no talk, even where members may run them.
+    /// A talk holds what its person's role and a member both hold unasked,
+    /// and nothing else: what would ask either is denied it. Commands are run
+    /// in no talk, even where members may run them.
     #[test]
-    fn a_talk_has_the_lower_of_its_persons_powers_and_a_members() {
-        let rank = |d: Decision| match d {
-            Decision::Deny => 0,
-            Decision::Ask => 1,
-            Decision::Allow => 2,
-        };
+    fn a_talk_holds_only_what_its_person_and_a_member_both_hold_unasked() {
         let matrix = CapabilityMatrix::default();
         let of = |role: &str, cap| matrix.decision(role, IdentityStatus::Active, cap);
         for role in ["member", "manager", "system_admin", "reviewer"] {
             for cap in Capability::ALL {
-                let held =
-                    workforce_agent::talk::testing::in_talk_of("sam", || rank(of(role, cap)));
-                let least = rank(of(role, cap)).min(rank(of("member", cap)));
-                assert_eq!(held, least, "{role} {cap:?}");
+                let held = workforce_agent::talk::testing::in_talk_of("sam", || of(role, cap));
+                let both = [role, "member"].map(|r| of(r, cap)) == [Decision::Allow; 2];
+                let expected = match both {
+                    true => Decision::Allow,
+                    false => Decision::Deny,
+                };
+                assert_eq!(held, expected, "{role} {cap:?}");
             }
         }
         let shell = Capability::ShellExec;
@@ -1336,6 +1346,24 @@ mod tests {
             workforce_agent::talk::testing::in_talk_of("sam", run),
             Decision::Deny
         );
+    }
+
+    /// A talk acts as a member unless its person's own role holds something
+    /// back that a member has.
+    #[test]
+    fn a_talk_reports_the_stricter_of_its_persons_role_and_a_members() {
+        let held_back = CapabilityMatrix::from_overrides(&[CapabilityOverride {
+            capability: Capability::SkillsAuthor.key().into(),
+            role: "guest".into(),
+            decision: decision_to_stored(Decision::Deny),
+            updated_at: chrono::Utc::now(),
+            updated_by: None,
+        }]);
+        let role = |role| held_back.role_in_talk(role, IdentityStatus::Active);
+        assert_eq!(role("guest"), "guest");
+        for wider in ["member", "manager", "system_admin", "reviewer"] {
+            assert_eq!(role(wider), "member");
+        }
     }
 
     #[test]

@@ -1,9 +1,15 @@
 //! A talk taken end to end, over HTTP as another hub sends it: who is
 //! offered it, what its turn may do, and who may read it back.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde_json::{json, Value};
+use uuid::Uuid;
+use workforce_agent::runner::{CURRENT_AGENT_ID, CURRENT_USER_ID};
+use workforce_agent::tools::ToolResult;
+use workforce_common::session::SessionStore;
 use workforce_common::settings::{RemoteMcpConfig, ToolLoadingMode};
 use workforce_desk::board_sync::{Remote, RemoteError};
 use workforce_identity::store::IdentityStore;
@@ -11,8 +17,12 @@ use workforce_identity::types::IdentityRole;
 
 use crate::desk_board_sync::tests::{serve_remote, RemoteHub};
 use crate::desk_board_sync::{HubRemote, Secret};
+use crate::mcp_gate::PendingCalls;
 use crate::mcp_turn::testing::Probe;
-use crate::remote_mcp::testing::fixture_with_devices;
+use crate::remote_mcp::agent_tools::AgentToolsContext;
+use crate::remote_mcp::fleet::Fleet;
+use crate::remote_mcp::talk_tools::{talk_tools, SEND};
+use crate::remote_mcp::testing::{fixture, fixture_with_devices};
 use crate::serve::testing::service_on_mock_llm_with;
 use crate::serve::AgentService;
 
@@ -130,8 +140,14 @@ impl Hub {
     }
 }
 
+/// `message`, the first of a new talk.
 fn say(message: &str) -> Value {
-    json!({ "message": message, "session": "new", "wait_seconds": 20 })
+    say_in(Uuid::new_v4(), 1, message)
+}
+
+/// `message`, the `number`th of `talk`.
+fn say_in(talk: Uuid, number: i32, message: &str) -> Value {
+    json!({ "id": format!("{talk}:{number}"), "message": message, "wait_seconds": 20 })
 }
 
 /// Whether `listed` is `tool` as a client is told of it.
@@ -291,10 +307,12 @@ async fn a_talk_is_its_own_session_read_back_by_its_person_alone() {
     let own = hub.with(&hub.remote.token);
     let session = |answer: &Value| answer["session_id"].as_str().unwrap().to_string();
 
-    let first = session(&device.call("talk.send", say("One")).await.unwrap());
+    let talk = Uuid::new_v4();
+    let one = say_in(talk, 1, "One");
+    let first = session(&device.call("talk.send", one).await.unwrap());
     let second = session(&device.call("talk.send", say("Two")).await.unwrap());
     assert_ne!(first, second);
-    let more = json!({ "message": "More", "session": first });
+    let more = say_in(talk, 2, "More");
     assert_eq!(
         session(&device.call("talk.send", more).await.unwrap()),
         first
@@ -315,9 +333,6 @@ async fn a_talk_is_its_own_session_read_back_by_its_person_alone() {
     );
     let refused = [
         device.call("talk.history", read(&chat)).await,
-        device
-            .call("talk.send", json!({ "message": "In", "session": chat }))
-            .await,
         own.call("agent.history", read(&first)).await,
         own.call("agent.chat", json!({ "message": "In", "session": first }))
             .await,
@@ -436,4 +451,264 @@ async fn a_command_said_in_a_talk_is_not_run() {
         matches!(&sent, Err(RemoteError::Failed(why)) if why.contains("Not run")),
         "{sent:?}"
     );
+}
+
+/// One of a hub's replicas, as a restart leaves it too: its own turns, and
+/// the sessions its agent keeps.
+struct Replica {
+    ctx: Arc<AgentToolsContext>,
+    service: Arc<AgentService>,
+}
+
+impl Replica {
+    fn of(service: &Arc<AgentService>) -> Self {
+        let fx = fixture(true);
+        fx.state.registry.insert("default", Arc::clone(service));
+        let fleet = Fleet::default();
+        Self {
+            ctx: Arc::new(AgentToolsContext {
+                gateway: fx.state,
+                turns: Arc::default(),
+                pending_calls: Arc::new(PendingCalls::on(fleet.clone())),
+                routed: tokio::sync::mpsc::channel(4).0,
+                config: RemoteMcpConfig::default(),
+                identity_store: None,
+                sentinel: Default::default(),
+                fleet,
+            }),
+            service: Arc::clone(service),
+        }
+    }
+
+    async fn send(&self, who: &str, message: Value) -> ToolResult {
+        let send = talk_tools(Arc::clone(&self.ctx))
+            .into_iter()
+            .find(|tool| tool.name() == SEND)
+            .unwrap();
+        let sent = CURRENT_USER_ID.scope(who.to_string(), send.execute(message));
+        CURRENT_AGENT_ID
+            .scope("default".to_string(), sent)
+            .await
+            .unwrap()
+    }
+
+    /// [`Replica::send`], and sent again while its turn runs.
+    async fn answered(&self, who: &str, message: &Value) -> Value {
+        for _ in 0..100 {
+            let sent = self.send(who, message.clone()).await;
+            assert!(sent.success, "{:?}", sent.error);
+            if sent.output["status"] == "done" {
+                return sent.output;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("never answered");
+    }
+}
+
+/// Has the model answer "Reply 1", then "Reply 2", each after a while: the
+/// count is of the turns that ran.
+async fn numbered(llm: &wiremock::MockServer) -> Arc<AtomicUsize> {
+    struct Numbered(Arc<AtomicUsize>);
+    impl wiremock::Respond for Numbered {
+        fn respond(&self, _: &wiremock::Request) -> wiremock::ResponseTemplate {
+            let n = self.0.fetch_add(1, Ordering::SeqCst) + 1;
+            let chunk = |delta: Value, finish: Value| {
+                let body = json!({"id": "c", "object": "chat.completion.chunk", "model": "mock",
+                    "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}});
+                format!("data: {body}\n\n")
+            };
+            let said = [
+                chunk(
+                    json!({"role": "assistant", "content": format!("Reply {n}")}),
+                    Value::Null,
+                ),
+                chunk(json!({}), "stop".into()),
+                "data: [DONE]\n\n".to_string(),
+            ];
+            wiremock::ResponseTemplate::new(200)
+                .set_delay(Duration::from_millis(500))
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(said.concat())
+        }
+    }
+    let ran = Arc::new(AtomicUsize::new(0));
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::body_partial_json(
+            json!({"stream": true}),
+        ))
+        .respond_with(Numbered(Arc::clone(&ran)))
+        .with_priority(1)
+        .mount(llm)
+        .await;
+    ran
+}
+
+async fn kept_by(data: &std::path::Path) -> (Arc<AgentService>, wiremock::MockServer) {
+    service_on_mock_llm_with(data, |config| {
+        config.tools.loading.mode = ToolLoadingMode::Off;
+    })
+    .await
+}
+
+/// A sender that never heard the answer sends again, under the same id: the
+/// first message of a talk and a later one are each answered for with their
+/// own reply, in the talk's one session, here and after a restart, and
+/// neither runs twice. The same id from anyone else is their own talk's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_whose_answer_was_lost_is_answered_for_and_not_run_again() {
+    let data = tempfile::tempdir().unwrap();
+    let (service, llm) = kept_by(data.path()).await;
+    let ran = numbered(&llm).await;
+    let (sam, talk) = (Uuid::new_v4().to_string(), Uuid::new_v4());
+    let (one, two) = (say_in(talk, 1, "One"), say_in(talk, 2, "Two"));
+    let here = Replica::of(&service);
+
+    let first = here.answered(&sam, &one).await;
+    assert_eq!(first["reply"], "Reply 1");
+    let again = here.answered(&sam, &one).await;
+    assert_eq!(
+        (&again["reply"], &again["session_id"]),
+        (&first["reply"], &first["session_id"])
+    );
+    let second = here.answered(&sam, &two).await;
+    assert_eq!(
+        (&second["reply"], &second["session_id"]),
+        (&json!("Reply 2"), &first["session_id"])
+    );
+
+    let restarted = Replica::of(&service);
+    for (message, reply) in [(&one, "Reply 1"), (&two, "Reply 2")] {
+        let answer = restarted.answered(&sam, message).await;
+        assert_eq!(
+            (&answer["reply"], &answer["session_id"]),
+            (&json!(reply), &first["session_id"])
+        );
+    }
+    assert_eq!(ran.load(Ordering::SeqCst), 2);
+
+    let other = restarted.answered(&Uuid::new_v4().to_string(), &one).await;
+    assert_eq!(other["reply"], "Reply 3");
+    assert_ne!(other["session_id"], first["session_id"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_sent_twice_at_once_starts_one_turn() {
+    let data = tempfile::tempdir().unwrap();
+    let (service, llm) = kept_by(data.path()).await;
+    let ran = numbered(&llm).await;
+    let (sam, message) = (Uuid::new_v4().to_string(), say("One"));
+    let here = Replica::of(&service);
+    let (a, b, c) = tokio::join!(
+        here.answered(&sam, &message),
+        here.answered(&sam, &message),
+        here.answered(&sam, &message)
+    );
+    assert_eq!(ran.load(Ordering::SeqCst), 1);
+    for answer in [&b, &c] {
+        assert_eq!(
+            (&answer["reply"], &answer["session_id"]),
+            (&a["reply"], &a["session_id"])
+        );
+    }
+}
+
+/// Two replicas on one database, each given the same message at the same
+/// moment, start one turn between them, for a new talk and one begun.
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_sent_to_two_replicas_at_once_starts_one_turn() {
+    use workforce_common::session_postgres::{run_session_migrations, PostgresSessionStore};
+    workforce_postgres::test_support::with_test_pool(
+        PostgresSessionStore::build_pool,
+        |pool| async move {
+            run_session_migrations(&pool).await.unwrap();
+            let mut hubs = Vec::new();
+            for instance in ["one", "two"] {
+                let data = tempfile::tempdir().unwrap();
+                let store: Arc<dyn SessionStore> =
+                    PostgresSessionStore::with_shared_pool_as(pool.clone(), "default", instance);
+                let (service, llm) = crate::session_store_factory::KEPT_IN
+                    .scope(store, kept_by(data.path()))
+                    .await;
+                let ran = numbered(&llm).await;
+                hubs.push((Replica::of(&service), ran, llm, data));
+            }
+            let (sam, talk) = (Uuid::new_v4().to_string(), Uuid::new_v4());
+            let mut session = None;
+            for number in 1..=3 {
+                let message = say_in(talk, number, "Hello");
+                let (a, b) = tokio::join!(
+                    hubs[0].0.answered(&sam, &message),
+                    hubs[1].0.answered(&sam, &message)
+                );
+                assert_eq!(
+                    (&a["reply"], &a["session_id"]),
+                    (&b["reply"], &b["session_id"])
+                );
+                let session = session.get_or_insert(a["session_id"].clone());
+                assert_eq!(*session, a["session_id"]);
+                let ran: usize = hubs.iter().map(|hub| hub.1.load(Ordering::SeqCst)).sum();
+                assert_eq!(ran as i32, number);
+            }
+        },
+    )
+    .await;
+}
+
+/// A hub that died once the message was kept may have done some of what it
+/// asks, so it isn't run again; one that died before kept nothing, and it is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_kept_by_a_hub_that_died_is_not_run_again() {
+    let data = tempfile::tempdir().unwrap();
+    let (service, llm) = kept_by(data.path()).await;
+    let ran = numbered(&llm).await;
+    let (sam, talk) = (Uuid::new_v4().to_string(), Uuid::new_v4());
+    let replica = Replica::of(&service);
+    let channel = workforce_agent::talk::channel(&sam, talk);
+    let mut session = replica
+        .service
+        .sessions
+        .get_or_create(&channel, &sam, "default")
+        .unwrap();
+
+    let kept = say_in(talk, 1, "Pay the invoice");
+    session.add_user_message("Pay the invoice", Some(&format!("{talk}:1")));
+    replica.service.sessions.save(&session).unwrap();
+    let cut_short = replica.send(&sam, kept).await;
+    let why = cut_short.error.expect("it says so");
+    assert!(
+        why.starts_with("turn failed") && why.contains("isn't run again"),
+        "{why}"
+    );
+    assert_eq!(ran.load(Ordering::SeqCst), 0);
+
+    let never_kept = replica.answered(&sam, &say_in(talk, 2, "And this")).await;
+    assert_eq!(never_kept["reply"], "Reply 1");
+    let still = replica.send(&sam, say_in(talk, 1, "Pay the invoice")).await;
+    assert!(
+        still.error.is_some(),
+        "a later reply isn't the first message's"
+    );
+    assert_eq!(ran.load(Ordering::SeqCst), 1);
+}
+
+/// A message without an id of the talk's own shape runs nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_without_its_id_is_refused() {
+    let data = tempfile::tempdir().unwrap();
+    let (service, llm) = kept_by(data.path()).await;
+    let ran = numbered(&llm).await;
+    let here = Replica::of(&service);
+    for id in [
+        json!(null),
+        json!("new"),
+        json!("x:1"),
+        json!(format!("{}:x", Uuid::new_v4())),
+    ] {
+        let sent = here.send("sam", json!({ "id": id, "message": "Hi" })).await;
+        assert!(!sent.success, "{id}");
+    }
+    assert_eq!(ran.load(Ordering::SeqCst), 0);
 }

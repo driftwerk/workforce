@@ -12,28 +12,36 @@
 //! got round by this.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use serde::Deserialize;
 
-use workforce_agent::runner::CURRENT_AGENT_ID;
+use workforce_agent::runner::{SessionContext, CURRENT_AGENT_ID};
 use workforce_agent::talk;
 use workforce_agent::tools::approval::SelfServe;
 use workforce_agent::tools::{Tool, ToolResult};
 use workforce_common::session::Session;
 
 use super::agent_tools::{
-    caller, history_of, own_session, reach_agent, start_turn, unwrap_or_result, AgentToolsContext,
-    Kind, Start, HISTORY_MAX,
+    begin_turn, caller, history_of, own_session, reach_agent, turn_result, unwrap_or_result,
+    AgentToolsContext, ChatTurn, Kind, Start, HISTORY_MAX,
 };
-use super::fleet::Ask;
+use super::fleet::{Ask, Key};
+use super::talk_said::{standing, AlreadySaid, Said, Standing};
 use crate::serve::AgentService;
 
 pub const SEND: &str = "talk.send";
 pub const POLL: &str = "talk.poll";
 pub const HISTORY: &str = "talk.history";
 
-const NEW: &str = "new";
+/// How long a message waits for another of its talk being set up, which may
+/// be itself sent twice, before its sender is told to try again.
+const SETTING_UP: Duration = Duration::from_secs(10);
+const LOOK_AGAIN: Duration = Duration::from_millis(200);
+const BUSY: &str =
+    "this talk is still taking another message; send this one again shortly, under the same id";
+const CUT_SHORT: &str = "turn failed: this message was taken before and its turn was cut short, so it isn't run again; what it did before that is in talk.history";
 const UNKNOWN: &str = "unknown turn: this hub holds no such talk, as happens once the hub that ran it restarts; what it answered is in talk.history";
 
 pub fn talk_tools(ctx: Arc<AgentToolsContext>) -> Vec<Arc<dyn Tool>> {
@@ -71,8 +79,8 @@ fn own_talk(service: &AgentService, id: &str, uid: &str) -> Result<Session, Tool
 
 #[derive(Debug, Deserialize)]
 struct SendArgs {
+    id: Said,
     message: String,
-    session: String,
     #[serde(default)]
     wait_seconds: Option<u64>,
 }
@@ -81,48 +89,135 @@ struct SendTool {
     ctx: Arc<AgentToolsContext>,
 }
 
+/// One message on its way into a talk.
+struct Sent<'a> {
+    ctx: &'a Arc<AgentToolsContext>,
+    service: Arc<AgentService>,
+    uid: String,
+    channel: String,
+    /// The id its turn is polled by, the same however often it is sent.
+    turn_id: String,
+    args: SendArgs,
+}
+
 impl SendTool {
     async fn run(&self, input: serde_json::Value) -> Result<ToolResult, ToolResult> {
         let args: SendArgs = parsed(input)?;
         let uid = caller()?;
         let service = reach_agent(&self.ctx, &uid, Some(&here()?))?;
-        let going_on = match args.session.trim() {
-            NEW => None,
-            id => Some(own_talk(&service, id, &uid)?),
-        };
-        let channel = match &going_on {
-            Some(session) => session.channel.clone(),
-            None => talk::new_channel(&uid),
-        };
+        let channel = talk::channel(&uid, args.id.talk);
         if let Some(why) = crate::commands::not_run(&args.message, &channel, &uid) {
             return Err(ToolResult::failure(why, 0));
         }
+        let sent = Sent {
+            ctx: &self.ctx,
+            turn_id: args.id.turn_id(&uid, service.agent_id.as_str()),
+            service,
+            uid,
+            channel,
+            args,
+        };
+        let give_up = Instant::now() + SETTING_UP;
+        loop {
+            if let Some(stands) = sent.stands().await? {
+                return Ok(stands);
+            }
+            if let Some(turn) = sent.begin().await? {
+                turn.wait(self.ctx.turn_wait(sent.args.wait_seconds)).await;
+                return Ok(turn_result(&self.ctx, &turn, Some(sent.turn_id)).await);
+            }
+            if Instant::now() >= give_up {
+                return Err(ToolResult::failure(BUSY, 0));
+            }
+            tokio::time::sleep(LOOK_AGAIN).await;
+        }
+    }
+}
+
+impl Sent<'_> {
+    /// Where it stands when it was taken before: its turn, wherever that
+    /// runs, or its reply. A turn cut short is reported failed and never run
+    /// again: what it did before that isn't known.
+    async fn stands(&self) -> Result<Option<ToolResult>, ToolResult> {
+        let ask = Ask::PollTalk {
+            turn_id: self.turn_id.clone(),
+        };
+        if let Some(turn) = self.ctx.answer(&self.uid, ask).await {
+            return Ok(Some(turn));
+        }
+        let (session, standing) = standing(
+            self.service.sessions.as_ref(),
+            &self.channel,
+            &self.uid,
+            &self.args.id.to_string(),
+        )
+        .map_err(|e| ToolResult::failure(format!("could not read the talk: {e:#}"), 0))?;
+        let payload = |status: &str| {
+            serde_json::json!({
+                "status": status,
+                "session_id": session,
+                "agent_id": self.service.agent_id.as_str(),
+            })
+        };
+        Ok(match standing {
+            Standing::Unsaid => None,
+            Standing::Running => {
+                let mut running = payload("running");
+                running["turn_id"] = self.turn_id.clone().into();
+                Some(ToolResult::success(running, 0))
+            }
+            Standing::Answered(reply) => {
+                let mut done = payload("done");
+                done["reply"] = reply.into();
+                Some(ToolResult::success(done, 0))
+            }
+            Standing::CutShort => Some(ToolResult::failure(CUT_SHORT, 0)),
+        })
+    }
+
+    /// Its turn, started and followed whether or not the caller stays;
+    /// `None` while another of its talk's messages is being taken.
+    async fn begin(&self) -> Result<Option<Arc<ChatTurn>>, ToolResult> {
+        let Some(talking) = self.ctx.turns.talking(&self.channel) else {
+            return Ok(None);
+        };
         // Counted apart from the person's own turns, which talks never crowd out.
         let slot = self
             .ctx
             .turns
-            .admit(&format!("{}{uid}", talk::CHANNEL_PREFIX))?;
-        let session = match going_on {
-            Some(session) => session.id,
-            None => service.create_new_session(&channel, &uid).map_err(|e| {
-                ToolResult::failure(format!("could not start a new session: {e:#}"), 0)
-            })?,
+            .admit(&format!("{}{}", talk::CHANNEL_PREFIX, self.uid))?
+            .of(talking);
+        let start = Start {
+            kind: Kind::Talk,
+            uid: self.uid.clone(),
+            channel: self.channel.clone(),
+            message: self.args.message.clone(),
+            external_id: Some(self.args.id.to_string()),
+            resume: None,
+            self_serve: SelfServe::Unanswerable,
+            wait_seconds: None,
+            slot,
         };
-        start_turn(
-            &self.ctx,
-            &service,
-            Start {
-                kind: Kind::Talk,
-                uid,
-                channel,
-                message: args.message,
-                resume: Some(session),
-                self_serve: SelfServe::Unanswerable,
-                wait_seconds: args.wait_seconds,
-                slot,
-            },
-        )
-        .await
+        let (ctx, service) = (Arc::clone(self.ctx), Arc::clone(&self.service));
+        let turn_id = self.turn_id.clone();
+        let begun = SessionContext::capture()
+            .spawn(async move {
+                let turn = begin_turn(&ctx, &service, start).await?;
+                ctx.turns.insert_as(turn_id.clone(), Arc::clone(&turn));
+                turn.hold(Key::Turn(turn_id)).await;
+                Ok::<_, eyre::Report>(turn)
+            })
+            .await
+            .map_err(eyre::Report::from)
+            .and_then(|begun| begun);
+        match begun {
+            Ok(turn) => Ok(Some(turn)),
+            Err(e) if e.is::<AlreadySaid>() || crate::session_turn_claim::held(&e) => Ok(None),
+            Err(e) => Err(ToolResult::failure(
+                format!("could not start the turn: {e:#}"),
+                0,
+            )),
+        }
     }
 }
 
@@ -133,18 +228,18 @@ impl Tool for SendTool {
     }
 
     fn description(&self) -> &str {
-        "For an agent on another hub, speaking for the person: send this agent a message in a talk and get its reply. The talk runs with a member's powers, can't ask the person for an OK, and starts nothing that carries on after it. session=\"new\" starts a talk; the session_id it returns continues it. A reply longer than wait_seconds in coming returns status \"running\" with a turn_id for talk.poll."
+        "For an agent on another hub, speaking for the person: send this agent a message in a talk and get its reply. The talk runs with a member's powers, can't ask the person for an OK, and starts nothing that carries on after it. id names the message, `<talk>:<number>`: the talk's own UUID, the same for each of its messages, and the message's number in it; sent again under the same id, it is answered for and never run twice. A reply longer than wait_seconds in coming returns status \"running\" with a turn_id for talk.poll."
     }
 
     fn input_schema(&self) -> serde_json::Value {
         serde_json::json!({
             "type": "object",
             "properties": {
+                "id": { "type": "string", "description": "`<talk>:<number>`: the talk's UUID, the same for all its messages, and this message's number in it" },
                 "message": { "type": "string", "description": "What to say to the agent" },
-                "session": { "type": "string", "description": "\"new\", or the session_id of the talk to continue" },
                 "wait_seconds": { "type": "integer", "minimum": 1, "description": "How long to wait for the reply before returning a turn_id" }
             },
-            "required": ["message", "session"]
+            "required": ["id", "message"]
         })
     }
 

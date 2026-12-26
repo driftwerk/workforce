@@ -80,13 +80,9 @@ impl PeerError {
 /// A talk's transport.
 #[async_trait]
 pub trait Peers: Send + Sync {
-    /// Sends `message` to `at`'s peer in its remote `session`, or a new one.
-    async fn chat(
-        &self,
-        at: &Reach<'_>,
-        message: &str,
-        session: Option<&str>,
-    ) -> Result<Turn, PeerError>;
+    /// Sends `message` to `at`'s peer under its `id`: sent again, the hub
+    /// answers for the turn it started rather than starting another.
+    async fn chat(&self, at: &Reach<'_>, id: &str, message: &str) -> Result<Turn, PeerError>;
 
     async fn poll(&self, at: &Reach<'_>, turn: &str) -> Result<Turn, PeerError>;
 
@@ -231,15 +227,10 @@ impl HubPeers {
 
 #[async_trait]
 impl Peers for HubPeers {
-    async fn chat(
-        &self,
-        at: &Reach<'_>,
-        message: &str,
-        session: Option<&str>,
-    ) -> Result<Turn, PeerError> {
+    async fn chat(&self, at: &Reach<'_>, id: &str, message: &str) -> Result<Turn, PeerError> {
         let args = json!({
+            "id": id,
             "message": message,
-            "session": session.unwrap_or("new"),
             "wait_seconds": CHAT_WAIT_SECONDS,
         });
         turn_of(&self.call(at, "talk.send", args).await?)

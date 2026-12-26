@@ -2276,7 +2276,7 @@ mod tests {
     async fn compacting_a_talk_keeps_nothing_of_it_as_memory() {
         for (channel, kept) in [
             ("desk".to_string(), 1),
-            (crate::talk::new_channel("sam"), 0),
+            (crate::talk::testing::new_channel("sam"), 0),
         ] {
             let llm = Arc::new(MockCompactionLlm::new(vec!["One.", "Two."]));
             let writer = Arc::new(MockMemoryWriter::new());

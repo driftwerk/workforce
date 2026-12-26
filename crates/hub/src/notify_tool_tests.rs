@@ -512,7 +512,7 @@ async fn a_talk_promises_nothing_and_leaves_no_job() {
     for asked in [when_merged("All merged"), checked.clone()] {
         let refused = workforce_agent::runner::CURRENT_SESSION_KEY
             .scope(
-                workforce_agent::talk::new_channel("ann"),
+                workforce_agent::talk::testing::new_channel("ann"),
                 fx.send("ann", asked),
             )
             .await;

@@ -5,7 +5,8 @@
 //! write checks the talk is still open and its lease still the one it
 //! claimed, so a Stop or a revoke that lands while a call is out wins (the
 //! late reply is not kept), and a step that outlived its lease writes
-//! nothing. A message whose step died after sending it is sent again.
+//! nothing. A message whose step died after sending it is sent again, under
+//! the id it had ([`Said`]), so the remote hub never starts it twice.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,6 +18,7 @@ use workforce_desk::Desk;
 use super::peers::{HubPeers, PeerError, Peers, Reach, Turn};
 use super::{outbound, tell, Heard, Message, PgTalks, Talk, TalkError, FAILURES_UPDATING};
 use crate::gateway::GatewayState;
+use crate::remote_mcp::talk_said::Said;
 
 /// How often a replica looks for talks due.
 const PASS: Duration = Duration::from_secs(2);
@@ -96,7 +98,11 @@ pub async fn step(
             Some(m) => (
                 Some(m.seq),
                 peers
-                    .chat(&at, &outbound(&m.text, m.speaker, name), session)
+                    .chat(
+                        &at,
+                        &Said::new(talk.id, m.seq).to_string(),
+                        &outbound(&m.text, m.speaker, name),
+                    )
                     .await
                     .map(Polled::Turn),
             ),

@@ -412,7 +412,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = store();
         seed_session(&store, "a", "eval:t1", 60, &[("a set's question", "42")]);
-        let talk = workforce_agent::talk::new_channel("sam");
+        let talk = workforce_agent::talk::testing::new_channel("sam");
         seed_session(&store, "a", &talk, 60, &[("another agent's words", "ok")]);
         seed_session(&store, "a", "web", 120, &[("q1", "a1")]);
         let turns = scan_experiential_sessions(&store, dir.path(), "a", 3600, Utc::now()).unwrap();

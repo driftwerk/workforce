@@ -1072,7 +1072,7 @@ mod driving {
     struct Fake {
         answers: parking_lot::Mutex<VecDeque<Result<Turn, PeerError>>>,
         history: Option<String>,
-        sent: parking_lot::Mutex<Vec<(String, Option<String>)>>,
+        sent: parking_lot::Mutex<Vec<(String, String)>>,
         stops: Option<(Arc<PgTalks>, Uuid)>,
     }
 
@@ -1091,16 +1091,9 @@ mod driving {
 
     #[async_trait]
     impl Peers for Fake {
-        async fn chat(
-            &self,
-            at: &Reach<'_>,
-            message: &str,
-            session: Option<&str>,
-        ) -> Result<Turn, PeerError> {
+        async fn chat(&self, at: &Reach<'_>, id: &str, message: &str) -> Result<Turn, PeerError> {
             assert_eq!((at.origin, at.peer), (ORIGIN, "lattice"));
-            self.sent
-                .lock()
-                .push((message.to_string(), session.map(str::to_string)));
+            self.sent.lock().push((id.to_string(), message.to_string()));
             if let Some((store, id)) = &self.stops {
                 store
                     .stop("p", *id, Stop::Person, super::at(0))
@@ -1179,9 +1172,9 @@ mod driving {
             assert_eq!(
                 fake.sent.lock().clone(),
                 [(
+                    format!("{}:1", talk.id),
                     "From Desk, Sam's agent, on their behalf:\n\nHi, can you check these?"
                         .to_string(),
-                    None
                 )]
             );
             let (talk, messages) = now_of(&s, talk.id).await;
@@ -1215,7 +1208,12 @@ mod driving {
             assert_eq!(due.len(), 1);
             fake.answers.lock().push_back(done("Welcome"));
             kept(step(&s, &fake, &due[0], None, later).await.unwrap());
-            assert_eq!(fake.sent.lock()[1].1.as_deref(), Some("s1"));
+            let (first, second) = {
+                let sent = fake.sent.lock();
+                (sent[0].0.clone(), sent[1].0.clone())
+            };
+            assert!(second.starts_with(&talk.id.to_string()));
+            assert_ne!(first, second);
         })
         .await;
     }
@@ -1587,6 +1585,7 @@ mod taking {
     use std::sync::Arc;
 
     use axum::http::StatusCode;
+    use uuid::Uuid;
     use workforce_postgres::test_support::with_test_pool;
 
     use super::super::origin;
@@ -1620,7 +1619,7 @@ mod taking {
                 peer: "default",
             };
             let turn = HubPeers::new(Arc::clone(&local.fx.state), desk)
-                .chat(&at, "Hello from Desk", None)
+                .chat(&at, &format!("{}:1", Uuid::new_v4()), "Hello from Desk")
                 .await;
             assert!(
                 matches!(&turn, Ok(Turn::Done { reply, .. }) if reply == "done"),

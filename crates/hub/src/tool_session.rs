@@ -123,7 +123,7 @@ mod tests {
         })
         .await;
         // From a talk, itself.
-        let key = workforce_agent::talk::new_channel(SAM);
+        let key = workforce_agent::talk::testing::new_channel(SAM);
         let talk = store.get_or_create(&key, SAM, "allan").unwrap();
         as_sam(
             &talk.id,
