@@ -1889,9 +1889,15 @@ async fn a_need_set_aside_through_one_copy_of_the_hub_is_aside_on_every_other() 
             let mut hub = hub(pool, dir.path()).await;
             let id = hub.paired(false).await;
             let phone = hub.phones.connect(id).await.unwrap();
+            let desk = hub.phones.desk.clone();
+            let session = new_session(&desk, dir.path(), "acme-web").await;
             let copy = async || {
                 let store = PgFloorStore::with_pool(kept.clone()).await.unwrap();
-                Sources::new(crate::floor::Installed::open(store), Arc::new(|| None))
+                let desk = desk.clone();
+                Sources::new(
+                    crate::floor::Installed::open(store),
+                    Arc::new(move || Some(desk.clone())),
+                )
             };
             let (first, second) = (copy().await, copy().await);
             Arc::get_mut(&mut hub.phones).unwrap().floor = Some(first.clone());
@@ -1904,8 +1910,8 @@ async fn a_need_set_aside_through_one_copy_of_the_hub_is_aside_on_every_other() 
                 id: Uuid::new_v4(),
                 owner: Some(hub.person.clone()),
                 subject: Subject::Session {
-                    id: Uuid::new_v4(),
-                    engine: workforce_desk::model::Engine::Claude,
+                    id: session.id,
+                    engine: session.engine,
                 },
                 name: "acme-web".into(),
                 place: Place::Session,
