@@ -282,6 +282,7 @@ pub(super) fn turn_ops(
     let settle = || TurnOp::Settle {
         subject: subject.key(),
         owner: None,
+        turn: None,
         at,
     };
     let mut ops = Vec::new();

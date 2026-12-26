@@ -1054,7 +1054,10 @@ impl State {
         for settling in ops.iter().filter_map(crate::floor::settles) {
             match settling.target {
                 Target::EarlierThan(turn) => self.asked_turns.insert(id, turn),
-                Target::Subject { .. } => self.asked_turns.remove(&id),
+                Target::Subject { only, .. } => match only {
+                    Some(turn) if !self.asks_at(id, turn) => None,
+                    _ => self.asked_turns.remove(&id),
+                },
             };
         }
     }
@@ -3836,14 +3839,18 @@ impl Desk {
         self.saved(st, Some(before), r);
     }
 
-    /// Session `id` ends a turn on a question, its reply kept as `heard`: one
+    /// Session `id` ends a turn on `asked`, its reply kept as `heard`: one
     /// still asking worked again with none of it seen, so what it asks now is
     /// asked by a turn of its own. The end of one turn may be said twice: only
-    /// a reply other than the last is another turn's.
-    fn asks_anew(&self, id: Uuid, heard: Option<&str>) {
+    /// a reply other than the last, or another call refused, is another
+    /// turn's.
+    fn asks_anew(&self, id: Uuid, heard: Option<&str>, asked: &Asked) {
         let mut st = self.0.state.lock();
         let another = st.records.get(&id).is_some_and(|r| {
-            r.state == SessionState::Asking && heard.is_some() && r.last_reply.as_deref() != heard
+            let said_other = heard.is_some() && r.last_reply.as_deref() != heard;
+            let was = r.asked.as_ref().and_then(Asked::refused_call);
+            let refused_other = asked.refused_call().is_some_and(|call| was != Some(call));
+            r.state == SessionState::Asking && (said_other || refused_other)
         });
         if another {
             self.change_in(&mut st, None, id, |r, _| {
@@ -6088,8 +6095,9 @@ impl Desk {
     /// one that worked on or stopped since stays as it is. `meant`, the turn
     /// that ended on the question, holds it to that one: a session that asks
     /// something else by then is left asking. One Desk knows of no more (its
-    /// log couldn't be read or written) is settled there all the same, so what
-    /// is listed can always be dismissed. Without it, only what the session
+    /// log couldn't be read or written) is settled there all the same, and
+    /// nothing else with it: what is listed can always be dismissed, and what
+    /// the session may have asked since stays. Without it, only what the session
     /// asks now is dismissed, and nothing by the person while its boss has
     /// that: they may have meant something else of the session's.
     pub fn dismiss_asked(
@@ -6116,16 +6124,20 @@ impl Desk {
         if known && meant.is_some_and(|turn| !st.asks_at(id, turn)) {
             return Err(DeskError::AskedAnew);
         }
-        self.change_in(&mut st, None, id, |r, _| {
-            if asking {
-                r.state = SessionState::Done;
-            }
-            r.asked = None;
-        });
-        if !asking {
+        let unknown = meant.is_some() && !known;
+        if !(asking && unknown) {
+            self.change_in(&mut st, None, id, |r, _| {
+                if asking {
+                    r.state = SessionState::Done;
+                }
+                r.asked = None;
+            });
+        }
+        if !asking || unknown {
             let over = [TurnOp::Settle {
                 subject: SubjectKey::session(id),
                 owner: None,
+                turn: meant,
                 at: Utc::now(),
             }];
             st.asked_after(id, &over);
@@ -6134,7 +6146,7 @@ impl Desk {
         drop(st);
         self.tell_kept_cut_off(id);
         let view = self.view(id)?;
-        if let Some(by) = by {
+        if let Some(by) = by.filter(|_| !unknown) {
             self.note(by.event(
                 Kind::Dismissed,
                 Some(Party::session(&view)),
@@ -8603,8 +8615,8 @@ impl Desk {
         let heard = said
             .as_deref()
             .and_then(|reply| self.reply_heard(id, Some(reply), None));
-        if asked.is_some() {
-            self.asks_anew(id, heard.as_deref());
+        if let Some(asked) = &asked {
+            self.asks_anew(id, heard.as_deref(), asked);
         }
         self.change(id, |r, mut l| {
             // The person spoke while it was read: that answers it.
@@ -9669,8 +9681,8 @@ impl Desk {
                 }
                 _ => None,
             };
-            if asked.is_some() {
-                self.asks_anew(id, heard.as_deref());
+            if let Some(asked) = &asked {
+                self.asks_anew(id, heard.as_deref(), asked);
             }
             self.change(id, |r, mut l| {
                 r.cli_session_id.get_or_insert_with(|| thread.clone());
@@ -14325,6 +14337,67 @@ mod tests {
             let v = second.view(s.id).unwrap();
             assert_eq!((v.state, v.asked), (SessionState::Stopped, None));
             assert!(listed(&second, &logged).await.is_empty());
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn dismissing_a_question_desk_knows_no_more_of_leaves_a_newer_one_and_notes_nothing() {
+        with_test_pool(build_pool, |pool| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let (d, logged) = logged_desk(pool, dir.path(), fake_cli(dir.path())).await;
+            let s = new_session(&d, dir.path()).await;
+            turn_ending(&d, s.id, "ship it", "Should I deploy it to staging?").await;
+            turn_ending(&d, s.id, "yes", "Should I erase the old records?").await;
+            let [older, newer] = asked_turns(&logged, 2).await[..] else {
+                panic!("two questions")
+            };
+            let dismissals = async || {
+                d.persisted().await;
+                let page = d.activity(crew::Filter::All, None, 100).await.unwrap();
+                let is_one = |e: &&Event| e.kind == Kind::Dismissed;
+                page.events.iter().filter(is_one).count()
+            };
+            // As after a log that couldn't be read at start.
+            d.0.state.lock().asked_turns.clear();
+            d.dismiss_asked(s.id, Some(older), Some(By::you())).unwrap();
+            assert_eq!(d.view(s.id).unwrap().state, SessionState::Asking);
+            assert_eq!(listed(&d, &logged).await, [newer]);
+            assert_eq!(dismissals().await, 0);
+
+            d.dismiss_asked(s.id, None, Some(By::you())).unwrap();
+            assert!(listed(&d, &logged).await.is_empty());
+            assert_eq!(dismissals().await, 1);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn each_refused_call_a_session_stops_on_without_a_word_is_its_own_question() {
+        with_test_pool(build_pool, |pool| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let (d, logged) = logged_desk(pool, dir.path(), fake_cli(dir.path())).await;
+            let s = new_session(&d, dir.path()).await;
+            post(
+                &d,
+                s.id,
+                json!({"hook_event_name": "UserPromptSubmit", "prompt": "tidy up"}),
+            )
+            .await;
+            let stopped_on = async |command: &str| {
+                let denied = json!({"hook_event_name": "PermissionDenied", "tool_name": "Bash",
+                    "tool_input": {"command": command}, "reason": "[Destructive]"});
+                post(&d, s.id, denied).await;
+                post(&d, s.id, json!({"hook_event_name": "Stop"})).await;
+                assert_eq!(d.view(s.id).unwrap().state, SessionState::Asking);
+                listed(&d, &logged).await
+            };
+            let first = stopped_on("rm -rf build").await;
+            assert_eq!(first.len(), 1);
+            assert_eq!(stopped_on("rm -rf build").await, first, "said twice");
+            let second = stopped_on("rm -rf dist").await;
+            assert_eq!(second.len(), 1);
+            assert_ne!(second, first);
         })
         .await;
     }
