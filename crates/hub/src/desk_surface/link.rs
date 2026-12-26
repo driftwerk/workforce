@@ -432,7 +432,7 @@ mod tests {
     /// itself; what moves no thread doesn't.
     #[test]
     fn a_change_to_a_thread_says_threads_changed_beside_itself() {
-        let thread = "desk:thread:m1";
+        let thread = "desk:thread:7c9e6679-7425-40de-944b-e07fc1f90ae7";
         let moved = |frame: LinkFrame<'_>| {
             frame
                 .threads_moved()
