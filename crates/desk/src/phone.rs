@@ -55,6 +55,9 @@ const UNREAD_FOR: Duration = Duration::from_secs(if cfg!(test) { 4 } else { 30 }
 /// or what changes on Desk. Each begins with all there is to show.
 pub const VIEWS_MAX: usize = 6;
 
+/// The most a phone has open at once of what a speech provider is asked for.
+const VOICED_MAX: usize = 2;
+
 /// Why a phone is refused, as its app is told.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PhoneRefused {
@@ -189,6 +192,7 @@ pub struct Phone {
     holds: HoldsHub,
     now: watch::Receiver<Now>,
     views: Arc<Semaphore>,
+    voiced: Arc<Semaphore>,
 }
 
 /// Where Desk's sessions are read and acted on.
@@ -231,6 +235,7 @@ impl Phone {
             holds,
             now,
             views: Arc::new(Semaphore::new(VIEWS_MAX)),
+            voiced: Arc::new(Semaphore::new(VOICED_MAX)),
         })
     }
 
@@ -264,6 +269,12 @@ impl Phone {
     /// [`VIEWS_MAX`] already.
     pub fn view(&self) -> Option<OwnedSemaphorePermit> {
         Arc::clone(&self.views).try_acquire_owned().ok()
+    }
+
+    /// Room to ask a speech provider for something, held until it answers;
+    /// None when it has [`VOICED_MAX`] open already.
+    pub(crate) fn voiced(&self) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.voiced).try_acquire_owned().ok()
     }
 
     /// Waits until it is let in no longer.

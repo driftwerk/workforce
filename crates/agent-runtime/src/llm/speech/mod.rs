@@ -44,6 +44,18 @@ pub struct SpeechRequest<'a> {
     pub speed: Option<f32>,
     /// The turn user's own voice id (`users/{uid}/speech/<provider>/voice`).
     pub voice: Option<String>,
+    /// Someone is waiting to hear it, in a conversation: a provider that can
+    /// trade some quality for a sooner answer does.
+    pub live: bool,
+}
+
+/// A provider's answer that it won't speak: its HTTP status, and what is told
+/// of it, which never holds the key.
+#[derive(Debug, thiserror::Error)]
+#[error("{said}")]
+pub struct Unspoken {
+    pub status: u16,
+    pub said: String,
 }
 
 /// Synthesized audio.
@@ -87,6 +99,7 @@ impl SpeechProvider for Marked {
                 text,
                 speed: req.speed,
                 voice: req.voice.clone(),
+                live: req.live,
             })
             .await
     }
