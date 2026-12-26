@@ -3972,6 +3972,43 @@ mod postgres {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn work_handed_to_a_helper_as_it_ends_is_never_left_with_it() {
+        on_postgres(|a, b, _, _| async move {
+            let main = conversation(&*a, &unique("kingsley"), "main").await;
+            let ask = a
+                .add_item(&item(main.id, "Audit the migrations", 0))
+                .await
+                .unwrap();
+            let helper = a
+                .ensure_helper(Uuid::new_v4(), &main, ask.id, "row-1")
+                .await
+                .unwrap();
+            let told = told_main(main.id);
+            for n in 0..40 {
+                let brief = notice(helper.id, NoticeKind::Handed, &format!("brief:{n}"));
+                a.start_helper(helper.id, n, ask.id, &brief)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let more = a
+                    .add_item(&item(main.id, &format!("Count the rows {n}"), 0))
+                    .await
+                    .unwrap();
+                let (ended, handed) = tokio::join!(
+                    a.end_helper(helper.id, n + 1, "ended", &told),
+                    b.hand(more.id, helper.id)
+                );
+                assert!(ended.unwrap().is_some(), "ended, round {n}");
+                handed.unwrap();
+                for id in [ask.id, more.id] {
+                    assert_eq!(held_by(&*a, id).await, None, "round {n}");
+                }
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn hands_of_nested_work_at_once_never_deadlock() {
         on_postgres(|a, b, _, _| async move {
             let main = conversation(&*a, &unique("kingsley"), "main").await;

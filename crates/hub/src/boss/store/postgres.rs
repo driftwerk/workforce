@@ -152,20 +152,38 @@ impl PostgresBossStore {
     }
 }
 
-/// [`PostgresBossStore::handed`], inside the caller's transaction `tx`, one
-/// hand in a family at a time, so hands of nested items never deadlock.
+/// The hands in `family`, main's work, locked for the rest of `tx`: one at
+/// a time, so hands of nested items never deadlock, and what each reads
+/// after it is what the hand before it left.
+async fn hands_locked(tx: &Transaction<'_>, family: Uuid) -> Result<()> {
+    tx.execute(
+        "SELECT pg_advisory_xact_lock(hashtextextended('boss.hands:' || $1::uuid::text, 0))",
+        &[&family],
+    )
+    .await?;
+    Ok(())
+}
+
+/// [`PostgresBossStore::handed`], inside the caller's transaction `tx`,
+/// under its family's [`hands_locked`].
 async fn handed_in(
     tx: &Transaction<'_>,
     item: Uuid,
     from: Option<Option<Uuid>>,
     to: Uuid,
 ) -> Result<bool> {
-    tx.execute(
-        "SELECT pg_advisory_xact_lock(hashtextextended('boss.hands:' || conversation::text, 0)) \
-         FROM work_items WHERE id = $1",
-        &[&item],
-    )
-    .await?;
+    let Some(family) = tx
+        .query_opt(
+            "SELECT conversation FROM work_items WHERE id = $1",
+            &[&item],
+        )
+        .await?
+        .map(|row| row.try_get::<_, Uuid>(0))
+        .transpose()?
+    else {
+        return Ok(false);
+    };
+    hands_locked(tx, family).await?;
     let Some(root) = tx
         .query_opt(
             "SELECT w.conversation FROM work_items w JOIN conversations c \
@@ -919,6 +937,7 @@ impl BossStore for PostgresBossStore {
         {
             said |= record_ended_in(&tx, &notice, well).await?.is_some();
         }
+        hands_locked(&tx, root).await?;
         for row in tx
             .query(
                 "SELECT w.id FROM work_items w WHERE w.held_by = $1 \
