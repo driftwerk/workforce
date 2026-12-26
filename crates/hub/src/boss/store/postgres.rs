@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -152,13 +152,20 @@ impl PostgresBossStore {
     }
 }
 
-/// [`PostgresBossStore::handed`], inside the caller's transaction `tx`.
+/// [`PostgresBossStore::handed`], inside the caller's transaction `tx`, one
+/// hand in a family at a time, so hands of nested items never deadlock.
 async fn handed_in(
     tx: &Transaction<'_>,
     item: Uuid,
     from: Option<Option<Uuid>>,
     to: Uuid,
 ) -> Result<bool> {
+    tx.execute(
+        "SELECT pg_advisory_xact_lock(hashtextextended('boss.hands:' || conversation::text, 0)) \
+         FROM work_items WHERE id = $1",
+        &[&item],
+    )
+    .await?;
     let Some(root) = tx
         .query_opt(
             "SELECT w.conversation FROM work_items w JOIN conversations c \
@@ -189,6 +196,8 @@ async fn handed_in(
         .await?
         .iter()
         .filter_map(|row| row.get::<_, Option<String>>(0))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
         .collect();
     tx.execute(
         "INSERT INTO charges (session, conversation, root) \

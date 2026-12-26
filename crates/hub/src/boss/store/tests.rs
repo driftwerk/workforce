@@ -2928,6 +2928,14 @@ pub(super) async fn charges(store: &dyn BossStore) {
         Some(channel.id),
         "work under it is acted on where it is"
     );
+    let same_session = store
+        .add_item(&WorkItem {
+            parent: Some(task.id),
+            holder: Holder::Session(session),
+            ..item(main.id, "Quote the fields", 2)
+        })
+        .await
+        .unwrap();
     assert_eq!(
         store
             .save_item(&WorkItem {
@@ -3003,9 +3011,13 @@ pub(super) async fn charges(store: &dyn BossStore) {
         .unwrap()
         .is_some());
 
-    assert!(store.hand(goal.id, main.id).await.unwrap());
+    assert!(
+        store.hand(goal.id, main.id).await.unwrap(),
+        "work two of whose items are on one session"
+    );
     assert_eq!(held_by(store, goal.id).await, None);
     assert_eq!(held_by(store, task.id).await, None);
+    assert_eq!(held_by(store, same_session.id).await, None);
     assert_eq!(
         store
             .charged_to(&session.to_string())
@@ -3899,11 +3911,6 @@ mod postgres {
     async fn a_helper_ending_as_its_request_is_taken_never_deadlocks_nor_takes_it_back() {
         on_postgres(|a, b, _, _| async move {
             let main = conversation(&*a, &unique("kingsley"), "main").await;
-            let sorted = |first: u8| {
-                let mut id = *Uuid::new_v4().as_bytes();
-                id[0] = first;
-                Uuid::from_bytes(id)
-            };
             let ask = a
                 .add_item(&WorkItem {
                     id: sorted(0xff),
@@ -3952,6 +3959,127 @@ mod postgres {
                     assert_eq!(held_by(&*a, id).await, elsewhere, "round {n}");
                 }
                 a.hand(ask.id, main.id).await.unwrap();
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn hands_of_nested_work_at_once_never_deadlock() {
+        on_postgres(|a, b, _, _| async move {
+            let main = conversation(&*a, &unique("kingsley"), "main").await;
+            let goal = a
+                .add_item(&WorkItem {
+                    id: sorted(0xff),
+                    ..item(main.id, "Billing export", 0)
+                })
+                .await
+                .unwrap();
+            let task = a
+                .add_item(&WorkItem {
+                    id: sorted(0x80),
+                    parent: Some(goal.id),
+                    ..item(main.id, "Semicolons for DE", 0)
+                })
+                .await
+                .unwrap();
+            let mut steps = Vec::new();
+            for n in 0..6 {
+                let step = WorkItem {
+                    id: sorted(0),
+                    parent: Some(task.id),
+                    holder: Holder::Session(Uuid::new_v4()),
+                    ..item(main.id, &format!("Step {n}"), n)
+                };
+                steps.push(a.add_item(&step).await.unwrap().id);
+            }
+            let mut channels = Vec::new();
+            for row in ["row-1", "row-2"] {
+                let channel = a
+                    .ensure_child(Uuid::new_v4(), &main, Some(Uuid::new_v4()), row)
+                    .await
+                    .unwrap();
+                channels.push(channel.id);
+            }
+            for n in 0..40 {
+                let (to_goal, to_task) = (channels[n % 2], channels[1 - n % 2]);
+                let (whole, part) =
+                    tokio::join!(a.hand(goal.id, to_goal), b.hand(task.id, to_task));
+                assert!(whole.unwrap() && part.unwrap(), "both handed, round {n}");
+                let holder = held_by(&*a, task.id).await;
+                for id in &steps {
+                    assert_eq!(held_by(&*a, *id).await, holder, "round {n}");
+                }
+                a.hand(goal.id, main.id).await.unwrap();
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_live_turn_on_a_helpers_inbox_as_it_ends_never_deadlocks() {
+        on_postgres(|a, b, _, _| async move {
+            let main = conversation(&*a, &unique("kingsley"), "main").await;
+            let ask = a
+                .add_item(&item(main.id, "Audit the migrations", 0))
+                .await
+                .unwrap();
+            let helper = a
+                .ensure_helper(Uuid::new_v4(), &main, ask.id, "row-1")
+                .await
+                .unwrap();
+            let id = helper.id;
+            let told = told_main(main.id);
+            for n in 0..ROUNDS {
+                let brief = notice(id, NoticeKind::Handed, &format!("brief:{n}"));
+                let starts = i64::try_from(n).unwrap();
+                a.start_helper(id, starts, ask.id, &brief)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let mut left = Vec::new();
+                for m in 0..8 {
+                    let kind = [NoticeKind::Person, NoticeKind::TurnEnd][m % 2];
+                    let words = notice(id, kind, &format!("left:{n}:{m}"));
+                    let seq = a.record(&words).await.unwrap().unwrap();
+                    left.push((seq, words.dedupe));
+                }
+                let seqs: Vec<i64> = left.iter().map(|(seq, _)| *seq).collect();
+                for seq in seqs.iter().rev() {
+                    a.give(id, &[*seq], "scrambled").await.unwrap();
+                }
+                a.release(id, None).await.unwrap();
+
+                let turn = format!("turn-{n}");
+                let (ended, ran) =
+                    tokio::join!(a.end_helper(id, starts + 1, "ended", &told), async {
+                        b.give(id, &seqs, &turn).await?;
+                        match n % 4 {
+                            0 => b.settle(id, &turn).await,
+                            1 => b.release(id, Some(turn.as_str())).await,
+                            2 => b.withdraw(id, &turn).await,
+                            _ => {
+                                b.settle(id, &turn).await?;
+                                b.regive(id, &turn, &format!("{turn}:again")).await
+                            }
+                        }
+                    });
+                assert!(ended.unwrap().is_some(), "ended, round {n}");
+                ran.unwrap();
+                a.end_helper(id, starts + 1, "ended", &told).await.unwrap();
+                for (_, dedupe) in &left {
+                    let notice = a.noticed(id, dedupe).await.unwrap().unwrap();
+                    assert_eq!(notice.state, NoticeState::Done, "{dedupe}");
+                    let to_main = a
+                        .noticed(main.id, &format!("wrote:{dedupe}"))
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        to_main.is_some(),
+                        notice.note.as_deref() == Some("ended"),
+                        "{dedupe} is main's once the end left it done"
+                    );
+                }
             }
         })
         .await;
@@ -4078,6 +4206,13 @@ mod postgres {
     }
 
     const ROUNDS: usize = 20;
+
+    /// A new id that sorts by `first`.
+    fn sorted(first: u8) -> Uuid {
+        let mut id = *Uuid::new_v4().as_bytes();
+        id[0] = first;
+        Uuid::from_bytes(id)
+    }
 
     /// Runs `once` on both replicas at the same time, `ROUNDS` times; what
     /// each round's two calls returned.
