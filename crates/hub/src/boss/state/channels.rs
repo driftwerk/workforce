@@ -19,10 +19,10 @@ use workforce_desk::{ConversationRead, ConversationUnread};
 use workforce_nats::chat::TurnControl;
 
 use super::{asker, boss_of, failed, refusal, refused, theirs, Asked, Routes, S};
-use crate::boss::channels::{self, Event, ARCHIVE_AFTER, FULL, OFF};
+use crate::boss::channels::{self, ARCHIVE_AFTER, FULL, OFF};
 use crate::boss::resume::Resumed;
 use crate::boss::store::{BossStore, ChannelState, Conversation, Holder, PauseWhy, WorkItem};
-use crate::boss::{notices, slack, updates, work, Bosses};
+use crate::boss::{slack, updates, work};
 use crate::serve::AgentService;
 
 /// A session at work on a channel's work, as its list shows it.
@@ -431,20 +431,6 @@ pub(super) async fn moved(
     }
 }
 
-/// Has main asked what is unanswered in `channel`, one of the boss
-/// `agent`'s the person closed.
-async fn asked_of_main(
-    r: &Routes,
-    bosses: &Bosses,
-    agent: &str,
-    channel: &Conversation,
-) -> eyre::Result<()> {
-    match r.crew.as_ref() {
-        Some(crew) => notices::hand_over(crew, bosses, agent, channel).await,
-        None => Ok(()),
-    }
-}
-
 pub(super) async fn stated(
     State(r): S,
     h: HeaderMap,
@@ -459,37 +445,20 @@ pub(super) async fn stated(
         Ok(found) => found,
         Err(refused) => return refused,
     };
-    let changed = async {
-        let was = channel.child.as_ref().map(|c| c.state);
-        let store = found.bosses.store.as_ref();
-        let now = match state {
-            ChannelState::Open => store.set_channel_state(id, state).await?,
-            // Never refused, and nothing left behind: its work, its own open
-            // work too, and what waits on an answer there go to main.
-            ChannelState::Done | ChannelState::Archived => {
-                store.close(id, true).await?;
-                asked_of_main(&r, &found.bosses, &agent, &channel).await?;
-                if state == ChannelState::Archived {
-                    store.set_channel_state(id, state).await?;
-                    // What came as it was archived.
-                    asked_of_main(&r, &found.bosses, &agent, &channel).await?;
-                }
-                store.conversation(id).await?
-            }
-        };
-        if state != ChannelState::Open && was == Some(ChannelState::Open) {
-            let said = format!("The person marked it {}.", state.as_str());
-            let key = store.now().await?.timestamp_millis().to_string();
-            channels::tell_main(&found.bosses, &channel, Event::Closed, &key, &said).await?;
+    let changed = match state {
+        ChannelState::Open => found.bosses.store.set_channel_state(id, state).await,
+        // Never refused, and nothing left behind.
+        ChannelState::Done | ChannelState::Archived => {
+            let crew = r.crew.as_deref();
+            let closed =
+                channels::closed_by_person(crew, &found.bosses, &agent, &channel, state).await;
+            closed.map(|()| Some(channel))
         }
-        eyre::Ok(now)
     };
-    match changed.await {
-        Ok(Some(c)) => Json(json!({
-            "conversation": c.id,
-            "channel_state": c.child.map(|c| c.state.as_str()),
-        }))
-        .into_response(),
+    match changed {
+        Ok(Some(c)) => {
+            Json(json!({ "conversation": c.id, "channel_state": state.as_str() })).into_response()
+        }
         Ok(None) => refusal(StatusCode::NOT_FOUND, "no_channel"),
         Err(e) => failed(e),
     }

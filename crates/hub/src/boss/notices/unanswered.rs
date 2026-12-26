@@ -15,8 +15,8 @@ use workforce_desk::model::SessionView;
 use workforce_desk::sight::lasted;
 
 use super::Listener;
-use crate::boss::store::{Conversation, NewNotice, Notice, NoticeState};
-use crate::boss::{BossStore, Bosses};
+use crate::boss::store::{Notice, NoticeState};
+use crate::boss::BossStore;
 use crate::desk_crew::{CrewHub, Unanswered};
 
 /// The most of one conversation's questions looked at in a sweep.
@@ -157,33 +157,32 @@ pub(crate) async fn unanswered_in(
     Ok(false)
 }
 
-/// Asks main what sessions asked the boss `agent` in the child `c` that
-/// may still be unanswered, `c` closed by the person: once each, and looked
-/// past in `c` once main has it.
-pub(crate) async fn hand_over(
+/// The seqs of the questions sessions asked the boss `agent` in
+/// `conversation` that are known to be answered. One that can't be looked
+/// up isn't: whoever is asked it again looks past it once it is.
+pub(crate) async fn settled_in(
     crew: &CrewHub,
-    bosses: &Bosses,
+    store: &dyn BossStore,
     agent: &str,
-    c: &Conversation,
-) -> Result<()> {
-    let store = bosses.store.as_ref();
-    let asks = store.open_asks(c.id, usize::MAX).await?;
-    let superseded = superseded(&asks);
+    conversation: Uuid,
+) -> Result<Vec<i64>> {
+    let asks = store.open_asks(conversation, usize::MAX).await?;
+    let mut settled = superseded(&asks);
     for n in &asks {
-        let settled = superseded.contains(&n.seq)
-            || matches!(waiting(crew, agent, n).await?, Unanswered::Settled);
-        if !settled {
-            let asked = NewNotice {
-                conversation: c.root(),
-                ..n.notice.clone()
-            };
-            if store.record(&asked).await?.is_some() {
-                bosses.bus.kick(asked.conversation).await;
+        match waiting(crew, agent, n).await {
+            Ok(Unanswered::Settled) => {
+                settled.insert(n.seq);
             }
+            Ok(_) => {}
+            Err(e) => tracing::warn!(
+                %conversation,
+                notice = n.seq,
+                error = format!("{e:#}"),
+                "whether a question in a channel being closed is answered couldn't be read: main is asked it"
+            ),
         }
-        store.mark_waited(c.id, n.seq).await?;
     }
-    Ok(())
+    Ok(settled.into_iter().collect())
 }
 
 /// Looks past question `n` once it is settled or no longer `open`, or

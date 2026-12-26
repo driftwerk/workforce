@@ -316,7 +316,7 @@ async fn closed(r: &Reached<'_>, input: &Value) -> Result<String, String> {
     if archive {
         return archived(r, &channel, &name).await;
     }
-    if let Some(open) = store.close(channel.id, false).await.map_err(unkept)? {
+    if let Some(open) = store.close(channel.id).await.map_err(unkept)? {
         return Err(format!(
             "Not closed: its work “{}” is still open. Mark it done with crew.work (with its evidence), drop it, or take it back first.",
             open.title
@@ -340,7 +340,7 @@ async fn archived(r: &Reached<'_>, channel: &Conversation, name: &str) -> Result
         .map_or(ChannelState::Done, |c| c.state);
     if was == ChannelState::Open {
         // Closed first, so it is given no more work and keeps none.
-        if let Some(open) = store.close(channel.id, false).await.map_err(unkept)? {
+        if let Some(open) = store.close(channel.id).await.map_err(unkept)? {
             return Err(holds(name, &open));
         }
     }

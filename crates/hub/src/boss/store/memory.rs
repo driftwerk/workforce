@@ -11,10 +11,12 @@ use workforce_common::session::{reassigned_channel, SessionAttachment};
 use super::{
     owned_by, BossStore, ChannelState, Charge, Child, Conversation, Digest, DigestState, Held,
     HeldKind, Holder, LineWaits, NewDigest, NewNotice, NewSlackLine, Notice, NoticeKind,
-    NoticeState, Opened, Pause, PauseWhy, Pausing, RoundupSlot, RoundupState, SetBy, SlackLine,
-    SlackThread, Tally, Transcript, TurnDigest, UpdateSettings, Watch, WorkItem, DIGEST_ATTEMPTS,
+    NoticeState, Opened, Pause, PauseWhy, Pausing, PersonCloses, RoundupSlot, RoundupState, SetBy,
+    SlackLine, SlackThread, Tally, Transcript, TurnDigest, UpdateSettings, Watch, WorkItem,
+    DIGEST_ATTEMPTS,
 };
 use crate::boss::channels::MAX_OPEN;
+use crate::boss::work::asks::ask_of;
 use crate::boss::BossKey;
 use crate::hub_core::subscriptions::CliKind;
 
@@ -185,6 +187,73 @@ impl Rows {
                 charge.since = now;
             }
         }
+    }
+
+    /// What makes the conversation `id` a child.
+    fn child(&mut self, id: Uuid) -> Result<Child> {
+        self.conversation(id)?
+            .child
+            .clone()
+            .ok_or_else(|| eyre!("boss conversation {id} is no child"))
+    }
+
+    /// Closes `child`, `id`, to `to`: all it acts on, and the sessions
+    /// holding it that it is charged with, its root's again.
+    fn closed(&mut self, id: Uuid, child: Child, to: ChannelState) -> Result<()> {
+        let mut sessions = HashSet::new();
+        for item in self.items.values_mut().filter(|i| i.held_by == Some(id)) {
+            item.held_by = None;
+            if let Holder::Session(session) = &item.holder {
+                sessions.insert(session.to_string());
+            }
+        }
+        let now = Utc::now();
+        for charge in self
+            .charges
+            .values_mut()
+            .filter(|c| c.conversation == id && sessions.contains(&c.session))
+        {
+            charge.conversation = child.parent;
+            charge.since = now;
+        }
+        self.conversation(id)?.child = Some(Child {
+            state: to,
+            done_at: child.done_at.or(Some(now)),
+            archived_at: (to == ChannelState::Archived).then(|| child.archived_at.unwrap_or(now)),
+            ..child
+        });
+        Ok(())
+    }
+
+    /// The item on the list that is `item`: its id's, or its source's.
+    fn listed(&self, item: &WorkItem) -> Option<&WorkItem> {
+        self.items.get(&item.id).or_else(|| {
+            item.source.as_ref().and_then(|source| {
+                self.items.values().find(|i| {
+                    i.conversation == item.conversation && i.source.as_ref() == Some(source)
+                })
+            })
+        })
+    }
+
+    /// Adds `item` as [`BossStore::add_item`] does.
+    fn add(&mut self, item: &WorkItem) -> Result<WorkItem> {
+        self.conversation(item.conversation)?;
+        if let Some(there) = self.listed(item) {
+            let there = owned_by(there.clone(), item.conversation, |i| i.conversation)?;
+            self.kept(&there);
+            return Ok(there);
+        }
+        self.parent_kept(item)?;
+        let added = WorkItem {
+            held_by: item
+                .parent
+                .map_or(item.held_by, |parent| self.items[&parent].held_by)
+                .filter(|id| self.is_open(*id)),
+            ..item.clone()
+        };
+        self.items.insert(item.id, added.clone());
+        Ok(added)
     }
 
     fn of(&self, key: &BossKey) -> Option<&Conversation> {
@@ -667,40 +736,58 @@ impl BossStore for MemoryBossStore {
         Ok(self.rows.lock().put_back(id, to))
     }
 
-    async fn close(&self, id: Uuid, forced: bool) -> Result<Option<WorkItem>> {
+    async fn close(&self, id: Uuid) -> Result<Option<WorkItem>> {
         let mut rows = self.rows.lock();
-        let child = rows
-            .conversation(id)?
-            .child
-            .clone()
-            .ok_or_else(|| eyre!("boss conversation {id} is no child"))?;
+        let child = rows.child(id)?;
         let own = child.item.and_then(|own| rows.items.get(&own));
-        if let Some(open) = own.filter(|i| !forced && i.held_by == Some(id) && i.state.is_open()) {
+        if let Some(open) = own.filter(|i| i.held_by == Some(id) && i.state.is_open()) {
             return Ok(Some(open.clone()));
         }
-        let mut sessions = HashSet::new();
-        for item in rows.items.values_mut().filter(|i| i.held_by == Some(id)) {
-            item.held_by = None;
-            if let Holder::Session(session) = &item.holder {
-                sessions.insert(session.to_string());
+        rows.closed(id, child, ChannelState::Done)?;
+        Ok(None)
+    }
+
+    async fn close_for_person(&self, id: Uuid, how: &PersonCloses) -> Result<bool> {
+        let mut rows = self.rows.lock();
+        let child = rows.child(id)?;
+        let (main, was_open) = (child.parent, child.state == ChannelState::Open);
+        rows.closed(id, child, how.to)?;
+        let now = Utc::now();
+        let mut asked = Vec::new();
+        for n in rows
+            .notices(id)
+            .filter(|n| n.notice.kind == NoticeKind::Asked && n.waited_at.is_none())
+        {
+            n.waited_at = Some(now);
+            if !how.settled.contains(&n.seq) {
+                asked.push(NewNotice {
+                    conversation: main,
+                    ..n.notice.clone()
+                });
             }
         }
-        let now = Utc::now();
-        for charge in rows
-            .charges
-            .values_mut()
-            .filter(|c| c.conversation == id && sessions.contains(&c.session))
-        {
-            charge.conversation = child.parent;
-            charge.since = now;
+        for notice in &asked {
+            rows.record(notice)?;
         }
-        rows.conversation(id)?.child = Some(Child {
-            state: ChannelState::Done,
-            done_at: child.done_at.or(Some(now)),
-            archived_at: None,
-            ..child
-        });
-        Ok(None)
+        let c = rows.conversation(id)?.clone();
+        let words: Vec<Notice> = rows
+            .notices(id)
+            .filter(|n| n.state != NoticeState::Done)
+            .map(|n| n.clone())
+            .collect();
+        for ask in words.iter().filter_map(|n| ask_of(&c, n, now)) {
+            if rows.listed(&ask).is_none() {
+                let ask = WorkItem {
+                    held_by: None,
+                    ..ask
+                };
+                rows.items.insert(ask.id, ask);
+            }
+        }
+        if let Some(told) = how.told.as_ref().filter(|_| was_open) {
+            rows.record(told)?;
+        }
+        Ok(was_open)
     }
 
     async fn hand(&self, item: Uuid, to: Uuid) -> Result<bool> {
@@ -1614,30 +1701,21 @@ impl BossStore for MemoryBossStore {
     }
 
     async fn add_item(&self, item: &WorkItem) -> Result<WorkItem> {
+        self.rows.lock().add(item)
+    }
+
+    async fn add_ask(&self, to: Uuid, ask: &WorkItem) -> Result<WorkItem> {
         let mut rows = self.rows.lock();
-        rows.conversation(item.conversation)?;
-        let there = rows.items.get(&item.id).or_else(|| {
-            item.source.as_ref().and_then(|source| {
-                rows.items.values().find(|i| {
-                    i.conversation == item.conversation && i.source.as_ref() == Some(source)
-                })
-            })
-        });
-        if let Some(there) = there {
-            let there = owned_by(there.clone(), item.conversation, |i| i.conversation)?;
-            rows.kept(&there);
-            return Ok(there);
+        if rows.listed(ask).is_none() {
+            let opened = Child {
+                state: ChannelState::Open,
+                done_at: None,
+                archived_at: None,
+                ..rows.child(to)?
+            };
+            rows.conversation(to)?.child = Some(opened);
         }
-        rows.parent_kept(item)?;
-        let added = WorkItem {
-            held_by: item
-                .parent
-                .map_or(item.held_by, |parent| rows.items[&parent].held_by)
-                .filter(|id| rows.is_open(*id)),
-            ..item.clone()
-        };
-        rows.items.insert(item.id, added.clone());
-        Ok(added)
+        rows.add(ask)
     }
 
     async fn save_item(&self, item: &WorkItem) -> Result<Option<WorkItem>> {

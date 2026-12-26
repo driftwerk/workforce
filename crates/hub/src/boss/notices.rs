@@ -1015,4 +1015,4 @@ pub(crate) mod remote;
 mod tests;
 mod unanswered;
 
-pub(crate) use unanswered::{hand_over, unanswered_in};
+pub(crate) use unanswered::{settled_in, unanswered_in};

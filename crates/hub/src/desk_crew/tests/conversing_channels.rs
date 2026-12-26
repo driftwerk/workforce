@@ -17,7 +17,8 @@ use super::decides_at_once::asked as requested;
 use super::*;
 use crate::boss::store::postgres::record_in;
 use crate::boss::store::{
-    ChannelState, Conversation, Holder, NewNotice, Notice, NoticeKind, PauseWhy, WorkItem,
+    ChannelState, Conversation, Holder, NewNotice, Notice, NoticeKind, PauseWhy, PersonCloses,
+    WorkItem,
 };
 use crate::boss::{BossKey, BossStore};
 
@@ -850,7 +851,7 @@ where
 async fn a_question_blocked_behind_an_archive_brings_the_channel_back() {
     with_stores(|pool, store| async move {
         let k = Kept::new(pool.clone(), &store).await;
-        store.close(k.billing.id, false).await.unwrap();
+        store.close(k.billing.id).await.unwrap();
         let mut client = pool.get().await.unwrap();
         let tx = client.transaction().await.unwrap();
         tx.execute(
@@ -916,7 +917,7 @@ async fn a_question_is_kept_only_with_its_channel_brought_back() {
 async fn a_question_on_its_way_stops_the_sweep_archiving_its_channel() {
     with_stores(|pool, store| async move {
         let k = Kept::new(pool.clone(), &store).await;
-        store.close(k.billing.id, false).await.unwrap();
+        store.close(k.billing.id).await.unwrap();
         let later = store.now().await.unwrap() + chrono::Duration::minutes(1);
         let mut client = pool.get().await.unwrap();
         let tx = client.transaction().await.unwrap();
@@ -935,7 +936,7 @@ async fn a_question_on_its_way_stops_the_sweep_archiving_its_channel() {
 async fn the_sweep_archives_no_channel_over_a_question_desk_has_open() {
     with_stores(|pool, store| async move {
         let k = Kept::new(pool.clone(), &store).await;
-        store.close(k.billing.id, false).await.unwrap();
+        store.close(k.billing.id).await.unwrap();
         let desk = k.crew.desk().store();
         let new = NewItem::ask("desk", OpenKind::Ask, None, "Commas or semicolons?");
         let asked = desk.item_open(&new).await.unwrap().item().id;
@@ -1148,11 +1149,121 @@ async fn work_handed_on_from_a_channel_as_it_closes_stays_there() {
         )
         .await
         .unwrap();
-        crossing(tx, store.close(billing.id, true)).await.unwrap();
+        crossing(tx, store.close_for_person(billing.id, &DONE))
+            .await
+            .unwrap();
         assert_eq!(
             store.item(docs.id).await.unwrap().unwrap().held_by,
             Some(thread.id)
         );
+    })
+    .await;
+}
+
+/// The person's close of a channel, with nothing there settled or told.
+const DONE: PersonCloses = PersonCloses {
+    to: ChannelState::Done,
+    settled: Vec::new(),
+    told: None,
+};
+const ARCHIVED: PersonCloses = PersonCloses {
+    to: ChannelState::Archived,
+    settled: Vec::new(),
+    told: None,
+};
+
+/// A question a session is asking in a channel as the person archives it is
+/// asked of main: none stays in the archived channel.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_asked_as_the_person_archives_its_channel_is_mains() {
+    with_stores(|pool, store| async move {
+        let (main, billing, _, _) = family(store.as_ref()).await;
+        let mut client = pool.get().await.unwrap();
+        let tx = client.transaction().await.unwrap();
+        tx.execute(
+            "INSERT INTO boss.inbox (conversation, kind, source, dedupe, text, at) \
+             VALUES ($1, 'asked', 'desk', 'asked:late', 'Which branch?', now())",
+            &[&billing.id],
+        )
+        .await
+        .unwrap();
+        let archived = crossing(tx, store.close_for_person(billing.id, &ARCHIVED)).await;
+        assert!(archived.unwrap());
+        assert_eq!(store.open_asks(billing.id, 10).await.unwrap(), Vec::new());
+        let asked = store.open_asks(main.id, 10).await.unwrap();
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0].notice.dedupe, "asked:late");
+    })
+    .await;
+}
+
+/// A channel opened again, with work, as the person archives it is
+/// archived with none: closing and archiving are one step.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_channel_opened_again_as_the_person_archives_it_keeps_no_work() {
+    with_stores(|pool, store| async move {
+        let (_, billing, goal, _) = family(store.as_ref()).await;
+        store.close_for_person(billing.id, &DONE).await.unwrap();
+        let mut client = pool.get().await.unwrap();
+        let tx = client.transaction().await.unwrap();
+        tx.execute(
+            "UPDATE boss.conversations SET channel_state = 'open', done_at = NULL WHERE id = $1",
+            &[&billing.id],
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "UPDATE boss.work_items SET held_by = $2 WHERE id = $1",
+            &[&goal.id, &billing.id],
+        )
+        .await
+        .unwrap();
+        crossing(tx, store.close_for_person(billing.id, &ARCHIVED))
+            .await
+            .unwrap();
+        let now = store.conversation(billing.id).await.unwrap().unwrap();
+        assert_eq!(now.child.map(|c| c.state), Some(ChannelState::Archived));
+        assert_eq!(store.item(goal.id).await.unwrap().unwrap().held_by, None);
+    })
+    .await;
+}
+
+/// Work with more under it handed on, or given back by a close, as another
+/// change locks the same rows by id: neither waits on the other for good.
+#[tokio::test(flavor = "multi_thread")]
+async fn work_is_locked_in_one_order_by_a_hand_and_by_a_close() {
+    with_stores(|pool, store| async move {
+        let (main, billing, _, thread) = family(store.as_ref()).await;
+        for closes in [false, true] {
+            let mut ids = [Uuid::new_v4(), Uuid::new_v4()];
+            ids.sort_unstable();
+            // The one locked first is added last, under the other.
+            let [first, last] = ids;
+            for (id, parent) in [(last, None), (first, Some(last))] {
+                let added = WorkItem {
+                    id,
+                    parent,
+                    held_by: Some(billing.id),
+                    ..work_of(&main, "Docs")
+                };
+                store.add_item(&added).await.unwrap();
+            }
+            let mut client = pool.get().await.unwrap();
+            let tx = client.transaction().await.unwrap();
+            let lock = "SELECT 1 FROM boss.work_items WHERE id = $1 FOR NO KEY UPDATE";
+            tx.execute(lock, &[&first]).await.unwrap();
+            let act = async {
+                match closes {
+                    true => store.close_for_person(billing.id, &DONE).await,
+                    false => store.hand(last, thread.id).await,
+                }
+            };
+            assert!(crossing_with(tx, act, lock, &[&last]).await.unwrap());
+            let to = (!closes).then_some(thread.id);
+            for id in ids {
+                assert_eq!(store.item(id).await.unwrap().unwrap().held_by, to);
+            }
+        }
     })
     .await;
 }
@@ -1249,12 +1360,12 @@ async fn a_thread_made_a_channel_as_it_closes_never_deadlocks() {
         let promotes = "UPDATE boss.conversations SET item = $2 WHERE id = $1";
         let closed = crossing_with(
             tx,
-            store.close(thread.id, true),
+            store.close_for_person(thread.id, &DONE),
             promotes,
             &[&thread.id, &docs.id],
         )
         .await;
-        assert_eq!(closed.unwrap(), None);
+        assert!(closed.unwrap());
         let thread = store.conversation(thread.id).await.unwrap().unwrap();
         let child = thread.child.unwrap();
         assert_eq!(
@@ -1271,7 +1382,7 @@ async fn a_thread_made_a_channel_as_it_closes_never_deadlocks() {
 async fn the_persons_words_in_a_closed_channel_open_it_again() {
     with_stores(|_pool, store| async move {
         let (_, _, _, thread) = family(store.as_ref()).await;
-        store.close(thread.id, true).await.unwrap();
+        store.close_for_person(thread.id, &DONE).await.unwrap();
         let words = NewNotice {
             conversation: thread.id,
             kind: NoticeKind::Person,

@@ -18,7 +18,7 @@ use super::notices::quoted_own;
 use super::runner::Hands;
 use super::store::{
     BossStore, ChannelState, Child, Conversation, Holder, NewNotice, Notice, NoticeKind, PauseWhy,
-    WorkItem,
+    PersonCloses, WorkItem,
 };
 use super::{dm, notices, work, Bosses};
 use crate::conversation_seed::{render, SeedLine, SeedScope};
@@ -659,12 +659,29 @@ pub(crate) async fn tell_main_as(
     key: &str,
     told: impl FnOnce(&str) -> String,
 ) -> Result<()> {
-    if child.child.as_ref().is_none_or(Child::is_thread) {
-        return Ok(());
-    }
     let store = bosses.store.as_ref();
+    let Some(notice) = word_to_main(store, child, event, key, told).await? else {
+        return Ok(());
+    };
+    if store.record(&notice).await?.is_some() && event.weight() == Weight::Important {
+        bosses.bus.kick(notice.conversation).await;
+    }
+    Ok(())
+}
+
+/// What [`tell_main_as`] records for `child`'s main; none for a thread.
+async fn word_to_main(
+    store: &dyn BossStore,
+    child: &Conversation,
+    event: Event,
+    key: &str,
+    told: impl FnOnce(&str) -> String,
+) -> Result<Option<NewNotice>> {
+    if child.child.as_ref().is_none_or(Child::is_thread) {
+        return Ok(None);
+    }
     let name = named(store, child).await?;
-    let notice = NewNotice {
+    Ok(Some(NewNotice {
         conversation: child.root(),
         kind: NoticeKind::Channel,
         source: "hub".into(),
@@ -673,10 +690,44 @@ pub(crate) async fn tell_main_as(
         text: told(&name),
         at: store.now().await?,
         digest: None,
+    }))
+}
+
+/// Closes `child` of the boss `agent` to `to`, done or archived, as the
+/// person said: never refused for what is in it, all of which goes to main
+/// in the same step ([`BossStore::close_for_person`]). What was answered
+/// there already is told apart first, as far as `crew`'s Desk can say:
+/// where it can't, main is asked it too.
+pub(crate) async fn closed_by_person(
+    crew: Option<&CrewHub>,
+    bosses: &Bosses,
+    agent: &str,
+    child: &Conversation,
+    to: ChannelState,
+) -> Result<()> {
+    let store = bosses.store.as_ref();
+    let settled = match crew {
+        Some(crew) => notices::settled_in(crew, store, agent, child.id)
+            .await
+            .unwrap_or_else(|e| {
+                tracing::warn!(conversation = %child.id, error = %format!("{e:#}"), "the questions in a channel being closed couldn't be read: main is asked them all");
+                Vec::new()
+            }),
+        None => Vec::new(),
     };
-    if store.record(&notice).await?.is_some() && event.weight() == Weight::Important {
-        bosses.bus.kick(notice.conversation).await;
-    }
+    let key = store.now().await?.timestamp_millis().to_string();
+    let said = format!("The person marked it {}.", to.as_str());
+    let how = PersonCloses {
+        to,
+        settled,
+        told: word_to_main(store, child, Event::Closed, &key, |name| {
+            Event::Closed.told(name, &said)
+        })
+        .await?,
+    };
+    store.close_for_person(child.id, &how).await?;
+    // For all it was given: told, asked or left with work.
+    bosses.bus.kick(child.root()).await;
     Ok(())
 }
 
@@ -686,7 +737,9 @@ pub(crate) async fn tell_main_as(
 pub(crate) async fn settle(bosses: &Bosses, c: &Conversation) -> Result<()> {
     let store = bosses.store.as_ref();
     let family = match c.child {
-        Some(_) => vec![c.clone()],
+        // As it is now: the person's words may have opened it, or they
+        // closed it, since `c` was read.
+        Some(_) => store.conversation(c.id).await?.into_iter().collect(),
         None => store.children(c.id, false).await?,
     };
     for child in family {
@@ -703,7 +756,7 @@ pub(crate) async fn settle(bosses: &Bosses, c: &Conversation) -> Result<()> {
         };
         store.hand(*item, child.root()).await?;
         // The rest it still acts on goes back with it.
-        if store.close(child.id, false).await?.is_some() {
+        if store.close(child.id).await?.is_some() {
             continue;
         }
         if c.child.is_some() {
