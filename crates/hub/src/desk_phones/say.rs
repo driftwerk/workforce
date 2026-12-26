@@ -26,7 +26,7 @@ use workforce_desk::attachments::MAX_PER_MESSAGE;
 use workforce_desk::phone::{speaker, speaking, Phone, PhoneRefused};
 use workforce_desk::phone_message_store::MessageState;
 
-use super::files::{tidied, Carried};
+use super::files::{tidies, Carried};
 use super::messages::{paused, Sent};
 use super::reach::{Reach, Unreached};
 use crate::boss::person::{given, Via, Words, UNKEPT};
@@ -143,7 +143,7 @@ async fn says(
     };
     let said = message.said(&state).await;
     if !files.is_empty() {
-        tidied(crew.desk().store()).await;
+        tidies(crew.desk());
     }
     said.unwrap_or_else(|turned_away| turned_away)
 }
@@ -276,8 +276,8 @@ impl Message<'_> {
             None => (self.admitted().await?, self.carries().await?),
         };
         let (store, of) = (self.crew.desk().store(), (self.phone.id(), self.id));
-        let files = carried.handed_over(store, self.service, &dm, of).await;
-        let files = files.map_err(|e| self.unread(&e))?;
+        let handed = carried.handed_over(store, self.service, &dm, of).await;
+        let handed = handed.map_err(|e| self.unread(&e))?;
         let words = Words {
             id: mark.clone(),
             text: &read,
@@ -285,7 +285,7 @@ impl Message<'_> {
             mark: context.turn.mark(),
             trust: Some(TrustLevel::Paired),
             via,
-            files: &files,
+            files: &handed.files,
             unseen: None,
             spoken: self.spoken,
         };
@@ -293,8 +293,8 @@ impl Message<'_> {
             .await
             .ok_or_else(unkept)
             .and_then(|given| given.map_err(|why| refused(StatusCode::SERVICE_UNAVAILABLE, &why)));
-        if given.is_err() {
-            ungiven(store, self.service, self.person, &mark, of, None).await;
+        if given.is_err() && !carried.is_empty() {
+            ungiven(store, self.service, self.person, &mark, handed.by).await;
         }
         given?;
         if !self.stays(state).await.map_err(|e| self.unread(&e))? {
@@ -403,7 +403,7 @@ async fn stops(
             person: &allowed.person,
         };
         let stopped = sent.stop(id).await;
-        tidied(crew.desk().store()).await;
+        tidies(crew.desk());
         return match stopped {
             Ok(Some((stopped, message))) => {
                 Json(json!({ "stopped": stopped, "message": message })).into_response()

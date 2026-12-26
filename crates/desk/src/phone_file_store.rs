@@ -11,7 +11,7 @@
 use std::collections::HashMap;
 
 use eyre::{Context, Result};
-use tokio_postgres::Row;
+use tokio_postgres::{Row, Transaction};
 use uuid::Uuid;
 
 use crate::attachments::Attachment;
@@ -249,8 +249,8 @@ impl DeskStore {
     /// Puts the files `ids` of the message `on`'s phone on that message, and
     /// no others, and gives them in that order: none when one isn't whole,
     /// isn't here, or is on another message that is still to be given. One an
-    /// agent was given stays on the message it was given on. A message given
-    /// before keeps those it was given with, whichever are asked for.
+    /// agent was given stays on the message it was given on, and a message
+    /// given before carries nothing that wasn't given.
     pub async fn phone_files_on(
         &self,
         agent: &str,
@@ -259,43 +259,40 @@ impl DeskStore {
     ) -> Result<Option<Vec<(Uuid, Attachment)>>> {
         let mut client = self.pool().get().await?;
         let tx = client.transaction().await?;
-        let given = tx
-            .query(
-                "SELECT id, staged FROM desk_phone_files \
-                 WHERE phone = $1 AND agent = $2 AND message = $3 AND given",
+        let given: bool = tx
+            .query_one(
+                "SELECT EXISTS (SELECT 1 FROM desk_phone_files \
+                 WHERE phone = $1 AND agent = $2 AND message = $3 AND given)",
                 &[&phone, &agent, &message],
             )
             .await
-            .context("reading the files a phone's message was given with")?;
-        if !given.is_empty() {
-            let mut given = by_id(&given)?;
-            return Ok(Some(
-                ids.iter().filter_map(|id| taken(&mut given, id)).collect(),
-            ));
+            .context("reading whether a phone's message was given")?
+            .try_get(0)?;
+        if !given {
+            tx.execute(
+                "UPDATE desk_phone_files SET message = NULL \
+                 WHERE phone = $1 AND agent = $2 AND message = $3 AND NOT id = ANY($4)",
+                &[&phone, &agent, &message, &ids],
+            )
+            .await
+            .context("taking a phone's files off its message")?;
         }
-        tx.execute(
-            "UPDATE desk_phone_files SET message = NULL \
-             WHERE phone = $1 AND agent = $2 AND message = $3 AND NOT id = ANY($4)",
-            &[&phone, &agent, &message, &ids],
-        )
-        .await
-        .context("taking a phone's files off its message")?;
         let found = tx
             .query(
                 &format!(
                     "UPDATE desk_phone_files f SET at = now(), \
                        message = CASE WHEN f.given THEN f.message ELSE $3 END \
                      WHERE f.phone = $1 AND f.agent = $2 AND f.id = ANY($4) \
-                       AND f.staged IS NOT NULL AND (f.given OR f.message IS NULL \
-                         OR f.message = $3 OR {MESSAGE_OVER}) \
+                       AND f.staged IS NOT NULL AND (f.given OR (NOT $5 \
+                         AND (f.message IS NULL OR f.message = $3 OR {MESSAGE_OVER}))) \
                      RETURNING f.id, f.staged"
                 ),
-                &[&phone, &agent, &message, &ids],
+                &[&phone, &agent, &message, &ids, &given],
             )
             .await
             .context("putting a phone's files on its message")?;
         let mut found = by_id(&found)?;
-        let files: Option<Vec<_>> = ids.iter().map(|id| taken(&mut found, id)).collect();
+        let files: Option<Vec<_>> = ids.iter().map(|id| found.remove_entry(id)).collect();
         if files.is_some() {
             tx.commit().await?;
         }
@@ -303,21 +300,24 @@ impl DeskStore {
     }
 
     /// Keeps that `agent` is about to be given the files `ids` with the
-    /// message `on`: whether they are all here still, and so stay its.
+    /// message `on`, in the attempt `giving`: whether they are all here
+    /// still, and so stay its.
     pub async fn phone_files_given(
         &self,
         agent: &str,
         (phone, message): Named,
         ids: &[Uuid],
+        giving: Uuid,
     ) -> Result<bool> {
         let mut client = self.pool().get().await?;
         let tx = client.transaction().await?;
         let given = tx
             .execute(
-                "UPDATE desk_phone_files SET given = TRUE, at = now() \
+                "UPDATE desk_phone_files SET given = TRUE, at = now(), \
+                   giving = CASE WHEN given THEN NULL ELSE $5 END \
                  WHERE phone = $1 AND agent = $2 AND id = ANY($4) \
                    AND (given OR message = $3)",
-                &[&phone, &agent, &message, &ids],
+                &[&phone, &agent, &message, &ids, &giving],
             )
             .await
             .context("keeping that an agent is given a phone's files")?;
@@ -328,23 +328,15 @@ impl DeskStore {
         Ok(all)
     }
 
-    /// Keeps that `agent` wasn't given the files of the message `on` after
-    /// all: the turn it was to have, known by `begun`, didn't take it, and
-    /// none has it since.
-    pub async fn phone_files_ungiven(
-        &self,
-        agent: &str,
-        (phone, message): Named,
-        begun: Option<Uuid>,
-    ) -> Result<()> {
+    /// Keeps that the attempt `giving` didn't give `agent` its files of
+    /// `phone`'s after all: those that no other gives, or gave before.
+    pub async fn phone_files_ungiven(&self, agent: &str, phone: Uuid, giving: Uuid) -> Result<()> {
         let client = self.pool().get().await?;
         client
             .execute(
-                "UPDATE desk_phone_files f SET given = FALSE FROM desk_phone_messages m \
-                 WHERE f.phone = $1 AND f.agent = $2 AND f.message = $3 \
-                   AND m.phone = $1 AND m.agent = $2 AND m.id = $3 \
-                   AND NOT m.kept AND m.begun IS NOT DISTINCT FROM $4",
-                &[&phone, &agent, &message, &begun],
+                "UPDATE desk_phone_files SET given = FALSE, giving = NULL \
+                 WHERE phone = $1 AND agent = $2 AND giving = $3",
+                &[&phone, &agent, &giving],
             )
             .await
             .context("keeping that an agent wasn't given a phone's files")?;
@@ -429,6 +421,20 @@ impl DeskStore {
             .collect()
     }
 
+    /// Has the file `gone`, which couldn't be deleted, tried again after the
+    /// others.
+    pub async fn phone_file_undeleted(&self, gone: &LetGo) -> Result<()> {
+        let client = self.pool().get().await?;
+        client
+            .execute(
+                "UPDATE desk_phone_files_gone SET at = now() WHERE agent = $1 AND artifact = $2",
+                &[&gone.agent, &gone.artifact],
+            )
+            .await
+            .context("keeping that a phone's file is still to be deleted")?;
+        Ok(())
+    }
+
     /// Forgets the file `gone`, deleted from its store: its thumbnail, to be
     /// deleted next, when it had one.
     pub async fn phone_file_deleted(&self, gone: &LetGo) -> Result<Option<LetGo>> {
@@ -474,8 +480,22 @@ fn by_id(rows: &[Row]) -> Result<HashMap<Uuid, Attachment>> {
         .collect()
 }
 
-fn taken(files: &mut HashMap<Uuid, Attachment>, id: &Uuid) -> Option<(Uuid, Attachment)> {
-    files.remove_entry(id)
+/// Lets go of the files of `person`'s phones that no agent was given, which
+/// are about to be erased.
+pub(crate) async fn phones_files_go(tx: &Transaction<'_>, person: &str) -> Result<()> {
+    tx.execute(
+        &format!(
+            "INSERT INTO desk_phone_files_gone (agent, artifact) \
+             SELECT f.agent, f.staged ->> 'artifact_id' \
+             FROM desk_phone_files f JOIN desk_phones p ON p.id = f.phone \
+             WHERE p.person = $1 AND f.staged IS NOT NULL AND NOT {HAD} \
+             ON CONFLICT DO NOTHING"
+        ),
+        &[&person],
+    )
+    .await
+    .context("letting go of the files of a person's phones")?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -642,7 +662,8 @@ mod tests {
                 files.await.unwrap()
             };
             let given = async |message, ids: &[Uuid]| {
-                let given = store.phone_files_given(AGENT, (phone, message), ids);
+                let of = (phone, message);
+                let given = store.phone_files_given(AGENT, of, ids, Uuid::new_v4());
                 given.await.unwrap()
             };
             let dropped = async |file| {
@@ -666,8 +687,8 @@ mod tests {
                 Some(vec![(b, file("b1")), (a, file("a1"))]),
                 "one an agent has goes with another message too"
             );
-            let as_given = Some(vec![(a, file("a1"))]);
-            assert_eq!(on(AGENT, first, &[a, b]).await, as_given, "as it was given");
+            assert_eq!(on(AGENT, first, &[a, b]).await, None, "one wasn't given");
+            assert_eq!(on(AGENT, first, &[a]).await, Some(vec![(a, file("a1"))]));
             assert!(!dropped(a).await, "its agent has it");
 
             store
@@ -699,8 +720,10 @@ mod tests {
                 whole(&store, (phone, *id), artifact).await;
             }
             let hands = async |of, file| {
-                let given = store.phone_files_given(AGENT, of, &[file]).await;
+                let giving = Uuid::new_v4();
+                let given = store.phone_files_given(AGENT, of, &[file], giving).await;
                 assert!(given.unwrap());
+                giving
             };
             let back = said(&store, phone, taken_back).await;
             // The hub stopped, or failed to write, before it kept that the
@@ -709,16 +732,9 @@ mod tests {
             let message = said(&store, phone, kept).await;
             store.phone_message_kept(AGENT, message).await.unwrap();
             let message = said(&store, phone, untaken).await;
-            hands(message, untaken).await;
-            let another = Some(Uuid::new_v4());
-            for (begun, stays) in [(another, true), (None, false)] {
-                let ungiven = store.phone_files_ungiven(AGENT, message, begun).await;
-                ungiven.unwrap();
-                let client = store.pool().get().await.unwrap();
-                let is = "SELECT given FROM desk_phone_files WHERE id = $1";
-                let is = client.query_one(is, &[&untaken]).await.unwrap();
-                assert_eq!(is.get::<_, bool>(0), stays);
-            }
+            let giving = hands(message, untaken).await;
+            let ungiven = store.phone_files_ungiven(AGENT, phone, giving).await;
+            ungiven.unwrap();
             said(&store, phone, waits).await;
 
             assert_eq!(over(&store).await, []);
@@ -738,6 +754,94 @@ mod tests {
             assert_eq!(over(&store).await, [], "their agent's");
             let left = client.query_one("SELECT count(*) FROM desk_phone_files", &[]);
             assert_eq!(left.await.unwrap().get::<_, i64>(0), 0);
+        })
+        .await;
+    }
+
+    /// Given with two messages, or by two copies of the hub at once, a file
+    /// stays its agent's whichever of them comes to nothing.
+    #[tokio::test]
+    async fn an_attempt_takes_off_no_mark_but_its_own() {
+        with_test_pool(crate::store::build_pool, |pool| async move {
+            let ([one, other], phone) = copies(pool).await;
+            let id = Uuid::new_v4();
+            whole(&one, (phone, id), "a1").await;
+            let gives = async |store: &DeskStore, of, ids: &[Uuid]| {
+                let giving = Uuid::new_v4();
+                let given = store.phone_files_given(AGENT, of, ids, giving).await;
+                assert!(given.unwrap());
+                giving
+            };
+            let is_given = async || {
+                let client = one.pool().get().await.unwrap();
+                let is = "SELECT given FROM desk_phone_files WHERE id = $1";
+                let is = client.query_one(is, &[&id]).await.unwrap();
+                is.get::<_, bool>(0)
+            };
+            let ungiven = async |giving| {
+                let ungiven = one.phone_files_ungiven(AGENT, phone, giving).await;
+                ungiven.unwrap();
+            };
+
+            let first = said(&one, phone, id).await;
+            ungiven(gives(&one, first, &[id]).await).await;
+            assert!(!is_given().await);
+
+            let attempts = [
+                gives(&one, first, &[id]).await,
+                gives(&other, first, &[id]).await,
+            ];
+            for giving in attempts {
+                ungiven(giving).await;
+                assert!(is_given().await, "the other copy gives it");
+            }
+
+            let client = one.pool().get().await.unwrap();
+            let unmarked = "UPDATE desk_phone_files SET given = FALSE, giving = NULL";
+            client.execute(unmarked, &[]).await.unwrap();
+            let cut_short = gives(&one, first, &[id]).await;
+            let second = said(&other, phone, id).await;
+            gives(&other, second, &[id]).await;
+            let again = gives(&one, first, &[id]).await;
+            for giving in [cut_short, again] {
+                ungiven(giving).await;
+            }
+            assert!(one.phone_message_stops(AGENT, first).await.unwrap());
+            assert!(one.phone_remove("person-1", phone).await.unwrap());
+            assert_eq!(over(&one).await, [], "the second carries it");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_person_erased_leaves_no_file_no_agent_was_given() {
+        with_test_pool(crate::store::build_pool, |pool| async move {
+            let ([store, _], phone) = copies(pool).await;
+            let [loose, given] = [(); 2].map(|()| Uuid::new_v4());
+            whole(&store, (phone, loose), "a1").await;
+            whole(&store, (phone, given), "a2").await;
+            let of = said(&store, phone, given).await;
+            let gives = store.phone_files_given(AGENT, of, &[given], Uuid::new_v4());
+            assert!(gives.await.unwrap());
+            store.phones_forget("person-1").await.unwrap();
+            assert_eq!(over(&store).await, [gone("a1")]);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_file_that_cant_be_deleted_holds_up_no_other() {
+        with_test_pool(crate::store::build_pool, |pool| async move {
+            let ([store, _], phone) = copies(pool).await;
+            for artifact in ["a1", "a2"] {
+                let of = (phone, Uuid::new_v4());
+                whole(&store, of, artifact).await;
+                assert!(store.phone_file_dropped(AGENT, of).await.unwrap());
+            }
+            let left = async || store.phone_files_gone().await.unwrap();
+            assert_eq!(left().await, [gone("a1"), gone("a2")]);
+            store.phone_file_undeleted(&gone("a1")).await.unwrap();
+            assert_eq!(left().await, [gone("a2"), gone("a1")]);
         })
         .await;
     }

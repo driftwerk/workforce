@@ -1439,13 +1439,12 @@ fn serve(
         }
     }
     let path = store.body_file_path(agent, id).ok().flatten();
-    let len = match store.body_size(agent, id) {
-        Ok(Some(len)) => len,
-        Ok(None) => return refused(StatusCode::NOT_FOUND, "no such file"),
-        Err(e) => {
-            warn!(error = %e, "asking a file's size of its store failed");
-            return refused(StatusCode::INTERNAL_SERVER_ERROR, "could not read the file");
-        }
+    let size = store.body_size(agent, id).unwrap_or_else(|e| {
+        warn!(error = %e, "asking a file's size of its store failed");
+        None
+    });
+    let Some(len) = size else {
+        return refused(StatusCode::NOT_FOUND, "no such file");
     };
     let part = match range_of(range, len) {
         Ok(part) => part,

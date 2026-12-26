@@ -18,6 +18,7 @@ use workforce_phone_link::envelope::RelayAddress;
 use workforce_phone_link::{shown_name, ApprovalKey, OfferKey, PublicKey, Secret};
 
 use crate::memory_store::keep_setting;
+use crate::phone_file_store::phones_files_go;
 use crate::store::DeskStore;
 
 /// How long an offer may be claimed.
@@ -1445,6 +1446,7 @@ impl DeskStore {
     pub async fn phones_forget(&self, person: &str) -> Result<()> {
         let mut client = self.pool().get().await?;
         let tx = client.transaction().await?;
+        phones_files_go(&tx, person).await?;
         for erase in [
             "DELETE FROM desk_phone_pairings WHERE person = $1",
             "WITH gone AS ( \

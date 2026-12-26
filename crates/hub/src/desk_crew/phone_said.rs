@@ -20,9 +20,7 @@ use eyre::Result;
 use tokio::sync::{watch, Mutex};
 use uuid::Uuid;
 use workforce_common::channels::DESK_CHANNEL;
-use workforce_common::session::{
-    MessageRole, Session, SessionAttachment, SessionMessage, SessionStore,
-};
+use workforce_common::session::{MessageRole, Session, SessionMessage, SessionStore};
 use workforce_core::desk::DeliveryKind;
 use workforce_desk::phone::{self, speaker, speaking};
 use workforce_desk::phone_message_store::{Begun, MessageState, Named};
@@ -33,7 +31,7 @@ use super::deliver::{dm_turn_on, sent_from, theirs_mark, told_when_asked};
 use super::CrewHub;
 use crate::boss::store::{BossStore, Conversation};
 use crate::boss::work::asks::messages_of;
-use crate::desk_phones::files::Carried;
+use crate::desk_phones::files::{Carried, Handed};
 use crate::desk_phones::reach::{Reach, Unreached};
 use crate::gateway::steer;
 use crate::hub_core::live_turns::TurnBusy;
@@ -150,22 +148,23 @@ fn dm_holds(service: &AgentService, owner: &str, mark: &str) -> Result<bool> {
     holds(sessions, &dm.id, mark)
 }
 
-/// Keeps that the agent of `service` wasn't given the files of the message
-/// `of`, whose turn known by `begun` didn't take it, as the DM of `owner`
-/// doesn't hold it under `mark`.
+/// Keeps that the attempt `giving` didn't give the agent of `service` the
+/// files of the phone's message kept under `mark`, when the DM of `owner`
+/// doesn't hold it.
 pub(crate) async fn ungiven(
     store: &DeskStore,
     service: &AgentService,
     owner: &str,
     mark: &str,
-    of: Named,
-    begun: Option<Uuid>,
+    giving: Uuid,
 ) {
     let agent = service.agent_id.as_str();
     let ungiven = async {
-        match dm_holds(service, owner, mark)? {
-            true => Ok(()),
-            false => store.phone_files_ungiven(agent, of, begun).await,
+        match sent_from(mark) {
+            Some((phone, _)) if !dm_holds(service, owner, mark)? => {
+                store.phone_files_ungiven(agent, phone, giving).await
+            }
+            _ => Ok(()),
         }
     };
     noted(agent, ungiven).await;
@@ -355,7 +354,7 @@ impl Message<'_> {
     }
 
     /// Its files, which its agent has from now on.
-    async fn handed_over(&self, store: &DeskStore) -> Result<Vec<SessionAttachment>> {
+    async fn handed_over(&self, store: &DeskStore) -> Result<Handed> {
         let agent = self.service.agent_id.as_str();
         let sessions = &self.service.sessions;
         let dm = sessions.get_or_create(DESK_CHANNEL, self.owner, agent)?;
@@ -421,19 +420,6 @@ impl<'a> Kept<'a> {
 struct Begins<'a>(Kept<'a>, Begun);
 
 impl Begins<'_> {
-    /// The turn it was to have never kept `message`, so its files aren't the
-    /// agent's.
-    async fn ungiven(self, message: &Message<'_>) {
-        let Self(Kept { store, of, .. }, Begun::Now(begun)) = self else {
-            return;
-        };
-        if message.said.files.is_empty() {
-            return;
-        }
-        let (service, owner) = (message.service, message.owner);
-        ungiven(store, service, owner, message.mark, of, Some(begun)).await;
-    }
-
     /// The turn it was to have didn't take it.
     async fn waits(self) {
         let Self(Kept { store, agent, of }, Begun::Now(begun)) = self else {
@@ -587,7 +573,8 @@ impl CrewHub {
                     return Ok(());
                 }
                 let begins = message.kept.begins().await?;
-                let files = message.handed_over(self.desk.store()).await?;
+                let store = self.desk.store();
+                let Handed { files, by } = message.handed_over(store).await?;
                 let (asked, heard) = tokio::sync::oneshot::channel();
                 let turn = told_when_asked(
                     asked,
@@ -609,8 +596,9 @@ impl CrewHub {
                 };
                 let (answered, has) = tokio::join!(turn, told);
                 let answered = answered.map(drop);
-                if !has {
-                    begins.ungiven(message).await;
+                if !has && !message.said.files.is_empty() {
+                    let (service, owner) = (message.service, message.owner);
+                    ungiven(store, service, owner, message.mark, by).await;
                 }
                 if answered.as_ref().is_err_and(session_turn_claim::held) {
                     begins.waits().await;

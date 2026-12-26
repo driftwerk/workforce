@@ -57,6 +57,13 @@ fn is_stored(artifact: &str) -> bool {
     store().metadata("scout", &id).unwrap().is_some()
 }
 
+async fn until_gone(artifact: &str) {
+    eventually("the file let go of", async || {
+        (!is_stored(artifact)).then_some(())
+    })
+    .await;
+}
+
 impl Hub {
     /// The files on the person's messages in their DM with Scout, by the
     /// message's words.
@@ -119,7 +126,7 @@ async fn a_file_given_in_pieces_to_two_copies_of_the_hub_is_whole_once_and_read_
         assert!(is_stored(artifact));
         let gone = call(&app, "DELETE", &file_at(id), b"").await;
         assert_eq!(gone.0, StatusCode::NO_CONTENT);
-        assert!(!is_stored(artifact));
+        until_gone(artifact).await;
     })
     .await;
 }
@@ -214,7 +221,7 @@ async fn a_message_with_files_waits_for_a_turn_of_its_own_and_takes_them_along_w
 
         let (status, said) = ask(&app, "POST", &stop_of(id), json!({})).await;
         assert_eq!((status, &said["stopped"]), (StatusCode::OK, &json!(true)));
-        assert!(!is_stored(&artifact));
+        until_gone(&artifact).await;
     })
     .await;
 }
@@ -271,10 +278,7 @@ async fn a_file_on_no_message_goes_with_its_phone() {
         crate::desk_phones::files::start(hub.phones.desk.clone(), stop.clone());
         let removed = hub.phones.desk.store().phone_remove(&hub.person, phone);
         assert!(removed.await.unwrap());
-        eventually("the file let go of", async || {
-            (!is_stored(&artifact)).then_some(())
-        })
-        .await;
+        until_gone(&artifact).await;
         stop.cancel();
     })
     .await;

@@ -341,7 +341,7 @@ pub(super) async fn remove(
     let (store, agent) = (crew.desk().store(), service.agent_id.as_str());
     match store.phone_file_dropped(agent, (phone.id(), file)).await {
         Ok(true) => {
-            deleted(store).await;
+            tidies(crew.desk());
             StatusCode::NO_CONTENT.into_response()
         }
         Ok(false) => refused(StatusCode::CONFLICT, "A message carries that file."),
@@ -385,21 +385,34 @@ impl Carried {
         service: &AgentService,
         dm: &Session,
         of: Named,
-    ) -> eyre::Result<Vec<SessionAttachment>> {
+    ) -> eyre::Result<Handed> {
+        let by = Uuid::new_v4();
         if self.is_empty() {
-            return Ok(Vec::new());
+            return Ok(Handed {
+                files: Vec::new(),
+                by,
+            });
         }
         let agent = service.agent_id.as_str();
         let ids: Vec<Uuid> = self.0.iter().map(|(id, _)| *id).collect();
-        let all = store.phone_files_given(agent, of, &ids).await?;
+        let all = store.phone_files_given(agent, of, &ids, by).await?;
         eyre::ensure!(all, "a file of a phone's message was let go of");
         let staged: Vec<StagedFile> = self.0.iter().filter_map(|(_, f)| staged_as(f)).collect();
         file_under(agent, dm, Origin::You, &staged, None).await;
         let named = |(_, f): &(Uuid, Attachment)| {
             SessionAttachment::from_artifact(&f.filename, &f.media_type, &f.artifact_id)
         };
-        Ok(self.0.iter().map(named).collect())
+        let files = self.0.iter().map(named).collect();
+        Ok(Handed { files, by })
     }
+}
+
+/// The files of a phone's message as it is to carry them, once they are its
+/// agent's.
+pub(crate) struct Handed {
+    pub files: Vec<SessionAttachment>,
+    /// The attempt to give them, which alone may say that it came to nothing.
+    pub by: Uuid,
 }
 
 fn staged_as(file: &Attachment) -> Option<StagedFile> {
@@ -437,7 +450,12 @@ async fn deleted(store: &DeskStore) {
         };
         match forgotten {
             Ok(thumbnail) => gone.extend(thumbnail),
-            Err(e) => undeleted(&e),
+            Err(e) => {
+                undeleted(&e);
+                if let Err(e) = store.phone_file_undeleted(&next).await {
+                    undeleted(&e);
+                }
+            }
         }
     }
 }
@@ -452,6 +470,12 @@ pub(super) async fn tidied(store: &DeskStore) {
         undeleted(&e);
     }
     deleted(store).await;
+}
+
+/// [`tidied`], while whoever asks goes on.
+pub(super) fn tidies(desk: &Desk) {
+    let desk = desk.clone();
+    tokio::spawn(async move { tidied(desk.store()).await });
 }
 
 /// Lets go of the phones' files as they are over: each time a phone changes,

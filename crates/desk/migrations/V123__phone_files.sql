@@ -20,6 +20,9 @@ CREATE TABLE desk_phone_files (
     message UUID,
     -- Marked just before its agent is handed it, which has it from then on.
     given   BOOLEAN     NOT NULL DEFAULT FALSE,
+    -- The attempt that marked it, which alone may take the mark off: none
+    -- once another found it marked.
+    giving  UUID        CHECK (given OR giving IS NULL),
     at      TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (phone, agent, id)
 );

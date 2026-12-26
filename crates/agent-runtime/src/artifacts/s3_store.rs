@@ -18,7 +18,7 @@
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
-use aws_sdk_s3::error::{DisplayErrorContext, ProvideErrorMetadata};
+use aws_sdk_s3::error::ProvideErrorMetadata;
 use aws_sdk_s3::presigning::PresigningConfig;
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::Client;
@@ -189,15 +189,20 @@ impl S3ArtifactStore {
         Ok(())
     }
 
-    async fn delete_key(&self, key: &str) -> Result<()> {
-        self.client
+    /// Whether `key` is deleted: not where the hub may not.
+    async fn delete_key(&self, key: &str) -> Result<bool> {
+        let deleted = self
+            .client
             .delete_object()
             .bucket(&self.bucket)
             .key(key)
             .send()
-            .await
-            .map_err(|e| eyre!("delete_object {key} failed: {}", DisplayErrorContext(&e)))?;
-        Ok(())
+            .await;
+        match deleted {
+            Ok(_) => Ok(true),
+            Err(e) if e.raw_response().is_some_and(|r| r.status().as_u16() == 403) => Ok(false),
+            Err(e) => Err(eyre!("delete_object {key} failed: {e}")),
+        }
     }
 
     /// Deletes both objects. Where the hub may not delete, the sidecar says
@@ -205,14 +210,10 @@ impl S3ArtifactStore {
     /// lifecycle rule takes it.
     async fn delete_async(&self, agent_id: &str, id: &ArtifactId) -> Result<()> {
         let key = object_key(&self.prefix, agent_id, id)?;
-        let deleted = match self.delete_key(&key).await {
-            Ok(()) => self.delete_key(&sidecar_key(&key)).await,
-            refused => refused,
-        };
-        let Err(refused) = deleted else {
+        if self.delete_key(&key).await? && self.delete_key(&sidecar_key(&key)).await? {
             return Ok(());
-        };
-        tracing::warn!(error = %refused, "an artifact couldn't be deleted, and is kept as expired");
+        }
+        tracing::warn!(bucket = %self.bucket, "the hub may not delete from its bucket (s3:DeleteObject): an artifact is kept as expired");
         let Some(mut sidecar) = self.load_sidecar(agent_id, id).await? else {
             return Ok(());
         };
@@ -776,6 +777,14 @@ mod tests {
             .mount(&server)
             .await;
         store.delete("agent-a", &id).unwrap();
+        server.verify().await;
+
+        server.reset().await;
+        Mock::given(method("DELETE"))
+            .respond_with(ResponseTemplate::new(400))
+            .mount(&server)
+            .await;
+        assert!(store.delete("agent-a", &id).is_err(), "to be tried again");
     }
 
     // --- gated round-trip against localstack / real S3 ---
