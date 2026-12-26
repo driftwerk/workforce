@@ -9,7 +9,7 @@ use crate::boss::store::ItemKind;
 /// The hub's log, from info up, in this test's output, which is shown when
 /// it fails: a turn that failed, was tried again or was put off is said
 /// only there. For the whole process, as the hub's tasks run on any thread.
-fn logged() {
+pub(super) fn logged() {
     let _ = tracing_subscriber::fmt()
         .with_ansi(false)
         .with_max_level(tracing::Level::INFO)

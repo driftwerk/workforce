@@ -6689,8 +6689,9 @@ pub struct SubscriptionConfig {
     #[serde(default = "default_max_concurrent_completions")]
     pub max_concurrent_completions: u32,
     /// Agent turns on a CLI route (`claude-code` or `codex`) generating at
-    /// once; a turn waiting on a tool call or an approval holds none. `0` is
-    /// unbounded.
+    /// once; a turn waiting on a tool call or an approval holds none. Desk's
+    /// main turns with the person have as many slots again of their own, so
+    /// they never wait behind other turns. `0` is unbounded.
     #[serde(default = "default_max_concurrent_cli_turns")]
     pub max_concurrent_cli_turns: u32,
 }

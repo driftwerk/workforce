@@ -486,7 +486,7 @@ max_concurrent_completions = 4    # one-shot claude-code / codex completions at 
 
 - **`chatgpt_direct`** — kill switch for the direct `chatgpt` provider. Off, a config with a `chatgpt` route still loads (with a warning) and every call on it is refused with a reason; the ChatGPT login keeps serving `codex`.
 - **`operator`** — the person whose plan pays for the hub's own work (knowledge summariser, tagger) and for background work of an agent with no single owner (team-owned or unowned). Background work still runs as its own identity; budgets are not charged to the operator. An `operator` naming no identity is logged as a warning at boot.
-- **`max_concurrent_cli_turns`** — agent turns on a CLI route generating at once; a turn waiting on a tool call or an approval holds no slot.
+- **`max_concurrent_cli_turns`** — agent turns on a CLI route generating at once; a turn waiting on a tool call or an approval holds no slot. Desk's main turns with the person have as many slots again of their own, so the person's answer never waits behind Desk's helpers or other turns.
 - **`max_concurrent_completions`** — one-shot CLI calls (tool-less internal calls on `claude-code` or `codex`) at once. Coding rounds (`/cc`, `/cx`, `coding.session`) use their own pools.
 
 ### `[compaction]` — Context Window Management

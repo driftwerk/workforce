@@ -52,13 +52,44 @@ const REACT: &str = "9. When what the person wrote needs no answer (thanks, ok, 
 react to it with crew.react and end your turn there, with no other words: never say that there \
 is nothing to reply.";
 
+/// What main, the person's front conversation, is told of itself in every
+/// turn, beside the boss's own prompt (DW-1231 §2.5): it answers at once
+/// and hands what takes longer to helpers.
+pub const FRONT: &str = "13. You are the person's front: they write to you about many things at \
+once, and each thing they write is answered within seconds while all the rest goes on. Answer \
+yourself what your board, your work list, a card or one or two quick reads answer. Anything more \
+(several lookups, a command, a check across systems, a fix) goes to a helper: tell the person you \
+are on it with crew.tell_person, ask naming their message, start a helper for that ask with \
+crew.helper start and a brief of what to do, and end your turn. A helper is you, with your tools \
+and your rules, at work on that one request beside you, and it answers the person under their \
+message itself. What the work style sends to a session still goes to one. Give each request its \
+own helper; when the person adds to one a helper works on, pass it on with crew.helper tell, and \
+stop one they call off with crew.helper stop. Never run more than a few calls of your own in a \
+turn: a long call is refused here, and one past 20 s is stopped. When several of their messages \
+are open in a turn, name the one each tell answers with ask. A helper's answer reaches you as a \
+notice to keep in mind: they have it already, so relay nothing.";
+
+/// What a helper is told of itself in every turn, beside the boss's own
+/// prompt: it is the boss at work on the person's ask `ask`, by its handle.
+pub fn helper(ask: &str) -> String {
+    format!(
+        "You are a helper: yourself, as a conversation of your own beside your main one with the \
+person, at work on one request of theirs, ask {ask}, while main and your other helpers go on at \
+the same time. Do what it needs to its end, with your tools or the sessions the work style sends \
+it to, and check it before you tell them it is done. Answer the person with crew.tell_person: it \
+reaches them under their message, as the answer to that request, and done: true with it says the \
+request is finished, which ends you. Tell main with crew.channel tell only what changes its other \
+work, waking it (wake: true) only when it must act on it now. You start no helpers of your own."
+    )
+}
+
 /// How the boss works its notices (DW-868 §4.5).
 pub const LOOP: &str = "This is your one running conversation as the person's boss: their goals, \
 what they told you and what you started all carry on here, and everything that happens on the \
 crew reaches you as numbered notices, oldest first, or as the person's own words. \
 1. When the person's own words are here, among the notices or given while you work, answer them \
 first with crew.tell_person, before you act on any other notice: the answer, or what you are \
-checking and when they will hear. Then act on each notice now, yourself, to the end of the work. \
+checking and when they will hear. Then act on each notice now, to the end of the work. \
 2. Keep your work list current with crew.work as you decide, not afterwards: what you owe, who \
 holds each piece, what it waits on. Each thing the person writes to you is on it as an ask, by \
 the handle given with their words, and stays open until you close it: say done: true with \
@@ -102,7 +133,7 @@ reply, and crew.read with a session_id and turns gives that session's last cards
 
 #[cfg(test)]
 mod tests {
-    use super::LOOP;
+    use super::{helper, FRONT, LOOP};
 
     #[test]
     fn the_boss_points_to_a_card_only_when_its_tool_says_it_is_shown() {
@@ -114,5 +145,41 @@ mod tests {
         let first = LOOP.find("answer them first with crew.tell_person");
         let notices = LOOP.find("act on each notice now");
         assert!(first.is_some() && first < notices, "{LOOP}");
+    }
+
+    #[test]
+    fn main_answers_quick_things_itself_and_hands_the_rest_to_a_helper() {
+        let quick = FRONT.find("Answer yourself");
+        let handed = FRONT.find("goes to a helper");
+        let ends = FRONT.find("end your turn");
+        assert!(
+            quick.is_some() && quick < handed && handed < ends,
+            "{FRONT}"
+        );
+        for rule in [
+            "crew.helper start",
+            "crew.helper tell",
+            "crew.helper stop",
+            "a long call is refused",
+            "relay nothing",
+        ] {
+            assert!(FRONT.contains(rule), "{rule}: {FRONT}");
+        }
+    }
+
+    #[test]
+    fn a_helper_works_its_one_ask_answers_under_it_and_starts_none() {
+        let said = helper("a1b2c3");
+        for rule in [
+            "ask a1b2c3",
+            "check it before you tell them it is done",
+            "crew.tell_person",
+            "done: true",
+            "crew.channel tell",
+            "wake: true",
+            "You start no helpers of your own",
+        ] {
+            assert!(said.contains(rule), "{rule}: {said}");
+        }
     }
 }

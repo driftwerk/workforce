@@ -14,8 +14,8 @@ use workforce_desk::crew::Turn;
 
 use super::notices::quoted_own;
 use super::store::{
-    BossStore, ChannelState, Child, Conversation, Holder, NewNotice, Notice, NoticeKind, PauseWhy,
-    WorkItem,
+    BossStore, ChannelState, Child, Conversation, Holder, ItemKind, NewNotice, Notice, NoticeKind,
+    PauseWhy, WorkItem,
 };
 use super::{dm, work, Bosses};
 use crate::conversation_seed::{render, SeedLine, SeedScope};
@@ -108,9 +108,15 @@ async fn kept_in_main(store: &dyn BossStore, main: &Conversation, item: &WorkIte
     store.record(&notice).await.map(|_| ())
 }
 
-/// The claim on the `n`th of the slots `root`'s children run their turns in.
-pub(crate) fn slot_key(root: Uuid, n: u32) -> String {
-    format!("boss-slot:{root}:{n}")
+/// The claim on the `n`th of the slots the child `c`'s family runs its
+/// turns in: its helpers' pool apart from its channels' and threads', so
+/// neither starves the other.
+pub(crate) fn slot_key(c: &Conversation, n: u32) -> String {
+    let root = c.root();
+    match c.child.as_ref().is_some_and(|k| k.helper) {
+        true => format!("boss-slot:helper:{root}:{n}"),
+        false => format!("boss-slot:{root}:{n}"),
+    }
 }
 
 /// What a conversation's ask of the person, the Desk item `item`, is
@@ -301,16 +307,16 @@ pub(crate) async fn open(
         Some(work::read_whole(&items, item)),
         said(sessions, main.id, None, SeedScope::Main)?,
     ];
-    begun(bosses, &child, brief).await?;
+    begun(bosses, &child, BRIEF, brief).await?;
     tell_main(bosses, &child, Event::Opened, &item.id.to_string(), "").await?;
     Ok(child)
 }
 
-/// Opens a channel beside `main` for each open piece of work at the top of
+/// Opens a channel beside `main` for each open goal or task at the top of
 /// its list that main acts on, that a session holds, or holds a part of,
 /// and that never had a channel: the work a boss starts a session for gets
 /// a channel of its own while the family has room, and work main took back
-/// stays with it.
+/// stays with it. The person's asks are a helper's, never a channel's.
 pub(crate) async fn spread(
     bosses: &Bosses,
     sessions: &dyn SessionStore,
@@ -332,7 +338,7 @@ pub(crate) async fn spread(
     for top in items
         .iter()
         .filter(|i| i.parent.is_none() && i.held_by.is_none() && !had.contains(&i.id))
-        .filter(|i| taken_up(i))
+        .filter(|i| i.kind != ItemKind::Ask && taken_up(i))
     {
         match room(bosses.store.as_ref(), main).await? {
             true => open(bosses, sessions, main, top).await.map(drop)?,
@@ -357,7 +363,7 @@ pub(crate) async fn thread(
         on_row(sessions, main.id, anchor)?,
         said(sessions, main.id, None, SeedScope::Main)?,
     ];
-    begun(bosses, &child, brief).await?;
+    begun(bosses, &child, BRIEF, brief).await?;
     Ok(child)
 }
 
@@ -379,7 +385,7 @@ fn on_row(sessions: &dyn SessionStore, main: Uuid, anchor: &str) -> Result<Optio
 
 /// The child of `main` for `item`, or the thread on `anchor`, in the
 /// thread session of main's DM on `anchor`.
-async fn child_on(
+pub(crate) async fn child_on(
     bosses: &Bosses,
     sessions: &dyn SessionStore,
     main: &Conversation,
@@ -431,31 +437,47 @@ pub(crate) async fn turning(c: &Conversation, batch: &[Notice]) {
         .await;
 }
 
-/// Gives `child` its brief, once, and wakes it.
-async fn begun(bosses: &Bosses, child: &Conversation, brief: [Option<String>; 2]) -> Result<()> {
+/// What a channel's or a thread's brief is kept once as.
+const BRIEF: &str = "channel:brief";
+
+/// Gives `child` its brief, once for `dedupe`, and wakes it.
+pub(crate) async fn begun(
+    bosses: &Bosses,
+    child: &Conversation,
+    dedupe: &str,
+    brief: impl IntoIterator<Item = Option<String>>,
+) -> Result<()> {
     let store = bosses.store.as_ref();
-    let at = store.now().await?;
-    let brief: Vec<String> = brief.into_iter().flatten().collect();
-    if !brief.is_empty() {
-        store
-            .record(&NewNotice {
-                conversation: child.id,
-                kind: NoticeKind::Handed,
-                source: "hub".into(),
-                about: child
-                    .child
-                    .as_ref()
-                    .and_then(|c| c.item)
-                    .map(|i| format!("item:{i}")),
-                dedupe: "channel:brief".into(),
-                text: brief.join("\n\n"),
-                at,
-                digest: None,
-            })
-            .await?;
+    if let Some(notice) = briefing(child, dedupe, brief, store.now().await?) {
+        store.record(&notice).await?;
     }
     bosses.bus.kick(child.id).await;
     Ok(())
+}
+
+/// `child`'s brief, kept once for `dedupe`, of the parts of `brief` there
+/// are, at `at`: `None` when there are none.
+pub(crate) fn briefing(
+    child: &Conversation,
+    dedupe: &str,
+    brief: impl IntoIterator<Item = Option<String>>,
+    at: DateTime<Utc>,
+) -> Option<NewNotice> {
+    let brief: Vec<String> = brief.into_iter().flatten().collect();
+    (!brief.is_empty()).then(|| NewNotice {
+        conversation: child.id,
+        kind: NoticeKind::Handed,
+        source: "hub".into(),
+        about: child
+            .child
+            .as_ref()
+            .and_then(|c| c.item)
+            .map(|i| format!("item:{i}")),
+        dedupe: dedupe.into(),
+        text: brief.join("\n\n"),
+        at,
+        digest: None,
+    })
 }
 
 text_enum!(Event {
@@ -469,21 +491,25 @@ text_enum!(Event {
     Wrote => "wrote",
     Blocked => "blocked",
     Followed => "followed",
+    Answered => "answered",
     Notes => "notes",
+    Unheard => "unheard",
 });
 
 /// What a child tells main of itself: that it opened for a piece of work,
 /// asked the person something only they can decide, told them of a problem
 /// or of work finished, closed its work, keeps failing, says something with
 /// `crew.channel tell` that main must act on, or notes for it that it need
-/// not act on now, gave its work back with channels off, was written
-/// to by the person meanwhile, or heard a session's turn that is blocked or
-/// that the person follows. Only what main must act on wakes it;
-/// the rest waits for its next round, beside the situation board
-/// ([`super::board`]).
+/// not act on now, gave its work back with channels off, was written to by
+/// the person meanwhile, heard a session's turn that is blocked or that the
+/// person follows, or, a helper, answered the person's request it was for
+/// or ended before it acted on what main told it. Only what main must act
+/// on wakes it; the rest waits for its next round, beside the situation
+/// board ([`super::board`]).
 impl Event {
     /// What main is told of it, the channel being `name`, with what of
-    /// `text` it shows: all it told main, else the first line.
+    /// `text` it shows, fenced as from whoever said it: all it told main,
+    /// else the first line.
     fn told(self, name: &str, text: &str) -> String {
         let says = match self {
             Self::Opened => {
@@ -497,22 +523,28 @@ impl Event {
             Self::Notes => "notes for you",
             Self::Off => "paused with channels off",
             Self::Wrote => {
-                "was written to by the person while channels are off; answer them here in main"
+                "was written to by the person where it can't answer them now (channels off, or a helper that ended); answer them here in main"
             }
             Self::Blocked => "has a session blocked",
             Self::Followed => "has news the person asked to hear",
+            Self::Answered => "answered the person",
+            Self::Unheard => "ended before it acted on what you told it, which is yours again",
         };
         let shown = match self {
-            Self::Says | Self::Notes | Self::Wrote => work::clip(text, SAYS_SHOWN),
+            Self::Says | Self::Notes | Self::Wrote | Self::Unheard => work::clip(text, SAYS_SHOWN),
             _ => work::clip(text.lines().next().unwrap_or_default(), LINE_SHOWN),
         };
-        let quoted = quoted_own(&shown, name);
-        format!("{name}, beside you, {says}: {quoted}")
+        let from = match self {
+            Self::Wrote => "the person",
+            Self::Unheard => "you",
+            _ => name,
+        };
+        format!("{name}, beside you, {says}: {}", quoted_own(&shown, from))
     }
 
     fn weight(self) -> Weight {
         match self {
-            Self::Opened | Self::Told | Self::Notes => Weight::Routine,
+            Self::Opened | Self::Told | Self::Notes | Self::Answered => Weight::Routine,
             Self::Needs
             | Self::Closed
             | Self::Failing
@@ -520,7 +552,8 @@ impl Event {
             | Self::Off
             | Self::Wrote
             | Self::Blocked
-            | Self::Followed => Weight::Important,
+            | Self::Followed
+            | Self::Unheard => Weight::Important,
         }
     }
 
@@ -536,8 +569,8 @@ impl Event {
 
 /// What the dedupes of the pending `channel` notices no sweep wakes main for
 /// are like, in SQL's `LIKE`: those of the routine events, a channel's
-/// opening, what it told the person already and its notes, which wait for
-/// main's next turn.
+/// opening, what it told the person already, its notes and a helper's
+/// answer, which wait for main's next turn.
 pub(crate) fn unwoken() -> Vec<String> {
     Event::TEXTS
         .iter()
@@ -593,20 +626,85 @@ pub(crate) async fn tell_main_as(
     }
     let store = bosses.store.as_ref();
     let name = named(store, child).await?;
-    let notice = NewNotice {
+    let notice = to_main(child, event, key, told(&name), store.now().await?);
+    if store.record(&notice).await?.is_some() && event.weight() == Weight::Important {
+        bosses.bus.kick(notice.conversation).await;
+    }
+    Ok(())
+}
+
+/// What tells `child`'s main, once for `key`, `text` of its `event`, at `at`.
+fn to_main(
+    child: &Conversation,
+    event: Event,
+    key: &str,
+    text: String,
+    at: DateTime<Utc>,
+) -> NewNotice {
+    NewNotice {
         conversation: child.root(),
         kind: NoticeKind::Channel,
         source: "hub".into(),
         about: Some(about(child.id)),
         dedupe: format!("channel:{}:{}:{key}", child.id, event.as_str()),
-        text: told(&name),
-        at: store.now().await?,
+        text,
+        at,
         digest: None,
-    };
-    if store.record(&notice).await?.is_some() && event.weight() == Weight::Important {
-        bosses.bus.kick(notice.conversation).await;
     }
-    Ok(())
+}
+
+/// What tells `child`'s main, once, of each notice it left undone that is
+/// news to main, as [`tell_main`] tells it, waking main: the person's words
+/// it can't answer now ([`Event::Wrote`]), main's own it never acted on
+/// ([`Event::Unheard`]) unless `by_main` (main ended it, so it knows), and
+/// the world's news as it came, under the key it came with so main hears
+/// it once. It passes on nothing of its own running: its briefs, its
+/// carry-ons (main's own come for the work it takes back), its plan
+/// limit's, settings' and roundups' lines (main has its own), nor a
+/// question already looked past.
+pub(crate) async fn left_for_main(
+    store: &dyn BossStore,
+    child: &Conversation,
+    by_main: bool,
+) -> Result<impl Fn(&Notice) -> Option<NewNotice> + Send + Sync> {
+    let (name, at, child) = (
+        named(store, child).await?,
+        store.now().await?,
+        child.clone(),
+    );
+    Ok(move |left: &Notice| {
+        let told = |event: Event| {
+            let text = event.told(&name, &left.notice.text);
+            to_main(&child, event, &left.notice.dedupe, text, at)
+        };
+        match left.notice.kind {
+            NoticeKind::Person | NoticeKind::PersonElsewhere => Some(told(Event::Wrote)),
+            NoticeKind::Handed if super::helpers::from_main(&left.notice) => {
+                (!by_main).then(|| told(Event::Unheard))
+            }
+            NoticeKind::Handed
+            | NoticeKind::CarryOn
+            | NoticeKind::Limit
+            | NoticeKind::Preference
+            | NoticeKind::Roundup => None,
+            NoticeKind::Asked if left.waited_at.is_some() => None,
+            NoticeKind::TurnEnd
+            | NoticeKind::Asked
+            | NoticeKind::Request
+            | NoticeKind::Failed
+            | NoticeKind::Delivery
+            | NoticeKind::WatchEnd
+            | NoticeKind::Due
+            | NoticeKind::Quiet
+            | NoticeKind::Plan
+            | NoticeKind::Channel
+            | NoticeKind::Talk
+            | NoticeKind::Draft => Some(NewNotice {
+                conversation: child.root(),
+                ..left.notice.clone()
+            }),
+        }
+    })
 }
 
 /// Marks done each open channel of `c`'s whose work is closed, its work
@@ -630,7 +728,15 @@ pub(crate) async fn settle(bosses: &Bosses, c: &Conversation) -> Result<()> {
         let Some(closed) = store.item(*item).await?.filter(|i| !i.state.is_open()) else {
             continue;
         };
+        let helper = super::helpers::is_helper(&child);
+        if helper && c.child.is_none() && store.tally(child.id).await?.given > 0 {
+            continue;
+        }
         store.hand(*item, child.root()).await?;
+        if helper {
+            super::helpers::closed(bosses, &child, &closed).await?;
+            continue;
+        }
         store
             .set_channel_state(child.id, ChannelState::Done)
             .await?;
@@ -660,7 +766,12 @@ where
     F: Fn(String) -> Fut,
     Fut: std::future::Future<Output = bool>,
 {
-    let children = store.children(main, archived).await?;
+    let children: Vec<Conversation> = store
+        .children(main, archived)
+        .await?
+        .into_iter()
+        .filter(|c| !c.child.as_ref().is_some_and(|k| k.helper))
+        .collect();
     let mut lines = Vec::with_capacity(children.len());
     for c in &children {
         let tally = store.tally(c.id).await?;
@@ -735,6 +846,10 @@ pub(super) async fn named(store: &dyn BossStore, c: &Conversation) -> Result<Str
         return Ok("main".into());
     };
     Ok(match child.item {
+        Some(item) if child.helper => store
+            .item(item)
+            .await?
+            .map_or_else(|| "a helper".into(), |i| super::helpers::name(&i)),
         Some(item) => store
             .item(item)
             .await?
@@ -754,6 +869,7 @@ pub(crate) async fn turn_of(store: &dyn BossStore, c: &Conversation) -> Result<T
         return Ok(Turn::Main);
     };
     Ok(match child.item {
+        Some(_) if child.helper => Turn::Thread,
         Some(item) => Turn::Channel {
             title: store
                 .item(item)
@@ -839,7 +955,7 @@ const ABOUT: &str = "conversation:";
 
 /// The row of main's DM the child `child` hangs on, its id `anchor`,
 /// saying `text`.
-fn anchor_row(anchor: &str, child: &Conversation, text: &str) -> SessionMessage {
+pub(super) fn anchor_row(anchor: &str, child: &Conversation, text: &str) -> SessionMessage {
     let text = text.to_string();
     SessionMessage {
         id: anchor.to_string(),
@@ -901,10 +1017,16 @@ pub(crate) async fn system(
 ) -> Result<String> {
     let boss = super::prompt::system(o);
     let Some(child) = &c.child else {
-        return Ok(boss);
+        return Ok(format!("{boss}\n\n{}", super::prompt::FRONT));
     };
     if child.watch {
         return Ok(format!("{boss}\n\n{}", super::prompt::WATCH));
+    }
+    if let Some(ask) = child.helps() {
+        return Ok(format!(
+            "{boss}\n\n{}",
+            super::prompt::helper(&work::handle(ask))
+        ));
     }
     let title = match child.item {
         Some(item) => store.item(item).await?.map(|i| i.title),
