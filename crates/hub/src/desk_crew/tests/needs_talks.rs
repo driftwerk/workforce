@@ -172,7 +172,7 @@ async fn a_long_request_still_says_where_to_allow_it() {
             let (crew, d) = talks_hub(&base, pool, &person).await;
             crate::notices::install(&Default::default()).await.unwrap();
             let long = NewTalk {
-                shares: vec!["the changelog and its notes ".repeat(10); 5],
+                shares: vec!["the changelog and its notes ".repeat(7); 5],
                 ..asks(&person, "lattice")
             };
             let now = chrono::Utc::now();
