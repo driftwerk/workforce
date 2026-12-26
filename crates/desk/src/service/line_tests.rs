@@ -10,14 +10,14 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use workforce_postgres::test_support::with_test_pool;
 
-use super::super::tests::{desk, new_session, options, went_in};
+use super::super::tests::{desk, new_session, options, went_in, Logged};
 use super::*;
 use crate::crew::By;
 use crate::given::Giver;
 use crate::line::{Delivery, LineKind};
 use crate::model::{Engine, NewSession, SessionState};
 use crate::reads::Urgency;
-use crate::service::Options;
+use crate::service::{Floor, Options};
 use crate::store::{build_pool, DeskStore};
 
 async fn hook(d: &Desk, id: Uuid, body: Value) -> Value {
@@ -1551,6 +1551,90 @@ async fn the_persons_answer_goes_in_only_while_its_session_asks_that() {
     .await;
 }
 
+/// What it asked stays asked while it goes on by itself: the answer to it
+/// goes in after.
+#[tokio::test]
+async fn the_persons_answer_goes_in_though_its_session_went_on_by_itself() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk(pool, dir.path()).await;
+        let s = new_session(&d, dir.path()).await;
+        idle(&d, s.id).await;
+        ends_asking(&d, s.id, "Should I deploy it to staging?", true).await;
+        let turn = d.0.state.lock().asked_turns[&s.id];
+        let is = async |state| until(|| d.view(s.id).is_ok_and(|v| v.state == state)).await;
+        let woken = "<task-notification>The build is done</task-notification>";
+        hook(
+            &d,
+            s.id,
+            json!({"hook_event_name": "UserPromptSubmit", "prompt": woken}),
+        )
+        .await;
+        is(SessionState::Working).await;
+        hook(
+            &d,
+            s.id,
+            json!({"hook_event_name": "Stop", "last_assistant_message": "The build passed."}),
+        )
+        .await;
+        is(SessionState::Done).await;
+        let meant = Some(Meant::Turn(turn));
+        d.line_post_as(None, s.id, "Yes.".into(), When::Queue, meant)
+            .await
+            .unwrap();
+        let next = d.line_next(s.id, Duration::from_secs(1)).await.unwrap();
+        assert_eq!(next["text"], json!("Yes."));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_persons_answer_waits_for_a_session_a_restart_lost_as_it_asked() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        DeskStore::migrate(&pool).await.unwrap();
+        let logged = Arc::new(Logged::default());
+        let starts = async || {
+            let floor = Floor {
+                turns: Some(logged.clone()),
+                ..Default::default()
+            };
+            let store = DeskStore::from_pool(pool.clone());
+            Desk::start(store, options(dir.path()), floor, CancellationToken::new())
+                .await
+                .unwrap()
+        };
+        let before = starts().await;
+        let s = new_session(&before, dir.path()).await;
+        idle(&before, s.id).await;
+        ends_asking(&before, s.id, "Should I deploy it to staging?", true).await;
+        let turn = before.0.state.lock().asked_turns[&s.id];
+        until_async(|| {
+            let d = before.clone();
+            async move {
+                let kept = d.0.store.all().await.unwrap();
+                kept.iter()
+                    .any(|r| r.id == s.id && r.state == SessionState::Asking)
+            }
+        })
+        .await;
+
+        let d = starts().await;
+        assert!(!d.view(s.id).unwrap().live);
+        let meant = Some(Meant::Turn(turn));
+        let answer = d
+            .line_post_as(None, s.id, "Yes.".into(), When::Queue, meant)
+            .await
+            .unwrap();
+        assert_eq!(answer.delivery, Delivery::Held);
+        d.resume(s.id, None, None).await.unwrap();
+        idle(&d, s.id).await;
+        let next = d.line_next(s.id, Duration::from_secs(5)).await.unwrap();
+        assert_eq!(next["id"], json!(answer.id));
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn what_its_running_boss_said_before_the_turn_ended_on_a_question_is_not_its_answer() {
     with_test_pool(build_pool, |pool| async move {
@@ -1926,6 +2010,7 @@ async fn a_dialog_on_its_screen_holds_what_waits_at_its_prompt_too() {
                 why: None,
                 options: None,
                 request: None,
+                permission: false,
                 call: None,
                 agent: None,
                 cli_session: None,

@@ -696,6 +696,8 @@ pub enum CodexEvent {
     Question {
         request: Value,
         question: crate::claude::Question,
+        /// It asks to allow something.
+        permission: bool,
         /// Its questions whole (`item/tool/requestUserInput`, none of them
         /// secret): what a boss that answers its dialogs answers.
         asks: Option<Value>,
@@ -1208,10 +1210,17 @@ pub fn ask_of(
     })
 }
 
+/// How the id of a question that approves an MCP tool's calls starts, one
+/// call's or a conversation's, as Codex names it
+/// (`core/src/mcp_tool_call.rs`, `request_mcp_tool_user_approval`).
+const TOOL_APPROVALS: [&str; 2] = ["mcp_tool_call_approval", "codex-mcp-conversation-grant"];
+
 /// The question a server request puts to the person, when it is one only
 /// the terminal answers: `item/tool/requestUserInput` that blocks the turn
 /// (its first question, and its options' labels), or an MCP server's
 /// `mcpServer/elicitation/request`. Shapes from 0.166's app-server schema.
+/// Both may ask to allow a call: a server asks so before it acts, and Codex
+/// asks about a tool's call with a question named so ([`TOOL_APPROVALS`]).
 pub fn question_of(method: &str, id: &Value, params: &Value) -> Option<Seen> {
     let thread = params.get("threadId")?.as_str()?.to_string();
     let text = |v: &Value, k: &str| {
@@ -1222,6 +1231,7 @@ pub fn question_of(method: &str, id: &Value, params: &Value) -> Option<Seen> {
             .map(str::to_string)
     };
     let mut asks = None;
+    let permission;
     let question = match method {
         // One the turn goes on past (`isBlocking: false`) doesn't wait.
         "item/tool/requestUserInput"
@@ -1235,6 +1245,9 @@ pub fn question_of(method: &str, id: &Value, params: &Value) -> Option<Seen> {
                 .iter()
                 .any(|q| q.get("isSecret").and_then(Value::as_bool) == Some(true));
             asks = (!secret).then(|| Value::Array(questions.clone()));
+            permission = questions.iter().any(|q| {
+                text(q, "id").is_some_and(|id| TOOL_APPROVALS.iter().any(|a| id.starts_with(a)))
+            });
             let options: Vec<String> = first
                 .get("options")
                 .and_then(Value::as_array)
@@ -1250,6 +1263,7 @@ pub fn question_of(method: &str, id: &Value, params: &Value) -> Option<Seen> {
             }
         }
         "mcpServer/elicitation/request" => {
+            permission = true;
             let said = text(params, "message")
                 .or_else(|| text(params, "title"))
                 .unwrap_or_else(|| "An MCP server needs your input".into());
@@ -1267,6 +1281,7 @@ pub fn question_of(method: &str, id: &Value, params: &Value) -> Option<Seen> {
         event: CodexEvent::Question {
             request: id.clone(),
             question,
+            permission,
             asks,
         },
     })
@@ -3794,9 +3809,13 @@ pub(crate) mod tests {
                 "message": "Which database?", "requestedSchema": {"type": "object", "properties": {}}}}));
         assert_eq!(send, None, "never answered from Desk");
         let [Seen {
-            event: CodexEvent::Question {
-                request, question, ..
-            },
+            event:
+                CodexEvent::Question {
+                    request,
+                    question,
+                    permission: true,
+                    ..
+                },
             ..
         }] = &seen[..]
         else {
@@ -3815,6 +3834,18 @@ pub(crate) mod tests {
             "params": {"threadId": "other", "turnId": "u", "itemId": "i", "isBlocking": true,
                 "questions": [{"id": "a", "header": "H", "question": "Q?"}]}}));
         assert!(seen.is_empty(), "another thread's");
+        for (id, approves) in [
+            ("mcp_tool_call_approval_call-1", true),
+            ("codex-mcp-conversation-grant-1", true),
+            ("confirm_path", false),
+        ] {
+            let params = json!({"threadId": "t1", "questions": [{"id": id, "question": "Go on?"}]});
+            let seen = question_of("item/tool/requestUserInput", &json!(11), &params);
+            assert!(
+                matches!(seen.unwrap().event, CodexEvent::Question { permission, .. } if permission == approves),
+                "{id}"
+            );
+        }
     }
 
     /// A move's destination is one of the files a change touches, and a

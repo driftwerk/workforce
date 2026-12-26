@@ -331,8 +331,9 @@ impl Desk {
         Ok(crew::ActivityPage { events, more })
     }
 
-    /// A page of "Needs you": only what the crew's floor says is still open,
-    /// where it keeps one; else the log's own.
+    /// A page of "Needs you" as the person reads it: only what the crew's
+    /// floor says is still open and they didn't set aside, where it keeps
+    /// one; else the log's own.
     pub async fn needs_you(
         &self,
         crew: &dyn Crew,
@@ -340,7 +341,7 @@ impl Desk {
         before: Option<&str>,
         limit: i64,
     ) -> Result<crew::ActivityPage> {
-        let Some(needs) = crew.open_needs(person).await else {
+        let Some(needs) = crew.listed_needs(person).await else {
             return self.activity(crew::Filter::NeedsYou, before, limit).await;
         };
         if needs.is_empty() {
@@ -373,9 +374,11 @@ impl Desk {
         })
     }
 
-    /// The overview as of now, its needs `person`'s.
+    /// The overview as of now, as `person` reads it: its needs theirs, less
+    /// what they set aside.
     pub async fn overview(&self, crew: &dyn Crew, person: Option<&str>) -> Result<Overview> {
-        self.overview_for(crew, person, None).await
+        let needs = crew.listed_needs(person).await;
+        self.overview_of(crew, needs, None).await
     }
 
     /// `views` as the overview shows them now.
@@ -395,11 +398,21 @@ impl Desk {
 
     /// The overview as an overseer that sees `seen` reads it: only what is
     /// in its scope, counted, and only its scope's groups; everything for
-    /// none.
+    /// none. What the person set aside still needs them there.
     pub async fn overview_for(
         &self,
         crew: &dyn Crew,
         person: Option<&str>,
+        seen: Option<&crate::scope::Seen>,
+    ) -> Result<Overview> {
+        let needs = crew.open_needs(person).await;
+        self.overview_of(crew, needs, seen).await
+    }
+
+    async fn overview_of(
+        &self,
+        crew: &dyn Crew,
+        needs: Option<Vec<Need>>,
         seen: Option<&crate::scope::Seen>,
     ) -> Result<Overview> {
         let now = Utc::now();
@@ -427,7 +440,6 @@ impl Desk {
         if let Some(seen) = seen {
             items.retain(|i| seen.sees(i.group_id.as_deref()));
         }
-        let needs = crew.open_needs(person).await;
         if let Some(needs) = &needs {
             items = items
                 .into_iter()

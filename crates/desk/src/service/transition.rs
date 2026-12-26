@@ -432,9 +432,8 @@ pub(super) fn wait_of(session: Uuid, p: &PendingApproval) -> Wait {
             Some(why) => format!("{} {why}", crew::approval_summary(&p.tool, &p.detail)),
             None => crew::approval_summary(&p.tool, &p.detail),
         },
-        answer: match (p.tool.as_str(), p.answerable) {
-            ("Input", _) => Answer::Reply,
-            (_, true) if !p.choices.is_empty() => Answer::Decide {
+        answer: match p.answerable {
+            true if !p.choices.is_empty() => Answer::Decide {
                 at: DecideRef::Codex {
                     session_id: session,
                     approval_id: p.id,
@@ -442,16 +441,17 @@ pub(super) fn wait_of(session: Uuid, p: &PendingApproval) -> Wait {
                     revision: None,
                 },
             },
-            (_, true) => Answer::Decide {
+            true => Answer::Decide {
                 at: DecideRef::Session {
                     session_id: session,
                     approval_id: p.id,
                     revision: None,
                 },
             },
-            (_, false) => Answer::Terminal,
+            false => Answer::Terminal,
         },
         options: p.options.clone(),
+        permission: p.permission,
     }
 }
 
@@ -511,6 +511,7 @@ mod tests {
             why: None,
             options: None,
             request: None,
+            permission: false,
             call: None,
             agent: None,
             cli_session: None,
@@ -912,20 +913,14 @@ mod tests {
         let TurnOp::Wait { wait, .. } = &o[0] else {
             unreachable!()
         };
-        assert_eq!(wait.answer, Answer::Terminal);
-        let input = PendingApproval {
-            tool: "Input".into(),
+        assert_eq!((&wait.answer, wait.permission), (&Answer::Terminal, false));
+        let to_allow = PendingApproval {
+            permission: true,
+            options: Some(vec!["Allow".into(), "Cancel".into()]),
             ..terminal
         };
-        let (o, _) = ops(&[Transition::Blocked { pending: &input }], &working, open);
-        let TurnOp::Wait { wait, .. } = &o[0] else {
-            unreachable!()
-        };
-        assert_eq!(
-            wait.answer,
-            Answer::Reply,
-            "asking in its terminal is a question"
-        );
+        let wait = wait_of(working.id, &to_allow);
+        assert_eq!((wait.answer, wait.permission), (Answer::Terminal, true));
 
         let (o, after) = ops(
             &[Transition::Unblocked {
@@ -1148,6 +1143,7 @@ mod tests {
             why: None,
             options: None,
             request: None,
+            permission: false,
             call: None,
             agent: None,
             cli_session: None,

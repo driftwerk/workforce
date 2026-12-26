@@ -236,8 +236,9 @@ impl CrewHub {
         let first = store.handed_held(&h.agent).await?.is_empty();
         store.handed_hold(h, service.agent_id.as_str()).await?;
         // Needs you lists Desk's ask once, from the first it holds.
-        if first {
-            self.desk.hand_asked(h);
+        match first {
+            true => self.desk.hand_asked(h),
+            false => self.desk.hand_moved(&h.agent),
         }
         store.handed_say(h, HELD).await
     }
@@ -256,9 +257,12 @@ impl CrewHub {
         let since = Utc::now() - HANDED_LIFE;
         let (old, held): (Vec<Handed>, Vec<Handed>) =
             held.into_iter().partition(|h| h.asked_at <= since);
-        for h in old {
-            store.handed_say(&h, HELD_TOO_LONG).await?;
-            store.handed_unhold(&h).await?;
+        for h in &old {
+            store.handed_say(h, HELD_TOO_LONG).await?;
+            store.handed_unhold(h).await?;
+        }
+        if !old.is_empty() {
+            self.desk.hand_moved(agent);
         }
         let Some(on) = store.knows_rule(agent).await?.and_then(|k| k.may_hand) else {
             return Ok(());
@@ -297,7 +301,7 @@ impl CrewHub {
             Some(k) if k.may_hand.is_some() => return Ok(Err(Unanswered::AlreadyAnswered)),
             Some(_) => {}
         }
-        if !store.knows_hand_put(agent, on, Utc::now()).await? {
+        if !self.desk.hand_say(agent, on).await? {
             return Ok(Err(Unanswered::Unknown));
         }
         if let Err(e) = self.release_handed(agent).await {

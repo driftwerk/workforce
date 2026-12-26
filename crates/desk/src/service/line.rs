@@ -420,6 +420,31 @@ const WAKE_AFTER: chrono::Duration = chrono::Duration::milliseconds(100);
 const DRAFT_LOOK_EVERY: chrono::Duration = chrono::Duration::seconds(5);
 /// How many thread rows a page holds at most.
 const THREAD_MAX: i64 = 200;
+
+/// What question `m`, on a line to the person, needs of them.
+fn need_of(m: &LineMessage) -> crate::floor::Need {
+    let said = m.escalation.as_ref();
+    crate::floor::Need {
+        chose: m.chose.clone(),
+        why: said.map(|e| e.why.clone()).filter(|w| !w.is_empty()),
+        options: said.map(|e| e.options.clone()).filter(|o| !o.is_empty()),
+        ..crate::floor::Need::new(
+            format!("line:{}", m.id),
+            crate::floor::NeedKind::Question,
+            crate::floor::Who {
+                kind: m.from.kind,
+                id: m.from.id.clone(),
+                name: m.from.name.clone(),
+                engine: m.from.engine,
+            },
+            m.headline().to_string(),
+            m.at,
+            crate::floor::Place::Session,
+            crate::floor::Answer::Reply,
+        )
+    }
+}
+
 impl Desk {
     /// Which sessions may message each other.
     pub fn line_reach(&self) -> Reach {
@@ -3636,33 +3661,7 @@ impl Desk {
         st.lines
             .for_you
             .values()
-            .map(|m| crate::floor::Need {
-                chose: m.chose.clone(),
-                why: m
-                    .escalation
-                    .as_ref()
-                    .map(|e| e.why.clone())
-                    .filter(|w| !w.is_empty()),
-                options: m
-                    .escalation
-                    .as_ref()
-                    .map(|e| e.options.clone())
-                    .filter(|o| !o.is_empty()),
-                ..crate::floor::Need::new(
-                    format!("line:{}", m.id),
-                    crate::floor::NeedKind::Question,
-                    crate::floor::Who {
-                        kind: m.from.kind,
-                        id: m.from.id.clone(),
-                        name: m.from.name.clone(),
-                        engine: m.from.engine,
-                    },
-                    m.headline().to_string(),
-                    m.at,
-                    crate::floor::Place::Session,
-                    crate::floor::Answer::Reply,
-                )
-            })
+            .map(need_of)
             .chain(stalled)
             .collect()
     }
@@ -3676,22 +3675,21 @@ impl Desk {
             .lines
             .went_ahead
             .values()
-            .map(|m| crate::floor::WentAhead {
-                id: format!("line:{}", m.id),
-                who: crate::floor::Who {
-                    kind: m.from.kind,
-                    id: m.from.id.clone(),
-                    name: m.from.name.clone(),
-                    engine: m.from.engine,
-                },
-                ask: m.headline().to_string(),
-                chose: m.chose.clone(),
-                asked_at: m.at,
-                // No later than its longest wait: one found after a restart
-                // went ahead long before it was marked.
-                went_ahead_at: m
-                    .updated_at
-                    .min(m.at + chrono::Duration::from_std(line::ASK_WAIT_MAX).unwrap_or_default()),
+            .map(|m| {
+                let need = need_of(m).revised();
+                crate::floor::WentAhead {
+                    id: need.id,
+                    who: need.who,
+                    ask: need.ask,
+                    chose: need.chose,
+                    asked_at: m.at,
+                    // No later than its longest wait: one found after a restart
+                    // went ahead long before it was marked.
+                    went_ahead_at: m.updated_at.min(
+                        m.at + chrono::Duration::from_std(line::ASK_WAIT_MAX).unwrap_or_default(),
+                    ),
+                    revision: need.revision,
+                }
             })
             .collect();
         out.sort_by_key(|w| w.asked_at);

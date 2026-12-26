@@ -18,6 +18,7 @@ use crate::floor::{self, Answer, Outcome, Place, Subject, Turn, TurnOp, Wait};
 use crate::model::{
     Approvals, Engine, NewSession, Origin, SessionRecord, SessionState, SessionView,
 };
+use crate::needs_aside;
 use crate::store::{build_pool, tests::record_fixture, DeskStore};
 
 /// A session whose terminal answers what it asks.
@@ -53,6 +54,16 @@ fn turns(logged: &Logged) -> Vec<Turn> {
     logged.0.lock().iter().fold(Vec::new(), floor::apply)
 }
 
+/// How setting aside the one thing the floor's log needs of the person goes.
+pub(super) fn aside(logged: &Logged) -> needs_aside::Outcome {
+    let needs = floor::open_needs(&turns(logged));
+    let [need] = &needs[..] else {
+        panic!("{needs:?}")
+    };
+    let need = need.clone().revised();
+    needs_aside::judge(std::slice::from_ref(&need), &need.id, &need.revision)
+}
+
 /// What the floor lists as needing the person: as the hub reads it, only
 /// what a session still asks.
 fn needs(d: &Desk, logged: &Logged) -> Vec<floor::Need> {
@@ -71,7 +82,7 @@ fn permission(command: &str) -> Value {
 
 /// Waits until the floor's log alone, unfiltered, lists `n` needs: what
 /// it keeps, not only what the hub shows of it.
-async fn lists(logged: &Arc<Logged>, n: usize) -> bool {
+pub(super) async fn lists(logged: &Arc<Logged>, n: usize) -> bool {
     logs(logged, |ops| {
         floor::open_needs(&ops.iter().fold(Vec::new(), floor::apply)).len() == n
     })
@@ -414,6 +425,7 @@ fn waiting(r: &SessionRecord, key: &str, at: chrono::DateTime<Utc>) -> Turn {
                 },
             },
             options: None,
+            permission: false,
         }],
         idle: vec![],
         token: None,
@@ -862,6 +874,28 @@ async fn a_main_turn_starting_or_ending_never_drops_a_sub_agents_held_request() 
     .await;
 }
 
+/// An MCP server asks before it acts by asking for input: an approval, never
+/// set aside.
+#[tokio::test]
+async fn what_an_mcp_server_asks_is_an_approval() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, logged) = logged_desk(pool, dir.path(), fake_cli(dir.path())).await;
+        let s = asking_session(&d, dir.path()).await;
+        prompted(&d, s.id, "tidy the board").await;
+        for kind in ["elicitation_dialog", "elicitation_url_dialog"] {
+            post(&d, s.id, json!({"hook_event_name": "Notification", "notification_type": kind,
+                "message": "Delete ACME-1?"})).await;
+            assert!(lists(&logged, 1).await);
+            assert_eq!(aside(&logged), needs_aside::Outcome::NotOffered, "{kind}");
+            post(&d, s.id, json!({"hook_event_name": "Notification", "notification_type": "elicitation_response",
+                "message": "accept"})).await;
+            assert!(lists(&logged, 0).await);
+        }
+    })
+    .await;
+}
+
 /// A prompt only its terminal's dialog shows names no call ("Claude needs
 /// your permission"): what it asks is the one call running, said whole,
 /// so its boss judges the command, not a notice. With several running,
@@ -870,7 +904,7 @@ async fn a_main_turn_starting_or_ending_never_drops_a_sub_agents_held_request() 
 async fn a_prompt_only_the_terminal_shows_carries_the_call_it_is_about() {
     with_test_pool(build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
-        let (d, _logged) = logged_desk(pool, dir.path(), fake_cli(dir.path())).await;
+        let (d, logged) = logged_desk(pool, dir.path(), fake_cli(dir.path())).await;
         let s = asking_session(&d, dir.path()).await;
         prompted(&d, s.id, "ship the migration").await;
         let command = "cd services/leads && git push origin cufflink-7";
@@ -886,6 +920,26 @@ async fn a_prompt_only_the_terminal_shows_carries_the_call_it_is_about() {
         let r = p.request.expect("what it asks, whole");
         assert_eq!(r.tool, "Bash");
         assert_eq!(r.input["command"], command);
+
+        // It is an approval, never set aside, and still one after a restart.
+        assert!(lists(&logged, 1).await);
+        let need = needs(&d, &logged).remove(0);
+        assert_eq!(
+            (need.kind, &need.answer),
+            (floor::NeedKind::Approval, &Answer::Terminal)
+        );
+        assert_eq!(aside(&logged), needs_aside::Outcome::NotOffered);
+        let kept = d.0.state.lock().live[&s.id].open_asks();
+        let mut kept = serde_json::to_value(&kept[0]).unwrap();
+        let shown = |kept: &Value| {
+            let kept: super::asks::KeptAsk = serde_json::from_value(kept.clone()).unwrap();
+            super::transition::wait_of(s.id, &kept.pending()).permission
+        };
+        assert!(shown(&kept));
+        kept.as_object_mut().unwrap().remove("permission");
+        assert!(shown(&kept), "one kept before it was said may be one");
+        kept["question"] = json!(true);
+        assert!(!shown(&kept), "what a tool asks isn't");
 
         // Esc there (the boss clearing it): its wait is over in Desk too.
         d.interrupt(s.id, None).unwrap();

@@ -519,10 +519,11 @@ impl LineMessage {
 
     /// Whether only a phone that may run things sends it: words to a session
     /// have it work. Any phone gives an answer its question offers, and has
-    /// Desk say what it undid, unless the session would do more with that
+    /// Desk say what it did or undid, unless the session would do more with that
     /// than read it ([`Self::acts`]).
     pub fn runs(&self) -> bool {
-        let read_only = self.offered || self.words == Some(Giver::Desk);
+        let of_desk = self.from.kind == PartyKind::Desk || self.words == Some(Giver::Desk);
+        let read_only = self.offered || of_desk;
         self.to.kind == PartyKind::Session && (!read_only || self.acts())
     }
 
@@ -2814,6 +2815,7 @@ mod tests {
             why: None,
             options: None,
             request: None,
+            permission: false,
             call: None,
             agent: None,
             cli_session: None,

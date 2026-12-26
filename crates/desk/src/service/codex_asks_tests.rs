@@ -11,6 +11,7 @@ use tokio_tungstenite::WebSocketStream;
 use tokio_util::sync::CancellationToken;
 use workforce_postgres::test_support::with_test_pool;
 
+use super::asks_tests::{aside, lists};
 use super::questions::Given;
 use super::tests::{logs, options, Judge, Logged};
 use super::{Desk, DeskError, Floor};
@@ -19,6 +20,7 @@ use crate::crew::By;
 use crate::floor::{Answer, DecideRef, TurnOp};
 use crate::limit::TurnFailure;
 use crate::model::{Decision, Engine, NewSession, SessionState};
+use crate::needs_aside::Outcome;
 use crate::open_item::ClosedBy;
 use crate::phone::PhoneRefused;
 use crate::store::{build_pool, DeskStore};
@@ -453,6 +455,7 @@ async fn a_codex_question_shows_its_words_until_the_terminal_answers_it() {
                 if wait.options.is_some() && wait.answer == Answer::Terminal)))
             .await
         );
+        assert_eq!(aside(&logged), Outcome::Aside, "a question");
         // A question the turn goes on past doesn't wait.
         say(&mut ws, json!({"id": 5, "method": "item/tool/requestUserInput", "params": {
             "threadId": "t1", "turnId": "u1", "itemId": "q-2", "isBlocking": false,
@@ -465,6 +468,28 @@ async fn a_codex_question_shows_its_words_until_the_terminal_answers_it() {
         tokio::time::sleep(Duration::from_millis(100)).await;
         let v = d.view(s.id).unwrap();
         assert_eq!((v.state, v.pending), (SessionState::Working, None));
+
+        // A tool's call to approve, and what an MCP server asks, come as
+        // questions: approvals all the same, never set aside.
+        for (id, method, params) in [
+            (20, "item/tool/requestUserInput", json!({"threadId": "t1", "turnId": "u1", "itemId": "c-1",
+                "isBlocking": true, "questions": [{"id": "mcp_tool_call_approval_c-1",
+                    "header": "Approve app tool call?", "question": "Allow the tracker MCP server to delete ACME-1?",
+                    "isOther": false, "isSecret": false, "options": [
+                        {"label": "Allow", "description": "Run the tool and continue."},
+                        {"label": "Cancel", "description": "Cancel this tool call."}]}]})),
+            (21, "mcpServer/elicitation/request", json!({"threadId": "t1", "turnId": "u1",
+                "serverName": "tracker", "mode": "form", "message": "Delete ACME-1?",
+                "requestedSchema": {"type": "object", "properties": {}}})),
+        ] {
+            say(&mut ws, json!({"id": id, "method": method, "params": params})).await;
+            assert!(lists(&logged, 1).await, "{method}");
+            assert_eq!(aside(&logged), Outcome::NotOffered, "{method}");
+            let asked = d.view(s.id).unwrap().pending.unwrap().id;
+            assert!(d.questions_asked(s.id, asked).is_err(), "{method}");
+            say(&mut ws, json!({"method": "serverRequest/resolved", "params": {"threadId": "t1", "requestId": id}})).await;
+            assert!(lists(&logged, 0).await, "{method}");
+        }
 
         // Its boss answers its questions: every one, by its id, in the
         // person's place.

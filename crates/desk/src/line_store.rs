@@ -488,7 +488,8 @@ impl DeskStore {
 
     /// Gives what waits for the session `from` (queued, or held while it
     /// isn't running) to `to`, whose work it now is. The rows as they now
-    /// are; what Desk's plugin already took stays.
+    /// are; what Desk's plugin already took stays, and so does the person's
+    /// answer to what `from`'s turn ended on.
     pub async fn line_readdress(&self, from: &str, to: &Party) -> Result<Vec<LineMessage>> {
         let mut client = self.pool().get().await?;
         let tx = client.transaction().await?;
@@ -497,6 +498,7 @@ impl DeskStore {
                 &format!(
                     "UPDATE line_messages SET recipient = $2, updated_at = now() \
                      WHERE recipient ->> 'kind' = 'session' AND recipient ->> 'id' = $1 \
+                     AND asked_turn IS NULL \
                      AND delivery IN ('queued', 'held') RETURNING {COLUMNS}"
                 ),
                 &[&from, &serde_json::to_value(to)?],
