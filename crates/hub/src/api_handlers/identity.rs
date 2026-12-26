@@ -1016,16 +1016,14 @@ pub async fn link_device(
     let uuid = uuid::Uuid::parse_str(identity_id)
         .map_err(|_| err(StatusCode::BAD_REQUEST, "Invalid identity_id"))?;
 
-    let mut identity = store
-        .get_by_id(uuid)
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?
-        .ok_or_else(|| err(StatusCode::NOT_FOUND, "Identity not found"))?;
-
-    identity.link_id("ios_device", &req.device_id);
-
-    store
-        .update(&identity)
+    let linked = store
+        .change_links(uuid, &|links| {
+            links.insert("ios_device".to_string(), req.device_id.clone());
+        })
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+    if !linked {
+        return Err(err(StatusCode::NOT_FOUND, "Identity not found"));
+    }
 
     Ok(Json(serde_json::json!({
         "status": "linked",

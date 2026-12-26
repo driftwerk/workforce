@@ -4,7 +4,7 @@ use std::sync::Mutex;
 
 use chrono::{DateTime, Utc};
 use eyre::{Result, WrapErr};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use tracing::{info, warn};
 use uuid::Uuid;
 
@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use crate::lifecycle::{LifecycleOp, LifecycleOpStore, OpStatus};
 use crate::remote_mcp_token::{RemoteMcpToken, RemoteMcpTokenStore};
-use crate::store::{IdentityAndTeamStore, IdentityFilter, IdentityStore};
+use crate::store::{IdentityAndTeamStore, IdentityFilter, IdentityStore, LinksChange};
 use crate::team::{Team, TeamStore};
 use crate::types::{Identity, IdentityRole, IdentityStatus, ProvisioningSource};
 
@@ -305,6 +305,33 @@ impl IdentityStore for SqliteIdentityStore {
         )
         .wrap_err("Failed to update identity")?;
         Ok(())
+    }
+
+    fn change_links(&self, id: Uuid, change: LinksChange<'_>) -> Result<bool> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let held: Option<String> = tx
+            .query_row(
+                "SELECT linked_ids FROM identities WHERE id = ?1",
+                params![id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(held) = held else { return Ok(false) };
+        let mut links =
+            serde_json::from_str(&held).wrap_err("Failed to read an identity's links")?;
+        change(&mut links);
+        tx.execute(
+            "UPDATE identities SET linked_ids = ?2, updated_at = ?3 WHERE id = ?1",
+            params![
+                id.to_string(),
+                serde_json::to_string(&links)?,
+                Utc::now().to_rfc3339(),
+            ],
+        )
+        .wrap_err("Failed to change an identity's links")?;
+        tx.commit()?;
+        Ok(true)
     }
 
     fn delete(&self, id: Uuid) -> Result<()> {
@@ -827,6 +854,12 @@ mod tests {
             .expect("not found");
         assert_eq!(found.id, identity.id);
         assert_eq!(found.linked_ids.get("slack").unwrap(), "U0ABCDEF");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn changing_links() {
+        let store = Arc::new(SqliteIdentityStore::in_memory().unwrap());
+        crate::store::contract::changing_links(store).await;
     }
 
     #[test]

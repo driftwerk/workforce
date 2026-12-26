@@ -1795,6 +1795,13 @@ impl workforce_identity::store::IdentityStore for Unreadable {
     fn update(&self, _: &workforce_identity::types::Identity) -> eyre::Result<()> {
         eyre::bail!("the store is down")
     }
+    fn change_links(
+        &self,
+        _: uuid::Uuid,
+        _: workforce_identity::store::LinksChange<'_>,
+    ) -> eyre::Result<bool> {
+        eyre::bail!("the store is down")
+    }
     fn delete(&self, _: Uuid) -> eyre::Result<()> {
         eyre::bail!("the store is down")
     }

@@ -60,6 +60,13 @@ impl IdentityStore for Flaky {
     fn update(&self, identity: &Identity) -> eyre::Result<()> {
         self.inner.update(identity)
     }
+    fn change_links(
+        &self,
+        id: Uuid,
+        change: workforce_identity::store::LinksChange<'_>,
+    ) -> eyre::Result<bool> {
+        self.inner.change_links(id, change)
+    }
     fn delete(&self, id: Uuid) -> eyre::Result<()> {
         self.inner.delete(id)
     }
