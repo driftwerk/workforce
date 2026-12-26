@@ -636,7 +636,7 @@ impl CrewHub {
         row: &str,
         post: impl Future<Output = Result<T>>,
     ) -> Result<T> {
-        self.phone_answered(c, asks, row).await;
+        self.phone_told(c, asks, row).await;
         let posted = post.await;
         if posted.is_err() && !asks.is_empty() {
             let agent = c.key.agent.as_str();
@@ -659,7 +659,7 @@ impl CrewHub {
 
     /// Keeps that `row`, which `c` tells the person in their DM, answers the
     /// messages from phones that `asks` were asked in.
-    pub(super) async fn phone_answered(&self, c: &Conversation, asks: &[WorkItem], row: &str) {
+    pub(super) async fn phone_told(&self, c: &Conversation, asks: &[WorkItem], row: &str) {
         let agent = c.key.agent.as_str();
         let marks = asks.iter().filter_map(message_of);
         let of: Vec<Named> = marks.filter_map(sent_from).collect();

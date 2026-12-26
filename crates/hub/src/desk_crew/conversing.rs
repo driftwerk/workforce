@@ -1045,8 +1045,10 @@ impl CrewHub {
         };
         let in_dm = thread.is_none() && c.child.is_none();
         let mut asks = Vec::new();
-        for id in named.iter().filter(|_| in_dm) {
-            asks.extend(store.item(*id).await.map_err(|_| UNTOLD)?);
+        if in_dm {
+            for id in &named {
+                asks.extend(store.item(*id).await.map_err(|_| UNTOLD)?);
+            }
         }
         let target = person::told_in(c, thread.clone());
         let tz = self.desk().timezone();
@@ -1164,7 +1166,7 @@ impl CrewHub {
         let said = match posted {
             true => {
                 if let Some(id) = &once {
-                    self.phone_answered(&c, &answers, id).await;
+                    self.phone_told(&c, &answers, id).await;
                 }
                 "Told the person already, under their message.".to_string()
             }
