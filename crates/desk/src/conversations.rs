@@ -453,9 +453,10 @@ pub enum MatchKind {
 }
 
 /// A message of a thread that matches a search: its id, who said it, when,
-/// what it is to the thread, a few words of it around the match, and the
-/// words of those the search matched, as written there (a word found by
-/// its stem too).
+/// what it is to the thread, and a few words of it around the match, plain
+/// and as `mark`, each word the search matched (by its stem too) between
+/// [`MATCH_START`](crate::rooms::MATCH_START) and
+/// [`MATCH_END`](crate::rooms::MATCH_END), as a room search's snippet is.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ThreadMatch {
     pub id: String,
@@ -463,7 +464,7 @@ pub struct ThreadMatch {
     pub at: DateTime<Utc>,
     pub kind: MatchKind,
     pub excerpt: String,
-    pub mark: Vec<String>,
+    pub mark: String,
 }
 
 /// A thread a search found: its agent, its parent, its name, how its best
@@ -1206,7 +1207,7 @@ mod tests {
                         at: "2026-10-28T09:00:00Z".parse().unwrap(),
                         kind: MatchKind::Reply,
                         excerpt: "…the rate limits held".into(),
-                        mark: vec!["rate".into(), "limits".into()],
+                        mark: "…the \u{E000}rate\u{E001} \u{E000}limits\u{E001} held".into(),
                     }],
                 }],
                 more: true,
@@ -1582,7 +1583,7 @@ mod tests {
                         "who": {"kind": "agent", "id": "scout", "name": "Scout"},
                         "at": "2026-10-28T09:00:00Z", "kind": "reply",
                         "excerpt": "…the rate limits held",
-                        "mark": ["rate", "limits"],
+                        "mark": "…the \u{E000}rate\u{E001} \u{E000}limits\u{E001} held",
                     }],
                 }],
                 "more": true,

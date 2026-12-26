@@ -3147,7 +3147,7 @@ fn thread_search_sql() -> String {
                   AND s.owner = $2 AND s.tenant_id = $3
              JOIN session_archive a ON a.session_id = s.id
                   AND a.tenant_id = s.tenant_id
-                  AND (a.message_id = t.parent OR a.external_id = t.parent)
+                  AND a.message_id = t.parent
              WHERE a.content_tsv @@ websearch_to_tsquery('english', $4)
          ),
          kept AS (

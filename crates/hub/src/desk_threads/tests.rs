@@ -494,39 +494,38 @@ fn the_needs_you_list_marks_the_threads_it_is_about_and_no_other() {
     assert!(!waits_on_person(&[], "row-1", &[s1]));
 }
 
-/// A match is excerpted around the first word its search marked, and
-/// carries the marked words the excerpt holds.
+/// A match is excerpted around the first word its search marked, and its
+/// marks stay where the search put them: never on a word that only holds
+/// what was matched.
 #[test]
-fn a_match_is_excerpted_around_its_marked_words() {
-    let marked = format!(
-        "the {MATCH_START}Deploys{MATCH_END} went out and the {MATCH_START}deploy{MATCH_END} held"
-    );
+fn a_match_is_excerpted_around_its_marks_and_keeps_them_in_place() {
+    let (s, e) = (MATCH_START, MATCH_END);
     assert_eq!(
-        excerpted(&marked),
+        excerpted(&format!("a brunch,  then a {s}run{e}\nand {s}runs{e}")),
         (
-            "the Deploys went out and the deploy held".to_string(),
-            vec!["Deploys".to_string(), "deploy".to_string()]
+            "a brunch, then a run and runs".to_string(),
+            format!("a brunch, then a {s}run{e} and {s}runs{e}")
         )
     );
-    let far = format!(
-        "{} {MATCH_START}harbor{MATCH_END}{}",
+    let (plain, marked) = excerpted(&format!(
+        "{} {s}harbor{e}{}",
         "lead ".repeat(60),
         " tail".repeat(60)
+    ));
+    assert!(plain.starts_with('…') && plain.ends_with('…'), "{plain}");
+    assert_eq!(marked.replace(&[s, e][..], ""), plain);
+    assert!(marked.contains(&format!("{s}harbor{e}")), "{marked}");
+    let (plain, marked) = excerpted(&format!("{s}first{e}{}", " filler".repeat(30)));
+    assert_eq!(
+        marked,
+        format!("{s}first{e}{}…", &plain[5..plain.len() - '…'.len_utf8()])
     );
-    let (excerpt, mark) = excerpted(&far);
-    assert!(
-        excerpt.starts_with('…') && excerpt.contains("harbor"),
-        "{excerpt}"
-    );
-    assert_eq!(mark, ["harbor"]);
-    let cut = format!(
-        "{MATCH_START}first{MATCH_END}{} {MATCH_START}last{MATCH_END}",
-        " filler".repeat(80)
-    );
-    assert_eq!(excerpted(&cut).1, ["first"], "a word cut off is not marked");
+    let (plain, marked) = excerpted(&format!("{}{s}last{e}", "x".repeat(20)));
+    assert_eq!(marked, format!("{}{s}last{e}", "x".repeat(20)));
+    assert_eq!(plain, format!("{}last", "x".repeat(20)));
     assert_eq!(
         excerpted("nothing marked"),
-        ("nothing marked".to_string(), Vec::new())
+        ("nothing marked".to_string(), "nothing marked".to_string())
     );
 }
 
@@ -660,14 +659,18 @@ async fn a_search_of_threads_pages_every_agents_threads_as_one() {
                 ["row-1", "row-3"],
                 "a word is found by its stem"
             );
-            let marks: Vec<(&str, &[String])> = stemmed
+            let marks: Vec<&str> = stemmed
                 .threads
                 .iter()
                 .flat_map(|t| &t.matches)
-                .map(|m| (m.excerpt.as_str(), m.mark.as_slice()))
+                .map(|m| m.mark.as_str())
                 .collect();
-            assert!(marks.contains(&("the deploys are slow", &["deploys".to_string()][..])));
-            assert!(marks.contains(&("the quarry deploy held", &["deploy".to_string()][..])));
+            for marked in [
+                format!("the {MATCH_START}deploys{MATCH_END} are slow"),
+                format!("the quarry {MATCH_START}deploy{MATCH_END} held"),
+            ] {
+                assert!(marks.contains(&marked.as_str()), "{marks:?}");
+            }
             assert_eq!(
                 parents(&searched(ME, &agents, &search("rollout or slow", 10)).unwrap()),
                 ["row-2", "row-3"],

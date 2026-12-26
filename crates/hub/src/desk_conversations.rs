@@ -549,24 +549,28 @@ pub(crate) fn excerpt(text: &str, query: &str) -> String {
         .map(|at| lower[..at].chars().count())
         .unwrap_or(0);
     let chars: Vec<char> = line.chars().collect();
+    let (start, end) = excerpt_window(&chars, hit);
+    excerpt_cut(start, end, chars.len(), chars[start..end].iter().collect())
+}
+
+/// Where an excerpt of `chars`, a line, around the one at `hit` starts and
+/// ends: a little before it, not mid-word where a space is near.
+pub(crate) fn excerpt_window(chars: &[char], hit: usize) -> (usize, usize) {
     let hit = hit.min(chars.len());
-    let mut start = hit.saturating_sub(EXCERPT_LEAD);
-    // Not mid-word, where a space is near.
-    if start > 0 {
-        if let Some(space) = chars[start..hit].iter().position(|c| *c == ' ') {
-            start += space + 1;
-        }
-    }
-    let end = (start + EXCERPT_CHARS).min(chars.len());
-    let mut out = String::new();
-    if start > 0 {
-        out.push('…');
-    }
-    out.extend(&chars[start..end]);
-    if end < chars.len() {
-        out.push('…');
-    }
-    out
+    let lead = hit.saturating_sub(EXCERPT_LEAD);
+    let start = match chars[lead..hit].iter().position(|c| *c == ' ') {
+        Some(space) if lead > 0 => lead + space + 1,
+        _ => lead,
+    };
+    (start, (start + EXCERPT_CHARS).min(chars.len()))
+}
+
+/// `body`, what a line of `len` characters holds from `start` to `end`,
+/// with `…` where it was cut.
+pub(crate) fn excerpt_cut(start: usize, end: usize, len: usize, body: String) -> String {
+    let before = if start > 0 { "…" } else { "" };
+    let after = if end < len { "…" } else { "" };
+    format!("{before}{body}{after}")
 }
 
 /// [`read`]'s page alone.

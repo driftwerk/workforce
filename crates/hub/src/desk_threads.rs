@@ -567,24 +567,48 @@ fn shown_thread(
 
 /// A match's text, `marked` with each word the query matched between
 /// [`MATCH_START`] and [`MATCH_END`], as a search shows it: a few words
-/// around its first match, and the matched words those few hold.
-fn excerpted(marked: &str) -> (String, Vec<String>) {
-    let words: Vec<&str> = marked
-        .split(MATCH_START)
-        .skip(1)
-        .filter_map(|piece| piece.split_once(MATCH_END).map(|(word, _)| word))
+/// around its first match, plain, and with those marks.
+fn excerpted(marked: &str) -> (String, String) {
+    let line = marked.split_whitespace().collect::<Vec<_>>().join(" ");
+    let chars: Vec<(char, bool)> = line
+        .chars()
+        .scan(false, |inside, c| {
+            Some(match c {
+                MATCH_START => {
+                    *inside = true;
+                    None
+                }
+                MATCH_END => {
+                    *inside = false;
+                    None
+                }
+                c => Some((c, *inside)),
+            })
+        })
+        .flatten()
         .collect();
-    let excerpt = crate::desk_conversations::excerpt(
-        &marked.replace(&[MATCH_START, MATCH_END][..], ""),
-        &words.join(" "),
-    );
-    let mark = words.iter().fold(Vec::<String>::new(), |mut mark, word| {
-        if excerpt.contains(*word) && !mark.iter().any(|m| m == word) {
-            mark.push(word.to_string());
-        }
-        mark
-    });
-    (excerpt, mark)
+    let plain: Vec<char> = chars.iter().map(|(c, _)| *c).collect();
+    let hit = chars.iter().position(|(_, matched)| *matched).unwrap_or(0);
+    let (start, end) = crate::desk_conversations::excerpt_window(&plain, hit);
+    let window = &chars[start..end];
+    let marks = window
+        .iter()
+        .zip(std::iter::once(false).chain(window.iter().map(|(_, m)| *m)))
+        .fold(String::new(), |mut out, (&(c, matched), was)| {
+            match (was, matched) {
+                (false, true) => out.push(MATCH_START),
+                (true, false) => out.push(MATCH_END),
+                _ => {}
+            }
+            out.push(c);
+            out
+        });
+    let closed = match window.last() {
+        Some((_, true)) => format!("{marks}{MATCH_END}"),
+        _ => marks,
+    };
+    let cut = |body| crate::desk_conversations::excerpt_cut(start, end, plain.len(), body);
+    (cut(plain[start..end].iter().collect()), cut(closed))
 }
 
 #[cfg(test)]
