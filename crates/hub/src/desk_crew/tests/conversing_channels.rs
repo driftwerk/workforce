@@ -1058,25 +1058,26 @@ async fn a_channel_is_not_archived_over_a_session_this_desk_cannot_see_for_a_whi
                 .await
                 .unwrap()
         };
-        let long_ago = |sql: &'static str| {
+        let at = |sql: &'static str| {
             let pool = pool.clone();
             async move {
                 let client = pool.get().await.unwrap();
                 client.execute(sql, &[&k.billing.id]).await.unwrap()
             }
         };
+        // Ahead, so a slow run is never past its patience.
+        at("UPDATE boss.charges SET since = now() + interval '1 hour' WHERE conversation = $1")
+            .await;
         assert!(waits().await, "charged just now");
         let refused = k.archive().await.unwrap_err();
         assert!(refused.contains("isn't on this Desk"), "{refused}");
         assert_eq!(k.state(store.as_ref()).await, ChannelState::Done);
 
-        long_ago(
-            "UPDATE boss.charges SET since = now() - interval '2 days' WHERE conversation = $1",
-        )
-        .await;
-        assert!(waits().await, "done just now");
-        long_ago("UPDATE boss.conversations SET done_at = now() - interval '2 days' WHERE id = $1")
+        at("UPDATE boss.charges SET since = now() - interval '2 days' WHERE conversation = $1")
             .await;
+        at("UPDATE boss.conversations SET done_at = now() + interval '1 hour' WHERE id = $1").await;
+        assert!(waits().await, "done just now");
+        at("UPDATE boss.conversations SET done_at = now() - interval '2 days' WHERE id = $1").await;
         assert!(!waits().await, "its patience is up");
         k.archive().await.unwrap();
         assert_eq!(k.state(store.as_ref()).await, ChannelState::Archived);

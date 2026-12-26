@@ -116,8 +116,8 @@ pub(crate) async fn asks_wait(
 
 /// Whether a session charged to the child `c` waits on a permission
 /// request, or one was told `c` that no turn has taken up. One that isn't
-/// on this hub's Desk may: it is taken to until it has been charged, and
-/// `c` done, for as long as an unseen question is waited on.
+/// on this hub's Desk may: it is taken to for as long as an unseen question
+/// is waited on, from when it was charged, or `c` was done if that is later.
 pub(crate) async fn requests_wait(
     crew: &CrewHub,
     store: &dyn BossStore,
