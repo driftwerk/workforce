@@ -259,7 +259,9 @@ hub/src/boss/state/channels.rs (a message's speaker)
   shown_channel: .filter(|m| matches!(m.role, MessageRole::User | MessageRole::Assistant))
 
 hub/src/boss/store/postgres.rs (a conversation's)
+  archive_due: AND c.role IS DISTINCT FROM 'helper' \
   promote: AND c.role IS NULL AND c.channel_state = 'open' \
+  start_helper: WHERE c.id = $1 AND c.role = $2 AND c.starts = $3 \
 
 hub/src/desk_connections/mod.rs (who holds the hub, once an agent is removed)
   agent_removed: .filter(|i| crate::authz::is_effective_admin(i.role, i.status));
