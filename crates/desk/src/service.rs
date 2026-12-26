@@ -3856,16 +3856,16 @@ impl Desk {
         self.saved(st, Some(before), r);
     }
 
-    /// Session `id` ends a turn on a question: one still asking worked again
-    /// with none of it seen, so what it asks now is asked by a turn of its
-    /// own.
-    fn asks_anew(&self, id: Uuid) {
+    /// Session `id` ends a turn on a question, its reply kept as `heard`: one
+    /// still asking worked again with none of it seen, so what it asks now is
+    /// asked by a turn of its own. The end of one turn may be said twice: only
+    /// a reply other than the last is another turn's.
+    fn asks_anew(&self, id: Uuid, heard: Option<&str>) {
         let mut st = self.0.state.lock();
-        let asking = st
-            .records
-            .get(&id)
-            .is_some_and(|r| r.state == SessionState::Asking);
-        if asking {
+        let another = st.records.get(&id).is_some_and(|r| {
+            r.state == SessionState::Asking && heard.is_some() && r.last_reply.as_deref() != heard
+        });
+        if another {
             self.change_in(&mut st, None, id, |r, _| {
                 r.state = SessionState::Working;
                 r.asked = None;
@@ -6125,7 +6125,9 @@ impl Desk {
     /// Leaves what a session asked unanswered: one still asking is done, and
     /// one that worked on or stopped since stays as it is. `meant`, the turn
     /// that ended on the question, holds it to that one: a session that asks
-    /// something else by then is left asking.
+    /// something else by then is left asking. One Desk knows of no more (its
+    /// log couldn't be read or written) is settled there all the same, so what
+    /// is listed can always be dismissed.
     pub fn dismiss_asked(
         &self,
         id: Uuid,
@@ -6136,7 +6138,7 @@ impl Desk {
         let state = st.records.get(&id).ok_or(DeskError::NotFound)?.state;
         let asking = state == SessionState::Asking;
         let known = st.asked_turns.contains_key(&id);
-        if !asking && !known {
+        if !asking && !known && meant.is_none() {
             return Err(DeskError::Conflict("it isn't asking anything".into()));
         }
         if known && meant.is_some_and(|turn| !st.asks_at(id, turn)) {
@@ -8634,7 +8636,7 @@ impl Desk {
             .as_deref()
             .and_then(|reply| self.reply_heard(id, Some(reply), None));
         if asked.is_some() {
-            self.asks_anew(id);
+            self.asks_anew(id, heard.as_deref());
         }
         self.change(id, |r, mut l| {
             // The person spoke while it was read: that answers it.
@@ -9699,14 +9701,8 @@ impl Desk {
                 }
                 _ => None,
             };
-            // Codex may say it is idle again after one turn: only a reply of
-            // its own is another turn's.
-            let another = asked.is_some()
-                && self
-                    .record(id)
-                    .is_ok_and(|r| heard.is_some() && r.last_reply != heard);
-            if another {
-                self.asks_anew(id);
+            if asked.is_some() {
+                self.asks_anew(id, heard.as_deref());
             }
             self.change(id, |r, mut l| {
                 r.cli_session_id.get_or_insert_with(|| thread.clone());
@@ -14276,7 +14272,7 @@ mod tests {
             assert_eq!(d.view(s.id).unwrap().state, SessionState::Done);
             assert!(listed(&d, &logged).await.is_empty());
             assert!(matches!(
-                d.dismiss_asked(s.id, Some(asked), None),
+                d.dismiss_asked(s.id, None, None),
                 Err(DeskError::Conflict(_))
             ));
         })
@@ -14313,6 +14309,8 @@ mod tests {
             .unwrap();
             assert_eq!(second.view(s.id).unwrap().state, SessionState::Stopped);
             assert_eq!(listed(&second, &logged).await, asked);
+            // As after a log that couldn't be read at start.
+            second.0.state.lock().asked_turns.clear();
             second.dismiss_asked(s.id, Some(asked[0]), None).unwrap();
             let v = second.view(s.id).unwrap();
             assert_eq!((v.state, v.asked), (SessionState::Stopped, None));
@@ -14338,16 +14336,20 @@ mod tests {
                 panic!("one question")
             };
             assert_ne!(first, second);
+            post(&d, s.id, json!({"hook_event_name": "Stop", "last_assistant_message": erase})).await;
+            assert_eq!(listed(&d, &logged).await, [second], "one end, said twice");
 
             // Codex, followed over its server: idle on a reply it left.
             let rollout = dir.path().join("rollout.jsonl");
+            let thread = d.record(s.id).unwrap().cli_session_id;
+            let thread = thread.expect("a thread of its own");
             let idle_on = async |said: &str| {
                 let end = json!({"type": "event_msg", "payload": {"type": "task_complete", "last_agent_message": said}});
                 std::fs::write(&rollout, format!("{end}\n")).unwrap();
                 d.change(s.id, |r, _| r.transcript = Some(rollout.display().to_string()));
                 let (tx, rx) = mpsc::channel(1);
                 let idle = Seen {
-                    thread: "t1".into(),
+                    thread: thread.clone(),
                     event: CodexEvent::Idle,
                 };
                 tx.send(idle).await.unwrap();
