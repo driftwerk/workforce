@@ -1048,11 +1048,12 @@ async fn a_phone_joining_mid_turn_hears_it_from_the_start_and_what_joins_it() {
         let phone = hub.paired(true).await;
         let begun = Uuid::new_v4().to_string();
         let key = concat!("ghp_", "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghij1234");
+        let mut shown = hub.phones.state.broadcast_tx.subscribe();
         let mut turn = Writing::begins(&hub, &hub.sid(), Some(begun.clone())).await;
         turn.event(ProgressEvent::StreamStart).await;
         turn.writes(&format!("The build is green. Use {}", &key[..12]))
             .await;
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        while shown.recv().await.unwrap().msg_type != "stream_delta" {}
 
         let mut ws = hub.listening(phone).await;
         let stands = next(&mut ws).await;
