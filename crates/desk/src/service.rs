@@ -14300,13 +14300,15 @@ mod tests {
 
             // Codex, followed over its server: idle on a reply it left.
             let rollout = dir.path().join("rollout.jsonl");
+            let thread = d.record(s.id).unwrap().cli_session_id;
+            let thread = thread.expect("a thread of its own");
             let idle_on = async |said: &str| {
                 let end = json!({"type": "event_msg", "payload": {"type": "task_complete", "last_agent_message": said}});
                 std::fs::write(&rollout, format!("{end}\n")).unwrap();
                 d.change(s.id, |r, _| r.transcript = Some(rollout.display().to_string()));
                 let (tx, rx) = mpsc::channel(1);
                 let idle = Seen {
-                    thread: "t1".into(),
+                    thread: thread.clone(),
                     event: CodexEvent::Idle,
                 };
                 tx.send(idle).await.unwrap();
