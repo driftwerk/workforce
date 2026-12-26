@@ -27,6 +27,7 @@ use std::sync::Arc;
 use serde_json::{json, Value};
 use tracing::warn;
 use workforce_agent::runner::{CURRENT_SESSION_KEY, CURRENT_USER_ID};
+use workforce_agent::talk::in_talk;
 use workforce_agent::tools::computer::Decision;
 use workforce_agent::tools::computer::{describe, ComputerGate, Outcome, Record};
 use workforce_common::settings::{AgentWorkspaceConfig, WorkforceConfig};
@@ -537,14 +538,17 @@ impl HubComputerGate {
         let local = |key: &'static tokio::task::LocalKey<String>| {
             key.try_with(|v| v.clone()).ok().filter(|v| !v.is_empty())
         };
+        // What the person allowed before, or lets the agent do on its own, is
+        // for their own turns: a talk's call matches no grant and no level.
+        let talk = in_talk();
         CallFacts {
             tool: tool.to_string(),
             effect: effect.clone(),
-            person: local(&CURRENT_USER_ID),
+            person: local(&CURRENT_USER_ID).filter(|_| !talk),
             session_id: local(&CURRENT_SESSION_KEY),
             run: None,
             folder: folder_for(effect, &self.policy.home),
-            own_work: on_its_own_turn(),
+            own_work: !talk && on_its_own_turn(),
             acts_on_its_own: workforce_agent::runner::acting_on_its_own(),
         }
     }
@@ -1049,15 +1053,19 @@ impl ComputerGate for HubComputerGate {
     }
 
     fn unbound(&self) -> bool {
-        self.policy.browser.browsing == Browsing::Unbound && unbound_now(&self.policy.agent)
+        !in_talk()
+            && self.policy.browser.browsing == Browsing::Unbound
+            && unbound_now(&self.policy.agent)
     }
 
     fn acts_fully(&self) -> bool {
-        self.policy.browser.browsing == Browsing::Unbound && acts_fully_now(&self.policy.agent)
+        !in_talk()
+            && self.policy.browser.browsing == Browsing::Unbound
+            && acts_fully_now(&self.policy.agent)
     }
 
     fn boss_acts_fully(&self, boss: &str) -> bool {
-        acts_fully_now(boss)
+        !in_talk() && acts_fully_now(boss)
     }
 
     fn asks_unattended(&self, tool: &str) -> bool {
@@ -1088,12 +1096,14 @@ impl ComputerGate for HubComputerGate {
     }
 
     fn asks_nothing(&self) -> bool {
-        self.policy.access.access == workforce_core::computer::Access::Full
+        !in_talk()
+            && self.policy.access.access == workforce_core::computer::Access::Full
             && self.policy.access.asks == workforce_core::computer::Asking::Never
     }
 
     fn unattended_runs(&self) -> bool {
-        self.policy.access.access == workforce_core::computer::Access::Full
+        !in_talk()
+            && self.policy.access.access == workforce_core::computer::Access::Full
             && self.policy.access.unattended == workforce_core::computer::Unattended::Run
     }
 
@@ -1147,6 +1157,15 @@ impl ComputerGate for HubComputerGate {
         // A browser call reads what its page scanned as, now, and is
         // unbound only as the crew judges this turn.
         let mut policy = std::borrow::Cow::Borrowed(&self.policy);
+        // A talk asks before what its agent, left alone, wouldn't: so it is
+        // refused there.
+        if in_talk() {
+            let held = policy.to_mut();
+            held.access.asks = workforce_core::computer::Asking::Irreversible;
+            if held.browser.browsing == Browsing::Unbound {
+                held.browser.browsing = Browsing::Asks;
+            }
+        }
         if tool.starts_with("browser.") || widens_connections(effect) {
             let agent = &self.policy.agent;
             let mine = policy.to_mut();
@@ -1706,6 +1725,26 @@ mod tests {
             // Asking before nothing: a send runs too.
             let never = format!("[computer]\nasks = \"never\"\n\n{bound}");
             assert_eq!(decide_with(&never, "slack.send").0, "run");
+            // In a talk, never asking and acting fully are no way past the
+            // person: what would ask is refused, and a read still runs.
+            for body in [never.clone(), format!("{never}\n{UNBOUND}")] {
+                std::fs::write(&config, &body).unwrap();
+                let gate: Arc<dyn ComputerGate> = Arc::new(HubComputerGate::for_agent(
+                    Computer::new(Arc::clone(&store)),
+                    &hub.config,
+                    &hub.subject,
+                ));
+                let g = gates(Some(Arc::clone(&gate)));
+                let in_a_talk = |tool: &str| {
+                    workforce_agent::talk::testing::in_talk_of("sarah", || {
+                        assert!(!gate.asks_nothing() && !gate.acts_fully());
+                        assert!(!gate.unattended_runs() && !gate.unbound());
+                        kind(&gate_tool_call(&g, &policy(), &tools, tool, &json!({})))
+                    })
+                };
+                assert_eq!(in_a_talk("slack.send"), "refused");
+                assert_eq!(in_a_talk("linear.issue_get"), "run");
+            }
             // No binding: every connector, as before; a send still asks.
             assert_eq!(decide_with("", "jira.search").0, "run");
             assert_eq!(decide_with("", "slack.send").0, "asks once");
@@ -2632,6 +2671,13 @@ mod tests {
                 matches!(elsewhere, Verdict::Run { by: By::Grant(_) }),
                 "{elsewhere:?}"
             );
+            let in_a_talk = workforce_agent::talk::testing::in_talk_of("sarah", || {
+                gate.verdict("filesystem.write", &again.effect)
+            });
+            assert!(
+                matches!(in_a_talk, Verdict::Ask { .. }),
+                "her standing grant is for her own turns: {in_a_talk:?}"
+            );
             let grants = store.grants(Some("allan")).await.unwrap();
             assert_eq!(grants.len(), 2);
             assert!(grants
@@ -2710,6 +2756,13 @@ mod tests {
             assert_eq!(
                 as_sarah(|| gate.verdict("exec.run", &force)),
                 Verdict::Run { by: By::OnItsOwn }
+            );
+            let in_a_talk = workforce_agent::talk::testing::in_talk_of("sarah", || {
+                gate.verdict("exec.run", &force)
+            });
+            assert!(
+                matches!(in_a_talk, Verdict::Ask { .. }),
+                "her level is for her own turns: {in_a_talk:?}"
             );
             for origin in ["monitor", "webhook", crate::boss_links::wake::ORIGIN] {
                 assert!(

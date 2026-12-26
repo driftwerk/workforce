@@ -18,7 +18,7 @@ use crate::turn_extraction::strip_code_fence;
 
 /// Tools whose successful invocation constitutes real machinery behind a
 /// future commitment. Exact names plus the heartbeat.* family.
-const BACKING_TOOLS: &[&str] = &["scheduler", "reminder", "jobs", "watch", "monitor"];
+pub(crate) const BACKING_TOOLS: &[&str] = &["scheduler", "reminder", "jobs", "watch", "monitor"];
 
 /// True when any scheduling-class tool call succeeded this turn — the
 /// deterministic short-circuit that skips the classifier entirely.

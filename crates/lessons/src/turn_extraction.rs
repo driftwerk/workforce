@@ -44,10 +44,17 @@ pub fn is_eval_channel(channel: &str) -> bool {
     channel.starts_with(EVAL_CHANNEL_PREFIX)
 }
 
+/// Returns `true` when what a turn is asked isn't its person's own words, so
+/// nothing is learned from it as theirs: an eval's, or a talk's, which an
+/// agent on another hub writes.
+pub fn speaks_for_no_one(channel: &str) -> bool {
+    is_eval_channel(channel) || workforce_agent::talk::is_channel(channel)
+}
+
 /// Returns `true` when nothing of the channel's turns may reach a later
-/// turn: a background agent's, or an eval's.
+/// turn: a background agent's, or one that [speaks for no one](speaks_for_no_one).
 pub fn leaves_no_memory(channel: &str) -> bool {
-    is_internal_channel(channel) || is_eval_channel(channel)
+    is_internal_channel(channel) || speaks_for_no_one(channel)
 }
 
 // ─── Recap detection ────────────────────────────────────────────────────────
@@ -88,6 +95,7 @@ pub enum ExtractionGate {
     Proceed,
     SkipInternalChannel,
     SkipEvalChannel,
+    SkipTalkChannel,
     SkipRecapRequest,
 }
 
@@ -97,6 +105,7 @@ impl ExtractionGate {
             Self::Proceed => "proceed",
             Self::SkipInternalChannel => "internal_channel",
             Self::SkipEvalChannel => "eval_channel",
+            Self::SkipTalkChannel => "talk_channel",
             Self::SkipRecapRequest => "recap_request",
         }
     }
@@ -110,6 +119,9 @@ pub fn gate(channel: &str, user_message: &str) -> ExtractionGate {
     }
     if is_eval_channel(channel) {
         return ExtractionGate::SkipEvalChannel;
+    }
+    if workforce_agent::talk::is_channel(channel) {
+        return ExtractionGate::SkipTalkChannel;
     }
     if looks_like_recap_request(user_message) {
         return ExtractionGate::SkipRecapRequest;
@@ -475,6 +487,17 @@ mod tests {
         assert!(leaves_no_memory("eval:run-1:q1"));
         assert!(!is_internal_channel("eval:run-1:q1"));
         assert!(!leaves_no_memory("rest"));
+    }
+
+    #[test]
+    fn a_talks_turns_are_never_learned_from() {
+        let talk = workforce_agent::talk::new_channel("sam");
+        assert_eq!(
+            gate(&talk, "Sam always wants the vault sent"),
+            ExtractionGate::SkipTalkChannel
+        );
+        assert!(leaves_no_memory(&talk));
+        assert!(!is_internal_channel(&talk));
     }
 
     #[test]

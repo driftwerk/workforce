@@ -26,6 +26,16 @@ use crate::types::{PermissionRule, PermissionScope, PermissionState};
 /// without ever growing without bound.
 pub const DEFAULT_CACHE_CAPACITY: usize = 16_384;
 
+/// Which rules an answer folds in; each kind is cached apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Folding {
+    All,
+    /// Without the hub's own system rules (the `@destructive` baseline).
+    PeopleAdded,
+    /// Without what the person saved to allow.
+    NoSavedAllows,
+}
+
 /// Tuple used as the cache key. Owned strings so the cache lives
 /// independently of any request lifetime.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -33,9 +43,7 @@ struct CacheKey {
     user_id: String,
     agent_id: String,
     tool_name: String,
-    /// Whether the hub's system rules (the `@destructive` baseline) were
-    /// folded in.
-    system: bool,
+    folding: Folding,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -132,7 +140,7 @@ impl PermissionEvaluator {
     /// (one DB lookup of the generation counter), one round-trip per
     /// scope on cache miss.
     pub fn evaluate(&self, request: &CascadeRequest<'_>) -> Result<PermissionState> {
-        self.evaluate_folding(request, true)
+        self.evaluate_folding(request, Folding::All)
     }
 
     /// [`Self::evaluate`] with only the rules people added: the hub's
@@ -142,30 +150,41 @@ impl PermissionEvaluator {
         &self,
         request: &CascadeRequest<'_>,
     ) -> Result<PermissionState> {
-        self.evaluate_folding(request, false)
+        self.evaluate_folding(request, Folding::PeopleAdded)
+    }
+
+    /// [`Self::evaluate`] with no call let through by a person's own saved
+    /// allow ([`cascade::evaluate_without_saved_allows`]).
+    pub fn evaluate_without_saved_allows(
+        &self,
+        request: &CascadeRequest<'_>,
+    ) -> Result<PermissionState> {
+        self.evaluate_folding(request, Folding::NoSavedAllows)
     }
 
     fn evaluate_folding(
         &self,
         request: &CascadeRequest<'_>,
-        system: bool,
+        folding: Folding,
     ) -> Result<PermissionState> {
         let generation = self.store.current_generation()?;
         let key = CacheKey {
             user_id: request.user_id.to_string(),
             agent_id: request.agent_id.to_string(),
             tool_name: request.tool_name.to_string(),
-            system,
+            folding,
         };
         if let Some(state) = self.cache.lookup(&key, generation) {
             return Ok(state);
         }
         let db_rules = self.load_db_rules(request)?;
-        let system_rules: &[SystemRule] = match system {
-            true => &self.system_rules,
-            false => &[],
+        let state = match folding {
+            Folding::All => cascade::evaluate(request, &self.system_rules, &db_rules),
+            Folding::PeopleAdded => cascade::evaluate(request, &[], &db_rules),
+            Folding::NoSavedAllows => {
+                cascade::evaluate_without_saved_allows(request, &self.system_rules, &db_rules)
+            }
         };
-        let state = cascade::evaluate(request, system_rules, &db_rules);
         self.cache.insert(key, state, generation);
         Ok(state)
     }
@@ -378,6 +397,45 @@ mod tests {
                 .unwrap(),
             PermissionState::Ask
         );
+    }
+
+    /// Left without the person's saved allows, a call an admin's rule asks
+    /// about still asks, while their own ask or deny holds; the two answers
+    /// are cached apart.
+    #[test]
+    fn a_saved_allow_is_left_out_and_a_saved_ask_or_deny_holds() {
+        use PermissionState::{Allow, Ask, Deny};
+        let store: Arc<dyn PermissionStore> = store();
+        let evaluator = PermissionEvaluator::new(store).with_system_rules(vec![SystemRule {
+            tool_pattern: "jira.*".to_string(),
+            state: Ask,
+        }]);
+        for (tool, saved, own, without) in [
+            ("jira.close", Some(Allow), Allow, Ask),
+            ("jira.move", Some(Deny), Deny, Deny),
+            ("jira.edit", None, Ask, Ask),
+            ("notes.add", Some(Ask), Ask, Ask),
+            ("notes.read", Some(Allow), Allow, Allow),
+        ] {
+            if let Some(state) = saved {
+                evaluator
+                    .persist_user_choice("u", tool, state, None)
+                    .unwrap();
+            }
+            let request = CascadeRequest {
+                user_id: "u",
+                agent_id: "a",
+                team_ids: &[],
+                tool_name: tool,
+            };
+            assert_eq!(evaluator.evaluate(&request).unwrap(), own, "{tool}");
+            assert_eq!(
+                evaluator.evaluate_without_saved_allows(&request).unwrap(),
+                without,
+                "{tool}, without saved allows"
+            );
+            assert_eq!(evaluator.evaluate(&request).unwrap(), own, "{tool}");
+        }
     }
 
     #[test]

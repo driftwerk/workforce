@@ -458,6 +458,9 @@ impl NotifyTool {
     }
 
     async fn when(&self, owner: &str, input: NotifyInput) -> Result<Answer> {
+        if let Some(why) = workforce_agent::talk::lasting_refusal() {
+            return Ok(Err(why.into()));
+        }
         if let Some(refusal) = refused(&input) {
             return Ok(Err(refusal));
         }

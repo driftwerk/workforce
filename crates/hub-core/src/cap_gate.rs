@@ -110,6 +110,12 @@ impl HubCapabilityGate {
     /// Human-readable, action-named denial — mirrors `reject_non_admin`'s
     /// wording so the agent surfaces a clear "ask an admin" message.
     fn deny_message(tool: &str, cap: Capability) -> String {
+        if workforce_agent::talk::in_talk() {
+            return format!(
+                "{tool} isn't available in a talk with an agent on another hub, which can't {}.",
+                action(cap)
+            );
+        }
         format!(
             "{tool} requires the SystemAdmin role — you do not have permission to {}. \
              Ask a system administrator to perform this action.",

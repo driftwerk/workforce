@@ -2535,6 +2535,47 @@ async fn payer_is_run_as_not_billing_identity() {
     );
 }
 
+/// A run of its own would leave the talk's session, and its hold, behind.
+#[tokio::test]
+async fn a_talk_starts_no_isolated_run() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (service, server) = service_on_mock_llm(tmp.path()).await;
+    let run = IsolatedRun::from(TurnPrincipal {
+        run_as: Some(PRINCIPAL.into()),
+        bill_to: None,
+    });
+    let refused = CURRENT_USER_ID
+        .scope(
+            PRINCIPAL.to_string(),
+            workforce_agent::runner::CURRENT_SESSION_KEY.scope(
+                workforce_agent::talk::new_channel(PRINCIPAL),
+                service.run_isolated(
+                    "subagent:iso",
+                    "summarise the quarter",
+                    None,
+                    None,
+                    &run,
+                    crate::hub_core::jobs::AgentProfile::Full,
+                    None,
+                    None,
+                ),
+            ),
+        )
+        .await
+        .expect_err("refused");
+    assert!(
+        refused.to_string().contains("can't start another run"),
+        "{refused:#}"
+    );
+    let asked = server.received_requests().await.unwrap();
+    assert!(
+        !asked
+            .iter()
+            .any(|r| String::from_utf8_lossy(&r.body).contains("summarise the quarter")),
+        "no model was asked to do it"
+    );
+}
+
 #[tokio::test]
 async fn isolated_run_scopes_bill_to_and_records_it_after_the_run() {
     let tmp = tempfile::tempdir().unwrap();

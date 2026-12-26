@@ -59,8 +59,12 @@ pub fn resolve(
     let own_turn = current.as_deref() == Some(session.id.as_str());
     let owned = identity.as_deref() == Some(session.owner.as_str());
     // Its own turn's session, or another of the person's that isn't kept
-    // apart and never read their bank.
-    let reachable = own_turn || (owned && !session.kept_apart() && !session.read_personal());
+    // apart and never read their bank. A talk's turn reaches its own alone.
+    let reachable = own_turn
+        || (owned
+            && !session.kept_apart()
+            && !session.read_personal()
+            && !workforce_agent::talk::in_talk());
     if !reachable {
         return Err(NOT_FOUND.into());
     }
@@ -117,6 +121,18 @@ mod tests {
         as_sam(&banked.id, async {
             assert_eq!(resolve(&store, None, None).unwrap().id, banked.id);
         })
+        .await;
+        // From a talk, itself.
+        let key = workforce_agent::talk::new_channel(SAM);
+        let talk = store.get_or_create(&key, SAM, "allan").unwrap();
+        as_sam(
+            &talk.id,
+            workforce_agent::runner::CURRENT_SESSION_KEY.scope(key, async {
+                assert_eq!(resolve(&store, None, None).unwrap().id, talk.id);
+                assert!(resolve(&store, Some(&sams.id), None).is_err());
+                assert!(resolve(&store, None, Some("desk")).is_err());
+            }),
+        )
         .await;
         // Naming a channel makes nothing.
         assert!(store.find("slack:T1:C1", SAM).unwrap().is_none());

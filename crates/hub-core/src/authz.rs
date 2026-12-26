@@ -151,8 +151,25 @@ impl CapabilityMatrix {
     /// override for that role if set, else the built-in [`baseline_for`] default.
     /// A non-`Active` caller is demoted to the `member` row (the generalized
     /// suspended-admin residual), and any non-`system_admin` role is hard-denied
-    /// every [protected admin capability](is_protected_admin_cap).
+    /// every [protected admin capability](is_protected_admin_cap). In a
+    /// [talk](workforce_agent::talk), the stricter of that role's and a
+    /// member's, and never commands: one can leave a process running after it.
     pub fn decision(&self, role_key: &str, status: IdentityStatus, cap: Capability) -> Decision {
+        let own = self.row(role_key, status, cap);
+        if !workforce_agent::talk::in_talk() {
+            return own;
+        }
+        if cap == Capability::ShellExec {
+            return Decision::Deny;
+        }
+        match (own, self.row("member", status, cap)) {
+            (Decision::Deny, _) | (_, Decision::Deny) => Decision::Deny,
+            (Decision::Allow, Decision::Allow) => Decision::Allow,
+            _ => Decision::Ask,
+        }
+    }
+
+    fn row(&self, role_key: &str, status: IdentityStatus, cap: Capability) -> Decision {
         let effective = if status == IdentityStatus::Active {
             role_key
         } else {
@@ -241,9 +258,13 @@ pub fn decision_to_stored(d: Decision) -> StoredDecision {
 /// Build the shared `IsAdminFn`: `true` iff the task-local `CURRENT_USER_ID`
 /// resolves to an `Active` identity whose role
 /// [`IdentityRole::can_manage_system`]. Returns `false` when no identity is in
-/// scope, the store is unset, or the identity is not active (suspended).
+/// scope, the store is unset, or the identity is not active (suspended), and
+/// in a [talk](workforce_agent::talk), whoever it is.
 pub fn make_admin_policy(identity_store: IdentityStoreHandle) -> IsAdminFn {
     Arc::new(move || {
+        if workforce_agent::talk::in_talk() {
+            return false;
+        }
         let Some(uid) = crate::user_config::current_identity_id() else {
             return false;
         };
@@ -797,7 +818,8 @@ pub struct CapabilityDecision {
 /// `system_admin` or a custom-role key). A non-active (suspended) caller scores
 /// through the `member` row — the same demotion [`CapabilityMatrix::decision`]
 /// applies — so whoami / `GET /api/me/capabilities` never report elevated caps
-/// for a suspended user.
+/// for a suspended user. In a [talk](workforce_agent::talk) what would ask is
+/// reported denied: nobody there can be asked.
 pub fn capability_summary(
     role_key: &str,
     status: IdentityStatus,
@@ -807,7 +829,10 @@ pub fn capability_summary(
         .into_iter()
         .map(|cap| CapabilityDecision {
             capability: cap.key(),
-            decision: matrix.decision(role_key, status, cap),
+            decision: match matrix.decision(role_key, status, cap) {
+                Decision::Ask if workforce_agent::talk::in_talk() => Decision::Deny,
+                decision => decision,
+            },
         })
         .collect();
     CapabilitySummary {
@@ -1246,8 +1271,12 @@ fn parse_vault_scope(
         .and_then(|v| serde_json::from_value::<crate::hub_core::vault_scopes::VaultScope>(v).ok())
 }
 
-/// Whether `uid` names an active administrator in `service`'s identity store.
+/// Whether `uid` names an active administrator in `service`'s identity store:
+/// nobody does in a [talk](workforce_agent::talk).
 pub fn is_admin(service: &crate::serve::AgentService, uid: &str) -> bool {
+    if workforce_agent::talk::in_talk() {
+        return false;
+    }
     let Some(store) = service.identity_store.read().clone() else {
         return false;
     };
@@ -1271,6 +1300,42 @@ mod tests {
             .find(|c| c.capability == key)
             .unwrap_or_else(|| panic!("capability {key} missing"))
             .decision
+    }
+
+    /// Every capability of every role is, in a talk, never more than that
+    /// role's or a member's own; outside one, exactly the role's. Commands
+    /// are run in no talk, even where members may run them.
+    #[test]
+    fn a_talk_has_the_lower_of_its_persons_powers_and_a_members() {
+        let rank = |d: Decision| match d {
+            Decision::Deny => 0,
+            Decision::Ask => 1,
+            Decision::Allow => 2,
+        };
+        let matrix = CapabilityMatrix::default();
+        let of = |role: &str, cap| matrix.decision(role, IdentityStatus::Active, cap);
+        for role in ["member", "manager", "system_admin", "reviewer"] {
+            for cap in Capability::ALL {
+                let held =
+                    workforce_agent::talk::testing::in_talk_of("sam", || rank(of(role, cap)));
+                let least = rank(of(role, cap)).min(rank(of("member", cap)));
+                assert_eq!(held, least, "{role} {cap:?}");
+            }
+        }
+        let shell = Capability::ShellExec;
+        let granted = CapabilityMatrix::from_overrides(&[CapabilityOverride {
+            capability: shell.key().into(),
+            role: "member".into(),
+            decision: decision_to_stored(Decision::Allow),
+            updated_at: chrono::Utc::now(),
+            updated_by: None,
+        }]);
+        let run = || granted.decision("member", IdentityStatus::Active, shell);
+        assert_eq!(run(), Decision::Allow);
+        assert_eq!(
+            workforce_agent::talk::testing::in_talk_of("sam", run),
+            Decision::Deny
+        );
     }
 
     #[test]

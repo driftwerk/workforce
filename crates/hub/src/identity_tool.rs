@@ -112,12 +112,16 @@ impl Tool for WhoAmIIdentityTool {
             identity.status,
             &crate::authz::capability_matrix(),
         );
+        let role = match workforce_agent::talk::in_talk() {
+            true => "member",
+            false => identity.effective_role_key(),
+        };
         let verified = crate::verified_email::verified(&identity);
         Ok(ToolResult::success(
             json!({
                 "identity_id": identity.id.to_string(),
                 "display_name": identity.display_name,
-                "role": identity.effective_role_key(),
+                "role": role,
                 "capabilities": capabilities.capabilities,
                 // Only what a sign-in or Slack vouched for: never a typed email.
                 "verified_email": verified.as_ref().map(|(e, _)| e),
@@ -226,6 +230,35 @@ mod tests {
         assert_eq!(decision_for(&out, "own_data_rw"), "allow");
         assert_eq!(decision_for(&out, "agents_manage"), "deny");
         assert_eq!(decision_for(&out, "vault_shared_delete"), "deny");
+    }
+
+    /// In a talk an administrator's powers are a member's, and reported so;
+    /// what would ask them is denied there. Elsewhere they are their own.
+    #[tokio::test]
+    async fn whoami_in_a_talk_reports_the_powers_it_really_has() {
+        use workforce_agent::runner::{CURRENT_SESSION_KEY, CURRENT_USER_ID};
+        let store = Arc::new(InMemoryStore::default());
+        let identity = Identity::new("Admin", IdentityRole::SystemAdmin);
+        let uid = identity.id.to_string();
+        store.create(&identity).unwrap();
+        let tool = make_tool(store as Arc<dyn IdentityStore>);
+        let as_in = |channel: String| {
+            CURRENT_USER_ID.scope(
+                uid.clone(),
+                CURRENT_SESSION_KEY.scope(channel, tool.execute(json!({}))),
+            )
+        };
+        let talk = as_in(workforce_agent::talk::new_channel(&uid))
+            .await
+            .unwrap()
+            .output;
+        assert_eq!(talk["role"], "member");
+        assert_eq!(decision_for(&talk, "agents_manage"), "deny");
+        assert_eq!(decision_for(&talk, "own_data_rw"), "allow");
+        assert_eq!(decision_for(&talk, "own_data_destructive"), "deny");
+        let own = as_in("desk".into()).await.unwrap().output;
+        assert_eq!(own["role"], "system_admin");
+        assert_eq!(decision_for(&own, "agents_manage"), "allow");
     }
 
     /// Only the email the sign-in provider verified, lately, is reported;

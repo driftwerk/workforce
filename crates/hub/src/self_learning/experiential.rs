@@ -108,7 +108,8 @@ pub fn scan_experiential_sessions(
     // user, so feeding them into the agent's learned experience would widen one
     // room's content — a private channel included — to everyone the agent talks
     // to. Their multi-speaker transcript would also mis-pair user/assistant turns.
-    // An eval's turns are skipped too: a set's questions are nobody's experience.
+    // An eval's turns are skipped too, as a talk's are: a set's questions and
+    // another agent's words are nobody's experience.
     let recent: Vec<_> = sessions
         .list_since(agent_id, cutoff, SESSION_SCAN_CAP)?
         .into_iter()
@@ -117,7 +118,7 @@ pub fn scan_experiential_sessions(
         // the person's bank.
         .filter(|s| {
             !s.is_shared_conversation()
-                && !crate::turn_extraction::is_eval_channel(&s.channel)
+                && !crate::turn_extraction::speaks_for_no_one(&s.channel)
                 && !s.kept_apart()
                 && !s.read_personal()
         })
@@ -407,10 +408,12 @@ mod tests {
     }
 
     #[test]
-    fn an_evals_turns_are_never_learned_from() {
+    fn an_evals_and_a_talks_turns_are_never_learned_from() {
         let dir = tempfile::tempdir().unwrap();
         let store = store();
         seed_session(&store, "a", "eval:t1", 60, &[("a set's question", "42")]);
+        let talk = workforce_agent::talk::new_channel("sam");
+        seed_session(&store, "a", &talk, 60, &[("another agent's words", "ok")]);
         seed_session(&store, "a", "web", 120, &[("q1", "a1")]);
         let turns = scan_experiential_sessions(&store, dir.path(), "a", 3600, Utc::now()).unwrap();
         assert_eq!(turns.len(), 1);

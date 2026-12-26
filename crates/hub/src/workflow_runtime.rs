@@ -1488,6 +1488,11 @@ fn failure_card(
         .join("\n")
 }
 
+/// Refuses to start or move a run on when the turn in scope is a talk's.
+fn held_to_a_talk() -> Result<()> {
+    workforce_agent::talk::lasting_refusal().map_or(Ok(()), |why| Err(eyre!(why)))
+}
+
 impl WorkflowRuntime {
     pub fn new(
         service: Arc<AgentService>,
@@ -2315,6 +2320,7 @@ impl WorkflowRuntime {
         trigger: TriggerInfo,
         launch: RunLaunch,
     ) -> Result<String> {
+        held_to_a_talk()?;
         let def = &owned.def;
         let RunLaunch {
             channel_id,
@@ -3708,6 +3714,7 @@ impl WorkflowRuntime {
         originating_agent_id: Option<String>,
         by: &Steer,
     ) -> Result<Option<bool>> {
+        held_to_a_talk()?;
         let instance = self.load_instance(instance_id)?;
         let (channel_id, thread_id) = match by.redirects_delivery() {
             true => (channel_id, thread_id),
@@ -7931,6 +7938,7 @@ impl WorkflowRuntime {
     /// Sets status to Paused so that resume_workflow() can restart execution.
     /// Allows recovery of Failed workflows (but not Completed/Exited).
     pub async fn goto_step(&self, instance_id: &str, step_id: &str, by: &Steer) -> Result<()> {
+        held_to_a_talk()?;
         let movable = |instance: &WorkflowInstance| {
             if matches!(
                 instance.status,
@@ -8010,6 +8018,7 @@ impl WorkflowRuntime {
     /// Skip the current step and advance to the next one.
     /// Sets status to Paused so that resume_workflow() can restart execution.
     pub async fn skip_step(self: &Arc<Self>, instance_id: &str, by: &Steer) -> Result<String> {
+        held_to_a_talk()?;
         let skippable = |instance: &WorkflowInstance| {
             if instance.is_terminal() {
                 return Err(eyre!(

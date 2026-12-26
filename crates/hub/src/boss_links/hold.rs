@@ -35,6 +35,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use workforce_agent::talk::names;
 use workforce_agent::tools::registry::ToolRegistry;
 use workforce_agent::tools::{Requirement, Tool, ToolResult};
 use workforce_core::never::WithoutYou;
@@ -59,31 +60,10 @@ pub const KEPT: &[&str] = &[
     workforce_agent::tools::data::DATA_QUERY_TOOL_NAME,
 ];
 
-/// The tools that hand work to another run: a sub-agent, another agent, a
-/// workflow, a coding session, a scheduled or watching job, a reviewer. A
-/// boss conversation never offers them, asked or not: one "Allow once"
-/// would start a run of its own, with every tool unheld and outside the
-/// group's fence.
-pub const DELEGATING: &[&str] = &[
-    "subagent",
-    "investigate",
-    "advisor",
-    "research_report",
-    "workflow",
-    "workflow.*",
-    "playbook",
-    "playbook.*",
-    "coding.*",
-    "agent.*",
-    "agent_message",
-    "scheduler",
-    "scheduler.*",
-    "reminder",
-    "heartbeat.*",
-    "watch",
-    "monitor",
-    "monitor.*",
-];
+/// The tools that hand work to another run. A boss conversation never offers
+/// them, asked or not: one "Allow once" would start a run of its own, with
+/// every tool unheld and outside the group's fence.
+pub use workforce_agent::talk::DELEGATING;
 
 /// Whether `tool` hands work to another run ([`DELEGATING`]).
 pub fn delegates(tool: &str) -> bool {
@@ -170,16 +150,6 @@ impl Tool for Held {
 
     async fn abandon(&self, plan: serde_json::Value, checkpoint: Option<String>) {
         self.inner.abandon(plan, checkpoint).await
-    }
-}
-
-/// Whether `pattern` (a name, or `family.*`) names `tool`.
-fn names(pattern: &str, tool: &str) -> bool {
-    match pattern.strip_suffix(".*") {
-        Some(family) => tool
-            .strip_prefix(family)
-            .is_some_and(|rest| rest.starts_with('.')),
-        None => pattern == tool,
     }
 }
 

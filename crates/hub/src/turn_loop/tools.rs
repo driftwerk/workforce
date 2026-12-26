@@ -165,7 +165,7 @@ pub(crate) async fn turn_tools_in(
     } else {
         base
     };
-    let base = without_disabled_tools(service, base);
+    let base = held_to_a_talk(session, without_disabled_tools(service, base));
     // A Desk group's boss conversation: its boss tools and the agent's
     // fenced memory alone, whatever else a whitelist names.
     if session.claims_desk_boss() {
@@ -218,6 +218,26 @@ fn without_disabled_tools(
         workforce_agent::tools::registry::ToolRegistry::follow(&base, move |name| name != refactor);
     without.unregister(refactor);
     Arc::new(without)
+}
+
+/// `base` without what a talk's turn is never offered
+/// ([`workforce_agent::talk::offered`]); `base` itself for any other session.
+fn held_to_a_talk(
+    session: &Session,
+    base: Arc<workforce_agent::tools::registry::ToolRegistry>,
+) -> Arc<workforce_agent::tools::registry::ToolRegistry> {
+    use workforce_agent::talk;
+    if !talk::is_channel(&session.channel) {
+        return base;
+    }
+    let held = workforce_agent::tools::registry::ToolRegistry::follow(&base, talk::offered);
+    held.names()
+        .iter()
+        .filter(|name| !talk::offered(name))
+        .for_each(|name| {
+            held.unregister(name);
+        });
+    Arc::new(held)
 }
 
 /// Whether `session` is its person's own conversation with the agent: one
@@ -979,6 +999,46 @@ pub(crate) mod tests {
         ]
         .iter()
         .all(|n| plain.registry.has(n)));
+    }
+
+    /// A talk's turn is offered none of the tools that start other work or
+    /// reach what is secret, nor takes one enabled during it; every tool that
+    /// backs a promise of later work is among them. The person's own
+    /// conversation has them all.
+    #[tokio::test]
+    async fn a_talks_turn_is_offered_nothing_that_outlives_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let service = plain_service(tmp.path()).await;
+        for name in [
+            "web.fetch",
+            "vault.get",
+            "connections.list",
+            "crew.overview",
+        ] {
+            service.tools.register(named(name));
+        }
+        let talk = Session::new(
+            &workforce_agent::talk::new_channel("sam"),
+            "sam",
+            service.agent_id.as_str(),
+        );
+        let turn = turn_tools(&service, &talk, None).await;
+        let names = names_of(&turn);
+        assert!(names.iter().any(|n| n == "web.fetch"), "{names:?}");
+        assert!(
+            names.iter().all(|n| workforce_agent::talk::offered(n)),
+            "{names:?}"
+        );
+        service.tools.register(named("watch"));
+        assert!(turn.registry.adopt(&["watch".into()]).is_empty());
+        for backing in crate::commitments::BACKING_TOOLS {
+            assert!(!workforce_agent::talk::offered(backing), "{backing}");
+        }
+        let dm = Session::new("desk", "sam", service.agent_id.as_str());
+        let own = turn_tools(&service, &dm, None).await;
+        for name in ["vault.get", "connections.list", "watch"] {
+            assert!(own.registry.has(name), "{name}");
+        }
     }
 
     /// The prod case: an agent not opted in to `code.refactor` runs every

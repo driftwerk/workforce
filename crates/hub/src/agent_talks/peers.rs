@@ -1,7 +1,8 @@
-//! Reaching a talk's remote agent: its linked hub's `agent.chat`,
-//! `agent.poll` and `agent.history`, called through that hub's remote MCP as
-//! the person, with the token Desk keeps for it (never a new one: minting
-//! revokes the board sync's).
+//! Reaching a talk's remote agent: its linked hub's `talk.send`, `talk.poll`
+//! and `talk.history`, called through that hub's remote MCP as the person,
+//! with the token Desk keeps for it (never a new one: minting revokes the
+//! board sync's). Never its `agent.chat`, even where the token allows it:
+//! that turn would have all the person's powers there.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,6 +12,7 @@ use serde_json::{json, Value};
 use workforce_desk::board_sync::{Remote, RemoteError};
 use workforce_desk::Desk;
 
+use super::{FAILURES_MAX, FAILURES_UPDATING};
 use crate::desk_board_sync::{HubRemote, NO_AGENT_LETS_YOU_IN};
 use crate::gateway::GatewayState;
 
@@ -53,13 +55,25 @@ pub enum PeerError {
     /// if any, is in the session.
     #[error("the remote turn is no longer held")]
     Unknown,
+    /// The hub offers no such agent, or takes no talks. Before a talk began
+    /// there it won't; once one has, a replica not updated yet may have
+    /// answered.
+    #[error("{0}")]
+    Missing(String),
     #[error("{0}")]
     Again(String),
 }
 
 impl PeerError {
-    pub fn fatal(&self) -> bool {
-        matches!(self, Self::Gone(_))
+    /// How many steps in a row may fail like this before the talk does,
+    /// `begun` once its hub has kept a session of it.
+    pub fn most(&self, begun: bool) -> i32 {
+        match self {
+            Self::Gone(_) => 1,
+            _ if begun => FAILURES_UPDATING,
+            Self::Missing(_) => 1,
+            Self::Unknown | Self::Again(_) => FAILURES_MAX,
+        }
     }
 }
 
@@ -88,7 +102,7 @@ const HISTORY_READ: u64 = 10;
 /// The longest a call to a linked hub takes.
 const CALL_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// The remote turn `answer` of `agent.chat` or `agent.poll` tells of.
+/// The remote turn `answer` of `talk.send` or `talk.poll` tells of.
 pub fn turn_of(answer: &Value) -> Result<Turn, PeerError> {
     let text = |key: &str| answer.get(key).and_then(Value::as_str).map(str::to_string);
     let session = text("session_id").ok_or_else(|| odd("no session"))?;
@@ -109,7 +123,7 @@ pub fn turn_of(answer: &Value) -> Result<Turn, PeerError> {
     }
 }
 
-/// The last reply among `agent.history`'s `answer`.
+/// The last reply among `talk.history`'s `answer`.
 pub fn last_reply_of(answer: &Value) -> Option<String> {
     answer
         .get("messages")
@@ -146,9 +160,13 @@ pub fn peer_error(e: RemoteError) -> PeerError {
         RemoteError::NoToken => gone("the hub turned the person's token away"),
         RemoteError::Refused(why) if why == NO_AGENT_LETS_YOU_IN => PeerError::Gone(why),
         RemoteError::Missing(_) => {
-            gone("that agent isn't there for the person, or the hub doesn't offer agent.chat")
+            PeerError::Missing("that agent isn't there for the person, or its hub doesn't take talks: it needs updating, or its admin has them off".into())
         }
         RemoteError::Failed(said) if said.starts_with("unknown turn") => PeerError::Unknown,
+        // It ran: sent again, it would do again whatever it did.
+        RemoteError::Failed(said) if said.starts_with("turn failed") => {
+            gone("the agent there couldn't finish its answer")
+        }
         RemoteError::Offline(_) => again("the hub didn't answer"),
         RemoteError::RateLimited { .. } => again("the hub asked to be called less often"),
         other => {
@@ -221,23 +239,22 @@ impl Peers for HubPeers {
     ) -> Result<Turn, PeerError> {
         let args = json!({
             "message": message,
-            "agent_id": at.peer,
             "session": session.unwrap_or("new"),
             "wait_seconds": CHAT_WAIT_SECONDS,
         });
-        turn_of(&self.call(at, "agent.chat", args).await?)
+        turn_of(&self.call(at, "talk.send", args).await?)
     }
 
     async fn poll(&self, at: &Reach<'_>, turn: &str) -> Result<Turn, PeerError> {
         turn_of(
             &self
-                .call(at, "agent.poll", json!({ "turn_id": turn }))
+                .call(at, "talk.poll", json!({ "turn_id": turn }))
                 .await?,
         )
     }
 
     async fn last_reply(&self, at: &Reach<'_>, session: &str) -> Result<Option<String>, PeerError> {
-        let args = json!({ "agent_id": at.peer, "session_id": session, "last_n": HISTORY_READ });
-        Ok(last_reply_of(&self.call(at, "agent.history", args).await?))
+        let args = json!({ "session_id": session, "last_n": HISTORY_READ });
+        Ok(last_reply_of(&self.call(at, "talk.history", args).await?))
     }
 }

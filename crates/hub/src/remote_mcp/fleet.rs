@@ -37,7 +37,7 @@ use uuid::Uuid;
 use workforce_agent::tools::ToolResult;
 use workforce_common::settings::RemoteMcpConfig;
 
-use super::agent_tools::{poll_here, reach_agent, AgentToolsContext};
+use super::agent_tools::{poll_here, reach_agent, AgentToolsContext, Kind};
 use super::approvals::{decide_here, status_here, Decision, StatusArgs};
 use super::session_context::session_context;
 
@@ -85,7 +85,14 @@ pub struct Asking {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "ask", rename_all = "snake_case")]
 pub enum Ask {
-    Poll { turn_id: String },
+    Poll {
+        turn_id: String,
+    },
+    /// A talk's turn, apart from [`Ask::Poll`], which a replica from before
+    /// there were talks asks only for its caller's own `agent.chat`.
+    PollTalk {
+        turn_id: String,
+    },
     Decide(Decision),
     Status(StatusArgs),
 }
@@ -93,7 +100,7 @@ pub enum Ask {
 impl Ask {
     fn key(&self) -> Key {
         match self {
-            Ask::Poll { turn_id } => Key::Turn(turn_id.clone()),
+            Ask::Poll { turn_id } | Ask::PollTalk { turn_id } => Key::Turn(turn_id.clone()),
             Ask::Decide(decision) => Key::Request(decision.request_id.clone()),
             Ask::Status(status) => Key::Request(status.request_id.clone()),
         }
@@ -104,7 +111,7 @@ impl Ask {
     fn patience(&self, config: &RemoteMcpConfig) -> Duration {
         match self {
             Ask::Decide(_) => Duration::from_secs(config.chat_max_wait_secs) + ANSWER_MARGIN,
-            Ask::Poll { .. } | Ask::Status(_) => ANSWER_MARGIN,
+            Ask::Poll { .. } | Ask::PollTalk { .. } | Ask::Status(_) => ANSWER_MARGIN,
         }
     }
 }
@@ -117,7 +124,8 @@ pub(super) async fn answer_here(
     ask: &Ask,
 ) -> Option<ToolResult> {
     match ask {
-        Ask::Poll { turn_id } => poll_here(ctx, caller, turn_id).await,
+        Ask::Poll { turn_id } => poll_here(ctx, Kind::Chat, caller, turn_id).await,
+        Ask::PollTalk { turn_id } => poll_here(ctx, Kind::Talk, caller, turn_id).await,
         Ask::Decide(decision) => decide_here(ctx, caller, decision).await,
         Ask::Status(status) => status_here(ctx, caller, status),
     }
@@ -472,6 +480,12 @@ mod tests {
         let back: Asking = serde_json::from_value(json).unwrap();
         assert_eq!(back.caller, "alice");
         assert!(matches!(back.ask, Ask::Poll { turn_id } if turn_id == "t"));
+
+        let talk = serde_json::to_value(Ask::PollTalk {
+            turn_id: "t".into(),
+        })
+        .unwrap();
+        assert_eq!(talk["ask"], "poll_talk", "never taken for a chat's");
     }
 
     /// The holder answers what is asked of a subject it holds, for as long
@@ -497,6 +511,11 @@ mod tests {
         let held = Holdings::default();
         held.hold(&holder, Key::Turn(turn_id.clone())).await;
         let answered = asker.ask("alice", poll(), &config).await.expect("held");
+        assert_eq!(answered.output["for"], "alice");
+        let talk = Ask::PollTalk {
+            turn_id: turn_id.clone(),
+        };
+        let answered = asker.ask("alice", talk, &config).await.expect("held");
         assert_eq!(answered.output["for"], "alice");
 
         held.release(&Key::Turn(turn_id.clone()));

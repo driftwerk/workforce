@@ -533,15 +533,20 @@ pub async fn with_on_its_own<F: std::future::Future>(on_its_own: OnItsOwn, fut: 
     ON_ITS_OWN.scope(on_its_own, fut).await
 }
 
-/// The turn running here's [`OnItsOwn`]: asks first outside one.
+/// The turn running here's [`OnItsOwn`]: asks first outside one, and in a
+/// [talk](crate::talk) whatever its agent's setting.
 fn on_its_own() -> OnItsOwn {
-    ON_ITS_OWN.try_with(Clone::clone).ok().flatten()
+    ON_ITS_OWN
+        .try_with(Clone::clone)
+        .ok()
+        .flatten()
+        .filter(|_| !crate::talk::in_talk())
 }
 
 /// Whether the turn running here is of an agent that acts on its own:
 /// asks first outside one.
 pub fn acting_on_its_own() -> bool {
-    ON_ITS_OWN.try_with(Option::is_some).unwrap_or(false)
+    on_its_own().is_some()
 }
 
 /// A [`RanOnItsOwn`] that keeps the tools that ran in memory, for tests.
@@ -2643,6 +2648,16 @@ pub trait PermissionGate: Send + Sync {
     ) -> CascadeState {
         self.evaluate(user_id, agent_id, tool_name)
     }
+
+    /// [`Self::evaluate`] with nothing let through by an answer the person
+    /// saved: what a [talk](crate::talk) is held to. Deny when the rules
+    /// can't be read.
+    fn evaluate_without_saved_allows(
+        &self,
+        user_id: &str,
+        agent_id: &str,
+        tool_name: &str,
+    ) -> CascadeState;
 }
 
 /// Constitutional admin gate the runner consults *before* the cascade and
@@ -4175,7 +4190,7 @@ impl AgentRunner {
         );
         apply_cascade_gate(
             &ToolGates::from(&self.config),
-            self.policy.evaluate(&request),
+            crate::tools::dispatch::evaluated(&self.policy, request),
             tool_name,
         )
         .decision
@@ -8771,6 +8786,10 @@ mod tests {
     impl PermissionGate for FixedGate {
         fn evaluate(&self, _u: &str, _a: &str, _t: &str) -> CascadeState {
             self.0
+        }
+
+        fn evaluate_without_saved_allows(&self, u: &str, a: &str, t: &str) -> CascadeState {
+            self.evaluate(u, a, t)
         }
     }
 
