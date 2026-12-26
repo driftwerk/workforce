@@ -10,7 +10,7 @@ use serde_json::json;
 use uuid::Uuid;
 use workforce_postgres::test_support::with_test_pool;
 
-use super::super::tests::desk;
+use super::super::tests::{as_written, desk, moved_to, once_waited_on, PINNED};
 use super::*;
 use crate::board::{Pr, PrState, TicketState};
 use crate::crew::{By, Crew, CrewAgent, Kind, Overseer, Party, Suggestion};
@@ -1532,6 +1532,178 @@ async fn an_agent_is_handed_a_ticket_only_once_the_board_says_its_its() {
             .await
             .unwrap();
         assert_eq!(v.ticket.state, TicketState::Doing);
+    })
+    .await;
+}
+
+/// Who a ticket can be given to, each there to take it: a session here, one
+/// on a machine, and an agent, whose crew is kept while it is used.
+async fn takers(d: &Desk, dir: &Path, ticket: Uuid) -> (Vec<AssignTo>, std::sync::Arc<dyn Crew>) {
+    let crew: std::sync::Arc<dyn Crew> = std::sync::Arc::new(Checking {
+        store: d.0.store.clone(),
+        ticket,
+        refuse: false,
+    });
+    d.answer_lines_with(&crew);
+    let s = session(d, dir, "acme-web", "").await;
+    let machine = MachineSessionFor {
+        machine: "devbox".into(),
+        id: Uuid::new_v4(),
+        name: "ACM-1".into(),
+    };
+    let to = vec![
+        AssignTo::Session(s.id),
+        AssignTo::MachineSession(machine),
+        AssignTo::Agent("scout".into()),
+    ];
+    (to, crew)
+}
+
+/// Gives ticket `id` to `to`, as `sql` writes it between the read of it and
+/// the write that gives it.
+async fn given_as_written(
+    d: &Desk,
+    pool: &workforce_postgres::PostgresPool,
+    (id, sql): (Uuid, &str),
+    to: AssignTo,
+) -> Result<TicketView, DeskError> {
+    let d = d.clone();
+    as_written(pool, (id, sql), async move {
+        d.assign_ticket(id, Some(to), &By::you()).await
+    })
+    .await
+}
+
+/// That a ticket settled just as it is given to taker `n` stays settled,
+/// with no one on it, and the giving is refused.
+async fn stays_settled_as_given_to(n: usize) {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk(pool.clone(), dir.path()).await;
+        let b = board(&d, "Acme").await;
+        let states = [TicketState::Done, TicketState::Dropped];
+        let mut now = Vec::new();
+        for state in states {
+            let id = ticket(&d, b.id, "Fix the login", TicketState::Todo)
+                .await
+                .ticket
+                .id;
+            let (mut to, _crew) = takers(&d, dir.path(), id).await;
+            let given = given_as_written(&d, &pool, (id, &moved_to(state)), to.remove(n)).await;
+            let t = d.ticket(id).await.unwrap().ticket;
+            let refused = matches!(given, Err(DeskError::Conflict(_)));
+            now.push((t.state, t.assignee.map(|a| a.name), t.links.len(), refused));
+        }
+        assert_eq!(now, states.map(|state| (state, None, 0, true)));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_ticket_settled_as_a_session_is_given_it_stays_settled() {
+    stays_settled_as_given_to(0).await;
+}
+
+#[tokio::test]
+async fn a_ticket_settled_as_a_machines_session_is_given_it_stays_settled() {
+    stays_settled_as_given_to(1).await;
+}
+
+#[tokio::test]
+async fn a_ticket_settled_as_an_agent_is_given_it_stays_settled() {
+    stays_settled_as_given_to(2).await;
+}
+
+/// A ticket pinned just as it is given is given all the same, one that was
+/// Done before the person gave it among them.
+#[tokio::test]
+async fn a_ticket_pinned_as_it_is_given_is_given_and_stays_pinned() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk(pool.clone(), dir.path()).await;
+        let b = board(&d, "Acme").await;
+        for state in [TicketState::Todo, TicketState::Done] {
+            for n in 0..3 {
+                let id = ticket(&d, b.id, "Fix the login", state).await.ticket.id;
+                let (mut to, _crew) = takers(&d, dir.path(), id).await;
+                let v = given_as_written(&d, &pool, (id, PINNED), to.remove(n))
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    (v.ticket.state, v.ticket.pinned),
+                    (TicketState::Doing, true)
+                );
+                assert!(v.ticket.assignee.is_some());
+            }
+        }
+    })
+    .await;
+}
+
+/// A ticket settled while the session asked for it starts stays settled:
+/// whoever asked is told the session runs, and the session that the ticket
+/// isn't its own.
+#[tokio::test]
+async fn a_ticket_settled_as_its_new_session_starts_stays_settled() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk(pool.clone(), dir.path()).await;
+        let b = board(&d, "Acme").await;
+        let states = [TicketState::Done, TicketState::Dropped];
+        let mut now = Vec::new();
+        for state in states {
+            let id = ticket(&d, b.id, "Fix the login", TicketState::Todo)
+                .await
+                .ticket
+                .id;
+            let new = NewSessionFor {
+                path: dir.path().to_string_lossy().into_owned(),
+                engine: Engine::Claude,
+                model: None,
+            };
+            let giving = {
+                let d = d.clone();
+                async move {
+                    d.assign_ticket(id, Some(AssignTo::NewSession(new)), &By::you())
+                        .await
+                }
+            };
+            // The session's start waits to be written down, so the ticket is
+            // settled after it was read for it and before it is read again.
+            let mut client = pool.get().await.unwrap();
+            let tx = client.transaction().await.unwrap();
+            tx.execute(&moved_to(state), &[&id]).await.unwrap();
+            tx.batch_execute("LOCK TABLE session_starts IN EXCLUSIVE MODE")
+                .await
+                .unwrap();
+            let given = once_waited_on(tx, giving).await;
+
+            let v = d.ticket(id).await.unwrap();
+            let key = v.key.unwrap();
+            let started: Vec<_> = d.list().into_iter().filter(|s| s.name == key).collect();
+            assert_eq!(started.len(), 1);
+            let thread = d.line_thread(started[0].id, None, None).await.unwrap();
+            let told: Vec<_> = thread
+                .into_iter()
+                .filter(|m| m.kind == LineKind::Tell)
+                .map(|m| m.text)
+                .collect();
+            let says = format!(
+                "{key} was moved to {}; it is no longer yours. Stop working on it unless you are asked again.",
+                state.title()
+            );
+            let refused = matches!(
+                &given,
+                Err(DeskError::Conflict(why)) if why.contains("It is running: don't start another.")
+            );
+            now.push((
+                v.ticket.state,
+                v.ticket.assignee.map(|a| a.name),
+                told == [says],
+                refused,
+            ));
+        }
+        assert_eq!(now, states.map(|state| (state, None, true, true)));
     })
     .await;
 }
