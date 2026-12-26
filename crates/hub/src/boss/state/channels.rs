@@ -22,7 +22,7 @@ use super::{asker, boss_of, failed, refusal, refused, theirs, Asked, Routes, S};
 use crate::boss::channels::{self, ARCHIVE_AFTER, FULL, OFF};
 use crate::boss::resume::Resumed;
 use crate::boss::store::{ChannelState, Conversation, Holder, PauseWhy, WorkItem};
-use crate::boss::{slack, updates, work};
+use crate::boss::{slack, updates, work, Bosses};
 use crate::serve::AgentService;
 
 /// A session at work on a channel's work, as its list shows it.
