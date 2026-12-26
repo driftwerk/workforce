@@ -157,7 +157,8 @@ const CHAT: &str = "agent.chat";
 pub enum NoTalks {
     /// The hub's admin has them off, or offers no `agent.chat`.
     OffHere,
-    /// This person's own `agent.chat` to it would be refused, or ask first.
+    /// `agent.chat` to it would be refused, or ask first, for this caller with
+    /// this token, by a rule about them or about everyone.
     NotForPerson,
 }
 
