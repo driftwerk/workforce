@@ -2262,7 +2262,8 @@ impl SessionStore for PostgresSessionStore {
             let left_out: Vec<String> = search
                 .left_out
                 .iter()
-                .map(|p| crate::channels::desk::dm_thread_channel(p))
+                .map(String::as_str)
+                .map(crate::channels::desk::dm_thread_channel)
                 .collect();
             let by = search.by.map(|by| role_to_str(&by.role()));
             let from = search.from;

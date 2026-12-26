@@ -3296,7 +3296,7 @@ pub struct ThreadSearch {
 /// A message a search of Desk threads found: of the thread on `parent`, the
 /// parent itself (`anchor`) or one of the thread's own; `best` is where its
 /// thread's best match places the thread.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct ThreadHit {
     pub parent: String,
     pub anchor: bool,
