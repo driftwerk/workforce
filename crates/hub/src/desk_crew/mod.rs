@@ -52,6 +52,7 @@ mod directives;
 mod down;
 mod extras;
 mod find;
+mod floor_moves;
 pub(crate) mod github;
 mod github_seen;
 mod goal;
@@ -1224,6 +1225,11 @@ impl CrewHub {
         tokio::spawn(relayed_decide::pump_loop(Arc::clone(&crew), cancel.clone()));
         tokio::spawn(relayed_work::work_loop(Arc::clone(&crew), cancel.clone()));
         tokio::spawn(answer::answer_loop(Arc::clone(&crew), cancel.clone()));
+        tokio::spawn(floor_moves::floor_moves_loop(
+            crew.desk.events(),
+            cancel.clone(),
+            || crate::floor::signal::changed(DeskSignal::Floor, None),
+        ));
         tokio::spawn(idle::idle_loop(Arc::clone(&crew), cancel.clone()));
         tokio::spawn(logins::logins_loop(Arc::clone(&crew), cancel.clone()));
         tokio::spawn(watches::watch_loop(Arc::clone(&crew), cancel.clone()));
