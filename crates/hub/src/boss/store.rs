@@ -933,11 +933,11 @@ pub trait BossStore: Send + Sync {
     ) -> Result<Option<Conversation>>;
     /// Ends the helper `id`, as it stood when it had been started `starts`
     /// times, in one step: archived, each notice of its not done that `told`
-    /// words for its main recorded there, oldest first, what it holds handed
-    /// back to main with the sessions on it, and every notice of its not
-    /// done left done with `note`. The helper as it is now and whether main
-    /// was told anything, or `None` when it was started again since or is
-    /// no helper.
+    /// words for its main recorded there, oldest first, each watch's end as
+    /// well as it ended, what it holds handed back to main with the sessions
+    /// on it, and every notice of its not done left done with `note`. The
+    /// helper as it is now and whether main was told anything, or `None`
+    /// when it was started again since or is no helper.
     async fn end_helper(
         &self,
         id: Uuid,
@@ -980,7 +980,8 @@ pub trait BossStore: Send + Sync {
     /// neither.
     async fn hand(&self, item: Uuid, to: Uuid) -> Result<bool>;
     /// [`hand`](Self::hand), only while `from` acts on `item` (`None`: its
-    /// root), so of two asking at once one hands it: whether it did.
+    /// root), so of two asking at once one hands it, and only what of it
+    /// `from` acts on, so what was handed elsewhere stays: whether it did.
     async fn hand_from(&self, item: Uuid, from: Option<Uuid>, to: Uuid) -> Result<bool>;
     /// Charges `conversation` of the family of `root` with `session` unless
     /// one is already: the charge that holds now.

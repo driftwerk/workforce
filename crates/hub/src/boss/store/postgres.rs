@@ -182,8 +182,9 @@ async fn handed_in(
                  UNION SELECT w.id FROM work_items w JOIN under ON w.parent = under.id \
                      AND w.conversation = $2) \
              UPDATE work_items SET held_by = $3 WHERE id IN (SELECT id FROM under) \
+                 AND (NOT $4 OR held_by IS NOT DISTINCT FROM $5) \
              RETURNING CASE WHEN holder LIKE 'session:%' THEN substr(holder, 9) END",
-            &[&item, &root, &held_by],
+            &[&item, &root, &held_by, &from.is_some(), &from.flatten()],
         )
         .await?
         .iter()
@@ -199,6 +200,24 @@ async fn handed_in(
     )
     .await?;
     Ok(true)
+}
+
+/// Records `notice` in `tx` as [`record_in`] does, the watch it tells of
+/// having ended `well` when said.
+async fn record_ended_in(
+    tx: &Transaction<'_>,
+    notice: &NewNotice,
+    well: Option<bool>,
+) -> Result<Option<i64>> {
+    let seq = record_in(tx, notice).await?;
+    if let (Some(seq), Some(well)) = (seq, well) {
+        tx.execute(
+            "UPDATE inbox SET ended_well = $2 WHERE seq = $1",
+            &[&seq, &well],
+        )
+        .await?;
+    }
+    Ok(seq)
 }
 
 /// Records `notice` on `client`, inside the caller's transaction when it is
@@ -885,8 +904,11 @@ impl BossStore for PostgresBossStore {
             .collect::<Result<Vec<_>>>()?;
         left.sort_by_key(|n| n.seq);
         let mut said = false;
-        for notice in left.iter().filter_map(told) {
-            said |= record_in(&*tx, &notice).await?.is_some();
+        for (notice, well) in left
+            .iter()
+            .filter_map(|n| told(n).map(|notice| (notice, n.ended_well)))
+        {
+            said |= record_ended_in(&tx, &notice, well).await?.is_some();
         }
         for row in tx
             .query(
@@ -1386,7 +1408,9 @@ impl BossStore for PostgresBossStore {
             .many(
                 "UPDATE inbox SET state = 'given', given_turn = $3, given_at = now(), \
                  gives = gives + 1 \
-                 WHERE conversation = $1 AND seq = ANY($2) AND state = 'pending' RETURNING seq",
+                 WHERE seq IN (SELECT seq FROM inbox WHERE conversation = $1 \
+                     AND seq = ANY($2) AND state = 'pending' ORDER BY seq FOR NO KEY UPDATE) \
+                 RETURNING seq",
                 &[&conversation, &seqs, &turn],
                 |row| Ok(row.try_get(0)?),
             )
@@ -1409,7 +1433,8 @@ impl BossStore for PostgresBossStore {
     async fn settle(&self, conversation: Uuid, turn: &str) -> Result<u64> {
         self.changed(
             "UPDATE inbox SET state = 'done', done_at = now() \
-             WHERE conversation = $1 AND state = 'given' AND given_turn = $2",
+             WHERE seq IN (SELECT seq FROM inbox WHERE conversation = $1 \
+                 AND state = 'given' AND given_turn = $2 ORDER BY seq FOR NO KEY UPDATE)",
             &[&conversation, &turn],
         )
         .await
@@ -1421,8 +1446,9 @@ impl BossStore for PostgresBossStore {
                 "UPDATE inbox SET given_turn = $3, \
                  state = CASE kind WHEN 'person' THEN 'given' ELSE state END, \
                  done_at = CASE kind WHEN 'person' THEN NULL ELSE done_at END \
-                 WHERE conversation = $1 AND state = 'done' \
-                 AND (given_turn = $2 OR starts_with(given_turn, $2 || ':')) \
+                 WHERE seq IN (SELECT seq FROM inbox WHERE conversation = $1 \
+                     AND state = 'done' AND (given_turn = $2 OR starts_with(given_turn, $2 || ':')) \
+                     ORDER BY seq FOR NO KEY UPDATE) \
                  RETURNING kind = 'person'",
                 &[&conversation, &from, &to],
                 |row| Ok(row.try_get(0)?),
@@ -1435,9 +1461,11 @@ impl BossStore for PostgresBossStore {
         self.changed(
             "UPDATE inbox SET state = 'pending', given_turn = NULL, given_at = NULL, \
              done_at = NULL \
-             WHERE conversation = $1 AND (state = 'given' OR right(given_turn, length($3::text)) = $3::text) \
-             AND given_turn IN (SELECT given_turn FROM inbox \
-             WHERE conversation = $1 AND state = 'given' AND ($2::text IS NULL OR given_turn = $2))",
+             WHERE seq IN (SELECT seq FROM inbox WHERE conversation = $1 \
+                 AND (state = 'given' OR right(given_turn, length($3::text)) = $3::text) \
+                 AND given_turn IN (SELECT given_turn FROM inbox \
+                     WHERE conversation = $1 AND state = 'given' AND ($2::text IS NULL OR given_turn = $2)) \
+                 ORDER BY seq FOR NO KEY UPDATE)",
             &[&conversation, &turn, &crate::boss::newer_word::ANSWERING],
         )
         .await
@@ -1447,7 +1475,8 @@ impl BossStore for PostgresBossStore {
         self.changed(
             "UPDATE inbox SET state = 'pending', given_turn = NULL, given_at = NULL, \
              gives = GREATEST(gives - 1, 0) \
-             WHERE conversation = $1 AND state = 'given' AND given_turn = $2",
+             WHERE seq IN (SELECT seq FROM inbox WHERE conversation = $1 \
+                 AND state = 'given' AND given_turn = $2 ORDER BY seq FOR NO KEY UPDATE)",
             &[&conversation, &turn],
         )
         .await
@@ -1565,7 +1594,8 @@ impl BossStore for PostgresBossStore {
     async fn hand_back(&self, conversation: Uuid, note: &str) -> Result<u64> {
         self.changed(
             "UPDATE inbox SET state = 'done', done_at = now(), note = $2 \
-             WHERE conversation = $1 AND state <> 'done'",
+             WHERE seq IN (SELECT seq FROM inbox WHERE conversation = $1 \
+                 AND state <> 'done' ORDER BY seq FOR NO KEY UPDATE)",
             &[&conversation, &note],
         )
         .await
@@ -1865,14 +1895,7 @@ impl BossStore for PostgresBossStore {
         if ended.try_get::<_, Uuid>(0)? != notice.conversation {
             return Err(eyre!("watch {id}'s notice is for another conversation"));
         }
-        let seq = record_in(&*tx, notice).await?;
-        if let Some(seq) = seq {
-            tx.execute(
-                "UPDATE inbox SET ended_well = $2 WHERE seq = $1",
-                &[&seq, &well],
-            )
-            .await?;
-        }
+        let seq = record_ended_in(&tx, notice, Some(well)).await?;
         tx.commit().await?;
         Ok(seq)
     }

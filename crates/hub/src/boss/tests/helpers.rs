@@ -946,34 +946,24 @@ async fn a_helper_whose_turn_fails_hands_its_request_back_and_wakes_main() {
             "no sweep wakes it again"
         );
 
-        store
-            .record(&NewNotice {
-                conversation: helper.id,
-                kind: NoticeKind::Handed,
-                source: "boss".into(),
-                about: None,
-                dedupe: "main:late".into(),
-                text: "Main: one more thing.".into(),
-                at: Utc::now(),
-                digest: None,
-            })
-            .await
-            .unwrap()
-            .unwrap();
-        store
-            .record(&NewNotice {
-                conversation: helper.id,
-                kind: NoticeKind::WatchEnd,
-                source: "hub".into(),
-                about: Some("watch:late".into()),
-                dedupe: "watch_end:late".into(),
-                text: "The pull request merged.".into(),
-                at: Utc::now(),
-                digest: None,
-            })
-            .await
-            .unwrap()
-            .unwrap();
+        let late = |kind, dedupe: &str, text: &str| NewNotice {
+            conversation: helper.id,
+            kind,
+            source: "hub".into(),
+            about: None,
+            dedupe: dedupe.into(),
+            text: text.into(),
+            at: Utc::now(),
+            digest: None,
+        };
+        for notice in [
+            late(NoticeKind::Handed, "main:late", "Main: one more thing."),
+            late(NoticeKind::WatchEnd, "watch_end:late", "The pull request merged."),
+            late(NoticeKind::CarryOn, "carry_on:late", "Carry it on."),
+            late(NoticeKind::Limit, "limit-back:late", "You're running again."),
+        ] {
+            store.record(&notice).await.unwrap().unwrap();
+        }
         hub.bosses.bus.kick(helper.id).await;
         eventually("what came for it once it ended left done", async || {
             store
@@ -994,12 +984,18 @@ async fn a_helper_whose_turn_fails_hands_its_request_back_and_wakes_main() {
         );
         assert!(
             store
-                .noticed(c.id, &format!("left:{}:watch_end:late", helper.id))
+                .noticed(c.id, "watch_end:late")
                 .await
                 .unwrap()
                 .is_some_and(|n| n.notice.kind == NoticeKind::WatchEnd),
             "news that came for it once it ended reaches main as it came"
         );
+        for own in ["carry_on:late", "limit-back:late"] {
+            assert!(
+                store.noticed(c.id, own).await.unwrap().is_none(),
+                "{own}, of its own running, is not main's"
+            );
+        }
     })
     .await;
 }

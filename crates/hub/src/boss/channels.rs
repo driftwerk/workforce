@@ -503,13 +503,13 @@ text_enum!(Event {
 /// not act on now, gave its work back with channels off, was written to by
 /// the person meanwhile, heard a session's turn that is blocked or that the
 /// person follows, or, a helper, answered the person's request it was for
-/// or ended before it heard what main told it. Only what main must act on
-/// wakes it;
-/// the rest waits for its next round, beside the situation board
-/// ([`super::board`]).
+/// or ended before it acted on what main told it. Only what main must act
+/// on wakes it; the rest waits for its next round, beside the situation
+/// board ([`super::board`]).
 impl Event {
     /// What main is told of it, the channel being `name`, with what of
-    /// `text` it shows: all it told main, else the first line.
+    /// `text` it shows, fenced as from whoever said it: all it told main,
+    /// else the first line.
     fn told(self, name: &str, text: &str) -> String {
         let says = match self {
             Self::Opened => {
@@ -528,14 +528,18 @@ impl Event {
             Self::Blocked => "has a session blocked",
             Self::Followed => "has news the person asked to hear",
             Self::Answered => "answered the person",
-            Self::Unheard => "ended before it heard what you told it, which is yours again",
+            Self::Unheard => "ended before it acted on what you told it, which is yours again",
         };
         let shown = match self {
             Self::Says | Self::Notes | Self::Wrote | Self::Unheard => work::clip(text, SAYS_SHOWN),
             _ => work::clip(text.lines().next().unwrap_or_default(), LINE_SHOWN),
         };
-        let quoted = quoted_own(&shown, name);
-        format!("{name}, beside you, {says}: {quoted}")
+        let from = match self {
+            Self::Wrote => "the person",
+            Self::Unheard => "you",
+            _ => name,
+        };
+        format!("{name}, beside you, {says}: {}", quoted_own(&shown, from))
     }
 
     fn weight(self) -> Weight {
@@ -649,11 +653,15 @@ fn to_main(
     }
 }
 
-/// What tells `child`'s main, once, of each notice it left undone but the
-/// hub's briefs, as [`tell_main`] tells it, waking main: the person's words
-/// it can't answer now ([`Event::Wrote`]), main's own it never heard
+/// What tells `child`'s main, once, of each notice it left undone that is
+/// news to main, as [`tell_main`] tells it, waking main: the person's words
+/// it can't answer now ([`Event::Wrote`]), main's own it never acted on
 /// ([`Event::Unheard`]) unless `by_main` (main ended it, so it knows), and
-/// any other news, as it came.
+/// the world's news as it came, under the key it came with so main hears
+/// it once. It passes on nothing of its own running: its briefs, its
+/// carry-ons (main's own come for the work it takes back), its plan
+/// limit's and settings' lines (main has its own), nor a question already
+/// looked past.
 pub(crate) async fn left_for_main(
     store: &dyn BossStore,
     child: &Conversation,
@@ -674,10 +682,25 @@ pub(crate) async fn left_for_main(
             NoticeKind::Handed if super::helpers::from_main(&left.notice) => {
                 (!by_main).then(|| told(Event::Unheard))
             }
-            NoticeKind::Handed => None,
-            _ => Some(NewNotice {
+            NoticeKind::Handed
+            | NoticeKind::CarryOn
+            | NoticeKind::Limit
+            | NoticeKind::Preference => None,
+            NoticeKind::Asked if left.waited_at.is_some() => None,
+            NoticeKind::TurnEnd
+            | NoticeKind::Asked
+            | NoticeKind::Request
+            | NoticeKind::Failed
+            | NoticeKind::Delivery
+            | NoticeKind::WatchEnd
+            | NoticeKind::Due
+            | NoticeKind::Quiet
+            | NoticeKind::Roundup
+            | NoticeKind::Plan
+            | NoticeKind::Channel
+            | NoticeKind::Talk
+            | NoticeKind::Draft => Some(NewNotice {
                 conversation: child.root(),
-                dedupe: format!("left:{}:{}", child.id, left.notice.dedupe),
                 ..left.notice.clone()
             }),
         }

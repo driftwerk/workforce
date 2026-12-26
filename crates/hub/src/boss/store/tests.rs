@@ -3408,15 +3408,21 @@ async fn helper_starts_and_ends(store: &dyn BossStore) {
         .add_item(&item(main.id, "Audit the migrations", 0))
         .await
         .unwrap();
+    let step_of = |title: &str, at| WorkItem {
+        parent: Some(ask.id),
+        ..item(main.id, title, at)
+    };
     let step = store
-        .add_item(&WorkItem {
-            parent: Some(ask.id),
-            ..item(main.id, "List the tables", 0)
-        })
+        .add_item(&step_of("List the tables", 0))
         .await
         .unwrap();
+    let moved = store.add_item(&step_of("Count the rows", 1)).await.unwrap();
     let helper = store
         .ensure_helper(Uuid::new_v4(), &main, ask.id, "row-1")
+        .await
+        .unwrap();
+    let elsewhere = store
+        .ensure_child(Uuid::new_v4(), &main, Some(Uuid::new_v4()), "row-0")
         .await
         .unwrap();
     let (id, ask_id) = (helper.id, ask.id);
@@ -3459,6 +3465,19 @@ async fn helper_starts_and_ends(store: &dyn BossStore) {
         .await
         .unwrap()
         .unwrap();
+    let watched = watch(id, Utc::now() + minutes(10));
+    store.open_watch(&watched, 2).await.unwrap();
+    store
+        .end_watch(
+            watched.id,
+            "merged",
+            true,
+            &notice(id, NoticeKind::WatchEnd, "watch_end:w"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(store.hand(moved.id, elsewhere.id).await.unwrap());
 
     let (ended, said) = store
         .end_helper(id, 1, "ended", &told)
@@ -3484,6 +3503,20 @@ async fn helper_starts_and_ends(store: &dyn BossStore) {
         "its request main's again"
     );
     assert_eq!(held_by(store, step.id).await, None, "and its steps");
+    assert_eq!(
+        held_by(store, moved.id).await,
+        Some(elsewhere.id),
+        "a step handed elsewhere stays there"
+    );
+    assert_eq!(
+        store
+            .noticed(main.id, "wrote:watch_end:w")
+            .await
+            .unwrap()
+            .and_then(|n| n.ended_well),
+        Some(true),
+        "a watch's end told main as well as it ended"
+    );
     assert!(store.pending(id, 10).await.unwrap().is_empty());
     let (_, again) = store
         .end_helper(id, 1, "ended", &told)

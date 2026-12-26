@@ -165,7 +165,8 @@ fn logged(main: Uuid, helper: &Conversation, ask: &WorkItem, what: &str) {
 
 /// Gives `helper` the words `text` of `main`'s running turn, and the ask
 /// `ask` when it names one, to act on now: given to its running turn as a
-/// follow-up, or to its next; once however often the same turn says them.
+/// follow-up, or to its next; once however often the same turn says them
+/// to it as started.
 /// Whether it was told: not once it has ended, one that ended meanwhile
 /// ended again unless it was started again since.
 pub(crate) async fn tell(
@@ -176,10 +177,14 @@ pub(crate) async fn tell(
     ask: Option<&WorkItem>,
 ) -> Result<bool> {
     let store = bosses.store.as_ref();
-    let now = store.conversation(helper.id).await?;
-    if now.is_none_or(|h| is_ended(&h)) {
+    let Some(starts) = store
+        .conversation(helper.id)
+        .await?
+        .filter(|h| !is_ended(h))
+        .and_then(|h| h.child.map(|c| c.starts))
+    else {
         return Ok(false);
-    }
+    };
     if let Some(ask) = ask {
         if !store.hand(ask.id, helper.id).await? {
             return Ok(false);
@@ -199,7 +204,7 @@ pub(crate) async fn tell(
         kind: NoticeKind::Handed,
         source: "boss".into(),
         about: Some(channels::about(main.id)),
-        dedupe: format!("{FROM_MAIN}{}:{said}", main.latest_turn()),
+        dedupe: format!("{FROM_MAIN}{}:{starts}:{said}", main.latest_turn()),
         text: words,
         at: store.now().await?,
         digest: None,
@@ -261,7 +266,7 @@ const ENDED: &str = "the helper ended";
 
 /// Ends `helper` as it stood when read, in one step, so it takes no turn
 /// again until [`start`] opens it and what comes for it meanwhile goes to
-/// main: archived, what it left undone but its briefs told to main
+/// main: archived, what it left undone that is news to main told to it
 /// ([`channels::left_for_main`]), what it held handed back to main, open,
 /// and its inbox left done. One woken after it ended is ended again, so
 /// nothing is left waiting on it. Whether it ended: not when it was started

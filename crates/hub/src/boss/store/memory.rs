@@ -30,7 +30,7 @@ pub struct MemoryBossStore {
 
 impl Rows {
     /// Hands `item` to `to` as [`BossStore::hand`] does, while `from`
-    /// acts on it when given.
+    /// acts on it when given, and then only what of it `from` acts on.
     fn handed(&mut self, item: Uuid, from: Option<Option<Uuid>>, to: Uuid) -> bool {
         let Some((root, held_by)) = self.items.get(&item).map(|i| (i.conversation, i.held_by))
         else {
@@ -59,6 +59,7 @@ impl Rows {
             );
             at += 1;
         }
+        under.retain(|i| from.is_none_or(|from| self.items[i].held_by == from));
         let sessions: Vec<String> = under
             .iter()
             .filter_map(|i| match self.items[i].holder {
@@ -205,6 +206,16 @@ impl Rows {
             },
         );
         Ok(Some(self.seq))
+    }
+
+    /// Records `notice` as [`Self::record`] does, the watch it tells of
+    /// having ended `well` when said.
+    fn record_ended(&mut self, notice: &NewNotice, well: Option<bool>) -> Result<Option<i64>> {
+        let seq = self.record(notice)?;
+        if let Some(told) = seq.and_then(|seq| self.inbox.get_mut(&seq)) {
+            told.ended_well = well;
+        }
+        Ok(seq)
     }
 
     fn notices(&mut self, conversation: Uuid) -> impl Iterator<Item = &mut Notice> {
@@ -535,15 +546,15 @@ impl BossStore for MemoryBossStore {
             archived_at: child.archived_at.or(Some(now)),
             ..child.clone()
         };
-        let words: Vec<NewNotice> = rows
+        let left: Vec<(NewNotice, Option<bool>)> = rows
             .inbox
             .values()
             .filter(|n| n.notice.conversation == id && n.state != NoticeState::Done)
-            .filter_map(told)
+            .filter_map(|n| told(n).map(|notice| (notice, n.ended_well)))
             .collect();
         let mut said = false;
-        for notice in &words {
-            said |= rows.record(notice)?.is_some();
+        for (notice, well) in &left {
+            said |= rows.record_ended(notice, *well)?.is_some();
         }
         let held: Vec<Uuid> = rows
             .items
@@ -1567,10 +1578,7 @@ impl BossStore for MemoryBossStore {
         if watch.conversation != notice.conversation {
             return Err(eyre!("watch {id}'s notice is for another conversation"));
         }
-        let seq = rows.record(notice)?;
-        if let Some(told) = seq.and_then(|seq| rows.inbox.get_mut(&seq)) {
-            told.ended_well = Some(well);
-        }
+        let seq = rows.record_ended(notice, Some(well))?;
         if let Some(watch) = rows.watches.get_mut(&id) {
             watch.ended_at = Some(Utc::now());
             watch.outcome = Some(outcome.into());
