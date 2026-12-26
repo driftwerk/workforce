@@ -2759,7 +2759,7 @@ pub(super) async fn closing(store: &dyn BossStore) {
         assert!(store.hand(id, billing.id).await.unwrap());
     }
 
-    let open = store.close(billing.id, false).await.unwrap();
+    let open = store.close(billing.id).await.unwrap();
     assert_eq!(open.map(|i| i.id), Some(goal.id), "its own work is open");
     assert_eq!(state(billing.id).await, ChannelState::Open);
     assert_eq!(held_by(store, docs.id).await, Some(billing.id));
@@ -2781,7 +2781,7 @@ pub(super) async fn closing(store: &dyn BossStore) {
     assert_eq!(old.held_by, Some(billing.id));
 
     assert!(store.hand(goal.id, other.id).await.unwrap());
-    assert_eq!(store.close(billing.id, false).await.unwrap(), None);
+    assert_eq!(store.close(billing.id).await.unwrap(), None);
     assert_eq!(state(billing.id).await, ChannelState::Done);
     assert_eq!(
         held_by(store, goal.id).await,
@@ -2800,10 +2800,7 @@ pub(super) async fn closing(store: &dyn BossStore) {
     let charge = store.charged_to(&session.to_string()).await.unwrap();
     assert_eq!(charge.map(|c| c.conversation), Some(main.id));
     assert!(!store.hand(docs.id, billing.id).await.unwrap());
-    assert!(
-        store.close(main.id, true).await.is_err(),
-        "main is never closed"
-    );
+    assert!(store.close(main.id).await.is_err(), "main is never closed");
 
     let refunds = store.add_item(&item(main.id, "Refunds", 4)).await.unwrap();
     let channel = store
@@ -2811,11 +2808,106 @@ pub(super) async fn closing(store: &dyn BossStore) {
         .await
         .unwrap();
     assert!(store.hand(refunds.id, channel.id).await.unwrap());
-    let open = store.close(channel.id, false).await.unwrap();
+    let open = store.close(channel.id).await.unwrap();
     assert_eq!(open.map(|i| i.id), Some(refunds.id));
-    assert_eq!(store.close(channel.id, true).await.unwrap(), None);
-    assert_eq!(state(channel.id).await, ChannelState::Done, "forced");
-    assert_eq!(held_by(store, refunds.id).await, None, "its own work too");
+    assert_eq!(state(channel.id).await, ChannelState::Open);
+}
+
+/// The person's own close gives main all of it at once: its open work, what
+/// is unanswered there, their words no turn took up, and the word of it.
+pub(super) async fn closing_for_the_person(store: &dyn BossStore) {
+    let main = conversation(store, &unique("kingsley"), "main").await;
+    let goal = store
+        .add_item(&item(main.id, "Billing export", 0))
+        .await
+        .unwrap();
+    let billing = store
+        .ensure_child(Uuid::new_v4(), &main, Some(goal.id), "row-1")
+        .await
+        .unwrap();
+    assert!(store.hand(goal.id, billing.id).await.unwrap());
+    let ours = |kind, dedupe: &str| notice(billing.id, kind, dedupe);
+    let answered = store
+        .record(&ours(NoticeKind::Asked, "asked:answered"))
+        .await
+        .unwrap()
+        .unwrap();
+    for (kind, dedupe) in [
+        (NoticeKind::Asked, "asked:open"),
+        (NoticeKind::Person, "dm:before"),
+    ] {
+        store.record(&ours(kind, dedupe)).await.unwrap().unwrap();
+    }
+    let closes = |to, key: &str| PersonCloses {
+        to,
+        settled: vec![answered],
+        told: Some(notice(main.id, NoticeKind::Channel, key)),
+    };
+    let now = || async {
+        let c = store.conversation(billing.id).await.unwrap().unwrap();
+        c.child.unwrap()
+    };
+
+    let first = closes(ChannelState::Archived, "closed:1");
+    assert!(store.close_for_person(billing.id, &first).await.unwrap());
+    let child = now().await;
+    assert_eq!(child.state, ChannelState::Archived);
+    assert!(child.done_at.is_some() && child.archived_at.is_some());
+    assert_eq!(held_by(store, goal.id).await, None, "its own open work too");
+    let asks = |id: Uuid| async move {
+        let asks = store.open_asks(id, 10).await.unwrap();
+        asks.into_iter()
+            .map(|n| n.notice.dedupe)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(asks(main.id).await, ["asked:open"]);
+    assert_eq!(asks(billing.id).await, Vec::<String>::new());
+    let ask = |dedupe: &str| {
+        let id = crate::boss::work::asks::ask_id(billing.id, dedupe);
+        async move { store.item(id).await.unwrap() }
+    };
+    let before = ask("dm:before").await.expect("their words are kept");
+    assert!(before.state.is_open());
+    assert_eq!((before.conversation, before.held_by), (main.id, None));
+
+    let again = closes(ChannelState::Archived, "closed:2");
+    assert!(!store.close_for_person(billing.id, &again).await.unwrap());
+    let told = |key: &'static str| async move { store.noticed(main.id, key).await.unwrap() };
+    assert!(told("closed:1").await.is_some());
+    assert_eq!(told("closed:2").await, None, "main is told once");
+    assert_eq!(asks(main.id).await, ["asked:open"], "and asked once");
+
+    // A turn given back their words of before, then new ones.
+    let track = |given: Vec<Notice>| {
+        let billing = billing.clone();
+        async move {
+            crate::boss::work::asks::track(store, &billing, &given)
+                .await
+                .unwrap()
+        }
+    };
+    track(store.pending(billing.id, 10).await.unwrap()).await;
+    assert_eq!(now().await.state, ChannelState::Archived, "still closed");
+    assert_eq!(ask("dm:before").await.unwrap().held_by, None);
+    store
+        .record(&ours(NoticeKind::Person, "dm:after"))
+        .await
+        .unwrap()
+        .unwrap();
+    track(store.pending(billing.id, 10).await.unwrap()).await;
+    let child = now().await;
+    assert_eq!(child.state, ChannelState::Open);
+    assert_eq!((child.done_at, child.archived_at), (None, None));
+    assert_eq!(ask("dm:after").await.unwrap().held_by, Some(billing.id));
+    assert_eq!(
+        ask("dm:before").await.unwrap().held_by,
+        None,
+        "main's still"
+    );
+    assert!(
+        store.close_for_person(main.id, &first).await.is_err(),
+        "main is never closed"
+    );
 }
 
 pub(super) async fn adding(store: &dyn BossStore) {
@@ -3489,6 +3581,7 @@ mod memory {
         open_cap,
         archiving,
         closing,
+        closing_for_the_person,
         adding,
         charges,
         digests,
@@ -3607,6 +3700,7 @@ mod postgres {
         open_cap,
         archiving,
         closing,
+        closing_for_the_person,
         adding,
         charges,
         digests,

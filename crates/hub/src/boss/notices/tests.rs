@@ -1722,6 +1722,71 @@ async fn a_question_a_child_leaves_unanswered_goes_to_the_person() {
     .await;
 }
 
+/// A question that can't be looked up as the person closes its channel
+/// never refuses or stops the close: main is asked it, and told of the close
+/// once, however often they close it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_that_cannot_be_looked_up_never_stops_the_persons_close() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (crew, _d, conversation, _llm) =
+            bossed(dir.path(), pool.clone(), &store, NEVER_GIVEN).await;
+        let main = store.conversation(conversation).await.unwrap().unwrap();
+        let goal = crate::boss::work::blank(Uuid::new_v4(), main.id, Utc::now(), Utc::now());
+        let goal = store.add_item(&goal).await.unwrap();
+        let channel = store
+            .ensure_child(Uuid::new_v4(), &main, Some(goal.id), "row-1")
+            .await
+            .unwrap();
+        let asked = NewNotice {
+            conversation: channel.id,
+            kind: NoticeKind::Asked,
+            source: "desk".into(),
+            about: None,
+            dedupe: format!("asked:{}", Uuid::new_v4()),
+            text: "Which branch?".into(),
+            at: Utc::now(),
+            digest: None,
+        };
+        store.record(&asked).await.unwrap().unwrap();
+        pool.get()
+            .await
+            .unwrap()
+            .batch_execute("ALTER TABLE line_messages RENAME TO line_messages_out_of_reach")
+            .await
+            .unwrap();
+        assert!(
+            crew.desk().store().line_message(goal.id).await.is_err(),
+            "the look fails"
+        );
+
+        let bosses = crate::boss::Bosses::local(Arc::clone(&store));
+        for to in [
+            crate::boss::store::ChannelState::Done,
+            crate::boss::store::ChannelState::Archived,
+        ] {
+            crate::boss::channels::closed_by_person(
+                Some(crew.as_ref()),
+                &bosses,
+                BOSS,
+                &channel,
+                to,
+            )
+            .await
+            .unwrap();
+            let now = store.conversation(channel.id).await.unwrap().unwrap();
+            assert_eq!(now.child.map(|c| c.state), Some(to));
+        }
+        assert_eq!(store.open_asks(channel.id, 10).await.unwrap(), Vec::new());
+        let told = notices(&store, main.id).await;
+        let asks = told.iter().filter(|n| n.dedupe == asked.dedupe).count();
+        assert_eq!(asks, 1, "main is asked it once");
+        let closed = told.iter().filter(|n| n.kind == NoticeKind::Channel);
+        assert_eq!(closed.count(), 1, "and told once");
+    })
+    .await;
+}
+
 /// [`FOLLOWING`], what waits on the boss never given the person.
 const NEVER_GIVEN: &str = "[oversight]\nenabled = true\nlevel = \"act\"\nruntime = \"conversation\"\n\
                            act = { nudge = true }\nwake = { quiet_minutes = 10, waiting_after_minutes = 0 }\n";

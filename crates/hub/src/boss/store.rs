@@ -255,6 +255,17 @@ impl Child {
     }
 }
 
+/// The person's own close of a child ([`BossStore::close_for_person`]).
+#[derive(Debug, Clone)]
+pub struct PersonCloses {
+    /// Done, or archived.
+    pub to: ChannelState,
+    /// The questions there known to be answered, by seq: the rest go to main.
+    pub settled: Vec<i64>,
+    /// What main is told of it, when it was open.
+    pub told: Option<NewNotice>,
+}
+
 /// The single conversation of a family that acts on a crew session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Charge {
@@ -915,9 +926,15 @@ pub trait BossStore: Send + Sync {
     /// Closes the child `id` in one step: done, all the work it acts on,
     /// closed or not, and the sessions holding it that it is charged with
     /// its root's again. One still acting on its own open work stays as it
-    /// is: that work; unless `forced`, which gives that back too. Work on
-    /// its way to it is waited for, and work after finds it closed.
-    async fn close(&self, id: Uuid, forced: bool) -> Result<Option<WorkItem>>;
+    /// is: that work. Work on its way to it is waited for, and work after
+    /// finds it closed.
+    async fn close(&self, id: Uuid) -> Result<Option<WorkItem>>;
+    /// Closes the child `id` as the person said, never refused, in one step:
+    /// as [`close`](Self::close) does, its own open work given back too,
+    /// with each question there not known to be answered asked of main, the
+    /// person's words no turn is done with main's asks, and main told once.
+    /// Whether it was open, so main told.
+    async fn close_for_person(&self, id: Uuid, how: &PersonCloses) -> Result<bool>;
     /// Has `to`, the root of `item`'s family or an open child of it, act on
     /// `item`, everything under it and the sessions holding any of them, at
     /// once. Whether it did: not when there is no such item, or `to` is
@@ -1123,6 +1140,11 @@ pub trait BossStore: Send + Sync {
     /// one under none by the child it says, or its conversation. A child
     /// that is closed, or closing, acts on nothing new: its root does.
     async fn add_item(&self, item: &WorkItem) -> Result<WorkItem>;
+    /// [`add_item`](Self::add_item) for the ask of the person's words to the
+    /// child `to`: one not on the list yet opens `to` again when it is
+    /// closed. One there already was asked before the close, which gave it
+    /// to main, and opens nothing.
+    async fn add_ask(&self, to: Uuid, ask: &WorkItem) -> Result<WorkItem>;
     /// Saves `item`'s changes while the conversation acting on it is still
     /// the one it says; `None` when there is no such item, or another
     /// conversation of its family took it meanwhile.

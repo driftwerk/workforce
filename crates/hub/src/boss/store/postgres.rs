@@ -15,11 +15,12 @@ use workforce_postgres::{
 use super::{
     owned_by, BossStore, ChannelState, Charge, Child, Conversation, Digest, DigestState, Held,
     HeldKind, Holder, ItemKind, ItemState, Keeping, LineWaits, NewDigest, NewNotice, NewSlackLine,
-    Notice, NoticeKind, NoticeState, Opened, Outcome, Pause, PauseWhy, Pausing, RoundupSlot,
-    RoundupState, SetBy, SlackDone, SlackLine, SlackThread, Tally, Transcript, TurnDigest,
-    UpdateSettings, Watch, WatchKind, WorkItem, DIGEST_ATTEMPTS,
+    Notice, NoticeKind, NoticeState, Opened, Outcome, Pause, PauseWhy, Pausing, PersonCloses,
+    RoundupSlot, RoundupState, SetBy, SlackDone, SlackLine, SlackThread, Tally, Transcript,
+    TurnDigest, UpdateSettings, Watch, WatchKind, WorkItem, DIGEST_ATTEMPTS,
 };
 use crate::boss::channels::MAX_OPEN;
+use crate::boss::work::asks::ask_of;
 use crate::boss::BossKey;
 use crate::hub_core::subscriptions::CliKind;
 
@@ -66,6 +67,18 @@ impl PostgresBossStore {
         // A close of `to` under way is waited for, so what is read next is
         // whether it is open still, and none starts before this commits.
         keyed(&tx, to).await?;
+        // All of it locked in one order, by id, as a close of its channel
+        // locks it ([`closed`]).
+        tx.execute(
+            "SELECT 1 FROM work_items WHERE id IN (WITH RECURSIVE under AS ( \
+                 SELECT id, conversation FROM work_items WHERE id = $1 \
+                 UNION SELECT w.id, w.conversation FROM work_items w JOIN under \
+                     ON w.parent = under.id AND w.conversation = under.conversation) \
+                 SELECT id FROM under) \
+             ORDER BY id FOR NO KEY UPDATE",
+            &[&item],
+        )
+        .await?;
         let Some(root) = tx
             .query_opt(
                 "SELECT w.conversation FROM work_items w JOIN conversations c \
@@ -327,6 +340,130 @@ async fn keyed(tx: &Transaction<'_>, id: Uuid) -> Result<()> {
     )
     .await?;
     Ok(())
+}
+
+/// Locks the child `id` to close or open it, its main first, as a promotion locks
+/// them, and before its work, as whatever gives it a notice or work does:
+/// what is on its way to it is waited for. The child as it is then.
+async fn child_locked(tx: &Transaction<'_>, id: Uuid) -> Result<Conversation> {
+    let root: Uuid = tx
+        .query_opt(
+            "SELECT parent FROM conversations WHERE id = $1 AND parent IS NOT NULL",
+            &[&id],
+        )
+        .await?
+        .ok_or_else(|| missing(id))?
+        .try_get(0)?;
+    keyed(tx, root).await?;
+    // Conflicts with the key lock every hand to it holds.
+    tx.query_opt(
+        "SELECT * FROM conversations WHERE id = $1 FOR UPDATE",
+        &[&id],
+    )
+    .await?
+    .ok_or_else(|| missing(id))
+    .and_then(|row| conversation_of(&row))
+}
+
+/// Closes the child `c`, locked by [`child_locked`], to `to`: all it acts on,
+/// and the sessions holding it that it is charged with, its root's again.
+async fn closed(tx: &Transaction<'_>, c: &Conversation, to: ChannelState) -> Result<()> {
+    // Many items' rows are locked in one order, by id, as a hand of some
+    // locks them ([`PostgresBossStore::handed`]): neither waits on the other
+    // for good.
+    tx.execute(
+        "SELECT 1 FROM work_items WHERE held_by = $1 ORDER BY id FOR NO KEY UPDATE",
+        &[&c.id],
+    )
+    .await?;
+    let sessions: Vec<String> = tx
+        .query(
+            "UPDATE work_items SET held_by = NULL WHERE held_by = $1 \
+             RETURNING CASE WHEN holder LIKE 'session:%' THEN substr(holder, 9) END",
+            &[&c.id],
+        )
+        .await?
+        .iter()
+        .filter_map(|row| row.get::<_, Option<String>>(0))
+        .collect();
+    tx.execute(
+        "UPDATE charges SET conversation = $2, since = now() \
+         WHERE conversation = $1 AND session = ANY($3)",
+        &[&c.id, &c.root(), &sessions],
+    )
+    .await?;
+    tx.execute(
+        "UPDATE conversations SET channel_state = $2, done_at = COALESCE(done_at, now()), \
+             archived_at = CASE WHEN $2 = 'archived' THEN COALESCE(archived_at, now()) END \
+         WHERE id = $1",
+        &[&c.id, &to.as_str()],
+    )
+    .await?;
+    Ok(())
+}
+
+/// Adds `item`, `held_by` acting on it: its row, unless one of its id or
+/// its source is there.
+async fn insert_item(
+    tx: &Transaction<'_>,
+    item: &WorkItem,
+    held_by: Option<Uuid>,
+) -> Result<Option<Row>> {
+    Ok(tx
+        .query_opt(
+            "INSERT INTO work_items (id, conversation, parent, position, kind, title, \
+                 detail, state, holder, ticket, pr, watch, waits_on, due_at, due_told_at, \
+                 evidence, source, created_at, updated_at, done_at, held_by) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, \
+                 $16, $17, $18, $19, $20, $21) \
+             ON CONFLICT DO NOTHING RETURNING *",
+            &[
+                &item.id,
+                &item.conversation,
+                &item.parent,
+                &item.position,
+                &item.kind.as_str(),
+                &item.title,
+                &item.detail,
+                &item.state.as_str(),
+                &item.holder.to_string(),
+                &item.ticket,
+                &item.pr,
+                &item.watch,
+                &item.waits_on,
+                &item.due_at,
+                &item.due_told_at,
+                &item.evidence,
+                &item.source,
+                &item.created_at,
+                &item.updated_at,
+                &item.done_at,
+                &held_by,
+            ],
+        )
+        .await?)
+}
+
+/// Adds `item` as [`BossStore::add_item`] does: it, or the one there.
+async fn added(tx: &Transaction<'_>, item: &WorkItem) -> Result<WorkItem> {
+    let held_by = open_holder(tx, item).await?;
+    let row = match insert_item(tx, item, held_by).await? {
+        Some(row) => row,
+        None => match tx
+            .query_opt("SELECT * FROM work_items WHERE id = $1", &[&item.id])
+            .await?
+        {
+            Some(row) => row,
+            None => {
+                tx.query_one(
+                    "SELECT * FROM work_items WHERE conversation = $1 AND source = $2",
+                    &[&item.conversation, &item.source],
+                )
+                .await?
+            }
+        },
+    };
+    owned_by(item_of(&row)?, item.conversation, |i| i.conversation)
 }
 
 fn missing(id: Uuid) -> eyre::Report {
@@ -892,66 +1029,67 @@ impl BossStore for PostgresBossStore {
         Ok(())
     }
 
-    async fn close(&self, id: Uuid, forced: bool) -> Result<Option<WorkItem>> {
+    async fn close(&self, id: Uuid) -> Result<Option<WorkItem>> {
         let mut client = self.pool.get().await?;
         let tx = client.transaction().await?;
-        let root: Uuid = tx
+        let c = child_locked(&tx, id).await?;
+        let own = c.child.as_ref().and_then(|c| c.item);
+        let open = tx
             .query_opt(
-                "SELECT parent FROM conversations WHERE id = $1 AND parent IS NOT NULL",
-                &[&id],
+                &format!("SELECT * FROM work_items WHERE id = $1 AND held_by = $2 AND {OPEN_ITEM}"),
+                &[&own, &id],
             )
-            .await?
-            .ok_or_else(|| missing(id))?
-            .try_get(0)?;
-        // Main before its child, as a promotion locks them, and the child
-        // before its work, as whatever gives it a notice or work does.
-        keyed(&tx, root).await?;
-        // Conflicts with the key lock every hand to it holds.
-        let own: Option<Uuid> = tx
-            .query_opt(
-                "SELECT item FROM conversations WHERE id = $1 FOR UPDATE",
-                &[&id],
-            )
-            .await?
-            .ok_or_else(|| missing(id))?
-            .try_get(0)?;
-        if !forced {
-            let open = tx
-                .query_opt(
-                    &format!(
-                        "SELECT * FROM work_items WHERE id = $1 AND held_by = $2 AND {OPEN_ITEM}"
-                    ),
-                    &[&own, &id],
-                )
-                .await?;
-            if let Some(open) = open {
-                return item_of(&open).map(Some);
-            }
+            .await?;
+        if let Some(open) = open {
+            return item_of(&open).map(Some);
         }
-        let sessions: Vec<String> = tx
-            .query(
-                "UPDATE work_items SET held_by = NULL WHERE held_by = $1 \
-                 RETURNING CASE WHEN holder LIKE 'session:%' THEN substr(holder, 9) END",
-                &[&id],
-            )
-            .await?
-            .iter()
-            .filter_map(|row| row.get::<_, Option<String>>(0))
-            .collect();
+        closed(&tx, &c, ChannelState::Done).await?;
+        tx.commit().await?;
+        Ok(None)
+    }
+
+    async fn close_for_person(&self, id: Uuid, how: &PersonCloses) -> Result<bool> {
+        let mut client = self.pool.get().await?;
+        let tx = client.transaction().await?;
+        let c = child_locked(&tx, id).await?;
+        closed(&tx, &c, how.to).await?;
+        // What was being asked or written there was waited for: none is
+        // missed, and none is given to main twice.
         tx.execute(
-            "UPDATE charges SET conversation = $2, since = now() \
-             WHERE conversation = $1 AND session = ANY($3)",
-            &[&id, &root, &sessions],
+            "INSERT INTO inbox (conversation, kind, source, about, dedupe, text, at, phone, \
+                 digest) \
+             SELECT $2::uuid, kind, source, about, dedupe, text, at, phone, digest FROM inbox \
+             WHERE conversation = $1 AND kind = 'asked' AND waited_at IS NULL \
+               AND NOT seq = ANY($3) \
+             ORDER BY seq ON CONFLICT (conversation, dedupe) DO NOTHING",
+            &[&id, &c.root(), &how.settled],
         )
         .await?;
         tx.execute(
-            "UPDATE conversations SET channel_state = 'done', \
-                 done_at = COALESCE(done_at, now()), archived_at = NULL WHERE id = $1",
+            "UPDATE inbox SET waited_at = now() \
+             WHERE conversation = $1 AND kind = 'asked' AND waited_at IS NULL",
             &[&id],
         )
         .await?;
+        let words = tx
+            .query(
+                "SELECT * FROM inbox WHERE conversation = $1 AND kind = 'person' \
+                 AND state <> 'done' ORDER BY seq",
+                &[&id],
+            )
+            .await?;
+        let now = Utc::now();
+        for row in &words {
+            if let Some(ask) = ask_of(&c, &notice_of(row)?, now) {
+                insert_item(&tx, &ask, None).await?;
+            }
+        }
+        let was_open = c.child.is_some_and(|c| c.state == ChannelState::Open);
+        if let Some(told) = how.told.as_ref().filter(|_| was_open) {
+            record_in(&*tx, told).await?;
+        }
         tx.commit().await?;
-        Ok(None)
+        Ok(was_open)
     }
 
     async fn hand(&self, item: Uuid, to: Uuid) -> Result<bool> {
@@ -1830,57 +1968,26 @@ impl BossStore for PostgresBossStore {
     async fn add_item(&self, item: &WorkItem) -> Result<WorkItem> {
         let mut client = self.pool.get().await?;
         let tx = client.transaction().await?;
-        let held_by = open_holder(&tx, item).await?;
-        let added = tx
-            .query_opt(
-                "INSERT INTO work_items (id, conversation, parent, position, kind, title, \
-                     detail, state, holder, ticket, pr, watch, waits_on, due_at, due_told_at, \
-                     evidence, source, created_at, updated_at, done_at, held_by) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, \
-                     $16, $17, $18, $19, $20, $21) \
-                 ON CONFLICT DO NOTHING RETURNING *",
-                &[
-                    &item.id,
-                    &item.conversation,
-                    &item.parent,
-                    &item.position,
-                    &item.kind.as_str(),
-                    &item.title,
-                    &item.detail,
-                    &item.state.as_str(),
-                    &item.holder.to_string(),
-                    &item.ticket,
-                    &item.pr,
-                    &item.watch,
-                    &item.waits_on,
-                    &item.due_at,
-                    &item.due_told_at,
-                    &item.evidence,
-                    &item.source,
-                    &item.created_at,
-                    &item.updated_at,
-                    &item.done_at,
-                    &held_by,
-                ],
-            )
-            .await?;
-        let row = match added {
-            Some(row) => row,
-            None => match tx
-                .query_opt("SELECT * FROM work_items WHERE id = $1", &[&item.id])
-                .await?
-            {
-                Some(row) => row,
-                None => {
-                    tx.query_one(
-                        "SELECT * FROM work_items WHERE conversation = $1 AND source = $2",
-                        &[&item.conversation, &item.source],
-                    )
-                    .await?
-                }
-            },
-        };
-        let added = owned_by(item_of(&row)?, item.conversation, |i| i.conversation)?;
+        let added = added(&tx, item).await?;
+        tx.commit().await?;
+        Ok(added)
+    }
+
+    async fn add_ask(&self, to: Uuid, ask: &WorkItem) -> Result<WorkItem> {
+        let mut client = self.pool.get().await?;
+        let tx = client.transaction().await?;
+        // A close under way is waited for, and none starts before this
+        // commits: whether the ask is there yet says which came first.
+        child_locked(&tx, to).await?;
+        tx.execute(
+            "UPDATE conversations SET channel_state = 'open', done_at = NULL, archived_at = NULL \
+             WHERE id = $1 AND channel_state <> 'open' \
+               AND NOT EXISTS (SELECT 1 FROM work_items \
+                   WHERE id = $2 OR (conversation = $3 AND source = $4))",
+            &[&to, &ask.id, &ask.conversation, &ask.source],
+        )
+        .await?;
+        let added = added(&tx, ask).await?;
         tx.commit().await?;
         Ok(added)
     }

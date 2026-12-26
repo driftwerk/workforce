@@ -300,6 +300,53 @@ async fn each_piece_of_work_a_session_took_up_gets_one_channel_of_its_own() {
     );
 }
 
+/// A channel whose work is done, opened by the person's words since its
+/// turn began, is settled as it is now: done again, main told.
+#[tokio::test]
+async fn a_turn_the_persons_words_opened_its_channel_for_settles_it_as_it_is_now() {
+    let bosses = Bosses::local(Arc::new(MemoryBossStore::default()));
+    let sessions = InMemorySessionStore::new();
+    let main = main_of(&bosses, &sessions).await;
+    let store = bosses.store.as_ref();
+    let now = Utc::now();
+    let goal = WorkItem {
+        title: "Billing export".into(),
+        ..work::blank(Uuid::new_v4(), main.id, now, now)
+    };
+    let goal = store.add_item(&goal).await.unwrap();
+    let channel = open(&bosses, &sessions, &main, &goal).await.unwrap();
+    let done = WorkItem {
+        state: ItemState::Done,
+        ..store.item(goal.id).await.unwrap().unwrap()
+    };
+    store.save_item(&done).await.unwrap().unwrap();
+    assert_eq!(store.close(channel.id).await.unwrap(), None);
+    let state = || async {
+        let c = store.conversation(channel.id).await.unwrap().unwrap();
+        c.child.unwrap().state
+    };
+
+    // As its turn read it, before it was given their words.
+    let read = store.conversation(channel.id).await.unwrap().unwrap();
+    let words = NewNotice {
+        conversation: channel.id,
+        kind: NoticeKind::Person,
+        source: "desk".into(),
+        about: None,
+        dedupe: "dm:more".into(),
+        text: "Thanks.".into(),
+        at: now,
+        digest: None,
+    };
+    store.record(&words).await.unwrap().unwrap();
+    let given = store.pending(channel.id, 10).await.unwrap();
+    work::asks::track(store, &read, &given).await.unwrap();
+    assert_eq!(state().await, ChannelState::Open);
+
+    settle(&bosses, &read).await.unwrap();
+    assert_eq!(state().await, ChannelState::Done);
+}
+
 #[tokio::test]
 async fn a_child_acts_only_on_its_own_work_and_sessions_and_main_on_any() {
     let bosses = Bosses::local(Arc::new(MemoryBossStore::default()));
