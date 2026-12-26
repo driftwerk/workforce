@@ -165,7 +165,7 @@ fn given_in(notices: &[Notice], c: &Conversation, dedupe: &str) -> Result<TurnCo
         .find(|n| n.notice.dedupe == dedupe)
         .ok_or(Applied::NotLive)?;
     let newer = |n: &Notice| n.notice.kind == NoticeKind::Person && n.seq > words.seq;
-    if notices.iter().filter(given).any(|n| newer(n)) {
+    if notices.iter().filter(given).any(newer) {
         return Err(Applied::Newer);
     }
     let turn = c.latest_turn();

@@ -23,7 +23,7 @@ use workforce_desk::update::MentionedUpdate;
 use workforce_desk::update_cadence::Saying;
 use workforce_desk::update_write::SessionLink;
 
-use super::inbox::{given_as, next_batch, round, ROUND_NOTICES};
+use super::inbox::{given_as, heard_as, next_batch, round, ROUND_NOTICES};
 use workforce_common::work_use::Work;
 
 use super::channels::Event;
@@ -810,6 +810,10 @@ impl Runner {
             };
         }
         if ended == Ended::Stopped {
+            if turn.cut_knowing().is_some() {
+                let answering = super::newer_word::answering(turn.id());
+                store.release(c.id, Some(&answering)).await?;
+            }
             self.stopped(c, turn, &given).await?;
         }
         Ok(ended)
@@ -821,10 +825,15 @@ impl Runner {
     async fn stopped(&self, c: &Conversation, turn: &BossTurn, given: &[Notice]) -> Result<()> {
         let store = self.bosses.store.as_ref();
         store.pause(c.id, PauseWhy::Stop, None).await?;
-        let words = given.iter().filter(|n| n.notice.kind == NoticeKind::Person);
-        let on = words
-            .max_by_key(|n| n.seq)
-            .filter(|_| turn.cut_for_a_message());
+        let Some(known) = turn.cut_knowing() else {
+            return Ok(());
+        };
+        // Words given to it as it was cut are newer ones too.
+        let on = given
+            .iter()
+            .filter(|n| n.notice.kind == NoticeKind::Person)
+            .filter(|n| known.contains(&heard_as(n.seq)))
+            .max_by_key(|n| n.seq);
         let Some(on) = on else {
             return Ok(());
         };

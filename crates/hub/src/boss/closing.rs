@@ -337,10 +337,10 @@ impl BossTurn {
         }
     }
 
-    /// Whether it was stopped for one message of the person's
-    /// ([`HeardLog::cut_for_a_message`]).
-    pub(crate) fn cut_for_a_message(&self) -> bool {
-        self.log.get().is_some_and(HeardLog::cut_for_a_message)
+    /// What it was known to have when it was stopped for one message of the
+    /// person's ([`HeardLog::cut_knowing`]).
+    pub(crate) fn cut_knowing(&self) -> Option<&[String]> {
+        self.log.get()?.cut_knowing()
     }
 
     /// The turn went live at `now` ([`Liveness::begin`]), what the person

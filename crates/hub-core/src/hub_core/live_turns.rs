@@ -10,7 +10,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use futures::StreamExt;
@@ -196,8 +196,8 @@ pub struct HeardLog {
     /// The clients' ids of all that arrived, those taken out since too: none
     /// for one sent without.
     arrived: Arc<Mutex<Vec<Option<String>>>>,
-    /// Whether the turn was cut for one message of the person's.
-    cut: Arc<AtomicBool>,
+    /// What was known to be in the turn as it was cut for one message.
+    cut: Arc<OnceLock<Vec<String>>>,
     kept: Arc<Kept>,
 }
 
@@ -279,9 +279,10 @@ impl HeardLog {
         self.arrived.lock().iter().flatten().cloned().collect()
     }
 
-    /// Whether the turn was stopped for one message, not as a whole.
-    pub fn cut_for_a_message(&self) -> bool {
-        self.cut.load(Ordering::Acquire)
+    /// What the one that stopped the turn for one message, not as a whole,
+    /// knew to be in it.
+    pub fn cut_knowing(&self) -> Option<&[String]> {
+        self.cut.get().map(Vec::as_slice)
     }
 
     /// Notes the person's words `id`, which reach the turn otherwise than as
@@ -311,7 +312,7 @@ impl HeardLog {
             .iter()
             .all(|a| a.as_ref().is_some_and(|a| known.contains(a)));
         if all_known {
-            self.cut.store(true, Ordering::Release);
+            let _ = self.cut.set(known.to_vec());
             cancel.cancel();
         }
         Some(all_known)
@@ -876,7 +877,7 @@ impl LiveTurn {
 
 /// What the hub does when a turn ends, for each of its session ids: Desk
 /// lets go of the person's Chrome there.
-static ON_TURN_END: std::sync::OnceLock<TurnEnded> = std::sync::OnceLock::new();
+static ON_TURN_END: OnceLock<TurnEnded> = OnceLock::new();
 
 /// What runs for each session id of a turn that ended.
 pub type TurnEnded = Box<dyn Fn(&str) + Send + Sync>;
