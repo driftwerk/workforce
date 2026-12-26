@@ -465,7 +465,8 @@ impl Desk {
     }
 
     /// Who answers what `me` asks "desk", and how far its boss goes: none
-    /// while its boss's level isn't known here.
+    /// while its boss's level isn't known here. What it may do with its
+    /// own pull request isn't looked up ([`Self::stance_whole`]).
     fn stance_of(&self, me: &SessionView) -> Option<Stance> {
         Some(match self.session_overseer(me) {
             None => Stance::Person,
@@ -476,9 +477,28 @@ impl Desk {
                     name: boss.name,
                     level,
                     takes_questions,
+                    merging: None,
                 }
             }
         })
+    }
+
+    /// [`Self::stance_of`] as `me` is told it: under a boss that acts
+    /// fully, with what it may do with its own pull request now
+    /// ([`Desk::merging`]).
+    async fn stance_whole(&self, me: &SessionView) -> Option<Stance> {
+        let mut stance = self.stance_of(me)?;
+        if let Stance::Boss {
+            level: Level::Full,
+            merging,
+            ..
+        } = &mut stance
+        {
+            if let Some(boss) = self.session_overseer(me) {
+                *merging = Some(self.merging(me.id, &boss.id).await);
+            }
+        }
+        Some(stance)
     }
 
     /// The level the boss `agent` runs session `id` at now, and whether it
@@ -503,14 +523,14 @@ impl Desk {
 
     /// Who answers what session `caller` asks "desk" now
     /// ([`Self::stance_of`]).
-    pub fn line_stance(&self, caller: Uuid) -> Option<Stance> {
+    fn line_stance(&self, caller: Uuid) -> Option<Stance> {
         self.stance_of(&self.view(caller).ok()?)
     }
 
-    /// [`Self::line_stance`], as `caller` is told it as its tools are
+    /// [`Self::stance_whole`], as `caller` is told it as its tools are
     /// listed: a change from it is said with a later call's result.
-    pub fn line_stance_told(&self, caller: Uuid) -> Option<Stance> {
-        let stance = self.line_stance(caller)?;
+    pub async fn line_stance_told(&self, caller: Uuid) -> Option<Stance> {
+        let stance = self.stance_whole(&self.view(caller).ok()?).await?;
         self.0
             .state
             .lock()
@@ -521,8 +541,8 @@ impl Desk {
     }
 
     /// Who answers `caller` now, when that isn't what it was last told.
-    fn line_stance_changed(&self, caller: Uuid) -> Option<Stance> {
-        let now = self.line_stance(caller)?;
+    async fn line_stance_changed(&self, caller: Uuid) -> Option<Stance> {
+        let now = self.stance_whole(&self.view(caller).ok()?).await?;
         let mut st = self.0.state.lock();
         (st.lines.told.get(&caller) != Some(&now)).then(|| {
             st.lines.told.insert(caller, now.clone());
@@ -1796,14 +1816,14 @@ impl Desk {
         step: Option<Duration>,
     ) -> Result<Value, String> {
         let result = self.line_call_now(caller, name, input, step).await?;
-        Ok(self.told_now(caller, result))
+        Ok(self.told_now(caller, result).await)
     }
 
     /// `result`, saying who answers `caller` on "desk" (`desk_now`) when
     /// that changed since it was last told.
-    fn told_now(&self, caller: Uuid, mut result: Value) -> Value {
+    async fn told_now(&self, caller: Uuid, mut result: Value) -> Value {
         if let Value::Object(fields) = &mut result {
-            if let Some(now) = self.line_stance_changed(caller) {
+            if let Some(now) = self.line_stance_changed(caller).await {
                 fields.insert("desk_now".into(), now.said().into());
             }
         }
@@ -1995,7 +2015,7 @@ impl Desk {
                             })
                         })
                         .collect();
-                let desk = self.stance_of(me).map_or_else(
+                let desk = self.stance_whole(me).await.map_or_else(
                     || "\"desk\" reaches the person's overseer".to_string(),
                     |s| s.said(),
                 );
@@ -2028,7 +2048,7 @@ impl Desk {
             .ok_or_else(|| Refusal::NoSuchAsk(ask).to_string())?;
         // Its boss stopped answering while it waited: it comes back now.
         if let Some(at_once) = self.unanswered_ask(caller, &m) {
-            return Ok(self.told_now(caller, at_once));
+            return Ok(self.told_now(caller, at_once).await);
         }
         let until = self
             .0
@@ -2049,7 +2069,8 @@ impl Desk {
             true => self.line_waited_out(m).await,
             false => m,
         };
-        Ok(self.told_now(caller, self.ask_said(caller, &m, answer.as_ref(), more)))
+        let said = self.ask_said(caller, &m, answer.as_ref(), more);
+        Ok(self.told_now(caller, said).await)
     }
 
     /// No tool call waits on `ask` any more: the session goes on without

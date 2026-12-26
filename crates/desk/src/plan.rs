@@ -1919,7 +1919,8 @@ this push to the default branch by them.";
 /// What a session does instead of a merge refused while a boss acting
 /// fully has it.
 pub const MERGE_INSTEAD: &str = "Wait for every check to pass at your pull request's head, \
-fixing any that fail, then merge it.";
+fixing any that fail. Merge it then only if you aren't on hold and what the person's rules ask for \
+before a merge, any review included, is done.";
 
 /// Why a session's merge is refused (`why`), as a refused call says it,
 /// with [`MERGE_INSTEAD`].

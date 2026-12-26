@@ -114,6 +114,46 @@ impl DeskStore {
             .transpose()
     }
 
+    /// The hold `session` is under now, if any: one whose directive was
+    /// withdrawn, or whose question the person answered when that ends it,
+    /// is over and ended. One put in its place meanwhile is left as it is.
+    pub async fn hold_standing(&self, session: Uuid) -> Result<Option<Hold>> {
+        let Some(h) = self.hold_of(session).await? else {
+            return Ok(None);
+        };
+        let withdrawn = matches!(self.directive_of(&h.owner, h.directive_id).await, Ok(None));
+        let answered = h.until == Until::PersonAnswers
+            && self
+                .items_not_closed(Some(&h.boss))
+                .await
+                .is_ok_and(|items| !items.iter().any(|i| i.id == h.question));
+        if withdrawn || answered {
+            return match self.hold_over(&h).await {
+                // Nothing dropped: another took its place, or it went.
+                Ok(false) => self.hold_of(session).await,
+                Ok(true) => Ok(None),
+                Err(e) => {
+                    tracing::warn!(%session, error = %format!("{e:#}"), "an ended hold wasn't dropped");
+                    Ok(None)
+                }
+            };
+        }
+        Ok(Some(h))
+    }
+
+    /// Drops `h`, over, unless its session is held on another question by
+    /// now: whether it did.
+    async fn hold_over(&self, h: &Hold) -> Result<bool> {
+        let client = self.pool().get().await?;
+        let dropped = client
+            .execute(
+                "DELETE FROM boss_holds WHERE session_id = $1 AND question = $2",
+                &[&h.session, &h.question],
+            )
+            .await?;
+        Ok(dropped > 0)
+    }
+
     /// Ends `session`'s hold: the one it ended, if it was held.
     pub async fn hold_end(&self, session: Uuid) -> Result<Option<Hold>> {
         let client = self.pool().get().await?;
@@ -166,6 +206,25 @@ mod tests {
             assert_eq!(store.hold_end(s).await.unwrap(), last);
             assert_eq!(store.hold_of(s).await.unwrap(), None);
             assert_eq!(store.hold_end(s).await.unwrap(), None);
+        })
+        .await;
+    }
+
+    /// A hold read as over is dropped by its own question: one put in its
+    /// place since it was read stays.
+    #[tokio::test]
+    async fn a_hold_that_is_over_never_takes_the_one_that_replaced_it_with_it() {
+        with_test_pool(crate::store::build_pool, |pool| async move {
+            let store = DeskStore::with_pool(pool).await.unwrap();
+            let s = Uuid::new_v4();
+            let old = held(s, Until::DirectiveWithdrawn);
+            let new = held(s, Until::DirectiveWithdrawn);
+            store.hold_put(&old).await.unwrap();
+            store.hold_put(&new).await.unwrap();
+            assert!(!store.hold_over(&old).await.unwrap());
+            assert_eq!(store.hold_of(s).await.unwrap(), Some(new.clone()));
+            assert!(store.hold_over(&new).await.unwrap());
+            assert_eq!(store.hold_of(s).await.unwrap(), None);
         })
         .await;
     }

@@ -23,6 +23,7 @@ use super::{Desk, DeskError};
 use crate::charge::{self, Charge, How, NotChargeable, Wheel};
 use crate::crew::{self, By, Kind, Party, PartyKind};
 use crate::line::{Delivery, LineKind, LineMessage};
+use crate::merging::{speaks_of_it, Merging};
 use crate::model::{DeskEvent, SessionState, SessionView};
 use crate::scope::Scope;
 use crate::shown_request::{has_no_secret, Hide, ShownOnPhone, ShownRequest};
@@ -1158,6 +1159,88 @@ impl Desk {
                 i.kind == crate::open_item::OpenKind::Order
                     && i.state == crate::open_item::OpenState::Open
             })
+    }
+
+    /// What `session`, run by `boss`, may do with its own pull request at
+    /// Act fully, as every automatic note to it says
+    /// ([`crate::merging`]): the strictest of its hold, the person's answer
+    /// on merging, and their directives, preferences and open orders that
+    /// speak of merging or reviews. A boss served from another computer
+    /// keeps them there: they are the person's rules then, as they are when
+    /// they can't be read; a hold kept here is read first either way. A
+    /// group's boss is read with its own preferences alone, not the main
+    /// boss's, as everywhere: one of those only misses the stricter words.
+    pub async fn merging(&self, session: Uuid, boss: &str) -> Merging {
+        let read = match self.store().hold_standing(session).await {
+            Ok(Some(_)) => return Merging::Held,
+            Ok(None) if crate::grant::is_served(boss) => return Merging::Rules,
+            Ok(None) => self.merging_read(session, boss).await,
+            Err(e) => Err(e),
+        };
+        match read {
+            Ok(m) => m,
+            Err(e) => {
+                tracing::warn!(%session, error = %format!("{e:#}"), "what the person's rules say of merging couldn't be read");
+                Merging::Rules
+            }
+        }
+    }
+
+    /// [`Self::merging`] of a session not held, under a boss of this hub's.
+    async fn merging_read(&self, session: Uuid, boss: &str) -> eyre::Result<Merging> {
+        use crate::preference::PrefScope;
+        let store = self.store();
+        let you = crate::rooms::YOU;
+        let scope = crate::preference::boss_scope_of(self.full_of(boss).group.as_deref());
+        let (view, named) = store.directive_view(you, &scope).await?;
+        let answered = Merging::answered(
+            view.questions
+                .iter()
+                .find(|q| q.key == "merge")
+                .and_then(|q| Some((q.answer.as_deref()?, q.preference_id?)))
+                .and_then(|(key, id)| {
+                    let p = named.iter().find(|p| p.id == id)?;
+                    Some((key, p.then_text.as_str()))
+                }),
+        );
+        if answered != Merging::Own {
+            return Ok(answered);
+        }
+        if view.own.iter().any(|o| speaks_of_it(&o.text)) {
+            return Ok(Merging::Rules);
+        }
+        let prefs: Vec<_> = store
+            .preferences_of(you, &scope, false)
+            .await?
+            .into_iter()
+            .filter(|p| p.directive.is_none() && speaks_of_it(&p.rule()))
+            .collect();
+        if !prefs.is_empty() {
+            let group = self.view(session).ok().and_then(|v| v.group.map(|g| g.id));
+            let repo = match prefs.iter().any(|p| matches!(p.scope, PrefScope::Repo(_))) {
+                // Git is asked off the async workers.
+                true => {
+                    let desk = self.clone();
+                    tokio::task::spawn_blocking(move || desk.repo_of_session(session)).await?
+                }
+                false => None,
+            };
+            if prefs
+                .iter()
+                .any(|p| p.scope.covers(group.as_deref(), repo.as_deref()))
+            {
+                return Ok(Merging::Rules);
+            }
+        }
+        let ordered = store.items_not_closed(Some(boss)).await?.iter().any(|i| {
+            i.kind == crate::open_item::OpenKind::Order
+                && i.state == crate::open_item::OpenState::Open
+                && speaks_of_it(&i.text)
+        });
+        Ok(match ordered {
+            true => Merging::Rules,
+            false => Merging::Own,
+        })
     }
 
     /// Why `id`'s request `pending` to merge pull requests doesn't run:

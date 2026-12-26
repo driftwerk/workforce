@@ -14,6 +14,7 @@ use uuid::Uuid;
 use crate::crew::{Party, PartyKind, Turn};
 use crate::engine::{Deliver, Engine, Steer};
 use crate::given::Giver;
+use crate::merging::Merging;
 use crate::model::{text_enum, Origin, SessionState, SessionView};
 use crate::rooms::{BOSS_RUN_CEILING, MAX_HOPS, TURN_BUDGET};
 use crate::scope::scope_of;
@@ -1824,6 +1825,9 @@ pub enum Stance {
         name: String,
         level: Level,
         takes_questions: bool,
+        /// What it may do with its own pull request while its boss acts
+        /// fully; none when it doesn't, or that wasn't looked up.
+        merging: Option<Merging>,
     },
 }
 
@@ -1844,6 +1848,7 @@ impl Stance {
                 name,
                 level,
                 takes_questions,
+                merging,
             } => {
                 let does = match (level, takes_questions) {
                     (Level::Watch, _) => "it only watches this session. It won't answer what you ask \"desk\", allow your requests, nudge, interrupt or restart you, or hand you work: an ask to \"desk\" comes back at once. Ask the person in your own terminal when you need them, or carry on by your own judgment.".into(),
@@ -1851,7 +1856,10 @@ impl Stance {
                     (Level::Suggest, false) => format!("it proposes actions to the person and does nothing to this session itself; {TO_THE_PERSON}, and your requests are the person's to allow."),
                     (Level::Act, true) => "it answers what you ask \"desk\" where the person lets it (else it proposes its answer to them), and may nudge, interrupt, resume or restart you and allow your requests as far as their settings let it; anything that pushes, deletes, deploys, spends or changes scope goes to the person.".into(),
                     (Level::Act, false) => format!("{TO_THE_PERSON}. It may nudge, interrupt, resume or restart you and allow your requests as far as the person's settings let it; anything that pushes, deletes, deploys, spends or changes scope goes to the person."),
-                    (Level::Full, _) => "it answers every question itself and allows your requests at once, with no restraints but the person's standing directives, budget and Stop. Merge your own pull request yourself once its checks pass, pinned to that head with --match-head-commit; no review needs to approve it first.".into(),
+                    (Level::Full, _) => format!(
+                        "it answers every question itself and allows your requests at once, with no restraints but the person's standing directives, budget and Stop. {}",
+                        merging.unwrap_or(Merging::Rules).said()
+                    ),
                 };
                 format!("Desk's boss, {name}, is on {}: {does}", level.title())
             }
@@ -3284,6 +3292,7 @@ mod tests {
             name: "Sarah".into(),
             level,
             takes_questions,
+            merging: (level == Level::Full).then_some(Merging::Own),
         };
         for (level, title, answered) in [
             (Level::Watch, "Watch", false),
@@ -3322,7 +3331,27 @@ mod tests {
         let full = at(Level::Full, true).said();
         assert!(full.contains("no restraints but the person's standing directives"));
         assert!(full.contains("Merge your own pull request yourself once its checks pass"));
-        assert!(full.contains("no review needs to approve it first"));
+        assert!(full.contains("any review the person's rules ask for is done"));
+        assert!(!full.contains("no review needs"));
+        // On hold, or with a rule of the person's on merging, it says so;
+        // so it does while that wasn't looked up.
+        let full_as = |merging| {
+            Stance::Boss {
+                name: "Sarah".into(),
+                level: Level::Full,
+                takes_questions: true,
+                merging,
+            }
+            .said()
+        };
+        let held = full_as(Some(Merging::Held));
+        assert!(held.contains("You are on hold: don't merge"), "{held}");
+        assert!(!held.contains("Merge your own pull request"), "{held}");
+        for ruled in [Some(Merging::Rules), None] {
+            let s = full_as(ruled);
+            assert!(s.contains("any review included"), "{s}");
+            assert!(!s.contains("no review needs"), "{s}");
+        }
         assert!(Stance::Person.unanswered().is_none() && Stance::Person.level().is_none());
         assert!(Stance::Person
             .said()
@@ -3342,6 +3371,7 @@ mod tests {
             name: "Sarah".into(),
             level: Level::Watch,
             takes_questions: true,
+            merging: None,
         };
         for t in &TOOLS {
             let d = t.definition(Some(&watch));

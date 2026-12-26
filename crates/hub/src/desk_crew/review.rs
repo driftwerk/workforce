@@ -1,6 +1,7 @@
 //! Act fully ships (DW-761) with reviews as advice (DW-841): a pull
 //! request's review is recorded from its review session, as Desk reads it,
-//! and never holds a merge. The session whose work it is merges its own
+//! and never holds a merge unless the person's rules ask for one
+//! ([`workforce_desk::merging`]). The session whose work it is merges its own
 //! pull request once its checks pass; changes a review asks for are given
 //! to it to make.
 //!
@@ -19,6 +20,7 @@
 
 use serde_json::{json, Value};
 use uuid::Uuid;
+use workforce_desk::merging::{Merging, HOLD_STANDS};
 use workforce_desk::model::SessionState;
 use workforce_desk::plan::{self, PrRef, PrReview};
 use workforce_desk::TranscriptAsk;
@@ -31,7 +33,11 @@ use super::{AgentService, CrewHub};
 
 pub(super) const RECORD: &str = "crew.record_review";
 
-pub(super) const RECORD_DESCRIPTION: &str = "Record the verdict of a review session (session_id), once its turn has ended: Desk reads its final reply's REVIEW line, and checks its folder is at the pull request's head. Desk records the reviews it starts itself; this is for one you started with crew.start_session and review_of. A review is advice: it never holds a merge, which the session whose work it is makes once its checks pass.";
+pub(super) const RECORD_DESCRIPTION: &str = "Record the verdict of a review session (session_id), once its turn has ended: Desk reads its final reply's REVIEW line, and checks its folder is at the pull request's head. Desk records the reviews it starts itself; this is for one you started with crew.start_session and review_of. A review is advice: it never holds a merge unless the person's rules ask for one; the session whose work it is merges.";
+
+/// Said with a review's changes that Desk gives to no session.
+pub(crate) const UNPASSED: &str =
+    "Its changes were passed to no session: tell the one whose work it is (crew.nudge).";
 
 /// A review session's final reply with no verdict line.
 pub(crate) const NO_VERDICT: &str = "Its final reply has no REVIEW line: nudge it to end with `REVIEW: clean|changes <sha>`, then record again.";
@@ -122,25 +128,6 @@ pub(crate) fn short(sha: &str) -> &str {
     &sha[..sha.len().min(7)]
 }
 
-/// Whether ticket `t` names `pr`: among its links, or in its words.
-fn names_pull(t: &workforce_desk::board::Ticket, pr: &PrRef) -> bool {
-    let url = format!("github.com/{}/pull/{}", full_name(pr), pr.number);
-    // Its number whole: #7 is never #70.
-    let ends = |text: &str, said: &str| {
-        text.match_indices(said)
-            .any(|(at, _)| !text[at + said.len()..].starts_with(|c: char| c.is_ascii_digit()))
-    };
-    let mentions = |text: &str| {
-        let text = text.to_ascii_lowercase();
-        ends(&text, &url) || ends(&text, &named(pr))
-    };
-    t.links
-        .iter()
-        .any(|l| matches!(l, workforce_desk::board::Link::Pr { url, .. } if mentions(url)))
-        || mentions(&t.title)
-        || mentions(&t.body)
-}
-
 /// `owner/repo#number`.
 pub(crate) fn named(pr: &PrRef) -> String {
     pr.to_string()
@@ -188,24 +175,37 @@ pub(crate) fn goal(pr: &PrRef, head: &str, key: &str) -> String {
 }
 
 /// What a plan's turn is told once `pr`'s review at `head` asked for
-/// changes, which Desk gave ticket `key`'s session.
-pub(crate) fn changes_line(key: &str, pr: &PrRef, head: &str) -> String {
+/// changes, which Desk gave ticket `key`'s session, and what `merging`
+/// leaves it to do then.
+pub(crate) fn changes_line(key: &str, pr: &PrRef, head: &str, merging: Option<Merging>) -> String {
     format!(
-        "{key}: the review of {} at {} asked for changes; Desk gave them to {key}'s session, which merges once its checks pass.",
+        "{key}: the review of {} at {} asked for changes; Desk gave them to {key}'s session, {}.",
         named(pr),
-        short(head)
+        short(head),
+        merging.map_or("to make", Merging::told_boss)
     )
 }
 
 /// What ticket `key`'s session is told of the changes its review at
-/// `head` asked for, `said` its reviewer's final reply.
-pub(crate) fn changes_message(pr: &PrRef, head: &str, said: &str) -> String {
+/// `head` asked for, `said` its reviewer's final reply: to make them, and
+/// what `merging` lets it do then; none when its boss doesn't act fully,
+/// and merging isn't spoken of.
+pub(crate) fn changes_message(
+    pr: &PrRef,
+    head: &str,
+    said: &str,
+    merging: Option<Merging>,
+) -> String {
     let quoted: Vec<String> = said.trim().lines().map(|l| format!("> {l}")).collect();
     format!(
-        "Desk's review of {} at {} asked for changes. Its reviewer said:\n\n{}\n\nMake them and push; once every check passes at your new head, merge it yourself. No review needs to approve it first.",
+        "Desk's review of {} at {} asked for changes. Its reviewer said:\n\n{}\n\n{}",
         named(pr),
         short(head),
-        quoted.join("\n")
+        quoted.join("\n"),
+        merging.map_or_else(
+            || format!("Make them and push. {HOLD_STANDS}"),
+            Merging::once_changed
+        )
     )
 }
 
@@ -314,60 +314,102 @@ impl CrewHub {
         Ok(())
     }
 
-    /// Each session `boss` runs now with its folder's `(origin, branch)`:
-    /// Desk's charges are only the live ones, so never one released or
-    /// taken back, which is no longer its work.
     /// The session of `boss`'s whose work `pr` (`pull`, as GitHub has it)
-    /// is: the one on its head branch in its head repository, the one
-    /// whose ticket names it first when more are; none when that still
-    /// leaves more than one.
+    /// is ([`Self::worker_of`]).
     async fn reviewed_work(&self, boss: &str, pr: &PrRef, pull: &Value) -> Option<Uuid> {
-        let on: Vec<Uuid> = self
-            .sessions_of(boss)
-            .await
-            .into_iter()
-            .filter(|(_, origin, branch)| {
-                pull["head_repo"]
-                    .as_str()
-                    .is_some_and(|h| h.eq_ignore_ascii_case(origin))
-                    && pull["head"].as_str() == Some(branch.as_str())
-            })
-            .map(|(id, ..)| id)
-            .collect();
-        if let [one] = on[..] {
-            return Some(one);
-        }
-        let mut naming = Vec::new();
-        for id in on {
-            let tickets = self
-                .desk
-                .store()
-                .session_tickets(id)
-                .await
-                .unwrap_or_default();
-            if tickets.iter().any(|t| names_pull(t, pr)) {
-                naming.push(id);
+        let (repo, branch) = (pull["head_repo"].as_str()?, pull["head"].as_str()?);
+        self.worker_of(boss, pr, repo, branch).await
+    }
+
+    /// The session of `boss`'s whose work `pr`, from `branch` of `repo`,
+    /// is, for a review of it to be kept as: the only open session on that
+    /// branch, whoever runs the others; else the one still open that was
+    /// started to fix or merge it. A ticket that names it shows nothing:
+    /// what is kept here is taken as proof from then on.
+    pub(super) async fn worker_of(
+        &self,
+        boss: &str,
+        pr: &PrRef,
+        repo: &str,
+        branch: &str,
+    ) -> Option<Uuid> {
+        if let [one] = self.sessions_on(repo, branch).await[..] {
+            if self.runs(one, boss) {
+                return Some(one);
             }
         }
-        match naming[..] {
+        let store = self.desk.store();
+        let mut started = Vec::new();
+        for id in store.sessions_of_pull(pr).await.unwrap_or_default() {
+            let of = store.session_pull_of(id).await.ok().flatten();
+            if of.is_some_and(|of| of.to_string().eq_ignore_ascii_case(&pr.to_string()))
+                && self.is_open(id)
+                && self.runs(id, boss)
+            {
+                started.push(id);
+            }
+        }
+        match started[..] {
             [one] => Some(one),
             _ => None,
         }
     }
 
-    async fn sessions_of(&self, boss: &str) -> Vec<(Uuid, String, String)> {
-        let mut out = Vec::new();
-        for c in self.desk.charges().into_iter().filter(|c| c.boss == boss) {
-            let Ok(v) = self.desk.view(c.session) else {
-                continue;
-            };
-            if let Workspace::Repo(r) = workspace::workspace_of(&v.cwd).await {
-                if let (Some(origin), Some(branch)) = (r.origin, r.branch) {
-                    out.push((c.session, origin, branch));
+    /// Every open session on this computer whose folder has `branch` of
+    /// `repo` checked out now, whoever runs it.
+    pub(super) async fn sessions_on(&self, repo: &str, branch: &str) -> Vec<Uuid> {
+        let mut folders = std::collections::HashMap::new();
+        let mut on = Vec::new();
+        for v in self.desk.list() {
+            let there = match folders.get(&v.cwd) {
+                Some(there) => *there,
+                None => {
+                    let there = workspace::on_branch(&v.cwd, repo, branch).await;
+                    folders.insert(v.cwd.clone(), there);
+                    there
                 }
+            };
+            if there {
+                on.push(v.id);
             }
         }
-        out
+        on
+    }
+
+    /// Whether `session` is still open here.
+    pub(super) fn is_open(&self, session: Uuid) -> bool {
+        self.desk
+            .view(session)
+            .is_ok_and(|v| v.state != SessionState::Closed)
+    }
+
+    /// [`Self::changes_unpassed`] of what `session` last said, read whole:
+    /// its verdict is its last line, past what its card keeps.
+    pub(crate) async fn ended_unpassed(&self, session: Uuid) -> bool {
+        let said = self.desk.reply(session).map(|r| r.text).or_else(|| {
+            let view = self.desk.view(session).ok()?;
+            view.last_reply
+        });
+        match said {
+            Some(said) => self.changes_unpassed(session, &said).await,
+            None => false,
+        }
+    }
+
+    /// Whether `reply`, what review session `review` ended on, asks for
+    /// changes that Desk gives to no session: none is known to be the
+    /// work's, or it has no plan's ticket ([`Self::sweep_reviews`]).
+    pub(crate) async fn changes_unpassed(&self, review: Uuid, reply: &str) -> bool {
+        if !matches!(plan::review_verdict(reply), Some((false, _))) {
+            return false;
+        }
+        let Ok(Some(link)) = self.desk.store().pr_review_of(review).await else {
+            return false;
+        };
+        match link.for_session {
+            Some(s) => self.plan_ticket_of(s).await.is_none(),
+            None => true,
+        }
     }
 
     /// The sessions whose work a review session `boss` runs reviews while
@@ -502,14 +544,19 @@ impl CrewHub {
                     .0
             }
         };
-        Ok(json!({
+        let mut said = json!({
             "recorded": match review.clean {
                 true => "clean",
                 false => "changes",
             },
             "pull_request": named(&review.pr),
             "head_sha": review.head_sha,
-        }))
+        });
+        let verdict = format!("REVIEW: changes {}", review.head_sha);
+        if !review.clean && self.changes_unpassed(id, &verdict).await {
+            said["note"] = UNPASSED.into();
+        }
+        Ok(said)
     }
 }
 
@@ -617,6 +664,7 @@ pub(super) mod tests {
             &pr(),
             HEAD,
             "The empty state is missing.\nREVIEW: changes x",
+            Some(Merging::Own),
         );
         assert!(
             told.contains(
@@ -625,9 +673,43 @@ pub(super) mod tests {
             "{told}"
         );
         assert!(
-            told.ends_with("merge it yourself. No review needs to approve it first."),
+            told.contains("any review of it the person's rules ask for is done, merge it yourself"),
             "{told}"
         );
+        assert!(!told.contains("No review needs"), "{told}");
+        // Its boss below Act fully, neither is told of merging.
+        let told = changes_message(&pr(), HEAD, "It is missing.", None);
+        assert!(told.contains("Make them and push."), "{told}");
+        assert!(told.contains(HOLD_STANDS), "{told}");
+        assert!(!told.contains("merge it yourself"), "{told}");
+        let line = changes_line("DES-1", &pr(), HEAD, None);
+        assert!(
+            line.ends_with("gave them to DES-1's session, to make."),
+            "{line}"
+        );
+        // With a rule of the person's on merging, or on hold, neither it
+        // nor its boss is told a review isn't needed.
+        for (merging, says, boss) in [
+            (
+                Merging::Rules,
+                "any review of that head included",
+                "what the person's rules ask for",
+            ),
+            (
+                Merging::Held,
+                "You are on hold: don't merge",
+                "is on hold and merges nothing",
+            ),
+        ] {
+            let told = changes_message(&pr(), HEAD, "It is missing.", Some(merging));
+            assert!(
+                told.contains("> It is missing.") && told.contains(says),
+                "{told}"
+            );
+            assert!(!told.contains("No review needs"), "{told}");
+            let line = changes_line("DES-1", &pr(), HEAD, Some(merging));
+            assert!(line.contains(boss), "{line}");
+        }
     }
 
     /// GitHub as `get_pull`, `get_repo` and its checks read `acme/web#7`
