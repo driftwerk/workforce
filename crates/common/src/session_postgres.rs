@@ -3177,7 +3177,7 @@ const HIT_COLUMNS: &str = "a.seq, a.message_id, a.role, a.content, a.tool_data, 
 /// conversation: what a thread counts as no reply.
 const ASIDE: &str = "(COALESCE((desk->>'note')::boolean, false) \
      OR desk->>'notice' IS NOT NULL OR desk->>'reacts_to' IS NOT NULL \
-     OR desk->>'delivery' = 'notice')";
+     OR desk->>'delivery' IS NOT DISTINCT FROM 'notice')";
 
 fn archive_row_to_entry(session_id: &str, r: &tokio_postgres::Row) -> TranscriptEntry {
     TranscriptEntry {

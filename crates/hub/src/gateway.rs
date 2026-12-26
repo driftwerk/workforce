@@ -1959,7 +1959,6 @@ const DM_ALONE: &[&str] = &[
     DESK_SEARCH,
     DESK_DM_THREADS,
     DESK_THREADS,
-    DESK_THREADS_SEARCH,
     crate::boss::channels::FEATURE,
     crate::boss::channels::RESUME_FEATURE,
     crate::boss::helpers::FEATURE,
