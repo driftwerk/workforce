@@ -1096,6 +1096,7 @@ impl workforce_pairing::PairingStore for FailingPairingStore {
         fn claim_device_request(&self, id: &str, approved_by: &str) -> eyre::Result<bool>;
         fn register_device(&self, device: &workforce_pairing::ApprovedDevice) -> eyre::Result<()>;
         fn repair_device(&self, device: &workforce_pairing::ApprovedDevice) -> eyre::Result<bool>;
+        fn name_client(&self, id: &str, client_id: &str) -> eyre::Result<bool>;
         fn get_device_by_id(&self, id: &str) -> eyre::Result<Option<workforce_pairing::ApprovedDevice>>;
         fn validate_device_token_hash(&self, token_hash: &str) -> eyre::Result<Option<(workforce_pairing::ApprovedDevice, workforce_pairing::TokenMatch)>>;
         fn revoke_device(&self, id: &str) -> eyre::Result<()>;
