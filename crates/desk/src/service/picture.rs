@@ -143,6 +143,20 @@ impl Desk {
         true
     }
 
+    /// Withdraws the person's answers that wait for session `s`, whose work
+    /// goes on in another.
+    pub(super) async fn withdraw_answers(&self, s: Uuid) {
+        let waiting = self.0.store.line_waiting().await.unwrap_or_else(|e| {
+            tracing::warn!(session = %s, error = format!("{e:#}"), "couldn't read the answers that wait for a handed-off session");
+            Vec::new()
+        });
+        for m in waiting {
+            if m.asked_turn.is_some() && m.to_session() == Some(s) {
+                self.withdraw_overtaken(s, &m).await;
+            }
+        }
+    }
+
     /// Withdraws `m`, overtaken before it went into session `s`; None when it
     /// moved on since, or couldn't be.
     async fn withdraw_overtaken(&self, s: Uuid, m: &crate::line::LineMessage) -> Option<()> {
