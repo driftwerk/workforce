@@ -20,7 +20,9 @@ use workforce_desk::open_item_store::Opened;
 use super::{
     about, listed, named, open, room, said, tell_main, Event, FULL, KEEP, MOVE, OFF, UNSHOWN,
 };
-use crate::boss::store::{BossStore, ChannelState, Child, Conversation, NewNotice, NoticeKind};
+use crate::boss::store::{
+    BossStore, ChannelState, Child, Conversation, ItemKind, NewNotice, NoticeKind,
+};
 use crate::boss::{work, BossKey, Bosses};
 use crate::conversation_seed::SeedScope;
 use crate::desk_crew::CrewHub;
@@ -90,7 +92,8 @@ impl ChannelTool {
         let bosses = crew.bosses().ok_or(NOT_RUNNING)?;
         let service = crew.service(&self.agent).ok_or(NOT_RUNNING)?;
         let c = self.conversation().await?;
-        if c.key.family() != BossKey::MAIN {
+        let helps = c.child.as_ref().is_some_and(|k| k.helper);
+        if c.key.family() != BossKey::MAIN && !helps {
             return Err(
                 "Channels are kept beside your main conversation with the person, not a group's."
                     .into(),
@@ -171,6 +174,13 @@ async fn opened(r: &Reached<'_>, input: &Value) -> Result<String, String> {
         return Err(format!(
             "Not opened: “{}” isn't open work at the top of your list; a channel is for one.",
             item.title
+        ));
+    }
+    if item.kind == ItemKind::Ask {
+        return Err(format!(
+            "Not opened: “{}” is the person's request, which a helper works on: start one with {}.",
+            item.title,
+            crate::boss::helpers::NAME
         ));
     }
     let open_already = store
@@ -453,7 +463,11 @@ async fn channel(r: &Reached<'_>, input: &Value) -> Result<Conversation, String>
         .conversation(id)
         .await
         .map_err(unread)?
-        .filter(|c| c.child.as_ref().is_some_and(|c| c.parent == r.main.id))
+        .filter(|c| {
+            c.child
+                .as_ref()
+                .is_some_and(|c| c.parent == r.main.id && !c.helper)
+        })
         .ok_or_else(|| SAY.into())
 }
 

@@ -24,6 +24,13 @@ pub fn truncate_with_ellipsis(s: &str, max_bytes: usize) -> String {
     }
 }
 
+/// A stable hash of `text`, for telling later whether text kept elsewhere
+/// is still the same: the first 8 bytes of its blake3 digest.
+pub fn text_hash(text: &str) -> u64 {
+    let digest = blake3::hash(text.as_bytes());
+    u64::from_le_bytes(digest.as_bytes()[..8].try_into().expect("8 of 32 bytes"))
+}
+
 /// Plain text from HTML: `<script>`/`<style>` bodies are dropped, block tags
 /// (`br`, `p`, `div`, `li`, `tr`, headings) become line breaks and other tags
 /// spaces, common entities are decoded, and whitespace runs collapse to one
