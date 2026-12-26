@@ -1204,7 +1204,7 @@ impl CrewHub {
         }
         if v.state == SessionState::Asking {
             let by = By::manager(boss, &name_of(service), &why.why());
-            if let Err(e) = self.desk.dismiss_asked(v.id, Some(by)) {
+            if let Err(e) = self.desk.dismiss_asked(v.id, None, Some(by)) {
                 tracing::info!(session = %v.id, error = %e, "what a finished session asked wasn't dismissed");
                 return;
             }

@@ -1145,10 +1145,30 @@ async fn allow_asked(State(s): S, h: HeaderMap, Query(q): Q, Path(id): Path<Uuid
         .into_response()
 }
 
-async fn dismiss_asked(State(s): S, h: HeaderMap, Query(q): Q, Path(id): Path<Uuid>) -> Response {
+/// The question a dismissal means, by the need the floor lists it as: without
+/// one (an older Desk), whatever the session asks.
+#[derive(Deserialize)]
+struct Dismissal {
+    need: String,
+}
+
+async fn dismiss_asked(
+    State(s): S,
+    h: HeaderMap,
+    Query(q): Q,
+    Path(id): Path<Uuid>,
+    body: Option<Json<Dismissal>>,
+) -> Response {
     guarded!(s, h, q);
+    let meant = match body.map(|Json(b)| crate::floor::asked_turn(&b.need)) {
+        Some(None) => {
+            return DeskError::Invalid("that isn't a question a session asked".into())
+                .into_response()
+        }
+        meant => meant.flatten(),
+    };
     s.desk
-        .dismiss_asked(id, Some(By::you()))
+        .dismiss_asked(id, meant, Some(By::you()))
         .map(Json)
         .into_response()
 }

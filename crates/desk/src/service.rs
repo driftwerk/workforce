@@ -355,6 +355,9 @@ pub(crate) struct Live {
     /// The turn end whose reply the hub's model is reading, while it is:
     /// its turn stays open on the floor until the model says.
     reading: Option<u64>,
+    /// The floor's turn that ended on the question it last asked while it ran
+    /// here.
+    asked_turn: Option<Uuid>,
     /// Ended from Desk: closed, not stopped, once its process has gone.
     closing: bool,
     /// The Codex requests Desk can answer, oldest first: its pending
@@ -2720,6 +2723,7 @@ impl Desk {
                     codex_sent: HashMap::new(),
                     held: None,
                     open_question: None,
+                    asked_turn: None,
                     codex_question: None,
                     codex_wait: Default::default(),
                     plan_approved: None,
@@ -2884,6 +2888,17 @@ impl Desk {
         let events = Self::session_events(st, &transitions, &view);
         let open_turn = st.turns.get(&r.id).map(|o| o.id);
         let mut ops = Self::turn_ops(st, &transitions, &view);
+        let asked = ops.iter().find_map(|op| match op {
+            TurnOp::End {
+                turn,
+                outcome: crate::floor::Outcome::Asked,
+                ..
+            } => Some(*turn),
+            _ => None,
+        });
+        if let (Some(turn), Some(live)) = (asked, st.live.get_mut(&r.id)) {
+            live.asked_turn = Some(turn);
+        }
         self.keep_asks(st, r.id, open_turn, &mut ops);
         let id = r.id;
         // A switch of account that waited for its turn to end.
@@ -6019,15 +6034,29 @@ impl Desk {
         Ok(view)
     }
 
-    /// Leaves what a session asked unanswered: it is done.
-    pub fn dismiss_asked(&self, id: Uuid, by: Option<By>) -> Result<SessionView, DeskError> {
-        if self.record(id)?.state != SessionState::Asking {
+    /// Leaves what a session asked unanswered: it is done. `meant`, the turn
+    /// that ended on the question, holds it to that one: a session that asks
+    /// something else by then is left asking. One Desk hasn't heard ask since
+    /// it started still asks what it did.
+    pub fn dismiss_asked(
+        &self,
+        id: Uuid,
+        meant: Option<Uuid>,
+        by: Option<By>,
+    ) -> Result<SessionView, DeskError> {
+        let mut st = self.0.state.lock();
+        if st.records.get(&id).ok_or(DeskError::NotFound)?.state != SessionState::Asking {
             return Err(DeskError::Conflict("it isn't asking anything".into()));
         }
-        self.change(id, |r, _| {
+        let asks = st.live.get(&id).and_then(|l| l.asked_turn);
+        if meant.zip(asks).is_some_and(|(meant, asks)| meant != asks) {
+            return Err(DeskError::AskedAnew);
+        }
+        self.change_in(&mut st, None, id, |r, _| {
             r.state = SessionState::Done;
             r.asked = None;
         });
+        drop(st);
         self.tell_kept_cut_off(id);
         let view = self.view(id)?;
         if let Some(by) = by {
@@ -6835,6 +6864,7 @@ impl Desk {
                 codex_sent: HashMap::new(),
                 held: None,
                 open_question: None,
+                asked_turn: None,
                 codex_question: None,
                 codex_wait: Default::default(),
                 plan_approved: None,
@@ -13793,7 +13823,7 @@ mod tests {
             let denied = v.asked.unwrap().denied.unwrap();
             assert!(!denied.allowable, "only the person can get past a safety check");
             assert!(d.allow_asked(s.id, None).is_err());
-            d.dismiss_asked(s.id, Some(By::you())).unwrap();
+            d.dismiss_asked(s.id, None, Some(By::you())).unwrap();
             let v = d.view(s.id).unwrap();
             assert_eq!((v.state, v.asked), (SessionState::Done, None));
         })
@@ -13821,6 +13851,68 @@ mod tests {
             let v = d.view(s.id).unwrap();
             assert_eq!((v.state, v.asked), (SessionState::Done, None));
             assert!(logs(&logged, |ops| last_question(ops) == Some((Outcome::Finished, None))).await);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_dismissal_leaves_be_what_a_session_asks_by_then_instead() {
+        with_test_pool(build_pool, |pool| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let (d, logged) = logged_desk(pool, dir.path(), fake_cli(dir.path())).await;
+            let s = new_session(&d, dir.path()).await;
+            let asked = |logged: &Logged| -> Vec<Uuid> {
+                let ops = logged.0.lock();
+                ops.iter()
+                    .filter_map(|op| match op {
+                        TurnOp::End {
+                            turn,
+                            outcome: Outcome::Asked,
+                            ..
+                        } => Some(*turn),
+                        _ => None,
+                    })
+                    .collect()
+            };
+            turn_ending(
+                &d,
+                s.id,
+                "ship it",
+                "It is ready. Should I deploy it to staging?",
+            )
+            .await;
+            assert!(logs(&logged, |ops| last_question(ops).is_some()).await);
+            let [first] = asked(&logged)[..] else {
+                panic!("one question")
+            };
+            turn_ending(
+                &d,
+                s.id,
+                "yes",
+                "It is on staging. Should I erase the old records?",
+            )
+            .await;
+            for _ in 0..200 {
+                if asked(&logged).len() == 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let [_, second] = asked(&logged)[..] else {
+                panic!("two questions")
+            };
+
+            let was = d.view(s.id).unwrap();
+            assert!(matches!(
+                d.dismiss_asked(s.id, Some(first), None),
+                Err(DeskError::AskedAnew)
+            ));
+            let v = d.view(s.id).unwrap();
+            assert_eq!((v.state, &v.asked), (SessionState::Asking, &was.asked));
+
+            d.dismiss_asked(s.id, Some(second), None).unwrap();
+            let v = d.view(s.id).unwrap();
+            assert_eq!((v.state, v.asked), (SessionState::Done, None));
         })
         .await;
     }
@@ -13973,7 +14065,7 @@ mod tests {
             );
             assert_ne!(item.detail.as_deref(), Some("Waiting on 1 background task"));
 
-            d.dismiss_asked(s.id, None).unwrap();
+            d.dismiss_asked(s.id, None, None).unwrap();
             assert_eq!(
                 d.view(s.id).unwrap().waiting_on(),
                 1,
