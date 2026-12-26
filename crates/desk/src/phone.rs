@@ -105,7 +105,8 @@ impl PhoneRefused {
             Self::Removed => "This phone was removed from this computer.",
             Self::NotAllowed => "A phone can't do that. Do it in Desk on your computer.",
             Self::MayNotRun => {
-                "This phone may not start work, run commands, open files or type in terminals. \
+                "This phone may not start work, write to sessions, run commands, open files or type \
+                 in terminals. \
                  Desk's Settings, Phones turns it on."
             }
             Self::BossesOnly => {
@@ -276,10 +277,9 @@ impl Phone {
         self.now.changed().await.is_ok() && *self.now.borrow_and_update() != Now::Out
     }
 
-    /// Whether it may send `m`: words its session would do more with than
-    /// read are typing in its terminal ([`LineMessage::acts`]).
+    /// Whether it may send `m` ([`LineMessage::runs`]).
     pub async fn may_send(&self, m: &LineMessage) -> Result<(), PhoneRefused> {
-        match m.acts() && !self.standing().await?.may_run {
+        match m.runs() && !self.standing().await?.may_run {
             true => Err(PhoneRefused::MayNotRun),
             false => Ok(()),
         }

@@ -1896,6 +1896,7 @@ pub(crate) fn desk_features(of_a_person: bool) -> Vec<String> {
                     workforce_desk::needs_you::FEATURE,
                     workforce_desk::needs_you::SOURCES_FEATURE,
                     workforce_desk::sight::transcript::FEATURE,
+                    workforce_desk::LINE_IDS_FEATURE,
                     workforce_common::channels::desk::DeskSignal::Appearance.feature(),
                 ]
                 .into_iter(),
@@ -1998,7 +1999,9 @@ fn floor_signals() -> Vec<&'static str> {
         use workforce_common::channels::desk::DeskSignal;
         return [DeskSignal::Floor, DeskSignal::Usage]
             .map(DeskSignal::feature)
-            .to_vec();
+            .into_iter()
+            .chain([workforce_desk::needs_aside::FEATURE])
+            .collect();
     }
     Vec::new()
 }

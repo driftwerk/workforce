@@ -104,6 +104,7 @@ pub mod monitor_held_store;
 mod move_api;
 pub mod move_store;
 pub mod moves;
+pub mod needs_aside;
 pub mod needs_you;
 pub mod needs_you_store;
 pub mod never;
@@ -173,9 +174,9 @@ pub use devin_config::data_folder as devin_data_folder;
 /// Where the person's own Devin config is, from the environment given.
 pub use devin_config::person_path as devin_person_config;
 pub use knows_api::knows_router;
+pub use line_api::IDS_FEATURE as LINE_IDS_FEATURE;
 pub use providers::{AccountError, Accounts, Fields, Serving, Spec, Standing};
 pub use realtime::{KeySource, Provider, Realtime};
-pub use service::KnowsGather;
 pub use service::{
     agent_subject, plan_subject, pool_subject, session_subject, AgentSpend, AgentVerdict, Boss,
     BreakerOf, BreakerView, BudgetPatch, BudgetView, BudgetsView, ChargeView, DialogAnswerer,
@@ -184,10 +185,10 @@ pub use service::{
 pub use service::{check_hub_id, check_hub_url, hub_id_for_url, LinkBoard};
 pub use service::{
     local_agent_item, session_item, Clearing, Closing, Desk, DeskError, Floor, Group, Hidden,
-    HolderOptions, Import, Imported, KeptSession, Layout, LedgerPage, LineError, MemoryHitView,
-    MemorySearch, NewTerminal, Options, Removal, Removed, RestorePolicy, Sender as LineSender,
-    SessionMcp, SessionMemory, SpendQuery, TerminalPatch, TerminalState, TerminalView, Ungrouped,
-    Words, UNGROUPED, UNGROUPED_NAME,
+    HolderOptions, Import, Imported, KeptSession, Layout, LedgerPage, LineError, Meant,
+    MemoryHitView, MemorySearch, Named, NewTerminal, Options, Removal, Removed, RestorePolicy,
+    Sender as LineSender, SessionMcp, SessionMemory, SpendQuery, TerminalPatch, TerminalState,
+    TerminalView, Ungrouped, Worded as LineWorded, Words, UNGROUPED, UNGROUPED_NAME,
 };
 pub use service::{still_starting, ALREADY_ANSWERED, ASKED_IN_TERMINAL, STARTING};
 pub use service::{AccountAnswer, AccountMoment, AccountRead};
@@ -203,6 +204,7 @@ pub use service::{CommentPost, FileBytes, PostVia, READ_FRESH};
 pub use service::{EffectView, HandoverView, MoveAsk, MoveCommit, MoveDone, MovePreview, SentNote};
 pub use service::{GrantView, GrantWritten, GrantsView, Native, Paused};
 pub use service::{HandedOff, HandoffPreview, Hop, LineageView};
+pub use service::{KnowsGather, HAND_NEED};
 pub use service::{
     ProcessRow, ProcessTree, Processes, RecordInfo, Sample, SightOptions, Transcript,
     TranscriptAsk, Unshown,

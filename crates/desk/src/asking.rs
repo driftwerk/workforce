@@ -151,6 +151,11 @@ pub struct Asked {
 }
 
 impl Asked {
+    /// The refused call it stopped on, when it did.
+    pub fn refused_call(&self) -> Option<&Call> {
+        self.denied.as_ref().map(|d| &d.call)
+    }
+
     /// The turn stopped on what auto mode refused: the last of it, which
     /// is what it gave up on.
     pub fn refused(denials: &[Denied]) -> Option<Self> {

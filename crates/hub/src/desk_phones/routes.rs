@@ -58,8 +58,9 @@ const fn never(method: &'static str, pattern: &'static str) -> Route {
 /// Every route of Desk's. One missing is refused, and fails this module's
 /// test.
 const ROUTES: &[Route] = &[
-    // Read sessions, conversations, agents and Needs you; send sessions messages; answer;
-    // stop a turn; watch a terminal; talk.
+    // Read sessions, conversations, agents and Needs you; answer; stop a turn; watch a
+    // terminal; talk. What makes a session work is refused where it is sent, by a phone that
+    // may not run things.
     always("GET", "/api/agents"),
     always("GET", "/api/desk/appearance"),
     always("GET", "/api/desk/conversations"),
@@ -80,6 +81,8 @@ const ROUTES: &[Route] = &[
     always("POST", "/api/desk/line/{id}/now"),
     always("GET", "/api/desk/needs-you"),
     always("POST", "/api/desk/needs-you/{id}/{act}"),
+    always("POST", "/api/desk/needs/aside"),
+    always("POST", "/api/desk/needs/aside/undo"),
     always("POST", "/api/desk/needs/decide"),
     always("GET", "/api/desk/sessions"),
     always("GET", "/api/desk/sessions/closed"),

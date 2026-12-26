@@ -10,14 +10,14 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use workforce_postgres::test_support::with_test_pool;
 
-use super::super::tests::{desk, new_session, options, went_in};
+use super::super::tests::{desk, new_session, options, went_in, Logged};
 use super::*;
 use crate::crew::By;
 use crate::given::Giver;
 use crate::line::{Delivery, LineKind};
 use crate::model::{Engine, NewSession, SessionState};
 use crate::reads::Urgency;
-use crate::service::Options;
+use crate::service::{Floor, Options};
 use crate::store::{build_pool, DeskStore};
 
 async fn hook(d: &Desk, id: Uuid, body: Value) -> Value {
@@ -193,6 +193,121 @@ async fn an_unanswered_question_went_ahead_and_a_later_answer_comes_as_a_message
             "Earlier you asked me “Ship it?” and went ahead without my answer. My answer: Yes"
         ));
         assert_eq!(row(&d, ask).await.asked, Some(Asked::Answered));
+    })
+    .await;
+}
+
+/// The person's app sends again what it heard no answer to, under the id it
+/// gave it: that is the same message, and one they took back stays so.
+#[tokio::test]
+async fn a_message_sent_again_under_its_id_is_the_one_kept() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk(pool, dir.path()).await;
+        let s = new_session(&d, dir.path()).await;
+        let says = async |id: Uuid, text: &str| {
+            let named = Named::message(id, s.id, None, text);
+            d.line_post_as(Some(&named), s.id, text.to_string(), When::Queue, None)
+                .await
+        };
+        let id = Uuid::new_v4();
+        let (one, two) = tokio::join!(says(id, "run the tests"), says(id, "run the tests"));
+        assert_eq!((one.unwrap().id, two.unwrap().id), (id, id));
+        assert_eq!(says(id, " run the tests\n").await.unwrap().id, id);
+        assert_eq!(d.line_thread(s.id, None, None).await.unwrap().len(), 1);
+        let said = d.picture_recent("sarah", s.id, 10);
+        let said = said
+            .iter()
+            .filter(|h| h.what == crate::picture::What::PersonSaid);
+        assert_eq!(said.count(), 1, "the bosses hear of it once");
+
+        // The same id for anything else is no message of its own.
+        let meant = Some(Meant::Turn(Uuid::new_v4()));
+        for other in [
+            Named::message(id, s.id, None, "run the linter"),
+            Named::message(id, Uuid::new_v4(), None, "run the tests"),
+            Named::message(id, s.id, meant, "run the tests"),
+            Named::answer(id, s.id, "run the tests"),
+        ] {
+            assert!(matches!(
+                d.line_sent_as(Some(&other)).await,
+                Err(LineError::Refused(Refusal::IdTaken))
+            ));
+        }
+
+        d.line_take_back(id).await.unwrap();
+        for _ in 0..2 {
+            assert!(matches!(
+                says(id, "run the tests").await,
+                Err(LineError::Refused(Refusal::TookBack))
+            ));
+        }
+        assert!(d.line_thread(s.id, None, None).await.unwrap().is_empty());
+
+        // An id that is somebody else's message's changes nothing of it.
+        let theirs = LineMessage::new(
+            Party::session(&s),
+            Party::you(),
+            LineKind::Tell,
+            "Built.".into(),
+            0,
+        );
+        d.store().put_line(&theirs).await.unwrap();
+        assert!(matches!(
+            says(theirs.id, "run the tests").await,
+            Err(LineError::Refused(Refusal::IdTaken))
+        ));
+        assert_eq!(row(&d, theirs.id).await.text, "Built.");
+
+        // One Desk gave up on isn't said to have gone.
+        let id = Uuid::new_v4();
+        let mut lost = says(id, "run the tests").await.unwrap();
+        lost.delivery = Delivery::Unreceived;
+        d.store().put_line(&lost).await.unwrap();
+        assert!(matches!(
+            says(id, "run the tests").await,
+            Err(LineError::Refused(Refusal::NeverWentIn))
+        ));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_answer_sent_again_under_its_id_is_the_one_that_stands() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk(pool, dir.path()).await;
+        let s = new_session(&d, dir.path()).await;
+        let asked = || async {
+            let (from, to) = (Party::session(&s), Party::you());
+            let ask = LineMessage::new(from, to, LineKind::Ask, "Which port?".into(), 0);
+            d.store().put_line(&ask).await.unwrap();
+            ask.id
+        };
+        let answers = async |id: Option<Uuid>, ask: Uuid, text: &str| {
+            let named = id.map(|id| Named::answer(id, ask, text));
+            d.line_answer_as(named.as_ref(), ask, Sender::Person, text.to_string())
+                .await
+        };
+        let (ask, id) = (asked().await, Uuid::new_v4());
+        let (one, two) = tokio::join!(
+            answers(Some(id), ask, "5432"),
+            answers(Some(id), ask, "5432")
+        );
+        assert_eq!((one.unwrap().id, two.unwrap().id), (id, id));
+        assert_eq!(answers(Some(id), ask, "5432").await.unwrap().id, id);
+        for other in [None, Some(Uuid::new_v4())] {
+            assert!(matches!(
+                answers(other, ask, "5433").await,
+                Err(LineError::Refused(Refusal::Answered))
+            ));
+        }
+        let another = asked().await;
+        assert!(matches!(
+            answers(Some(id), another, "5432").await,
+            Err(LineError::Refused(Refusal::IdTaken))
+        ));
+        assert_eq!(row(&d, another).await.asked, Some(Asked::Open));
     })
     .await;
 }
@@ -768,7 +883,7 @@ async fn a_phones_words_shown_by_a_codex_session_are_never_told_as_typed_there()
         let (d, id, mut ws) = codex_working(pool, dir.path(), true).await;
         let heard = Heard::default();
         d.store().notice_bosses_with(Arc::new(heard.clone()));
-        let phone = paired_phone(d.store(), "person-1", false).await.id;
+        let phone = paired_phone(d.store(), "person-1", true).await.id;
         let words = "start the deploy";
         let now = d.line_post(id, words.into(), When::Now);
         let sent = crate::phone::speaking(Some(phone), now).await.unwrap();
@@ -1399,6 +1514,127 @@ async fn a_bosss_answer_goes_in_only_while_its_session_asks_at_that_turn_end() {
     .await;
 }
 
+/// The person answers the question they were shown: one the session has
+/// moved on from is refused, and withdrawn if it waited as it did.
+#[tokio::test]
+async fn the_persons_answer_goes_in_only_while_its_session_asks_that() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk(pool, dir.path()).await;
+        let s = new_session(&d, dir.path()).await;
+        idle(&d, s.id).await;
+        let asked = || d.0.state.lock().asked_turns.get(&s.id).copied();
+        let answers = |turn: Uuid, text: &str| {
+            let meant = Some(Meant::Turn(turn));
+            d.line_post_as(None, s.id, text.to_string(), When::Queue, meant)
+        };
+        ends_asking(&d, s.id, "Should I deploy it to staging?", true).await;
+        let first = asked().expect("it asks");
+        let waits = answers(first, "Yes.").await.unwrap();
+        // It worked on with no prompt seen, and asks something else.
+        let on = "It is on staging. Should I erase the old records?";
+        ends_asking(&d, s.id, on, false).await;
+        until(|| asked() != Some(first)).await;
+        assert_eq!(d.line_next(s.id, Duration::from_millis(300)).await, None);
+        assert_eq!(row(&d, waits.id).await.delivery, Delivery::Withdrawn);
+        assert!(matches!(
+            answers(first, "Yes, do.").await,
+            Err(LineError::Desk(DeskError::AskedAnew))
+        ));
+        assert_eq!(d.line_thread(s.id, None, None).await.unwrap().len(), 1);
+
+        let now = answers(asked().unwrap(), "No, keep them.").await.unwrap();
+        let next = d.line_next(s.id, Duration::from_secs(1)).await.unwrap();
+        assert_eq!(next["id"], json!(now.id));
+        assert_eq!(next["text"], json!("No, keep them."));
+    })
+    .await;
+}
+
+/// What it asked stays asked while it goes on by itself: the answer to it
+/// goes in after.
+#[tokio::test]
+async fn the_persons_answer_goes_in_though_its_session_went_on_by_itself() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk(pool, dir.path()).await;
+        let s = new_session(&d, dir.path()).await;
+        idle(&d, s.id).await;
+        ends_asking(&d, s.id, "Should I deploy it to staging?", true).await;
+        let turn = d.0.state.lock().asked_turns[&s.id];
+        let is = async |state| until(|| d.view(s.id).is_ok_and(|v| v.state == state)).await;
+        let woken = "<task-notification>The build is done</task-notification>";
+        hook(
+            &d,
+            s.id,
+            json!({"hook_event_name": "UserPromptSubmit", "prompt": woken}),
+        )
+        .await;
+        is(SessionState::Working).await;
+        hook(
+            &d,
+            s.id,
+            json!({"hook_event_name": "Stop", "last_assistant_message": "The build passed."}),
+        )
+        .await;
+        is(SessionState::Done).await;
+        let meant = Some(Meant::Turn(turn));
+        d.line_post_as(None, s.id, "Yes.".into(), When::Queue, meant)
+            .await
+            .unwrap();
+        let next = d.line_next(s.id, Duration::from_secs(1)).await.unwrap();
+        assert_eq!(next["text"], json!("Yes."));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_persons_answer_waits_for_a_session_a_restart_lost_as_it_asked() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        DeskStore::migrate(&pool).await.unwrap();
+        let logged = Arc::new(Logged::default());
+        let starts = async || {
+            let floor = Floor {
+                turns: Some(logged.clone()),
+                ..Default::default()
+            };
+            let store = DeskStore::from_pool(pool.clone());
+            Desk::start(store, options(dir.path()), floor, CancellationToken::new())
+                .await
+                .unwrap()
+        };
+        let before = starts().await;
+        let s = new_session(&before, dir.path()).await;
+        idle(&before, s.id).await;
+        ends_asking(&before, s.id, "Should I deploy it to staging?", true).await;
+        let turn = before.0.state.lock().asked_turns[&s.id];
+        until_async(|| {
+            let d = before.clone();
+            async move {
+                let kept = d.0.store.all().await.unwrap();
+                kept.iter()
+                    .any(|r| r.id == s.id && r.state == SessionState::Asking)
+            }
+        })
+        .await;
+
+        let d = starts().await;
+        assert!(!d.view(s.id).unwrap().live);
+        let meant = Some(Meant::Turn(turn));
+        let answer = d
+            .line_post_as(None, s.id, "Yes.".into(), When::Queue, meant)
+            .await
+            .unwrap();
+        assert_eq!(answer.delivery, Delivery::Held);
+        d.resume(s.id, None, None).await.unwrap();
+        idle(&d, s.id).await;
+        let next = d.line_next(s.id, Duration::from_secs(5)).await.unwrap();
+        assert_eq!(next["id"], json!(answer.id));
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn what_its_running_boss_said_before_the_turn_ended_on_a_question_is_not_its_answer() {
     with_test_pool(build_pool, |pool| async move {
@@ -1774,6 +2010,7 @@ async fn a_dialog_on_its_screen_holds_what_waits_at_its_prompt_too() {
                 why: None,
                 options: None,
                 request: None,
+                permission: false,
                 call: None,
                 agent: None,
                 cli_session: None,
@@ -3100,9 +3337,17 @@ async fn a_stopped_session_is_one_need_of_the_persons_until_they_speak_to_it() {
         // The refusal says what happens next.
         assert!(Refusal::Budget.to_string().contains("Desk has told the person"));
         // The person speaks to it: the need goes, and so does the item.
-        d.line_post(s.id, "carry on".into(), When::Queue)
-            .await
-            .unwrap();
+        let says = |since| {
+            let meant = Meant::of(s.id, &needs[0].id, Some(since));
+            assert!(meant.is_some());
+            d.line_post_as(None, s.id, "carry on".into(), When::Queue, meant)
+        };
+        assert!(matches!(
+            says(needs[0].since - chrono::Duration::minutes(5)).await,
+            Err(LineError::Desk(DeskError::AskedAnew))
+        ));
+        assert_eq!(d.line_needs().len(), 1, "stopped another time");
+        says(needs[0].since).await.unwrap();
         assert!(d.line_needs().is_empty());
         until_async(|| {
             let d = d.clone();

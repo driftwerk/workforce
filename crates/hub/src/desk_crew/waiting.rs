@@ -1034,7 +1034,7 @@ impl CrewHub {
         match (i.line_message, waits_in(i)) {
             (Some(m), _) => {
                 self.desk
-                    .line_answer(m, workforce_desk::LineSender::Person, answer.to_string())
+                    .line_answer(m, self.person_answering(i, answer), answer.to_string())
                     .await
                     .map_err(refused)?;
             }

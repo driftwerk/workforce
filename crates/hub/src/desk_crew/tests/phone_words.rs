@@ -93,6 +93,10 @@ async fn a_conversations_turn_runs_nothing_on_a_phones_words_until_the_phone_may
                 "crew.control",
                 json!({ "action": "resume", "session_id": Uuid::new_v4() }),
             ),
+            (
+                "crew.send",
+                json!({ "session_id": Uuid::new_v4(), "message": "carry on" }),
+            ),
         ] {
             assert!(withheld(&b.crew, &turn, tool, input), "{tool}");
         }
@@ -101,10 +105,6 @@ async fn a_conversations_turn_runs_nothing_on_a_phones_words_until_the_phone_may
             (
                 "crew.tell_person",
                 json!({ "text": "Not from your phone." }),
-            ),
-            (
-                "crew.send",
-                json!({ "session_id": Uuid::new_v4(), "message": "carry on" }),
             ),
         ] {
             assert!(!withheld(&b.crew, &turn, tool, input), "{tool}");

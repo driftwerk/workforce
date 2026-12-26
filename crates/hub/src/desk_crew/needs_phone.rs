@@ -10,7 +10,7 @@ use workforce_desk::needs_you::approvals::{Decided, Verdict};
 use workforce_desk::needs_you::choices_of;
 use workforce_desk::open_item::OpenItem;
 use workforce_desk::phone::{Phone, PhoneRefused};
-use workforce_desk::{DeskError, LineError, Words};
+use workforce_desk::{DeskError, LineError, LineSender, LineWorded, Words};
 
 use super::answers::{does, Does};
 use super::CrewHub;
@@ -67,12 +67,29 @@ impl CrewHub {
         }
     }
 
+    /// The person, giving `answer` to `item`.
+    pub(super) fn person_answering(&self, item: &OpenItem, answer: &str) -> LineWorded {
+        LineSender::Person.offered(self.offers(item, answer))
+    }
+
+    /// Whether `item` offers `answer`.
+    fn offers(&self, item: &OpenItem, answer: &str) -> bool {
+        choices_of(item, self.acts_fully(&item.boss))
+            .iter()
+            .any(|c| c.label == answer)
+    }
+
     async fn phone_may_answer(
         &self,
         phone: &Phone,
         item: &OpenItem,
         answer: &str,
     ) -> Result<(), PhoneRefused> {
+        let answered = |ask| Words::Answered {
+            ask,
+            text: answer,
+            offered: self.offers(item, answer),
+        };
         match does(item, answer) {
             Does::Decides(decided) => match (decided.verdict(answer), decided) {
                 (None | Some(Verdict::Deny | Verdict::No), _) => Ok(()),
@@ -85,14 +102,11 @@ impl CrewHub {
                 ),
             },
             Does::AnswersWait => match (item.line_message, super::waiting::waits_in(item)) {
-                (Some(ask), _) => self.phone_may_say(phone, Words::Answered(ask, answer)).await,
+                (Some(ask), _) => self.phone_may_say(phone, answered(ask)).await,
                 (None, Some(s)) => self.phone_may_say(phone, Words::To(s, answer)).await,
                 (None, None) => Ok(()),
             },
-            Does::AnswersAsk(ask) => {
-                self.phone_may_say(phone, Words::Answered(ask, answer))
-                    .await
-            }
+            Does::AnswersAsk(ask) => self.phone_may_say(phone, answered(ask)).await,
             Does::Limits { raises: true }
             | Does::GoesOn
             | Does::Runaway { resumes: true }

@@ -21,7 +21,11 @@ use uuid::Uuid;
 
 use crate::api::Authorize;
 use crate::line::When;
-use crate::service::{Desk, LineError, Sender, Words};
+use crate::service::{Desk, DeskError, LineError, Meant, Named, Sender, Words};
+
+/// What a hub declares that keeps a message sent again under its app's id as
+/// the one it is.
+pub const IDS_FEATURE: &str = "desk.line.ids";
 
 /// How long one plugin request may wait: a mod's fetch is cut off around
 /// 30 s, so a longer wait is asked again (`more`).
@@ -34,7 +38,7 @@ impl IntoResponse for LineError {
         match self {
             LineError::Refused(r) => (
                 StatusCode::CONFLICT,
-                Json(json!({ "error": r.to_string() })),
+                Json(json!({ "error": r.to_string(), "code": r.code() })),
             )
                 .into_response(),
             LineError::Desk(e) => e.into_response(),
@@ -222,13 +226,19 @@ macro_rules! guarded {
     };
 }
 
-/// Refuses words a phone may not send ([`crate::phone::Phone::may_send`]).
+/// Refuses words a phone may not send ([`crate::phone::Phone::may_send`]):
+/// what it sent as `$named` before is answered as it was then.
 macro_rules! sent {
-    ($s:expr, $saying:expr) => {
+    ($s:expr, $saying:expr, $named:expr) => {
         if let Some(phone) = $s.auth.phone() {
+            match $s.desk.line_sent_as($named).await {
+                Ok(Some(sent)) => return (StatusCode::CREATED, Json(sent)).into_response(),
+                Ok(None) => {}
+                Err(e) => return e.into_response(),
+            }
             let refused = match $s.desk.line_as_said($saying).await {
-                Ok(Some(m)) => phone
-                    .may_send(&m)
+                Ok(Some(said)) => phone
+                    .may_send(&said)
                     .await
                     .err()
                     .map(IntoResponse::into_response),
@@ -265,9 +275,18 @@ async fn thread(
 
 #[derive(Deserialize)]
 struct PostBody {
+    /// The id its app gave it: sent again under that, it goes in once.
+    #[serde(default)]
+    id: Option<Uuid>,
     text: String,
     #[serde(default = "queue")]
     when: When,
+    /// The need of the floor's it answers, and since when that waits: it goes
+    /// in only while the session still asks that.
+    #[serde(default)]
+    need: Option<String>,
+    #[serde(default)]
+    since: Option<DateTime<Utc>>,
 }
 
 fn queue() -> When {
@@ -282,9 +301,17 @@ async fn post_line(
     Json(b): Json<PostBody>,
 ) -> Response {
     guarded!(s, h, q.token.as_deref());
-    sent!(s, Words::To(id, &b.text));
+    let meant = match b.need.map(|need| Meant::of(id, &need, b.since)) {
+        Some(None) => {
+            return DeskError::Invalid("that isn't a question of this session's".into())
+                .into_response()
+        }
+        meant => meant.flatten(),
+    };
+    let named = b.id.map(|n| Named::message(n, id, meant, &b.text));
+    sent!(s, Words::To(id, &b.text), named.as_ref());
     s.desk
-        .line_post(id, b.text, b.when)
+        .line_post_as(named.as_ref(), id, b.text, b.when, meant)
         .await
         .map(|m| (StatusCode::CREATED, Json(m)))
         .into_response()
@@ -303,7 +330,7 @@ async fn edit(
     Json(b): Json<TextBody>,
 ) -> Response {
     guarded!(s, h, q.token.as_deref());
-    sent!(s, Words::Changed(id, &b.text));
+    sent!(s, Words::Changed(id, &b.text), None);
     s.desk
         .line_edit(id, Some(b.text))
         .await
@@ -334,8 +361,16 @@ async fn send_now(
     Path(id): Path<Uuid>,
 ) -> Response {
     guarded!(s, h, q.token.as_deref());
-    sent!(s, Words::Kept(id));
+    sent!(s, Words::Kept(id), None);
     s.desk.line_send_now(id).await.map(Json).into_response()
+}
+
+#[derive(Deserialize)]
+struct AnswerBody {
+    /// As a message's ([`PostBody`]).
+    #[serde(default)]
+    id: Option<Uuid>,
+    text: String,
 }
 
 async fn answer(
@@ -343,12 +378,18 @@ async fn answer(
     h: HeaderMap,
     Query(q): Query<TokenQuery>,
     Path(id): Path<Uuid>,
-    Json(b): Json<TextBody>,
+    Json(b): Json<AnswerBody>,
 ) -> Response {
     guarded!(s, h, q.token.as_deref());
-    sent!(s, Words::Answered(id, &b.text));
+    let named = b.id.map(|n| Named::answer(n, id, &b.text));
+    let answered = Words::Answered {
+        ask: id,
+        text: &b.text,
+        offered: false,
+    };
+    sent!(s, answered, named.as_ref());
     s.desk
-        .line_answer(id, Sender::Person, b.text)
+        .line_answer_as(named.as_ref(), id, Sender::Person, b.text)
         .await
         .map(|m| (StatusCode::CREATED, Json(m)))
         .into_response()

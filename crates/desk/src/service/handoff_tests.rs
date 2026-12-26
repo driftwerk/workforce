@@ -593,7 +593,8 @@ async fn forgetting_a_session_forgets_the_briefs_written_from_it() {
 #[tokio::test]
 async fn the_work_follows_to_the_session_it_continues_in() {
     use crate::board::TicketState;
-    use crate::line::{Send, Target, When};
+    use crate::crew::Party;
+    use crate::line::{Delivery, LineKind, LineMessage, Send, Target, When};
     use crate::reads::{Mark, ReadPlace, ReadPoint, ReadPut};
     use workforce_core::budget::{BudgetScope, Period, Unit};
     with_test_pool(build_pool, |pool| async move {
@@ -623,6 +624,19 @@ async fn the_work_follows_to_the_session_it_continues_in() {
             )
             .await
             .unwrap();
+        // The answer to what it asked is for it alone.
+        let answer = LineMessage {
+            asked_turn: Some(Uuid::new_v4()),
+            delivery: Delivery::Held,
+            ..LineMessage::new(
+                Party::you(),
+                Party::session(&source),
+                LineKind::Tell,
+                "The second one.".into(),
+                0,
+            )
+        };
+        w.store.put_line(&answer).await.unwrap();
         let board = w
             .d
             .create_board(super::NewBoard {
@@ -651,7 +665,7 @@ async fn the_work_follows_to_the_session_it_continues_in() {
             client
                 .execute(
                     "UPDATE tickets SET assignee = $1 WHERE id = $2",
-                    &[&serde_json::to_value(crate::crew::Party::session(&source)).unwrap(), &t.ticket.id],
+                    &[&serde_json::to_value(Party::session(&source)).unwrap(), &t.ticket.id],
                 )
                 .await
                 .unwrap();
@@ -692,6 +706,9 @@ async fn the_work_follows_to_the_session_it_continues_in() {
         // What waited for it waits for the target, and its thread says so.
         let inbox = w.store.line_inbox(&target.to_string()).await.unwrap();
         assert!(inbox.iter().any(|m| m.id == held.id), "{inbox:?}");
+        let answer = w.store.line_message(answer.id).await.unwrap().unwrap();
+        assert_eq!(answer.delivery, Delivery::Withdrawn);
+        assert_eq!(answer.to.id, w.acme.to_string());
         let client = w.store.pool().get().await.unwrap();
         let noted: i64 = client
             .query_one(

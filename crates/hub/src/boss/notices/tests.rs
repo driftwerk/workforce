@@ -85,6 +85,7 @@ fn pending() -> PendingApproval {
         why: None,
         options: None,
         request: None,
+        permission: false,
         call: None,
         agent: None,
         cli_session: None,

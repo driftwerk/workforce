@@ -109,15 +109,19 @@ impl Desk {
         self.0.picture.lock().last_instruction(boss, session)
     }
 
-    /// Whether `m`, a boss's message waiting to go into its session, was
-    /// overtaken there since it was written: by the person's own words, or,
-    /// for its answer to the question a turn ended on, by that question
-    /// passing. It is withdrawn, never delivered, and the boss decides
-    /// again (its picture has it).
+    /// Whether `m`, waiting to go into its session, was overtaken: the
+    /// person's answer to the question a turn ended on, by that question
+    /// passing; a boss's message, since it was written, by the person's own
+    /// words there, or as the person's answer is. It is withdrawn, never
+    /// delivered, and the boss decides again (its picture has it).
     pub(super) async fn line_overtaken(&self, m: &crate::line::LineMessage) -> bool {
         let Some(s) = m.to_session() else {
             return false;
         };
+        // The person's own answer to what has passed.
+        if m.asked_turn.is_some_and(|turn| !self.asks_at(s, turn)) {
+            return self.withdraw_overtaken(s, m).await.is_some();
+        }
         let said = m.kind == crate::line::LineKind::Tell || m.answers_turn();
         if m.from.kind != crate::crew::PartyKind::Manager
             || !said
@@ -126,23 +130,49 @@ impl Desk {
         {
             return false;
         }
-        match self.line_withdraw(m.id).await {
-            Ok(Some(_)) => {
-                tracing::info!(session = %s, message = %m.id, "a boss's message overtaken before it went in was withdrawn");
-                // Its boss knows it never went in.
-                self.picture_note(
-                    Note::new(What::Withdrawn, m.text.clone())
-                        .boss(&m.from.id)
-                        .session(s),
-                );
-                true
-            }
-            Ok(None) => false,
-            Err(e) => {
-                tracing::warn!(session = %s, error = %e, "couldn't withdraw an overtaken message");
-                false
+        if self.withdraw_overtaken(s, m).await.is_none() {
+            return false;
+        }
+        // Its boss knows it never went in.
+        self.picture_note(
+            Note::new(What::Withdrawn, m.text.clone())
+                .boss(&m.from.id)
+                .session(s),
+        );
+        true
+    }
+
+    /// Withdraws the person's answers that wait for session `s`, whose work
+    /// goes on in another.
+    pub(super) async fn withdraw_answers(&self, s: Uuid) {
+        let waiting = self.0.store.line_waiting().await.unwrap_or_else(|e| {
+            tracing::warn!(session = %s, error = format!("{e:#}"), "couldn't read the answers that wait for a handed-off session");
+            Vec::new()
+        });
+        for m in waiting {
+            if m.asked_turn.is_some() && m.to_session() == Some(s) {
+                self.withdraw_overtaken(s, &m).await;
             }
         }
+    }
+
+    /// Withdraws `m`, overtaken before it went into session `s`; None when it
+    /// moved on since, or couldn't be.
+    async fn withdraw_overtaken(&self, s: Uuid, m: &crate::line::LineMessage) -> Option<()> {
+        match self.line_withdraw(m.id).await {
+            Ok(withdrawn) => withdrawn.map(|_| {
+                tracing::info!(session = %s, message = %m.id, "a message overtaken before it went in was withdrawn");
+            }),
+            Err(e) => {
+                tracing::warn!(session = %s, error = %e, "couldn't withdraw an overtaken message");
+                None
+            }
+        }
+    }
+
+    /// See [`State::asks_at`](super::State::asks_at).
+    pub(super) fn asks_at(&self, s: Uuid, turn: Uuid) -> bool {
+        self.0.state.lock().asks_at(s, turn)
     }
 
     /// Whether session `s` still asks what turn-answer `m` answers, at the
