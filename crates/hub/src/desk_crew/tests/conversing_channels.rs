@@ -399,6 +399,99 @@ async fn a_channel_is_archived_at_once_unless_it_holds_open_work_or_a_question()
     .await;
 }
 
+/// A question the person was given about a session charged to a channel
+/// keeps the channel from being archived, open or done, until it is
+/// answered; one about a session that isn't doesn't.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_channel_is_not_archived_over_a_question_about_its_session() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (boss, crew, d, _llm) =
+            overseeing_conversing(dir.path(), pool, &conversing("act", ""), Arc::clone(&store))
+                .await;
+        let dm = boss
+            .sessions
+            .get_or_create(DESK_CHANNEL, PERSON, "desk")
+            .unwrap();
+        crate::boss::channels::shows(boss.sessions.as_ref(), &dm.id).unwrap();
+        let main = store
+            .ensure(dm.id.parse().unwrap(), &BossKey::main("desk", PERSON))
+            .await
+            .unwrap();
+        store.begin_turn(main.id).await.unwrap();
+        let channel = |input: Value| call(&boss, main.id, crate::boss::channels::NAME, input);
+        let now = store.now().await.unwrap();
+        let goal = store
+            .add_item(&WorkItem {
+                title: "Billing export".into(),
+                ..crate::boss::work::blank(Uuid::new_v4(), main.id, now, now)
+            })
+            .await
+            .unwrap();
+        let on = json!(goal.id.to_string());
+        channel(json!({ "action": "open", "item": on }))
+            .await
+            .unwrap();
+        let billing = child(store.as_ref(), &main).await;
+        channel(json!({ "action": "take", "item": on }))
+            .await
+            .unwrap();
+        let named = json!(billing.id.to_string());
+        let archive = || channel(json!({ "action": "close", "channel": named, "archive": true }));
+        let state = || async {
+            child(store.as_ref(), &main)
+                .await
+                .child
+                .map(|c| c.state)
+                .unwrap()
+        };
+
+        // Sessions on the Desk: a question about one that is gone is closed.
+        let its = new_session(&d, dir.path(), "billing").await;
+        let other = new_session(&d, dir.path(), "docs").await;
+        store
+            .charge(&its.id.to_string(), billing.id, main.id)
+            .await
+            .unwrap();
+        let desk = crew.desk().store();
+        let ask = |session: Uuid, text: &'static str| async move {
+            let new = NewItem::ask("desk", OpenKind::Ask, Some(session), text);
+            let opened = desk.item_open(&new).await.unwrap();
+            opened.item().id
+        };
+        let unrelated = ask(other.id, "Publish the docs?").await;
+        let asked = ask(its.id, "Commas or semicolons?").await;
+        assert_eq!(
+            store
+                .charged_to(&crate::boss::channels::ask_key(asked))
+                .await
+                .unwrap(),
+            None,
+            "only its session ties the question to the channel"
+        );
+
+        assert!(archive().await.unwrap_err().contains("still unanswered"));
+        assert_eq!(state().await, ChannelState::Open, "while it is open");
+        channel(json!({ "action": "close", "channel": named }))
+            .await
+            .unwrap();
+        assert!(archive().await.unwrap_err().contains("still unanswered"));
+        assert_eq!(state().await, ChannelState::Done, "nor once it is done");
+
+        desk.item_close(asked, ClosedBy::Person, "Semicolons.")
+            .await
+            .unwrap();
+        let waiting = desk.items_not_closed(Some("desk")).await.unwrap();
+        assert!(
+            waiting.iter().any(|i| i.id == unrelated),
+            "the other session's question still waits"
+        );
+        archive().await.unwrap();
+        assert_eq!(state().await, ChannelState::Archived);
+    })
+    .await;
+}
+
 /// The offer to move the person's words to a channel waits on nothing: it
 /// names the channel for Desk to draw, goes at once, and is never counted
 /// as waiting on them, restated or listed in a roundup.
