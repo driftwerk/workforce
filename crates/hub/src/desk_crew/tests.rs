@@ -1230,6 +1230,19 @@ pub(crate) async fn overseeing_conversing(
     .await
 }
 
+/// [`overseeing_conversing`], its crew's loops stopped before they start:
+/// no sweep retires a child, and no round runs but as the test runs it.
+pub(crate) async fn overseeing_conversing_unswept(
+    dir: &Path,
+    pool: workforce_postgres::PostgresPool,
+    oversight: &str,
+    store: Arc<dyn crate::boss::BossStore>,
+) -> (Arc<AgentService>, Arc<CrewHub>, Desk, wiremock::MockServer) {
+    let stop = CancellationToken::new();
+    stop.cancel();
+    overseeing_conversing_on(dir, desk(pool, dir).await, oversight, store, stop).await
+}
+
 /// [`overseeing_conversing`] over the desk `d`.
 pub(crate) async fn overseeing_conversing_on(
     dir: &Path,

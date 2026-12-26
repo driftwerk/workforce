@@ -5,26 +5,11 @@
 //! and Watch alone and answer a change to a channel that it is gone.
 
 use uuid::Uuid;
-use workforce_postgres::PostgresPool;
 
 use super::conversing::{conversing, with_stores};
 use super::*;
 use crate::boss::store::{ChannelState, Conversation, Notice, NoticeKind, PauseWhy};
 use crate::boss::{BossKey, BossStore};
-
-/// The boss, its crew, Desk and model, its crew's loops stopped before
-/// they start: no sweep retires a channel and no round runs one but as the
-/// test does.
-async fn unswept(
-    dir: &Path,
-    pool: PostgresPool,
-    store: Arc<dyn BossStore>,
-) -> (Arc<AgentService>, Arc<CrewHub>, Desk, wiremock::MockServer) {
-    let stop = CancellationToken::new();
-    stop.cancel();
-    let d = desk(pool, dir).await;
-    overseeing_conversing_on(dir, d, &conversing("act", ""), store, stop).await
-}
 
 /// The main conversation of `person` with `boss`, on their Desk DM.
 async fn main_of(boss: &AgentService, store: &dyn BossStore, person: &str) -> Conversation {
@@ -115,7 +100,13 @@ async fn said_to(
 async fn main_opens_no_channel_and_still_tells_reads_takes_back_and_closes_an_earlier_one() {
     with_stores(|pool, store| async move {
         let dir = tempfile::tempdir().unwrap();
-        let (boss, crew, _d, _llm) = unswept(dir.path(), pool, Arc::clone(&store)).await;
+        let (boss, crew, _d, _llm) = overseeing_conversing_unswept(
+            dir.path(),
+            pool,
+            &conversing("act", ""),
+            Arc::clone(&store),
+        )
+        .await;
         let main = main_of(&boss, store.as_ref(), PERSON).await;
         store.begin_turn(main.id).await.unwrap();
         let channel = |input: Value| call(&boss, main.id, crate::boss::channels::NAME, input);
@@ -290,7 +281,13 @@ async fn main_opens_no_channel_and_still_tells_reads_takes_back_and_closes_an_ea
 async fn a_sweep_retires_main_s_channels_and_tells_main_once_of_the_work_that_came_back() {
     with_stores(|pool, store| async move {
         let dir = tempfile::tempdir().unwrap();
-        let (boss, crew, _d, _llm) = unswept(dir.path(), pool, Arc::clone(&store)).await;
+        let (boss, crew, _d, _llm) = overseeing_conversing_unswept(
+            dir.path(),
+            pool,
+            &conversing("act", ""),
+            Arc::clone(&store),
+        )
+        .await;
         let main = main_of(&boss, store.as_ref(), PERSON).await;
         store.begin_turn(main.id).await.unwrap();
         let goal = added(&boss, store.as_ref(), &main, "Billing export").await;
@@ -397,7 +394,13 @@ async fn desk_lists_and_stops_only_the_callers_own_helpers_and_says_channels_are
 
     with_stores(|pool, store| async move {
         let dir = tempfile::tempdir().unwrap();
-        let (boss, crew, _d, _llm) = unswept(dir.path(), pool, Arc::clone(&store)).await;
+        let (boss, crew, _d, _llm) = overseeing_conversing_unswept(
+            dir.path(),
+            pool,
+            &conversing("act", ""),
+            Arc::clone(&store),
+        )
+        .await;
         let (fx, _devices) = fixture_with_devices(false);
         let ann = Identity::new("Ann", IdentityRole::Member);
         let bob = Identity::new("Bob", IdentityRole::Member);

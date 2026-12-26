@@ -351,7 +351,7 @@ async fn at_act_each_switch_runs_what_it_allows_and_cards_the_rest_by_name() {
 async fn what_it_sends_names_the_conversation_it_was_sent_from() {
     with_stores(|pool, store| async move {
         let dir = tempfile::tempdir().unwrap();
-        let b = Boss::new(dir.path(), pool, store, &conversing("act", "nudge = true")).await;
+        let b = Boss::stopped(dir.path(), pool, store, &conversing("act", "nudge = true")).await;
         let main = b.store.conversation(b.conversation).await.unwrap().unwrap();
         let now = Utc::now();
         let release = b
@@ -1228,7 +1228,7 @@ async fn a_threads_turn_tells_the_person_in_the_thread_as_its_reply() {
     use workforce_common::channels::desk::dm_thread_channel;
     with_stores(|pool, store| async move {
         let dir = tempfile::tempdir().unwrap();
-        let (overseer, crew, _d, llm) = overseeing_conversing(
+        let (overseer, crew, _d, llm) = overseeing_conversing_unswept(
             dir.path(),
             pool,
             &conversing("act", "nudge = true"),
@@ -1659,9 +1659,13 @@ async fn words_in_a_retired_channels_thread_are_mains() {
     use workforce_common::channels::desk::{DeskTurn, DeskTurnContext};
     with_stores(|pool, store| async move {
         let dir = tempfile::tempdir().unwrap();
-        let (overseer, crew, _d, _llm) =
-            overseeing_conversing(dir.path(), pool, &conversing("act", ""), Arc::clone(&store))
-                .await;
+        let (overseer, crew, _d, _llm) = overseeing_conversing_unswept(
+            dir.path(),
+            pool,
+            &conversing("act", ""),
+            Arc::clone(&store),
+        )
+        .await;
         let dm = overseer
             .sessions
             .get_or_create(DESK_CHANNEL, PERSON, "desk")
@@ -1897,7 +1901,7 @@ async fn an_answer_goes_to_no_conversation_when_two_people_have_one_with_the_bos
 async fn an_answer_goes_to_main_while_a_thread_runs_beside_it() {
     with_stores(|pool, store| async move {
         let dir = tempfile::tempdir().unwrap();
-        let b = Boss::new(dir.path(), pool, store, &conversing("full", "nudge = true")).await;
+        let b = Boss::stopped(dir.path(), pool, store, &conversing("full", "nudge = true")).await;
         let asked = item_of(
             &b.call(
                 "crew.ask_person",
@@ -2032,7 +2036,7 @@ async fn the_banner_and_the_floor_read_only_the_callers_own_conversations() {
 
     with_stores(|pool, store| async move {
         let dir = tempfile::tempdir().unwrap();
-        let (overseer, crew, _, _llm) = overseeing_conversing(
+        let (overseer, crew, _, _llm) = overseeing_conversing_unswept(
             dir.path(),
             pool,
             &conversing("act", "nudge = true"),

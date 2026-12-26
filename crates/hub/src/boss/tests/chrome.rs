@@ -50,7 +50,7 @@ impl Tool for Opens {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_boss_acting_fully_uses_the_persons_chrome_in_its_dm_threads_and_channels() {
+async fn a_boss_acting_fully_uses_the_persons_chrome_in_main_its_watch_and_helpers() {
     on_postgres(|pool, kept| async move {
         let dir = tempfile::tempdir().unwrap();
         let oversight =
@@ -79,8 +79,9 @@ async fn a_boss_acting_fully_uses_the_persons_chrome_in_its_dm_threads_and_chann
         let sessions = hub.overseer.sessions.as_ref();
         let main = hub.conversation().await;
         crate::boss::channels::shows(sessions, &main.id.to_string()).unwrap();
-        let thread =
-            crate::boss::channels::legacy(&hub.bosses, sessions, &main, None, "row-1").await;
+        let watch = crate::boss::channels::keep_watch(&hub.bosses, sessions, &main)
+            .await
+            .unwrap();
         let now = Utc::now();
         let item = kept
             .store
@@ -112,13 +113,21 @@ async fn a_boss_acting_fully_uses_the_persons_chrome_in_its_dm_threads_and_chann
             })
             .await
             .unwrap();
-        let channel =
-            crate::boss::channels::legacy(&hub.bosses, sessions, &main, Some(&item), "row-2").await;
+        let (helper, _) = crate::boss::helpers::start(
+            &hub.bosses,
+            sessions,
+            &main,
+            &item,
+            "",
+            chrono_tz::Tz::UTC,
+        )
+        .await
+        .unwrap();
 
         for (c, marker) in [
             (&main, "Open the mockup from main"),
-            (&thread, "Open the mockup from the thread"),
-            (&channel, "Open the mockup from the channel"),
+            (&watch, "Open the mockup from the Watch"),
+            (&helper, "Open the mockup from the helper"),
         ] {
             hub.calls(marker, "chrome.opens", json!({})).await;
             hub.tell(c, NoticeKind::TurnEnd, marker).await;
