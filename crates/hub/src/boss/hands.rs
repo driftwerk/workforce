@@ -175,6 +175,14 @@ pub(crate) fn boss_turn() -> Option<Arc<BossTurn>> {
     BOSS_TURN.try_with(Arc::clone).ok()
 }
 
+/// Notes that the setting up of the turn in scope, when a boss
+/// conversation's runner runs it, reached `step`.
+pub(crate) fn reached(step: &'static str) {
+    if let Some(turn) = boss_turn() {
+        turn.reached(step);
+    }
+}
+
 /// `fut` in the turn `turn`, a [`boss_turn`] carried across a spawn.
 pub(crate) fn within_boss_turn<F>(
     turn: Option<Arc<BossTurn>>,
@@ -875,6 +883,7 @@ async fn attempt(
             Some(&given_as(turn.id())),
         )
         .await?;
+    turn.reached("live");
     if turns
         .bosses
         .store

@@ -129,9 +129,10 @@ fn call_of(name: &str, input: &Value) -> Result<Call, String> {
 }
 
 /// Whether an engine serves the crew call `call` is, or it is the boss's
-/// own.
+/// own, as the rich blocks its own chat draws are.
 fn served(call: &Call) -> bool {
     match call {
+        Call::Read(crate::desk_crew::rich::NAME, _) => true,
         Call::Read(c, _) => SERVED_READ.contains(c),
         Call::Act(c, _) => SERVED_ACT.contains(c),
         Call::Sessions { .. }
@@ -177,6 +178,11 @@ impl RemoteTool {
         }
         match call {
             Call::Sessions { .. } => Ok(self.everywhere(state, "crew.overview", json!({})).await),
+            Call::Read(crate::desk_crew::rich::NAME, _) => state
+                .registry
+                .get(&self.key.agent)
+                .map(|service| crate::desk_crew::rich::guide(&service))
+                .ok_or_else(|| "Not read: this boss isn't serving now.".to_string()),
             Call::Read(tool, input) => self.sent(state, tool, input).await,
             Call::Act(tool, mut input) => {
                 let since = self.store.now().await.map_err(unread)?;
@@ -545,7 +551,7 @@ fn input_schema(name: &str, engines: &[String]) -> Value {
 fn describe(name: &str) -> &'static str {
     match name {
         "crew.sessions" => "The group's sessions on each of its engines (the machines its person's Desk links you to): what each is doing and asks (with approval ids), since when, and whether you run it. An engine that isn't connected now says so. Name a session from here on as <engine>/<id>.",
-        "crew.read" => "One session in depth (session_id: <engine>/<id>): its last prompt, reply, pending request and terminal; facet for more, as far as the person lets you see it.",
+        "crew.read" => "One session in depth (session_id: <engine>/<id>): its last prompt, reply, pending request and terminal; facet for more, as far as the person lets you see it. rich_output: true gives the syntax of the rich blocks this chat draws (tables, charts, forms and the others): read it before you write one.",
         "crew.start" => "Start a real session on one of the group's engines (on), in one of the group's folders there, with a goal: the person sees it, can type into it and take it over, and you run it from the start. engine says Claude Code or Codex. The engine decides whether you may, and how many you run at once.",
         "crew.send" => "Send a session (session_id: <engine>/<id>) a short message: a check-in, a hint, a correction; with reply_to (a question's message id), your answer to what it asked you. The result says where it stands.",
         "crew.control" => "Act on a session (session_id: <engine>/<id>): stop, interrupt, resume, restart (prompt optional) or release (let the person run it). Its engine decides whether you may.",

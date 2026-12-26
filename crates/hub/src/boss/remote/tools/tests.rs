@@ -9,6 +9,7 @@ fn every_call_a_remote_boss_makes_is_one_an_engine_serves_or_its_own() {
     let served_or_refused = [
         ("crew.sessions", json!({}), true),
         ("crew.read", json!({"session_id": "devbox/s"}), true),
+        ("crew.read", json!({"rich_output": true}), true),
         (
             "crew.read",
             json!({"session_id": "devbox/s", "facet": "git"}),
