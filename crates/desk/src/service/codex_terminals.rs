@@ -338,7 +338,7 @@ impl Desk {
         // holds no reply whole until its tail is read.
         let heard = self.reply_heard(id, tail.said.as_deref(), tail.last_reply.clone());
         if asked.is_some() {
-            self.asks_anew(id);
+            self.asks_anew(id, heard.as_deref());
         }
         if !unchanged {
             self.change(id, |r, l| {
