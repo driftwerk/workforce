@@ -18,7 +18,7 @@ use super::{
     fenced, offers, tell, By, Message, NewTalk, NotOffered, PgTalks, Speaker, Talk, TalkState,
 };
 use crate::agent_message_tool::PERSONAL_SENDS_NOTHING;
-use crate::desk_board_sync::MAX_AGENTS;
+use crate::desk_board_sync::{ListedAgent, MAX_AGENTS};
 use crate::gateway::GatewayState;
 
 const NAME: &str = "agents.talk";
@@ -86,6 +86,15 @@ fn refused(e: &TalkError) -> String {
             );
             "Talks with other agents are unavailable right now.".into()
         }
+    }
+}
+
+/// A linked hub's `agent` as this one's reads it: whether it takes talks,
+/// and why not.
+fn shown_agent(agent: &ListedAgent) -> Value {
+    match offers::takes(agent) {
+        Ok(()) => json!({ "id": agent.id, "talks": true }),
+        Err(why) => json!({ "id": agent.id, "talks": false, "why": why.words() }),
     }
 }
 
@@ -176,8 +185,13 @@ impl TalkTool {
                 }
                 .checked()
                 .map_err(TalkError::Refused)?;
-                let origin = super::reach(state, desk, person, &new.hub, &new.peer).await?;
-                let talk = store.start(new, origin.as_deref(), Utc::now()).await?;
+                let linked = super::link(state, desk, person, &new.hub).await?;
+                let origin = linked.as_ref().map(|l| l.origin.as_str());
+                store.may_start(&new, origin, Utc::now()).await?;
+                if let Some(linked) = &linked {
+                    offers::check(offers::agents_lately(linked).await, &new.peer)?;
+                }
+                let talk = store.start(new, origin, Utc::now()).await?;
                 super::changed(person).await;
                 let tells = match talk.state {
                     TalkState::Open => store.settings(person).await?.tell_on_start,
@@ -215,9 +229,9 @@ impl TalkTool {
         }
     }
 
-    /// The person's linked hubs, the agents each lets them reach and whether
-    /// they take talks, or why it can't say, and which of those this agent
-    /// may talk to without asking.
+    /// The person's linked hubs, asked together: the agents each lets them
+    /// reach and whether they take talks, or why it can't say, and which of
+    /// those this agent may talk to without asking.
     async fn peers(
         &self,
         person: &str,
@@ -237,31 +251,32 @@ impl TalkTool {
             .map_err(|e| TalkError::Internal(eyre::eyre!("{e}")))?
             .into_iter()
             .filter(|h| h.person == person);
-        let mut listed = Vec::new();
-        for hub in hubs {
-            let Some(linked) = super::link(state, desk, person, &hub.id).await else {
-                continue;
+        let allowed = &allowed;
+        let listed = futures::future::try_join_all(hubs.map(|hub| async move {
+            let Some(linked) = super::link(state, desk, person, &hub.id).await? else {
+                return Ok(None);
             };
-            let (mut agents, why) = match offers::agents(&linked).await {
+            let (mut agents, why) = match offers::agents_lately(&linked).await {
                 Ok(Some(agents)) => (agents, None),
-                Ok(None) => (Vec::new(), Some(NotOffered::TakesNoTalks)),
+                Ok(None) => (Vec::new(), Some(NotOffered::NeedsUpdating)),
                 Err(why) => (Vec::new(), Some(why)),
             };
-            agents.sort_by_key(|agent| !agent.talks);
+            agents.sort_by_key(|agent| offers::takes(agent).is_err());
             let free: Vec<&str> = allowed
                 .iter()
                 .filter(|g| g.grant.origin == linked.origin)
                 .map(|g| g.grant.peer.as_str())
                 .collect();
-            listed.push(json!({
+            Ok::<_, TalkError>(Some(json!({
                 "hub": hub.id,
                 "name": hub.name,
-                "agents": agents.iter().take(MAX_AGENTS).collect::<Vec<_>>(),
+                "agents": agents.iter().take(MAX_AGENTS).map(shown_agent).collect::<Vec<_>>(),
                 "unavailable": why.map(NotOffered::words),
                 "allowed": free,
-            }));
-        }
-        Ok(json!({ "hubs": listed }))
+            })))
+        }))
+        .await?;
+        Ok(json!({ "hubs": listed.into_iter().flatten().collect::<Vec<_>>() }))
     }
 }
 

@@ -330,6 +330,40 @@ async fn covering(
         .find(|g| g.covers(None, now)))
 }
 
+/// How a new talk its person's limits allow starts: `opens` at once, or
+/// asking them.
+struct Startable {
+    settings: Settings,
+    grant: Option<Grant>,
+    opens: bool,
+}
+
+/// How `new` starts at `now`, its person's talks held for this transaction;
+/// refused past their limits.
+async fn startable(
+    tx: &Transaction<'_>,
+    new: &NewTalk,
+    origin: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<Startable> {
+    lock(tx, &new.person).await?;
+    lapse(tx, &new.person, now).await?;
+    let settings = settings_in(tx, &new.person).await?;
+    let grant = match origin {
+        Some(origin) => covering(tx, new, origin, now).await?,
+        None => None,
+    };
+    let opens = origin.is_some() && (grant.is_some() || settings.frees(&new.hub));
+    match refusal(counts_in(tx, new, now).await?, !opens) {
+        Some(why) => Err(TalkError::Refused(why)),
+        None => Ok(Startable {
+            settings,
+            grant,
+            opens,
+        }),
+    }
+}
+
 /// Whether `talk` may run at `now`: its grant lets it, or it needs none
 /// (an own hub the person frees).
 async fn allowed(
@@ -436,6 +470,20 @@ impl PgTalks {
         Ok(Self { pool })
     }
 
+    /// Whether [`Self::start`] would refuse `new` at `now` for its person's
+    /// limits, without starting it.
+    pub async fn may_start(
+        &self,
+        new: &NewTalk,
+        origin: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        let mut client = self.pool.get().await?;
+        let tx = client.transaction().await?;
+        startable(&tx, new, origin, now).await?;
+        Ok(tx.commit().await?)
+    }
+
     /// Starts `new` at `now`, with its hub's `origin` when it is linked: open
     /// when a grant lets its pair talk (or the person frees their own hub),
     /// else asking the person. Its message waits to be sent either way.
@@ -448,17 +496,11 @@ impl PgTalks {
         let new = new.checked().map_err(TalkError::Refused)?;
         let mut client = self.pool.get().await?;
         let tx = client.transaction().await?;
-        lock(&tx, &new.person).await?;
-        lapse(&tx, &new.person, now).await?;
-        let settings = settings_in(&tx, &new.person).await?;
-        let grant = match origin {
-            Some(origin) => covering(&tx, &new, origin, now).await?,
-            None => None,
-        };
-        let opens = origin.is_some() && (grant.is_some() || settings.frees(&new.hub));
-        if let Some(why) = refusal(counts_in(&tx, &new, now).await?, !opens) {
-            return Err(TalkError::Refused(why));
-        }
+        let Startable {
+            settings,
+            grant,
+            opens,
+        } = startable(&tx, &new, origin, now).await?;
         let id = Uuid::new_v4();
         let state = match opens {
             true => TalkState::Open,

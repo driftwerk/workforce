@@ -106,11 +106,9 @@ pub const UNTIL_MAX: TimeDelta = TimeDelta::days(366);
 pub const STOP_AFTER_MINUTES: i32 = 30;
 /// The most of their own hubs a person names.
 pub const OWN_HUBS_MAX: usize = 50;
-/// How many failed steps in a row fail a talk its hub hasn't begun.
-pub const FAILURES_MAX: i32 = 5;
-/// How many in a row fail one already begun, whatever mix of answers its hub
-/// gives as it restarts: some eight minutes, as long as a rolling update of it
-/// may take.
+/// How many failed steps in a row fail a talk, whatever mix of answers its
+/// hub gives as it restarts: some eight minutes, as long as a rolling update
+/// of it may take.
 pub const FAILURES_UPDATING: i32 = 9;
 /// The longest a failed step waits before it is tried again.
 pub const BACKOFF_MAX: TimeDelta = TimeDelta::minutes(5);
@@ -490,29 +488,31 @@ pub(crate) struct Linked {
 }
 
 /// `person`'s linked hub `hub`, when this hub keeps it and their token for
-/// it.
+/// it. An error when that can't be read, never taken for not linked.
 pub(crate) async fn link(
     state: &crate::gateway::GatewayState,
     desk: &workforce_desk::Desk,
     person: &str,
     hub: &str,
-) -> Option<Linked> {
+) -> Result<Option<Linked>, TalkError> {
     let kept = desk
         .sync_hub(hub)
         .await
-        .ok()
-        .flatten()
-        .filter(|kept| kept.person == person)?;
-    let token = crate::desk_board_sync::read_token(state.vault.as_deref()?, person, hub)?;
-    Some(Linked {
-        origin: origin(&kept.url)?,
-        url: kept.url,
-        token,
-    })
+        .map_err(|e| TalkError::Internal(eyre::eyre!("{e}")))?
+        .filter(|kept| kept.person == person);
+    Ok(kept.and_then(|kept| {
+        let token = crate::desk_board_sync::read_token(state.vault.as_deref()?, person, hub)?;
+        Some(Linked {
+            origin: origin(&kept.url)?,
+            url: kept.url,
+            token,
+        })
+    }))
 }
 
 /// The origin of `person`'s linked hub `hub`, when it is linked: what a
-/// talk with its agent `peer` needs. Refused when that agent takes none.
+/// talk with its agent `peer` needs. Refused when that agent takes none, as
+/// its hub says now.
 pub(crate) async fn reach(
     state: &crate::gateway::GatewayState,
     desk: &workforce_desk::Desk,
@@ -520,10 +520,10 @@ pub(crate) async fn reach(
     hub: &str,
     peer: &str,
 ) -> Result<Option<String>, TalkError> {
-    let Some(linked) = link(state, desk, person, hub).await else {
+    let Some(linked) = link(state, desk, person, hub).await? else {
         return Ok(None);
     };
-    offers::check(&linked, peer).await?;
+    offers::check(offers::agents(&linked).await, peer)?;
     Ok(Some(linked.origin))
 }
 

@@ -75,7 +75,7 @@ const KICKED: Reader = Reader::foreground("boards");
 // ── The token ────────────────────────────────────────────────────────────
 
 /// A person's `wfr_` token for a hub. Never printed, even in part.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct Secret(String);
 
 impl Secret {
@@ -254,7 +254,11 @@ fn forbidden(said: &str) -> RemoteError {
     } else if said.trim().is_empty() {
         "it turned the token away".to_string()
     } else {
-        said.trim().chars().take(300).collect()
+        // Redacted whole: half a secret isn't known for one.
+        workforce_common::redact::redact_secrets(said.trim())
+            .chars()
+            .take(300)
+            .collect()
     };
     RemoteError::Refused(reason)
 }
@@ -338,11 +342,31 @@ pub async fn hub_agents(
 }
 
 /// An agent another hub lists for the token's person.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListedAgent {
     pub id: String,
-    /// Whether it takes talks from the person's agents on other hubs.
-    pub talks: bool,
+    pub talks: TakesTalks,
+}
+
+/// Whether an agent takes talks from the person's agents on other hubs, as
+/// its hub says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TakesTalks {
+    Yes,
+    /// Why not, when it is a reason this hub knows.
+    No(Option<crate::remote_mcp::server::NoTalks>),
+    /// Its hub is from before there were any.
+    Unsaid,
+}
+
+impl TakesTalks {
+    fn of(agent: &Value) -> Self {
+        match agent["talks"].as_bool() {
+            Some(true) => Self::Yes,
+            Some(false) => Self::No(serde::Deserialize::deserialize(&agent["no_talks"]).ok()),
+            None => Self::Unsaid,
+        }
+    }
 }
 
 /// The agents `token`'s person may reach on the hub at `url`
@@ -391,23 +415,23 @@ pub async fn listed_agents(
     let Some(listed) = body["agents"].as_array() else {
         return Ok(None);
     };
-    let mut agents: Vec<(bool, String, bool)> = listed
+    let mut agents: Vec<(bool, &str, TakesTalks)> = listed
         .iter()
         .filter_map(|a| {
             let id = a["id"].as_str().filter(|i| agent_id_ok(i))?;
-            Some((
-                a["default"].as_bool() != Some(true),
-                id.to_string(),
-                a["talks"].as_bool() == Some(true),
-            ))
+            Some((a["default"].as_bool() != Some(true), id, TakesTalks::of(a)))
         })
         .collect();
-    agents.sort();
-    agents.dedup();
+    agents.sort_by_key(|(other, id, _)| (*other, *id));
+    let mut seen = std::collections::HashSet::new();
     Ok(Some(
         agents
             .into_iter()
-            .map(|(_, id, talks)| ListedAgent { id, talks })
+            .filter(|(_, id, _)| seen.insert(*id))
+            .map(|(_, id, talks)| ListedAgent {
+                id: id.to_string(),
+                talks,
+            })
             .collect(),
     ))
 }

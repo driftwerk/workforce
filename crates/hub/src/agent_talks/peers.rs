@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use workforce_desk::board_sync::{Remote, RemoteError};
 use workforce_desk::Desk;
 
-use super::{FAILURES_MAX, FAILURES_UPDATING};
+use super::FAILURES_UPDATING;
 use crate::desk_board_sync::{hub_http, HubRemote, NO_AGENT_LETS_YOU_IN};
 use crate::gateway::GatewayState;
 
@@ -64,14 +64,12 @@ pub enum PeerError {
 }
 
 impl PeerError {
-    /// How many steps in a row may fail like this before the talk does,
-    /// `begun` once its hub has kept a session of it.
-    pub fn most(&self, begun: bool) -> i32 {
+    /// How many steps in a row may fail before the talk does, the last like
+    /// this.
+    pub fn most(&self) -> i32 {
         match self {
             Self::Gone(_) => 1,
-            Self::Missing(_) => FAILURES_UPDATING,
-            _ if begun => FAILURES_UPDATING,
-            Self::Unknown | Self::Again(_) => FAILURES_MAX,
+            Self::Missing(_) | Self::Unknown | Self::Again(_) => FAILURES_UPDATING,
         }
     }
 }
@@ -198,6 +196,13 @@ impl HubPeers {
     async fn remote(&self, at: &Reach<'_>) -> Result<HubRemote, PeerError> {
         let linked = super::link(&self.state, &self.desk, at.person, at.hub)
             .await
+            .map_err(|e| {
+                tracing::warn!(
+                    error = %workforce_common::redact::redact_secrets(&format!("{e:#}")),
+                    "a talk's linked hub couldn't be looked up"
+                );
+                PeerError::Again("the link to that hub couldn't be read here".into())
+            })?
             .ok_or_else(|| PeerError::Gone("the hub is no longer linked".into()))?;
         if linked.origin != at.origin {
             return Err(PeerError::Gone(

@@ -154,26 +154,33 @@ On the endpoint of the agent they reach (`/mcp/agents/{id}`), acting only on tha
 
 ## The sending side
 
-`HubPeers` calls `talk.*`, and never `agent.chat`, even where the key allows it: that turn would have all the person's powers. So the receiving and sending changes ship together. A hub not yet updated gives the same refusal as today, in clearer words, until it is. A talk already begun there outlasts a rolling update: whatever mix of "takes no talks", "unknown turn" and no answer its hub gives, it is tried again for some eight minutes before it is given up. A remote turn that ran and failed ends the talk at once, as nothing tells what it did. A message whose answer was lost is sent again under the id it had.
+`HubPeers` calls `talk.*`, and never `agent.chat`, even where the key allows it: that turn would have all the person's powers. So the receiving and sending changes ship together. A hub not yet updated gives the same refusal as today, in clearer words, until it is. A talk outlasts a rolling update there, begun or only just allowed: whatever mix of "takes no talks", "unknown turn" and no answer its hub gives, it is tried again for some eight minutes before it is given up. A remote turn that ran and failed ends the talk at once, as nothing tells what it did. A message whose answer was lost is sent again under the id it had.
 
 ### Said before the person is asked
 
 The sending hub reads `talks` from the other hub's `GET /mcp/agents` (`agent_talks::offers`):
 
-- `peers` tells the agent which agents take talks, or why a hub can't list them.
-- `start` refuses one that takes none, so the person is never asked about a talk that can't happen. A hub not linked yet can't be asked: the person is, and their card links it. A pair already allowed is checked too: with its hub down, `start` says so at once and the agent can try again, rather than keep a talk that may never begin.
-- Allowing checks again. If the answer has changed, or the hub was linked only then, it is `409 talks_not_offered` with the reason, and the request still asks: the person can allow it later, or say no, which needs no check.
+- `peers` asks every linked hub at once, and tells the agent which agents take talks, why the others don't, or why a hub can't list them.
+- `start` checks the person's own limits here first (a no in the last day, three waiting, twenty an hour), then the other hub. It refuses an agent that takes none, so the person is never asked about a talk that can't happen. A hub not linked yet can't be asked: the person is, and their card links it. A pair already allowed is checked too: with its hub down, `start` says so at once and the agent can try again, rather than keep a talk that may never begin.
+- What a hub answered is kept ten seconds for `peers` and `start`, on each replica, so an agent that asks over and over doesn't call it each time. Allowing never uses it.
+- A link that can't be read here is an error, never "not linked": the person isn't asked unchecked, and a talk that runs is tried again.
+- Allowing checks again. If the answer has changed, or the hub was linked only then, it is `409 talks_not_offered` with the `reason` and, as `said`, the words for the person, and the request still asks: the person can allow it later, or say no, which needs no check.
 
 | `reason` | When |
 |---|---|
-| `takes_no_talks` | the agent is there, but its hub is older, has talks off, or wouldn't let the person's own `agent.chat` to it run unasked |
 | `no_agent` | the hub lists no such agent for the person |
+| `needs_updating` | the hub says nothing of talks, or has no list of agents: it is from before this change |
+| `switched_off` | it says `off_here`: its admin has talks off, or offers no `agent.chat` |
+| `not_for_person` | it says `not_for_person`: their own `agent.chat` there would be refused, or ask first |
+| `takes_no_talks` | it says no, for a reason this hub doesn't know |
 | `key_refused` | the hub no longer takes the key kept for it, or it isn't one for Desk |
 | `hub_refused` | the hub turned the person away (an inactive account, say) |
-| `unreachable` | no answer, an error, a redirect, or asked too often |
+| `busy` | the hub is asked too often |
+| `unusable` | it answered, but with a redirect, an error of the asker's, or a list too long to read |
+| `unreachable` | no answer in time, or it is failing |
 
-A hub too old to have that route may answer it with its dashboard's page: whatever isn't a list of agents counts as `takes_no_talks`.
+A hub too old to have that route may answer it with its dashboard's page: whatever isn't a list of agents counts as `needs_updating`.
 
-The other hub's words are logged, never shown. As every talk is checked before it opens, a "takes no talks" on its first message can only be a replica not updated yet, and is tried again like any later one.
+The other hub's words are logged, never shown. As every talk is checked before it opens, a "takes no talks" on its first message is likely a replica not updated yet.
 
 Next: Desk shows that reason on the card.

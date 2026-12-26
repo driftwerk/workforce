@@ -172,7 +172,7 @@ All are the person's own and merged in `desk_driver::mount` through `hardened`. 
 
 - `GET /api/desk/agent-talks?open=true`: the person's talks, newest first, each with its last message and its counts.
 - `GET /api/desk/agent-talks/{id}?after=<seq>`: one talk and its messages after `seq`.
-- `POST /api/desk/agent-talks/{id}/decide` `{choice: "once"|"pair"|"no", until?}`. Allowing needs the hub linked with a token (`409 hub_not_linked`, so Desk links it first), and the agent there to take talks (`409 talks_not_offered`, with a `reason` and a `message` for the person; the talk still asks). It needs the talk still `asking` (`409 decided`, with its state). In one transaction it fixes the talk's `origin`, makes the grant, opens the talk (`ends_at`, `next_at = now`), and queues the first message that was kept with the request.
+- `POST /api/desk/agent-talks/{id}/decide` `{choice: "once"|"pair"|"no", until?}`. Allowing needs the hub linked with a token (`409 hub_not_linked`, so Desk links it first), and the agent there to take talks (`409 talks_not_offered`, with a `reason`, and words for the person as `said`; the talk still asks). It needs the talk still `asking` (`409 decided`, with its state). In one transaction it fixes the talk's `origin`, makes the grant, opens the talk (`ends_at`, `next_at = now`), and queues the first message that was kept with the request.
 - `POST /api/desk/agent-talks/{id}/say` `{text}`: the person steps in. Only on an open talk. Queued for the peer and given to the local agent.
 - `POST /api/desk/agent-talks/{id}/stop` and `/resume`.
 - `GET /api/desk/agent-grants`: the person's pairs, each with what they talked about (the purposes of its last three talks) and when they last talked.

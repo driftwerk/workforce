@@ -254,7 +254,7 @@ mod tests {
     /// A yes its hub wouldn't take leaves the request open, and says why.
     #[test]
     fn a_yes_the_other_hub_wont_take_says_why_and_stays() {
-        let why = NotOffered::TakesNoTalks;
+        let why = NotOffered::SwitchedOff;
         assert!(matches!(
             undecided(TalkError::NotOffered(why)),
             ItemRefused::Cant(said) if said == why.words()

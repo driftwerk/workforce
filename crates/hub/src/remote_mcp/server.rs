@@ -150,10 +150,11 @@ impl RemoteMcpState {
 /// The tool a talk stands in for: who may not use it isn't given talks.
 const CHAT: &str = "agent.chat";
 
-/// Why an agent takes no talks, as `GET /mcp/agents` says it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+/// Why an agent takes no talks, as `GET /mcp/agents` says it and a hub that
+/// links this one reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum NoTalks {
+pub enum NoTalks {
     /// The hub's admin has them off, or offers no `agent.chat`.
     OffHere,
     /// This person's own `agent.chat` to it would be refused, or ask first.

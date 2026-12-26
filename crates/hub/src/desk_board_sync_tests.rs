@@ -1911,6 +1911,20 @@ async fn a_hub_lists_only_the_agents_its_person_may_reach() {
     );
 }
 
+/// A hub's own words of a refusal are redacted before they are cut, so a
+/// secret the cut falls in isn't kept as half of one.
+#[test]
+fn a_hubs_refusal_is_redacted_before_it_is_cut() {
+    let said = format!("{} sk-proj-{}", "x".repeat(285), "a1B2".repeat(10));
+    match super::forbidden(&said) {
+        RemoteError::Refused(why) => {
+            assert!(!why.contains("sk-proj"), "{why}");
+            assert_eq!(why.chars().count(), 300);
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
 /// A token a paired device minted, on an agent that isn't the default, sees
 /// only the board sync's tools there, as it does on the default agent.
 #[tokio::test]
