@@ -1203,6 +1203,28 @@ async fn a_helper_stopped_and_started_again_is_briefed_again_and_runs() {
         );
         let (again, briefed) = start().await;
         assert!(briefed && again.id == helper.id);
+        assert!(crate::boss::helpers::tell(
+            &hub.bosses,
+            &c,
+            &again,
+            "Check the indexes too.",
+            None
+        )
+        .await
+        .unwrap());
+        let said = Uuid::new_v5(&helper.id, b"Main: Check the indexes too.");
+        let starts = again.child.as_ref().unwrap().starts;
+        assert!(
+            store
+                .noticed(
+                    helper.id,
+                    &format!("main:{}:{starts}:{said}", c.latest_turn())
+                )
+                .await
+                .unwrap()
+                .is_some(),
+            "the same words in the same turn reach it once it is started again"
+        );
         assert_eq!(
             store.item(ask.id).await.unwrap().unwrap().held_by,
             Some(helper.id)
