@@ -5688,11 +5688,13 @@ rules:
                     // missing (the harbor failure mode), instead of the
                     // opaque os-error-2 every spawn would produce.
                     cc_service.spawn_cli_health_probe().await;
-                    // Hourly refresh of every project's base clones so the
-                    // first /cc of the day doesn't pay the wallclock cost
-                    // of fetching weeks of drift. Belt-and-braces with the
-                    // on-/cc auto-refresh from PR1.
-                    cc_service.spawn_periodic_project_refresh(std::time::Duration::from_secs(3600));
+                    // Hourly refresh of every project's base clones, on the
+                    // leader only, so a /cc session doesn't start from weeks
+                    // of drift.
+                    cc_service.spawn_periodic_project_refresh(
+                        std::time::Duration::from_secs(3600),
+                        Arc::clone(&default_service.leader_gate),
+                    );
                     // Sweep idle per-session turn locks every 5 minutes so the
                     // `turn_locks` map doesn't grow unbounded with distinct
                     // session keys over the process lifetime.

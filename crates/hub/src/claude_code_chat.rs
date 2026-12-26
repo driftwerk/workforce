@@ -39,6 +39,7 @@ use crate::coding_sandbox::{
     ensure_with_wait, CodingSandbox, HomeSpec, SandboxLauncher, WorkspaceSpec,
 };
 use crate::github_local::GithubCloneTool;
+use crate::leader_gate::LeaderGate;
 use crate::projects::workspace_scope;
 use crate::slack_blocks::{
     branch_staleness_blocks, chat_error_blocks, cli_missing_blocks, cloning_blocks,
@@ -766,14 +767,21 @@ impl ClaudeChatService {
     }
 
     /// Spawn a background task that re-pulls every project's base
-    /// clones every `interval`. Belt-and-braces with the on-/cc
-    /// auto-refresh from PR1: this keeps bases warm overnight so the
-    /// first /cc of the day doesn't pay the refresh wallclock at the
-    /// user's expense. Failures degrade to warn-and-continue.
+    /// clones every `interval`, so a `/cc` session starts from recent
+    /// commits without waiting on a fetch. Failures degrade to
+    /// warn-and-continue.
+    ///
+    /// Only the leader refreshes: instances share the data volume, and two
+    /// running git in one clone fail each other. Leadership is consulted
+    /// each tick, so the refresh follows a change of leader.
     ///
     /// Safe to call once at hub startup; calling more than once leaks
     /// task handles, so don't.
-    pub fn spawn_periodic_project_refresh(self: &Arc<Self>, interval: Duration) {
+    pub fn spawn_periodic_project_refresh(
+        self: &Arc<Self>,
+        interval: Duration,
+        leader_gate: Arc<LeaderGate>,
+    ) {
         let svc = Arc::clone(self);
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(interval);
@@ -783,6 +791,9 @@ impl ClaudeChatService {
             tick.tick().await;
             loop {
                 tick.tick().await;
+                if !leader_gate.is_leader() {
+                    continue;
+                }
                 if let Err(e) = svc.refresh_all_projects_once().await {
                     warn!(
                         target: "cc",
@@ -4086,6 +4097,32 @@ mod tests {
                 session,
                 agent_id,
             }
+        }
+
+        #[tokio::test]
+        async fn only_the_leader_refreshes_projects_and_the_refresh_follows_it() {
+            use std::sync::atomic::AtomicBool;
+
+            const HOUR: Duration = Duration::from_secs(3600);
+            let thread = thread(false).await;
+            let (lines, _guard, _others) = crate::log_testing::Lines::capture();
+            let passes = || lines.at("INFO", "cc periodic refresh pass complete").len();
+            let leads = Arc::new(AtomicBool::new(false));
+            let gate = Arc::new(LeaderGate::default());
+            gate.set_flag(Arc::clone(&leads));
+
+            tokio::time::pause();
+            thread.cc.spawn_periodic_project_refresh(HOUR, gate);
+            tokio::time::sleep(HOUR * 5 / 2).await;
+            assert_eq!(passes(), 0, "a follower leaves the clones alone");
+
+            leads.store(true, Ordering::Relaxed);
+            tokio::time::sleep(HOUR).await;
+            assert_eq!(passes(), 1, "a new leader takes the refresh up");
+
+            leads.store(false, Ordering::Relaxed);
+            tokio::time::sleep(HOUR * 2).await;
+            assert_eq!(passes(), 1, "a demoted leader stops");
         }
 
         impl Thread {
