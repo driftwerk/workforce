@@ -2509,6 +2509,7 @@ mod conversing;
 mod conversing_channels;
 mod conversing_machines;
 mod conversing_plans;
+mod conversing_reads;
 mod conversing_slack;
 
 mod decisions;
@@ -2530,6 +2531,7 @@ mod preferences;
 mod promises;
 mod quiet_turns;
 mod repeats;
+mod rich_output;
 mod silent_waits;
 mod slow_bosses;
 mod stalls;

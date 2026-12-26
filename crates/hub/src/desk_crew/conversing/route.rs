@@ -13,7 +13,7 @@ use crate::boss::roundup::{Line, Written};
 
 use super::super::{
     board, closing, digests, directives, find, github, inside, items, machines, notifications,
-    plan, plan_conversing, preferences, tickets, tools, watches,
+    plan, plan_conversing, preferences, rich, tickets, tools, watches,
 };
 
 /// What a tool's call is, as the crew does it.
@@ -166,6 +166,7 @@ fn crew_calls(tool: &str) -> Vec<&'static str> {
             digests::NAME,
             inside::NAME,
             notifications::NAME,
+            rich::NAME,
         ],
         "crew.start" => vec![
             "crew.start_session",
@@ -244,13 +245,15 @@ pub(crate) fn route(tool: &str, input: &Value) -> Result<Call, String> {
             logins: input["logins"].as_bool().unwrap_or(false),
         },
         "crew.read" => match (
+            input["rich_output"].as_bool(),
             input["notifications"].as_bool(),
             text(input, "facet"),
             text(input, "digest_id").is_some() || !input["turns"].is_null(),
         ) {
-            (Some(true), _, _) => Call::Read(notifications::NAME, input.clone()),
-            (_, Some(_), _) => Call::Read(inside::NAME, input.clone()),
-            (_, _, true) => Call::Read(digests::NAME, input.clone()),
+            (Some(true), _, _, _) => Call::Read(rich::NAME, input.clone()),
+            (_, Some(true), _, _) => Call::Read(notifications::NAME, input.clone()),
+            (_, _, Some(_), _) => Call::Read(inside::NAME, input.clone()),
+            (_, _, _, true) => Call::Read(digests::NAME, input.clone()),
             _ => Call::Read("crew.history", input.clone()),
         },
         "crew.start" => match (
@@ -586,10 +589,16 @@ fn own_fields(tool: &str) -> Vec<(&'static str, Value)> {
             "action",
             json!({ "type": "string", "enum": ["ask", "open", "settle"], "description": "ask (default) puts a question to the person; open lists what you asked that is still open, with item ids; settle closes one (item_id) once they answered it anywhere (answer, in their words) or it no longer applies (why)" }),
         )],
-        "crew.read" => vec![(
-            "notifications",
-            json!({ "type": "boolean", "description": "Read the person's notifications and reminders instead, newest first: agent_id gives one agent's, older_than reads on" }),
-        )],
+        "crew.read" => vec![
+            (
+                "notifications",
+                json!({ "type": "boolean", "description": "Read the person's notifications and reminders instead, newest first: agent_id gives one agent's, older_than reads on" }),
+            ),
+            (
+                "rich_output",
+                json!({ "type": "boolean", "description": "Read instead the exact syntax and examples of the rich blocks this chat draws, before you write one" }),
+            ),
+        ],
         "crew.sessions" => vec![(
             "logins",
             json!({ "type": "boolean", "description": "Also the person's logins (engine accounts), each with what runs on it" }),

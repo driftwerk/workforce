@@ -286,9 +286,9 @@ pub struct Charge {
     pub since: DateTime<Utc>,
 }
 
-/// What a conversation holds now: the notices it hasn't been given, those
-/// a turn has in hand (while any has, a turn runs), and what it owes and
-/// waits on.
+/// What a conversation holds now: the notices it hasn't been given that
+/// wake it, those a turn has in hand (while any has, a turn runs), and what
+/// it owes and waits on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Tally {
     pub pending: u64,

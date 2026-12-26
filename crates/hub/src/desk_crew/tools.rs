@@ -28,7 +28,7 @@ use super::{apart, CrewHub};
 
 /// Every `crew.*` tool: the ones it has at every level first (its reads,
 /// and what it asks of the person, which is never gated).
-pub const READ: [&str; 31] = [
+pub const READ: [&str; 32] = [
     "crew.overview",
     LOGINS,
     "crew.activity",
@@ -60,6 +60,7 @@ pub const READ: [&str; 31] = [
     super::machines::FOLDERS,
     super::watches::WATCH,
     super::watches::WATCHES,
+    super::rich::NAME,
 ];
 /// The tools of [`READ`] that can change something (what the boss owes,
 /// what it was told, how it is run): every other one only looks.
@@ -562,6 +563,7 @@ impl CrewTool {
                 self.account(crew, b, id, input["question"].as_str()).await
             }
             super::inside::NAME => crew.inside_tool(b, input).await,
+            super::rich::NAME => Ok(super::rich::guide(&b.service)),
             LOGINS => Ok(crew.logins_seen(seen)),
             super::spend::NAME => crew.spend(input, seen).await,
             super::assignments::LIST => {
@@ -1378,6 +1380,7 @@ pub(crate) fn describe(name: &str) -> &'static str {
                 super::github::describe(name)
             }
             super::decisions::NAME => super::decisions::DESCRIPTION,
+            super::rich::NAME => super::rich::DESCRIPTION,
             super::items::ASK => super::items::ASK_DESCRIPTION,
             super::items::CLOSE => super::items::CLOSE_DESCRIPTION,
             super::items::OPEN => super::items::OPEN_DESCRIPTION,
@@ -1459,6 +1462,7 @@ pub(crate) fn schema(name: &str, engines: impl Fn() -> Vec<&'static str>) -> Val
             super::github::schema(name)
         }
         super::decisions::NAME => super::decisions::schema(),
+        super::rich::NAME => super::rich::schema(),
         super::watches::WATCH | super::watches::WATCHES => super::watches::schema(name),
         super::items::ASK
         | super::items::CLOSE
@@ -1757,8 +1761,18 @@ impl CrewTool {
         self.run_in(input, Turn::Classic).await
     }
 
-    /// [`Self::run`], called in its boss's turn `turn`.
+    /// [`Self::run`], called in its boss's turn `turn`: GitHub read as the
+    /// boss on it, never held for Desk's own reads.
     pub(crate) async fn run_in(&self, input: Value, turn: Turn) -> Result<Value, String> {
+        workforce_skills::adapters::github::allowance::reading_or(
+            super::github::BOSS,
+            self.ran(input, turn),
+        )
+        .await
+    }
+
+    /// What its call with `input` comes to in `turn`.
+    async fn ran(&self, input: Value, turn: Turn) -> Result<Value, String> {
         let crew = self.crew.upgrade().ok_or("Desk is not running.")?;
         // Only while it still oversees this scope.
         let (service, oversight) = crew
@@ -1857,6 +1871,7 @@ mod tests {
                 super::super::assignments::LIST,
                 super::super::machines::MACHINES,
                 super::super::machines::FOLDERS,
+                super::super::rich::NAME,
             ],
             "a crew read that can change something is in KEEPS"
         );

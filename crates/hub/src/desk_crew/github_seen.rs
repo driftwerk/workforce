@@ -3,17 +3,24 @@
 //! inside a session read the same pull requests, by number or by branch.
 //!
 //! - **Kept.** A merged or closed pull request is read once, an open one
-//!   again after [`PULL_AGAIN`], a branch's list after [`BRANCH_AGAIN`],
-//!   and what GitHub has nothing of for the person after [`MISSING_FOR`];
+//!   again after [`PULL_AGAIN`] (once its checks finished, after
+//!   [`SETTLED_AGAIN`], or [`DRAFT_AGAIN`] for a draft), a branch's list
+//!   after [`BRANCH_AGAIN`], and what GitHub has nothing of for the person
+//!   after [`MISSING_FOR`];
 //!   the least lately used go past [`KEPT`]. The boss's own check
 //!   ([`Freshness::Settled`]) believes only what is settled, and
 //!   [`Freshness::Now`] reads it again whatever is kept.
 //! - **Paced.** At most [`PACE`] reads a minute, the rest answered from
-//!   what is kept, said with when it was read.
-//! - **Held off.** GitHub rate-limiting Desk, nothing is read until it says
-//!   (else [`HOLD`]); not connected, nothing for [`NOT_CONNECTED_FOR`].
+//!   what is kept, said with when it was read; the boss's own check on its
+//!   turn is counted but never held to it.
+//! - **Held off.** Not connected, nothing is read for
+//!   [`NOT_CONNECTED_FOR`]. GitHub's rate limit is held by the allowance
+//!   ledger ([`workforce_skills::adapters::github::allowance`]), the
+//!   person's key's own, which a person's turn passes where Desk's own
+//!   reads wait.
 //! - **Once.** One read at a time of each: whoever asks for it meanwhile is
-//!   given that read's answer.
+//!   given that read's answer, unless the rate limit held it, when each
+//!   asks for itself.
 
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
@@ -26,6 +33,8 @@ use parking_lot::Mutex;
 use serde_json::{json, Value};
 use tokio::sync::watch;
 
+use workforce_skills::adapters::github::allowance::{reading_or, Reader};
+
 use super::github::{self, GithubError};
 use super::{AgentService, CrewHub};
 
@@ -33,6 +42,12 @@ use super::{AgentService, CrewHub};
 /// again: GitHub's rate limit is everyone's, but a session waiting on its
 /// CI is told within minutes ([`super::plan_watch`]).
 const PULL_AGAIN: Duration = Duration::from_secs(5 * 60);
+/// How long an open pull request whose checks finished, on a head GitHub
+/// knew it could merge or not, is believed: what is left is its merge.
+const SETTLED_AGAIN: Duration = Duration::from_secs(10 * 60);
+/// How long a draft whose checks finished is believed: no one merges it
+/// while it is one.
+const DRAFT_AGAIN: Duration = Duration::from_secs(15 * 60);
 /// How long a branch's pull requests are believed.
 const BRANCH_AGAIN: Duration = Duration::from_secs(5 * 60);
 /// How long GitHub having nothing there for the person is believed: a
@@ -44,8 +59,6 @@ const KEPT: usize = 512;
 /// The most reads in [`PACE_WITHIN`].
 const PACE: usize = 30;
 const PACE_WITHIN: Duration = Duration::from_secs(60);
-/// How long nothing is read once GitHub rate-limits Desk without saying.
-const HOLD: Duration = Duration::from_secs(15 * 60);
 /// How long GitHub not connected is believed.
 const NOT_CONNECTED_FOR: Duration = Duration::from_secs(10 * 60);
 /// What the boss is told when GitHub is rate-limiting Desk and nothing of
@@ -111,6 +124,18 @@ impl Pull {
     /// mergeability said and not known yet.
     fn settling(&self) -> bool {
         self.open && self.said.get("mergeable").is_some_and(Value::is_null)
+    }
+
+    /// How long what GitHub said of it, open, is believed: longer once its
+    /// checks finished, as what is left is its merge, longest for a draft.
+    fn believed_for(&self) -> Duration {
+        let finished = matches!(self.checks.as_deref(), Some("success" | "failure"));
+        match (finished, self.draft) {
+            (false, _) => PULL_AGAIN,
+            (true, true) => DRAFT_AGAIN,
+            (true, false) if self.settling() => PULL_AGAIN,
+            (true, false) => SETTLED_AGAIN,
+        }
     }
 }
 
@@ -252,11 +277,15 @@ struct Flight<'a, K: Eq + Hash, T> {
     on: Side<K, T>,
     key: K,
     answer: watch::Sender<Option<Answer<T>>>,
+    /// Its answer was given, and its place given up with it.
+    landed: bool,
 }
 
 impl<K: Eq + Hash, T> Drop for Flight<'_, K, T> {
     fn drop(&mut self) {
-        (self.on)(&mut self.seen.lock()).0.reading.remove(&self.key);
+        if !self.landed {
+            (self.on)(&mut self.seen.lock()).0.reading.remove(&self.key);
+        }
     }
 }
 
@@ -265,23 +294,19 @@ impl<K: Eq + Hash, T> Drop for Flight<'_, K, T> {
 struct Gate {
     /// When each read of the last [`PACE_WITHIN`] was made.
     reads: VecDeque<Instant>,
-    /// Nothing is read before then: GitHub rate-limits Desk.
-    held_until: Option<Instant>,
     /// When GitHub was last found not connected.
     not_connected_at: Option<Instant>,
 }
 
 impl Gate {
-    /// Whether GitHub may be read at `now`, counted when it may.
-    fn open(&mut self, now: Instant) -> Result<(), Unseen> {
+    /// Whether GitHub may be read at `now`, counted when it may: held to
+    /// the pace only when `paced`.
+    fn open(&mut self, now: Instant, paced: bool) -> Result<(), Unseen> {
         if self
             .not_connected_at
             .is_some_and(|at| now.saturating_duration_since(at) < NOT_CONNECTED_FOR)
         {
             return Err(Unseen::NotConnected);
-        }
-        if self.held_until.is_some_and(|until| now < until) {
-            return Err(Unseen::Held(Held::Limited));
         }
         while self
             .reads
@@ -290,21 +315,24 @@ impl Gate {
         {
             self.reads.pop_front();
         }
-        if self.reads.len() >= PACE {
+        if paced && self.reads.len() >= PACE {
             return Err(Unseen::Held(Held::Paced));
         }
         self.reads.push_back(now);
         Ok(())
     }
 
-    /// Takes in how a read made at `now` went: GitHub connected, not, or
-    /// rate-limiting Desk.
+    /// Takes in how a read made at `now` went: GitHub connected or not; a
+    /// read the rate limit held gives its place in the pace back, as
+    /// nothing was read.
     fn learn(&mut self, got: &Result<Value, GithubError>, now: Instant) {
         match got {
             Ok(_) => self.not_connected_at = None,
             Err(GithubError::NotConnected) => self.not_connected_at = Some(now),
-            Err(GithubError::RateLimited { retry_after, .. }) => {
-                self.held_until = Some(now + retry_after.unwrap_or(HOLD));
+            Err(GithubError::RateLimited { .. }) => {
+                if let Some(at) = self.reads.iter().rposition(|at| *at == now) {
+                    self.reads.remove(at);
+                }
             }
             Err(GithubError::NotFound | GithubError::Other(_)) => {}
         }
@@ -312,12 +340,14 @@ impl Gate {
 }
 
 /// What `key` answers at `now`: what is kept when it is `fresh`, else
-/// nothing when GitHub may be read now, else what is kept, said held.
+/// nothing when GitHub may be read now (held to the pace when `paced`),
+/// else what is kept, said held.
 fn kept_or_read<K: Eq + Hash, T: Clone>(
     kept: &mut HashMap<K, Kept<T>>,
     gate: &mut Gate,
     key: &K,
     fresh: impl Fn(&Kept<T>) -> bool,
+    paced: bool,
     now: Instant,
 ) -> Result<Option<Seen<T>>, Unseen> {
     match kept.get_mut(key) {
@@ -325,7 +355,7 @@ fn kept_or_read<K: Eq + Hash, T: Clone>(
             k.used = now;
             Ok(Some(k.seen(None)))
         }
-        found => match (gate.open(now), found) {
+        found => match (gate.open(now, paced), found) {
             (Ok(()), _) => Ok(None),
             (Err(Unseen::Held(h)), Some(k)) => {
                 k.used = now;
@@ -373,8 +403,22 @@ fn failed<T>(kept: Option<Seen<T>>, error: GithubError) -> Result<Seen<T>, Unsee
             held: Some(Held::Limited),
             ..k
         }),
+        (GithubError::RateLimited { .. }, None) => Err(Unseen::Held(Held::Limited)),
         (e, _) => Err(Unseen::Failed(e.to_string())),
     }
+}
+
+/// Whether `answer` is the rate limit holding a read: whoever waited on it
+/// asks for itself, as a person's turn may be let through where Desk's own
+/// reads are held.
+fn limited<T>(answer: &Answer<T>) -> bool {
+    matches!(
+        answer,
+        Ok(Seen {
+            held: Some(Held::Limited),
+            ..
+        }) | Err(Unseen::Held(Held::Limited))
+    )
 }
 
 /// What is kept answers: none, GitHub has nothing there.
@@ -391,10 +435,10 @@ fn found<T>(seen: Seen<Option<T>>) -> Answer<T> {
 
 /// What `key` answers through `seen`, `on` its kind's shelf: what is kept
 /// when it is `fresh`, else what `read` gets, made a `T` by `of`, when
-/// GitHub may be read now, else what is kept, said held. GitHub having
-/// nothing there is kept too. One read of `key` at a time: whoever asks
-/// meanwhile is given its answer, and reads again when it is dropped
-/// unanswered.
+/// GitHub may be read now (held to the pace when `paced`), else what is
+/// kept, said held. GitHub having nothing there is kept too. One read of
+/// `key` at a time: whoever asks meanwhile is given its answer, and reads
+/// again when it is dropped unanswered.
 async fn through<K, T, F>(
     seen: &Mutex<GithubSeen>,
     on: Side<K, T>,
@@ -402,6 +446,7 @@ async fn through<K, T, F>(
     fresh: impl Fn(&Kept<Option<T>>) -> bool,
     read: impl FnOnce() -> F,
     of: impl FnOnce(&Value) -> T,
+    paced: bool,
     now: Instant,
 ) -> Answer<T>
 where
@@ -416,7 +461,9 @@ where
             match shelf.reading.get(&key) {
                 Some(waiting) => waiting.clone(),
                 None => {
-                    if let Some(answer) = kept_or_read(&mut shelf.kept, gate, &key, &fresh, now)? {
+                    if let Some(answer) =
+                        kept_or_read(&mut shelf.kept, gate, &key, &fresh, paced, now)?
+                    {
                         return found(answer);
                     }
                     let (answer, waiting) = watch::channel(None);
@@ -426,21 +473,24 @@ where
             }
         };
         if let Ok(Some(answer)) = waiting.wait_for(Option::is_some).await.map(|a| a.clone()) {
-            return answer;
+            if !limited(&answer) {
+                return answer;
+            }
         }
     };
-    let flight = Flight {
+    let mut flight = Flight {
         seen,
         on,
         key,
         answer,
+        landed: false,
     };
     let got = read().await;
     let answer = {
         let mut s = seen.lock();
         let (shelf, gate) = on(&mut s);
         gate.learn(&got, now);
-        match got {
+        let answer = match got {
             Ok(got) => Ok(keep(
                 &mut shelf.kept,
                 flight.key.clone(),
@@ -450,7 +500,10 @@ where
             Err(GithubError::NotFound) => Ok(keep(&mut shelf.kept, flight.key.clone(), None, now)),
             Err(e) => failed(shelf.kept.get(&flight.key).map(|k| k.seen(None)), e),
         }
-        .and_then(found)
+        .and_then(found);
+        shelf.reading.remove(&flight.key);
+        flight.landed = true;
+        answer
     };
     flight.answer.send_replace(Some(answer.clone()));
     answer
@@ -480,7 +533,7 @@ where
     F: Future<Output = Result<Value, GithubError>>,
 {
     let fresh = |k: &Kept<Option<Pull>>| match freshness {
-        Freshness::Kept => believed(k, now, |p: &Pull, age| !p.open || age < PULL_AGAIN),
+        Freshness::Kept => believed(k, now, |p: &Pull, age| !p.open || age < p.believed_for()),
         Freshness::Settled => k.value.as_ref().is_some_and(|p| {
             p.merged || (now.saturating_duration_since(k.read) < PULL_AGAIN && !p.settling())
         }),
@@ -493,6 +546,7 @@ where
         fresh,
         || read(github::PR, json!({ "repo": repo, "number": n })),
         |got| Pull::of(n, got),
+        freshness == Freshness::Kept,
         now,
     )
     .await
@@ -519,6 +573,7 @@ where
         fresh,
         || read(github::BRANCH, json!({ "repo": repo, "branch": branch })),
         listed_of,
+        true,
         now,
     )
     .await?;
@@ -611,29 +666,29 @@ impl GithubSeen {
 }
 
 impl CrewHub {
-    /// How `service`'s GitHub reads are made: as the person; none without
+    /// How `service`'s GitHub reads are made: as the person, counted as
+    /// `reader` unless the task names its own (a boss's turn); none without
     /// one, so nothing is read or learnt of GitHub for anyone.
     fn github_reader(
         &self,
         service: &Arc<AgentService>,
+        reader: Reader,
     ) -> Option<impl Fn(&'static str, Value) -> Reading> {
         let person = self.person(Some(service))?;
         let service = Arc::clone(service);
         Some(move |name, input| -> Reading {
             let (person, service) = (person.clone(), Arc::clone(&service));
             Box::pin(async move {
+                let fetch = github::fetch(
+                    service.vault.clone(),
+                    service.global_vault.clone(),
+                    &service.config,
+                    &service.tools,
+                    name,
+                    &input,
+                );
                 workforce_agent::runner::CURRENT_USER_ID
-                    .scope(
-                        person,
-                        github::fetch(
-                            service.vault.clone(),
-                            service.global_vault.clone(),
-                            &service.config,
-                            &service.tools,
-                            name,
-                            &input,
-                        ),
-                    )
+                    .scope(person, reading_or(reader, fetch))
                     .await
             })
         })
@@ -647,7 +702,7 @@ impl CrewHub {
         repo: &str,
         n: u64,
     ) -> Option<Pull> {
-        let read = self.github_reader(service)?;
+        let read = self.github_reader(service, github::PULLS)?;
         match pull(
             &self.github_seen,
             &read,
@@ -678,7 +733,7 @@ impl CrewHub {
             .try_with(Clone::clone)
             .ok();
         let read = self
-            .github_reader(service)
+            .github_reader(service, github::BOSS)
             .filter(|_| turn.is_some() && turn == self.person(Some(service)));
         let Some(read) = read else {
             return github::read(
@@ -733,7 +788,9 @@ impl CrewHub {
         repo: &str,
         branch: &str,
     ) -> Result<Seen<Option<Pull>>, Unseen> {
-        let read = self.github_reader(service).ok_or(Unseen::NotConnected)?;
+        let read = self
+            .github_reader(service, github::PULLS)
+            .ok_or(Unseen::NotConnected)?;
         branch_pull(&self.github_seen, &read, repo, branch, Instant::now()).await
     }
 
@@ -855,7 +912,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_open_pull_request_is_read_again_after_five_minutes_a_merged_one_never() {
+    async fn a_draft_still_checking_is_read_again_after_five_minutes_a_merged_one_never() {
         let server = MockServer::start().await;
         no_writes(&server).await;
         pr_at(
@@ -882,26 +939,11 @@ mod tests {
             .unwrap();
         assert!(open.value.open && open.value.draft && open.held.is_none());
         assert_eq!(open.value.head.as_deref(), Some("abc"));
-        pull(
-            &seen,
-            &read,
-            "acme/web",
-            7,
-            Freshness::Kept,
-            t0 + 4 * MINUTE,
-        )
-        .await
-        .unwrap();
-        pull(
-            &seen,
-            &read,
-            "acme/web",
-            7,
-            Freshness::Kept,
-            t0 + 6 * MINUTE,
-        )
-        .await
-        .unwrap();
+        for at in [t0 + 4 * MINUTE, t0 + 6 * MINUTE] {
+            pull(&seen, &read, "acme/web", 7, Freshness::Kept, at)
+                .await
+                .unwrap();
+        }
         for at in [t0, t0 + 60 * MINUTE] {
             let merged = pull(&seen, &read, "acme/web", 8, Freshness::Kept, at)
                 .await
@@ -1097,7 +1139,7 @@ mod tests {
             .mount(&server)
             .await;
         pr(limited).up_to_n_times(1).expect(1).mount(&server).await;
-        pr(open).expect(1).mount(&server).await;
+        pr(open).expect(0).mount(&server).await;
         Mock::given(method("GET"))
             .and(path("/repos/acme/web/pulls/10"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({"state": "open"})))
@@ -1139,7 +1181,7 @@ mod tests {
             .await,
             Err(Unseen::Held(Held::Limited))
         );
-        let again = pull(
+        let still = pull(
             &seen,
             &read,
             "acme/web",
@@ -1149,7 +1191,49 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(again.held, None, "past its retry, it reads again");
+        assert_eq!(
+            still.held,
+            Some(Held::Limited),
+            "until GitHub's own wait is over, nothing is sent"
+        );
+    }
+
+    #[test]
+    fn one_whose_checks_finished_is_believed_longer_a_draft_longest() {
+        let said = |mergeable: Value| json!({ "mergeable": mergeable });
+        let open = |checks: &str, draft: bool, mergeable: Value| Pull {
+            open: true,
+            draft,
+            checks: Some(checks.to_string()),
+            said: said(mergeable),
+            ..Pull::default()
+        };
+        assert_eq!(
+            open("pending", false, json!(true)).believed_for(),
+            PULL_AGAIN
+        );
+        assert_eq!(
+            open("success", false, json!(true)).believed_for(),
+            SETTLED_AGAIN
+        );
+        assert_eq!(
+            open("failure", false, json!(false)).believed_for(),
+            SETTLED_AGAIN
+        );
+        assert_eq!(
+            open("success", false, Value::Null).believed_for(),
+            PULL_AGAIN,
+            "GitHub still working out whether it can merge"
+        );
+        assert_eq!(
+            open("pending", true, json!(true)).believed_for(),
+            PULL_AGAIN,
+            "a draft's checks still run"
+        );
+        assert_eq!(
+            open("success", true, json!(true)).believed_for(),
+            DRAFT_AGAIN
+        );
     }
 
     #[tokio::test]
@@ -1332,21 +1416,34 @@ mod tests {
     }
 
     #[test]
-    fn a_rate_limit_without_a_retry_holds_a_quarter_hour() {
+    fn reads_the_rate_limit_held_never_use_up_the_pace() {
         let mut gate = Gate::default();
-        let t0 = Instant::now();
-        gate.learn(
-            &Err(GithubError::RateLimited {
-                retry_after: None,
-                said: "limited".into(),
-            }),
-            t0,
-        );
+        let now = Instant::now();
+        let held: Result<Value, GithubError> = Err(GithubError::RateLimited {
+            retry_after: Some(MINUTE),
+            said: String::new(),
+        });
+        for _ in 0..PACE * 2 {
+            assert_eq!(gate.open(now, true), Ok(()));
+            gate.learn(&held, now);
+        }
+        assert_eq!(gate.open(now, true), Ok(()), "a turn's read still goes");
+    }
+
+    #[test]
+    fn the_boss_checking_on_its_turn_is_never_held_to_the_pace() {
+        let mut gate = Gate::default();
+        let now = Instant::now();
+        for _ in 1..PACE {
+            assert_eq!(gate.open(now, true), Ok(()));
+        }
+        assert_eq!(gate.open(now, false), Ok(()), "the boss's own check");
         assert_eq!(
-            gate.open(t0 + 14 * MINUTE),
-            Err(Unseen::Held(Held::Limited))
+            gate.open(now, true),
+            Err(Unseen::Held(Held::Paced)),
+            "counted all the same"
         );
-        assert_eq!(gate.open(t0 + 15 * MINUTE), Ok(()));
+        assert_eq!(gate.open(now, false), Ok(()), "and still never held");
     }
 
     #[tokio::test]

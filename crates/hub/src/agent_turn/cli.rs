@@ -22,7 +22,9 @@ use workforce_agent::turn_journal::TurnJournal;
 use workforce_common::session::{EngineSlot, Session};
 use workforce_common::subscription::Served;
 
-use super::conversation::{answered, keeps_passages, opening, Conversation, Reading, Transcript};
+use super::conversation::{
+    answered, keeps_passages, opening, read_out, Conversation, Reading, Transcript,
+};
 use super::kept::{transcript_file, Kept, TranscriptKeeper};
 use super::pulse::{Pulse, Tap};
 use super::round::{continued, drain, Round, RoundEnd, RoundInput};
@@ -721,20 +723,32 @@ impl AgentTurnRig {
         let (follow_ups, mut stopping) = drain(inbox.as_mut(), &mut pending);
         took(turn.progress.as_ref(), &follow_ups).await;
         tally.injected.extend(follow_ups);
-        let opening_of = |transcript: &Transcript, tally: &Tally, stopping: bool| {
-            RoundInput::of(
-                afresh
-                    .iter()
-                    .filter(|_| !transcript.resume)
-                    .map(|text| ContentBlock::Text { text: text.clone() })
-                    .chain(opening(&turn.task, transcript, conversation))
-                    .collect(),
-                &tally.injected,
-                stopping,
-                turn.max_turns,
-            )
-        };
-        let mut input = opening_of(&transcript, &tally, stopping);
+        let opening_of =
+            |transcript: &Transcript, opened: Vec<ContentBlock>, tally: &Tally, stopping: bool| {
+                RoundInput::of(
+                    afresh
+                        .iter()
+                        .filter(|_| !transcript.resume)
+                        .map(|text| ContentBlock::Text { text: text.clone() })
+                        .chain(opened)
+                        .collect(),
+                    &tally.injected,
+                    stopping,
+                    turn.max_turns,
+                )
+            };
+        let opened = opening(&turn.task, &transcript, conversation);
+        if let Some(c) = conversation.filter(|c| c.session.is_boss_conversation()) {
+            read_out(
+                &instructions.text,
+                afresh.as_deref(),
+                &turn.task,
+                &opened,
+                transcript.resume,
+                c,
+            );
+        }
+        let mut input = opening_of(&transcript, opened, &tally, stopping);
         let mut recovered = false;
         let mut produced = false;
         let answer = loop {
@@ -784,7 +798,8 @@ impl AgentTurnRig {
                     recovered = true;
                     tracing::warn!(agent = %service.agent_id, route = %route, "the turn's transcript is gone or past its model's window; starting a fresh one");
                     transcript = Transcript::fresh();
-                    input = opening_of(&transcript, &tally, stopping);
+                    let opened = opening(&turn.task, &transcript, conversation);
+                    input = opening_of(&transcript, opened, &tally, stopping);
                     continue;
                 }
                 let failure =

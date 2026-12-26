@@ -9,9 +9,10 @@
 //!   ([`super::github::read`]), with the person's own key: nothing is
 //!   written. Not connected, the watch ends at once saying so.
 //! - **Bounded.** At most [`MAX_OPEN`] open for one boss and person, each
-//!   for at most [`MAX_HOURS`] (24 by default), polled at most once a
-//!   crew minute, backing off after a failed read; a watch on a plan ends
-//!   with its plan.
+//!   for at most [`MAX_HOURS`] (24 by default), polled every
+//!   [`EVERY_MINUTES`] crew minutes ([`MERGE_MINUTES`] for one waiting on a
+//!   merge), backing off after a failed read; GitHub refusing it for its
+//!   rate limit isn't a failed read. A watch on a plan ends with its plan.
 
 use std::sync::Arc;
 
@@ -24,6 +25,7 @@ use workforce_desk::boss_watch::{
     NewWatch, Opened, Watch, WatchKind, DEFAULT_HOURS, MAX_HOURS, MAX_OPEN,
 };
 use workforce_desk::model::SessionView;
+use workforce_skills::adapters::github::allowance::reading;
 
 use super::orchestrator::Notice;
 use super::tools::Bound;
@@ -35,6 +37,20 @@ pub(super) use crate::boss::watch::{WATCH, WATCHES, WATCHES_DESCRIPTION};
 
 /// After a failed read, how many crew minutes until the next.
 const BACKOFF_MINUTES: u32 = 5;
+/// How many crew minutes between reads of a watch.
+const EVERY_MINUTES: u32 = 2;
+/// How many crew minutes between reads of a pull request watched until it
+/// merges.
+const MERGE_MINUTES: u32 = 5;
+
+/// How many crew minutes after its last read `w` is read again.
+fn every_minutes(w: &Watch) -> u32 {
+    match (w.failures > 0, w.kind, w.until_merged) {
+        (true, _, _) => BACKOFF_MINUTES,
+        (false, WatchKind::Pr, true) => MERGE_MINUTES,
+        _ => EVERY_MINUTES,
+    }
+}
 
 /// How long a watch whose end was told is kept, in days.
 const KEPT_TOLD_DAYS: i64 = 7;
@@ -444,13 +460,10 @@ impl CrewHub {
                 .is_none_or(|at| now >= at)
                 .then(|| ("the time came".into(), None));
         }
-        // Backing off after a failed read.
-        if w.failures > 0 {
-            let back = chrono::Duration::from_std(self.timing.minute * BACKOFF_MINUTES)
-                .unwrap_or_default();
-            if w.polled_at.is_some_and(|at| now - at < back) {
-                return None;
-            }
+        let wait =
+            chrono::Duration::from_std(self.timing.minute * every_minutes(w)).unwrap_or_default();
+        if w.polled_at.is_some_and(|at| now - at < wait) {
+            return None;
         }
         let Some((service, _)) = self.overseer_named(&w.boss) else {
             return Some((
@@ -468,23 +481,29 @@ impl CrewHub {
                 json!({ "repo": w.repo, "run_id": w.run_id }),
             ),
         };
+        let read = super::github::read(
+            service.vault.clone(),
+            service.global_vault.clone(),
+            &service.config,
+            &service.tools,
+            name,
+            &input,
+        );
+        let reader = super::github::since(super::github::WATCHES, w.created_at);
         let read = workforce_agent::runner::CURRENT_USER_ID
-            .scope(
-                w.person.clone(),
-                super::github::read(
-                    service.vault.clone(),
-                    service.global_vault.clone(),
-                    &service.config,
-                    &service.tools,
-                    name,
-                    &input,
-                ),
-            )
+            .scope(w.person.clone(), reading(reader, read))
             .await;
         let got = match read {
             Ok(v) => v,
             Err(super::github::GithubError::NotConnected) => {
                 return Some(("GitHub isn't connected for the person, so it can't be watched: tell them \"Connect GitHub to let me check.\"".into(), None));
+            }
+            Err(super::github::GithubError::RateLimited { retry_after, .. }) => {
+                tracing::debug!(watch = %w.id, ?retry_after, "GitHub couldn't be read for a watch for its rate limit; it waits");
+                if let Err(e) = self.desk.store().watch_waited(w.id).await {
+                    tracing::warn!(error = %format!("{e:#}"), "a watch's read wasn't noted");
+                }
+                return None;
             }
             Err(e) => {
                 if w.failures + 1 >= MAX_FAILED_READS {
@@ -637,6 +656,18 @@ mod tests {
         assert!(ended(&until, &closed)
             .unwrap()
             .contains("closed without merging"));
+    }
+
+    #[test]
+    fn a_watch_waiting_on_a_merge_is_read_less_often_and_a_failing_one_least() {
+        assert_eq!(every_minutes(&watch(WatchKind::Pr, false)), EVERY_MINUTES);
+        assert_eq!(every_minutes(&watch(WatchKind::Run, false)), EVERY_MINUTES);
+        assert_eq!(every_minutes(&watch(WatchKind::Pr, true)), MERGE_MINUTES);
+        let failing = Watch {
+            failures: 1,
+            ..watch(WatchKind::Pr, true)
+        };
+        assert_eq!(every_minutes(&failing), BACKOFF_MINUTES);
     }
 
     #[test]

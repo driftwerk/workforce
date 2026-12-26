@@ -1,0 +1,78 @@
+# Main's opening: what PR 4 left (DW-1205, PR 5)
+
+Follows `designs/dw-1205-opening-diet.md` (hub #853) and closes the gaps listed under its "Not in this PR".
+
+## Rich output on demand
+
+- **Where it is read.** The whole Rich output section is read from the tool a boss really has. It is given for the conversation the call is made in: the features the agent has on (`[rich]`), intersected with what the client renders, and on a spoken turn only what works heard.
+  - A conversation boss, main among them, has its 18 boss tools. It reads the section with `crew.read` and `rich_output: true`.
+  - A boss on the classic crew tools reads it with the new crew read tool `crew.rich_output`.
+  - A Desk group's conversation boss, whose `crew.read` reaches a Desk elsewhere, has `rich_output: true` answered on the hub, for the conversation the call is made in.
+  - A Desk group's classic boss is offered neither on its turn's surface, so it is still taught the section whole.
+- **One source.** The prompt and the read both get their features from `turn_loop::rich_taught`, so they cannot drift.
+- **What a boss conversation's prompt carries.** When its turn is offered either tool, it carries a short `## Rich output` block instead of the whole section:
+  - the fences it may write, each with when it is used (a table for any tabular result of 3 or more rows, a form for input needed before acting, and so on);
+  - how to call the tool it has;
+  - the rule for writing numbers in prose.
+- **Everyone else is unchanged.** Every other conversation, and a boss offered neither tool, is still taught the section whole.
+- **Why no existing loader.** The know-how and skills loaders hold other things, so neither could carry this.
+- **Tests.** Both reads are tested from the boss's own tools and through the MCP route a Claude Code boss calls them by, each in the conversation's own session. A prompt test covers main with each read, and a Desk group's boss on its real turn surface.
+
+## Per-turn parts held in a boss conversation
+
+These holds apply to a boss conversation's rounds, main's among them: the session carries the boss mark or claims a Desk boss. Each part is held only when the tool that reads the rest is on the agent's surface. When that tool is missing, the part stays whole.
+
+| Part | Held to | Where the rest is read |
+|---|---|---|
+| Recalled memories | each one's first 500 characters (still at most 8) | `memory` with action `recall` |
+| Daily notes | each day's newest 2,000 characters, from a whole line | `notes` with action `read_daily` and the date |
+
+These parts are already bounded, so they are not held again here:
+- **Already bounded where they are built:**
+  - lessons, by the inject limit;
+  - self-learned knowledge, by `recall_top_k`;
+  - deep expertise, by its node and body budgets;
+  - other sessions, by 10 sessions with 3 tasks each;
+  - the crew block, by 12,000 characters;
+  - the Desk work digest, by 6,000 characters. It is fenced as the person's Desk's data, and a cut of the fenced block would leave its fence open.
+- **Fixed in size:** the runtime and voice blocks.
+
+The person's words and Desk's promises are never in a held part.
+
+## Main's catch-up pointer
+
+The catch-up of main keeps 12K characters and says that `crew.read` with the boss's own agent_id reads the rest. That read gives the newest 20 messages unless asked for more. Twenty short messages can fall inside what the catch-up already holds, so the pointer now says to ask for up to 100. A test shows the boss is allowed this read of its own Desk DM, and that it returns the oldest message the catch-up left out, on both engine paths.
+
+## Setup step by step
+
+- **Marks.** A boss turn notes each step its setup reaches: `live`, `admitted`, `claimed`, `context`, `tools`, `system`, each named context part, `prompt`, `chain` and `compacted`. On the Claude Code engine it also notes `engine_auth`, `engine_tools` and `engine_started`.
+- **Where they are logged.** "a boss turn ended" carries them as two fields:
+  - `set_up_steps`: each step up to the run being set up, timed from the turn's start;
+  - `first_call_steps`: each step after that, until the model's first call.
+- **What is logged.** Step names and milliseconds only.
+
+## How big a fresh opening of main is
+
+`a_fresh_opening_of_main_is_held_beside_its_tool_names` builds a fresh opening of main from fixtures, with every source full. It covers:
+- the real system prompt and turn context of a boss conversation;
+- 30 long preferences;
+- the held parts at their holds, and the Desk work digest at its cap;
+- the crew block at its cap;
+- the boss's channel prompt;
+- the owed blocks;
+- the board;
+- a catch-up of a compacted conversation whose rows are as a real main's: the person's DM rows shown only, the rounds that gave them, and Desk's replies;
+- a round of notices.
+
+Lessons, training, self-learned knowledge, deep expertise and other sessions are bounded where they are built, and are empty in it. The tool names are left out of the total, because Claude Code defers them.
+
+The total is about 32,000 tokens, over the 30,000 aimed at, and the test holds it under 33,000. It also checks that these survive:
+- the person's newest words;
+- Desk's newest reply;
+- the promises;
+- every pointer to where the rest is read.
+
+## Not done
+
+- **Tool names.** Serving bosses fewer tools is still a change of its own.
+- **The person's words given twice.** A fresh main is given the person's words of the last day whole in their own block. Its catch-up replays the rounds that gave them, so it carries them too. Their DM rows are shown only, never replayed, so leaving those rows out saves nothing. Giving the words once needs the catch-up to leave them out of the rounds it replays, which is a change of its own.

@@ -335,13 +335,15 @@ impl Hub {
         .await;
     }
 
-    /// The boss's model never answers a round carrying `marker` in time.
+    /// The boss's model never answers a round carrying `marker` in time:
+    /// a streamed request, so the light model's quick reply is no round.
     async fn stalls(&self, marker: &str) {
-        use wiremock::matchers::{body_string_contains, method, path};
+        use wiremock::matchers::{body_partial_json, body_string_contains, method, path};
         use wiremock::{Mock, ResponseTemplate};
         Mock::given(method("POST"))
             .and(path("/v1/chat/completions"))
             .and(body_string_contains(marker))
+            .and(body_partial_json(serde_json::json!({ "stream": true })))
             .respond_with(ResponseTemplate::new(200).set_delay(std::time::Duration::from_secs(600)))
             .up_to_n_times(1)
             .with_priority(1)
@@ -401,7 +403,7 @@ impl Github for Green {
 
 /// The boss's watch on pull request `number` of `acme/web`, for `item`
 /// that `session` works on, due a look now.
-fn pr_watch(conversation: Uuid, number: i64, item: Uuid, session: Uuid) -> Watch {
+pub(super) fn pr_watch(conversation: Uuid, number: i64, item: Uuid, session: Uuid) -> Watch {
     let now = Utc::now();
     Watch {
         id: Uuid::new_v4(),

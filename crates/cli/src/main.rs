@@ -5301,6 +5301,7 @@ rules:
                     store,
                     bus: workforce_hub::boss::bus::of_hub(nats_for_gateway.clone()),
                 });
+            workforce_hub::github_usage::spawn(background_cancel.clone());
             if let Some(bosses) = boss.clone() {
                 workforce_hub::boss::watch::Poller::of_hub(bosses, Arc::clone(&registry))
                     .spawn(background_cancel.clone());

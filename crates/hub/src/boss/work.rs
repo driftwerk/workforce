@@ -46,7 +46,7 @@ pub const OPEN_MAX: usize = 200;
 const SPACE_SHORT: usize = OPEN_MAX * 9 / 10;
 /// The most characters the index of the list given again takes, all told,
 /// and the most a list read takes.
-const INDEX_CHARS: usize = 32_000;
+const INDEX_CHARS: usize = 6_000;
 const LIST_CHARS: usize = 40_000;
 /// What the index's header, fence and closing lines are given of it.
 const INDEX_FRAME: usize = 1_000;
@@ -504,7 +504,7 @@ fn render(items: &[WorkItem], max: usize) -> Vec<String> {
 
 /// As many of `entries` as `chars` characters and `most` entries hold, in
 /// their order, and how many are left out.
-fn cut(entries: Vec<String>, most: usize, chars: usize) -> (Vec<String>, usize) {
+pub(super) fn cut(entries: Vec<String>, most: usize, chars: usize) -> (Vec<String>, usize) {
     let all = entries.len();
     let kept: Vec<String> = entries
         .into_iter()
@@ -673,7 +673,8 @@ fn fenced(text: &str) -> String {
 /// turn): its open items as a tree in their order, each by its handle,
 /// state, title and holder, with how many closed items stand under it;
 /// never the closed items themselves, and never past [`OPEN_MAX`] items or
-/// [`INDEX_CHARS`] characters.
+/// [`INDEX_CHARS`] characters, kept by [`urgency`] and shown as a tree of
+/// what is kept.
 pub fn regiven(items: &[WorkItem]) -> String {
     let open: Vec<&WorkItem> = items.iter().filter(|i| i.state.is_open()).collect();
     let open_ids: HashSet<Uuid> = open.iter().map(|i| i.id).collect();
@@ -685,11 +686,27 @@ pub fn regiven(items: &[WorkItem]) -> String {
             *counts.entry(parent).or_default() += 1;
             counts
         });
-    let entries = in_order(&by_parent(open.iter().copied()))
-        .into_iter()
-        .map(|(depth, item)| indexed(depth, item, closed_under.get(&item.id).copied()))
+    let entry = |(depth, item): (usize, &WorkItem)| {
+        indexed(depth, item, closed_under.get(&item.id).copied())
+    };
+    let mut ranked = in_order(&by_parent(open.iter().copied()));
+    ranked.sort_by_key(|(_, item)| urgency(item));
+    let (fits, _) = cut(
+        ranked.iter().copied().map(entry).collect(),
+        OPEN_MAX,
+        INDEX_CHARS - INDEX_FRAME,
+    );
+    let kept: HashSet<Uuid> = ranked
+        .iter()
+        .take(fits.len())
+        .map(|(_, item)| item.id)
         .collect();
-    let (shown, _) = cut(entries, OPEN_MAX, INDEX_CHARS - INDEX_FRAME);
+    let shown: Vec<String> = in_order(&by_parent(
+        open.iter().copied().filter(|item| kept.contains(&item.id)),
+    ))
+    .into_iter()
+    .map(entry)
+    .collect();
     let left = open.len() - shown.len();
     let closed_elsewhere = items.len() - open.len() - closed_under.values().sum::<usize>();
     let listing = match shown.is_empty() {
@@ -713,6 +730,17 @@ pub fn regiven(items: &[WorkItem]) -> String {
         .collect::<Vec<_>>()
         .join("\n");
     format!("{INDEX}\n{INDEX_READS}\n{}", fenced(&body))
+}
+
+/// How soon `item` is to be seen again, the least first: the person's
+/// asks, promises to them and what waits on them, then what is being done,
+/// then the rest.
+fn urgency(item: &WorkItem) -> u8 {
+    match (&item.kind, &item.holder, &item.state) {
+        (ItemKind::Ask | ItemKind::Promise, _, _) | (_, Holder::Person, _) => 0,
+        (_, _, ItemState::Doing) => 1,
+        _ => 2,
+    }
 }
 
 /// `n` of `what`, as said.
