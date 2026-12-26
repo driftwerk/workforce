@@ -3075,6 +3075,22 @@ pub(super) async fn charges(store: &dyn BossStore) {
         .await
         .unwrap();
     store.prune(later).await.unwrap();
+    assert!(
+        store
+            .charged_to(&session.to_string())
+            .await
+            .unwrap()
+            .is_some(),
+        "a session that holds other open work stays charged"
+    );
+    store
+        .save_item(&WorkItem {
+            state: ItemState::Done,
+            ..store.item(same_session.id).await.unwrap().unwrap()
+        })
+        .await
+        .unwrap();
+    store.prune(later).await.unwrap();
     assert_eq!(
         store.charged_to(&session.to_string()).await.unwrap(),
         None,
