@@ -7,7 +7,6 @@ use chrono::Utc;
 use uuid::Uuid;
 
 use super::Desk;
-use crate::model::SessionState;
 use crate::picture::{Happened, Note, What};
 
 impl Desk {
