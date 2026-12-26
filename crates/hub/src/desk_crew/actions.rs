@@ -2503,6 +2503,7 @@ impl CrewHub {
                 Ok(format!("stopped {}", v.label()))
             }
             Action::Close { session, asked } => {
+                let looked = chrono::Utc::now();
                 let was = d.view(*session).map_err(plain)?;
                 let boss = by.party.kind == crew::PartyKind::Manager;
                 let asked = *asked && boss;
@@ -2561,8 +2562,6 @@ impl CrewHub {
                     false => None,
                 };
                 let removable = asked || nothing_lost;
-                done.resumable = was.cli_session_id.is_some();
-                done.closed_before = was.state == SessionState::Closed;
                 let name = was.label().to_string();
                 let cleanup = asked && order.whole_turn;
                 let keeper = cleanup.then(|| by.clone());
@@ -2581,9 +2580,15 @@ impl CrewHub {
                         if why == workforce_desk::TURN_BEGUN =>
                     {
                         let now = d.view(*session).map_err(plain)?;
+                        // Kept as asked when it was looked at, so the
+                        // person's typing since takes it back.
+                        let as_asked = super::assignments::Order {
+                            asked_at: order.asked_at.or(Some(looked)),
+                            ..order.clone()
+                        };
                         return match (keeper, super::close_asked::left_by_cleanup(&now)) {
                             (Some(by), None) => {
-                                apart(|| self.close_after_tool(&now, &by, order)).await
+                                apart(|| self.close_after_tool(&now, &by, &as_asked)).await
                             }
                             (Some(_), Some(left)) => Err(left.into()),
                             (None, _) => Err(plain(workforce_desk::DeskError::Conflict(why))),
@@ -2608,6 +2613,8 @@ impl CrewHub {
                     }
                     Err(e) => return Err(plain(e)),
                 }
+                done.resumable = was.cli_session_id.is_some();
+                done.closed_before = was.state == SessionState::Closed;
                 if asked {
                     apart(|| self.clear_for_close(&was)).await;
                 }

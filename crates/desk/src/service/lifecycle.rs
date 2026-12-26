@@ -225,8 +225,8 @@ enum Ending {
 }
 
 /// Why a close that never cuts off a turn ([`Desk::end_finished`],
-/// [`Desk::end_in_cleanup`]) doesn't end a session that began one, or came
-/// to ask something, since it was looked at.
+/// [`Desk::end_in_cleanup`]) doesn't end a session that began one since it
+/// was looked at: in it, asking, or its reply still read for a question.
 pub const TURN_BEGUN: &str = "it began a turn since it was looked at, so it wasn't cut off";
 
 /// Whether a session just closed may be removed now: still closed, and
@@ -905,6 +905,7 @@ impl Desk {
         let running_here = {
             let mut guard = self.0.state.lock();
             let st = &mut *guard;
+            // In a turn, asking, or its reply still read for whether it asks.
             let busy = st.records.get(&id).is_some_and(|r| {
                 matches!(
                     r.state,
@@ -913,7 +914,7 @@ impl Desk {
                         | SessionState::Blocked
                         | SessionState::Asking
                 )
-            });
+            }) || st.live.get(&id).is_some_and(|l| l.reading.is_some());
             if busy && matches!(ending, Ending::Finished | Ending::Cleanup) {
                 return Err(DeskError::Conflict(TURN_BEGUN.into()));
             }
