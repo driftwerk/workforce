@@ -23,7 +23,7 @@ use workforce_common::channels::desk::{
     Relayer,
 };
 use workforce_common::channels::DESK_CHANNEL;
-use workforce_common::session::MessageRole;
+use workforce_common::session::{MessageRole, SessionAttachment};
 use workforce_common::trust::TrustLevel;
 use workforce_desk::conversations::SpeakerKind;
 use workforce_desk::crew::MentionedApproval;
@@ -31,6 +31,7 @@ use workforce_desk::phone::speaker;
 use workforce_desk::Speaker;
 use workforce_nats::chat::ChatProgress;
 
+use super::phone_said::Wording;
 use super::CrewHub;
 use crate::live_turns::{Ending, Shown};
 use crate::serve::AgentService;
@@ -96,6 +97,7 @@ struct SaidAs {
     id: String,
     /// Aloud, its answer to be heard.
     spoken: bool,
+    files: Vec<SessionAttachment>,
 }
 
 /// Runs `turn`, sending on `asked` once the crew turn in it has kept its
@@ -128,19 +130,23 @@ impl CrewHub {
             .await
     }
 
-    /// [`Self::run_dm_turn`] on `text`, a message of the person's own that
-    /// has the id `id`: kept under it, and answered to be heard when it was
-    /// `spoken`.
+    /// [`Self::run_dm_turn`] on what the person `said` themselves, a message
+    /// that has the id `id`: kept under it with its files, and answered to be
+    /// heard when it was spoken.
     pub(super) async fn run_dm_turn_as(
         &self,
         service: &Arc<AgentService>,
         owner: &str,
-        text: &str,
         id: String,
-        spoken: bool,
+        said: &Wording,
     ) -> Result<(String, String)> {
-        let turn = self.run_dm_turn(service, owner, text, 0, None, Some(Speaker::you()));
-        SAID_AS.scope(SaidAs { id, spoken }, turn).await
+        let turn = self.run_dm_turn(service, owner, &said.text, 0, None, Some(Speaker::you()));
+        let said_as = SaidAs {
+            id,
+            spoken: said.spoken,
+            files: said.files.clone(),
+        };
+        SAID_AS.scope(said_as, turn).await
     }
 
     /// Runs `turn` in `service`'s DM with `owner`, and again each time
@@ -363,6 +369,7 @@ impl CrewHub {
                 return Err(eyre::Report::new(HeldByPlan(why)));
             }
         }
+        let files = said_as.as_ref().map(|said| said.files.clone());
         shown.say(&sid, ChatProgress::Typing).await;
         if let Some(desk) = desk.as_ref().filter(|_| said_as.is_some()) {
             keep_saying(service, &sid, &Saying::of(&desk.turn));
@@ -378,7 +385,7 @@ impl CrewHub {
                     prompt,
                     relay.as_deref(),
                     Some(&sid),
-                    None,
+                    files.filter(|files| !files.is_empty()),
                     told,
                     None,
                     None,
@@ -468,6 +475,7 @@ pub(super) fn dm_turn_on(id: Uuid) -> DeskTurnContext {
     dm_turn(Some(&SaidAs {
         id: id.to_string(),
         spoken: false,
+        files: Vec::new(),
     }))
 }
 

@@ -296,6 +296,8 @@ pub(crate) async fn delete(
             return Err(e);
         }
     };
+    let files =
+        crate::desk_attachments::only_on(service, owner, &found.chain, &found.entry.id).await;
     let cleared = match service.live_turns.running(&found.head) {
         true => Err(busy()),
         false => {
@@ -323,6 +325,7 @@ pub(crate) async fn delete(
             "no such message in your conversation".into(),
         ));
     }
+    crate::desk_attachments::forget_files(service.agent_id.as_str(), &files).await;
     crate::desk_conversations::forget_parent(owner, &found.entry.id);
     Ok(Deleted {
         deleted: true,

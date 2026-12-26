@@ -52,10 +52,13 @@ use workforce_agent::tools::image_gen::GeneratedImageRef;
 use workforce_common::channels::desk::DeskFile;
 use workforce_common::channels::{is_conversational, is_desk_conversation, DESK_CHANNEL};
 use workforce_common::session::{MessageRole, Session, SessionAttachment, SessionStore};
+use workforce_desk::attachments::Origin;
 use workforce_gateway_client::protocol::Attachment;
 
-use crate::gateway::{resolve_caller_context, AgentViewer, GatewayState};
-use crate::session_handlers::{lookup_owned_session, spool_to_disk, SessionAccess, SpoolError};
+use crate::gateway::{resolve_caller_context, AgentViewer, CallerContext, GatewayState};
+use crate::session_handlers::{
+    lookup_owned_session, spool_to_disk, SessionAccess, SpoolError, SpooledUpload,
+};
 
 /// The producer a file an agent sends into a Desk conversation is staged as.
 const DELIVERY_PRODUCER: &str = "desk.delivery";
@@ -328,7 +331,7 @@ async fn pdf_thumbnail(pdf: &Path) -> Option<Vec<u8>> {
 mod kept {
     use super::*;
     use chrono::{DateTime, Utc};
-    use workforce_desk::attachments::{Kept, Origin};
+    use workforce_desk::attachments::Kept;
     use workforce_desk::{Desk, Page, Said, Speaker};
 
     /// `file`, delivered to or uploaded into `session`, a Desk DM or room
@@ -614,6 +617,73 @@ pub(crate) async fn forget_session_files(session_id: &str) -> eyre::Result<()> {
 pub(crate) async fn session_ended(session_id: &str) {
     if let Err(e) = forget_session_files(session_id).await {
         warn!(error = %e, session_id, "forgetting a gone session's files failed");
+    }
+}
+
+/// The files `owner` uploaded that their message `id` to `service`'s agent
+/// carries, in the conversation of the sessions `chain`, and no other of
+/// their messages there does.
+pub(crate) async fn only_on(
+    service: &crate::serve::AgentService,
+    owner: &str,
+    chain: &[String],
+    id: &str,
+) -> Vec<ArtifactId> {
+    let mut on: HashSet<String> = HashSet::new();
+    let mut elsewhere = HashSet::new();
+    for session in chain {
+        let messages = match service.sessions.get(session) {
+            Ok(session) => session.map(|s| s.messages).unwrap_or_default(),
+            Err(e) => {
+                warn!(error = %e, session, "reading which files a message carries failed");
+                return Vec::new();
+            }
+        };
+        for m in messages {
+            let files = m.attachments.into_iter().flatten();
+            let files = files.filter_map(|file| file.artifact_id);
+            match m.id == id {
+                true => on.extend(files),
+                false => elsewhere.extend(files),
+            }
+        }
+    }
+    #[cfg(feature = "postgres")]
+    if let Some(desk) = crate::desk_driver::desk() {
+        match desk.store().attachments_on(&[id.to_string()]).await {
+            Ok(kept) => on.extend(kept.into_values().flatten().map(|file| file.artifact_id)),
+            Err(e) => warn!(error = %e, "reading which files a message carries failed"),
+        }
+    }
+    let agent = service.agent_id.as_str();
+    let uploaded = |id: &ArtifactId| {
+        let file = global_store().and_then(|store| store.metadata(agent, id).ok().flatten());
+        file.is_some_and(|file| {
+            file.producer == SESSION_UPLOAD_PRODUCER && file.user_id.as_deref() == Some(owner)
+        })
+    };
+    on.difference(&elsewhere)
+        .filter_map(|id| ArtifactId::parse(id).ok())
+        .filter(uploaded)
+        .collect()
+}
+
+/// Lets go of `files` of `agent`'s, which no message carries.
+pub(crate) async fn forget_files(agent: &str, files: &[ArtifactId]) {
+    let Some(store) = global_store().filter(|_| !files.is_empty()) else {
+        return;
+    };
+    for id in files {
+        if let Err(e) = store.delete(agent, id) {
+            warn!(error = %e, artifact_id = id.as_str(), "letting go of a file failed");
+        }
+    }
+    #[cfg(feature = "postgres")]
+    if let Some(desk) = crate::desk_driver::desk() {
+        let ids: Vec<String> = files.iter().map(|id| id.as_str().to_string()).collect();
+        if let Err(e) = desk.store().forget_files(&ids).await {
+            warn!(error = %e, "forgetting files that are gone failed");
+        }
     }
 }
 
@@ -1190,18 +1260,33 @@ pub(crate) async fn into_desk_conversation(
     if !is_desk_conversation(&session.channel) {
         return false;
     }
+    file_under(
+        &to.agent_id,
+        &session,
+        Origin::Agent,
+        files,
+        to.message.as_deref(),
+    )
+    .await;
+    true
+}
+
+/// Keeps `files` of `agent`'s store, put in the Desk conversation `session`
+/// by `origin`, on `message` when it is known.
+pub(crate) async fn file_under(
+    agent: &str,
+    session: &Session,
+    origin: Origin,
+    files: &[StagedFile],
+    message: Option<&str>,
+) {
     // Kept for as long as the conversation shows it, and filed under it so
     // its reader may download it, whether or not this hub keeps Desk's
     // history: a room on another hub may point at it.
     if let Some(store) = global_store() {
         let retention = limits().retention;
         for file in files {
-            match store.retain(
-                &to.agent_id,
-                &file.artifact_id,
-                retention,
-                Some(&session.id),
-            ) {
+            match store.retain(agent, &file.artifact_id, retention, Some(&session.id)) {
                 Ok(true) => {}
                 Ok(false) => debug!(
                     artifact_id = file.artifact_id.as_str(),
@@ -1218,18 +1303,11 @@ pub(crate) async fn into_desk_conversation(
     #[cfg(feature = "postgres")]
     if let Some(desk) = crate::desk_driver::desk() {
         for file in files {
-            keep(
-                desk,
-                &to.agent_id,
-                &session,
-                workforce_desk::attachments::Origin::Agent,
-                file,
-                to.message.as_deref(),
-            )
-            .await;
+            keep(desk, agent, session, origin, file, message).await;
         }
     }
-    true
+    #[cfg(not(feature = "postgres"))]
+    let _ = (origin, message);
 }
 
 // ── Routes ───────────────────────────────────────────────────────────────
@@ -1263,11 +1341,25 @@ pub async fn download(
             return refused(StatusCode::FORBIDDEN, "this person is suspended");
         }
     }
-    let not_found = || refused(StatusCode::NOT_FOUND, "no such file");
     let Some(service) = state.registry.get(&agent) else {
-        return not_found();
+        return refused(StatusCode::NOT_FOUND, "no such file");
     };
-    let Ok(id) = ArtifactId::parse(&artifact) else {
+    let range = headers.get(header::RANGE);
+    serve_to(&service, &caller, &artifact, range, true)
+}
+
+/// The file `artifact` of a conversation of `service`'s that `caller` may
+/// read, or the `range` of it asked for: by a link to where its store has
+/// it, when that has one and `linked` lets it.
+pub(crate) fn serve_to(
+    service: &crate::serve::AgentService,
+    caller: &CallerContext,
+    artifact: &str,
+    range: Option<&HeaderValue>,
+    linked: bool,
+) -> Response {
+    let not_found = || refused(StatusCode::NOT_FOUND, "no such file");
+    let Ok(id) = ArtifactId::parse(artifact) else {
         return not_found();
     };
     let Some(store) = global_store() else {
@@ -1295,7 +1387,7 @@ pub async fn download(
         };
         if let Err(refusal) = lookup_owned_session(
             service.sessions.as_ref(),
-            &caller,
+            caller,
             session_id,
             SessionAccess::Read,
         ) {
@@ -1310,7 +1402,8 @@ pub async fn download(
         service.agent_id.as_str(),
         &id,
         &descriptor,
-        headers.get(header::RANGE),
+        range,
+        linked,
     )
 }
 
@@ -1351,7 +1444,7 @@ fn range_of(range: Option<&HeaderValue>, len: u64) -> Result<Option<(u64, u64)>,
 }
 
 /// Serves the file `id`: by a short-lived signed link where the store has
-/// them (it serves ranges itself), else from disk or memory, a `Range` in
+/// them (it serves ranges itself) and `linked` lets it, else from disk or memory, a `Range` in
 /// part.
 fn serve(
     store: &dyn ArtifactStore,
@@ -1359,8 +1452,13 @@ fn serve(
     id: &ArtifactId,
     descriptor: &ArtifactDescriptor,
     range: Option<&HeaderValue>,
+    linked: bool,
 ) -> Response {
-    match store.presigned_get(agent, id, Duration::from_secs(300)) {
+    let link = match linked {
+        true => store.presigned_get(agent, id, Duration::from_secs(300)),
+        false => Ok(None),
+    };
+    match link {
         Ok(Some(url)) => return axum::response::Redirect::temporary(&url).into_response(),
         Ok(None) => {}
         Err(e) => {
@@ -1467,7 +1565,7 @@ pub struct UploadQuery {
 }
 
 /// A name safe to keep: no directories, nothing blank, not too long.
-fn safe_filename(name: &str) -> String {
+pub(crate) fn safe_filename(name: &str) -> String {
     let base: String = name
         .trim()
         .trim_end_matches(['/', '\\'])
@@ -1482,6 +1580,67 @@ fn safe_filename(name: &str) -> String {
         "" | "." | ".." => "upload".into(),
         base => base.to_string(),
     }
+}
+
+/// Whose upload a file is, and how long the store keeps it.
+pub(crate) struct UploadFor<'a> {
+    pub agent: &'a str,
+    /// The conversation's session, once it is in one.
+    pub session: Option<&'a str>,
+    pub person: Option<&'a str>,
+    pub ttl: Duration,
+}
+
+/// A person's file `spooled` as `filename`, staged in the store of the agent
+/// it is for, its type read from its bytes; or what they are refused with.
+pub(crate) fn stage_upload(
+    store: &dyn ArtifactStore,
+    to: UploadFor<'_>,
+    filename: String,
+    spooled: SpooledUpload,
+) -> Result<StagedFile, Response> {
+    if spooled.bytes == 0 {
+        spooled.cleanup();
+        return Err(refused(StatusCode::BAD_REQUEST, "the file is empty"));
+    }
+    let head = read_head(&spooled.path, IMAGE_HEAD).unwrap_or_default();
+    let media_type = sniff_upload(&head, &filename);
+    let descriptor = ArtifactDescriptor {
+        session_id: to.session.map(str::to_string),
+        user_id: to.person.map(str::to_string),
+        ttl_seconds: to.ttl.as_secs(),
+        ..ArtifactDescriptor::from_context(
+            SESSION_UPLOAD_PRODUCER,
+            ContentType::OctetStream,
+            to.agent,
+        )
+        .with_file_meta(filename.clone(), media_type.clone())
+    };
+    let handle = store
+        .write_from_path(to.agent, descriptor, &spooled.path)
+        .map_err(|e| {
+            spooled.cleanup();
+            warn!(error = %e, "storing an upload failed");
+            refused(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "could not store the file",
+            )
+        })?;
+    Ok(StagedFile {
+        artifact_id: handle.id,
+        described: Described::sized(spooled.bytes, &media_type, || Some(head)),
+        media_type,
+        filename,
+        caption: None,
+    })
+}
+
+/// What a file larger than `cap` bytes is refused with.
+pub(crate) fn too_large(cap: u64) -> Response {
+    refused(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        &format!("a file may be at most {} MB", cap / (1024 * 1024)),
+    )
 }
 
 /// `POST /api/agents/{id}/attachments`: stages one file for the caller's
@@ -1602,86 +1761,49 @@ pub async fn upload(
     };
     let (filename, spooled) = match spooled {
         Ok(s) => s,
-        Err(SpoolError::TooLarge) => {
-            return refused(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                &format!("a file may be at most {} MB", cap / (1024 * 1024)),
-            )
-        }
+        Err(SpoolError::TooLarge) => return too_large(cap),
         Err(SpoolError::Io(e)) => {
             warn!(error = %e, "receiving an upload failed");
             return refused(StatusCode::BAD_REQUEST, "the upload did not arrive whole");
         }
     };
-    if spooled.bytes == 0 {
-        spooled.cleanup();
-        return refused(StatusCode::BAD_REQUEST, "the file is empty");
-    }
-    let head = read_head(&spooled.path, IMAGE_HEAD).unwrap_or_default();
-    let media_type = sniff_upload(&head, &filename);
     let desk_conversation = is_desk_conversation(&channel);
-    let mut descriptor = ArtifactDescriptor::from_context(
-        SESSION_UPLOAD_PRODUCER,
-        ContentType::OctetStream,
-        &agent_id,
-    )
-    .with_file_meta(filename.clone(), media_type.clone());
-    descriptor.session_id = Some(session.id.clone());
-    descriptor.user_id = caller.identity_id.clone();
-    descriptor.ttl_seconds = if desk_conversation {
-        limits().retention.as_secs()
-    } else {
-        ATTACHMENT_TTL.as_secs()
+    let to = UploadFor {
+        agent: &agent_id,
+        session: Some(&session.id),
+        person: caller.identity_id.as_deref(),
+        ttl: match desk_conversation {
+            true => limits().retention,
+            false => ATTACHMENT_TTL,
+        },
     };
-    let handle = match store.write_from_path(&agent_id, descriptor, &spooled.path) {
-        Ok(h) => h,
-        Err(e) => {
-            spooled.cleanup();
-            warn!(error = %e, "storing an upload failed");
-            return refused(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "could not store the file",
-            );
-        }
+    let file = match stage_upload(store.as_ref(), to, filename, spooled) {
+        Ok(file) => file,
+        Err(refused) => return refused,
     };
-    let described = Described::sized(spooled.bytes, &media_type, || Some(head));
     #[cfg(feature = "postgres")]
     if desk_conversation {
         if let Some(desk) = crate::desk_driver::desk() {
-            keep(
-                desk,
-                &agent_id,
-                &session,
-                workforce_desk::attachments::Origin::You,
-                &StagedFile {
-                    artifact_id: handle.id.clone(),
-                    media_type: media_type.clone(),
-                    filename: filename.clone(),
-                    caption: None,
-                    described,
-                },
-                None,
-            )
-            .await;
+            keep(desk, &agent_id, &session, Origin::You, &file, None).await;
         }
     }
     info!(
         agent = %agent_id,
         session_id = %session.id,
-        artifact_id = handle.id.as_str(),
-        bytes = spooled.bytes,
-        media_type = %media_type,
+        artifact_id = file.artifact_id.as_str(),
+        bytes = file.described.size,
+        media_type = %file.media_type,
         "file uploaded to a conversation"
     );
     let mut body = json!({
-        "artifact_id": handle.id.as_str(),
-        "media_type": media_type,
-        "filename": filename,
-        "size": described.size,
+        "artifact_id": file.artifact_id.as_str(),
+        "media_type": file.media_type,
+        "filename": file.filename,
+        "size": file.described.size,
         "thumbnail_url": null,
         "session_id": session.id,
     });
-    if let (Some(w), Some(h)) = (described.width, described.height) {
+    if let (Some(w), Some(h)) = (file.described.width, file.described.height) {
         body["width"] = json!(w);
         body["height"] = json!(h);
     }

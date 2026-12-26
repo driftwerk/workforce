@@ -20,15 +20,18 @@ use workforce_common::channels::desk::{DeskTurn, DeskTurnContext};
 use workforce_common::channels::DESK_CHANNEL;
 use workforce_common::redact::tokenize_secrets;
 use workforce_common::secret_marker::SecretSource;
+use workforce_common::session::SessionAttachment;
 use workforce_common::trust::TrustLevel;
+use workforce_desk::attachments::MAX_PER_MESSAGE;
 use workforce_desk::phone::{speaker, speaking, Phone, PhoneRefused};
 use workforce_desk::phone_message_store::MessageState;
 
+use super::files::{carried, tidied};
 use super::messages::{paused, Sent};
 use super::reach::{Reach, Unreached};
 use crate::boss::person::{given, Via, Words, UNKEPT};
 use crate::desk_crew::deliver::{said_on_phone, theirs_mark};
-use crate::desk_crew::phone_said::Said;
+use crate::desk_crew::phone_said::{Said, Wording};
 use crate::desk_crew::CrewHub;
 use crate::gateway::{scope_refusal, GatewayState};
 use crate::serve::AgentService;
@@ -41,7 +44,8 @@ const TEXT_MAX: usize = 20_000;
 const KEPT_WITHIN: Duration = Duration::from_secs(10);
 
 /// A message, by the id its app gave it: sent again under it, it is said
-/// once. One said aloud is `spoken`, and answered to be heard.
+/// once. One said aloud is `spoken`, and answered to be heard. The `files` it
+/// carries were given before ([`super::files`]), and one may be all it says.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Say {
@@ -49,9 +53,11 @@ pub(super) struct Say {
     text: String,
     #[serde(default)]
     spoken: bool,
+    #[serde(default)]
+    files: Vec<Uuid>,
 }
 
-fn refused(status: StatusCode, why: &str) -> Response {
+pub(super) fn refused(status: StatusCode, why: &str) -> Response {
     (status, Json(json!({ "error": why }))).into_response()
 }
 
@@ -72,7 +78,7 @@ pub(super) async fn say(
 /// `answer`, which goes on to its end though the phone hangs up meanwhile:
 /// one half done would leave the message, or what was said after it, neither
 /// said nor stopped.
-async fn finishes(answer: impl Future<Output = Response> + Send + 'static) -> Response {
+pub(super) async fn finishes(answer: impl Future<Output = Response> + Send + 'static) -> Response {
     let settling = Settling::begin();
     let answer = speaking(speaker(), async move {
         let _settling = settling;
@@ -91,20 +97,29 @@ async fn says(
     state: Arc<GatewayState>,
     phone: Phone,
     agent: String,
-    Say { id, text, spoken }: Say,
+    Say {
+        id,
+        text,
+        spoken,
+        files,
+    }: Say,
 ) -> Response {
     let allowed = match phone.standing().await {
         Ok(allowed) => allowed,
         Err(why) => return why.into_response(),
     };
     let text = text.trim();
-    if text.is_empty() {
+    if text.is_empty() && files.is_empty() {
         return refused(StatusCode::BAD_REQUEST, "Write something first.");
     }
     if text.chars().count() > TEXT_MAX {
         return refused(StatusCode::BAD_REQUEST, "That message is too long.");
     }
-    if crate::commands::command_of(text, false).is_some() {
+    if files.len() > MAX_PER_MESSAGE {
+        let most = format!("A message carries at most {MAX_PER_MESSAGE} files.");
+        return refused(StatusCode::BAD_REQUEST, &most);
+    }
+    if crate::commands::command_of(text, !files.is_empty()).is_some() {
         return PhoneRefused::NotAllowed.into_response();
     }
     let Some(crew) = crate::desk_crew::for_state(&state) else {
@@ -122,11 +137,13 @@ async fn says(
         id,
         text,
         spoken,
+        files: &files,
     };
-    message
-        .said(&state)
-        .await
-        .unwrap_or_else(|turned_away| turned_away)
+    let said = message.said(&state).await;
+    if !files.is_empty() {
+        tidied(crew.desk().store()).await;
+    }
+    said.unwrap_or_else(|turned_away| turned_away)
 }
 
 /// What a message its person took back is answered with.
@@ -143,6 +160,7 @@ struct Message<'a> {
     id: Uuid,
     text: &'a str,
     spoken: bool,
+    files: &'a [Uuid],
 }
 
 impl Message<'_> {
@@ -178,6 +196,11 @@ impl Message<'_> {
         }
     }
 
+    async fn carries(&self) -> Result<Vec<SessionAttachment>, Response> {
+        let of = (self.phone.id(), self.id);
+        carried(self.crew, self.service, self.person, of, self.files).await
+    }
+
     fn read(&self) -> String {
         let source = SecretSource::WebGateway {
             user: self.person.to_string(),
@@ -199,8 +222,12 @@ impl Message<'_> {
             Some(at) => Some(at),
             None => {
                 let (service, person) = (Arc::clone(self.service), self.person.to_string());
-                let read = self.admitted().await?;
-                crew.phone_said(service, person, phone, self.id, read, self.spoken)
+                let said = Wording {
+                    text: self.admitted().await?,
+                    files: self.carries().await?,
+                    spoken: self.spoken,
+                };
+                crew.phone_said(service, person, phone, self.id, said)
             }
         };
         let mut at = at.ok_or_else(|| {
@@ -242,9 +269,9 @@ impl Message<'_> {
             Some((bosses, c)) => bosses.store.noticed(c, &via.dedupe(&mark)).await,
             None => Ok(None),
         };
-        let read = match noticed.map_err(|e| self.unread(&e))? {
-            Some(_) => self.read(),
-            None => self.admitted().await?,
+        let (read, files) = match noticed.map_err(|e| self.unread(&e))? {
+            Some(_) => (self.read(), self.carries().await.unwrap_or_default()),
+            None => (self.admitted().await?, self.carries().await?),
         };
         let words = Words {
             id: mark,
@@ -253,7 +280,7 @@ impl Message<'_> {
             mark: context.turn.mark(),
             trust: Some(TrustLevel::Paired),
             via,
-            files: &[],
+            files: &files,
             unseen: None,
             spoken: self.spoken,
         };
@@ -366,7 +393,9 @@ async fn stops(
             phone: phone.id(),
             person: &allowed.person,
         };
-        return match sent.stop(id).await {
+        let stopped = sent.stop(id).await;
+        tidied(crew.desk().store()).await;
+        return match stopped {
             Ok(Some((stopped, message))) => {
                 Json(json!({ "stopped": stopped, "message": message })).into_response()
             }

@@ -263,6 +263,19 @@ impl DeskStore {
         Ok(())
     }
 
+    /// Forget the files `artifacts`: no message carries them any more.
+    pub async fn forget_files(&self, artifacts: &[String]) -> Result<()> {
+        let client = self.pool().get().await?;
+        client
+            .execute(
+                "DELETE FROM attachments WHERE artifact_id = ANY($1)",
+                &[&artifacts],
+            )
+            .await
+            .context("forgetting files that are gone")?;
+        Ok(())
+    }
+
     /// What was learnt about a kept file after it was kept: its size on
     /// screen, its length, its thumbnail. `None` leaves a field as it is.
     pub async fn describe_attachment(

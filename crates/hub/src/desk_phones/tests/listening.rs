@@ -1685,6 +1685,7 @@ async fn a_phone_is_offered_to_listen_on_its_link() {
         let hello = heard(&mut link).await.unwrap();
         let offered = hello["features"].as_array().unwrap();
         assert!(offered.contains(&json!(listen::FEATURE)));
+        assert!(offered.contains(&json!(files::FEATURE)));
         let theirs = crate::gateway::desk_features(true);
         assert!(!theirs.iter().any(|f| f == listen::FEATURE));
     })

@@ -21,7 +21,7 @@ use crate::boss::closing::BossTurn;
 use crate::boss::inbox::given_as;
 use crate::boss::store::{NewNotice, NoticeKind};
 use crate::desk_crew::deliver::{sent_on_mark, theirs_mark, Phoned};
-use crate::desk_crew::phone_said::Said;
+use crate::desk_crew::phone_said::{Said, Wording};
 use crate::desk_crew::phone_words::{phone_asked, picked_up};
 use crate::hub_core::live_turns::{Applied, Control, LiveTurns};
 use crate::slack_manager::RESUME_PROMPT;
@@ -519,8 +519,10 @@ async fn a_phones_message_is_known_by_its_id_to_each_agent_alone() {
                 person.clone(),
                 phone,
                 id,
-                "How is it going?".into(),
-                false,
+                Wording {
+                    text: "How is it going?".into(),
+                    ..Default::default()
+                },
             );
             let mut at = said.unwrap();
             let settled = at.wait_for(|at| *at != Said::Waiting);
@@ -817,7 +819,11 @@ async fn a_phones_turn_knows_its_phone_and_its_message() {
             taken: Arc::clone(&taken),
         }));
         for (id, text) in [("m1", "WHERE-PHONE?"), ("m2", "AGAIN-PHONE?")] {
-            let turn = crew.run_dm_turn_as(&scout, PERSON, text, id.into(), false);
+            let said = Wording {
+                text: text.into(),
+                ..Default::default()
+            };
+            let turn = crew.run_dm_turn_as(&scout, PERSON, id.into(), &said);
             speaking(Some(phone), turn).await.unwrap();
         }
 

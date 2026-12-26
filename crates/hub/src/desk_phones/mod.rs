@@ -28,6 +28,7 @@ use crate::desk_floor::Sources;
 use crate::gateway::{resolve_caller_context, AuthFailure, CallerContext, GatewayState};
 
 pub(crate) mod approvals;
+pub(crate) mod files;
 pub mod keys;
 pub(crate) mod link;
 pub(crate) mod listen;
@@ -45,8 +46,8 @@ pub use owned::lifecycle_phones;
 pub(crate) use owned::LifecyclePhones;
 use routes::May;
 
-/// The largest body a phone's request has. It is a message at most: Desk's
-/// own limits are for files and for agents.
+/// The largest body a phone's request has. It is a message, or a piece of a
+/// file, at most: Desk's own limits are for files and for agents.
 const BODY_MAX: usize = 256 * 1024;
 const BODY_WITHIN: Duration = Duration::from_secs(30);
 
@@ -115,6 +116,10 @@ impl DeskPhones {
             .merge(
                 Router::new()
                     .route("/api/agents", get(crate::gateway::list_phone_agents))
+                    .route(
+                        "/api/desk/dm/{agent}/files/{file}",
+                        get(files::get).put(files::put).delete(files::remove),
+                    )
                     .route("/api/desk/dm/{agent}/listen", get(listen::listen))
                     .route("/api/desk/dm/{agent}/say", post(say::say))
                     .route("/api/desk/dm/{agent}/stop", post(say::stop))

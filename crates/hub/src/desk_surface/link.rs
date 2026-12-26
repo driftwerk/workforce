@@ -31,8 +31,8 @@ use workforce_common::channels::desk::{DeskDelivered, DeskSignal};
 use workforce_desk::phone::{gone, switched, Needs, Phone};
 
 use crate::broadcast::{BroadcastMessage, DESK_DELIVERED};
-use crate::desk_phones::listen;
 use crate::desk_phones::reach::Reach;
+use crate::desk_phones::{files, listen};
 use crate::gateway::{authenticate_ws, desk_features, ws_token, GatewayState};
 use crate::socket_limits::{admit, bounded, Origin};
 
@@ -304,7 +304,11 @@ async fn run(socket: WebSocket, state: Arc<GatewayState>, mut listener: Listener
     let hello = LinkFrame::Hello {
         features: desk_features(true)
             .into_iter()
-            .chain(by.phone().map(|_| listen::FEATURE.to_string()))
+            .chain(
+                by.phone()
+                    .into_iter()
+                    .flat_map(|_| [listen::FEATURE, files::FEATURE].map(str::to_string)),
+            )
             .collect(),
     };
     if !send(&mut sender, &hello).await {

@@ -20,7 +20,9 @@ use eyre::Result;
 use tokio::sync::{watch, Mutex};
 use uuid::Uuid;
 use workforce_common::channels::DESK_CHANNEL;
-use workforce_common::session::{MessageRole, Session, SessionMessage, SessionStore};
+use workforce_common::session::{
+    MessageRole, Session, SessionAttachment, SessionMessage, SessionStore,
+};
 use workforce_core::desk::DeliveryKind;
 use workforce_desk::phone::{self, speaker, speaking};
 use workforce_desk::phone_message_store::{Begun, MessageState, Named};
@@ -60,6 +62,16 @@ pub(crate) enum Said {
     Lost,
     /// The person took it back before it had its turn.
     TakenBack,
+}
+
+/// What a message from a phone says.
+#[derive(Debug, Default)]
+pub(crate) struct Wording {
+    pub text: String,
+    /// The files it carries, in the agent's store.
+    pub files: Vec<SessionAttachment>,
+    /// Said aloud, its answer to be heard.
+    pub spoken: bool,
 }
 
 /// What a turn fails to begin with on a message its person took back.
@@ -312,8 +324,7 @@ struct Message<'a> {
     phone: Uuid,
     id: &'a str,
     mark: &'a str,
-    text: &'a str,
-    spoken: bool,
+    said: &'a Wording,
     kept: Kept<'a>,
 }
 
@@ -412,18 +423,16 @@ impl CrewHub {
         Ok(held.then(|| watch::channel(Said::Kept).1))
     }
 
-    /// Has the agent of `service` answer `text`, which `owner` sent it from
-    /// `phone` as message `id`, aloud when it was `spoken`: where it is, as
-    /// that changes. One already on its way is that one. None when too many
-    /// wait on its DM.
+    /// Has the agent of `service` answer what `owner` `said` to it from
+    /// `phone` as message `id`: where that is, as it changes. One already on
+    /// its way is that one. None when too many wait on its DM.
     pub(crate) fn phone_said(
         &self,
         service: Arc<AgentService>,
         owner: String,
         phone: Uuid,
         id: Uuid,
-        text: String,
-        spoken: bool,
+        said: Wording,
     ) -> Option<watch::Receiver<Said>> {
         let (named, id) = (id, id.to_string());
         let mark = theirs_mark(Some(phone), &id);
@@ -461,8 +470,7 @@ impl CrewHub {
                 phone,
                 id: &id,
                 mark: &mark,
-                text: &text,
-                spoken,
+                said: &said,
                 kept,
             };
             let answered = crew.phone_answered(&message, &turn, &at);
@@ -540,9 +548,8 @@ impl CrewHub {
                     chat_turn(self.run_dm_turn_as(
                         message.service,
                         message.owner,
-                        message.text,
                         message.id.to_string(),
-                        message.spoken,
+                        message.said,
                     )),
                 );
                 let told = async {
@@ -562,7 +569,8 @@ impl CrewHub {
     }
 
     /// Offers `message` to the turn running in its DM, when its phone may
-    /// run things: whether that turn has it. An error, [`Unreached`], when
+    /// run things and it carries no files, which no running turn takes in:
+    /// whether that turn has it. An error, [`Unreached`], when
     /// the agent doesn't take the phone's messages now.
     async fn phone_steers(&self, message: &Message<'_>) -> Result<bool> {
         let holds = crate::desk_phones::holds(&self.state);
@@ -570,12 +578,17 @@ impl CrewHub {
             .await
             .map_err(Unreached::Refused)?;
         Reach::new(&self.state, self, &allowed).talks_with(message.service.agent_id.as_str())?;
-        if !allowed.may_run {
+        if !allowed.may_run || !message.said.files.is_empty() {
             return Ok(false);
         }
         let begins = message.kept.begins().await?;
         let taken = self
-            .offered(message.service, message.owner, message.mark, message.text)
+            .offered(
+                message.service,
+                message.owner,
+                message.mark,
+                &message.said.text,
+            )
             .await;
         match taken {
             true => {

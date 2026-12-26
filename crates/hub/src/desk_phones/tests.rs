@@ -35,6 +35,7 @@ use workforce_phone_link::{LinkKeys, Secret};
 use workforce_postgres::test_support::with_test_pool;
 use workforce_postgres::PostgresPool;
 
+mod carrying;
 mod listening;
 
 use super::*;
@@ -46,7 +47,7 @@ use crate::boss::store::{BossStore, MemoryBossStore, NoticeKind, PauseWhy};
 use crate::boss::{BossKey, Bosses};
 use crate::broadcast::BroadcastMessage;
 use crate::desk_crew::deliver::theirs_mark;
-use crate::desk_crew::phone_said::Said;
+use crate::desk_crew::phone_said::{Said, Wording};
 use crate::desk_crew::tests::{
     agent, calls_tool_once, desk, desk_at_home, desk_remembering, eventually, hold_session, hook,
     hook_url, hub_with, new_session, write_config, Anyone,
@@ -1006,8 +1007,10 @@ async fn a_limited_phones_messages_wait_in_order_and_only_so_many() {
                 hub.person.clone(),
                 phone,
                 id,
-                text,
-                false,
+                Wording {
+                    text,
+                    ..Default::default()
+                },
             )
         };
         let ids: Vec<Uuid> = std::iter::repeat_with(Uuid::new_v4).take(20).collect();
@@ -1386,8 +1389,10 @@ async fn a_message_sent_again_is_not_checked_against_the_agents_scope_again() {
             hub.person.clone(),
             phone,
             id,
-            "Is it out?".into(),
-            false,
+            Wording {
+                text: "Is it out?".into(),
+                ..Default::default()
+            },
         );
         assert!(on_its_way.is_some());
         let body = json!({ "id": id, "text": "Is it out?" });
@@ -1500,8 +1505,10 @@ async fn a_waiting_message_is_refused_once_its_phone_doesnt_reach_the_agent() {
                     hub.person.clone(),
                     phone,
                     Uuid::new_v4(),
-                    "Go on.".into(),
-                    false,
+                    Wording {
+                        text: "Go on.".into(),
+                        ..Default::default()
+                    },
                 )
                 .unwrap();
             // By now it waits on the turn that has the DM.
