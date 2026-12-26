@@ -674,8 +674,13 @@ pub(crate) async fn bound(
         let Some(c) = store.conversation(t.conversation).await? else {
             return Ok(None);
         };
-        let c = match c.child.as_ref().filter(|k| !k.hears_the_person()) {
-            Some(k) => match store.conversation(k.parent).await? {
+        let main = c
+            .child
+            .as_ref()
+            .filter(|k| !k.hears_the_person())
+            .map(|k| k.parent);
+        let c = match main {
+            Some(main) => match store.conversation(main).await? {
                 Some(main) => main,
                 None => return Ok(None),
             },

@@ -305,9 +305,14 @@ async fn beside(
         return Ok(Err(NO_PARENT));
     };
     if let Some(c) = bosses.store.conversation(id).await? {
-        return Ok(match c.child.as_ref().filter(|k| k.parent == main.id) {
-            Some(k) if k.hears_the_person() => Ok(c),
-            Some(_) => Ok(main.clone()),
+        let hears = c
+            .child
+            .as_ref()
+            .filter(|k| k.parent == main.id)
+            .map(|k| k.hears_the_person());
+        return Ok(match hears {
+            Some(true) => Ok(c),
+            Some(false) => Ok(main.clone()),
             None => Err(NO_PARENT),
         });
     }
