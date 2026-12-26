@@ -171,12 +171,9 @@ impl Desk {
         }
     }
 
-    /// Whether what session `s` asks is the question its turn `turn` ended
-    /// on.
+    /// See [`State::asks_at`](super::State::asks_at).
     pub(super) fn asks_at(&self, s: Uuid, turn: Uuid) -> bool {
-        let st = self.0.state.lock();
-        let asking = st.records.get(&s).map(|r| r.state) == Some(SessionState::Asking);
-        asking && st.asked_turns.get(&s) == Some(&turn)
+        self.0.state.lock().asks_at(s, turn)
     }
 
     /// Whether session `s` still asks what turn-answer `m` answers, at the

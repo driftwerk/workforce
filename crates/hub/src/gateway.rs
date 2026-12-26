@@ -1996,7 +1996,9 @@ fn floor_signals() -> Vec<&'static str> {
         use workforce_common::channels::desk::DeskSignal;
         return [DeskSignal::Floor, DeskSignal::Usage]
             .map(DeskSignal::feature)
-            .to_vec();
+            .into_iter()
+            .chain([workforce_desk::needs_aside::FEATURE])
+            .collect();
     }
     Vec::new()
 }

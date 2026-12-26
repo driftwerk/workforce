@@ -2473,6 +2473,8 @@ async fn an_unprompted_answer_reaches_a_dm_left_open_for_days() {
 /// agents and Desk sessions log, and answering it in place.
 mod groups;
 
+mod floor_moves;
+
 mod handovers;
 mod holds;
 
@@ -2656,7 +2658,7 @@ async fn a_session_whose_boss_is_gone_and_none_can_run_it_is_let_go() {
 
 mod floor {
     use workforce_common::settings::WorkforceConfig;
-    use workforce_desk::floor::{Answer, NeedKind, Place, Scope, TurnLog};
+    use workforce_desk::floor::{Answer, NeedKind, Place, Scope, TurnLog, TurnOp};
 
     use super::*;
     use crate::desk_floor::{answer, open_needs, Choice, FloorCaller, Sources, Unanswered};
@@ -2718,6 +2720,8 @@ mod floor {
                     json!({"hook_event_name": "UserPromptSubmit", "prompt": "fix it"}),
                 )
                 .await;
+                let moves = super::floor_moves::counting(d.events());
+                let was = super::floor_moves::settled(&moves).await;
                 for _ in 0..12 {
                     hook(
                         &url,
@@ -2733,6 +2737,7 @@ mod floor {
                     .next()
                     .unwrap();
                 assert_eq!(need.id, format!("breaker:session:{}", s.id));
+                super::floor_moves::moved(&moves, was, "the breaker said").await;
                 assert!(need.ask.contains("kept running"), "{}", need.ask);
                 let Answer::Decide { at } = need.answer else {
                     panic!("decided on the floor: {:?}", need.answer)
@@ -2761,13 +2766,15 @@ mod floor {
                     .unwrap(),
                     Err(Unanswered::NotOffered)
                 );
-                // Keep paused: the need goes; it is still held.
+                // Keep paused: the need goes, said; it is still held.
+                let was = super::floor_moves::settled(&moves).await;
                 assert_eq!(
                     answer(&state, &sources, &me(true), &at, Choice::Deny, None, None)
                         .await
                         .unwrap(),
                     Ok(())
                 );
+                super::floor_moves::moved(&moves, was, "its going said").await;
                 assert!(open_needs(&state, &sources, &me(true))
                     .await
                     .unwrap()
@@ -3132,10 +3139,135 @@ mod floor {
                         .unwrap()
                         .events
                         .is_empty());
+
+                    // Set aside, it is off all the person reads, and still
+                    // needs them to a boss.
+                    crate::floor::installed()
+                        .unwrap()
+                        .store
+                        .set_aside(
+                            PERSON,
+                            &BTreeMap::from([(second.id.as_str(), second.revision.as_str())]),
+                            workforce_desk::needs_aside::Why::NotNeeded,
+                            &[],
+                            chrono::Utc::now(),
+                        )
+                        .await
+                        .unwrap();
+                    let read = d.overview(crew.as_ref(), None).await.unwrap();
+                    assert_eq!(read.counts.needs_you, 0);
+                    let item = read.items.iter().find(|i| i.id == "scout").unwrap();
+                    assert_ne!(item.state, ItemState::NeedsYou);
+                    let page = d.needs_you(crew.as_ref(), None, None, 10).await.unwrap();
+                    assert!(page.events.is_empty());
+                    let bosses = d.overview_for(crew.as_ref(), None, None).await.unwrap();
+                    assert_eq!(bosses.counts.needs_you, 1);
                 })
                 .await;
             },
         )
+        .await;
+    }
+
+    /// What a person set aside is only theirs to put back; nobody unnamed
+    /// does either, and one that isn't kept says so in the log.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_is_set_aside_is_its_persons_and_nobody_unnamed_sets_any() {
+        with_test_pool(PgFloorStore::build_pool, |pool| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let (scout, _llm) = agent(dir.path(), "scout", "Done.").await;
+            let (state, [(alice, alices), (_, bobs)]) =
+                crate::desk_attachments::tests::gateway(&scout);
+            let (alices, bobs) = (alices.as_str(), bobs.as_str());
+            let store = PgFloorStore::with_pool(pool.clone()).await.unwrap();
+            let sources = Sources::new(Installed::open(store), Arc::new(|| None));
+            let app = crate::desk_floor::router(Arc::clone(&state), Some(sources));
+            let now = chrono::Utc::now();
+            let asked = workforce_desk::floor::Turn {
+                owner: Some(alice),
+                ..open_turn(&working_elsewhere("acme-web", 1), now)
+            };
+            let question = format!("question:{}", asked.id);
+            let ends = TurnOp::End {
+                turn: asked.id,
+                at: now,
+                outcome: workforce_desk::floor::Outcome::Asked,
+                answer: None,
+                question: Some(workforce_desk::crew::ItemQuestion {
+                    text: "Ship it?".into(),
+                    options: None,
+                }),
+            };
+            let begins = TurnOp::Begin {
+                turn: Box::new(asked),
+                by_person: true,
+            };
+            let log = PgFloorStore::with_pool(pool.clone()).await.unwrap();
+            for op in [begins, ends] {
+                log.apply(&op).await.unwrap();
+            }
+
+            let send = async |token: Option<&str>, method: &str, path: &str, body: Value| {
+                let request = Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header("content-type", "application/json");
+                let request = match token {
+                    Some(token) => request.header("authorization", format!("Bearer {token}")),
+                    None => request,
+                };
+                let request = request.body(Body::from(body.to_string())).unwrap();
+                let answer = app.clone().oneshot(request).await.unwrap();
+                let status = answer.status();
+                let bytes = axum::body::to_bytes(answer.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                let said: Value = serde_json::from_slice(&bytes).unwrap_or_default();
+                (status, said)
+            };
+            let day = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            let floor = format!("/api/desk/floor?day={day}");
+            let read = async || send(Some(alices), "GET", &floor, Value::Null).await.1;
+            let needs = async || read().await["needs"].as_array().unwrap().len();
+            let revision = read().await["needs"][0]["revision"].clone();
+
+            let (aside, undo) = ("/api/desk/needs/aside", "/api/desk/needs/aside/undo");
+            let set = json!({
+                "needs": [{ "id": question, "revision": revision }],
+                "why": "not_needed",
+            });
+            let back = json!({ "needs": [question] });
+            for token in [None, Some("no-such-token")] {
+                for (path, body) in [(aside, &set), (undo, &back)] {
+                    let (status, _) = send(token, "POST", path, body.clone()).await;
+                    assert_eq!(status, StatusCode::UNAUTHORIZED, "{path} {token:?}");
+                }
+            }
+            assert_eq!(needs().await, 1);
+
+            let (_, said) = send(Some(bobs), "POST", aside, set.clone()).await;
+            assert_eq!(said["needs"][0]["outcome"], "gone", "it is none of Bob's");
+            assert_eq!(needs().await, 1);
+            let (_, said) = send(Some(alices), "POST", aside, set.clone()).await;
+            assert_eq!(said["needs"][0]["outcome"], "aside");
+            let (status, _) = send(Some(bobs), "POST", undo, back.clone()).await;
+            assert_eq!(status, StatusCode::NO_CONTENT);
+            assert_eq!(needs().await, 0, "Bob puts back only what is his");
+            let (status, _) = send(Some(alices), "POST", undo, back.clone()).await;
+            assert_eq!((status, needs().await), (StatusCode::NO_CONTENT, 1));
+
+            let conn = pool.get().await.unwrap();
+            conn.batch_execute("ALTER TABLE needs_aside RENAME TO unwritable")
+                .await
+                .unwrap();
+            let (lines, _logging, _others) = crate::log_testing::Lines::capture();
+            for (path, body) in [(aside, set), (undo, back)] {
+                let (status, _) = send(Some(alices), "POST", path, body).await;
+                assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+            }
+            let said = lines.at("WARN", "saving what a person set aside failed");
+            assert_eq!(said.len(), 2, "{}", lines.text());
+        })
         .await;
     }
 
@@ -3206,7 +3338,7 @@ mod floor {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn after_a_restart_the_floor_runs_what_the_sidebar_does_and_settles_what_ended() {
-        use workforce_desk::floor::{Outcome, TurnOp};
+        use workforce_desk::floor::Outcome;
         use workforce_desk::model::SessionState;
         with_test_pool(workforce_desk::store::build_pool, |pool| async move {
             with_test_pool(PgFloorStore::build_pool, |floor_pool| async move {

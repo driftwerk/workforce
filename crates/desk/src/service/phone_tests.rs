@@ -1063,6 +1063,27 @@ async fn a_phone_allows_only_what_desk_judges_safe_and_may_deny_anything() {
         let asked = format!("/api/desk/sessions/{}/asked/allow", s.id);
         let answer = send(&app, "POST", &asked, json!({})).await;
         assert!(refused(PhoneRefused::NeedsFaceId, &answer), "{answer:?}");
+
+        let dismissed = format!("/api/desk/sessions/{}/asked/dismiss", s.id);
+        for (turn, reply) in [
+            ("ship it", "Should I deploy it to staging?"),
+            ("yes", "Should I erase the old records?"),
+        ] {
+            for hook in [
+                json!({ "hook_event_name": "UserPromptSubmit", "prompt": turn }),
+                json!({ "hook_event_name": "Stop", "last_assistant_message": reply }),
+            ] {
+                post(&d, s.id, hook).await;
+            }
+        }
+        let asks = d.view(s.id).unwrap().asked;
+        assert!(asks.is_some());
+        let other = json!({ "need": format!("question:{}", Uuid::new_v4()) });
+        let answer = send(&app, "POST", &dismissed, other).await;
+        assert!(refused(PhoneRefused::AskedAnew, &answer), "{answer:?}");
+        let (status, _) = send(&app, "POST", &dismissed, json!({ "need": "line:q1" })).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(d.view(s.id).unwrap().asked, asks);
     })
     .await;
 }
