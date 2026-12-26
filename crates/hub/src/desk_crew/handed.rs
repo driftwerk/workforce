@@ -257,9 +257,12 @@ impl CrewHub {
         let since = Utc::now() - HANDED_LIFE;
         let (old, held): (Vec<Handed>, Vec<Handed>) =
             held.into_iter().partition(|h| h.asked_at <= since);
-        for h in old {
-            store.handed_say(&h, HELD_TOO_LONG).await?;
-            store.handed_unhold(&h).await?;
+        for h in &old {
+            store.handed_say(h, HELD_TOO_LONG).await?;
+            store.handed_unhold(h).await?;
+        }
+        if !old.is_empty() {
+            self.desk.hand_moved(agent);
         }
         let Some(on) = store.knows_rule(agent).await?.and_then(|k| k.may_hand) else {
             return Ok(());
