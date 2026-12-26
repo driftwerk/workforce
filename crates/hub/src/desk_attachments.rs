@@ -1561,10 +1561,10 @@ pub(crate) fn stage_upload(
     to: UploadFor<'_>,
     filename: String,
     spooled: SpooledUpload,
-) -> Result<StagedFile, Response> {
+) -> Result<StagedFile, (StatusCode, &'static str)> {
     if spooled.bytes == 0 {
         spooled.cleanup();
-        return Err(refused(StatusCode::BAD_REQUEST, "the file is empty"));
+        return Err((StatusCode::BAD_REQUEST, "the file is empty"));
     }
     let head = read_head(&spooled.path, IMAGE_HEAD).unwrap_or_default();
     let media_type = sniff_upload(&head, &filename);
@@ -1584,7 +1584,7 @@ pub(crate) fn stage_upload(
         .map_err(|e| {
             spooled.cleanup();
             warn!(error = %e, "storing an upload failed");
-            refused(
+            (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "could not store the file",
             )
@@ -1742,7 +1742,7 @@ pub async fn upload(
     };
     let file = match stage_upload(store.as_ref(), to, filename, spooled) {
         Ok(file) => file,
-        Err(refused) => return refused,
+        Err((status, why)) => return refused(status, why),
     };
     #[cfg(feature = "postgres")]
     if desk_conversation {

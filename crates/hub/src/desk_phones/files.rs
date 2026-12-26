@@ -272,7 +272,8 @@ impl Whole<'_> {
             person: Some(person),
             ttl: LOOSE_FOR,
         };
-        let staged = stage_upload(artifacts.as_ref(), to, name, spooled)?;
+        let staged = stage_upload(artifacts.as_ref(), to, name, spooled)
+            .map_err(|(status, why)| refused(status, why))?;
         let (id, file) = (staged.artifact_id.clone(), staged.delivered(agent));
         let file = Attachment::from(&file);
         // An answer that never came may have kept it: the store lets go of it
