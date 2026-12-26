@@ -35,6 +35,7 @@ use super::fleet::{self, Fleet, NatsBus};
 use super::help::help_tools;
 use super::skill_tools::skill_tools;
 use super::stream;
+use super::talk_tools::talk_tools;
 
 /// The largest JSON-RPC request taken: a tool call's arguments, which may
 /// carry a file's text.
@@ -55,6 +56,8 @@ pub fn session_channel(identity_id: &str) -> String {
 pub struct RemoteMcpState {
     gateway: Arc<GatewayState>,
     agent_tools: Vec<Arc<dyn Tool>>,
+    /// How another hub's agent talks to the ones here ([`takes_talks`]).
+    talk_tools: Vec<Arc<dyn Tool>>,
     bridge: Arc<[Arc<dyn Tool>]>,
     pending_calls: Arc<PendingCalls>,
     routed: mpsc::Sender<RoutedApproval>,
@@ -103,11 +106,13 @@ impl RemoteMcpState {
         let bridge: Arc<[Arc<dyn Tool>]> = approval_tools(Arc::clone(&ctx)).into();
         let mut tools = agent_tools(Arc::clone(&ctx));
         tools.extend(bridge.iter().cloned());
+        let talk_tools = talk_tools(Arc::clone(&ctx));
         tools.extend(skill_tools(ctx));
         tools.extend(help_tools());
         Arc::new(Self {
             gateway,
             agent_tools: tools,
+            talk_tools,
             bridge,
             pending_calls,
             routed,
@@ -132,6 +137,61 @@ impl RemoteMcpState {
             &self.gateway.remote_mcp.tools_allow,
         ))
     }
+}
+
+/// The tool a talk stands in for: who may not use it isn't given talks.
+const CHAT: &str = "agent.chat";
+
+/// Whether `service`'s agent may be talked to by `identity_id`'s agents on
+/// other hubs, with a token held to a member or not: the hub's admin lets
+/// them, and their own `agent.chat` to it would run now without asking
+/// anyone.
+fn takes_talks(
+    remote: &RemoteMcpState,
+    service: &AgentService,
+    identity_id: &str,
+    as_member: bool,
+) -> bool {
+    let config = &remote.gateway.remote_mcp;
+    if !config.talks {
+        return false;
+    }
+    let chat = curated_surface(
+        &ToolRegistry::new(),
+        &remote.agent_tools,
+        &config.tools_allow,
+    );
+    let agent = service.agent_id.to_string();
+    let scope = workforce_agent::runner::SessionContext {
+        key: Some(session_channel(identity_id)),
+        user_id: Some(identity_id.to_string()),
+        agent_id: Some(agent.clone()),
+        ..Default::default()
+    };
+    scope.sync_scope(|| {
+        workforce_agent::tools::dispatch::would_execute(
+            &call_gates(service, as_member),
+            &service.policy,
+            &chat,
+            &service.tool_access_snapshot(),
+            CHAT,
+            &serde_json::json!({ "message": "Hello", "agent_id": agent }),
+        )
+    })
+}
+
+/// The gates a remote call to `service` runs through: for a token a paired
+/// device made, a member's.
+fn call_gates(
+    service: &AgentService,
+    as_member: bool,
+) -> workforce_agent::tools::dispatch::ToolGates {
+    let mut gates = service.tool_gates(crate::desk_surface::allows());
+    gates.board_sync = as_member;
+    if as_member {
+        held_to_member(&mut gates);
+    }
+    gates
 }
 
 /// The hub tool kept off every remote surface, see [`curated_surface`].
@@ -209,7 +269,8 @@ pub fn router(remote: Arc<RemoteMcpState>) -> Router {
 /// `GET /mcp/agents`: the agents the token's person may reach here, each
 /// served at `/mcp/agents/{id}`, and which is the default (`/mcp`). What a
 /// client (a Desk's board sync) picks from when the default agent lacks the
-/// tools it needs. Ids only: each agent's tools are its own `tools/list`.
+/// tools it needs. Ids, and `talks` on those the person's agents elsewhere may
+/// talk to ([`takes_talks`]): each agent's tools are its own `tools/list`.
 async fn list_agents(State(remote): State<Arc<RemoteMcpState>>, headers: HeaderMap) -> Response {
     let gateway = &remote.gateway;
     if !gateway.remote_mcp.enabled {
@@ -234,7 +295,17 @@ async fn list_agents(State(remote): State<Arc<RemoteMcpState>>, headers: HeaderM
     let default_id = gateway.registry.default_id().to_string();
     let agents: Vec<serde_json::Value> = reachable_ids(gateway, &identity_id)
         .into_iter()
-        .map(|id| serde_json::json!({ "default": id == default_id, "id": id }))
+        .map(|id| {
+            let mut agent = serde_json::json!({ "default": id == default_id, "id": id });
+            let talks = gateway
+                .registry
+                .get(&id)
+                .is_some_and(|s| takes_talks(&remote, &s, &identity_id, caller.as_member));
+            if talks {
+                agent["talks"] = true.into();
+            }
+            agent
+        })
         .collect();
     axum::Json(serde_json::json!({ "agents": agents })).into_response()
 }
@@ -347,16 +418,18 @@ async fn serve(
     if caller.as_member {
         surface = Arc::new(device_surface(&surface));
     }
+    if takes_talks(remote, &service, &identity_id, caller.as_member) {
+        remote
+            .talk_tools
+            .iter()
+            .for_each(|tool| surface.register(Arc::clone(tool)));
+    }
     let mut access = service.tool_access_snapshot();
     if !program {
         without_program_tools(&surface);
         access = access.for_a_turn();
     }
-    let mut gates = service.tool_gates(crate::desk_surface::allows());
-    gates.board_sync = caller.as_member;
-    if caller.as_member {
-        held_to_member(&mut gates);
-    }
+    let gates = call_gates(&service, caller.as_member);
     let executor = GatedExecutor {
         site: CallSite {
             gates,
@@ -409,7 +482,8 @@ async fn serve(
 /// What a token a paired device minted may call besides the board sync's
 /// own Jira, Linear and identity tools (`workforce_core::desk::BOARD_SYNC_*_TOOLS`),
 /// by exact name, within what the hub exposes anyway. Never `agent.*` (a
-/// delegated turn runs with the person's own role), `approval.*`, `vault.*`,
+/// delegated turn runs with the person's own role; `talk.*`, whose turns are
+/// held to a member, is added by [`takes_talks`]), `approval.*`, `vault.*`,
 /// `jira.api`, a delete, an assign tool or a bulk change. (A board's Take it
 /// assigns an issue only to the person, through `jira.update_issue` or
 /// `linear.issue_update`, which the sync already calls.)

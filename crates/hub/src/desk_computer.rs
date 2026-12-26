@@ -27,6 +27,7 @@ use std::sync::Arc;
 use serde_json::{json, Value};
 use tracing::warn;
 use workforce_agent::runner::{CURRENT_SESSION_KEY, CURRENT_USER_ID};
+use workforce_agent::talk::in_talk;
 use workforce_agent::tools::computer::Decision;
 use workforce_agent::tools::computer::{describe, ComputerGate, Outcome, Record};
 use workforce_common::settings::{AgentWorkspaceConfig, WorkforceConfig};
@@ -1049,15 +1050,19 @@ impl ComputerGate for HubComputerGate {
     }
 
     fn unbound(&self) -> bool {
-        self.policy.browser.browsing == Browsing::Unbound && unbound_now(&self.policy.agent)
+        !in_talk()
+            && self.policy.browser.browsing == Browsing::Unbound
+            && unbound_now(&self.policy.agent)
     }
 
     fn acts_fully(&self) -> bool {
-        self.policy.browser.browsing == Browsing::Unbound && acts_fully_now(&self.policy.agent)
+        !in_talk()
+            && self.policy.browser.browsing == Browsing::Unbound
+            && acts_fully_now(&self.policy.agent)
     }
 
     fn boss_acts_fully(&self, boss: &str) -> bool {
-        acts_fully_now(boss)
+        !in_talk() && acts_fully_now(boss)
     }
 
     fn asks_unattended(&self, tool: &str) -> bool {
@@ -1088,12 +1093,14 @@ impl ComputerGate for HubComputerGate {
     }
 
     fn asks_nothing(&self) -> bool {
-        self.policy.access.access == workforce_core::computer::Access::Full
+        !in_talk()
+            && self.policy.access.access == workforce_core::computer::Access::Full
             && self.policy.access.asks == workforce_core::computer::Asking::Never
     }
 
     fn unattended_runs(&self) -> bool {
-        self.policy.access.access == workforce_core::computer::Access::Full
+        !in_talk()
+            && self.policy.access.access == workforce_core::computer::Access::Full
             && self.policy.access.unattended == workforce_core::computer::Unattended::Run
     }
 
@@ -1147,6 +1154,15 @@ impl ComputerGate for HubComputerGate {
         // A browser call reads what its page scanned as, now, and is
         // unbound only as the crew judges this turn.
         let mut policy = std::borrow::Cow::Borrowed(&self.policy);
+        // A talk asks before what its agent, left alone, wouldn't: so it is
+        // refused there.
+        if in_talk() {
+            let held = policy.to_mut();
+            held.access.asks = workforce_core::computer::Asking::Irreversible;
+            if held.browser.browsing == Browsing::Unbound {
+                held.browser.browsing = Browsing::Asks;
+            }
+        }
         if tool.starts_with("browser.") || widens_connections(effect) {
             let agent = &self.policy.agent;
             let mine = policy.to_mut();

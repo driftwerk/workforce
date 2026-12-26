@@ -262,6 +262,15 @@ impl HubSkillToolInvoker {
             ));
         }
 
+        if let Some(why) = workforce_agent::talk::refusal(tool) {
+            tracing::warn!(
+                target: "sentinel.audit",
+                actor = %actor, tool = %tool, user = ?ctx.user_id,
+                "skill tool invocation denied: not available in a talk"
+            );
+            return Err(why);
+        }
+
         if !permission.allowed_hosts.is_empty() {
             let mut hosts = Vec::new();
             urls_in(args, &mut hosts);
@@ -401,6 +410,9 @@ impl HubSkillToolInvoker {
         reason: &str,
     ) -> Result<(), String> {
         use workforce_agent::runner::RouteResolution;
+        if workforce_agent::talk::in_talk() {
+            return Err(workforce_agent::talk::unasked(tool, reason));
+        }
         let router = self
             .approvals
             .as_ref()

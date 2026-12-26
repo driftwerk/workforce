@@ -12043,11 +12043,12 @@ pub fn delivery_for(session: &workforce_common::session::Session) -> Option<Resu
 }
 
 /// A person's own conversation, whose answer they read in the session: the
-/// web and app chats, the terminal and an MCP client. Scheduled, monitoring
-/// and other automated sessions deliver elsewhere, as someone else.
+/// web and app chats, the terminal, an MCP client, and a talk, whose asker
+/// reads it back. Scheduled, monitoring and other automated sessions deliver elsewhere, as someone else.
 fn answered_in_session(channel: &str) -> bool {
     workforce_common::channels::is_conversational(channel)
         || channel.starts_with(crate::remote_mcp::server::MCP_CHANNEL_PREFIX)
+        || workforce_agent::talk::is_channel(channel)
 }
 
 /// Re-run a turn in `session` as `principal`, with `prompt` as its message,

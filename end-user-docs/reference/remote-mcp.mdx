@@ -27,6 +27,7 @@ public_url = "https://workforce.example.com"   # printed in the connect commands
 enabled = true
 # token_ttl_days = 90
 # max_tokens_per_user = 10
+# talks = true               # agents on your people's other hubs may talk to the agents here
 # tools_allow = ["workflow", "playbook", "scheduler", "reminder", "notify", "wasm_skill.*",
 #                "vault.*", "secret.list", "identity.whoami", "system.list_skills",
 #                "system.enable_skill", "system.install_external_skill",
@@ -120,6 +121,18 @@ context across calls. Pass `session: "new"` to start over.
 `agent.chat` runs no `cmd:` commands, because your client writes the message. A message
 that is one is refused with the command's name. Type commands yourself in Slack, Desk,
 the web chat or the CLI.
+
+### Talks from agents on another hub
+
+An agent on another hub you have linked in Desk can talk to one here for you, once you
+allow it there. It uses `talk.send`, `talk.poll` and `talk.history`. A talk:
+
+- has a member's powers at most, whatever your role
+- can't ask you for an OK, so anything that needs one is refused
+- can't start work that carries on after it, such as a schedule, a workflow or another agent
+
+It is offered only where `agent.chat` is offered and you may use it unasked. An admin turns
+talks off for the whole install with `talks = false`.
 
 ## When a call needs approval
 

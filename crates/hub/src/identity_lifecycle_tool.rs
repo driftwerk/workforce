@@ -110,6 +110,9 @@ fn resolve(lifecycle: &Lifecycle, named: &str) -> Result<Uuid, String> {
 
 /// The caller, when they are an active System Admin.
 fn admin(lifecycle: &Lifecycle) -> Result<Actor, String> {
+    if workforce_agent::talk::in_talk() {
+        return Err("identity.lifecycle isn't available in a talk".into());
+    }
     let caller = crate::user_config::current_identity_id()
         .and_then(|id| Uuid::parse_str(&id).ok())
         .ok_or("identity.lifecycle needs a signed-in System Admin")?;

@@ -399,13 +399,21 @@ impl JobRunner {
     }
 
     /// Why the tool call a job of `config` makes would be refused when it runs
-    /// as `principal`. An agent job's turn meets the gates itself.
+    /// as `principal`. An agent job's turn meets the gates itself. No job
+    /// starts in a [talk](workforce_agent::talk): it would outlive its turn,
+    /// in a session that holds nothing.
     fn refusal(
         &self,
         config: &JobConfig,
         principal: &workforce_common::session::TurnPrincipal,
         timeout_secs: u64,
     ) -> Option<String> {
+        if workforce_agent::talk::in_talk() {
+            return Some(
+                "a talk with an agent on another hub can't start work that carries on after it"
+                    .into(),
+            );
+        }
         let (tool, params) = match config {
             JobConfig::Tool(t) => (t.tool.as_str(), t.params.clone()),
             JobConfig::Monitor(m) => (m.tool.as_str(), m.params.clone()),
@@ -2575,6 +2583,50 @@ mod agent_job_tests {
             _params: &serde_json::Value,
         ) -> Option<String> {
             (user == Some("member") && tool == "exec.run").then(|| "needs shell_exec".to_string())
+        }
+    }
+
+    /// Nothing is submitted from a talk, an agent's job included: it would
+    /// run on after the talk, held to nothing.
+    #[tokio::test]
+    async fn a_talk_submits_no_job_of_any_kind() {
+        let tmp = tempfile::tempdir().unwrap();
+        let runner = JobRunner::new(
+            "test".to_string(),
+            JobPersistence::new(tmp.path().to_path_buf()),
+            None,
+            None,
+            None,
+            None,
+            Arc::new(MembersMayNotShell),
+            5,
+        );
+        let configs = [
+            JobConfig::Shell(ShellJobConfig {
+                command: "id".to_string(),
+                workdir: None,
+            }),
+            JobConfig::Tool(ToolJobConfig {
+                tool: "web.fetch".to_string(),
+                params: serde_json::json!({}),
+            }),
+        ];
+        let sam = workforce_common::session::TurnPrincipal::run_as(Some("sam".into()));
+        for config in configs {
+            let refused = |channel: String| {
+                let (runner, config) = (runner.clone(), config.clone());
+                workforce_agent::runner::CURRENT_USER_ID.scope(
+                    "sam".to_string(),
+                    workforce_agent::runner::CURRENT_SESSION_KEY.scope(channel, {
+                        let sam = sam.clone();
+                        async move { runner.refusal(&config, &sam, 60) }
+                    }),
+                )
+            };
+            assert!(refused(workforce_agent::talk::channel("sam"))
+                .await
+                .is_some());
+            assert!(refused("desk".into()).await.is_none());
         }
     }
 

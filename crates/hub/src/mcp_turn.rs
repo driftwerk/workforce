@@ -961,6 +961,70 @@ mod tests {
         assert_eq!(denied.runs(), 0, "a denied call never runs");
     }
 
+    /// A Claude Code or Codex round of a talk is held as the hub's own
+    /// runner is: a tool that starts other work is refused when called, and
+    /// one that asks first is refused with no card and no routed row. The
+    /// same person's own conversation is asked.
+    #[tokio::test]
+    async fn a_cli_round_of_a_talk_is_held_at_the_gate() {
+        let codex = ClientTimeout::for_tool(Duration::from_secs(60));
+        for timeout in [ClientTimeout::CLAUDE_CODE, codex] {
+            let (service, asks, _) = asking().await;
+            let subagent = Probe::named("subagent");
+            let plain = Probe::named("probe.read");
+            service.tools.register(subagent.clone());
+            service.tools.register(plain.clone());
+            let routes = Arc::new(Routes::default());
+            service.set_approval_router(routes.clone());
+            let (progress, mut told) = mpsc::channel(16);
+            let bind = |key: String| {
+                let (service, progress) = (Arc::clone(&service), progress.clone());
+                async move {
+                    let ctx = SessionContext {
+                        key: Some(key),
+                        ..session()
+                    };
+                    let ledger = Some(Arc::new(TurnApprovals::default()));
+                    ctx.scope(scope_turn(Some(progress), ledger, async {
+                        RoundTools::bind(
+                            &service,
+                            "alice",
+                            patterns(&["subagent", "probe.*", TOOL]),
+                            None,
+                            timeout,
+                        )
+                    }))
+                    .await
+                    .unwrap()
+                }
+            };
+            let entry = serde_json::json!({ "name": "figma" });
+            let talk = bind(workforce_agent::talk::channel("alice")).await;
+            let (refused, why) =
+                text_of(&call(talk.endpoint(), "subagent", serde_json::json!({})).await);
+            assert!(refused && why.contains("in a talk"), "{why}");
+            assert_eq!(subagent.runs(), 0);
+            let (refused, why) =
+                text_of(&call(talk.endpoint(), "catalogue_remove_entry", entry.clone()).await);
+            assert!(refused && why.contains("needs the person's OK"), "{why}");
+            assert!(asks.runs().is_empty());
+            assert!(routes.0.lock().is_empty(), "nobody was asked");
+            assert!(
+                !std::iter::from_fn(|| told.try_recv().ok())
+                    .any(|e| matches!(e, ProgressEvent::ApprovalRequired { .. })),
+                "no card was raised"
+            );
+            let (refused, why) =
+                text_of(&call(talk.endpoint(), "probe_read", serde_json::json!({})).await);
+            assert!(!refused, "{why}");
+            assert_eq!(plain.runs(), 1);
+
+            let own = bind(KEY.into()).await;
+            call(own.endpoint(), "catalogue_remove_entry", entry).await;
+            assert_eq!(routes.0.lock().len(), 1, "their own conversation asks");
+        }
+    }
+
     #[tokio::test]
     async fn round_principal_is_never_unscoped() {
         let service = service().await;

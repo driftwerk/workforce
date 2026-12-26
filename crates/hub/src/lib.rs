@@ -291,6 +291,8 @@ pub mod scheduler_tool;
 pub mod sealed;
 pub use workforce_hub_core::scope_gate;
 #[cfg(test)]
+mod role_reads_tests;
+#[cfg(test)]
 mod secondary_model_specs;
 pub mod secret_cache;
 pub mod secret_nudge;

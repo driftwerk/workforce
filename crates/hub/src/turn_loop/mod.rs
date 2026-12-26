@@ -4570,6 +4570,10 @@ pub(crate) async fn run_isolated(
     use crate::user_config::as_principal;
     use workforce_common::session::SessionKind;
 
+    // Its own session would hold nothing of the talk it began in.
+    if workforce_agent::talk::in_talk() {
+        eyre::bail!("a talk with an agent on another hub can't start another run");
+    }
     let principal = &run.principal;
     // Mandatory budget admission — mirrors `process_message` so isolated
     // work (subagents, curation) cannot spend past a denied scope.

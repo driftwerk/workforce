@@ -533,15 +533,20 @@ pub async fn with_on_its_own<F: std::future::Future>(on_its_own: OnItsOwn, fut: 
     ON_ITS_OWN.scope(on_its_own, fut).await
 }
 
-/// The turn running here's [`OnItsOwn`]: asks first outside one.
+/// The turn running here's [`OnItsOwn`]: asks first outside one, and in a
+/// [talk](crate::talk) whatever its agent's setting.
 fn on_its_own() -> OnItsOwn {
-    ON_ITS_OWN.try_with(Clone::clone).ok().flatten()
+    ON_ITS_OWN
+        .try_with(Clone::clone)
+        .ok()
+        .flatten()
+        .filter(|_| !crate::talk::in_talk())
 }
 
 /// Whether the turn running here is of an agent that acts on its own:
 /// asks first outside one.
 pub fn acting_on_its_own() -> bool {
-    ON_ITS_OWN.try_with(Option::is_some).unwrap_or(false)
+    on_its_own().is_some()
 }
 
 /// A [`RanOnItsOwn`] that keeps the tools that ran in memory, for tests.
@@ -4175,7 +4180,7 @@ impl AgentRunner {
         );
         apply_cascade_gate(
             &ToolGates::from(&self.config),
-            self.policy.evaluate(&request),
+            crate::tools::dispatch::evaluated(&self.policy, request),
             tool_name,
         )
         .decision
