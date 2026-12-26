@@ -24,6 +24,7 @@ use serde_json::{json, Value};
 use workforce_agent::tools::registry::ToolRegistry;
 use workforce_agent::tools::{RateLimitedError, Tool};
 use workforce_common::settings::WorkforceConfig;
+use workforce_skills::adapters::github::allowance::{self, Reader};
 
 use crate::vault::Vault;
 
@@ -40,6 +41,27 @@ pub(super) const CALLS: [&str; 6] = [
     "github.workflow_run_logs",
     "github.compare",
 ];
+
+/// How long an answer a background reader of Desk's was given may be kept
+/// for another: a pull request watched by several waits is read once.
+const SHARED_FOR: std::time::Duration = std::time::Duration::from_secs(50);
+
+/// Who Desk's own GitHub reads are counted as, and how they are admitted
+/// ([`allowance`]): what it keeps of its sessions' pull requests, its
+/// watches, its promises and its goals' checks read in the background; a
+/// boss's own check on its turn as the boss.
+pub(crate) const PULLS: Reader = Reader::background("pull requests", std::time::Duration::ZERO);
+pub(crate) const WATCHES: Reader = Reader::background("watches", SHARED_FOR);
+pub(crate) const PROMISES: Reader = Reader::background("promises", SHARED_FOR);
+pub(crate) const GOALS: Reader = Reader::background("goals", std::time::Duration::ZERO);
+pub(crate) const BOSS: Reader = Reader::foreground("boss");
+
+/// `reader` for a watch or promise asked for at `asked`: never given an
+/// answer kept from before then, so what GitHub said before it began never
+/// ends it.
+pub(crate) fn since(reader: Reader, asked: chrono::DateTime<chrono::Utc>) -> Reader {
+    reader.within((chrono::Utc::now() - asked).to_std().unwrap_or_default())
+}
 
 /// What the boss is told when GitHub can't be read as the person.
 pub(super) const NOT_CONNECTED: &str = "GitHub isn't connected for the person here, so this \
@@ -321,19 +343,23 @@ pub(super) struct GithubAccess<'a> {
     pub registry: &'a ToolRegistry,
 }
 
-/// Runs `calls`, each one of [`CALLS`], in order, as the person in scope:
-/// who they are and what each answered. Refused in the boss's words when
-/// GitHub can't be read as them, or one call fails.
+/// Runs `calls`, each one of [`CALLS`], in order, as the person in scope,
+/// one read ([`allowance::reading_or`], as the boss unless a reader is
+/// named): who they are and what each answered. Refused in the boss's
+/// words when GitHub can't be read as them, or one call fails.
 pub(super) async fn calls_as_person(
     access: &GithubAccess<'_>,
     calls: Vec<(&str, Value)>,
 ) -> Result<(String, Vec<Value>), GithubError> {
     let (person, tools) = person_tools(access)?;
-    let mut out = Vec::with_capacity(calls.len());
-    for (call, args) in calls {
-        out.push(call_one(&tools, call, args).await?);
-    }
-    Ok((person, out))
+    let read = async {
+        let mut out = Vec::with_capacity(calls.len());
+        for (call, args) in calls {
+            out.push(call_one(&tools, call, args).await?);
+        }
+        Ok::<_, GithubError>(out)
+    };
+    Ok((person, allowance::reading_or(BOSS, read).await?))
 }
 
 /// Runs `calls` as [`calls_as_person`] does, each answered or failed on its
@@ -344,11 +370,14 @@ pub(super) async fn each_as_person(
     calls: Vec<(&str, Value)>,
 ) -> Result<Vec<Result<Value, GithubError>>, GithubError> {
     let (_, tools) = person_tools(access)?;
-    let mut out = Vec::with_capacity(calls.len());
-    for (call, args) in calls {
-        out.push(call_one(&tools, call, args).await);
-    }
-    Ok(out)
+    let read = async {
+        let mut out = Vec::with_capacity(calls.len());
+        for (call, args) in calls {
+            out.push(call_one(&tools, call, args).await);
+        }
+        out
+    };
+    Ok(allowance::reading_or(BOSS, read).await)
 }
 
 /// The person in scope and GitHub's tools as their key reaches them.
@@ -375,13 +404,21 @@ fn person_tools(access: &GithubAccess<'_>) -> Result<(String, Vec<Arc<dyn Tool>>
     Ok((person, skill.tools()))
 }
 
-/// What `call`, one of [`CALLS`], answers `args` with among `tools`.
-async fn call_one(tools: &[Arc<dyn Tool>], call: &str, args: Value) -> Result<Value, GithubError> {
+/// What `call`, one of [`CALLS`], answers `args` with among `tools`: a
+/// pull request without its files, which Desk never reads.
+async fn call_one(
+    tools: &[Arc<dyn Tool>],
+    call: &str,
+    mut args: Value,
+) -> Result<Value, GithubError> {
     debug_assert!(CALLS.contains(&call));
     let tool = tools
         .iter()
         .find(|t| t.name() == call)
         .ok_or(GithubError::NotConnected)?;
+    if call == "github.get_pull" {
+        args["files"] = json!(false);
+    }
     let r = tool.execute(args).await.map_err(|e| {
         let limited = e
             .chain()
@@ -862,10 +899,26 @@ pub(super) mod tests {
         assert_eq!(e, NOT_CONNECTED);
     }
 
+    #[test]
+    fn a_watch_is_never_given_an_answer_kept_from_before_it_began() {
+        let now = chrono::Utc::now();
+        assert_eq!(
+            since(WATCHES, now + chrono::Duration::seconds(5)).max_age,
+            std::time::Duration::ZERO,
+            "asked for later, by another clock"
+        );
+        let lately = since(WATCHES, now - chrono::Duration::seconds(10)).max_age;
+        assert!((10..=11).contains(&lately.as_secs()), "{lately:?}");
+        assert_eq!(
+            since(WATCHES, now - chrono::Duration::hours(1)).max_age,
+            SHARED_FOR
+        );
+    }
+
     /// A rate limit is told apart, with when to try again, and the boss
-    /// is told it in the words it always was.
+    /// is told GitHub couldn't be read; until then nothing more is sent.
     #[tokio::test]
-    async fn a_rate_limit_is_kept_apart_with_its_retry() {
+    async fn a_rate_limit_is_kept_apart_with_its_retry_and_nothing_is_sent_until_then() {
         let server = MockServer::start().await;
         no_writes(&server).await;
         Mock::given(method("GET"))
@@ -874,6 +927,7 @@ pub(super) mod tests {
                     .insert_header("retry-after", "120")
                     .set_body_json(json!({"message": "API rate limit exceeded"})),
             )
+            .expect(1)
             .mount(&server)
             .await;
         let h = hub(&server);
@@ -883,8 +937,16 @@ pub(super) mod tests {
             matches!(&e, GithubError::RateLimited { retry_after: Some(d), .. } if d.as_secs() == 120),
             "{e:?}"
         );
+        assert!(
+            e.to_string().starts_with("GitHub couldn't be read: "),
+            "{e}"
+        );
+        let held = h.fetch("ann", BRANCH, input.clone()).await.unwrap_err();
+        assert!(
+            matches!(&held, GithubError::RateLimited { retry_after: Some(d), .. } if (110..=120).contains(&d.as_secs())),
+            "{held:?}"
+        );
         let said = h.read(Some("ann"), BRANCH, input).await.unwrap_err();
-        assert_eq!(said, e.to_string());
         assert!(said.starts_with("GitHub couldn't be read: "), "{said}");
     }
 

@@ -16,6 +16,7 @@ use crate::cli_session::{
     outruns, transcript_window, workspace_lost, RotationPolicy, RotationReason,
 };
 use crate::serve::{build_prior_messages, SharedReplay};
+use crate::turn_prompt::TURN_CONTEXT_HEADER;
 
 /// The most bytes of history a catch-up block carries, from the newest back.
 const CATCH_UP_BUDGET: usize = 24_000;
@@ -143,6 +144,71 @@ pub(super) fn opening(
             (block, _) => block,
         }))
         .collect()
+}
+
+/// How many characters `block` holds, when it is text.
+fn text_chars(block: &ContentBlock) -> Option<usize> {
+    match block {
+        ContentBlock::Text { text } => Some(text.chars().count()),
+        _ => None,
+    }
+}
+
+/// How many characters each text block of `blocks` holds, in order, as
+/// `24000,1800,9000`.
+fn sized(blocks: &[ContentBlock]) -> String {
+    blocks
+        .iter()
+        .filter_map(text_chars)
+        .map(|chars| chars.to_string())
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// How many characters each `## ` section of `text` holds, in order, the
+/// lead before the first counted first.
+fn sectioned(text: &str) -> String {
+    text.split("\n## ")
+        .map(|section| section.chars().count().to_string())
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Logs, under [`crate::boss::TIMING`], how big each part of a boss
+/// conversation's turn opens: its system prompt and each of its sections,
+/// what it is owed whole on a fresh transcript, and of `opened`, the
+/// [`opening`] its first round sends of `task`, its catch-up and each block
+/// of the task less what the transcript holds; and each section of the
+/// hub's per-turn context in `task`. Sizes alone, never text.
+pub(super) fn read_out(
+    system: &str,
+    afresh: Option<&str>,
+    task: &[ContentBlock],
+    opened: &[ContentBlock],
+    resumed: bool,
+    conversation: &Conversation<'_>,
+) {
+    let (catch_up, sent) = opened.split_at(opened.len() - task.len());
+    tracing::info!(
+        target: crate::boss::TIMING,
+        session = %conversation.session.id,
+        resumed,
+        system_chars = system.chars().count(),
+        system_sections = %sectioned(system),
+        owed_chars = afresh.filter(|_| !resumed).map_or(0, |a| a.chars().count()),
+        catch_up_chars = catch_up.iter().filter_map(text_chars).sum::<usize>(),
+        task_chars = %sized(sent),
+        context_sections = %task
+            .iter()
+            .find_map(|block| match block {
+                ContentBlock::Text { text } if text.starts_with(TURN_CONTEXT_HEADER) => {
+                    Some(sectioned(text))
+                }
+                _ => None,
+            })
+            .unwrap_or_default(),
+        "a boss turn's opening"
+    );
 }
 
 /// What a turn's CLI said of the transcript it answered in.
@@ -449,6 +515,7 @@ mod tests {
     use super::*;
 
     const CREW: &str = "desk:checkin:boss";
+
     const MODEL: &str = "claude-opus-5-6";
 
     fn long(word: &str) -> String {
@@ -463,6 +530,23 @@ mod tests {
 
     fn task(parts: &[&str]) -> Vec<ContentBlock> {
         vec![text(&parts.join("\n\n"))]
+    }
+
+    #[test]
+    fn an_opening_is_sized_by_its_text_blocks_alone() {
+        let image = ContentBlock::image_base64("image/png", "AAAA".into());
+        assert_eq!(
+            sized(&[text("ünï"), image, text(""), text("abcd")]),
+            "3,0,4"
+        );
+        assert_eq!(sized(&[]), "");
+    }
+
+    #[test]
+    fn a_prompt_is_sized_by_its_sections_in_order() {
+        assert_eq!(sectioned("lead\n## Één\nab\n## Two"), "4,6,3");
+        assert_eq!(sectioned("no sections"), "11");
+        assert_eq!(sectioned(""), "0");
     }
 
     fn read(context_tokens: u64, compacted: bool) -> Reading {

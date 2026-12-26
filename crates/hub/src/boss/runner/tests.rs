@@ -1430,6 +1430,145 @@ pub(super) async fn what_needs_the_boss_or_the_person_never_waits_to_settle(
     assert_eq!(fake.inputs().len(), 2, "a session's question never waits");
 }
 
+async fn told_main(store: &dyn BossStore, c: &Conversation, event: Event, text: &str) {
+    store
+        .record(&NewNotice {
+            conversation: c.id,
+            kind: NoticeKind::Channel,
+            source: "hub".into(),
+            about: None,
+            dedupe: format!("channel:{}:{}:k", Uuid::new_v4(), event.as_str()),
+            text: text.into(),
+            at: Utc::now(),
+            digest: None,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+pub(super) async fn what_needs_nothing_of_main_rides_along_with_its_next_round(
+    store: Arc<dyn BossStore>,
+) {
+    let fleet = Fleet::default();
+    let fake = Fake::new(&fleet, true, []);
+    let r = runner(&store, &fake);
+    let c = conversation(store.as_ref()).await;
+    for (event, text) in [
+        (Event::Told, "Billing told the person its PR is up."),
+        (Event::Notes, "Billing notes the deploy window moved."),
+        (Event::Opened, "Opened Billing."),
+    ] {
+        told_main(store.as_ref(), &c, event, text).await;
+        r.woken(c.id).await.unwrap();
+    }
+    assert!(fake.inputs().is_empty(), "no round of its own");
+    assert!(
+        !store
+            .waiting(Duration::ZERO)
+            .await
+            .unwrap()
+            .iter()
+            .any(|w| w.id == c.id),
+        "no sweep wakes it"
+    );
+    assert_eq!(store.pending(c.id, 10).await.unwrap().len(), 3);
+
+    person(store.as_ref(), &c, "dm:m1", "Anything new?").await;
+    r.woken(c.id).await.unwrap();
+    let inputs = fake.inputs();
+    assert_eq!(inputs.len(), 1, "one round, on the person's words");
+    for said in [
+        "Anything new?",
+        "its PR is up.",
+        "the deploy window moved.",
+        "Opened Billing.",
+    ] {
+        assert!(inputs[0].contains(said), "{said}: {inputs:?}");
+    }
+    assert!(store.pending(c.id, 10).await.unwrap().is_empty());
+}
+
+pub(super) async fn the_person_s_words_lead_the_round_they_wake_whatever_rides_before_them(
+    store: Arc<dyn BossStore>,
+) {
+    let fleet = Fleet::default();
+    let fake = Fake::new(&fleet, true, []);
+    let r = runner(&store, &fake);
+    let c = conversation(store.as_ref()).await;
+    let long = "x".repeat(2_000);
+    for n in 0..30 {
+        told_main(
+            store.as_ref(),
+            &c,
+            Event::Notes,
+            &format!("note {n} {long}"),
+        )
+        .await;
+    }
+    person(store.as_ref(), &c, "dm:m1", "Anything new?").await;
+    r.woken(c.id).await.unwrap();
+    let inputs = fake.inputs();
+    assert!(inputs[0].contains("Anything new?"), "{inputs:?}");
+
+    let phone = Uuid::new_v4();
+    let fleet = Fleet::default();
+    let fake = Fake::new(&fleet, true, []);
+    fake.limited_phones.lock().insert(phone);
+    let r = runner(&store, &fake);
+    let c = conversation(store.as_ref()).await;
+    told_main(
+        store.as_ref(),
+        &c,
+        Event::Notes,
+        "Billing notes the window moved.",
+    )
+    .await;
+    workforce_desk::phone::speaking(
+        Some(phone),
+        person(store.as_ref(), &c, "dm:m2", "Ship it by phone."),
+    )
+    .await;
+    r.woken(c.id).await.unwrap();
+    let inputs = fake.inputs();
+    assert_eq!(inputs.len(), 1, "{inputs:?}");
+    assert!(inputs[0].contains("Ship it by phone."), "{inputs:?}");
+    assert_eq!(fake.phones.lock().clone(), [HashSet::from([phone])]);
+}
+
+pub(super) async fn what_a_channel_needs_of_main_wakes_it_and_a_burst_settles(
+    store: Arc<dyn BossStore>,
+) {
+    let fleet = Fleet::default();
+    let fake = Fake::new(&fleet, true, []);
+    *fake.settle.lock() = Duration::from_secs(600);
+    let r = runner(&store, &fake);
+    let c = conversation(store.as_ref()).await;
+    told_main(
+        store.as_ref(),
+        &c,
+        Event::Blocked,
+        "Billing has a session blocked.",
+    )
+    .await;
+    told_main(store.as_ref(), &c, Event::Told, "Billing told the person.").await;
+    r.woken(c.id).await.unwrap();
+    assert!(fake.inputs().is_empty(), "a blocked session settles");
+    told_main(
+        store.as_ref(),
+        &c,
+        Event::Needs,
+        "Billing asked the person.",
+    )
+    .await;
+    r.woken(c.id).await.unwrap();
+    let inputs = fake.inputs();
+    assert_eq!(inputs.len(), 1, "what asks the person never waits");
+    for said in ["session blocked", "told the person", "asked the person"] {
+        assert!(inputs[0].contains(said), "{said}: {inputs:?}");
+    }
+}
+
 pub(super) async fn a_turn_running_takes_what_settles_at_once(store: Arc<dyn BossStore>) {
     let fleet = Fleet::default();
     let fake = Fake::new(&fleet, true, []);
@@ -1726,6 +1865,9 @@ contract!(
     an_idle_conversation_compacts_apart_from_the_turns_that_come_meanwhile,
     turn_ends_in_a_burst_settle_into_one_round,
     what_needs_the_boss_or_the_person_never_waits_to_settle,
+    what_needs_nothing_of_main_rides_along_with_its_next_round,
+    what_a_channel_needs_of_main_wakes_it_and_a_burst_settles,
+    the_person_s_words_lead_the_round_they_wake_whatever_rides_before_them,
     a_turn_running_takes_what_settles_at_once,
     a_busy_conversation_compacts_between_its_rounds,
     the_board_is_given_again_only_once_it_changes,
@@ -1759,7 +1901,7 @@ contract!(
 );
 
 #[test]
-fn only_turn_ends_and_stops_settle() {
+fn only_turn_ends_stops_and_a_channel_s_bursts_settle() {
     let of = |kind, dedupe: &str| NewNotice {
         conversation: Uuid::nil(),
         kind,
@@ -1770,11 +1912,30 @@ fn only_turn_ends_and_stops_settle() {
         at: Utc::now(),
         digest: None,
     };
-    let settles = |kind, dedupe| crate::boss::notices::settles(&of(kind, dedupe));
+    let settles = |kind, dedupe: &str| crate::boss::notices::settles(&of(kind, dedupe));
     assert!(settles(NoticeKind::TurnEnd, "turn_end:s:1"));
     assert!(settles(NoticeKind::Failed, "stopped:s:1"));
     assert!(!settles(NoticeKind::Failed, "failed:s:1"));
     assert!(!settles(NoticeKind::Failed, "stoppedx:s:1"));
+    let channel = |event: Event| format!("channel:{}:{}:k", Uuid::nil(), event.as_str());
+    for event in [
+        Event::Failing,
+        Event::Closed,
+        Event::Says,
+        Event::Blocked,
+        Event::Followed,
+    ] {
+        assert!(settles(NoticeKind::Channel, &channel(event)), "{event:?}");
+    }
+    for event in [
+        Event::Needs,
+        Event::Wrote,
+        Event::Off,
+        Event::Told,
+        Event::Notes,
+    ] {
+        assert!(!settles(NoticeKind::Channel, &channel(event)), "{event:?}");
+    }
     for kind in [
         NoticeKind::Person,
         NoticeKind::Asked,
@@ -1785,6 +1946,98 @@ fn only_turn_ends_and_stops_settle() {
     ] {
         assert!(!settles(kind, "x:1"), "{kind:?}");
     }
+}
+
+#[test]
+fn only_what_a_channel_tells_main_that_needs_nothing_of_it_rides_along() {
+    let of = |kind, dedupe: String| NewNotice {
+        conversation: Uuid::nil(),
+        kind,
+        source: "hub".into(),
+        about: None,
+        dedupe,
+        text: String::new(),
+        at: Utc::now(),
+        digest: None,
+    };
+    let wakes = |event: Event| {
+        crate::boss::channels::wakes(&of(
+            NoticeKind::Channel,
+            format!("channel:{}:{}:k", Uuid::nil(), event.as_str()),
+        ))
+    };
+    for event in [Event::Opened, Event::Told, Event::Notes] {
+        assert!(!wakes(event), "{event:?}");
+    }
+    for event in [
+        Event::Needs,
+        Event::Closed,
+        Event::Failing,
+        Event::Says,
+        Event::Off,
+        Event::Wrote,
+        Event::Blocked,
+        Event::Followed,
+    ] {
+        assert!(wakes(event), "{event:?}");
+    }
+    assert!(crate::boss::channels::wakes(&of(
+        NoticeKind::Channel,
+        "channel:brief".into()
+    )));
+    for kind in [
+        NoticeKind::Person,
+        NoticeKind::TurnEnd,
+        NoticeKind::Preference,
+    ] {
+        assert!(
+            crate::boss::channels::wakes(&of(kind, "x:1".into())),
+            "{kind:?}"
+        );
+    }
+}
+
+#[test]
+fn a_turn_s_notices_are_counted_by_kind_and_a_channel_s_by_event() {
+    let at = Utc::now();
+    let notice = |kind, dedupe: String| Notice {
+        seq: 0,
+        notice: NewNotice {
+            conversation: Uuid::nil(),
+            kind,
+            source: "hub".into(),
+            about: None,
+            dedupe,
+            text: String::new(),
+            at,
+            digest: None,
+        },
+        recorded_at: at,
+        state: crate::boss::store::NoticeState::Pending,
+        given_turn: None,
+        given_at: None,
+        gives: 0,
+        done_at: None,
+        note: None,
+        waited_at: None,
+        wait_claimed_at: None,
+        ended_well: None,
+        phone: None,
+    };
+    let needs = || {
+        notice(
+            NoticeKind::Channel,
+            format!("channel:{}:needs:k", Uuid::nil()),
+        )
+    };
+    let batch = [
+        notice(NoticeKind::Person, "dm:m1".into()),
+        needs(),
+        needs(),
+        notice(NoticeKind::Channel, "channel:brief".into()),
+    ];
+    assert_eq!(kinds(&batch), "channel=1,channel.needs=2,person=1");
+    assert_eq!(kinds(&[]), "");
 }
 
 #[test]

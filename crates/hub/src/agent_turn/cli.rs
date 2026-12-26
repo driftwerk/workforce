@@ -23,7 +23,9 @@ use workforce_agent::turn_journal::TurnJournal;
 use workforce_common::session::{EngineSlot, Session};
 use workforce_common::subscription::Served;
 
-use super::conversation::{answered, keeps_passages, opening, Conversation, Reading, Transcript};
+use super::conversation::{
+    answered, keeps_passages, opening, read_out, Conversation, Reading, Transcript,
+};
 use super::kept::{transcript_file, Kept, TranscriptKeeper};
 use super::pulse::{Pulse, Tap};
 use super::round::{continued, drain, Round, RoundEnd, RoundInput};
@@ -537,7 +539,7 @@ impl AgentTurnRig {
             Err(_) => {
                 return Ok(unserved(
                     "no CLI turn slot came free before the turn's deadline".to_string(),
-                ))
+                ));
             }
         };
         let scope = format!(
@@ -594,7 +596,7 @@ impl AgentTurnRig {
                 return Ok(CliAttempt::Unserved(
                     RouteMiss::new(route.clone(), format!("no workspace for the turn: {e:#}"))
                         .worker_full(),
-                ))
+                ));
             }
             Err(e) => return Ok(unserved(format!("no workspace for the turn: {e:#}"))),
         };
@@ -603,7 +605,7 @@ impl AgentTurnRig {
             Err(e) => {
                 return Ok(unserved(format!(
                     "the system prompt could not be written: {e:#}"
-                )))
+                )));
             }
         };
         Box::pin(self.serve(
@@ -717,27 +719,47 @@ impl AgentTurnRig {
         let (follow_ups, mut stopping) = drain(inbox.as_mut(), &mut pending);
         took(turn.progress.as_ref(), &follow_ups).await;
         tally.injected.extend(follow_ups);
-        let opening_of = |transcript: &Transcript, tally: &Tally, stopping: bool| {
-            let afresh = afresh.as_ref().filter(|_| !transcript.resume);
-            let regiven: BTreeMap<String, String> = afresh
+        let regiven_of = |transcript: &Transcript| -> BTreeMap<String, String> {
+            afresh
                 .iter()
+                .filter(|_| !transcript.resume)
                 .flat_map(|owed| owed.words.clone())
                 .chain(crate::boss::hands::boss_turn().map_or_else(BTreeMap::new, |t| t.regiven()))
-                .collect();
-            RoundInput::of(
-                afresh
-                    .map(|owed| ContentBlock::Text {
-                        text: owed.text.clone(),
-                    })
-                    .into_iter()
-                    .chain(opening(&turn.task, transcript, conversation, &regiven))
-                    .collect(),
-                &tally.injected,
-                stopping,
-                turn.max_turns,
-            )
+                .collect()
         };
-        let mut input = opening_of(&transcript, &tally, stopping);
+        let opening_of =
+            |transcript: &Transcript, opened: Vec<ContentBlock>, tally: &Tally, stopping: bool| {
+                RoundInput::of(
+                    afresh
+                        .iter()
+                        .filter(|_| !transcript.resume)
+                        .map(|owed| ContentBlock::Text {
+                            text: owed.text.clone(),
+                        })
+                        .chain(opened)
+                        .collect(),
+                    &tally.injected,
+                    stopping,
+                    turn.max_turns,
+                )
+            };
+        let opened = opening(
+            &turn.task,
+            &transcript,
+            conversation,
+            &regiven_of(&transcript),
+        );
+        if let Some(c) = conversation.filter(|c| c.session.is_boss_conversation()) {
+            read_out(
+                &instructions.text,
+                afresh.as_ref().map(|owed| owed.text.as_str()),
+                &turn.task,
+                &opened,
+                transcript.resume,
+                c,
+            );
+        }
+        let mut input = opening_of(&transcript, opened, &tally, stopping);
         let mut recovered = false;
         let mut produced = false;
         let answer = loop {
@@ -787,7 +809,13 @@ impl AgentTurnRig {
                     recovered = true;
                     tracing::warn!(agent = %service.agent_id, route = %route, "the turn's transcript is gone or past its model's window; starting a fresh one");
                     transcript = Transcript::fresh();
-                    input = opening_of(&transcript, &tally, stopping);
+                    let opened = opening(
+                        &turn.task,
+                        &transcript,
+                        conversation,
+                        &regiven_of(&transcript),
+                    );
+                    input = opening_of(&transcript, opened, &tally, stopping);
                     continue;
                 }
                 let failure =

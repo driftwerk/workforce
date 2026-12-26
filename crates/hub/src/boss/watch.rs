@@ -28,6 +28,7 @@ use super::store::{BossStore, Conversation, NewNotice, NoticeKind, Opened, Watch
 use super::{BossBus, BossKey, Bosses};
 use crate::agent_registry::AgentRegistry;
 use crate::desk_crew::github::{self, GithubError};
+use workforce_skills::adapters::github::allowance::{reading, reading_or};
 
 pub(crate) const WATCH: &str = "crew.watch";
 pub(crate) const WATCHES: &str = "crew.watches";
@@ -42,8 +43,14 @@ pub const MAX_HOURS: i64 = 14 * 24;
 /// number said wrongly never ends by itself.
 pub(crate) const MAX_FAILED_READS: i32 = 6;
 
-/// How often one watch is read on GitHub.
-const EVERY: chrono::Duration = chrono::Duration::minutes(1);
+/// How often one watch is read on GitHub while what it waits on moves.
+const EVERY: chrono::Duration = chrono::Duration::minutes(2);
+/// How often a pull request whose checks are done is read while it waits
+/// to merge.
+const SETTLED: chrono::Duration = chrono::Duration::minutes(5);
+/// How often a draft watched until it merges is read: no one merges it
+/// while it is one, and it is read on to see it lifted.
+const DRAFT: chrono::Duration = chrono::Duration::minutes(10);
 /// How long after a failed read the next is.
 const BACKOFF: chrono::Duration = chrono::Duration::minutes(5);
 /// How often each replica looks for watches due.
@@ -211,9 +218,7 @@ pub(crate) fn ended(
                 return None;
             }
             let c = &got["checks"];
-            let total = c["total"].as_u64().unwrap_or(0);
-            let pending = c["pending"].as_u64().unwrap_or(0);
-            (total > 0 && pending == 0).then(|| {
+            checks_done(got).then(|| {
                 let overall = c["overall"].as_str().unwrap_or("?");
                 Ended {
                     said: format!(
@@ -247,6 +252,25 @@ pub(crate) fn ended(
             })
         }
         WatchKind::Branch | WatchKind::Time => None,
+    }
+}
+
+/// Whether a pull request's checks (`got`, as the boss reads it) all
+/// finished: some reported, none pending.
+fn checks_done(got: &Value) -> bool {
+    let c = &got["checks"];
+    c["total"].as_u64().unwrap_or(0) > 0 && c["pending"].as_u64() == Some(0)
+}
+
+/// How long until `w` is read again after GitHub said `said` of it (as the
+/// boss reads it): soon while what it waits on moves; for a pull request
+/// watched until it merges, longer once its checks are done, longest while
+/// it is a draft.
+fn next_read(w: &Watch, said: &Value) -> chrono::Duration {
+    match w.kind {
+        WatchKind::Pr if w.until_merged && said["draft"].as_bool() == Some(true) => DRAFT,
+        WatchKind::Pr if w.until_merged && checks_done(said) => SETTLED,
+        _ => EVERY,
     }
 }
 
@@ -461,7 +485,7 @@ fn judged(
     };
     match end {
         Some(outcome) => (Step::End(outcome), Some(said)),
-        None => (again(w, 0, now + EVERY), None),
+        None => (again(w, 0, now + next_read(w, &said)), None),
     }
 }
 
@@ -515,18 +539,16 @@ struct AsPerson(Arc<AgentRegistry>);
 impl Github for AsPerson {
     async fn fetch(&self, key: &BossKey, name: &str, input: &Value) -> Result<Value, Unread> {
         let service = self.0.get(&key.agent).ok_or(Unread::NoBoss)?;
+        let fetch = github::fetch(
+            service.vault.clone(),
+            service.global_vault.clone(),
+            &service.config,
+            &service.tools,
+            name,
+            input,
+        );
         CURRENT_USER_ID
-            .scope(
-                key.person.clone(),
-                github::fetch(
-                    service.vault.clone(),
-                    service.global_vault.clone(),
-                    &service.config,
-                    &service.tools,
-                    name,
-                    input,
-                ),
-            )
+            .scope(key.person.clone(), reading_or(github::WATCHES, fetch))
             .await
             .map_err(Unread::Github)
     }
@@ -596,7 +618,8 @@ impl Poller {
         let (step, said) = match look(&w, now) {
             Look::Decided(step) => (step, None),
             Look::Read { name, input } => {
-                let read = self.read(w.conversation, name, &input).await?;
+                let reader = github::since(github::WATCHES, w.created_at);
+                let read = reading(reader, self.read(w.conversation, name, &input)).await?;
                 if let Err(e) = &read {
                     tracing::info!(watch = %w.id, error = ?e, "a boss's watch's read failed");
                 }

@@ -1761,8 +1761,18 @@ impl CrewTool {
         self.run_in(input, Turn::Classic).await
     }
 
-    /// [`Self::run`], called in its boss's turn `turn`.
+    /// [`Self::run`], called in its boss's turn `turn`: GitHub read as the
+    /// boss on it, never held for Desk's own reads.
     pub(crate) async fn run_in(&self, input: Value, turn: Turn) -> Result<Value, String> {
+        workforce_skills::adapters::github::allowance::reading_or(
+            super::github::BOSS,
+            self.ran(input, turn),
+        )
+        .await
+    }
+
+    /// What its call with `input` comes to in `turn`.
+    async fn ran(&self, input: Value, turn: Turn) -> Result<Value, String> {
         let crew = self.crew.upgrade().ok_or("Desk is not running.")?;
         // Only while it still oversees this scope.
         let (service, oversight) = crew

@@ -5,6 +5,7 @@
 //! vault or environment variables.
 //! Supports both single-token and multi-org configurations.
 
+pub mod allowance;
 pub mod app_auth;
 pub mod board;
 pub mod client;

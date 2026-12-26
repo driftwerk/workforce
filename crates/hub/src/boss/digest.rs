@@ -417,8 +417,8 @@ pub(crate) fn escalation(d: &TurnDigest, heed: Heed) -> Option<Event> {
         (needs, Event::Needs),
         (failing, Event::Failing),
         (!of(|m| &m.blockers).is_empty(), Event::Blocked),
-        (done, Event::Closed),
         (heed.followed, Event::Followed),
+        (done, Event::Closed),
     ]
     .into_iter()
     .find_map(|(holds, event)| holds.then_some(event))
