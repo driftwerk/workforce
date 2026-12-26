@@ -95,7 +95,7 @@ The service logs in the terminal running `workforce serve` will show each step's
 
 ## 5. Understand the Workflow Output
 
-As the workflow runs, its state and results are saved. The `workflow get` command (or the API call) will show the detailed status, including the current step and any variables set.
+As the workflow runs, its state and results are saved. The `workforce workflow status <instance_id>` command (or the API call) will show the detailed status, including the current step and any variables set.
 
 The agent in each step will use available tools and knowledge to complete its task. Once both steps finish, the workflow status changes to `Completed`.
 
