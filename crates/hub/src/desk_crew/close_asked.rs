@@ -62,6 +62,13 @@ fn turn_goes_on(state: SessionState) -> bool {
     mid_turn(state) || state == SessionState::Blocked
 }
 
+/// Whether the home looks again at a session a machine's close left open
+/// in `state`: one a cleanup waits on while its turn goes on, until the
+/// `last` look, when every one still open is said.
+fn followed_on(cleanup: bool, last: bool, state: &str) -> bool {
+    cleanup && !last && SessionState::parse(state).is_ok_and(turn_goes_on)
+}
+
 /// In the middle of a tool call, its own or a sub-agent's: what a close the
 /// person asked for waits on, for [`TOOL_WAIT`] at most.
 pub(super) fn in_tool_call(v: &SessionView) -> bool {
@@ -349,8 +356,10 @@ impl CrewHub {
             session,
             asked: true,
         };
+        // A cleanup's close waits again on a turn begun since it was read.
         let now = Order {
-            urgent: true,
+            urgent: !asked.whole_turn,
+            whole_turn: asked.whole_turn,
             ..Order::default()
         };
         match self.perform_with(&close, by, &now).await {
@@ -445,15 +454,13 @@ impl CrewHub {
                         serde_json::from_value::<Vec<MachineSession>>(v).map_err(|e| e.to_string())
                     });
                 let minutes = asked.elapsed().as_secs() / 60;
+                let last = asked.elapsed() >= KEPT_FOR.to_std().unwrap_or_default();
                 let (said, in_turn): (Vec<(String, String)>, Vec<String>) = match listed {
                     Ok(listed) => {
                         let (in_turn, open): (Vec<MachineSession>, Vec<MachineSession>) = listed
                             .into_iter()
                             .filter(|s| ids.contains(&s.id.to_string()) && s.state != "closed")
-                            .partition(|s| {
-                                cleanup
-                                    && SessionState::parse(&s.state).is_ok_and(turn_goes_on)
-                            });
+                            .partition(|s| followed_on(cleanup, last, &s.state));
                         let said = open
                             .into_iter()
                             .map(|s| {
@@ -493,12 +500,7 @@ impl CrewHub {
                         "a close the person asked for",
                     );
                 }
-                // Those still in their turn are looked at again, as long as
-                // the machine keeps their close.
-                ids = match asked.elapsed() < KEPT_FOR.to_std().unwrap_or_default() {
-                    true => in_turn,
-                    false => Vec::new(),
-                };
+                ids = in_turn;
             }
         });
     }
@@ -593,6 +595,30 @@ pub(super) mod tests {
             updated_at: now,
         };
         SessionView::new(&r, live, None, None)
+    }
+
+    #[test]
+    fn a_machine_cleanups_session_in_its_turn_is_followed_until_the_last_look() {
+        for state in ["working", "starting", "blocked"] {
+            assert!(followed_on(true, false, state), "{state}");
+            assert!(
+                !followed_on(true, true, state),
+                "{state}: said at the last look"
+            );
+            assert!(!followed_on(false, false, state), "{state}: a named close");
+        }
+        for state in ["asking", "done", "stopped", "unknown"] {
+            assert!(!followed_on(true, false, state), "{state}");
+        }
+    }
+
+    #[test]
+    fn a_bosss_own_input_never_carries_a_cleanups_marks() {
+        let input = json!({ "session_id": "s", "whole_turn": true, "persons_words": true });
+        assert_eq!(
+            super::super::assignments::without_desks_marks(&input),
+            json!({ "session_id": "s" })
+        );
     }
 
     #[test]
