@@ -2718,6 +2718,85 @@ pub(super) async fn families(store: &dyn BossStore) {
     );
 }
 
+/// A question or open work that comes to an archived child puts it back to
+/// done; anything else leaves it archived.
+pub(super) async fn unarchiving(store: &dyn BossStore) {
+    let main = conversation(store, &unique("kingsley"), "main").await;
+    let goal = store
+        .add_item(&item(main.id, "Billing export", 0))
+        .await
+        .unwrap();
+    let billing = store
+        .ensure_child(Uuid::new_v4(), &main, Some(goal.id), "row-1")
+        .await
+        .unwrap();
+    assert!(store.hand(goal.id, billing.id).await.unwrap());
+    let goal = store.item(goal.id).await.unwrap().unwrap();
+    let done = WorkItem {
+        state: ItemState::Done,
+        ..goal.clone()
+    };
+    store.save_item(&done).await.unwrap().unwrap();
+    let archive = || async {
+        store
+            .set_channel_state(billing.id, ChannelState::Archived)
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    let state = || async {
+        let c = store.conversation(billing.id).await.unwrap().unwrap();
+        let child = c.child.unwrap();
+        assert_eq!(
+            child.archived_at.is_some(),
+            child.state == ChannelState::Archived
+        );
+        child.state
+    };
+    let told = |kind: NoticeKind, dedupe: &str| notice(billing.id, kind, dedupe);
+
+    archive().await;
+    store
+        .record(&told(NoticeKind::TurnEnd, "ended"))
+        .await
+        .unwrap();
+    store.save_item(&done).await.unwrap().unwrap();
+    assert_eq!(state().await, ChannelState::Archived, "nothing to answer");
+    store
+        .record(&told(NoticeKind::Asked, "asked:1"))
+        .await
+        .unwrap();
+    assert_eq!(state().await, ChannelState::Done, "a session asked it");
+    let billing = archive().await;
+    store
+        .record(&told(NoticeKind::Asked, "asked:1"))
+        .await
+        .unwrap();
+    assert_eq!(state().await, ChannelState::Archived, "asked before");
+
+    crate::boss::channels::asked(store, &billing, Uuid::new_v4())
+        .await
+        .unwrap();
+    assert_eq!(state().await, ChannelState::Done, "it asked the person");
+
+    archive().await;
+    store.save_item(&goal).await.unwrap().unwrap();
+    assert_eq!(state().await, ChannelState::Done, "its work opened again");
+
+    archive().await;
+    let task = WorkItem {
+        parent: Some(goal.id),
+        ..item(main.id, "Semicolons for DE", 1)
+    };
+    let task = store.add_item(&task).await.unwrap();
+    assert_eq!(task.held_by, Some(billing.id));
+    assert_eq!(state().await, ChannelState::Done, "work came under its own");
+
+    archive().await;
+    assert!(!store.hand(task.id, billing.id).await.unwrap());
+    assert_eq!(state().await, ChannelState::Archived, "none is handed it");
+}
+
 async fn held_by(store: &dyn BossStore, item: Uuid) -> Option<Uuid> {
     store.item(item).await.unwrap().unwrap().held_by
 }
@@ -3423,6 +3502,7 @@ mod memory {
         open_cap,
         archiving,
         closing,
+        unarchiving,
         charges,
         digests,
         watch_children
@@ -3540,6 +3620,7 @@ mod postgres {
         open_cap,
         archiving,
         closing,
+        unarchiving,
         charges,
         digests,
         watch_children

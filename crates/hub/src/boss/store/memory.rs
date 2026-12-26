@@ -187,7 +187,30 @@ impl Rows {
                 phone: workforce_desk::phone::speaker(),
             },
         );
+        if notice.kind == NoticeKind::Asked {
+            self.put_back(notice.conversation);
+        }
         Ok(Some(self.seq))
+    }
+
+    /// Puts the child `id` back to done when it is archived.
+    fn put_back(&mut self, id: Uuid) {
+        let child = self
+            .conversations
+            .get_mut(&id)
+            .and_then(|c| c.child.as_mut());
+        if let Some(child) = child.filter(|c| c.state == ChannelState::Archived) {
+            child.state = ChannelState::Done;
+            child.done_at = Some(Utc::now());
+            child.archived_at = None;
+        }
+    }
+
+    /// Puts back the child that acts on `item`, open work just kept.
+    fn kept(&mut self, item: &WorkItem) {
+        if let Some(acting) = item.held_by.filter(|_| item.state.is_open()) {
+            self.put_back(acting);
+        }
     }
 
     fn notices(&mut self, conversation: Uuid) -> impl Iterator<Item = &mut Notice> {
@@ -573,6 +596,11 @@ impl BossStore for MemoryBossStore {
         {
             child.done_at = Some(Utc::now());
         }
+        Ok(())
+    }
+
+    async fn unarchive(&self, id: Uuid) -> Result<()> {
+        self.rows.lock().put_back(id);
         Ok(())
     }
 
@@ -1534,6 +1562,7 @@ impl BossStore for MemoryBossStore {
             ..item.clone()
         };
         rows.items.insert(item.id, added.clone());
+        rows.kept(&added);
         Ok(added)
     }
 
@@ -1565,7 +1594,9 @@ impl BossStore for MemoryBossStore {
             held_by: kept.held_by,
             ..item.clone()
         };
-        Ok(Some(kept.clone()))
+        let saved = kept.clone();
+        rows.kept(&saved);
+        Ok(Some(saved))
     }
 
     async fn items(&self, conversation: Uuid, open_only: bool) -> Result<Vec<WorkItem>> {

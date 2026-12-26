@@ -191,7 +191,7 @@ pub async fn record_in(
     client: &(impl GenericClient + Sync),
     notice: &NewNotice,
 ) -> Result<Option<i64>> {
-    Ok(client
+    let seq = client
         .query_opt(
             "INSERT INTO boss.inbox (conversation, kind, source, about, dedupe, text, at, phone, \
                  digest) \
@@ -210,7 +210,25 @@ pub async fn record_in(
             ],
         )
         .await?
-        .map(|row| row.get(0)))
+        .map(|row| row.get(0));
+    if seq.is_some() && notice.kind == NoticeKind::Asked {
+        put_back(client, notice.conversation).await?;
+    }
+    Ok(seq)
+}
+
+/// Puts the child `id` back to done when it is archived, in a statement
+/// after the one that gave it something: that one waited for an archive
+/// under way, which this one then sees.
+async fn put_back(client: &(impl GenericClient + Sync), id: Uuid) -> Result<()> {
+    client
+        .execute(
+            "UPDATE boss.conversations SET channel_state = 'done', done_at = now(), \
+                 archived_at = NULL WHERE id = $1 AND channel_state = 'archived'",
+            &[&id],
+        )
+        .await?;
+    Ok(())
 }
 
 /// Keeps `digest` on `client`, inside the caller's transaction when it is
@@ -808,15 +826,29 @@ impl BossStore for PostgresBossStore {
         id: Uuid,
         state: ChannelState,
     ) -> Result<Option<Conversation>> {
-        self.first(
-            "UPDATE conversations SET channel_state = $2, \
-                 done_at = CASE WHEN $2 = 'open' THEN NULL ELSE COALESCE(done_at, now()) END, \
-                 archived_at = CASE WHEN $2 = 'archived' THEN COALESCE(archived_at, now()) END \
-             WHERE id = $1 AND parent IS NOT NULL RETURNING *",
-            &[&id, &state.as_str()],
-            conversation_of,
+        let mut client = self.pool.get().await?;
+        let tx = client.transaction().await?;
+        // Conflicts with the key lock a notice, a charge or work being
+        // given it holds until it is saved.
+        tx.execute(
+            "SELECT 1 FROM conversations WHERE id = $1 FOR UPDATE",
+            &[&id],
         )
-        .await
+        .await?;
+        let now = tx
+            .query_opt(
+                "UPDATE conversations SET channel_state = $2, \
+                     done_at = CASE WHEN $2 = 'open' THEN NULL ELSE COALESCE(done_at, now()) END, \
+                     archived_at = CASE WHEN $2 = 'archived' THEN COALESCE(archived_at, now()) END \
+                 WHERE id = $1 AND parent IS NOT NULL RETURNING *",
+                &[&id, &state.as_str()],
+            )
+            .await?
+            .as_ref()
+            .map(conversation_of)
+            .transpose()?;
+        tx.commit().await?;
+        Ok(now)
     }
 
     async fn archive_due(&self, done_before: DateTime<Utc>) -> Result<u64> {
@@ -840,6 +872,10 @@ impl BossStore for PostgresBossStore {
         )
         .await?;
         Ok(())
+    }
+
+    async fn unarchive(&self, id: Uuid) -> Result<()> {
+        put_back(&**self.pool.get().await?, id).await
     }
 
     async fn close(&self, id: Uuid) -> Result<Option<WorkItem>> {
@@ -1815,11 +1851,16 @@ impl BossStore for PostgresBossStore {
                 }
             },
         };
-        owned_by(item_of(&row)?, item.conversation, |i| i.conversation)
+        drop(client);
+        let added = owned_by(item_of(&row)?, item.conversation, |i| i.conversation)?;
+        if let Some(acting) = added.held_by.filter(|_| added.state.is_open()) {
+            self.unarchive(acting).await?;
+        }
+        Ok(added)
     }
 
     async fn save_item(&self, item: &WorkItem) -> Result<Option<WorkItem>> {
-        Ok(self
+        let saved = self
             .many(
                 "UPDATE work_items SET parent = $3, position = $4, kind = $5, title = $6, \
                      detail = $7, state = $8, holder = $9, ticket = $10, pr = $11, watch = $12, \
@@ -1849,7 +1890,12 @@ impl BossStore for PostgresBossStore {
                 item_of,
             )
             .await?
-            .pop())
+            .pop();
+        let open = saved.as_ref().filter(|i| i.state.is_open());
+        if let Some(acting) = open.and_then(|i| i.held_by) {
+            self.unarchive(acting).await?;
+        }
+        Ok(saved)
     }
 
     async fn items(&self, conversation: Uuid, open_only: bool) -> Result<Vec<WorkItem>> {
