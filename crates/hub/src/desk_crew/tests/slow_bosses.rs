@@ -258,10 +258,20 @@ async fn a_line_is_kept_as_said_while_its_failed_turn_is_told_again_and_let_go_w
             })
             .await;
 
+            // The same words twice, each kept by a record of its own: both
+            // stay, and both are let go as the plan ends.
             crew.say_to_boss(id, vec![(red.into(), vec!["told:red".into()])]);
+            crew.say_to_boss(id, vec![(red.into(), vec!["told:again".into()])]);
             assert_eq!(keeps("told:red"), (true, 1), "under way");
-            crew.lines_forget(id);
-            assert_eq!(keeps("told:red"), (false, 0), "its plan ended");
+            assert_eq!(keeps("told:again"), (true, 1), "under way");
+            d.drop_plan(id, workforce_desk::OnDrop::Leave, &By::you())
+                .await
+                .unwrap();
+            eventually("let go as its plan ended", async || {
+                let gone = (false, 0);
+                (keeps("told:red") == gone && keeps("told:again") == gone).then_some(())
+            })
+            .await;
         })
         .await;
     })

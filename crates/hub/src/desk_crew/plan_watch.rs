@@ -269,13 +269,24 @@ fn merge_said(session: Uuid, at: &str, repo: &str, n: u64) -> String {
     format!("merged:{session}:{at}:{repo}#{n}")
 }
 
+/// What moving a merged ticket to Done does, as [`merged_line`] says it.
+const DONE_STARTS: &str = "its session is closed and what waits on it starts";
+
+/// [`DONE_STARTS`] on a plan the runner leaves to its boss.
+const DONE_LEFT: &str = "its session is closed, and what waits on it is yours to hand out";
+
+/// `line` as the boss of a plan the runner leaves to it is told it.
+pub(super) fn as_left(line: &str) -> String {
+    line.replace(DONE_STARTS, DONE_LEFT)
+}
+
 /// What the boss is told of ticket `key`, in `state`: `said` merged, and
 /// `whose` when that isn't known.
 fn merged_line(key: &str, said: &str, state: TicketState, whose: &str) -> String {
     format!(
         "{key}: {said} (checked on GitHub), and its session finished its turn; {key} is still in {}. \
-         {whose}If that was its work, move {key} to Done (crew.move_ticket): its session is closed and what \
-         waits on it starts. If something is left, tell the session what (crew.nudge). If it waits on \
+         {whose}If that was its work, move {key} to Done (crew.move_ticket): {DONE_STARTS}. \
+         If something is left, tell the session what (crew.nudge). If it waits on \
          a scheduled run (a nightly), move it on and keep the check as your own promise \
          (crew.promise) rather than leaving the session open.",
         state.title()

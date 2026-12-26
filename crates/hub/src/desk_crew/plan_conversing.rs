@@ -19,6 +19,7 @@ use workforce_desk::PlanDetail;
 
 use super::conversing::in_its_words;
 use super::plan::{ended, moved_on, review_next, settled_unmet, stands, Went, UNMET_SUMMARY};
+use super::plan_watch::as_left;
 use super::tools::Bound;
 use super::CrewHub;
 use crate::boss::notices::conversation_of;
@@ -148,13 +149,17 @@ impl CrewHub {
         let p = &detail.summary.plan;
         let id = p.id;
         let own = self.plan_conversation(p).await;
-        let landed = match (&own, closing) {
-            (None, None) => self.lines_landed(id, lines),
+        let landed: Vec<String> = match (&own, closing) {
+            (None, None) => {
+                let landed = self.lines_landed(id, lines);
+                landed.iter().map(|l| as_left(l)).collect()
+            }
             _ => Vec::new(),
         };
-        let (c, lines) = match landed.is_empty() {
-            true => (own, lines),
-            false => (self.conversation_of_plan(p).await, &landed[..]),
+        let left = !landed.is_empty();
+        let (c, lines) = match left {
+            false => (own, lines),
+            true => (self.conversation_of_plan(p).await, &landed[..]),
         };
         let (Some(bosses), Some(c)) = (self.bosses(), c) else {
             self.closing_over(id);
@@ -196,7 +201,7 @@ impl CrewHub {
                     .unwrap_or_default();
                 (
                     format!("plan:{id}:{}", Uuid::new_v4()),
-                    format!("{}\n\n{}{goals}", moved(), review_next(id, o)),
+                    format!("{}\n\n{}{goals}", moved(), review_next(id, o, !left)),
                 )
             }
         };

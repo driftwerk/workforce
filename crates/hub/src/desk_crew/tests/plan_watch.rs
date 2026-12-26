@@ -929,6 +929,11 @@ async fn a_plan_left_to_a_conversation_still_tells_it_what_became_of_a_pull_requ
         assert_eq!(noticed(ci).await, 1, "once");
         assert_eq!(noticed("#1487 merged").await, 1, "once");
         assert_eq!(told_times(&d, s.id, "#1487").await, 0);
+        // Desk starts no ticket of it, and neither notice says it does.
+        assert_eq!(noticed("Desk doesn't start this plan's tickets").await, 2);
+        assert_eq!(noticed("what waits on it is yours to hand out").await, 1);
+        assert_eq!(noticed("Desk starts the ready tickets").await, 0);
+        assert_eq!(noticed("what waits on it starts").await, 0);
     })
     .await;
 }
