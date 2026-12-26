@@ -851,7 +851,9 @@ async fn forget_carried(
 /// see the other's question.
 async fn lock_subject(db: &impl GenericClient, s: &Settling) -> Result<()> {
     let key: Option<(Option<String>, String)> = match &s.target {
-        Target::Subject { subject, owner } => Some((owner.clone(), subject.as_str().to_string())),
+        Target::Subject { subject, owner, .. } => {
+            Some((owner.clone(), subject.as_str().to_string()))
+        }
         Target::EarlierThan(id) => db
             .query_opt("SELECT owner, subject FROM turns WHERE id = $1", &[id])
             .await?
@@ -870,12 +872,17 @@ async fn lock_subject(db: &impl GenericClient, s: &Settling) -> Result<()> {
 async fn settle(db: &impl GenericClient, s: &Settling) -> Result<()> {
     lock_subject(db, s).await?;
     match &s.target {
-        Target::Subject { subject, owner } => {
+        Target::Subject {
+            subject,
+            owner,
+            only,
+        } => {
             db.execute(
                 "UPDATE turns SET settled_at = $1 \
                  WHERE owner IS NOT DISTINCT FROM $2 AND subject = $3 \
+                   AND ($4::uuid IS NULL OR id = $4) \
                    AND outcome = 'asked' AND settled_at IS NULL",
-                &[&s.at, owner, &subject.as_str()],
+                &[&s.at, owner, &subject.as_str(), only],
             )
             .await?
         }
@@ -1314,15 +1321,21 @@ mod tests {
                 0,
                 "a Desk session is only the personal hub's"
             );
-            store
-                .apply(&TurnOp::Settle {
-                    subject: session.subject.key(),
-                    owner: None,
-                    at: at("2026-10-29T11:20:00Z"),
-                })
-                .await
-                .unwrap();
-            assert_eq!(asking(store.relevant(&personal, since).await.unwrap()), 0);
+            for (turn, left) in [(Uuid::new_v4(), 1), (session.id, 0)] {
+                store
+                    .apply(&TurnOp::Settle {
+                        subject: session.subject.key(),
+                        owner: None,
+                        turn: Some(turn),
+                        at: at("2026-10-29T11:20:00Z"),
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    asking(store.relevant(&personal, since).await.unwrap()),
+                    left
+                );
+            }
             assert_ne!(session.subject.key(), SubjectKey::agent("x"));
         })
         .await;
@@ -1344,6 +1357,7 @@ mod tests {
                 TurnOp::Settle {
                     subject: answered.subject.key(),
                     owner: Some("u1".into()),
+                    turn: None,
                     at: at("2026-10-01T09:00:00Z"),
                 },
                 begin(&finished, false),

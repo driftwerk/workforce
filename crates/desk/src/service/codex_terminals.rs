@@ -337,8 +337,8 @@ impl Desk {
         // Heard whole even when its card is as it was: after a restart, Desk
         // holds no reply whole until its tail is read.
         let heard = self.reply_heard(id, tail.said.as_deref(), tail.last_reply.clone());
-        if asked.is_some() {
-            self.asks_anew(id, heard.as_deref());
+        if let Some(asked) = &asked {
+            self.asks_anew(id, heard.as_deref(), asked);
         }
         if !unchanged {
             self.change(id, |r, l| {
