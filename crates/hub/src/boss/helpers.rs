@@ -209,7 +209,7 @@ pub(crate) async fn tell(
 ) -> Result<bool> {
     let store = bosses.store.as_ref();
     let now = store.conversation(helper.id).await?;
-    if !now.is_some_and(|h| !is_ended(&h)) {
+    if now.is_none_or(|h| is_ended(&h)) {
         return Ok(false);
     }
     if let Some(ask) = ask {
