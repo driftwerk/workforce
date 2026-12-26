@@ -709,7 +709,7 @@ impl BossStore for PostgresBossStore {
         if parent.child.is_some() {
             return Err(eyre!("boss conversation {} is a child itself", parent.id));
         }
-        let key = parent.key.child(Some(ask), anchor);
+        let key = parent.key.helper(ask);
         let mut client = self.pool.get().await?;
         let tx = client.transaction().await?;
         stops_locked(&tx, &key.person).await?;
@@ -719,11 +719,11 @@ impl BossStore for PostgresBossStore {
         )
         .await?;
         tx.execute(
-            "UPDATE conversations SET item = $3, role = $4 \
+            "UPDATE conversations SET item = $3, role = $4, scope = $5 \
              WHERE id = $1 AND parent = $2 AND item IS NULL AND role IS NULL \
                AND channel_state = 'open' \
                AND NOT EXISTS (SELECT 1 FROM conversations o WHERE o.parent = $2 AND o.item = $3)",
-            &[&id, &parent.id, &ask, &HELPER_ROLE],
+            &[&id, &parent.id, &ask, &HELPER_ROLE, &key.scope],
         )
         .await?;
         tx.execute(

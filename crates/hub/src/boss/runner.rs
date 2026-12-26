@@ -486,11 +486,12 @@ impl Runner {
         Ok(())
     }
 
-    /// What `id`, unpaused, is owed of its notices pending.
+    /// What `id`, unpaused and no helper that ended, is owed of its notices
+    /// pending.
     async fn owed(&self, id: Uuid) -> Result<Owed> {
         let store = self.bosses.store.as_ref();
         match store.conversation(id).await? {
-            Some(c) if c.pause.is_none() => {
+            Some(c) if c.pause.is_none() && !super::helpers::is_ended(&c) => {
                 let pending = store.pending(id, ROUND_NOTICES).await?;
                 self.due(&c, &pending).await
             }
@@ -582,7 +583,11 @@ impl Runner {
             let Some(c) = store.conversation(id).await? else {
                 return Ok(true);
             };
-            if c.pause.is_some() || super::helpers::is_ended(&c) {
+            if super::helpers::is_ended(&c) {
+                super::helpers::ended(&self.bosses, &c).await?;
+                return Ok(true);
+            }
+            if c.pause.is_some() {
                 return Ok(true);
             }
             // Weighed first: what a crossing of the limit tells the boss is

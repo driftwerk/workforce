@@ -3297,6 +3297,13 @@ async fn helper_children(store: &dyn BossStore) {
     let child = helper.child.clone().unwrap();
     assert!(child.helper && !child.is_thread() && !child.is_channel());
     assert_eq!((child.parent, child.helps()), (main.id, Some(ask)));
+    assert_eq!(helper.key, main.key.helper(ask));
+    assert!(
+        !helper.key.scope.contains("/w:") && !helper.key.scope.contains("/t:"),
+        "a build before helpers finds it of no family it runs: {}",
+        helper.key.scope
+    );
+    assert_eq!(helper.key.family(), main.key.scope);
     assert_eq!(
         store
             .ensure_helper(Uuid::new_v4(), &main, ask, "row-1")
@@ -3320,6 +3327,11 @@ async fn helper_children(store: &dyn BossStore) {
         .await
         .unwrap();
     assert_eq!(adopted.id, thread.id, "the thread on its row is adopted");
+    assert_eq!(adopted.key, main.key.helper(other), "marked as a helper");
+    assert_eq!(
+        store.conversation(thread.id).await.unwrap().unwrap(),
+        adopted
+    );
     assert_eq!(adopted.child.unwrap().helps(), Some(other));
 
     let work = Uuid::new_v4();

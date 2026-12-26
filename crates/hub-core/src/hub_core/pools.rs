@@ -70,7 +70,8 @@ impl SubscriptionPools {
     }
 }
 
-/// A CLI turn's permit of the [`SubscriptionPools::turns`] pool, given back
+/// A CLI turn's permit of its pool ([`SubscriptionPools::turns`], or
+/// [`SubscriptionPools::fronts`] for Desk's main turns), given back
 /// while the turn waits on anything outside itself — a tool call or a
 /// person's approval — and taken again before the wait's result returns. A
 /// turn holding a permit therefore never waits on work that needs one, so a

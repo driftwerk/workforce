@@ -1103,9 +1103,10 @@ impl CrewHub {
     /// `kind` that finishes nothing, to the person under their message it
     /// answers, in main's DM, as their update settings let it; then in
     /// main's Slack thread when they have it there. It answers the asks it
-    /// holds that [`helpers::answering`] gives for `named`, closing them when
-    /// `done` says it finishes them, posted once however often a turn lost
-    /// with its hub says it, and main hears it answered without being woken.
+    /// holds that [`helpers::answering`] gives for `named`, closing those
+    /// still open when `done` says it finishes them, posted once however
+    /// often a turn lost with its hub says it, and main hears it answered
+    /// without being woken.
     /// Nothing is told by a helper stopped or ended meanwhile.
     async fn helper_tells(
         &self,
@@ -1129,7 +1130,10 @@ impl CrewHub {
         let main = read(c.root()).await.ok_or(UNTOLD)?;
         let answers = helpers::answering(store, &c, named, done).await?;
         let (target, row) = helpers::told_at(&c);
-        let once = (done && !answers.is_empty()).then(|| helpers::answer_id(c.id, &answers));
+        let once = (done && !answers.is_empty()).then(|| {
+            let session = b.service.sessions.get(&c.id.to_string()).ok().flatten();
+            helpers::answer_id(c.id, helpers::started_at(session.as_ref()), &answers)
+        });
         let posted = once.as_ref().is_some_and(|id| {
             b.service
                 .sessions

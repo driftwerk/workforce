@@ -68,8 +68,13 @@ fn an_answer_is_known_by_its_helper_and_the_requests_it_finishes() {
         ask(main, "dm:m2", "And the import?", ""),
     );
     let helper = Uuid::new_v4();
-    let both = answer_id(helper, &[one.clone(), two.clone()]);
-    assert_eq!(both, answer_id(helper, &[two.clone(), one.clone()]));
-    assert_ne!(both, answer_id(helper, std::slice::from_ref(&one)));
-    assert_ne!(both, answer_id(Uuid::new_v4(), &[one, two]));
+    let both = answer_id(helper, 0, &[one.clone(), two.clone()]);
+    assert_eq!(both, answer_id(helper, 0, &[two.clone(), one.clone()]));
+    assert_ne!(both, answer_id(helper, 0, std::slice::from_ref(&one)));
+    assert_ne!(
+        both,
+        answer_id(helper, 3, &[one.clone(), two.clone()]),
+        "started again"
+    );
+    assert_ne!(both, answer_id(Uuid::new_v4(), 0, &[one, two]));
 }

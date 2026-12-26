@@ -427,6 +427,7 @@ impl BossStore for MemoryBossStore {
                 false => Err(eyre!("ask {ask} has a channel of its own, {}", there.id)),
             };
         }
+        let key = parent.key.helper(ask);
         if let Some(there) = rows.conversations.get_mut(&id) {
             let thread = there.child.as_mut().filter(|c| {
                 c.parent == parent.id && c.is_thread() && c.state == ChannelState::Open
@@ -436,10 +437,10 @@ impl BossStore for MemoryBossStore {
             };
             thread.item = Some(ask);
             thread.helper = true;
+            there.key = key;
             return Ok(there.clone());
         }
         rows.room_for(parent.id)?;
-        let key = parent.key.child(Some(ask), anchor);
         let child = Child {
             item: Some(ask),
             helper: true,

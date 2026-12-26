@@ -402,7 +402,7 @@ async fn an_answer_posted_before_its_hub_went_is_posted_once_and_closes_its_requ
             .get_or_create(DESK_CHANNEL, PERSON, hub.overseer.agent_id.as_str())
             .unwrap();
         dm.push_message(SessionMessage {
-            id: crate::boss::helpers::answer_id(helper, std::slice::from_ref(&ask)),
+            id: crate::boss::helpers::answer_id(helper, 0, std::slice::from_ref(&ask)),
             role: MessageRole::Assistant,
             ..SessionMessage::user(first, None, None, None)
         });
@@ -945,6 +945,31 @@ async fn a_helper_whose_turn_fails_hands_its_request_back_and_wakes_main() {
                 .any(|w| w.id == helper.id),
             "no sweep wakes it again"
         );
+
+        store
+            .record(&NewNotice {
+                conversation: helper.id,
+                kind: NoticeKind::Handed,
+                source: "boss".into(),
+                about: None,
+                dedupe: "main:late".into(),
+                text: "Main: one more thing.".into(),
+                at: Utc::now(),
+                digest: None,
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        hub.bosses.bus.kick(helper.id).await;
+        eventually("what came for it once it ended left done", async || {
+            store
+                .pending(helper.id, 10)
+                .await
+                .unwrap()
+                .is_empty()
+                .then_some(())
+        })
+        .await;
     })
     .await;
 }
@@ -1018,6 +1043,74 @@ async fn a_helper_lost_with_its_hub_mid_turn_goes_on_after_the_restart_and_answe
             1,
             "one helper for the request"
         );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_told_again_by_a_turn_lost_after_it_closed_its_request_is_posted_once() {
+    on_postgres(|pool, kept| async move {
+        let (first, second) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let hub = Hub::start(first.path(), pool.clone(), &kept, &conversing("")).await;
+        let store = kept.store.as_ref();
+        let c = hub.conversation().await;
+        let asked = "List the services without an owner.";
+        let handle = handle_of(&c, asked);
+        let said = "Two services have no owner: billing and search.";
+        hub.calls(
+            asked,
+            "crew.helper",
+            json!({ "action": "start", "ask": handle }),
+        )
+        .await;
+        hub.calls(
+            &brief_of(&handle),
+            "crew.tell_person",
+            json!({ "text": said, "done": true }),
+        )
+        .await;
+        hub.stalls("Closed as answered").await;
+        says(&hub, &c, asked, true).await;
+        let helper = helper_on(&kept, &c, asked).await;
+        done(store, ask_of(&c, asked)).await;
+        eventually("the helper's turn going on after it answered", async || {
+            hub.sent()
+                .await
+                .iter()
+                .any(|b| b.contains("Closed as answered"))
+                .then_some(())
+        })
+        .await;
+        assert_eq!(hub.posted(said), 1);
+
+        hub.cancel.cancel();
+        hub.overseer.live_turns.forget(&helper.id.to_string());
+        kept.earlier(helper.id, std::time::Duration::from_secs(600))
+            .await;
+        let again = "Billing and search have no owner.";
+        hub.calls(
+            &brief_of(&handle),
+            "crew.tell_person",
+            json!({ "text": again, "done": true }),
+        )
+        .await;
+        let hub = hub.again(second.path(), pool, &kept).await;
+
+        eventually("the helper told it was posted already", async || {
+            hub.sent()
+                .await
+                .iter()
+                .any(|b| b.contains("Told the person already"))
+                .then_some(())
+        })
+        .await;
+        eventually("archived once answered", async || {
+            let now = store.conversation(helper.id).await.unwrap().unwrap();
+            (now.child.unwrap().state == ChannelState::Archived).then_some(())
+        })
+        .await;
+        assert_eq!(hub.posted(said), 1);
+        assert_eq!(hub.posted(again), 0, "posted once");
     })
     .await;
 }

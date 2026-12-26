@@ -13,7 +13,7 @@ use chrono_tz::Tz;
 use eyre::{eyre, Result};
 use uuid::Uuid;
 use workforce_common::channels::desk::{dm_thread_channel, DeskTarget};
-use workforce_common::session::SessionStore;
+use workforce_common::session::{Session, SessionStore};
 use workforce_nats::chat::TurnControl;
 
 use super::channels::{self, Event};
@@ -52,6 +52,20 @@ fn anchor_of(main: Uuid, ask: &WorkItem) -> (String, bool) {
             false,
         ),
     }
+}
+
+/// What a helper's session keeps as how many turns it had taken when it
+/// was last started.
+const STARTED_AT: &str = "boss_helper_started_at";
+
+/// How many turns the helper of `session` had taken when it was last
+/// started: what tells its answers apart from those of an earlier start,
+/// on a request reopened since.
+pub(crate) fn started_at(session: Option<&Session>) -> i64 {
+    session
+        .and_then(|s| s.metadata.get(STARTED_AT))
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or_default()
 }
 
 /// Whether `c` is a helper.
@@ -113,6 +127,11 @@ pub(crate) async fn start(
         )?;
     }
     store.hand(ask.id, helper.id).await?;
+    sessions.merge_metadata(
+        &session.id,
+        serde_json::Map::from_iter([(STARTED_AT.to_string(), helper.turns.into())]),
+        &[],
+    )?;
     let brief = [
         Some(format!(
             "You are at work on ask {}, which the person wrote:\n{}",
@@ -189,6 +208,10 @@ pub(crate) async fn tell(
     ask: Option<&WorkItem>,
 ) -> Result<bool> {
     let store = bosses.store.as_ref();
+    let now = store.conversation(helper.id).await?;
+    if !now.is_some_and(|h| !is_ended(&h)) {
+        return Ok(false);
+    }
     if let Some(ask) = ask {
         if !store.hand(ask.id, helper.id).await? {
             return Ok(false);
@@ -213,15 +236,10 @@ pub(crate) async fn tell(
         at: store.now().await?,
         digest: None,
     };
-    let recorded = store.record(&notice).await?.is_some();
-    let open = store
-        .conversation(helper.id)
-        .await?
-        .is_some_and(|h| !is_ended(&h));
-    if recorded && open {
+    if store.record(&notice).await?.is_some() {
         bosses.bus.kick(helper.id).await;
     }
-    Ok(open)
+    Ok(true)
 }
 
 /// Stops `helper`, `service`'s, at once wherever its turn runs: ended
@@ -261,12 +279,16 @@ async fn handed_back(store: &dyn BossStore, helper: &Conversation) -> Result<Opt
 /// What an ended helper's notices not yet done are left as.
 const ENDED: &str = "the helper ended";
 
-/// Ends `helper`, archived, so it takes no turn again until [`start`] opens
-/// it: the person's words it has not answered told to main, what it held
-/// handed back to main, open, and what else waits for it left done. Its
-/// ask.
-async fn ended(bosses: &Bosses, helper: &Conversation) -> Result<Option<WorkItem>> {
+/// Ends `helper`, archived first, so it takes no turn again until [`start`]
+/// opens it and what comes for it meanwhile goes to main: the person's
+/// words it has not answered told to main, what it held handed back to
+/// main, open, and what else waits for it left done. Its ask. One woken
+/// after it ended is ended again, so nothing is left waiting on it.
+pub(crate) async fn ended(bosses: &Bosses, helper: &Conversation) -> Result<Option<WorkItem>> {
     let store = bosses.store.as_ref();
+    store
+        .set_channel_state(helper.id, ChannelState::Archived)
+        .await?;
     for words in store
         .person_words(helper.id, helper.created_at)
         .await?
@@ -278,9 +300,6 @@ async fn ended(bosses: &Bosses, helper: &Conversation) -> Result<Option<WorkItem
     }
     let ask = handed_back(store, helper).await?;
     store.hand_back(helper.id, ENDED).await?;
-    store
-        .set_channel_state(helper.id, ChannelState::Archived)
-        .await?;
     Ok(ask)
 }
 
@@ -347,11 +366,12 @@ pub(crate) fn told_at(helper: &Conversation) -> (DeskTarget, Option<Uuid>) {
     (person::told_target(None), row)
 }
 
-/// The open asks of the person's that `helper` holds and its tell answers:
-/// those `named`, each its own; else its own, or said `done`, the one it
-/// holds. Why not, said to the helper, when one named is no open ask of
-/// its, or it holds several and said done naming none, so one answer never
-/// closes another.
+/// The asks of the person's that `helper` holds and its tell answers:
+/// those `named`, each its own; else its own, and said `done`, the one it
+/// holds open. Those it closed already are among them, so a tell told
+/// again by a turn its hub lost is known as the same answer. Why not, said
+/// to the helper, when one named is no ask it holds, or it holds several
+/// open and said done naming none, so one answer never closes another.
 pub(crate) async fn answering(
     store: &dyn BossStore,
     helper: &Conversation,
@@ -364,19 +384,20 @@ pub(crate) async fn answering(
             "Not told: the requests you hold couldn't be read just now; try again.".to_string()
         })?
         .into_iter()
-        .filter(|a| asks::is_ask(a) && a.state.is_open())
+        .filter(asks::is_ask)
         .collect();
     if let Some(other) = named.iter().find(|id| !held.iter().any(|a| a.id == **id)) {
         return Err(format!(
-            "Not told: ask {} is no open request of yours; name those you hold.",
+            "Not told: ask {} is no request of yours; name those you hold.",
             work::handle(*other)
         ));
     }
-    if named.is_empty() && done && held.len() > 1 {
+    let open: Vec<&WorkItem> = held.iter().filter(|a| a.state.is_open()).collect();
+    if named.is_empty() && done && open.len() > 1 {
         return Err(format!(
             "Not told: you hold {} of their requests (ask {}): name the ones this answers with ask, so one answer never closes another.",
-            held.len(),
-            held.iter()
+            open.len(),
+            open.iter()
                 .map(|a| work::handle(a.id))
                 .collect::<Vec<_>>()
                 .join(", ")
@@ -386,24 +407,29 @@ pub(crate) async fn answering(
     Ok(held
         .into_iter()
         .filter(|a| match named {
-            [] => done || Some(a.id) == own,
+            [] => Some(a.id) == own || (done && a.state.is_open()),
             named => named.contains(&a.id),
         })
         .collect())
 }
 
-/// The id of `helper`'s answer finishing `answers`, the same however often
-/// it is told, so one told again by a turn its hub lost is posted once.
-pub(crate) fn answer_id(helper: Uuid, answers: &[WorkItem]) -> String {
+/// The id of `helper`'s answer finishing `answers`, since it was last
+/// started at `started` turns ([`started_at`]): the same however often it
+/// is told, so one told again by a turn its hub lost is posted once.
+pub(crate) fn answer_id(helper: Uuid, started: i64, answers: &[WorkItem]) -> String {
     let mut ids: Vec<String> = answers.iter().map(|a| a.id.to_string()).collect();
     ids.sort();
-    Uuid::new_v5(&helper, format!("answer:{}", ids.join(",")).as_bytes()).to_string()
+    Uuid::new_v5(
+        &helper,
+        format!("answer:{started}:{}", ids.join(",")).as_bytes(),
+    )
+    .to_string()
 }
 
 /// `helper`'s tell `text` to the person told, answering `answers`: kept as
-/// replied to now, and closed when it said it is `done` with them, main
-/// told each it answered, once, without being woken: the handles of those
-/// it closed.
+/// replied to now, and those still open closed when it said it is `done`
+/// with them, main told each it answered, once, without being woken: the
+/// handles of those it closed.
 pub(crate) async fn answered(
     bosses: &Bosses,
     helper: &Conversation,
@@ -419,7 +445,10 @@ pub(crate) async fn answered(
         return Ok(Vec::new());
     }
     let mut closed = Vec::new();
-    for ask in answers.iter().filter(|a| asks::the_boss_holds(a)) {
+    for ask in answers
+        .iter()
+        .filter(|a| a.state.is_open() && asks::the_boss_holds(a))
+    {
         asks::close(store, ask.clone(), ANSWERED, now).await?;
         channels::tell_main(bosses, helper, Event::Answered, &ask.id.to_string(), text).await?;
         closed.push(work::handle(ask.id));

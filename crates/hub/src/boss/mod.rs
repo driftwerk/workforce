@@ -149,9 +149,19 @@ impl BossKey {
         }
     }
 
+    /// The key of this main conversation's helper for the ask `ask`: marked
+    /// apart from a channel's, so a hub of a build before helpers finds it of
+    /// no family it runs and never takes its turns.
+    pub fn helper(&self, ask: Uuid) -> Self {
+        Self {
+            scope: format!("{}{}{ask}", self.scope, Self::HELPER),
+            ..self.clone()
+        }
+    }
+
     /// The scope of its family's main conversation: its own, for a main one.
     pub fn family(&self) -> &str {
-        [Self::WORK, Self::THREAD]
+        [Self::WORK, Self::THREAD, Self::HELPER]
             .iter()
             .filter_map(|mark| self.scope.find(mark))
             .min()
@@ -160,4 +170,5 @@ impl BossKey {
 
     const WORK: &'static str = "/w:";
     const THREAD: &'static str = "/t:";
+    const HELPER: &'static str = "/h:";
 }
