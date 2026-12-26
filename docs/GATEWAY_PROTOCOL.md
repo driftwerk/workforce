@@ -203,8 +203,11 @@ agent that streams its answer, after the `turn_end`.
 DM. With `{"id": "…"}` it stops that message: one no turn has is taken back,
 one not said yet is never said, and one in a turn stops that turn. The answer
 comes once that is certain: `stopped`, false when the message was answered or
-had failed already, and `message`, where it stands. A turn stopped of an agent
-that runs as one conversation leaves the message `held`, `by` `person`. Saying
+had failed already, and `message`, where it stands. A stop never cuts a turn
+the person's newer words have started or joined, judged as it is cut: it is
+given up, `stopped` false and the message still `answering`. A turn stopped of an agent
+that runs as one conversation leaves the message `held`, `by` `person`, or
+`stopped` when the person has said more since, which it goes on to. Saying
 a stopped message again answers `{"kept": false, "stopped": true}`.
 
 The hub closes the socket with `1008` once the phone may no longer hear the

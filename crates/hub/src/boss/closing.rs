@@ -24,7 +24,7 @@ use super::liveness::Liveness;
 use super::store::{BossStore, Conversation, NewNotice, Notice, NoticeKind};
 use super::work::asks;
 use crate::desk_crew::conversing::{route, Call};
-use crate::hub_core::live_turns::Heard as LiveHeard;
+use crate::hub_core::live_turns::{Heard as LiveHeard, HeardLog};
 use crate::live_turns::{Beat, Handover};
 use crate::serve::TurnSteps;
 
@@ -46,6 +46,8 @@ pub(crate) struct BossTurn {
     heard_at: Mutex<Option<DateTime<Utc>>>,
     /// The phones whose words it was given.
     phones: Mutex<HashSet<Uuid>>,
+    /// What the person says into its live turn, once it is live.
+    log: OnceLock<HeardLog>,
     /// Whether it was given a notice that matters ([`super::dm::weight`]).
     given_important: AtomicBool,
     /// The words it is saying between its calls, as they stream.
@@ -186,6 +188,7 @@ impl BossTurn {
             thread: Mutex::default(),
             heard_at: Mutex::default(),
             phones: Mutex::default(),
+            log: OnceLock::new(),
             given_important: AtomicBool::default(),
             saying: Mutex::default(),
             said: Mutex::default(),
@@ -213,6 +216,7 @@ impl BossTurn {
             thread: Mutex::new(unanswered.thread()),
             heard_at: Mutex::new(unanswered.heard_at()),
             phones: Mutex::new(unanswered.phones()),
+            log: OnceLock::new(),
             given_important: AtomicBool::new(unanswered.given_important.load(Ordering::Relaxed)),
             out_of_rounds: AtomicU32::new(unanswered.out_of_rounds.load(Ordering::Relaxed)),
             ..Self::bare(id)
@@ -322,8 +326,27 @@ impl BossTurn {
         self.given(Some(external_id), given);
     }
 
-    /// The turn went live at `now` ([`Liveness::begin`]).
-    pub(crate) fn live(&self, now: DateTime<Utc>) {
+    /// Notes that `words`, given to the turn, reach it in the result of a
+    /// call: before they are given, so no stop of an earlier message cuts it
+    /// from then on.
+    pub(crate) fn hears_beside(&self, words: &[Notice]) {
+        if let Some(log) = self.log.get() {
+            words
+                .iter()
+                .for_each(|n| log.beside(super::inbox::heard_as(n.seq)));
+        }
+    }
+
+    /// Whether it was stopped for one message of the person's
+    /// ([`HeardLog::cut_for_a_message`]).
+    pub(crate) fn cut_for_a_message(&self) -> bool {
+        self.log.get().is_some_and(HeardLog::cut_for_a_message)
+    }
+
+    /// The turn went live at `now` ([`Liveness::begin`]), what the person
+    /// says into it kept in `log`.
+    pub(crate) fn live(&self, now: DateTime<Utc>, log: HeardLog) {
+        let _ = self.log.set(log);
         self.liveness.lock().begin(now);
     }
 

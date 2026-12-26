@@ -2322,19 +2322,25 @@ pub(crate) async fn build_enhanced_prompt_with_context(
     //
     // A dictated turn (Desk: spoken in, the answer read) gets a short note
     // instead, and is otherwise a typed one.
+    //
+    // A boss's own turn is one when the person spoke the words it starts on;
+    // on its model and budget as ever, as it is the boss's work too.
     if let Some(session) = session_id.and_then(|sid| service.sessions.get(sid).ok().flatten()) {
-        if session.is_voice_turn() {
+        let voice = if session.is_voice_turn() {
             let provider = session
                 .metadata
                 .get("tts_provider")
                 .and_then(|v| v.as_str())
                 .unwrap_or("system");
+            Some((provider, session.tts_model()))
+        } else {
+            crate::boss::hands::boss_turn()
+                .filter(|turn| turn.spoken_in(None))
+                .map(|_| (crate::spoken_text::PLAIN_VOICE, None))
+        };
+        if let Some((provider, model)) = voice {
             turn_context.push_str("\n\n");
-            turn_context.push_str(&voice_mode_directive(
-                provider,
-                session.tts_model(),
-                &session.channel,
-            ));
+            turn_context.push_str(&voice_mode_directive(provider, model, &session.channel));
             let exercises = service
                 .resolved_snapshot()
                 .rich

@@ -322,7 +322,7 @@ mod tests {
     #[tokio::test]
     async fn a_message_is_followed_to_its_end_and_one_taken_back_never_begins() {
         with_test_pool(crate::store::build_pool, |pool| async move {
-            let store = DeskStore::new(pool).await.unwrap();
+            let store = DeskStore::with_pool(pool).await.unwrap();
             let phone = paired(&store, "person-1", true).await.id;
             let ids = [(); 3].map(|()| Uuid::new_v4());
             let [first, second, early] = ids.map(|id| (phone, id));

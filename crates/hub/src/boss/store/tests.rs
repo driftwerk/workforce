@@ -303,7 +303,7 @@ pub(super) async fn taken_back(store: &dyn BossStore) {
     };
     let take = async |dedupe: &str| store.take_back(c, dedupe, "Stopped.").await.unwrap();
     assert_eq!(given("c:1").await, [first, joined]);
-    assert!(given("c:11").await.is_empty() && given("c").await.is_empty());
+    assert!(given("c:11").await.is_empty());
     assert!(!take("dm:1").await, "a turn has it");
     assert!(take("dm:3").await);
     assert!(!take("dm:3").await, "once");

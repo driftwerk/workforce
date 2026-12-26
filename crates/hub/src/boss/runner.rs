@@ -723,10 +723,7 @@ impl Runner {
                 }
                 true
             }
-            Ended::Stopped => {
-                store.pause(c.id, PauseWhy::Stop, None).await?;
-                false
-            }
+            Ended::Stopped => true,
             Ended::Cut | Ended::Unrun => false,
             Ended::Stalled => self.stalled(c, &turn).await?,
             // A turn refused for a spent plan pauses until its reset, said as
@@ -794,6 +791,10 @@ impl Runner {
         {
             self.goes_on(c, turn).await?;
         }
+        let given = match ended {
+            Ended::Stopped => store.given(c.id, turn.id()).await?,
+            _ => Vec::new(),
+        };
         for id in std::iter::once(turn.id()).chain(gives.follow_ups.iter().map(String::as_str)) {
             match &ended {
                 Ended::Kept { took, .. } if id == turn.id() || took.contains(&given_as(id)) => {
@@ -808,7 +809,38 @@ impl Runner {
                 }
             };
         }
+        if ended == Ended::Stopped {
+            self.stopped(c, turn, &given).await?;
+        }
         Ok(ended)
+    }
+
+    /// Pauses `c`, the person having stopped `turn`, which was `given` those.
+    /// Stopped for one message, it goes on at once to what they have said
+    /// since, without that message: a pause would hold their newer words.
+    async fn stopped(&self, c: &Conversation, turn: &BossTurn, given: &[Notice]) -> Result<()> {
+        let store = self.bosses.store.as_ref();
+        store.pause(c.id, PauseWhy::Stop, None).await?;
+        let words = given.iter().filter(|n| n.notice.kind == NoticeKind::Person);
+        let on = words
+            .max_by_key(|n| n.seq)
+            .filter(|_| turn.cut_for_a_message());
+        let Some(on) = on else {
+            return Ok(());
+        };
+        let theirs = Some([NoticeKind::Person].as_slice());
+        let waiting = store.pending_of(c.id, theirs, ROUND_NOTICES).await?;
+        if waiting.iter().any(|n| n.seq > on.seq) {
+            let dedupe = &on.notice.dedupe;
+            if store
+                .take_back(c.id, dedupe, work::asks::TAKEN_BACK)
+                .await?
+            {
+                work::asks::taken_back(store, c, dedupe).await?;
+            }
+            store.resume(c.id, &[PauseWhy::Stop]).await?;
+        }
+        Ok(())
     }
 
     /// Keeps for `c`'s next turn that `turn` ran out of rounds, before what
@@ -861,10 +893,7 @@ impl Runner {
             } => self.unfinished(c, &again).await,
             Ended::Kept { .. } | Ended::Cut | Ended::Unrun => {}
             Ended::Stalled => self.unfinished(c, &again).await,
-            Ended::Stopped => {
-                store.pause(c.id, PauseWhy::Stop, None).await?;
-                return Ok(true);
-            }
+            Ended::Stopped => return Ok(true),
             Ended::Failed(error) => {
                 self.unfinished(c, &again).await;
                 if !matches!(self.hands.before_round(c).await, Ok(Round::Held)) {

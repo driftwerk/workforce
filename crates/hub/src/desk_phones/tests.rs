@@ -1687,7 +1687,8 @@ async fn a_phones_hub_link_is_served_in_memory_says_what_changed_and_ends_with_i
 }
 
 /// A phone hears on its link, through whichever copy of the hub it was
-/// switched, that the agents that take its messages are others now.
+/// switched or its person's access to an agent changes, that the agents that
+/// take its messages are others now.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_phones_hub_link_says_when_what_it_may_do_changes() {
     with_test_pool(build_pool, |pool| async move {
@@ -1702,6 +1703,25 @@ async fn a_phones_hub_link_says_when_what_it_may_do_changes() {
             let changed = json!({ "type": "floor_changed" });
             assert_eq!(heard(&mut link).await, Some(changed));
             assert_eq!(takes(&app).await, [("scout".to_string(), json!(may_run))]);
+        }
+
+        hub.switches(id, true).await;
+        let next = async |link: &mut _| heard(link).await.unwrap()["type"].take();
+        assert_eq!(next(&mut link).await, "floor_changed");
+        let gate = &hub.phones.state.access_gate;
+        for given_back in [false, true] {
+            match given_back {
+                true => gate.upsert("scout".into(), AgentAccessConfig::default()),
+                false => hub.keep_from_scout(),
+            }
+            for changed in [true, false] {
+                let ping = json!({ "type": "ping" }).to_string();
+                link.send(Ws::Text(ping.into())).await.unwrap();
+                if changed {
+                    assert_eq!(next(&mut link).await, "floor_changed");
+                }
+                assert_eq!(next(&mut link).await, "pong");
+            }
         }
     })
     .await;

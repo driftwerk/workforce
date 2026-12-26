@@ -16,15 +16,18 @@ use workforce_common::channels::DESK_CHANNEL;
 use workforce_desk::phone_message_store::{MessageState, Named, PhoneMessage};
 use workforce_nats::chat::TurnControl;
 
+use crate::boss::inbox::{given_as, heard_as};
+use crate::boss::newer_word::answering;
 use crate::boss::person::Via;
 use crate::boss::state::{pause_words, pause_words_on_phone};
-use crate::boss::store::{BossStore, Conversation, NoticeState, PauseWhy};
+use crate::boss::store::{BossStore, Conversation, Notice, NoticeKind, NoticeState, PauseWhy};
 use crate::boss::work::asks;
 use crate::desk_crew::deliver::theirs_mark;
 use crate::desk_crew::phone_said::answer_kept;
 use crate::desk_crew::plan_limit::at_time;
 use crate::desk_crew::CrewHub;
 use crate::gateway::{steer, GatewayState};
+use crate::hub_core::live_turns::Applied;
 use crate::serve::AgentService;
 
 /// How long a stop has to show in where the message stands.
@@ -151,6 +154,33 @@ struct Boss {
     paused: Option<Paused>,
 }
 
+/// What stops the turn of `c`, given `notices`, as far as it is on the
+/// person's words kept under `dedupe`: why nothing does, when it hasn't them
+/// or has newer ones.
+fn given_in(notices: &[Notice], c: &Conversation, dedupe: &str) -> Result<TurnControl, Applied> {
+    let given = |n: &&Notice| n.state == NoticeState::Given;
+    let words = notices
+        .iter()
+        .filter(given)
+        .find(|n| n.notice.dedupe == dedupe)
+        .ok_or(Applied::NotLive)?;
+    let newer = |n: &Notice| n.notice.kind == NoticeKind::Person && n.seq > words.seq;
+    if notices.iter().filter(given).any(|n| newer(n)) {
+        return Err(Applied::Newer);
+    }
+    let turn = c.latest_turn();
+    let follow_up = |given: &&str| *given != turn && *given != answering(&turn);
+    let given_under = words.given_turn.as_deref().filter(follow_up);
+    let known = notices.iter().flat_map(|n| {
+        let given = n.given_turn.as_deref().map(given_as);
+        given.into_iter().chain([heard_as(n.seq)])
+    });
+    Ok(TurnControl::CancelMessage {
+        id: given_as(given_under.unwrap_or(&turn)),
+        known: known.collect(),
+    })
+}
+
 /// What a phone sent one agent.
 #[derive(Clone, Copy)]
 pub(super) struct Sent<'a> {
@@ -249,6 +279,17 @@ impl Sent<'_> {
             Some(at) => boss.store.now().await? - at < GOES_ON_WITHIN,
             None => false,
         };
+        // Its runner took it back, to go on to what the person said since.
+        let taken_back = given
+            .as_ref()
+            .is_some_and(|n| n.note.as_deref() == Some(asks::TAKEN_BACK));
+        if taken_back {
+            let phones = self.crew.desk().store();
+            phones
+                .phone_message_stops(self.agent(), self.of(message.id))
+                .await?;
+            return self.now(message).await;
+        }
         Ok(match (given.map(|n| n.state), &boss.paused) {
             (Some(NoticeState::Given), _) => as_kept(Stand::Answering),
             (Some(NoticeState::Pending), None) => as_kept(Stand::Waiting),
@@ -321,8 +362,9 @@ impl Sent<'_> {
     }
 
     /// Stops message `id`: takes it back when no turn has it, else stops the
-    /// turn that does. Where it stands then, once that is certain, and
-    /// whether it is stopped; none when it wasn't in time.
+    /// turn that does, unless newer words of the person's are in it. Where it
+    /// stands then, once that is certain, and whether it is stopped; none
+    /// when it wasn't in time.
     pub(super) async fn stop(&self, id: Uuid) -> Result<Option<(bool, Message)>> {
         let until = Instant::now() + STOPPED_WITHIN;
         let mut cut = false;
@@ -336,7 +378,10 @@ impl Sent<'_> {
                     return Ok(Some((true, message)))
                 }
                 Stand::Answering => {
-                    cut |= self.turn_stops().await?;
+                    match self.cut(id).await? {
+                        Applied::Newer => return Ok(Some((false, message))),
+                        applied => cut |= applied.applied(),
+                    }
                     false
                 }
                 Stand::Unknown | Stand::Waiting | Stand::Held | Stand::Failed => {
@@ -355,21 +400,43 @@ impl Sent<'_> {
     /// Takes back message `id`, stopped as it was being given to its boss.
     pub(super) async fn unsay(&self, id: Uuid) -> Result<()> {
         if !self.take_back(id).await? {
-            self.turn_stops().await?;
+            self.cut(id).await?;
             self.take_back(id).await?;
         }
         Ok(())
     }
 
-    async fn turn_stops(&self) -> Result<bool> {
-        Ok(
-            match self.service.sessions.find(DESK_CHANNEL, self.person)? {
-                Some(dm) => {
-                    crate::session_handlers::stop_turn(self.state, self.service, &dm.id).await
-                }
-                None => false,
+    /// Stops the turn that has message `id`, wherever it runs, as far as it
+    /// is on that message: [`Applied::Newer`] when the person said more that
+    /// is in it, judged where it runs, as it is cut.
+    async fn cut(&self, id: Uuid) -> Result<Applied> {
+        let Some(dm) = self.service.sessions.find(DESK_CHANNEL, self.person)? else {
+            return Ok(Applied::NotLive);
+        };
+        let control = match self.boss().await? {
+            None => TurnControl::CancelMessage {
+                id: self.mark(id),
+                known: Vec::new(),
             },
-        )
+            Some(boss) => {
+                let (store, c) = (boss.store.as_ref(), &boss.conversation);
+                let dedupe = Via::Desk.dedupe(&self.mark(id));
+                match given_in(&store.given(c.id, &c.latest_turn()).await?, c, &dedupe) {
+                    Ok(control) => control,
+                    Err(why) => return Ok(why),
+                }
+            }
+        };
+        let nats = self.state.nats.as_ref();
+        let applied = match steer(nats, self.service, &dm.id, control).await {
+            // What reached it isn't in the inbox yet, which says whose it is.
+            Applied::Newer if !self.crew.runs_classic(self.agent()) => Applied::NotLive,
+            applied => applied,
+        };
+        if applied.applied() {
+            crate::session_handlers::browser_stopped(&dm.id).await;
+        }
+        Ok(applied)
     }
 
     /// Takes message `id` back, unless a turn has it by now: whether it did.

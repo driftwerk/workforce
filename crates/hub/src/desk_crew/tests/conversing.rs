@@ -909,6 +909,72 @@ async fn past_the_plan_limit_a_new_session_is_refused_in_words_and_recorded() {
     .await;
 }
 
+/// A boss's turn on words said aloud is asked for an answer that is heard, as
+/// any agent's spoken turn is, and the typed one after it isn't, though it
+/// has read the first.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_boss_answers_to_be_heard_only_the_words_that_were_spoken() {
+    use crate::boss::runner::{Ended, Hands as _};
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let level = conversing("act", "");
+        let stop = CancellationToken::new();
+        stop.cancel();
+        let d = desk(pool, dir.path()).await;
+        let (overseer, crew, _d, llm) =
+            overseeing_conversing_on(dir.path(), d, &level, Arc::clone(&store), stop).await;
+        let dm = overseer
+            .sessions
+            .get_or_create(DESK_CHANNEL, PERSON, "desk")
+            .unwrap();
+        overseer.sessions.save(&dm).unwrap();
+        let bosses = crate::boss::Bosses::local(Arc::clone(&store));
+        let hands = crate::boss::hands::HubHands::new(&crew, bosses);
+        hands.ready().await;
+        let key = BossKey::main("desk", PERSON);
+        let id = store.find(&key).await.unwrap().unwrap().id;
+        let spoken = crate::boss::person::SPOKEN;
+        for (source, words) in [
+            (spoken, "Is the export out?"),
+            ("desk", "Are the docs out?"),
+        ] {
+            let said = NewNotice {
+                conversation: id,
+                kind: NoticeKind::Person,
+                source: source.into(),
+                about: None,
+                dedupe: format!("dm:{words}"),
+                text: words.into(),
+                at: Utc::now(),
+                digest: None,
+            };
+            let seq = store.record(&said).await.unwrap().unwrap();
+            store.begin_turn(id).await.unwrap();
+            let c = store.conversation(id).await.unwrap().unwrap();
+            let batch = store.pending(id, 10).await.unwrap();
+            let round = hands.before_round(&c).await.unwrap();
+            let crate::boss::limit::Round::Run(work) = round else {
+                panic!("nothing holds it");
+            };
+            let input = crate::boss::inbox::round(None, &batch, chrono_tz::UTC);
+            let turn = crate::boss::closing::BossTurn::new(c.latest_turn(), &batch);
+            store.give(id, &[seq], turn.id()).await.unwrap();
+            let ended = hands.run(&c, &input, &turn, work).await;
+            assert!(matches!(ended, Ended::Kept { .. }), "{ended:?}");
+            store.settle(id, turn.id()).await.unwrap();
+
+            let sent = llm.received_requests().await.unwrap();
+            let asked = sent
+                .iter()
+                .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+                .find(|b| b.contains("\"stream\":true") && b.contains(words))
+                .expect("the model asked");
+            assert_eq!(asked.contains("[VOICE MODE ACTIVE"), source == spoken);
+        }
+    })
+    .await;
+}
+
 /// A turn its runner runs is its conversation's: the boss's acting call in
 /// it passes the turn check and is done.
 #[tokio::test(flavor = "multi_thread")]

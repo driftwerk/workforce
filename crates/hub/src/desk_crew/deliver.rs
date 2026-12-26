@@ -34,7 +34,7 @@ use workforce_nats::chat::ChatProgress;
 use super::CrewHub;
 use crate::live_turns::{Ending, Shown};
 use crate::serve::AgentService;
-use crate::spoken_text::Saying;
+use crate::spoken_text::{Saying, PLAIN_VOICE};
 
 /// What a crew turn the person stopped fails with: told by its type,
 /// never its words.
@@ -78,8 +78,6 @@ pub(super) const SENT_ON_MARK: &str = "desk-sent-on:";
 /// What a message of the DM Desk sent as the person's own (their answer
 /// on the Floor, their go-ahead) is marked with, before its own id.
 const THEIRS_MARK: &str = "desk-relay:";
-/// The voice an answer is read in on a phone: Desk's own.
-const PHONE_VOICE: &str = "kokoro";
 /// In such a mark, before the phone the words came from.
 const PHONE_MARK: &str = "phone:";
 
@@ -496,7 +494,7 @@ pub(crate) fn said_on_phone(spoken: bool) -> DeskTurn {
     let voice = || DeskVoice {
         reply: DeskReply::Spoken,
         speech: Some(DeskSpeech {
-            provider: PHONE_VOICE.into(),
+            provider: PLAIN_VOICE.into(),
             model: None,
         }),
     };

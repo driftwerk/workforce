@@ -341,14 +341,17 @@ pub(crate) async fn stop_turn(
     service: &AgentService,
     session_id: &str,
 ) -> bool {
-    let stopped = crate::gateway::steer(
-        state.nats.as_ref(),
-        service,
-        session_id,
-        workforce_nats::chat::TurnControl::Cancel,
-    )
-    .await
-    .applied();
+    let cancel = workforce_nats::chat::TurnControl::Cancel;
+    let stopped = crate::gateway::steer(state.nats.as_ref(), service, session_id, cancel)
+        .await
+        .applied();
+    browser_stopped(session_id).await;
+    info!(session_id = %session_id, stopped, "Turn stop requested via API");
+    stopped
+}
+
+/// Lets go of the browser a stopped turn of `session_id` was using.
+pub(crate) async fn browser_stopped(session_id: &str) {
     // Stop closes the browser that turn was using, now, and drops what was
     // allowed for it in this conversation.
     #[cfg(feature = "postgres")]
@@ -358,8 +361,6 @@ pub(crate) async fn stop_turn(
         workforce_skills::adapters::browser_headless::Which::Session(session_id),
     )
     .await;
-    info!(session_id = %session_id, stopped, "Turn stop requested via API");
-    stopped
 }
 
 // ── POST /api/sessions/{id}/model ────────────────────────────────────────

@@ -458,6 +458,8 @@ impl Dm {
         let quiet = self.hearing.open() && self.heard_at.elapsed() > QUIET;
         if quiet && asks && !self.runs().await {
             self.hearing = self.unheard();
+            // It may only have been slow to say it runs.
+            self.asks();
         }
         Ok(match self.hearing.open() {
             true => Vec::new(),

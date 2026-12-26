@@ -22,6 +22,7 @@ use workforce_agent::tools::approval::SelfServe;
 use workforce_common::channels::desk::{DeskPlace, DeskTurn, TurnStamp};
 use workforce_nats::chat::{
     ChatProgress, NatsChatAttachment, NatsChatRequest, TurnControl, TurnControlReply, REFUSED_BUSY,
+    REFUSED_NEWER,
 };
 use workforce_nats::envelope::Envelope;
 
@@ -4586,6 +4587,7 @@ fn applied_by(reply: &TurnControlReply) -> Applied {
     match (reply.applied, reply.refused.as_deref()) {
         (true, _) => Applied::Injected,
         (false, Some(REFUSED_BUSY)) => Applied::Busy,
+        (false, Some(REFUSED_NEWER)) => Applied::Newer,
         (false, _) => Applied::NotLive,
     }
 }

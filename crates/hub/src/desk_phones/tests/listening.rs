@@ -5,11 +5,14 @@ use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use workforce_agent::runner::ProgressEvent;
 use workforce_common::channels::desk::{
-    DeliveryKind, DeskMark, DeskTurn, DeskTurnContext, TurnEnd,
+    DeliveryKind, DeskMark, DeskPlace, DeskTurn, DeskTurnContext, TurnEnd,
 };
+use workforce_desk::phone_message_store::MessageState;
 
 use super::*;
+use crate::boss::inbox::given_as;
 use crate::boss::person::SPOKEN;
+use crate::boss::work::asks::TAKEN_BACK;
 use crate::hub_core::live_turns::{relay, LiveTurn};
 use crate::serve::TurnInbox;
 
@@ -149,18 +152,27 @@ struct Writing {
 
 impl Writing {
     async fn begins(hub: &Hub, sid: &str, turn_ref: Option<String>) -> Self {
-        let desk = DeskTurnContext::new(
-            DeskTurn::in_dm(),
-            DESK_CHANNEL,
-            None,
-            false,
-            turn_ref,
-            "reply-1".into(),
-        );
+        Self::in_place(hub, sid, turn_ref, DeskTurn::in_dm(), None).await
+    }
+
+    /// A turn of the DM begun on the message kept under `opening`.
+    async fn on(hub: &Hub, opening: &str) -> Self {
+        Self::in_place(hub, &hub.sid(), None, DeskTurn::in_dm(), Some(opening)).await
+    }
+
+    async fn in_place(
+        hub: &Hub,
+        sid: &str,
+        turn_ref: Option<String>,
+        turn: DeskTurn,
+        opening: Option<&str>,
+    ) -> Self {
+        let desk =
+            DeskTurnContext::new(turn, DESK_CHANNEL, None, false, turn_ref, "reply-1".into());
         let serves = SelfServe::answerable_if(false);
         let begun = hub
             .scout()
-            .begin_live_turn_on(sid, serves, Some(&desk), None)
+            .begin_live_turn_on(sid, serves, Some(&desk), opening)
             .await;
         let (turn, inbox) = begun.unwrap();
         let (events, progress) = mpsc::channel(64);
@@ -296,6 +308,36 @@ async fn a_message_stopped_before_its_turn_is_never_answered() {
         let body = json!({ "id": early, "text": "And the docs?" });
         assert_eq!(ask(&app, "POST", SAY, body).await, stopped);
         assert!(!hub.holds(phone, id) && !hub.holds(phone, early));
+    })
+    .await;
+}
+
+/// A phone that may run things says into the turn running, unless that is a
+/// thread's: its message waits then, and stopping it leaves that turn be.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_stopped_behind_a_turn_that_wouldnt_take_it_leaves_that_turn_running() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub_overseen(pool, dir.path(), BOSS).await;
+        let phone = hub.paired(true).await;
+        let app = hub.app(phone).await;
+        let thread = DeskTurn {
+            place: DeskPlace::Dm {
+                thread: Some("m1".into()),
+            },
+            ..DeskTurn::in_dm()
+        };
+        let mut turn = Writing::in_place(&hub, &hub.sid(), None, thread, None).await;
+        for wait in [0, 5, 300] {
+            let id = Uuid::new_v4();
+            let (says, body) = (app.clone(), json!({ "id": id, "text": "Is it out?" }));
+            let said = tokio::spawn(async move { ask(&says, "POST", SAY, body).await });
+            tokio::time::sleep(Duration::from_millis(wait)).await;
+            assert!(hub.stops(&app, id).await.0);
+            assert!(!turn._turn.is_cancelled());
+            said.abort();
+        }
+        assert!(turn.inbox.rx.try_recv().is_err());
     })
     .await;
 }
@@ -447,12 +489,14 @@ async fn a_conversing_bosss_messages_are_told_as_it_was_given_them() {
 
         let third = says("And the notes?").await;
         let given = [seq(third).await];
-        store.give(conversation, &given, "t:3").await.unwrap();
-        let writing = Writing::begins(&hub, &hub.sid(), None).await;
+        let turn = store.begin_turn(conversation).await.unwrap();
+        let turn = format!("{conversation}:{turn}");
+        store.give(conversation, &given, &turn).await.unwrap();
+        let writing = Writing::on(&hub, &given_as(&turn)).await;
         let cut = writing._turn.cancel_token();
         let held = async {
             cut.cancelled().await;
-            store.release(conversation, Some("t:3")).await.unwrap();
+            store.release(conversation, Some(&turn)).await.unwrap();
             store
                 .pause(conversation, PauseWhy::Stop, None)
                 .await
@@ -461,6 +505,157 @@ async fn a_conversing_bosss_messages_are_told_as_it_was_given_them() {
         };
         let ((stopped, message), ()) = tokio::join!(hub.stops(&app, third), held);
         assert!(stopped, "{message}");
+    })
+    .await;
+}
+
+/// The stop of a message that is slow to be stopped leaves alone the turn
+/// newer words have started since, and one newer words have joined.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_stop_never_cuts_the_turn_of_the_persons_newer_words() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub_overseen(pool, dir.path(), BOSS).await;
+        let phone = hub.paired(true).await;
+        let app = hub.app(phone).await;
+        let store = hub.other.store();
+        let mark = |id: Uuid| theirs_mark(Some(phone), &id.to_string());
+        let answered = async |id: Uuid| {
+            store.phone_message_said(phone, "scout", id).await.unwrap();
+            let begun = store.phone_message_begins("scout", (phone, id));
+            assert!(begun.await.unwrap());
+            Writing::on(&hub, &mark(id)).await
+        };
+        let stopping = |id: Uuid| {
+            let app = app.clone();
+            tokio::spawn(async move { ask(&app, "POST", STOP, json!({ "id": id })).await.1 })
+        };
+        let says = |id: Uuid| {
+            let (app, body) = (app.clone(), json!({ "id": id, "text": "And the docs?" }));
+            tokio::spawn(async move { ask(&app, "POST", SAY, body).await })
+        };
+
+        let [first, second] = [(); 2].map(|()| Uuid::new_v4());
+        let slow = answered(first).await;
+        let stop = stopping(first);
+        slow._turn.cancel_token().cancelled().await;
+        drop(slow);
+        let next = answered(second).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!stop.is_finished() && !next._turn.is_cancelled());
+        let of = [(phone, first)];
+        let ended = store.phone_messages_ended("scout", &of, MessageState::Stopped, None);
+        ended.await.unwrap();
+        assert_eq!(stop.await.unwrap()["stopped"], true);
+        assert!(!next._turn.is_cancelled());
+
+        let joins = Uuid::new_v4();
+        let _said = says(joins);
+        let mut next = next;
+        let taken = tokio::time::timeout(Duration::from_secs(10), next.inbox.rx.recv());
+        assert!(taken.await.unwrap().is_some());
+        let left = stopping(second).await.unwrap();
+        assert_eq!(left["stopped"], false);
+        assert_eq!(left["message"]["state"], "answering");
+        assert!(!next._turn.is_cancelled());
+        let stop = stopping(joins);
+        next._turn.cancel_token().cancelled().await;
+        let of = [(phone, second), (phone, joins)];
+        let ended = store.phone_messages_ended("scout", &of, MessageState::Stopped, None);
+        ended.await.unwrap();
+
+        let last = Uuid::new_v4();
+        let said = says(last);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            next.inbox.rx.try_recv().is_err(),
+            "the cut turn takes no more"
+        );
+        drop(next);
+        assert_eq!(stop.await.unwrap()["stopped"], true);
+        assert!(said.await.unwrap().0.is_success());
+        let mut ws = hub.listening(phone).await;
+        let known = hub.asking(phone, &[last]).await.1;
+        if known[0]["state"] != "answered" {
+            stands(&mut ws, last, "answered").await;
+        }
+    })
+    .await;
+}
+
+/// A stop goes on though the phone that asked for it hung up: a turn that
+/// comes to the message then is stopped as it begins.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_is_seen_through_once_the_phone_that_asked_is_gone() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub_overseen(pool, dir.path(), BOSS).await;
+        let phone = hub.paired(true).await;
+        let app = hub.app(phone).await;
+        let (store, id) = (hub.other.store(), Uuid::new_v4());
+        store.phone_message_said(phone, "scout", id).await.unwrap();
+        let begun = store.phone_message_begins("scout", (phone, id));
+        assert!(begun.await.unwrap());
+        let asked = ask(&app, "POST", STOP, json!({ "id": id }));
+        let hung_up = tokio::time::timeout(Duration::from_millis(500), asked).await;
+        assert!(hung_up.is_err());
+
+        let mark = theirs_mark(Some(phone), &id.to_string());
+        let turn = Writing::on(&hub, &mark).await;
+        let cut = turn._turn.cancel_token();
+        let cut = tokio::time::timeout(Duration::from_secs(5), cut.cancelled()).await;
+        assert!(cut.is_ok());
+    })
+    .await;
+}
+
+/// A boss's turn is cut for a message only while no newer words of the
+/// person's are in it, and one its runner took back is told as stopped.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_stop_of_a_message_to_a_boss_never_cuts_a_turn_with_newer_words() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub_conversing(pool, dir.path()).await;
+        let (conversation, store) = hub.conversation().await;
+        let phone = hub.paired(false).await;
+        let app = hub.app(phone).await;
+        let says = async |text: &str| {
+            let id = Uuid::new_v4();
+            let body = json!({ "id": id, "text": text });
+            assert_eq!(ask(&app, "POST", SAY, body).await.1["kept"], true);
+            let dedupe = format!("dm:{}", theirs_mark(Some(phone), &id.to_string()));
+            let kept = store.noticed(conversation, &dedupe).await.unwrap();
+            (id, kept.unwrap().seq)
+        };
+        let turn = store.begin_turn(conversation).await.unwrap();
+        let turn = format!("{conversation}:{turn}");
+        let writing = Writing::on(&hub, &given_as(&turn)).await;
+        let cut = writing._turn.cancel_token();
+
+        let (first, seq) = says("Is it out?").await;
+        store.give(conversation, &[seq], &turn).await.unwrap();
+        let (newer, seq) = says("And the docs?").await;
+        let log = writing._turn.heard_log();
+        log.beside(crate::boss::inbox::heard_as(seq));
+        let give = async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            store.give(conversation, &[seq], &turn).await.unwrap();
+        };
+        let ((stopped, message), ()) = tokio::join!(hub.stops(&app, first), give);
+        assert!(!stopped && !cut.is_cancelled());
+        assert_eq!(message["state"], "answering");
+
+        let dedupe = format!("dm:{}", theirs_mark(Some(phone), &newer.to_string()));
+        let ends = async {
+            cut.cancelled().await;
+            store.release(conversation, Some(&turn)).await.unwrap();
+            let taken = store.take_back(conversation, &dedupe, TAKEN_BACK);
+            assert!(taken.await.unwrap());
+            drop(writing);
+        };
+        let ((stopped, message), ()) = tokio::join!(hub.stops(&app, newer), ends);
+        assert!(stopped, "{message}");
+        assert_eq!(message["state"], "stopped");
     })
     .await;
 }

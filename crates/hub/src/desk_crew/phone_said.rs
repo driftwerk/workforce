@@ -193,7 +193,7 @@ pub(crate) async fn turn_over(service: &AgentService, turn: &LiveTurn, ending: &
         Ending::Stopped => (MessageState::Stopped, None),
         Ending::Finished(Err(_)) | Ending::Failed(_) => (MessageState::Failed, None),
     };
-    let Some(crew) = super::for_service(service) else {
+    let Some((crew, _)) = super::for_agent(service) else {
         return;
     };
     let (store, agent) = (crew.desk.store(), service.agent_id.as_str());

@@ -19,6 +19,10 @@ use workforce_agent::runner::ProgressEvent;
 use workforce_common::channels::desk::DeskTurn;
 use workforce_common::session::{Session, DICTATED_TURN_KEY, TTS_MODEL_KEY};
 
+/// Desk's own voice, which takes no directions: it reads the answers heard on
+/// a phone, and what a boss tells its person.
+pub const PLAIN_VOICE: &str = "kokoro";
+
 /// How a message was said and how its answer comes back, which its session
 /// keeps for the turn it starts.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

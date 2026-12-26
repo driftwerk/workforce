@@ -5,6 +5,7 @@
 //! written ([`super::listen`]). A phone stops whichever
 //! agents it may message; letting a boss go on again is no phone's.
 
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -21,7 +22,7 @@ use workforce_common::channels::DESK_CHANNEL;
 use workforce_common::redact::tokenize_secrets;
 use workforce_common::secret_marker::SecretSource;
 use workforce_common::trust::TrustLevel;
-use workforce_desk::phone::{Phone, PhoneRefused};
+use workforce_desk::phone::{speaker, speaking, Phone, PhoneRefused};
 use workforce_desk::phone_message_store::MessageState;
 
 use super::messages::{paused, Sent};
@@ -32,6 +33,7 @@ use crate::desk_crew::phone_said::Said;
 use crate::desk_crew::CrewHub;
 use crate::gateway::{scope_refusal, GatewayState};
 use crate::serve::AgentService;
+use crate::shutdown::Settling;
 
 /// The most characters one message holds.
 const TEXT_MAX: usize = 20_000;
@@ -63,7 +65,34 @@ fn refused(status: StatusCode, why: &str) -> Response {
 pub(super) async fn say(
     State((state, phone)): State<(Arc<GatewayState>, Phone)>,
     Path(agent): Path<String>,
-    Json(Say { id, text, spoken }): Json<Say>,
+    Json(asked): Json<Say>,
+) -> Response {
+    finishes(says(state, phone, agent, asked)).await
+}
+
+/// `answer`, which goes on to its end though the phone hangs up meanwhile:
+/// one half done would leave the message, or what was said after it, neither
+/// said nor stopped.
+async fn finishes(answer: impl Future<Output = Response> + Send + 'static) -> Response {
+    let settling = Settling::begin();
+    let answer = speaking(speaker(), async move {
+        let _settling = settling;
+        answer.await
+    });
+    tokio::spawn(answer).await.unwrap_or_else(|e| {
+        tracing::error!(error = %e, "what a phone asked of an agent broke off");
+        refused(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Desk couldn't do that. Try again.",
+        )
+    })
+}
+
+async fn says(
+    state: Arc<GatewayState>,
+    phone: Phone,
+    agent: String,
+    Say { id, text, spoken }: Say,
 ) -> Response {
     let allowed = match phone.standing().await {
         Ok(allowed) => allowed,
@@ -283,7 +312,7 @@ impl Message<'_> {
 
 /// What a stop names: one message, by the id it was said under, or whatever
 /// runs.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Stop {
     id: Option<Uuid>,
@@ -299,16 +328,13 @@ pub(super) async fn stop(
     Path(agent): Path<String>,
     body: Bytes,
 ) -> Response {
+    finishes(stops(state, phone, agent, body)).await
+}
+
+async fn stops(state: Arc<GatewayState>, phone: Phone, agent: String, body: Bytes) -> Response {
     let allowed = match phone.standing().await {
         Ok(allowed) => allowed,
         Err(why) => return why.into_response(),
-    };
-    let named = match body.trim_ascii().is_empty() {
-        true => Ok(Stop::default()),
-        false => serde_json::from_slice(&body),
-    };
-    let Ok(Stop { id }) = named else {
-        return refused(StatusCode::BAD_REQUEST, "That names no message to stop.");
     };
     let Some(crew) = crate::desk_crew::for_state(&state) else {
         return Unreached::Unseen.into_response();
@@ -316,6 +342,13 @@ pub(super) async fn stop(
     let service = match Reach::new(&state, &crew, &allowed).to(&agent) {
         Ok(service) => service,
         Err(why) => return why.into_response(),
+    };
+    let named = match body.trim_ascii().is_empty() {
+        true => Ok(None),
+        false => serde_json::from_slice::<Option<Stop>>(&body),
+    };
+    let Ok(named) = named else {
+        return refused(StatusCode::BAD_REQUEST, "That names no message to stop.");
     };
     let unstopped = |e: Option<eyre::Report>| {
         let error = e.map(|e| format!("{e:#}"));
@@ -325,7 +358,7 @@ pub(super) async fn stop(
             "Desk couldn't stop it just now. Try again.",
         )
     };
-    if let Some(id) = id {
+    if let Some(id) = named.and_then(|stop| stop.id) {
         let sent = Sent {
             state: &state,
             crew: &crew,

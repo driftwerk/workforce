@@ -224,6 +224,9 @@ impl CrewHub {
         if words.is_empty() {
             return Ok(None);
         }
+        if let Some(turn) = &turn {
+            turn.hears_beside(&words);
+        }
         newer_word::heard(store, c.id, &words).await?;
         if let Some(turn) = turn {
             turn.spoken_from(&words);
