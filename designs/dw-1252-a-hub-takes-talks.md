@@ -183,4 +183,6 @@ A hub too old to have that route may answer it with its dashboard's page: whatev
 
 The other hub's words are logged, never shown. As every talk is checked before it opens, a "takes no talks" on its first message is likely a replica not updated yet.
 
+The sending hub also declares a feature of its own, `desk.talks_held`. A hub from before this change declares only `desk.talks`, and with a key the person pasted its talks may run there with all their powers. So Desk says what a talk is held to, and lets the person allow one, only on a hub that declares both. While a hub's own replicas are being updated, one that declares it may stand beside one that doesn't, for as long as that update takes.
+
 Next: Desk shows that reason on the card.

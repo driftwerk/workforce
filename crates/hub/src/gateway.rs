@@ -1926,7 +1926,9 @@ pub(crate) fn desk_features(of_a_person: bool) -> Vec<String> {
         )
         .chain(
             (deliveries && talks_kept())
-                .then(|| workforce_common::channels::desk::DeskSignal::Talks.feature()),
+                .then_some(talks_features())
+                .into_iter()
+                .flatten(),
         )
         .chain(
             (deliveries && slack_drafts_kept())
@@ -1962,6 +1964,13 @@ fn conversation_features(of_a_person: bool, channel: &str) -> Vec<String> {
             .collect(),
         false => offered,
     }
+}
+
+/// What a hub that keeps talks between agents declares: that it tells of
+/// them, and that they are held to the other hub's limits.
+fn talks_features() -> [&'static str; 2] {
+    use workforce_common::channels::desk::{DeskSignal, TALKS_HELD_FEATURE};
+    [DeskSignal::Talks.feature(), TALKS_HELD_FEATURE]
 }
 
 /// Whether this hub keeps its people's talks between agents.
@@ -2300,6 +2309,13 @@ mod desk_frame_tests {
                 assert!(desk_features(of_a_person).iter().any(|f| f == feature));
             }
         }
+    }
+
+    /// Apart from the talks' own feature, which hubs that sent them with all
+    /// the person's powers declare too: a Desk promises limits only by it.
+    #[test]
+    fn a_desk_is_told_that_talks_are_held_to_the_other_hubs_limits() {
+        assert_eq!(talks_features(), ["desk.talks", "desk.talks_held"]);
     }
 
     #[test]

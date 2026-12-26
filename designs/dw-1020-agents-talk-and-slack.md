@@ -180,7 +180,7 @@ All are the person's own and merged in `desk_driver::mount` through `hardened`. 
 - `POST /api/desk/agent-grants/{id}/restore`: Settings' Undo, within 10 minutes of a revoke (`RESTORE_WITHIN`). The grant is active again as it was, unless its date has passed or the pair has been allowed anew since (422, in words). The talks the revoke stopped stay stopped.
 - `GET|PUT /api/desk/agent-talks/settings`.
 
-Every change sends `DeskSignal::Talks` ("talks_changed", feature `desk.talks`, personal) to the person's links on every replica. The hello declares `desk.talks` when the store is installed.
+Every change sends `DeskSignal::Talks` ("talks_changed", feature `desk.talks`, personal) to the person's links on every replica. The hello declares `desk.talks` when the store is installed, and `desk.talks_held` with it on a hub that sends every talk through `talk.send` (DW-1252).
 
 ### 1.6 The tool (`agents.talk`, `crates/hub/src/agent_talks/tool.rs`)
 
