@@ -32,7 +32,7 @@ use super::deliver::{self, Carded, Word};
 use super::limit::{Round, PAUSES};
 use super::store::{BossStore, Conversation, Notice, NoticeKind, PauseWhy};
 use super::{roundup, work, Bosses};
-use crate::agent_turn::kept::Owed;
+use crate::agent_turn::kept::OwedAgain;
 use crate::notices::promises::open_lines;
 use crate::notices::NoticeStore;
 
@@ -1140,7 +1140,7 @@ pub(crate) async fn owed_again(
     c: &Conversation,
     carried: Option<&str>,
     tz: Tz,
-) -> Result<Owed> {
+) -> Result<OwedAgain> {
     let items = store.items(c.root(), false).await?;
     let watches = store.watches(c.id).await?;
     let words = store
@@ -1171,13 +1171,13 @@ pub(crate) async fn owed_again(
         work::regiven(&items)
     );
     Ok(match own_again(&words, carried, tz) {
-        Some(own) => Owed {
+        Some(own) => OwedAgain {
             text: format!("{listed}\n\n{}", own.text),
             ..own
         },
-        None => Owed {
+        None => OwedAgain {
             text: listed,
-            ..Owed::default()
+            ..OwedAgain::default()
         },
     })
 }
@@ -1200,7 +1200,7 @@ fn within(lines: Vec<String>, rest: &str) -> String {
 /// each within [`OWN_AGAIN_EACH`] and fenced as theirs, their times read in
 /// `tz`; how many earlier ones there are, and where they are read; and
 /// which are given whole. None when there are none.
-fn own_again(words: &[Notice], carried: Option<&str>, tz: Tz) -> Option<Owed> {
+fn own_again(words: &[Notice], carried: Option<&str>, tz: Tz) -> Option<OwedAgain> {
     let mut given: Vec<&Notice> = words
         .iter()
         .filter(|n| {
@@ -1241,7 +1241,7 @@ fn own_again(words: &[Notice], carried: Option<&str>, tz: Tz) -> Option<Owed> {
             work::NAME
         )),
     };
-    (!lines.is_empty()).then(|| Owed {
+    (!lines.is_empty()).then(|| OwedAgain {
         text: std::iter::once(OWN_AGAIN_HEAD.to_string())
             .chain(earlier)
             .chain(kept.iter().map(|(_, line, _)| line.clone()))

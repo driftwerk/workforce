@@ -72,7 +72,19 @@ The total is about 32,000 tokens, over the 30,000 aimed at, and the test holds i
 - the promises;
 - every pointer to where the rest is read.
 
+## The person's words given once
+
+A fresh main is given the person's words of the last day in their own block. Its catch-up replays the rounds that gave them. Their DM rows are shown only and never replayed, but the rounds carry the same words.
+
+- **Where the words sit.** A round's input is laid out with where each of the person's words in it sits (`inbox::laid_out`). The turn's row keeps that beside its mark as holding their words: for each, the key of the notice that gave them, how long they are, how many bytes of the row follow them, and their hash (`Session::words_at`). Follow-ups are marked the same way.
+  - The place is counted back from the row's end. Cutting a superseded board, which sits before the notices, leaves it right.
+  - The hash means a row that changed since is never cut where the words no longer are. Such a row stays whole.
+- **What is given whole.** The owed block (`owed_again`) says which of the person's words it gives whole, by notice key, with the time it shows each under. Words over 4,000 characters are cut to their end there, and words past its 12,000-character total are left out, so neither is given whole. The runner keeps this list on the turn. A transcript that lost its place gets it with its `afresh` block.
+- **The catch-up.** In a row of the catch-up, each of the person's words that the turn gives whole again stands as `[their words: given whole again with what the person said to you in the last day, under Thu 14:02]`. Everything else in the row stays: the entry's head, its ask handle, the other notices, and Desk's replies and tool rows. It matches by notice key only, never by text.
+  - A turn given no owed block leaves out nothing.
+  - Rows kept before this change carry no places, so they stay whole.
+- **The budget.** The 12K budget counts only what the catch-up carries, so what the left-out words free goes to older lines: more of Desk's replies.
+
 ## Not done
 
 - **Tool names.** Serving bosses fewer tools is still a change of its own.
-- **The person's words given twice.** A fresh main is given the person's words of the last day whole in their own block. Its catch-up replays the rounds that gave them, so it carries them too. Their DM rows are shown only, never replayed, so leaving those rows out saves nothing. Giving the words once needs the catch-up to leave them out of the rounds it replays, which is a change of its own.

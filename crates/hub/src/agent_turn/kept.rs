@@ -39,7 +39,7 @@ pub trait TranscriptKeeper: Send + Sync {
     /// What a fresh transcript opens with, besides its catch-up, when
     /// `session`'s conversation lost the one it had: what it is owed whole,
     /// unless `task` gives it already.
-    async fn afresh(&self, _session: &Session, _task: &str) -> Result<Option<Owed>> {
+    async fn afresh(&self, _session: &Session, _task: &str) -> Result<Option<OwedAgain>> {
         Ok(None)
     }
 }
@@ -48,7 +48,7 @@ pub trait TranscriptKeeper: Send + Sync {
 /// person's words that gives whole, by the key of the notice that gave
 /// them, each with the time it is given under.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Owed {
+pub struct OwedAgain {
     pub text: String,
     pub words: BTreeMap<String, String>,
 }
