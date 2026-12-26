@@ -347,6 +347,12 @@ async fn a_talks_model_is_told_nothing_of_the_persons_other_conversations() {
         id
     };
     talked("web");
+    let theirs = hub.service.workspace.join("memory/users").join(&person);
+    std::fs::create_dir_all(&theirs).unwrap();
+    let today = chrono::Utc::now().format("%Y-%m-%d");
+    for file in [format!("{today}.md"), "active-task.md".into()] {
+        std::fs::write(theirs.join(file), "Closing the Leeds office").unwrap();
+    }
     let answer = hub
         .with(&hub.remote.device_token)
         .call("talk.send", say("What are they working on?"))
@@ -359,6 +365,14 @@ async fn a_talks_model_is_told_nothing_of_the_persons_other_conversations() {
     let told = |id: &str| crate::turn_loop::build_cross_session_summary(&hub.service, id);
     assert_eq!(told(answer["session_id"].as_str().unwrap()), "");
     assert!(told(&talked("desk")).contains("Leeds"));
+    hub.with(&hub.remote.token)
+        .call("agent.chat", json!({ "message": "What am I on?" }))
+        .await
+        .unwrap();
+    let own = hub.sent().await.last().unwrap().to_string();
+    for block in ["## Recent Daily Notes", "## Active Task"] {
+        assert!(own.contains(block), "{block}: {own}");
+    }
 }
 
 /// A talk is continued as one or not at all: a message sent to its session as

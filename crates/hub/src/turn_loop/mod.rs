@@ -1722,60 +1722,68 @@ pub(crate) async fn build_enhanced_prompt_with_context(
     // the duration of the (network) store reads so concurrent turns for
     // the same agent don't serialise behind our round-trips; re-acquire to
     // render the rest of the dynamic context.
-    let mut identity = service.identity.write().await;
-    let recent_daily_notes = if let Some(ref store) = service.memory_store {
-        let slots = identity.daily_note_window(is_new_session);
-        let workspace = identity.workspace.clone();
-        drop(identity);
-
-        let mut contents: Vec<Option<String>> = Vec::with_capacity(slots.len());
-        for slot in &slots {
-            let from_store = crate::notes_tool::read_episodic_day(
-                store.as_ref(),
-                &slot.date,
-                recall_identity_id.clone(),
-                &service.agent_id,
-                recall_scope,
-            )
-            .await;
-            // Fall back to the strict per-user markdown file — never the
-            // shared workspace-global file when a user is in scope — and
-            // ONLY when the store has nothing for the day. A `Suppressed`
-            // day has store content that the agent scope hid; reading the
-            // unscoped legacy file instead would reintroduce the leak.
-            contents.push(match from_store {
-                crate::notes_tool::EpisodicDay::Notes(joined) => Some(joined),
-                crate::notes_tool::EpisodicDay::Suppressed => None,
-                crate::notes_tool::EpisodicDay::Absent
-                    if crate::memory_fence::in_boss_conversation() =>
-                {
-                    None
-                }
-                crate::notes_tool::EpisodicDay::Absent => {
-                    workforce_common::identity::load_daily_note(
-                        &workspace,
-                        &slot.date,
-                        recall_identity_id.as_deref(),
-                    )
-                }
-            });
-        }
-
-        identity = service.identity.write().await;
-        workforce_common::identity::RecentDailyNotes::Resolved(
-            workforce_common::identity::render_recent_daily_notes(&slots, &contents),
+    //
+    // A talk is told the time alone: the notes and the task in hand are of
+    // the person's other conversations, and another hub's agent hears it.
+    let dynamic = if workforce_agent::talk::in_talk() {
+        workforce_common::timezone::system_prompt_section(
+            service.identity.read().await.user_timezone,
         )
     } else {
-        workforce_common::identity::RecentDailyNotes::FromMarkdown
-    };
+        let mut identity = service.identity.write().await;
+        let recent_daily_notes = if let Some(ref store) = service.memory_store {
+            let slots = identity.daily_note_window(is_new_session);
+            let workspace = identity.workspace.clone();
+            drop(identity);
 
-    let dynamic = identity.dynamic_context(
-        session_id,
-        is_new_session,
-        recall_identity_id.as_deref(),
-        recent_daily_notes,
-    );
-    drop(identity);
+            let mut contents: Vec<Option<String>> = Vec::with_capacity(slots.len());
+            for slot in &slots {
+                let from_store = crate::notes_tool::read_episodic_day(
+                    store.as_ref(),
+                    &slot.date,
+                    recall_identity_id.clone(),
+                    &service.agent_id,
+                    recall_scope,
+                )
+                .await;
+                // Fall back to the strict per-user markdown file — never the
+                // shared workspace-global file when a user is in scope — and
+                // ONLY when the store has nothing for the day. A `Suppressed`
+                // day has store content that the agent scope hid; reading the
+                // unscoped legacy file instead would reintroduce the leak.
+                contents.push(match from_store {
+                    crate::notes_tool::EpisodicDay::Notes(joined) => Some(joined),
+                    crate::notes_tool::EpisodicDay::Suppressed => None,
+                    crate::notes_tool::EpisodicDay::Absent
+                        if crate::memory_fence::in_boss_conversation() =>
+                    {
+                        None
+                    }
+                    crate::notes_tool::EpisodicDay::Absent => {
+                        workforce_common::identity::load_daily_note(
+                            &workspace,
+                            &slot.date,
+                            recall_identity_id.as_deref(),
+                        )
+                    }
+                });
+            }
+
+            identity = service.identity.write().await;
+            workforce_common::identity::RecentDailyNotes::Resolved(
+                workforce_common::identity::render_recent_daily_notes(&slots, &contents),
+            )
+        } else {
+            workforce_common::identity::RecentDailyNotes::FromMarkdown
+        };
+
+        identity.dynamic_context(
+            session_id,
+            is_new_session,
+            recall_identity_id.as_deref(),
+            recent_daily_notes,
+        )
+    };
 
     turn_context.push_str(&dynamic);
     turn_context.extend(sign_ins);

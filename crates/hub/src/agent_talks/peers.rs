@@ -163,6 +163,10 @@ pub fn peer_error(e: RemoteError) -> PeerError {
             PeerError::Missing("that agent isn't there for the person, or its hub doesn't take talks: it needs updating, or its admin has them off".into())
         }
         RemoteError::Failed(said) if said.starts_with("unknown turn") => PeerError::Unknown,
+        // It ran: sent again, it would do again whatever it did.
+        RemoteError::Failed(said) if said.starts_with("turn failed") => {
+            gone("the agent there couldn't finish its answer")
+        }
         RemoteError::Offline(_) => again("the hub didn't answer"),
         RemoteError::RateLimited { .. } => again("the hub asked to be called less often"),
         other => {

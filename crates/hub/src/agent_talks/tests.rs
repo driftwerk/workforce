@@ -958,9 +958,11 @@ fn a_linked_hubs_refusal_ends_a_talk_and_a_hiccup_is_tried_again() {
     for begun in [false, true] {
         assert_eq!(peer_error(RemoteError::NoToken).most(begun), 1);
         assert_eq!(peer_error(RemoteError::Refused("no".into())).most(begun), 1);
+        let ran = RemoteError::Failed("turn failed: x".into());
+        assert_eq!(peer_error(ran).most(begun), 1, "never sent again");
         for hiccup in [
             RemoteError::Offline("down".into()),
-            RemoteError::Failed("turn failed: x".into()),
+            RemoteError::Failed("busy".into()),
         ] {
             let most = if begun {
                 FAILURES_UPDATING

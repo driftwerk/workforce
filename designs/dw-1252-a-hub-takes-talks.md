@@ -83,6 +83,7 @@ Another agent writes a talk's messages, and hears its answers.
 - Nothing is learned from a talk as the person's: no memory (compaction's included), lesson, know-how or relationship note, and the memory tools only read in one.
 - A talk isn't given the digest of the person's recent conversations, their other active sessions or the `sessions` tool, reaches no other session by its id or channel, and is kept out of their own notes and profile files. Nor do the person's other conversations read a talk: it is in no digest or list of active sessions, and `sessions` doesn't find it.
 - A talk's session takes no turn of another channel's, which would run unheld over the other agent's words.
+- Nor is it given the person's daily notes or the task they have in hand, their documents from other conversations, the agent's activity log or anything of their bank.
 - It does have the person's profile and what the agent remembers for them, as in any conversation of theirs with it, so its answers may draw on them.
 
 ### What is not held
@@ -124,6 +125,6 @@ On the endpoint of the agent they reach (`/mcp/agents/{id}`), acting only on tha
 
 ## The sending side
 
-`HubPeers` calls `talk.*`, and never `agent.chat`, even where the key allows it: that turn would have all the person's powers. So the receiving and sending changes ship together. A hub not yet updated gives the same refusal as today, in clearer words, until it is. A talk already begun there outlasts a rolling update: whatever mix of "takes no talks", "unknown turn" and no answer its hub gives, it is tried again for some eight minutes before it is given up.
+`HubPeers` calls `talk.*`, and never `agent.chat`, even where the key allows it: that turn would have all the person's powers. So the receiving and sending changes ship together. A hub not yet updated gives the same refusal as today, in clearer words, until it is. A talk already begun there outlasts a rolling update: whatever mix of "takes no talks", "unknown turn" and no answer its hub gives, it is tried again for some eight minutes before it is given up. A remote turn that ran and failed ends the talk at once, as sending its message again would do again whatever it did.
 
 Next: the sending hub says before asking the person whether an agent takes talks, and why not; then Desk shows that reason.

@@ -101,7 +101,10 @@ const NEVER: &[&str] = &[
     "slack.user_token_clear",
     "slack.user_token_set",
     "spotify.setup",
-    // Read or change the person's other conversations.
+    // Read or change the person's other conversations, or what is only
+    // theirs to be shown.
+    "activity_history",
+    "bank.*",
     "relationship_status",
     "session.set_label",
     "sessions",
@@ -114,8 +117,8 @@ const NEVER: &[&str] = &[
     "desk_work.*",
     "node_invoke",
     "pairing.*",
-    // Write files: the agent's later conversations read what is in its
-    // folder.
+    // Write files, which the agent's later conversations read, or a
+    // database.
     "code.edit",
     "code.find_replace",
     "code.refactor",
@@ -123,6 +126,7 @@ const NEVER: &[&str] = &[
     "filesystem.trash",
     "filesystem.write",
     "github.clone",
+    "database.execute",
     // Leave something running: a job, a promise, an environment, an index
     // pass, a rule or a feed that refreshes by itself.
     "dashboard.*",
@@ -169,23 +173,13 @@ const NEVER: &[&str] = &[
 /// would teach the agent another agent's words as the person's, read back
 /// their conversations, share for them, or change a setting.
 const ACTIONS: &[(&str, &[&str])] = &[
-    (
-        "artifact",
-        &[
-            "artifact.create",
-            "artifact.read",
-            "artifact.update",
-            "artifact.list",
-            "artifact.search",
-            "artifact.finalize",
-            "decision.list",
-        ],
-    ),
+    ("artifact", &["artifact.create"]),
     ("budget", &["status"]),
     ("compaction", &["get", "status"]),
+    ("email.contacts", &["list", "search"]),
     ("email.sort_rules", &["list"]),
     ("know_how", &["search", "list"]),
-    ("memory", &["recall", "count", "overview", "timeline"]),
+    ("memory", &["recall", "count"]),
 ];
 
 /// Whether `pattern` (a name, or `family.*`) names `tool`.
@@ -374,6 +368,9 @@ mod tests {
             "code.edit",
             "session.set_label",
             "sentinel.integrity",
+            "bank.transactions",
+            "activity_history",
+            "database.execute",
             "sessions",
             "notes",
             "remember_preference",
@@ -415,6 +412,8 @@ mod tests {
         for (tool, action) in [
             ("know_how", "add"),
             ("artifact", "artifact.share"),
+            ("artifact", "artifact.read"),
+            ("email.contacts", "add"),
             ("artifact", "decision.record"),
             ("compaction", "set"),
             ("email.sort_rules", "set_enabled"),
