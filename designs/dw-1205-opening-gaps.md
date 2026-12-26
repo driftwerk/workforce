@@ -66,7 +66,13 @@ The catch-up of main keeps 12K characters and says that `crew.read` with the bos
 
 Lessons, training, self-learned knowledge, deep expertise and other sessions are bounded where they are built, and are empty in it. The tool names are left out of the total, because Claude Code defers them.
 
-The total is about 32,000 tokens, over the 30,000 aimed at, and the test holds it under 33,000. It also checks that these survive:
+It is measured on two days of the person's words:
+- **an everyday day:** 40 messages of a few lines, one long spec among the newest. About 33,300 tokens, held under 33,500.
+- **the worst case:** 40 messages, each past the 4,000 characters their block gives whole, so nothing is left out of the catch-up. About 32,400 tokens, held under 33,000.
+
+Both are over the 30,000 aimed at. Giving the person's words once frees room in the catch-up, but older lines fill it, so the size stays the same. The everyday day comes out bigger only because its words fill the person's own block, where the long ones leave room unused.
+
+It also checks that these survive:
 - the person's newest words;
 - Desk's newest reply;
 - the promises;
@@ -87,4 +93,7 @@ A fresh main is given the person's words of the last day in their own block. Its
 
 ## Not done
 
-- **Tool names.** Serving bosses fewer tools is still a change of its own.
+- **The size.** The opening is still over 30,000 tokens. What is left:
+  - the catch-up's 12K budget, now that its rounds carry no repeated words: less of it is about 1,000 tokens for each 4K;
+  - the tool names, which Claude Code defers.
+- **An earlier opening's own block.** When a CLI compacts its transcript, the next round is owed the blocks again. If a later transcript then starts from the same summary, the catch-up replays that round's copy of the person's words. Cutting a board that sits after the copy moves its place, so that copy is still given whole.

@@ -690,6 +690,7 @@ mod tests {
             Some("boss:c:1:1"),
         )
         .await;
+        session.add_user_message("and now?", None);
         assert_eq!(
             session.cut_superseded_boards(),
             1,
