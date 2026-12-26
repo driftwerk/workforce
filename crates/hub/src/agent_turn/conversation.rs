@@ -26,7 +26,7 @@ const CATCH_UP_BUDGET: usize = 24_000;
 pub(crate) const BOSS_CATCH_UP: usize = 12_000;
 /// Said in a boss conversation's catch-up when its older lines are left out.
 const BOSS_HISTORY_READ: &str = "[Older lines of this conversation are left out: crew.read with \
-     agent_id set to your own reads your Desk DM with the person further back]";
+     agent_id set to your own and limit up to 100 reads your Desk DM with the person further back]";
 
 /// The shortest passage of a turn's input left out when its transcript
 /// already holds it: shorter ones (headings, one-line notes) cost less than
