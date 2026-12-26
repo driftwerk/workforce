@@ -632,9 +632,10 @@ pub(crate) async fn settle(bosses: &Bosses, c: &Conversation) -> Result<()> {
             continue;
         };
         store.hand(*item, child.root()).await?;
-        store
-            .set_channel_state(child.id, ChannelState::Done)
-            .await?;
+        // The rest it still acts on goes back with it.
+        if store.close(child.id, false).await?.is_some() {
+            continue;
+        }
         if c.child.is_some() {
             let said = format!("“{}” is {}.", closed.title, closed.state.as_str());
             tell_main(bosses, &child, Event::Closed, &item.to_string(), &said).await?;

@@ -19,8 +19,8 @@ use workforce_desk::phone::speaking;
 use super::{beyond_title, blank, clip, fenced, first_line, handle, line, Told, TEXT_MAX};
 use crate::boss::person::{self, Via};
 use crate::boss::store::{
-    BossStore, Conversation, Holder, ItemKind, ItemState, NewNotice, Notice, NoticeKind,
-    NoticeState, WorkItem,
+    BossStore, ChannelState, Conversation, Holder, ItemKind, ItemState, NewNotice, Notice,
+    NoticeKind, NoticeState, WorkItem,
 };
 use crate::desk_crew::deliver::phone_of;
 
@@ -92,10 +92,23 @@ fn ask_of(c: &Conversation, n: &Notice, now: DateTime<Utc>) -> Option<WorkItem> 
 
 /// Puts the ask of each of the person's words in `given`, notices of `c`,
 /// on its family's work list, held by `c`, once however often they are
-/// given and by whichever replica.
+/// given and by whichever replica. One closed is open again: what they
+/// write there is its to answer.
 pub async fn track(store: &dyn BossStore, c: &Conversation, given: &[Notice]) -> Result<()> {
     let now = store.now().await?;
-    for ask in given.iter().filter_map(|n| ask_of(c, n, now)) {
+    let asks: Vec<WorkItem> = given.iter().filter_map(|n| ask_of(c, n, now)).collect();
+    if asks.is_empty() {
+        return Ok(());
+    }
+    let closed = store
+        .conversation(c.id)
+        .await?
+        .and_then(|c| c.child)
+        .is_some_and(|c| c.state != ChannelState::Open);
+    if closed {
+        store.set_channel_state(c.id, ChannelState::Open).await?;
+    }
+    for ask in asks {
         store.add_item(&ask).await?;
     }
     Ok(())

@@ -1014,4 +1014,5 @@ pub(crate) mod remote;
 #[cfg(test)]
 mod tests;
 mod unanswered;
-pub(crate) use unanswered::unanswered_in;
+
+pub(crate) use unanswered::{hand_over, unanswered_in};

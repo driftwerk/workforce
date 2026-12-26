@@ -1413,7 +1413,7 @@ fn an_asked_notices_key_says_what_it_was_asked_on() {
     };
     let c = change(vec![Happened::Asked(q)], None);
     let [turn] = drafted(&c, &overseen()).try_into().unwrap();
-    assert_eq!(Asking::of(&turn.dedupe), Some(Asking::Turn(c.session.id)));
+    assert_eq!(Asking::of(&turn.dedupe), Asking::Turn(c.session.id));
     let ask = LineMessage::new(
         session_party(),
         Party::manager(BOSS, "Desk"),
@@ -1422,9 +1422,14 @@ fn an_asked_notices_key_says_what_it_was_asked_on() {
         0,
     );
     let line = line_draft(&ask, BOSS, &seen()).unwrap();
-    assert_eq!(Asking::of(&line.dedupe), Some(Asking::Line(ask.id)));
-    assert_eq!(Asking::of(&format!("turn_end:{}:1", c.session.id)), None);
-    assert_eq!(Asking::of("asked:nonsense"), None);
+    assert_eq!(Asking::of(&line.dedupe), Asking::Line(ask.id));
+    for elsewhere in [
+        format!("asked:kings-mini/{}:7", c.session.id),
+        format!("link:{}:9", Uuid::new_v4()),
+        "asked:nonsense".into(),
+    ] {
+        assert_eq!(Asking::of(&elsewhere), Asking::Elsewhere, "{elsewhere}");
+    }
 }
 
 /// A conversing boss at Act whose quiet time and waiting bound are short:
@@ -1713,6 +1718,119 @@ async fn a_question_a_child_leaves_unanswered_goes_to_the_person() {
             Some(Asked::Escalated)
         );
         assert_eq!(store.open_asks(child.id, 10).await.unwrap(), Vec::new());
+    })
+    .await;
+}
+
+/// [`FOLLOWING`], what waits on the boss never given the person.
+const NEVER_GIVEN: &str = "[oversight]\nenabled = true\nlevel = \"act\"\nruntime = \"conversation\"\n\
+                           act = { nudge = true }\nwake = { quiet_minutes = 10, waiting_after_minutes = 0 }\n";
+
+/// Long enough past the bound that what no Desk here shows is looked past.
+const PAST_PATIENCE: std::time::Duration = std::time::Duration::from_millis(7_500);
+
+/// What a session no Desk here shows asked, its notice keyed `dedupe`,
+/// still waits on its boss under `oversight` past the bound, and is looked
+/// past only once its patience is up.
+async fn unseen_waits_its_patience(oversight: &'static str, dedupe: String) {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (crew, _d, conversation, _llm) = bossed(dir.path(), pool, &store, oversight).await;
+        let main = store.conversation(conversation).await.unwrap().unwrap();
+        let child = store
+            .ensure_child(Uuid::new_v4(), &main, None, "row-1")
+            .await
+            .unwrap();
+        let asked = NewNotice {
+            conversation: child.id,
+            kind: NoticeKind::Asked,
+            source: "elsewhere".into(),
+            about: None,
+            dedupe,
+            text: "Which branch?".into(),
+            at: Utc::now(),
+            digest: None,
+        };
+        store.record(&asked).await.unwrap().unwrap();
+        let replica = Arc::clone(crew.conversation_notices().unwrap());
+
+        tokio::time::sleep(PAST_THE_BOUND).await;
+        replica.sweep().await;
+        assert_eq!(
+            store.open_asks(child.id, 10).await.unwrap().len(),
+            1,
+            "taken as answered, though no Desk here shows it"
+        );
+        tokio::time::sleep(PAST_PATIENCE).await;
+        replica.sweep().await;
+        assert_eq!(
+            store.open_asks(child.id, 10).await.unwrap(),
+            Vec::new(),
+            "a session gone for good is waited on forever"
+        );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_of_a_session_on_another_machine_is_not_taken_as_answered() {
+    let key = format!("asked:kings-mini/{}:7", Uuid::new_v4());
+    unseen_waits_its_patience(FOLLOWING, key).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_on_a_line_this_hub_does_not_have_is_not_taken_as_answered() {
+    unseen_waits_its_patience(FOLLOWING, format!("asked:{}", Uuid::new_v4())).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_that_came_over_a_link_is_not_taken_as_answered() {
+    unseen_waits_its_patience(FOLLOWING, format!("link:{}:9", Uuid::new_v4())).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_keyed_in_a_form_unknown_here_is_not_taken_as_answered() {
+    unseen_waits_its_patience(FOLLOWING, "asked:nonsense".into()).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_no_desk_shows_is_looked_past_with_nothing_given_the_person() {
+    let key = format!("asked:{}:7", Uuid::new_v4());
+    unseen_waits_its_patience(NEVER_GIVEN, key).await;
+}
+
+/// With `waiting_after_minutes` 0, a question its boss leaves unanswered is
+/// never given the person: it goes on waiting on the boss.
+#[tokio::test(flavor = "multi_thread")]
+async fn with_no_bound_an_unanswered_question_stays_its_bosss() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (crew, d, conversation, _llm) = bossed(dir.path(), pool, &store, NEVER_GIVEN).await;
+        let s = new_session(&d, dir.path(), "acme-web").await;
+        let asked = d
+            .line_call(
+                s.id,
+                "ask",
+                &json!({"to": BOSS, "text": "Which branch?", "wait_seconds": 60}),
+                Some(std::time::Duration::from_millis(10)),
+            )
+            .await
+            .unwrap();
+        let ask: Uuid = serde_json::from_value(asked["id"].clone()).unwrap();
+        eventually("the ask told to its boss", async || {
+            let asks = store.open_asks(conversation, 10).await.unwrap();
+            (asks.len() == 1).then_some(())
+        })
+        .await;
+        let replica = Arc::clone(crew.conversation_notices().unwrap());
+        tokio::time::sleep(PAST_PATIENCE).await;
+        replica.sweep().await;
+        assert_eq!(
+            d.store().line_message(ask).await.unwrap().unwrap().asked,
+            Some(Asked::Open),
+            "given the person"
+        );
+        assert_eq!(store.open_asks(conversation, 10).await.unwrap().len(), 1);
     })
     .await;
 }
