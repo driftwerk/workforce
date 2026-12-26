@@ -1,3 +1,4 @@
+import { build, type Rolldown } from "vite";
 import { describe, expect, it } from "vitest";
 
 import { diffLine, GRAMMARS, grammarLoader, resolveLang } from "./codeLang";
@@ -56,6 +57,31 @@ describe("grammars", () => {
       ).toContain(name);
     }
   }, 20_000);
+});
+
+const SOURCES = import.meta.glob<string>("../node_modules/@shikijs/langs/dist/*.mjs", { query: "?raw", import: "default" });
+
+describe("the grammars in the package", () => {
+  // As a host resolves it: what the build has in it, and what it leaves to the
+  // host with all that imports in turn.
+  it("are neither nginx's nor GLSL's, whose licences aren't on the allowed list", async () => {
+    const built = await build({ configFile: "vite.config.ts", logLevel: "error", build: { write: false } });
+    const { output } = (Array.isArray(built) ? built[0] : built) as Rolldown.RolldownOutput;
+    const chunks = output.filter((o) => o.type === "chunk");
+    const reached = new Set(chunks.flatMap((c) => [...c.imports, ...c.dynamicImports]).flatMap((id) => /^@shikijs\/langs\/(.+)$/.exec(id)?.[1] ?? []));
+    for (const name of reached) {
+      const source = await SOURCES[`../node_modules/@shikijs/langs/dist/${name}.mjs`]!();
+      for (const [, next] of source.matchAll(/from '\.\/([\w-]+)\.mjs'/g)) reached.add(next!);
+    }
+    // One a block can be in, and one that only others import.
+    expect([...reached]).toEqual(expect.arrayContaining(["rust", "postcss"]));
+    for (const name of ["glsl", "nginx"]) {
+      expect([...reached]).not.toContain(name);
+      expect(chunks.map((c) => c.code).join("\n")).not.toMatch(new RegExp(`(keyword|storage|support)[\\w.-]*\\.${name}\\b`));
+    }
+    expect(resolveLang("nginx", "")).toEqual({ grammar: null, label: "nginx" });
+    expect(resolveLang("cpp", "").grammar).toBe("cpp");
+  }, 60_000);
 });
 
 describe("diffLine", () => {

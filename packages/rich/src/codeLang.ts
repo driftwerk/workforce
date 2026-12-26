@@ -83,7 +83,6 @@ const TABLE: Record<string, Entry> = {
   proto: { label: "Protobuf", aliases: ["protobuf"], load: () => import("@shikijs/langs/proto") },
   ini: { label: "INI", aliases: ["cfg"], load: () => import("@shikijs/langs/ini") },
   dotenv: { label: ".env", aliases: ["env"], load: () => import("@shikijs/langs/dotenv") },
-  nginx: { label: "nginx", load: () => import("@shikijs/langs/nginx") },
   vue: { label: "Vue", load: () => import("@shikijs/langs/vue") },
   svelte: { label: "Svelte", load: () => import("@shikijs/langs/svelte") },
   dart: { label: "Dart", load: () => import("@shikijs/langs/dart") },
