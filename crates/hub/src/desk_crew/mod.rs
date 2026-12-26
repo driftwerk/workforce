@@ -160,6 +160,9 @@ pub struct Timing {
     pub minute: Duration,
     pub free_within: Duration,
     pub turn: Duration,
+    /// How long main's turn runs before it is told, once, to hand what is
+    /// left to a helper.
+    pub front_soft: Duration,
 }
 
 impl Default for Timing {
@@ -170,6 +173,7 @@ impl Default for Timing {
             minute: Duration::from_secs(60),
             free_within: Duration::from_secs(10 * 60),
             turn: Duration::from_secs(30 * 60),
+            front_soft: crate::boss::front::FRONT_SOFT,
         }
     }
 }
