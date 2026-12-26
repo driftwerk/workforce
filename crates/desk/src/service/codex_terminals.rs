@@ -337,10 +337,8 @@ impl Desk {
         // Heard whole even when its card is as it was: after a restart, Desk
         // holds no reply whole until its tail is read.
         let heard = self.reply_heard(id, tail.said.as_deref(), tail.last_reply.clone());
-        // It worked again between two looks: what it asks now is asked by a
-        // turn of its own.
-        if asked.is_some() && before == Some(SessionState::Asking) {
-            self.change(id, |r, _| r.state = SessionState::Working);
+        if asked.is_some() {
+            self.asks_anew(id);
         }
         if !unchanged {
             self.change(id, |r, l| {

@@ -24,7 +24,7 @@ use crate::codex::{self, AppServer, CodexEvent, Seen};
 use crate::crew::{self, By, Event, Kind, Party};
 use crate::engine::{self, Installed, SignIns, View};
 use crate::first_run;
-use crate::floor::{Outcome, Scope, Subject, SubjectKey, Turn, TurnLog, TurnOp};
+use crate::floor::{Outcome, Scope, Subject, SubjectKey, Target, Turn, TurnLog, TurnOp};
 use crate::given::{self, Given, Giver};
 use crate::holder::{Held, Holder};
 use crate::model::{
@@ -881,7 +881,8 @@ struct State {
     answered: Answered,
     /// The turn each session has open in the floor's log.
     turns: HashMap<Uuid, OpenTurn>,
-    /// The turn that ended on the question each session last asked.
+    /// The turn that ended on the question each session still waits on the
+    /// person for, as the floor lists it ([`State::asked_after`]).
     asked_turns: HashMap<Uuid, Uuid>,
     /// What each running session asks the person, as last kept.
     asks: HashMap<Uuid, Vec<asks::KeptAsk>>,
@@ -1043,6 +1044,26 @@ struct State {
     lines: line::Lines,
     /// Which boss runs which session, and the person's input to each.
     charges: charge::Charges,
+}
+
+impl State {
+    /// Keeps which question session `id` still waits on the person for, as
+    /// `ops` leave it in the floor's log: by the log's own rule for when one
+    /// is over, whatever state the session is in.
+    fn asked_after(&mut self, id: Uuid, ops: &[TurnOp]) {
+        for settling in ops.iter().filter_map(crate::floor::settles) {
+            match settling.target {
+                Target::EarlierThan(turn) => self.asked_turns.insert(id, turn),
+                Target::Subject { .. } => self.asked_turns.remove(&id),
+            };
+        }
+    }
+
+    /// Whether session `id` still waits on the person for the question its
+    /// turn `turn` ended on.
+    fn asks_at(&self, id: Uuid, turn: Uuid) -> bool {
+        self.asked_turns.get(&id) == Some(&turn)
+    }
 }
 
 /// The most readings of the CLI's own sign-in held until it is first read.
@@ -2909,18 +2930,8 @@ impl Desk {
         let events = Self::session_events(st, &transitions, &view);
         let open_turn = st.turns.get(&r.id).map(|o| o.id);
         let mut ops = Self::turn_ops(st, &transitions, &view);
-        let asked = ops.iter().find_map(|op| match op {
-            TurnOp::End {
-                turn,
-                outcome: crate::floor::Outcome::Asked,
-                ..
-            } => Some(*turn),
-            _ => None,
-        });
-        if let Some(turn) = asked {
-            st.asked_turns.insert(r.id, turn);
-        }
         self.keep_asks(st, r.id, open_turn, &mut ops);
+        st.asked_after(r.id, &ops);
         let id = r.id;
         // A switch of account that waited for its turn to end.
         let turn_over = transitions.iter().any(|t| {
@@ -3823,6 +3834,23 @@ impl Desk {
         r.updated_at = Utc::now();
         let r = r.clone();
         self.saved(st, Some(before), r);
+    }
+
+    /// Session `id` ends a turn on a question: one still asking worked again
+    /// with none of it seen, so what it asks now is asked by a turn of its
+    /// own.
+    fn asks_anew(&self, id: Uuid) {
+        let mut st = self.0.state.lock();
+        let asking = st
+            .records
+            .get(&id)
+            .is_some_and(|r| r.state == SessionState::Asking);
+        if asking {
+            self.change_in(&mut st, None, id, |r, _| {
+                r.state = SessionState::Working;
+                r.asked = None;
+            });
+        }
     }
 
     /// Applies `f` to what Desk keeps of a session beside its record: kept
@@ -6056,7 +6084,8 @@ impl Desk {
         Ok(view)
     }
 
-    /// Leaves what a session asked unanswered: it is done. `meant`, the turn
+    /// Leaves what a session asked unanswered: one still asking is done, and
+    /// one that worked on or stopped since stays as it is. `meant`, the turn
     /// that ended on the question, holds it to that one: a session that asks
     /// something else by then is left asking.
     pub fn dismiss_asked(
@@ -6066,17 +6095,30 @@ impl Desk {
         by: Option<By>,
     ) -> Result<SessionView, DeskError> {
         let mut st = self.0.state.lock();
-        if st.records.get(&id).ok_or(DeskError::NotFound)?.state != SessionState::Asking {
+        let state = st.records.get(&id).ok_or(DeskError::NotFound)?.state;
+        let asking = state == SessionState::Asking;
+        let known = st.asked_turns.contains_key(&id);
+        if !asking && !known {
             return Err(DeskError::Conflict("it isn't asking anything".into()));
         }
-        let asks = st.asked_turns.get(&id).copied();
-        if meant.zip(asks).is_some_and(|(meant, asks)| meant != asks) {
+        if known && meant.is_some_and(|turn| !st.asks_at(id, turn)) {
             return Err(DeskError::AskedAnew);
         }
         self.change_in(&mut st, None, id, |r, _| {
-            r.state = SessionState::Done;
+            if asking {
+                r.state = SessionState::Done;
+            }
             r.asked = None;
         });
+        if !asking {
+            let over = [TurnOp::Settle {
+                subject: SubjectKey::session(id),
+                owner: None,
+                at: Utc::now(),
+            }];
+            st.asked_after(id, &over);
+            self.log_turns(over.into());
+        }
         drop(st);
         self.tell_kept_cut_off(id);
         let view = self.view(id)?;
@@ -8549,6 +8591,9 @@ impl Desk {
         let heard = said
             .as_deref()
             .and_then(|reply| self.reply_heard(id, Some(reply), None));
+        if asked.is_some() {
+            self.asks_anew(id);
+        }
         self.change(id, |r, mut l| {
             // The person spoke while it was read: that answers it.
             let asked = asked.filter(|_| l.as_ref().is_some_and(|l| l.prompts == prompts));
@@ -9612,6 +9657,15 @@ impl Desk {
                 }
                 _ => None,
             };
+            // Codex may say it is idle again after one turn: only a reply of
+            // its own is another turn's.
+            let another = asked.is_some()
+                && self
+                    .record(id)
+                    .is_ok_and(|r| heard.is_some() && r.last_reply != heard);
+            if another {
+                self.asks_anew(id);
+            }
             self.change(id, |r, mut l| {
                 r.cli_session_id.get_or_insert_with(|| thread.clone());
                 match event {
@@ -14135,6 +14189,136 @@ mod tests {
                 1,
                 "its work, still running, shows again"
             );
+        })
+        .await;
+    }
+
+    /// The questions `logged` lists as waiting on the person.
+    async fn listed(d: &Desk, logged: &Logged) -> Vec<Uuid> {
+        d.persisted().await;
+        let sessions = Scope {
+            owner: String::new(),
+            personal: true,
+        };
+        let turns = logged.relevant(&sessions, Utc::now()).await.unwrap();
+        crate::floor::open_needs(&turns)
+            .iter()
+            .filter_map(|n| crate::floor::asked_turn(&n.id))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_question_its_session_worked_on_past_is_dismissed_as_long_as_it_is_listed() {
+        with_test_pool(build_pool, |pool| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let (d, logged) = logged_desk(pool, dir.path(), fake_cli(dir.path())).await;
+            let s = new_session(&d, dir.path()).await;
+            post(&d, s.id, json!({"hook_event_name": "UserPromptSubmit", "prompt": "ship it"})).await;
+            post(&d, s.id, json!({"hook_event_name": "Stop", "last_assistant_message": "It is ready. Should I deploy it to staging?",
+                "background_tasks": [{"id": "a1", "type": "subagent", "status": "running"}]})).await;
+            assert_eq!(d.view(s.id).unwrap().state, SessionState::Asking);
+            let [asked] = asked_turns(&logged, 1).await[..] else {
+                panic!("one question")
+            };
+            post(&d, s.id, json!({"hook_event_name": "SubagentStop", "agent_id": "a1"})).await;
+            assert_eq!(d.view(s.id).unwrap().state, SessionState::Working);
+            assert_eq!(listed(&d, &logged).await, [asked], "its own work answers nothing");
+            post(&d, s.id, json!({"hook_event_name": "Stop", "last_assistant_message": "All 214 tests pass.", "background_tasks": []})).await;
+            assert_eq!(d.view(s.id).unwrap().state, SessionState::Done);
+            assert_eq!(listed(&d, &logged).await, [asked]);
+
+            assert!(matches!(
+                d.dismiss_asked(s.id, Some(Uuid::new_v4()), None),
+                Err(DeskError::AskedAnew)
+            ));
+            d.dismiss_asked(s.id, Some(asked), None).unwrap();
+            assert_eq!(d.view(s.id).unwrap().state, SessionState::Done);
+            assert!(listed(&d, &logged).await.is_empty());
+            assert!(matches!(
+                d.dismiss_asked(s.id, Some(asked), None),
+                Err(DeskError::Conflict(_))
+            ));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_question_whose_session_a_restart_lost_is_dismissed_as_long_as_it_is_listed() {
+        with_test_pool(build_pool, |pool| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let (first, logged) = logged_desk(pool.clone(), dir.path(), fake_cli(dir.path())).await;
+            let s = new_session(&first, dir.path()).await;
+            turn_ending(
+                &first,
+                s.id,
+                "ship it",
+                "It is ready. Should I deploy it to staging?",
+            )
+            .await;
+            let asked = listed(&first, &logged).await;
+            assert_eq!(asked.len(), 1);
+
+            let floor = Floor {
+                turns: Some(logged.clone()),
+                ..Default::default()
+            };
+            let second = Desk::start(
+                DeskStore::from_pool(pool),
+                options(dir.path()),
+                floor,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(second.view(s.id).unwrap().state, SessionState::Stopped);
+            assert_eq!(listed(&second, &logged).await, asked);
+            second.dismiss_asked(s.id, Some(asked[0]), None).unwrap();
+            let v = second.view(s.id).unwrap();
+            assert_eq!((v.state, v.asked), (SessionState::Stopped, None));
+            assert!(listed(&second, &logged).await.is_empty());
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn what_a_session_asks_next_is_its_own_question_with_no_work_seen_between() {
+        with_test_pool(build_pool, |pool| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let (d, logged) = logged_desk(pool, dir.path(), fake_cli(dir.path())).await;
+            let s = new_session(&d, dir.path()).await;
+            let deploy = "It is ready. Should I deploy it to staging?";
+            turn_ending(&d, s.id, "ship it", deploy).await;
+            let [first] = listed(&d, &logged).await[..] else {
+                panic!("one question")
+            };
+            let erase = "It is on staging. Should I erase the old records?";
+            post(&d, s.id, json!({"hook_event_name": "Stop", "last_assistant_message": erase})).await;
+            let [second] = listed(&d, &logged).await[..] else {
+                panic!("one question")
+            };
+            assert_ne!(first, second);
+
+            // Codex, followed over its server: idle on a reply it left.
+            let rollout = dir.path().join("rollout.jsonl");
+            let idle_on = async |said: &str| {
+                let end = json!({"type": "event_msg", "payload": {"type": "task_complete", "last_agent_message": said}});
+                std::fs::write(&rollout, format!("{end}\n")).unwrap();
+                d.change(s.id, |r, _| r.transcript = Some(rollout.display().to_string()));
+                let (tx, rx) = mpsc::channel(1);
+                let idle = Seen {
+                    thread: "t1".into(),
+                    event: CodexEvent::Idle,
+                };
+                tx.send(idle).await.unwrap();
+                drop(tx);
+                d.clone().codex_loop(s.id, rx).await;
+                listed(&d, &logged).await
+            };
+            assert_eq!(idle_on(erase).await, [second], "the same turn, said again");
+            let [third] = idle_on("Erased them. Should I tag the release?").await[..] else {
+                panic!("one question")
+            };
+            assert_ne!(second, third);
         })
         .await;
     }
