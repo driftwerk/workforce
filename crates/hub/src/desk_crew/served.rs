@@ -1500,42 +1500,63 @@ impl CrewHub {
     /// The person's cleanup with no names, carried under
     /// [`super::relay::PERSONS_CLOSE`]: every session here at rest, whoever
     /// started it ([`CrewHub::cleanup_of`]), closed and removed as their
-    /// close of each is, those mid-turn once their turn ends, and what it
-    /// leaves open, with why; `closing` names those it closed or will, for
-    /// the home to look at again ([`CrewHub::follow_machine_close`]). Its
-    /// closes go on apart from the call: what hasn't closed within
-    /// [`CLEANUP_ANSWERS_WITHIN`] is said to be still closing
-    /// ([`closing_apart`]).
+    /// close of each is, those mid-turn once their turn ends
+    /// ([`Self::cleanup_answer`]).
     async fn served_persons_cleanup(
         self: &Arc<Self>,
         boss: &str,
         by: &By,
         order: &super::assignments::Order,
     ) -> (ServedStatus, Value) {
-        let super::close_asked::Cleanup { close: ids, left } =
+        let super::close_asked::Cleanup { close, left } =
             self.cleanup_of(boss, &super::close_asked::Reach::All).await;
         let order = Arc::new(super::assignments::Order {
             whole_turn: true,
             ..order.clone()
         });
-        let done = Arc::new(parking_lot::Mutex::new(Vec::new()));
-        let all = {
-            let (crew, by, done) = (Arc::clone(self), by.clone(), Arc::clone(&done));
-            closing_apart(ids.clone(), self.answers_within(), move |session| {
-                let (crew, by, order, done) = (
-                    Arc::clone(&crew),
-                    by.clone(),
-                    Arc::clone(&order),
-                    Arc::clone(&done),
-                );
+        let (crew, by) = (Arc::clone(self), by.clone());
+        let said = self
+            .cleanup_answer(close, &left, move |session| {
+                let (crew, by, order) = (Arc::clone(&crew), by.clone(), Arc::clone(&order));
                 async move {
                     let close = Action::Close {
                         session,
                         asked: true,
                     };
-                    let closed = Box::pin(crew.perform_with(&close, by, &order)).await;
-                    done.lock()
-                        .push((session, closed.map(Value::from).map_err(Value::from)));
+                    Box::pin(crew.perform_with(&close, by, &order))
+                        .await
+                        .map(Value::from)
+                        .map_err(Value::from)
+                }
+            })
+            .await;
+        (ServedStatus::Ok, said)
+    }
+
+    /// What a cleanup on this engine comes to, as the home's boss is told
+    /// ([`CrewHub::cleared`]): `close` run over `ids` apart from the call
+    /// ([`closing_apart`]), what it `left` open with why, and `closing`
+    /// naming those it closed or will, for the home to look at again
+    /// ([`CrewHub::follow_machine_close`]). What hasn't closed within
+    /// [`CLEANUP_ANSWERS_WITHIN`] goes on, and is said to be still closing.
+    async fn cleanup_answer<F, Fut>(
+        &self,
+        ids: Vec<Uuid>,
+        left: &[(Uuid, &'static str)],
+        close: F,
+    ) -> Value
+    where
+        F: Fn(Uuid) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Result<Value, Value>> + Send + 'static,
+    {
+        let done = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let all = {
+            let done = Arc::clone(&done);
+            closing_apart(ids.clone(), self.answers_within(), move |session| {
+                let (closed, done) = (close(session), Arc::clone(&done));
+                async move {
+                    let closed = closed.await;
+                    done.lock().push((session, closed));
                 }
             })
             .await
@@ -1546,38 +1567,24 @@ impl CrewHub {
             .filter(|id| closes.iter().all(|(c, _)| c != *id))
             .map(Uuid::to_string)
             .collect();
-        let mut said = self.cleanup_said(closes, &left);
-        if !all {
-            if let Some(closing) = said["closing"].as_array_mut() {
-                closing.extend(still.iter().cloned().map(Value::from));
-            }
-            said[STILL_CLOSING] = json!(format!(
-                "{} more sessions here are still closing: each leaves the sidebar as it closes, and Desk looks again in a few minutes to say any that didn't.",
-                still.len()
-            ));
-        }
-        (ServedStatus::Ok, said)
-    }
-
-    /// What a cleanup on this engine came to, as the home's boss is told
-    /// ([`CrewHub::cleared`]), with `closing` naming those it closed or will
-    /// once their tool call ends.
-    fn cleanup_said(
-        &self,
-        closes: Vec<(Uuid, Result<Value, Value>)>,
-        left: &[(Uuid, &'static str)],
-    ) -> Value {
-        let closing = json!(closes
+        let closing: Vec<String> = closes
             .iter()
             .filter(|(_, closed)| closed.is_ok())
             .map(|(id, _)| id.to_string())
-            .collect::<Vec<_>>());
+            .chain(still.iter().cloned())
+            .collect();
         let closes = closes
             .into_iter()
             .map(|(id, closed)| (id.to_string(), closed))
             .collect();
         let mut said = self.cleared(closes, left);
-        said["closing"] = closing;
+        said["closing"] = json!(closing);
+        if !all {
+            said[STILL_CLOSING] = json!(format!(
+                "{} more sessions here are still closing: each leaves the sidebar as it closes, and Desk looks again in a few minutes to say any that didn't.",
+                still.len()
+            ));
+        }
         said
     }
 
@@ -1629,10 +1636,12 @@ impl CrewHub {
         Ok((ServedStatus::Ok, said))
     }
 
-    /// A cleanup the person asked the home's boss for with no names: every
-    /// session of `g` here at rest, whoever started it
-    /// ([`CrewHub::cleanup_of`]), each closed at once as its own close is,
-    /// and what it leaves open, with why ([`Self::cleanup_said`]).
+    /// A cleanup the person asked the home's boss for with no names, of
+    /// the sessions of `g` here: in the person's own words
+    /// ([`super::assignments::PERSONS_WORDS`]), every one at rest, whoever
+    /// started it; else those the boss still has ([`CrewHub::cleanup_of`]).
+    /// Each is closed as its own close is, and what it leaves open is said
+    /// with why ([`Self::cleanup_answer`]).
     async fn served_cleanup(
         self: &Arc<Self>,
         input: &Value,
@@ -1648,36 +1657,49 @@ impl CrewHub {
         if named || !input["person_asked"].as_bool().unwrap_or(false) {
             return Err("Name the session to close (session_id), or set person_asked and name none when the person asked you to clean up.".into());
         }
-        let cleanup = self.cleanup_of(boss, &super::close_asked::Reach::All).await;
-        let closes = cleanup
-            .close
+        let reach = match input[super::assignments::PERSONS_WORDS].as_bool() {
+            Some(true) => super::close_asked::Reach::All,
+            _ => super::close_asked::Reach::Own,
+        };
+        let super::close_asked::Cleanup { close, left } = self.cleanup_of(boss, &reach).await;
+        let close: Vec<Uuid> = close
             .into_iter()
             .filter(|id| self.in_grant(g, *id))
-            .map(|id| {
-                let mut one = input.clone();
-                one["session_id"] = json!(id.to_string());
-                one[super::assignments::WHOLE_TURN] = json!(true);
-                let outside = outside.clone();
-                async move {
-                    let closed = super::apart(|| {
-                        self.served_one(super::closing::TOOL, &one, g, o, boss, link, outside)
-                    })
-                    .await;
-                    let closed = match closed {
-                        Ok((ServedStatus::Ok, said)) => Ok(said["done"].clone()),
-                        Ok((_, said)) => Err(said),
-                        Err(why) => Err(Value::from(why)),
-                    };
-                    (id, closed)
-                }
-            });
-        let closes = futures::future::join_all(closes).await;
-        let left: Vec<(Uuid, &'static str)> = cleanup
-            .left
+            .collect();
+        let left: Vec<(Uuid, &'static str)> = left
             .into_iter()
             .filter(|(id, _)| self.in_grant(g, *id))
             .collect();
-        Ok((ServedStatus::Ok, self.cleanup_said(closes, &left)))
+        let crew = Arc::clone(self);
+        let (input, g, o) = (input.clone(), g.clone(), o.clone());
+        let (boss, link) = (boss.to_string(), link.map(str::to_string));
+        let said = self
+            .cleanup_answer(close, &left, move |id| {
+                let mut one = input.clone();
+                one["session_id"] = json!(id.to_string());
+                one[super::assignments::WHOLE_TURN] = json!(true);
+                let (crew, g, o) = (Arc::clone(&crew), g.clone(), o.clone());
+                let (boss, link, outside) = (boss.clone(), link.clone(), outside.clone());
+                async move {
+                    let closed = Box::pin(crew.served_one(
+                        super::closing::TOOL,
+                        &one,
+                        &g,
+                        &o,
+                        &boss,
+                        link.as_deref(),
+                        outside,
+                    ))
+                    .await;
+                    match closed {
+                        Ok((ServedStatus::Ok, said)) => Ok(said["done"].clone()),
+                        Ok((_, said)) => Err(said),
+                        Err(why) => Err(Value::from(why)),
+                    }
+                }
+            })
+            .await;
+        Ok((ServedStatus::Ok, said))
     }
 
     /// What a call left to the person, `why`, comes to: a card put before

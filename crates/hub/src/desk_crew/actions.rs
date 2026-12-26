@@ -2507,10 +2507,14 @@ impl CrewHub {
                 let boss = by.party.kind == crew::PartyKind::Manager;
                 let asked = *asked && boss;
                 let finished = order.finished && boss && !asked;
-                let runs = d.runs_now(*session);
                 if asked {
-                    // Only what would cut off the person where they are.
-                    if let Some(why) = super::close_asked::kept_open(&was, runs) {
+                    // Only what would cut off the person where they are, and
+                    // in a cleanup what asks them something.
+                    let left = match order.whole_turn {
+                        true => super::close_asked::left_by_cleanup(&was),
+                        false => super::close_asked::kept_open(&was),
+                    };
+                    if let Some(why) = left {
                         return Err(why.into());
                     }
                     let waits = match order.whole_turn {
@@ -2525,7 +2529,7 @@ impl CrewHub {
                     }
                 } else {
                     // The shell a tracked session runs in is the person's.
-                    if was.terminal_id.is_some() && runs {
+                    if super::close_asked::in_desk_terminal(&was) {
                         return Err("That session runs in the person's own Desk terminal, so it can't be closed from here.".into());
                     }
                     // A boss's own: only one it may end, at rest, nobody's
@@ -2558,6 +2562,7 @@ impl CrewHub {
                 };
                 let removable = asked || nothing_lost;
                 done.resumable = was.cli_session_id.is_some();
+                done.closed_before = was.state == SessionState::Closed;
                 let name = was.label().to_string();
                 let ended = match (was.state == SessionState::Closed, asked, finished) {
                     (true, ..) => Ok(was.clone()),
@@ -2619,7 +2624,7 @@ impl CrewHub {
                     Ok(None) if asked && was.engine == Engine::Devin => Ok(format!(
                         "closed {name}, which stays among the closed sessions: a Devin session's files go with it once removed, so the person removes it in Desk{kept}"
                     )),
-                    Ok(None) if asked && was.cli_session_id.is_none() => match apart(|| d.remove(*session, workforce_desk::Removal::default())).await {
+                    Ok(None) if asked && was.cli_session_id.is_none() => match apart(|| d.remove_unresumable(*session)).await {
                         Ok(_) => Ok(format!("closed and removed {name}; it never had a conversation to bring back{kept}")),
                         Err(e) => {
                             tracing::warn!(%session, error = %e, "a closed session couldn't be removed from Desk");

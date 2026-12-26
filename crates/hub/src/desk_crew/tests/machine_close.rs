@@ -480,3 +480,52 @@ async fn the_home_bosss_closer_closes_a_machines_finished_sessions_whoever_start
     })
     .await;
 }
+
+/// On devbox, under a plan's grant: a cleanup with no names reaches every
+/// session of the grant at rest there only when the person asked for it in
+/// their own words, answering in time with what is still closing; the
+/// boss's word alone reaches only those it has.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machines_cleanup_under_a_grant_widens_only_in_the_persons_own_words() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (crew, d, ids, _llm) = devbox_with(pool, dir.path(), &["vel-61", "vel-62"]).await;
+        let (theirs, its) = (ids[0], ids[1]);
+        let group = plan_key(uuid::Uuid::new_v4());
+        let (code, out) = native(
+            &d,
+            "PUT",
+            &format!("/api/desk/grants/{group}"),
+            plan_grant("act", &ids),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK, "{out}");
+        d.release(theirs, &By::you()).await.unwrap();
+        d.served_settle().await;
+        crew.take_on_all().await;
+        let relay = super::super::relay::RELAY_LINK;
+        let cleanup = |persons_words: bool| {
+            json!({"person_asked": true, "persons_words": persons_words,
+                   "reason": "The person asked to clean up devbox."})
+        };
+
+        let (status, body) = close(&crew, &group, home(), relay, cleanup(false)).await;
+        assert_eq!(status, ServedStatus::Ok, "{body}");
+        assert!(!is_open(&d, its), "{body}");
+        assert!(is_open(&d, theirs), "the person runs it: {body}");
+
+        crew.answer_within(Duration::ZERO);
+        let (status, body) = close(&crew, &group, home(), relay, cleanup(true)).await;
+        assert_eq!(status, ServedStatus::Ok, "{body}");
+        assert_eq!(
+            body["closing"],
+            json!([theirs.to_string()]),
+            "closed or still closing: {body}"
+        );
+        eventually("it gone from the sidebar", async || {
+            d.view(theirs).is_err().then_some(())
+        })
+        .await;
+    })
+    .await;
+}

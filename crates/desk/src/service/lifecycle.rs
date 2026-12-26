@@ -222,6 +222,17 @@ enum Ending {
     Asked,
 }
 
+/// Whether a session just closed may be removed now: still closed, and
+/// not started again.
+fn still_closed(st: &State, now: &SessionRecord) -> Result<(), DeskError> {
+    match now.state != SessionState::Closed || st.live.contains_key(&now.id) {
+        true => Err(DeskError::Conflict(
+            "it started again since it was closed".into(),
+        )),
+        false => Ok(()),
+    }
+}
+
 impl DeskStore {
     pub async fn hidden(&self) -> Result<Vec<Hidden>> {
         let client = self.pool().get().await?;
@@ -767,12 +778,6 @@ impl Desk {
         super::finish::may_end_finished(by, self.charge_of(id).as_ref())
     }
 
-    /// Whether session `id` runs now, here or in another terminal: what
-    /// ending it would cut off.
-    pub fn runs_now(&self, id: Uuid) -> bool {
-        self.record(id).is_ok_and(|r| self.runs(&r))
-    }
-
     /// What closing session `id` would leave ([`Closing`]): what Desk knows
     /// of it here, and what the hub's crew reads of its folder and pull
     /// requests, as its boss's own close reads them.
@@ -980,14 +985,7 @@ impl Desk {
             hidden_at: Utc::now(),
         };
         let written = self
-            .forget_as(id, Some(hidden), Memory::Keep, |st, now| {
-                if now.state != SessionState::Closed || st.live.contains_key(&id) {
-                    return Err(DeskError::Conflict(
-                        "it started again since it was closed".into(),
-                    ));
-                }
-                Ok(())
-            })
+            .forget_as(id, Some(hidden), Memory::Keep, still_closed)
             .await?;
         // Written before it is said removed, so no Undo can run ahead of
         // the write and be undone by it.
@@ -997,6 +995,27 @@ impl Desk {
             return Ok(None);
         }
         Ok(Some(kept))
+    }
+
+    /// Removes a closed session [`Self::remove_closed`] leaves closed for
+    /// having no conversation of its engine's to resume, as the person's
+    /// Remove does, keeping what Desk remembers of it and its folder: no
+    /// Undo brings it back, as there is nothing to resume. Refused as
+    /// [`Self::remove_closed`] is, and for a Devin session, whose files go
+    /// with its record.
+    pub async fn remove_unresumable(&self, id: Uuid) -> Result<(), DeskError> {
+        if self.load(id).await?.engine == Engine::Devin {
+            return Err(DeskError::Conflict(
+                "a Devin session's files go with it once removed".into(),
+            ));
+        }
+        let written = self.forget_as(id, None, Memory::Keep, still_closed).await?;
+        match written.await.unwrap_or(false) {
+            true => Ok(()),
+            false => Err(DeskError::Conflict(
+                "its removal wasn't written, so it comes back closed when the hub restarts".into(),
+            )),
+        }
     }
 
     /// Brings back a session [`Self::remove_closed`] removed: its record,

@@ -608,6 +608,80 @@ async fn a_session_a_cleanup_waits_on_that_ends_its_turn_asking_stays_open() {
     .await;
 }
 
+/// A session that came to ask the person something after a cleanup
+/// listed it isn't closed by that cleanup, said why; the person naming it
+/// closes it all the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cleanup_looks_again_before_each_close_and_leaves_one_now_asking() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let b = boss(&base, pool, store).await;
+        let s = rested_in(&b, &base, &base, "asks", None).await;
+        prompted(&b, &base, &s).await;
+        hook(
+            &hook_url(&base, s.id).await,
+            json!({"hook_event_name": "Stop",
+                   "last_assistant_message": "Step 11 is done. Should I run step 12 against production now?"}),
+        )
+        .await;
+        eventually("it asks", async || {
+            (b.d.view(s.id).unwrap().state == SessionState::Asking).then_some(())
+        })
+        .await;
+        let c = b.store.conversation(b.conversation).await.unwrap().unwrap();
+        heard(&b.store, &c, "dm:m1", "Clean up the finished sessions.").await;
+
+        let mut one = close(&s, true);
+        one["whole_turn"] = json!(true);
+        let left = b.call("crew.control", one).await;
+        assert!(
+            format!("{left:?}").contains("only the person can answer"),
+            "{left:?}"
+        );
+        assert!(is_open(&b.d, s.id));
+
+        let named = b.call("crew.control", close(&s, true)).await;
+        assert!(named.is_ok(), "{named:?}");
+        closed(&b.d, s.id).await;
+    })
+    .await;
+}
+
+/// Desk isn't open on the person's computer to carry calls to their
+/// machines: the cleanup says nothing on them was closed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cleanup_says_when_the_persons_machines_couldnt_be_reached() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let b = boss(&base, pool, store).await;
+        let s = rested_in(&b, &base, &base, "theirs", None).await;
+        let c = b.store.conversation(b.conversation).await.unwrap().unwrap();
+        heard(&b.store, &c, "dm:m1", "Clean up the finished sessions.").await;
+
+        let r = b
+            .call(
+                "crew.control",
+                json!({ "action": "close", "person_asked": true,
+                    "reason": "The person asked to clean up the finished sessions." }),
+            )
+            .await
+            .unwrap();
+        assert!(
+            r["machines"][0]["not_done"]
+                .as_str()
+                .is_some_and(|w| w.contains("nothing on any machine was closed")),
+            "{r}"
+        );
+        eventually("it gone from the sidebar", async || {
+            b.d.view(s.id).is_err().then_some(())
+        })
+        .await;
+    })
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_card_to_close_a_session_the_person_asked_closed_is_withdrawn() {
     with_stores(|pool, store| async move {

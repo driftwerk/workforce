@@ -62,14 +62,26 @@ pub(super) fn in_tool_call(v: &SessionView) -> bool {
     mid_turn(v.state) && (v.current_tool.is_some() || v.background.is_some())
 }
 
-/// Why `v`, running now or not (`runs`), stays open even though the person
-/// asked it closed: closing it would cut off the terminal they may be
-/// typing into. One whose CLI has ended there cuts nothing off.
-pub(super) fn kept_open(v: &SessionView, runs: bool) -> Option<&'static str> {
-    if v.terminal_id.is_some() && runs {
+/// Whether `v` may still run in the person's own Desk terminal: its CLI
+/// there now, or, as its state says, not yet taken back since the hub
+/// started. One whose CLI ended there is stopped.
+pub(super) fn in_desk_terminal(v: &SessionView) -> bool {
+    v.terminal_id.is_some() && (v.live || v.state.is_running())
+}
+
+/// Whether `v` may still run in another terminal, outside Desk: one whose
+/// process ended there is stopped.
+pub(super) fn in_other_terminal(v: &SessionView) -> bool {
+    v.origin == Origin::External && v.state.is_running()
+}
+
+/// Why `v` stays open even though the person asked it closed: closing it
+/// would cut off the terminal they may be typing into.
+pub(super) fn kept_open(v: &SessionView) -> Option<&'static str> {
+    if in_desk_terminal(v) {
         return Some("Not closed: it runs in the person's own Desk terminal, and closing it would close the shell they may be typing into. Tell them it stays open there.");
     }
-    (v.origin == Origin::External && runs).then_some(
+    in_other_terminal(v).then_some(
         "Not closed: it is running in another terminal, outside Desk, and closing it would cut off what the person may be typing there. Tell them it stays open there.",
     )
 }
@@ -86,11 +98,16 @@ const KEPT_FOR: chrono::Duration = chrono::Duration::days(1);
 /// whether it happened: [`TOOL_WAIT`], and a while for the close itself.
 const LOOKED_AFTER: std::time::Duration = std::time::Duration::from_secs(7 * 60);
 
-/// Why a cleanup with no names leaves `v`, running now or not (`runs`),
-/// open, if it does: it could cut off the person, or it asks something
-/// only they can answer. One mid-turn closes once its turn ends.
-fn left_by_cleanup(v: &SessionView, runs: bool) -> Option<&'static str> {
-    kept_open(v, runs).or_else(|| {
+/// Why a session a cleanup waited on a whole day stays open: it is never
+/// cut off.
+const STILL_IN_ITS_TURN: &str =
+    "It was still in its turn a day after the cleanup, so it wasn't cut off; it stays open.";
+
+/// Why a cleanup with no names leaves `v` open, if it does: it could cut
+/// off the person, or it asks something only they can answer. One
+/// mid-turn closes once its turn ends.
+pub(super) fn left_by_cleanup(v: &SessionView) -> Option<&'static str> {
+    kept_open(v).or_else(|| {
         (v.asked.is_some()
             || v.pending.is_some()
             || matches!(v.state, SessionState::Asking | SessionState::Blocked))
@@ -263,9 +280,10 @@ impl CrewHub {
     /// turn has ended or [`KEPT_FOR`] has passed: left for later while this hub
     /// doesn't know the session, then taken once, whichever hub gets it;
     /// dropped when it is closed or removed already, or the person typed
-    /// into it since asking. A close refused then, or a whole turn that
-    /// ended asking the person something ([`left_by_cleanup`]), is told to
-    /// its boss, to tell the person.
+    /// into it since asking. A close refused then, a whole turn that ended
+    /// asking the person something ([`left_by_cleanup`]), or one still going
+    /// on a day later, never cut off, is told to its boss, to tell the
+    /// person.
     pub(super) async fn close_when_tool_ended(&self, asked: CloseAsked) {
         let session = asked.session;
         let view = self.desk.view(session).ok();
@@ -304,12 +322,13 @@ impl CrewHub {
             tracing::info!(%session, boss = %asked.boss, "the person typed into a session after asking it closed; it stays open");
             return;
         }
-        let left = asked
-            .whole_turn
-            .then(|| left_by_cleanup(&v, self.desk.runs_now(session)))
-            .flatten();
+        let left = match asked.whole_turn {
+            true if mid_turn(v.state) => Some(STILL_IN_ITS_TURN),
+            true => left_by_cleanup(&v),
+            false => None,
+        };
         if let Some(why) = left {
-            tracing::info!(%session, boss = %asked.boss, %why, "a session a cleanup waited on ended its turn needing the person; it stays open");
+            tracing::info!(%session, boss = %asked.boss, %why, "a session a cleanup waited on stays open");
             self.wake_on(
                 &asked.boss,
                 session,
@@ -382,7 +401,8 @@ impl CrewHub {
     /// `closing`). One still open is told to the boss, to tell the person,
     /// as one here is ([`Self::close_when_tool_ended`]): no boss on the
     /// machine hears it there. One a cleanup left to close once its turn
-    /// ends isn't, while that turn goes on.
+    /// ends is looked at again while that turn goes on, for as long as the
+    /// machine keeps its close ([`KEPT_FOR`]).
     pub(super) fn follow_machine_close(
         self: &Arc<Self>,
         machine: &str,
@@ -410,51 +430,71 @@ impl CrewHub {
         let crew = Arc::clone(self);
         let (machine, agent) = (machine.to_string(), agent.to_string());
         tokio::spawn(async move {
-            tokio::time::sleep(LOOKED_AFTER).await;
-            let listed = crew
-                .machine_sessions_within(&machine, None, &agent, json!({ "ids": &ids }))
-                .await
-                .map_err(|e| e.to_string())
-                .and_then(|v| {
-                    serde_json::from_value::<Vec<MachineSession>>(v).map_err(|e| e.to_string())
-                });
-            let said: Vec<(String, String)> = match listed {
-                Ok(listed) => listed
-                    .into_iter()
-                    .filter(|s| ids.contains(&s.id.to_string()) && s.state != "closed")
-                    .filter(|s| !(cleanup && matches!(s.state.as_str(), "starting" | "working")))
-                    .map(|s| {
-                        let name = s.display_name.unwrap_or(s.name);
-                        (
-                            format!("close-asked:{machine}/{}", s.id),
+            let asked = std::time::Instant::now();
+            let mut ids = ids;
+            while !ids.is_empty() {
+                tokio::time::sleep(LOOKED_AFTER).await;
+                let listed = crew
+                    .machine_sessions_within(&machine, None, &agent, json!({ "ids": &ids }))
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|v| {
+                        serde_json::from_value::<Vec<MachineSession>>(v).map_err(|e| e.to_string())
+                    });
+                let minutes = asked.elapsed().as_secs() / 60;
+                let (said, in_turn): (Vec<(String, String)>, Vec<String>) = match listed {
+                    Ok(listed) => {
+                        let (in_turn, open): (Vec<MachineSession>, Vec<MachineSession>) = listed
+                            .into_iter()
+                            .filter(|s| ids.contains(&s.id.to_string()) && s.state != "closed")
+                            .partition(|s| {
+                                cleanup && matches!(s.state.as_str(), "starting" | "working")
+                            });
+                        let said = open
+                            .into_iter()
+                            .map(|s| {
+                                let name = s.display_name.unwrap_or(s.name);
+                                (
+                                    format!("close-asked:{machine}/{}", s.id),
+                                    format!(
+                                        "{machine}/{} ({name}) didn't close as the person asked: it is still open there {minutes} minutes on. Tell the person in plain words.",
+                                        s.id
+                                    ),
+                                )
+                            })
+                            .collect();
+                        (said, in_turn.iter().map(|s| s.id.to_string()).collect())
+                    }
+                    Err(e) => (
+                        vec![(
+                            format!("close-asked:{machine}"),
                             format!(
-                                "{machine}/{} ({name}) didn't close as the person asked: it is still open there {} minutes on. Tell the person in plain words.",
-                                s.id,
-                                TOOL_WAIT.num_minutes()
+                                "Whether {} closed on {machine} as the person asked couldn't be read ({e}). Tell the person in plain words, so they can look.",
+                                ids.iter()
+                                    .map(|id| format!("{machine}/{id}"))
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
                             ),
-                        )
-                    })
-                    .collect(),
-                Err(e) => vec![(
-                    format!("close-asked:{machine}"),
-                    format!(
-                        "Whether {} closed on {machine} as the person asked couldn't be read ({e}). Tell the person in plain words, so they can look.",
-                        ids.iter()
-                            .map(|id| format!("{machine}/{id}"))
-                            .collect::<Vec<_>>()
-                            .join(", ")
+                        )],
+                        Vec::new(),
                     ),
-                )],
-            };
-            for (about, line) in said {
-                tracing::info!(%machine, boss = %agent, %line, "a close the person asked for on a machine is told to its boss");
-                crew.wake_on(
-                    &agent,
-                    Uuid::nil(),
-                    line,
-                    about,
-                    "a close the person asked for",
-                );
+                };
+                for (about, line) in said {
+                    tracing::info!(%machine, boss = %agent, %line, "a close the person asked for on a machine is told to its boss");
+                    crew.wake_on(
+                        &agent,
+                        Uuid::nil(),
+                        line,
+                        about,
+                        "a close the person asked for",
+                    );
+                }
+                // Those still in their turn are looked at again, as long as
+                // the machine keeps their close.
+                ids = match asked.elapsed() < KEPT_FOR.to_std().unwrap_or_default() {
+                    true => in_turn,
+                    false => Vec::new(),
+                };
             }
         });
     }
@@ -483,7 +523,7 @@ impl CrewHub {
                 Reach::All => true,
             })
             .fold(Cleanup::default(), |mut c, v| {
-                match left_by_cleanup(&v, self.desk.runs_now(v.id)) {
+                match left_by_cleanup(&v) {
                     Some(why) => c.left.push((v.id, why)),
                     None => c.close.push(v.id),
                 }
@@ -494,6 +534,7 @@ impl CrewHub {
     /// The closed sessions still among Desk's closed ones, each held by
     /// this hub again so it can be removed.
     async fn closed_not_removed(&self) -> Vec<SessionView> {
+        use futures::StreamExt;
         let closed = match self.desk.closed_sessions().await {
             Ok(closed) => closed,
             Err(e) => {
@@ -501,11 +542,12 @@ impl CrewHub {
                 return Vec::new();
             }
         };
-        futures::future::join_all(closed.iter().map(|v| self.desk.view_loaded(v.id)))
-            .await
-            .into_iter()
-            .filter_map(Result::ok)
+        futures::stream::iter(closed)
+            .map(|v| self.desk.view_loaded(v.id))
+            .buffer_unordered(super::conversing::CLOSING_AT_ONCE)
+            .filter_map(|v| std::future::ready(v.ok()))
             .collect()
+            .await
     }
 }
 
@@ -552,27 +594,23 @@ pub(super) mod tests {
     #[test]
     fn only_a_terminal_still_running_is_kept_open_for_the_person() {
         let mut v = view(SessionState::Done, true);
-        assert_eq!(kept_open(&v, true), None, "in no terminal");
+        assert_eq!(kept_open(&v), None, "in no terminal");
         v.terminal_id = Some(Uuid::new_v4());
+        assert!(kept_open(&v).is_some(), "its CLI runs in their terminal");
+        v.live = false;
         assert!(
-            kept_open(&v, true).is_some(),
-            "its CLI runs in their terminal"
+            kept_open(&v).is_some(),
+            "not yet taken back since the hub started"
         );
-        for state in [
-            SessionState::Done,
-            SessionState::Stopped,
-            SessionState::Closed,
-        ] {
+        for state in [SessionState::Stopped, SessionState::Closed] {
             v.state = state;
-            assert_eq!(kept_open(&v, false), None, "{state:?}: its CLI ended there");
+            assert_eq!(kept_open(&v), None, "{state:?}: its CLI ended there");
         }
         let mut other = view(SessionState::Done, false);
         other.origin = Origin::External;
-        assert!(
-            kept_open(&other, true).is_some(),
-            "running in another terminal"
-        );
-        assert_eq!(kept_open(&other, false), None, "its process is gone");
+        assert!(kept_open(&other).is_some(), "running in another terminal");
+        other.state = SessionState::Stopped;
+        assert_eq!(kept_open(&other), None, "its process is gone");
     }
 
     #[test]
@@ -585,18 +623,16 @@ pub(super) mod tests {
             SessionState::Closed,
             SessionState::Working,
         ] {
-            assert_eq!(
-                left_by_cleanup(&view(state, false), false),
-                None,
-                "{state:?}"
-            );
+            assert_eq!(left_by_cleanup(&view(state, false)), None, "{state:?}");
         }
-        assert!(left_by_cleanup(&view(SessionState::Asking, true), true).is_some());
-        assert!(left_by_cleanup(&view(SessionState::Blocked, true), true).is_some());
+        assert!(left_by_cleanup(&view(SessionState::Asking, true)).is_some());
+        assert!(left_by_cleanup(&view(SessionState::Blocked, true)).is_some());
         let mut terminal = view(SessionState::Done, true);
         terminal.terminal_id = Some(Uuid::new_v4());
-        assert!(left_by_cleanup(&terminal, true).is_some());
-        assert_eq!(left_by_cleanup(&terminal, false), None);
+        assert!(left_by_cleanup(&terminal).is_some());
+        terminal.state = SessionState::Stopped;
+        terminal.live = false;
+        assert_eq!(left_by_cleanup(&terminal), None);
     }
 
     #[test]

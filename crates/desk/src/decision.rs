@@ -448,13 +448,16 @@ pub enum UndoPlan {
     /// Kept for what it was even when it can't be undone (no conversation
     /// to resume): an update says it among the sessions it closed.
     /// `removed`: it was removed from Desk too, and this is what brings it
-    /// back first ([`crate::Desk::restore_removed`]).
+    /// back first ([`crate::Desk::restore_removed`]); one `closed_before`
+    /// stays closed.
     Reopen {
         session: Uuid,
         #[serde(default)]
         name: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         removed: Option<Box<crate::service::KeptSession>>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        closed_before: bool,
     },
 }
 

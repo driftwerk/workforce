@@ -79,6 +79,11 @@ const JOB_EXAMPLE: &str =
 pub(super) const HELD_JOBS: &str = "held_jobs";
 /// What a cleanup sets on each close it makes: [`Order::whole_turn`].
 pub(super) const WHOLE_TURN: &str = "whole_turn";
+/// What the home sets on a cleanup with no names it carries to a machine
+/// under a grant: whether the person asked for it in their own words, so
+/// it reaches every session of the grant at rest there, not only those its
+/// boss still has.
+pub(super) const PERSONS_WORDS: &str = "persons_words";
 
 /// `input` carrying the jobs `held` in `field`, for `machine` to compare a
 /// request with (R5), when they fit in its call (`carries`); else `Err`

@@ -674,6 +674,7 @@ impl CrewHub {
             let mut sent = super::preferences::unpreferred(input);
             if let Some(o) = sent.as_object_mut() {
                 o.remove("session_ids");
+                o.insert(super::assignments::PERSONS_WORDS.into(), json!(persons));
             }
             sent
         };
@@ -722,8 +723,8 @@ impl CrewHub {
     /// the person asked (`persons`), every machine Desk on this computer
     /// knows, under [`super::relay::PERSONS_CLOSE`], so the machine cleans
     /// up every session there at rest whatever grant holds it, or none
-    /// (none while Desk isn't open here to carry it); else each machine its
-    /// own grants hold its sessions on.
+    /// (said not done while Desk isn't open here to carry it); else each
+    /// machine its own grants hold its sessions on.
     async fn machines_to_clean(
         &self,
         agent: &str,
@@ -738,7 +739,10 @@ impl CrewHub {
                 .collect();
         }
         if !self.relaying() {
-            return Vec::new();
+            return vec![(
+                MACHINES_UNREAD.to_string(),
+                Err("Desk isn't open on the person's computer to carry calls to their machines, so nothing on any machine was closed. If they have sessions on a machine, tell them; once Desk is open, clean up again.".into()),
+            )];
         }
         match self.persons_machines(agent).await {
             Ok(machines) => machines

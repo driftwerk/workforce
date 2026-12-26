@@ -948,3 +948,47 @@ async fn a_session_a_boss_closed_is_removed_keeping_its_transcript_and_comes_bac
     })
     .await;
 }
+
+/// A closed session with no conversation to resume is removed all the
+/// same, keeping its folder; never a running one, nor a Devin session.
+#[tokio::test]
+async fn a_closed_session_with_nothing_to_resume_is_removed_keeping_its_folder() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let closed = |name: &str, engine| SessionRecord {
+            origin: Origin::Desk,
+            engine,
+            state: SessionState::Closed,
+            cli_session_id: None,
+            cwd: work.to_string_lossy().into_owned(),
+            external_pid: None,
+            terminal_id: None,
+            ..record_fixture(name)
+        };
+        let (bare, devin) = (
+            closed("app-1", Engine::Claude),
+            closed("app-2", Engine::Devin),
+        );
+        let claude = claude_listing(dir.path(), Some(&[]));
+        let d = desk_at_home(pool, dir.path(), None, claude, &[&bare, &devin]).await;
+        let store = DeskStore::from_pool(d.0.store.pool().clone());
+        assert!(d.remove_closed(bare.id).await.unwrap().is_none());
+        d.remove_unresumable(bare.id).await.unwrap();
+        assert!(d.view(bare.id).is_err());
+        assert!(store.get(bare.id).await.unwrap().is_none());
+        assert!(work.is_dir());
+        assert!(matches!(
+            d.remove_unresumable(devin.id).await,
+            Err(DeskError::Conflict(_))
+        ));
+        assert!(d.view(devin.id).is_ok());
+        let s = new_session(&d, dir.path()).await;
+        assert!(matches!(
+            d.remove_unresumable(s.id).await,
+            Err(DeskError::Conflict(_))
+        ));
+    })
+    .await;
+}

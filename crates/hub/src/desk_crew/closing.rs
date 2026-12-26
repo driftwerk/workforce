@@ -29,7 +29,8 @@
 //! - **On the person's machines** no boss looks at their finished
 //!   sessions, so the main overseer at Act fully has each machine Desk
 //!   reaches close those at rest a day there, every hour, under the same
-//!   rules ([`CrewHub::finished_here`]).
+//!   rules but for its pull requests, which no boss there reads
+//!   ([`CrewHub::finished_here`]).
 //! - **Nothing lost.** Its folder is checked first: uncommitted files or
 //!   commits on no remote (one whose merged pull request's head is its
 //!   HEAD is pushed) keep it open, and the boss says so once.
@@ -63,7 +64,7 @@ use workforce_desk::board::TicketState;
 use workforce_desk::charge::{Charge, How};
 use workforce_desk::crew::{By, MentionedSuggestion};
 use workforce_desk::decision::{BossDecision, How as Decided, Need};
-use workforce_desk::model::{Origin, SessionState, SessionView};
+use workforce_desk::model::{SessionState, SessionView};
 use workforce_desk::open_item::{ClosedBy, OpenKind};
 use workforce_desk::plan::{PrRef, ReviewLink};
 use workforce_desk::update::{ClosedKind, ClosedSession};
@@ -95,7 +96,8 @@ const MACHINES_EVERY: std::time::Duration = std::time::Duration::from_secs(60 * 
 const ON_A_MACHINE: &str = "machine:";
 /// Why the closer at the person's home has a machine close its finished
 /// sessions, as Activity there says it.
-const MACHINE_FINISHED: &str = "Its work is finished: it sat a day at rest with nothing open.";
+const MACHINE_FINISHED: &str =
+    "Its work is finished: it sat a day at rest, asking nothing and with nothing left in its folder.";
 
 /// Why a session's work is done, as the person reads it after a dash.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -329,16 +331,9 @@ fn rested(v: &SessionView, now: DateTime<Utc>, settle: chrono::Duration) -> bool
             | SessionState::Stopped
             | SessionState::Interrupted
             | SessionState::Asking
-    ) && !in_a_terminal(v)
+    ) && super::close_asked::kept_open(v).is_none()
         && v.pending.is_none()
         && now - v.updated_at >= settle
-}
-
-/// Whether `v` runs in a terminal the person may be typing into: their own
-/// Desk terminal, or another one outside Desk. One whose CLI ended there
-/// cuts nothing off as it closes.
-fn in_a_terminal(v: &SessionView) -> bool {
-    (v.terminal_id.is_some() && v.live) || (v.origin == Origin::External && v.state.is_running())
 }
 
 /// Whether `v`'s turn ended asking the person something of its own.
@@ -930,7 +925,9 @@ impl CrewHub {
         }
         // Looked at again just now: still where it was.
         let still = self.desk.view(v.id).is_ok_and(|now_v| {
-            now_v.prompts == v.prompts && now_v.state == v.state && !in_a_terminal(&now_v)
+            now_v.prompts == v.prompts
+                && now_v.state == v.state
+                && super::close_asked::kept_open(&now_v).is_none()
         }) && !self.person_in_for(v.id, Utc::now() - hands_off, self.answer_gap(o));
         if !still {
             return;
@@ -1081,7 +1078,7 @@ impl CrewHub {
     /// None: it may. Whether it is the boss's to close at all (it started
     /// it or was handed it) is Desk's to say, as it ends it.
     pub(super) async fn close_held(&self, v: &SessionView, boss: &str) -> Option<String> {
-        if v.origin != Origin::Desk && self.desk.runs_now(v.id) {
+        if super::close_asked::in_other_terminal(v) {
             return Some("It runs in another terminal, so it's the person's to close.".into());
         }
         // A boss served here from the person's home has no service of its
@@ -1679,12 +1676,16 @@ mod tests {
     #[test]
     fn a_session_whose_cli_ended_in_a_terminal_rests_and_one_running_there_doesnt() {
         use super::super::close_asked::tests::view;
+        use workforce_desk::model::Origin;
         let now = Utc::now();
-        let ended = view(SessionState::Stopped, false);
-        assert!(rested(&ended, now, SETTLE));
-        let mut terminal = view(SessionState::Done, false);
+        let mut terminal = view(SessionState::Stopped, false);
         terminal.terminal_id = Some(Uuid::new_v4());
         assert!(rested(&terminal, now, SETTLE), "its CLI ended there");
+        terminal.state = SessionState::Done;
+        assert!(
+            !rested(&terminal, now, SETTLE),
+            "not yet taken back since the hub started"
+        );
         terminal.live = true;
         assert!(
             !rested(&terminal, now, SETTLE),
