@@ -3018,6 +3018,13 @@ pub(super) async fn charges(store: &dyn BossStore) {
     assert_eq!(held_by(store, goal.id).await, None);
     assert_eq!(held_by(store, task.id).await, None);
     assert_eq!(held_by(store, same_session.id).await, None);
+    store
+        .save_item(&WorkItem {
+            state: ItemState::Done,
+            ..store.item(same_session.id).await.unwrap().unwrap()
+        })
+        .await
+        .unwrap();
     assert_eq!(
         store
             .charged_to(&session.to_string())
@@ -4047,8 +4054,8 @@ mod postgres {
                 let seqs: Vec<i64> = left.iter().map(|(seq, _)| *seq).collect();
                 for seq in seqs.iter().rev() {
                     a.give(id, &[*seq], "scrambled").await.unwrap();
+                    a.release(id, Some("scrambled")).await.unwrap();
                 }
-                a.release(id, None).await.unwrap();
 
                 let turn = format!("turn-{n}");
                 let (ended, ran) =

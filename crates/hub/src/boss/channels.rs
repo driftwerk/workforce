@@ -660,8 +660,8 @@ fn to_main(
 /// the world's news as it came, under the key it came with so main hears
 /// it once. It passes on nothing of its own running: its briefs, its
 /// carry-ons (main's own come for the work it takes back), its plan
-/// limit's, settings' and roundups' lines (main has its own, under the same
-/// keys), nor a question already looked past.
+/// limit's, settings' and roundups' lines (main has its own), nor a
+/// question already looked past.
 pub(crate) async fn left_for_main(
     store: &dyn BossStore,
     child: &Conversation,
