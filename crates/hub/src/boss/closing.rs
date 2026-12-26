@@ -7,7 +7,7 @@
 //! asked it left them unanswered, which its runner sees to; a turn cut off
 //! keeps what it said between its calls as its notes, for the turn given
 //! its notices again to see.
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -18,7 +18,7 @@ use uuid::Uuid;
 use workforce_agent::runner::{ProgressEvent, RunResult, StreamDiscardReason, ToolInvocation};
 use workforce_agent::security::monitor::keeps_its_own;
 use workforce_common::channels::desk::{DeskMark, Weight};
-use workforce_common::session::{estimate_tokens, MessageRole, Session, SessionMessage};
+use workforce_common::session::{estimate_tokens, MessageRole, Session, SessionMessage, WordsAt};
 
 use super::liveness::Liveness;
 use super::store::{BossStore, Conversation, NewNotice, Notice, NoticeKind};
@@ -72,6 +72,12 @@ pub(crate) struct BossTurn {
     reached: Mutex<Vec<(&'static str, DateTime<Utc>)>>,
     /// How long, in bytes, the situation board its input carries is.
     board: Mutex<Option<usize>>,
+    /// Where the person's words sit in its input at its start (`None`) and
+    /// in each follow-up's, by its id.
+    laid: Mutex<HashMap<Option<String>, Vec<WordsAt>>>,
+    /// The person's words its input gives whole again, by their key, each
+    /// with the time it is given under.
+    regiven: Mutex<BTreeMap<String, String>>,
     /// The round it is in, from its progress.
     round: AtomicU32,
     /// The most rounds it runs, once its run is set up.
@@ -201,6 +207,8 @@ impl BossTurn {
             first_call: OnceLock::new(),
             reached: Mutex::default(),
             board: Mutex::default(),
+            laid: Mutex::default(),
+            regiven: Mutex::default(),
             round: AtomicU32::default(),
             most_rounds: OnceLock::new(),
             out_of_rounds: AtomicU32::default(),
@@ -286,6 +294,25 @@ impl BossTurn {
     /// Notes that its input carries a situation board of `len` bytes.
     pub(crate) fn carries_board(&self, len: usize) {
         *self.board.lock() = Some(len);
+    }
+
+    /// Notes where the person's words sit in its input at its start, or in
+    /// the follow-up known as `follow_up`.
+    pub(crate) fn lays_out(&self, follow_up: Option<&str>, words: Vec<WordsAt>) {
+        self.laid
+            .lock()
+            .insert(follow_up.map(str::to_string), words);
+    }
+
+    /// Notes that its input gives the person's `words` whole again.
+    pub(crate) fn regives(&self, words: BTreeMap<String, String>) {
+        *self.regiven.lock() = words;
+    }
+
+    /// The person's words its input gives whole again, by their key, each
+    /// with the time it is given under.
+    pub(crate) fn regiven(&self) -> BTreeMap<String, String> {
+        self.regiven.lock().clone()
     }
 
     /// Notes that it runs `most` rounds at most.
@@ -721,14 +748,21 @@ pub(crate) const UNFINISHED: &str = "I didn't finish answering you: I worked on 
 /// Marks `session`'s row `id`, which carries the input of the boss turn in
 /// scope at its start (`follow_up` is `None`) or the follow-up known as
 /// `follow_up`: as holding the person's words when it was given them there,
-/// which no cut to fit a prompt ever shortens; and at its start, as
-/// carrying its situation board, which a later one supersedes.
+/// which no cut to fit a prompt ever shortens, with where they sit; and at
+/// its start, as carrying its situation board, which a later one
+/// supersedes.
 pub(crate) fn mark_round(session: &mut Session, id: &str, follow_up: Option<&str>) {
     let Some(turn) = super::hands::boss_turn() else {
         return;
     };
     if turn.given_words(follow_up) {
-        session.hold_person_words(id);
+        let laid = turn
+            .laid
+            .lock()
+            .get(&follow_up.map(str::to_string))
+            .cloned()
+            .unwrap_or_default();
+        session.hold_person_words(id, laid);
     }
     if let Some(len) = follow_up.is_none().then(|| *turn.board.lock()).flatten() {
         session.hold_board(id, len);

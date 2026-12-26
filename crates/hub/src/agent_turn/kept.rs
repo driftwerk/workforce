@@ -1,6 +1,7 @@
 //! Transcripts kept off the CLI's home: a boss's one conversation (DW-868)
 //! goes on in the same transcript on any replica, and in a fresh home.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
@@ -38,9 +39,18 @@ pub trait TranscriptKeeper: Send + Sync {
     /// What a fresh transcript opens with, besides its catch-up, when
     /// `session`'s conversation lost the one it had: what it is owed whole,
     /// unless `task` gives it already.
-    async fn afresh(&self, _session: &Session, _task: &str) -> Result<Option<String>> {
+    async fn afresh(&self, _session: &Session, _task: &str) -> Result<Option<OwedAgain>> {
         Ok(None)
     }
+}
+
+/// What a conversation is owed whole once its context starts over, and the
+/// person's words that gives whole, by the key of the notice that gave
+/// them, each with the time it is given under.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OwedAgain {
+    pub text: String,
+    pub words: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

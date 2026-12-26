@@ -2,6 +2,7 @@
 //! the agent's own tools over MCP, answering as the agent on the payer's
 //! plan.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -718,13 +719,23 @@ impl AgentTurnRig {
         let (follow_ups, mut stopping) = drain(inbox.as_mut(), &mut pending);
         took(turn.progress.as_ref(), &follow_ups).await;
         tally.injected.extend(follow_ups);
+        let owed_of = |transcript: &Transcript| afresh.as_ref().filter(|_| !transcript.resume);
+        let opened_of = |transcript: &Transcript| {
+            let regiven: BTreeMap<String, String> = owed_of(transcript)
+                .iter()
+                .flat_map(|owed| owed.words.clone())
+                .chain(crate::boss::hands::boss_turn().map_or_else(BTreeMap::new, |t| t.regiven()))
+                .collect();
+            opening(&turn.task, transcript, conversation, &regiven)
+        };
         let opening_of =
             |transcript: &Transcript, opened: Vec<ContentBlock>, tally: &Tally, stopping: bool| {
                 RoundInput::of(
-                    afresh
-                        .iter()
-                        .filter(|_| !transcript.resume)
-                        .map(|text| ContentBlock::Text { text: text.clone() })
+                    owed_of(transcript)
+                        .map(|owed| ContentBlock::Text {
+                            text: owed.text.clone(),
+                        })
+                        .into_iter()
                         .chain(opened)
                         .collect(),
                     &tally.injected,
@@ -732,11 +743,11 @@ impl AgentTurnRig {
                     turn.max_turns,
                 )
             };
-        let opened = opening(&turn.task, &transcript, conversation);
+        let opened = opened_of(&transcript);
         if let Some(c) = conversation.filter(|c| c.session.is_boss_conversation()) {
             read_out(
                 &instructions.text,
-                afresh.as_deref(),
+                afresh.as_ref().map(|owed| owed.text.as_str()),
                 &turn.task,
                 &opened,
                 transcript.resume,
@@ -793,7 +804,7 @@ impl AgentTurnRig {
                     recovered = true;
                     tracing::warn!(agent = %service.agent_id, route = %route, "the turn's transcript is gone or past its model's window; starting a fresh one");
                     transcript = Transcript::fresh();
-                    let opened = opening(&turn.task, &transcript, conversation);
+                    let opened = opened_of(&transcript);
                     input = opening_of(&transcript, opened, &tally, stopping);
                     continue;
                 }

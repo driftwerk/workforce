@@ -2201,7 +2201,8 @@ async fn a_context_started_over_is_given_the_person_s_own_words_again() {
     let store = MemoryBossStore::default();
     let c = conversation(&store).await;
     let alone = owed_again(&store, &c, None, chrono_tz::UTC).await.unwrap();
-    assert!(!alone.contains(OWN_AGAIN_HEAD), "{alone}");
+    assert!(!alone.text.contains(OWN_AGAIN_HEAD), "{alone:?}");
+    assert!(alone.words.is_empty());
 
     let asks = [
         "Ship the export by Friday.",
@@ -2214,7 +2215,24 @@ async fn a_context_started_over_is_given_the_person_s_own_words_again() {
     }
     let pending = kind_of(&store, &c, NoticeKind::Person, "and the PRs?").await;
     store.give(c.id, &seqs, "c:1").await.unwrap();
-    let owed = owed_again(&store, &c, None, chrono_tz::UTC).await.unwrap();
+    let given = owed_again(&store, &c, None, chrono_tz::UTC).await.unwrap();
+    assert_eq!(
+        given.words.keys().map(String::as_str).collect::<Vec<_>>(),
+        {
+            let mut keys = asks.to_vec();
+            keys.sort_unstable();
+            keys
+        },
+        "each given whole, by its notice's key"
+    );
+    assert!(
+        given
+            .words
+            .values()
+            .all(|said| given.text.contains(&format!("- {said}:\n"))),
+        "under the time it is given under: {given:?}"
+    );
+    let owed = given.text;
     let own = &owed[owed.find(OWN_AGAIN_HEAD).expect("given again")..];
     let at = |text: &str| own.find(text).unwrap_or_else(|| panic!("{text} in {own}"));
     assert!(
@@ -2235,7 +2253,13 @@ async fn a_context_started_over_is_given_the_person_s_own_words_again() {
     .await;
     store.give(c.id, &[pending], "c:2").await.unwrap();
     store.give(c.id, &many, "c:3").await.unwrap();
-    let owed = owed_again(&store, &c, None, chrono_tz::UTC).await.unwrap();
+    let cut = owed_again(&store, &c, None, chrono_tz::UTC).await.unwrap();
+    assert!(
+        cut.words.is_empty(),
+        "neither words cut to their end nor those past the budget are given whole: {:?}",
+        cut.words
+    );
+    let owed = cut.text;
     let own = &owed[owed.find(OWN_AGAIN_HEAD).unwrap()..];
     assert!(
         own.chars().count() <= OWN_AGAIN + OWN_AGAIN_HEAD.len() + 300,
@@ -2256,7 +2280,8 @@ async fn a_context_started_over_is_given_the_person_s_own_words_again() {
 
     let carried = owed_again(&store, &c, Some("c:3"), chrono_tz::UTC)
         .await
-        .unwrap();
+        .unwrap()
+        .text;
     assert!(
         !carried.contains("a long brief") && carried.contains(asks[2]),
         "the words a fresh transcript's own input carries aren't given twice"
@@ -2367,7 +2392,7 @@ fn a_fresh_opening_s_own_blocks_stay_small_however_full_their_sources() {
     let words = a_day_of_words(c, now);
     let watches = all_watches_given();
     let promises = all_promises_given();
-    let own = own_again(&words, None, chrono_tz::UTC).unwrap();
+    let own = own_again(&words, None, chrono_tz::UTC).unwrap().text;
     let blocks = [
         crate::boss::work::regiven(&items),
         watches.clone(),
@@ -2386,16 +2411,38 @@ fn a_fresh_opening_s_own_blocks_stay_small_however_full_their_sources() {
     assert!(blocks[0].contains("not shown: crew.work list reads them."));
 }
 
-/// Each part of a fresh opening of main, from fixtures with every source
-/// full: its system prompt, the person's preferences, its turn's context
-/// with each part that can grow at its hold, the Desk work digest at its
-/// cap, its channel's own words, what it is owed again, its catch-up on a
-/// compacted conversation whose rows are as a real main's are, and a round
-/// of notices. The parts bounded where they are built and empty here are
-/// left out: lessons, training, self-learned knowledge, deep expertise and
-/// other sessions.
+/// A day of the person's words as they write them: a few lines each, and
+/// one long spec among the newest, past what their own block gives whole.
+fn a_day_of_everyday_words(c: Uuid, now: DateTime<Utc>) -> Vec<Notice> {
+    (0..40)
+        .map(|n| {
+            let said = match n {
+                37 => "here is the whole spec for the export, every column of it ".repeat(80),
+                _ => "please ship the export first, then the PRs ".repeat(7),
+            };
+            noticed(
+                c,
+                n,
+                NoticeKind::Person,
+                format!("{said}word {n}."),
+                now - chrono::Duration::minutes(60 - n),
+            )
+        })
+        .collect()
+}
+
+/// Each part of a fresh opening of main, the person's words of the last
+/// day `words`, from fixtures with every source full: its system prompt,
+/// the person's preferences, its turn's context with each part that can
+/// grow at its hold, the Desk work digest at its cap, its channel's own
+/// words, what it is owed again, its catch-up on a compacted conversation
+/// whose rows are as a real main's are, and a round of notices. The parts
+/// bounded where they are built and empty here are left out: lessons,
+/// training, self-learned knowledge, deep expertise and other sessions.
 #[cfg(feature = "postgres")]
-async fn a_fresh_opening_of_main() -> Vec<(&'static str, String)> {
+async fn a_fresh_opening_of_main(
+    words: fn(Uuid, DateTime<Utc>) -> Vec<Notice>,
+) -> Vec<(&'static str, String)> {
     use crate::turn_loop::held;
     use workforce_common::channels::desk::DeskMark;
     use workforce_common::rich::RichFeatures;
@@ -2422,7 +2469,7 @@ async fn a_fresh_opening_of_main() -> Vec<(&'static str, String)> {
     );
     let c = Uuid::new_v4();
     let now = Utc::now();
-    let words = a_day_of_words(c, now);
+    let words = words(c, now);
     main.id = c.to_string();
     main.metadata_object_mut()
         .insert(BOSS_KEY.into(), json!({}));
@@ -2439,10 +2486,16 @@ async fn a_fresh_opening_of_main() -> Vec<(&'static str, String)> {
                 ..DeskMark::default()
             });
         }
-        main.add_user_message(
-            &crate::boss::inbox::round(None, std::slice::from_ref(said), chrono_tz::UTC),
-            None,
-        );
+        let given = std::slice::from_ref(said);
+        let (round, laid) = crate::boss::inbox::laid_out(None, given, chrono_tz::UTC);
+        let turn = BossTurn::new(format!("t{n}"), given);
+        turn.lays_out(None, laid);
+        main = crate::boss::hands::within_boss_turn(Some(turn), async move {
+            let row = main.add_user_message(&round, None);
+            crate::boss::closing::mark_round(&mut main, &row, None);
+            main
+        })
+        .await;
         main.add_assistant_message(
             &format!(
                 "Reply {n}: {}",
@@ -2518,6 +2571,7 @@ async fn a_fresh_opening_of_main() -> Vec<(&'static str, String)> {
         &service.sessions.get(&main.id).unwrap().unwrap(),
         None,
         None,
+        &own.words,
     )
     .unwrap();
     let oversight = workforce_common::oversight::Oversight {
@@ -2546,59 +2600,101 @@ async fn a_fresh_opening_of_main() -> Vec<(&'static str, String)> {
         ("work", crate::boss::work::regiven(&items)),
         ("watches", watches),
         ("promises", promises),
-        ("own_words", own),
+        ("own_words", own.text),
         ("board", "b".repeat(crate::boss::board::BOARD_CHARS)),
         ("catch_up", caught_up),
         (
             "round",
-            crate::boss::inbox::round(None, &batch, chrono_tz::UTC),
+            crate::boss::inbox::laid_out(None, &batch, chrono_tz::UTC).0,
         ),
     ]
 }
 
 /// A fresh opening of main with every source full, beside the tool names
-/// its engine defers, is held under 33,000 tokens: over the 30,000 aimed
-/// at, as a catch-up of a real main carries the person's words in the
-/// rounds it replays besides their own block. Desk's newest reply, its
-/// promises, the person's newest words and where the rest is read stay.
+/// its engine defers, on an everyday day and on the worst case, where
+/// every message is past what their own block gives whole: about 33,300
+/// and 32,400 tokens. The person's words are given once, and what that
+/// frees of the catch-up's budget goes to more of Desk's replies. Desk's
+/// newest reply, its promises and where the rest is read stay.
 #[cfg(feature = "postgres")]
 #[tokio::test]
 async fn a_fresh_opening_of_main_is_held_beside_its_tool_names() {
     use workforce_common::session::estimate_tokens;
-    let parts = a_fresh_opening_of_main().await;
-    let each: Vec<(&str, u32)> = parts
-        .iter()
-        .map(|(name, text)| (*name, estimate_tokens(text)))
-        .collect();
-    let tokens: u32 = each.iter().map(|(_, t)| t).sum();
-    assert!(tokens < 33_000, "{tokens} tokens: {each:?}");
-    let part = |name: &str| {
+    let sized = |parts: &[(&'static str, String)]| {
+        let each: Vec<(&'static str, u32)> = parts
+            .iter()
+            .map(|(name, text)| (*name, estimate_tokens(text)))
+            .collect();
+        (each.iter().map(|(_, t)| t).sum::<u32>(), each)
+    };
+    let everyday = a_fresh_opening_of_main(a_day_of_everyday_words).await;
+    let worst = a_fresh_opening_of_main(a_day_of_words).await;
+    let ((tokens, each), (at_worst, worst_each)) = (sized(&everyday), sized(&worst));
+    assert!(
+        tokens < 33_500 && at_worst < 33_000,
+        "{tokens} tokens: {each:?}; at worst {at_worst}: {worst_each:?}"
+    );
+    let part = |parts: &[(&str, String)], name: &str| {
         parts
             .iter()
             .find(|(n, _)| *n == name)
-            .map(|(_, text)| text.as_str())
+            .map(|(_, text)| text.clone())
             .unwrap()
     };
-    assert!(part("own_words").contains("word 39."));
+    let (caught_up, own) = (part(&everyday, "catch_up"), part(&everyday, "own_words"));
+    let said = |n: i64| {
+        everyday
+            .iter()
+            .map(|(_, text)| text.matches(&format!("word {n}.")).count())
+            .sum::<usize>()
+    };
+    assert_eq!(said(39), 1, "the person's newest words, once");
     assert!(
-        part("catch_up").contains("Reply 39: ")
-            && part("catch_up").contains("What was decided")
-            && part("catch_up").contains("limit up to 100"),
-        "{}",
-        part("catch_up")
+        (0..40).filter(|n| *n != 37).all(|n| said(n) <= 1),
+        "{caught_up}"
     );
     assert!(
-        part("system").contains(crate::turn_loop::held::RICH_GUIDES[0].1)
-            && !part("system").contains("```wf-"),
+        caught_up.contains("given whole again with what the person said to you in the last day"),
+        "{caught_up}"
+    );
+    assert!(
+        own.contains(&format!("(its last {OWN_AGAIN_EACH} of"))
+            && caught_up.contains("word 37.")
+            && caught_up.contains("here is the whole spec for the export"),
+        "the words their block cuts to their end keep their start in the catch-up: {caught_up}"
+    );
+    let replies = |text: &str| {
+        (0..40)
+            .filter(|n| text.contains(&format!("Reply {n}: ")))
+            .collect::<Vec<_>>()
+    };
+    let shown = replies(&caught_up);
+    assert!(
+        shown.last() == Some(&39) && shown.windows(2).all(|w| w[1] == w[0] + 1),
+        "Desk's replies, the newest back, none left out: {shown:?}"
+    );
+    assert!(
+        shown.len() > replies(&part(&worst, "catch_up")).len(),
+        "the words given once leave the catch-up's budget to more of them"
+    );
+    assert!(
+        caught_up.contains("What was decided") && caught_up.contains("limit up to 100"),
+        "{caught_up}"
+    );
+    assert!(
+        part(&everyday, "system").contains(crate::turn_loop::held::RICH_GUIDES[0].1)
+            && !part(&everyday, "system").contains("```wf-"),
         "the rich blocks are read on demand"
     );
     assert_eq!(
-        part("promises").lines().count(),
+        part(&everyday, "promises").lines().count(),
         crate::notices::promises::MAX_WAITING,
         "every promise whole"
     );
-    assert!(part("watches").ends_with("lists them all."));
-    assert!(part("round").contains("Where is the export now?"));
+    assert!(part(&everyday, "watches").ends_with("lists them all."));
+    assert!(part(&everyday, "round").contains("Where is the export now?"));
+    assert!(part(&worst, "own_words").contains("word 39."));
+    assert!(part(&worst, "catch_up").contains("Reply 39: "));
 }
 
 #[test]
@@ -2634,7 +2730,10 @@ async fn the_newest_open_watches_are_given_again_and_the_rest_counted() {
             .await
             .unwrap();
     }
-    let owed = owed_again(&store, &c, None, chrono_tz::UTC).await.unwrap();
+    let owed = owed_again(&store, &c, None, chrono_tz::UTC)
+        .await
+        .unwrap()
+        .text;
     let at = |w: &crate::boss::store::Watch| owed.find(&w.id.to_string());
     assert!(
         matches!((at(&watches[29]), at(&watches[28])), (Some(newest), Some(next)) if newest < next),
