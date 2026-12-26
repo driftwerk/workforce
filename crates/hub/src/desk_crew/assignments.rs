@@ -1478,8 +1478,13 @@ impl CrewHub {
             routine: false,
         };
         let crew = Arc::clone(self);
+        // As any check-in begun by itself: after the person's own turn, and
+        // holding the boss's mind.
         tokio::spawn(async move {
-            crew.wake(service, o, vec![t]).await;
+            let boss = service.agent_id.as_str().to_string();
+            crew.yield_to_person(&boss).await;
+            crew.with_mind(&boss, "a check-in", crew.wake(service, o, vec![t]))
+                .await;
         });
     }
 
