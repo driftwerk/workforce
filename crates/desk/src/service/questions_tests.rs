@@ -11,6 +11,7 @@ use uuid::Uuid;
 use workforce_postgres::test_support::with_test_pool;
 use workforce_postgres::PostgresPool;
 
+use super::breaker::Steer;
 use super::line::Sender;
 use super::questions::{Given, Unanswered};
 use super::tests::{desk, desk_on, new_session, options, post};
@@ -311,6 +312,63 @@ async fn an_answer_taken_back_as_its_dialog_closes_isnt_said_to_be_given() {
         let (given, ()) = tokio::join!(d.questions_answer(s.id, p.id, &both), takes_back);
         refuses(given, Unanswered::Closed);
         assert_eq!(waits(&d, s.id), None);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_dialog_its_own_hook_ends_takes_no_answer_from_then_on() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dialog_desk(pool, dir.path()).await;
+        let s = at_work(&d, dir.path()).await;
+        d.plugin_heard_from(s.id);
+        let p = asks(&d, s.id, "q1").await;
+        let both = [pick(0), pick(0)];
+        let answered_there = async {
+            crate::pty::tests::wait_for(&d.attach(s.id).unwrap(), "pressed").await;
+            let done = json!({"hook_event_name": "PostToolUse", "tool_name": "AskUserQuestion",
+                "tool_use_id": "q1"});
+            post(&d, s.id, done).await;
+            assert!(d.0.state.lock().live[&s.id].dialog.is_none());
+            std::fs::write(dir.path().join("t.jsonl"), ended("q1", false)).unwrap();
+        };
+        let (given, ()) = tokio::join!(d.questions_answer(s.id, p.id, &both), answered_there);
+        refuses(given, Unanswered::Already);
+        assert!(d.line_thread(s.id, None, None).await.unwrap().is_empty());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn what_waited_for_the_turn_a_closed_dialog_ended_waits_for_it_no_longer() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dialog_desk(pool, dir.path()).await;
+        let s = at_work(&d, dir.path()).await;
+        asks(&d, s.id, "q1").await;
+        let steer = Steer::Line {
+            row: Uuid::new_v4(),
+        };
+        let steers = |d: &Desk| d.0.state.lock().live[&s.id].breaker.steers.len();
+        d.interrupt(s.id, None).unwrap();
+        d.0.state
+            .lock()
+            .live
+            .get_mut(&s.id)
+            .unwrap()
+            .breaker
+            .steers
+            .push_back(steer);
+        std::fs::write(dir.path().join("t.jsonl"), ended("q1", true)).unwrap();
+        is_over(&d, s.id).await;
+        let released = async {
+            while steers(&d) > 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let released = tokio::time::timeout(Duration::from_secs(5), released).await;
+        released.expect("it goes in at the prompt");
     })
     .await;
 }
