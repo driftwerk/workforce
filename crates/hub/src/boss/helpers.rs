@@ -206,7 +206,7 @@ pub(crate) async fn tell(
     };
     let recorded = store.record(&notice).await?.is_some();
     let told = match store.conversation(helper.id).await? {
-        Some(now) if is_ended(&now) => !ended(bosses, &now).await?,
+        Some(now) if is_ended(&now) => !end(bosses, &now, true).await?,
         Some(_) => true,
         None => false,
     };
@@ -224,15 +224,15 @@ pub(crate) fn from_main(notice: &NewNotice) -> bool {
     notice.kind == NoticeKind::Handed && notice.dedupe.starts_with(FROM_MAIN)
 }
 
-/// Stops `helper`, `service`'s, at once wherever its turn runs: ended
-/// ([`ended`]), what it held handed back to main, open. Whether it
+/// Stops `helper`, `service`'s, at once wherever its turn runs: ended by
+/// main ([`ended`]), what it held handed back to main, open. Whether it
 /// stopped: not when it was started again since it was read.
 pub(crate) async fn stop(
     bosses: &Bosses,
     service: &AgentService,
     helper: &Conversation,
 ) -> Result<bool> {
-    if !ended(bosses, helper).await? {
+    if !end(bosses, helper, true).await? {
         return Ok(false);
     }
     crate::gateway::steer(
@@ -261,17 +261,23 @@ const ENDED: &str = "the helper ended";
 
 /// Ends `helper` as it stood when read, in one step, so it takes no turn
 /// again until [`start`] opens it and what comes for it meanwhile goes to
-/// main: archived, the person's words it has not answered and main's it
-/// has not heard told to main, what it held handed back to main, open, and
-/// what else waits for it left done. One woken after it ended is ended
-/// again, so nothing is left waiting on it. Whether it ended: not when it
-/// was started again since it was read, which that start goes on with.
+/// main: archived, what it left undone but its briefs told to main
+/// ([`channels::left_for_main`]), what it held handed back to main, open,
+/// and its inbox left done. One woken after it ended is ended again, so
+/// nothing is left waiting on it. Whether it ended: not when it was started
+/// again since it was read, which that start goes on with.
 pub(crate) async fn ended(bosses: &Bosses, helper: &Conversation) -> Result<bool> {
+    end(bosses, helper, false).await
+}
+
+/// [`ended`], by main itself when `by_main`, which knows what it told the
+/// helper and is not told it again.
+async fn end(bosses: &Bosses, helper: &Conversation, by_main: bool) -> Result<bool> {
     let store = bosses.store.as_ref();
     let Some(starts) = helper.child.as_ref().map(|c| c.starts) else {
         return Ok(false);
     };
-    let told = channels::left_for_main(store, helper).await?;
+    let told = channels::left_for_main(store, helper, by_main).await?;
     let Some((_, said)) = store.end_helper(helper.id, starts, ENDED, &told).await? else {
         return Ok(false);
     };

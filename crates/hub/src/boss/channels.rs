@@ -649,13 +649,15 @@ fn to_main(
     }
 }
 
-/// What tells `child`'s main, once, of a notice it left undone that main
-/// must act on, as [`tell_main`] tells it: the person's words it can't
-/// answer now ([`Event::Wrote`]), or main's own it never heard
-/// ([`Event::Unheard`]); main is woken for either.
+/// What tells `child`'s main, once, of each notice it left undone but the
+/// hub's briefs, as [`tell_main`] tells it, waking main: the person's words
+/// it can't answer now ([`Event::Wrote`]), main's own it never heard
+/// ([`Event::Unheard`]) unless `by_main` (main ended it, so it knows), and
+/// any other news, as it came.
 pub(crate) async fn left_for_main(
     store: &dyn BossStore,
     child: &Conversation,
+    by_main: bool,
 ) -> Result<impl Fn(&Notice) -> Option<NewNotice> + Send + Sync> {
     let (name, at, child) = (
         named(store, child).await?,
@@ -663,13 +665,22 @@ pub(crate) async fn left_for_main(
         child.clone(),
     );
     Ok(move |left: &Notice| {
-        let event = match left.notice.kind {
-            NoticeKind::Person | NoticeKind::PersonElsewhere => Event::Wrote,
-            NoticeKind::Handed if super::helpers::from_main(&left.notice) => Event::Unheard,
-            _ => return None,
+        let told = |event: Event| {
+            let text = event.told(&name, &left.notice.text);
+            to_main(&child, event, &left.notice.dedupe, text, at)
         };
-        let text = event.told(&name, &left.notice.text);
-        Some(to_main(&child, event, &left.notice.dedupe, text, at))
+        match left.notice.kind {
+            NoticeKind::Person | NoticeKind::PersonElsewhere => Some(told(Event::Wrote)),
+            NoticeKind::Handed if super::helpers::from_main(&left.notice) => {
+                (!by_main).then(|| told(Event::Unheard))
+            }
+            NoticeKind::Handed => None,
+            _ => Some(NewNotice {
+                conversation: child.root(),
+                dedupe: format!("left:{}:{}", child.id, left.notice.dedupe),
+                ..left.notice.clone()
+            }),
+        }
     })
 }
 

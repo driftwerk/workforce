@@ -960,6 +960,20 @@ async fn a_helper_whose_turn_fails_hands_its_request_back_and_wakes_main() {
             .await
             .unwrap()
             .unwrap();
+        store
+            .record(&NewNotice {
+                conversation: helper.id,
+                kind: NoticeKind::WatchEnd,
+                source: "hub".into(),
+                about: Some("watch:late".into()),
+                dedupe: "watch_end:late".into(),
+                text: "The pull request merged.".into(),
+                at: Utc::now(),
+                digest: None,
+            })
+            .await
+            .unwrap()
+            .unwrap();
         hub.bosses.bus.kick(helper.id).await;
         eventually("what came for it once it ended left done", async || {
             store
@@ -977,6 +991,14 @@ async fn a_helper_whose_turn_fails_hands_its_request_back_and_wakes_main() {
                 .unwrap()
                 .is_some(),
             "main's words it never heard are main's again"
+        );
+        assert!(
+            store
+                .noticed(c.id, &format!("left:{}:watch_end:late", helper.id))
+                .await
+                .unwrap()
+                .is_some_and(|n| n.notice.kind == NoticeKind::WatchEnd),
+            "news that came for it once it ended reaches main as it came"
         );
     })
     .await;
@@ -1156,10 +1178,28 @@ async fn a_helper_stopped_and_started_again_is_briefed_again_and_runs() {
 
         let (helper, briefed) = start().await;
         assert!(briefed);
+        assert!(crate::boss::helpers::tell(
+            &hub.bosses,
+            &c,
+            &helper,
+            "Check the indexes too.",
+            None
+        )
+        .await
+        .unwrap());
         assert!(
             crate::boss::helpers::stop(&hub.bosses, &hub.overseer, &helper)
                 .await
                 .unwrap()
+        );
+        assert!(
+            !store
+                .pending(c.id, 50)
+                .await
+                .unwrap()
+                .iter()
+                .any(|n| n.notice.dedupe.contains(":unheard:")),
+            "main is not told back what it told a helper it stopped"
         );
         assert_eq!(
             store.item(ask.id).await.unwrap().unwrap().held_by,
