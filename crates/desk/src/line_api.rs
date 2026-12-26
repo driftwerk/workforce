@@ -23,6 +23,10 @@ use crate::api::Authorize;
 use crate::line::When;
 use crate::service::{Desk, LineError, Sender, Words};
 
+/// What a hub declares that keeps a message sent again under its app's id as
+/// the one it is.
+pub const IDS_FEATURE: &str = "desk.line.ids";
+
 /// How long one plugin request may wait: a mod's fetch is cut off around
 /// 30 s, so a longer wait is asked again (`more`).
 const STEP: Duration = Duration::from_secs(25);
