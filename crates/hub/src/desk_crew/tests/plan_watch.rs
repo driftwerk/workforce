@@ -413,9 +413,9 @@ async fn of_two_sessions_naming_a_pull_request_only_its_owner_is_told_of_its_che
         let (owner, reader) = (at(&theirs), at(&folder));
         crew.pull_seen(REPO, 1487, green("hop-7", "633bd9a8c0ffee"));
         // The reader rests first, so it is looked at before its owner is.
+        names_pr(&d, owner.id, 1487).await;
         names_pr(&d, reader.id, 1487).await;
         turn_ends(&d, &base, reader, "I read #1487; it is HOP-7's.").await;
-        names_pr(&d, owner.id, 1487).await;
         turn_ends(&d, &base, owner, "Opened #1487; waiting on CI.").await;
         eventually("its owner told", async || {
             (told_times(&d, owner.id, "CI on #1487's head 633bd9a is green").await == 1)
@@ -441,7 +441,7 @@ async fn of_two_sessions_naming_a_pull_request_only_its_owner_is_told_of_its_che
 /// here is on its branch), nothing shows whose a pull request is: a session
 /// that names it is told nothing, till Desk's own record says it is its.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_pull_request_whose_owner_isnt_known_is_told_to_no_session() {
+async fn a_pull_request_whose_owner_isnt_known_is_told_to_no_session_and_the_boss_is() {
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
         let base = std::fs::canonicalize(dir.path()).unwrap();
@@ -450,7 +450,7 @@ async fn a_pull_request_whose_owner_isnt_known_is_told_to_no_session() {
         let theirs = base.join("vellev-hop-7");
         repo(&theirs, "git@github.com:acme/vellev.git");
         git(&theirs, &["checkout", "-q", "-b", "hop-7"]);
-        let (_overseer, state, d, _llm) = hub_with(&base, pool, &watching()).await;
+        let (_overseer, state, d, llm) = hub_with(&base, pool, &watching()).await;
         let crew = CrewHub::start(state, d.clone(), FAST, CancellationToken::new());
         *crew.close_settle.lock() = chrono::Duration::zero();
         let owner = new_session(&d, &theirs, "HOP-7").await;
@@ -465,7 +465,12 @@ async fn a_pull_request_whose_owner_isnt_known_is_told_to_no_session() {
             crew.pull_seen(REPO, n, green(branch, head));
             names_pr(&d, s.id, n).await;
             turn_ends(&d, &base, s, "I read it; it isn't mine.").await;
-            tokio::time::sleep(Duration::from_millis(600)).await;
+            let ci = format!("CI on #{n}'s head {} is green", &head[..7]);
+            let none = "no open session here is on its branch";
+            eventually("the boss told", async || {
+                (asked_with(&llm, &[ci.as_str(), none]).await >= 1).then_some(())
+            })
+            .await;
             assert_eq!(told_times(&d, s.id, &format!("CI on #{n}")).await, 0);
         }
 
@@ -602,6 +607,86 @@ async fn a_merged_pull_request_of_a_session_that_closed_is_said_to_be_one() {
     .await;
 }
 
+/// VEL-88: a pull request kept as the work of an open session that hears
+/// nothing of it (one started to fix it, with no ticket; the stopped one of
+/// a ticket started again) reaches the boss: its finished checks, then its
+/// merge. No session is told.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_kept_as_a_session_s_that_isnt_told_reaches_the_boss() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let folder = base.join("vellev");
+        repo(&folder, "git@github.com:acme/vellev.git");
+        let (_overseer, state, d, llm) = hub_with(&base, pool, &watching()).await;
+        let crew = CrewHub::start(state, d.clone(), FAST, CancellationToken::new());
+        *crew.close_settle.lock() = chrono::Duration::zero();
+        let (id, sessions) = running(&d, &folder, 1).await;
+        let s = &sessions[0];
+        let fix = new_session(&d, &base, "Fix #1487").await;
+        let before = new_session(&d, &base, "DES-1, before").await;
+        for (kept, n) in [(&fix, 1487), (&before, 1488)] {
+            d.take_on(
+                kept.id,
+                &Party::manager("desk", "Desk"),
+                workforce_desk::charge::How::Handed,
+                &Default::default(),
+                &By::you(),
+            )
+            .await
+            .unwrap();
+            let pr = workforce_desk::plan::PrRef::new("acme", "vellev", n);
+            d.store()
+                .session_pull_link(kept.id, "desk", &pr)
+                .await
+                .unwrap();
+        }
+        // The ticket's session before this one, stopped and still open.
+        let ticket = ticket(&d, id, "DES-1").await.ticket.ticket.id;
+        let past = workforce_desk::board::Link::Session { session: before.id };
+        d.store()
+            .put_link(ticket, &past, chrono::Utc::now())
+            .await
+            .unwrap();
+        d.stop(before.id, Some(By::you())).unwrap();
+
+        for (n, branch, head) in [
+            (1487, "hop-7", "633bd9a8c0ffee"),
+            (1488, "des-1", "744ce0b9c0ffee"),
+        ] {
+            let kept = "Desk's record has it as another session's work";
+            crew.pull_seen(REPO, n, green(branch, head));
+            names_pr(&d, s.id, n).await;
+            turn_ends(&d, &base, s, "I read it; it isn't mine.").await;
+            let ci = format!("CI on #{n}'s head {} is green", &head[..7]);
+            eventually("the boss told of its checks", async || {
+                (asked_with(&llm, &[ci.as_str(), kept]).await >= 1).then_some(())
+            })
+            .await;
+
+            crew.pull_seen(
+                REPO,
+                n,
+                Pull {
+                    merged: true,
+                    branch: Some(branch.into()),
+                    ..Default::default()
+                },
+            );
+            let merged = format!("DES-1: #{n} merged");
+            let kept = format!("Desk's record has #{n} as another session's work");
+            eventually("the boss told of its merge", async || {
+                (asked_with(&llm, &[merged.as_str(), kept.as_str()]).await >= 1).then_some(())
+            })
+            .await;
+            for session in [s.id, fix.id, before.id] {
+                assert_eq!(told_times(&d, session, &format!("#{n}")).await, 0);
+            }
+        }
+    })
+    .await;
+}
+
 /// VEL-88: a merged pull request shown to be another session's isn't said
 /// of the ticket of one that only names it; its own ticket's is, plainly.
 /// One with no known owner is said to the boss, which is told to check.
@@ -630,9 +715,9 @@ async fn a_merged_pull_request_is_said_of_its_owners_ticket_or_as_one_with_no_kn
             ..Default::default()
         };
         crew.pull_seen(REPO, 1487, merged("hop-7"));
+        names_pr(&d, owner.id, 1487).await;
         names_pr(&d, reader.id, 1487).await;
         turn_ends(&d, &base, reader, "I read #1487; it is HOP-7's.").await;
-        names_pr(&d, owner.id, 1487).await;
         turn_ends(&d, &base, owner, "Merged #1487.").await;
         let of = |s: &SessionView, n: u64| format!("{}: #{n} merged", s.name);
         eventually("its owner's ticket said", async || {

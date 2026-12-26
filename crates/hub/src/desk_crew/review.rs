@@ -334,7 +334,7 @@ impl CrewHub {
         branch: &str,
     ) -> Option<Uuid> {
         if let [one] = self.sessions_on(repo, branch).await[..] {
-            if self.runs(boss, one) {
+            if self.runs(one, boss) {
                 return Some(one);
             }
         }
@@ -344,7 +344,7 @@ impl CrewHub {
             let of = store.session_pull_of(id).await.ok().flatten();
             if of.is_some_and(|of| of.to_string().eq_ignore_ascii_case(&pr.to_string()))
                 && self.is_open(id)
-                && self.runs(boss, id)
+                && self.runs(id, boss)
             {
                 started.push(id);
             }
@@ -376,18 +376,24 @@ impl CrewHub {
         on
     }
 
-    /// Whether `boss` runs `session` now.
-    pub(super) fn runs(&self, boss: &str, session: Uuid) -> bool {
-        self.desk
-            .charge_of(session)
-            .is_some_and(|c| c.live() && c.boss == boss)
-    }
-
     /// Whether `session` is still open here.
     pub(super) fn is_open(&self, session: Uuid) -> bool {
         self.desk
             .view(session)
             .is_ok_and(|v| v.state != SessionState::Closed)
+    }
+
+    /// [`Self::changes_unpassed`] of what `session` last said, read whole:
+    /// its verdict is its last line, past what its card keeps.
+    pub(crate) async fn ended_unpassed(&self, session: Uuid) -> bool {
+        let said = self.desk.reply(session).map(|r| r.text).or_else(|| {
+            let view = self.desk.view(session).ok()?;
+            view.last_reply
+        });
+        match said {
+            Some(said) => self.changes_unpassed(session, &said).await,
+            None => false,
+        }
     }
 
     /// Whether `reply`, what review session `review` ended on, asks for

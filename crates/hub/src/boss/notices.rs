@@ -463,12 +463,13 @@ async fn standing(crew: &CrewHub, change: &SessionChange, agent: &str, o: &Overs
 /// Whether `change`'s session is a review whose turn finished asking for
 /// changes Desk gives to no session.
 async fn unpassed(crew: &CrewHub, change: &SessionChange) -> bool {
-    let view = &change.session;
-    match change.reply.as_deref().or(view.last_reply.as_deref()) {
-        Some(reply) if change.happened.contains(&Happened::Finished) => {
-            crew.changes_unpassed(view.id, reply).await
-        }
-        _ => false,
+    if !change.happened.contains(&Happened::Finished) {
+        return false;
+    }
+    let id = change.session.id;
+    match change.reply.as_deref() {
+        Some(reply) => crew.changes_unpassed(id, reply).await,
+        None => crew.ended_unpassed(id).await,
     }
 }
 

@@ -30,8 +30,9 @@ use workforce_desk::plan::PrRef;
 
 use super::super::directives::NAME as DIRECTIVES;
 use super::super::github_seen::Pull;
-use super::super::review::{tests::github, NO_VERDICT, RECORD};
+use super::super::review::{tests::github, NO_VERDICT, RECORD, UNPASSED};
 use super::act_fully::{git, repo};
+use super::decides_at_once::calls_about;
 use super::goals::{boss_over, run};
 use super::plan_watch::{asked_with, names_pr, turn_ends};
 use super::plans::started;
@@ -1213,7 +1214,7 @@ async fn a_review_the_boss_starts_with_two_sessions_on_the_branch_is_kept_as_nob
         let base = std::fs::canonicalize(dir.path()).unwrap();
         let head = pull_request(&base);
         let gh = Github::at(&head).await;
-        let (overseer, crew, d, _llm, first) = a_plan_of_two(&base, pool, &gh).await;
+        let (overseer, crew, d, llm, first) = a_plan_of_two(&base, pool, &gh).await;
         let beside = new_session(&d, &base.join("web"), "beside").await;
         let boss = Party::manager("desk", &super::super::name_of(&overseer));
         d.take_on(
@@ -1244,6 +1245,20 @@ async fn a_review_the_boss_starts_with_two_sessions_on_the_branch_is_kept_as_nob
         assert!(crew.changes_unpassed(review.id, &changes).await);
         let clean = format!("It reads well.\n\nREVIEW: clean {head}");
         assert!(!crew.changes_unpassed(review.id, &clean).await);
+
+        // A boss in the classic loop is told so, however it hears of the
+        // turn's end: a reply whose verdict is past what its card keeps.
+        crew.focused_turn_ends();
+        let long = format!("{}\n\n{changes}", "The empty state is missing. ".repeat(60));
+        let ended = turn_ends(&d, &base, &review, &long).await;
+        let notice = crew.turn_end_notice(&ended).await;
+        assert!(notice.contains(UNPASSED), "{notice}");
+        eventually("its focused call told", async || {
+            calls_about(&llm, UNPASSED).await.into_iter().next()
+        })
+        .await;
+        let other = crew.turn_end_notice(&d.view(first.id).unwrap()).await;
+        assert!(!other.contains(UNPASSED), "{other}");
 
         let pr = PrRef::new("acme", "web", 7);
         assert_eq!(
