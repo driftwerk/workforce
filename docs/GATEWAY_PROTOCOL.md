@@ -199,16 +199,21 @@ agent that streams its answer, after the `turn_end`.
 | `failed` | Its turn failed. While `kept` is false it may be said again under the same `id` |
 | `stopped` | The person stopped it, and nothing will answer it |
 
-`POST /api/desk/dm/{agent}/stop` with no body stops whatever turn runs in the
-DM. With `{"id": "…"}` it stops that message: one no turn has is taken back,
-one not said yet is never said, and one in a turn stops that turn. The answer
-comes once that is certain: `stopped`, false when the message was answered or
-had failed already, and `message`, where it stands. A stop never cuts a turn
-the person's newer words have started or joined, judged as it is cut: it is
-given up, `stopped` false and the message still `answering`. A turn stopped of an agent
-that runs as one conversation leaves the message `held`, `by` `person`, or
-`stopped` when the person has said more since, which it goes on to. Saying
-a stopped message again answers `{"kept": false, "stopped": true}`.
+`POST /api/desk/dm/{agent}/stop` stops whatever turn runs in the DM.
+`POST /api/desk/dm/{agent}/stop/{message id}` stops that message: one no turn
+has is taken back, one not said yet is never said, and one in a turn stops that
+turn. The answer comes once that is certain: `stopped`, false when the message
+was answered or had failed already, and `message`, where it stands. A stop
+never cuts a turn the person's newer words have started or joined, judged as it
+is cut: it is given up, `stopped` false and the message still `answering`. A
+turn stopped of an agent that runs as one conversation leaves the message
+`held`, `by` `person`, or `stopped` when the person has said more since, which
+it goes on to. Saying a stopped message again answers
+`{"kept": false, "stopped": true}`.
+
+While a hub of several copies is updated, a copy that doesn't know the stop of
+one message refuses it with `403` and the code `phone_not_allowed`, and stops
+nothing: the phone sends it again, as after a `503`.
 
 The hub closes the socket with `1008` once the phone may no longer hear the
 agent, and with `1013` when it is stopping or the phone can't keep up: the

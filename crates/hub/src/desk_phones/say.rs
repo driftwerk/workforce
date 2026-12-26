@@ -9,7 +9,6 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -310,28 +309,33 @@ impl Message<'_> {
     }
 }
 
-/// What a stop names: one message, by the id it was said under, or whatever
-/// runs.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Stop {
-    id: Option<Uuid>,
-}
-
 /// Stops the turn running in the person's DM with the agent `agent`, as Stop
-/// in Desk does: `stopped` is false when none ran. With a message's `id`, it
-/// is that message that is stopped, before its turn or in it, and nothing
-/// when it was answered already: answered once that is certain, with where
-/// the `message` stands.
+/// in Desk does: `stopped` is false when none ran.
 pub(super) async fn stop(
     State((state, phone)): State<(Arc<GatewayState>, Phone)>,
     Path(agent): Path<String>,
-    body: Bytes,
 ) -> Response {
-    finishes(stops(state, phone, agent, body)).await
+    finishes(stops(state, phone, agent, None)).await
 }
 
-async fn stops(state: Arc<GatewayState>, phone: Phone, agent: String, body: Bytes) -> Response {
+/// Stops the message said under the id `message` to the agent `agent`,
+/// before its turn or in it, and nothing when it was answered already:
+/// answered once that is certain, with where the `message` stands. The path
+/// names it so that a copy of the hub that knows no such stop refuses it,
+/// rather than stop whatever runs.
+pub(super) async fn stop_message(
+    State((state, phone)): State<(Arc<GatewayState>, Phone)>,
+    Path((agent, message)): Path<(String, String)>,
+) -> Response {
+    finishes(stops(state, phone, agent, Some(message))).await
+}
+
+async fn stops(
+    state: Arc<GatewayState>,
+    phone: Phone,
+    agent: String,
+    message: Option<String>,
+) -> Response {
     let allowed = match phone.standing().await {
         Ok(allowed) => allowed,
         Err(why) => return why.into_response(),
@@ -343,11 +347,7 @@ async fn stops(state: Arc<GatewayState>, phone: Phone, agent: String, body: Byte
         Ok(service) => service,
         Err(why) => return why.into_response(),
     };
-    let named = match body.trim_ascii().is_empty() {
-        true => Ok(None),
-        false => serde_json::from_slice::<Option<Stop>>(&body),
-    };
-    let Ok(named) = named else {
+    let Ok(named) = message.as_deref().map(Uuid::parse_str).transpose() else {
         return refused(StatusCode::BAD_REQUEST, "That names no message to stop.");
     };
     let unstopped = |e: Option<eyre::Report>| {
@@ -358,7 +358,7 @@ async fn stops(state: Arc<GatewayState>, phone: Phone, agent: String, body: Byte
             "Desk couldn't stop it just now. Try again.",
         )
     };
-    if let Some(id) = named.and_then(|stop| stop.id) {
+    if let Some(id) = named {
         let sent = Sent {
             state: &state,
             crew: &crew,

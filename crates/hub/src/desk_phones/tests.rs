@@ -1052,7 +1052,7 @@ async fn a_phone_is_held_to_who_may_talk_with_an_agent() {
         let app = hub.phones.router(&hub.phones.connect(phone).await.unwrap());
         hub.keep_from_scout();
         let body = json!({ "id": Uuid::new_v4(), "text": "hello" });
-        for act in ["say", "stop"] {
+        for act in ["say", "stop", &format!("stop/{}", Uuid::new_v4())] {
             let to = async |agent: &str| {
                 let path = format!("/api/desk/dm/{agent}/{act}");
                 ask(&app, "POST", &path, body.clone()).await
@@ -1117,6 +1117,41 @@ async fn takes(app: &Router) -> Vec<(String, Value)> {
 
 const STOP: &str = "/api/desk/dm/scout/stop";
 
+/// Where a phone stops the one message it said to Scout under `id`.
+fn stop_of(id: impl std::fmt::Display) -> String {
+    format!("{STOP}/{id}")
+}
+
+/// A stop that names no message, or that the hub doesn't know, is refused
+/// and never taken for the stop of whatever runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_the_hub_cant_read_stops_nothing() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(pool, dir.path()).await;
+        let phone = hub.paired(true).await;
+        let app = hub.phones.router(&hub.phones.connect(phone).await.unwrap());
+        let scout = hub.phones.state.registry.get("scout").unwrap();
+        let dm = scout
+            .sessions
+            .get_or_create(DESK_CHANNEL, &hub.person, "scout")
+            .unwrap();
+        let (turn, _inbox) = hold_session(&scout, &dm.id).await;
+        let unlisted = format!("{}/now", stop_of(Uuid::new_v4()));
+        for (path, refused) in [
+            (stop_of("m1"), StatusCode::BAD_REQUEST),
+            (stop_of("%20"), StatusCode::BAD_REQUEST),
+            (stop_of(""), StatusCode::FORBIDDEN),
+            (unlisted, StatusCode::FORBIDDEN),
+        ] {
+            let (status, said) = ask(&app, "POST", &path, Value::Null).await;
+            assert_eq!(status, refused, "{path}: {said}");
+            assert!(!turn.is_cancelled(), "{path}");
+        }
+    })
+    .await;
+}
+
 /// An agent that is no boss takes the messages, and the Stop, of a phone
 /// that may run things alone: another is told so, and beforehand.
 #[tokio::test(flavor = "multi_thread")]
@@ -1128,7 +1163,7 @@ async fn an_agent_that_is_no_boss_takes_messages_from_a_phone_that_may_run_thing
         let app = hub.phones.router(&hub.phones.connect(phone).await.unwrap());
         let id = Uuid::new_v4();
         let body = json!({ "id": id, "text": "How is the release going?" });
-        for path in [SAY, STOP] {
+        for path in [SAY, STOP, &stop_of(id)] {
             let (status, said) = ask(&app, "POST", path, body.clone()).await;
             assert_eq!(
                 (status, &said["code"]),
@@ -1205,7 +1240,7 @@ async fn an_agent_its_person_doesnt_see_looks_to_a_phone_like_none() {
         for may_run in [false, true] {
             hub.switches(phone, may_run).await;
             assert!(takes(&app).await.is_empty());
-            for act in ["say", "stop"] {
+            for act in ["say", "stop", &format!("stop/{}", Uuid::new_v4())] {
                 let to = async |agent: &str| {
                     let path = format!("/api/desk/dm/{agent}/{act}");
                     let body = json!({ "id": Uuid::new_v4(), "text": "hello" });

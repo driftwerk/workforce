@@ -98,7 +98,7 @@ impl Hub {
 
     /// Stops message `id`: whether it is, and where it stands.
     async fn stops(&self, app: &Router, id: Uuid) -> (bool, Value) {
-        let (status, mut said) = ask(app, "POST", STOP, json!({ "id": id })).await;
+        let (status, mut said) = ask(app, "POST", &stop_of(id), Value::Null).await;
         assert_eq!(status, StatusCode::OK, "{said}");
         (said["stopped"].as_bool().unwrap(), said["message"].take())
     }
@@ -528,7 +528,7 @@ async fn a_late_stop_never_cuts_the_turn_of_the_persons_newer_words() {
         };
         let stopping = |id: Uuid| {
             let app = app.clone();
-            tokio::spawn(async move { ask(&app, "POST", STOP, json!({ "id": id })).await.1 })
+            tokio::spawn(async move { ask(&app, "POST", &stop_of(id), Value::Null).await.1 })
         };
         let says = |id: Uuid| {
             let (app, body) = (app.clone(), json!({ "id": id, "text": "And the docs?" }));
@@ -596,7 +596,8 @@ async fn a_stop_is_seen_through_once_the_phone_that_asked_is_gone() {
         store.phone_message_said(phone, "scout", id).await.unwrap();
         let begun = store.phone_message_begins("scout", (phone, id));
         assert!(begun.await.unwrap());
-        let asked = ask(&app, "POST", STOP, json!({ "id": id }));
+        let stop = stop_of(id);
+        let asked = ask(&app, "POST", &stop, Value::Null);
         let hung_up = tokio::time::timeout(Duration::from_millis(500), asked).await;
         assert!(hung_up.is_err());
 
