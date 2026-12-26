@@ -425,6 +425,7 @@ mod tests {
             node_pairing_enabled: false,
             device_token_ttl_secs: 2_592_000,
             who_can_connect: WhoCanConnect::default(),
+            desk_connects_phones: true,
         }
     }
 

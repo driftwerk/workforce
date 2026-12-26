@@ -614,11 +614,11 @@ mod tests {
             let s: Arc<dyn PairingStore> = dest;
             assert!(s.get_channel_request_by_code("ABCD1234").unwrap().is_some());
             assert!(s.is_sender_allowed("slack", "U002").unwrap());
-            let device = s.get_device_request_by_code("DEV12345").unwrap().unwrap();
+            let request = s.get_device_request_by_code("DEV12345").unwrap().unwrap();
             assert_eq!(
                 (
-                    device.identity_hint.as_deref(),
-                    device.device_kind.as_deref()
+                    request.identity_hint.as_deref(),
+                    request.device_kind.as_deref()
                 ),
                 (Some("alice@example.com"), Some("voice_device")),
                 "the approval links the device by what the request carried"

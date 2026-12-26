@@ -5,6 +5,7 @@ use chrono::{DateTime, Utc};
 use eyre::Result;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
+use crate::invite::{self, DeviceInvite, InvitedJoin, JoinRefused, Standing, INVITE_KEPT_SECS};
 use crate::types::*;
 
 /// Trait for pairing state persistence.
@@ -73,9 +74,37 @@ pub trait PairingStore: Send + Sync {
         &self,
         token_hash: &str,
     ) -> Result<Option<(ApprovedDevice, TokenMatch)>>;
+    /// Revoke device `id`. No invitation from before lets it in again.
     fn revoke_device(&self, id: &str) -> Result<()>;
-    /// Revoke for good what device `id` let in, returning how many.
+    /// Revoke for good what device `id` let in, returning how many, and close
+    /// the invitations it gave.
     fn revoke_let_in_by(&self, id: &str) -> Result<usize>;
+    /// Revoke what any of the devices `by` let in as `key`, returning how
+    /// many, and close the invitations they gave as it.
+    fn revoke_let_in_as(&self, by: &[String], key: &str) -> Result<usize>;
+
+    /// Know device `id`, approved without a `client_id`, by `client_id` from
+    /// now on, so that it is the same device when it pairs again: whether it
+    /// is. Not where it has one, or another approved device has that one.
+    fn name_client(&self, id: &str, client_id: &str) -> Result<bool>;
+
+    // -- One device letting another in --
+
+    /// Keep `invite`, and return when it runs out. The same one given again
+    /// while open is answered with the time it has; `None` when its hash was
+    /// given for something else, was used or ran out. What finished more
+    /// than a day ago goes.
+    fn keep_invite(
+        &self,
+        invite: &DeviceInvite,
+        now: DateTime<Utc>,
+    ) -> Result<Option<DateTime<Utc>>>;
+    /// The invitation for `secret_hash`, open or not.
+    fn get_invite(&self, secret_hash: &str) -> Result<Option<DeviceInvite>>;
+    /// Approve the device joining with an invitation, as
+    /// [`invite::decide`] says, in one transaction, one at a time for each
+    /// person whichever hub they ask. A refusal changes nothing.
+    fn join_invited(&self, join: &InvitedJoin) -> Result<Result<ApprovedDevice, JoinRefused>>;
     fn list_devices(&self) -> Result<Vec<ApprovedDevice>>;
     fn update_device_last_used(&self, id: &str) -> Result<()>;
     fn rotate_device_token(
@@ -495,9 +524,20 @@ impl SqlitePairingStore {
         // Idempotent migration: which device let another in, and as what.
         let _ = conn.execute_batch("ALTER TABLE approved_devices ADD COLUMN let_in_by TEXT;");
         let _ = conn.execute_batch("ALTER TABLE approved_devices ADD COLUMN let_in_for TEXT;");
+        let _ = conn.execute_batch("ALTER TABLE approved_devices ADD COLUMN revoked_at TEXT;");
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_device_requests_requester
-                ON device_pairing_requests(requester, status);",
+                ON device_pairing_requests(requester, status);
+             CREATE TABLE IF NOT EXISTS device_invites (
+                secret_hash TEXT PRIMARY KEY,
+                let_in_by TEXT NOT NULL,
+                let_in_for TEXT NOT NULL,
+                person_id TEXT NOT NULL,
+                invited_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                client_id TEXT,
+                device_id TEXT
+             );",
         )?;
 
         // Idempotent backfill: rows that pre-date device-token scope
@@ -520,6 +560,11 @@ impl SqlitePairingStore {
             .lock()
             .map_err(|e| eyre::eyre!("Lock poisoned: {e}"))
     }
+}
+
+/// Now, as text that sorts by time.
+fn sorted_now() -> String {
+    Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
 }
 
 // Helper to parse a chrono DateTime from a SQLite TEXT column.
@@ -546,6 +591,67 @@ fn device_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ApprovedDevice> 
         expires_at: parse_optional_dt(row.get(7)?),
         let_in: LetIn::of(row.get(9)?, row.get(10)?),
     })
+}
+
+fn put_device(conn: &Connection, device: &ApprovedDevice) -> Result<()> {
+    conn.execute(
+        "INSERT OR REPLACE INTO approved_devices
+            (id, device_name, scopes, token_hash, created_at, revoked, expires_at, client_id,
+             let_in_by, let_in_for)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        params![
+            device.id,
+            device.device_name,
+            serde_json::to_string(&device.scopes)?,
+            device.token_hash,
+            device.created_at.to_rfc3339(),
+            device.revoked as i32,
+            device.expires_at.map(|dt| dt.to_rfc3339()),
+            device.client_id,
+            device.let_in.as_ref().map(|l| &l.by),
+            device.let_in.as_ref().map(|l| &l.key),
+        ],
+    )?;
+    Ok(())
+}
+
+/// An invitation read as `secret_hash, let_in_by, let_in_for, expires_at,
+/// client_id, device_id, person_id`.
+fn invite_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DeviceInvite> {
+    Ok(DeviceInvite {
+        secret_hash: row.get(0)?,
+        let_in: LetIn {
+            by: row.get(1)?,
+            key: row.get(2)?,
+        },
+        expires_at: parse_dt(&row.get::<_, String>(3)?),
+        joined: row
+            .get::<_, Option<String>>(4)?
+            .zip(row.get::<_, Option<String>>(5)?),
+        person: row.get(6)?,
+    })
+}
+
+fn read_invite(conn: &Connection, secret_hash: &str) -> Result<Option<DeviceInvite>> {
+    conn.query_row(
+        "SELECT secret_hash, let_in_by, let_in_for, expires_at, client_id, device_id,
+                person_id
+         FROM device_invites WHERE secret_hash = ?1",
+        params![secret_hash],
+        invite_from_row,
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
+/// The approved devices `filter` picks by its one parameter.
+fn devices_where(conn: &Connection, filter: &str, by: &str) -> Result<Vec<ApprovedDevice>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {DEVICE_COLUMNS} FROM {DEVICES}
+         WHERE NOT revoked AND {filter} ORDER BY created_at DESC"
+    ))?;
+    let rows = stmt.query_map(params![by], device_from_row)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
 }
 
 fn count_live_pending(conn: &Connection, now: &str) -> Result<usize> {
@@ -925,26 +1031,7 @@ impl PairingStore for SqlitePairingStore {
     }
 
     fn register_device(&self, device: &ApprovedDevice) -> Result<()> {
-        let conn = self.lock()?;
-        conn.execute(
-            "INSERT OR REPLACE INTO approved_devices
-                (id, device_name, scopes, token_hash, created_at, revoked, expires_at, client_id,
-                 let_in_by, let_in_for)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-            params![
-                device.id,
-                device.device_name,
-                serde_json::to_string(&device.scopes)?,
-                device.token_hash,
-                device.created_at.to_rfc3339(),
-                device.revoked as i32,
-                device.expires_at.map(|dt| dt.to_rfc3339()),
-                device.client_id,
-                device.let_in.as_ref().map(|l| &l.by),
-                device.let_in.as_ref().map(|l| &l.key),
-            ],
-        )?;
-        Ok(())
+        put_device(&*self.lock()?, device)
     }
 
     fn repair_device(&self, device: &ApprovedDevice) -> Result<bool> {
@@ -1007,20 +1094,149 @@ impl PairingStore for SqlitePairingStore {
     }
 
     fn revoke_device(&self, id: &str) -> Result<()> {
-        let conn = self.lock()?;
-        conn.execute(
-            "UPDATE approved_devices SET revoked = 1 WHERE id = ?1",
-            params![id],
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE device_invites SET expires_at = ?2
+             WHERE expires_at > ?2 AND let_in_for =
+               (SELECT let_in_for FROM approved_devices WHERE id = ?1)",
+            params![id, invite::closed_at().to_rfc3339()],
         )?;
+        tx.execute(
+            "UPDATE approved_devices SET revoked = 1, revoked_at = ?2 WHERE id = ?1",
+            params![id, sorted_now()],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
     fn revoke_let_in_by(&self, id: &str) -> Result<usize> {
-        let conn = self.lock()?;
-        Ok(conn.execute(
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE device_invites SET expires_at = ?2 WHERE let_in_by = ?1 AND expires_at > ?2",
+            params![id, invite::closed_at().to_rfc3339()],
+        )?;
+        let revoked = tx.execute(
             "UPDATE approved_devices SET revoked = 1 WHERE let_in_by = ?1 AND revoked = 0",
             params![id],
-        )?)
+        )?;
+        tx.commit()?;
+        Ok(revoked)
+    }
+
+    fn revoke_let_in_as(&self, by: &[String], key: &str) -> Result<usize> {
+        let by = serde_json::to_string(by)?;
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE device_invites SET expires_at = ?3
+             WHERE let_in_by IN (SELECT value FROM json_each(?1)) AND let_in_for = ?2
+               AND expires_at > ?3",
+            params![by, key, invite::closed_at().to_rfc3339()],
+        )?;
+        let revoked = tx.execute(
+            "UPDATE approved_devices SET revoked = 1
+             WHERE let_in_by IN (SELECT value FROM json_each(?1)) AND let_in_for = ?2
+               AND revoked = 0",
+            params![by, key],
+        )?;
+        tx.commit()?;
+        Ok(revoked)
+    }
+
+    fn name_client(&self, id: &str, client_id: &str) -> Result<bool> {
+        let named = self.lock()?.execute(
+            "UPDATE approved_devices SET client_id = ?2
+             WHERE id = ?1 AND client_id IS NULL AND NOT EXISTS
+               (SELECT 1 FROM approved_devices WHERE client_id = ?2 AND revoked = 0)",
+            params![id, client_id],
+        )?;
+        Ok(named == 1)
+    }
+
+    fn keep_invite(
+        &self,
+        invite: &DeviceInvite,
+        now: DateTime<Utc>,
+    ) -> Result<Option<DateTime<Utc>>> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "DELETE FROM device_invites WHERE expires_at < ?1",
+            params![(now - chrono::Duration::seconds(INVITE_KEPT_SECS)).to_rfc3339()],
+        )?;
+        let kept = match read_invite(&tx, &invite.secret_hash)? {
+            Some(held) => held.still(invite, now).then_some(held.expires_at),
+            None => {
+                tx.execute(
+                    "INSERT INTO device_invites
+                        (secret_hash, let_in_by, let_in_for, expires_at, person_id, invited_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        invite.secret_hash,
+                        invite.let_in.by,
+                        invite.let_in.key,
+                        invite.expires_at.to_rfc3339(),
+                        invite.person,
+                        sorted_now(),
+                    ],
+                )?;
+                Some(invite.expires_at)
+            }
+        };
+        tx.commit()?;
+        Ok(kept)
+    }
+
+    fn get_invite(&self, secret_hash: &str) -> Result<Option<DeviceInvite>> {
+        read_invite(&*self.lock()?, secret_hash)
+    }
+
+    fn join_invited(&self, join: &InvitedJoin) -> Result<Result<ApprovedDevice, JoinRefused>> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let invite = read_invite(&tx, &join.secret_hash)?;
+        let inviter = invite
+            .as_ref()
+            .map(|invite| devices_where(&tx, "id = ?1", &invite.let_in.by))
+            .transpose()?;
+        let was_revoked = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM approved_devices, device_invites
+             WHERE secret_hash = ?1 AND approved_devices.client_id = ?2
+               AND revoked_at >= invited_at)",
+            params![join.secret_hash, join.client_id],
+            |row| row.get(0),
+        )?;
+        let standing = Standing {
+            invite,
+            was_revoked,
+            inviter: inviter.and_then(|found| found.into_iter().next()),
+            same_client: devices_where(&tx, "client_id = ?1", &join.client_id)?
+                .into_iter()
+                .next(),
+            let_in: devices_where(
+                &tx,
+                "let_in_by IN (SELECT value FROM json_each(?1))",
+                &serde_json::to_string(&join.person.devices)?,
+            )?,
+        };
+        let joining = match invite::decide(join, standing) {
+            Ok(joining) => joining,
+            Err(refused) => return Ok(Err(refused)),
+        };
+        tx.execute(
+            "UPDATE approved_devices SET revoked = 1
+             WHERE id IN (SELECT value FROM json_each(?1))",
+            params![serde_json::to_string(&joining.replaces)?],
+        )?;
+        put_device(&tx, &joining.device)?;
+        tx.execute(
+            "UPDATE device_invites SET client_id = ?2, device_id = ?3 WHERE secret_hash = ?1",
+            params![join.secret_hash, join.client_id, joining.device.id],
+        )?;
+        tx.commit()?;
+        Ok(Ok(joining.device))
     }
 
     fn normalize_device_scopes(&self, canonical: &[String]) -> Result<usize> {

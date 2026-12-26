@@ -3,6 +3,7 @@ mod both_stores;
 pub mod channel;
 pub mod code;
 pub mod device;
+pub mod invite;
 pub mod node;
 #[cfg(feature = "postgres")]
 pub mod postgres;
@@ -13,6 +14,7 @@ pub mod types;
 
 pub use channel::{ChannelPairingService, SenderCheckResult};
 pub use device::DevicePairingService;
+pub use invite::{DeviceInvite, InvitedJoin, JoinRefused, JoiningPerson};
 pub use node::NodePairingService;
 #[cfg(feature = "postgres")]
 pub use postgres::PostgresPairingStore;

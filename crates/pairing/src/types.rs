@@ -298,6 +298,12 @@ pub struct PairingConfig {
     /// own account (the default), or only admins.
     #[serde(default)]
     pub who_can_connect: WhoCanConnect,
+    /// Whether Desk on a person's computer may connect their phone, once they
+    /// say yes there, without a sign-in on the phone (the default). A
+    /// workspace that asks each device for its own company sign-in turns this
+    /// off: a phone connected this way isn't asked for one.
+    #[serde(default = "default_true")]
+    pub desk_connects_phones: bool,
 }
 
 /// `[pairing] who_can_connect` — who may approve a device pairing.
@@ -324,8 +330,13 @@ impl Default for PairingConfig {
             node_pairing_enabled: false,
             device_token_ttl_secs: default_device_token_ttl(),
             who_can_connect: WhoCanConnect::default(),
+            desk_connects_phones: true,
         }
     }
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_code_ttl() -> u64 {

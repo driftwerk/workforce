@@ -747,6 +747,7 @@ fn limits(requests: u32, polls: u32, approvals: u32) -> PairingLimits {
                 lockout: None,
                 ..per_minute(approvals)
             },
+            ..Default::default()
         },
     )
 }

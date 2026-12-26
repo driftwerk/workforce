@@ -20,6 +20,7 @@ use workforce_postgres::{
     MigrationRun, MigrationRunner, MigrationSet, PostgresConfig, PostgresError, PostgresPool,
 };
 
+use crate::invite::{self, DeviceInvite, InvitedJoin, JoinRefused, Standing, INVITE_KEPT_SECS};
 use crate::store::{PairingRequestKind, PairingStore};
 use crate::types::*;
 
@@ -77,6 +78,10 @@ impl PostgresPairingStore {
 /// The advisory lock that serialises device-request admission across every
 /// hub sharing the database, so concurrent requests can't overshoot a cap.
 const DEVICE_ADMISSION_LOCK_KEY: i64 = 0x7061_6972_5f61_646d;
+
+/// The seed of the advisory lock that serialises one person's joins across
+/// every hub sharing the database.
+const JOIN_LOCK_SEED: i64 = 0x7061_6972_5f6a_6f69;
 
 async fn count_live_pending(
     client: &impl tokio_postgres::GenericClient,
@@ -206,6 +211,96 @@ fn row_to_approved_device(row: &Row) -> Result<ApprovedDevice> {
         expires_at: row.try_get("expires_at")?,
         let_in: LetIn::of(row.try_get("let_in_by")?, row.try_get("let_in_for")?),
     })
+}
+
+async fn put_device(
+    client: &impl tokio_postgres::GenericClient,
+    device: &ApprovedDevice,
+) -> Result<()> {
+    let scopes = serde_json::to_value(&device.scopes)?;
+    client
+        .execute(
+            "INSERT INTO approved_devices
+            (id, device_name, scopes, token_hash, created_at, revoked,
+             expires_at, client_id, let_in_by, let_in_for)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+         ON CONFLICT (id) DO UPDATE SET
+            device_name = EXCLUDED.device_name,
+            scopes = EXCLUDED.scopes,
+            token_hash = EXCLUDED.token_hash,
+            prev_token_hash = NULL,
+            created_at = EXCLUDED.created_at,
+            revoked = EXCLUDED.revoked,
+            revoked_at = NULL,
+            expires_at = EXCLUDED.expires_at,
+            client_id = EXCLUDED.client_id,
+            let_in_by = EXCLUDED.let_in_by,
+            let_in_for = EXCLUDED.let_in_for",
+            &[
+                &device.id,
+                &device.device_name,
+                &scopes,
+                &device.token_hash,
+                &device.created_at,
+                &device.revoked,
+                &device.expires_at,
+                &device.client_id,
+                &device.let_in.as_ref().map(|l| &l.by),
+                &device.let_in.as_ref().map(|l| &l.key),
+            ],
+        )
+        .await
+        .context("upsert approved_devices")?;
+    Ok(())
+}
+
+fn row_to_invite(row: &Row) -> Result<DeviceInvite> {
+    let client: Option<String> = row.try_get("client_id")?;
+    Ok(DeviceInvite {
+        secret_hash: row.try_get("secret_hash")?,
+        let_in: LetIn {
+            by: row.try_get("let_in_by")?,
+            key: row.try_get("let_in_for")?,
+        },
+        expires_at: row.try_get("expires_at")?,
+        joined: client.zip(row.try_get("device_id")?),
+        person: row.try_get("person_id")?,
+    })
+}
+
+/// The invitation for `secret_hash`, held until the transaction `client` is
+/// in ends, when it is in one.
+async fn read_invite(
+    client: &impl tokio_postgres::GenericClient,
+    secret_hash: &str,
+) -> Result<Option<DeviceInvite>> {
+    let row = client
+        .query_opt(
+            "SELECT secret_hash, let_in_by, let_in_for, expires_at, client_id, device_id,
+                    person_id
+             FROM device_invites WHERE secret_hash = $1 FOR UPDATE",
+            &[&secret_hash],
+        )
+        .await?;
+    row.as_ref().map(row_to_invite).transpose()
+}
+
+/// The approved devices `filter` picks by its one parameter.
+async fn devices_where(
+    client: &impl tokio_postgres::GenericClient,
+    filter: &str,
+    by: &(dyn tokio_postgres::types::ToSql + Sync),
+) -> Result<Vec<ApprovedDevice>> {
+    let rows = client
+        .query(
+            &format!(
+                "SELECT {DEVICE_COLUMNS} FROM {DEVICES}
+                 WHERE NOT revoked AND {filter} ORDER BY created_at DESC"
+            ),
+            &[by],
+        )
+        .await?;
+    rows.iter().map(row_to_approved_device).collect()
 }
 
 fn row_to_node_request(row: &Row) -> Result<NodePairingRequest> {
@@ -569,42 +664,7 @@ impl PairingStore for PostgresPairingStore {
 
     fn register_device(&self, device: &ApprovedDevice) -> Result<()> {
         let device = device.clone();
-        self.block_on(async move {
-            let conn = self.pool.get().await?;
-            let scopes = serde_json::to_value(&device.scopes)?;
-            conn.execute(
-                "INSERT INTO approved_devices
-                    (id, device_name, scopes, token_hash, created_at, revoked,
-                     expires_at, client_id, let_in_by, let_in_for)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-                 ON CONFLICT (id) DO UPDATE SET
-                    device_name = EXCLUDED.device_name,
-                    scopes = EXCLUDED.scopes,
-                    token_hash = EXCLUDED.token_hash,
-                    prev_token_hash = NULL,
-                    created_at = EXCLUDED.created_at,
-                    revoked = EXCLUDED.revoked,
-                    expires_at = EXCLUDED.expires_at,
-                    client_id = EXCLUDED.client_id,
-                    let_in_by = EXCLUDED.let_in_by,
-                    let_in_for = EXCLUDED.let_in_for",
-                &[
-                    &device.id,
-                    &device.device_name,
-                    &scopes,
-                    &device.token_hash,
-                    &device.created_at,
-                    &device.revoked,
-                    &device.expires_at,
-                    &device.client_id,
-                    &device.let_in.as_ref().map(|l| &l.by),
-                    &device.let_in.as_ref().map(|l| &l.key),
-                ],
-            )
-            .await
-            .context("upsert approved_devices")?;
-            Ok(())
-        })
+        self.block_on(async move { put_device(&**self.pool.get().await?, &device).await })
     }
 
     fn repair_device(&self, device: &ApprovedDevice) -> Result<bool> {
@@ -685,12 +745,22 @@ impl PairingStore for PostgresPairingStore {
     fn revoke_device(&self, id: &str) -> Result<()> {
         let id = id.to_string();
         self.block_on(async move {
-            let conn = self.pool.get().await?;
-            conn.execute(
-                "UPDATE approved_devices SET revoked = TRUE WHERE id = $1",
+            let mut conn = self.pool.get().await?;
+            let tx = conn.transaction().await?;
+            tx.execute(
+                "UPDATE device_invites SET expires_at = $2
+                 WHERE expires_at > $2 AND let_in_for =
+                   (SELECT let_in_for FROM approved_devices WHERE id = $1)",
+                &[&id, &invite::closed_at()],
+            )
+            .await?;
+            tx.execute(
+                "UPDATE approved_devices SET revoked = TRUE, revoked_at = clock_timestamp()
+                 WHERE id = $1",
                 &[&id],
             )
             .await?;
+            tx.commit().await?;
             Ok(())
         })
     }
@@ -698,15 +768,165 @@ impl PairingStore for PostgresPairingStore {
     fn revoke_let_in_by(&self, id: &str) -> Result<usize> {
         let id = id.to_string();
         self.block_on(async move {
-            let conn = self.pool.get().await?;
-            let revoked = conn
+            let mut conn = self.pool.get().await?;
+            let tx = conn.transaction().await?;
+            tx.execute(
+                "UPDATE device_invites SET expires_at = $2
+                 WHERE let_in_by = $1 AND expires_at > $2",
+                &[&id, &invite::closed_at()],
+            )
+            .await?;
+            let revoked = tx
                 .execute(
                     "UPDATE approved_devices SET revoked = TRUE
                      WHERE let_in_by = $1 AND NOT revoked",
                     &[&id],
                 )
                 .await?;
+            tx.commit().await?;
             Ok(revoked as usize)
+        })
+    }
+
+    fn revoke_let_in_as(&self, by: &[String], key: &str) -> Result<usize> {
+        let (by, key) = (by.to_vec(), key.to_string());
+        self.block_on(async move {
+            let mut conn = self.pool.get().await?;
+            let tx = conn.transaction().await?;
+            tx.execute(
+                "UPDATE device_invites SET expires_at = $3
+                 WHERE let_in_by = ANY($1) AND let_in_for = $2 AND expires_at > $3",
+                &[&by, &key, &invite::closed_at()],
+            )
+            .await?;
+            let revoked = tx
+                .execute(
+                    "UPDATE approved_devices SET revoked = TRUE
+                     WHERE let_in_by = ANY($1) AND let_in_for = $2 AND NOT revoked",
+                    &[&by, &key],
+                )
+                .await?;
+            tx.commit().await?;
+            Ok(revoked as usize)
+        })
+    }
+
+    fn name_client(&self, id: &str, client_id: &str) -> Result<bool> {
+        let (id, client_id) = (id.to_string(), client_id.to_string());
+        self.block_on(async move {
+            let conn = self.pool.get().await?;
+            let named = conn
+                .execute(
+                    "UPDATE approved_devices SET client_id = $2
+                     WHERE id = $1 AND client_id IS NULL AND NOT EXISTS
+                       (SELECT 1 FROM approved_devices WHERE client_id = $2 AND NOT revoked)",
+                    &[&id, &client_id],
+                )
+                .await?;
+            Ok(named == 1)
+        })
+    }
+
+    fn keep_invite(
+        &self,
+        invite: &DeviceInvite,
+        now: DateTime<Utc>,
+    ) -> Result<Option<DateTime<Utc>>> {
+        let invite = invite.clone();
+        self.block_on(async move {
+            let mut conn = self.pool.get().await?;
+            let tx = conn.transaction().await?;
+            tx.execute(
+                "DELETE FROM device_invites WHERE expires_at < $1",
+                &[&(now - chrono::Duration::seconds(INVITE_KEPT_SECS))],
+            )
+            .await?;
+            let added = tx
+                .execute(
+                    "INSERT INTO device_invites (secret_hash, let_in_by, let_in_for, expires_at, person_id)
+                     VALUES ($1, $2, $3, $4, $5) ON CONFLICT (secret_hash) DO NOTHING",
+                    &[
+                        &invite.secret_hash,
+                        &invite.let_in.by,
+                        &invite.let_in.key,
+                        &invite.expires_at,
+                        &invite.person,
+                    ],
+                )
+                .await?;
+            let kept = match added {
+                1 => Some(invite.expires_at),
+                _ => read_invite(&*tx, &invite.secret_hash)
+                    .await?
+                    .filter(|held| held.still(&invite, now))
+                    .map(|held| held.expires_at),
+            };
+            tx.commit().await?;
+            Ok(kept)
+        })
+    }
+
+    fn get_invite(&self, secret_hash: &str) -> Result<Option<DeviceInvite>> {
+        let secret_hash = secret_hash.to_string();
+        self.block_on(async move { read_invite(&**self.pool.get().await?, &secret_hash).await })
+    }
+
+    fn join_invited(&self, join: &InvitedJoin) -> Result<Result<ApprovedDevice, JoinRefused>> {
+        let join = join.clone();
+        self.block_on(async move {
+            let mut conn = self.pool.get().await?;
+            let tx = conn.transaction().await?;
+            tx.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended($1, $2))",
+                &[&join.person.id, &JOIN_LOCK_SEED],
+            )
+            .await?;
+            let invite = read_invite(&*tx, &join.secret_hash).await?;
+            let inviter = match &invite {
+                Some(invite) => devices_where(&*tx, "id = $1", &invite.let_in.by).await?,
+                None => Vec::new(),
+            };
+            // Held before it is read: it stays as read until the join is done.
+            tx.execute(
+                "SELECT 1 FROM approved_devices WHERE client_id = $1 FOR UPDATE",
+                &[&join.client_id],
+            )
+            .await?;
+            let same_client = devices_where(&*tx, "client_id = $1", &join.client_id).await?;
+            let was_revoked = tx
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM approved_devices, device_invites
+                     WHERE secret_hash = $1 AND approved_devices.client_id = $2
+                       AND revoked_at >= invited_at)",
+                    &[&join.secret_hash, &join.client_id],
+                )
+                .await?
+                .try_get(0)?;
+            let let_in = devices_where(&*tx, "let_in_by = ANY($1)", &join.person.devices).await?;
+            let standing = Standing {
+                invite,
+                inviter: inviter.into_iter().next(),
+                same_client: same_client.into_iter().next(),
+                was_revoked,
+                let_in,
+            };
+            let joining = match invite::decide(&join, standing) {
+                Ok(joining) => joining,
+                Err(refused) => return Ok(Err(refused)),
+            };
+            tx.execute(
+                "UPDATE approved_devices SET revoked = TRUE WHERE id = ANY($1)",
+                &[&joining.replaces],
+            )
+            .await?;
+            put_device(&*tx, &joining.device).await?;
+            tx.execute(
+                "UPDATE device_invites SET client_id = $2, device_id = $3 WHERE secret_hash = $1",
+                &[&join.secret_hash, &join.client_id, &joining.device.id],
+            )
+            .await?;
+            tx.commit().await?;
+            Ok(Ok(joining.device))
         })
     }
 
@@ -1247,6 +1467,54 @@ mod tests {
         a_device_past_its_time_keeps_what_it_let_in
         a_device_paired_again_keeps_what_it_let_in_unless_revoked
         what_a_device_let_in_can_be_revoked_for_good
+        an_invitation_is_one_devices_and_used_once
+        a_join_needs_an_open_invitation_and_the_device_that_gave_it
+        a_join_whose_answer_was_lost_is_the_same_device_with_a_new_token
+        what_was_let_in_as_a_key_ends_with_its_invitations
+        a_device_is_known_by_the_client_it_names_once
+        a_join_takes_no_ones_device
+        a_person_has_one_device_for_each_key_and_so_many_in_all
+        a_secret_joined_with_at_once_lets_one_in
+        a_join_and_an_end_at_once_let_no_one_in
+        a_revoked_device_needs_a_new_invitation
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_join_while_the_phone_is_being_revoked() {
+        use crate::both_stores::{device, join, open};
+
+        with_embedded_pg(|store| async move {
+            for id in ["mac", "phone"] {
+                store.register_device(&device(id, None)).unwrap();
+            }
+            open(store.as_ref(), "s", "mac", "acme");
+            let mut conn = store.pool.get().await.unwrap();
+            let revoking = conn.transaction().await.unwrap();
+            let revoke = "UPDATE approved_devices
+                          SET revoked = TRUE, revoked_at = clock_timestamp() WHERE id = 'phone'";
+            revoking.execute(revoke, &[]).await.unwrap();
+
+            let joining = {
+                let store = Arc::clone(&store);
+                tokio::spawn(
+                    async move { store.join_invited(&join("s", "client-phone", &["phone"])) },
+                )
+            };
+            let watching = store.pool.get().await.unwrap();
+            let waits = "SELECT 1 FROM pg_stat_activity
+                         WHERE datname = current_database() AND wait_event_type = 'Lock'";
+            while watching.query(waits, &[]).await.unwrap().is_empty() {
+                assert!(!joining.is_finished(), "it waits for the revocation");
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            revoking.commit().await.unwrap();
+
+            let joined = joining.await.unwrap().unwrap();
+            assert_eq!(joined.unwrap_err(), JoinRefused::NotInvited);
+            let phone = store.get_device_by_id("phone").unwrap().unwrap();
+            assert!(phone.revoked);
+        })
+        .await;
     }
 
     #[tokio::test(flavor = "multi_thread")]

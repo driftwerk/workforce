@@ -126,3 +126,6 @@ mod desk_memory_routes;
 
 #[path = "api/device_sockets.rs"]
 mod device_sockets;
+
+#[path = "api/device_invite_routes.rs"]
+mod device_invite_routes;

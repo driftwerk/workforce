@@ -144,7 +144,7 @@ pub(crate) fn try_identity_for_device(
 /// Whether `identity` holds `device_id` as a `kind` device, under any key
 /// [`holder_of`] accepts for that kind: its canonical name and aliases
 /// (`desk`), per device or in the single slot.
-fn held_as(identity: &Identity, kind: &str, device_id: &str) -> bool {
+pub(crate) fn held_as(identity: &Identity, kind: &str, device_id: &str) -> bool {
     std::iter::once(kind)
         .chain(
             workforce_pairing::types::DEVICE_KIND_ALIASES
@@ -180,6 +180,25 @@ pub(crate) fn desktop_holder(
 /// The identity holding `device_id`, for listing who each device belongs to.
 pub(crate) fn device_owner(store: &dyn IdentityStore, device_id: &str) -> Option<Identity> {
     holder_of(store, device_id)
+}
+
+pub(crate) fn devices_of(person: &Identity) -> Vec<String> {
+    person.linked_ids.values().cloned().collect()
+}
+
+/// What the computers that left a person had let in was that person's: it
+/// doesn't follow them. `before` is what the person had.
+pub(crate) async fn end_what_left_let_in(
+    pairing: &DevicePairingService,
+    before: Vec<String>,
+    after: &Identity,
+) {
+    let kept = devices_of(after);
+    for device_id in before.into_iter().filter(|id| !kept.contains(id)) {
+        if let Err(e) = pairing.revoke_let_in_by_async(device_id.clone()).await {
+            warn!(%device_id, error = %e, "Revoking what a moved device had let in failed");
+        }
+    }
 }
 
 /// Record `device_id` on `identity` under its own key, as `kind` and nothing
@@ -349,20 +368,13 @@ pub(crate) async fn approve_and_link(
         } => {
             // Checked above, so a store is present.
             let store = identity_store.expect("identity store checked before approval");
-            if let Err(e) = link_to_identity(store, identity_id, &device.id, &device_kind) {
-                warn!(
-                    device_id = %device.id,
-                    identity_id = %identity_id,
-                    error = %e,
-                    "Connecting an approved device to its person failed — revoking it"
-                );
-                if let Err(revoke) = pairing.revoke_async(device.id.clone()).await {
-                    warn!(device_id = %device.id, error = %revoke, "Revoking the unconnected device failed");
-                }
-                return Err(ApproveError::Failed(format!(
-                    "The device couldn't be connected to the account: {e}"
-                )));
-            }
+            link_or_revoke(pairing, store, identity_id, &device.id, &device_kind)
+                .await
+                .map_err(|e| {
+                    ApproveError::Failed(format!(
+                        "The device couldn't be connected to the account: {e}"
+                    ))
+                })?;
             Some((identity_id.to_string(), "identity"))
         }
     };
@@ -424,6 +436,30 @@ fn connectable(
         ));
     }
     Ok(identity)
+}
+
+/// Link the approved `device_id` to its person, or revoke it: a token of
+/// no one's must not stay live.
+pub(crate) async fn link_or_revoke(
+    pairing: &DevicePairingService,
+    store: &dyn IdentityStore,
+    identity_id: uuid::Uuid,
+    device_id: &str,
+    device_kind: &str,
+) -> eyre::Result<()> {
+    let linked = link_to_identity(store, identity_id, device_id, device_kind);
+    if let Err(e) = &linked {
+        warn!(
+            device_id = %device_id,
+            identity_id = %identity_id,
+            error = %e,
+            "Connecting an approved device to its person failed — revoking it"
+        );
+        if let Err(revoke) = pairing.revoke_async(device_id.to_string()).await {
+            warn!(device_id = %device_id, error = %revoke, "Revoking the unconnected device failed");
+        }
+    }
+    linked
 }
 
 fn link_to_identity(
@@ -810,6 +846,17 @@ mod tests {
         let refused =
             |who: &&Identity| hold_device(&store, who.id, "ios_device", "d", true).is_err();
         assert_eq!(people.iter().filter(refused).count(), 7);
+    }
+
+    #[tokio::test]
+    async fn a_device_that_cant_be_linked_is_revoked() {
+        let (pairing, store) = (pairing(), SqliteIdentityStore::in_memory().unwrap());
+        let code = pending(&pairing, None, None).await;
+        let (device, token) = pairing.approve(&code, "test").unwrap();
+        let gone = uuid::Uuid::new_v4();
+        let linked = link_or_revoke(&pairing, &store, gone, &device.id, "ios_device").await;
+        assert!(linked.is_err());
+        assert!(pairing.validate_token(&token).unwrap().is_none());
     }
 
     fn signed_in(id: uuid::Uuid) -> LinkChoice {

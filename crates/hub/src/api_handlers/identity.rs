@@ -574,7 +574,9 @@ pub async fn update_identity(
     }
     let mut prior_role = String::new();
     let mut prior_status = IdentityStatus::Active;
+    let mut had = Vec::new();
     let identity = change_identity(store, uuid, &mut |now| {
+        had = crate::device_link::devices_of(now);
         prior_role = now.effective_role_key().to_string();
         prior_status = now.status;
         if let Some(name) = &req.display_name {
@@ -606,6 +608,9 @@ pub async fn update_identity(
         &prior_role,
         identity.effective_role_key(),
     );
+    if let Some(pairing) = &state.device_pairing {
+        crate::device_link::end_what_left_let_in(pairing, had, &identity).await;
+    }
     follow_standing(caller.identity_id, uuid, prior_status, identity.status).await;
 
     Ok(Json(serde_json::json!({ "status": "updated" })))

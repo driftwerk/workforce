@@ -641,6 +641,19 @@ pub fn router(state: Arc<GatewayState>) -> Router {
                     "/api/pair/device/approve",
                     post(crate::api_handlers::device_pairing::assign),
                 )
+                // Desk connecting its person's phone, with no sign-in there.
+                .route(
+                    "/api/pair/device/vouch",
+                    post(crate::api_handlers::device_invites::vouch),
+                )
+                .route(
+                    "/api/pair/device/vouch/end",
+                    post(crate::api_handlers::device_invites::end),
+                )
+                .route(
+                    "/api/pair/device/join",
+                    post(crate::api_handlers::device_invites::join),
+                )
                 .layer(axum::middleware::from_fn(crate::refusals::count_pairing_refused)),
         )
         .route(
@@ -9767,7 +9780,10 @@ fn published_name(state: &GatewayState) -> Option<String> {
 
 /// What this workspace is called to a signed-in device: as
 /// [`published_name`], else the name of the host the request reached it at.
-fn workspace_name(state: &GatewayState, headers: &axum::http::HeaderMap) -> Option<String> {
+pub(crate) fn workspace_name(
+    state: &GatewayState,
+    headers: &axum::http::HeaderMap,
+) -> Option<String> {
     published_name(state).or_else(|| {
         let host = headers
             .get(axum::http::header::HOST)
@@ -9982,7 +9998,10 @@ async fn pair_list_devices(
                     entry
                 })
                 .collect();
-            return Ok(Json(serde_json::json!({ "devices": devices })));
+            return Ok(Json(serde_json::json!({
+                "devices": devices,
+                "desk_connects_phones": pairing.config().desk_connects_phones,
+            })));
         }
     }
     Ok(Json(serde_json::json!({ "devices": [] })))
@@ -10040,8 +10059,8 @@ async fn pair_device_revoke_self(
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
         .ok_or(StatusCode::UNAUTHORIZED)?;
-    let (device, _) = pairing
-        .validate_token_with_match_async(token.to_string())
+    let device = pairing
+        .device_giving_up_async(token.to_string())
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
         .ok_or(StatusCode::UNAUTHORIZED)?;

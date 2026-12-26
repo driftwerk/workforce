@@ -586,13 +586,15 @@ pub struct PairingLimitsConfig {
     pub requests: RateLimitConfig,
     pub polls: RateLimitConfig,
     pub approvals: RateLimitConfig,
+    pub invites: RateLimitConfig,
 }
 
 impl Default for PairingLimitsConfig {
     /// Thirty codes asked for or guessed a minute, five polls a second (ten
-    /// clients behind one address polling every two seconds), and ten
-    /// approvals or missed lookups in ten minutes: well above any person
-    /// connecting their own devices, far below sweeping 12-character codes.
+    /// clients behind one address polling every two seconds), ten approvals or
+    /// missed lookups in ten minutes, and ten invitations: well above any
+    /// person connecting their own devices, far below sweeping 12-character
+    /// codes.
     fn default() -> Self {
         Self {
             requests: RateLimitConfig {
@@ -613,17 +615,25 @@ impl Default for PairingLimitsConfig {
                 lockout: None,
                 exempt_loopback: false,
             },
+            invites: RateLimitConfig {
+                max_attempts: 10,
+                window: Duration::from_secs(600),
+                lockout: None,
+                exempt_loopback: false,
+            },
         }
     }
 }
 
 /// Every limit on pairing a device, in one place. Per client address: codes
 /// asked for and codes guessed share one budget, and status polls have a
-/// roomier one of their own; per person: approvals and rejections.
+/// roomier one of their own; per person: approvals and rejections, and the
+/// invitations their computers give.
 pub struct PairingLimits {
     requests: RateLimiter,
     polls: RateLimiter,
     approvals: RateLimiter,
+    invites: RateLimiter,
 }
 
 impl PairingLimits {
@@ -642,6 +652,7 @@ impl PairingLimits {
                 Some(Refusal::PairingPollLockout),
             ),
             approvals: RateLimiter::new(store, "pairing_approval", config.approvals, None),
+            invites: RateLimiter::new(store, "pairing_invite", config.invites, None),
         }
     }
 
@@ -665,6 +676,13 @@ impl PairingLimits {
         self.requests
             .record_failure(&LimitKey::address(client))
             .await;
+    }
+
+    /// A computer of `person`'s invites their phone.
+    pub async fn invite(&self, person: &str) -> Verdict {
+        self.invites
+            .check_and_record(&LimitKey::person(person))
+            .await
     }
 
     /// `person` approves or turns down a code.
@@ -890,6 +908,7 @@ mod tests {
             requests: window(3, Some(HOUR)),
             polls: window(20, Some(HOUR)),
             approvals: window(2, None),
+            invites: window(2, None),
         }
     }
 

@@ -24,6 +24,8 @@ export interface PairedDevice {
   revoked: boolean;
   /** The person the device belongs to; null when it acts anonymously. */
   owner?: { id: string; display_name: string; email?: string | null } | null;
+  /** The device that let this one in: it works only while that one does. */
+  let_in?: { by: string } | null;
 }
 
 function formatTs(ts?: string): string {
@@ -59,6 +61,7 @@ export function DeviceList() {
   const devices = (data?.devices ?? []) as PairedDevice[];
   const active = devices.filter((d) => !d.revoked);
   const revoked = devices.filter((d) => d.revoked);
+  const names = new Map(devices.map((d) => [d.id, d.device_name || "an unnamed device"]));
 
   if (devices.length === 0) {
     return (
@@ -92,6 +95,11 @@ export function DeviceList() {
               ? device.owner.email ?? device.owner.display_name
               : "Not connected to an account"}
           </span>
+          {device.let_in && (
+            <span className="block pl-4 text-xs text-muted-foreground">
+              Let in by {names.get(device.let_in.by) ?? "a device that is gone"}
+            </span>
+          )}
         </td>
         <td className="px-4 py-3">
           <span className="text-xs font-mono text-muted-foreground truncate max-w-[140px] block">
@@ -134,6 +142,14 @@ export function DeviceList() {
 
   return (
     <>
+      {data?.desk_connects_phones && (
+        <p className="mb-3 text-sm text-muted-foreground">
+          Desk on a person&apos;s computer can connect their phone here once they say yes, and the
+          phone isn&apos;t asked for a sign-in of its own. To turn this off, set{" "}
+          <code className="font-mono text-xs">desk_connects_phones = false</code> under{" "}
+          <code className="font-mono text-xs">[pairing]</code> in the hub&apos;s configuration.
+        </p>
+      )}
       <div className="border rounded-lg overflow-hidden">
         <table className="w-full">
           <thead>
