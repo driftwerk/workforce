@@ -212,6 +212,10 @@ pub(crate) struct Order {
     /// whole turn to end, not just its tool call: a cleanup's
     /// ([`WHOLE_TURN`]).
     pub whole_turn: bool,
+    /// When the person asked for a close kept again for a turn begun
+    /// since: kept as asked then, so what they typed since still takes it
+    /// back.
+    pub asked_at: Option<DateTime<Utc>>,
 }
 
 impl Order {
@@ -2361,6 +2365,12 @@ pub(super) fn assignments_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bosss_own_input_never_carries_a_cleanups_marks() {
+        let input = json!({ "session_id": "s", "whole_turn": true, "persons_words": true });
+        assert_eq!(without_desks_marks(&input), json!({ "session_id": "s" }));
+    }
 
     #[test]
     fn the_jobs_held_go_with_a_call_to_a_machine_only_when_they_fit() {

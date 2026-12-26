@@ -62,6 +62,13 @@ fn turn_goes_on(state: SessionState) -> bool {
     mid_turn(state) || state == SessionState::Blocked
 }
 
+/// Still in the turn a cleanup's close waits for, before a permission
+/// prompt: mid-turn, or its reply still read for whether it asks the
+/// person, as the turn isn't over until that is said.
+pub(super) fn in_whole_turn(v: &SessionView) -> bool {
+    mid_turn(v.state) || v.reading
+}
+
 /// Whether the home looks again at a session a machine's close left open
 /// in `state`: one a cleanup waits on while its turn goes on, until the
 /// `last` look, when every one still open is said.
@@ -230,19 +237,20 @@ impl CrewHub {
     }
 
     /// Keeps the close the person asked `by` for of `v`, in the middle of
-    /// a tool call, for when that call ends, or of its `whole_turn`, for
-    /// when that turn does: what the boss is told.
+    /// a tool call, for when that call ends, or, for `order`'s whole turn,
+    /// for when that turn does: what the boss is told.
     pub(super) async fn close_after_tool(
         &self,
         v: &SessionView,
         by: &By,
-        whole_turn: bool,
+        order: &Order,
     ) -> Result<String, String> {
+        let whole_turn = order.whole_turn;
         let asked = CloseAsked {
             session: v.id,
             boss: by.party.id.clone(),
             why: by.reason.as_deref().unwrap_or("The person asked.").into(),
-            asked_at: Utc::now(),
+            asked_at: order.asked_at.unwrap_or_else(Utc::now),
             whole_turn,
         };
         self.desk
@@ -333,7 +341,7 @@ impl CrewHub {
             return;
         }
         let left = match asked.whole_turn {
-            true if mid_turn(v.state) => Some(STILL_IN_ITS_TURN),
+            true if in_whole_turn(&v) => Some(STILL_IN_ITS_TURN),
             true => left_by_cleanup(&v),
             false => None,
         };
@@ -356,15 +364,17 @@ impl CrewHub {
             session,
             asked: true,
         };
-        // A cleanup's close waits again on a turn begun since it was read.
+        // A cleanup's close waits again on a turn begun since it was read,
+        // kept as asked then.
         let now = Order {
             urgent: !asked.whole_turn,
             whole_turn: asked.whole_turn,
+            asked_at: Some(asked.asked_at),
             ..Order::default()
         };
         match self.perform_with(&close, by, &now).await {
             Ok(done) => {
-                tracing::info!(%session, boss = %asked.boss, %done, "a session the person asked closed closed once its tool call ended");
+                tracing::info!(%session, boss = %asked.boss, %done, "a close the person asked for went on once what it waited on ended");
             }
             Err(refused) => {
                 tracing::info!(%session, boss = %asked.boss, %refused, "a session the person asked closed couldn't be closed once its tool call ended");
@@ -613,11 +623,15 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn a_bosss_own_input_never_carries_a_cleanups_marks() {
-        let input = json!({ "session_id": "s", "whole_turn": true, "persons_words": true });
-        assert_eq!(
-            super::super::assignments::without_desks_marks(&input),
-            json!({ "session_id": "s" })
+    fn a_cleanups_close_waits_while_its_reply_is_read_but_not_on_a_prompt() {
+        let mut v = view(SessionState::Done, true);
+        assert!(!in_whole_turn(&v), "its turn is over");
+        v.reading = true;
+        assert!(in_whole_turn(&v), "its reply may yet ask the person");
+        assert!(in_whole_turn(&view(SessionState::Working, true)));
+        assert!(
+            !in_whole_turn(&view(SessionState::Blocked, true)),
+            "a permission prompt is left open for the person"
         );
     }
 

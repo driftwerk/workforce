@@ -118,16 +118,21 @@ pub(super) const CLEANUP_ANSWERS_WITHIN: std::time::Duration = std::time::Durati
 const STILL_CLOSING: &str = "still_closing";
 
 /// Runs `close` over `ids`, a few at once, apart from the call so none is
-/// cut off with it, each keeping what it came to as it ends; waits
-/// [`CLEANUP_ANSWERS_WITHIN`] at most (a test's own wait, else), and says
-/// whether all ended.
+/// cut off with it, nor by the hub stopping while they settle, each
+/// keeping what it came to as it ends; waits [`CLEANUP_ANSWERS_WITHIN`] at
+/// most (a test's own wait, else), and says whether all ended.
 async fn closing_apart<F, Fut>(ids: Vec<Uuid>, within: std::time::Duration, close: F) -> bool
 where
     F: Fn(Uuid) -> Fut + Send + Sync + 'static,
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
-    let work =
-        futures::stream::iter(ids).for_each_concurrent(super::conversing::CLOSING_AT_ONCE, close);
+    let settling = crate::shutdown::Settling::begin();
+    let work = async move {
+        let _settling = settling;
+        futures::stream::iter(ids)
+            .for_each_concurrent(super::conversing::CLOSING_AT_ONCE, close)
+            .await;
+    };
     match tokio::time::timeout(within, tokio::spawn(work)).await {
         Ok(Ok(())) => true,
         Ok(Err(e)) => {

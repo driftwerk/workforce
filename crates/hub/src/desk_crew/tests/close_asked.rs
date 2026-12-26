@@ -660,6 +660,46 @@ async fn a_cleanup_looks_again_before_each_close_and_leaves_one_now_asking() {
     .await;
 }
 
+/// A cleanup's close kept again for a turn begun since keeps when the
+/// person asked, so what they typed since still takes it back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cleanups_close_kept_again_keeps_when_the_person_asked() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let b = boss(&base, pool, store).await;
+        let s = rested(&b, &base, "metrics").await;
+        prompted(&b, &base, &s).await;
+        let asked_at = chrono::Utc::now() - chrono::Duration::minutes(30);
+        let kept = b
+            .crew
+            .perform_with(
+                &super::super::actions::Action::Close {
+                    session: s.id,
+                    asked: true,
+                },
+                By::manager("desk", "Desk", "The person asked to clean up."),
+                &super::super::assignments::Order {
+                    whole_turn: true,
+                    asked_at: Some(asked_at),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(kept.contains("as soon as that turn ends"), "{kept}");
+        let all = b.d.store().close_asked_all().await.unwrap();
+        assert_eq!(all.len(), 1, "{all:?}");
+        assert!(all[0].whole_turn);
+        assert_eq!(
+            all[0].asked_at.timestamp_micros(),
+            asked_at.timestamp_micros()
+        );
+        assert!(is_open(&b.d, s.id));
+    })
+    .await;
+}
+
 /// Desk isn't open on the person's computer to carry calls to their
 /// machines: the cleanup says nothing on them was closed.
 #[tokio::test(flavor = "multi_thread")]

@@ -300,17 +300,14 @@ pub(crate) fn what_to_do(level: Level, how: How) -> Option<Do> {
 
 /// How `boss` came to have a finished session whose charge is `charge`,
 /// as its closer weighs it, when it is `boss`'s to close: one it runs is
-/// its own, as it came to run it; one no boss of `bosses` runs now
-/// (never charged, let go, or charged to a boss that no longer oversees
-/// here) is its scope's overseer's (`sees`), as one handed to it, whoever
-/// started it. Each finished session has exactly one closer.
-pub(crate) fn closer_of(
-    boss: &str,
-    charge: Option<&Charge>,
-    bosses: &HashSet<&str>,
-    sees: bool,
-) -> Option<How> {
-    match charge.filter(|c| c.live() && bosses.contains(c.boss.as_str())) {
+/// its own, as it came to run it; one another boss runs, here or served
+/// from another hub, is that boss's alone, as Desk ends it
+/// ([`workforce_desk::Desk::end_finished`]); one no boss runs (never
+/// charged, or let go, as a boss that no longer oversees lets its own go)
+/// is its scope's overseer's (`sees`), as one handed to it, whoever
+/// started it. Each finished session has at most one closer.
+pub(crate) fn closer_of(boss: &str, charge: Option<&Charge>, sees: bool) -> Option<How> {
+    match charge.filter(|c| c.live()) {
         Some(c) => (c.boss == boss).then_some(c.how),
         None => sees.then_some(How::Handed),
     }
@@ -563,7 +560,6 @@ impl CrewHub {
                 .retain(|(id, what)| open.contains_key(id) || what.starts_with(ON_A_MACHINE));
         }
         let overseers = self.overseers();
-        let bosses: HashSet<&str> = overseers.iter().map(|(s, _)| s.agent_id.as_str()).collect();
         for (service, o) in &overseers {
             let boss = service.agent_id.as_str().to_string();
             let level = self.level_now(&boss, o).0;
@@ -576,7 +572,6 @@ impl CrewHub {
                 let Some(how) = closer_of(
                     &boss,
                     self.desk.charge_of(v.id).as_ref(),
-                    &bosses,
                     sees.sees(v.group.as_ref().map(|g| g.id.as_str())),
                 ) else {
                     continue;
@@ -1643,33 +1638,23 @@ mod tests {
     #[test]
     fn each_finished_session_has_one_closer_whoever_started_it() {
         let id = Uuid::new_v4();
-        let bosses: HashSet<&str> = ["sarah", "mia"].into_iter().collect();
         let sarahs = Charge::new(id, "sarah", How::Taken, None);
-        assert_eq!(
-            closer_of("sarah", Some(&sarahs), &bosses, false),
-            Some(How::Taken)
-        );
-        assert_eq!(
-            closer_of("mia", Some(&sarahs), &bosses, true),
-            None,
-            "sarah runs it"
-        );
-        // Never charged, let go, or its boss no longer oversees here: its
-        // scope's overseer's alone.
+        assert_eq!(closer_of("sarah", Some(&sarahs), false), Some(How::Taken));
+        // Another boss runs it, here or served from another hub: its own.
+        let served = Charge::new(id, "lattice/desk", How::Started, None);
+        for charge in [&sarahs, &served] {
+            assert_eq!(closer_of("mia", Some(charge), true), None, "{charge:?}");
+        }
+        // Never charged, or let go: its scope's overseer's alone.
         let mut let_go = sarahs.clone();
         let_go.released_at = Some(Utc::now());
-        let gone = Charge::new(id, "lena", How::Started, None);
-        for charge in [None, Some(&let_go), Some(&gone)] {
+        for charge in [None, Some(&let_go)] {
             assert_eq!(
-                closer_of("mia", charge, &bosses, true),
+                closer_of("mia", charge, true),
                 Some(How::Handed),
                 "{charge:?}"
             );
-            assert_eq!(
-                closer_of("sarah", charge, &bosses, false),
-                None,
-                "{charge:?}"
-            );
+            assert_eq!(closer_of("sarah", charge, false), None, "{charge:?}");
         }
     }
 
