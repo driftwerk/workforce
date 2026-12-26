@@ -499,13 +499,7 @@ impl CrewHub {
         tool: &'static str,
         input: &Value,
     ) -> Result<Value, String> {
-        // What Desk alone sets on a cleanup's closes is never the boss's to
-        // say.
-        let mut input = input.clone();
-        if let Some(o) = input.as_object_mut() {
-            o.remove(super::assignments::WHOLE_TURN);
-            o.remove(super::assignments::PERSONS_WORDS);
-        }
+        let input = super::assignments::without_desks_marks(input);
         match cleans_up(tool, &input) {
             true => self.clean_up(store, c, since, b, &input).await,
             false => self.act_one(store, c, since, b, tool, &input).await,

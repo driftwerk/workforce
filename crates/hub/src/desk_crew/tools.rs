@@ -1769,6 +1769,7 @@ impl CrewTool {
 
     /// What its call with `input` comes to in `turn`.
     async fn ran(&self, input: Value, turn: Turn) -> Result<Value, String> {
+        let input = super::assignments::without_desks_marks(&input);
         let crew = self.crew.upgrade().ok_or("Desk is not running.")?;
         // Only while it still oversees this scope.
         let (service, oversight) = crew

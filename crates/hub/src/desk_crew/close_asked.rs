@@ -56,6 +56,12 @@ pub(super) fn mid_turn(state: SessionState) -> bool {
     matches!(state, SessionState::Starting | SessionState::Working)
 }
 
+/// Still in the turn a cleanup's close waits on: mid-turn, or waiting
+/// through a permission prompt.
+fn turn_goes_on(state: SessionState) -> bool {
+    mid_turn(state) || state == SessionState::Blocked
+}
+
 /// In the middle of a tool call, its own or a sub-agent's: what a close the
 /// person asked for waits on, for [`TOOL_WAIT`] at most.
 pub(super) fn in_tool_call(v: &SessionView) -> bool {
@@ -290,10 +296,7 @@ impl CrewHub {
         let waited = Utc::now() - asked.asked_at;
         let due = match &view {
             Some(v) if asked.whole_turn => {
-                let ended = !mid_turn(v.state)
-                    && v.state != SessionState::Blocked
-                    && v.pending.is_none()
-                    && !v.reading;
+                let ended = !turn_goes_on(v.state) && v.pending.is_none() && !v.reading;
                 ended || waited > KEPT_FOR
             }
             Some(v) => !in_tool_call(v) || waited > TOOL_WAIT,
@@ -448,7 +451,8 @@ impl CrewHub {
                             .into_iter()
                             .filter(|s| ids.contains(&s.id.to_string()) && s.state != "closed")
                             .partition(|s| {
-                                cleanup && matches!(s.state.as_str(), "starting" | "working")
+                                cleanup
+                                    && SessionState::parse(&s.state).is_ok_and(turn_goes_on)
                             });
                         let said = open
                             .into_iter()

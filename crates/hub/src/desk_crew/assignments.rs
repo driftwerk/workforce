@@ -85,6 +85,17 @@ pub(super) const WHOLE_TURN: &str = "whole_turn";
 /// boss still has.
 pub(super) const PERSONS_WORDS: &str = "persons_words";
 
+/// A boss's own `input` without what Desk alone sets on a cleanup's
+/// closes ([`WHOLE_TURN`], [`PERSONS_WORDS`]): never the boss's to say.
+pub(super) fn without_desks_marks(input: &Value) -> Value {
+    let mut input = input.clone();
+    if let Some(o) = input.as_object_mut() {
+        o.remove(WHOLE_TURN);
+        o.remove(PERSONS_WORDS);
+    }
+    input
+}
+
 /// `input` carrying the jobs `held` in `field`, for `machine` to compare a
 /// request with (R5), when they fit in its call (`carries`); else `Err`
 /// with it as it is, and the machine leaves a request that can't be undone

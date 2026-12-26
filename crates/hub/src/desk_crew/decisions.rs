@@ -138,7 +138,8 @@ pub(crate) fn undo_of(action: &Action, done: &Done, before: &Before) -> (Undo, O
             }),
         ),
         // Reopened by resuming it; one with no conversation has nothing
-        // to resume.
+        // to resume, and one closed already, nothing to undo unless it was
+        // removed.
         Action::Close { session, .. } => {
             let plan = UndoPlan::Reopen {
                 session: *session,
@@ -146,7 +147,11 @@ pub(crate) fn undo_of(action: &Action, done: &Done, before: &Before) -> (Undo, O
                 removed: done.removed.clone().map(Box::new),
                 closed_before: done.closed_before,
             };
-            match done.resumable {
+            let undoes = match done.closed_before {
+                true => done.removed.is_some(),
+                false => done.resumable,
+            };
+            match undoes {
                 true => (Undo::Reverse, Some(plan)),
                 false => (Undo::None, Some(plan)),
             }
@@ -1129,9 +1134,17 @@ mod tests {
             undo_of(&close, &Done::default(), &named),
             (Undo::None, reopen)
         );
-        // One a cleanup removed that was closed already comes back closed.
+        // One a cleanup removed that was closed already comes back closed;
+        // one it only left closed has nothing to undo.
+        let kept: workforce_desk::KeptSession = serde_json::from_value(json!({
+            "id": s, "engine": "claude", "view": "terminal", "name": "web",
+            "cwd": "/work/web", "approvals": "desk", "cliSessionId": s.to_string(),
+            "createdAt": chrono::Utc::now(),
+        }))
+        .unwrap();
         let closed_before = Done {
             closed_before: true,
+            removed: Some(kept),
             ..resumable.clone()
         };
         assert!(matches!(
@@ -1140,9 +1153,18 @@ mod tests {
                 Undo::Reverse,
                 Some(UndoPlan::Reopen {
                     closed_before: true,
+                    removed: Some(_),
                     ..
                 })
             )
+        ));
+        let left_closed = Done {
+            removed: None,
+            ..closed_before
+        };
+        assert!(matches!(
+            undo_of(&close, &left_closed, &named),
+            (Undo::None, Some(UndoPlan::Reopen { .. }))
         ));
         assert_eq!(
             undo_of(&Action::Interrupt { session: s }, &Done::default(), &none).1,

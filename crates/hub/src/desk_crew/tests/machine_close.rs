@@ -484,7 +484,8 @@ async fn the_home_bosss_closer_closes_a_machines_finished_sessions_whoever_start
 /// On devbox, under a plan's grant: a cleanup with no names reaches every
 /// session of the grant at rest there only when the person asked for it in
 /// their own words, answering in time with what is still closing; the
-/// boss's word alone reaches only those it has.
+/// boss's word alone, or a boss served from its own hub, reaches only
+/// those it has.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_machines_cleanup_under_a_grant_widens_only_in_the_persons_own_words() {
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
@@ -513,6 +514,13 @@ async fn a_machines_cleanup_under_a_grant_widens_only_in_the_persons_own_words()
         assert_eq!(status, ServedStatus::Ok, "{body}");
         assert!(!is_open(&d, its), "{body}");
         assert!(is_open(&d, theirs), "the person runs it: {body}");
+
+        let (status, body) = close(&crew, &group, home(), "link-1", cleanup(true)).await;
+        assert_eq!(status, ServedStatus::Ok, "{body}");
+        assert!(
+            is_open(&d, theirs),
+            "a boss served from its own hub never says the person's words: {body}"
+        );
 
         crew.answer_within(Duration::ZERO);
         let (status, body) = close(&crew, &group, home(), relay, cleanup(true)).await;

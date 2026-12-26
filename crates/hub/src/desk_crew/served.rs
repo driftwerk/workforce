@@ -1257,9 +1257,15 @@ impl CrewHub {
         link: Option<&str>,
         outside: Option<String>,
     ) -> Result<(ServedStatus, Value), String> {
-        match super::conversing::cleans_up(tool, input) {
-            true => Box::pin(self.served_cleanup(input, g, o, boss, link, outside)).await,
-            false => Box::pin(self.served_one(tool, input, g, o, boss, link, outside)).await,
+        // Only the home sets a cleanup's marks, judged there; a boss served
+        // from its own hub never does.
+        let input = match link == Some(super::relay::RELAY_LINK) {
+            true => input.clone(),
+            false => super::assignments::without_desks_marks(input),
+        };
+        match super::conversing::cleans_up(tool, &input) {
+            true => Box::pin(self.served_cleanup(&input, g, o, boss, link, outside)).await,
+            false => Box::pin(self.served_one(tool, &input, g, o, boss, link, outside)).await,
         }
     }
 
