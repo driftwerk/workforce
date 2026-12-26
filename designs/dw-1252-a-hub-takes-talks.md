@@ -171,7 +171,7 @@ The sending hub reads `talks` from the other hub's `GET /mcp/agents` (`agent_tal
 | `no_agent` | the hub lists no such agent for the person |
 | `needs_updating` | the hub says nothing of talks, or has no list of agents: it is from before this change |
 | `switched_off` | it says `off_here`: its admin has talks off, or offers no `agent.chat` |
-| `not_for_person` | it says `not_for_person`: their own `agent.chat` there would be refused, or ask first |
+| `not_for_person` | it says `not_for_person`: `agent.chat` there would be refused, or ask first, for this person with this key |
 | `takes_no_talks` | it says no, for a reason this hub doesn't know |
 | `key_refused` | the hub no longer takes the key kept for it, or it isn't one for Desk |
 | `hub_refused` | the hub turned the person away (an inactive account, say) |
