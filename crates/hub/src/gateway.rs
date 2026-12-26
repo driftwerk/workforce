@@ -1853,6 +1853,11 @@ fn steers(
 /// that serves them, is offered deliveries; and the link's floor and usage
 /// signals where the hub keeps a floor.
 pub(crate) fn desk_features(of_a_person: bool) -> Vec<String> {
+    features_with(of_a_person, talks_kept())
+}
+
+/// [`desk_features`], on a hub that keeps talks or one that doesn't.
+fn features_with(of_a_person: bool, talks_kept: bool) -> Vec<String> {
     let deliveries = cfg!(feature = "postgres") && of_a_person;
     let signals = deliveries.then(floor_signals).into_iter().flatten();
     // Both need the sessions in Postgres: its archive is what keeps read
@@ -1925,7 +1930,7 @@ pub(crate) fn desk_features(of_a_person: bool) -> Vec<String> {
                 .then(|| workforce_common::channels::desk::DeskSignal::Calendars.feature()),
         )
         .chain(
-            (deliveries && talks_kept())
+            (deliveries && talks_kept)
                 .then_some(talks_features())
                 .into_iter()
                 .flatten(),
@@ -2315,7 +2320,16 @@ mod desk_frame_tests {
     /// the person's powers declare too: a Desk promises limits only by it.
     #[test]
     fn a_desk_is_told_that_talks_are_held_to_the_other_hubs_limits() {
-        assert_eq!(talks_features(), ["desk.talks", "desk.talks_held"]);
+        for feature in ["desk.talks", "desk.talks_held"] {
+            let told = |of_a_person, kept| {
+                features_with(of_a_person, kept)
+                    .iter()
+                    .any(|f| f == feature)
+            };
+            assert!(told(true, true), "{feature}");
+            assert!(!told(true, false), "{feature}: it keeps none");
+            assert!(!told(false, true), "{feature}: not to a group");
+        }
     }
 
     #[test]

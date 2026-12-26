@@ -8,7 +8,7 @@ use workforce_desk::board_sync::RemoteError;
 
 use super::{Linked, TalkError};
 use crate::desk_board_sync::{
-    hub_http, listed_agents, ListedAgent, Secret, TakesTalks, NOT_DESKS_KEY,
+    hub_http, listed_agents, ListedAgent, Secret, TakesTalks, LINKS_OFF, NOT_DESKS_KEY,
 };
 use crate::recent::Recent;
 use crate::remote_mcp::server::NoTalks;
@@ -24,6 +24,10 @@ pub enum NotOffered {
     /// It says it takes none, and no reason this hub knows.
     TakesNoTalks,
     KeyRefused,
+    /// The key kept for it here can't be read. Mended as a refused one is, by
+    /// linking it again, so Desk is told the same.
+    #[serde(rename = "key_refused")]
+    KeyUnreadable,
     HubRefused,
     Busy,
     Unusable,
@@ -34,13 +38,14 @@ impl NotOffered {
     /// Why, in this hub's own words, for the person and their agent alike.
     pub fn words(self) -> &'static str {
         match self {
-            Self::NoAgent => "There is no such agent on that hub for the person.",
+            Self::NoAgent => "That hub has no such agent, or doesn't offer it to this account.",
             Self::NeedsUpdating => "That hub needs updating before its agents take talks from other hubs.",
             Self::SwitchedOff => "That hub has talks from other hubs switched off: an administrator there can switch them on.",
-            Self::NotForPerson => "That hub doesn't let the person's agents talk to that agent unasked: an administrator there can change that.",
+            Self::NotForPerson => "That hub doesn't let this account talk to that agent from here, or asks first each time: an administrator there can change that.",
             Self::TakesNoTalks => "That agent takes no talks from other hubs.",
-            Self::KeyRefused => "That hub no longer takes the key this one has for it: the person needs to link it again in Desk.",
-            Self::HubRefused => "That hub turned the person away: whoever runs it can say why.",
+            Self::KeyRefused => "That hub no longer takes the key this one has for it: it needs linking again in Desk.",
+            Self::KeyUnreadable => "This hub can't read the key it keeps for that one: it needs linking again in Desk.",
+            Self::HubRefused => "That hub turned this account away: whoever runs it can say why.",
             Self::Busy => "That hub is being asked too often: try again in a few minutes.",
             Self::Unusable => "That hub answered in a way this one can't use: whoever runs it can look into it.",
             Self::Unreachable => "That hub can't be reached right now: try again in a few minutes.",
@@ -51,6 +56,7 @@ impl NotOffered {
         match e {
             RemoteError::NoToken => Self::KeyRefused,
             RemoteError::Refused(why) if why == NOT_DESKS_KEY => Self::KeyRefused,
+            RemoteError::Refused(why) if why == LINKS_OFF => Self::SwitchedOff,
             RemoteError::Refused(_) => Self::HubRefused,
             RemoteError::RateLimited { .. } => Self::Busy,
             RemoteError::Offline(_) => Self::Unreachable,

@@ -133,7 +133,7 @@ pub fn last_reply_of(answer: &Value) -> Option<String> {
 pub fn answered(answer: Value) -> Result<Value, PeerError> {
     match answer.get("status").and_then(Value::as_str) {
         Some("approval_pending") => Err(PeerError::Gone(
-            "the hub asks for the person's OK before the agent may be reached: once it's given there, ask again".into(),
+            "the hub asks for an OK there before the agent may be reached: once it's given, ask again".into(),
         )),
         _ => Ok(answer),
     }
@@ -150,10 +150,10 @@ pub fn peer_error(e: RemoteError) -> PeerError {
     let gone = |why: &str| PeerError::Gone(why.into());
     let again = |why: &str| PeerError::Again(why.into());
     match e {
-        RemoteError::NoToken => gone("the hub turned the person's token away"),
+        RemoteError::NoToken => gone("the hub no longer takes the key kept for it: it needs linking again in Desk"),
         RemoteError::Refused(why) if why == NO_AGENT_LETS_YOU_IN => PeerError::Gone(why),
         RemoteError::Missing(_) => {
-            PeerError::Missing("that agent isn't there for the person, or its hub doesn't take talks: it needs updating, or its admin has them off".into())
+            PeerError::Missing("that agent isn't there for this account, or its hub doesn't take talks: it needs updating, or its admin has them off".into())
         }
         RemoteError::Failed(said) if said.starts_with("unknown turn") => PeerError::Unknown,
         // It ran: sent again, it would do again whatever it did.

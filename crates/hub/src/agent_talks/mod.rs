@@ -32,8 +32,12 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use workforce_core::text_enum;
 
+use crate::vault::VaultError;
+
 pub use driver::drive;
 pub use offers::NotOffered;
+#[cfg(test)]
+pub(crate) use routes::router;
 pub use routes::routes;
 pub use store::{install, installed, PgTalks, TalkError};
 pub use tool::register;
@@ -488,7 +492,9 @@ pub(crate) struct Linked {
 }
 
 /// `person`'s linked hub `hub`, when this hub keeps it and their token for
-/// it. An error when that can't be read, never taken for not linked.
+/// it. An error when that can't be read, never taken for not linked: a key
+/// that is kept but can't be read has to be made again
+/// ([`NotOffered::KeyUnreadable`]).
 pub(crate) async fn link(
     state: &crate::gateway::GatewayState,
     desk: &workforce_desk::Desk,
@@ -500,8 +506,16 @@ pub(crate) async fn link(
         .await
         .map_err(|e| TalkError::Internal(eyre::eyre!("{e}")))?
         .filter(|kept| kept.person == person);
-    Ok(kept.and_then(|kept| {
-        let token = crate::desk_board_sync::read_token(state.vault.as_deref()?, person, hub)?;
+    let (Some(kept), Some(vault)) = (kept, state.vault.as_ref()) else {
+        return Ok(None);
+    };
+    let token = crate::desk_board_sync::stored_token(vault, person, hub)
+        .await
+        .map_err(|e| match e.downcast_ref() {
+            Some(VaultError::Unreadable { .. }) => TalkError::NotOffered(NotOffered::KeyUnreadable),
+            _ => TalkError::Internal(e),
+        })?;
+    Ok(token.and_then(|token| {
         Some(Linked {
             origin: origin(&kept.url)?,
             url: kept.url,

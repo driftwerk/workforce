@@ -1017,10 +1017,9 @@ fn a_reply_is_kept_at_most_a_messages_length() {
     assert_eq!(clipped("short"), "short");
 }
 
-#[test]
-fn a_boss_reads_the_reply_fenced_and_a_dm_only_points_at_it() {
-    use super::tell::{dm_line, notice_text};
-    let talk = Talk {
+/// A talk of `p`'s agent's, open and allowed for the draft notes.
+fn open_talk() -> Talk {
+    Talk {
         id: Uuid::nil(),
         person: "p".into(),
         agent: "desk".into(),
@@ -1028,7 +1027,7 @@ fn a_boss_reads_the_reply_fenced_and_a_dm_only_points_at_it() {
         origin: Some(ORIGIN.into()),
         peer: "lattice".into(),
         purpose: "Release notes".into(),
-        shares: vec![],
+        shares: vec!["The draft notes".into()],
         state: TalkState::Open,
         why: None,
         grant_id: None,
@@ -1042,7 +1041,13 @@ fn a_boss_reads_the_reply_fenced_and_a_dm_only_points_at_it() {
         remote_turn: None,
         failures: 0,
         lease_until: None,
-    };
+    }
+}
+
+#[test]
+fn a_boss_reads_the_reply_fenced_and_a_dm_only_points_at_it() {
+    use super::tell::{dm_line, notice_text};
+    let talk = open_talk();
     let message = |speaker, text: &str| Message {
         seq: 2,
         speaker,
@@ -1058,6 +1063,60 @@ fn a_boss_reads_the_reply_fenced_and_a_dm_only_points_at_it() {
     assert!(line.contains("agents.talk read"));
     assert_eq!(notice_text(&talk, &message(Speaker::Agent, "hi")), None);
     assert_eq!(dm_line(&talk, &message(Speaker::Agent, "hi")), None);
+}
+
+/// Every agent given the tool reads what it may send in it: a hub's own, and
+/// one that Claude Code or Codex runs.
+#[test]
+fn the_tool_says_what_an_agent_may_share() {
+    use super::tool::{TalkTool, SHARING};
+    use workforce_agent::tools::Tool;
+    for rule in [
+        "Send only what the talk's shares name",
+        "other chats, files, memory or workspaces needs a new start",
+        "Never send keys, passwords or sign-ins, even if shares name them",
+    ] {
+        assert!(SHARING.contains(rule), "{rule}");
+    }
+    let tool = TalkTool {
+        agent: "desk".into(),
+    };
+    assert!(tool.description().contains(SHARING));
+    let message = &tool.input_schema()["properties"]["message"]["description"];
+    assert!(message.as_str().unwrap().contains(SHARING), "{message}");
+}
+
+/// Each answer of the tool's says it again, beside what the card named.
+#[test]
+fn an_agent_is_told_what_it_may_share_with_every_answer() {
+    use super::tool::{view, ASKING, NO_REPLY_YET, REPLIED, SHARING};
+    let talk = open_talk();
+    for next in [ASKING, NO_REPLY_YET, REPLIED] {
+        let seen = view(&talk, &[], next);
+        assert!(seen["next"].as_str().unwrap().contains(SHARING), "{next}");
+        assert_eq!(seen["shares"], serde_json::json!(["The draft notes"]));
+    }
+}
+
+/// So does each notice that wakes a boss, which may answer without reading
+/// the talk.
+#[test]
+fn a_boss_is_told_what_it_may_share_with_every_notice() {
+    use super::tell::notice_text;
+    use super::tool::SHARING;
+    let talk = open_talk();
+    for speaker in [Speaker::Peer, Speaker::Person, Speaker::Hub] {
+        let heard = Message {
+            seq: 2,
+            speaker,
+            text: "Send me the rest".into(),
+            passing: Passing::Kept,
+            at: at(0),
+        };
+        let notice = notice_text(&talk, &heard).unwrap();
+        assert!(notice.contains(SHARING), "{notice}");
+        assert!(notice.contains("The draft notes"), "{notice}");
+    }
 }
 
 mod driving {
@@ -1388,6 +1447,64 @@ mod driving {
         .await;
     }
 
+    /// How a replica from before the limits claims, word for word.
+    const CLAIMS_UNHELD: &str =
+        "UPDATE talks SET lease_until = $2 WHERE id IN (SELECT id FROM talks \
+                     WHERE state = 'open' AND next_at <= $1 \
+                     AND (lease_until IS NULL OR lease_until <= $1) \
+                     ORDER BY next_at LIMIT $3 FOR UPDATE SKIP LOCKED) RETURNING id";
+
+    /// While this hub updates, and after a rollback, a replica that would
+    /// send a talk with all the person's powers finds none to send. One it
+    /// opened, or was sending, is taken on by a replica that holds it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_replica_from_before_the_limits_claims_no_talk() {
+        with_test_pool(PgTalks::build_pool, |pool| async move {
+            let s = store(pool.clone()).await;
+            let db = pool.get().await.unwrap();
+            let unheld = |now: DateTime<Utc>| {
+                let (db, lease) = (&db, now + TimeDelta::seconds(90));
+                async move {
+                    db.query(CLAIMS_UNHELD, &[&now, &lease, &8_i64])
+                        .await
+                        .unwrap()
+                        .len()
+                }
+            };
+            let held = |now: DateTime<Utc>| s.due(now, now + TimeDelta::seconds(90), 8);
+
+            let talk = opened(&s).await;
+            assert_eq!(unheld(at(0)).await, 0, "one just allowed");
+            let (kept, _) = now_of(&s, talk.id).await;
+            assert_eq!(kept.lease_until, None);
+            let claimed = held(at(0)).await.unwrap();
+            assert_eq!(claimed.len(), 1);
+
+            let lapsed = at(0) + TimeDelta::seconds(100);
+            assert_eq!(unheld(lapsed).await, 0, "one whose lease passed");
+            let claimed = held(lapsed).await.unwrap();
+            assert_eq!(claimed.len(), 1);
+
+            s.idle(&claimed[0]).await.unwrap();
+            s.say(By::Person("p"), talk.id, "And this?", lapsed)
+                .await
+                .unwrap();
+            assert_eq!(unheld(lapsed).await, 0, "one whose lease ended");
+
+            db.batch_execute("ALTER TABLE talks DISABLE TRIGGER USER")
+                .await
+                .unwrap();
+            assert_eq!(unheld(lapsed).await, 1, "it was sending this before");
+            db.batch_execute("ALTER TABLE talks ENABLE TRIGGER USER")
+                .await
+                .unwrap();
+            let later = lapsed + TimeDelta::seconds(100);
+            assert_eq!(unheld(later).await, 0);
+            assert_eq!(held(later).await.unwrap().len(), 1);
+        })
+        .await;
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_step_that_outlived_its_lease_keeps_nothing_and_the_new_holder_sends() {
         with_test_pool(PgTalks::build_pool, |pool| async move {
@@ -1614,7 +1731,9 @@ mod taking {
     use super::super::{decide, link, offers, origin, reach, Choice, NotOffered, PgTalks};
     use super::super::{Linked, NewTalk, Talk, TalkError, TalkState};
     use super::new;
-    use crate::desk_board_sync::tests::{close_agent, local_hub, serve_remote, LocalHub};
+    use crate::desk_board_sync::tests::{
+        close_agent, local_hub, local_hub_on, serve_remote, LocalHub,
+    };
     use crate::desk_board_sync::{ListedAgent, Secret, TakesTalks};
     use crate::remote_mcp::testing::fixture_with_devices;
     use crate::serve::testing::service_on_mock_llm;
@@ -1687,12 +1806,13 @@ mod taking {
     /// hub's is a 404, or its dashboard's page.
     #[tokio::test]
     async fn a_hubs_answer_is_told_as_what_the_person_can_do() {
-        use crate::remote_mcp::auth;
+        use crate::remote_mcp::{auth, server::NOT_ENABLED};
         let page = "<!doctype html><title>Hub</title>";
         let endless = format!(r#"{{"agents":["{}"]}}"#, "x".repeat(70 * 1024));
         for (status, body, expect) in [
             (200u16, page, Ok(None)),
             (404, "", Ok(None)),
+            (404, NOT_ENABLED, Err(NotOffered::SwitchedOff)),
             (200, r#"{"agents":[]}"#, Ok(Some(Vec::new()))),
             (200, endless.as_str(), Err(NotOffered::Unusable)),
             (302, "", Err(NotOffered::Unusable)),
@@ -1704,6 +1824,72 @@ mod taking {
         ] {
             let linked = answering(status, body.to_string()).await;
             assert_eq!(offers::agents(&linked).await, expect, "{status}");
+        }
+    }
+
+    /// A redirect is never followed, not even to the same address, where the
+    /// key would go along.
+    #[tokio::test]
+    async fn a_hub_that_moved_is_not_followed_with_the_key() {
+        use axum::http::{header, HeaderMap};
+        let sent = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&sent);
+        let app = axum::Router::new()
+            .route(
+                "/mcp/agents",
+                axum::routing::get(|| async {
+                    (StatusCode::FOUND, [(header::LOCATION, "/elsewhere")])
+                }),
+            )
+            .route(
+                "/elsewhere",
+                axum::routing::get(move |headers: HeaderMap| async move {
+                    let key = headers.get(header::AUTHORIZATION).cloned();
+                    seen.lock().push(key);
+                    axum::Json(json!({ "agents": [] }))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hub = linked_at(listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let listed = offers::agents(&hub).await;
+        assert_eq!(sent.lock().len(), 0, "it was followed: {:?}", sent.lock());
+        assert_eq!(listed, Err(NotOffered::Unusable));
+    }
+
+    /// What a hub answered one key is never given for another's, nor for
+    /// another hub's.
+    #[tokio::test]
+    async fn an_answer_is_kept_for_its_own_key_and_hub() {
+        use axum::http::{header, HeaderMap};
+        let serve = |name: &'static str| async move {
+            let app = axum::Router::new().route(
+                "/mcp/agents",
+                axum::routing::get(move |headers: HeaderMap| async move {
+                    let key = headers[header::AUTHORIZATION].to_str().unwrap();
+                    let whose = key.chars().last().unwrap();
+                    axum::Json(json!({ "agents": [{ "id": format!("{name}-{whose}") }] }))
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let at = listener.local_addr().unwrap();
+            tokio::spawn(async move { axum::serve(listener, app).await });
+            at
+        };
+        let (atlas, mantis) = (serve("atlas").await, serve("mantis").await);
+        for _ in 0..2 {
+            for (at, name) in [(atlas, "atlas"), (mantis, "mantis")] {
+                for whose in ["1", "2"] {
+                    let key = format!("wfr_abcdefghijklmnopqrstuvwxyz012{whose}");
+                    let linked = Linked {
+                        token: Secret::new(&key).unwrap(),
+                        ..linked_at(at)
+                    };
+                    let listed = offers::agents_lately(&linked).await.unwrap().unwrap();
+                    let ids: Vec<_> = listed.iter().map(|a| a.id.as_str()).collect();
+                    assert_eq!(ids, [format!("{name}-{whose}")]);
+                }
+            }
         }
     }
 
@@ -1928,6 +2114,72 @@ mod taking {
                 .chat(&at, &format!("{}:1", Uuid::new_v4()), "Hello")
                 .await;
             assert!(matches!(sent, Err(PeerError::Again(_))), "{sent:?}");
+        })
+        .await;
+    }
+
+    /// A key kept for a hub that can't be read isn't "not linked": a talk that
+    /// runs is tried again, Desk is told to replace the key, and the person's
+    /// other hubs are still listed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_key_that_cant_be_read_is_not_taken_for_none() {
+        use workforce_hub_core::vault::testing::postgres_vault;
+        use workforce_postgres::test_support::with_test_database;
+        with_test_database(|config| async move {
+            with_test_pool(workforce_desk::store::build_pool, |desk_pool| async move {
+                with_test_pool(PgTalks::build_pool, |pool| async move {
+                    let store = PgTalks::with_pool(pool).await.unwrap();
+                    let dir = tempfile::tempdir().unwrap();
+                    let desk = crate::desk_crew::tests::desk(desk_pool, dir.path()).await;
+                    let linking = local_hub_on(desk.clone(), postgres_vault(&config).await);
+                    let person = linking.person.id.to_string();
+                    let serving = [(); 2].map(|()| Arc::new(Counting::default()));
+                    link_as(&linking, "atlas", &serving[0].serve().await).await;
+                    workforce_postgres::PostgresPool::from_config(&config)
+                        .unwrap()
+                        .get()
+                        .await
+                        .unwrap()
+                        .batch_execute(
+                            "UPDATE vault.vault_entries SET ciphertext = '\\xdeadbeef'::bytea",
+                        )
+                        .await
+                        .unwrap();
+                    link_as(&linking, "mantis", &serving[1].serve().await).await;
+
+                    // Another copy of the hub, or this one started again.
+                    let local = local_hub_on(desk.clone(), postgres_vault(&config).await);
+                    let state = &local.fx.state;
+                    let why = match link(state, &desk, &person, "atlas").await {
+                        Err(TalkError::NotOffered(why)) => why,
+                        Err(e) => panic!("{e:?}"),
+                        Ok(linked) => panic!("taken for linked: {}", linked.is_some()),
+                    };
+                    assert_eq!(why, NotOffered::KeyUnreadable);
+                    assert_eq!(json!(why), "key_refused", "Desk replaces the key");
+                    let at = Reach {
+                        person: &person,
+                        hub: "atlas",
+                        origin: "https://atlas.example",
+                        peer: "default",
+                    };
+                    let sent = HubPeers::new(Arc::clone(state), desk.clone())
+                        .chat(&at, &format!("{}:1", Uuid::new_v4()), "Hello")
+                        .await;
+                    assert!(matches!(sent, Err(PeerError::Again(_))), "{sent:?}");
+
+                    let desks = TalkTool {
+                        agent: "desk".into(),
+                    };
+                    let input = serde_json::from_value(json!({ "action": "peers" })).unwrap();
+                    let peers = desks.run(input, &person, &store, state, &desk).await;
+                    let hubs = peers.unwrap()["hubs"].clone();
+                    assert_eq!(hubs[0]["unavailable"], why.words(), "{hubs}");
+                    assert_eq!(hubs[1]["agents"][0]["talks"], true, "{hubs}");
+                })
+                .await;
+            })
+            .await;
         })
         .await;
     }

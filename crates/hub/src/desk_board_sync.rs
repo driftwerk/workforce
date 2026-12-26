@@ -117,6 +117,22 @@ pub(crate) fn read_token(vault: &Vault, person: &str, hub: &str) -> Option<Secre
         .and_then(|t| Secret::new(&t))
 }
 
+/// The person's token for `hub` as the vault itself has it when this process's
+/// copy has none: [`VaultError::Unreadable`] when one is kept that can't be
+/// read, of which [`read_token`] says there is none.
+pub(crate) async fn stored_token(
+    vault: &Arc<Vault>,
+    person: &str,
+    hub: &str,
+) -> eyre::Result<Option<Secret>> {
+    if let Some(token) = read_token(vault, person, hub) {
+        return Ok(Some(token));
+    }
+    let (vault, key) = (Arc::clone(vault), token_key(person, hub));
+    let stored = tokio::task::spawn_blocking(move || vault.stored(&key)).await??;
+    Ok(stored.and_then(|t| Secret::new(&t)))
+}
+
 // ── A hub, through its remote MCP ────────────────────────────────────────
 
 /// Whether `id` can name an agent in a path: what a hub's agent ids are.
@@ -231,6 +247,9 @@ pub(crate) fn hub_http(timeout: Duration) -> Arc<reqwest::Client> {
     )
 }
 
+/// A hub that takes no links from other hubs at all.
+pub(crate) const LINKS_OFF: &str = "links from other hubs are switched off there";
+
 /// Why no agent on a hub serves the person, as a pause keeps it.
 pub const NO_AGENT_LETS_YOU_IN: &str =
     "no agent there lets you in; ask whoever runs it to let you use one";
@@ -336,9 +355,12 @@ pub async fn hub_agents(
     token: &Secret,
     http: &reqwest::Client,
 ) -> Result<Option<Vec<String>>, RemoteError> {
-    Ok(listed_agents(url, token, http)
-        .await?
-        .map(|agents| agents.into_iter().take(MAX_AGENTS).map(|a| a.id).collect()))
+    // A board tries the default agent then, as on an older hub.
+    let listed = match listed_agents(url, token, http).await {
+        Err(RemoteError::Refused(why)) if why == LINKS_OFF => None,
+        listed => listed?,
+    };
+    Ok(listed.map(|agents| agents.into_iter().take(MAX_AGENTS).map(|a| a.id).collect()))
 }
 
 /// An agent another hub lists for the token's person.
@@ -403,8 +425,16 @@ pub async fn listed_agents(
                     .and_then(|v| v.trim().parse().ok()),
             })
         }
-        // An older hub without the route: only its default agent is asked.
-        404 | 405 => return Ok(None),
+        404 => {
+            let said = read_bounded(resp).await.unwrap_or_default();
+            // An older hub without the route, unless it says otherwise: only
+            // its default agent is asked.
+            return match said == crate::remote_mcp::server::NOT_ENABLED.as_bytes() {
+                true => Err(RemoteError::Refused(LINKS_OFF.into())),
+                false => Ok(None),
+            };
+        }
+        405 => return Ok(None),
         s if s >= 500 => return Err(RemoteError::Offline(format!("the hub answered {s}"))),
         s if s >= 300 => return Err(RemoteError::Failed(format!("the hub answered {s}"))),
         _ => {}

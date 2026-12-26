@@ -589,6 +589,11 @@ pub(crate) struct LocalHub {
 }
 
 pub(crate) fn local_hub(desk: Desk, dir: &std::path::Path) -> LocalHub {
+    let vault = Arc::new(Vault::open(&dir.join("vault"), "test-key").unwrap());
+    local_hub_on(desk, vault)
+}
+
+pub(crate) fn local_hub_on(desk: Desk, vault: Arc<Vault>) -> LocalHub {
     let fx = fixture(false);
     let jwt_config =
         crate::jwt::JwtConfig::new("a-test-secret-of-at-least-32-bytes!!".into(), 3600).unwrap();
@@ -601,7 +606,6 @@ pub(crate) fn local_hub(desk: Desk, dir: &std::path::Path) -> LocalHub {
         Some(person.id.to_string()),
     )
     .unwrap();
-    let vault = Arc::new(Vault::open(&dir.join("vault"), "test-key").unwrap());
     let state = Arc::try_unwrap(fx.state)
         .ok()
         .expect("the fixture's only handle");
@@ -2036,6 +2040,27 @@ async fn a_device_token_on_another_agent_sees_only_the_sync_tools() {
         .unwrap();
     assert_eq!(asked["user"]["id"], SAM_ACCOUNT);
     assert_eq!(asked["source"], "sign_in");
+}
+
+/// A hub that takes no links at all isn't taken for one too old to list its
+/// agents, but a board tries its default agent all the same.
+#[tokio::test]
+async fn a_hub_with_links_off_is_told_from_an_older_one() {
+    use crate::remote_mcp::server::NOT_ENABLED;
+    for (body, off) in [(NOT_ENABLED, true), ("", false), ("not found", false)] {
+        let app = axum::Router::new().route(
+            "/mcp/agents",
+            axum::routing::get(move || async move { (StatusCode::NOT_FOUND, body) }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let token = Secret::new("wfr_abcdefghijklmnopqrstuvwxyz0123").unwrap();
+        let http = reqwest::Client::new();
+        let listed = super::listed_agents(&url, &token, &http).await;
+        assert_eq!(listed.is_err(), off, "{body}: {listed:?}");
+        assert_eq!(hub_agents(&url, &token, &http).await.unwrap(), None);
+    }
 }
 
 /// A hub that refuses or slows the list of its agents says so, never as

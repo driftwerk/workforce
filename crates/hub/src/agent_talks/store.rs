@@ -952,7 +952,9 @@ impl PgTalks {
     }
 
     /// Claims up to `limit` open talks due by `now` for this replica until
-    /// `lease`: no other replica takes them before.
+    /// `lease`: no other replica takes them before. The claim is marked as one
+    /// held to the other hub's limits (`held_lease`): the database skips any
+    /// other, a replica's from before the limits.
     pub async fn due(
         &self,
         now: DateTime<Utc>,
@@ -962,7 +964,7 @@ impl PgTalks {
         let client = self.pool.get().await?;
         let ids: Vec<Uuid> = client
             .query(
-                "UPDATE talks SET lease_until = $2 WHERE id IN (SELECT id FROM talks \
+                "UPDATE talks SET lease_until = $2, held_lease = $2 WHERE id IN (SELECT id FROM talks \
                      WHERE state = 'open' AND next_at <= $1 \
                      AND (lease_until IS NULL OR lease_until <= $1) \
                      ORDER BY next_at LIMIT $3 FOR UPDATE SKIP LOCKED) RETURNING id",
