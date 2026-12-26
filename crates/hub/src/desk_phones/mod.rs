@@ -31,7 +31,7 @@ pub(crate) mod approvals;
 pub mod keys;
 pub(crate) mod link;
 pub(crate) mod listen;
-mod messages;
+pub(crate) mod messages;
 mod owned;
 pub(crate) mod pairing;
 pub(crate) mod reach;

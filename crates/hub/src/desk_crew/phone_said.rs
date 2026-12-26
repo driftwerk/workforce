@@ -140,7 +140,8 @@ fn dm_holds(service: &AgentService, owner: &str, mark: &str) -> Result<bool> {
 
 /// What answers the message kept under `mark` in the DM of `owner` with the
 /// agent of `service`: none when the DM doesn't hold it, and no row when
-/// nothing does.
+/// nothing does. What comes after words the person said elsewhere may answer
+/// those, and isn't taken for this one's.
 pub(crate) fn answer_kept(
     service: &AgentService,
     owner: &str,
@@ -150,9 +151,15 @@ pub(crate) fn answer_kept(
         return Ok(None);
     }
     let dm = service.sessions.find(DESK_CHANNEL, owner)?;
+    let phone_of = |mark: &str| sent_from(mark).map(|(phone, _)| phone);
+    let elsewhere = |m: &&SessionMessage| {
+        let theirs = m.role == MessageRole::User && !continues(&m.content);
+        theirs && m.external_id.as_deref().and_then(phone_of) != phone_of(mark)
+    };
     let after = dm.iter().flat_map(|dm| {
         let said = |m: &SessionMessage| m.external_id.as_deref() == Some(mark);
-        dm.messages.iter().skip_while(move |m| !said(m))
+        let since = dm.messages.iter().skip_while(move |m| !said(m));
+        since.take_while(|m| !elsewhere(m))
     });
     let answers = |m: &SessionMessage| {
         let beside = |kind| kind != DeliveryKind::Resumed;
@@ -542,7 +549,8 @@ impl CrewHub {
                 );
                 let told = async {
                     if heard.await.is_ok() {
-                        kept().await;
+                        self.has_its_turn(message, true).await;
+                        at.send_replace(Said::Kept);
                     }
                 };
                 let answered = tokio::join!(turn, told).0.map(drop);
@@ -572,10 +580,36 @@ impl CrewHub {
             .offered(message.service, message.owner, message.mark, message.text)
             .await;
         match taken {
-            true => self.shown_anew(message.service, message.owner).await,
+            true => {
+                self.has_its_turn(message, false).await;
+                self.shown_anew(message.service, message.owner).await;
+            }
             false => begins.waits().await,
         }
         Ok(taken)
+    }
+
+    /// Keeps that a turn has `message`, which the DM `holds` or not yet,
+    /// though another copy of the hub whose turn didn't take it has it wait
+    /// again: that turn is cut when the person took it back meanwhile.
+    async fn has_its_turn(&self, message: &Message<'_>, holds: bool) {
+        let Kept { store, agent, of } = message.kept;
+        let has = async {
+            if store.phone_message_has_turn(agent, of, holds).await? != Some(MessageState::Stopped)
+            {
+                return Ok(());
+            }
+            let service = message.service;
+            if let Some(dm) = service.sessions.find(DESK_CHANNEL, message.owner)? {
+                let stop = TurnControl::CancelMessage {
+                    id: message.mark.to_string(),
+                    known: Vec::new(),
+                };
+                steer(service.nats().as_ref(), service, &dm.id, stop).await;
+            }
+            eyre::Ok(())
+        };
+        noted(agent, has).await;
     }
 
     /// Keeps that `row`, which the boss of `c` told the person in their DM,

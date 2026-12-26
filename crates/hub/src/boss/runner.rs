@@ -30,7 +30,7 @@ use super::channels::Event;
 use super::closing::{BossTurn, Closing};
 use super::deliver::{self, Carded, Word};
 use super::limit::{Round, PAUSES};
-use super::store::{BossStore, Conversation, Notice, NoticeKind, PauseWhy, Pausing};
+use super::store::{BossStore, Conversation, Notice, NoticeKind, PauseWhy};
 use super::{roundup, work, Bosses};
 use crate::notices::promises::open_lines;
 use crate::notices::NoticeStore;
@@ -824,34 +824,27 @@ impl Runner {
     /// since, without that message: a pause would hold their newer words.
     async fn stopped(&self, c: &Conversation, turn: &BossTurn, given: &[Notice]) -> Result<()> {
         let store = self.bosses.store.as_ref();
-        let paused = store.pause(c.id, PauseWhy::Stop, None).await?;
-        let paused_already = paused == Pausing::Renewed;
-        let Some(known) = turn.cut_knowing().filter(|_| !paused_already) else {
-            return Ok(());
-        };
         // Words given to it as it was cut are newer ones too.
-        let on = given
-            .iter()
-            .filter(|n| n.notice.kind == NoticeKind::Person)
-            .filter(|n| known.contains(&heard_as(n.seq)))
-            .max_by_key(|n| n.seq);
+        let on = turn.cut_knowing().and_then(|known| {
+            given
+                .iter()
+                .filter(|n| n.notice.kind == NoticeKind::Person)
+                .filter(|n| known.contains(&heard_as(n.seq)))
+                .max_by_key(|n| n.seq)
+        });
         let Some(on) = on else {
+            store.pause(c.id, PauseWhy::Stop, None).await?;
             return Ok(());
         };
-        let theirs = Some([NoticeKind::Person].as_slice());
-        let waiting = store.pending_of(c.id, theirs, ROUND_NOTICES).await?;
-        if waiting.iter().any(|n| n.seq > on.seq) {
-            let dedupe = &on.notice.dedupe;
-            if store
-                .take_back(c.id, dedupe, work::asks::TAKEN_BACK)
-                .await?
-            {
-                work::asks::taken_back(store, c, dedupe).await?;
-            }
-            // Unless they stopped it as a whole meanwhile.
-            if turn.cut_knowing().is_some() {
-                store.resume(c.id, &[PauseWhy::Stop]).await?;
-            }
+        if store.stop_unless_said_since(c.id, on.seq).await? {
+            return Ok(());
+        }
+        let dedupe = &on.notice.dedupe;
+        if store
+            .take_back(c.id, dedupe, work::asks::TAKEN_BACK)
+            .await?
+        {
+            work::asks::taken_back(store, c, dedupe).await?;
         }
         Ok(())
     }

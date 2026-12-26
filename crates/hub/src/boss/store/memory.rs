@@ -314,6 +314,35 @@ fn after(lease: Duration) -> Result<DateTime<Utc>> {
     Ok(Utc::now() + chrono::Duration::from_std(lease)?)
 }
 
+/// Pauses `c` for `why` until then ([`BossStore::pause`]).
+fn pause(c: &mut Conversation, why: PauseWhy, until: Option<DateTime<Utc>>) -> Pausing {
+    let under = why.goes_beneath(c.pause.as_ref().map(|p| p.why));
+    let held = match under {
+        true => &mut c.beneath,
+        false => &mut c.pause,
+    };
+    let pausing = why.over(held.as_ref().map(|p| p.why));
+    match pausing {
+        Pausing::Paused => {
+            *held = Some(Pause {
+                why,
+                at: Utc::now(),
+                until,
+            })
+        }
+        Pausing::Renewed => {
+            if let Some(pause) = held.as_mut() {
+                pause.until = until;
+            }
+        }
+        Pausing::Outranked => {}
+    }
+    match under {
+        true => Pausing::Outranked,
+        false => pausing,
+    }
+}
+
 #[async_trait]
 impl BossStore for MemoryBossStore {
     async fn now(&self) -> Result<DateTime<Utc>> {
@@ -650,33 +679,24 @@ impl BossStore for MemoryBossStore {
         why: PauseWhy,
         until: Option<DateTime<Utc>>,
     ) -> Result<Pausing> {
+        Ok(pause(self.rows.lock().conversation(id)?, why, until))
+    }
+
+    async fn stop_unless_said_since(&self, id: Uuid, seq: i64) -> Result<bool> {
         let mut rows = self.rows.lock();
+        let said = rows.inbox.values().any(|n| {
+            n.notice.conversation == id
+                && n.notice.kind == NoticeKind::Person
+                && n.state == NoticeState::Pending
+                && n.seq > seq
+        });
         let c = rows.conversation(id)?;
-        let under = why.goes_beneath(c.pause.as_ref().map(|p| p.why));
-        let held = match under {
-            true => &mut c.beneath,
-            false => &mut c.pause,
-        };
-        let pausing = why.over(held.as_ref().map(|p| p.why));
-        match pausing {
-            Pausing::Paused => {
-                *held = Some(Pause {
-                    why,
-                    at: Utc::now(),
-                    until,
-                })
-            }
-            Pausing::Renewed => {
-                if let Some(pause) = held.as_mut() {
-                    pause.until = until;
-                }
-            }
-            Pausing::Outranked => {}
+        let stopped = c.pause.as_ref().is_some_and(|p| p.why == PauseWhy::Stop);
+        if said && !stopped {
+            return Ok(false);
         }
-        Ok(match under {
-            true => Pausing::Outranked,
-            false => pausing,
-        })
+        pause(c, PauseWhy::Stop, None);
+        Ok(true)
     }
 
     async fn resume(&self, id: Uuid, whys: &[PauseWhy]) -> Result<Option<Pause>> {

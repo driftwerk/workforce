@@ -606,6 +606,46 @@ async fn locked_pauses(tx: &Transaction<'_>, id: Uuid) -> Result<(Option<Pause>,
     Ok((pause_of(&row, "paused")?, pause_of(&row, "beneath")?))
 }
 
+/// Pauses conversation `id` for `why` until then ([`BossStore::pause`]).
+async fn pause_in(
+    tx: &Transaction<'_>,
+    id: Uuid,
+    why: PauseWhy,
+    until: Option<DateTime<Utc>>,
+) -> Result<Pausing> {
+    let (pause, beneath) = locked_pauses(tx, id).await?;
+    let under = why.goes_beneath(pause.as_ref().map(|p| p.why));
+    let (held, column) = match under {
+        true => (beneath, "beneath"),
+        false => (pause, "paused"),
+    };
+    let pausing = why.over(held.map(|p| p.why));
+    match pausing {
+        Pausing::Paused => {
+            tx.execute(
+                &format!(
+                    "UPDATE conversations SET {column}_why = $2, {column}_at = now(), \
+                     {column}_until = $3 WHERE id = $1"
+                ),
+                &[&id, &why.as_str(), &until],
+            )
+            .await?;
+        }
+        Pausing::Renewed => {
+            tx.execute(
+                &format!("UPDATE conversations SET {column}_until = $2 WHERE id = $1"),
+                &[&id, &until],
+            )
+            .await?;
+        }
+        Pausing::Outranked => {}
+    }
+    Ok(match under {
+        true => Pausing::Outranked,
+        false => pausing,
+    })
+}
+
 #[async_trait]
 impl BossStore for PostgresBossStore {
     async fn now(&self) -> Result<DateTime<Utc>> {
@@ -913,38 +953,29 @@ impl BossStore for PostgresBossStore {
     ) -> Result<Pausing> {
         let mut client = self.pool.get().await?;
         let tx = client.transaction().await?;
-        let (pause, beneath) = locked_pauses(&tx, id).await?;
-        let under = why.goes_beneath(pause.as_ref().map(|p| p.why));
-        let (held, column) = match under {
-            true => (beneath, "beneath"),
-            false => (pause, "paused"),
-        };
-        let pausing = why.over(held.map(|p| p.why));
-        match pausing {
-            Pausing::Paused => {
-                tx.execute(
-                    &format!(
-                        "UPDATE conversations SET {column}_why = $2, {column}_at = now(), \
-                         {column}_until = $3 WHERE id = $1"
-                    ),
-                    &[&id, &why.as_str(), &until],
-                )
-                .await?;
-            }
-            Pausing::Renewed => {
-                tx.execute(
-                    &format!("UPDATE conversations SET {column}_until = $2 WHERE id = $1"),
-                    &[&id, &until],
-                )
-                .await?;
-            }
-            Pausing::Outranked => {}
-        }
+        let pausing = pause_in(&tx, id, why, until).await?;
         tx.commit().await?;
-        Ok(match under {
-            true => Pausing::Outranked,
-            false => pausing,
-        })
+        Ok(pausing)
+    }
+
+    async fn stop_unless_said_since(&self, id: Uuid, seq: i64) -> Result<bool> {
+        let mut client = self.pool.get().await?;
+        let tx = client.transaction().await?;
+        let (pause, _) = locked_pauses(&tx, id).await?;
+        let said: bool = tx
+            .query_one(
+                "SELECT EXISTS (SELECT 1 FROM inbox WHERE conversation = $1 AND seq > $2 \
+                 AND state = 'pending' AND kind = $3)",
+                &[&id, &seq, &NoticeKind::Person.as_str()],
+            )
+            .await?
+            .try_get(0)?;
+        if said && pause.is_none_or(|p| p.why != PauseWhy::Stop) {
+            return Ok(false);
+        }
+        pause_in(&tx, id, PauseWhy::Stop, None).await?;
+        tx.commit().await?;
+        Ok(true)
     }
 
     async fn resume(&self, id: Uuid, whys: &[PauseWhy]) -> Result<Option<Pause>> {

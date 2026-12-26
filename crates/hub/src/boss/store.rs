@@ -937,6 +937,11 @@ pub trait BossStore: Send + Sync {
     /// as outranked.
     async fn pause(&self, id: Uuid, why: PauseWhy, until: Option<DateTime<Utc>>)
         -> Result<Pausing>;
+    /// Pauses the conversation for the person's Stop, or, when words of
+    /// theirs after the notice `seq` wait, leaves it as it is: whether it is
+    /// stopped. It is in one step, so no Stop but the person's own is ever
+    /// there to lift.
+    async fn stop_unless_said_since(&self, id: Uuid, seq: i64) -> Result<bool>;
     /// Lifts the pause when it is for one of `whys`, or the one the
     /// person's stop of all their conversations holds beneath it: the pause
     /// lifted, when none is left.

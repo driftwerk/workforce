@@ -2138,3 +2138,45 @@ async fn a_context_started_over_is_given_the_person_s_own_words_again() {
         "the words a fresh transcript's own input carries aren't given twice"
     );
 }
+
+/// The person's Stop of a conversation, put on as the runner goes on from a
+/// turn stopped for one message, stays.
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_put_on_as_a_boss_goes_on_from_a_message_stays() {
+    use crate::boss::store::postgres::PostgresBossStore;
+
+    let build = PostgresBossStore::build_pool;
+    workforce_postgres::test_support::with_test_pool(build, |pool| async move {
+        let store = PostgresBossStore::with_pool(pool.clone()).await.unwrap();
+        let store: Arc<dyn BossStore> = Arc::new(store);
+        let stops = format!(
+            "CREATE FUNCTION stops() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+             UPDATE boss.conversations SET paused_why = 'stop', paused_at = now(), \
+             paused_until = NULL WHERE id = NEW.conversation; RETURN NEW; END $$; \
+             CREATE TRIGGER stops AFTER UPDATE ON boss.inbox FOR EACH ROW \
+             WHEN (NEW.note = '{}') EXECUTE FUNCTION stops()",
+            work::asks::TAKEN_BACK
+        );
+        pool.get()
+            .await
+            .unwrap()
+            .batch_execute(&stops)
+            .await
+            .unwrap();
+        let fleet = Fleet::default();
+        let stopped = Turn::StoppedForAMessage(Arc::clone(&store), false);
+        let fake = Fake::new(&fleet, true, [stopped, Turn::Kept]);
+        let r = runner(&store, &fake);
+        let c = conversation(store.as_ref()).await;
+        person(store.as_ref(), &c, UNSAID, "Categorise the todo tickets.").await;
+        r.woken(c.id).await.unwrap();
+
+        let pause = store.conversation(c.id).await.unwrap().unwrap().pause;
+        assert_eq!(pause.map(|p| p.why), Some(PauseWhy::Stop));
+        assert_eq!(fake.inputs().len(), 1);
+        let since = store.noticed(c.id, SINCE).await.unwrap().unwrap();
+        assert_eq!(since.state, NoticeState::Pending);
+    })
+    .await;
+}

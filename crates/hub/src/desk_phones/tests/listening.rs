@@ -19,10 +19,11 @@ use crate::boss::person::SPOKEN;
 use crate::boss::store::NewNotice;
 use crate::boss::work::asks::TAKEN_BACK;
 use crate::desk_crew::phone_said::turn_over;
-use crate::desk_crew::tests::agent_configured;
+use crate::desk_crew::tests::{agent_configured, eventually};
 use crate::hub_core::live_turns::{relay, Applied, Control, Ending, LiveTurn};
 use crate::serve::TurnInbox;
 use crate::session_push::{self, SessionPush};
+use crate::slack_manager::RESUME_PROMPT;
 
 const LISTEN: &str = "/api/desk/dm/scout/listen";
 const BOSS: &str = "[oversight]\nenabled = true\n";
@@ -486,8 +487,8 @@ async fn a_message_a_hub_died_on_is_told_as_the_conversation_has_it() {
         let dir = tempfile::tempdir().unwrap();
         let hub = hub_overseen(pool.clone(), dir.path(), BOSS).await;
         let phone = hub.paired(false).await;
-        let ids = [(); 7].map(|()| Uuid::new_v4());
-        let [answered, crashed, later, both, joined, unanswered, _] = ids;
+        let ids = [(); 8].map(|()| Uuid::new_v4());
+        let [answered, crashed, later, both, joined, overtaken, unanswered, _] = ids;
         let store = hub.other.store();
         for id in ids {
             store.phone_message_said(phone, "scout", id).await.unwrap();
@@ -502,12 +503,21 @@ async fn a_message_a_hub_died_on_is_told_as_the_conversation_has_it() {
             (later, Some("a2")),
             (both, None),
             (joined, Some("a3")),
+            (overtaken, None),
             (unanswered, None),
         ];
         for (id, answer) in said {
             let mark = theirs_mark(Some(phone), &id.to_string());
             dm.push_message(SessionMessage::user("Is it out?", Some(&mark), None, None));
-            if let Some(answer) = answer {
+            let beside = match id {
+                _ if id == answered => Some((RESUME_PROMPT, None)),
+                _ if id == overtaken => Some(("And the docs?", Some("a4"))),
+                _ => None,
+            };
+            if let Some((said, _)) = beside {
+                dm.push_message(SessionMessage::user(said, None, None, None));
+            }
+            if let Some(answer) = answer.or(beside.and_then(|(_, answer)| answer)) {
                 let mut row = row(answer, "It is.", DeskMark::default());
                 row.desk = None;
                 dm.push_message(row);
@@ -527,7 +537,7 @@ async fn a_message_a_hub_died_on_is_told_as_the_conversation_has_it() {
             })
         };
         let on_its_way = || ("answering".to_string(), json!(false), json!([]));
-        assert_eq!(states().await, [(); 7].map(|()| on_its_way()));
+        assert_eq!(states().await, [(); 8].map(|()| on_its_way()));
         let of = [(phone, later)];
         let ended = store.phone_messages_ended("scout", &of, MessageState::Answered, Some("a2"));
         ended.await.unwrap();
@@ -539,7 +549,7 @@ async fn a_message_a_hub_died_on_is_told_as_the_conversation_has_it() {
         };
         ages().await;
         let turn = Writing::begins(&hub, &hub.sid(), None).await;
-        assert_eq!(states().await[6], on_its_way(), "while a turn runs");
+        assert_eq!(states().await[7], on_its_way(), "while a turn runs");
         drop(turn);
         ages().await;
         let failed = |kept: bool| ("failed".to_string(), json!(kept), json!([]));
@@ -552,6 +562,7 @@ async fn a_message_a_hub_died_on_is_told_as_the_conversation_has_it() {
                 answered("a2"),
                 answered("a3"),
                 answered("a3"),
+                failed(true),
                 failed(true),
                 failed(false)
             ]
@@ -858,6 +869,93 @@ async fn a_message_said_again_where_its_turn_isnt_is_still_that_turns() {
             .unwrap();
         let theirs = Writing::on(&hub, &theirs_mark(Some(phone), &next.to_string())).await;
         stops(next, theirs).await;
+    })
+    .await;
+}
+
+/// A message another copy of the hub had wait again, once a turn here was to
+/// have it, is that turn's: it says so, and stopping it cuts it, as it is cut
+/// for one stopped in between.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_had_wait_again_elsewhere_is_the_turns_that_has_it() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub_overseen(pool.clone(), dir.path(), BOSS).await;
+        hub.thinks().await;
+        let store = hub.other.store();
+        // As its turn begins, the other copy has it `state` once.
+        let elsewhere = async |state: &str| {
+            let client = pool.get().await.unwrap();
+            let sql = format!(
+                "CREATE OR REPLACE FUNCTION elsewhere() RETURNS trigger LANGUAGE plpgsql AS \
+                 $$ BEGIN NEW.state := '{state}'; RETURN NEW; END $$; \
+                 CREATE OR REPLACE TRIGGER elsewhere BEFORE UPDATE ON desk_phone_messages \
+                 FOR EACH ROW WHEN (OLD.at = OLD.said_at AND NEW.state = 'answering') \
+                 EXECUTE FUNCTION elsewhere()"
+            );
+            client.batch_execute(&sql).await.unwrap();
+        };
+        let says = |app: &Router, id: Uuid| {
+            let (app, body) = (app.clone(), json!({ "id": id, "text": "Is it out?" }));
+            tokio::spawn(async move { ask(&app, "POST", SAY, body).await })
+        };
+        let becomes = async |phone: Uuid, id: Uuid, state: MessageState| {
+            eventually("where it stands", async || {
+                let read = store.phone_messages(phone, "scout", &[id]).await.unwrap();
+                read.iter()
+                    .any(|m| m.id == id && m.state == state)
+                    .then_some(())
+            })
+            .await;
+        };
+        let free = async || {
+            eventually("no turn of the DM", async || {
+                let asked = hub
+                    .scout()
+                    .live_turns
+                    .apply(&hub.sid(), Control::Snapshot)
+                    .await;
+                (asked == Applied::NotLive).then_some(())
+            })
+            .await;
+        };
+
+        let phone = hub.paired(false).await;
+        let app = hub.app(phone).await;
+        elsewhere("waiting").await;
+        let own = Uuid::new_v4();
+        assert_eq!(says(&app, own).await.unwrap().1["kept"], true);
+        becomes(phone, own, MessageState::Answering).await;
+        assert!(hub.stops(&app, own).await.0);
+        free().await;
+
+        elsewhere("stopped").await;
+        let stopped = Uuid::new_v4();
+        says(&app, stopped).await.unwrap();
+        free().await;
+        becomes(phone, stopped, MessageState::Stopped).await;
+
+        elsewhere("waiting").await;
+        let phone = hub.paired(true).await;
+        let app = hub.app(phone).await;
+        let (turn, joins) = (
+            Writing::begins(&hub, &hub.sid(), None).await,
+            Uuid::new_v4(),
+        );
+        let said = says(&app, joins);
+        becomes(phone, joins, MessageState::Answering).await;
+        let cut = turn._turn.cancel_token();
+        let ends = async {
+            cut.cancelled().await;
+            let of = [(phone, joins)];
+            let ended = store.phone_messages_ended("scout", &of, MessageState::Stopped, None);
+            ended.await.unwrap();
+            drop(turn);
+        };
+        let both = async { tokio::join!(hub.stops(&app, joins), ends) };
+        let both = tokio::time::timeout(Duration::from_secs(30), both).await;
+        assert!(both.expect("its turn is cut").0 .0);
+        said.await.unwrap();
     })
     .await;
 }

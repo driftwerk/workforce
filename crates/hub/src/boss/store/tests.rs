@@ -1285,6 +1285,39 @@ pub(super) async fn people(store: &dyn BossStore) {
     assert_eq!(store.people().await.unwrap(), [(sam, 1)]);
 }
 
+/// Stopped for a message, a conversation is paused unless the person said
+/// more since; one they stopped already stays so.
+async fn stops_unless_said_since(store: &dyn BossStore) {
+    let c = conversation(store, &Uuid::new_v4().to_string(), "")
+        .await
+        .id;
+    let records = async |kind, dedupe: &str| {
+        let recorded = store.record(&notice(c, kind, dedupe)).await;
+        recorded.unwrap().unwrap()
+    };
+    let stops = async |seq| store.stop_unless_said_since(c, seq).await.unwrap();
+    let paused = async || {
+        let now = store.conversation(c).await.unwrap().unwrap();
+        now.pause.map(|p| p.why)
+    };
+    let on = records(NoticeKind::Person, "m1").await;
+    records(NoticeKind::TurnEnd, "e1").await;
+    assert!(stops(on).await, "nothing of theirs since");
+    assert_eq!(paused().await, Some(PauseWhy::Stop));
+    store.resume(c, &[PauseWhy::Stop]).await.unwrap();
+
+    let since = records(NoticeKind::Person, "m2").await;
+    assert!(!stops(on).await);
+    assert_eq!(paused().await, None);
+    assert!(stops(since).await, "they said no more than that");
+    assert!(stops(on).await, "it is stopped already");
+    assert_eq!(paused().await, Some(PauseWhy::Stop));
+    store.resume(c, &[PauseWhy::Stop]).await.unwrap();
+
+    store.give(c, &[since], "t1").await.unwrap();
+    assert!(stops(on).await, "a turn has what they said");
+}
+
 pub(super) async fn stops(store: &dyn BossStore) {
     let (kingsley, sam) = (unique("kingsley"), unique("sam"));
     let whys = async |id: Uuid| {
@@ -3347,6 +3380,7 @@ mod memory {
         tally,
         running_sessions,
         stops,
+        stops_unless_said_since,
         slack_threads,
         slack_line,
         update_settings,
@@ -3464,6 +3498,7 @@ mod postgres {
         tally,
         running_sessions,
         stops,
+        stops_unless_said_since,
         slack_threads,
         slack_line,
         update_settings,

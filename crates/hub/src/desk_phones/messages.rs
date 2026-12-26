@@ -159,7 +159,11 @@ struct Boss {
 /// What stops the turn of `c`, given `notices`, as far as it is on the
 /// person's words kept under `dedupe`: why nothing does, when it hasn't them
 /// or has newer ones.
-fn given_in(notices: &[Notice], c: &Conversation, dedupe: &str) -> Result<TurnControl, Applied> {
+pub(crate) fn given_in(
+    notices: &[Notice],
+    c: &Conversation,
+    dedupe: &str,
+) -> Result<TurnControl, Applied> {
     let given = |n: &&Notice| n.state == NoticeState::Given;
     let words = notices
         .iter()

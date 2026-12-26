@@ -167,6 +167,30 @@ impl DeskStore {
             .await
     }
 
+    /// Keeps that a turn with `agent` has message `of`, which the agent's
+    /// conversation `holds` or not yet: whatever kept it waiting, or failed,
+    /// until now. Where it stands then; none once that turn is over.
+    pub async fn phone_message_has_turn(
+        &self,
+        agent: &str,
+        (phone, id): Named,
+        holds: bool,
+    ) -> Result<Option<MessageState>> {
+        let client = self.pool().get().await?;
+        client
+            .query_opt(
+                "UPDATE desk_phone_messages SET kept = $4, at = now(), \
+                   state = CASE WHEN state IN ('waiting', 'failed') THEN 'answering' \
+                     ELSE state END \
+                 WHERE phone = $1 AND agent = $2 AND id = $3 AND NOT kept RETURNING state",
+                &[&phone, &agent, &id, &holds],
+            )
+            .await
+            .context("keeping that a turn has a phone's message")?
+            .map(|row| MessageState::parse(row.try_get(0)?))
+            .transpose()
+    }
+
     /// Keeps that message `of` failed before `agent` had it.
     pub async fn phone_message_failed(&self, agent: &str, of: Named) -> Result<()> {
         self.phone_message_set(
@@ -532,6 +556,48 @@ mod tests {
                 let is = store.phone_reply_is_a_laters("scout", (phone, id), "r1");
                 assert_eq!(is.await.unwrap(), laters);
             }
+        })
+        .await;
+    }
+
+    /// Of two copies of the hub that begin a turn on a message, the one whose
+    /// turn has it says where it stands, however late the other gives up.
+    #[tokio::test]
+    async fn a_message_a_turn_has_is_answering_whoever_had_it_wait() {
+        with_test_pool(crate::store::build_pool, |pool| async move {
+            let store = DeskStore::with_pool(pool.clone()).await.unwrap();
+            let phone = paired(&store, "person-1", true).await.id;
+            for holds in [true, false] {
+                let of = (phone, Uuid::new_v4());
+                let has = async || {
+                    let has = store.phone_message_has_turn("scout", of, holds);
+                    has.await.unwrap()
+                };
+                let stands = async || {
+                    let read = store.phone_messages(phone, "scout", &[of.1]).await;
+                    let read = read.unwrap().into_iter().find(|m| m.id == of.1);
+                    read.map(|m| (m.state, m.kept)).unwrap()
+                };
+                let said = store.phone_message_said(phone, "scout", of.1);
+                said.await.unwrap();
+                for begun in [Begun::Now, Begun::Already] {
+                    let begins = store.phone_message_begins("scout", of);
+                    assert_eq!(begins.await.unwrap(), begun);
+                }
+                store.phone_message_waits("scout", of).await.unwrap();
+                assert_eq!(has().await, Some(MessageState::Answering));
+                assert_eq!(stands().await, (MessageState::Answering, holds));
+
+                let one = [of];
+                let ended = store.phone_messages_ended("scout", &one, MessageState::Failed, None);
+                ended.await.unwrap();
+                assert_eq!(has().await, None, "that turn is over");
+                assert_eq!(stands().await.0, MessageState::Failed);
+            }
+            let taken = (phone, Uuid::new_v4());
+            assert!(store.phone_message_stops("scout", taken).await.unwrap());
+            let has = store.phone_message_has_turn("scout", taken, true).await;
+            assert_eq!(has.unwrap(), Some(MessageState::Stopped));
         })
         .await;
     }
