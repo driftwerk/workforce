@@ -4105,12 +4105,21 @@ mod tests {
         #[test]
         fn what_would_ask_is_refused_in_a_talk_and_only_there() {
             use crate::talk::testing::{as_turn, in_talk_of};
-            let posted = || post(&guarded("C2", false), &permissive_policy());
+            // No write to a chat: a talk is refused those before anything asks.
+            let filed = || {
+                gate_tool_call(
+                    &guarded("C2", false),
+                    &permissive_policy(),
+                    &registry(),
+                    "linear.issue_create",
+                    &serde_json::json!({ "title": "Plan" }),
+                )
+            };
             assert!(matches!(
-                as_turn("desk", "alice", posted),
+                as_turn("desk", "alice", filed),
                 GateOutcome::RequireApproval { .. }
             ));
-            match in_talk_of("alice", posted) {
+            match in_talk_of("alice", filed) {
                 GateOutcome::Blocked { reason, .. } => {
                     assert!(reason.contains("needs the person's OK"), "{reason}")
                 }

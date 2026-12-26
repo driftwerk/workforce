@@ -107,6 +107,7 @@ Another agent writes a talk's messages, and hears its answers.
 
 ### What is not held
 
+- A service the person set to write to people by itself still does: a payment recorded against an invoice they set to say thank you, a ticket's watchers told of a comment. A talk can turn none of FreeAgent's invoice emails on, nor mark an invoice sent or scheduled, nor subscribe anyone to a ticket.
 - `http.request` and `web.fetch` may read any public address, and some addresses act when they are read: a webhook that takes a GET sends something. The hub can't tell those apart. A method that changes anything (POST and the like) is refused.
 - A turn already running when the person stops the talk, or revokes the key, runs to its end or its hour's limit, as `agent.chat`'s does. Its answer isn't kept.
 - When two of a person's identities are merged, the moved one's talks can't be continued: their channel names the old identity, so they are refused.
