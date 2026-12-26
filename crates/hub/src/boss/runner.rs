@@ -501,8 +501,9 @@ impl Runner {
 
     /// When a fresh round of `c` is owed on `pending`, oldest first: never
     /// for its children's routine words alone ([`super::channels::wakes`]),
-    /// which wait for the next; else at once, unless every one of them only
-    /// settles and a round would not be full, when the oldest has waited
+    /// which wait for the next, unless they fill a round, so what waits
+    /// behind them is never hidden; else at once, unless every one of them
+    /// only settles and a round would not be full, when the oldest has waited
     /// [`Hands::settle`], as the store's clock reads, so a burst of them is
     /// one round on any replica; and not before the cards on their way of
     /// the turns it tells of have come, or waited long enough
@@ -511,7 +512,9 @@ impl Runner {
         let Some(oldest) = pending.first() else {
             return Ok(Owed::Nothing);
         };
-        if !pending.iter().any(|n| super::channels::wakes(&n.notice)) {
+        if pending.len() < ROUND_NOTICES
+            && !pending.iter().any(|n| super::channels::wakes(&n.notice))
+        {
             return Ok(Owed::Nothing);
         }
         let store = self.bosses.store.as_ref();
@@ -584,8 +587,10 @@ impl Runner {
                 return Ok(true);
             };
             if super::helpers::is_ended(&c) {
-                super::helpers::ended(&self.bosses, &c).await?;
-                return Ok(true);
+                match super::helpers::ended(&self.bosses, &c).await? {
+                    true => return Ok(true),
+                    false => continue,
+                }
             }
             if c.pause.is_some() {
                 return Ok(true);
@@ -736,7 +741,7 @@ impl Runner {
                 true
             }
             Ended::Stopped => {
-                store.pause(c.id, PauseWhy::Stop, None).await?;
+                self.stopped(c).await?;
                 false
             }
             Ended::Cut | Ended::Unrun => false,
@@ -874,7 +879,7 @@ impl Runner {
             Ended::Kept { .. } | Ended::Cut | Ended::Unrun => {}
             Ended::Stalled => self.unfinished(c, &again).await,
             Ended::Stopped => {
-                store.pause(c.id, PauseWhy::Stop, None).await?;
+                self.stopped(c).await?;
                 return Ok(true);
             }
             Ended::Failed(error) => {
@@ -942,6 +947,20 @@ impl Runner {
         }
         let compacting = Compacting(Arc::clone(self), c.id);
         tokio::spawn(async move { compacting.0.hands.compact(&c).await });
+    }
+
+    /// `c`'s turn stopped: paused until it is resumed, or ended as a
+    /// helper main stops is, unless it was started again meanwhile.
+    async fn stopped(&self, c: &Conversation) -> Result<()> {
+        match super::helpers::is_helper(c) {
+            true => super::helpers::ended(&self.bosses, c).await.map(drop),
+            false => self
+                .bosses
+                .store
+                .pause(c.id, PauseWhy::Stop, None)
+                .await
+                .map(drop),
+        }
     }
 
     /// `c`'s turn failed with `error`: it waits longer each time, and the

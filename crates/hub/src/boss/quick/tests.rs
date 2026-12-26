@@ -30,6 +30,7 @@ fn conversation(child: bool) -> Conversation {
             archived_at: None,
             watch: false,
             helper: false,
+            starts: 0,
         }),
     }
 }

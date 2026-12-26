@@ -6,7 +6,7 @@
 use serde_json::json;
 
 use super::*;
-use crate::boss::store::ChannelState;
+use crate::boss::store::{ChannelState, NoticeState};
 use crate::boss::work::{self, asks};
 
 /// The id of the person's message `text` in main's DM.
@@ -402,7 +402,7 @@ async fn an_answer_posted_before_its_hub_went_is_posted_once_and_closes_its_requ
             .get_or_create(DESK_CHANNEL, PERSON, hub.overseer.agent_id.as_str())
             .unwrap();
         dm.push_message(SessionMessage {
-            id: crate::boss::helpers::answer_id(helper, 0, std::slice::from_ref(&ask)),
+            id: crate::boss::helpers::answer_id(helper, 1, std::slice::from_ref(&ask)),
             role: MessageRole::Assistant,
             ..SessionMessage::user(first, None, None, None)
         });
@@ -1128,63 +1128,66 @@ async fn an_answer_told_again_by_a_turn_lost_after_it_closed_its_request_is_post
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_stop_cut_short_is_finished_by_stopping_it_again() {
+async fn a_helper_stopped_and_started_again_is_briefed_again_and_runs() {
     on_postgres(|pool, kept| async move {
         let dir = tempfile::tempdir().unwrap();
         let hub = Hub::start(dir.path(), pool, &kept, &conversing("")).await;
         let store = kept.store.as_ref();
         let c = hub.conversation().await;
         let asked = "Audit every migration for locks.";
-        let handle = handle_of(&c, asked);
-        hub.calls(
-            asked,
-            "crew.helper",
-            json!({ "action": "start", "ask": handle }),
-        )
-        .await;
-        hub.stalls(&brief_of(&handle)).await;
-        says(&hub, &c, asked, true).await;
-        let helper = helper_on(&kept, &c, asked).await;
-        eventually("its request handed to it", async || {
-            let ask = store.item(ask_of(&c, asked)).await.unwrap().unwrap();
-            (ask.held_by == Some(helper.id)).then_some(())
-        })
-        .await;
-
-        store
-            .pause(helper.id, crate::boss::store::PauseWhy::Stop, None)
-            .await
-            .unwrap();
-        store
-            .set_channel_state(helper.id, ChannelState::Archived)
-            .await
-            .unwrap();
-        let again = "Stop the migration audit.";
-        hub.calls(
-            again,
-            "crew.helper",
-            json!({ "action": "stop", "helper": helper.id.to_string() }),
-        )
-        .await;
-        says(&hub, &c, again, true).await;
-        eventually("its request main's again", async || {
-            let ask = store.item(ask_of(&c, asked)).await.unwrap().unwrap();
-            (ask.held_by == c.holds()).then_some(())
-        })
-        .await;
-        assert!(
-            !hub.sent()
+        says(&hub, &c, asked, false).await;
+        let words = store.pending(c.id, 10).await.unwrap();
+        asks::track(store, &c, &words).await.unwrap();
+        let ask = store.item(ask_of(&c, asked)).await.unwrap().unwrap();
+        let sessions = hub.overseer.sessions.as_ref();
+        let start = async || {
+            crate::boss::helpers::start(&hub.bosses, sessions, &c, &ask, "", chrono_tz::UTC)
                 .await
-                .iter()
-                .any(|b| b.contains("That helper has ended")),
-            "not refused as ended"
+                .unwrap()
+        };
+
+        let (helper, briefed) = start().await;
+        assert!(briefed);
+        assert!(
+            crate::boss::helpers::stop(&hub.bosses, &hub.overseer, &helper)
+                .await
+                .unwrap()
         );
+        assert_eq!(
+            store.item(ask.id).await.unwrap().unwrap().held_by,
+            c.holds()
+        );
+        let (again, briefed) = start().await;
+        assert!(briefed && again.id == helper.id);
+        assert_eq!(
+            store.item(ask.id).await.unwrap().unwrap().held_by,
+            Some(helper.id)
+        );
+        assert!(
+            !crate::boss::helpers::stop(&hub.bosses, &hub.overseer, &helper)
+                .await
+                .unwrap(),
+            "a stop of the helper as it was before it was started again leaves it be"
+        );
+        eventually(
+            "its second brief taken, however few turns it took",
+            async || {
+                store
+                    .noticed(helper.id, "helper:brief:2")
+                    .await
+                    .unwrap()
+                    .filter(|n| n.state != NoticeState::Pending && n.note.is_none())
+            },
+        )
+        .await;
+        let now = store.conversation(helper.id).await.unwrap().unwrap();
+        assert_eq!(now.child.unwrap().state, ChannelState::Open);
     })
     .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_helper_an_older_build_paused_as_a_channel_goes_on_or_ends() {
+async fn a_helper_an_older_build_paused_or_closed_as_a_channel_goes_on_or_ends() {
     on_postgres(|pool, kept| async move {
         let dir = tempfile::tempdir().unwrap();
         let hub = Hub::start(dir.path(), pool, &kept, &conversing("")).await;
@@ -1198,30 +1201,19 @@ async fn a_helper_an_older_build_paused_as_a_channel_goes_on_or_ends() {
             json!({ "action": "start", "ask": handle }),
         )
         .await;
-        hub.stalls(&brief_of(&handle)).await;
         says(&hub, &c, asked, true).await;
         let helper = helper_on(&kept, &c, asked).await;
         let ask = ask_of(&c, asked);
-        eventually("its request handed to it", async || {
-            let held = store.item(ask).await.unwrap().unwrap().held_by;
-            (held == Some(helper.id)).then_some(())
-        })
+        eventually(
+            "its request handed to it, its brief's turn over",
+            async || {
+                let held = store.item(ask).await.unwrap().unwrap().held_by;
+                let tally = store.tally(helper.id).await.unwrap();
+                (held == Some(helper.id) && tally.pending + tally.given == 0).then_some(())
+            },
+        )
         .await;
-
-        let paused = async |words: &str| {
-            store
-                .pause(helper.id, crate::boss::store::PauseWhy::Channels, None)
-                .await
-                .unwrap();
-            says(&hub, &c, words, true).await;
-        };
-        paused("What else is open?").await;
-        eventually("let go on while it holds its request", async || {
-            let now = store.conversation(helper.id).await.unwrap().unwrap();
-            now.pause.is_none().then_some(())
-        })
-        .await;
-        assert_eq!(
+        let state = async || {
             store
                 .conversation(helper.id)
                 .await
@@ -1229,18 +1221,32 @@ async fn a_helper_an_older_build_paused_as_a_channel_goes_on_or_ends() {
                 .unwrap()
                 .child
                 .unwrap()
-                .state,
-            ChannelState::Open
-        );
+                .state
+        };
 
-        store.hand(ask, c.id).await.unwrap();
-        paused("Anything new?").await;
-        eventually("ended once its request was given back", async || {
+        store
+            .pause(helper.id, crate::boss::store::PauseWhy::Channels, None)
+            .await
+            .unwrap();
+        says(&hub, &c, "What else is open?", true).await;
+        eventually("let go on while it holds its request", async || {
             let now = store.conversation(helper.id).await.unwrap().unwrap();
-            (now.pause.is_none() && now.child.unwrap().state == ChannelState::Archived)
-                .then_some(())
+            now.pause.is_none().then_some(())
         })
         .await;
+        assert_eq!(state().await, ChannelState::Open);
+
+        store.hand(ask, c.id).await.unwrap();
+        store
+            .set_channel_state(helper.id, ChannelState::Done)
+            .await
+            .unwrap();
+        says(&hub, &c, "Anything new?", true).await;
+        eventually("ended once its request was given back", async || {
+            (state().await == ChannelState::Archived).then_some(())
+        })
+        .await;
+        assert_eq!(store.item(ask).await.unwrap().unwrap().held_by, c.holds());
     })
     .await;
 }

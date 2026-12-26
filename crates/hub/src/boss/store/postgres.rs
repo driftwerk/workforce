@@ -333,6 +333,7 @@ fn child_of(row: &Row) -> Result<Option<Child>> {
                 archived_at: row.try_get("archived_at")?,
                 watch: row.try_get::<_, Option<String>>("role")?.as_deref() == Some(WATCH_ROLE),
                 helper: row.try_get::<_, Option<String>>("role")?.as_deref() == Some(HELPER_ROLE),
+                starts: row.try_get("starts")?,
             })
         })
         .transpose()
@@ -769,6 +770,85 @@ impl BossStore for PostgresBossStore {
         }
     }
 
+    async fn start_helper(&self, id: Uuid, starts: i64) -> Result<Option<Conversation>> {
+        self.first(
+            "UPDATE conversations SET channel_state = 'open', done_at = NULL, archived_at = NULL, \
+                 starts = starts + 1 \
+             WHERE id = $1 AND role = $2 AND starts = $3 RETURNING *",
+            &[&id, &HELPER_ROLE, &starts],
+            conversation_of,
+        )
+        .await
+    }
+
+    async fn end_helper(
+        &self,
+        id: Uuid,
+        starts: i64,
+        note: &str,
+        told: &(dyn Fn(&Notice) -> NewNotice + Send + Sync),
+    ) -> Result<Option<(Conversation, bool)>> {
+        let mut client = self.pool.get().await?;
+        let tx = client.transaction().await?;
+        let Some(ended) = tx
+            .query_opt(
+                "UPDATE conversations SET channel_state = 'archived', \
+                     done_at = COALESCE(done_at, now()), archived_at = COALESCE(archived_at, now()) \
+                 WHERE id = $1 AND role = $2 AND starts = $3 RETURNING *",
+                &[&id, &HELPER_ROLE, &starts],
+            )
+            .await?
+            .as_ref()
+            .map(conversation_of)
+            .transpose()?
+        else {
+            return Ok(None);
+        };
+        let root = ended.root();
+        let mut said = false;
+        for row in tx
+            .query(
+                "SELECT * FROM inbox WHERE conversation = $1 \
+                 AND kind IN ('person', 'person_elsewhere') AND state <> 'done' ORDER BY seq",
+                &[&id],
+            )
+            .await?
+        {
+            said |= record_in(&*tx, &told(&notice_of(&row)?)).await?.is_some();
+        }
+        let sessions: Vec<String> = tx
+            .query(
+                "WITH RECURSIVE under AS ( \
+                     SELECT id FROM work_items WHERE conversation = $2 AND held_by = $1 \
+                     UNION SELECT w.id FROM work_items w JOIN under ON w.parent = under.id \
+                         AND w.conversation = $2) \
+                 UPDATE work_items SET held_by = NULL WHERE id IN (SELECT id FROM under) \
+                 RETURNING CASE WHEN holder LIKE 'session:%' THEN substr(holder, 9) END",
+                &[&id, &root],
+            )
+            .await?
+            .iter()
+            .filter_map(|row| row.get::<_, Option<String>>(0))
+            .collect();
+        tx.execute(
+            "INSERT INTO charges (session, conversation, root) \
+             SELECT unnest($1::text[]), $2, $2 \
+             ON CONFLICT (session) DO UPDATE SET conversation = EXCLUDED.conversation, \
+                 since = now() \
+             WHERE charges.root = EXCLUDED.root",
+            &[&sessions, &root],
+        )
+        .await?;
+        tx.execute(
+            "UPDATE inbox SET state = 'done', done_at = now(), note = $2 \
+             WHERE conversation = $1 AND state <> 'done'",
+            &[&id, &note],
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(Some((ended, said)))
+    }
+
     async fn ensure_watch(
         &self,
         id: Uuid,
@@ -879,6 +959,7 @@ impl BossStore for PostgresBossStore {
         self.changed(
             "UPDATE conversations c SET channel_state = 'archived', archived_at = now() \
              WHERE c.parent IS NOT NULL AND c.channel_state = 'done' \
+               AND c.role IS DISTINCT FROM 'helper' \
                AND 'channels' NOT IN (COALESCE(c.paused_why, ''), COALESCE(c.beneath_why, '')) \
                AND (c.done_at < $1 OR EXISTS (SELECT 1 FROM work_items w \
                    WHERE w.id = c.item AND w.ticket IS NOT NULL \

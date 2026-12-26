@@ -1135,17 +1135,10 @@ impl CrewHub {
             tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "whether a helper's answer was posted couldn't be read");
             UNTOLD
         };
-        let once = match done && !answers.is_empty() {
-            true => {
-                let session = sessions.get(&c.id.to_string()).map_err(unread)?;
-                Some(helpers::answer_id(
-                    c.id,
-                    helpers::started_at(session.as_ref()),
-                    &answers,
-                ))
-            }
-            false => None,
-        };
+        let once = (done && !answers.is_empty()).then(|| {
+            let starts = c.child.as_ref().map_or(0, |k| k.starts);
+            helpers::answer_id(c.id, starts, &answers)
+        });
         let posted = match &once {
             Some(id) => sessions
                 .get_or_create(&target.channel, &c.key.person, &c.key.agent)

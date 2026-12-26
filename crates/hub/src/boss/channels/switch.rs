@@ -3,9 +3,9 @@
 //! and the sessions on it back to main, which is told. On again, each takes
 //! back what main still holds of it, is told what main said meanwhile, and
 //! goes on. Threads of the DM and helpers are untouched, but for a helper
-//! a build before helpers paused as a channel. Every step is read from the
-//! settings and the store on each pass and taken by one caller, so any
-//! replica, any number of times, leaves the family the same.
+//! a build before helpers paused or closed as a channel. Every step is
+//! read from the settings and the store on each pass and taken by one
+//! caller, so any replica, any number of times, leaves the family the same.
 
 use eyre::Result;
 use workforce_common::session::SessionStore;
@@ -86,26 +86,28 @@ async fn watch_back(bosses: &Bosses, watch: &Conversation) -> Result<()> {
     Ok(())
 }
 
-/// Lifts the pause a build before helpers put on `helper` as a channel
-/// while channels were off: it goes on while it holds its ask still, and
-/// is ended once that build gave the ask back to main.
+/// Takes up `helper` where a build before helpers left it as a channel:
+/// paused while channels were off, it goes on while it holds one of the
+/// person's requests open; closed, or holding none, it is ended once no
+/// turn of its runs, and what it held is main's again.
 async fn helper_back(bosses: &Bosses, helper: &Conversation) -> Result<()> {
-    if helper
+    let paused = helper
         .pause
         .as_ref()
-        .is_none_or(|p| p.why != PauseWhy::Channels)
-    {
+        .is_some_and(|p| p.why == PauseWhy::Channels);
+    let closed = helper
+        .child
+        .as_ref()
+        .is_some_and(|c| c.state == ChannelState::Done);
+    if !paused && !closed {
         return Ok(());
     }
     let store = bosses.store.as_ref();
-    let holds = match helper.child.as_ref().and_then(|c| c.helps()) {
-        Some(ask) => store
-            .item(ask)
-            .await?
-            .is_some_and(|a| a.held_by == Some(helper.id)),
-        None => false,
-    };
+    let holds = !closed && crate::boss::helpers::holds_open(store, helper).await?;
     if !holds {
+        if store.tally(helper.id).await?.given > 0 {
+            return Ok(());
+        }
         crate::boss::helpers::ended(bosses, helper).await?;
     }
     if store

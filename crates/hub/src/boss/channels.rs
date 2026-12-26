@@ -598,20 +598,48 @@ pub(crate) async fn tell_main_as(
     }
     let store = bosses.store.as_ref();
     let name = named(store, child).await?;
-    let notice = NewNotice {
+    let notice = to_main(child, event, key, told(&name), store.now().await?);
+    if store.record(&notice).await?.is_some() && event.weight() == Weight::Important {
+        bosses.bus.kick(notice.conversation).await;
+    }
+    Ok(())
+}
+
+/// What tells `child`'s main, once for `key`, `text` of its `event`, at `at`.
+fn to_main(
+    child: &Conversation,
+    event: Event,
+    key: &str,
+    text: String,
+    at: DateTime<Utc>,
+) -> NewNotice {
+    NewNotice {
         conversation: child.root(),
         kind: NoticeKind::Channel,
         source: "hub".into(),
         about: Some(about(child.id)),
         dedupe: format!("channel:{}:{}:{key}", child.id, event.as_str()),
-        text: told(&name),
-        at: store.now().await?,
+        text,
+        at,
         digest: None,
-    };
-    if store.record(&notice).await?.is_some() && event.weight() == Weight::Important {
-        bosses.bus.kick(notice.conversation).await;
     }
-    Ok(())
+}
+
+/// What tells `child`'s main each of the person's words it can't answer
+/// now, once, as [`tell_main`] tells [`Event::Wrote`]: main is woken for it.
+pub(crate) async fn wrote_to_main(
+    store: &dyn BossStore,
+    child: &Conversation,
+) -> Result<impl Fn(&Notice) -> NewNotice + Send + Sync> {
+    let (name, at, child) = (
+        named(store, child).await?,
+        store.now().await?,
+        child.clone(),
+    );
+    Ok(move |words: &Notice| {
+        let text = Event::Wrote.told(&name, &words.notice.text);
+        to_main(&child, Event::Wrote, &words.notice.dedupe, text, at)
+    })
 }
 
 /// Marks done each open channel of `c`'s whose work is closed, its work

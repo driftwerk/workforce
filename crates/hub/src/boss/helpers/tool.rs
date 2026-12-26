@@ -176,15 +176,21 @@ async fn told(r: &Reached<'_>, input: &Value) -> Result<Value, String> {
     }
 }
 
-/// The helper named stopped, its ask main's again: once more when a stop
-/// was cut short.
+/// The helper named stopped, its ask main's again.
 async fn stopped(r: &Reached<'_>, input: &Value) -> Result<Value, String> {
-    let helper = named(r, input).await?;
+    let helper = helper(r, input).await?;
     let service = r.crew.service(&r.main.key.agent).ok_or(NOT_RUNNING)?;
-    super::stop(r.bosses, &service, &helper)
+    match super::stop(r.bosses, &service, &helper)
         .await
-        .map_err(unkept)?;
-    Ok(json!({ "stopped": true, "said": "Its request is yours again, open on your work list." }))
+        .map_err(unkept)?
+    {
+        true => Ok(
+            json!({ "stopped": true, "said": "Its request is yours again, open on your work list." }),
+        ),
+        false => Err(
+            "Not stopped: it was started again just now; stop it again if it should stop.".into(),
+        ),
+    }
 }
 
 /// main's open helpers, a line each: what it answers, how it stands, and
@@ -271,27 +277,23 @@ async fn ask(r: &Reached<'_>, input: &Value) -> Result<WorkItem, String> {
 
 /// The open helper of main's `input` names.
 async fn helper(r: &Reached<'_>, input: &Value) -> Result<Conversation, String> {
-    let helper = named(r, input).await?;
-    match is_ended(&helper) {
-        true => Err(ENDED.into()),
-        false => Ok(helper),
-    }
-}
-
-/// The helper of main's `input` names, open or ended.
-async fn named(r: &Reached<'_>, input: &Value) -> Result<Conversation, String> {
     const SAY: &str = "Say which helper: its id, from crew.helper list.";
     let id: Uuid = text(input, "helper")
         .ok_or(SAY)?
         .parse()
         .map_err(|_| SAY.to_string())?;
-    r.bosses
+    let helper = r
+        .bosses
         .store
         .conversation(id)
         .await
         .map_err(unread)?
         .filter(|c| is_helper(c) && c.root() == r.main.id)
-        .ok_or_else(|| SAY.into())
+        .ok_or(SAY)?;
+    match is_ended(&helper) {
+        true => Err(ENDED.into()),
+        false => Ok(helper),
+    }
 }
 
 fn text<'a>(input: &'a Value, key: &str) -> Option<&'a str> {

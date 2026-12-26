@@ -250,6 +250,9 @@ pub struct Child {
     /// It is a helper (DW-1231): main itself, at work on its ask `item`
     /// beside it.
     pub helper: bool,
+    /// How many times it was started as a helper: an end decided on before
+    /// the last start leaves it be.
+    pub starts: i64,
 }
 
 impl Child {
@@ -910,6 +913,24 @@ pub trait BossStore: Send + Sync {
         ask: Uuid,
         anchor: &str,
     ) -> Result<Conversation>;
+    /// Opens the helper `id` started once more, as it stood when it had
+    /// been started `starts` times ([`Child::starts`]): the helper as it is
+    /// now, or `None` when another start came first or it is no helper.
+    async fn start_helper(&self, id: Uuid, starts: i64) -> Result<Option<Conversation>>;
+    /// Ends the helper `id`, as it stood when it had been started `starts`
+    /// times, in one step: archived, the person's words it has not answered
+    /// recorded for its main as `told` words them, what it holds handed back
+    /// to main with the sessions on it, and every notice of its not done
+    /// left done with `note`. The helper as it is now and whether main was
+    /// told anything, or `None` when it was started again since or is no
+    /// helper.
+    async fn end_helper(
+        &self,
+        id: Uuid,
+        starts: i64,
+        note: &str,
+        told: &(dyn Fn(&Notice) -> NewNotice + Send + Sync),
+    ) -> Result<Option<(Conversation, bool)>>;
     /// The Watch of `parent`, a main conversation, on `anchor`, made with
     /// `id` when it has none: never counted among its open children.
     async fn ensure_watch(
