@@ -98,6 +98,15 @@ fn lookup_kinds() -> impl Iterator<Item = &'static str> {
     )
 }
 
+/// Whether what is linked under `key` is a device.
+fn is_device_key(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    lookup_kinds().any(|kind| {
+        key.strip_prefix(kind)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(':'))
+    })
+}
+
 /// Every key `device_id` may be linked under: its own `{kind}:{device_id}`,
 /// or one kind's single slot as pairing used to record it (including the
 /// `desk` alias Desk once paired under).
@@ -183,7 +192,12 @@ pub(crate) fn device_owner(store: &dyn IdentityStore, device_id: &str) -> Option
 }
 
 pub(crate) fn devices_of(person: &Identity) -> Vec<String> {
-    person.linked_ids.values().cloned().collect()
+    person
+        .linked_ids
+        .iter()
+        .filter(|(key, _)| is_device_key(key))
+        .map(|(_, id)| id.clone())
+        .collect()
 }
 
 /// What the computers that left a person had let in was that person's: it
@@ -763,6 +777,18 @@ pub(crate) async fn link_existing_device(
 mod desktop_tests {
     use super::*;
     use workforce_identity::sqlite::SqliteIdentityStore;
+
+    #[test]
+    fn a_persons_devices_are_none_of_their_other_links() {
+        let sam = Identity::new("Sam", IdentityRole::Member)
+            .with_linked_id("slack", "U1")
+            .with_linked_id("deskbound", "no")
+            .with_linked_id("desk", "old")
+            .with_linked_id("desktop_device:mac", "mac");
+        let mut devices = devices_of(&sam);
+        devices.sort_unstable();
+        assert_eq!(devices, ["mac", "old"]);
+    }
 
     /// An older Desk linked under the `desk` alias, or the legacy single
     /// slot, is a desktop device too; a phone isn't.
