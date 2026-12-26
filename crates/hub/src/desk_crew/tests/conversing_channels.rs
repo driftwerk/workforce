@@ -7,12 +7,13 @@ use std::future::Future;
 
 use chrono::{DateTime, Utc};
 use deadpool_postgres::Transaction;
+use tokio_postgres::types::ToSql;
 use uuid::Uuid;
 
 use super::conversing::{conversing, with_stores};
 use super::*;
 use crate::boss::store::{
-    ChannelState, Conversation, Holder, Notice, NoticeKind, PauseWhy, WorkItem,
+    ChannelState, Conversation, Holder, NewNotice, Notice, NoticeKind, PauseWhy, WorkItem,
 };
 use crate::boss::{BossKey, BossStore};
 
@@ -78,6 +79,17 @@ async fn child(store: &dyn BossStore, main: &Conversation) -> Conversation {
 /// What `act` gives, begun while `tx`'s writes are under way: they commit
 /// once it waits on them, or once it ends without waiting.
 async fn crossing<T>(tx: Transaction<'_>, act: impl Future<Output = T>) -> T {
+    crossing_with(tx, act, "SELECT 1", &[]).await
+}
+
+/// [`crossing`], `tx` writing `then` once `act` waits on it: `tx` in turn
+/// waits on whatever `act` locked first.
+async fn crossing_with<T>(
+    tx: Transaction<'_>,
+    act: impl Future<Output = T>,
+    then: &str,
+    with: &[&(dyn ToSql + Sync)],
+) -> T {
     let ended = std::cell::Cell::new(false);
     let acting = async {
         let given = act.await;
@@ -100,6 +112,9 @@ async fn crossing<T>(tx: Transaction<'_>, act: impl Future<Output = T>) -> T {
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
+        tx.execute(then, with)
+            .await
+            .expect("neither waits on the other");
         tx.commit().await.unwrap();
     };
     let both = async { tokio::join!(acting, committing).0 };
@@ -449,6 +464,235 @@ async fn work_is_not_handed_to_a_channel_that_is_closing() {
             "open work went to a closed channel"
         );
         assert!(handed.unwrap_err().contains("is closed"));
+    })
+    .await;
+}
+
+/// A person's family, on `store`: main, an open channel for `Billing
+/// export`, which it acts on, and another with nothing yet.
+async fn family(store: &dyn BossStore) -> (Conversation, Conversation, WorkItem, Conversation) {
+    let main = store
+        .ensure(Uuid::new_v4(), &BossKey::main("desk", PERSON))
+        .await
+        .unwrap();
+    let goal = store
+        .add_item(&work_of(&main, "Billing export"))
+        .await
+        .unwrap();
+    let billing = store
+        .ensure_child(Uuid::new_v4(), &main, Some(goal.id), "row-1")
+        .await
+        .unwrap();
+    assert!(store.hand(goal.id, billing.id).await.unwrap());
+    let goal = store.item(goal.id).await.unwrap().unwrap();
+    let thread = store
+        .ensure_child(Uuid::new_v4(), &main, None, "row-2")
+        .await
+        .unwrap();
+    (main, billing, goal, thread)
+}
+
+/// Open work of `main`'s called `title`.
+fn work_of(main: &Conversation, title: &str) -> WorkItem {
+    let now = Utc::now();
+    WorkItem {
+        title: title.into(),
+        ..crate::boss::work::blank(Uuid::new_v4(), main.id, now, now)
+    }
+}
+
+/// Work added for a channel as it closes is main's: none stays with a
+/// closed channel.
+#[tokio::test(flavor = "multi_thread")]
+async fn work_added_for_a_channel_that_is_closing_is_mains() {
+    with_stores(|pool, store| async move {
+        let (main, billing, _, _) = family(store.as_ref()).await;
+        let mut client = pool.get().await.unwrap();
+        let tx = client.transaction().await.unwrap();
+        tx.execute(
+            "SELECT 1 FROM boss.conversations WHERE id = $1 FOR UPDATE",
+            &[&billing.id],
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "UPDATE boss.conversations SET channel_state = 'done', done_at = now() WHERE id = $1",
+            &[&billing.id],
+        )
+        .await
+        .unwrap();
+        let docs = WorkItem {
+            held_by: Some(billing.id),
+            ..work_of(&main, "Docs")
+        };
+        crossing(tx, store.add_item(&docs)).await.unwrap();
+        assert_eq!(store.item(docs.id).await.unwrap().unwrap().held_by, None);
+    })
+    .await;
+}
+
+/// Work main hands on from a channel as it closes stays where it was
+/// handed.
+#[tokio::test(flavor = "multi_thread")]
+async fn work_handed_on_from_a_channel_as_it_closes_stays_there() {
+    with_stores(|pool, store| async move {
+        let (main, billing, _, thread) = family(store.as_ref()).await;
+        let docs = store.add_item(&work_of(&main, "Docs")).await.unwrap();
+        assert!(store.hand(docs.id, billing.id).await.unwrap());
+        let mut client = pool.get().await.unwrap();
+        let tx = client.transaction().await.unwrap();
+        tx.execute(
+            "UPDATE boss.work_items SET held_by = $2 WHERE id = $1",
+            &[&docs.id, &thread.id],
+        )
+        .await
+        .unwrap();
+        crossing(tx, store.close(billing.id, true)).await.unwrap();
+        assert_eq!(
+            store.item(docs.id).await.unwrap().unwrap().held_by,
+            Some(thread.id)
+        );
+    })
+    .await;
+}
+
+/// What a close writes once it holds the channel: its work main's.
+const GIVES_BACK: &str = "UPDATE boss.work_items SET held_by = NULL WHERE held_by = $1";
+
+/// A channel closing as its work comes due or is carried on: neither waits
+/// on the other for good, and the notice isn't lost.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_channel_closing_as_its_work_comes_due_or_is_carried_on_never_deadlocks() {
+    with_stores(|pool, store| async move {
+        let (main, billing, _, _) = family(store.as_ref()).await;
+        let at = store.now().await.unwrap() - chrono::Duration::minutes(1);
+        let docs = WorkItem {
+            due_at: Some(at),
+            ..work_of(&main, "Docs")
+        };
+        let docs = store.add_item(&docs).await.unwrap();
+        let due = docs.due_at.unwrap();
+        assert!(store.carry(docs.id, at).await.unwrap());
+        let carried = store.item(docs.id).await.unwrap().unwrap();
+        let carry = carried.carry_at.unwrap();
+        let notice = |to: Uuid, kind: NoticeKind, dedupe: &str| NewNotice {
+            conversation: to,
+            kind,
+            source: "hub".into(),
+            about: None,
+            dedupe: dedupe.into(),
+            text: "“Docs” is due.".into(),
+            at,
+            digest: None,
+        };
+        for fires_due in [true, false] {
+            assert!(store.hand(docs.id, billing.id).await.unwrap());
+            let mut client = pool.get().await.unwrap();
+            let tx = client.transaction().await.unwrap();
+            tx.execute(
+                "SELECT 1 FROM boss.conversations WHERE id = $1 FOR UPDATE",
+                &[&billing.id],
+            )
+            .await
+            .unwrap();
+            let fire = |to: Uuid| {
+                let store = Arc::clone(&store);
+                let due_notice = notice(to, NoticeKind::Due, "due:1");
+                let carry_notice = notice(to, NoticeKind::CarryOn, "carry:1");
+                async move {
+                    match fires_due {
+                        true => store.fire_due(docs.id, due, &due_notice).await,
+                        false => store.fire_carry(docs.id, carry, Some(&carry_notice)).await,
+                    }
+                }
+            };
+            let fired = crossing_with(tx, fire(billing.id), GIVES_BACK, &[&billing.id]).await;
+            assert!(
+                fired
+                    .unwrap_err()
+                    .to_string()
+                    .contains("for another conversation"),
+                "it is main's by then"
+            );
+            assert!(
+                fire(main.id).await.unwrap().is_some(),
+                "and told main at the next look"
+            );
+        }
+    })
+    .await;
+}
+
+/// A thread made a channel as it is closed: neither waits on the other for
+/// good.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_thread_made_a_channel_as_it_closes_never_deadlocks() {
+    with_stores(|pool, store| async move {
+        let (main, _, _, thread) = family(store.as_ref()).await;
+        let session = Uuid::new_v4();
+        let docs = WorkItem {
+            holder: Holder::Session(session),
+            ..work_of(&main, "Docs")
+        };
+        let docs = store.add_item(&docs).await.unwrap();
+        assert!(store.hand(docs.id, thread.id).await.unwrap());
+        let mut client = pool.get().await.unwrap();
+        let tx = client.transaction().await.unwrap();
+        // As a promotion begins, and goes on.
+        tx.execute(
+            "SELECT 1 FROM boss.conversations WHERE id = $1 FOR UPDATE",
+            &[&main.id],
+        )
+        .await
+        .unwrap();
+        let promotes = "UPDATE boss.conversations SET item = $2 WHERE id = $1";
+        let closed = crossing_with(
+            tx,
+            store.close(thread.id, true),
+            promotes,
+            &[&thread.id, &docs.id],
+        )
+        .await;
+        assert_eq!(closed.unwrap(), None);
+        let thread = store.conversation(thread.id).await.unwrap().unwrap();
+        let child = thread.child.unwrap();
+        assert_eq!(
+            (child.item, child.state),
+            (Some(docs.id), ChannelState::Done)
+        );
+    })
+    .await;
+}
+
+/// What the person writes in a closed channel opens it again: their ask is
+/// that channel's to answer, not main's.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_persons_words_in_a_closed_channel_open_it_again() {
+    with_stores(|_pool, store| async move {
+        let (_, _, _, thread) = family(store.as_ref()).await;
+        store.close(thread.id, true).await.unwrap();
+        let words = NewNotice {
+            conversation: thread.id,
+            kind: NoticeKind::Person,
+            source: "desk".into(),
+            about: None,
+            dedupe: "dm:late".into(),
+            text: "One more thing: use semicolons.".into(),
+            at: Utc::now(),
+            digest: None,
+        };
+        store.record(&words).await.unwrap().unwrap();
+        let given = store.pending(thread.id, 10).await.unwrap();
+        crate::boss::work::asks::track(store.as_ref(), &thread, &given)
+            .await
+            .unwrap();
+        let now = store.conversation(thread.id).await.unwrap().unwrap();
+        assert_eq!(now.child.map(|c| c.state), Some(ChannelState::Open));
+        let ask = crate::boss::work::asks::ask_id(thread.id, "dm:late");
+        assert_eq!(
+            store.item(ask).await.unwrap().unwrap().held_by,
+            Some(thread.id)
+        );
     })
     .await;
 }
@@ -986,15 +1230,46 @@ async fn desk_lists_opens_and_stops_only_the_callers_own_channels() {
             "nothing of Bob's asking stopped Ann's"
         );
 
-        let (status, read) = send(
-            "POST",
-            format!("{list}/{id}/state"),
-            &ann_jwt,
-            Some(json!({ "state": "done" })),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{read}");
-        assert_eq!(read["channel_state"], "done");
+        let own: Uuid = opened["item"].as_str().unwrap().parse().unwrap();
+        let docs = store.add_item(&work_of(&anns, "Docs")).await.unwrap();
+        assert!(store.hand(docs.id, channel).await.unwrap());
+        for state in ["archived", "done"] {
+            let asked = NewNotice {
+                conversation: channel,
+                kind: NoticeKind::Asked,
+                source: "desk".into(),
+                about: None,
+                dedupe: format!("asked:{}:1", Uuid::new_v4()),
+                text: "Which branch?".into(),
+                at: Utc::now(),
+                digest: None,
+            };
+            store.record(&asked).await.unwrap().unwrap();
+            let (status, read) = send(
+                "POST",
+                format!("{list}/{id}/state"),
+                &ann_jwt,
+                Some(json!({ "state": state })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "never refused: {read}");
+            assert_eq!(read["channel_state"], state);
+            for item in [own, docs.id] {
+                let kept = store.item(item).await.unwrap().unwrap();
+                assert!(kept.state.is_open(), "{kept:?}");
+                assert_eq!(kept.held_by, None, "open work stayed in a {state} channel");
+            }
+            assert_eq!(store.open_asks(channel, 10).await.unwrap(), Vec::new());
+            assert!(
+                store
+                    .open_asks(anns.id, 10)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|n| n.notice.dedupe == asked.dedupe),
+                "a question left in a {state} channel"
+            );
+        }
         let (_, listed) = send("GET", list.clone(), &ann_jwt, None).await;
         let row = &listed["conversations"][0]["channels"][0];
         let done = store.conversation(channel).await.unwrap().unwrap();

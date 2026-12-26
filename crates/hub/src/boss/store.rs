@@ -912,12 +912,12 @@ pub trait BossStore: Send + Sync {
     /// Starts the done child `id`'s archive clock again, from now: its
     /// family's channels are back on.
     async fn done_again(&self, id: Uuid) -> Result<()>;
-    /// Closes the child `id` in one step: done, the open work it acts on,
-    /// what it holds under that and their sessions its root's again. One
-    /// still acting on its own open work stays as it is: that work. A
-    /// [`hand`](Self::hand) to it under way is waited for, and one after
-    /// finds it closed.
-    async fn close(&self, id: Uuid) -> Result<Option<WorkItem>>;
+    /// Closes the child `id` in one step: done, all the work it acts on,
+    /// closed or not, and the sessions holding it that it is charged with
+    /// its root's again. One still acting on its own open work stays as it
+    /// is: that work; unless `forced`, which gives that back too. Work on
+    /// its way to it is waited for, and work after finds it closed.
+    async fn close(&self, id: Uuid, forced: bool) -> Result<Option<WorkItem>>;
     /// Has `to`, the root of `item`'s family or an open child of it, act on
     /// `item`, everything under it and the sessions holding any of them, at
     /// once. Whether it did: not when there is no such item, or `to` is
@@ -1120,7 +1120,8 @@ pub trait BossStore: Send + Sync {
     /// Adds `item`; the one there already when its id or its `source` is in
     /// its conversation. An id another conversation's item has is an error.
     /// An item under another is acted on by whoever acts on its parent;
-    /// one under none by the child it says, or its conversation.
+    /// one under none by the child it says, or its conversation. A child
+    /// that is closed, or closing, acts on nothing new: its root does.
     async fn add_item(&self, item: &WorkItem) -> Result<WorkItem>;
     /// Saves `item`'s changes while the conversation acting on it is still
     /// the one it says; `None` when there is no such item, or another

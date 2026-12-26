@@ -22,7 +22,7 @@ use super::{asker, boss_of, failed, refusal, refused, theirs, Asked, Routes, S};
 use crate::boss::channels::{self, Event, ARCHIVE_AFTER, FULL, OFF};
 use crate::boss::resume::Resumed;
 use crate::boss::store::{ChannelState, Conversation, Holder, PauseWhy, WorkItem};
-use crate::boss::{slack, updates, work, Bosses};
+use crate::boss::{notices, slack, updates, work, Bosses};
 use crate::serve::AgentService;
 
 /// A session at work on a channel's work, as its list shows it.
@@ -411,6 +411,20 @@ pub(super) async fn moved(
     }
 }
 
+/// Has main asked what is unanswered in `channel`, one of the boss
+/// `agent`'s the person closed.
+async fn asked_of_main(
+    r: &Routes,
+    bosses: &Bosses,
+    agent: &str,
+    channel: &Conversation,
+) -> eyre::Result<()> {
+    match r.crew.as_ref() {
+        Some(crew) => notices::hand_over(crew, bosses, agent, channel).await,
+        None => Ok(()),
+    }
+}
+
 pub(super) async fn stated(
     State(r): S,
     h: HeaderMap,
@@ -427,16 +441,25 @@ pub(super) async fn stated(
     };
     let changed = async {
         let was = channel.child.as_ref().map(|c| c.state);
-        let now = found.bosses.store.set_channel_state(id, state).await?;
+        let store = found.bosses.store.as_ref();
+        let now = match state {
+            ChannelState::Open => store.set_channel_state(id, state).await?,
+            // Never refused, and nothing left behind: its work, its own open
+            // work too, and what waits on an answer there go to main.
+            ChannelState::Done | ChannelState::Archived => {
+                store.close(id, true).await?;
+                asked_of_main(&r, &found.bosses, &agent, &channel).await?;
+                if state == ChannelState::Archived {
+                    store.set_channel_state(id, state).await?;
+                    // What came as it was archived.
+                    asked_of_main(&r, &found.bosses, &agent, &channel).await?;
+                }
+                store.conversation(id).await?
+            }
+        };
         if state != ChannelState::Open && was == Some(ChannelState::Open) {
             let said = format!("The person marked it {}.", state.as_str());
-            let key = found
-                .bosses
-                .store
-                .now()
-                .await?
-                .timestamp_millis()
-                .to_string();
+            let key = store.now().await?.timestamp_millis().to_string();
             channels::tell_main(&found.bosses, &channel, Event::Closed, &key, &said).await?;
         }
         eyre::Ok(now)

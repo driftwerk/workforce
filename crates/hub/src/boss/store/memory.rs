@@ -125,6 +125,14 @@ impl Rows {
                 .is_some_and(|c| c.child.as_ref().is_some_and(|c| c.parent == root))
     }
 
+    /// Whether `id` is a child that is open.
+    fn is_open(&self, id: Uuid) -> bool {
+        self.conversations
+            .get(&id)
+            .and_then(|c| c.child.as_ref())
+            .is_some_and(|c| c.state == ChannelState::Open)
+    }
+
     /// Has `to`, of the family of `root`, act on `items` and the sessions
     /// holding them.
     fn give(&mut self, items: &[Uuid], to: Uuid, root: Uuid) {
@@ -576,7 +584,7 @@ impl BossStore for MemoryBossStore {
         Ok(())
     }
 
-    async fn close(&self, id: Uuid) -> Result<Option<WorkItem>> {
+    async fn close(&self, id: Uuid, forced: bool) -> Result<Option<WorkItem>> {
         let mut rows = self.rows.lock();
         let child = rows
             .conversation(id)?
@@ -584,31 +592,28 @@ impl BossStore for MemoryBossStore {
             .clone()
             .ok_or_else(|| eyre!("boss conversation {id} is no child"))?;
         let own = child.item.and_then(|own| rows.items.get(&own));
-        if let Some(open) = own.filter(|i| i.held_by == Some(id) && i.state.is_open()) {
+        if let Some(open) = own.filter(|i| !forced && i.held_by == Some(id) && i.state.is_open()) {
             return Ok(Some(open.clone()));
         }
-        let mut back: Vec<Uuid> = rows
-            .items
-            .values()
-            .filter(|i| i.held_by == Some(id) && i.state.is_open())
-            .map(|i| i.id)
-            .collect();
-        let mut at = 0;
-        while let Some(parent) = back.get(at).copied() {
-            let under: Vec<Uuid> = rows
-                .items
-                .values()
-                .filter(|i| i.parent == Some(parent) && i.held_by == Some(id))
-                .map(|i| i.id)
-                .filter(|i| !back.contains(i))
-                .collect();
-            back.extend(under);
-            at += 1;
+        let mut sessions = HashSet::new();
+        for item in rows.items.values_mut().filter(|i| i.held_by == Some(id)) {
+            item.held_by = None;
+            if let Holder::Session(session) = &item.holder {
+                sessions.insert(session.to_string());
+            }
         }
-        rows.give(&back, child.parent, child.parent);
+        let now = Utc::now();
+        for charge in rows
+            .charges
+            .values_mut()
+            .filter(|c| c.conversation == id && sessions.contains(&c.session))
+        {
+            charge.conversation = child.parent;
+            charge.since = now;
+        }
         rows.conversation(id)?.child = Some(Child {
             state: ChannelState::Done,
-            done_at: child.done_at.or(Some(Utc::now())),
+            done_at: child.done_at.or(Some(now)),
             archived_at: None,
             ..child
         });
@@ -1530,7 +1535,8 @@ impl BossStore for MemoryBossStore {
         let added = WorkItem {
             held_by: item
                 .parent
-                .map_or(item.held_by, |parent| rows.items[&parent].held_by),
+                .map_or(item.held_by, |parent| rows.items[&parent].held_by)
+                .filter(|id| rows.is_open(*id)),
             ..item.clone()
         };
         rows.items.insert(item.id, added.clone());

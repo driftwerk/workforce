@@ -2759,26 +2759,92 @@ pub(super) async fn closing(store: &dyn BossStore) {
         assert!(store.hand(id, billing.id).await.unwrap());
     }
 
-    let open = store.close(billing.id).await.unwrap();
+    let open = store.close(billing.id, false).await.unwrap();
     assert_eq!(open.map(|i| i.id), Some(goal.id), "its own work is open");
     assert_eq!(state(billing.id).await, ChannelState::Open);
     assert_eq!(held_by(store, docs.id).await, Some(billing.id));
 
+    let elsewhere = Uuid::new_v4();
+    store
+        .charge(&elsewhere.to_string(), other.id, main.id)
+        .await
+        .unwrap();
+    let old = store
+        .add_item(&WorkItem {
+            state: ItemState::Done,
+            holder: Holder::Session(elsewhere),
+            held_by: Some(billing.id),
+            ..item(main.id, "Last year's export", 3)
+        })
+        .await
+        .unwrap();
+    assert_eq!(old.held_by, Some(billing.id));
+
     assert!(store.hand(goal.id, other.id).await.unwrap());
-    assert_eq!(store.close(billing.id).await.unwrap(), None);
+    assert_eq!(store.close(billing.id, false).await.unwrap(), None);
     assert_eq!(state(billing.id).await, ChannelState::Done);
     assert_eq!(
         held_by(store, goal.id).await,
         Some(other.id),
         "its own work, another channel's by now, stays there"
     );
-    for id in [docs.id, page.id] {
+    for id in [docs.id, page.id, old.id] {
         assert_eq!(held_by(store, id).await, None, "what it held is main's");
     }
+    let charge = store.charged_to(&elsewhere.to_string()).await.unwrap();
+    assert_eq!(
+        charge.map(|c| c.conversation),
+        Some(other.id),
+        "another channel's session stays its own"
+    );
     let charge = store.charged_to(&session.to_string()).await.unwrap();
     assert_eq!(charge.map(|c| c.conversation), Some(main.id));
     assert!(!store.hand(docs.id, billing.id).await.unwrap());
-    assert!(store.close(main.id).await.is_err(), "main is never closed");
+    assert!(
+        store.close(main.id, true).await.is_err(),
+        "main is never closed"
+    );
+
+    let refunds = store.add_item(&item(main.id, "Refunds", 4)).await.unwrap();
+    let channel = store
+        .ensure_child(Uuid::new_v4(), &main, Some(refunds.id), "row-3")
+        .await
+        .unwrap();
+    assert!(store.hand(refunds.id, channel.id).await.unwrap());
+    let open = store.close(channel.id, false).await.unwrap();
+    assert_eq!(open.map(|i| i.id), Some(refunds.id));
+    assert_eq!(store.close(channel.id, true).await.unwrap(), None);
+    assert_eq!(state(channel.id).await, ChannelState::Done, "forced");
+    assert_eq!(held_by(store, refunds.id).await, None, "its own work too");
+}
+
+pub(super) async fn adding(store: &dyn BossStore) {
+    let main = conversation(store, &unique("kingsley"), "main").await;
+    let billing = store
+        .ensure_child(Uuid::new_v4(), &main, None, "row-1")
+        .await
+        .unwrap();
+    let held = |title: &str, parent: Option<Uuid>| WorkItem {
+        parent,
+        held_by: parent.is_none().then_some(billing.id),
+        ..item(main.id, title, 0)
+    };
+    let goal = store.add_item(&held("Billing export", None)).await.unwrap();
+    assert_eq!(goal.held_by, Some(billing.id));
+    let task = held("Semicolons for DE", Some(goal.id));
+    let task = store.add_item(&task).await.unwrap();
+    assert_eq!(task.held_by, Some(billing.id), "as what it goes under is");
+
+    store
+        .set_channel_state(billing.id, ChannelState::Done)
+        .await
+        .unwrap();
+    let late = store.add_item(&held("Refunds", None)).await.unwrap();
+    assert_eq!(late.held_by, None, "a closed channel is given none");
+    let late = held("Commas for GB", Some(goal.id));
+    let late = store.add_item(&late).await.unwrap();
+    assert_eq!(late.held_by, None, "nor under what it still acts on");
+    assert_eq!(held_by(store, late.id).await, None, "kept so");
 }
 
 pub(super) async fn archiving(store: &dyn BossStore) {
@@ -3423,6 +3489,7 @@ mod memory {
         open_cap,
         archiving,
         closing,
+        adding,
         charges,
         digests,
         watch_children
@@ -3540,6 +3607,7 @@ mod postgres {
         open_cap,
         archiving,
         closing,
+        adding,
         charges,
         digests,
         watch_children

@@ -522,6 +522,12 @@ async fn what_main_must_act_on_wakes_it_once_and_closed_work_marks_its_channel_d
         Some(ChannelState::Open),
         "open while its work is"
     );
+    let docs = WorkItem {
+        title: "Docs".into(),
+        ..work::blank(Uuid::new_v4(), main.id, Utc::now(), Utc::now())
+    };
+    let docs = store.add_item(&docs).await.unwrap();
+    assert!(store.hand(docs.id, channel.id).await.unwrap());
     store
         .save_item(&WorkItem {
             state: ItemState::Done,
@@ -532,6 +538,11 @@ async fn what_main_must_act_on_wakes_it_once_and_closed_work_marks_its_channel_d
     settle(&bosses, &channel).await.unwrap();
     let done = store.conversation(channel.id).await.unwrap().unwrap();
     assert_eq!(done.child.map(|c| c.state), Some(ChannelState::Done));
+    assert_eq!(
+        store.item(docs.id).await.unwrap().unwrap().held_by,
+        None,
+        "the other work it held is main's, not a closed channel's"
+    );
     assert!(
         store
             .pending(main.id, 10)
