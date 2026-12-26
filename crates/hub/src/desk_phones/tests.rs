@@ -1609,6 +1609,11 @@ async fn a_phones_hub_link_is_served_in_memory_says_what_changed_and_ends_with_i
             Some(json!({ "type": "notices_changed" })),
             "its person's Needs you may have moved"
         );
+        assert_eq!(
+            said().await,
+            Some(json!({ "type": "threads_changed" })),
+            "and with it a thread's mark"
+        );
         let themed = BroadcastMessage::desk_signal(DeskSignal::Appearance, Some(&hub.person));
         hub.phones.state.broadcast_tx.send(themed).unwrap();
         assert_eq!(said().await, Some(json!({ "type": "appearance_changed" })));
