@@ -1783,6 +1783,16 @@ impl BossStore for MemoryBossStore {
             }))
     }
 
+    async fn forget_unheld(&self, id: Uuid) -> Result<bool> {
+        let mut rows = self.rows.lock();
+        let loose = rows.items.get(&id).is_some_and(|i| i.held_by.is_none())
+            && !rows.items.values().any(|i| i.parent == Some(id));
+        if loose {
+            rows.items.remove(&id);
+        }
+        Ok(loose)
+    }
+
     async fn items(&self, conversation: Uuid, open_only: bool) -> Result<Vec<WorkItem>> {
         let mut items: Vec<WorkItem> = self
             .rows

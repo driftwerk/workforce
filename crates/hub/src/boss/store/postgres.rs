@@ -2170,6 +2170,18 @@ impl BossStore for PostgresBossStore {
         .await
     }
 
+    async fn forget_unheld(&self, id: Uuid) -> Result<bool> {
+        Ok(self
+            .changed(
+                "DELETE FROM work_items w WHERE w.id = $1 AND w.held_by IS NULL \
+                   AND NOT EXISTS (SELECT 1 FROM work_items u \
+                       WHERE u.conversation = w.conversation AND u.parent = w.id)",
+                &[&id],
+            )
+            .await?
+            == 1)
+    }
+
     async fn items(&self, conversation: Uuid, open_only: bool) -> Result<Vec<WorkItem>> {
         self.many(
             &format!(

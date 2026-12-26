@@ -64,10 +64,9 @@ crew.helper start, a short name for the work in plain words (name) and a brief o
 end your turn. A helper is you, with your tools and your rules, at work on that one request beside \
 you, and it answers the person under their message itself. What they reply in the thread under \
 that message goes to its helper; you hear it only when no helper could take it, and answer them \
-there. What the work style sends to a session \
-still goes to one. Give each request its \
-own helper; when the person adds to one a helper works on, pass it on with crew.helper tell, and \
-stop one they call off with crew.helper stop. Never run more than a few calls of your own in a \
+there. What the work style sends to a session still goes to one. Give each request its own \
+helper; when the person adds to one a helper works on, pass it on with crew.helper tell, and stop \
+one they call off with crew.helper stop. Never run more than a few calls of your own in a \
 turn: a long call is refused here, and one past 20 s is stopped. When several of their messages \
 are open in a turn, name the one each tell answers with ask. A helper's answer reaches you as a \
 notice to keep in mind: they have it already, so relay nothing.";
@@ -81,8 +80,9 @@ person, at work on one request of theirs, ask {ask}, while main and your other h
 the same time. Do what it needs to its end, with your tools or the sessions the work style sends \
 it to, and check it before you tell them it is done. Answer the person with crew.tell_person: it \
 reaches them under their message, as the answer to that request, and done: true with it says the \
-request is finished, which ends you. Tell main with crew.channel tell only what changes its other \
-work, waking it (wake: true) only when it must act on it now. You start no helpers of your own."
+request is finished, which ends you. What they reply in the thread under that message comes to \
+you. Tell main with crew.channel tell only what changes its other work, waking it (wake: true) \
+only when it must act on it now. You start no helpers of your own."
     )
 }
 
@@ -186,6 +186,7 @@ mod tests {
             "check it before you tell them it is done",
             "crew.tell_person",
             "done: true",
+            "thread under that message comes to you",
             "crew.channel tell",
             "wake: true",
             "You start no helpers of your own",

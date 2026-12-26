@@ -285,13 +285,13 @@ pub(crate) async fn given(
             return Some(Err(UNKEPT.into()));
         }
     }
-    let c = match hears {
-        Hears::Now(c) => *c,
+    let sessions = service.sessions.as_ref();
+    let (c, waited) = match hears {
+        Hears::Now(c) => (*c, Waited::default()),
         Hears::Helper(thread) => {
             let tz = here.map_or(chrono_tz::UTC, |crew| crew.desk().timezone());
             let on = words.via.thread().unwrap_or_default();
-            let sessions = service.sessions.as_ref();
-            let shown = row(thread, words.clone());
+            let shown = row(main.id, words.clone());
             let found = match heard(sessions, thread, main.id, &words) {
                 Ok(heard) => {
                     let given = (&heard, &shown);
@@ -300,7 +300,14 @@ pub(crate) async fn given(
                 Err(e) => Err(e),
             };
             match found {
-                Ok(helper) => helper.unwrap_or(main),
+                Ok(Some((helper, given))) => (
+                    helper,
+                    Waited {
+                        again: given,
+                        ..Waited::default()
+                    },
+                ),
+                Ok(None) => (main, Waited::default()),
                 Err(e) => {
                     tracing::warn!(session = session_id, error = %format!("{e:#}"), "the helper on the person's thread couldn't be read or started");
                     return Some(Err(UNKEPT.into()));
@@ -308,7 +315,7 @@ pub(crate) async fn given(
             }
         }
     };
-    Some(spoke(here, &bosses, service.sessions.as_ref(), &c, words).await)
+    Some(spoke_after(here, &bosses, sessions, &c, words, waited).await)
 }
 
 /// Who hears the person in a thread of their DM.
@@ -419,32 +426,22 @@ pub(crate) fn unseen(text: &str) -> String {
     crate::desk_crew::own(text, "the hub, of files the person attached")
 }
 
-/// Gives the person's `words` to `c`, which its boss runs as one
-/// conversation ([`take_after`]), their go-on lifting what holds it back the first
-/// time they are kept when its boss is of this hub's Desk (`crew`): else
-/// what they are answered with.
-pub(crate) async fn spoke(
-    crew: Option<&CrewHub>,
-    bosses: &Bosses,
-    sessions: &dyn SessionStore,
-    c: &Conversation,
-    words: Words<'_>,
-) -> Result<(), String> {
-    spoke_after(crew, bosses, sessions, c, words, Waited::default()).await
-}
-
 /// How the person's words waited before they were given.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Waited {
     /// When the hub had them, when they waited: a Stop the person put on
     /// after that isn't lifted by them.
     pub since: Option<DateTime<Utc>>,
-    /// Whether giving them was begun before and may have been cut short:
-    /// what is done the first time they are kept is done again.
+    /// Whether giving them was begun before and may have been cut short,
+    /// or a helper started with them was given them as it started: what is
+    /// done the first time they are kept is done again.
     pub again: bool,
 }
 
-/// [`spoke`], of words that `waited`.
+/// Gives the person's `words`, which `waited`, to `c`, which its boss runs
+/// as one conversation ([`take_after`]), their go-on lifting what holds it
+/// back the first time they are kept when its boss is of this hub's Desk
+/// (`crew`): else what they are answered with.
 pub(crate) async fn spoke_after(
     crew: Option<&CrewHub>,
     bosses: &Bosses,
@@ -512,7 +509,7 @@ async fn take_after(
 ) -> Result<bool> {
     let heard = heard(sessions, c.id, c.root(), &words)?;
     let (via, text) = (words.via, words.text);
-    let shown = super::dm::keep_once_where(sessions, c, via, &row(c.id, words))?.1;
+    let shown = super::dm::keep_once_where(sessions, c, via, &row(c.root(), words))?.1;
     let unheard = c
         .pause
         .as_ref()
@@ -557,9 +554,10 @@ fn heard(
     Ok(notice(to, words, on.as_deref()))
 }
 
-/// The DM's row of `words` in conversation `conversation`, with their
-/// files: its id the same each time Desk sends them, so a save that races
-/// another keeps one.
+/// The DM's row of `words` in the family whose main is `conversation`,
+/// with their files: its id the same each time Desk sends them, and
+/// whichever of the family hears them, so a save that races another keeps
+/// one.
 fn row(conversation: Uuid, words: Words<'_>) -> SessionMessage {
     let files = (!words.files.is_empty()).then(|| words.files.to_vec());
     SessionMessage {

@@ -277,6 +277,7 @@ async fn shown_channel(
             (None, false) => String::new(),
         },
         name,
+        ticket: item.and_then(|i| i.ticket.clone()),
         ticket_title: ticket_title(r, item.and_then(|i| i.ticket.as_deref())).await,
         pr: item.and_then(|i| i.pr.clone()),
         opened_at: c.created_at,

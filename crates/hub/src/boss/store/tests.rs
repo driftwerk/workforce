@@ -3622,6 +3622,33 @@ async fn work_names(store: &dyn BossStore) {
     assert_eq!(given.name.as_deref(), Some("Docs"));
 }
 
+async fn unheld_items_forgotten(store: &dyn BossStore) {
+    let main = conversation(store, &unique("ann"), "main").await;
+    let loose = store.add_item(&item(main.id, "Loose", 0)).await.unwrap();
+    assert!(store.forget_unheld(loose.id).await.unwrap());
+    assert_eq!(store.item(loose.id).await.unwrap(), None, "forgotten");
+    assert!(!store.forget_unheld(loose.id).await.unwrap(), "once");
+
+    let goal = store.add_item(&item(main.id, "Goal", 1)).await.unwrap();
+    store
+        .add_item(&WorkItem {
+            parent: Some(goal.id),
+            ..item(main.id, "Task", 0)
+        })
+        .await
+        .unwrap();
+    let helper = store
+        .ensure_helper(Uuid::new_v4(), &main, Uuid::new_v4(), "row-1")
+        .await
+        .unwrap();
+    let held = store.add_item(&item(main.id, "Held", 2)).await.unwrap();
+    assert!(store.hand(held.id, helper.id).await.unwrap());
+    for kept in [goal.id, held.id] {
+        assert!(!store.forget_unheld(kept).await.unwrap());
+        assert!(store.item(kept).await.unwrap().is_some());
+    }
+}
+
 async fn helper_threads(store: &dyn BossStore) {
     let main = conversation(store, &unique("ann"), "main").await;
     let (ask, another) = (Uuid::new_v4(), Uuid::new_v4());
@@ -4042,6 +4069,7 @@ mod memory {
         watch_children,
         helper_children,
         helper_threads,
+        unheld_items_forgotten,
         helper_starts_and_ends,
         helper_starts_and_ends_racing,
         work_names
@@ -4199,8 +4227,9 @@ mod postgres {
                         chrono_tz::UTC,
                     ),
                 );
-                assert_eq!(one.unwrap().map(|c| c.id), Some(thread), "{parent}");
-                assert_eq!(two.unwrap().map(|c| c.id), Some(thread), "{parent}");
+                let (one, two) = (one.unwrap().unwrap(), two.unwrap().unwrap());
+                assert_eq!((one.0.id, two.0.id), (thread, thread), "{parent}");
+                assert!(one.1 || two.1, "{parent}: one of them started it");
                 assert!(
                     a.noticed(thread, &x.0.dedupe).await.unwrap().is_some()
                         || a.noticed(thread, &y.0.dedupe).await.unwrap().is_some(),
@@ -4259,6 +4288,7 @@ mod postgres {
         watch_children,
         helper_children,
         helper_threads,
+        unheld_items_forgotten,
         helper_starts_and_ends,
         helper_starts_and_ends_racing,
         work_names

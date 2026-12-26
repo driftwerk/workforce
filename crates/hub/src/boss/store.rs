@@ -1238,6 +1238,9 @@ pub trait BossStore: Send + Sync {
     /// there is no such item.
     async fn name_item(&self, id: Uuid, conversation: Uuid, name: &str)
         -> Result<Option<WorkItem>>;
+    /// Forgets the item `id` while no conversation acts on it and nothing
+    /// is under it: whether it did.
+    async fn forget_unheld(&self, id: Uuid) -> Result<bool>;
     /// The conversation's items, ordered by position, then age.
     async fn items(&self, conversation: Uuid, open_only: bool) -> Result<Vec<WorkItem>>;
     async fn item(&self, id: Uuid) -> Result<Option<WorkItem>>;

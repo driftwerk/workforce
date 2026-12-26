@@ -147,7 +147,9 @@ impl Fields {
                         .ok_or_else(|| "A title can't be empty.".to_string())
                 })
                 .transpose()?,
-            name: text(input, "name", NAME_MAX)?.map(|n| n.as_deref().map(one_line)),
+            name: text(input, "name", TEXT_MAX)?
+                .map(|n| n.as_deref().map(work_name).transpose())
+                .transpose()?,
             detail: text(input, "detail", TEXT_MAX)?.map(Option::unwrap_or_default),
             parent: item_id(input, "parent", items)?,
             position: match &input["position"] {

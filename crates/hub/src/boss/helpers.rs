@@ -190,12 +190,13 @@ fn row_of(there: Option<&Conversation>, main: Uuid) -> Row {
 /// the Watch; else a helper started there, or started again, for the row's
 /// open ask or, with none, the ask of their words, given them as it starts,
 /// their message `shown` kept in the thread first so the files it carries
-/// can be opened by the turn it wakes.
-/// `None` when main hears them: it heard them already, a channel no sweep
-/// retired yet holds the thread, there is no room for another helper beside
-/// main, or none could be started. However many replicas take words in
-/// that thread at once, it has one helper, and words heard already are
-/// given where they were heard again, never started on.
+/// can be opened by the turn it wakes. The conversation, and whether this
+/// call gave it their words; `None` when main hears them: it heard them
+/// already, a channel no sweep retired yet holds the thread, there is no
+/// room for another helper beside main, or none could be started. However
+/// many replicas take words in that thread at once, it has one helper, and
+/// words heard already are given where they were heard again, never
+/// started on.
 pub(crate) async fn on_row(
     bosses: &Bosses,
     sessions: &dyn SessionStore,
@@ -203,23 +204,23 @@ pub(crate) async fn on_row(
     (thread, parent): (Uuid, &str),
     (heard, shown): (&NewNotice, &SessionMessage),
     tz: Tz,
-) -> Result<Option<Conversation>> {
+) -> Result<Option<(Conversation, bool)>> {
     let store = bosses.store.as_ref();
     if store.noticed(main.id, &heard.dedupe).await?.is_some() {
         return Ok(None);
     }
-    let mut made = None;
+    let (mut made, mut tried) = (None, false);
     for _ in 0..ROW_TRIES {
-        let there = store.conversation(thread).await?;
-        if store.noticed(thread, &heard.dedupe).await?.is_some() {
-            return Ok(there);
+        if let Some(c) = heard_in(store, thread, &heard.dedupe).await? {
+            return Ok(Some((c, tried)));
         }
+        let there = store.conversation(thread).await?;
         match (row_of(there.as_ref(), main.id), there) {
             (Row::Heard, Some(c)) => {
                 if let Some(ask) = made {
                     store.hand(ask, c.id).await?;
                 }
-                return Ok(Some(c));
+                return Ok(Some((c, false)));
             }
             (Row::Main, _) => break,
             _ => {}
@@ -236,36 +237,35 @@ pub(crate) async fn on_row(
             }
         };
         super::dm::keep_once_where(sessions, main, Via::Thread(parent), shown)?;
+        tried = true;
         match start(bosses, sessions, main, &ask, "", Some(heard), tz).await {
-            Ok((helper, true)) => return Ok(Some(helper)),
+            Ok((helper, true)) => return Ok(Some((helper, true))),
             Ok((_, false)) => {}
             Err(e) => {
                 tracing::warn!(target: HELPERS, main = %main.id, %thread, error = %format!("{e:#}"), "a helper for a reply in a thread wasn't started: its row is read again")
             }
         }
     }
-    unmade(store, made).await?;
+    if let Some(c) = heard_in(store, thread, &heard.dedupe).await? {
+        return Ok(Some((c, tried)));
+    }
+    if let Some(ask) = made {
+        store.forget_unheld(ask).await?;
+    }
     Ok(None)
 }
 
-/// Drops the ask `made` of the person's reply that no helper took, now main
-/// hears it and makes one of its own: one a helper took meanwhile is left
-/// to it.
-async fn unmade(store: &dyn BossStore, made: Option<Uuid>) -> Result<()> {
-    let Some(id) = made else {
-        return Ok(());
-    };
-    let now = store.now().await?;
-    if let Some(ask) = store.item(id).await?.filter(|a| a.held_by.is_none()) {
-        store
-            .save_item(&WorkItem {
-                state: ItemState::Dropped,
-                done_at: Some(now),
-                ..ask
-            })
-            .await?;
+/// The conversation `thread` is, when it heard the person's words keyed
+/// `dedupe` already.
+async fn heard_in(
+    store: &dyn BossStore,
+    thread: Uuid,
+    dedupe: &str,
+) -> Result<Option<Conversation>> {
+    match store.noticed(thread, dedupe).await? {
+        Some(_) => store.conversation(thread).await,
+        None => Ok(None),
     }
-    Ok(())
 }
 
 /// The open ask of the person's on `main`'s list whose helper hangs on the
@@ -283,8 +283,8 @@ async fn row_ask(
 
 /// The ask of `heard`, the person's words in the thread `thread` of
 /// `main`'s DM, on main's list: the one a turn of the helper there would
-/// make of them, made now, or open again when an earlier try at them
-/// dropped it ([`unmade`]).
+/// make of them. Made for a helper that then wasn't started, it is
+/// forgotten again, so main, hearing them, makes its own.
 async fn reply_ask(
     store: &dyn BossStore,
     thread: Uuid,
@@ -293,18 +293,7 @@ async fn reply_ask(
 ) -> Result<WorkItem> {
     let ask = asks::asked(thread, main, heard, store.now().await?)
         .ok_or_else(|| eyre!("the words in thread {thread} are no person's"))?;
-    let kept = store.add_item(&ask).await?;
-    match kept.state {
-        ItemState::Dropped => store
-            .save_item(&WorkItem {
-                state: ItemState::Open,
-                done_at: None,
-                ..kept
-            })
-            .await?
-            .ok_or_else(|| eyre!("the ask of the words in thread {thread} was taken meanwhile")),
-        _ => Ok(kept),
-    }
+    store.add_item(&ask).await
 }
 
 /// Whether `c` is a helper that has ended: answered, failed or stopped.

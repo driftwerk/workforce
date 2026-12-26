@@ -293,6 +293,12 @@ impl Family {
     /// Who hears the person's message `id`, `text`, in the thread on the
     /// row `parent`.
     async fn reply(&self, parent: &str, id: &str, text: &str) -> Option<Conversation> {
+        self.given(parent, id, text).await.map(|(c, _)| c)
+    }
+
+    /// [`on_row`] of the person's message `id`, `text`, in the thread on
+    /// the row `parent`.
+    async fn given(&self, parent: &str, id: &str, text: &str) -> Option<(Conversation, bool)> {
         let heard = self.heard(parent, id, text);
         let shown = SessionMessage::user(text, Some(id), None, None);
         let at = (self.thread(parent), parent);
@@ -332,11 +338,12 @@ async fn a_first_reply_starts_the_helper_on_its_thread_given_their_words_and_a_l
 {
     let f = family().await;
     let store = f.bosses.store.as_ref();
-    let helper = f
-        .reply("row-1", "m1", "Why is the export slow?")
+    let (helper, given) = f
+        .given("row-1", "m1", "Why is the export slow?")
         .await
         .unwrap();
     assert_eq!(helper.id, f.thread("row-1"), "the thread is the helper");
+    assert!(given, "given their words as it started");
     let ask = f.ask_of("row-1", "m1");
     let kept = store.item(ask).await.unwrap().unwrap();
     assert_eq!(
@@ -351,12 +358,20 @@ async fn a_first_reply_starts_the_helper_on_its_thread_given_their_words_and_a_l
         .is_some_and(|n| n.notice.kind == NoticeKind::Person));
 
     let again = f
-        .reply("row-1", "m1", "Why is the export slow?")
+        .given("row-1", "m1", "Why is the export slow?")
         .await
         .unwrap();
-    assert_eq!(again.id, helper.id, "sent again, it is told again");
-    let later = f.reply("row-1", "m2", "And the import?").await.unwrap();
-    assert_eq!(later.id, helper.id, "at work, it hears the next one");
+    assert_eq!(
+        (again.0.id, again.1),
+        (helper.id, false),
+        "sent again, it is told again"
+    );
+    let later = f.given("row-1", "m2", "And the import?").await.unwrap();
+    assert_eq!(
+        (later.0.id, later.1),
+        (helper.id, false),
+        "at work, it hears the next one"
+    );
     assert_eq!(
         store.item(f.ask_of("row-1", "m2")).await.unwrap(),
         None,
