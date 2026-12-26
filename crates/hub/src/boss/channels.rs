@@ -469,12 +469,14 @@ text_enum!(Event {
     Wrote => "wrote",
     Blocked => "blocked",
     Followed => "followed",
+    Notes => "notes",
 });
 
 /// What a child tells main of itself: that it opened for a piece of work,
 /// asked the person something only they can decide, told them of a problem
 /// or of work finished, closed its work, keeps failing, says something with
-/// `crew.channel tell`, gave its work back with channels off, was written
+/// `crew.channel tell` that main must act on, or notes for it that it need
+/// not act on now, gave its work back with channels off, was written
 /// to by the person meanwhile, or heard a session's turn that is blocked or
 /// that the person follows. Only what main must act on wakes it;
 /// the rest waits for its next round, beside the situation board
@@ -492,6 +494,7 @@ impl Event {
             Self::Closed => "closed its work",
             Self::Failing => "keeps failing",
             Self::Says => "tells you",
+            Self::Notes => "notes for you",
             Self::Off => "paused with channels off",
             Self::Wrote => {
                 "was written to by the person while channels are off; answer them here in main"
@@ -500,7 +503,7 @@ impl Event {
             Self::Followed => "has news the person asked to hear",
         };
         let shown = match self {
-            Self::Says | Self::Wrote => work::clip(text, SAYS_SHOWN),
+            Self::Says | Self::Notes | Self::Wrote => work::clip(text, SAYS_SHOWN),
             _ => work::clip(text.lines().next().unwrap_or_default(), LINE_SHOWN),
         };
         let quoted = quoted_own(&shown, name);
@@ -509,9 +512,8 @@ impl Event {
 
     fn weight(self) -> Weight {
         match self {
-            Self::Opened => Weight::Routine,
+            Self::Opened | Self::Told | Self::Notes => Weight::Routine,
             Self::Needs
-            | Self::Told
             | Self::Closed
             | Self::Failing
             | Self::Says
@@ -521,13 +523,34 @@ impl Event {
             | Self::Followed => Weight::Important,
         }
     }
+
+    /// Whether it waits main's settling time for others like it, so a
+    /// burst of them is one round of main's.
+    pub(crate) fn settles(self) -> bool {
+        matches!(
+            self,
+            Self::Failing | Self::Closed | Self::Says | Self::Blocked | Self::Followed
+        )
+    }
 }
 
-/// What the dedupe of a pending `channel` notice no sweep wakes main for is
-/// like, in SQL's `LIKE`: a channel's opening, which is routine and waits
-/// for main's next turn.
-pub(crate) fn unwoken() -> String {
-    format!("channel:%:{}:%", Event::Opened.as_str())
+/// What the dedupes of the pending `channel` notices no sweep wakes main for
+/// are like, in SQL's `LIKE`: those of the routine events, a channel's
+/// opening, what it told the person already and its notes, which wait for
+/// main's next turn.
+pub(crate) fn unwoken() -> Vec<String> {
+    Event::TEXTS
+        .iter()
+        .filter_map(|text| Event::parse(text).ok())
+        .filter(|event| event.weight() == Weight::Routine)
+        .map(|event| format!("channel:%:{}:%", event.as_str()))
+        .collect()
+}
+
+/// Whether `notice`, pending, owes its conversation a round: all but a
+/// child's routine word to main ([`unwoken`]), which waits for the next.
+pub(crate) fn wakes(notice: &NewNotice) -> bool {
+    notice.kind != NoticeKind::Channel || weight(&notice.dedupe) == Weight::Important
 }
 
 /// The event a `channel` notice known by `dedupe` tells of, if one.
@@ -743,7 +766,7 @@ pub(crate) async fn turn_of(store: &dyn BossStore, c: &Conversation) -> Result<T
 
 /// What a channel refused for what another acts on is told to do instead.
 const ASK_MAIN: &str =
-    "tell main with crew.channel tell, which can hand it to you or tell the one acting on it.";
+    "tell main with crew.channel tell and wake: true, so it can hand it to you or tell the one acting on it.";
 /// What a thread refused so is told to do instead: it tells main nothing.
 const ASK_THERE: &str = "tell the person it is in hand there.";
 
@@ -897,7 +920,7 @@ fn told(title: Option<&str>) -> String {
         Some(title) => format!("the channel for “{title}”, a conversation of its own beside your main one with the person. Post here about this work"),
         None => "a thread of your DM with the person, a conversation of its own beside your main one. Answer here about what the thread is on".into(),
     };
-    format!("You are {place}; your main conversation and the person's other channels go on at the same time. What spans other work belongs to main: tell it with crew.channel tell.")
+    format!("You are {place}; your main conversation and the person's other channels go on at the same time. What spans other work belongs to main: tell it with crew.channel tell, waking it (wake: true) only when it must act on it now.")
 }
 
 mod moving;

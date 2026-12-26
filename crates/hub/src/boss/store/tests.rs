@@ -614,16 +614,18 @@ pub(super) async fn inbox(store: &dyn BossStore) {
     assert_eq!(store.pending(c, 40).await.unwrap().len(), 2);
 
     let quiet = conversation(store, &person, "quiet").await.id;
-    store
-        .record(&NewNotice {
-            dedupe: format!("channel:{}:opened:{}", Uuid::new_v4(), Uuid::new_v4()),
-            ..notice(quiet, NoticeKind::Channel, "opened")
-        })
-        .await
-        .unwrap();
+    for event in ["opened", "told", "notes"] {
+        store
+            .record(&NewNotice {
+                dedupe: format!("channel:{}:{event}:{}", Uuid::new_v4(), Uuid::new_v4()),
+                ..notice(quiet, NoticeKind::Channel, event)
+            })
+            .await
+            .unwrap();
+    }
     assert!(
         !waiting(Duration::ZERO).await.contains(&quiet),
-        "a channel's opening, routine, waits for main's next turn"
+        "what needs nothing of main waits for its next turn"
     );
     store
         .record(&NewNotice {
@@ -1547,6 +1549,13 @@ pub(super) async fn tally(store: &dyn BossStore) {
     }
     store
         .record(&notice(other.id, NoticeKind::TurnEnd, "x"))
+        .await
+        .unwrap();
+    store
+        .record(&NewNotice {
+            dedupe: format!("channel:{}:notes:{}", Uuid::new_v4(), Uuid::new_v4()),
+            ..notice(c.id, NoticeKind::Channel, "notes")
+        })
         .await
         .unwrap();
     let first: Vec<i64> = store

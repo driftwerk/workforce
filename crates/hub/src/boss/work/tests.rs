@@ -1787,13 +1787,13 @@ fn sized_list(at_limits: bool) -> Vec<WorkItem> {
 }
 
 #[test]
-fn a_full_list_is_given_again_as_a_bounded_index_of_its_open_items() {
+fn a_full_list_is_given_again_as_a_bounded_index_of_what_is_most_urgent() {
     for at_limits in [false, true] {
         let items = sized_list(at_limits);
         let given = regiven(&items);
         let tokens = workforce_common::session::estimate_tokens(&given);
         assert!(
-            given.chars().count() <= INDEX_CHARS && tokens <= 8_000,
+            given.chars().count() <= INDEX_CHARS && tokens <= 2_000,
             "{} characters, {tokens} tokens",
             given.chars().count()
         );
@@ -1815,9 +1815,34 @@ fn a_full_list_is_given_again_as_a_bounded_index_of_its_open_items() {
                 .all(|i| resolved(&items, &handle(i.id)) == Ok(i.id)),
             "each handle shown names its item"
         );
-        assert_eq!(shown.len(), 200, "every open item");
-        assert_eq!(given.matches(" · 7 closed").count(), 25, "{given}");
-        assert!(!given.contains("not shown"));
+        let least = shown.iter().map(|i| urgency(i)).max().unwrap();
+        assert!(
+            items
+                .iter()
+                .filter(|i| i.state.is_open() && urgency(i) < least)
+                .all(|i| shown.iter().any(|s| s.id == i.id)),
+            "nothing is shown before all that is more urgent is"
+        );
+        assert_eq!(
+            shown.iter().map(|i| urgency(i)).min(),
+            items
+                .iter()
+                .filter(|i| i.state.is_open())
+                .map(urgency)
+                .min()
+        );
+        assert_eq!(
+            given.matches(" · 7 closed").count(),
+            shown.iter().filter(|i| i.kind == ItemKind::Goal).count(),
+            "{given}"
+        );
+        assert!(
+            given.contains(&format!(
+                "{} more open items not shown: crew.work list reads them.",
+                200 - shown.len()
+            )),
+            "{given}"
+        );
         assert_eq!(regiven(&items), given, "the same every time");
     }
 }
@@ -1831,8 +1856,15 @@ fn an_index_past_its_bounds_is_cut_in_its_order_and_says_how_many_more() {
     let given = regiven(&many);
     assert!(given.chars().count() <= INDEX_CHARS);
     assert!(given.contains(&handle(many[0].id)) && !given.contains(&handle(many[OPEN_MAX].id)));
+    let shown = many
+        .iter()
+        .filter(|i| given.contains(&handle(i.id)))
+        .count();
     assert!(
-        given.contains("50 more open items not shown: crew.work list reads them."),
+        given.contains(&format!(
+            "{} more open items not shown: crew.work list reads them.",
+            many.len() - shown
+        )),
         "{given}"
     );
     let entries = || ["one", "two", "three"].map(String::from).to_vec();
@@ -1846,6 +1878,54 @@ fn an_index_past_its_bounds_is_cut_in_its_order_and_says_how_many_more() {
         "each with its newline"
     );
     assert_eq!(cut(entries(), 9, 3), (Vec::<String>::new(), 3));
+}
+
+#[test]
+fn the_person_s_asks_and_promises_and_what_waits_on_them_come_before_what_is_being_done() {
+    let c = Uuid::new_v4();
+    let plain = item(c, "Tidy the docs", None, 0);
+    let doing = WorkItem {
+        state: ItemState::Doing,
+        ..plain.clone()
+    };
+    assert_eq!((urgency(&plain), urgency(&doing)), (2, 1));
+    for theirs in [
+        WorkItem {
+            kind: ItemKind::Ask,
+            ..plain.clone()
+        },
+        WorkItem {
+            kind: ItemKind::Promise,
+            ..doing.clone()
+        },
+        WorkItem {
+            holder: Holder::Person,
+            ..plain.clone()
+        },
+    ] {
+        assert_eq!(urgency(&theirs), 0, "{theirs:?}");
+    }
+}
+
+#[test]
+fn an_urgent_item_kept_without_its_parent_is_shown_as_a_root_of_its_own() {
+    let c = Uuid::new_v4();
+    let goals: Vec<WorkItem> = (0..60)
+        .map(|n| item(c, &format!("{n} {}", "g".repeat(TITLE_MAX)), None, n))
+        .collect();
+    let ask = WorkItem {
+        kind: ItemKind::Ask,
+        ..item(c, "Ship the export", Some(goals[59].id), 0)
+    };
+    let items: Vec<WorkItem> = goals.iter().cloned().chain([ask.clone()]).collect();
+    let given = regiven(&items);
+    assert!(!given.contains(&handle(goals[59].id)), "its parent is cut");
+    assert!(
+        given
+            .lines()
+            .any(|l| l.starts_with(&format!("- {} [", handle(ask.id)))),
+        "the ask is kept, unindented: {given}"
+    );
 }
 
 #[test]

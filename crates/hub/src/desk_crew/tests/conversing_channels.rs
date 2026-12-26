@@ -137,7 +137,7 @@ async fn main_opens_tells_takes_back_and_closes_a_channel_that_tells_it_back() {
                 .unwrap_err()
                 .starts_with("Only your main conversation does that")
         );
-        beside(json!({ "action": "tell", "text": "This changes the release plan." }))
+        beside(json!({ "action": "tell", "text": "This changes the release plan.", "wake": true }))
             .await
             .unwrap();
         let told = said_to(
@@ -153,6 +153,22 @@ async fn main_opens_tells_takes_back_and_closes_a_channel_that_tells_it_back() {
             told.notice.text.contains("tells you")
                 && told.notice.text.contains("This changes the release plan."),
             "{told:?}"
+        );
+        beside(json!({ "action": "tell", "text": "The staging deploy went out." }))
+            .await
+            .unwrap();
+        let noted = said_to(
+            store.as_ref(),
+            main.id,
+            (billing.id, billing.id),
+            "The staging deploy went out.",
+            |key| format!("channel:{}:notes:{key}", billing.id),
+        )
+        .await;
+        assert!(
+            noted.notice.text.contains("notes for you")
+                && !crate::boss::channels::wakes(&noted.notice),
+            "news main need not act on now rides along: {noted:?}"
         );
 
         assert!(channel(json!({ "action": "close", "channel": named }))

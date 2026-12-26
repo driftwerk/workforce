@@ -1761,12 +1761,14 @@ async fn run_with(
     progress_tx: Option<tokio::sync::mpsc::Sender<workforce_agent::runner::ProgressEvent>>,
 ) -> Result<ClaudeCodeResult> {
     let auth = ResolvedAuth::resolve(&config.auth).await?;
+    crate::boss::hands::reached("engine_auth");
 
     let start = Instant::now();
 
     // Held for the turn, so no route out of this function can leave its
     // listener serving.
     let (local, mcp_config) = round_mcp(config).await?;
+    crate::boss::hands::reached("engine_tools");
     let mut cmd = command(config, &auth, mcp_config.as_deref(), vault, global_vault);
     // Only a stream-json prompt can be followed by more.
     let stdin = match (&config.contained, intake) {
@@ -2513,6 +2515,7 @@ async fn spawn_and_capture<G: StreamGrammar>(
     // the image" apart from every other error out of this function.
     let mut child = GroupChild::spawn(&mut cmd)
         .map_err(|e| eyre!("Failed to spawn {program} CLI (is it installed in the image?): {e}"))?;
+    crate::boss::hands::reached("engine_started");
 
     let Carried {
         payload,
