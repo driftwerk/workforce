@@ -185,11 +185,17 @@ async fn a_hub_with_talks_off_or_no_agent_chat_takes_none() {
         for key in [&hub.remote.token, &hub.remote.device_token] {
             let sent = hub.with(key).call("talk.send", say("Hello")).await;
             assert!(matches!(sent, Err(RemoteError::Missing(_))), "{sent:?}");
-            assert!(hub.agents(key).await[0].get("talks").is_none());
+            let listed = &hub.agents(key).await[0];
+            assert_eq!(
+                (&listed["talks"], &listed["no_talks"]),
+                (&json!(false), &json!("off_here"))
+            );
         }
     }
     let on = hub(|_| {}, &["agent.*"]).await;
-    assert_eq!(on.agents(&on.remote.device_token).await[0]["talks"], true);
+    let listed = &on.agents(&on.remote.device_token).await[0];
+    assert_eq!(listed["talks"], true);
+    assert!(listed.get("no_talks").is_none());
 }
 
 /// A hub that denies the person `agent.chat`, or asks before it, isn't got
@@ -209,6 +215,11 @@ async fn a_talk_is_no_way_past_a_rule_about_agent_chat() {
         .call("talk.send", say("Hello"))
         .await;
     assert!(matches!(sent, Err(RemoteError::Missing(_))), "{sent:?}");
+    let listed = &hub.agents(&hub.remote.token).await[0];
+    assert_eq!(
+        (&listed["talks"], &listed["no_talks"]),
+        (&json!(false), &json!("not_for_person"))
+    );
 }
 
 /// An administrator's talk runs as them on its own `talk:` session, a

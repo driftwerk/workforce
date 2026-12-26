@@ -150,6 +150,16 @@ impl RemoteMcpState {
 /// The tool a talk stands in for: who may not use it isn't given talks.
 const CHAT: &str = "agent.chat";
 
+/// Why an agent takes no talks, as `GET /mcp/agents` says it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum NoTalks {
+    /// The hub's admin has them off, or offers no `agent.chat`.
+    OffHere,
+    /// This person's own `agent.chat` to it would be refused, or ask first.
+    NotForPerson,
+}
+
 /// Whether `service`'s agent may be talked to by `identity_id`'s agents on
 /// other hubs, with a token held to a member or not: the hub's admin lets
 /// them, and their own `agent.chat` to it would run now without asking
@@ -159,9 +169,9 @@ fn takes_talks(
     service: &AgentService,
     identity_id: &str,
     as_member: bool,
-) -> bool {
-    if !remote.gateway.remote_mcp.talks {
-        return false;
+) -> Result<(), NoTalks> {
+    if !remote.gateway.remote_mcp.talks || !remote.offered_agent_tools.has(CHAT) {
+        return Err(NoTalks::OffHere);
     }
     let agent = service.agent_id.to_string();
     let scope = workforce_agent::runner::SessionContext {
@@ -170,7 +180,7 @@ fn takes_talks(
         agent_id: Some(agent.clone()),
         ..Default::default()
     };
-    scope.sync_scope(|| {
+    let runs = scope.sync_scope(|| {
         workforce_agent::tools::dispatch::would_execute(
             &call_gates(service, as_member),
             &service.policy,
@@ -179,7 +189,8 @@ fn takes_talks(
             CHAT,
             &serde_json::json!({ "message": "Hello", "agent_id": agent }),
         )
-    })
+    });
+    runs.then_some(()).ok_or(NoTalks::NotForPerson)
 }
 
 /// The gates a remote call to `service` runs through: for a token a paired
@@ -271,8 +282,9 @@ pub fn router(remote: Arc<RemoteMcpState>) -> Router {
 /// `GET /mcp/agents`: the agents the token's person may reach here, each
 /// served at `/mcp/agents/{id}`, and which is the default (`/mcp`). What a
 /// client (a Desk's board sync) picks from when the default agent lacks the
-/// tools it needs. Ids, and `talks` on those the person's agents elsewhere may
-/// talk to ([`takes_talks`]): each agent's tools are its own `tools/list`.
+/// tools it needs. Ids, and whether the person's agents elsewhere may talk to
+/// each (`talks`, with `no_talks` saying why not: [`NoTalks`]): each agent's
+/// tools are its own `tools/list`.
 async fn list_agents(State(remote): State<Arc<RemoteMcpState>>, headers: HeaderMap) -> Response {
     let gateway = &remote.gateway;
     if !gateway.remote_mcp.enabled {
@@ -298,13 +310,18 @@ async fn list_agents(State(remote): State<Arc<RemoteMcpState>>, headers: HeaderM
     let agents: Vec<serde_json::Value> = reachable_ids(gateway, &identity_id)
         .into_iter()
         .map(|id| {
-            let mut agent = serde_json::json!({ "default": id == default_id, "id": id });
             let talks = gateway
                 .registry
                 .get(&id)
-                .is_some_and(|s| takes_talks(&remote, &s, &identity_id, caller.as_member));
-            if talks {
-                agent["talks"] = true.into();
+                .ok_or(NoTalks::NotForPerson)
+                .and_then(|s| takes_talks(&remote, &s, &identity_id, caller.as_member));
+            let mut agent = serde_json::json!({
+                "default": id == default_id,
+                "id": id,
+                "talks": talks.is_ok(),
+            });
+            if let Err(why) = talks {
+                agent["no_talks"] = serde_json::json!(why);
             }
             agent
         })
@@ -420,7 +437,7 @@ async fn serve(
     if caller.as_member {
         surface = Arc::new(device_surface(&surface));
     }
-    if takes_talks(remote, &service, &identity_id, caller.as_member) {
+    if takes_talks(remote, &service, &identity_id, caller.as_member).is_ok() {
         remote
             .talk_tools
             .iter()
