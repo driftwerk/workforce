@@ -108,8 +108,8 @@ Another agent writes a talk's messages, and hears its answers.
 
 ### What is not held
 
-- A service the person set to write to people by itself still does: a payment recorded against an invoice they set to say thank you, a ticket's watchers told of a comment. A talk can turn none of FreeAgent's invoice emails on, nor change the status of an invoice, an estimate or a credit note, nor subscribe anyone to a ticket.
-- A service may tell the people a talk picks by the work itself: whoever it makes a ticket's assignee or a pull request's reviewer, and whoever it @mentions in a ticket, a comment or a document. The message is the service's, about work the person's own connection may do.
+- A service the person set to write to people by itself still does: a payment recorded against an invoice they set to say thank you, a ticket's watchers told of a comment. A talk can turn none of FreeAgent's invoice emails on, nor give an invoice, an estimate or a credit note any status but Draft, nor subscribe anyone to a ticket.
+- A service may tell the people a talk picks by the work itself: whoever it makes a ticket's assignee, a pull request's reviewer, a Linear project's lead or member, or an initiative's owner, and whoever it @mentions in a ticket, a comment or a document. The message is the service's, about work the person's own connection may do.
 - `http.request` and `web.fetch` may read any public address, and some addresses act when they are read: a webhook that takes a GET sends something. The hub can't tell those apart. A method that changes anything (POST and the like) is refused.
 - A turn already running when the person stops the talk, or revokes the key, runs to its end or its hour's limit, as `agent.chat`'s does. Its answer isn't kept.
 - When two of a person's identities are merged, the moved one's talks can't be continued: their channel names the old identity, so they are refused.
@@ -148,7 +148,7 @@ On the endpoint of the agent they reach (`/mcp/agents/{id}`), acting only on tha
   - Sent again, it is answered for: its turn, wherever that runs, under a turn id worked out the same way; else its own reply, from the live transcript or the archive. A hub that died before keeping it left nothing, so it runs; one that died after leaves it, so it doesn't run again. A turn picked up after a restart that then fails leaves no apology in a talk, so its message reads as cut short, never as answered.
   - No migration: a session's messages carry the id already, and `talk.send` is new here, so no older hub sends one without.
 - A command (`cmd:`) in a message isn't run.
-- `GET /mcp/agents` says `talks: true` of each agent that takes them.
+- `GET /mcp/agents` says `talks: true` or `false` of each agent, and with `false` why, as `no_talks`: `off_here` (the hub's admin has them off, or offers no `agent.chat`) or `not_for_person` (their own `agent.chat` to it would be refused, or ask first). An agent with no `talks` at all is on a hub from before this change.
 - A person's talks have eight turns at once of their own, so they never crowd out the person's.
 - More than one replica: a turn is polled wherever it runs, by an ask of its own (`poll_talk`). A replica from before this change asks only for `agent.chat` turns, and is told a talk's is unknown.
 
