@@ -74,8 +74,9 @@ impl FishAudioSpeech {
 
     /// The `/v1/tts` request for `req`. Fish's `prosody.speed` takes
     /// 0.5–2.0, so a speed outside it is clamped and one that isn't above
-    /// zero is left to Fish. The free model refuses any speed but its own
-    /// (400), so it is asked for none.
+    /// zero is left to Fish. By Fish's reference the free model refuses any
+    /// speed but its own, so in a conversation, whose voice would then be
+    /// lost, it is asked for none.
     fn body(&self, req: &SpeechRequest<'_>) -> serde_json::Value {
         let mut body = json!({
             "text": req.text,
@@ -91,7 +92,7 @@ impl FishAudioSpeech {
         if let Some(speed) = req
             .speed
             .or(self.speed)
-            .filter(|s| *s > 0.0 && self.model != FREE_MODEL)
+            .filter(|s| *s > 0.0 && !(req.live && self.model == FREE_MODEL))
         {
             body["prosody"] = json!({ "speed": speed.clamp(0.5, 2.0) });
         }
@@ -250,14 +251,9 @@ mod tests {
     }
 
     fn fish(speed: Option<f32>, url: Option<String>) -> FishAudioSpeech {
-        fish_on("s2.1-pro", speed, url)
-    }
-
-    fn fish_on(model: &str, speed: Option<f32>, url: Option<String>) -> FishAudioSpeech {
         FishAudioSpeech::from_config(
             &LlmSpeechConfig {
                 provider: "fish_audio".into(),
-                model: Some(model.into()),
                 speed,
                 url,
                 ..Default::default()
@@ -297,13 +293,27 @@ mod tests {
     }
 
     #[test]
-    fn the_free_model_is_never_asked_for_a_speed() {
-        let free = fish_on(FREE_MODEL, Some(1.25), None);
+    fn the_free_model_is_asked_for_no_speed_in_a_conversation() {
+        let on = |model: &str| {
+            let cfg = LlmSpeechConfig {
+                provider: "fish_audio".into(),
+                model: Some(model.into()),
+                speed: Some(1.25),
+                ..Default::default()
+            };
+            FishAudioSpeech::from_config(&cfg, KeySlot::fixed("k"))
+        };
         for asked in [None, Some(0.75)] {
+            let live = SpeechRequest {
+                live: true,
+                ..said(asked)
+            };
             assert!(
-                free.body(&said(asked)).get("prosody").is_none(),
+                on(FREE_MODEL).body(&live).get("prosody").is_none(),
                 "{asked:?}"
             );
+            assert!(on("s2.1-pro").body(&live).get("prosody").is_some());
+            assert!(on(FREE_MODEL).body(&said(asked)).get("prosody").is_some());
         }
     }
 

@@ -55,6 +55,10 @@ const PROVIDER_WITHIN: Duration = Duration::from_secs(20);
 const SAMPLE: &str = "Hi. This is how I sound.";
 const DESCRIPTION_CHARS: usize = 300;
 const BODY_LIMIT: usize = 16 * 1024;
+/// The most agents a phone may bring what is kept to, and the longest id of
+/// one: any agent may be named, as the hub doesn't know another workspace's.
+const AGENTS_MAX: usize = 500;
+const AGENT_CHARS: usize = 128;
 
 const SLOWEST: f64 = 0.5;
 const FASTEST: f64 = 1.5;
@@ -183,9 +187,13 @@ fn place_of(address: &str) -> Option<String> {
 }
 
 impl AgentAt {
+    /// Whether it is one, and is read back from its key as itself.
     fn is_one(&self) -> bool {
         let place = self.place == COMPUTER || place_of(&self.place).as_ref() == Some(&self.place);
-        place && !self.agent.is_empty() && !self.agent.chars().any(char::is_control)
+        place
+            && (1..=AGENT_CHARS).contains(&self.agent.chars().count())
+            && !self.agent.chars().any(char::is_control)
+            && Self::in_key(&self.key()).as_ref() == Some(self)
     }
 
     fn key(&self) -> String {
@@ -193,14 +201,17 @@ impl AgentAt {
     }
 
     fn of_key(key: &str) -> Option<Self> {
+        Self::in_key(key).filter(Self::is_one)
+    }
+
+    fn in_key(key: &str) -> Option<Self> {
         let named = key.strip_prefix(AGENTS)?;
         let host = named.find("://").map_or(0, |at| at + "://".len());
         let ends = host + named[host..].find('/')?;
-        let at = Self {
+        Some(Self {
             place: named[..ends].into(),
             agent: named[ends + 1..].into(),
-        };
-        at.is_one().then_some(at)
+        })
     }
 }
 
@@ -285,7 +296,7 @@ fn read<T: serde::de::DeserializeOwned>(value: Value) -> Option<T> {
     serde_json::from_value(value)
         .inspect_err(|_| {
             let kind = std::any::type_name::<T>();
-            tracing::warn!(kind, "a kept voice isn't one this hub reads");
+            tracing::debug!(kind, "a kept voice isn't one this hub reads");
         })
         .ok()
 }
@@ -313,6 +324,7 @@ enum Refused {
     DailyLimit,
     NothingToSay,
     UnknownVoice,
+    TooMany,
     Invalid(String),
 }
 
@@ -369,6 +381,11 @@ impl Refused {
                 "voice_unknown",
                 "Choose a voice from the list, or add it by its id first.",
             ),
+            Self::TooMany => (
+                PERSONS,
+                "too_many",
+                "Too many agents have a voice of their own already.",
+            ),
             Self::Invalid(why) => (BAD, "invalid", why),
         }
     }
@@ -424,15 +441,23 @@ impl DeskStore {
             .execute(
                 "INSERT INTO phone_speech AS spoken (phone, day, bytes) \
                  VALUES ($1, (now() AT TIME ZONE 'utc')::date, $2) \
-                 ON CONFLICT (phone) DO UPDATE SET day = excluded.day, bytes = excluded.bytes \
-                   + CASE WHEN spoken.day = excluded.day THEN spoken.bytes ELSE 0 END \
-                 WHERE spoken.day <> excluded.day OR spoken.bytes + excluded.bytes <= $3",
+                 ON CONFLICT (phone) DO UPDATE SET \
+                   day = GREATEST(spoken.day, excluded.day), \
+                   bytes = excluded.bytes \
+                     + CASE WHEN excluded.day > spoken.day THEN 0 ELSE spoken.bytes END \
+                 WHERE excluded.day > spoken.day OR spoken.bytes + excluded.bytes <= $3",
                 &[&id, &i64::try_from(bytes)?, &DAY_BYTES],
             )
             .await
             .context("counting what a phone has spoken")?;
         Ok(counted > 0)
     }
+}
+
+async fn in_time<T>(asked: impl Future<Output = T>) -> Result<T, Refused> {
+    tokio::time::timeout(PROVIDER_WITHIN, asked)
+        .await
+        .map_err(|_| Refused::Provider(Unspoken::Unavailable))
 }
 
 struct VoicesApi {
@@ -446,11 +471,15 @@ type Body<T> = Result<Json<T>, JsonRejection>;
 
 impl VoicesApi {
     async fn let_in(&self, headers: &HeaderMap) -> Result<Option<&Phone>, Refused> {
-        self.auth
-            .authorize(headers, None)
-            .await
-            .map(|_| self.auth.phone())
-            .map_err(Refused::Status)
+        let phone = self.auth.phone();
+        match phone {
+            Some(phone) => phone.standing().await.map(drop).map_err(Refused::Phone),
+            None => {
+                let let_in = self.auth.authorize(headers, None).await;
+                let_in.map(drop).map_err(Refused::Status)
+            }
+        }
+        .map(|()| phone)
     }
 
     async fn phone(&self, headers: &HeaderMap) -> Result<&Phone, Refused> {
@@ -488,9 +517,7 @@ impl VoicesApi {
         }
         tokio::select! {
             () = phone.gone() => Err(Refused::Phone(PhoneRefused::Removed)),
-            answered = tokio::time::timeout(PROVIDER_WITHIN, asked) => {
-                answered.map_err(|_| Refused::Provider(Unspoken::Unavailable))
-            }
+            answered = in_time(asked) => answered,
         }
     }
 
@@ -624,7 +651,11 @@ async fn choose(
         return Err(Refused::Invalid("That isn't an agent.".into()));
     }
     let voices = s.moved().await?;
-    let now = voices.agents.get(&at).and_then(|now| now.voice.as_ref());
+    let chosen = voices.agents.get(&at);
+    if chosen.is_none() && voices.agents.len() >= AGENTS_MAX {
+        return Err(Refused::TooMany);
+    }
+    let now = chosen.and_then(|now| now.voice.as_ref());
     if let Some(voice) = &choice.voice {
         if !voices.may_choose(voice, now) {
             return Err(Refused::UnknownVoice);

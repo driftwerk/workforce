@@ -67,15 +67,19 @@ pub(crate) async fn look_up(provider: SpeechProvider, id: &str, key: &str) -> Lo
 }
 
 async fn look_up_at(base: &str, provider: SpeechProvider, id: &str, key: &str) -> Lookup {
-    let client = reqwest::Client::new();
-    let request = match provider {
+    // A redirect would take the key to wherever it points.
+    let client = reqwest::Client::builder()
+        .timeout(LOOK_UP_WITHIN)
+        .redirect(reqwest::redirect::Policy::none())
+        .build();
+    let request = |client: reqwest::Client| match provider {
         SpeechProvider::FishAudio => client.get(format!("{base}/model/{id}")).bearer_auth(key),
         _ => client
             .get(format!("{base}/v1/voices/{id}"))
             .header("xi-api-key", key),
     };
     let answered = async {
-        let answer = request.timeout(LOOK_UP_WITHIN).send().await?;
+        let answer = request(client?).send().await?;
         Ok::<_, reqwest::Error>((answer.status().as_u16(), answer.text().await?))
     };
     match answered.await {
@@ -301,6 +305,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_look_up_never_takes_the_key_to_another_address() {
+        let elsewhere = answers(200, r#"{"name":"Alice"}"#).await;
+        let server = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(
+                ResponseTemplate::new(302).insert_header("location", elsewhere.uri().as_str()),
+            )
+            .mount(&server)
+            .await;
+        for provider in [SpeechProvider::FishAudio, SpeechProvider::ElevenLabs] {
+            let said = look_up_at(&server.uri(), provider, "abc", "the-key").await;
+            assert!(matches!(said, Lookup::Failed { .. }), "{said:?}");
+        }
+        assert!(elsewhere.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn a_voice_that_cant_be_had_is_told_apart_without_the_key() {
         let ask = async |status, body: &str| {
             let server = answers(status, body).await;
@@ -321,6 +342,7 @@ mod tests {
         };
         assert!(message.contains("may not read voices"), "{message}");
         assert!(!message.contains("the-key"), "{message}");
+        assert!(matches!(ask(302, "").await, Lookup::Failed { .. }));
         assert!(matches!(ask(500, "").await, Lookup::Failed { .. }));
         assert!(matches!(ask(200, "[]").await, Lookup::Failed { .. }));
         assert_eq!(

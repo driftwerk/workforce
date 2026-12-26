@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use async_trait::async_trait;
 use axum::body::{to_bytes, Body as Sent};
 use axum::http::Request;
@@ -9,7 +11,7 @@ use workforce_postgres::test_support::with_test_pool;
 use super::*;
 use crate::phone_store::testing::paired;
 use crate::store::build_pool;
-use crate::testing::{allow_all, desk_on, Bearer};
+use crate::testing::{allow_all, desk_on, Bearer, Captured};
 
 const PERSON: &str = "person-1";
 const HUB: &str = "https://hub.example.com";
@@ -24,11 +26,30 @@ struct Provider {
     looked: Mutex<Vec<String>>,
     fails: Mutex<Option<SpeakError>>,
     holds: Option<Notify>,
+    /// How many are being spoken now.
+    speaking: Arc<AtomicUsize>,
+}
+
+/// One being spoken, until it is or is given up.
+struct Speaking(Arc<AtomicUsize>);
+
+impl Speaking {
+    fn one_of(all: &Arc<AtomicUsize>) -> Self {
+        all.fetch_add(1, Ordering::SeqCst);
+        Self(Arc::clone(all))
+    }
+}
+
+impl Drop for Speaking {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 #[async_trait]
 impl Speech for Provider {
     async fn speak(&self, request: &Speak) -> Result<Audio, SpeakError> {
+        let _speaking = Speaking::one_of(&self.speaking);
         self.heard.lock().push(request.clone());
         if let Some(holds) = &self.holds {
             holds.notified().await;
@@ -66,6 +87,11 @@ struct Home {
     _dir: tempfile::TempDir,
 }
 
+fn served(desk: &Desk, phone: &Phone, provider: &Arc<Provider>) -> Router {
+    let speech = Arc::clone(provider) as Arc<dyn Speech>;
+    router(desk.clone(), Arc::new(phone.clone()), speech)
+}
+
 async fn home(pool: workforce_postgres::PostgresPool, provider: Provider) -> Home {
     let dir = tempfile::tempdir().unwrap();
     let desk = desk_on(pool, dir.path()).await;
@@ -74,11 +100,7 @@ async fn home(pool: workforce_postgres::PostgresPool, provider: Provider) -> Hom
         .await
         .unwrap();
     let provider = Arc::new(provider);
-    let app = router(
-        desk.clone(),
-        Arc::new(phone.clone()),
-        Arc::clone(&provider) as Arc<dyn Speech>,
-    );
+    let app = served(&desk, &phone, &provider);
     Home {
         desk,
         phone,
@@ -101,6 +123,11 @@ impl Home {
         )
         .await;
         self.sets(MOVED, json!(true)).await;
+    }
+
+    async fn sql(&self, change: &str) {
+        let client = self.desk.store().pool().get().await.unwrap();
+        client.batch_execute(change).await.unwrap();
     }
 
     async fn ask(&self, method: &str, path: &str, body: Value) -> (StatusCode, Value) {
@@ -206,10 +233,37 @@ fn an_agents_key_says_where_it_is() {
         "voice.agent.https://hub.example.com",
         "voice.agent.https://Hub.Example.com/nova",
         "voice.agent.ftp://hub.example.com/nova",
+        "voice.agent.computer/https://hub.example.com/nova",
         "voice.default",
     ] {
         assert_eq!(of(not_one), None, "{not_one}");
     }
+}
+
+#[test]
+fn an_agent_is_one_only_if_its_key_reads_back_as_it() {
+    let is_one = |place: &str, agent: &str| {
+        let at = AgentAt {
+            place: place.into(),
+            agent: agent.into(),
+        };
+        at.is_one()
+    };
+    assert!(is_one("computer", "nova"));
+    assert!(is_one("computer", "team/nova"));
+    assert!(is_one(HUB, "https://hub.example.com/nova"));
+    assert!(is_one(HUB, &"é".repeat(AGENT_CHARS)));
+    assert!(!is_one(HUB, &"é".repeat(AGENT_CHARS + 1)));
+    assert!(!is_one("computer", "https://hub.example.com/nova"));
+    assert!(!is_one("computer", "a://b"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_provider_that_never_answers_is_given_up_after_20_seconds() {
+    let asked = tokio::time::Instant::now();
+    let answered = in_time(std::future::pending::<()>()).await;
+    assert_eq!(answered.unwrap_err().told().1, "unavailable");
+    assert_eq!(asked.elapsed().as_secs(), 20);
 }
 
 #[test]
@@ -355,6 +409,33 @@ async fn a_phone_chooses_for_one_agent_among_what_is_there_to_choose() {
             code(&home.ask("PUT", fallback, odd).await),
             (400, "voice_unknown")
         );
+    })
+    .await;
+}
+
+/// An agent of another workspace isn't known here, so any may be named: only
+/// so many.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_brings_what_is_kept_to_so_many_agents_and_no_more() {
+    with_test_pool(build_pool, |pool| async move {
+        let home = home(pool, Provider::default()).await;
+        home.moved().await;
+        let slower = async |agent: &str| {
+            let body = json!({ "place": HUB, "agent": agent, "voice": null, "speed": 0.8 });
+            home.ask("PUT", "/api/desk/voices/agent", body).await
+        };
+        home.sql(&format!(
+            "INSERT INTO state (key, value, updated_at) \
+             SELECT 'voice.agent.{HUB}/a' || n, '{{\"voice\": null}}'::jsonb, now() \
+             FROM generate_series(1, {}) AS n",
+            AGENTS_MAX - 1
+        ))
+        .await;
+        assert_eq!(slower("nova").await.0, StatusCode::OK);
+        assert_eq!(code(&slower("one-more").await), (409, "too_many"));
+        for kept in ["nova", "a1"] {
+            assert_eq!(slower(kept).await.0, StatusCode::OK, "{kept}");
+        }
     })
     .await;
 }
@@ -609,18 +690,90 @@ async fn a_day_of_speech_is_counted_in_every_copy_of_the_hub_before_it_is_spoken
             "each its own"
         );
 
-        let client = home.desk.store().pool().get().await.unwrap();
-        client
-            .execute("UPDATE phone_speech SET day = day - 1", &[])
-            .await
-            .unwrap();
+        home.sql("UPDATE phone_speech SET day = day - 1").await;
         assert_eq!(home.says("nova", "A new day.").await.0, StatusCode::OK);
+
+        // Counted already for a day this one's statement began before.
+        home.sql("UPDATE phone_speech SET day = day + 2").await;
+        assert!(!other.phone_speaks(id, most).await.unwrap());
+        assert!(other.phone_speaks(id, 1).await.unwrap());
+        let client = home.desk.store().pool().get().await.unwrap();
+        let kept = "SELECT day > (now() AT TIME ZONE 'utc')::date, bytes \
+                    FROM phone_speech WHERE phone = $1";
+        let row = client.query_one(kept, &[&id]).await.unwrap();
+        assert!(row.get::<_, bool>(0), "the day never goes back");
+        let spoken = i64::try_from("A new day.".len() + 1).unwrap();
+        assert_eq!(row.get::<_, i64>(1), spoken);
     })
     .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn two_are_spoken_at_once_and_a_dropped_one_leaves_room() {
+async fn a_sample_is_counted_too() {
+    with_test_pool(build_pool, |pool| async move {
+        let home = home(pool, Provider::default()).await;
+        let spoken = usize::try_from(DAY_BYTES).unwrap() - SAMPLE.len();
+        let store = home.desk.store();
+        assert!(store.phone_speaks(home.phone.id(), spoken).await.unwrap());
+        let sampled = async || {
+            let voice = json!({ "provider": "fish_audio", "voice": MINE });
+            home.ask("POST", "/api/desk/voices/sample", voice).await
+        };
+        assert_eq!(sampled().await.0, StatusCode::OK);
+        assert_eq!(code(&sampled().await), (429, "daily_limit"));
+        assert_eq!(home.provider.heard.lock().len(), 1);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_is_spoken_while_it_cant_be_counted_or_the_phone_cant_be_read() {
+    with_test_pool(build_pool, |pool| async move {
+        let home = home(pool, Provider::default()).await;
+        home.moved().await;
+        home.sql("ALTER TABLE phone_speech RENAME TO phone_speech_gone")
+            .await;
+        assert_eq!(code(&home.says("nova", "Hi.").await), (502, "unavailable"));
+        home.sql("ALTER TABLE desk_phones RENAME TO desk_phones_gone")
+            .await;
+        assert_eq!(
+            code(&home.says("nova", "Hi.").await),
+            (503, "phone_unavailable")
+        );
+        assert!(home.provider.heard.lock().is_empty());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn nothing_said_and_nothing_a_provider_says_is_logged() {
+    with_test_pool(build_pool, |pool| async move {
+        let (log, _logging) = Captured::on_this_thread();
+        let home = home(pool, Provider::default()).await;
+        home.moved().await;
+        assert_eq!(
+            home.says("nova", "Purple giraffes.").await.0,
+            StatusCode::OK
+        );
+        *home.provider.fails.lock() = Some(SpeakError::Upstream {
+            why: Unspoken::NoCredit,
+            said: "the provider's words".into(),
+        });
+        let refused = home.says("nova", "Purple giraffes.").await;
+        assert_eq!(code(&refused), (409, "no_credit"));
+        let by_id = json!({ "provider": "fish_audio", "id": MINE });
+        home.ask("POST", "/api/desk/voices/lookup", by_id).await;
+        let logged = log.text();
+        assert!(logged.contains("no_credit"), "{logged}");
+        for never in ["giraffes", "the provider's words", MINE] {
+            assert!(!logged.contains(never), "{never}");
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_are_spoken_at_once_over_all_of_a_phones_links_and_a_dropped_one_leaves_room() {
     with_test_pool(build_pool, |pool| async move {
         let held = Provider {
             holds: Some(Notify::new()),
@@ -628,40 +781,55 @@ async fn two_are_spoken_at_once_and_a_dropped_one_leaves_room() {
         };
         let home = home(pool, held).await;
         home.moved().await;
-        let said = || {
-            let app = home.app.clone();
-            tokio::spawn(async move {
-                let body = json!({ "place": HUB, "agent": "nova", "text": "Hi." });
-                ask(&app, "POST", "/api/desk/voices/say", body).await
-            })
+        let connect = async |id: Uuid| {
+            let phone = Phone::connect(home.desk.clone(), id, Arc::new(|_| Ok(true)));
+            served(&home.desk, &phone.await.unwrap(), &home.provider)
         };
-        let open = async |many: usize| {
+        let again = connect(home.phone.id()).await;
+        let another = connect(paired(home.desk.store(), PERSON, false).await.id).await;
+        let say = json!({ "place": HUB, "agent": "nova", "text": "Hi." });
+        let said = |app: &Router| {
+            let (app, say) = (app.clone(), say.clone());
+            tokio::spawn(async move { ask(&app, "POST", "/api/desk/voices/say", say).await })
+        };
+        let speaking = async |many: usize| {
             for _ in 0..500 {
-                if home.provider.heard.lock().len() == many {
+                if home.provider.speaking.load(Ordering::SeqCst) == many {
                     return;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            panic!("never {many} asked for");
+            panic!("never {many} at once");
         };
-        let (first, second) = (said(), said());
-        open(2).await;
-        assert_eq!(code(&home.says("nova", "Hi.").await), (429, "busy"));
+        let (first, second) = (said(&home.app), said(&again));
+        speaking(2).await;
+        for app in [&home.app, &again] {
+            let refused = ask(app, "POST", "/api/desk/voices/say", say.clone()).await;
+            assert_eq!(code(&refused), (429, "busy"));
+        }
+        let others = said(&another);
+        speaking(3).await;
+        others.abort();
+        speaking(2).await;
 
         first.abort();
         assert!(first.await.unwrap_err().is_cancelled());
-        let third = said();
-        open(3).await;
+        speaking(1).await;
+        let third = said(&again);
+        speaking(2).await;
 
-        home.desk
-            .store()
-            .phone_remove(PERSON, home.phone.id())
-            .await
-            .unwrap();
+        let store = home.desk.store();
+        assert!(store.phone_remove(PERSON, home.phone.id()).await.unwrap());
         for ends in [second, third] {
             let ended = tokio::time::timeout(Duration::from_secs(10), ends).await;
             assert_eq!(code(&ended.unwrap().unwrap()), (403, "phone_removed"));
         }
+        speaking(0).await;
+        assert!(home.desk.voiced().is_empty());
+        assert_eq!(
+            code(&home.says("nova", "Hi.").await),
+            (403, "phone_removed")
+        );
     })
     .await;
 }
