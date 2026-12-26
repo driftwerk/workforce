@@ -753,8 +753,8 @@ impl CrewHub {
             unrecorded: true,
             ..Default::default()
         };
-        let closes = finished.iter().map(|v| {
-            let order = &order;
+        let order = &order;
+        let closes: Vec<_> = finished.into_iter().map(|v| {
             async move {
                 let closed = match self.desk.store().close_undone(v.id).await {
                     Ok(false) => {
@@ -772,7 +772,7 @@ impl CrewHub {
                 };
                 (v, closed)
             }
-        });
+        }).collect();
         let (closed, kept_open) = futures::stream::iter(closes)
             .buffer_unordered(super::conversing::CLOSING_AT_ONCE)
             .collect::<Vec<_>>()
