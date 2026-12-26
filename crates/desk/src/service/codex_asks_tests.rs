@@ -11,6 +11,7 @@ use tokio_tungstenite::WebSocketStream;
 use tokio_util::sync::CancellationToken;
 use workforce_postgres::test_support::with_test_pool;
 
+use super::questions::Given;
 use super::tests::{logs, options, Judge, Logged};
 use super::{Desk, DeskError, Floor};
 use crate::codex::tests::{next_sent, say};
@@ -526,6 +527,7 @@ async fn a_codex_question_shows_its_words_until_the_terminal_answers_it() {
         let secret = d.view(s.id).unwrap().pending.unwrap();
         assert!(!secret.answerable && secret.request.is_none());
         assert!(d.decide(s.id, secret.id, Decision::Deny, boss(r#"{"key": "sk-x"}"#)).is_err());
+        assert!(d.questions_asked(s.id, secret.id).is_err(), "nor in Desk");
 
         // The person writing to it takes a held question back: its terminal asks.
         say(&mut ws, json!({"method": "serverRequest/resolved", "params": {"threadId": "t1", "requestId": 7}})).await;
@@ -538,6 +540,17 @@ async fn a_codex_question_shows_its_words_until_the_terminal_answers_it() {
         d.person_typing(s.id).unwrap();
         assert!(d.view(s.id).unwrap().pending.is_some_and(|q| q.id == held.id && !q.answerable));
         assert!(d.decide(s.id, held.id, Decision::Deny, boss(r#"{"go": "yes"}"#)).is_err());
+
+        // They answer it in Desk as well as there, once.
+        assert_eq!(d.questions_asked(s.id, held.id).unwrap()[0].question, "Go on?");
+        let yes = [Given { text: "yes".into(), ..Default::default() }];
+        d.questions_answer(s.id, held.id, &yes).await.unwrap();
+        assert_eq!(
+            next_sent(&mut ws, |v| v.get("result").is_some()).await,
+            json!({"id": 8, "result": {"answers": {"go": {"answers": ["yes"]}}}})
+        );
+        assert!(d.view(s.id).unwrap().pending.is_none(), "answered");
+        assert!(d.questions_answer(s.id, held.id, &yes).await.is_err(), "once");
     })
     .await;
 }

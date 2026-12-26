@@ -28,6 +28,7 @@ use crate::providers::{self, AccountError, Accounts, Catalog, ConnectBody, Entry
 use crate::pty::Frame;
 use crate::realtime::{Engine, Realtime, RealtimeError};
 use crate::rooms::{Bound, NewMessage, NewRoom, Page, RoomPatch, SearchFilters};
+use crate::service::questions::Given;
 use crate::service::{
     Clearing, Desk, DeskError, Import, Layout, NewTerminal, Removal, TerminalPatch,
 };
@@ -1131,6 +1132,49 @@ async fn interrupt(State(s): S, h: HeaderMap, Query(q): Q, Path(id): Path<Uuid>)
     s.desk
         .interrupt(id, Some(By::you()))
         .map(Json)
+        .into_response()
+}
+
+async fn questions(
+    State(s): S,
+    h: HeaderMap,
+    Query(q): Q,
+    Path((id, approval)): Path<(Uuid, Uuid)>,
+) -> Response {
+    guarded!(s, h, q);
+    s.desk
+        .questions_asked(id, approval)
+        .map(|asked| Json(json!({ "questions": &asked[..] })))
+        .into_response()
+}
+
+#[derive(Deserialize)]
+struct QuestionsBody {
+    /// One for each question, in their order.
+    answers: Vec<Given>,
+}
+
+async fn answer_questions(
+    State(s): S,
+    h: HeaderMap,
+    Query(q): Q,
+    Path((id, approval)): Path<(Uuid, Uuid)>,
+    Json(QuestionsBody { answers }): Json<QuestionsBody>,
+) -> Response {
+    guarded!(s, h, q);
+    if let Some(phone) = s.auth.phone() {
+        let said = match s.desk.questions_as_said(id, approval, &answers) {
+            Ok(said) => said,
+            Err(e) => return e.into_response(),
+        };
+        if let Err(refused) = phone.may_send(&said).await {
+            return refused.into_response();
+        }
+    }
+    s.desk
+        .questions_answer(id, approval, &answers)
+        .await
+        .map(|()| StatusCode::NO_CONTENT)
         .into_response()
 }
 
@@ -2625,6 +2669,10 @@ pub fn sessions_router(desk: Desk, auth: Arc<dyn Authorize>) -> Router {
         .route("/api/desk/sessions/{id}/closing", get(closing))
         .route("/api/desk/sessions/{id}/stop", post(stop))
         .route("/api/desk/sessions/{id}/interrupt", post(interrupt))
+        .route(
+            "/api/desk/sessions/{id}/questions/{approval}",
+            get(questions).post(answer_questions),
+        )
         .route("/api/desk/sessions/{id}/asked/allow", post(allow_asked))
         .route("/api/desk/sessions/{id}/asked/dismiss", post(dismiss_asked))
         .route("/api/desk/sessions/{id}/resume", post(resume))

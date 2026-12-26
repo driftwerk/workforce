@@ -884,7 +884,7 @@ impl Desk {
             l.breaker.escalating.insert(row);
         }
         let done = match self.row_unread(row).await {
-            true => self.interrupt_when(id, by, Some(mark)),
+            true => self.interrupt_when(id, by, Some(super::Only::Turn(mark))),
             false => Err(moved()),
         };
         if let Some(l) = self.0.state.lock().live.get_mut(&id) {

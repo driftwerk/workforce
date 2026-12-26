@@ -448,6 +448,36 @@ async fn a_phone_that_may_not_run_things_has_no_session_work_on_its_words() {
 }
 
 #[tokio::test]
+async fn a_phone_that_may_not_run_things_answers_a_dialog_with_its_options_alone() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk(pool, dir.path()).await;
+        let s = new_session(&d, dir.path()).await;
+        d.plugin_heard_from(s.id);
+        let asks = json!({ "hook_event_name": "PreToolUse", "tool_name": "AskUserQuestion",
+            "tool_input": crate::claude::tests::two_questions(), "tool_use_id": "q1" });
+        post(&d, s.id, asks).await;
+        let asked = d.view(s.id).unwrap().pending.unwrap().id;
+        let id = paired_phone(d.store(), PERSON, false).await.id;
+        let app = routes(&d, &connected(&d, id).await);
+        let at = format!("/api/desk/sessions/{}/questions/{asked}", s.id);
+        let (status, read) = send(&app, "GET", &at, Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{read}");
+        assert_eq!(read["questions"][0]["options"][2]["label"], "Leave it");
+
+        let own = json!({ "answers": [{ "options": [0] }, { "text": "Only the first" }] });
+        let answer = send(&app, "POST", &at, own).await;
+        assert!(refused(PhoneRefused::MayNotRun, &answer), "{answer:?}");
+        let offered = json!({ "answers": [{ "options": [0] }, { "options": [1] }] });
+        let (status, said) = send(&app, "POST", &at, offered.clone()).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{said}");
+        let (status, _) = send(&app, "POST", &at, offered).await;
+        assert_eq!(status, StatusCode::CONFLICT, "once");
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn a_phones_waiting_words_go_in_only_while_it_may_send_them() {
     with_test_pool(build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();

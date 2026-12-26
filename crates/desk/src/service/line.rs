@@ -378,7 +378,9 @@ impl Desk {
         }
     }
 
-    fn plugin_heard(&self, id: Uuid) -> bool {
+    /// Whether Desk's plugin takes `id`'s messages: they go in at its
+    /// prompt alone, never typed.
+    pub(super) fn plugin_heard(&self, id: Uuid) -> bool {
         self.0.state.lock().lines.plugin.contains(&id)
     }
 

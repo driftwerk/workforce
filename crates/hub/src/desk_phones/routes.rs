@@ -92,6 +92,8 @@ const ROUTES: &[Route] = &[
     always("POST", "/api/desk/sessions/{id}/line"),
     always("GET", "/api/desk/sessions/{id}/lineage"),
     always("GET", "/api/desk/sessions/{id}/pty"),
+    always("GET", "/api/desk/sessions/{id}/questions/{approval}"),
+    always("POST", "/api/desk/sessions/{id}/questions/{approval}"),
     always("GET", "/api/desk/terminals"),
     always("GET", "/api/desk/terminals/{id}/pty"),
     always("GET", "/api/desk/voice/relay"),

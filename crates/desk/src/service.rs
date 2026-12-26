@@ -102,6 +102,9 @@ mod machine_memory_tests;
 #[cfg(test)]
 mod phone_tests;
 mod picture;
+pub(crate) mod questions;
+#[cfg(test)]
+mod questions_tests;
 pub use lifecycle::{Clearing, Closing, Hidden, KeptSession, Removal, Removed};
 #[cfg(test)]
 mod accounts_tests;
@@ -379,6 +382,8 @@ pub(crate) struct Live {
     /// an MCP server's request), by its request's id: only the terminal
     /// answers it.
     codex_question: Option<(Value, PendingApproval)>,
+    /// What its latest question's dialog asks, whole ([`questions`]).
+    dialog: Option<questions::Dialog>,
     /// What Codex waits on that Desk doesn't answer.
     codex_wait: codex_wait::CodexWait,
     /// Its boss approved the plan it presents (that plan, in full, and
@@ -801,6 +806,14 @@ impl Drop for CodexLink {
     fn drop(&mut self) {
         self.watch.cancel();
     }
+}
+
+/// What an interrupt is for: nothing else is.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Only {
+    Turn(crate::line::TurnMark),
+    /// The dialog that asks this.
+    Ask(Uuid),
 }
 
 /// Who closes the open item of a request answered here, and why.
@@ -1725,14 +1738,15 @@ fn codex_front(r: &mut SessionRecord, l: &mut Live) {
 }
 
 /// Codex asks the person something its terminal answers: shown with its
-/// words and options, after what Desk can answer. With `asks` (its
-/// questions whole), its boss answers it in the person's place.
+/// words and options, after what Desk can answer. `asks` is its questions
+/// whole; held `for_boss`, its boss answers them in the person's place.
 fn codex_question(
     r: &mut SessionRecord,
     l: &mut Live,
     request: Value,
     q: claude::Question,
     asks: Option<Value>,
+    for_boss: bool,
 ) {
     // The generic wait its status said becomes this question; the same
     // question asked again (sent again as Desk follows it again) stays it.
@@ -1751,20 +1765,24 @@ fn codex_question(
         since: was.as_ref().map_or_else(Utc::now, |p| p.since),
         tool: q.tool,
         detail: q.detail,
-        answerable: asks.is_some(),
+        answerable: for_boss && asks.is_some(),
         choices: Vec::new(),
         why: q.why,
         options: q.options,
-        request: asks.map(|questions| crate::model::Request {
-            tool: claude::DIALOG_TOOL.into(),
-            input: serde_json::json!({ "questions": questions, "codex": true }),
-            cwd: Some(r.cwd.clone()),
-            read_only: true,
-        }),
+        request: asks
+            .as_ref()
+            .filter(|_| for_boss)
+            .map(|questions| crate::model::Request {
+                tool: claude::DIALOG_TOOL.into(),
+                input: serde_json::json!({ "questions": questions, "codex": true }),
+                cwd: Some(r.cwd.clone()),
+                read_only: true,
+            }),
         call: None,
         agent: None,
         cli_session: None,
     };
+    l.dialog = questions::Dialog::of(pending.id, asks.as_ref(), Engine::Codex);
     l.codex_question = Some((request, pending));
     if l.codex_asks.is_empty() {
         codex_front(r, l);
@@ -2718,6 +2736,7 @@ impl Desk {
                     held: None,
                     open_question: None,
                     codex_question: None,
+                    dialog: None,
                     codex_wait: Default::default(),
                     plan_approved: None,
                     flights: HashMap::new(),
@@ -5300,6 +5319,13 @@ impl Desk {
     ) -> Result<SessionView, DeskError> {
         let (closer, why) = answerer(by.as_ref());
         let view = self.decide_now(id, approval, decision, by, judged)?;
+        self.close_item_of(id, approval, (closer, why));
+        Ok(view)
+    }
+
+    /// Closes what is owed the person on session `id`'s request `approval`,
+    /// as answered by `closer`.
+    fn close_item_of(&self, id: Uuid, approval: Uuid, (closer, why): Answerer) {
         let key = crate::open_item::approval_key(&id.to_string(), &approval.to_string());
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             let d = self.clone();
@@ -5309,7 +5335,6 @@ impl Desk {
                 }
             });
         }
-        Ok(view)
     }
 
     /// Who answered request `approval` here lately, as its open item
@@ -5809,13 +5834,13 @@ impl Desk {
         self.interrupt_when(id, by, None)
     }
 
-    /// [`Self::interrupt`], only while `id` is in the turn `mark` (when
+    /// [`Self::interrupt`], only while `id` is where `only` says (when
     /// given), checked as the keys are sent: never a turn begun since.
     pub(super) fn interrupt_when(
         &self,
         id: Uuid,
         by: Option<By>,
-        mark: Option<crate::line::TurnMark>,
+        only: Option<Only>,
     ) -> Result<SessionView, DeskError> {
         self.boss_holds(id, by.as_ref())?;
         // Esc on a dialog is the person's, or the boss's whose Act fully
@@ -5837,8 +5862,14 @@ impl Desk {
                 .live
                 .get(&id)
                 .ok_or_else(|| DeskError::Conflict("session is not running".into()))?;
-            if mark.is_some_and(|m| Self::mark_in(&st, id) != Some(m)) {
-                return Err(DeskError::Conflict("that turn is over".into()));
+            match only {
+                Some(Only::Turn(mark)) if Self::mark_in(&st, id) != Some(mark) => {
+                    return Err(DeskError::Conflict("that turn is over".into()));
+                }
+                Some(Only::Ask(ask)) if live.pending.as_ref().map(|p| p.id) != Some(ask) => {
+                    return Err(DeskError::Conflict(ALREADY_ANSWERED.into()));
+                }
+                _ => {}
             }
             dialogs::keys_refused(live)?;
             let record = st.records.get(&id);
@@ -5886,6 +5917,9 @@ impl Desk {
         // Claude Code runs no hook for an interrupted turn, nor for a
         // dialog Esc turned down: that wait is over, and what queues
         // behind it shows next (its own notice, for one its terminal asks).
+        // A question's is over at once only where nothing is ever typed:
+        // elsewhere it waits until the session says it is at its prompt.
+        let never_typed = self.plugin_heard(id);
         self.change(id, |r, l| {
             let Some(l) = l else { return };
             if r.state == SessionState::Working {
@@ -5895,6 +5929,9 @@ impl Desk {
             } else if r.state == SessionState::Blocked
                 && l.pending.as_ref().is_some_and(|p| !p.answerable)
             {
+                let shown = l.pending.as_ref().map(|p| p.id);
+                l.open_question
+                    .take_if(|(q, _)| never_typed && Some(q.id) == shown);
                 l.ask_ended();
                 r.state = match l.pending {
                     Some(_) => SessionState::Blocked,
@@ -6833,6 +6870,7 @@ impl Desk {
                 held: None,
                 open_question: None,
                 codex_question: None,
+                dialog: None,
                 codex_wait: Default::default(),
                 plan_approved: None,
                 flights: HashMap::new(),
@@ -7998,6 +8036,9 @@ impl Desk {
                     if hold.is_some() {
                         held = Some(pending.id);
                     }
+                    let asks = asks.as_ref().filter(|_| !plan);
+                    let asks = asks.and_then(|asks| asks.get("questions"));
+                    l.dialog = questions::Dialog::of(pending.id, asks, r.engine);
                     l.pending = Some(pending);
                     l.answer = held.is_some().then_some(tx);
                 });
@@ -9660,8 +9701,7 @@ impl Desk {
                         asks,
                     } => {
                         if let Some(l) = l {
-                            let asks = asks.filter(|_| for_boss);
-                            codex_question(r, l, request, question, asks);
+                            codex_question(r, l, request, question, asks, for_boss);
                         }
                     }
                     CodexEvent::Resolved(request) => {
