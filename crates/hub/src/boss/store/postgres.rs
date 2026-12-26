@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -79,7 +79,9 @@ impl PostgresBossStore {
             return Ok(false);
         };
         let held_by = (to != root).then_some(to);
-        let sessions: Vec<String> = tx
+        // Each session once, however many of the items it holds: one
+        // INSERT ... ON CONFLICT may not change a row twice.
+        let sessions: BTreeSet<String> = tx
             .query(
                 "WITH RECURSIVE under AS ( \
                      SELECT id FROM work_items WHERE id = $1 \
@@ -93,6 +95,7 @@ impl PostgresBossStore {
             .iter()
             .filter_map(|row| row.get::<_, Option<String>>(0))
             .collect();
+        let sessions: Vec<String> = sessions.into_iter().collect();
         tx.execute(
             "INSERT INTO charges (session, conversation, root) \
              SELECT unnest($1::text[]), $2, $3 \

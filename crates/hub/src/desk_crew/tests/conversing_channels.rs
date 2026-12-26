@@ -8,7 +8,9 @@ use uuid::Uuid;
 
 use super::conversing::{conversing, with_stores};
 use super::*;
-use crate::boss::store::{ChannelState, Conversation, Notice, NoticeKind, PauseWhy};
+use crate::boss::store::{
+    ChannelState, Conversation, Holder, Notice, NoticeKind, PauseWhy, WorkItem,
+};
 use crate::boss::{BossKey, BossStore};
 
 /// `tool` called with `input` in a running turn of the conversation `at`.
@@ -207,6 +209,79 @@ async fn main_opens_tells_takes_back_and_closes_a_channel_that_tells_it_back() {
                 .unwrap(),
             "#Billing export is closed already."
         );
+    })
+    .await;
+}
+
+/// A channel is closed once main took its work back, the work staying open
+/// in main as it was; while the channel still acts on it, it isn't.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_channel_whose_open_work_was_taken_back_is_closed_and_the_work_stays() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (boss, _crew, _d, _llm) =
+            overseeing_conversing(dir.path(), pool, &conversing("act", ""), Arc::clone(&store))
+                .await;
+        let dm = boss
+            .sessions
+            .get_or_create(DESK_CHANNEL, PERSON, "desk")
+            .unwrap();
+        crate::boss::channels::shows(boss.sessions.as_ref(), &dm.id).unwrap();
+        let main = store
+            .ensure(dm.id.parse().unwrap(), &BossKey::main("desk", PERSON))
+            .await
+            .unwrap();
+        store.begin_turn(main.id).await.unwrap();
+        let channel = |input: Value| call(&boss, main.id, crate::boss::channels::NAME, input);
+        let now = store.now().await.unwrap();
+        let session = Uuid::new_v4();
+        let add = |title: &str, parent: Option<Uuid>| WorkItem {
+            title: title.into(),
+            parent,
+            holder: Holder::Session(session),
+            due_at: Some(now + chrono::Duration::days(3)),
+            ..crate::boss::work::blank(Uuid::new_v4(), main.id, now, now)
+        };
+        let goal = store.add_item(&add("Billing export", None)).await.unwrap();
+        let task = store
+            .add_item(&add("Semicolons for DE", Some(goal.id)))
+            .await
+            .unwrap();
+        let on = json!(goal.id.to_string());
+        channel(json!({ "action": "open", "item": on }))
+            .await
+            .unwrap();
+        let billing = child(store.as_ref(), &main).await;
+        let named = json!(billing.id.to_string());
+        let state = || async {
+            child(store.as_ref(), &main)
+                .await
+                .child
+                .map(|c| c.state)
+                .unwrap()
+        };
+
+        assert!(channel(json!({ "action": "close", "channel": named }))
+            .await
+            .unwrap_err()
+            .contains("is still open"));
+        assert_eq!(state().await, ChannelState::Open);
+
+        channel(json!({ "action": "take", "item": on }))
+            .await
+            .unwrap();
+        channel(json!({ "action": "close", "channel": named }))
+            .await
+            .unwrap();
+        assert_eq!(state().await, ChannelState::Done);
+        for was in [&goal, &task] {
+            let kept = store.item(was.id).await.unwrap().unwrap();
+            assert!(kept.state.is_open(), "{kept:?}");
+            assert_eq!(
+                (kept.held_by, kept.parent, kept.due_at),
+                (None, was.parent, was.due_at)
+            );
+        }
     })
     .await;
 }

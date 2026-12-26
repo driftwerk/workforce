@@ -283,7 +283,8 @@ fn read(r: &Reached<'_>, id: Uuid, scope: SeedScope, input: &Value) -> Result<St
 }
 
 /// A channel closed: done, what it still acts on handed back to main. Its
-/// own work must be closed first.
+/// own work must be closed, or taken back from it, first: work taken back
+/// stays open where it is.
 async fn closed(r: &Reached<'_>, input: &Value) -> Result<String, String> {
     let channel = channel(r, input).await?;
     let store = r.bosses.store.as_ref();
@@ -300,7 +301,7 @@ async fn closed(r: &Reached<'_>, input: &Value) -> Result<String, String> {
     let own = channel.child.as_ref().and_then(|c| c.item);
     if let Some(open) = items
         .iter()
-        .find(|i| Some(i.id) == own && i.state.is_open())
+        .find(|i| Some(i.id) == own && i.held_by == Some(channel.id) && i.state.is_open())
     {
         return Err(format!(
             "Not closed: its work “{}” is still open. Mark it done with crew.work (with its evidence), drop it, or take it back first.",

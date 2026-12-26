@@ -3001,9 +3001,21 @@ pub(super) async fn charges(store: &dyn BossStore) {
         .unwrap()
         .is_some());
 
-    assert!(store.hand(goal.id, main.id).await.unwrap());
+    let same_session = store
+        .add_item(&WorkItem {
+            parent: Some(goal.id),
+            holder: Holder::Session(session),
+            ..item(main.id, "Quotes for DE", 5)
+        })
+        .await
+        .unwrap();
+    assert!(
+        store.hand(goal.id, main.id).await.unwrap(),
+        "one session may hold several of the items handed"
+    );
     assert_eq!(held_by(store, goal.id).await, None);
     assert_eq!(held_by(store, task.id).await, None);
+    assert_eq!(held_by(store, same_session.id).await, None);
     assert_eq!(
         store
             .charged_to(&session.to_string())
