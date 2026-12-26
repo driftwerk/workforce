@@ -13,15 +13,14 @@ datadog reads: dashboards_get dashboards_list downtimes_list events_list hosts_l
 datadog reads: incidents_get incidents_list logs_aggregate logs_export logs_search
 datadog reads: metrics_list metrics_metadata metrics_query metrics_scalar monitors_get
 datadog reads: monitors_list monitors_search slos_get slos_list synthetics_list
-datadog writes: api dashboards_create downtimes_cancel downtimes_create events_post
-datadog writes: hosts_mute hosts_unmute monitors_create monitors_delete monitors_mute
-datadog writes: monitors_unmute monitors_update
+datadog writes: dashboards_create downtimes_cancel
+datadog writes: hosts_mute hosts_unmute monitors_delete monitors_mute monitors_unmute
 github reads: branch_list branch_protection ci_status compare dir_list get_file get_issue
 github reads: get_pull get_repo issues_changed list_issues list_pulls list_repos pr_diff
 github reads: project_get project_item_status project_items projects_list repo_labels repos
 github reads: search_code search_commits viewer workflow_run_failed_logs workflow_run_logs
 github reads: workflow_runs workspaces
-github writes: api branch_create branch_delete create_issue issue_comment issue_labels
+github writes: branch_create branch_delete create_issue issue_comment issue_labels
 github writes: issue_update pr_comment pr_create pr_merge pr_review pr_update
 github writes: project_item_add project_item_move workflow_rerun
 google reads: calendar.calendars calendar.colors calendar.event_get calendar.events
@@ -50,7 +49,6 @@ grafana reads: alert_rules_list alerts_list annotations_list dashboard_get dashb
 grafana reads: datasources_list log_patterns loki_export loki_labels_list loki_query
 grafana reads: prometheus_labels_list prometheus_query prometheus_series_list tempo_search
 grafana reads: tempo_trace_get
-grafana writes: api
 http reads: endpoints
 http writes: request
 hubspot reads: association_list company_get company_list company_search contact_get
@@ -64,7 +62,7 @@ hubspot writes: ticket_update
 jira reads: attachment_read board_order dev_status get_attachment get_issue get_project
 jira reads: list_boards list_comments list_fields list_projects list_remote_links
 jira reads: list_sprints list_transitions myself search search_users workspaces
-jira writes: add_attachment add_comment add_worklog api assign_issue create_issue
+jira writes: add_attachment add_comment add_worklog assign_issue create_issue
 jira writes: delete_issue transition_issue update_issue
 linear reads: comment_list issue_children issue_get issue_history issue_list issue_search
 linear reads: members_list states_list teams_list upload_read view_ordering viewer
@@ -80,7 +78,7 @@ notion reads: search user_get user_list
 notion writes: block_append block_delete block_update comment_create database_create
 notion writes: page_archive page_create page_update
 obscura reads: console_messages network_requests snapshot wait
-obscura writes: click evaluate fill navigate press_key select_option type
+obscura writes: navigate
 postmark reads: bounce_get bounces_list delivery_stats domain_get domains_list
 postmark reads: message_inbound_get message_outbound_dump message_outbound_get
 postmark reads: message_streams_list messages_inbound_search messages_outbound_clicks

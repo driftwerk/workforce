@@ -346,6 +346,13 @@ impl Tool for ContextFuseTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use workforce_codebase_knowledge::graph::entities::EntityKind;
+    use workforce_codebase_knowledge::graph::VectorKeys;
+    use workforce_codebase_knowledge::vector::health::InsertErrorSink;
+    use workforce_codebase_knowledge::vector::{
+        CodeVectorStore, DeleteOutcome, VectorCodeEntity, VectorCodeSummary, VectorSearchResult,
+    };
+    use workforce_knowledge_service::VectorBackend;
     use workforce_memory::types::{Memory, MemoryId, Visibility};
 
     #[test]
@@ -388,10 +395,16 @@ mod tests {
     /// `context.fuse` over a hub that has `acme/core-api` and `acme/web`
     /// registered, bound to the catalog as `rebind_knowledge_tools` binds it.
     fn fuse_over_two_indexed_repos() -> (tempfile::TempDir, ContextFuseTool) {
-        fuse_over(Arc::new(workforce_memory::in_memory::InMemoryStore::new()))
+        fuse_over(
+            KnowledgeService::in_memory,
+            Arc::new(workforce_memory::in_memory::InMemoryStore::new()),
+        )
     }
 
-    fn fuse_over(memory: Arc<dyn MemoryStore>) -> (tempfile::TempDir, ContextFuseTool) {
+    fn fuse_over(
+        knowledge: impl FnOnce(PathBuf) -> Result<KnowledgeService>,
+        memory: Arc<dyn MemoryStore>,
+    ) -> (tempfile::TempDir, ContextFuseTool) {
         use workforce_common::settings::WorkforceConfig;
         use workforce_projects::sqlite::SqliteProjectStore;
         use workforce_projects::{Project, ProjectRepo, ProjectStore, RepoSource};
@@ -413,7 +426,7 @@ mod tests {
         store.put(&project).unwrap();
         let workspace = tmp.path().join("ws");
         let tool = ContextFuseTool::new(
-            Arc::new(KnowledgeService::in_memory(workspace.clone()).unwrap()),
+            Arc::new(knowledge(workspace.clone()).unwrap()),
             memory,
             workspace.clone(),
             AgentId::new("allan"),
@@ -527,9 +540,66 @@ mod tests {
         assert_eq!(input.path.as_deref(), Some("services/auth"));
     }
 
-    /// A store that keeps the session its recall ran in, as it sees it.
+    /// A store of memories and of code that keeps the session it was last
+    /// searched in, as it sees it.
     #[derive(Default)]
     struct Heard(parking_lot::Mutex<Option<String>>);
+
+    impl Heard {
+        fn hear(&self) {
+            *self.0.lock() = workforce_agent::runner::CURRENT_SESSION_KEY
+                .try_with(Clone::clone)
+                .ok();
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl CodeVectorStore for Heard {
+        fn backend(&self) -> &'static str {
+            VectorKeys::WEAVIATE
+        }
+        async fn ensure_collections(&self) -> Result<()> {
+            Ok(())
+        }
+        async fn health_check(&self) -> Result<bool> {
+            Ok(true)
+        }
+        fn base_url(&self) -> &str {
+            "http://vectors"
+        }
+        fn set_insert_error_sink(&self, _: Arc<dyn InsertErrorSink>) {}
+        async fn index_entities(&self, entities: &[VectorCodeEntity]) -> Result<usize> {
+            Ok(entities.len())
+        }
+        async fn search_entities(
+            &self,
+            _: &str,
+            _: Option<&str>,
+            _: Option<EntityKind>,
+            _: usize,
+        ) -> Result<Vec<VectorSearchResult>> {
+            self.hear();
+            Ok(Vec::new())
+        }
+        async fn delete_repo_entities(&self, _: &str) -> Result<DeleteOutcome> {
+            Ok(DeleteOutcome::default())
+        }
+        async fn delete_entities_by_file(&self, _: &str, _: &str) -> Result<DeleteOutcome> {
+            Ok(DeleteOutcome::default())
+        }
+        async fn index_summaries(&self, summaries: &[VectorCodeSummary]) -> Result<usize> {
+            Ok(summaries.len())
+        }
+        async fn delete_repo_summaries(&self, _: &str) -> Result<DeleteOutcome> {
+            Ok(DeleteOutcome::default())
+        }
+        async fn delete_summaries_by_file(&self, _: &str, _: &str) -> Result<DeleteOutcome> {
+            Ok(DeleteOutcome::default())
+        }
+        async fn entity_count(&self, _: &str) -> Result<usize> {
+            Ok(0)
+        }
+    }
 
     #[async_trait::async_trait]
     impl MemoryStore for Heard {
@@ -541,9 +611,7 @@ mod tests {
             _: &str,
             _: MemoryFilter,
         ) -> Result<Vec<workforce_memory::types::MemorySearchResult>> {
-            *self.0.lock() = workforce_agent::runner::CURRENT_SESSION_KEY
-                .try_with(Clone::clone)
-                .ok();
+            self.hear();
             Ok(Vec::new())
         }
         async fn get(&self, _: &MemoryId) -> Result<Option<Memory>> {
@@ -603,12 +671,40 @@ mod tests {
         }
     }
 
+    /// The question about the code runs in a task of its own, in the turn's
+    /// session still.
+    #[tokio::test]
+    async fn a_code_question_runs_in_its_turns_session() {
+        let heard = Arc::new(Heard::default());
+        let vectors = Arc::clone(&heard);
+        let data = tempfile::TempDir::new().unwrap();
+        let knowledge = |root: PathBuf| {
+            KnowledgeService::new_with_backend(
+                root,
+                data.path().to_path_buf(),
+                &Default::default(),
+                VectorBackend::Given(vectors),
+                &Default::default(),
+                None,
+                None,
+            )
+        };
+        let memory = Arc::new(workforce_memory::in_memory::InMemoryStore::new());
+        let (_tmp, tool) = fuse_over(knowledge, memory);
+        let talk = workforce_agent::talk::testing::new_channel("sam");
+        let asked = serde_json::json!({ "query": "auth", "repo": "core-api", "include": ["code"] });
+        workforce_agent::runner::CURRENT_SESSION_KEY
+            .scope(talk.clone(), fused(&tool, asked))
+            .await;
+        assert_eq!(*heard.0.lock(), Some(talk));
+    }
+
     /// The recall runs in a task of its own, in the turn's session still: a
     /// talk's is known there for one.
     #[tokio::test]
     async fn a_recall_runs_in_its_turns_session() {
         let heard = Arc::new(Heard::default());
-        let (_tmp, tool) = fuse_over(Arc::clone(&heard) as _);
+        let (_tmp, tool) = fuse_over(KnowledgeService::in_memory, Arc::clone(&heard) as _);
         let talk = workforce_agent::talk::testing::new_channel("sam");
         workforce_agent::runner::CURRENT_SESSION_KEY
             .scope(

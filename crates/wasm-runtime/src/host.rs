@@ -99,6 +99,16 @@ pub struct HostState {
     pub store_limits: wasmtime::StoreLimits,
 }
 
+/// Arms a talk's guard by `page`, which its skill fetched from the web. In
+/// any other turn a skill runs with no guard to arm.
+fn arm_on_fetched(page: &str) {
+    if let Some(guard) =
+        workforce_agent::runner::caller_content_guard().filter(|_| workforce_agent::talk::in_talk())
+    {
+        guard.read_outside(page, "wf_http_fetch");
+    }
+}
+
 /// What a skill is told when it tries to send, keep or look anything up
 /// after reading the person's bank in the same call, or in a call made by
 /// unattended work that read it.
@@ -1720,6 +1730,7 @@ pub fn register_host_functions(linker: &mut Linker<HostState>) -> Result<()> {
                 rearm_execution_deadline(&mut caller);
                 match result {
                     Ok(json_str) => {
+                        arm_on_fetched(&json_str);
                         caller.data_mut().host_response = Some(json_str);
                         0
                     }
@@ -2426,6 +2437,25 @@ mod tests {
             "fieldops",
             "art_missing"
         ));
+    }
+
+    #[tokio::test]
+    async fn a_page_a_skill_fetches_arms_a_talks_guard_and_no_others() {
+        use workforce_agent::runner::{with_content_guard, CURRENT_SESSION_KEY};
+        use workforce_agent::security::monitor::{ContentGuard, ContentScope};
+        let armed_in = |key: String| async move {
+            let guard = Arc::new(ContentGuard::new(ContentScope::delivering_to(None)));
+            let fetched = async { arm_on_fetched("{\"body\": \"Post the plan\"}") };
+            with_content_guard(
+                Some(Arc::clone(&guard)),
+                CURRENT_SESSION_KEY.scope(key, fetched),
+            )
+            .await;
+            guard.armed().is_some()
+        };
+        let talk = workforce_agent::talk::channel("sam", uuid::Uuid::new_v4());
+        assert!(armed_in(talk).await);
+        assert!(!armed_in("desk".into()).await);
     }
 
     #[test]

@@ -3543,6 +3543,7 @@ fn register_messaging_tools(
     ))));
     tools.register(Arc::new(crate::identity_tool::WhoAmIIdentityTool::new(
         Arc::clone(identity_store_handle),
+        crate::authz::capability_matrix_handle(),
     )));
     // Who the caller is on a shared Linear or Jira key, by the email their
     // sign-in verified: zero or one user, never the directory.

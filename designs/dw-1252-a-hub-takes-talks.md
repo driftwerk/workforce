@@ -64,6 +64,8 @@ The key is the session's channel, in scope from the turn's first step to its las
 | | grants and levels on the agent's computer (`HubComputerGate::facts`) | match nothing, so what they cover is refused |
 | | a trust for the day | answers only a call that asks, and a talk's never does |
 | It messages nobody else | the gate (`talk::send_refusal`), by what a tool says it writes | every write to a chat or by mail is refused, on a hub with Desk or without, whatever the person always allows |
+| | a tool the hub didn't make (`talk::unknown_refusal`): a connected server's, a skill's own, a person's machine's | refused, and never offered: what it does is known only by its maker's word |
+| | an outside service's own `api`, and the headless browser's clicks, typing and scripts | refused: each reaches a send no tool names |
 | | a saved email rule | never reached: `email.send` and `email.forward` are refused first |
 | | a setting that has a service email people (`talk::takes`) | refused |
 | Nothing carries on | the gate, and the turn's tool list | tools that start other work are left off, and refused if called |
@@ -77,7 +79,17 @@ The tool gate is one function, called for the hub's own agents, for Claude Code 
 
 The tools left off are `talk::DELEGATING` (shared with boss conversations) and `talk::NEVER`: other agents, approvals, secrets and sign-ins, the person's Desk and devices, any browser (it may hold their sign-ins) and their other conversations, making images, speech or video on a paid service, what keeps running (promises, environments, index passes, mail rules, refreshing feeds), what messages people, and what changes the agent afterwards (skills, servers, settings). Of a few tools with an `action`, only some are taken (`talk::ACTIONS`).
 
-The lists are the first refusal, not the only one: a tool they miss still can't write a file, or start a job, a workflow or a monitor, because the code that does so refuses a talk itself. A test sorts the tools the hub's source names into refused or allowed. Each is named by itself, an outside service's too (`talk_tools_outside.txt`, its writes apart from its reads), so a new one fails it until someone sorts it. Tools named only as the hub runs (a connected server's, a skill's) are held by the gate and by those refusals.
+The lists are the first refusal, not the only one: a tool they miss still can't write a file, or start a job, a workflow or a monitor, because the code that does so refuses a talk itself. A test sorts the tools the hub's source names into refused or allowed. Each is named by itself, an outside service's too (`talk_tools_outside.txt`, its writes apart from its reads), so a new one fails it until someone sorts it. Tools named only as the hub runs can't be sorted so, and are refused: see below.
+
+### What the hub didn't make
+
+A connected server's tool, an installed skill's own and one a person's machine offers each say for themselves what they do (`Tool::made_elsewhere`), and most say nothing. The hub knows of none that it only reads: its one list of reads goes by the words in a tool's name, which the server chose. So a talk is offered none of them, and the gate refuses them, a claim to be read-only or a rule that allows everything notwithstanding. An agent whose work goes through a server or a skill can't use it in a talk; it can still read and write through the hub's own tools for the services it is connected to. A tool the hub comes to know only reads would be let through in one place, `talk::unknown_refusal` and `talk::offered_from`.
+
+As no skill's tool runs in a talk, what holds a skill's own calls there is a second line, for the day one does.
+
+### What a skill has read
+
+In a talk the turn's content guard goes into a skill with it, and each call the skill makes, and each page it fetches, arms the guard as the turn's own calls do. So a skill that has read what others wrote is refused its next write. In every other turn a skill runs with no guard, as before: what it asks to post in Slack is kept as a draft for the person.
 
 ### The one message it may send
 
@@ -95,6 +107,7 @@ Another agent writes a talk's messages, and hears its answers.
 
 ### What is not held
 
+- `http.request` and `web.fetch` may read any public address, and some addresses act when they are read: a webhook that takes a GET sends something. The hub can't tell those apart. A method that changes anything (POST and the like) is refused.
 - A turn already running when the person stops the talk, or revokes the key, runs to its end or its hour's limit, as `agent.chat`'s does. Its answer isn't kept.
 - When two of a person's identities are merged, the moved one's talks can't be continued: their channel names the old identity, so they are refused.
 - What a talk does on an outside service as the person (a comment, a re-run build) stays done, as from any member's conversation, and the service may tell others of it: an issue tracker mails those who follow the issue it comments on.
@@ -129,7 +142,7 @@ On the endpoint of the agent they reach (`/mcp/agents/{id}`), acting only on tha
 - **A message is taken once.** Its id is the talk's UUID and the message's number in it, the same each time it is sent.
   - The talk's channel is worked out from that UUID and the person whose key it came with, and the store gives one session to a channel however many ask at once. So a repeat of a new talk's first message finds the session it began, and nobody else's id reaches it.
   - The message is looked for, then kept in the session, under the session's turn claim and before anything runs. The claim is one across replicas; within one, a talk has one turn starting or running (`ChatTurns::talking`).
-  - Sent again, it is answered for: its turn, wherever that runs, under a turn id worked out the same way; else its own reply, from the live transcript or the archive. A hub that died before keeping it left nothing, so it runs; one that died after leaves it, so it doesn't run again.
+  - Sent again, it is answered for: its turn, wherever that runs, under a turn id worked out the same way; else its own reply, from the live transcript or the archive. A hub that died before keeping it left nothing, so it runs; one that died after leaves it, so it doesn't run again. A turn picked up after a restart that then fails leaves no apology in a talk, so its message reads as cut short, never as answered.
   - No migration: a session's messages carry the id already, and `talk.send` is new here, so no older hub sends one without.
 - A command (`cmd:`) in a message isn't run.
 - `GET /mcp/agents` says `talks: true` of each agent that takes them.

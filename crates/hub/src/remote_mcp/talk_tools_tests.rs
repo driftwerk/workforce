@@ -20,8 +20,9 @@ use crate::desk_board_sync::{HubRemote, Secret};
 use crate::mcp_gate::PendingCalls;
 use crate::mcp_turn::testing::Probe;
 use crate::remote_mcp::agent_tools::AgentToolsContext;
-use crate::remote_mcp::fleet::Fleet;
-use crate::remote_mcp::talk_tools::{talk_tools, SEND};
+use crate::remote_mcp::fleet::{serve, testing::Replicas, Fleet};
+use crate::remote_mcp::talk_said::Said;
+use crate::remote_mcp::talk_tools::{talk_tools, POLL, SEND};
 use crate::remote_mcp::testing::{fixture, fixture_with_devices};
 use crate::serve::testing::service_on_mock_llm_with;
 use crate::serve::AgentService;
@@ -462,9 +463,13 @@ struct Replica {
 
 impl Replica {
     fn of(service: &Arc<AgentService>) -> Self {
+        Self::on(service, Fleet::default())
+    }
+
+    /// One that reaches its hub's others over `fleet`.
+    fn on(service: &Arc<AgentService>, fleet: Fleet) -> Self {
         let fx = fixture(true);
         fx.state.registry.insert("default", Arc::clone(service));
-        let fleet = Fleet::default();
         Self {
             ctx: Arc::new(AgentToolsContext {
                 gateway: fx.state,
@@ -481,13 +486,17 @@ impl Replica {
     }
 
     async fn send(&self, who: &str, message: Value) -> ToolResult {
-        let send = talk_tools(Arc::clone(&self.ctx))
+        self.call(SEND, who, message).await
+    }
+
+    async fn call(&self, name: &str, who: &str, input: Value) -> ToolResult {
+        let tool = talk_tools(Arc::clone(&self.ctx))
             .into_iter()
-            .find(|tool| tool.name() == SEND)
+            .find(|tool| tool.name() == name)
             .unwrap();
-        let sent = CURRENT_USER_ID.scope(who.to_string(), send.execute(message));
+        let called = CURRENT_USER_ID.scope(who.to_string(), tool.execute(input));
         CURRENT_AGENT_ID
-            .scope("default".to_string(), sent)
+            .scope("default".to_string(), called)
             .await
             .unwrap()
     }
@@ -692,6 +701,154 @@ async fn a_message_kept_by_a_hub_that_died_is_not_run_again() {
         "a later reply isn't the first message's"
     );
     assert_eq!(ran.load(Ordering::SeqCst), 1);
+}
+
+/// A turn that runs on one replica is found on another by the id the message
+/// itself gives, before its sender was told any.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_running_turn_is_found_from_another_replica() {
+    let data = tempfile::tempdir().unwrap();
+    let (service, llm) = kept_by(data.path()).await;
+    let ran = numbered(&llm).await;
+    let replicas = Arc::new(Replicas::default());
+    let joined = || {
+        let (fleet, inbox) = replicas.join();
+        let replica = Replica::on(&service, fleet);
+        serve(Arc::downgrade(&replica.ctx), inbox);
+        replica
+    };
+    let (here, there) = (joined(), joined());
+    let (sam, talk) = (Uuid::new_v4().to_string(), Uuid::new_v4());
+    let id = Said::new(talk, 1).turn_id(&sam, "default");
+    let found = async {
+        for _ in 0..200 {
+            let polled = there.call(POLL, &sam, json!({ "turn_id": id })).await;
+            if polled.success {
+                return polled.output;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("never found");
+    };
+    let (answer, found) = tokio::join!(here.answered(&sam, &say_in(talk, 1, "One")), found);
+    assert_eq!(
+        (&found["status"], &found["turn_id"], &found["session_id"]),
+        (&json!("running"), &json!(id), &answer["session_id"])
+    );
+    assert_eq!(answer["reply"], "Reply 1");
+    assert_eq!(ran.load(Ordering::SeqCst), 1);
+}
+
+/// A compaction folds a talk's live transcript, never its archive, where a
+/// message sent again is still found with its own reply.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_folded_away_by_a_compaction_is_answered_for_from_the_archive() {
+    let data = tempfile::tempdir().unwrap();
+    let (service, llm) = kept_by(data.path()).await;
+    let ran = numbered(&llm).await;
+    let (sam, talk) = (Uuid::new_v4().to_string(), Uuid::new_v4());
+    let here = Replica::of(&service);
+    for (number, reply) in [(1, "Reply 1"), (2, "Reply 2")] {
+        let answer = here.answered(&sam, &say_in(talk, number, "Go on")).await;
+        assert_eq!(answer["reply"], reply);
+    }
+    let channel = workforce_agent::talk::channel(&sam, talk);
+    let id = service.sessions.find(&channel, &sam).unwrap().unwrap().id;
+    let mut session = service.sessions.get(&id).unwrap().unwrap();
+    session.messages.clear();
+    session.add_user_message("What was said so far", None);
+    service.sessions.save(&session).unwrap();
+    let kept = service.sessions.get(&id).unwrap().unwrap();
+    assert!(kept.messages.iter().all(|m| m.external_id.is_none()));
+
+    for (number, reply) in [(1, "Reply 1"), (2, "Reply 2")] {
+        let answer = here.answered(&sam, &say_in(talk, number, "Go on")).await;
+        assert_eq!(answer["reply"], reply);
+    }
+    assert_eq!(ran.load(Ordering::SeqCst), 2);
+}
+
+/// The archive is what tells a message sent again once the transcript is
+/// compacted, so a message it can't keep runs nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_the_archive_cant_keep_runs_nothing() {
+    let data = tempfile::tempdir().unwrap();
+    let (service, llm) = kept_by(data.path()).await;
+    let ran = numbered(&llm).await;
+    let (sam, talk) = (Uuid::new_v4().to_string(), Uuid::new_v4());
+    let channel = workforce_agent::talk::channel(&sam, talk);
+    let session = service
+        .sessions
+        .get_or_create(&channel, &sam, "default")
+        .unwrap();
+    let archive = service
+        .workspace
+        .join(format!("sessions/{}.archive.jsonl", session.id));
+    let _ = std::fs::remove_file(&archive);
+    std::fs::create_dir_all(&archive).unwrap();
+    let sent = Replica::of(&service)
+        .send(&sam, say_in(talk, 1, "Pay the invoice"))
+        .await;
+    let why = sent.error.expect("it says so");
+    assert!(why.contains("keeping the talk's message"), "{why}");
+    assert_eq!(ran.load(Ordering::SeqCst), 0);
+}
+
+/// A turn that couldn't be picked up after a restart left no answer: the
+/// message reads as cut short, never as answered with the hub's apology.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_talk_that_couldnt_be_picked_up_reads_as_cut_short() {
+    let data = tempfile::tempdir().unwrap();
+    let (service, llm) = kept_by(data.path()).await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(wiremock::ResponseTemplate::new(400).set_body_string("no such model"))
+        .with_priority(1)
+        .mount(&llm)
+        .await;
+    let (sam, talk) = (Uuid::new_v4().to_string(), Uuid::new_v4());
+    let channel = workforce_agent::talk::channel(&sam, talk);
+    let mut session = service
+        .sessions
+        .get_or_create(&channel, &sam, "default")
+        .unwrap();
+    session.add_user_message("Pay the invoice", Some(&format!("{talk}:1")));
+    service.sessions.save(&session).unwrap();
+    let asked = session.messages.last().unwrap().id.clone();
+    let principal = workforce_common::session::TurnPrincipal {
+        run_as: Some(sam.clone()),
+        bill_to: None,
+    };
+    service
+        .sessions
+        .begin_turn(&session.id, Some(&asked), &principal)
+        .unwrap();
+    let record = service.workspace.join(format!(
+        "sessions/{}{}",
+        session.id,
+        workforce_common::session::TURN_RECORD_SUFFIX
+    ));
+    let mut turn: Value = serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+    turn["instance"] = "a hub that died".into();
+    std::fs::write(&record, turn.to_string()).unwrap();
+    let here = Replica::of(&service);
+
+    let (told, mut heard) = tokio::sync::broadcast::channel(16);
+    crate::slack_manager::resume_interrupted_tasks(
+        Arc::clone(&here.ctx.gateway.registry),
+        Vec::new(),
+        crate::session_push::SessionPush::new(None, told),
+        None,
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(60), heard.recv())
+        .await
+        .expect("the pick-up fails and says so")
+        .unwrap();
+    assert!(service.sessions.interrupted_turns().unwrap().is_empty());
+
+    let again = here.send(&sam, say_in(talk, 1, "Pay the invoice")).await;
+    let why = again.error.expect("it says so");
+    assert!(why.contains("cut short"), "{why}");
 }
 
 /// A message without an id of the talk's own shape runs nothing.

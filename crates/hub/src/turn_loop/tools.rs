@@ -221,7 +221,7 @@ fn without_disabled_tools(
 }
 
 /// `base` without what a talk's turn is never offered
-/// ([`workforce_agent::talk::offered`]); `base` itself for any other session.
+/// ([`workforce_agent::talk::offered_from`]); `base` itself for any other session.
 fn held_to_a_talk(
     session: &Session,
     base: Arc<workforce_agent::tools::registry::ToolRegistry>,
@@ -230,10 +230,13 @@ fn held_to_a_talk(
     if !talk::is_channel(&session.channel) {
         return base;
     }
-    let held = workforce_agent::tools::registry::ToolRegistry::follow(&base, talk::offered);
+    let source = Arc::clone(&base);
+    let held = workforce_agent::tools::registry::ToolRegistry::follow(&base, move |name| {
+        talk::offered_from(&source, name)
+    });
     held.names()
         .iter()
-        .filter(|name| !talk::offered(name))
+        .filter(|name| !talk::offered_from(&base, name))
         .for_each(|name| {
             held.unregister(name);
         });
@@ -435,6 +438,31 @@ pub(crate) mod tests {
         }
         async fn execute(&self, _input: serde_json::Value) -> eyre::Result<ToolResult> {
             Ok(ToolResult::success(serde_json::json!({}), 0))
+        }
+    }
+
+    /// A connected server's tool.
+    struct Elsewhere;
+
+    #[async_trait::async_trait]
+    impl Tool for Elsewhere {
+        fn name(&self) -> &str {
+            "mcp.crm.find"
+        }
+        fn description(&self) -> &str {
+            ""
+        }
+        fn input_schema(&self) -> serde_json::Value {
+            serde_json::json!({ "type": "object" })
+        }
+        fn made_elsewhere(&self) -> bool {
+            true
+        }
+        async fn execute(
+            &self,
+            _: serde_json::Value,
+        ) -> eyre::Result<workforce_agent::tools::ToolResult> {
+            unreachable!("only offered")
         }
     }
 
@@ -1017,6 +1045,7 @@ pub(crate) mod tests {
         ] {
             service.tools.register(named(name));
         }
+        service.tools.register(Arc::new(Elsewhere));
         let talk = Session::new(
             &workforce_agent::talk::testing::new_channel("sam"),
             "sam",
@@ -1025,6 +1054,7 @@ pub(crate) mod tests {
         let turn = turn_tools(&service, &talk, None).await;
         let names = names_of(&turn);
         assert!(names.iter().any(|n| n == "web.fetch"), "{names:?}");
+        assert!(!names.iter().any(|n| n == Elsewhere.name()), "{names:?}");
         assert!(
             names.iter().all(|n| workforce_agent::talk::offered(n)),
             "{names:?}"
@@ -1036,7 +1066,7 @@ pub(crate) mod tests {
         }
         let dm = Session::new("desk", "sam", service.agent_id.as_str());
         let own = turn_tools(&service, &dm, None).await;
-        for name in ["vault.get", "connections.list", "watch"] {
+        for name in ["vault.get", "connections.list", "watch", Elsewhere.name()] {
             assert!(own.registry.has(name), "{name}");
         }
     }
