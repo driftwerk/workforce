@@ -250,7 +250,7 @@ impl DeskStore {
     /// no others, and gives them in that order: none when one isn't whole,
     /// isn't here, or is on another message that is still to be given. One an
     /// agent was given stays on the message it was given on, and a message
-    /// given before carries nothing that wasn't given.
+    /// given before takes no more on.
     pub async fn phone_files_on(
         &self,
         agent: &str,
@@ -283,8 +283,8 @@ impl DeskStore {
                     "UPDATE desk_phone_files f SET at = now(), \
                        message = CASE WHEN f.given THEN f.message ELSE $3 END \
                      WHERE f.phone = $1 AND f.agent = $2 AND f.id = ANY($4) \
-                       AND f.staged IS NOT NULL AND (f.given OR (NOT $5 \
-                         AND (f.message IS NULL OR f.message = $3 OR {MESSAGE_OVER}))) \
+                       AND f.staged IS NOT NULL AND (f.given OR f.message = $3 \
+                         OR (NOT $5 AND (f.message IS NULL OR {MESSAGE_OVER}))) \
                      RETURNING f.id, f.staged"
                 ),
                 &[&phone, &agent, &message, &ids, &given],
@@ -314,7 +314,7 @@ impl DeskStore {
         let given = tx
             .execute(
                 "UPDATE desk_phone_files SET given = TRUE, at = now(), \
-                   giving = CASE WHEN given THEN NULL ELSE $5 END \
+                   giving = CASE WHEN given THEN NULL ELSE $5::uuid END \
                  WHERE phone = $1 AND agent = $2 AND id = ANY($4) \
                    AND (given OR message = $3)",
                 &[&phone, &agent, &message, &ids, &giving],
@@ -809,6 +809,35 @@ mod tests {
             assert!(one.phone_message_stops(AGENT, first).await.unwrap());
             assert!(one.phone_remove("person-1", phone).await.unwrap());
             assert_eq!(over(&one).await, [], "the second carries it");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_message_goes_again_though_another_was_given_one_of_its_files() {
+        with_test_pool(crate::store::build_pool, |pool| async move {
+            let ([store, _], phone) = copies(pool).await;
+            let [a, b, first, second] = [(); 4].map(|()| Uuid::new_v4());
+            whole(&store, (phone, a), "a1").await;
+            whole(&store, (phone, b), "b1").await;
+            let on = async |message, ids: &[Uuid]| {
+                let files = store.phone_files_on(AGENT, (phone, message), ids);
+                files.await.unwrap().map(|files| files.len())
+            };
+            let gives = async |message, ids: &[Uuid]| {
+                let giving = Uuid::new_v4();
+                let given = store.phone_files_given(AGENT, (phone, message), ids, giving);
+                assert!(given.await.unwrap());
+                giving
+            };
+            assert_eq!(on(first, &[a, b]).await, Some(2));
+            let failed = gives(first, &[a, b]).await;
+            assert_eq!(on(second, &[a]).await, Some(1));
+            gives(second, &[a]).await;
+            let ungiven = store.phone_files_ungiven(AGENT, phone, failed).await;
+            ungiven.unwrap();
+            assert_eq!(on(first, &[a, b]).await, Some(2));
+            gives(first, &[a, b]).await;
         })
         .await;
     }
