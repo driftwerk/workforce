@@ -140,8 +140,8 @@ pub fn ended(path: &Path, id: &str) -> std::io::Result<Option<Ended>> {
             .iter()
             .find(|b| b["type"] == "tool_result" && b["tool_use_id"] == id)?;
         let said = result["content"].as_str().unwrap_or_default();
-        let declined = v["toolDenialKind"] == "user-rejected"
-            || (result["is_error"] == true && said.starts_with(TURNED_DOWN));
+        let declined = result["is_error"] == true
+            && (v["toolDenialKind"] == "user-rejected" || said.starts_with(TURNED_DOWN));
         Some(match declined {
             true => Ended::Declined,
             false => Ended::Answered,
@@ -749,6 +749,7 @@ mod tests {
             r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_A","name":"AskUserQuestion"}]}}"#,
             r#"{"type":"user","toolDenialKind":"user-rejected","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_B","is_error":true,"content":"no"}]}}"#,
             r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_C","is_error":true,"content":"The user doesn't want to proceed with this tool use. STOP"}]}}"#,
+            r#"{"type":"user","toolDenialKind":"user-rejected","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_E","content":"Blue"},{"type":"tool_result","tool_use_id":"toolu_F","is_error":true,"content":"no"}]}}"#,
             r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_D","content":"Red, not toolu_A's"}]}}"#,
         ] {
             writeln!(f, "{line}").unwrap();
@@ -758,6 +759,11 @@ mod tests {
         assert_eq!(how("toolu_B"), Some(Ended::Declined));
         assert_eq!(how("toolu_C"), Some(Ended::Declined), "an older one's");
         assert_eq!(how("toolu_D"), Some(Ended::Answered));
+        assert_eq!(
+            how("toolu_E"),
+            Some(Ended::Answered),
+            "beside one turned down"
+        );
         assert!(ended(Path::new("/nonexistent/x.jsonl"), "toolu_A").is_err());
     }
 

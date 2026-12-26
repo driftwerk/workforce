@@ -8240,7 +8240,9 @@ impl Desk {
                                 call.is_none() || h.call.is_none() || h.call == call
                             });
                         if ends_question || esc {
-                            l.open_question = None;
+                            let ended = l.open_question.take().map(|(q, _)| q.id);
+                            // Over in its terminal: no answer goes in to it.
+                            l.dialog.take_if(|d| Some(d.approval) == ended);
                         }
                         if esc {
                             // What shows behind is shown below.

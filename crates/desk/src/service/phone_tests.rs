@@ -19,7 +19,7 @@ use uuid::Uuid;
 use workforce_postgres::test_support::with_test_pool;
 use workforce_postgres::PostgresPool;
 
-use super::questions_tests::{at_work, closes, dialog_desk};
+use super::questions_tests::{at_work, dialog_desk, esc_closes};
 use super::tests::{desk_on, new_session, options, post};
 use super::{Desk, Floor, NewTerminal};
 use crate::api::{sessions_router, Authorize, Signed};
@@ -465,7 +465,7 @@ async fn a_phone_that_may_not_run_things_answers_a_dialog_with_its_options_alone
         let dir = tempfile::tempdir().unwrap();
         let d = dialog_desk(pool, dir.path()).await;
         let s = at_work(&d, dir.path()).await;
-        closes(dir.path(), "q1", true);
+        esc_closes(dir.path(), "q1", true);
         d.plugin_heard_from(s.id);
         let asks = json!({ "hook_event_name": "PreToolUse", "tool_name": "AskUserQuestion",
             "tool_input": crate::claude::tests::two_questions(), "tool_use_id": "q1" });

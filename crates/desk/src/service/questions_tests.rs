@@ -53,13 +53,14 @@ fn refuses<T: std::fmt::Debug>(answered: Result<T, LineError>, why: Unanswered) 
 }
 
 /// A desk whose Claude Code writes to its transcript, when Esc is pressed in
-/// it, what [`closes`] left for that: nothing, while its dialog stays open.
+/// it, what [`esc_closes`] left for that: nothing, while its dialog stays open.
 pub(super) async fn dialog_desk(pool: PostgresPool, dir: &Path) -> Desk {
     let cli = dir.join("dialog-cli");
     let script = format!(
         "#!/bin/sh\nstty raw -echo\necho ready\n\
          while k=$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n') && [ -n \"$k\" ]; do\n\
-         [ \"$k\" = 1b ] && [ -e '{d}/closes' ] && cat '{d}/closes' >> '{d}/t.jsonl'\ndone\n",
+         [ \"$k\" = 1b ] && [ -e '{d}/closes' ] && cat '{d}/closes' >> '{d}/t.jsonl'\n\
+         [ \"$k\" = 1b ] && echo pressed\ndone\n",
         d = dir.display()
     );
     workforce_common::executable::write(&cli, script).unwrap();
@@ -84,7 +85,7 @@ fn ended(call: &str, declined: bool) -> String {
 }
 
 /// [`ended`] is what the transcript gets once Esc is pressed.
-pub(super) fn closes(dir: &Path, call: &str, declined: bool) {
+pub(super) fn esc_closes(dir: &Path, call: &str, declined: bool) {
     std::fs::write(dir.join("closes"), ended(call, declined)).unwrap();
 }
 
@@ -122,7 +123,7 @@ async fn a_dialogs_questions_are_answered_once_by_a_message_behind_it() {
         let dir = tempfile::tempdir().unwrap();
         let d = dialog_desk(pool, dir.path()).await;
         let s = at_work(&d, dir.path()).await;
-        closes(dir.path(), "q1", true);
+        esc_closes(dir.path(), "q1", true);
         let p = asks(&d, s.id, "q1").await;
         let both = [pick(1), say("Only the first")];
         refuses(
@@ -202,7 +203,7 @@ async fn an_answer_to_a_question_answered_in_its_terminal_goes_nowhere() {
         assert_eq!(waits(&d, s.id), Some(next.id));
 
         // Answered there as Desk's own Esc comes, before its hook says so.
-        closes(dir.path(), "q2", false);
+        esc_closes(dir.path(), "q2", false);
         refuses(
             d.questions_answer(s.id, next.id, &both).await,
             Unanswered::Already,
@@ -220,7 +221,7 @@ async fn an_answer_is_given_only_once_its_own_dialog_is_seen_closed() {
         let d = dialog_desk(pool, dir.path()).await;
         let s = at_work(&d, dir.path()).await;
         d.plugin_heard_from(s.id);
-        closes(dir.path(), "another", true);
+        esc_closes(dir.path(), "another", true);
         let p = asks(&d, s.id, "q1").await;
         let both = [pick(0), pick(0)];
         refuses(
@@ -230,7 +231,7 @@ async fn an_answer_is_given_only_once_its_own_dialog_is_seen_closed() {
         assert_eq!(waits(&d, s.id), Some(p.id), "it still asks");
         assert!(d.line_thread(s.id, None, None).await.unwrap().is_empty());
 
-        closes(dir.path(), "q1", true);
+        esc_closes(dir.path(), "q1", true);
         d.questions_answer(s.id, p.id, &both).await.unwrap();
         assert_eq!(waits(&d, s.id), None);
         let next = d.line_next(s.id, Duration::from_secs(5)).await;
@@ -247,7 +248,6 @@ async fn a_dialog_seen_closed_too_late_is_over_without_the_answer() {
         let s = at_work(&d, dir.path()).await;
         d.plugin_heard_from(s.id);
         let transcript = dir.path().join("t.jsonl");
-        std::fs::remove_file(&transcript).unwrap();
         let p = asks(&d, s.id, "q1").await;
         let both = [pick(0), pick(0)];
         refuses(
@@ -272,13 +272,84 @@ async fn a_dialog_seen_closed_too_late_is_over_without_the_answer() {
 }
 
 #[tokio::test]
+async fn nothing_is_pressed_where_the_transcript_cant_be_read() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dialog_desk(pool, dir.path()).await;
+        let s = at_work(&d, dir.path()).await;
+        d.plugin_heard_from(s.id);
+        std::fs::remove_file(dir.path().join("t.jsonl")).unwrap();
+        let p = asks(&d, s.id, "q1").await;
+        refuses(
+            d.questions_answer(s.id, p.id, &[pick(0), pick(0)]).await,
+            Unanswered::InTerminal,
+        );
+        assert_eq!(waits(&d, s.id), Some(p.id));
+        assert!(!d.attach(s.id).unwrap().text().contains("pressed"));
+        assert!(d.line_thread(s.id, None, None).await.unwrap().is_empty());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_answer_taken_back_as_its_dialog_closes_isnt_said_to_be_given() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dialog_desk(pool, dir.path()).await;
+        let s = at_work(&d, dir.path()).await;
+        d.plugin_heard_from(s.id);
+        let p = asks(&d, s.id, "q1").await;
+        let both = [pick(0), pick(0)];
+        let takes_back = async {
+            crate::pty::tests::wait_for(&d.attach(s.id).unwrap(), "pressed").await;
+            let [answer] = &d.line_thread(s.id, None, None).await.unwrap()[..] else {
+                panic!("one message waits");
+            };
+            d.line_edit(answer.id, None).await.unwrap();
+            std::fs::write(dir.path().join("t.jsonl"), ended("q1", true)).unwrap();
+        };
+        let (given, ()) = tokio::join!(d.questions_answer(s.id, p.id, &both), takes_back);
+        refuses(given, Unanswered::Closed);
+        assert_eq!(waits(&d, s.id), None);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_dialog_closed_behind_another_request_doesnt_come_back() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dialog_desk(pool, dir.path()).await;
+        let s = at_work(&d, dir.path()).await;
+        let p = asks(&d, s.id, "q1").await;
+        d.interrupt(s.id, None).unwrap();
+        let other = PendingApproval {
+            id: Uuid::new_v4(),
+            ..p
+        };
+        let front = Some(other.id);
+        d.0.state.lock().live.get_mut(&s.id).unwrap().pending = Some(other);
+        std::fs::write(dir.path().join("t.jsonl"), ended("q1", true)).unwrap();
+        let gone = async {
+            while d.0.state.lock().live[&s.id].open_question.is_some() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let gone = tokio::time::timeout(Duration::from_secs(5), gone).await;
+        gone.expect("its question is over");
+        assert_eq!(waits(&d, s.id), front, "the other still asks");
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn an_answer_is_given_whole_though_who_gave_it_is_gone() {
     with_test_pool(build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
         let d = dialog_desk(pool, dir.path()).await;
         let s = at_work(&d, dir.path()).await;
         d.plugin_heard_from(s.id);
-        closes(dir.path(), "q1", true);
+        esc_closes(dir.path(), "q1", true);
         let p = asks(&d, s.id, "q1").await;
         let both = [pick(0), pick(0)];
         let gone = d.questions_answer(s.id, p.id, &both).now_or_never();
@@ -321,7 +392,7 @@ async fn a_question_stopped_in_its_dialog_waits_until_that_is_seen_closed() {
         let dir = tempfile::tempdir().unwrap();
         let d = dialog_desk(pool, dir.path()).await;
         let s = at_work(&d, dir.path()).await;
-        closes(dir.path(), "q1", true);
+        esc_closes(dir.path(), "q1", true);
         let p = asks(&d, s.id, "q1").await;
         let v = d.interrupt(s.id, None).unwrap();
         assert_eq!(v.pending.map(|p| p.id), Some(p.id), "not seen closed yet");

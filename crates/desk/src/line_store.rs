@@ -1163,16 +1163,17 @@ impl DeskStore {
     }
 
     /// The dialog message `id` answers has closed: it goes in whatever its
-    /// session asks from here on.
-    pub async fn line_unbind(&self, id: Uuid) -> Result<()> {
+    /// session asks from here on. Whether it still waited to.
+    pub async fn line_unbind(&self, id: Uuid) -> Result<bool> {
         let client = self.pool().get().await?;
-        client
+        let unbound = client
             .execute(
-                "UPDATE line_messages SET asked_turn = NULL, updated_at = now() WHERE id = $1",
+                "UPDATE line_messages SET asked_turn = NULL, updated_at = now() \
+                 WHERE id = $1 AND delivery IN ('queued', 'held')",
                 &[&id],
             )
             .await?;
-        Ok(())
+        Ok(unbound > 0)
     }
 
     /// When each session last had a message for the person on its line,

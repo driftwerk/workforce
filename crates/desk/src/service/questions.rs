@@ -130,18 +130,17 @@ impl Call {
     }
 
     /// How it ended, once its transcript says so.
-    async fn ended(&self) -> Option<Ended> {
+    async fn ended(&self) -> eyre::Result<Option<Ended>> {
         let Self { id, transcript } = self.clone();
         let read = move || transcript::ended(Path::new(&transcript), &id);
-        let read = tokio::task::spawn_blocking(read).await.ok()?;
-        read.ok().flatten()
+        Ok(tokio::task::spawn_blocking(read).await??)
     }
 
     /// How it ends, if it does while its dialog has to close.
     async fn ends(&self) -> Option<Ended> {
         let ended = async {
             loop {
-                if let Some(ended) = self.ended().await {
+                if let Ok(Some(ended)) = self.ended().await {
                     return ended;
                 }
                 tokio::time::sleep(LOOKS_EVERY).await;
@@ -400,7 +399,7 @@ impl Desk {
                     answers: Some(for_codex(answers)),
                 });
                 let sent = live._codex.as_ref().zip(reply);
-                if !sent.is_some_and(|(link, reply)| link.replies.send(reply).is_ok()) {
+                if sent.is_none_or(|(link, reply)| link.replies.send(reply).is_err()) {
                     return Err(Unanswered::InTerminal.into());
                 }
                 live.codex_question = None;
@@ -490,19 +489,32 @@ impl Desk {
         let refused =
             |why: Unanswered| -> Result<(), LineError> { Err(DeskError::from(why).into()) };
         match call.ended().await {
-            Some(Ended::Answered) => return refused(Unanswered::Already),
+            // Not read, it couldn't be seen to close either.
+            Err(_) => return refused(Unanswered::InTerminal),
+            Ok(Some(Ended::Answered)) => return refused(Unanswered::Already),
             // Turned down in its terminal, which no hook says.
-            Some(Ended::Declined) => {
+            Ok(Some(Ended::Declined)) => {
                 self.dialog_closed(id, approval, call);
                 return refused(Unanswered::Closed);
             }
-            None => {}
+            Ok(None) => {}
+        }
+        // Taken back, or its phone removed: nothing closes for it.
+        let waits = self.0.store.line_message(answer).await?;
+        if !waits.is_some_and(|m| m.waits()) {
+            return refused(Unanswered::StillOpen);
         }
         if !self.press_interrupt(id, Some(&By::you()), Some(Only::Ask(approval)))? {
             return refused(Unanswered::InTerminal);
         }
         match call.ends().await {
-            Some(Ended::Declined) => Ok(self.0.store.line_unbind(answer).await?),
+            Some(Ended::Declined) => {
+                if self.0.store.line_unbind(answer).await? {
+                    return Ok(());
+                }
+                self.dialog_closed(id, approval, call);
+                refused(Unanswered::Closed)
+            }
             Some(Ended::Answered) => refused(Unanswered::Already),
             None => {
                 self.dialog_closing(id);
@@ -514,17 +526,25 @@ impl Desk {
     /// `id`'s wait on `approval` is over, its dialog closed unanswered: what
     /// waits behind it shows next, else its turn ended there.
     fn dialog_closed(&self, id: Uuid, approval: Uuid, call: &Call) {
+        let mut is_over = false;
         self.change(id, |r, l| {
-            let asks = |l: &&mut Live| l.pending.as_ref().map(|p| p.id) == Some(approval);
-            let Some(l) = l.filter(asks) else { return };
+            let Some(l) = l else { return };
             l.landed(&call.id);
             l.open_question.take_if(|(q, _)| q.id == approval);
+            // Something else shows in front of it.
+            if l.pending.as_ref().map(|p| p.id) != Some(approval) {
+                return;
+            }
             l.ask_ended();
-            r.state = match l.pending {
-                Some(_) => SessionState::Blocked,
-                None => SessionState::Done,
+            is_over = l.pending.is_none();
+            r.state = match is_over {
+                true => SessionState::Done,
+                false => SessionState::Blocked,
             };
         });
+        if is_over {
+            self.steers_released(id);
+        }
     }
 
     /// Esc was pressed in the question's dialog session `id` shows: its wait
