@@ -48,14 +48,13 @@ export GOOGLE_API_KEY=...
 
 ### Try a Simple Chat
 
-Test your setup with a one-on-one chat:
+Chat connects to a running hub, so it needs a gateway URL and token. Start the service first (see [Running as a Service](#running-as-a-service)) and pair a device (see [Pair Your First Device](#pair-your-first-device)), then run:
 
 ```bash
-# With standard Anthropic API (default)
-./target/release/workforce chat
+./target/release/workforce chat --gateway ws://localhost:8091 --token <your-token>
 ```
 
-This starts an interactive session where you can ask questions and get help.
+You can also set `WORKFORCE_GATEWAY_URL` and `WORKFORCE_GATEWAY_TOKEN` instead of passing the flags. `--agent` picks the agent and defaults to `default`.
 
 ## Initialise Your Project
 
