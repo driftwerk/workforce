@@ -17,6 +17,9 @@ pub struct CloseAsked {
     /// Why, in the boss's words: the person's ask.
     pub why: String,
     pub asked_at: DateTime<Utc>,
+    /// It waits for the whole turn to end, not just its tool call: a
+    /// cleanup's.
+    pub whole_turn: bool,
 }
 
 impl CloseAsked {
@@ -26,28 +29,30 @@ impl CloseAsked {
             boss: r.try_get(1)?,
             why: r.try_get(2)?,
             asked_at: r.try_get(3)?,
+            whole_turn: r.try_get(4)?,
         })
     }
 }
 
 impl DeskStore {
-    /// Keeps that `boss` closes `session` once its turn ends, for `why`,
-    /// asked `at` (the hub's clock, as the person's input is told by): the
-    /// newest ask replaces the one kept.
-    pub async fn close_asked_put(
-        &self,
-        session: Uuid,
-        boss: &str,
-        why: &str,
-        at: DateTime<Utc>,
-    ) -> Result<()> {
+    /// Keeps `asked`: that its boss closes its session once its tool call
+    /// ends, or its whole turn: the newest ask replaces the one kept. Its
+    /// `asked_at` is the hub's clock, as the person's input is told by.
+    pub async fn close_asked_put(&self, asked: &CloseAsked) -> Result<()> {
         let client = self.pool().get().await?;
         client
             .execute(
-                "INSERT INTO session_close_asked (session_id, boss, why, asked_at) \
-                 VALUES ($1, $2, $3, $4) ON CONFLICT (session_id) DO UPDATE \
-                 SET boss = EXCLUDED.boss, why = EXCLUDED.why, asked_at = EXCLUDED.asked_at",
-                &[&session, &boss, &why, &at],
+                "INSERT INTO session_close_asked (session_id, boss, why, asked_at, whole_turn) \
+                 VALUES ($1, $2, $3, $4, $5) ON CONFLICT (session_id) DO UPDATE \
+                 SET boss = EXCLUDED.boss, why = EXCLUDED.why, asked_at = EXCLUDED.asked_at, \
+                 whole_turn = EXCLUDED.whole_turn",
+                &[
+                    &asked.session,
+                    &asked.boss,
+                    &asked.why,
+                    &asked.asked_at,
+                    &asked.whole_turn,
+                ],
             )
             .await?;
         Ok(())
@@ -58,7 +63,7 @@ impl DeskStore {
         let client = self.pool().get().await?;
         client
             .query(
-                "SELECT session_id, boss, why, asked_at FROM session_close_asked \
+                "SELECT session_id, boss, why, asked_at, whole_turn FROM session_close_asked \
                  ORDER BY asked_at",
                 &[],
             )
@@ -75,7 +80,7 @@ impl DeskStore {
         client
             .query_opt(
                 "DELETE FROM session_close_asked WHERE session_id = $1 \
-                 RETURNING session_id, boss, why, asked_at",
+                 RETURNING session_id, boss, why, asked_at, whole_turn",
                 &[&session],
             )
             .await?
@@ -97,17 +102,25 @@ mod tests {
             let store = DeskStore::with_pool(pool).await.unwrap();
             let s = Uuid::new_v4();
             assert!(store.close_asked_all().await.unwrap().is_empty());
+            let asked = |why: &str, whole_turn| CloseAsked {
+                session: s,
+                boss: "desk".into(),
+                why: why.into(),
+                asked_at: Utc::now(),
+                whole_turn,
+            };
             store
-                .close_asked_put(s, "desk", "clean up", Utc::now())
+                .close_asked_put(&asked("clean up", true))
                 .await
                 .unwrap();
             store
-                .close_asked_put(s, "desk", "close it", Utc::now())
+                .close_asked_put(&asked("close it", false))
                 .await
                 .unwrap();
             let all = store.close_asked_all().await.unwrap();
             assert_eq!(all.len(), 1);
             assert_eq!(all[0].why, "close it");
+            assert!(!all[0].whole_turn);
             let (a, b) = tokio::join!(store.close_asked_take(s), store.close_asked_take(s));
             assert_eq!(
                 [a.unwrap(), b.unwrap()].iter().flatten().count(),

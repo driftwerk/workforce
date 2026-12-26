@@ -593,10 +593,12 @@ impl CrewHub {
 
     /// Closes several sessions at once for the boss `b`: those `input`
     /// names in `session_ids`, here or on the person's machines, or, when
-    /// the person asked and none are named, every one it still has, here
-    /// ([`CrewHub::cleanup_of`]) and on each machine it runs sessions on,
-    /// whose Desk closes its own. Each is closed as one close is; the
-    /// answer says what became of each, and which it left open and why.
+    /// the person asked and none are named, every one at rest its scope
+    /// sees, whoever started it, here ([`CrewHub::cleanup_of`]) and on the
+    /// person's machines ([`Self::machines_to_clean`]), whose Desk closes
+    /// its own. Each is closed as one close is, a few at once; the answer
+    /// says what became of each, and which it left open and why. A cleanup
+    /// the person's own words didn't ask for reaches only what it runs.
     async fn clean_up(
         self: &Arc<Self>,
         store: &dyn BossStore,
@@ -605,6 +607,8 @@ impl CrewHub {
         b: &Bound,
         input: &Value,
     ) -> Result<Value, String> {
+        use super::close_asked::Reach;
+        use futures::StreamExt;
         let named: Vec<String> = input["session_ids"]
             .as_array()
             .into_iter()
@@ -616,37 +620,56 @@ impl CrewHub {
             .collect();
         let person_asked = input["person_asked"].as_bool().unwrap_or(false);
         let agent = b.service.agent_id.as_str();
+        let acting = self.close_acting(person_asked, c).await;
+        let persons = acting == Acting::PersonsClose;
+        let whole_turn = named.is_empty();
         let (close, left, machines) = match (named.is_empty(), person_asked) {
             (false, _) => (named, Vec::new(), Vec::new()),
             (true, true) => {
-                let cleanup = self.cleanup_of(agent);
+                let reach = match (persons, &b.oversight.scope) {
+                    (false, _) => Reach::Own,
+                    (true, Scope::Ungrouped) => Reach::All,
+                    (true, scope) => Reach::Seen(self.desk.seen_by(scope)),
+                };
+                let cleanup = self.cleanup_of(agent, &reach).await;
                 let close = cleanup.close.iter().map(Uuid::to_string).collect();
-                (
-                    close,
-                    cleanup.left,
-                    self.machine_grants_of(agent, &b.oversight),
-                )
+                let machines = self.machines_to_clean(agent, b, persons).await;
+                (close, cleanup.left, machines)
             }
             (true, false) => {
                 return Err("Say which session to close (session_id, or session_ids for several), or set person_asked when the person asked you to clean up.".into())
             }
         };
         if close.is_empty() && left.is_empty() && machines.is_empty() {
-            return Ok(json!("Nothing to close: you have no session open."));
+            return Ok(json!(
+                "Nothing to close: no session is open, nor left among the closed ones."
+            ));
         }
-        let mut closes = Vec::new();
-        for id in close {
-            let mut one = input.clone();
-            if let Some(o) = one.as_object_mut() {
-                o.remove("session_ids");
-                o.insert("session_id".into(), json!(id));
-            }
-            let closed =
-                Box::pin(self.act_conversing(store, c, since, b, super::closing::TOOL, &one))
+        let closes: Vec<(String, Result<Value, Value>)> = futures::stream::iter(close)
+            .map(|id| {
+                let mut one = input.clone();
+                if let Some(o) = one.as_object_mut() {
+                    o.remove("session_ids");
+                    o.insert("session_id".into(), json!(id));
+                    o.insert(super::assignments::WHOLE_TURN.into(), json!(whole_turn));
+                }
+                async move {
+                    let closed = Box::pin(self.act_conversing(
+                        store,
+                        c,
+                        since,
+                        b,
+                        super::closing::TOOL,
+                        &one,
+                    ))
                     .await
                     .map_err(Value::from);
-            closes.push((id, closed));
-        }
+                    (id, closed)
+                }
+            })
+            .buffered(CLOSING_AT_ONCE)
+            .collect()
+            .await;
         let sent = {
             let mut sent = super::preferences::unpreferred(input);
             if let Some(o) = sent.as_object_mut() {
@@ -654,16 +677,20 @@ impl CrewHub {
             }
             sent
         };
-        let acting = self.close_acting(person_asked, c).await;
         let on_machines = machines.into_iter().map(|(machine, grant)| {
-            let doing = Doing::Machine {
-                tool: super::closing::TOOL,
-                machine: machine.clone(),
-                grant,
-                input: sent.clone(),
-            };
+            let sent = sent.clone();
             let acting = acting.clone();
             async move {
+                let grant = match grant {
+                    Ok(grant) => grant,
+                    Err(why) => return json!({ "machine": machine, "not_done": why }),
+                };
+                let doing = Doing::Machine {
+                    tool: super::closing::TOOL,
+                    machine: machine.clone(),
+                    grant,
+                    input: sent,
+                };
                 let w = Weighed {
                     acting,
                     about: Vec::new(),
@@ -688,6 +715,51 @@ impl CrewHub {
             said["machines"] = Value::Array(on_machines);
         }
         Ok(said)
+    }
+
+    /// The person's machines a cleanup with no names goes to, each with the
+    /// grant it goes under there, or why it can't: for the main overseer
+    /// the person asked (`persons`), every machine Desk on this computer
+    /// knows, under [`super::relay::PERSONS_CLOSE`], so the machine cleans
+    /// up every session there at rest whatever grant holds it, or none
+    /// (none while Desk isn't open here to carry it); else each machine its
+    /// own grants hold its sessions on.
+    async fn machines_to_clean(
+        &self,
+        agent: &str,
+        b: &Bound,
+        persons: bool,
+    ) -> Vec<(String, Result<String, String>)> {
+        if !(persons && b.oversight.scope == Scope::Ungrouped) {
+            return self
+                .machine_grants_of(agent, &b.oversight)
+                .into_iter()
+                .map(|(machine, grant)| (machine, Ok(grant)))
+                .collect();
+        }
+        if !self.relaying() {
+            return Vec::new();
+        }
+        match self.persons_machines(agent).await {
+            Ok(machines) => machines
+                .into_iter()
+                .map(|(machine, reached)| {
+                    let grant = match reached {
+                        true => Ok(super::relay::PERSONS_CLOSE.to_string()),
+                        false => Err(format!(
+                            "Desk doesn't reach {machine} now, so nothing there was closed. Tell the person; once Desk reaches it again, clean up again."
+                        )),
+                    };
+                    (machine, grant)
+                })
+                .collect(),
+            Err(e) => vec![(
+                MACHINES_UNREAD.to_string(),
+                Err(format!(
+                    "The person's machines couldn't be read ({e}), so nothing on them was closed. Tell the person."
+                )),
+            )],
+        }
     }
 
     /// Why `tool` with `input` may not run for `c`'s boss now: it starts a
@@ -1417,6 +1489,10 @@ pub(crate) enum Untold {
     Whose,
 }
 
+/// How many sessions a cleanup closes at once.
+pub(super) const CLOSING_AT_ONCE: usize = 6;
+/// What a cleanup names the person's machines by when they couldn't be read.
+const MACHINES_UNREAD: &str = "machines";
 const DESK_REFUSES: &str = "Not done: Desk's own rules keep that from you, so it isn't even suggested. Tell the person what you'd want instead.";
 
 /// What the level table allows, weighed with Desk's own rules for the

@@ -77,6 +77,8 @@ const JOB_EXAMPLE: &str =
 /// The field a relayed call carries the home's irreversible jobs in, for
 /// the machine to compare a request with (R5).
 pub(super) const HELD_JOBS: &str = "held_jobs";
+/// What a cleanup sets on each close it makes: [`Order::whole_turn`].
+pub(super) const WHOLE_TURN: &str = "whole_turn";
 
 /// `input` carrying the jobs `held` in `field`, for `machine` to compare a
 /// request with (R5), when they fit in its call (`carries`); else `Err`
@@ -186,6 +188,14 @@ pub(crate) struct Order {
     /// A request allowed with this allows what is like it for the rest of
     /// its session, where its engine offers that.
     pub always: bool,
+    /// A close of a session whose work its boss's closer judged finished:
+    /// whoever started it, unless another boss runs it now
+    /// ([`workforce_desk::Desk::end_finished`]).
+    pub finished: bool,
+    /// A close the person asked for, of a session mid-turn, waits for that
+    /// whole turn to end, not just its tool call: a cleanup's
+    /// ([`WHOLE_TURN`]).
+    pub whole_turn: bool,
 }
 
 impl Order {
@@ -202,6 +212,7 @@ impl Order {
             job: Declared::of(&input["job"]),
             irreversible: input["irreversible"].as_bool().unwrap_or(false),
             urgent: input["urgent"].as_bool().unwrap_or(false),
+            whole_turn: input[WHOLE_TURN].as_bool().unwrap_or(false),
             replaces: text("replaces"),
             held_elsewhere: input
                 .get(HELD_JOBS)

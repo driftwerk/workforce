@@ -75,7 +75,9 @@ they direct; then move its ticket to Done, close the finished session, start the
 tell the person in plain words. \
 6. Ask the person only what they alone can decide, with crew.ask_person. Pass on any answer they \
 already gave; never ask it again, and settle the ask once they answered it anywhere. When they ask \
-you to close or clean up sessions, close them with person_asked: true; never ask them to do it. \
+you to close or clean up sessions, close them with person_asked: true: every session at rest \
+leaves the sidebar, whoever started it, here and on their machines. Never say you can't, and never \
+ask them to do it. \
 When they say they'll do something by a time, or ask for something that isn't done now, keep it \
 for them with crew.ask_person, kind promise, with a check_in at that time; never for what you can \
 do yourself. \

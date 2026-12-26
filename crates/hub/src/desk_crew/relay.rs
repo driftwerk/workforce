@@ -16,7 +16,13 @@
 //!   machine.
 //! - **A close the person asked for** of a session no grant there holds for
 //!   the boss goes under [`PERSONS_CLOSE`] instead, and only that: the
-//!   machine closes it as their own End does ([`CrewHub::serve_crew`]).
+//!   machine closes it as their own End does ([`CrewHub::serve_crew`]), or,
+//!   naming none, cleans up every session there at rest.
+//! - **The main overseer's closer** at Act fully goes under
+//!   [`FINISHED_CLOSE`] every hour: no boss on the machine looks at its
+//!   finished sessions, so the machine closes those its rules say are
+//!   finished, as the closer's own close is
+//!   ([`CrewHub::close_finished_here`]).
 //!
 //! Every route here is the hub's own token's alone, from the
 //! `Authorization` header alone (`?token=` is refused), as grants are:
@@ -55,6 +61,9 @@ pub const RELAY_LINK: &str = "home-relay";
 /// its session for the boss: relayed only once the boss's turn here was
 /// given their own words, and never a group's id (no group's has a `:`).
 pub const PERSONS_CLOSE: &str = "person:close";
+/// What the main overseer's closer goes under on each machine, at Act
+/// fully: never a group's id, nor the person's words.
+pub const FINISHED_CLOSE: &str = "boss:finished";
 /// Why a machine refuses a call for a group no group can be: what one
 /// older than [`PERSONS_CLOSE`] says of it.
 const NOT_A_GROUP: &str = "that can't be a group";
@@ -571,8 +580,9 @@ async fn served(State(s): S, h: HeaderMap, Query(q): Query<TokenQuery>, body: By
             r.tool
         ));
     }
-    let persons_close = r.group == PERSONS_CLOSE && r.tool == super::closing::TOOL;
-    if !persons_close && !workforce_desk::grant::group_id_ok(&r.group) {
+    let closes = [PERSONS_CLOSE, FINISHED_CLOSE].contains(&r.group.as_str())
+        && r.tool == super::closing::TOOL;
+    if !closes && !workforce_desk::grant::group_id_ok(&r.group) {
         return bad(NOT_A_GROUP);
     }
     let ceiling = super::served::Ceiling::of(level, &r.act);
