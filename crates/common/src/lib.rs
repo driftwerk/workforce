@@ -75,6 +75,7 @@ pub mod slack_claim;
 #[cfg(feature = "postgres")]
 pub mod slack_claim_postgres;
 pub mod stream_redact;
+pub mod stream_settled;
 pub mod subscription;
 pub mod telemetry;
 #[cfg(feature = "postgres")]

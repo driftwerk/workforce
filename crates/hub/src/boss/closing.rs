@@ -339,7 +339,7 @@ impl BossTurn {
 
     /// What it was known to have when it was stopped for one message of the
     /// person's ([`HeardLog::cut_knowing`]).
-    pub(crate) fn cut_knowing(&self) -> Option<&[String]> {
+    pub(crate) fn cut_knowing(&self) -> Option<Vec<String>> {
         self.log.get()?.cut_knowing()
     }
 
@@ -877,7 +877,7 @@ pub(crate) mod tests {
 
     /// What a turn left, closing on `response` and taking the follow-ups
     /// known as `took`.
-    fn result(response: &str, took: &[&str]) -> RunResult {
+    pub(crate) fn result(response: &str, took: &[&str]) -> RunResult {
         RunResult {
             response: response.into(),
             total_usage: Default::default(),

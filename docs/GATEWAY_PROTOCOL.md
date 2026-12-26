@@ -196,7 +196,7 @@ agent that streams its answer, after the `turn_end`.
 | `answering` | A turn that has it runs |
 | `answered` | Its turn is over, and `replies` answer it |
 | `unanswered` | Its turn is over and told the person nothing. A reply that comes later makes it `answered` |
-| `failed` | Its turn failed. While `kept` is false it may be said again under the same `id` |
+| `failed` | Its turn failed. While `kept` is false it may be said again under the same `id`. An answer that comes after all makes it `answered` |
 | `stopped` | The person stopped it, and nothing will answer it |
 
 `POST /api/desk/dm/{agent}/stop` stops whatever turn runs in the DM.

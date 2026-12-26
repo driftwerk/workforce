@@ -13,6 +13,7 @@ use serde::Serialize;
 use tokio::time::{sleep, Instant};
 use uuid::Uuid;
 use workforce_common::channels::DESK_CHANNEL;
+use workforce_common::session::InterruptedTurn;
 use workforce_desk::phone_message_store::{MessageState, Named, PhoneMessage};
 use workforce_nats::chat::TurnControl;
 
@@ -23,12 +24,13 @@ use crate::boss::state::{pause_words, pause_words_on_phone};
 use crate::boss::store::{BossStore, Conversation, Notice, NoticeKind, NoticeState, PauseWhy};
 use crate::boss::work::asks;
 use crate::desk_crew::deliver::theirs_mark;
-use crate::desk_crew::phone_said::answer_kept;
+use crate::desk_crew::phone_said::{answer_kept, picked_up};
 use crate::desk_crew::plan_limit::at_time;
 use crate::desk_crew::CrewHub;
 use crate::gateway::{steer, GatewayState};
 use crate::hub_core::live_turns::Applied;
 use crate::serve::AgentService;
+use crate::slack_manager::{hand_over, INTERRUPTED_DIRECTIVE};
 
 /// How long a stop has to show in where the message stands.
 const STOPPED_WITHIN: Duration = Duration::from_secs(10);
@@ -286,7 +288,7 @@ impl Sent<'_> {
         if taken_back {
             let phones = self.crew.desk().store();
             phones
-                .phone_message_stops(self.agent(), self.of(message.id))
+                .phone_message_withdrawn(self.agent(), self.of(message.id))
                 .await?;
             return self.now(message).await;
         }
@@ -329,15 +331,44 @@ impl Sent<'_> {
         Ok(now.unwrap_or(message).into())
     }
 
+    /// Whether a turn of the DM kept as session `sid` runs, on any copy of
+    /// the hub, or one a restart cut is to go on.
+    async fn has_a_turn(&self, sid: &str) -> Result<bool> {
+        let nats = self.state.nats.as_ref();
+        let runs = steer(nats, self.service, sid, TurnControl::Snapshot).await;
+        Ok(runs.applied() || self.claimed(sid).await? || self.cut_short(sid).await?.is_some())
+    }
+
+    /// Whether a turn holds session `sid`.
+    async fn claimed(&self, sid: &str) -> Result<bool> {
+        let (sessions, sid) = (Arc::clone(&self.service.sessions), sid.to_string());
+        let holder = tokio::task::spawn_blocking(move || sessions.turn_claim_holder(&sid));
+        Ok(holder.await??.is_some())
+    }
+
+    /// Whether a copy of the hub still at work holds session `sid` for the
+    /// turn it is on record for: a copy that is gone may have left its claim.
+    async fn held_by_its_turn(&self, sid: &str) -> Result<bool> {
+        let (sessions, on) = (Arc::clone(&self.service.sessions), [sid.to_string()]);
+        let live = tokio::task::spawn_blocking(move || sessions.live_turns(&on)).await??;
+        Ok(live.contains_key(sid) && self.claimed(sid).await?)
+    }
+
+    /// The turn of session `sid` another copy of the hub began and hasn't
+    /// ended: one a restart cut is gone on with.
+    async fn cut_short(&self, sid: &str) -> Result<Option<InterruptedTurn>> {
+        let sessions = Arc::clone(&self.service.sessions);
+        let cut = tokio::task::spawn_blocking(move || sessions.interrupted_turns()).await??;
+        Ok(cut.into_iter().find(|turn| turn.session_id == sid))
+    }
+
     /// Where `message`, to an agent whose DM runs in turns of its own, stands
-    /// when no copy of the hub has said for a while that it is on its way: with the turn that runs, if one does, else as
-    /// the conversation shows.
+    /// when no copy of the hub has said for a while that it is on its way:
+    /// with the DM's turn while it has one, else as the conversation shows.
     async fn lost(&self, message: PhoneMessage) -> Result<Message> {
         let (store, of) = (self.crew.desk().store(), self.of(message.id));
         if let Some(dm) = self.service.sessions.find(DESK_CHANNEL, self.person)? {
-            let nats = self.state.nats.as_ref();
-            let runs = steer(nats, self.service, &dm.id, TurnControl::Snapshot).await;
-            if runs.applied() {
+            if self.has_a_turn(&dm.id).await? {
                 store.phone_message_stands(self.agent(), of).await?;
                 return Ok(message.into());
             }
@@ -349,6 +380,15 @@ impl Sent<'_> {
         match kept {
             None => store.phone_message_failed(self.agent(), of).await?,
             Some(answer) => {
+                // One a later message's turn gave is that message's.
+                let theirs = match &answer {
+                    Some(reply) => {
+                        let laters = store.phone_reply_is_a_laters(self.agent(), of, reply);
+                        !laters.await?
+                    }
+                    None => false,
+                };
+                let answer = answer.filter(|_| theirs);
                 let state = match answer {
                     Some(_) => MessageState::Answered,
                     None => MessageState::Failed,
@@ -370,6 +410,9 @@ impl Sent<'_> {
         let mut cut = false;
         loop {
             let message = self.one(id).await?;
+            // Kept by an agent whose DM runs in turns, it is a turn's.
+            let is_a_turns = message.state == Stand::Answering
+                || message.kept && self.crew.runs_classic(self.agent());
             let taken_back = match message.state {
                 Stand::Answered | Stand::Unanswered => return Ok(Some((false, message))),
                 Stand::Stopped => return Ok(Some((true, message))),
@@ -377,16 +420,14 @@ impl Sent<'_> {
                 Stand::Held if cut && message.by == Some(By::Person) => {
                     return Ok(Some((true, message)))
                 }
-                Stand::Answering => {
+                Stand::Answering | Stand::Waiting if is_a_turns => {
                     match self.cut(id).await? {
                         Applied::Newer => return Ok(Some((false, message))),
                         applied => cut |= applied.applied(),
                     }
                     false
                 }
-                Stand::Unknown | Stand::Waiting | Stand::Held | Stand::Failed => {
-                    self.take_back(id).await?
-                }
+                _ => self.take_back(id).await?,
             };
             if Instant::now() > until {
                 return Ok(None);
@@ -428,15 +469,55 @@ impl Sent<'_> {
             }
         };
         let nats = self.state.nats.as_ref();
+        let classic = self.crew.runs_classic(self.agent());
         let applied = match steer(nats, self.service, &dm.id, control).await {
             // What reached it isn't in the inbox yet, which says whose it is.
-            Applied::Newer if !self.crew.runs_classic(self.agent()) => Applied::NotLive,
+            Applied::Newer if !classic => Applied::NotLive,
+            Applied::NotLive if classic => self.cut_before_it_goes_on(id, &dm.id).await?,
             applied => applied,
         };
         if applied.applied() {
             crate::session_handlers::browser_stopped(&dm.id).await;
         }
         Ok(applied)
+    }
+
+    /// Stops the turn a restart cut that is on message `id` of session `sid`
+    /// before a copy of the hub goes on with it: as [`Self::cut`] does one
+    /// that runs.
+    async fn cut_before_it_goes_on(&self, id: Uuid, sid: &str) -> Result<Applied> {
+        let Some(turn) = self.cut_short(sid).await? else {
+            return Ok(Applied::NotLive);
+        };
+        let session = self.service.sessions.get(sid)?;
+        let began_on = session.as_ref().zip(turn.message_id.as_deref());
+        let Some((_, theirs)) = began_on.and_then(|(session, on)| picked_up(session, on)) else {
+            return Ok(Applied::NotLive);
+        };
+        let mark = self.mark(id);
+        let since = theirs.marks().skip_while(|m| *m != Some(mark.as_str()));
+        match since.count() {
+            0 => return Ok(Applied::NotLive),
+            1 if self.held_by_its_turn(sid).await? => return Ok(Applied::NotLive),
+            1 => {}
+            _ => return Ok(Applied::Newer),
+        }
+        let of = theirs.named();
+        let store = self.crew.desk().store();
+        store
+            .phone_messages_ended(self.agent(), &of, MessageState::Stopped, None)
+            .await?;
+        // One that went on meanwhile is on it by now, or never runs.
+        let control = TurnControl::CancelMessage {
+            id: mark,
+            known: Vec::new(),
+        };
+        let running = steer(self.state.nats.as_ref(), self.service, sid, control).await;
+        if running != Applied::Newer {
+            let token = Some(turn.token.as_str());
+            hand_over(self.service, sid, token, INTERRUPTED_DIRECTIVE, []).await;
+        }
+        Ok(Applied::Settled)
     }
 
     /// Takes message `id` back, unless a turn has it by now: whether it did.
@@ -453,8 +534,10 @@ impl Sent<'_> {
                 taken = true;
             }
         }
-        let phones = self.crew.desk().store();
-        let stopped = phones.phone_message_stops(self.agent(), self.of(id));
-        Ok(stopped.await? || taken)
+        let (phones, of) = (self.crew.desk().store(), self.of(id));
+        Ok(match taken {
+            true => phones.phone_message_withdrawn(self.agent(), of).await? || taken,
+            false => phones.phone_message_stops(self.agent(), of).await?,
+        })
     }
 }

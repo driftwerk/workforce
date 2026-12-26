@@ -42,10 +42,20 @@ enum Turn {
     /// Stopped for the person's newest message, who says more as it is:
     /// given to the turn already, or not.
     StoppedForAMessage(Arc<dyn BossStore>, bool),
+    /// So stopped, then as a whole: by its Stop, or paused by one that found
+    /// it ending.
+    StoppedAsAWhole(Arc<dyn BossStore>, Whole),
     Cut,
     Unrun,
     /// Cut for going silent too long.
     Stalled,
+}
+
+/// How a turn is stopped as a whole.
+#[derive(Clone, Copy)]
+enum Whole {
+    Stop,
+    Pause,
 }
 
 /// The claims of a fleet: one set every replica's hands share.
@@ -271,7 +281,11 @@ impl Hands for Fake {
             Turn::Failed => Ended::Failed("the plan's limit was reached".into()),
             Turn::Stopped => Ended::Stopped,
             Turn::StoppedForAMessage(store, given) => {
-                stopped_for_a_message(store.as_ref(), c, turn, given).await;
+                stopped_for_a_message(store.as_ref(), c, turn, given, None).await;
+                Ended::Stopped
+            }
+            Turn::StoppedAsAWhole(store, whole) => {
+                stopped_for_a_message(store.as_ref(), c, turn, false, Some(whole)).await;
                 Ended::Stopped
             }
             Turn::Cut => Ended::Cut,
@@ -351,12 +365,13 @@ impl Hands for Fake {
 
 /// Has `turn` of `c` stopped for the newest of the person's words it has,
 /// and them say [`SINCE`] too late for the stop to know, `given` to the turn
-/// or not.
+/// or not; then as a `whole`.
 async fn stopped_for_a_message(
     store: &dyn BossStore,
     c: &Conversation,
     turn: &BossTurn,
     given: bool,
+    whole: Option<Whole>,
 ) {
     let opening = given_as(turn.id());
     let live = LiveTurns::new("desk");
@@ -370,6 +385,17 @@ async fn stopped_for_a_message(
     };
     let ends = async {
         running.cancel_token().cancelled().await;
+        match whole {
+            Some(Whole::Stop) => {
+                let stop = live.apply("s1", Control::Cancel);
+                let settles = tokio::time::timeout(Duration::from_millis(50), stop);
+                assert!(settles.await.is_err());
+            }
+            Some(Whole::Pause) => {
+                store.pause(c.id, PauseWhy::Stop, None).await.unwrap();
+            }
+            None => {}
+        }
         drop(running);
     };
     let (applied, ()) = tokio::join!(live.apply("s1", stop), ends);
@@ -1795,7 +1821,30 @@ pub(super) async fn a_turn_stopped_for_a_message_goes_on_to_what_was_said_since(
     }
 }
 
+/// Stopped as a whole beside, it stays paused: what the person said since
+/// waits for them to resume.
+pub(super) async fn a_turn_stopped_for_a_message_and_as_a_whole_stays_paused(
+    store: Arc<dyn BossStore>,
+) {
+    for whole in [Whole::Stop, Whole::Pause] {
+        let fleet = Fleet::default();
+        let stopped = Turn::StoppedAsAWhole(Arc::clone(&store), whole);
+        let fake = Fake::new(&fleet, true, [stopped, Turn::Kept]);
+        let r = runner(&store, &fake);
+        let c = conversation(store.as_ref()).await;
+        person(store.as_ref(), &c, UNSAID, "Categorise the todo tickets.").await;
+        r.woken(c.id).await.unwrap();
+
+        let pause = store.conversation(c.id).await.unwrap().unwrap().pause;
+        assert_eq!(pause.map(|p| p.why), Some(PauseWhy::Stop));
+        assert_eq!(fake.inputs().len(), 1);
+        let since = store.noticed(c.id, SINCE).await.unwrap().unwrap();
+        assert_eq!(since.state, NoticeState::Pending);
+    }
+}
+
 contract!(
+    a_turn_stopped_for_a_message_and_as_a_whole_stays_paused,
     a_turn_stopped_for_a_message_goes_on_to_what_was_said_since,
     a_turn_that_replied_to_the_person_is_given_no_more,
     a_turn_answering_for_another_is_the_persons_as_that_one_was,

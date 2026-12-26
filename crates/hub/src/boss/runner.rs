@@ -30,7 +30,7 @@ use super::channels::Event;
 use super::closing::{BossTurn, Closing};
 use super::deliver::{self, Carded, Word};
 use super::limit::{Round, PAUSES};
-use super::store::{BossStore, Conversation, Notice, NoticeKind, PauseWhy};
+use super::store::{BossStore, Conversation, Notice, NoticeKind, PauseWhy, Pausing};
 use super::{roundup, work, Bosses};
 use crate::notices::promises::open_lines;
 use crate::notices::NoticeStore;
@@ -824,8 +824,9 @@ impl Runner {
     /// since, without that message: a pause would hold their newer words.
     async fn stopped(&self, c: &Conversation, turn: &BossTurn, given: &[Notice]) -> Result<()> {
         let store = self.bosses.store.as_ref();
-        store.pause(c.id, PauseWhy::Stop, None).await?;
-        let Some(known) = turn.cut_knowing() else {
+        let paused = store.pause(c.id, PauseWhy::Stop, None).await?;
+        let paused_already = paused == Pausing::Renewed;
+        let Some(known) = turn.cut_knowing().filter(|_| !paused_already) else {
             return Ok(());
         };
         // Words given to it as it was cut are newer ones too.
@@ -847,7 +848,10 @@ impl Runner {
             {
                 work::asks::taken_back(store, c, dedupe).await?;
             }
-            store.resume(c.id, &[PauseWhy::Stop]).await?;
+            // Unless they stopped it as a whole meanwhile.
+            if turn.cut_knowing().is_some() {
+                store.resume(c.id, &[PauseWhy::Stop]).await?;
+            }
         }
         Ok(())
     }

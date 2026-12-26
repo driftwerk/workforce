@@ -110,15 +110,16 @@ async fn a_turn_stopped_for_one_message_goes_on_to_what_the_person_said_since() 
                 sent.iter().any(|b| b.contains(text)).then_some(())
             })
             .await;
-            if let Some(since) = since {
-                hub.record(&c, NoticeKind::Person, since).await;
-            }
             let turn = store.conversation(c.id).await.unwrap().unwrap();
             let stop = Control::CancelMessage {
                 id: given_as(&turn.latest_turn()),
                 known: vec![heard_as(seq)],
             };
             let sid = c.id.to_string();
+            // Last, so the turn doesn't take it in first.
+            if let Some(since) = since {
+                hub.record(&c, NoticeKind::Person, since).await;
+            }
             let stopped = hub.overseer.live_turns.apply(&sid, stop).await;
             assert_eq!(stopped, Applied::Settled);
         };

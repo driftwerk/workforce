@@ -196,9 +196,21 @@ pub struct HeardLog {
     /// The clients' ids of all that arrived, those taken out since too: none
     /// for one sent without.
     arrived: Arc<Mutex<Vec<Option<String>>>>,
-    /// What was known to be in the turn as it was cut for one message.
-    cut: Arc<OnceLock<Vec<String>>>,
+    /// The clients' ids of those the turn was begun with, not handed.
+    begun_with: Arc<Mutex<Vec<String>>>,
+    cut: Arc<Mutex<Cut>>,
     kept: Arc<Kept>,
+}
+
+/// What a turn was stopped for.
+#[derive(Debug, Default)]
+enum Cut {
+    #[default]
+    Not,
+    /// One message, with what was known to be in the turn then.
+    Message(Vec<String>),
+    /// All of it, whatever else it was stopped for.
+    Whole,
 }
 
 /// Whether what a turn leaves of its follow-ups has been kept, once
@@ -281,8 +293,30 @@ impl HeardLog {
 
     /// What the one that stopped the turn for one message, not as a whole,
     /// knew to be in it.
-    pub fn cut_knowing(&self) -> Option<&[String]> {
-        self.cut.get().map(Vec::as_slice)
+    pub fn cut_knowing(&self) -> Option<Vec<String>> {
+        match &*self.cut.lock() {
+            Cut::Message(known) => Some(known.clone()),
+            Cut::Not | Cut::Whole => None,
+        }
+    }
+
+    /// Notes that the turn is stopped as a whole, before it is.
+    fn cut_whole(&self) {
+        *self.cut.lock() = Cut::Whole;
+    }
+
+    /// Notes the messages the turn is begun with after the one it is on, by
+    /// their clients' ids where they have one: a stop of an earlier one
+    /// leaves the turn alone, as for those that join it.
+    pub fn begin_with(&self, ids: Vec<Option<String>>) {
+        let _heard = self.heard.lock();
+        self.begun_with.lock().extend(ids.iter().flatten().cloned());
+        self.arrived.lock().extend(ids);
+    }
+
+    /// Whether the turn was begun with the message `id`.
+    pub fn begun_with(&self, id: &str) -> bool {
+        self.begun_with.lock().iter().any(|with| with == id)
     }
 
     /// Notes the person's words `id`, which reach the turn otherwise than as
@@ -312,7 +346,10 @@ impl HeardLog {
             .iter()
             .all(|a| a.as_ref().is_some_and(|a| known.contains(a)));
         if all_known {
-            let _ = self.cut.set(known.to_vec());
+            let mut cut = self.cut.lock();
+            if matches!(*cut, Cut::Not) {
+                *cut = Cut::Message(known.to_vec());
+            }
             cancel.cancel();
         }
         Some(all_known)
@@ -674,7 +711,10 @@ impl LiveTurns {
             return Applied::NotLive;
         };
         match control {
-            Control::Cancel => entry.stop().await,
+            Control::Cancel => {
+                entry.heard.cut_whole();
+                entry.stop().await
+            }
             Control::CancelMessage { id, known } => entry.stop_message(&id, &known).await,
             Control::Snapshot => match &entry.desk {
                 Some(desk) => {
@@ -912,7 +952,8 @@ fn ending(joined: Result<eyre::Result<RunResult>, JoinError>, stopped: bool) -> 
 /// before that answer silences it. A Desk turn's stream opens with a
 /// snapshot, which names it to every consumer, carries one more between two
 /// events whenever one is asked for, and follows each event that changes
-/// the turn's card with the card.
+/// the turn's card with the card. One that ran to its end says its answer is
+/// settled, so nothing of it waits for more.
 pub async fn relay(
     mut progress_rx: mpsc::Receiver<ProgressEvent>,
     relay_tx: mpsc::Sender<ProgressEvent>,
@@ -940,7 +981,10 @@ pub async fn relay(
                     let card = watch.note(&event);
                     std::iter::once(event).chain(card).collect()
                 }
-                None => return,
+                None => {
+                    let _ = relay_tx.send(ProgressEvent::AnswerSettled).await;
+                    return;
+                }
             },
         };
         for event in events {
@@ -1664,10 +1708,14 @@ mod tests {
                 ProgressEvent::StreamDelta { .. } => "delta".to_string(),
                 ProgressEvent::ToolStart { .. } => "tool".to_string(),
                 ProgressEvent::Progress(card) => format!("card:{}", card.steps[0].tool),
+                ProgressEvent::AnswerSettled => "settled".to_string(),
                 other => format!("{other:?}"),
             });
         }
-        assert_eq!(kinds, ["snapshot", "delta", "tool", "card:web.search"]);
+        assert_eq!(
+            kinds,
+            ["snapshot", "delta", "tool", "card:web.search", "settled"]
+        );
         relaying.await.unwrap();
     }
 
@@ -1826,6 +1874,30 @@ mod tests {
             drop(turn);
         });
         assert_eq!(stopped, Applied::Settled, "what joined it is known");
+    }
+
+    /// Stopped as a whole, before the stop of one message or after it, a turn
+    /// was stopped for no message.
+    #[tokio::test]
+    async fn a_turn_stopped_as_a_whole_was_not_stopped_for_one_message() {
+        let turns = LiveTurns::new("allan");
+        let stops = async |stops: [Control; 2]| {
+            let (turn, _inbox) = begun_on(&turns, "x").await;
+            let log = turn.heard_log();
+            let [first, second] = stops.map(|stop| turns.apply("s1", stop));
+            let ends = async {
+                turn.cancel_token().cancelled().await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                drop(turn);
+            };
+            let (first, second, ()) = tokio::join!(first, second, ends);
+            assert_eq!([first, second], [Applied::Settled; 2]);
+            log.cut_knowing()
+        };
+        let one = || stop_of("x", &["k"]);
+        assert_eq!(stops([one(), one()]).await, Some(vec!["k".into()]));
+        assert_eq!(stops([Control::Cancel, one()]).await, None);
+        assert_eq!(stops([one(), Control::Cancel]).await, None);
     }
 
     /// A message said as an earlier one is stopped is either in the turn,

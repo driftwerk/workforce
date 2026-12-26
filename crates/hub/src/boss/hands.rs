@@ -1022,7 +1022,7 @@ async fn attempt(
     };
     drop(ours);
     shown
-        .close(&session_id, &conducted, service, reply_id)
+        .close(&session_id, &conducted, service, None, reply_id)
         .await;
     drop(live);
     Ok(ended)

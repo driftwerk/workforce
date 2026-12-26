@@ -223,7 +223,7 @@ async fn hub_with_store(
 }
 
 impl Hub {
-    async fn paired(&self, may_run: bool) -> Uuid {
+    pub(super) async fn paired(&self, may_run: bool) -> Uuid {
         testing::paired(self.other.store(), &self.person, may_run)
             .await
             .id
@@ -1091,7 +1091,7 @@ impl Hub {
     }
 
     /// Keeps the hub's person from Scout by its access policy.
-    fn keep_from_scout(&self) {
+    pub(super) fn keep_from_scout(&self) {
         let others = AgentAccessConfig {
             mode: AccessMode::Allowlist,
             allow: vec!["someone-else".into()],
@@ -1504,6 +1504,8 @@ async fn a_waiting_message_is_refused_once_its_phone_doesnt_reach_the_agent() {
                     false,
                 )
                 .unwrap();
+            // By now it waits on the turn that has the DM.
+            tokio::time::sleep(Duration::from_millis(500)).await;
             match meanwhile {
                 Meanwhile::SwitchedOff => hub.switches(phone, false).await,
                 Meanwhile::Removed => {

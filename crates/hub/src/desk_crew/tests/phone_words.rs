@@ -4,6 +4,7 @@
 
 use uuid::Uuid;
 use workforce_agent::runner::CURRENT_SESSION_ID;
+use workforce_agent::tools::approval::SelfServe;
 use workforce_common::session::{MessageRole, SessionMessage};
 use workforce_desk::crew::NeedsAct;
 use workforce_desk::open_item::{approval_key, NewItem, OpenKind};
@@ -17,11 +18,12 @@ use super::plans::person_says;
 use super::*;
 use crate::approvals::resume::APPROVAL_DIRECTIVE;
 use crate::boss::closing::BossTurn;
+use crate::boss::inbox::given_as;
 use crate::boss::store::{NewNotice, NoticeKind};
 use crate::desk_crew::deliver::{sent_on_mark, theirs_mark, Phoned};
 use crate::desk_crew::phone_said::Said;
 use crate::desk_crew::phone_words::{phone_asked, picked_up};
-use crate::hub_core::live_turns::{Applied, LiveTurns};
+use crate::hub_core::live_turns::{Applied, Control, LiveTurns};
 use crate::slack_manager::RESUME_PROMPT;
 
 /// A phone of a person who holds `crew`'s hub, and that person.
@@ -655,8 +657,21 @@ async fn a_limited_phones_newer_words_wait_for_their_own_turn() {
             .phone_change(&person, phone, None, Some(true))
             .await
             .unwrap();
+        let live = LiveTurns::new("desk");
+        let opening = given_as("t:1");
+        let begun = live.begin_on("s1", SelfServe::Unanswerable, None, Some(&opening), None);
+        let (running, _inbox) = begun.await.unwrap();
+        let turn = BossTurn::new("t:1".into(), &[]);
+        turn.live(chrono::Utc::now(), running.heard_log());
+        let _running = b.crew.running_turn(b.conversation, &turn);
         assert_eq!(newer().await, Some(1));
         assert!(b.notices().await.is_empty());
+        let stop = Control::CancelMessage {
+            id: opening,
+            known: Vec::new(),
+        };
+        assert_eq!(live.apply("s1", stop).await, Applied::Newer);
+        assert!(!running.is_cancelled(), "they are in the turn by now");
     })
     .await;
 }

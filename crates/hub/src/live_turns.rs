@@ -11,6 +11,7 @@ use tokio::sync::broadcast::{self, error::RecvError};
 use tokio::sync::mpsc;
 use tracing::warn;
 use workforce_agent::runner::{ProgressEvent, ServedLog};
+use workforce_common::channels::desk::DeskTurnContext;
 use workforce_core::code_citation::CodeCitation;
 use workforce_nats::chat::ChatProgress;
 
@@ -19,6 +20,17 @@ use crate::hub_core::live_turns::{relay, FORWARD_DRAIN, RELAY_BUFFER};
 pub(crate) use crate::hub_core::live_turns::{Ending, LiveTurn, LiveTurns};
 use crate::quick_reply::QuickTo;
 use crate::serve::{AgentService, MessageProgress};
+
+/// The messages a turn cut by a restart answered, as the turn that goes on
+/// with it is to be on them.
+pub(crate) struct PickedUp {
+    /// The turn that goes on, named by the first of them.
+    pub(crate) desk: DeskTurnContext,
+    /// What each is kept in the session under, oldest first: the one the
+    /// turn began on, then those that joined it.
+    pub(crate) opening: String,
+    pub(crate) joined: Vec<Option<String>>,
+}
 
 /// What a conducted turn came to.
 pub(crate) struct Conducted {
@@ -330,7 +342,8 @@ impl Shown {
         }))
     }
 
-    /// Close the turn `conducted` for Desk, its answer kept as `reply_id`:
+    /// Close the turn `conducted`, on the message `turn_ref` when on one of
+    /// its own, for Desk, its answer kept as `reply_id`:
     /// what closes it for a chat client, then its end. A turn that failed is
     /// said in words by the runner, once it keeps failing: its raw error is
     /// logged, never shown.
@@ -339,10 +352,11 @@ impl Shown {
         sid: &str,
         conducted: &Conducted,
         svc: &AgentService,
+        turn_ref: Option<String>,
         reply_id: Option<String>,
     ) {
         let end = ChatProgress::TurnEnd(workforce_common::channels::desk::TurnEnd {
-            turn_ref: None,
+            turn_ref,
             reply_id,
             command: false,
         });

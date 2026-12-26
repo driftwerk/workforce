@@ -462,6 +462,15 @@ impl CrewHub {
     }
 }
 
+/// The DM's turn that goes on with the one begun on the message `id`, as its
+/// frames name it.
+pub(super) fn dm_turn_on(id: Uuid) -> DeskTurnContext {
+    dm_turn(Some(&SaidAs {
+        id: id.to_string(),
+        spoken: false,
+    }))
+}
+
 /// A turn of the DM as its frames name it: by the id of the message it runs
 /// on, when that has one of its own.
 fn dm_turn(said: Option<&SaidAs>) -> DeskTurnContext {

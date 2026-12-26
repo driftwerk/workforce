@@ -5,10 +5,10 @@
 
 use serde::Serialize;
 use workforce_common::channels::desk::TurnPhase;
+use workforce_common::stream_settled::{More, Settled};
 use workforce_core::subscription::{ConnectPrompt, SubscriptionKind};
 
 use super::super::messages::Message;
-use super::hidden::{hidden, Answer, More};
 use crate::broadcast::{BroadcastMessage, TURN_ALIVE, TURN_END, TURN_SNAPSHOT, USER_MESSAGE};
 use crate::hub_core::live_turns::TURN_STILL_RUNNING;
 
@@ -17,6 +17,11 @@ const FAILED: &str = "The agent couldn't finish its answer.";
 const SHUTTING_DOWN: &str = "The hub is shutting down. Try again in a moment.";
 /// The `kind` of a boss's own working note.
 pub(super) const NOTE: &str = "note";
+
+/// `text` as the conversation keeps it and shows it.
+fn hidden(text: &str) -> String {
+    crate::desk_surface::shown(&workforce_common::financial::scrubbed(text))
+}
 
 /// One frame, its fields named as a Desk connection's are.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
@@ -153,7 +158,7 @@ pub(super) struct Hearing {
     /// What is being written; none before its start, or the turn as it
     /// stands, was heard: the rest of a word whose start wasn't can't be
     /// told from a secret's.
-    answer: Option<Answer>,
+    answer: Option<Settled>,
     /// The end last told.
     ended: Option<(Option<String>, Option<String>)>,
 }
@@ -186,7 +191,7 @@ impl Hearing {
             "typing" | "compact_start" | "compact_end" => Some(self.frame(&msg)),
             "stream_start" => {
                 let held = self.held_back(&msg);
-                self.answer = Some(Answer::default());
+                self.answer = Some(Settled::new(hidden));
                 return held.into_iter().chain([told(self.frame(&msg))]).collect();
             }
             "stream_delta" => {
@@ -262,8 +267,8 @@ impl Hearing {
                 ..self.frame(msg)
             })),
             // No boss's turn can be asked how it stands: its note reads on.
-            More::Changed if self.boss => None,
-            More::Changed => {
+            More::Changed(_) if self.boss => None,
+            More::Changed(_) => {
                 self.answer = None;
                 Some(Heard::Anew)
             }
@@ -280,8 +285,8 @@ impl Hearing {
     fn stands(&mut self, msg: BroadcastMessage) -> Option<Frame> {
         let frame = self.frame(&msg);
         let snapshot = msg.snapshot?;
-        let writing = snapshot.status == TurnPhase::Writing;
-        let (answer, text) = Answer::so_far(&snapshot.text, !writing);
+        // More of it may come, whatever the turn is doing now.
+        let (answer, text) = Settled::so_far(hidden, &snapshot.text);
         self.answer = Some(answer);
         let joined = snapshot.joined.iter().map(|mark| said_under(mark));
         self.turn = Turn {
@@ -374,9 +379,14 @@ fn failure(why: &str) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    use workforce_agent::runner::ProgressEvent;
     use workforce_core::desk::{TurnEnd, TurnSnapshot, TurnStamp};
 
     use super::*;
+    use crate::chat_worker::Published;
+    use crate::gateway::chat_progress_to_broadcast;
+
+    const TOKEN: &str = concat!("ghp_", "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghij1234");
 
     fn frames(hearing: &mut Hearing, msg: BroadcastMessage) -> Vec<Frame> {
         let one = |heard| match heard {
@@ -476,6 +486,57 @@ mod tests {
         hearing.missed();
         assert_eq!(hearing.hears(msg("stream_delta", "lost ")), []);
         assert!(hearing.open());
+    }
+
+    #[test]
+    fn how_a_turn_stands_is_told_less_its_last_word_which_what_follows_completes() {
+        let (half, rest) = TOKEN.split_at(20);
+        for status in [TurnPhase::Writing, TurnPhase::Working, TurnPhase::Thinking] {
+            let mut hearing = Hearing::default();
+            let mut stands = snapshot(&format!("Use {half}"), &[]);
+            stands.snapshot.as_mut().unwrap().status = status;
+            let stands = frames(&mut hearing, stands);
+            assert_eq!(stands[0].text.as_deref(), Some("Use "), "{status:?}");
+            let more = frames(&mut hearing, msg("stream_delta", &format!("{rest} now ")));
+            assert_eq!(more[0].content, "[REDACTED GITHUB_PAT] now ");
+        }
+        let mut hearing = Hearing::default();
+        frames(&mut hearing, snapshot("All done", &[]));
+        let told = frames(&mut hearing, msg("stream_start", ""));
+        assert_eq!(told[0].content, "done");
+    }
+
+    /// Through the hub's bus, as from another copy of the hub: published
+    /// word by word, then told so.
+    #[test]
+    fn a_secret_cut_anywhere_is_told_as_kept_from_a_turn_on_another_copy() {
+        for secret in [TOKEN, "GB29 NWBK 6016 1331 9268 19", "4111 1111 1111 1111"] {
+            let text = format!("Use {secret} for it, and tell Ada.");
+            let ways =
+                (1..text.len()).flat_map(|first| [1, 3, 8, 21, text.len()].map(|n| (first, n)));
+            for (first, size) in ways {
+                let mut published = Published::for_desk(true);
+                let mut hearing = Hearing::default();
+                let (head, tail) = text.split_at(first);
+                let pieces = tail
+                    .as_bytes()
+                    .chunks(size)
+                    .map(|p| std::str::from_utf8(p).unwrap());
+                let told: String = std::iter::once(ProgressEvent::StreamStart)
+                    .chain(
+                        std::iter::once(head)
+                            .chain(pieces)
+                            .map(|text| ProgressEvent::StreamDelta { text: text.into() }),
+                    )
+                    .chain([ProgressEvent::StreamEnd])
+                    .flat_map(|event| published.of(event))
+                    .filter_map(|progress| chat_progress_to_broadcast(progress, "s"))
+                    .flat_map(|msg| frames(&mut hearing, msg))
+                    .map(|frame| frame.content)
+                    .collect();
+                assert_eq!(told, hidden(&text), "{first}, then {size}s");
+            }
+        }
     }
 
     #[test]

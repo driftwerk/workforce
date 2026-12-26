@@ -5,8 +5,8 @@
 //! `{"type": "pong"}`.
 //!
 //! It gets the frames a Desk connection to the DM gets, less what the
-//! conversation doesn't show a phone ([`heard`]) and with what that hides
-//! hidden ([`hidden`]): `connected` first, then, joining a running turn, its
+//! conversation doesn't show a phone and with what that hides hidden
+//! ([`heard`]): `connected` first, then, joining a running turn, its
 //! `turn_snapshot`. A turn's frames carry its `turn_ref`, the id of the
 //! message the phone said, and `answers`, those of every message it answers,
 //! the ones that joined it included. A message that isn't the turn's answer
@@ -21,7 +21,6 @@
 //! to read again, then closed (1013).
 
 mod heard;
-mod hidden;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -629,8 +628,45 @@ fn pings(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use workforce_desk::phone_message_store::{MessageState, PhoneMessage};
+    use workforce_desk::store::build_pool;
+    use workforce_postgres::test_support::with_test_pool;
 
     use super::*;
+    use crate::desk_phones::tests::hub;
+
+    /// A look alone finds that the phone may listen no longer, before its
+    /// link is taken for gone.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_look_ends_it_for_a_phone_removed_or_kept_from_the_agent_or_anothers() {
+        with_test_pool(build_pool, |pool| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let hub = hub(pool, dir.path()).await;
+            let dm = async || {
+                let phone = hub.paired(true).await;
+                let connected = hub.phones.connect(phone).await.unwrap();
+                let state = Arc::clone(&hub.phones.state);
+                let dm = Dm::of(state, connected, "scout".into(), Vec::new()).await;
+                let mut dm = dm.expect("it may listen");
+                assert!(dm.follows().await.is_ok());
+                (phone, dm)
+            };
+            let refused = Some(Over::Closed(Closing::NotAllowed));
+
+            let (_, mut anothers) = dm().await;
+            anothers.person = Uuid::new_v4().to_string();
+            assert_eq!(anothers.follows().await.err(), refused);
+
+            let (phone, mut removed) = dm().await;
+            let store = hub.other.store();
+            assert!(store.phone_remove(&hub.person, phone).await.unwrap());
+            assert_eq!(removed.follows().await.err(), refused);
+
+            let (_, mut kept_from) = dm().await;
+            hub.keep_from_scout();
+            assert_eq!(kept_from.follows().await.err(), refused);
+        })
+        .await;
+    }
 
     fn sent(id: Uuid, state: MessageState, kept: bool) -> Sent {
         Sent::from(PhoneMessage {

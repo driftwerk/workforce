@@ -521,9 +521,15 @@ async fn pass(
         );
         return conclude(service, &session, &request, &delivery, blocked).await;
     }
-    let ran =
-        crate::slack_manager::resume_turn(service, &session, principal, &delivery, CARRY_ON_PROMPT)
-            .await;
+    let ran = crate::slack_manager::resume_turn(
+        service,
+        &session,
+        principal,
+        &delivery,
+        None,
+        CARRY_ON_PROMPT,
+    )
+    .await;
     match ran {
         Ok(answer) => {
             deliver(service, &session, &delivery, answer).await;
