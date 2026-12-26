@@ -3,12 +3,19 @@
 //! it, takes its work back and closes it, and makes a thread a channel; a
 //! channel tells main and does nothing only main does.
 
+use std::future::Future;
+
 use chrono::{DateTime, Utc};
+use deadpool_postgres::Transaction;
 use uuid::Uuid;
+use workforce_desk::open_item::{ClosedBy, NewItem, OpenKind};
 
 use super::conversing::{conversing, with_stores};
 use super::*;
-use crate::boss::store::{ChannelState, Conversation, Notice, NoticeKind, PauseWhy};
+use crate::boss::store::postgres::record_in;
+use crate::boss::store::{
+    ChannelState, Conversation, Holder, NewNotice, Notice, NoticeKind, PauseWhy, WorkItem,
+};
 use crate::boss::{BossKey, BossStore};
 
 /// `tool` called with `input` in a running turn of the conversation `at`.
@@ -68,6 +75,39 @@ async fn child(store: &dyn BossStore, main: &Conversation) -> Conversation {
         .collect();
     assert_eq!(children.len(), 1, "{children:?}");
     children.into_iter().next().unwrap()
+}
+
+/// What `act` gives, begun while `tx`'s writes are under way: they commit
+/// once it waits on them, or once it ends without waiting.
+async fn crossing<T>(tx: Transaction<'_>, act: impl Future<Output = T>) -> T {
+    let ended = std::cell::Cell::new(false);
+    let acting = async {
+        let given = act.await;
+        ended.set(true);
+        given
+    };
+    let committing = async {
+        while !ended.get() {
+            let waits: bool = tx
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted \
+                     AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            if waits {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        tx.commit().await.unwrap();
+    };
+    let both = async { tokio::join!(acting, committing).0 };
+    tokio::time::timeout(std::time::Duration::from_secs(30), both)
+        .await
+        .expect("it ends once what it waits on commits")
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -207,6 +247,487 @@ async fn main_opens_tells_takes_back_and_closes_a_channel_that_tells_it_back() {
                 .unwrap(),
             "#Billing export is closed already."
         );
+    })
+    .await;
+}
+
+/// A channel is closed once main took its work back, the work staying open
+/// in main as it was; while the channel still acts on it, it isn't.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_channel_whose_open_work_was_taken_back_is_closed_and_the_work_stays() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (boss, _crew, _d, _llm) =
+            overseeing_conversing(dir.path(), pool, &conversing("act", ""), Arc::clone(&store))
+                .await;
+        let dm = boss
+            .sessions
+            .get_or_create(DESK_CHANNEL, PERSON, "desk")
+            .unwrap();
+        crate::boss::channels::shows(boss.sessions.as_ref(), &dm.id).unwrap();
+        let main = store
+            .ensure(dm.id.parse().unwrap(), &BossKey::main("desk", PERSON))
+            .await
+            .unwrap();
+        store.begin_turn(main.id).await.unwrap();
+        let channel = |input: Value| call(&boss, main.id, crate::boss::channels::NAME, input);
+        let now = store.now().await.unwrap();
+        let session = Uuid::new_v4();
+        let add = |title: &str, parent: Option<Uuid>| WorkItem {
+            title: title.into(),
+            parent,
+            holder: Holder::Session(session),
+            due_at: Some(now + chrono::Duration::days(3)),
+            ..crate::boss::work::blank(Uuid::new_v4(), main.id, now, now)
+        };
+        let goal = store.add_item(&add("Billing export", None)).await.unwrap();
+        let task = store
+            .add_item(&add("Semicolons for DE", Some(goal.id)))
+            .await
+            .unwrap();
+        let on = json!(goal.id.to_string());
+        channel(json!({ "action": "open", "item": on }))
+            .await
+            .unwrap();
+        let billing = child(store.as_ref(), &main).await;
+        let named = json!(billing.id.to_string());
+        let state = || async {
+            child(store.as_ref(), &main)
+                .await
+                .child
+                .map(|c| c.state)
+                .unwrap()
+        };
+
+        assert!(channel(json!({ "action": "close", "channel": named }))
+            .await
+            .unwrap_err()
+            .contains("is still open"));
+        assert_eq!(state().await, ChannelState::Open);
+
+        channel(json!({ "action": "take", "item": on }))
+            .await
+            .unwrap();
+        channel(json!({ "action": "close", "channel": named }))
+            .await
+            .unwrap();
+        assert_eq!(state().await, ChannelState::Done);
+        for was in [&goal, &task] {
+            let kept = store.item(was.id).await.unwrap().unwrap();
+            assert!(kept.state.is_open(), "{kept:?}");
+            assert_eq!(
+                (kept.held_by, kept.parent, kept.due_at),
+                (None, was.parent, was.due_at)
+            );
+        }
+    })
+    .await;
+}
+
+/// A channel is archived as it is closed, or once done, when asked: never
+/// while it holds open work or a question unanswered. A plain close leaves
+/// it done; an archived one keeps its messages and opens again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_channel_is_archived_at_once_unless_it_holds_open_work_or_a_question() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (boss, crew, _d, _llm) =
+            overseeing_conversing(dir.path(), pool, &conversing("act", ""), Arc::clone(&store))
+                .await;
+        let dm = boss
+            .sessions
+            .get_or_create(DESK_CHANNEL, PERSON, "desk")
+            .unwrap();
+        crate::boss::channels::shows(boss.sessions.as_ref(), &dm.id).unwrap();
+        let main = store
+            .ensure(dm.id.parse().unwrap(), &BossKey::main("desk", PERSON))
+            .await
+            .unwrap();
+        store.begin_turn(main.id).await.unwrap();
+        let channel = |input: Value| call(&boss, main.id, crate::boss::channels::NAME, input);
+        let now = store.now().await.unwrap();
+        let add = |title: &str| WorkItem {
+            title: title.into(),
+            ..crate::boss::work::blank(Uuid::new_v4(), main.id, now, now)
+        };
+        let goal = store.add_item(&add("Billing export")).await.unwrap();
+        let docs = store.add_item(&add("Docs")).await.unwrap();
+        let on = json!(goal.id.to_string());
+        channel(json!({ "action": "open", "item": on }))
+            .await
+            .unwrap();
+        let billing = child(store.as_ref(), &main).await;
+        let named = json!(billing.id.to_string());
+        let close = || channel(json!({ "action": "close", "channel": named }));
+        let archive = || channel(json!({ "action": "close", "channel": named, "archive": true }));
+        let take = |item: Uuid| channel(json!({ "action": "take", "item": item.to_string() }));
+        let state = || async {
+            child(store.as_ref(), &main)
+                .await
+                .child
+                .map(|c| c.state)
+                .unwrap()
+        };
+        let mut session = boss.sessions.get(&billing.id.to_string()).unwrap().unwrap();
+        session.add_assistant_message("The CSV writer is done.", 6);
+        boss.sessions.save(&session).unwrap();
+
+        assert!(archive()
+            .await
+            .unwrap_err()
+            .contains("still holds “Billing export”"));
+        assert_eq!(state().await, ChannelState::Open, "its own work is open");
+        take(goal.id).await.unwrap();
+        assert!(store.hand(docs.id, billing.id).await.unwrap());
+        assert!(archive().await.unwrap_err().contains("still holds “Docs”"));
+        assert_eq!(state().await, ChannelState::Open, "other work it holds is");
+        take(docs.id).await.unwrap();
+
+        let desk = crew.desk().store();
+        let new = NewItem::ask("desk", OpenKind::Ask, None, "Commas or semicolons?");
+        let asked = desk.item_open(&new).await.unwrap().item().clone();
+        crate::boss::channels::asked(store.as_ref(), &billing, asked.id)
+            .await
+            .unwrap();
+        assert!(archive().await.unwrap_err().contains("still unanswered"));
+        assert_eq!(state().await, ChannelState::Open, "the person was asked");
+
+        close().await.unwrap();
+        assert_eq!(state().await, ChannelState::Done, "a plain close");
+        assert!(close().await.unwrap().ends_with("is closed already."));
+        assert!(archive().await.unwrap_err().contains("still unanswered"));
+        assert_eq!(state().await, ChannelState::Done, "nor once it is done");
+        desk.item_close(asked.id, ClosedBy::Person, "Semicolons.")
+            .await
+            .unwrap();
+
+        let notice = NewNotice {
+            conversation: billing.id,
+            kind: NoticeKind::Asked,
+            source: "desk".into(),
+            about: None,
+            dedupe: format!("asked:{}:1", Uuid::new_v4()),
+            text: "Which branch?".into(),
+            at: now,
+            digest: None,
+        };
+        let seq = store.record(&notice).await.unwrap().unwrap();
+        assert!(archive().await.unwrap_err().contains("still unanswered"));
+        assert_eq!(state().await, ChannelState::Done, "a session asked it");
+        assert!(store.mark_waited(billing.id, seq).await.unwrap());
+
+        archive().await.unwrap();
+        assert_eq!(state().await, ChannelState::Archived);
+        assert!(archive().await.unwrap().ends_with("is archived already."));
+        let listed = store.children(main.id, false).await.unwrap();
+        assert!(
+            listed.iter().all(|c| c.id != billing.id),
+            "gone from the list"
+        );
+        let read = || channel(json!({ "action": "read", "channel": named }));
+        assert!(read().await.unwrap().contains("The CSV writer is done."));
+
+        channel(json!({ "action": "open", "item": on }))
+            .await
+            .unwrap();
+        assert_eq!(state().await, ChannelState::Open, "opened again");
+        assert!(read().await.unwrap().contains("The CSV writer is done."));
+        take(goal.id).await.unwrap();
+        archive().await.unwrap();
+        assert_eq!(state().await, ChannelState::Archived, "closed and archived");
+    })
+    .await;
+}
+
+/// A question the person was given about a session charged to a channel
+/// keeps the channel from being archived, open or done, until it is
+/// answered; one about a session that isn't doesn't.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_channel_is_not_archived_over_a_question_about_its_session() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (boss, crew, d, _llm) =
+            overseeing_conversing(dir.path(), pool, &conversing("act", ""), Arc::clone(&store))
+                .await;
+        let dm = boss
+            .sessions
+            .get_or_create(DESK_CHANNEL, PERSON, "desk")
+            .unwrap();
+        crate::boss::channels::shows(boss.sessions.as_ref(), &dm.id).unwrap();
+        let main = store
+            .ensure(dm.id.parse().unwrap(), &BossKey::main("desk", PERSON))
+            .await
+            .unwrap();
+        store.begin_turn(main.id).await.unwrap();
+        let channel = |input: Value| call(&boss, main.id, crate::boss::channels::NAME, input);
+        let now = store.now().await.unwrap();
+        let goal = store
+            .add_item(&WorkItem {
+                title: "Billing export".into(),
+                ..crate::boss::work::blank(Uuid::new_v4(), main.id, now, now)
+            })
+            .await
+            .unwrap();
+        let on = json!(goal.id.to_string());
+        channel(json!({ "action": "open", "item": on }))
+            .await
+            .unwrap();
+        let billing = child(store.as_ref(), &main).await;
+        channel(json!({ "action": "take", "item": on }))
+            .await
+            .unwrap();
+        let named = json!(billing.id.to_string());
+        let archive = || channel(json!({ "action": "close", "channel": named, "archive": true }));
+        let state = || async {
+            child(store.as_ref(), &main)
+                .await
+                .child
+                .map(|c| c.state)
+                .unwrap()
+        };
+
+        // Sessions on the Desk: a question about one that is gone is closed.
+        let its = new_session(&d, dir.path(), "billing").await;
+        let other = new_session(&d, dir.path(), "docs").await;
+        store
+            .charge(&its.id.to_string(), billing.id, main.id)
+            .await
+            .unwrap();
+        let desk = crew.desk().store();
+        let ask = |session: Uuid, text: &'static str| async move {
+            let new = NewItem::ask("desk", OpenKind::Ask, Some(session), text);
+            let opened = desk.item_open(&new).await.unwrap();
+            opened.item().id
+        };
+        let unrelated = ask(other.id, "Publish the docs?").await;
+        let asked = ask(its.id, "Commas or semicolons?").await;
+        assert_eq!(
+            store
+                .charged_to(&crate::boss::channels::ask_key(asked))
+                .await
+                .unwrap(),
+            None,
+            "only its session ties the question to the channel"
+        );
+
+        assert!(archive().await.unwrap_err().contains("still unanswered"));
+        assert_eq!(state().await, ChannelState::Open, "while it is open");
+        channel(json!({ "action": "close", "channel": named }))
+            .await
+            .unwrap();
+        assert!(archive().await.unwrap_err().contains("still unanswered"));
+        assert_eq!(state().await, ChannelState::Done, "nor once it is done");
+
+        desk.item_close(asked, ClosedBy::Person, "Semicolons.")
+            .await
+            .unwrap();
+        let waiting = desk.items_not_closed(Some("desk")).await.unwrap();
+        assert!(
+            waiting.iter().any(|i| i.id == unrelated),
+            "the other session's question still waits"
+        );
+        archive().await.unwrap();
+        assert_eq!(state().await, ChannelState::Archived);
+    })
+    .await;
+}
+
+/// Work being handed to a channel as it is closed goes back to main with
+/// the rest: none stays with a closed channel.
+#[tokio::test(flavor = "multi_thread")]
+async fn work_on_its_way_to_a_channel_as_it_closes_comes_back_to_main() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (boss, _crew, _d, _llm) = overseeing_conversing(
+            dir.path(),
+            pool.clone(),
+            &conversing("act", ""),
+            Arc::clone(&store),
+        )
+        .await;
+        let dm = boss
+            .sessions
+            .get_or_create(DESK_CHANNEL, PERSON, "desk")
+            .unwrap();
+        crate::boss::channels::shows(boss.sessions.as_ref(), &dm.id).unwrap();
+        let main = store
+            .ensure(dm.id.parse().unwrap(), &BossKey::main("desk", PERSON))
+            .await
+            .unwrap();
+        store.begin_turn(main.id).await.unwrap();
+        let channel = |input: Value| call(&boss, main.id, crate::boss::channels::NAME, input);
+        let now = store.now().await.unwrap();
+        let add = |title: &str| WorkItem {
+            title: title.into(),
+            ..crate::boss::work::blank(Uuid::new_v4(), main.id, now, now)
+        };
+        let goal = store.add_item(&add("Billing export")).await.unwrap();
+        let docs = store.add_item(&add("Docs")).await.unwrap();
+        let on = json!(goal.id.to_string());
+        channel(json!({ "action": "open", "item": on }))
+            .await
+            .unwrap();
+        let billing = child(store.as_ref(), &main).await;
+        channel(json!({ "action": "take", "item": on }))
+            .await
+            .unwrap();
+        let named = json!(billing.id.to_string());
+
+        let mut client = pool.get().await.unwrap();
+        let tx = client.transaction().await.unwrap();
+        tx.execute(
+            "UPDATE boss.work_items SET held_by = $2 WHERE id = $1",
+            &[&docs.id, &billing.id],
+        )
+        .await
+        .unwrap();
+        crossing(tx, channel(json!({ "action": "close", "channel": named })))
+            .await
+            .unwrap();
+
+        let closed = child(store.as_ref(), &main).await;
+        assert_eq!(closed.child.map(|c| c.state), Some(ChannelState::Done));
+        assert_eq!(
+            store.item(docs.id).await.unwrap().unwrap().held_by,
+            None,
+            "open work stayed with a closed channel"
+        );
+    })
+    .await;
+}
+
+/// Work handed to a channel that is being closed stays where it is.
+#[tokio::test(flavor = "multi_thread")]
+async fn work_is_not_handed_to_a_channel_that_is_closing() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (boss, _crew, _d, _llm) = overseeing_conversing(
+            dir.path(),
+            pool.clone(),
+            &conversing("act", ""),
+            Arc::clone(&store),
+        )
+        .await;
+        let dm = boss
+            .sessions
+            .get_or_create(DESK_CHANNEL, PERSON, "desk")
+            .unwrap();
+        crate::boss::channels::shows(boss.sessions.as_ref(), &dm.id).unwrap();
+        let main = store
+            .ensure(dm.id.parse().unwrap(), &BossKey::main("desk", PERSON))
+            .await
+            .unwrap();
+        store.begin_turn(main.id).await.unwrap();
+        let channel = |input: Value| call(&boss, main.id, crate::boss::channels::NAME, input);
+        let now = store.now().await.unwrap();
+        let add = |title: &str| WorkItem {
+            title: title.into(),
+            ..crate::boss::work::blank(Uuid::new_v4(), main.id, now, now)
+        };
+        let goal = store.add_item(&add("Billing export")).await.unwrap();
+        let docs = store.add_item(&add("Docs")).await.unwrap();
+        let on = json!(goal.id.to_string());
+        channel(json!({ "action": "open", "item": on }))
+            .await
+            .unwrap();
+        let billing = child(store.as_ref(), &main).await;
+        channel(json!({ "action": "take", "item": on }))
+            .await
+            .unwrap();
+        let named = json!(billing.id.to_string());
+
+        let mut client = pool.get().await.unwrap();
+        let tx = client.transaction().await.unwrap();
+        tx.execute(
+            "SELECT 1 FROM boss.conversations WHERE id = $1 FOR UPDATE",
+            &[&billing.id],
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "UPDATE boss.conversations SET channel_state = 'done', done_at = now() WHERE id = $1",
+            &[&billing.id],
+        )
+        .await
+        .unwrap();
+        let hand = json!({ "action": "hand", "item": docs.id.to_string(), "channel": named });
+        let handed = crossing(tx, channel(hand)).await;
+
+        assert_eq!(
+            store.item(docs.id).await.unwrap().unwrap().held_by,
+            None,
+            "open work went to a closed channel"
+        );
+        assert!(handed.unwrap_err().contains("is closed"));
+    })
+    .await;
+}
+
+/// A question being saved as its channel is archived stops that: the look
+/// before it couldn't see the question, and none is left where no sweep
+/// finds it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_on_its_way_to_a_channel_stops_it_being_archived() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (boss, _crew, _d, _llm) = overseeing_conversing(
+            dir.path(),
+            pool.clone(),
+            &conversing("act", ""),
+            Arc::clone(&store),
+        )
+        .await;
+        let dm = boss
+            .sessions
+            .get_or_create(DESK_CHANNEL, PERSON, "desk")
+            .unwrap();
+        crate::boss::channels::shows(boss.sessions.as_ref(), &dm.id).unwrap();
+        let main = store
+            .ensure(dm.id.parse().unwrap(), &BossKey::main("desk", PERSON))
+            .await
+            .unwrap();
+        store.begin_turn(main.id).await.unwrap();
+        let channel = |input: Value| call(&boss, main.id, crate::boss::channels::NAME, input);
+        let now = store.now().await.unwrap();
+        let add = |title: &str| WorkItem {
+            title: title.into(),
+            ..crate::boss::work::blank(Uuid::new_v4(), main.id, now, now)
+        };
+        let goal = store.add_item(&add("Billing export")).await.unwrap();
+        let on = json!(goal.id.to_string());
+        channel(json!({ "action": "open", "item": on }))
+            .await
+            .unwrap();
+        let billing = child(store.as_ref(), &main).await;
+        channel(json!({ "action": "take", "item": on }))
+            .await
+            .unwrap();
+        let named = json!(billing.id.to_string());
+
+        let mut client = pool.get().await.unwrap();
+        let tx = client.transaction().await.unwrap();
+        let notice = NewNotice {
+            conversation: billing.id,
+            kind: NoticeKind::Asked,
+            source: "desk".into(),
+            about: None,
+            dedupe: format!("asked:{}:1", Uuid::new_v4()),
+            text: "Which branch?".into(),
+            at: now,
+            digest: None,
+        };
+        let kept = record_in(&*tx, &notice).await.unwrap();
+        assert!(kept.is_some(), "saved, and not committed yet");
+        let archive = json!({ "action": "close", "channel": named, "archive": true });
+        let archived = crossing(tx, channel(archive)).await;
+
+        let after = child(store.as_ref(), &main).await;
+        assert_ne!(
+            after.child.map(|c| c.state),
+            Some(ChannelState::Archived),
+            "archived over a question"
+        );
+        assert!(archived.unwrap_err().contains("still unanswered"));
     })
     .await;
 }

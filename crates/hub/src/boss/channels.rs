@@ -127,6 +127,7 @@ const ASK: &str = "ask:";
 pub(crate) async fn asked(store: &dyn BossStore, c: &Conversation, item: Uuid) -> Result<()> {
     if c.child.is_some() {
         store.charge(&ask_key(item), c.id, c.root()).await?;
+        store.unarchive(c.id).await?;
     }
     Ok(())
 }

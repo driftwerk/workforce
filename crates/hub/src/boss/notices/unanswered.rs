@@ -125,6 +125,25 @@ fn superseded(asks: &[Notice]) -> HashSet<i64> {
         .collect()
 }
 
+/// Whether a question a session asked the boss `agent` in `conversation`
+/// is still unanswered, as far as can be told: one whose session isn't on
+/// this hub's Desk is.
+pub(crate) async fn unanswered_in(
+    crew: &CrewHub,
+    store: &dyn BossStore,
+    agent: &str,
+    conversation: Uuid,
+) -> Result<bool> {
+    let asks = store.open_asks(conversation, usize::MAX).await?;
+    let superseded = superseded(&asks);
+    for n in asks.iter().filter(|n| !superseded.contains(&n.seq)) {
+        if !matches!(waiting(crew, agent, n).await?, Unanswered::Settled) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Looks past question `n` once it is settled or no longer `open`, or
 /// gives it to the person once it has waited `bound` by `now` with no turn
 /// of its boss's holding it: [`NOT_YET_MINUTES`] longer while it is not yet
