@@ -730,7 +730,8 @@ async fn a_running_turn_is_found_from_another_replica() {
         }
         panic!("never found");
     };
-    let (answer, found) = tokio::join!(here.answered(&sam, &say_in(talk, 1, "One")), found);
+    let message = say_in(talk, 1, "One");
+    let (answer, found) = tokio::join!(here.answered(&sam, &message), found);
     assert_eq!(
         (&found["status"], &found["turn_id"], &found["session_id"]),
         (&json!("running"), &json!(id), &answer["session_id"])
