@@ -20,6 +20,9 @@ use crate::crew::{By, Party};
 use crate::line::{LineKind, LineMessage, When};
 use crate::model::{Decision, Engine, SessionState, SessionView};
 
+/// What a hub declares that has a session's dialog answered in Desk.
+pub const FEATURE: &str = "desk.questions";
+
 /// One question of a dialog.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
