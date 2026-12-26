@@ -100,8 +100,8 @@ impl Rows {
 
 impl Rows {
     /// Leaves every notice of `id`'s not done done with `note` at `now`,
-    /// recording first, oldest first, each one `told` words for its main:
-    /// whether any was.
+    /// recording first, oldest first, each one `told` words for its main,
+    /// from the phone it came from: whether any was.
     fn left(
         &mut self,
         id: Uuid,
@@ -109,15 +109,19 @@ impl Rows {
         now: DateTime<Utc>,
         told: impl Fn(&Notice) -> Option<NewNotice>,
     ) -> Result<bool> {
-        let left: Vec<(NewNotice, Option<bool>)> = self
+        let left: Vec<(NewNotice, Option<bool>, Option<Uuid>)> = self
             .inbox
             .values()
             .filter(|n| n.notice.conversation == id && n.state != NoticeState::Done)
-            .filter_map(|n| told(n).map(|notice| (notice, n.ended_well)))
+            .filter_map(|n| told(n).map(|notice| (notice, n.ended_well, n.phone)))
             .collect();
         let mut said = false;
-        for (notice, well) in &left {
-            said |= self.record_ended(notice, *well)?.is_some();
+        for (notice, well, phone) in &left {
+            let seq = self.record_ended(notice, *well)?;
+            if let Some(told) = seq.and_then(|seq| self.inbox.get_mut(&seq)) {
+                told.phone = *phone;
+            }
+            said |= seq.is_some();
         }
         for n in self.notices(id).filter(|n| n.state != NoticeState::Done) {
             n.state = NoticeState::Done;

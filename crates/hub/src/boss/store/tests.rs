@@ -2628,6 +2628,8 @@ fn came_back(main: Uuid) -> impl Fn(&[WorkItem]) -> Option<NewNotice> + Send + S
             text: came
                 .iter()
                 .map(|i| i.title.as_str())
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
                 .collect::<Vec<_>>()
                 .join(", "),
             ..notice(main, NoticeKind::Channel, "came-back")
@@ -2713,10 +2715,13 @@ pub(super) async fn retirements(store: &dyn BossStore) {
         .set_channel_state(finished.id, ChannelState::Archived)
         .await
         .unwrap();
-    store
-        .record(&notice(channel.id, NoticeKind::Person, "dm:m1"))
-        .await
-        .unwrap();
+    let phone = Uuid::new_v4();
+    workforce_desk::phone::speaking(
+        Some(phone),
+        store.record(&notice(channel.id, NoticeKind::Person, "dm:m1")),
+    )
+    .await
+    .unwrap();
     store
         .record(&notice(channel.id, NoticeKind::TurnEnd, "turn:1"))
         .await
@@ -2791,8 +2796,9 @@ pub(super) async fn retirements(store: &dyn BossStore) {
     );
     let told = store.noticed(main.id, "told:dm:m1").await.unwrap().unwrap();
     assert_eq!(
-        told.notice.text, "notice dm:m1",
-        "the person's words reach main"
+        (told.notice.text.as_str(), told.phone),
+        ("notice dm:m1", Some(phone)),
+        "the person's words reach main, from the phone they came from"
     );
     assert_eq!(
         store

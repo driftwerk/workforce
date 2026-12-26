@@ -230,7 +230,8 @@ async fn handed_in(
 }
 
 /// Leaves every notice of `id`'s not done done with `note`, recording
-/// first, oldest first, each one `told` words for its main: whether any was.
+/// first, oldest first, each one `told` words for its main, from the phone
+/// it came from: whether any was.
 async fn left_in(
     tx: &Transaction<'_>,
     id: Uuid,
@@ -251,11 +252,14 @@ async fn left_in(
         .collect::<Result<Vec<_>>>()?;
     left.sort_by_key(|n| n.seq);
     let mut said = false;
-    for (notice, well) in left
+    for (notice, n) in left
         .iter()
-        .filter_map(|n| told(n).map(|notice| (notice, n.ended_well)))
+        .filter_map(|n| told(n).map(|notice| (notice, n)))
     {
-        said |= record_ended_in(tx, &notice, well).await?.is_some();
+        let recorded = record_ended_in(tx, &notice, n.ended_well);
+        said |= workforce_desk::phone::speaking(n.phone, recorded)
+            .await?
+            .is_some();
     }
     Ok(said)
 }
@@ -1138,11 +1142,12 @@ impl BossStore for PostgresBossStore {
         .await?;
         let open: Vec<WorkItem> = tx
             .query(
-                "SELECT * FROM work_items w WHERE w.id = ANY($1) \
-                     AND w.state NOT IN ('done', 'dropped') \
-                     AND NOT EXISTS (SELECT 1 FROM work_items p WHERE p.id = w.parent \
-                         AND p.id = ANY($1) AND p.state NOT IN ('done', 'dropped')) \
-                 ORDER BY w.created_at, w.id",
+                &format!(
+                    "SELECT * FROM work_items w WHERE w.id = ANY($1) AND {OPEN_ITEM} \
+                         AND NOT EXISTS (SELECT 1 FROM work_items p WHERE p.id = w.parent \
+                             AND p.id = ANY($1) AND {OPEN_ITEM}) \
+                     ORDER BY w.created_at, w.id"
+                ),
                 &[&back_items],
             )
             .await?
