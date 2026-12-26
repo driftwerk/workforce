@@ -239,10 +239,6 @@ impl Hands for RemoteHands {
         }
     }
 
-    /// A group's conversation for a Desk elsewhere keeps its work in one
-    /// conversation: that Desk shows it as one.
-    async fn spread(&self, _: &Conversation) {}
-
     async fn compact(&self, c: &Conversation) {
         let percent = self.wake(c).map_or(COMPACT_PERCENT, |w| w.compact_percent);
         hands::compact(self.session(c), c, percent).await;

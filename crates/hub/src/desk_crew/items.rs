@@ -1678,7 +1678,7 @@ impl CrewHub {
         let done = match does {
             Does::Limits { .. } => self.plan_limit_answer(&closed, answer).await,
             Does::GoesOn => self.go_on_answer(&closed, answer).await,
-            Does::Moves => self.move_answer(&closed, answer).await,
+            Does::Moves => self.move_answer(&closed, answer),
             Does::Runaway { .. } => self.runaway_answer(&closed, answer).map(Ok),
             Does::Ends { .. } => self.ending_answer(&closed, answer).await,
             // "You undid … Should I change that preference?": keeping or

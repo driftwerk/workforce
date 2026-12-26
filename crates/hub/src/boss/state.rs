@@ -304,11 +304,11 @@ pub(crate) fn routes(state: Arc<GatewayState>, crew: Option<Arc<CrewHub>>) -> Ro
         )
         .route(
             "/api/desk/conversations/{agent}/channels/{conversation}/move",
-            post(channels::moved),
+            post(channels::changed),
         )
         .route(
             "/api/desk/conversations/{agent}/channels/{conversation}/state",
-            post(channels::stated),
+            post(channels::changed),
         )
         .route(
             "/api/desk/conversations/{agent}/channels/{conversation}/stop",

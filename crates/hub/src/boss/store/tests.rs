@@ -2497,6 +2497,8 @@ pub(super) async fn children(store: &dyn BossStore) {
             watch: false,
             helper: false,
             starts: 0,
+            retired_at: None,
+            retired_item: None,
         })
     );
     assert_eq!(
@@ -2609,8 +2611,33 @@ pub(super) async fn children(store: &dyn BossStore) {
     assert_eq!(store.conversation(theirs.id).await.unwrap(), None);
 }
 
-pub(super) async fn promotions(store: &dyn BossStore) {
+/// What [`BossStore::retire`] tells main of a retired child's notice left
+/// undone: the person's words, under a key of their own.
+fn told_main(child: &Conversation, left: &Notice) -> Option<NewNotice> {
+    (left.notice.kind == NoticeKind::Person).then(|| NewNotice {
+        conversation: child.root(),
+        dedupe: format!("told:{}", left.notice.dedupe),
+        ..left.notice.clone()
+    })
+}
+
+/// What [`BossStore::retire`] tells `main` of the work that `came` back.
+fn came_back(main: Uuid) -> impl Fn(&[WorkItem]) -> Option<NewNotice> + Send + Sync {
+    move |came: &[WorkItem]| {
+        (!came.is_empty()).then(|| NewNotice {
+            text: came
+                .iter()
+                .map(|i| i.title.as_str())
+                .collect::<Vec<_>>()
+                .join(", "),
+            ..notice(main, NoticeKind::Channel, "came-back")
+        })
+    }
+}
+
+pub(super) async fn retirements(store: &dyn BossStore) {
     let main = conversation(store, &unique("kingsley"), "main").await;
+    let session = Uuid::new_v4();
     let goal = store
         .add_item(&item(main.id, "Billing export", 0))
         .await
@@ -2618,49 +2645,249 @@ pub(super) async fn promotions(store: &dyn BossStore) {
     let task = store
         .add_item(&WorkItem {
             parent: Some(goal.id),
+            holder: Holder::Session(session),
             ..item(main.id, "CSV writer", 0)
         })
         .await
         .unwrap();
+    let extra = store
+        .add_item(&item(main.id, "Invoice mail", 1))
+        .await
+        .unwrap();
+    let old = store
+        .add_item(&WorkItem {
+            state: ItemState::Done,
+            ..item(main.id, "Old fix", 2)
+        })
+        .await
+        .unwrap();
+    let watch = store
+        .ensure_watch(Uuid::new_v4(), &main, "watch-row")
+        .await
+        .unwrap();
+    let ask = Uuid::new_v4();
+    let helper = store
+        .ensure_helper(Uuid::new_v4(), &main, ask, "row-ask")
+        .await
+        .unwrap();
+    let channel = store
+        .ensure_child(Uuid::new_v4(), &main, Some(goal.id), "row-goal")
+        .await
+        .unwrap();
+    assert!(store.hand(goal.id, channel.id).await.unwrap());
+    assert!(store.hand(extra.id, channel.id).await.unwrap());
+    store
+        .charge("ask:asked", channel.id, main.id)
+        .await
+        .unwrap();
     let thread = store
-        .ensure_child(Uuid::new_v4(), &main, None, "row-1")
+        .ensure_child(Uuid::new_v4(), &main, None, "row-thread")
         .await
         .unwrap();
-    let other = store
-        .ensure_child(Uuid::new_v4(), &main, None, "row-2")
+    let finished = store
+        .ensure_child(Uuid::new_v4(), &main, Some(old.id), "row-old")
         .await
         .unwrap();
+    store
+        .set_channel_state(finished.id, ChannelState::Archived)
+        .await
+        .unwrap();
+    store
+        .record(&notice(channel.id, NoticeKind::Person, "dm:m1"))
+        .await
+        .unwrap();
+    store
+        .record(&notice(channel.id, NoticeKind::TurnEnd, "turn:1"))
+        .await
+        .unwrap();
+    let lapsed_before = store.now().await.unwrap() - minutes(1);
+    let claimed = store
+        .claim_slack_thread(channel.id, "T1", &unique("D0KINGSLEY"), lapsed_before)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(store
+        .open_slack_thread(channel.id, claimed, "1.1")
+        .await
+        .unwrap());
 
+    let retired = store
+        .retire(main.id, "retired", &told_main, &came_back(main.id))
+        .await
+        .unwrap();
+    let ids: HashSet<Uuid> = retired.iter().map(|c| c.id).collect();
     assert_eq!(
-        store.promote(thread.id, task.id).await.unwrap(),
-        None,
-        "only work at the top of the list"
+        ids,
+        HashSet::from([channel.id, thread.id, finished.id]),
+        "every channel and plain thread, closed ones too; never the Watch or a helper"
     );
+    for (c, was) in [
+        (&channel, Some(goal.id)),
+        (&thread, None),
+        (&finished, Some(old.id)),
+    ] {
+        let now = store.conversation(c.id).await.unwrap().unwrap();
+        assert_eq!(retired.iter().find(|r| r.id == c.id), Some(&now));
+        let k = now.child.unwrap();
+        assert_eq!(k.state, ChannelState::Archived);
+        assert!(k.is_retired() && k.archived_at.is_some());
+        assert_eq!((k.item, k.retired_item), (None, was), "its work let go");
+    }
+    for c in [&watch, &helper] {
+        assert_eq!(
+            store.conversation(c.id).await.unwrap().unwrap(),
+            *c,
+            "left as it was"
+        );
+    }
+    for i in [goal.id, task.id, extra.id] {
+        assert_eq!(
+            store.item(i).await.unwrap().unwrap().held_by,
+            None,
+            "main's again"
+        );
+    }
+    for charged in [session.to_string(), "ask:asked".to_string()] {
+        assert_eq!(
+            store
+                .charged_to(&charged)
+                .await
+                .unwrap()
+                .map(|c| c.conversation),
+            Some(main.id),
+            "{charged} is main's"
+        );
+    }
+    let tally = store.tally(channel.id).await.unwrap();
     assert_eq!(
-        store.promote(main.id, goal.id).await.unwrap(),
-        None,
-        "only a thread"
+        (tally.pending, tally.given),
+        (0, 0),
+        "nothing left waiting on it"
     );
-    let channel = store.promote(thread.id, goal.id).await.unwrap().unwrap();
-    assert_eq!(channel.child.as_ref().and_then(|c| c.item), Some(goal.id));
-    assert_eq!(channel.key, thread.key, "it keeps its place");
+    let told = store.noticed(main.id, "told:dm:m1").await.unwrap().unwrap();
     assert_eq!(
-        store.promote(other.id, goal.id).await.unwrap(),
-        None,
-        "one channel per piece of work"
-    );
-    assert_eq!(
-        store.promote(thread.id, goal.id).await.unwrap(),
-        None,
-        "a channel already"
+        told.notice.text, "notice dm:m1",
+        "the person's words reach main"
     );
     assert_eq!(
         store
-            .ensure_child(Uuid::new_v4(), &main, Some(goal.id), "row-3")
+            .noticed(main.id, "came-back")
             .await
             .unwrap()
-            .id,
-        thread.id
+            .unwrap()
+            .notice
+            .text,
+        "Billing export, Invoice mail",
+        "one notice of the open work that came back"
+    );
+    let owed: Vec<Uuid> = store
+        .owed(CLOSING_LINE, None, 10)
+        .await
+        .unwrap()
+        .iter()
+        .map(|c| c.id)
+        .collect();
+    assert_eq!(
+        owed,
+        vec![channel.id],
+        "a last line where it has a Slack thread"
+    );
+    assert!(store.claim_owed(channel.id, CLOSING_LINE).await.unwrap());
+    assert!(
+        !store.claim_owed(channel.id, CLOSING_LINE).await.unwrap(),
+        "claimed once"
+    );
+    store.owe_again(channel.id, CLOSING_LINE).await.unwrap();
+    assert!(
+        store.claim_owed(channel.id, CLOSING_LINE).await.unwrap(),
+        "owed again"
+    );
+
+    assert!(
+        store
+            .retire(main.id, "retired", &told_main, &came_back(main.id))
+            .await
+            .unwrap()
+            .is_empty(),
+        "retired once"
+    );
+    assert_eq!(
+        store
+            .set_channel_state(channel.id, ChannelState::Open)
+            .await
+            .unwrap(),
+        None,
+        "never opened again as a channel"
+    );
+    store
+        .record(&notice(
+            thread.id,
+            NoticeKind::Person,
+            "thread:row-thread:m2",
+        ))
+        .await
+        .unwrap();
+    let drained = store
+        .retire(main.id, "retired", &told_main, &came_back(main.id))
+        .await
+        .unwrap();
+    assert_eq!(
+        drained.iter().map(|c| c.id).collect::<Vec<_>>(),
+        vec![thread.id],
+        "what reached it after is drained to main"
+    );
+    assert!(store
+        .noticed(main.id, "told:thread:row-thread:m2")
+        .await
+        .unwrap()
+        .is_some());
+    assert!(
+        store.owed(CLOSING_LINE, None, 10).await.unwrap().is_empty(),
+        "its last line owed once"
+    );
+
+    let freed = store
+        .ensure_helper(Uuid::new_v4(), &main, goal.id, "row-again")
+        .await
+        .unwrap();
+    assert_eq!(
+        freed.child.as_ref().and_then(|k| k.helps()),
+        Some(goal.id),
+        "its work free for a helper"
+    );
+    let other = Uuid::new_v4();
+    let adopted = store
+        .ensure_helper(thread.id, &main, other, "row-thread")
+        .await
+        .unwrap();
+    let k = adopted.child.unwrap();
+    assert_eq!(adopted.id, thread.id, "a retired thread is adopted");
+    assert_eq!(
+        (k.helps(), k.state, k.retired_at, k.archived_at),
+        (Some(other), ChannelState::Open, None, None)
+    );
+    assert!(
+        store
+            .retire(main.id, "retired", &told_main, &came_back(main.id))
+            .await
+            .unwrap()
+            .is_empty(),
+        "a helper is never retired"
+    );
+
+    store
+        .set_channel_state(watch.id, ChannelState::Done)
+        .await
+        .unwrap();
+    let watching = store
+        .ensure_watch(Uuid::new_v4(), &main, "watch-row")
+        .await
+        .unwrap();
+    assert_eq!(watching.id, watch.id);
+    assert_eq!(
+        watching.child.map(|k| (k.state, k.done_at)),
+        Some((ChannelState::Open, None)),
+        "a closed Watch is opened again"
     );
 }
 
@@ -3714,7 +3941,7 @@ mod memory {
         owing_roundups,
         children,
         families,
-        promotions,
+        retirements,
         open_cap,
         archiving,
         charges,
@@ -3833,7 +4060,7 @@ mod postgres {
         owing_roundups,
         children,
         families,
-        promotions,
+        retirements,
         open_cap,
         archiving,
         charges,
@@ -3881,6 +4108,51 @@ mod postgres {
                 b.ensure_helper(Uuid::new_v4(), &main, ask, "row-1"),
             );
             assert_eq!(x.unwrap(), y.unwrap(), "one helper an ask");
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_replicas_retire_a_family_once_and_tell_main_once() {
+        on_postgres(|a, b, _, _| async move {
+            let main = conversation(&*a, &unique("kingsley"), "main").await;
+            let mut held = Vec::new();
+            for n in 0..4 {
+                let work = a
+                    .add_item(&item(main.id, &format!("Work {n}"), n))
+                    .await
+                    .unwrap();
+                let channel = a
+                    .ensure_child(Uuid::new_v4(), &main, Some(work.id), &format!("row-{n}"))
+                    .await
+                    .unwrap();
+                assert!(a.hand(work.id, channel.id).await.unwrap());
+                held.push(channel.id);
+            }
+            let back = came_back(main.id);
+            let (x, y) = tokio::join!(
+                a.retire(main.id, "retired", &told_main, &back),
+                b.retire(main.id, "retired", &told_main, &back),
+            );
+            let mut ids: Vec<Uuid> = x
+                .unwrap()
+                .into_iter()
+                .chain(y.unwrap())
+                .map(|c| c.id)
+                .collect();
+            ids.sort();
+            held.sort();
+            assert_eq!(ids, held, "each retired by one replica, once");
+            assert_eq!(
+                a.noticed(main.id, "came-back")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .notice
+                    .text,
+                "Work 0, Work 1, Work 2, Work 3",
+                "main told once of all that came back"
+            );
         })
         .await;
     }
