@@ -127,4 +127,22 @@ On the endpoint of the agent they reach (`/mcp/agents/{id}`), acting only on tha
 
 `HubPeers` calls `talk.*`, and never `agent.chat`, even where the key allows it: that turn would have all the person's powers. So the receiving and sending changes ship together. A hub not yet updated gives the same refusal as today, in clearer words, until it is. A talk already begun there outlasts a rolling update: whatever mix of "takes no talks", "unknown turn" and no answer its hub gives, it is tried again for some eight minutes before it is given up. A remote turn that ran and failed ends the talk at once, as sending its message again would do again whatever it did.
 
-Next: the sending hub says before asking the person whether an agent takes talks, and why not; then Desk shows that reason.
+### Said before the person is asked
+
+The sending hub reads `talks` from the other hub's `GET /mcp/agents` (`agent_talks::offers`):
+
+- `peers` tells the agent which agents take talks, or why a hub can't list them.
+- `start` refuses one that takes none, so the person is never asked about a talk that can't happen. A hub not linked yet can't be asked: the person is, and their card links it.
+- Allowing checks again. If the answer has changed, or the hub was linked only then, it is `409 talks_not_offered` with the reason, and the request still asks: the person can allow it later, or say no, which needs no check.
+
+| `reason` | When |
+|---|---|
+| `takes_no_talks` | the agent is there, but its hub is older, has talks off, or wouldn't let the person's own `agent.chat` to it run unasked |
+| `no_agent` | the hub lists no such agent for the person |
+| `key_refused` | the hub no longer takes the key kept for it |
+| `hub_refused` | the hub turned the person away (an inactive account, say) |
+| `unreachable` | no answer, an error, or asked too often |
+
+The other hub's words are logged, never shown. As every talk is checked before it opens, a "takes no talks" on its first message can only be a replica not updated yet, and is tried again like any later one.
+
+Next: Desk shows that reason on the card.

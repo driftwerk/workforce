@@ -234,6 +234,17 @@ fn each_refusal_answers_in_its_own_words() {
         serde_json::json!({ "error": "hub_not_linked" })
     );
     assert_eq!(
+        answer_of(&TalkError::NotOffered(NotOffered::TakesNoTalks)),
+        (
+            StatusCode::CONFLICT,
+            serde_json::json!({
+                "error": "talks_not_offered",
+                "reason": "takes_no_talks",
+                "message": NotOffered::TakesNoTalks.words(),
+            })
+        )
+    );
+    assert_eq!(
         answer_of(&TalkError::Internal(eyre::eyre!("boom"))),
         (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -973,8 +984,13 @@ fn a_linked_hubs_refusal_ends_a_talk_and_a_hiccup_is_tried_again() {
         }
     }
     let missing = peer_error(RemoteError::Missing("talk.send".into()));
-    assert_eq!(missing.most(false), 1, "it takes no talks");
-    assert_eq!(missing.most(true), FAILURES_UPDATING, "it is being updated");
+    for begun in [false, true] {
+        assert_eq!(
+            missing.most(begun),
+            FAILURES_UPDATING,
+            "it is being updated"
+        );
+    }
     assert_eq!(
         peer_error(RemoteError::Failed("unknown turn: gone".into())),
         PeerError::Unknown
@@ -1301,8 +1317,7 @@ mod driving {
 
     /// A hub being updated answers from an old replica, for a while, that it
     /// takes no talks, or that it is down, or forgot the turn: a talk begun
-    /// there goes on once it does again, and one
-    /// that never began fails at once.
+    /// there goes on once it does again, and so does one just allowed.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_talk_begun_outlasts_its_hubs_update() {
         with_test_pool(PgTalks::build_pool, |pool| async move {
@@ -1347,12 +1362,12 @@ mod driving {
                 peer: "lattice".into(),
                 ..fresh
             };
-            assert!(matches!(
+            assert_eq!(
                 step(&s, &Fake::answering([missing()]), &fresh, None, at(0))
                     .await
                     .unwrap(),
-                Step::Ended(_)
-            ));
+                Step::Retrying
+            );
         })
         .await;
     }
@@ -1587,13 +1602,121 @@ mod taking {
     use std::sync::Arc;
 
     use axum::http::StatusCode;
+    use chrono::Utc;
     use workforce_postgres::test_support::with_test_pool;
 
-    use super::super::origin;
+    use super::super::offers::offered;
     use super::super::peers::{HubPeers, Peers, Reach, Turn};
-    use crate::desk_board_sync::tests::{local_hub, serve_remote};
+    use super::super::{decide, link, offers, origin, reach, Choice, NotOffered, PgTalks};
+    use super::super::{NewTalk, Talk, TalkError, TalkState};
+    use super::new;
+    use crate::desk_board_sync::tests::{close_agent, local_hub, serve_remote};
+    use crate::desk_board_sync::ListedAgent;
     use crate::remote_mcp::testing::fixture_with_devices;
     use crate::serve::testing::service_on_mock_llm;
+
+    #[test]
+    fn an_agent_is_offered_only_when_its_hub_says_it_takes_talks() {
+        let listed = |id: &str, talks| ListedAgent {
+            id: id.into(),
+            talks,
+        };
+        let agents = [listed("atlas", true), listed("lattice", false)];
+        assert_eq!(offered(Some(&agents), "atlas"), Ok(()));
+        assert_eq!(
+            offered(Some(&agents), "lattice"),
+            Err(NotOffered::TakesNoTalks)
+        );
+        assert_eq!(offered(Some(&agents), "mantis"), Err(NotOffered::NoAgent));
+        assert_eq!(offered(None, "atlas"), Err(NotOffered::TakesNoTalks));
+    }
+
+    /// The person's yes counts only while the agent takes talks: until then
+    /// their request still asks, says why, and can be turned down.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_yes_waits_until_the_agent_takes_talks() {
+        with_test_pool(workforce_desk::store::build_pool, |desk_pool| async move {
+            with_test_pool(PgTalks::build_pool, |pool| async move {
+                let store = PgTalks::with_pool(pool).await.unwrap();
+                let dir = tempfile::tempdir().unwrap();
+                let desk = crate::desk_crew::tests::desk(desk_pool, dir.path()).await;
+                let local = local_hub(desk.clone(), dir.path());
+                let person = local.person.id.to_string();
+                let state = &local.fx.state;
+                assert_eq!(
+                    reach(state, &desk, &person, "atlas", "default")
+                        .await
+                        .unwrap(),
+                    None,
+                    "not linked: its card links it first"
+                );
+
+                let mut hubs = Vec::new();
+                for allow in ["jira.*", "*"] {
+                    let (service, _) =
+                        service_on_mock_llm(&dir.path().join(format!("r{}", hubs.len()))).await;
+                    let (fx, devices) = fixture_with_devices(true);
+                    service.set_identity_store(Arc::clone(&fx.identities) as _);
+                    fx.state.registry.insert("default", service);
+                    hubs.push(serve_remote(fx, &[allow], Arc::default(), Some(devices)).await);
+                }
+                let asks = || async {
+                    let asked = NewTalk {
+                        hub: "atlas".into(),
+                        ..new(&person, "default")
+                    };
+                    store.start(asked, None, Utc::now()).await.unwrap().id
+                };
+                let answer = |id, choice| decide(state, &desk, &store, &person, id, choice, None);
+                let not_offered = |r: Result<_, TalkError>| match r {
+                    Err(TalkError::NotOffered(why)) => why,
+                    Err(e) => panic!("{e:?}"),
+                    Ok::<Talk, _>(talk) => panic!("{talk:?}"),
+                };
+                let asking = asks().await;
+
+                let (status, linked) = local.link_atlas(&hubs[0]).await;
+                assert_eq!(status, StatusCode::OK, "{linked}");
+                assert_eq!(
+                    not_offered(answer(asking, Choice::Pair).await),
+                    NotOffered::TakesNoTalks
+                );
+                let (talk, _) = store.talk(&person, asking, 0, Utc::now()).await.unwrap();
+                assert_eq!(talk.state, TalkState::Asking);
+                let declined = answer(asking, Choice::No).await.unwrap();
+                assert_eq!(declined.state, TalkState::Declined);
+                assert!(matches!(
+                    answer(asking, Choice::Once).await,
+                    Err(TalkError::Settled(TalkState::Declined))
+                ));
+
+                let (status, linked) = local.link_atlas(&hubs[1]).await;
+                assert_eq!(status, StatusCode::OK, "{linked}");
+                let atlas = link(state, &desk, &person, "atlas").await.unwrap();
+                assert_eq!(
+                    offers::agents(&atlas).await,
+                    Ok(Some(vec![ListedAgent {
+                        id: "default".into(),
+                        talks: true
+                    }]))
+                );
+                close_agent(&hubs[1].state, "default", true);
+                assert!(matches!(
+                    reach(state, &desk, &person, "atlas", "default").await,
+                    Err(TalkError::NotOffered(NotOffered::NoAgent))
+                ));
+                close_agent(&hubs[1].state, "default", false);
+                assert_eq!(
+                    reach(state, &desk, &person, "atlas", "default")
+                        .await
+                        .unwrap(),
+                    origin(&hubs[1].url)
+                );
+            })
+            .await;
+        })
+        .await;
+    }
 
     /// The key Desk keeps for a linked hub is the one a device paired there
     /// makes for itself: a talk reaches that hub's agent with it.

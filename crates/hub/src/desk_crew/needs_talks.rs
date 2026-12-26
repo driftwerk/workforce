@@ -79,6 +79,7 @@ fn undecided(e: TalkError) -> ItemRefused {
             "Its hub isn't linked yet: allow it on its card in Desk, which links it first.".into(),
         ),
         TalkError::Refused(why) => ItemRefused::Cant(why.into()),
+        TalkError::NotOffered(why) => ItemRefused::Cant(why.words().into()),
         e => {
             tracing::warn!(error = %format!("{e:#}"), "a request to talk couldn't be decided from Needs you");
             ItemRefused::Cant("Your decision couldn't be recorded: try again.".into())

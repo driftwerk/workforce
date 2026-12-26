@@ -310,15 +310,34 @@ impl Remote for HubRemote {
     }
 }
 
-/// The agents `token`'s person may reach on the hub at `url`
-/// (`GET /mcp/agents`), default first; `None` from an older hub without the
-/// route. An empty list: the token is good, but no agent there lets its
-/// person in.
+/// [`listed_agents`]'s ids, at most [`MAX_AGENTS`].
 pub async fn hub_agents(
     url: &str,
     token: &Secret,
     http: &reqwest::Client,
 ) -> Result<Option<Vec<String>>, RemoteError> {
+    Ok(listed_agents(url, token, http)
+        .await?
+        .map(|agents| agents.into_iter().take(MAX_AGENTS).map(|a| a.id).collect()))
+}
+
+/// An agent another hub lists for the token's person.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ListedAgent {
+    pub id: String,
+    /// Whether it takes talks from the person's agents on other hubs.
+    pub talks: bool,
+}
+
+/// The agents `token`'s person may reach on the hub at `url`
+/// (`GET /mcp/agents`), default first; `None` from an older hub without the
+/// route. An empty list: the token is good, but no agent there lets its
+/// person in.
+pub async fn listed_agents(
+    url: &str,
+    token: &Secret,
+    http: &reqwest::Client,
+) -> Result<Option<Vec<ListedAgent>>, RemoteError> {
     let at = format!("{}/mcp/agents", url.trim_end_matches('/'));
     let resp = tokio::time::timeout(
         PROBE_TIMEOUT,
@@ -352,13 +371,17 @@ pub async fn hub_agents(
     }
     let body = read_bounded(resp).await?;
     let body: Value = serde_json::from_slice(&body).unwrap_or_default();
-    let mut agents: Vec<(bool, String)> = body["agents"]
+    let mut agents: Vec<(bool, String, bool)> = body["agents"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|a| {
             let id = a["id"].as_str().filter(|i| agent_id_ok(i))?;
-            Some((a["default"].as_bool() != Some(true), id.to_string()))
+            Some((
+                a["default"].as_bool() != Some(true),
+                id.to_string(),
+                a["talks"].as_bool() == Some(true),
+            ))
         })
         .collect();
     agents.sort();
@@ -366,8 +389,7 @@ pub async fn hub_agents(
     Ok(Some(
         agents
             .into_iter()
-            .take(MAX_AGENTS)
-            .map(|(_, id)| id)
+            .map(|(_, id, talks)| ListedAgent { id, talks })
             .collect(),
     ))
 }

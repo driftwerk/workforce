@@ -172,7 +172,7 @@ All are the person's own and merged in `desk_driver::mount` through `hardened`. 
 
 - `GET /api/desk/agent-talks?open=true`: the person's talks, newest first, each with its last message and its counts.
 - `GET /api/desk/agent-talks/{id}?after=<seq>`: one talk and its messages after `seq`.
-- `POST /api/desk/agent-talks/{id}/decide` `{choice: "once"|"pair"|"no", until?}`. Allowing needs the hub linked with a token (`409 hub_not_linked`, so Desk links it first). It needs the talk still `asking` (`409 decided`, with its state). In one transaction it fixes the talk's `origin`, makes the grant, opens the talk (`ends_at`, `next_at = now`), and queues the first message that was kept with the request.
+- `POST /api/desk/agent-talks/{id}/decide` `{choice: "once"|"pair"|"no", until?}`. Allowing needs the hub linked with a token (`409 hub_not_linked`, so Desk links it first), and the agent there to take talks (`409 talks_not_offered`, with a `reason` and a `message` for the person; the talk still asks). It needs the talk still `asking` (`409 decided`, with its state). In one transaction it fixes the talk's `origin`, makes the grant, opens the talk (`ends_at`, `next_at = now`), and queues the first message that was kept with the request.
 - `POST /api/desk/agent-talks/{id}/say` `{text}`: the person steps in. Only on an open talk. Queued for the peer and given to the local agent.
 - `POST /api/desk/agent-talks/{id}/stop` and `/resume`.
 - `GET /api/desk/agent-grants`: the person's pairs, each with what they talked about (the purposes of its last three talks) and when they last talked.
@@ -185,8 +185,8 @@ Every change sends `DeskSignal::Talks` ("talks_changed", feature `desk.talks`, p
 ### 1.6 The tool (`agents.talk`, `crates/hub/src/agent_talks/tool.rs`)
 
 Registered for every agent on a `[desk]` hub with Postgres. Actions:
-- `peers`: the linked hubs and, for each, the agents the person may reach there (`hub_agents`), with which pairs are already allowed.
-- `start {hub, peer, purpose, shares[], message}`: opens a talk. When a grant covers the pair (or the person frees their own hubs and this is one), the talk opens at once and the first message is sent. Otherwise it is kept `asking`, and its card is posted in the agent's Desk DM with the person: a `DeliveryKind::Notice` row whose `DeskMark.talk` is the talk's id (`Delivery::talk`), which Desk renders live from the route. A talk that opens at once posts the same row when the person's `tell_on_start` is on. Returns `asking` and tells the agent to tell the person and end its turn.
+- `peers`: the linked hubs and, for each, the agents the person may reach there and whether each takes talks (`listed_agents`), or why they can't be listed, with which pairs are already allowed.
+- `start {hub, peer, purpose, shares[], message}`: opens a talk. An agent on a linked hub that takes none is refused here, with why, and the person isn't asked. When a grant covers the pair (or the person frees their own hubs and this is one), the talk opens at once and the first message is sent. Otherwise it is kept `asking`, and its card is posted in the agent's Desk DM with the person: a `DeliveryKind::Notice` row whose `DeskMark.talk` is the talk's id (`Delivery::talk`), which Desk renders live from the route. A talk that opens at once posts the same row when the person's `tell_on_start` is on. Returns `asking` and tells the agent to tell the person and end its turn.
 - `say {talk, message}`: the next message. Refused unless the talk is open.
 - `read {talk, after?}`: the talk's messages after `after`, peers' fenced.
 - `end {talk}`: the agent ends the talk.

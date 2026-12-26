@@ -55,9 +55,8 @@ pub enum PeerError {
     /// if any, is in the session.
     #[error("the remote turn is no longer held")]
     Unknown,
-    /// The hub offers no such agent, or takes no talks. Before a talk began
-    /// there it won't; once one has, a replica not updated yet may have
-    /// answered.
+    /// The hub offers no such agent, or takes no talks. It did as the talk
+    /// was allowed, so a replica of it not updated yet may have answered.
     #[error("{0}")]
     Missing(String),
     #[error("{0}")]
@@ -70,8 +69,8 @@ impl PeerError {
     pub fn most(&self, begun: bool) -> i32 {
         match self {
             Self::Gone(_) => 1,
+            Self::Missing(_) => FAILURES_UPDATING,
             _ if begun => FAILURES_UPDATING,
-            Self::Missing(_) => 1,
             Self::Unknown | Self::Again(_) => FAILURES_MAX,
         }
     }

@@ -46,6 +46,8 @@ pub enum TalkError {
     Settled(TalkState),
     #[error("the hub isn't linked to this one")]
     Unlinked,
+    #[error("{}", .0.words())]
+    NotOffered(super::NotOffered),
     #[error(transparent)]
     Pg(#[from] tokio_postgres::Error),
     #[error(transparent)]

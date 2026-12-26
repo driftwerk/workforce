@@ -18,6 +18,7 @@
 //!   that asked, or lands in the agent's Desk DM with the person ([`tell`]).
 
 mod driver;
+mod offers;
 mod peers;
 mod routes;
 mod store;
@@ -32,6 +33,7 @@ use uuid::Uuid;
 use workforce_core::text_enum;
 
 pub use driver::drive;
+pub use offers::NotOffered;
 pub use routes::routes;
 pub use store::{install, installed, PgTalks, TalkError};
 pub use tool::register;
@@ -510,14 +512,19 @@ pub(crate) async fn link(
 }
 
 /// The origin of `person`'s linked hub `hub`, when it is linked: what a
-/// talk with an agent there needs.
-pub(crate) async fn linked(
+/// talk with its agent `peer` needs. Refused when that agent takes none.
+pub(crate) async fn reach(
     state: &crate::gateway::GatewayState,
     desk: &workforce_desk::Desk,
     person: &str,
     hub: &str,
-) -> Option<String> {
-    link(state, desk, person, hub).await.map(|l| l.origin)
+    peer: &str,
+) -> Result<Option<String>, TalkError> {
+    let Some(linked) = link(state, desk, person, hub).await else {
+        return Ok(None);
+    };
+    offers::check(&linked, peer).await?;
+    Ok(Some(linked.origin))
 }
 
 /// Tells `person`'s Desks, on every replica, that their talks changed.
@@ -541,7 +548,8 @@ pub(crate) async fn decided(person: &str) {
 
 /// `person`'s answer `choice` to their request `id`, a pair's OK running
 /// `until` then: allowing needs the request's hub linked, its origin the
-/// pair's.
+/// pair's, and its agent to take talks. Until it does the request still
+/// asks.
 pub(crate) async fn decide(
     state: &crate::gateway::GatewayState,
     desk: &workforce_desk::Desk,
@@ -556,7 +564,10 @@ pub(crate) async fn decide(
         Choice::No => None,
         Choice::Once | Choice::Pair => {
             let (talk, _) = store.talk(person, id, i32::MAX, now).await?;
-            linked(state, desk, person, &talk.hub).await
+            match talk.state {
+                TalkState::Asking => reach(state, desk, person, &talk.hub, &talk.peer).await?,
+                _ => return Err(TalkError::Settled(talk.state)),
+            }
         }
     };
     store

@@ -94,6 +94,10 @@ pub(super) fn answer_of(e: &TalkError) -> (StatusCode, Value) {
             json!({ "error": "settled", "state": state }),
         ),
         TalkError::Unlinked => (StatusCode::CONFLICT, json!({ "error": "hub_not_linked" })),
+        TalkError::NotOffered(why) => (
+            StatusCode::CONFLICT,
+            json!({ "error": "talks_not_offered", "reason": why, "message": why.words() }),
+        ),
         TalkError::Pg(_) | TalkError::Pool(_) | TalkError::Internal(_) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             json!({ "error": "unavailable" }),
