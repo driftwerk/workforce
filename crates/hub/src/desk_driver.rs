@@ -1445,20 +1445,31 @@ pub async fn mount(
     knows_sync.start(cancel_sync);
     let app = app.merge(crate::gateway::hardened(knows_routes));
     let native = Arc::clone(&crew.native);
-    let phones = Arc::new(served_with(state, config, desk, crew, floor_sources));
+    let phones = Arc::new(served_with(
+        state,
+        config,
+        desk,
+        crew,
+        floor_sources,
+        Arc::clone(&native),
+    ));
     let admins = admins(state);
     let configured = crate::desk_phones::link::relay_of(&config.desk.phones);
     let app = app.merge(desk_api(phones.desk_routes(Arc::clone(&admins)).merge(
         crate::desk_phones::pairing::router(Arc::clone(&phones), configured.clone(), admins),
     )));
+    let app = app.merge(crate::gateway::hardened(
+        crate::desk_phones::workspaces::native_routes(Arc::clone(&phones)),
+    ));
     crate::desk_phones::link::start(phones, configured, cancel_phones);
-    // On a machine, Desk's native side reaching it by any route is seen,
-    // so a Desk that never asks for its sessions' issue calls is known to
-    // be older.
-    Ok(match is_machine(&config.desk) {
-        true => crate::desk_crew::relay::noting_native(app, state.auth_token.clone(), native),
-        false => app,
-    })
+    // Desk's native side reaching this hub by any route is seen, so a Desk
+    // that never asks for a machine's sessions' issue calls, or for its
+    // phones' asks, is known to be older.
+    Ok(crate::desk_crew::relay::noting_native(
+        app,
+        state.auth_token.clone(),
+        native,
+    ))
 }
 
 /// What this hub serves its Desk with, on its own port and to its phones.
@@ -1468,6 +1479,7 @@ pub(crate) fn served_with(
     desk: Desk,
     crew: Arc<dyn workforce_desk::crew::Crew>,
     floor: Option<crate::desk_floor::Sources>,
+    native: Arc<crate::desk_crew::relay::NativeSeen>,
 ) -> DeskPhones {
     DeskPhones {
         state: Arc::clone(state),
@@ -1498,6 +1510,8 @@ pub(crate) fn served_with(
         crew,
         floor,
         computer: crate::desk_phones::computer_name(&config.desk.phones),
+        workspaces: Arc::new(crate::desk_phones::workspaces::asks()),
+        native,
     }
 }
 

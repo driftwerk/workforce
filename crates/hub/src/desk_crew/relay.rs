@@ -200,18 +200,30 @@ pub(crate) fn relays() -> Relays {
     })
 }
 
-/// When Desk's native side last reached this hub by any of its routes.
+/// When Desk's native side first and last reached this hub by any of its
+/// routes.
 #[derive(Default)]
-pub(crate) struct NativeSeen(parking_lot::Mutex<Option<std::time::Instant>>);
+pub(crate) struct NativeSeen(parking_lot::Mutex<Option<(std::time::Instant, std::time::Instant)>>);
 
 impl NativeSeen {
     pub(crate) fn mark(&self) {
-        *self.0.lock() = Some(std::time::Instant::now());
+        let now = std::time::Instant::now();
+        let mut seen = self.0.lock();
+        *seen = Some((seen.map_or(now, |(first, _)| first), now));
     }
 
     /// Whether it did within `within`.
     pub(crate) fn within(&self, within: Duration) -> bool {
-        self.0.lock().is_some_and(|at| at.elapsed() < within)
+        self.0
+            .lock()
+            .is_some_and(|(_, last)| last.elapsed() < within)
+    }
+
+    /// Whether it did as long as `ago`.
+    pub(crate) fn since(&self, ago: Duration) -> bool {
+        self.0
+            .lock()
+            .is_some_and(|(first, _)| first.elapsed() >= ago)
     }
 }
 

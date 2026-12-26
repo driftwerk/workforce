@@ -97,6 +97,8 @@ const ROUTES: &[Route] = &[
     always("GET", "/api/desk/voice/relay"),
     always("POST", "/api/desk/voice/session"),
     always("GET", "/ws/desk"),
+    // Ask for its person's workspaces, which they say yes to on the computer.
+    always("POST", "/api/desk/phone/workspaces"),
     // Start, resume and close sessions.
     may_run("GET", "/api/desk/engines"),
     may_run("GET", "/api/desk/folders"),
@@ -372,6 +374,8 @@ const ROUTES: &[Route] = &[
     never("DELETE", "/api/desk/notices/{id}"),
     never("POST", "/api/desk/notices/{id}/act"),
     never("GET", "/api/desk/overview"),
+    never("GET", "/api/desk/phone/workspaces/relay"),
+    never("POST", "/api/desk/phone/workspaces/relay/{id}"),
     never("GET", "/api/desk/phones"),
     never("GET", "/api/desk/phones/relay"),
     never("PUT", "/api/desk/phones/relay"),
