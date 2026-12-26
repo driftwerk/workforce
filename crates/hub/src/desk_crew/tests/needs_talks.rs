@@ -160,6 +160,33 @@ async fn a_request_to_talk_is_one_item_the_person_alone_decides() {
     .await;
 }
 
+/// However much it would share, its item says where to allow it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_request_still_says_where_to_allow_it() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        with_test_pool(PgTalks::build_pool, |talks| async move {
+            let talks = PgTalks::with_pool(talks).await.unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let base = std::fs::canonicalize(dir.path()).unwrap();
+            let person = uuid::Uuid::new_v4().to_string();
+            let (crew, d) = talks_hub(&base, pool, &person).await;
+            crate::notices::install(&Default::default()).await.unwrap();
+            let long = NewTalk {
+                shares: vec!["the changelog and its notes ".repeat(10); 5],
+                ..asks(&person, "lattice")
+            };
+            let now = chrono::Utc::now();
+            talks.start(long, None, now).await.unwrap();
+            assert_eq!(synced(&crew, &talks, &d, &person).await, (1, 0));
+            let listed = crew.needs_listed().await.unwrap();
+            let item = listed.iter().find(|n| n.talk.is_some()).unwrap();
+            assert!(item.what.contains(TALK_ON_ITS_CARD), "{}", item.what);
+        })
+        .await;
+    })
+    .await;
+}
+
 /// One an older hub opened, or an older replica opens still, offers all
 /// three: wherever it is read, only No is left of them.
 #[tokio::test(flavor = "multi_thread")]

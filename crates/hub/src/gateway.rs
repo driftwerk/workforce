@@ -2329,6 +2329,8 @@ mod desk_frame_tests {
             assert!(told(true, true), "{feature}");
             assert!(!told(true, false), "{feature}: it keeps none");
             assert!(!told(false, true), "{feature}: not to a group");
+            // No test installs the hub's talks.
+            assert!(!desk_features(true).iter().any(|f| f == feature));
         }
     }
 

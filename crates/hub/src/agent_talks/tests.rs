@@ -1853,7 +1853,8 @@ mod taking {
         let hub = linked_at(listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await });
         let listed = offers::agents(&hub).await;
-        assert_eq!(sent.lock().len(), 0, "it was followed: {:?}", sent.lock());
+        let followed = sent.lock().len();
+        assert_eq!(followed, 0, "it was followed with the key");
         assert_eq!(listed, Err(NotOffered::Unusable));
     }
 

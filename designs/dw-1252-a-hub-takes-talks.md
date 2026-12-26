@@ -189,6 +189,7 @@ A replica from before this change may still run beside one that declares it, dur
 
 - An older replica's claim finds nothing due, so it sends nothing, and never sends again a message whose `talk.send` answer was lost. The mark is in the row, not a setting of the connection, which a pooler may lose.
 - A request is allowed only on its own card, by the talk's decide route. Its Needs you item, which also shows in chats, roundups, Slack and on a phone, says nothing of what the other agent may do, so it only takes No.
+- The mark is cleared when its lease ends, by the same trigger, so an older replica that ends a lease clears it too, and an old mark never lets a later claim through.
 - `desk.talks_held` is declared only once V003 has run, so no talk allowed on a card that promises the limits is ever sent without them. A step that an older replica had claimed before V003 ran finishes as it began.
 - Allowing, stopping, stepping in and ending a lease work from any replica: a talk an older one opened is taken on by a newer one.
 - After a rollback the talks wait. They don't run without the limits; they stop when their time runs out, or go on once a hub with this change is back.

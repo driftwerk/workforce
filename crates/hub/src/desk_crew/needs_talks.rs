@@ -167,7 +167,7 @@ impl CrewHub {
                 shares.join(", ")
             ),
         };
-        let what = format!("{what}\n{TALK_ON_ITS_CARD}");
+        let what = format!("{TALK_ON_ITS_CARD}\n{what}");
         let asked = Asked {
             title: &title,
             what: &what,
