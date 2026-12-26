@@ -508,7 +508,7 @@ pub async fn create_identity(
 
 /// Identity `id` after `change`, made to it as it is now.
 fn change_identity(
-    store: &dyn IdentityStore,
+    store: &Arc<dyn IdentityStore>,
     id: uuid::Uuid,
     change: workforce_identity::store::IdentityChange<'_>,
 ) -> Result<Identity, ApiError> {
