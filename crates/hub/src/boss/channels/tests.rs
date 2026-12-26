@@ -1512,3 +1512,49 @@ async fn watch_tells_main_what_it_must_and_a_thread_never_does() {
     assert!(said.contains("Watch"), "{said}");
     assert!(said.contains("CI is down"), "{said}");
 }
+
+#[tokio::test]
+async fn an_ended_helper_passes_main_a_question_unless_it_was_looked_past() {
+    let bosses = Bosses::local(Arc::new(MemoryBossStore::default()));
+    let sessions = InMemorySessionStore::new();
+    let main = main_of(&bosses, &sessions).await;
+    let store = bosses.store.as_ref();
+    let helper = store
+        .ensure_helper(Uuid::new_v4(), &main, Uuid::new_v4(), "row-1")
+        .await
+        .unwrap();
+    let session = Uuid::new_v4();
+    let asked = |dedupe: &str| NewNotice {
+        conversation: helper.id,
+        kind: NoticeKind::Asked,
+        source: "desk".into(),
+        about: Some(format!("session:{session}")),
+        dedupe: dedupe.into(),
+        text: "Which table first?".into(),
+        at: Utc::now(),
+        digest: None,
+    };
+    let (past, open) = (
+        asked(&format!("asked:{session}:0")),
+        asked(&format!("asked:{session}:1")),
+    );
+    let looked = store.record(&past).await.unwrap().unwrap();
+    store.record(&open).await.unwrap().unwrap();
+    assert!(store.mark_waited(helper.id, looked).await.unwrap());
+
+    let told = left_for_main(store, &helper, false).await.unwrap();
+    let left = |n: Option<Notice>| told(&n.unwrap());
+    assert_eq!(
+        left(store.noticed(helper.id, &past.dedupe).await.unwrap()),
+        None,
+        "a question already looked past is held back"
+    );
+    assert_eq!(
+        left(store.noticed(helper.id, &open.dedupe).await.unwrap()),
+        Some(NewNotice {
+            conversation: main.id,
+            ..open.clone()
+        }),
+        "an open one reaches main as it came, under its own key"
+    );
+}
