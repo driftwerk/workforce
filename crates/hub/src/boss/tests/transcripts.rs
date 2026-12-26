@@ -53,6 +53,7 @@ async fn conversing_on_claude(
             position: 0,
             kind: ItemKind::Task,
             title: "Ticket B".into(),
+            name: None,
             detail: String::new(),
             state: ItemState::Doing,
             holder: Holder::Boss,

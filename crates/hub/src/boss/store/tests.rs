@@ -85,6 +85,7 @@ fn item(conversation: Uuid, title: &str, position: i32) -> WorkItem {
         position,
         kind: ItemKind::Task,
         title: title.into(),
+        name: None,
         detail: String::new(),
         state: ItemState::Open,
         holder: Holder::Boss,
@@ -3682,7 +3683,7 @@ async fn helper_starts_and_ends(store: &dyn BossStore) {
     assert_eq!(starts(&helper), 0);
     store.pause(id, PauseWhy::Stop, None).await.unwrap();
     let started = store
-        .start_helper(id, 0, ask_id, &brief("1"))
+        .start_helper(id, 0, ask_id, &[brief("1")])
         .await
         .unwrap()
         .unwrap();
@@ -3696,7 +3697,7 @@ async fn helper_starts_and_ends(store: &dyn BossStore) {
     ] {
         assert!(
             store
-                .start_helper(id, seen, ask_id, &brief("again"))
+                .start_helper(id, seen, ask_id, &[brief("again")])
                 .await
                 .unwrap()
                 .is_none(),
@@ -3782,7 +3783,7 @@ async fn helper_starts_and_ends(store: &dyn BossStore) {
         now
     };
     store
-        .start_helper(id, 1, ask_id, &brief("2"))
+        .start_helper(id, 1, ask_id, &[brief("2")])
         .await
         .unwrap()
         .unwrap();
@@ -3797,7 +3798,7 @@ async fn helper_starts_and_ends(store: &dyn BossStore) {
     let open = left_be("started again after an end read while it had ended").await;
     store.hand_back(id, "answered").await.unwrap();
     store
-        .start_helper(id, starts(&open), ask_id, &brief("3"))
+        .start_helper(id, starts(&open), ask_id, &[brief("3")])
         .await
         .unwrap()
         .unwrap();
@@ -3812,7 +3813,7 @@ async fn helper_starts_and_ends(store: &dyn BossStore) {
     let now = left_be("started again after an end read while it was open").await;
     assert!(
         store
-            .start_helper(id, starts(&now), Uuid::new_v4(), &brief("4"))
+            .start_helper(id, starts(&now), Uuid::new_v4(), &[brief("4")])
             .await
             .is_err(),
         "no request to hand it"
@@ -3828,7 +3829,7 @@ async fn helper_starts_and_ends(store: &dyn BossStore) {
         .await
         .unwrap();
     assert!(store
-        .start_helper(channel.id, 0, ask_id, &brief("5"))
+        .start_helper(channel.id, 0, ask_id, &[brief("5")])
         .await
         .unwrap()
         .is_none());
@@ -3879,8 +3880,8 @@ async fn helper_starts_and_ends_racing(store: &dyn BossStore) {
     let id = helper.id;
     let brief = notice(id, NoticeKind::Handed, "brief:1");
     let (one, two) = tokio::join!(
-        store.start_helper(id, 0, ask.id, &brief),
-        store.start_helper(id, 0, ask.id, &brief)
+        store.start_helper(id, 0, ask.id, std::slice::from_ref(&brief)),
+        store.start_helper(id, 0, ask.id, std::slice::from_ref(&brief))
     );
     let started = [one.unwrap(), two.unwrap()];
     assert_eq!(started.iter().flatten().count(), 1, "started once");
@@ -4220,7 +4221,7 @@ mod postgres {
             let told = told_main(main.id);
             for n in 0..40 {
                 let brief = notice(helper.id, NoticeKind::Handed, &format!("brief:{n}"));
-                a.start_helper(helper.id, n, ask.id, &brief)
+                a.start_helper(helper.id, n, ask.id, std::slice::from_ref(&brief))
                     .await
                     .unwrap()
                     .unwrap();
@@ -4261,7 +4262,7 @@ mod postgres {
             let told = told_main(main.id);
             for n in 0..40 {
                 let brief = notice(helper.id, NoticeKind::Handed, &format!("brief:{n}"));
-                a.start_helper(helper.id, n, ask.id, &brief)
+                a.start_helper(helper.id, n, ask.id, std::slice::from_ref(&brief))
                     .await
                     .unwrap()
                     .unwrap();
@@ -4352,7 +4353,7 @@ mod postgres {
             for n in 0..ROUNDS {
                 let brief = notice(id, NoticeKind::Handed, &format!("brief:{n}"));
                 let starts = i64::try_from(n).unwrap();
-                a.start_helper(id, starts, ask.id, &brief)
+                a.start_helper(id, starts, ask.id, std::slice::from_ref(&brief))
                     .await
                     .unwrap()
                     .unwrap();

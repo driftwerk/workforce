@@ -455,6 +455,7 @@ impl BossStore for MemoryBossStore {
         Ok(rows.conversation(id)?.clone())
     }
 
+    #[cfg(test)]
     async fn ensure_child(
         &self,
         id: Uuid,
@@ -518,6 +519,13 @@ impl BossStore for MemoryBossStore {
                 false => Err(eyre!("ask {ask} has a channel of its own, {}", there.id)),
             };
         }
+        if let Some(helper) = rows.conversations.get(&id).filter(|c| {
+            c.child
+                .as_ref()
+                .is_some_and(|k| k.parent == parent.id && k.helper)
+        }) {
+            return Ok(helper.clone());
+        }
         let key = parent.key.helper(ask);
         if let Some(thread) = rows.conversations.get(&id).and_then(|c| c.child.as_ref()) {
             let adopted = thread.parent == parent.id
@@ -558,7 +566,7 @@ impl BossStore for MemoryBossStore {
         id: Uuid,
         starts: i64,
         ask: Uuid,
-        brief: &NewNotice,
+        given: &[NewNotice],
     ) -> Result<Option<Conversation>> {
         let mut rows = self.rows.lock();
         let Some((parent, state)) = rows
@@ -595,7 +603,9 @@ impl BossStore for MemoryBossStore {
             };
         }
         rows.handed(ask, None, id);
-        rows.record(brief)?;
+        for notice in given {
+            rows.record(notice)?;
+        }
         rows.resumed(id, &PauseWhy::STARTED)?;
         Ok(Some(rows.conversation(id)?.clone()))
     }
@@ -1746,6 +1756,24 @@ impl BossStore for MemoryBossStore {
             ..item.clone()
         };
         Ok(Some(kept.clone()))
+    }
+
+    async fn name_item(
+        &self,
+        id: Uuid,
+        conversation: Uuid,
+        name: &str,
+    ) -> Result<Option<WorkItem>> {
+        let mut rows = self.rows.lock();
+        Ok(rows
+            .items
+            .get_mut(&id)
+            .filter(|i| i.conversation == conversation)
+            .map(|kept| {
+                kept.name = Some(name.to_string());
+                kept.updated_at = Utc::now();
+                kept.clone()
+            }))
     }
 
     async fn items(&self, conversation: Uuid, open_only: bool) -> Result<Vec<WorkItem>> {

@@ -108,7 +108,7 @@ async fn an_answer_names_the_requests_its_helper_holds_closed_or_open() {
         digest: None,
     };
     let helper = store
-        .start_helper(helper.id, 0, asked.id, &brief)
+        .start_helper(helper.id, 0, asked.id, std::slice::from_ref(&brief))
         .await
         .unwrap()
         .unwrap();
