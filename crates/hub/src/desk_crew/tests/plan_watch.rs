@@ -342,6 +342,9 @@ async fn a_session_waiting_on_ci_is_told_when_it_lands_once_a_head_and_outcome()
         .await;
         tokio::time::sleep(Duration::from_millis(600)).await;
         assert_eq!(told("is green").await, 1, "once");
+        // Its boss below Act fully: nothing of merging, but its hold stands.
+        assert_eq!(told("merge it yourself").await, 0);
+        assert_eq!(told(workforce_desk::merging::HOLD_STANDS).await, 1);
 
         // A new head goes red: said too, with how many failed.
         crew.pull_seen(
@@ -356,6 +359,11 @@ async fn a_session_waiting_on_ci_is_told_when_it_lands_once_a_head_and_outcome()
             (told("CI on #191's head e1f2a3b is red (2 failed checks)").await == 1).then_some(())
         })
         .await;
+        assert_eq!(
+            told(workforce_desk::merging::HOLD_STANDS).await,
+            2,
+            "said with the red one too"
+        );
     })
     .await;
 }
@@ -479,22 +487,38 @@ async fn a_pull_request_whose_owner_isnt_known_is_told_to_no_session() {
     .await;
 }
 
-/// VEL-88: with two of the boss's sessions in one folder, its branch shows
-/// neither to own the pull request: neither is told, till only one is
-/// there.
+/// VEL-88: with another open session in its folder, whoever runs that one,
+/// the branch shows neither to own the pull request: neither is told, and
+/// the boss is, once a head and outcome. Once the other closes, the one
+/// left is told.
 #[tokio::test(flavor = "multi_thread")]
-async fn of_two_sessions_in_one_folder_neither_is_told_of_its_branchs_checks() {
+async fn of_two_sessions_in_one_folder_neither_is_told_of_its_branchs_checks_and_the_boss_is() {
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
         let base = std::fs::canonicalize(dir.path()).unwrap();
         let folder = base.join("vellev");
         repo(&folder, "git@github.com:acme/vellev.git");
-        let (_overseer, state, d, _llm) = hub_with(&base, pool, &watching()).await;
+        let (_overseer, state, d, llm) = hub_with(&base, pool, &watching()).await;
         let crew = CrewHub::start(state, d.clone(), FAST, CancellationToken::new());
         *crew.close_settle.lock() = chrono::Duration::zero();
         let (_id, sessions) = running(&d, &folder, 1).await;
         let s = &sessions[0];
+        // The person's own, which no boss runs.
         let beside = new_session(&d, &folder, "HOP-7").await;
+        crew.pull_seen(REPO, 1490, green("main", "d05e8a4c0ffee"));
+        names_pr(&d, s.id, 1490).await;
+        turn_ends(&d, &base, s, "I read #1490; it is HOP-7's.").await;
+        let whose = "Desk can't tell whose pull request it is: 2 open sessions are on its branch";
+        let said = ["CI on #1490's head d05e8a4 is green", whose];
+        eventually("the boss told", async || {
+            (asked_with(&llm, &said).await >= 1).then_some(())
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert_eq!(asked_with(&llm, &said).await, 1, "once");
+        assert_eq!(told_times(&d, s.id, "CI on #1490").await, 0);
+
+        // Taken on by the boss, then taken back: it is still there.
         d.take_on(
             beside.id,
             &Party::manager("desk", "Desk"),
@@ -504,27 +528,75 @@ async fn of_two_sessions_in_one_folder_neither_is_told_of_its_branchs_checks() {
         )
         .await
         .unwrap();
-        crew.pull_seen(REPO, 1490, green("main", "d05e8a4c0ffee"));
-        names_pr(&d, s.id, 1490).await;
-        turn_ends(&d, &base, s, "I read #1490; it is HOP-7's.").await;
-        tokio::time::sleep(Duration::from_millis(600)).await;
-        assert_eq!(told_times(&d, s.id, "CI on #1490").await, 0);
-
         d.release(beside.id, &By::you()).await.unwrap();
-        let green = eventually("told once it is alone there", async || {
-            d.line_thread(s.id, None, Some(30))
-                .await
-                .unwrap()
-                .into_iter()
-                .find(|m| m.text.contains("CI on #1490's head d05e8a4 is green"))
+        crew.pull_seen(
+            REPO,
+            1490,
+            Pull {
+                checks: Some("failure".into()),
+                failed: 2,
+                ..green("main", "e1f2a3b4c5d6")
+            },
+        );
+        eventually("the boss told of the red one", async || {
+            let red = "CI on #1490's head e1f2a3b is red (2 failed checks)";
+            (asked_with(&llm, &[red, whose]).await >= 1).then_some(())
         })
         .await;
-        // Its boss below Act fully: nothing of merging, but its hold stands.
-        assert!(!green.text.contains("merge it yourself"), "{}", green.text);
-        assert!(
-            green.text.contains(workforce_desk::merging::HOLD_STANDS),
-            "{}",
-            green.text
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert_eq!(told_times(&d, s.id, "CI on #1490").await, 0);
+        assert_eq!(told_times(&d, beside.id, "CI on #1490").await, 0);
+
+        d.end(beside.id, Some(By::you())).await.unwrap();
+        eventually("told once it is alone there", async || {
+            (told_times(&d, s.id, "CI on #1490's head e1f2a3b is red").await == 1).then_some(())
+        })
+        .await;
+    })
+    .await;
+}
+
+/// VEL-88: a merged pull request kept as the work of a session that has
+/// closed is said to the boss as that, not as one Desk knows nothing of.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merged_pull_request_of_a_session_that_closed_is_said_to_be_one() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let folder = base.join("vellev");
+        repo(&folder, "git@github.com:acme/vellev.git");
+        let (_overseer, state, d, llm) = hub_with(&base, pool, &watching()).await;
+        let crew = CrewHub::start(state, d.clone(), FAST, CancellationToken::new());
+        *crew.close_settle.lock() = chrono::Duration::zero();
+        let owner = new_session(&d, &base, "HOP-7").await;
+        let pr = workforce_desk::plan::PrRef::new("acme", "vellev", 1487);
+        d.store()
+            .session_pull_link(owner.id, "desk", &pr)
+            .await
+            .unwrap();
+        d.end(owner.id, Some(By::you())).await.unwrap();
+        let (_id, sessions) = running(&d, &folder, 1).await;
+        let s = &sessions[0];
+        crew.pull_seen(
+            REPO,
+            1487,
+            Pull {
+                merged: true,
+                branch: Some("hop-7".into()),
+                ..Default::default()
+            },
+        );
+        names_pr(&d, s.id, 1487).await;
+        turn_ends(&d, &base, s, "I read #1487; it is HOP-7's.").await;
+        eventually("the boss told whose it was", async || {
+            let closed =
+                "Desk's record has #1487 as another session's work, and that session has closed";
+            (asked_with(&llm, &["DES-1: #1487 merged", closed]).await >= 1).then_some(())
+        })
+        .await;
+        assert_eq!(
+            asked_with(&llm, &["Desk couldn't tell whose pull request"]).await,
+            0
         );
     })
     .await;

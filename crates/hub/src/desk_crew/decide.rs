@@ -101,8 +101,9 @@ never cut short, with what the session is for and where it stands, and the class
 A session's own merge of a pull request other than by gh pr merge (GitHub's merge API by curl, a \
 script that calls it), and its push straight to a default branch that its pull requests merge into, \
 are DENY: a session merges its own pull request with gh pr merge pinned to its head \
-(--match-head-commit) once every check passed there, which Desk checks itself; no review needs to \
-approve it first unless the person's directives, orders or preferences ask for one. Such a merge \
+(--match-head-commit), whose checks Desk reads itself. ",
+    super::watcher::who_merges!(),
+    ". Such a merge \
 comes to you only when the person has standing directives: ALLOW it unless one holds it, the \
 session is on hold, or one of theirs asks for a review, or anything else, that nothing here shows \
 is done; Desk's own facts of it, given with it, say the reviews it recorded and at which head. \

@@ -1152,9 +1152,9 @@ async fn with_a_rule_that_asks_for_reviews_no_note_says_one_isnt_needed() {
     .await;
 }
 
-/// VEL-88: with two of its sessions on the branch, Desk doesn't guess whose
-/// work a review is: it starts none and tells the boss why, and once one is
-/// left the review is kept as that one's.
+/// VEL-88: with two open sessions on the branch, whoever runs them, Desk
+/// doesn't guess whose work a review is: it starts none and tells the boss
+/// why, and once one is left the review is kept as that one's.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_review_is_started_only_once_one_session_is_shown_to_own_its_pull_request() {
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
@@ -1186,10 +1186,78 @@ async fn a_review_is_started_only_once_one_session_is_shown_to_own_its_pull_requ
             .iter()
             .all(|v| !v.goal.starts_with("Review acme/web#7")));
 
+        // Taken back by the person, it is still there: nothing changes.
         d.release(beside.id, &By::you()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert!(d
+            .list()
+            .iter()
+            .all(|v| !v.goal.starts_with("Review acme/web#7")));
+
+        d.end(beside.id, Some(By::you())).await.unwrap();
         let review = reviewed_by_desk(&d, &head).await;
         let link = d.store().pr_review_of(review.id).await.unwrap().unwrap();
         assert_eq!(link.for_session, Some(first.id));
+    })
+    .await;
+}
+
+/// VEL-88: a review the boss starts while two open sessions share the
+/// branch is kept as nobody's work, though one's ticket names the pull
+/// request, and its changes are said to be passed to no session. One
+/// started to fix the pull request is its worker, as Desk recorded.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_review_the_boss_starts_with_two_sessions_on_the_branch_is_kept_as_nobodys_work() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let head = pull_request(&base);
+        let gh = Github::at(&head).await;
+        let (overseer, crew, d, _llm, first) = a_plan_of_two(&base, pool, &gh).await;
+        let beside = new_session(&d, &base.join("web"), "beside").await;
+        let boss = Party::manager("desk", &super::super::name_of(&overseer));
+        d.take_on(
+            beside.id,
+            &boss,
+            How::Taken,
+            &Default::default(),
+            &By::you(),
+        )
+        .await
+        .unwrap();
+        let (_, ticket, _) = crew.plan_ticket_of(first.id).await.unwrap();
+        let link = workforce_desk::board::Link::Pr {
+            number: 7,
+            url: "https://github.com/acme/web/pull/7".into(),
+        };
+        d.store()
+            .put_link(ticket, &link, chrono::Utc::now())
+            .await
+            .unwrap();
+        turn_ends(&d, &base, &beside, "Looked around.").await;
+        turn_ends(&d, &base, &first, "Opened #7; CI is green.").await;
+
+        let review = reviewing(&d, &overseer, &base).await;
+        let kept = d.store().pr_review_of(review.id).await.unwrap().unwrap();
+        assert_eq!(kept.for_session, None);
+        let changes = format!("It is missing.\n\nREVIEW: changes {head}");
+        assert!(crew.changes_unpassed(review.id, &changes).await);
+        let clean = format!("It reads well.\n\nREVIEW: clean {head}");
+        assert!(!crew.changes_unpassed(review.id, &clean).await);
+
+        let pr = PrRef::new("acme", "web", 7);
+        assert_eq!(
+            crew.worker_of("desk", &pr, "acme/web", "dw-761").await,
+            None
+        );
+        d.store()
+            .session_pull_link(beside.id, "desk", &pr)
+            .await
+            .unwrap();
+        assert_eq!(
+            crew.worker_of("desk", &pr, "acme/web", "dw-761").await,
+            Some(beside.id)
+        );
     })
     .await;
 }

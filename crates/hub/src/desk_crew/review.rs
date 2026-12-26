@@ -35,6 +35,10 @@ pub(super) const RECORD: &str = "crew.record_review";
 
 pub(super) const RECORD_DESCRIPTION: &str = "Record the verdict of a review session (session_id), once its turn has ended: Desk reads its final reply's REVIEW line, and checks its folder is at the pull request's head. Desk records the reviews it starts itself; this is for one you started with crew.start_session and review_of. A review is advice: it never holds a merge unless the person's rules ask for one; the session whose work it is merges.";
 
+/// Said with a review's changes that Desk gives to no session.
+pub(crate) const UNPASSED: &str =
+    "Its changes were passed to no session: tell the one whose work it is (crew.nudge).";
+
 /// A review session's final reply with no verdict line.
 pub(crate) const NO_VERDICT: &str = "Its final reply has no REVIEW line: nudge it to end with `REVIEW: clean|changes <sha>`, then record again.";
 
@@ -122,25 +126,6 @@ pub(crate) fn step(head: &str, newest: Option<&PrReview>, at_head: Reviewing) ->
 /// The short form of commit `sha`.
 pub(crate) fn short(sha: &str) -> &str {
     &sha[..sha.len().min(7)]
-}
-
-/// Whether ticket `t` names `pr`: among its links, or in its words.
-fn names_pull(t: &workforce_desk::board::Ticket, pr: &PrRef) -> bool {
-    let url = format!("github.com/{}/pull/{}", full_name(pr), pr.number);
-    // Its number whole: #7 is never #70.
-    let ends = |text: &str, said: &str| {
-        text.match_indices(said)
-            .any(|(at, _)| !text[at + said.len()..].starts_with(|c: char| c.is_ascii_digit()))
-    };
-    let mentions = |text: &str| {
-        let text = text.to_ascii_lowercase();
-        ends(&text, &url) || ends(&text, &named(pr))
-    };
-    t.links
-        .iter()
-        .any(|l| matches!(l, workforce_desk::board::Link::Pr { url, .. } if mentions(url)))
-        || mentions(&t.title)
-        || mentions(&t.body)
 }
 
 /// `owner/repo#number`.
@@ -329,68 +314,96 @@ impl CrewHub {
         Ok(())
     }
 
-    /// Each session `boss` runs now with its folder's `(origin, branch)`:
-    /// Desk's charges are only the live ones, so never one released or
-    /// taken back, which is no longer its work.
     /// The session of `boss`'s whose work `pr` (`pull`, as GitHub has it)
-    /// is: the one on its head branch in its head repository, the one
-    /// whose ticket names it first when more are; none when that still
-    /// leaves more than one.
+    /// is ([`Self::worker_of`]).
     async fn reviewed_work(&self, boss: &str, pr: &PrRef, pull: &Value) -> Option<Uuid> {
         let (repo, branch) = (pull["head_repo"].as_str()?, pull["head"].as_str()?);
-        self.worker_on(boss, pr, repo, branch).await
+        self.worker_of(boss, pr, repo, branch).await
     }
 
-    /// The session of `boss`'s whose work `pr`, from `branch` of `repo`, is:
-    /// as [`Self::reviewed_work`] says.
-    pub(super) async fn worker_on(
+    /// The session of `boss`'s whose work `pr`, from `branch` of `repo`,
+    /// is, for a review of it to be kept as: the only open session on that
+    /// branch, whoever runs the others; else the one still open that was
+    /// started to fix or merge it. A ticket that names it shows nothing:
+    /// what is kept here is taken as proof from then on.
+    pub(super) async fn worker_of(
         &self,
         boss: &str,
         pr: &PrRef,
         repo: &str,
         branch: &str,
     ) -> Option<Uuid> {
-        let on: Vec<Uuid> = self
-            .sessions_of(boss)
-            .await
-            .into_iter()
-            .filter(|(_, origin, at)| origin.eq_ignore_ascii_case(repo) && at == branch)
-            .map(|(id, ..)| id)
-            .collect();
-        if let [one] = on[..] {
-            return Some(one);
-        }
-        let mut naming = Vec::new();
-        for id in on {
-            let tickets = self
-                .desk
-                .store()
-                .session_tickets(id)
-                .await
-                .unwrap_or_default();
-            if tickets.iter().any(|t| names_pull(t, pr)) {
-                naming.push(id);
+        if let [one] = self.sessions_on(repo, branch).await[..] {
+            if self.runs(boss, one) {
+                return Some(one);
             }
         }
-        match naming[..] {
+        let store = self.desk.store();
+        let mut started = Vec::new();
+        for id in store.sessions_of_pull(pr).await.unwrap_or_default() {
+            let of = store.session_pull_of(id).await.ok().flatten();
+            if of.is_some_and(|of| of.to_string().eq_ignore_ascii_case(&pr.to_string()))
+                && self.is_open(id)
+                && self.runs(boss, id)
+            {
+                started.push(id);
+            }
+        }
+        match started[..] {
             [one] => Some(one),
             _ => None,
         }
     }
 
-    async fn sessions_of(&self, boss: &str) -> Vec<(Uuid, String, String)> {
-        let mut out = Vec::new();
-        for c in self.desk.charges().into_iter().filter(|c| c.boss == boss) {
-            let Ok(v) = self.desk.view(c.session) else {
-                continue;
-            };
-            if let Workspace::Repo(r) = workspace::workspace_of(&v.cwd).await {
-                if let (Some(origin), Some(branch)) = (r.origin, r.branch) {
-                    out.push((c.session, origin, branch));
+    /// Every open session on this computer whose folder has `branch` of
+    /// `repo` checked out now, whoever runs it.
+    pub(super) async fn sessions_on(&self, repo: &str, branch: &str) -> Vec<Uuid> {
+        let mut folders = std::collections::HashMap::new();
+        let mut on = Vec::new();
+        for v in self.desk.list() {
+            let there = match folders.get(&v.cwd) {
+                Some(there) => *there,
+                None => {
+                    let there = workspace::on_branch(&v.cwd, repo, branch).await;
+                    folders.insert(v.cwd.clone(), there);
+                    there
                 }
+            };
+            if there {
+                on.push(v.id);
             }
         }
-        out
+        on
+    }
+
+    /// Whether `boss` runs `session` now.
+    pub(super) fn runs(&self, boss: &str, session: Uuid) -> bool {
+        self.desk
+            .charge_of(session)
+            .is_some_and(|c| c.live() && c.boss == boss)
+    }
+
+    /// Whether `session` is still open here.
+    pub(super) fn is_open(&self, session: Uuid) -> bool {
+        self.desk
+            .view(session)
+            .is_ok_and(|v| v.state != SessionState::Closed)
+    }
+
+    /// Whether `reply`, what review session `review` ended on, asks for
+    /// changes that Desk gives to no session: none is known to be the
+    /// work's, or it has no plan's ticket ([`Self::sweep_reviews`]).
+    pub(crate) async fn changes_unpassed(&self, review: Uuid, reply: &str) -> bool {
+        if !matches!(plan::review_verdict(reply), Some((false, _))) {
+            return false;
+        }
+        let Ok(Some(link)) = self.desk.store().pr_review_of(review).await else {
+            return false;
+        };
+        match link.for_session {
+            Some(s) => self.plan_ticket_of(s).await.is_none(),
+            None => true,
+        }
     }
 
     /// The sessions whose work a review session `boss` runs reviews while
@@ -525,14 +538,19 @@ impl CrewHub {
                     .0
             }
         };
-        Ok(json!({
+        let mut said = json!({
             "recorded": match review.clean {
                 true => "clean",
                 false => "changes",
             },
             "pull_request": named(&review.pr),
             "head_sha": review.head_sha,
-        }))
+        });
+        let verdict = format!("REVIEW: changes {}", review.head_sha);
+        if !review.clean && self.changes_unpassed(id, &verdict).await {
+            said["note"] = UNPASSED.into();
+        }
+        Ok(said)
     }
 }
 

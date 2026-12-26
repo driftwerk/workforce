@@ -22,7 +22,8 @@
 //!   requests is read again every few minutes. Its checks finished on its
 //!   head, the session whose pull request it is is told the result, once a
 //!   head and outcome, a restart between or not; one that only names it
-//!   isn't, and with no session shown to own it none is ([`CrewHub::owns`]). Every one merged with its
+//!   isn't, and with no session shown to own it none is ([`CrewHub::owns`]):
+//!   with several on its branch, its boss is, in its plan's turn. Every one merged with its
 //!   ticket still open, its boss is told so in a line of its plan's
 //!   turn, once: whether that was the work (Done, and the close sweep
 //!   closes the session and the next tickets start) or what is left is
@@ -194,6 +195,18 @@ pub(crate) fn landed(pulls: &[(u64, Option<Pull>)]) -> Option<Landed> {
 fn pr_ref(repo: &str, n: u64) -> Option<PrRef> {
     let (owner, name) = repo.split_once('/')?;
     Some(PrRef::new(owner, name, i64::try_from(n).ok()?))
+}
+
+/// Whose a merged pull request is that isn't shown to be the session's that
+/// names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Whose {
+    /// Another session's, still open.
+    Anothers,
+    /// Kept as another's, which has closed.
+    Closed,
+    /// Nothing here says.
+    Unknown,
 }
 
 /// How what a session is told of its pull request `n`'s checks at `head`
@@ -590,13 +603,12 @@ impl CrewHub {
     }
 
     /// Whether `pull`, pull request `n` of `repo` that `v`'s account names,
-    /// is shown to be `v`'s, `boss`'s session: kept as started for it or
-    /// reviewed as its work, or `v` is the one session on its branch, as a
-    /// review's work is told ([`Self::worker_on`]). Named alone it isn't:
-    /// `v` may only have read it (HOP-19 was told to merge HOP-7's #1487).
+    /// is shown to be `v`'s: kept as started for it or reviewed as its
+    /// work, or `v` is the only open session on its branch, whoever runs
+    /// the others. Named alone it isn't: `v` may only have read it (HOP-19
+    /// was told to merge HOP-7's #1487).
     async fn owns(
         &self,
-        boss: &str,
         v: &workforce_desk::model::SessionView,
         repo: &str,
         n: u64,
@@ -617,29 +629,30 @@ impl CrewHub {
         // Its own folder first: every other is read only once it is there.
         match pull.branch.as_deref() {
             Some(b) if workspace::on_branch(&v.cwd, repo, b).await => {
-                self.worker_on(boss, &pr, repo, b).await == Some(v.id)
+                self.sessions_on(repo, b).await == [v.id]
             }
             _ => false,
         }
     }
 
-    /// Whether `pull`, pull request `n` of `repo` that isn't shown to be
-    /// `v`'s ([`Self::owns`]), is shown to be another session's: the one on
-    /// its branch, or one still open that is kept as working on it.
-    async fn anothers(
+    /// Whose `pull`, merged pull request `n` of `repo` that isn't shown to
+    /// be `v`'s ([`Self::owns`]), is.
+    async fn whose(
         &self,
         boss: &str,
         v: &workforce_desk::model::SessionView,
         repo: &str,
         n: u64,
         pull: &Pull,
-    ) -> bool {
+    ) -> Whose {
         let Some(pr) = pr_ref(repo, n) else {
-            return false;
+            return Whose::Unknown;
         };
         if let Some(b) = pull.branch.as_deref() {
-            if let Some(on) = self.worker_on(boss, &pr, repo, b).await {
-                return on != v.id;
+            if let [one] = self.sessions_on(repo, b).await[..] {
+                if one != v.id && self.runs(boss, one) {
+                    return Whose::Anothers;
+                }
             }
         }
         let kept = self
@@ -648,13 +661,63 @@ impl CrewHub {
             .sessions_of_pull(&pr)
             .await
             .unwrap_or_default();
-        kept.into_iter().any(|s| {
-            s != v.id
-                && self
-                    .desk
-                    .view(s)
-                    .is_ok_and(|o| o.state != SessionState::Closed)
-        })
+        match kept.iter().any(|s| self.is_open(*s)) {
+            true => Whose::Anothers,
+            false if kept.is_empty() => Whose::Unknown,
+            false => Whose::Closed,
+        }
+    }
+
+    /// Tells plan `id`'s turn, once a head and outcome, that the checks of
+    /// `pull`, open pull request `n` of `repo` that ticket `key`'s session
+    /// `v` names, finished, when `v` is on its branch with others and none
+    /// is shown to own it: no session is told, so its boss is, at any level.
+    async fn unclear_checks(
+        &self,
+        id: Uuid,
+        key: &str,
+        v: &workforce_desk::model::SessionView,
+        repo: &str,
+        n: u64,
+        pull: &Pull,
+    ) {
+        let (Some(pr), Some(head), Some(branch)) = (
+            pr_ref(repo, n),
+            pull.head.as_deref(),
+            pull.branch.as_deref(),
+        ) else {
+            return;
+        };
+        let outcome = match pull.checks.as_deref() {
+            Some("success") => "green".to_string(),
+            Some("failure") => match pull.failed.max(1) {
+                1 => "red (1 failed check)".into(),
+                f => format!("red ({f} failed checks)"),
+            },
+            _ => return,
+        };
+        let red = pull.checks.as_deref() == Some("failure");
+        let once = format!("unclear:{id}:{repo}#{n}:{head}:{red}");
+        let said = self.plan_watch.lock().done.contains(&once);
+        if said || !workspace::on_branch(&v.cwd, repo, branch).await {
+            return;
+        }
+        let on = self.sessions_on(repo, branch).await.len();
+        // One kept as its worker is told itself.
+        let kept = self.desk.store().sessions_of_pull(&pr).await;
+        if on < 2 || kept.is_ok_and(|kept| kept.iter().any(|s| self.is_open(*s))) {
+            return;
+        }
+        if !self.plan_watch.lock().done.insert(once) {
+            return;
+        }
+        self.wake_plan(
+            id,
+            format!(
+                "{key}: CI on #{n}'s head {} is {outcome} (checked on GitHub). Desk can't tell whose pull request it is: {on} open sessions are on its branch, {key}'s among them. No session was told: tell the one whose work it is (crew.nudge).",
+                short(head)
+            ),
+        );
     }
 
     /// `v`, ticket `t`'s session, finished its turn with the ticket open:
@@ -678,7 +741,9 @@ impl CrewHub {
             // One not shown to be its own: its checks aren't told it, and
             // being open it still keeps "every one merged" back.
             if let Some(open) = pull.as_mut().filter(|p| p.open) {
-                if !self.owns(boss, v, &repo, n, open).await {
+                if !self.owns(v, &repo, n, open).await {
+                    self.unclear_checks(p.summary.plan.id, key, v, &repo, n, open)
+                        .await;
                     open.checks = None;
                 }
             }
@@ -785,7 +850,7 @@ impl CrewHub {
                     return;
                 }
                 let tz = self.desk.timezone();
-                let (mut said, mut unknown) = (Vec::new(), Vec::new());
+                let (mut said, mut unknown, mut closed) = (Vec::new(), Vec::new(), Vec::new());
                 for (repo, (n, pull)) in repos.iter().zip(&pulls) {
                     let Some(pull) = pull.as_ref().filter(|p| p.merged) else {
                         continue;
@@ -794,11 +859,12 @@ impl CrewHub {
                     // shown to own is: its session leaves the branch as it
                     // merges, and with nothing said the ticket stands still
                     // (VEL-6, 19 Nov).
-                    if !self.owns(boss, v, repo, *n, pull).await {
-                        if self.anothers(boss, v, repo, *n, pull).await {
-                            continue;
+                    if !self.owns(v, repo, *n, pull).await {
+                        match self.whose(boss, v, repo, *n, pull).await {
+                            Whose::Anothers => continue,
+                            Whose::Closed => closed.push(format!("#{n}")),
+                            Whose::Unknown => unknown.push(format!("#{n}")),
                         }
-                        unknown.push(format!("#{n}"));
                     }
                     let at = pull
                         .merged_at
@@ -811,13 +877,19 @@ impl CrewHub {
                 if said.is_empty() || !self.plan_watch.lock().done.insert(once) {
                     return;
                 }
-                let whose = match unknown.is_empty() {
-                    true => String::new(),
-                    false => format!(
+                let mut whose = String::new();
+                if !unknown.is_empty() {
+                    whose += &format!(
                         "Desk couldn't tell whose pull request {} is: check it was this ticket's work before moving {key} to Done. ",
                         unknown.join(" or ")
-                    ),
-                };
+                    );
+                }
+                if !closed.is_empty() {
+                    whose += &format!(
+                        "Desk's record has {} as another session's work, and that session has closed: check it was this ticket's work before moving {key} to Done. ",
+                        closed.join(" and ")
+                    );
+                }
                 let line = format!(
                     "{key}: {} (checked on GitHub), and its session finished its turn; {key} is still in {}. \
                      {whose}If that was its work, move {key} to Done (crew.move_ticket): its session is closed and what \
@@ -891,18 +963,17 @@ impl CrewHub {
             Step::Lost => {
                 self.unreviewed_once(id, key, &pr, &head, "its review ended with no verdict")
             }
-            Step::Start => match self.worker_on(boss, &pr, &origin, &branch).await {
-                Some(work) if work == v.id => {
-                    self.start_review(service, o, id, key, v, pr, head).await
+            Step::Start => match self.worker_of(boss, &pr, &origin, &branch).await {
+                Some(work) => {
+                    self.start_review(service, o, id, key, v, work, pr, head)
+                        .await
                 }
-                // Its own session's to have reviewed, once that rests.
-                Some(_) => {}
                 None => self.unreviewed_once(
                     id,
                     key,
                     &pr,
                     &head,
-                    "Desk can't tell whose work it is: more than one session is on its branch, or a folder couldn't be read",
+                    "Desk can't tell whose work it is: more than one open session is on its branch, or its folder couldn't be read",
                 ),
             },
         }
@@ -940,8 +1011,9 @@ impl CrewHub {
     }
 
     /// Starts the review of ticket `key`'s `pr` at `head` as its boss, in
-    /// `v`'s repository: once a head, again next look while no slot is
-    /// free or it didn't start, its boss told once why it didn't.
+    /// `v`'s repository, kept as `work`'s work: once a head, again next
+    /// look while no slot is free or it didn't start, its boss told once why
+    /// it didn't.
     #[allow(clippy::too_many_arguments)]
     async fn start_review(
         &self,
@@ -950,6 +1022,7 @@ impl CrewHub {
         id: Uuid,
         key: &str,
         v: &workforce_desk::model::SessionView,
+        work: Uuid,
         pr: PrRef,
         head: String,
     ) {
@@ -973,7 +1046,7 @@ impl CrewHub {
             review_of: Some(ReviewOf {
                 pr: pr.clone(),
                 head_sha: head.clone(),
-                for_session: Some(v.id),
+                for_session: Some(work),
             }),
             pull: None,
         };

@@ -132,6 +132,26 @@ fn a_turn_end_carries_the_whole_reply_fenced_with_where_the_session_works() {
     });
 }
 
+/// VEL-88: a review's changes no session was given are the boss's to pass
+/// on, and its notice says so, quoted or digested.
+#[test]
+fn a_reviews_changes_passed_to_no_session_are_said_to_be() {
+    let c = change(
+        vec![Happened::Finished],
+        Some("The empty state is missing."),
+    );
+    let unpassed = Standing {
+        unpassed: true,
+        ..overseen()
+    };
+    for told in [drafted(&c, &unpassed), carded(&c, &unpassed)] {
+        let [d] = told.try_into().unwrap();
+        assert!(d.text.contains(UNPASSED), "{}", d.text);
+    }
+    let [d] = drafted(&c, &overseen()).try_into().unwrap();
+    assert!(!d.text.contains(UNPASSED), "{}", d.text);
+}
+
 #[test]
 fn a_reply_past_the_cap_keeps_its_end_and_says_where_the_rest_is() {
     let reply = format!("{}{}", "a".repeat(10_000), "b".repeat(REPLY_MAX));
