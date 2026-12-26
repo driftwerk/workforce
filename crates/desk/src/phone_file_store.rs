@@ -850,7 +850,8 @@ mod tests {
             whole(&store, (phone, loose), "a1").await;
             whole(&store, (phone, given), "a2").await;
             let of = said(&store, phone, given).await;
-            let gives = store.phone_files_given(AGENT, of, &[given], Uuid::new_v4());
+            let ids = [given];
+            let gives = store.phone_files_given(AGENT, of, &ids, Uuid::new_v4());
             assert!(gives.await.unwrap());
             store.phones_forget("person-1").await.unwrap();
             assert_eq!(over(&store).await, [gone("a1")]);
