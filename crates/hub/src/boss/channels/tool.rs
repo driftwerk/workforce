@@ -27,7 +27,7 @@ use crate::desk_crew::CrewHub;
 
 pub const NAME: &str = "crew.channel";
 
-const DESCRIPTION: &str = "Your channels: conversations of your own beside your main one with the person, each a channel for one piece of work or a thread of your DM, every one running at the same time as you. From main: list them (all: the archived too), open one for a piece of work at the top of your work list (item), hand an item to a channel (item, channel) or take it back into main (item), tell a channel something it should act on (channel, text), read what was said there lately (channel, since), close one whose work is closed (channel), make a thread the channel for a piece of work (channel, item), or move the person's words in main that are about one channel's work there with your answer to them (message: their message's id, channel), as their settings say: offered on a card, moved, or kept in main. From a channel: tell main what spans other work (text; wake: true only when main must act on it now, else it reaches main with its next turn), or read main (since); a thread reads main but tells it nothing. A channel is named by the channel id the Channels block gives, an item by its handle or id.";
+const DESCRIPTION: &str = "Your channels: conversations of your own beside your main one with the person, each a channel for one piece of work or a thread of your DM, every one running at the same time as you. From main: list them (all: the archived too), open one for a piece of work at the top of your work list (item), hand an item to a channel (item, channel) or take it back into main (item), tell a channel something it should act on (channel, text), read what was said there lately (channel, since), close one whose work is closed or taken back (channel), make a thread the channel for a piece of work (channel, item), or move the person's words in main that are about one channel's work there with your answer to them (message: their message's id, channel), as their settings say: offered on a card, moved, or kept in main. From a channel: tell main what spans other work (text; wake: true only when main must act on it now, else it reaches main with its next turn), or read main (since); a thread reads main but tells it nothing. A channel is named by the channel id the Channels block gives, an item by its handle or id.";
 
 text_enum!(Act {
     List => "list",
@@ -297,31 +297,12 @@ async fn closed(r: &Reached<'_>, input: &Value) -> Result<String, String> {
             "Not closed: {name} stands while channels are on, hearing of the sessions no channel holds."
         ));
     }
-    let items = store.items(r.main.id, false).await.map_err(unread)?;
-    let own = channel.child.as_ref().and_then(|c| c.item);
-    if let Some(open) = items
-        .iter()
-        .find(|i| Some(i.id) == own && i.held_by == Some(channel.id) && i.state.is_open())
-    {
+    if let Some(open) = store.close(channel.id).await.map_err(unkept)? {
         return Err(format!(
             "Not closed: its work “{}” is still open. Mark it done with crew.work (with its evidence), drop it, or take it back first.",
             open.title
         ));
     }
-    let held = |id: Option<Uuid>| {
-        id.and_then(|id| items.iter().find(|i| i.id == id))
-            .is_some_and(|i| i.held_by == Some(channel.id))
-    };
-    for top in items
-        .iter()
-        .filter(|i| i.held_by == Some(channel.id) && i.state.is_open() && !held(i.parent))
-    {
-        store.hand(top.id, r.main.id).await.map_err(unkept)?;
-    }
-    store
-        .set_channel_state(channel.id, ChannelState::Done)
-        .await
-        .map_err(unkept)?;
     Ok(format!(
         "Closed {name}; what it still held is yours again in main."
     ))

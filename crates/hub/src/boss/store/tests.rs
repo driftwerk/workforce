@@ -2722,6 +2722,65 @@ async fn held_by(store: &dyn BossStore, item: Uuid) -> Option<Uuid> {
     store.item(item).await.unwrap().unwrap().held_by
 }
 
+pub(super) async fn closing(store: &dyn BossStore) {
+    let main = conversation(store, &unique("kingsley"), "main").await;
+    let session = Uuid::new_v4();
+    let goal = store
+        .add_item(&item(main.id, "Billing export", 0))
+        .await
+        .unwrap();
+    let docs = store
+        .add_item(&WorkItem {
+            holder: Holder::Session(session),
+            ..item(main.id, "Docs", 1)
+        })
+        .await
+        .unwrap();
+    let page = store
+        .add_item(&WorkItem {
+            parent: Some(docs.id),
+            ..item(main.id, "Its first page", 2)
+        })
+        .await
+        .unwrap();
+    let billing = store
+        .ensure_child(Uuid::new_v4(), &main, Some(goal.id), "row-1")
+        .await
+        .unwrap();
+    let other = store
+        .ensure_child(Uuid::new_v4(), &main, None, "row-2")
+        .await
+        .unwrap();
+    let state = |id: Uuid| async move {
+        let c = store.conversation(id).await.unwrap().unwrap();
+        c.child.unwrap().state
+    };
+    for id in [goal.id, docs.id] {
+        assert!(store.hand(id, billing.id).await.unwrap());
+    }
+
+    let open = store.close(billing.id).await.unwrap();
+    assert_eq!(open.map(|i| i.id), Some(goal.id), "its own work is open");
+    assert_eq!(state(billing.id).await, ChannelState::Open);
+    assert_eq!(held_by(store, docs.id).await, Some(billing.id));
+
+    assert!(store.hand(goal.id, other.id).await.unwrap());
+    assert_eq!(store.close(billing.id).await.unwrap(), None);
+    assert_eq!(state(billing.id).await, ChannelState::Done);
+    assert_eq!(
+        held_by(store, goal.id).await,
+        Some(other.id),
+        "its own work, another channel's by now, stays there"
+    );
+    for id in [docs.id, page.id] {
+        assert_eq!(held_by(store, id).await, None, "what it held is main's");
+    }
+    let charge = store.charged_to(&session.to_string()).await.unwrap();
+    assert_eq!(charge.map(|c| c.conversation), Some(main.id));
+    assert!(!store.hand(docs.id, billing.id).await.unwrap());
+    assert!(store.close(main.id).await.is_err(), "main is never closed");
+}
+
 pub(super) async fn archiving(store: &dyn BossStore) {
     let main = conversation(store, &unique("kingsley"), "main").await;
     let ticketed = store
@@ -3363,6 +3422,7 @@ mod memory {
         promotions,
         open_cap,
         archiving,
+        closing,
         charges,
         digests,
         watch_children
@@ -3479,6 +3539,7 @@ mod postgres {
         promotions,
         open_cap,
         archiving,
+        closing,
         charges,
         digests,
         watch_children
