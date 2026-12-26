@@ -365,8 +365,9 @@ async fn the_persons_cleanup_of_a_machine_removes_every_session_there_at_rest() 
 
 /// On devbox, no boss of its own looks at its finished sessions: the main
 /// boss at the person's home, at Act fully, has devbox close each at rest
-/// a day there, whoever started it. One another boss runs, and one whose
-/// folder holds work, stay, the second said; below Act fully nothing goes.
+/// a day there, whoever started it, one a boss no longer there started
+/// among them; one whose folder holds work stays, said; below Act fully
+/// nothing goes.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_home_bosss_closer_closes_a_machines_finished_sessions_whoever_started_them() {
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
@@ -382,6 +383,10 @@ async fn the_home_bosss_closer_closes_a_machines_finished_sessions_whoever_start
         )
         .await
         .unwrap();
+        eventually("Desk to let go what no boss there runs", async || {
+            d.charge_of(mias).is_some_and(|c| !c.live()).then_some(())
+        })
+        .await;
         let dirty = dir.path().join("web-dirty");
         super::act_fully::repo(&dirty, "git@github.com:acme/web.git");
         let held = new_session(&d, &dirty, "web").await.id;
@@ -413,15 +418,18 @@ async fn the_home_bosss_closer_closes_a_machines_finished_sessions_whoever_start
         )
         .await;
         assert_eq!(out["status"], "ok", "{out}");
-        let closed: Vec<&str> = out["body"]["closed"]
+        let mut closed: Vec<&str> = out["body"]["closed"]
             .as_array()
             .unwrap()
             .iter()
             .filter_map(|s| s["session_id"].as_str())
             .collect();
-        assert_eq!(closed, [persons.to_string()], "{out}");
+        closed.sort_unstable();
+        let mut want = [persons.to_string(), mias.to_string()];
+        want.sort_unstable();
+        assert_eq!(closed, want, "{out}");
         assert!(!is_open(&d, persons), "{out}");
-        assert!(is_open(&d, mias), "another boss runs it: {out}");
+        assert!(!is_open(&d, mias), "no boss there runs it: {out}");
         assert!(is_open(&d, held), "{out}");
         let kept = out["body"]["kept_open"].to_string();
         assert!(
