@@ -5,6 +5,7 @@
 //! written ([`super::listen`]). A phone stops whichever
 //! agents it may message; letting a boss go on again is no phone's.
 
+use std::collections::HashSet;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
@@ -20,18 +21,17 @@ use workforce_common::channels::desk::{DeskTurn, DeskTurnContext};
 use workforce_common::channels::DESK_CHANNEL;
 use workforce_common::redact::tokenize_secrets;
 use workforce_common::secret_marker::SecretSource;
-use workforce_common::session::SessionAttachment;
 use workforce_common::trust::TrustLevel;
 use workforce_desk::attachments::MAX_PER_MESSAGE;
 use workforce_desk::phone::{speaker, speaking, Phone, PhoneRefused};
 use workforce_desk::phone_message_store::MessageState;
 
-use super::files::{carried, tidied};
+use super::files::{tidied, Carried};
 use super::messages::{paused, Sent};
 use super::reach::{Reach, Unreached};
 use crate::boss::person::{given, Via, Words, UNKEPT};
 use crate::desk_crew::deliver::{said_on_phone, theirs_mark};
-use crate::desk_crew::phone_said::{Said, Wording};
+use crate::desk_crew::phone_said::{ungiven, Said, Wording};
 use crate::desk_crew::CrewHub;
 use crate::gateway::{scope_refusal, GatewayState};
 use crate::serve::AgentService;
@@ -101,7 +101,7 @@ async fn says(
         id,
         text,
         spoken,
-        files,
+        mut files,
     }: Say,
 ) -> Response {
     let allowed = match phone.standing().await {
@@ -115,6 +115,8 @@ async fn says(
     if text.chars().count() > TEXT_MAX {
         return refused(StatusCode::BAD_REQUEST, "That message is too long.");
     }
+    let mut seen = HashSet::new();
+    files.retain(|file| seen.insert(*file));
     if files.len() > MAX_PER_MESSAGE {
         let most = format!("A message carries at most {MAX_PER_MESSAGE} files.");
         return refused(StatusCode::BAD_REQUEST, &most);
@@ -196,9 +198,9 @@ impl Message<'_> {
         }
     }
 
-    async fn carries(&self) -> Result<Vec<SessionAttachment>, Response> {
-        let of = (self.phone.id(), self.id);
-        carried(self.crew, self.service, self.person, of, self.files).await
+    async fn carries(&self) -> Result<Carried, Response> {
+        let (store, agent) = (self.crew.desk().store(), self.service.agent_id.as_str());
+        Carried::on(store, agent, (self.phone.id(), self.id), self.files).await
     }
 
     fn read(&self) -> String {
@@ -269,12 +271,15 @@ impl Message<'_> {
             Some((bosses, c)) => bosses.store.noticed(c, &via.dedupe(&mark)).await,
             None => Ok(None),
         };
-        let (read, files) = match noticed.map_err(|e| self.unread(&e))? {
+        let (read, carried) = match noticed.map_err(|e| self.unread(&e))? {
             Some(_) => (self.read(), self.carries().await.unwrap_or_default()),
             None => (self.admitted().await?, self.carries().await?),
         };
+        let (store, of) = (self.crew.desk().store(), (self.phone.id(), self.id));
+        let files = carried.handed_over(store, self.service, &dm, of).await;
+        let files = files.map_err(|e| self.unread(&e))?;
         let words = Words {
-            id: mark,
+            id: mark.clone(),
             text: &read,
             shown: self.text,
             mark: context.turn.mark(),
@@ -284,10 +289,14 @@ impl Message<'_> {
             unseen: None,
             spoken: self.spoken,
         };
-        given(state, self.service, &dm.id, self.person, &context, words)
+        let given = given(state, self.service, &dm.id, self.person, &context, words)
             .await
-            .ok_or_else(unkept)?
-            .map_err(|why| refused(StatusCode::SERVICE_UNAVAILABLE, &why))?;
+            .ok_or_else(unkept)
+            .and_then(|given| given.map_err(|why| refused(StatusCode::SERVICE_UNAVAILABLE, &why)));
+        if given.is_err() {
+            ungiven(store, self.service, self.person, &mark, of, None).await;
+        }
+        given?;
         if !self.stays(state).await.map_err(|e| self.unread(&e))? {
             return Ok(taken_back());
         }

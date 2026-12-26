@@ -77,6 +77,15 @@ pub trait ArtifactStore: Send + Sync {
         Ok(bytes.len() as u64)
     }
 
+    /// The bytes of the artifact's body from the one `first` to the one
+    /// `last`. The default takes them from the whole of it.
+    fn read_part(&self, agent_id: &str, id: &ArtifactId, first: u64, last: u64) -> Result<Vec<u8>> {
+        let whole = self.read(agent_id, id)?.into_bytes()?;
+        let end = usize::try_from(last)?.saturating_add(1).min(whole.len());
+        let first = usize::try_from(first)?.min(end);
+        Ok(whole[first..end].to_vec())
+    }
+
     /// Absolute path of the artifact body when the store keeps bodies as
     /// plain files ([`FsArtifactStore`]). `None` for stores that must
     /// materialise bytes — callers fall back to [`read`]. Lets serving
@@ -95,10 +104,10 @@ pub trait ArtifactStore: Send + Sync {
             .map(|metadata| metadata.len()))
     }
 
-    /// Best-effort immediate removal of an artifact (body + metadata) —
-    /// e.g. a multi-file upload rolled back after one file trips the size
-    /// cap. Default no-op: TTL-based purging covers stores without cheap
-    /// deletes (S3 lifecycle rules own GC there).
+    /// Immediate removal of an artifact (body + metadata), e.g. a multi-file
+    /// upload rolled back after one file trips the size cap. One that isn't
+    /// there is no error. Default no-op: TTL-based purging covers stores
+    /// without deletes.
     fn delete(&self, _agent_id: &str, _id: &ArtifactId) -> Result<()> {
         Ok(())
     }
@@ -178,6 +187,13 @@ impl Sidecar {
             Ok(age) => age >= self.descriptor.ttl(),
             Err(_) => false,
         }
+    }
+}
+
+fn remove_if_there(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
     }
 }
 
@@ -510,10 +526,9 @@ impl ArtifactStore for FsArtifactStore {
 
     fn delete(&self, agent_id: &str, id: &ArtifactId) -> Result<()> {
         if let Some(sidecar) = self.load_sidecar(agent_id, id)? {
-            let _ = fs::remove_file(self.body_path(agent_id, id, sidecar.descriptor.mime)?);
+            remove_if_there(&self.body_path(agent_id, id, sidecar.descriptor.mime)?)?;
         }
-        let _ = fs::remove_file(self.meta_path(agent_id, id)?);
-        Ok(())
+        remove_if_there(&self.meta_path(agent_id, id)?)
     }
 
     fn purge_expired(&self) -> Result<usize> {

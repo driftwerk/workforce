@@ -364,9 +364,13 @@ mod kept {
             caption: file.caption.as_deref().map(crate::desk_surface::shown),
             at: Utc::now(),
         };
-        if let Err(e) = desk.store().put_attachment(&kept).await {
-            warn!(error = %e, artifact_id = artifact_id.as_str(), "keeping a conversation's file failed");
-            return;
+        match desk.store().put_attachment(&kept).await {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(e) => {
+                warn!(error = %e, artifact_id = artifact_id.as_str(), "keeping a conversation's file failed");
+                return;
+            }
         }
         if media_type.starts_with("video/")
             || media_type.starts_with("audio/")
@@ -415,12 +419,18 @@ mod kept {
                     return;
                 }
             };
-            if let Err(e) = desk
+            let described = desk
                 .store()
                 .describe_attachment(id.as_str(), None, None, None, Some(thumb.as_str()))
-                .await
-            {
-                warn!(error = %e, "keeping a PDF's thumbnail failed");
+                .await;
+            match described {
+                Ok(true) => {}
+                Ok(false) => {
+                    if let Err(e) = store.delete(agent, &thumb) {
+                        warn!(error = %e, "deleting the thumbnail of a file that is gone failed");
+                    }
+                }
+                Err(e) => warn!(error = %e, "keeping a PDF's thumbnail failed"),
             }
             return;
         }
@@ -1331,7 +1341,7 @@ pub(crate) fn serve_to(
         }
     }
     serve(
-        store.as_ref(),
+        &store,
         service.agent_id.as_str(),
         &id,
         &descriptor,
@@ -1376,11 +1386,40 @@ fn range_of(range: Option<&HeaderValue>, len: u64) -> Result<Option<(u64, u64)>,
     Ok(Some((first, last)))
 }
 
+/// How much of a file whose store has no path to it is read at once.
+const READ_AT_ONCE: u64 = 1024 * 1024;
+
+/// The `count` bytes of the file `id` from the one `first`, read from its
+/// store as they are sent.
+fn parts(
+    store: Arc<dyn ArtifactStore>,
+    agent: &str,
+    id: &ArtifactId,
+    first: u64,
+    count: u64,
+) -> impl futures::Stream<Item = eyre::Result<axum::body::Bytes>> + Send + 'static {
+    let (agent, id, end) = (agent.to_string(), id.clone(), first + count);
+    futures::stream::try_unfold(first, move |at| {
+        let (store, agent, id) = (Arc::clone(&store), agent.clone(), id.clone());
+        async move {
+            if at >= end {
+                return Ok(None);
+            }
+            let last = end.min(at + READ_AT_ONCE) - 1;
+            let read = move || store.read_part(&agent, &id, at, last);
+            let part = tokio::task::spawn_blocking(read).await??;
+            eyre::ensure!(!part.is_empty(), "a file ended before its size");
+            let next = at + part.len() as u64;
+            Ok(Some((axum::body::Bytes::from(part), next)))
+        }
+    })
+}
+
 /// Serves the file `id`: by a short-lived signed link where the store has
-/// them (it serves ranges itself) and `linked` lets it, else from disk or memory, a `Range` in
-/// part.
+/// them (it serves ranges itself) and `linked` lets it, else from its store a
+/// piece at a time, a `Range` in part.
 fn serve(
-    store: &dyn ArtifactStore,
+    store: &Arc<dyn ArtifactStore>,
     agent: &str,
     id: &ArtifactId,
     descriptor: &ArtifactDescriptor,
@@ -1399,23 +1438,14 @@ fn serve(
             return refused(StatusCode::INTERNAL_SERVER_ERROR, "could not read the file");
         }
     }
-    enum Body {
-        File(std::path::PathBuf),
-        Bytes(Vec<u8>),
-    }
-    let body = match store.body_file_path(agent, id) {
-        Ok(Some(path)) => Body::File(path),
-        _ => match store.read(agent, id).and_then(|b| b.into_bytes()) {
-            Ok(bytes) => Body::Bytes(bytes),
-            Err(_) => return refused(StatusCode::NOT_FOUND, "no such file"),
-        },
-    };
-    let len = match &body {
-        Body::File(path) => match std::fs::metadata(path) {
-            Ok(m) => m.len(),
-            Err(_) => return refused(StatusCode::NOT_FOUND, "no such file"),
-        },
-        Body::Bytes(bytes) => bytes.len() as u64,
+    let path = store.body_file_path(agent, id).ok().flatten();
+    let len = match store.body_size(agent, id) {
+        Ok(Some(len)) => len,
+        Ok(None) => return refused(StatusCode::NOT_FOUND, "no such file"),
+        Err(e) => {
+            warn!(error = %e, "asking a file's size of its store failed");
+            return refused(StatusCode::INTERNAL_SERVER_ERROR, "could not read the file");
+        }
     };
     let part = match range_of(range, len) {
         Ok(part) => part,
@@ -1429,8 +1459,8 @@ fn serve(
     };
     let (first, last) = part.unwrap_or((0, len.saturating_sub(1)));
     let count = if len == 0 { 0 } else { last - first + 1 };
-    let mut response = match body {
-        Body::File(path) => {
+    let mut response = match path {
+        Some(path) => {
             use std::io::Seek;
             use tokio::io::AsyncReadExt;
             let mut file = match std::fs::File::open(&path) {
@@ -1445,12 +1475,13 @@ fn serve(
                 tokio_util::io::ReaderStream::new(reader),
             ))
         }
-        Body::Bytes(bytes) => {
-            let end = (first + count) as usize;
-            Response::new(axum::body::Body::from(
-                bytes[first as usize..end.min(bytes.len())].to_vec(),
-            ))
-        }
+        None => Response::new(axum::body::Body::from_stream(parts(
+            Arc::clone(store),
+            agent,
+            id,
+            first,
+            count,
+        ))),
     };
     let media_type = descriptor
         .media_type

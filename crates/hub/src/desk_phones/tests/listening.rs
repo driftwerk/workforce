@@ -1678,6 +1678,7 @@ async fn a_conversing_boss_is_heard_by_what_it_tells_and_which_message_that_answ
 #[tokio::test(flavor = "multi_thread")]
 async fn a_phone_is_offered_to_listen_on_its_link() {
     with_test_pool(build_pool, |pool| async move {
+        crate::desk_attachments::tests::store();
         let dir = tempfile::tempdir().unwrap();
         let hub = hub(pool, dir.path()).await;
         let phone = hub.paired(false).await;

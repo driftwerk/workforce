@@ -196,11 +196,11 @@ fn dimension(v: Option<u32>) -> Option<i32> {
 }
 
 impl DeskStore {
-    /// Keeps a file of a conversation. An artifact is one file: keeping it
-    /// again changes nothing.
-    pub async fn put_attachment(&self, k: &Kept) -> Result<()> {
+    /// Keeps a file of a conversation: whether it is new. An artifact is one
+    /// file: keeping it again changes nothing.
+    pub async fn put_attachment(&self, k: &Kept) -> Result<bool> {
         let client = self.pool().get().await?;
-        client
+        let new = client
             .execute(
                 &format!(
                     "INSERT INTO attachments ({COLUMNS}) \
@@ -228,7 +228,7 @@ impl DeskStore {
             )
             .await
             .context("keeping a conversation's file")?;
-        Ok(())
+        Ok(new == 1)
     }
 
     /// The files kept for session `session_id` are `owner`'s, on
@@ -265,6 +265,7 @@ impl DeskStore {
 
     /// What was learnt about a kept file after it was kept: its size on
     /// screen, its length, its thumbnail. `None` leaves a field as it is.
+    /// Whether it is still kept.
     pub async fn describe_attachment(
         &self,
         artifact_id: &str,
@@ -272,9 +273,9 @@ impl DeskStore {
         height: Option<u32>,
         duration: Option<f64>,
         thumbnail_id: Option<&str>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let client = self.pool().get().await?;
-        client
+        let kept = client
             .execute(
                 "UPDATE attachments SET width = COALESCE($2, width), \
                  height = COALESCE($3, height), duration = COALESCE($4, duration), \
@@ -289,7 +290,7 @@ impl DeskStore {
             )
             .await
             .context("describing a conversation's file")?;
-        Ok(())
+        Ok(kept == 1)
     }
 
     pub async fn attachment(&self, artifact_id: &str) -> Result<Option<Kept>> {

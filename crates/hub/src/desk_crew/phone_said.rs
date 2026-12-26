@@ -33,6 +33,7 @@ use super::deliver::{dm_turn_on, sent_from, theirs_mark, told_when_asked};
 use super::CrewHub;
 use crate::boss::store::{BossStore, Conversation};
 use crate::boss::work::asks::messages_of;
+use crate::desk_phones::files::Carried;
 use crate::desk_phones::reach::{Reach, Unreached};
 use crate::gateway::steer;
 use crate::hub_core::live_turns::TurnBusy;
@@ -68,8 +69,7 @@ pub(crate) enum Said {
 #[derive(Debug, Default)]
 pub(crate) struct Wording {
     pub text: String,
-    /// The files it carries, in the agent's store.
-    pub files: Vec<SessionAttachment>,
+    pub files: Carried,
     /// Said aloud, its answer to be heard.
     pub spoken: bool,
 }
@@ -148,6 +148,27 @@ fn dm_holds(service: &AgentService, owner: &str, mark: &str) -> Result<bool> {
     let sessions = service.sessions.as_ref();
     let dm = sessions.get_or_create(DESK_CHANNEL, owner, service.agent_id.as_str())?;
     holds(sessions, &dm.id, mark)
+}
+
+/// Keeps that the agent of `service` wasn't given the files of the message
+/// `of`, whose turn known by `begun` didn't take it, as the DM of `owner`
+/// doesn't hold it under `mark`.
+pub(crate) async fn ungiven(
+    store: &DeskStore,
+    service: &AgentService,
+    owner: &str,
+    mark: &str,
+    of: Named,
+    begun: Option<Uuid>,
+) {
+    let agent = service.agent_id.as_str();
+    let ungiven = async {
+        match dm_holds(service, owner, mark)? {
+            true => Ok(()),
+            false => store.phone_files_ungiven(agent, of, begun).await,
+        }
+    };
+    noted(agent, ungiven).await;
 }
 
 /// What answers the message kept under `mark` in the DM of `owner` with the
@@ -332,6 +353,17 @@ impl Message<'_> {
     fn held(&self) -> Result<bool> {
         dm_holds(self.service, self.owner, self.mark)
     }
+
+    /// Its files, which its agent has from now on.
+    async fn handed_over(&self, store: &DeskStore) -> Result<Vec<SessionAttachment>> {
+        let agent = self.service.agent_id.as_str();
+        let sessions = &self.service.sessions;
+        let dm = sessions.get_or_create(DESK_CHANNEL, self.owner, agent)?;
+        let files = &self.said.files;
+        files
+            .handed_over(store, self.service, &dm, self.kept.of)
+            .await
+    }
 }
 
 /// A message on its way, as every copy of the hub knows it.
@@ -389,6 +421,19 @@ impl<'a> Kept<'a> {
 struct Begins<'a>(Kept<'a>, Begun);
 
 impl Begins<'_> {
+    /// The turn it was to have never kept `message`, so its files aren't the
+    /// agent's.
+    async fn ungiven(self, message: &Message<'_>) {
+        let Self(Kept { store, of, .. }, Begun::Now(begun)) = self else {
+            return;
+        };
+        if message.said.files.is_empty() {
+            return;
+        }
+        let (service, owner) = (message.service, message.owner);
+        ungiven(store, service, owner, message.mark, of, Some(begun)).await;
+    }
+
     /// The turn it was to have didn't take it.
     async fn waits(self) {
         let Self(Kept { store, agent, of }, Begun::Now(begun)) = self else {
@@ -542,6 +587,7 @@ impl CrewHub {
                     return Ok(());
                 }
                 let begins = message.kept.begins().await?;
+                let files = message.handed_over(self.desk.store()).await?;
                 let (asked, heard) = tokio::sync::oneshot::channel();
                 let turn = told_when_asked(
                     asked,
@@ -550,15 +596,22 @@ impl CrewHub {
                         message.owner,
                         message.id.to_string(),
                         message.said,
+                        files,
                     )),
                 );
                 let told = async {
-                    if heard.await.is_ok() {
+                    let has = heard.await.is_ok();
+                    if has {
                         self.has_its_turn(message, begins, true).await;
                         at.send_replace(Said::Kept);
                     }
+                    has
                 };
-                let answered = tokio::join!(turn, told).0.map(drop);
+                let (answered, has) = tokio::join!(turn, told);
+                let answered = answered.map(drop);
+                if !has {
+                    begins.ungiven(message).await;
+                }
                 if answered.as_ref().is_err_and(session_turn_claim::held) {
                     begins.waits().await;
                 }

@@ -307,7 +307,8 @@ async fn run(socket: WebSocket, state: Arc<GatewayState>, mut listener: Listener
             .chain(
                 by.phone()
                     .into_iter()
-                    .flat_map(|_| [listen::FEATURE, files::FEATURE].map(str::to_string)),
+                    .flat_map(|_| std::iter::once(listen::FEATURE).chain(files::offered()))
+                    .map(str::to_string),
             )
             .collect(),
     };

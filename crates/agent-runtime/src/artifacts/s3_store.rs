@@ -18,7 +18,7 @@
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
-use aws_sdk_s3::error::ProvideErrorMetadata;
+use aws_sdk_s3::error::{DisplayErrorContext, ProvideErrorMetadata};
 use aws_sdk_s3::presigning::PresigningConfig;
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::Client;
@@ -172,6 +172,10 @@ impl S3ArtifactStore {
             .send()
             .await
             .map_err(|e| eyre!("put_object {key} failed: {e}"))?;
+        self.put_sidecar(key, sidecar).await
+    }
+
+    async fn put_sidecar(&self, key: &str, sidecar: &Sidecar) -> Result<()> {
         let meta_key = sidecar_key(key);
         self.client
             .put_object()
@@ -183,6 +187,62 @@ impl S3ArtifactStore {
             .await
             .map_err(|e| eyre!("put_object {meta_key} failed: {e}"))?;
         Ok(())
+    }
+
+    async fn delete_key(&self, key: &str) -> Result<()> {
+        self.client
+            .delete_object()
+            .bucket(&self.bucket)
+            .key(key)
+            .send()
+            .await
+            .map_err(|e| eyre!("delete_object {key} failed: {}", DisplayErrorContext(&e)))?;
+        Ok(())
+    }
+
+    /// Deletes both objects. Where the hub may not delete, the sidecar says
+    /// that the artifact is over, so nothing reads it until the bucket's
+    /// lifecycle rule takes it.
+    async fn delete_async(&self, agent_id: &str, id: &ArtifactId) -> Result<()> {
+        let key = object_key(&self.prefix, agent_id, id)?;
+        let deleted = match self.delete_key(&key).await {
+            Ok(()) => self.delete_key(&sidecar_key(&key)).await,
+            refused => refused,
+        };
+        let Err(refused) = deleted else {
+            return Ok(());
+        };
+        tracing::warn!(error = %refused, "an artifact couldn't be deleted, and is kept as expired");
+        let Some(mut sidecar) = self.load_sidecar(agent_id, id).await? else {
+            return Ok(());
+        };
+        sidecar.descriptor.ttl_seconds = 0;
+        self.put_sidecar(&key, &sidecar).await
+    }
+
+    async fn read_part_async(
+        &self,
+        agent_id: &str,
+        id: &ArtifactId,
+        first: u64,
+        last: u64,
+    ) -> Result<Vec<u8>> {
+        let key = object_key(&self.prefix, agent_id, id)?;
+        let part = self
+            .client
+            .get_object()
+            .bucket(&self.bucket)
+            .key(&key)
+            .range(format!("bytes={first}-{last}"))
+            .send()
+            .await
+            .map_err(|e| eyre!("get_object {key} failed: {e}"))?;
+        let bytes = part
+            .body
+            .collect()
+            .await
+            .map_err(|e| eyre!("read artifact {id} body failed: {e}"))?;
+        Ok(bytes.into_bytes().to_vec())
     }
 
     async fn write_from_path_async(
@@ -437,6 +497,14 @@ impl super::store::ArtifactStore for S3ArtifactStore {
         None
     }
 
+    fn read_part(&self, agent_id: &str, id: &ArtifactId, first: u64, last: u64) -> Result<Vec<u8>> {
+        Self::now_block_on(self.read_part_async(agent_id, id, first, last))
+    }
+
+    fn delete(&self, agent_id: &str, id: &ArtifactId) -> Result<()> {
+        Self::now_block_on(self.delete_async(agent_id, id))
+    }
+
     /// Rewrites the sidecar with the longer life. A bucket lifecycle rule
     /// still deletes objects on its own schedule, whatever the sidecar says.
     fn retain(
@@ -456,16 +524,8 @@ impl super::store::ArtifactStore for S3ArtifactStore {
                 return Ok(false);
             };
             if let Some(kept) = sidecar.retained(now, ttl, session) {
-                let meta_key = sidecar_key(&object_key(&self.prefix, agent_id, id)?);
-                self.client
-                    .put_object()
-                    .bucket(&self.bucket)
-                    .key(&meta_key)
-                    .content_type("application/json")
-                    .body(ByteStream::from(sidecar_bytes(&kept)?))
-                    .send()
-                    .await
-                    .map_err(|e| eyre!("put_object {meta_key} failed: {e}"))?;
+                let key = object_key(&self.prefix, agent_id, id)?;
+                self.put_sidecar(&key, &kept).await?;
             }
             Ok(true)
         })
@@ -661,6 +721,61 @@ mod tests {
             .await;
         let err = store.body_size("agent-a", &id).unwrap_err().to_string();
         assert!(err.contains("head_object"), "{err}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_part_of_a_body_is_all_that_is_downloaded() {
+        use wiremock::matchers::{header, method};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(header("range", "bytes=2-4"))
+            .respond_with(ResponseTemplate::new(206).set_body_bytes(b"cde".to_vec()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let part = store_at(&server).read_part("agent-a", &ArtifactId::fresh(), 2, 4);
+        assert_eq!(part.unwrap(), b"cde");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_artifact_is_deleted_or_expired_where_the_hub_may_not_delete() {
+        use wiremock::matchers::{body_string_contains, method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("DELETE"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let (store, id) = (store_at(&server), ArtifactId::fresh());
+        store.delete("agent-a", &id).unwrap();
+        server.verify().await;
+
+        server.reset().await;
+        let sidecar = Sidecar {
+            descriptor: descriptor("agent-a", ContentType::OctetStream),
+            created_at_secs: now_secs(),
+        };
+        Mock::given(method("DELETE"))
+            .respond_with(ResponseTemplate::new(403))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"\.meta\.json$"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_bytes(sidecar_bytes(&sidecar).unwrap()),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path_regex(r"\.meta\.json$"))
+            .and(body_string_contains(r#""ttl_seconds":0"#))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        store.delete("agent-a", &id).unwrap();
     }
 
     // --- gated round-trip against localstack / real S3 ---

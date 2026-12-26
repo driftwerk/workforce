@@ -823,7 +823,7 @@ async fn a_phones_turn_knows_its_phone_and_its_message() {
                 text: text.into(),
                 ..Default::default()
             };
-            let turn = crew.run_dm_turn_as(&scout, PERSON, id.into(), &said);
+            let turn = crew.run_dm_turn_as(&scout, PERSON, id.into(), &said, Vec::new());
             speaking(Some(phone), turn).await.unwrap();
         }
 

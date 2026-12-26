@@ -131,7 +131,7 @@ impl CrewHub {
     }
 
     /// [`Self::run_dm_turn`] on what the person `said` themselves, a message
-    /// that has the id `id`: kept under it with its files, and answered to be
+    /// that has the id `id`: kept under it with its `files`, and answered to be
     /// heard when it was spoken.
     pub(super) async fn run_dm_turn_as(
         &self,
@@ -139,12 +139,13 @@ impl CrewHub {
         owner: &str,
         id: String,
         said: &Wording,
+        files: Vec<SessionAttachment>,
     ) -> Result<(String, String)> {
         let turn = self.run_dm_turn(service, owner, &said.text, 0, None, Some(Speaker::you()));
         let said_as = SaidAs {
             id,
             spoken: said.spoken,
-            files: said.files.clone(),
+            files,
         };
         SAID_AS.scope(said_as, turn).await
     }

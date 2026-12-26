@@ -147,7 +147,7 @@ async fn is_said_with_its_files(oversight: &'static str) {
             assert_eq!(said, (StatusCode::OK, json!({ "kept": true })));
         }
         let carried = SessionAttachment::from_artifact("Dog.png", "image/png", &artifact);
-        assert_eq!(hub.files(), [(String::new(), vec![carried])]);
+        assert_eq!(hub.files(), [(String::new(), vec![carried.clone()])]);
         assert!(is_stored(&artifact));
 
         let path = "/api/desk/conversations/scout";
@@ -156,18 +156,17 @@ async fn is_said_with_its_files(oversight: &'static str) {
         let shown: Vec<_> = shown.filter(|m| m["from"] == "user").collect();
         assert_eq!(shown[0]["attachments"][0]["artifact_id"], json!(artifact));
 
-        let on_another = json!({ "id": Uuid::new_v4(), "text": "And", "files": [picture] });
         let unknown = json!({ "id": Uuid::new_v4(), "text": "And", "files": [Uuid::new_v4()] });
-        for body in [on_another, unknown] {
-            let (status, said) = ask(&app, "POST", SAY, body).await;
-            assert_eq!(status, StatusCode::CONFLICT, "{said}");
-        }
-        assert_eq!(hub.files().len(), 1, "neither was said without its file");
+        let (status, said) = ask(&app, "POST", SAY, unknown).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{said}");
+        assert_eq!(hub.files().len(), 1, "it wasn't said without its file");
+        let again = json!({ "id": Uuid::new_v4(), "text": "And", "files": [picture, picture] });
+        let said = ask(&app, "POST", SAY, again).await;
+        assert_eq!(said, (StatusCode::OK, json!({ "kept": true })));
+        assert_eq!(hub.files()[1], ("And".to_string(), vec![carried]));
 
-        assert!(call(&app, "DELETE", &file_at(picture), b"")
-            .await
-            .0
-            .is_success());
+        let (status, _) = call(&app, "DELETE", &file_at(picture), b"").await;
+        assert_eq!(status, StatusCode::CONFLICT, "its agent has it");
         let removed = hub.other.store().phone_remove(&hub.person, phone);
         assert!(removed.await.unwrap());
         crate::desk_phones::files::tidied(hub.other.store()).await;
@@ -216,6 +215,45 @@ async fn a_message_with_files_waits_for_a_turn_of_its_own_and_takes_them_along_w
         let (status, said) = ask(&app, "POST", &stop_of(id), json!({})).await;
         assert_eq!((status, &said["stopped"]), (StatusCode::OK, &json!(true)));
         assert!(!is_stored(&artifact));
+    })
+    .await;
+}
+
+/// The last piece sent several times at once is one file, and a file that
+/// came otherwise than it was sent is asked for from its start.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_is_put_together_once_and_only_as_it_was_sent() {
+    with_test_pool(build_pool, |pool| async move {
+        store();
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub_overseen(pool, dir.path(), "[oversight]\nenabled = true\n").await;
+        let phone = hub.paired(false).await;
+        let app = hub.phones.router(&hub.phones.connect(phone).await.unwrap());
+        let id = Uuid::new_v4();
+        assert_eq!(piece(&app, id, 0, &PNG[..HALF]).await.0, StatusCode::OK);
+        let last = || piece(&app, id, HALF, &PNG[HALF..]);
+        let all = futures::future::join_all((0..8).map(|_| last())).await;
+        let (_, whole) = last().await;
+        assert!(whole["file"]["artifact_id"].is_string(), "{whole}");
+        for (status, said) in all {
+            match status {
+                StatusCode::OK => assert_eq!(said, whole),
+                status => assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE),
+            }
+        }
+
+        let hash = |bytes: &[u8]| hex::encode(<sha2::Sha256 as sha2::Digest>::digest(bytes));
+        let id = Uuid::new_v4();
+        for (sent, status) in [
+            (hash(b"another"), StatusCode::SERVICE_UNAVAILABLE),
+            (hash(PNG), StatusCode::OK),
+        ] {
+            let had = piece(&app, id, 0, b"").await;
+            assert_eq!(had, (StatusCode::OK, json!({ "had": 0 })));
+            let (at, size) = (file_at(id), PNG.len());
+            let path = format!("{at}?name=Dog.png&size={size}&at=0&sha256={sent}");
+            assert_eq!(call(&app, "PUT", &path, PNG).await.0, status);
+        }
     })
     .await;
 }
