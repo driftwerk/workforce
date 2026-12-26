@@ -1489,7 +1489,8 @@ async fn at_act_fully_the_main_boss_has_each_machine_close_its_finished_sessions
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
         let base = std::fs::canonicalize(dir.path()).unwrap();
-        let (overseer, crew, d, _llm) = overseeing(&base, pool, "ok", FULL, &[]).await;
+        let closer = "[oversight]\nenabled = true\nlevel = \"full\"\n";
+        let (overseer, crew, d, _llm) = overseeing(&base, pool, "ok", closer, &[]).await;
         let (closed, kept) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
         let carried: Arc<parking_lot::Mutex<Vec<RelayCall>>> = Arc::default();
         let poller = {

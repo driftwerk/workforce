@@ -133,33 +133,10 @@ fn is_open(d: &Desk, id: Uuid) -> bool {
     d.view(id).is_ok_and(|v| v.state != SessionState::Closed)
 }
 
-/// A Codex session in `base` the person started, stopped.
-async fn stopped_codex(b: &Boss, base: &Path, name: &str) -> SessionView {
-    let s =
-        b.d.create(
-            workforce_desk::model::NewSession {
-                fresh_worktree: false,
-                worktree_beside: false,
-                engine: workforce_desk::model::Engine::Codex,
-                view: None,
-                name: name.into(),
-                cwd: base.to_string_lossy().into_owned(),
-                goal: "Upgrade the date picker".into(),
-                worktree: None,
-                prompt: None,
-                approvals: None,
-                approve_for_me: false,
-                fast: false,
-                model: None,
-                account: None,
-                env: Default::default(),
-                group: None,
-                review_of: None,
-            },
-            Some(By::you()),
-        )
-        .await
-        .unwrap();
+/// A session in `base` the person started, stopped before its CLI said
+/// which conversation it is: nothing of its engine's to resume.
+async fn stopped_unheard(b: &Boss, base: &Path, name: &str) -> SessionView {
+    let s = new_session(&b.d, base, name).await;
     b.d.stop(s.id, None).unwrap();
     eventually("it to stop", async || {
         b.d.view(s.id).ok().filter(|v| !v.live)
@@ -556,7 +533,7 @@ async fn a_cleanup_the_person_asked_for_in_their_words_removes_every_session_at_
             b.d.view(closed_by_them.id).unwrap().state,
             SessionState::Closed
         );
-        let codex = stopped_codex(&b, &base, "codex-web").await;
+        let unheard = stopped_unheard(&b, &base, "unheard").await;
         let watched = rested_in(&b, &base, &base, "watched", None).await;
         prompted(&b, &base, &watched).await;
         let c = b.store.conversation(b.conversation).await.unwrap().unwrap();
@@ -571,7 +548,7 @@ async fn a_cleanup_the_person_asked_for_in_their_words_removes_every_session_at_
             .await
             .unwrap();
         assert_eq!(r["not_done"], json!([]), "{r}");
-        for s in [&own, &theirs, &taken, &closed_by_them, &codex] {
+        for s in [&own, &theirs, &taken, &closed_by_them, &unheard] {
             eventually("it gone from the sidebar", async || {
                 b.d.view(s.id).is_err().then_some(())
             })

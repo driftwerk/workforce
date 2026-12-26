@@ -90,6 +90,9 @@ const PULLS_MAX: usize = 5;
 /// How often the person's machines are asked to close their finished
 /// sessions.
 const MACHINES_EVERY: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+/// What a note of a machine's session is kept by, so it is said once
+/// though no session here is it.
+const ON_A_MACHINE: &str = "machine:";
 /// Why the closer at the person's home has a machine close its finished
 /// sessions, as Activity there says it.
 const MACHINE_FINISHED: &str = "Its work is finished: it sat a day at rest with nothing open.";
@@ -561,7 +564,8 @@ impl CrewHub {
             let mut c = self.closing.lock();
             c.said_done
                 .retain(|id, (prompts, _)| open.get(id) == Some(prompts));
-            c.told.retain(|(id, _)| open.contains_key(id));
+            c.told
+                .retain(|(id, what)| open.contains_key(id) || what.starts_with(ON_A_MACHINE));
         }
         let overseers = self.overseers();
         let bosses: HashSet<&str> = overseers.iter().map(|(s, _)| s.agent_id.as_str()).collect();
@@ -724,13 +728,13 @@ impl CrewHub {
             for (id, name, why, kind) in said {
                 tracing::info!(%machine, session = %id, %boss, %name, %why, ?kind, "a boss looked at a finished session on a machine");
                 let what = match kind {
-                    ClosedKind::Closed => "closed",
-                    _ => "open",
+                    ClosedKind::Closed => format!("{ON_A_MACHINE}closed"),
+                    _ => format!("{ON_A_MACHINE}open"),
                 };
                 self.note_once(
                     boss,
                     id,
-                    what,
+                    &what,
                     kind,
                     ClosedSession {
                         session_id: format!("{machine}/{id}"),
