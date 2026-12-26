@@ -442,6 +442,12 @@ mod tests {
             ),
             (
                 Runtime::Conversation,
+                "crew.control",
+                json!({ "action": "close", "person_asked": true, "persons_words": true }),
+                Doing::Runs,
+            ),
+            (
+                Runtime::Conversation,
                 "crew.decide",
                 allow("crew.decide"),
                 Doing::Allows { session, approval },

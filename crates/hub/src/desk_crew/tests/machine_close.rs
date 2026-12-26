@@ -481,6 +481,41 @@ async fn the_home_bosss_closer_closes_a_machines_finished_sessions_whoever_start
     .await;
 }
 
+/// On devbox, under a grant held by a boss on another hub: whatever marks
+/// it sets on its call, it is never served the close, nor does it set
+/// what Desk alone sets on a cleanup, so no session of its grant closes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_boss_on_another_hub_never_sets_a_cleanups_marks() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (crew, d, ids, _llm) = devbox_with(pool, dir.path(), &["vel-61", "vel-62"]).await;
+        let (code, out) = native(
+            &d,
+            "PUT",
+            "/api/desk/grants/acme",
+            super::served::grant(&ids, dir.path(), "full", "everything"),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK, "{out}");
+        d.served_settle().await;
+        let marked = json!({"person_asked": true, "persons_words": true, "whole_turn": true,
+                            "reason": "The person asked to clean up devbox."});
+        let link = uuid::Uuid::new_v4().to_string();
+
+        let (status, body) = close(&crew, "acme", allan(), &link, marked.clone()).await;
+        assert_eq!(status, ServedStatus::Refused, "{body}");
+
+        let mut named = marked;
+        named["session_id"] = json!(ids[0].to_string());
+        let (status, body) = close(&crew, "acme", allan(), &link, named).await;
+        assert_eq!(status, ServedStatus::Refused, "{body}");
+        for id in &ids {
+            assert!(is_open(&d, *id), "{id}");
+        }
+    })
+    .await;
+}
+
 /// On devbox, under a plan's grant: a cleanup with no names reaches every
 /// session of the grant at rest there only when the person asked for it in
 /// their own words, answering in time with what is still closing; the
