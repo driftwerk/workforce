@@ -1214,14 +1214,18 @@ impl Lifecycle {
     }
 
     fn set_status(&self, subject: Uuid, status: IdentityStatus) -> Result<(), LifecycleError> {
-        let mut identity = self.identity(subject)?;
-        // A suspended person's verified email no longer vouches for them.
-        let forgot = status == IdentityStatus::Suspended
-            && crate::verified_email::forget_verified_email(&mut identity);
-        if identity.status != status || forgot {
-            identity.status = status;
-            identity.updated_at = Utc::now();
-            self.identities.update(&identity)?;
+        let mut is_changed = false;
+        self.identities
+            .change(subject, &mut |now| {
+                // A suspended person's verified email no longer vouches for them.
+                let forgot = status == IdentityStatus::Suspended
+                    && crate::verified_email::forget_verified_email(now);
+                is_changed = now.status != status || forgot;
+                now.status = status;
+                Ok(is_changed)
+            })?
+            .ok_or_else(|| LifecycleError::NotFound(format!("Identity {subject} not found")))?;
+        if is_changed {
             crate::standing::forget(subject);
         }
         Ok(())

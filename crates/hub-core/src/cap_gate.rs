@@ -331,12 +331,12 @@ mod tests {
         fn update(&self, _identity: &Identity) -> Result<()> {
             Ok(())
         }
-        fn change_links(
+        fn change(
             &self,
             _: Uuid,
-            _: workforce_identity::store::LinksChange<'_>,
-        ) -> Result<bool> {
-            Ok(true)
+            _: workforce_identity::store::IdentityChange<'_>,
+        ) -> Result<Option<Identity>> {
+            Ok(None)
         }
         fn delete(&self, _id: Uuid) -> Result<()> {
             Ok(())

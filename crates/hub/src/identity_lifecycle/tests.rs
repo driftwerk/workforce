@@ -2010,3 +2010,57 @@ async fn a_verified_email_moves_only_with_its_sign_in_and_dies_with_suspension()
         .keys()
         .any(|k| crate::verified_email::is_verified_key(k) || crate::chosen_me::is_chosen_key(k)));
 }
+
+/// People changed by one hub while another links to them.
+#[tokio::test(flavor = "multi_thread")]
+async fn people_changed_beside_new_links() {
+    const LINKS: usize = 300;
+    let hub = hub().await;
+    let admin = hub.admin();
+    let linking = |who: &Identity| {
+        let (store, id) = (Arc::clone(&hub.identities), who.id);
+        tokio::task::spawn_blocking(move || {
+            for n in 0..LINKS {
+                let linked = store.change_links(id, &|links| {
+                    links.insert(format!("k{n}"), "d".into());
+                });
+                assert!(linked.unwrap());
+            }
+        })
+    };
+    let added = |who: &Identity| {
+        let now = hub.identities.get_by_id(who.id).unwrap().unwrap();
+        now.linked_ids.keys().filter(|k| k.starts_with('k')).count()
+    };
+
+    let sam = hub.person("Sam", "U-SAM");
+    let links = linking(&sam);
+    while !links.is_finished() {
+        hub.lifecycle
+            .set_status(sam.id, IdentityStatus::Suspended)
+            .unwrap();
+        hub.lifecycle
+            .set_status(sam.id, IdentityStatus::Active)
+            .unwrap();
+    }
+    links.await.unwrap();
+    assert_eq!(added(&sam), LINKS);
+
+    let into = hub.person("Into", "U-INTO");
+    let links = linking(&into);
+    let mut merged = 0;
+    while !links.is_finished() {
+        let from = Identity::new("From", IdentityRole::Member)
+            .with_linked_id(format!("other{merged}"), "o");
+        hub.identities.create(&from).unwrap();
+        hub.lifecycle
+            .merge(from.id, into.id, &admin, false)
+            .await
+            .unwrap();
+        merged += 1;
+    }
+    links.await.unwrap();
+    assert_eq!(added(&into), LINKS);
+    let now = hub.identities.get_by_id(into.id).unwrap().unwrap();
+    assert_eq!(now.linked_ids.len(), LINKS + merged + 1);
+}

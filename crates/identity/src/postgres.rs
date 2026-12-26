@@ -31,7 +31,7 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 
 use eyre::{Context, Result};
-use tokio_postgres::Row;
+use tokio_postgres::{GenericClient, Row};
 use uuid::Uuid;
 use workforce_postgres::{
     MigrationRun, MigrationRunner, MigrationSet, PostgresConfig, PostgresError, PostgresPool,
@@ -39,7 +39,7 @@ use workforce_postgres::{
 
 use crate::lifecycle::{LifecycleOp, LifecycleOpStore, OpStatus};
 use crate::remote_mcp_token::{RemoteMcpToken, RemoteMcpTokenStore};
-use crate::store::{IdentityAndTeamStore, IdentityFilter, IdentityStore, LinksChange};
+use crate::store::{IdentityAndTeamStore, IdentityChange, IdentityFilter, IdentityStore};
 use crate::team::{JoinRequest, Team, TeamStore};
 use crate::types::{Identity, IdentityRole, IdentityStatus, ProvisioningSource};
 
@@ -155,6 +155,37 @@ fn row_to_identity(row: &Row) -> Result<Identity> {
         created_at: row.try_get("created_at")?,
         updated_at: row.try_get("updated_at")?,
     })
+}
+
+async fn save_identity(client: &impl GenericClient, identity: &Identity) -> Result<()> {
+    let linked_ids_json = serde_json::to_value(&identity.linked_ids)?;
+    client
+        .execute(
+            "UPDATE identities SET
+                display_name = $1,
+                email = $2,
+                password_hash = $3,
+                role = $4,
+                status = $5,
+                provisioning_source = $6,
+                linked_ids = $7,
+                updated_at = $8
+             WHERE id = $9",
+            &[
+                &identity.display_name,
+                &identity.email,
+                &identity.password_hash,
+                &identity.effective_role_key(),
+                &identity.status.as_str(),
+                &identity.provisioning_source.as_str(),
+                &linked_ids_json,
+                &identity.updated_at,
+                &identity.id,
+            ],
+        )
+        .await
+        .context("update identity")?;
+    Ok(())
 }
 
 fn row_to_team(row: &Row) -> Result<Team> {
@@ -276,7 +307,7 @@ impl IdentityStore for PostgresIdentityStore {
                     "SELECT id, display_name, email, password_hash, role, status,
                             provisioning_source, linked_ids, created_at, updated_at
                      FROM identities WHERE linked_ids @> $1
-                     LIMIT 1",
+                     ORDER BY id LIMIT 1",
                     &[&probe],
                 )
                 .await?;
@@ -285,63 +316,37 @@ impl IdentityStore for PostgresIdentityStore {
     }
 
     fn update(&self, identity: &Identity) -> Result<()> {
-        let identity = identity.clone();
         self.block_on(async move {
             let conn = self.pool.get().await?;
-            let linked_ids_json = serde_json::to_value(&identity.linked_ids)?;
-            conn.execute(
-                "UPDATE identities SET
-                    display_name = $1,
-                    email = $2,
-                    password_hash = $3,
-                    role = $4,
-                    status = $5,
-                    provisioning_source = $6,
-                    linked_ids = $7,
-                    updated_at = $8
-                 WHERE id = $9",
-                &[
-                    &identity.display_name,
-                    &identity.email,
-                    &identity.password_hash,
-                    &identity.effective_role_key(),
-                    &identity.status.as_str(),
-                    &identity.provisioning_source.as_str(),
-                    &linked_ids_json,
-                    &identity.updated_at,
-                    &identity.id,
-                ],
-            )
-            .await
-            .context("update identity")?;
-            Ok(())
+            save_identity(&**conn, identity).await
         })
     }
 
-    fn change_links(&self, id: Uuid, change: LinksChange<'_>) -> Result<bool> {
+    fn change(&self, id: Uuid, change: IdentityChange<'_>) -> Result<Option<Identity>> {
         self.block_on(async move {
             let mut conn = self.pool.get().await?;
             let tx = conn.transaction().await?;
             let held = tx
                 .query_opt(
-                    "SELECT linked_ids FROM identities WHERE id = $1 FOR UPDATE",
+                    "SELECT id, display_name, email, password_hash, role, status,
+                            provisioning_source, linked_ids, created_at, updated_at
+                     FROM identities WHERE id = $1 FOR UPDATE",
                     &[&id],
                 )
                 .await
+                .context("read identity")?;
+            let Some(row) = held else { return Ok(None) };
+            serde_json::from_value::<HashMap<String, String>>(row.try_get("linked_ids")?)
                 .context("read identity links")?;
-            let Some(held) = held else { return Ok(false) };
-            let mut links: HashMap<String, String> =
-                serde_json::from_value(held.try_get("linked_ids")?)
-                    .context("read identity links")?;
-            change(&mut links);
-            tx.execute(
-                "UPDATE identities SET linked_ids = $2, updated_at = $3 WHERE id = $1",
-                &[&id, &serde_json::to_value(&links)?, &Utc::now()],
-            )
-            .await
-            .context("change identity links")?;
+            let held = row_to_identity(&row)?;
+            let mut changed = held.clone();
+            if !change(&mut changed)? {
+                return Ok(Some(held));
+            }
+            changed.updated_at = Utc::now();
+            save_identity(&*tx, &changed).await?;
             tx.commit().await?;
-            Ok(true)
+            Ok(Some(changed))
         })
     }
 
@@ -1033,8 +1038,29 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn one_link_of_several() {
+        with_embedded_pg(|store| async move {
+            crate::store::contract::one_link_of_several(store.as_ref());
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn changing_links() {
         with_embedded_pg(|store| crate::store::contract::changing_links(store)).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn changing_a_person() {
+        with_test_pool(PostgresIdentityStore::build_pool, |pool| async move {
+            let hub = || async {
+                PostgresIdentityStore::with_pool(pool.clone())
+                    .await
+                    .unwrap()
+            };
+            crate::store::contract::changing_a_person([hub().await, hub().await]).await;
+        })
+        .await;
     }
 
     #[tokio::test(flavor = "multi_thread")]

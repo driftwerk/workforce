@@ -171,7 +171,8 @@ export const identitiesApi = {
       email?: string;
       role?: string;
       status?: string;
-      linked_ids?: Record<string, string>;
+      /** The links to set, and with `null` to remove, leaving the others. */
+      link_changes?: Record<string, string | null>;
     },
   ) => gateway.put<{ status: string }>(`/api/identities/${id}`, data),
   elevate: (

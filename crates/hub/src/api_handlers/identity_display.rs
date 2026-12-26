@@ -307,11 +307,11 @@ mod tests {
         fn update(&self, _: &Identity) -> eyre::Result<()> {
             unimplemented!()
         }
-        fn change_links(
+        fn change(
             &self,
             _: Uuid,
-            _: workforce_identity::store::LinksChange<'_>,
-        ) -> eyre::Result<bool> {
+            _: workforce_identity::store::IdentityChange<'_>,
+        ) -> eyre::Result<Option<Identity>> {
             unimplemented!()
         }
         fn delete(&self, _: Uuid) -> eyre::Result<()> {

@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use crate::lifecycle::{LifecycleOp, LifecycleOpStore, OpStatus};
 use crate::remote_mcp_token::{RemoteMcpToken, RemoteMcpTokenStore};
-use crate::store::{IdentityAndTeamStore, IdentityFilter, IdentityStore, LinksChange};
+use crate::store::{IdentityAndTeamStore, IdentityChange, IdentityFilter, IdentityStore};
 use crate::team::{Team, TeamStore};
 use crate::types::{Identity, IdentityRole, IdentityStatus, ProvisioningSource};
 
@@ -236,6 +236,26 @@ impl SqliteIdentityStore {
             updated_at,
         })
     }
+
+    fn save(conn: &Connection, identity: &Identity) -> Result<()> {
+        let linked_ids_json = serde_json::to_string(&identity.linked_ids)?;
+        conn.execute(
+            "UPDATE identities SET display_name = ?1, email = ?2, password_hash = ?3, role = ?4, status = ?5, provisioning_source = ?6, linked_ids = ?7, updated_at = ?8 WHERE id = ?9",
+            params![
+                identity.display_name,
+                identity.email,
+                identity.password_hash,
+                identity.effective_role_key(),
+                identity.status.as_str(),
+                identity.provisioning_source.as_str(),
+                linked_ids_json,
+                identity.updated_at.to_rfc3339(),
+                identity.id.to_string(),
+            ],
+        )
+        .wrap_err("Failed to update identity")?;
+        Ok(())
+    }
 }
 
 impl IdentityStore for SqliteIdentityStore {
@@ -265,74 +285,54 @@ impl IdentityStore for SqliteIdentityStore {
     fn get_by_id(&self, id: Uuid) -> Result<Option<Identity>> {
         let conn = self.lock()?;
         let mut stmt = conn.prepare("SELECT * FROM identities WHERE id = ?1")?;
-        let result = stmt
+        Ok(stmt
             .query_row(params![id.to_string()], Self::parse_row)
-            .ok();
-        Ok(result)
+            .optional()?)
     }
 
     fn get_by_email(&self, email: &str) -> Result<Option<Identity>> {
         let conn = self.lock()?;
         let mut stmt = conn.prepare("SELECT * FROM identities WHERE email = ?1")?;
-        let result = stmt.query_row(params![email], Self::parse_row).ok();
-        Ok(result)
+        Ok(stmt.query_row(params![email], Self::parse_row).optional()?)
     }
 
     fn get_by_linked_id(&self, platform: &str, platform_id: &str) -> Result<Option<Identity>> {
         let conn = self.lock()?;
         let pattern = format!("%\"{}\":\"{}\"%", platform, platform_id);
-        let mut stmt = conn.prepare("SELECT * FROM identities WHERE linked_ids LIKE ?1")?;
+        let mut stmt =
+            conn.prepare("SELECT * FROM identities WHERE linked_ids LIKE ?1 ORDER BY id")?;
         Ok(stmt
             .query_row(params![pattern], Self::parse_row)
             .optional()?)
     }
 
     fn update(&self, identity: &Identity) -> Result<()> {
-        let conn = self.lock()?;
-        let linked_ids_json = serde_json::to_string(&identity.linked_ids)?;
-        conn.execute(
-            "UPDATE identities SET display_name = ?1, email = ?2, password_hash = ?3, role = ?4, status = ?5, provisioning_source = ?6, linked_ids = ?7, updated_at = ?8 WHERE id = ?9",
-            params![
-                identity.display_name,
-                identity.email,
-                identity.password_hash,
-                identity.effective_role_key(),
-                identity.status.as_str(),
-                identity.provisioning_source.as_str(),
-                linked_ids_json,
-                identity.updated_at.to_rfc3339(),
-                identity.id.to_string(),
-            ],
-        )
-        .wrap_err("Failed to update identity")?;
-        Ok(())
+        Self::save(&*self.lock()?, identity)
     }
 
-    fn change_links(&self, id: Uuid, change: LinksChange<'_>) -> Result<bool> {
+    fn change(&self, id: Uuid, change: IdentityChange<'_>) -> Result<Option<Identity>> {
         let mut conn = self.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let held: Option<String> = tx
+        let held = tx
             .query_row(
-                "SELECT linked_ids FROM identities WHERE id = ?1",
+                "SELECT * FROM identities WHERE id = ?1",
                 params![id.to_string()],
-                |row| row.get(0),
+                |row| Ok((Self::parse_row(row)?, row.get::<_, String>("linked_ids")?)),
             )
             .optional()?;
-        let Some(held) = held else { return Ok(false) };
-        let mut links =
-            serde_json::from_str(&held).wrap_err("Failed to read an identity's links")?;
-        change(&mut links);
-        tx.execute(
-            "UPDATE identities SET linked_ids = ?2, updated_at = ?3 WHERE id = ?1",
-            params![
-                id.to_string(),
-                serde_json::to_string(&links)?,
-                Utc::now().to_rfc3339(),
-            ],
-        )
-        .wrap_err("Failed to change an identity's links")?;
+        let Some((held, links)) = held else {
+            return Ok(None);
+        };
+        serde_json::from_str::<HashMap<String, String>>(&links)
+            .wrap_err("Failed to read an identity's links")?;
+        let mut changed = held.clone();
+        if !change(&mut changed)? {
+            return Ok(Some(held));
+        }
+        changed.updated_at = Utc::now();
+        Self::save(&tx, &changed)?;
         tx.commit()?;
-        Ok(true)
+        Ok(Some(changed))
     }
 
     fn delete(&self, id: Uuid) -> Result<()> {
@@ -857,21 +857,38 @@ mod tests {
         assert_eq!(found.linked_ids.get("slack").unwrap(), "U0ABCDEF");
     }
 
+    #[test]
+    fn one_link_of_several() {
+        crate::store::contract::one_link_of_several(&make_store());
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn changing_links() {
         let store = Arc::new(SqliteIdentityStore::in_memory().unwrap());
         crate::store::contract::changing_links(store).await;
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn changing_a_person() {
+        let store = Arc::new(SqliteIdentityStore::in_memory().unwrap());
+        crate::store::contract::changing_a_person([store.clone(), store]).await;
+    }
+
     #[test]
-    fn a_linked_identity_that_cannot_be_read_is_an_error() {
+    fn an_identity_that_cannot_be_read_is_an_error() {
         let store = make_store();
-        let linked = Identity::new("Sam", IdentityRole::Member).with_linked_id("slack", "U1");
-        store.create(&linked).unwrap();
+        let sam = Identity::new("Sam", IdentityRole::Member)
+            .with_email("sam@example.com")
+            .with_linked_id("slack", "U1");
+        store.create(&sam).unwrap();
         let unreadable = "UPDATE identities SET created_at = x'00'";
         store.lock().unwrap().execute(unreadable, []).unwrap();
         assert!(store.get_by_linked_id("slack", "U1").is_err());
+        assert!(store.get_by_id(sam.id).is_err());
+        assert!(store.get_by_email("sam@example.com").is_err());
         assert!(store.get_by_linked_id("slack", "U2").unwrap().is_none());
+        assert!(store.get_by_id(Uuid::new_v4()).unwrap().is_none());
+        assert!(store.get_by_email("alex@example.com").unwrap().is_none());
     }
 
     #[test]

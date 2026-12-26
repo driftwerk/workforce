@@ -241,17 +241,14 @@ export default function UserDetailPage() {
 
   const handleLinkAdd = () => {
     if (!newPlatform.trim() || !newPlatformId.trim()) return;
-    const updated = { ...user.linked_ids, [newPlatform.trim()]: newPlatformId.trim() };
     update.mutate(
-      { id: user.id, linked_ids: updated },
+      { id: user.id, link_changes: { [newPlatform.trim()]: newPlatformId.trim() } },
       { onSuccess: () => { setNewPlatform(""); setNewPlatformId(""); } },
     );
   };
 
   const handleLinkRemove = (platform: string) => {
-    const updated = { ...user.linked_ids };
-    delete updated[platform];
-    update.mutate({ id: user.id, linked_ids: updated });
+    update.mutate({ id: user.id, link_changes: { [platform]: null } });
   };
 
   return (
@@ -403,8 +400,7 @@ export default function UserDetailPage() {
             existingIds={linkedEntries.map(([, id]) => id)}
             onLink={(deviceId, _name, kind) => {
               // One key per device, so a person keeps every device they own.
-              const updated = { ...user.linked_ids, [`${kind}:${deviceId}`]: deviceId };
-              update.mutate({ id: user.id, linked_ids: updated });
+              update.mutate({ id: user.id, link_changes: { [`${kind}:${deviceId}`]: deviceId } });
             }}
             disabled={update.isPending}
           />

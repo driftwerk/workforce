@@ -171,14 +171,17 @@ mod tests {
             }
             Ok(())
         }
-        fn change_links(
+        fn change(
             &self,
             id: Uuid,
-            change: workforce_identity::store::LinksChange<'_>,
-        ) -> Result<bool> {
+            change: workforce_identity::store::IdentityChange<'_>,
+        ) -> Result<Option<Identity>> {
             let mut all = self.identities.lock();
-            let found = all.iter_mut().find(|i| i.id == id);
-            Ok(found.map(|i| change(&mut i.linked_ids)).is_some())
+            let Some(who) = all.iter_mut().find(|i| i.id == id) else {
+                return Ok(None);
+            };
+            change(who)?;
+            Ok(Some(who.clone()))
         }
         fn delete(&self, id: Uuid) -> Result<()> {
             self.identities.lock().retain(|i| i.id != id);
