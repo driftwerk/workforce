@@ -51,6 +51,11 @@ pub enum TurnControl {
     /// Stop the turn. Acknowledged once the turn has settled and its claim is
     /// released.
     Cancel,
+    /// Stop the turn as far as it is on one message: only while it has the
+    /// message `id` and nothing the person said has reached it since but
+    /// what the asker knows (`known`), judged as it is cut. Refused as newer
+    /// once something has. An instance that predates it doesn't answer.
+    CancelMessage { id: String, known: Vec<String> },
     /// A follow-up message to absorb into the running turn. A follow-up
     /// from Desk names its place, and is refused as busy by a turn asked in
     /// another one.
@@ -88,13 +93,18 @@ pub enum TurnControl {
 pub struct TurnControlReply {
     pub applied: bool,
     /// Why a control the turn is live for was not applied: `busy` for a
-    /// follow-up from another place than the turn's, or one sent to wait.
+    /// follow-up from another place than the turn's, or one sent to wait;
+    /// `newer` for a stop of a message the person has said more since.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refused: Option<String>,
 }
 
 /// [`TurnControlReply::refused`] for a follow-up the live turn will not take.
 pub const REFUSED_BUSY: &str = "busy";
+
+/// [`TurnControlReply::refused`] for the stop of a message whose turn has
+/// newer words of the person's.
+pub const REFUSED_NEWER: &str = "newer";
 
 /// An attachment within a chat request.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -222,6 +232,14 @@ pub enum ChatProgress {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         doing: Option<workforce_core::desk::Doing>,
     },
+    /// A message of the DM said elsewhere than on a connection to it, as its
+    /// history gives it.
+    UserMessage {
+        id: String,
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        author: Option<serde_json::Value>,
+    },
 }
 
 fn default_prompt_options() -> workforce_core::policy::PermissionPromptOptions {
@@ -237,6 +255,10 @@ mod tests {
     fn turn_control_round_trips() {
         [
             TurnControl::Cancel,
+            TurnControl::CancelMessage {
+                id: "m1".into(),
+                known: vec!["m2".into()],
+            },
             TurnControl::FollowUp {
                 text: "also check main".into(),
                 user: "u1".into(),
@@ -351,6 +373,7 @@ mod tests {
             since: "2026-10-29T09:00:00Z".parse().unwrap(),
             status: workforce_core::desk::TurnPhase::Writing,
             text: "Hel".into(),
+            joined: Vec::new(),
             progress: None,
         });
         let wire = serde_json::to_value(&snapshot).unwrap();

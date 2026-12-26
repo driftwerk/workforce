@@ -31,6 +31,8 @@ use workforce_common::channels::desk::{DeskDelivered, DeskSignal};
 use workforce_desk::phone::{gone, switched, Needs, Phone};
 
 use crate::broadcast::{BroadcastMessage, DESK_DELIVERED};
+use crate::desk_phones::listen;
+use crate::desk_phones::reach::Reach;
 use crate::gateway::{authenticate_ws, desk_features, ws_token, GatewayState};
 use crate::socket_limits::{admit, bounded, Origin};
 
@@ -258,6 +260,26 @@ async fn still_theirs(state: &GatewayState, by: &By, listener: &Listener) -> Opt
         .then(|| holds(state, &listener.identity))
 }
 
+/// The agents the phone a link was admitted `by` talks with now.
+async fn talks_with(state: &Arc<GatewayState>, by: &By) -> Vec<String> {
+    let Some(allowed) = by.phone().map(Phone::standing) else {
+        return Vec::new();
+    };
+    let (Ok(allowed), Some(crew)) = (allowed.await, crate::desk_crew::for_state(state)) else {
+        return Vec::new();
+    };
+    let reach = Reach::new(state, &crew, &allowed);
+    let mut agents: Vec<String> = state
+        .registry
+        .agent_ids()
+        .into_iter()
+        .map(|id| id.0)
+        .filter(|agent| reach.talks_with(agent).is_ok())
+        .collect();
+    agents.sort();
+    agents
+}
+
 async fn send(
     socket: &mut futures::stream::SplitSink<WebSocket, Message>,
     frame: &LinkFrame<'_>,
@@ -278,8 +300,12 @@ async fn run(socket: WebSocket, state: Arc<GatewayState>, mut listener: Listener
     let (mut sender, mut receiver) = socket.split();
     let mut broadcasts = state.broadcast_tx.subscribe();
     let mut runs = by.phone().and_then(Phone::runs);
+    let mut talks = talks_with(&state, &by).await;
     let hello = LinkFrame::Hello {
-        features: desk_features(true),
+        features: desk_features(true)
+            .into_iter()
+            .chain(by.phone().map(|_| listen::FEATURE.to_string()))
+            .collect(),
     };
     if !send(&mut sender, &hello).await {
         return;
@@ -292,6 +318,7 @@ async fn run(socket: WebSocket, state: Arc<GatewayState>, mut listener: Listener
             }
             now = switched(by.phone(), runs) => {
                 runs = Some(now);
+                talks = talks_with(&state, &by).await;
                 if !send(&mut sender, &LinkFrame::FloorChanged).await {
                     return;
                 }
@@ -321,6 +348,13 @@ async fn run(socket: WebSocket, state: Arc<GatewayState>, mut listener: Listener
                             return;
                         };
                         listener.holds = holds;
+                        let now = talks_with(&state, &by).await;
+                        if talks != now {
+                            talks = now;
+                            if !send(&mut sender, &LinkFrame::FloorChanged).await {
+                                return;
+                            }
+                        }
                         if !send(&mut sender, &LinkFrame::Pong).await {
                             return;
                         }

@@ -30,6 +30,8 @@ use crate::gateway::{resolve_caller_context, AuthFailure, CallerContext, Gateway
 pub(crate) mod approvals;
 pub mod keys;
 pub(crate) mod link;
+pub(crate) mod listen;
+mod messages;
 mod owned;
 pub(crate) mod pairing;
 pub(crate) mod reach;
@@ -113,8 +115,13 @@ impl DeskPhones {
             .merge(
                 Router::new()
                     .route("/api/agents", get(crate::gateway::list_phone_agents))
+                    .route("/api/desk/dm/{agent}/listen", get(listen::listen))
                     .route("/api/desk/dm/{agent}/say", post(say::say))
                     .route("/api/desk/dm/{agent}/stop", post(say::stop))
+                    .route(
+                        "/api/desk/dm/{agent}/stop/{message}",
+                        post(say::stop_message),
+                    )
                     .route("/ws/desk", get(crate::desk_surface::link::phone_handler))
                     .with_state((Arc::clone(&self.state), phone.clone())),
             );

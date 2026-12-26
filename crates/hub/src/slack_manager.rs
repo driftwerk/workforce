@@ -4082,6 +4082,7 @@ pub fn spawn_slack_dispatch_loop(
                                     self_serve:
                                         workforce_agent::tools::approval::SelfServe::Answerable,
                                     heard: None,
+                                    reply_id: None,
                                 }),
                                 playbook_display.as_deref(),
                                 None,
@@ -12270,9 +12271,14 @@ async fn resume_in_session(
         .say(&session_id, workforce_nats::chat::ChatProgress::Typing)
         .await;
     let alive = shown.alive(&session_id, crate::live_turns::Beat::default);
-    let conducted =
-        crate::live_turns::conduct(&mut live, svc, progress, shown.forward(&session_id), None)
-            .await;
+    let conducted = crate::live_turns::conduct(
+        &mut live,
+        svc,
+        progress,
+        shown.forward(&session_id, None),
+        None,
+    )
+    .await;
     drop(alive);
     let reply_id = matches!(
         conducted.ending,

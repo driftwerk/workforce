@@ -6,15 +6,23 @@ use tokio::sync::Notify;
 use super::*;
 use crate::boss::bus::LocalBus;
 use crate::boss::closing::{GO_ON, OUT_OF_ROUNDS_MOST};
+use crate::boss::inbox::{given_as, heard_as};
 use crate::boss::limit::tests::{read, Install};
 use crate::boss::limit::Limits;
-use crate::boss::store::{Holder, ItemState, MemoryBossStore, NewNotice, NoticeKind, WorkItem};
+use crate::boss::store::{
+    Holder, ItemState, MemoryBossStore, NewNotice, NoticeKind, NoticeState, WorkItem,
+};
 use crate::boss::{BossKey, BossStore};
+use crate::hub_core::live_turns::{Applied, Control, LiveTurns};
 use workforce_agent::runner::ProgressEvent;
+use workforce_agent::tools::approval::SelfServe;
 use workforce_common::work_use::WorkClass;
 
 /// The key of the person's words an unsaid turn leaves without a reply.
 const UNSAID: &str = "dm:m1";
+
+/// What the person says as a turn is stopped for a message.
+const SINCE: &str = "dm:since";
 
 /// How a scripted turn ends, once the test lets it.
 #[derive(Clone)]
@@ -31,6 +39,9 @@ enum Turn {
     TookNothing,
     Failed,
     Stopped,
+    /// Stopped for the person's newest message, who says more as it is:
+    /// given to the turn already, or not.
+    StoppedForAMessage(Arc<dyn BossStore>, bool),
     Cut,
     Unrun,
     /// Cut for going silent too long.
@@ -218,7 +229,7 @@ impl Hands for Fake {
         Ok(())
     }
 
-    async fn run(&self, _: &Conversation, input: &str, turn: &Arc<BossTurn>, work: Work) -> Ended {
+    async fn run(&self, c: &Conversation, input: &str, turn: &Arc<BossTurn>, work: Work) -> Ended {
         if let Some((round, most)) = *self.rounds.lock() {
             turn.capped(most);
             turn.hear(&ProgressEvent::LlmCall { round });
@@ -236,7 +247,8 @@ impl Hands for Fake {
             closing,
             out_of_rounds: false,
         };
-        match self.script.lock().pop_front().unwrap_or(Turn::Kept) {
+        let ends = self.script.lock().pop_front();
+        match ends.unwrap_or(Turn::Kept) {
             Turn::Kept => kept(Closing::Answered),
             Turn::Unsaid => kept(Closing::Unanswered(vec![UNSAID.into()])),
             Turn::Compacted => {
@@ -258,6 +270,10 @@ impl Hands for Fake {
             }
             Turn::Failed => Ended::Failed("the plan's limit was reached".into()),
             Turn::Stopped => Ended::Stopped,
+            Turn::StoppedForAMessage(store, given) => {
+                stopped_for_a_message(store.as_ref(), c, turn, given).await;
+                Ended::Stopped
+            }
             Turn::Cut => Ended::Cut,
             Turn::Unrun => Ended::Unrun,
             Turn::Stalled => {
@@ -330,6 +346,37 @@ impl Hands for Fake {
 
     fn timezone(&self) -> Tz {
         chrono_tz::UTC
+    }
+}
+
+/// Has `turn` of `c` stopped for the newest of the person's words it has,
+/// and them say [`SINCE`] too late for the stop to know, `given` to the turn
+/// or not.
+async fn stopped_for_a_message(
+    store: &dyn BossStore,
+    c: &Conversation,
+    turn: &BossTurn,
+    given: bool,
+) {
+    let opening = given_as(turn.id());
+    let live = LiveTurns::new("desk");
+    let begun = live.begin_on("s1", SelfServe::Unanswerable, None, Some(&opening), None);
+    let (running, _inbox) = begun.await.unwrap();
+    turn.live(Utc::now(), running.heard_log());
+    let has = store.given(c.id, turn.id()).await.unwrap();
+    let stop = Control::CancelMessage {
+        id: opening,
+        known: has.iter().map(|n| heard_as(n.seq)).collect(),
+    };
+    let ends = async {
+        running.cancel_token().cancelled().await;
+        drop(running);
+    };
+    let (applied, ()) = tokio::join!(live.apply("s1", stop), ends);
+    assert_eq!(applied, Applied::Settled);
+    let since = kind_of(store, c, NoticeKind::Person, SINCE).await;
+    if given {
+        store.give(c.id, &[since], turn.id()).await.unwrap();
     }
 }
 
@@ -1716,7 +1763,40 @@ pub(super) async fn an_answer_the_person_stopped_or_the_hub_cut_says_nothing_mor
     }
 }
 
+/// A turn stopped for one message, the one that answers for another too,
+/// goes on to what the person said since, though the turn was given it as it
+/// was cut: the message is taken back, and nothing is held.
+pub(super) async fn a_turn_stopped_for_a_message_goes_on_to_what_was_said_since(
+    store: Arc<dyn BossStore>,
+) {
+    for (answers_for, given) in [(false, false), (false, true), (true, false), (true, true)] {
+        let fleet = Fleet::default();
+        let stopped = Turn::StoppedForAMessage(Arc::clone(&store), given);
+        let script = answers_for.then_some(Turn::Unsaid).into_iter();
+        let fake = Fake::new(&fleet, true, script.chain([stopped, Turn::Kept]));
+        let r = runner(&store, &fake);
+        let c = conversation(store.as_ref()).await;
+        person(store.as_ref(), &c, UNSAID, "Categorise the todo tickets.").await;
+        r.woken(c.id).await.unwrap();
+
+        let case = format!("answers for another: {answers_for}, given: {given}");
+        let pause = store.conversation(c.id).await.unwrap().unwrap().pause;
+        assert_eq!(pause, None, "{case}");
+        assert_eq!(fake.inputs().len(), 2 + usize::from(answers_for), "{case}");
+        assert!(fake.inputs().last().unwrap().contains(SINCE), "{case}");
+        let kept = async |dedupe: &str| store.noticed(c.id, dedupe).await.unwrap().unwrap();
+        let stopped = kept(UNSAID).await;
+        assert_eq!(
+            (stopped.state, stopped.note.as_deref()),
+            (NoticeState::Done, Some(work::asks::TAKEN_BACK)),
+            "{case}"
+        );
+        assert_eq!(kept(SINCE).await.state, NoticeState::Done, "{case}");
+    }
+}
+
 contract!(
+    a_turn_stopped_for_a_message_goes_on_to_what_was_said_since,
     a_turn_that_replied_to_the_person_is_given_no_more,
     a_turn_answering_for_another_is_the_persons_as_that_one_was,
     a_turn_that_left_the_person_unanswered_is_given_one_more_to_answer_them,

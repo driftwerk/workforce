@@ -16,6 +16,7 @@ use super::{
     SlackThread, Tally, Transcript, TurnDigest, UpdateSettings, Watch, WorkItem, DIGEST_ATTEMPTS,
 };
 use crate::boss::channels::MAX_OPEN;
+use crate::boss::newer_word::given_to_turn;
 use crate::boss::BossKey;
 use crate::hub_core::subscriptions::CliKind;
 
@@ -904,6 +905,36 @@ impl BossStore for MemoryBossStore {
                 n.seq
             })
             .collect())
+    }
+
+    async fn given(&self, conversation: Uuid, turn: &str) -> Result<Vec<Notice>> {
+        Ok(self
+            .rows
+            .lock()
+            .inbox
+            .values()
+            .filter(|n| {
+                n.notice.conversation == conversation
+                    && n.given_turn
+                        .as_deref()
+                        .is_some_and(|given| given_to_turn(given, turn))
+            })
+            .cloned()
+            .collect())
+    }
+
+    async fn take_back(&self, conversation: Uuid, dedupe: &str, note: &str) -> Result<bool> {
+        let mut rows = self.rows.lock();
+        let pending = rows
+            .notices(conversation)
+            .find(|n| n.notice.dedupe == dedupe && n.state == NoticeState::Pending);
+        Ok(pending
+            .map(|n| {
+                n.state = NoticeState::Done;
+                n.done_at = Some(Utc::now());
+                n.note = Some(note.into());
+            })
+            .is_some())
     }
 
     async fn phones_in(&self, conversation: Uuid) -> Result<Vec<Uuid>> {

@@ -6,9 +6,11 @@ use serde_json::json;
 
 use super::*;
 use crate::boss::conversation::stop_all;
+use crate::boss::inbox::{given_as, heard_as};
 use crate::boss::limit::Round;
 use crate::boss::runner::Ended;
 use crate::boss::store::PauseWhy;
+use crate::hub_core::live_turns::{Applied, Control};
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stop_of_all_cuts_the_turn_running_and_going_on_again_gives_what_waited() {
@@ -86,6 +88,61 @@ async fn a_stop_of_all_cuts_the_turn_running_and_going_on_again_gives_what_waite
             "what the cut turn held, said maybe seen: {given}"
         );
         assert_eq!(store.conversation(c.id).await.unwrap().unwrap().pause, None);
+    })
+    .await;
+}
+
+/// A turn stopped for one message goes on at once to what the person said
+/// as it was stopped, without that message; stopped for one with nothing
+/// said since, the boss is paused as by any Stop.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_stopped_for_one_message_goes_on_to_what_the_person_said_since() {
+    on_postgres(|pool, kept| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::start(dir.path(), pool, &kept, &conversing("")).await;
+        let store = kept.store.as_ref();
+        let c = hub.conversation().await;
+        let stops = async |text: &str, since: Option<&str>| {
+            hub.stalls(text).await;
+            let seq = hub.tell(&c, NoticeKind::Person, text).await;
+            eventually("a turn running on it", async || {
+                let sent = hub.sent().await;
+                sent.iter().any(|b| b.contains(text)).then_some(())
+            })
+            .await;
+            if let Some(since) = since {
+                hub.record(&c, NoticeKind::Person, since).await;
+            }
+            let turn = store.conversation(c.id).await.unwrap().unwrap();
+            let stop = Control::CancelMessage {
+                id: given_as(&turn.latest_turn()),
+                known: vec![heard_as(seq)],
+            };
+            let sid = c.id.to_string();
+            let stopped = hub.overseer.live_turns.apply(&sid, stop).await;
+            assert_eq!(stopped, Applied::Settled);
+        };
+
+        stops("Deploy the export.", Some("Is ticket 3 out?")).await;
+        eventually("their newer words answered", async || {
+            let sent = hub.sent().await;
+            let newer = sent.iter().find(|b| b.contains("Is ticket 3 out?"))?;
+            assert!(!newer.contains(AGAIN), "without what they stopped");
+            Some(())
+        })
+        .await;
+        let paused = async || store.conversation(c.id).await.unwrap().unwrap().pause;
+        assert_eq!(paused().await, None);
+        eventually("that turn over", async || {
+            let rows = kept.inbox(c.id).await;
+            rows.iter().all(|n| n.state == "done").then_some(())
+        })
+        .await;
+
+        stops("Write the notes.", None).await;
+        eventually("paused", async || paused().await).await;
+        let rows = kept.inbox(c.id).await;
+        assert_eq!(rows.last().unwrap().state, "pending", "kept for Resume");
     })
     .await;
 }

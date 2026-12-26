@@ -849,8 +849,9 @@ pub(crate) fn save_notice_turn(
     user: &str,
     notice: &str,
     desk: Option<&workforce_common::channels::desk::DeskTurnContext>,
+    reply_id: Option<&str>,
 ) -> Result<()> {
-    add_redacted_assistant_message(session, notice, desk);
+    add_redacted_assistant_message(session, notice, desk, reply_id);
     if session.is_shared_conversation() {
         session.attribute_messages_from(archive_base, user);
     }
@@ -2321,19 +2322,25 @@ pub(crate) async fn build_enhanced_prompt_with_context(
     //
     // A dictated turn (Desk: spoken in, the answer read) gets a short note
     // instead, and is otherwise a typed one.
+    //
+    // A boss's own turn is one when the person spoke the words it starts on;
+    // on its model and budget as ever, as it is the boss's work too.
     if let Some(session) = session_id.and_then(|sid| service.sessions.get(sid).ok().flatten()) {
-        if session.is_voice_turn() {
+        let voice = if session.is_voice_turn() {
             let provider = session
                 .metadata
                 .get("tts_provider")
                 .and_then(|v| v.as_str())
                 .unwrap_or("system");
+            Some((provider, session.tts_model()))
+        } else {
+            crate::boss::hands::boss_turn()
+                .filter(|turn| turn.spoken_in(None))
+                .map(|_| (crate::spoken_text::PLAIN_VOICE, None))
+        };
+        if let Some((provider, model)) = voice {
             turn_context.push_str("\n\n");
-            turn_context.push_str(&voice_mode_directive(
-                provider,
-                session.tts_model(),
-                &session.channel,
-            ));
+            turn_context.push_str(&voice_mode_directive(provider, model, &session.channel));
             let exercises = service
                 .resolved_snapshot()
                 .rich
@@ -4303,6 +4310,7 @@ pub(crate) async fn process_admitted(
                 user,
                 &text,
                 None,
+                None,
             )?;
             turn_journal.clear();
             return Ok(TurnOutcome::Answered(text));
@@ -4377,7 +4385,7 @@ pub(crate) async fn process_admitted(
         record.as_ref().map_or("", carry_on::Record::token),
         &mut result,
     );
-    let telemetry_provider = settle_served(&mut session, &result, route, reserved, None);
+    let telemetry_provider = settle_served(&mut session, &result, route, reserved, None, None);
 
     // Record cost in the cost tracker — use the actual model from the run
     // (may differ from resolved_model if failover occurred)
@@ -4856,7 +4864,7 @@ pub(crate) async fn run_isolated(
     }
 
     // Save response (secrets masked at rest)
-    add_redacted_assistant_message(&mut session, &result.response, None);
+    add_redacted_assistant_message(&mut session, &result.response, None, None);
     service.sessions.save(&session)?;
 
     // Record cost for sub-agent run — use actual model after failover.
@@ -5261,9 +5269,15 @@ pub(crate) async fn stream_admitted(
         voice_channel,
         desk,
     } = turn;
-    let (inject_rx, self_serve, heard) = inbox.map_or((None, Default::default(), None), |inbox| {
-        (Some(inbox.rx), inbox.self_serve, inbox.heard)
-    });
+    let (inject_rx, self_serve, heard, reply_id) =
+        inbox.map_or((None, Default::default(), None, None), |inbox| {
+            (
+                Some(inbox.rx),
+                inbox.self_serve,
+                inbox.heard,
+                inbox.reply_id,
+            )
+        });
     let (progress_tx, progress_rx) = tokio::sync::mpsc::channel(64);
     if let Some(left_usd) = desk.and_then(|_| {
         service.cost_governor.left_today(
@@ -6205,7 +6219,7 @@ pub(crate) async fn stream_admitted(
                         if let Some(log) = heard_for_task.as_ref() {
                             records::keep_heard(&mut session, log.take(), trust_level, desk_for_task.as_ref());
                         }
-                        let saved = save_notice_turn(&me, &mut session, archive_base_for_task, archived_upto, &user_id_for_attr, &text, desk_for_task.as_ref());
+                        let saved = save_notice_turn(&me, &mut session, archive_base_for_task, archived_upto, &user_id_for_attr, &text, desk_for_task.as_ref(), reply_id.as_deref());
                         turn_journal.clear();
                         end_turn_record(&sessions, &session.id, &turn_token_for_task);
                         saved?;
@@ -6355,7 +6369,7 @@ pub(crate) async fn stream_admitted(
                     &turn_token_for_task,
                     &mut result,
                 );
-                let telemetry_provider = settle_served(&mut session, &result, route, reserved, desk_for_task.as_ref())
+                let telemetry_provider = settle_served(&mut session, &result, route, reserved, desk_for_task.as_ref(), reply_id.as_deref())
                     .map_or(telemetry_provider, str::to_string);
                 records::keep_heard(&mut session, next_up.clone(), heard_trust, heard_in.as_ref());
                 // Attribute this turn's tool messages to the asker so a shared

@@ -112,6 +112,7 @@ pub mod open_item_store;
 pub mod overview;
 pub mod phone;
 pub mod phone_api;
+pub mod phone_message_store;
 pub mod phone_store;
 pub mod picture;
 pub mod picture_store;

@@ -1,0 +1,692 @@
+//! `GET /api/desk/dm/{agent}/listen`: a phone hears its person's own DM with
+//! an agent that takes its messages, as the turns there are written, on a
+//! WebSocket that only listens. What it says and stops goes through the
+//! routes for those; all it may send here is `{"type": "ping"}`, answered
+//! `{"type": "pong"}`.
+//!
+//! It gets the frames a Desk connection to the DM gets, less what the
+//! conversation doesn't show a phone ([`heard`]) and with what that hides
+//! hidden ([`hidden`]): `connected` first, then, joining a running turn, its
+//! `turn_snapshot`. A turn's frames carry its `turn_ref`, the id of the
+//! message the phone said, and `answers`, those of every message it answers,
+//! the ones that joined it included. A message that isn't the turn's answer
+//! has its `kind`, as an agent's quick reply does, and what is has `answer`.
+//! After `resync` or `session_rollover` the conversation is read again.
+//!
+//! Where each message the phone sent stands ([`super::messages`]) is told as
+//! it connects and after `resync`, then as that changes: `message_state`.
+//!
+//! Whether the phone may still hear it is looked at throughout, and the
+//! socket closed once it may not (1008). A phone that can't keep up is told
+//! to read again, then closed (1013).
+
+mod heard;
+mod hidden;
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::extract::ws::{close_code, CloseFrame, Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use futures::stream::SplitSink;
+use futures::{SinkExt, StreamExt};
+use serde::Deserialize;
+use serde_json::json;
+use tokio::sync::broadcast::error::RecvError;
+use tokio::time::{Instant, MissedTickBehavior};
+use uuid::Uuid;
+use workforce_common::channels::DESK_CHANNEL;
+use workforce_desk::conversations::Author;
+use workforce_desk::phone::{Phone, PhoneRefused};
+use workforce_desk::Speaker;
+use workforce_nats::chat::TurnControl;
+
+use self::heard::{said_under, Frame, Heard, Hearing, NOTE};
+use super::messages::{Message as Sent, Sent as Messages};
+use super::reach::{Reach, Unreached};
+use crate::boss::work::asks::messages_of;
+use crate::broadcast::{BroadcastMessage, RESYNC, TURN_END, USER_MESSAGE};
+use crate::desk_crew::{name_of, CrewHub};
+use crate::gateway::{room_to_resync, steer, GatewayState, WatchGuard};
+use crate::serve::AgentService;
+use crate::socket_limits::bounded;
+
+/// What a computer that has this route, and takes a message said aloud as
+/// `spoken`, offers its phones.
+pub(crate) const FEATURE: &str = "desk.phone_listen";
+
+/// The largest message a phone sends here.
+const SENT_MAX: usize = 4 * 1024;
+/// The most messages a phone names to be told where they stand.
+const NAMED_MAX: usize = 50;
+/// How often it is looked at whether the phone may still listen, to which
+/// session, and where its messages stand.
+const LOOK_EVERY: Duration = Duration::from_secs(2);
+/// How long a phone may take to receive one frame.
+const TAKEN_WITHIN: Duration = Duration::from_secs(30);
+/// How long a turn in a session the DM went on from may say nothing before
+/// it is asked whether it still runs.
+const QUIET: Duration = Duration::from_secs(20);
+
+/// Why the hub closes the socket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Closing {
+    NotAllowed,
+    TooSlow,
+    Stopping,
+}
+
+impl Closing {
+    fn frame(self) -> CloseFrame {
+        let (code, reason) = match self {
+            Self::NotAllowed => (close_code::POLICY, "This phone may no longer listen here."),
+            Self::TooSlow => (close_code::AGAIN, "The phone fell behind."),
+            Self::Stopping => (close_code::AGAIN, "The hub is restarting."),
+        };
+        CloseFrame {
+            code,
+            reason: reason.into(),
+        }
+    }
+}
+
+/// How the socket ends: closed by the hub, or gone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Over {
+    Closed(Closing),
+    Gone,
+}
+
+/// The messages of its own the phone asks after, by the ids it gave them.
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct Asks {
+    #[serde(default)]
+    messages: String,
+}
+
+impl Asks {
+    /// None when that names no messages, or too many.
+    fn named(&self) -> Option<Vec<Uuid>> {
+        let ids = self.messages.split(',').filter(|id| !id.is_empty());
+        let named: Vec<Uuid> = ids.map(str::parse).collect::<Result<_, _>>().ok()?;
+        (named.len() <= NAMED_MAX).then_some(named)
+    }
+}
+
+pub(super) async fn listen(
+    ws: WebSocketUpgrade,
+    State((state, phone)): State<(Arc<GatewayState>, Phone)>,
+    Path(agent): Path<String>,
+    Query(asks): Query<Asks>,
+) -> Response {
+    let Some(named) = asks.named() else {
+        let why = "Those aren't messages this phone can ask after.";
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": why }))).into_response();
+    };
+    let dm = match Dm::of(state, phone, agent, named).await {
+        Ok(dm) => dm,
+        Err(refused) => return refused,
+    };
+    let Some(view) = dm.phone.view() else {
+        let why = "This phone has too much open at once.";
+        return (StatusCode::TOO_MANY_REQUESTS, Json(json!({ "error": why }))).into_response();
+    };
+    bounded(ws, SENT_MAX)
+        .on_upgrade(move |socket| async move {
+            let _view = view;
+            dm.told(socket).await
+        })
+        .into_response()
+}
+
+/// A session of the DM, its progress held on this copy of the hub.
+struct Watched {
+    sid: String,
+    _progress: Option<WatchGuard>,
+}
+
+/// The DM a phone listens to.
+struct Dm {
+    state: Arc<GatewayState>,
+    phone: Phone,
+    agent: String,
+    person: String,
+    service: Arc<AgentService>,
+    crew: Arc<CrewHub>,
+    on: Watched,
+    /// The session the DM went on to, while a turn in the one before is
+    /// heard to its end.
+    next: Option<Watched>,
+    hearing: Hearing,
+    heard_at: Instant,
+    standing: Standing,
+}
+
+/// Where the phone was told its messages stand.
+#[derive(Default)]
+struct Standing {
+    /// Those it asked after.
+    named: Vec<Uuid>,
+    told: HashMap<Uuid, Sent>,
+    /// Those seen to be over, their turn's end not heard.
+    over: HashSet<Uuid>,
+    /// What the turn that just ended answers: told of at once.
+    ended: Option<Vec<String>>,
+}
+
+impl Standing {
+    /// The phone is told all of `now`.
+    fn all(&mut self, now: &[Sent]) {
+        self.told = now.iter().map(|m| (m.id, m.clone())).collect();
+        self.over.clear();
+        self.ended = None;
+    }
+
+    /// Those of `now` that stand otherwise than the phone was told. The end
+    /// of a turn that streams is told first: one over in the turn `open`
+    /// streams waits for it, and one whose turn wasn't heard waits a look
+    /// for what is on its way.
+    fn changed(&mut self, now: Vec<Sent>, streams: bool, open: Option<&[String]>) -> Vec<Sent> {
+        let ended = self.ended.take().unwrap_or_default();
+        let named = |ids: &[String], id: Uuid| ids.iter().any(|i| *i == id.to_string());
+        let (told, over) = (&self.told, &mut self.over);
+        let changed: Vec<Sent> = now
+            .into_iter()
+            .filter(|m| told.get(&m.id) != Some(m))
+            .filter(|m| {
+                let ends = m.over() && m.kept && !told.get(&m.id).is_some_and(Sent::over);
+                if !streams || !ends || named(&ended, m.id) {
+                    return true;
+                }
+                let seen = !over.insert(m.id);
+                seen && !open.is_some_and(|open| named(open, m.id))
+            })
+            .collect();
+        for m in &changed {
+            self.over.remove(&m.id);
+            self.told.insert(m.id, m.clone());
+        }
+        changed
+    }
+}
+
+impl Dm {
+    async fn of(
+        state: Arc<GatewayState>,
+        phone: Phone,
+        agent: String,
+        named: Vec<Uuid>,
+    ) -> Result<Self, Response> {
+        let allowed = phone
+            .standing()
+            .await
+            .map_err(IntoResponse::into_response)?;
+        let crew =
+            crate::desk_crew::for_state(&state).ok_or_else(|| Unreached::Unseen.into_response())?;
+        let service = Reach::new(&state, &crew, &allowed)
+            .talks_with(&agent)
+            .map_err(IntoResponse::into_response)?;
+        let session = service
+            .sessions
+            .get_or_create(DESK_CHANNEL, &allowed.person, &agent)
+            .map_err(|e| {
+                tracing::warn!(%agent, error = %format!("{e:#}"), "an agent's DM couldn't be read for a phone to listen");
+                let why = "Desk couldn't open this conversation just now. Try again.";
+                (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": why }))).into_response()
+            })?;
+        Ok(Self {
+            on: Watched {
+                sid: session.id,
+                _progress: None,
+            },
+            hearing: Hearing::of(!crew.runs_classic(&agent)),
+            person: allowed.person,
+            next: None,
+            heard_at: Instant::now(),
+            standing: Standing {
+                named,
+                ..Standing::default()
+            },
+            state,
+            phone,
+            agent,
+            service,
+            crew,
+        })
+    }
+
+    /// Tells `socket` the DM until either side ends it.
+    async fn told(mut self, socket: WebSocket) {
+        let (mut sender, mut receiver) = socket.split();
+        let over = async {
+            // Heard from before it is said to be, so nothing is missed.
+            let mut broadcasts = self.state.broadcast_tx.subscribe();
+            self.on = self.watched(self.on.sid.clone()).await;
+            let mut looks = tokio::time::interval(LOOK_EVERY);
+            looks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            let mut resynced = VecDeque::new();
+            let connected = Frame {
+                features: vec![FEATURE],
+                ..self.anew("connected").await
+            };
+            let mut frames = vec![connected];
+            self.asks();
+            let drained = self.state.drain_token.clone();
+            loop {
+                for frame in frames.drain(..) {
+                    self.send(&mut sender, &frame).await?;
+                }
+                if self.standing.ended.is_some() {
+                    frames = self.stand_now().await;
+                    continue;
+                }
+                frames = tokio::select! {
+                    biased;
+                    () = self.phone.gone() => return Err(Over::Closed(Closing::NotAllowed)),
+                    () = drained.cancelled() => return Err(Over::Closed(Closing::Stopping)),
+                    _ = looks.tick() => self.look().await?,
+                    sent = receiver.next() => match sent {
+                        Some(Ok(Message::Text(text))) if pings(&text) => {
+                            vec![Frame::of("pong", &self.on.sid)]
+                        }
+                        Some(Ok(Message::Close(_)) | Err(_)) | None => return Err(Over::Gone),
+                        Some(Ok(_)) => Vec::new(),
+                    },
+                    broadcast = broadcasts.recv() => match broadcast {
+                        Ok(msg) => self.hears(msg).await,
+                        Err(RecvError::Lagged(missed)) => {
+                            tracing::warn!(phone = %self.phone.id(), missed, "a listening phone fell behind");
+                            if !room_to_resync(&mut resynced, std::time::Instant::now()) {
+                                return Err(Over::Closed(Closing::TooSlow));
+                            }
+                            self.hearing.missed();
+                            self.asks();
+                            vec![self.anew(RESYNC).await]
+                        }
+                        Err(RecvError::Closed) => return Err(Over::Closed(Closing::Stopping)),
+                    },
+                };
+            }
+        };
+        let over: Result<std::convert::Infallible, Over> = over.await;
+        if let Err(Over::Closed(why)) = over {
+            let close = sender.send(Message::Close(Some(why.frame())));
+            let _ = tokio::time::timeout(LOOK_EVERY, close).await;
+        }
+    }
+
+    /// Sends `frame`, unless the phone is let in no longer or doesn't take
+    /// it in time.
+    async fn send(
+        &self,
+        sender: &mut SplitSink<WebSocket, Message>,
+        frame: &Frame,
+    ) -> Result<(), Over> {
+        let text = match serde_json::to_string(frame) {
+            Ok(text) => text,
+            Err(e) => {
+                tracing::warn!(error = %e, "encoding a frame for a listening phone");
+                return Ok(());
+            }
+        };
+        tokio::select! {
+            biased;
+            () = self.phone.gone() => Err(Over::Closed(Closing::NotAllowed)),
+            sent = tokio::time::timeout(TAKEN_WITHIN, sender.send(Message::Text(text.into()))) => {
+                match sent {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(_)) => Err(Over::Gone),
+                    Err(_) => Err(Over::Closed(Closing::TooSlow)),
+                }
+            }
+        }
+    }
+
+    async fn watched(&self, sid: String) -> Watched {
+        let progress = match self.state.nats.as_ref() {
+            Some(nats) => Some(
+                self.state
+                    .progress_forwarders
+                    .watch(
+                        nats,
+                        workforce_nats::subjects::agent_progress(&self.agent, &sid),
+                        &sid,
+                        self.state.broadcast_tx.clone(),
+                    )
+                    .await,
+            ),
+            None => None,
+        };
+        Watched {
+            sid,
+            _progress: progress,
+        }
+    }
+
+    /// Where the phone's messages stand; none when that can't be read.
+    async fn messages(&self) -> Option<Vec<Sent>> {
+        let sent = Messages {
+            state: &self.state,
+            crew: &self.crew,
+            service: &self.service,
+            phone: self.phone.id(),
+            person: &self.person,
+        };
+        sent.read(&self.standing.named)
+            .await
+            .inspect_err(|e| {
+                tracing::warn!(agent = %self.agent, error = %format!("{e:#}"), "where a listening phone's messages stand couldn't be read");
+            })
+            .ok()
+    }
+
+    /// The frame `msg_type`, with where all the phone's messages stand.
+    async fn anew(&mut self, msg_type: &str) -> Frame {
+        let messages = self.messages().await;
+        self.standing.all(messages.as_deref().unwrap_or_default());
+        Frame {
+            messages,
+            ..Frame::of(msg_type, &self.on.sid)
+        }
+    }
+
+    /// Those of the phone's messages that stand otherwise than it was told.
+    async fn stand_now(&mut self) -> Vec<Frame> {
+        let Some(now) = self.messages().await else {
+            self.standing.ended = None;
+            return Vec::new();
+        };
+        let open = self.hearing.open().then(|| self.hearing.answers());
+        let streams = self.crew.runs_classic(&self.agent);
+        self.standing
+            .changed(now, streams, open)
+            .into_iter()
+            .map(|m| Frame::stands(&self.on.sid, m))
+            .collect()
+    }
+
+    /// Asks the turn running in the DM, wherever it runs, how it stands.
+    fn asks(&self) {
+        let (state, service) = (Arc::clone(&self.state), Arc::clone(&self.service));
+        let sid = self.on.sid.clone();
+        tokio::spawn(async move {
+            steer(state.nats.as_ref(), &service, &sid, TurnControl::Snapshot).await;
+        });
+    }
+
+    /// Looks again at whether the phone may listen, at which session the DM
+    /// is on, and at where the phone's messages stand. While what it may do
+    /// can't be read it listens on, until its link takes it for gone.
+    async fn look(&mut self) -> Result<Vec<Frame>, Over> {
+        let mut frames = self.follows().await?;
+        frames.extend(self.stand_now().await);
+        Ok(frames)
+    }
+
+    async fn follows(&mut self) -> Result<Vec<Frame>, Over> {
+        let out = Over::Closed(Closing::NotAllowed);
+        let allowed = match self.phone.standing().await {
+            Ok(allowed) if allowed.person == self.person => allowed,
+            Err(PhoneRefused::Unavailable) => return Ok(Vec::new()),
+            _ => return Err(out),
+        };
+        self.crew = crate::desk_crew::for_state(&self.state).ok_or(out)?;
+        self.service = Reach::new(&self.state, &self.crew, &allowed)
+            .talks_with(&self.agent)
+            .map_err(|_| out)?;
+        let head = match self.service.sessions.find(DESK_CHANNEL, &self.person) {
+            Ok(Some(head)) => head.id,
+            Ok(None) => return Ok(Vec::new()),
+            Err(e) => {
+                tracing::warn!(agent = %self.agent, error = %format!("{e:#}"), "an agent's DM couldn't be read for a phone that listens");
+                return Ok(Vec::new());
+            }
+        };
+        let moved = head != self.on.sid;
+        if !moved {
+            self.next = None;
+        } else if self.next.as_ref().is_none_or(|next| next.sid != head) {
+            self.next = Some(self.watched(head).await);
+        }
+        // Its end never came. No boss's turn can be asked whether it runs,
+        // so only one it moved on from is.
+        let asks = moved || self.crew.runs_classic(&self.agent);
+        let quiet = self.hearing.open() && self.heard_at.elapsed() > QUIET;
+        if quiet && asks && !self.runs().await {
+            self.hearing = self.unheard();
+            // It may only have been slow to say it runs.
+            self.asks();
+        }
+        Ok(match self.hearing.open() {
+            true => Vec::new(),
+            false => self.moves_on().into_iter().collect(),
+        })
+    }
+
+    fn unheard(&self) -> Hearing {
+        Hearing::of(!self.crew.runs_classic(&self.agent))
+    }
+
+    /// Whether a turn runs in the session listened to.
+    async fn runs(&mut self) -> bool {
+        self.heard_at = Instant::now();
+        let nats = self.state.nats.as_ref();
+        steer(nats, &self.service, &self.on.sid, TurnControl::Snapshot)
+            .await
+            .applied()
+    }
+
+    /// Goes on in the session the DM went on to.
+    fn moves_on(&mut self) -> Option<Frame> {
+        self.on = self.next.take()?;
+        self.hearing = self.unheard();
+        self.asks();
+        Some(Frame {
+            content: self.on.sid.clone(),
+            ..Frame::of("session_rollover", &self.on.sid)
+        })
+    }
+
+    /// What `msg` tells the phone: nothing, unless it is of the DM.
+    async fn hears(&mut self, msg: BroadcastMessage) -> Vec<Frame> {
+        if msg.target_channel.is_some() || msg.target_identity.is_some() {
+            return Vec::new();
+        }
+        let next = self.next.as_ref().is_some_and(|n| n.sid == msg.session_id);
+        // A turn that moved to a new session as it began is heard there.
+        let moved = match next && !self.hearing.open() {
+            true => self.moves_on(),
+            false => None,
+        };
+        if msg.session_id != self.on.sid {
+            return Vec::new();
+        }
+        self.heard_at = Instant::now();
+        let mut frames: Vec<Frame> = moved.into_iter().collect();
+        let over = msg.msg_type == TURN_END;
+        for heard in self.hearing.hears(msg) {
+            match heard {
+                Heard::Frame(frame) => frames.push(*frame),
+                Heard::Kept(id) => frames.extend(self.kept(id).await),
+                Heard::Anew => self.asks(),
+            }
+        }
+        if !self.crew.runs_classic(&self.agent) {
+            for frame in frames
+                .iter_mut()
+                .filter(|f| f.answers_messages() && f.answers.is_empty())
+            {
+                frame.answers = self.given(None).await;
+            }
+        }
+        if over {
+            let ended = frames.iter().filter(|f| f.msg_type == TURN_END);
+            self.standing.ended = Some(ended.flat_map(|f| f.answers.clone()).collect());
+            frames.extend(self.moves_on());
+        }
+        frames
+    }
+
+    /// The message of the DM kept under `id`, as the conversation shows it;
+    /// none for one it doesn't show there, or that is in a thread.
+    async fn kept(&self, id: String) -> Option<Frame> {
+        let (service, sid) = (Arc::clone(&self.service), self.on.sid.clone());
+        let read =
+            tokio::task::spawn_blocking(move || {
+                let store = service.sessions.as_ref();
+                let agent = Speaker::agent(service.agent_id.as_str(), &name_of(&service));
+                let kept = crate::desk_surface::message_in_chain(store, &sid, &id)?;
+                eyre::Ok(kept.and_then(|(_, entry)| {
+                    crate::desk_conversations::shown_as(store, &entry, &agent)
+                }))
+            })
+            .await;
+        let said = read
+            .map_err(eyre::Report::from)
+            .and_then(|read| read)
+            .inspect_err(|e| {
+                tracing::warn!(agent = %self.agent, error = %format!("{e:#}"), "a message couldn't be read for a phone that listens");
+            })
+            .ok()??;
+        let mark = said.mark.unwrap_or_default();
+        if mark.thread_of.is_some() || mark.reacts_to.is_some() {
+            return None;
+        }
+        let theirs = said.from == Author::User;
+        let aside = mark.note || mark.notice.is_some();
+        let kind = match aside {
+            true => Some(NOTE.to_string()),
+            false => mark.delivery.and_then(|kind| {
+                let kind = serde_json::to_value(kind).ok()?;
+                kind.as_str().map(str::to_string)
+            }),
+        };
+        let quick =
+            mark.delivery == Some(workforce_common::channels::desk::DeliveryKind::QuickReply);
+        let answers = match (theirs, mark.turn) {
+            (true, _) => Vec::new(),
+            (false, Some(turn)) => self.given(Some(turn)).await,
+            (false, None) if quick => self.hearing.answers().to_vec(),
+            (false, None) => Vec::new(),
+        };
+        // A boss's own word to the person is kept as an update whichever it
+        // is: one that answers them is weighed as no report.
+        let answer = match mark.told {
+            true => mark.said.is_none() && !answers.is_empty(),
+            false => !theirs && kind.is_none(),
+        };
+        let msg_type = match (theirs, said.attachments.is_empty()) {
+            (true, _) => USER_MESSAGE,
+            (false, true) => "message",
+            (false, false) => "image",
+        };
+        Some(Frame {
+            content: said.text,
+            speakable: !theirs && !aside,
+            id: Some(said.id),
+            author: theirs
+                .then(|| serde_json::to_value(&said.author).ok())
+                .flatten(),
+            answers,
+            answer,
+            kind: kind.filter(|_| !answer),
+            request_id: mark.request_id,
+            ..Frame::of(msg_type, &self.on.sid)
+        })
+    }
+
+    /// The person's messages in the DM that `turn` of the boss's
+    /// conversation answers, or its latest.
+    async fn given(&self, turn: Option<String>) -> Vec<String> {
+        let read = async {
+            let conversation = self.on.sid.parse::<Uuid>().ok()?;
+            let store = &self.crew.bosses()?.store;
+            let turn = match turn {
+                Some(turn) => turn,
+                None => store.conversation(conversation).await.ok()??.latest_turn(),
+            };
+            let marks = messages_of(store.as_ref(), conversation, &turn).await;
+            let marks = marks
+                .inspect_err(|e| {
+                    tracing::warn!(%turn, error = %format!("{e:#}"), "which messages a boss's turn answers couldn't be read for a phone");
+                })
+                .ok()?;
+            Some(marks.iter().map(|mark| said_under(mark)).collect())
+        };
+        read.await.unwrap_or_default()
+    }
+}
+
+/// Whether `text`, from the phone, asks if the hub is still there.
+fn pings(text: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(text).is_ok_and(|asked| asked["type"] == "ping")
+}
+
+#[cfg(test)]
+mod tests {
+    use workforce_desk::phone_message_store::{MessageState, PhoneMessage};
+
+    use super::*;
+
+    fn sent(id: Uuid, state: MessageState, kept: bool) -> Sent {
+        Sent::from(PhoneMessage {
+            id,
+            state,
+            kept,
+            replies: Vec::new(),
+            quiet: false,
+        })
+    }
+
+    #[test]
+    fn a_message_is_told_over_after_the_turn_that_answers_it_and_each_change_once() {
+        let id = Uuid::new_v4();
+        let open = [id.to_string()];
+        let mut standing = Standing::default();
+        let mut told = |state, streams, open: Option<&[String]>, ended: Option<&[String]>| {
+            standing.ended = ended.map(<[String]>::to_vec);
+            let told = standing.changed(vec![sent(id, state, true)], streams, open);
+            told.len()
+        };
+        assert_eq!(told(MessageState::Answering, true, None, None), 1);
+        assert_eq!(told(MessageState::Answering, true, None, None), 0);
+        for _ in 0..3 {
+            assert_eq!(told(MessageState::Answered, true, Some(&open), None), 0);
+        }
+        assert_eq!(told(MessageState::Answered, true, None, Some(&open)), 1);
+        assert_eq!(told(MessageState::Answered, true, None, None), 0);
+
+        // Another's turn, whose frames never came: told a look later.
+        assert_eq!(told(MessageState::Answering, true, None, None), 1);
+        assert_eq!(told(MessageState::Failed, true, None, None), 0);
+        assert_eq!(told(MessageState::Failed, true, None, None), 1);
+        // A boss's turn streams nothing that is waited for.
+        assert_eq!(told(MessageState::Answering, false, None, None), 1);
+        assert_eq!(told(MessageState::Answered, false, Some(&open), None), 1);
+    }
+
+    #[test]
+    fn a_message_that_never_had_a_turn_is_told_at_once() {
+        let mut standing = Standing::default();
+        let stopped = sent(Uuid::new_v4(), MessageState::Stopped, false);
+        assert_eq!(standing.changed(vec![stopped], true, None).len(), 1);
+    }
+
+    #[test]
+    fn a_phone_asks_after_a_few_messages_by_their_ids() {
+        let named = |messages: &str| {
+            let messages = messages.to_string();
+            Asks { messages }.named().map(|ids| ids.len())
+        };
+        let ids = |n: usize| vec![Uuid::new_v4().to_string(); n].join(",");
+        assert_eq!(named(""), Some(0));
+        assert_eq!(named(&ids(2)), Some(2));
+        assert_eq!(named(&ids(NAMED_MAX)), Some(NAMED_MAX));
+        assert_eq!(named(&ids(NAMED_MAX + 1)), None);
+        assert_eq!(named("m1"), None);
+    }
+}

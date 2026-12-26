@@ -284,6 +284,40 @@ pub(super) async fn phones_in(store: &dyn BossStore) {
     assert!(store.phones_in(c).await.unwrap().is_empty());
 }
 
+pub(super) async fn taken_back(store: &dyn BossStore) {
+    let c = conversation(store, &unique("the-person"), "main").await.id;
+    let record = async |dedupe: &str| {
+        let n = notice(c, NoticeKind::Person, dedupe);
+        store.record(&n).await.unwrap().unwrap()
+    };
+    let (first, joined, waits) = (
+        record("dm:1").await,
+        record("dm:2").await,
+        record("dm:3").await,
+    );
+    store.give(c, &[first], "c:1").await.unwrap();
+    store.give(c, &[joined], "c:1:1").await.unwrap();
+    let given = async |turn: &str| -> Vec<i64> {
+        let given = store.given(c, turn).await.unwrap();
+        given.iter().map(|n| n.seq).collect()
+    };
+    let take = async |dedupe: &str| store.take_back(c, dedupe, "Stopped.").await.unwrap();
+    assert_eq!(given("c:1").await, [first, joined]);
+    assert!(given("c:11").await.is_empty());
+    assert!(!take("dm:1").await, "a turn has it");
+    assert!(take("dm:3").await);
+    assert!(!take("dm:3").await, "once");
+    assert!(!take("dm:4").await, "never said");
+    let kept = store.noticed(c, "dm:3").await.unwrap().unwrap();
+    assert_eq!(
+        (kept.seq, kept.state, kept.note.as_deref()),
+        (waits, NoticeState::Done, Some("Stopped."))
+    );
+    assert!(store.pending(c, 10).await.unwrap().is_empty());
+    store.settle(c, "c:1").await.unwrap();
+    assert_eq!(given("c:1").await, [first, joined], "settled since too");
+}
+
 pub(super) async fn heard(store: &dyn BossStore) {
     let person = unique("the-person");
     let c = conversation(store, &person, "main").await.id;
@@ -3318,6 +3352,7 @@ mod memory {
         update_settings,
         heard,
         phones_in,
+        taken_back,
         holds,
         roundups,
         owing_roundups,
@@ -3434,6 +3469,7 @@ mod postgres {
         update_settings,
         heard,
         phones_in,
+        taken_back,
         holds,
         roundups,
         owing_roundups,

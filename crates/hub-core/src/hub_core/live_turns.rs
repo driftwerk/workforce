@@ -10,7 +10,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use futures::StreamExt;
@@ -25,7 +25,7 @@ use workforce_common::cost::CostTracker;
 use workforce_core::desk::{
     DeskPlace, DeskTurnContext, TurnPhase, TurnProgress, TurnSnapshot, TurnStamp,
 };
-use workforce_nats::chat::{TurnControl, TurnControlReply, REFUSED_BUSY};
+use workforce_nats::chat::{TurnControl, TurnControlReply, REFUSED_BUSY, REFUSED_NEWER};
 
 use super::turn_progress::ProgressFold;
 use crate::serve::TurnInbox;
@@ -79,6 +79,12 @@ impl std::error::Error for TurnStopped {}
 #[derive(Debug)]
 pub enum Control {
     Cancel,
+    /// Stop the turn unless something the person said has reached it since
+    /// the message `id`, other than what is `known`.
+    CancelMessage {
+        id: String,
+        known: Vec<String>,
+    },
     /// Put a snapshot of the live Desk turn into its progress stream.
     Snapshot,
     Inject(InjectedMessage),
@@ -95,6 +101,7 @@ impl From<TurnControl> for Control {
     fn from(control: TurnControl) -> Self {
         match control {
             TurnControl::Cancel => Self::Cancel,
+            TurnControl::CancelMessage { id, known } => Self::CancelMessage { id, known },
             TurnControl::Snapshot => Self::Snapshot,
             TurnControl::FollowUp {
                 text,
@@ -137,11 +144,24 @@ pub enum Applied {
     /// A follow-up from another Desk place than the live turn's, or one
     /// sent to queue: it waits for the turn to end rather than steering it.
     Busy,
+    /// The stop of a message whose turn has newer words of the person's:
+    /// nothing was stopped.
+    Newer,
 }
 
 impl Applied {
     pub fn applied(self) -> bool {
         matches!(self, Self::Settled | Self::Injected)
+    }
+
+    /// Why a control the turn is live for was not applied, as another
+    /// instance is told it.
+    fn refused(self) -> Option<&'static str> {
+        match self {
+            Self::Busy => Some(REFUSED_BUSY),
+            Self::Newer => Some(REFUSED_NEWER),
+            _ => None,
+        }
     }
 }
 
@@ -173,6 +193,11 @@ pub struct Heard {
 #[derive(Debug, Clone, Default)]
 pub struct HeardLog {
     heard: Arc<Mutex<Vec<Heard>>>,
+    /// The clients' ids of all that arrived, those taken out since too: none
+    /// for one sent without.
+    arrived: Arc<Mutex<Vec<Option<String>>>>,
+    /// What was known to be in the turn as it was cut for one message.
+    cut: Arc<OnceLock<Vec<String>>>,
     kept: Arc<Kept>,
 }
 
@@ -242,14 +267,55 @@ impl HeardLog {
             return true;
         }
         let sent = send();
-        heard.extend(said.filter(|_| sent));
+        if let Some(said) = said.filter(|_| sent) {
+            self.arrived.lock().push(said.external_id.clone());
+            heard.push(said);
+        }
         sent
     }
 
     /// The clients' ids of what has arrived so far.
     fn ids(&self) -> Vec<String> {
-        let heard = self.heard.lock();
-        heard.iter().filter_map(|h| h.external_id.clone()).collect()
+        self.arrived.lock().iter().flatten().cloned().collect()
+    }
+
+    /// What the one that stopped the turn for one message, not as a whole,
+    /// knew to be in it.
+    pub fn cut_knowing(&self) -> Option<&[String]> {
+        self.cut.get().map(Vec::as_slice)
+    }
+
+    /// Notes the person's words `id`, which reach the turn otherwise than as
+    /// a follow-up, before they do.
+    pub fn beside(&self, id: String) {
+        let _heard = self.heard.lock();
+        self.arrived.lock().push(Some(id));
+    }
+
+    /// Cuts the turn begun on `opening` with `cancel`, when it has the
+    /// message `id` and all that arrived since is `known`: whether it did,
+    /// none when it hasn't that message. Nothing arrives meanwhile.
+    fn cut(
+        &self,
+        opening: Option<&str>,
+        id: &str,
+        known: &[String],
+        cancel: &CancellationToken,
+    ) -> Option<bool> {
+        let _heard = self.heard.lock();
+        let arrived = self.arrived.lock();
+        let since = match opening == Some(id) {
+            true => 0,
+            false => arrived.iter().position(|a| a.as_deref() == Some(id))? + 1,
+        };
+        let all_known = arrived[since..]
+            .iter()
+            .all(|a| a.as_ref().is_some_and(|a| known.contains(a)));
+        if all_known {
+            let _ = self.cut.set(known.to_vec());
+            cancel.cancel();
+        }
+        Some(all_known)
     }
 
     /// What has arrived so far, taken out of the log.
@@ -387,6 +453,7 @@ impl TurnMirror {
             since: self.since,
             status: self.status,
             text: self.text.clone(),
+            joined: Vec::new(),
             progress: Some(self.progress()),
         }
     }
@@ -400,6 +467,20 @@ impl TurnMirror {
 impl Entry {
     async fn stop(&self) -> Applied {
         self.cancel.cancel();
+        self.settles().await
+    }
+
+    /// Stops the turn as far as it is on the message `id`.
+    async fn stop_message(&self, id: &str, known: &[String]) -> Applied {
+        let opening = self.opening.as_deref();
+        match self.heard.cut(opening, id, known, &self.cancel) {
+            Some(true) => self.settles().await,
+            Some(false) => Applied::Newer,
+            None => Applied::NotLive,
+        }
+    }
+
+    async fn settles(&self) -> Applied {
         match tokio::time::timeout(SETTLE_WAIT, self.settled.cancelled()).await {
             Ok(()) => Applied::Settled,
             Err(_) => Applied::Unsettled,
@@ -425,7 +506,9 @@ impl Entry {
             return Applied::NotLive;
         }
         let handed = self.heard.taking(heard.clone(), || {
-            let sent = self.inject.try_send(message).is_ok();
+            // Looked at again: it may have been cut since, and is never cut
+            // while this runs ([`HeardLog::cut`]).
+            let sent = !self.cancel.is_cancelled() && self.inject.try_send(message).is_ok();
             if sent && said {
                 self.untaken.handed(heard);
             }
@@ -549,6 +632,7 @@ impl LiveTurns {
                 rx,
                 self_serve,
                 heard: Some(heard),
+                reply_id: desk.map(|desk| desk.reply_id.clone()),
             },
         ))
     }
@@ -591,6 +675,7 @@ impl LiveTurns {
         };
         match control {
             Control::Cancel => entry.stop().await,
+            Control::CancelMessage { id, known } => entry.stop_message(&id, &known).await,
             Control::Snapshot => match &entry.desk {
                 Some(desk) => {
                     desk.asked.notify_one();
@@ -625,6 +710,7 @@ pub struct TurnWatch {
     cancel: CancellationToken,
     answered: Arc<AtomicBool>,
     untaken: Untaken,
+    heard: HeardLog,
     desk: Option<Arc<DeskLive>>,
 }
 
@@ -646,10 +732,11 @@ impl TurnWatch {
     }
 
     /// The Desk turn as it stands, if it is one.
-    fn snapshot(&self) -> Option<ProgressEvent> {
-        self.desk
-            .as_ref()
-            .map(|desk| ProgressEvent::Snapshot(desk.mirror.lock().snapshot()))
+    fn snapshot(&self) -> Option<TurnSnapshot> {
+        self.desk.as_ref().map(|desk| TurnSnapshot {
+            joined: self.heard.ids(),
+            ..desk.mirror.lock().snapshot()
+        })
     }
 
     /// Resolves when a snapshot of the Desk turn is asked for; never for
@@ -688,6 +775,19 @@ impl LiveTurn {
         self.entry.heard.settled(SETTLE_WAIT).await;
     }
 
+    /// How the turn is named to Desk and the ids of the messages that joined
+    /// it, for one asked there.
+    pub fn asked_as(&self) -> Option<(TurnStamp, Vec<String>)> {
+        let desk = self.entry.desk.as_ref()?;
+        let stamp = desk.mirror.lock().stamp.clone();
+        Some((stamp, self.entry.heard.ids()))
+    }
+
+    /// What the person says into the turn, as it arrives.
+    pub fn heard_log(&self) -> HeardLog {
+        self.entry.heard.clone()
+    }
+
     pub fn cancel_token(&self) -> CancellationToken {
         self.entry.cancel.clone()
     }
@@ -701,6 +801,7 @@ impl LiveTurn {
             cancel: self.entry.cancel.clone(),
             answered: Arc::clone(&self.entry.answered),
             untaken: self.entry.untaken.clone(),
+            heard: self.entry.heard.clone(),
             desk: self.entry.desk.clone(),
         }
     }
@@ -776,7 +877,7 @@ impl LiveTurn {
 
 /// What the hub does when a turn ends, for each of its session ids: Desk
 /// lets go of the person's Chrome there.
-static ON_TURN_END: std::sync::OnceLock<TurnEnded> = std::sync::OnceLock::new();
+static ON_TURN_END: OnceLock<TurnEnded> = OnceLock::new();
 
 /// What runs for each session id of a turn that ended.
 pub type TurnEnded = Box<dyn Fn(&str) + Send + Sync>;
@@ -818,7 +919,11 @@ pub async fn relay(
     watch: TurnWatch,
 ) {
     if let Some(snapshot) = watch.snapshot() {
-        if relay_tx.send(snapshot).await.is_err() {
+        if relay_tx
+            .send(ProgressEvent::Snapshot(snapshot))
+            .await
+            .is_err()
+        {
             return;
         }
     }
@@ -827,7 +932,7 @@ pub async fn relay(
             biased;
             () = watch.stopped() => return,
             () = watch.asked() => match watch.snapshot() {
-                Some(snapshot) => vec![snapshot],
+                Some(snapshot) => vec![ProgressEvent::Snapshot(snapshot)],
                 None => continue,
             },
             event = progress_rx.recv() => match event {
@@ -871,7 +976,7 @@ async fn pump(
             let applied = turns.apply(&session_id, control.into()).await;
             let reply = TurnControlReply {
                 applied: applied.applied(),
-                refused: (applied == Applied::Busy).then(|| REFUSED_BUSY.to_string()),
+                refused: applied.refused().map(str::to_string),
             };
             match serde_json::to_vec(&reply) {
                 Ok(payload) => {
@@ -1666,6 +1771,93 @@ mod tests {
         );
     }
 
+    fn named(id: Option<&str>) -> Control {
+        Control::Inject(InjectedMessage::UserMessage {
+            text: "and the docs?".into(),
+            user: "u1".into(),
+            external_id: id.map(Into::into),
+        })
+    }
+
+    fn stop_of(id: &str, known: &[&str]) -> Control {
+        Control::CancelMessage {
+            id: id.into(),
+            known: known.iter().map(|k| k.to_string()).collect(),
+        }
+    }
+
+    async fn begun_on(turns: &Arc<LiveTurns>, id: &str) -> (LiveTurn, TurnInbox) {
+        turns
+            .begin_on("s1", SelfServe::Unanswerable, None, Some(id), None)
+            .await
+            .unwrap()
+    }
+
+    /// The stop of a message leaves a turn alone that is on another, or
+    /// that newer words have joined, with an id or without.
+    #[tokio::test]
+    async fn the_stop_of_a_message_never_cuts_a_turn_newer_words_are_in() {
+        let turns = LiveTurns::new("allan");
+        let (turn, _inbox) = begun_on(&turns, "y").await;
+        let stopped = turns.apply("s1", stop_of("x", &[])).await;
+        assert_eq!(stopped, Applied::NotLive, "another message's turn");
+        for id in ["x", "z"] {
+            assert_eq!(turns.apply("s1", named(Some(id))).await, Applied::Injected);
+        }
+        for id in ["x", "y"] {
+            let stopped = turns.apply("s1", stop_of(id, &[])).await;
+            assert_eq!(stopped, Applied::Newer, "{id}");
+            assert!(!stopped.applied());
+        }
+        turn.heard_log().beside("w".into());
+        let stopped = turns.apply("s1", stop_of("z", &[])).await;
+        assert_eq!(stopped, Applied::Newer, "reached it otherwise");
+        assert_eq!(turns.apply("s1", named(None)).await, Applied::Injected);
+        let stopped = turns.apply("s1", stop_of("w", &[])).await;
+        assert_eq!(stopped, Applied::Newer, "one without an id");
+        assert!(!turn.is_cancelled());
+        drop(turn);
+
+        let (turn, _inbox) = begun_on(&turns, "y").await;
+        assert_eq!(turns.apply("s1", named(Some("x"))).await, Applied::Injected);
+        let stopping = turns.apply("s1", stop_of("y", &["x"]));
+        let (stopped, ()) = tokio::join!(stopping, async {
+            turn.cancel_token().cancelled().await;
+            drop(turn);
+        });
+        assert_eq!(stopped, Applied::Settled, "what joined it is known");
+    }
+
+    /// A message said as an earlier one is stopped is either in the turn,
+    /// which goes on, or left for the next: never in a turn that is cut.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_message_racing_the_stop_of_another_is_never_in_the_turn_it_cuts() {
+        let turns = LiveTurns::new("allan");
+        for round in 0..500 {
+            let (turn, mut inbox) = begun_on(&turns, "x").await;
+            let cut = turn.cancel_token();
+            let stopping = tokio::spawn({
+                let turns = Arc::clone(&turns);
+                async move { turns.apply("s1", stop_of("x", &[])).await }
+            });
+            if round % 2 == 0 {
+                tokio::task::yield_now().await;
+            }
+            let joined = turns.apply("s1", named(Some("y"))).await;
+            if joined == Applied::Injected {
+                assert_eq!(stopping.await.unwrap(), Applied::Newer);
+                assert!(!cut.is_cancelled() && inbox.rx.try_recv().is_ok());
+                drop(turn);
+            } else {
+                assert_eq!(joined, Applied::NotLive);
+                cut.cancelled().await;
+                drop(turn);
+                assert!(stopping.await.unwrap() != Applied::Newer);
+                assert!(inbox.rx.try_recv().is_err());
+            }
+        }
+    }
+
     /// Against a real NATS server with the hub's streams in place:
     /// `WORKFORCE_TEST_NATS_URL=nats://localhost:4222`.
     #[tokio::test]
@@ -1757,5 +1949,15 @@ mod tests {
             assert!(reply.applied, "{id}");
             assert_eq!(inbox.rx.try_recv().is_ok(), given, "{id}");
         }
+        for (id, refused) in [("c-1", Some(REFUSED_NEWER)), ("c-3", None)] {
+            let stop = TurnControl::CancelMessage {
+                id: id.into(),
+                known: Vec::new(),
+            };
+            let reply = request(&stop).await.expect("the owner replies");
+            let reply: TurnControlReply = serde_json::from_slice(&reply.payload).unwrap();
+            assert_eq!((reply.applied, reply.refused.as_deref()), (false, refused));
+        }
+        assert!(!_turn.is_cancelled());
     }
 }

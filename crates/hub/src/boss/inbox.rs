@@ -6,6 +6,7 @@ use std::collections::HashSet;
 use chrono_tz::Tz;
 use uuid::Uuid;
 
+use super::person::SPOKEN;
 use super::store::{Notice, NoticeKind};
 use super::work::asks::ask_handle;
 use crate::desk_surface::CHECK_IN;
@@ -17,6 +18,11 @@ pub const ROUND_NOTICES: usize = 40;
 pub const ROUND_CHARS: usize = 48_000;
 
 const HEAD: &str = "[Notices since your last look, oldest first]";
+/// What is said beside the person's words said aloud, and of no others: how a
+/// turn that starts on them answers is said to it apart
+/// ([`crate::turn_loop::voice_mode_directive`]).
+const ALOUD: &str = "\n(They hear your answer to this: what you tell them with \
+     crew.tell_person is read to them.)";
 pub(crate) const AGAIN: &str = "(again: you may have seen this before the last turn ended)";
 /// What the notices a runner gives a running turn are known by there.
 const GIVEN: &str = "boss:";
@@ -24,6 +30,12 @@ const GIVEN: &str = "boss:";
 /// What notices given to a running turn under `give` are known by in it.
 pub fn given_as(give: &str) -> String {
     format!("{GIVEN}{give}")
+}
+
+/// What the notice `seq`, given to a running turn in the result of a call,
+/// is known by in it.
+pub fn heard_as(seq: i64) -> String {
+    format!("{GIVEN}heard:{seq}")
 }
 
 /// Whether `external_id` is of notices a boss's runner gave a running turn:
@@ -84,6 +96,11 @@ pub fn round(regiven: Option<&str>, batch: &[Notice], tz: Tz) -> String {
         .join("\n\n")
 }
 
+/// Whether `n` is the person's words, said aloud.
+fn aloud(n: &Notice) -> bool {
+    n.notice.kind == NoticeKind::Person && n.notice.source == SPOKEN
+}
+
 /// Notice `n` as entry `number`: the person's own words said as theirs,
 /// with the handle of their ask.
 fn entry(number: usize, n: &Notice, tz: Tz) -> String {
@@ -94,8 +111,10 @@ fn entry(number: usize, n: &Notice, tz: Tz) -> String {
     };
     match n.notice.kind {
         NoticeKind::Person => format!(
-            "{number}. {at} · the person wrote to you{again}:\n{}{}",
+            "{number}. {at} · the person {} to you{again}:\n{}{}{}",
+            if aloud(n) { "spoke" } else { "wrote" },
             n.notice.text,
+            if aloud(n) { ALOUD } else { "" },
             ask_handle(n)
                 .map(|h| format!("\n(On your work list as ask {h}.)"))
                 .unwrap_or_default()
@@ -159,6 +178,21 @@ mod tests {
         let huge = [notice(0, NoticeKind::TurnEnd, &"x".repeat(200_000), 0)];
         assert_eq!(next_batch(&huge), 1, "one too long for a round still goes");
         assert_eq!(next_batch(&[]), 0);
+    }
+
+    #[test]
+    fn a_round_says_which_words_were_said_aloud() {
+        let mut spoken = notice(1, NoticeKind::Person, "Is it out?", 0);
+        spoken.notice.source = SPOKEN.into();
+        let typed = notice(2, NoticeKind::Person, "And the docs?", 0);
+        let said = round(None, &[spoken, typed], chrono_tz::UTC);
+        let aloud = format!("the person spoke to you:\nIs it out?{ALOUD}");
+        assert!(said.contains(&aloud), "{said}");
+        assert!(
+            said.contains("the person wrote to you:\nAnd the docs?"),
+            "{said}"
+        );
+        assert_eq!(said.matches(ALOUD).count(), 1);
     }
 
     #[test]

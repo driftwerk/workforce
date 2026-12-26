@@ -284,7 +284,7 @@ async fn run_chat_turn(
             return (requested, vec![failed], Some(live));
         }
     };
-    let (nats, subject) = (nats.clone(), progress_subject.to_string());
+    let (nats, subjects) = (nats.clone(), vec![progress_subject.to_string()]);
     let desk = request.desk.is_some();
     let quick = request.desk.as_ref().map(|desk| {
         crate::quick_reply::QuickTo::at(Arc::clone(service), &request.user, desk.target.clone())
@@ -293,7 +293,7 @@ async fn run_chat_turn(
         &mut live,
         service,
         progress,
-        move |rx| forward_progress(rx, nats, subject, desk),
+        move |rx| forward_progress(rx, nats, subjects, desk),
         quick,
     )
     .await;
@@ -306,7 +306,7 @@ async fn run_chat_turn(
 pub(crate) async fn forward_progress(
     mut progress_rx: tokio::sync::mpsc::Receiver<ProgressEvent>,
     nats: async_nats::Client,
-    subject: String,
+    subjects: Vec<String>,
     desk: bool,
 ) {
     let mut delivery = AnswerDelivery::default();
@@ -314,7 +314,9 @@ pub(crate) async fn forward_progress(
     while let Some(event) = progress_rx.recv().await {
         delivery.note(&event);
         if let Some(progress) = chat_progress(event, &delivery, &mut delta_tail, desk) {
-            publish_progress(&nats, &subject, progress).await;
+            for subject in &subjects {
+                publish_progress(&nats, subject, progress.clone()).await;
+            }
         }
     }
 }
@@ -718,6 +720,7 @@ mod after_answer_tests {
                 since: chrono::Utc::now(),
                 status: workforce_common::channels::desk::TurnPhase::Thinking,
                 text: String::new(),
+                joined: Vec::new(),
                 progress: None,
             })
         };

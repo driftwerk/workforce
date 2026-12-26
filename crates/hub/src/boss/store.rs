@@ -991,6 +991,12 @@ pub trait BossStore: Send + Sync {
     ) -> Result<Vec<Notice>>;
     /// Marks those of `seqs` still pending as given to `turn`; those it marked.
     async fn give(&self, conversation: Uuid, seqs: &[i64], turn: &str) -> Result<Vec<i64>>;
+    /// What `turn` and its follow-ups were given, oldest first, settled
+    /// since or not.
+    async fn given(&self, conversation: Uuid, turn: &str) -> Result<Vec<Notice>>;
+    /// Leaves its notice known by `dedupe` done, with `note`, while no turn
+    /// has it: whether this call did.
+    async fn take_back(&self, conversation: Uuid, dedupe: &str, note: &str) -> Result<bool>;
     /// The phones whose words its running turn was given.
     async fn phones_in(&self, conversation: Uuid) -> Result<Vec<Uuid>>;
     /// Marks what `turn` was given done.

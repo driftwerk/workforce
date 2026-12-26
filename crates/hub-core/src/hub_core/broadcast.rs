@@ -268,10 +268,26 @@ impl BroadcastMessage {
         }
     }
 
+    /// Build the frame of the message `id` of `session_id`'s DM, said by
+    /// `author` elsewhere than on a connection to it.
+    pub fn user_message(
+        session_id: impl Into<String>,
+        id: String,
+        text: impl Into<String>,
+        author: Option<serde_json::Value>,
+    ) -> Self {
+        Self {
+            id: Some(id),
+            author,
+            ..Self::silent(session_id, USER_MESSAGE, text)
+        }
+    }
+
     /// This frame as one of the Desk turn `stamp` names: its client's turn
-    /// id and the id its answer is saved under. Unchanged without one.
+    /// id and the id its answer is saved under. Unchanged without one, and
+    /// for a [`USER_MESSAGE`], which has its own id.
     pub fn stamped(self, stamp: Option<&workforce_core::desk::TurnStamp>) -> Self {
-        match stamp {
+        match stamp.filter(|_| self.msg_type != USER_MESSAGE) {
             Some(stamp) => Self {
                 turn_ref: stamp.turn_ref.clone(),
                 id: Some(stamp.reply_id.clone()),

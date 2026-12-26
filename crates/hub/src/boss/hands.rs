@@ -32,6 +32,7 @@ use workforce_nats::chat::ChatProgress;
 
 use super::closing::BossTurn;
 use super::deliver::{Carded, Word};
+use super::inbox::given_as;
 use super::limit::Round;
 use super::roundup::Beside;
 use super::runner::{Ended, Hands};
@@ -867,7 +868,12 @@ async fn attempt(
     turn: &Arc<BossTurn>,
 ) -> Result<Ended> {
     let (mut live, inbox) = service
-        .begin_live_turn(sid, SelfServe::answerable_if(false), None)
+        .begin_live_turn_on(
+            sid,
+            SelfServe::answerable_if(false),
+            None,
+            Some(&given_as(turn.id())),
+        )
         .await?;
     if turns
         .bosses
@@ -882,7 +888,7 @@ async fn attempt(
         super::conversation::mark(service.sessions.as_ref(), sid, &c.key)?;
     }
     let ours = Own::mark(&turns.live, c.id);
-    turn.live(Utc::now());
+    turn.live(Utc::now(), live.heard_log());
     let shown = Shown::of(&seat.broadcast, service, sid);
     shown.say(sid, ChatProgress::Typing).await;
     let quick = QuickTo {
@@ -978,7 +984,7 @@ async fn attempt(
         move || turn.beat(Utc::now())
     });
     let watching = watch(c.id, Arc::clone(turn), live.cancel_token());
-    let forward = shown.forward(&session_id);
+    let forward = shown.forward(&session_id, None);
     let conducted = crate::live_turns::conduct_handing_over(
         &mut live,
         service,
@@ -1158,7 +1164,7 @@ mod tests {
         let start = Utc::now();
         let after = |d: std::time::Duration| start + chrono::TimeDelta::from_std(d).unwrap();
         let turn = BossTurn::new("c:1".into(), &[]);
-        turn.live(start);
+        turn.live(start, crate::hub_core::live_turns::HeardLog::default());
         turn.followed_up("f-1", &[said_in("dm:m2")]);
         let token = tokio_util::sync::CancellationToken::new();
         let short_of_a_stall = STALL - std::time::Duration::from_secs(1);

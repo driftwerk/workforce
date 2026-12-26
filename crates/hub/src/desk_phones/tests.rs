@@ -35,6 +35,8 @@ use workforce_phone_link::{LinkKeys, Secret};
 use workforce_postgres::test_support::with_test_pool;
 use workforce_postgres::PostgresPool;
 
+mod listening;
+
 use super::*;
 use crate::agent_registry::AgentRegistry;
 use crate::approvals::grant;
@@ -52,6 +54,7 @@ use crate::desk_crew::tests::{
 use crate::desk_floor::Choice;
 use crate::desk_phones::reach::Unreached;
 use crate::scope_gate::ScopeGate;
+use crate::serve::AgentService;
 
 /// The hub's holder, asking from their own Desk.
 pub(super) struct Person(pub(super) String);
@@ -82,6 +85,9 @@ pub(super) struct Hub {
     _llm: wiremock::MockServer,
 }
 
+/// Scout overseeing in one conversation.
+const CONVERSING: &str = "[oversight]\nenabled = true\nruntime = \"conversation\"\n";
+
 /// What the hub's computer is called.
 pub(super) const COMPUTER: &str = "Studio Mac";
 
@@ -98,10 +104,9 @@ async fn hub_overseen(pool: PostgresPool, dir: &std::path::Path, oversight: &str
 /// [`hub`], Scout overseeing in one conversation, its crew's loops stopped:
 /// no turn of Scout's runs on what the person says.
 async fn hub_conversing(pool: PostgresPool, dir: &std::path::Path) -> Hub {
-    let on = "[oversight]\nenabled = true\nruntime = \"conversation\"\n";
     let stopped = CancellationToken::new();
     stopped.cancel();
-    hub_until(pool, dir, on, stopped).await
+    hub_until(pool, dir, CONVERSING, stopped).await
 }
 
 /// [`hub_overseen`], its crew's loops running until `stop`.
@@ -123,10 +128,55 @@ async fn hub_on(
     oversight: &str,
     stop: CancellationToken,
 ) -> Hub {
-    let (scout, _llm) = agent(dir, "scout", "Shipped.").await;
+    let person = Identity::new("Sam", IdentityRole::SystemAdmin);
+    let scout = agent(dir, "scout", "Shipped.").await;
+    hub_of(scout, person, None, desk, pool, dir, oversight, stop).await
+}
+
+/// [`hub_on`], its agent `scout` with its model, held by `person`, on the
+/// bus `nats`.
+#[allow(clippy::too_many_arguments)]
+async fn hub_of(
+    (scout, _llm): (Arc<AgentService>, wiremock::MockServer),
+    person: Identity,
+    nats: Option<async_nats::Client>,
+    desk: Desk,
+    pool: PostgresPool,
+    dir: &std::path::Path,
+    oversight: &str,
+    stop: CancellationToken,
+) -> Hub {
+    let bosses = Arc::new(MemoryBossStore::default());
+    hub_with_store(
+        (scout, _llm),
+        person,
+        nats,
+        desk,
+        pool,
+        dir,
+        oversight,
+        stop,
+        bosses,
+    )
+    .await
+}
+
+/// [`hub_of`], its bosses' conversations kept in `bosses`.
+#[allow(clippy::too_many_arguments)]
+async fn hub_with_store(
+    (scout, _llm): (Arc<AgentService>, wiremock::MockServer),
+    person: Identity,
+    nats: Option<async_nats::Client>,
+    desk: Desk,
+    pool: PostgresPool,
+    dir: &std::path::Path,
+    oversight: &str,
+    stop: CancellationToken,
+    bosses: Arc<dyn BossStore>,
+) -> Hub {
     let bosses = (!oversight.is_empty()).then(|| {
         write_config(&scout, oversight);
-        Bosses::local(Arc::new(MemoryBossStore::default()))
+        Bosses::local(bosses)
     });
     let state = Arc::try_unwrap(hub_with(&[scout], bosses))
         .ok()
@@ -141,9 +191,9 @@ async fn hub_on(
     let state = Arc::new(GatewayState {
         identity_store: Some(Arc::new(people)),
         vault: Some(Arc::new(vault)),
+        nats: nats.or(state.nats.clone()),
         ..state
     });
-    let person = Identity::new("Sam", IdentityRole::SystemAdmin);
     state
         .identity_store
         .as_ref()
@@ -951,7 +1001,14 @@ async fn a_limited_phones_messages_wait_in_order_and_only_so_many() {
             .unwrap();
         let (turn, mut inbox) = hold_session(&scout, &dm.id).await;
         let says = |id: Uuid, text: String| {
-            crew.phone_said(Arc::clone(&scout), hub.person.clone(), phone, id, text)
+            crew.phone_said(
+                Arc::clone(&scout),
+                hub.person.clone(),
+                phone,
+                id,
+                text,
+                false,
+            )
         };
         let ids: Vec<Uuid> = std::iter::repeat_with(Uuid::new_v4).take(20).collect();
         let mut waiting = Vec::new();
@@ -995,7 +1052,7 @@ async fn a_phone_is_held_to_who_may_talk_with_an_agent() {
         let app = hub.phones.router(&hub.phones.connect(phone).await.unwrap());
         hub.keep_from_scout();
         let body = json!({ "id": Uuid::new_v4(), "text": "hello" });
-        for act in ["say", "stop"] {
+        for act in ["say", "stop", &format!("stop/{}", Uuid::new_v4())] {
             let to = async |agent: &str| {
                 let path = format!("/api/desk/dm/{agent}/{act}");
                 ask(&app, "POST", &path, body.clone()).await
@@ -1060,6 +1117,41 @@ async fn takes(app: &Router) -> Vec<(String, Value)> {
 
 const STOP: &str = "/api/desk/dm/scout/stop";
 
+/// Where a phone stops the one message it said to Scout under `id`.
+fn stop_of(id: impl std::fmt::Display) -> String {
+    format!("{STOP}/{id}")
+}
+
+/// A stop that names no message, or that the hub doesn't know, is refused
+/// and never taken for the stop of whatever runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_the_hub_cant_read_stops_nothing() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(pool, dir.path()).await;
+        let phone = hub.paired(true).await;
+        let app = hub.phones.router(&hub.phones.connect(phone).await.unwrap());
+        let scout = hub.phones.state.registry.get("scout").unwrap();
+        let dm = scout
+            .sessions
+            .get_or_create(DESK_CHANNEL, &hub.person, "scout")
+            .unwrap();
+        let (turn, _inbox) = hold_session(&scout, &dm.id).await;
+        let unlisted = format!("{}/now", stop_of(Uuid::new_v4()));
+        for (path, refused) in [
+            (stop_of("m1"), StatusCode::BAD_REQUEST),
+            (stop_of("%20"), StatusCode::BAD_REQUEST),
+            (stop_of(""), StatusCode::FORBIDDEN),
+            (unlisted, StatusCode::FORBIDDEN),
+        ] {
+            let (status, said) = ask(&app, "POST", &path, Value::Null).await;
+            assert_eq!(status, refused, "{path}: {said}");
+            assert!(!turn.is_cancelled(), "{path}");
+        }
+    })
+    .await;
+}
+
 /// An agent that is no boss takes the messages, and the Stop, of a phone
 /// that may run things alone: another is told so, and beforehand.
 #[tokio::test(flavor = "multi_thread")]
@@ -1071,7 +1163,7 @@ async fn an_agent_that_is_no_boss_takes_messages_from_a_phone_that_may_run_thing
         let app = hub.phones.router(&hub.phones.connect(phone).await.unwrap());
         let id = Uuid::new_v4();
         let body = json!({ "id": id, "text": "How is the release going?" });
-        for path in [SAY, STOP] {
+        for path in [SAY, STOP, &stop_of(id)] {
             let (status, said) = ask(&app, "POST", path, body.clone()).await;
             assert_eq!(
                 (status, &said["code"]),
@@ -1148,7 +1240,7 @@ async fn an_agent_its_person_doesnt_see_looks_to_a_phone_like_none() {
         for may_run in [false, true] {
             hub.switches(phone, may_run).await;
             assert!(takes(&app).await.is_empty());
-            for act in ["say", "stop"] {
+            for act in ["say", "stop", &format!("stop/{}", Uuid::new_v4())] {
                 let to = async |agent: &str| {
                     let path = format!("/api/desk/dm/{agent}/{act}");
                     let body = json!({ "id": Uuid::new_v4(), "text": "hello" });
@@ -1295,6 +1387,7 @@ async fn a_message_sent_again_is_not_checked_against_the_agents_scope_again() {
             phone,
             id,
             "Is it out?".into(),
+            false,
         );
         assert!(on_its_way.is_some());
         let body = json!({ "id": id, "text": "Is it out?" });
@@ -1408,6 +1501,7 @@ async fn a_waiting_message_is_refused_once_its_phone_doesnt_reach_the_agent() {
                     phone,
                     Uuid::new_v4(),
                     "Go on.".into(),
+                    false,
                 )
                 .unwrap();
             match meanwhile {
@@ -1481,10 +1575,15 @@ impl axum::serve::Listener for Link {
 
 impl Hub {
     async fn linked(&self, id: Uuid) -> WebSocketStream<DuplexStream> {
+        self.opened(id, "/ws/desk").await
+    }
+
+    /// The socket phone `id` opens at `path`.
+    async fn opened(&self, id: Uuid, path: &str) -> WebSocketStream<DuplexStream> {
         let app = self.phones.router(&self.phones.connect(id).await.unwrap());
         let (ours, theirs) = tokio::io::duplex(64 * 1024);
         tokio::spawn(async move { axum::serve(Link(Some(ours)), app).await });
-        tokio_tungstenite::client_async("ws://phone/ws/desk", theirs)
+        tokio_tungstenite::client_async(format!("ws://phone{path}"), theirs)
             .await
             .unwrap()
             .0
@@ -1623,7 +1722,8 @@ async fn a_phones_hub_link_is_served_in_memory_says_what_changed_and_ends_with_i
 }
 
 /// A phone hears on its link, through whichever copy of the hub it was
-/// switched, that the agents that take its messages are others now.
+/// switched or its person's access to an agent changes, that the agents that
+/// take its messages are others now.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_phones_hub_link_says_when_what_it_may_do_changes() {
     with_test_pool(build_pool, |pool| async move {
@@ -1638,6 +1738,25 @@ async fn a_phones_hub_link_says_when_what_it_may_do_changes() {
             let changed = json!({ "type": "floor_changed" });
             assert_eq!(heard(&mut link).await, Some(changed));
             assert_eq!(takes(&app).await, [("scout".to_string(), json!(may_run))]);
+        }
+
+        hub.switches(id, true).await;
+        let next = async |link: &mut _| heard(link).await.unwrap()["type"].take();
+        assert_eq!(next(&mut link).await, "floor_changed");
+        let gate = &hub.phones.state.access_gate;
+        for given_back in [false, true] {
+            match given_back {
+                true => gate.upsert("scout".into(), AgentAccessConfig::default()),
+                false => hub.keep_from_scout(),
+            }
+            for changed in [true, false] {
+                let ping = json!({ "type": "ping" }).to_string();
+                link.send(Ws::Text(ping.into())).await.unwrap();
+                if changed {
+                    assert_eq!(next(&mut link).await, "floor_changed");
+                }
+                assert_eq!(next(&mut link).await, "pong");
+            }
         }
     })
     .await;
