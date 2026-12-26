@@ -622,7 +622,9 @@ impl Runner {
             if between {
                 self.compact(c.clone());
             }
-            if !self.turn(&c, &pending, gives, work).await? {
+            let went_on = self.turn(&c, &pending, gives, work).await;
+            super::channels::changed(&c).await;
+            if !went_on? {
                 return Ok(false);
             }
             between = true;
@@ -720,7 +722,7 @@ impl Runner {
         let begun = Utc::now();
         let ended = self.ran(c, &input, &turn, gives, work.clone()).await?;
         timed(c, &batch, [building, begun], &ended, &turn);
-        let went_on = match &ended {
+        Ok(match &ended {
             Ended::Kept { closing, .. } => {
                 let stopped = self.closed(c, &turn, closing, gives, work).await?;
                 let after = self.hands.context(c).await?;
@@ -764,9 +766,7 @@ impl Runner {
                 self.failed(c, error).await?;
                 super::helpers::is_helper(c)
             }
-        };
-        super::channels::changed(c).await;
-        Ok(went_on)
+        })
     }
 
     /// `c`'s `turn` stalled: counted as failing, started again at once the
