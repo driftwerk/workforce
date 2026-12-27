@@ -1084,8 +1084,9 @@ async fn the_person_changes_their_updates_by_their_word_at_once_and_on_anything_
     .await;
 }
 
-/// Their updates change at once in a turn given their words alone, and are
-/// a card in one given anything beside them.
+/// Their updates change at once in a turn given their words, which is
+/// given them alone: a notice that comes meanwhile waits for a turn of its
+/// own.
 #[tokio::test(flavor = "multi_thread")]
 async fn update_settings_follow_the_turn_that_asked_for_them() {
     use workforce_common::oversight::RoundupEvery;
@@ -1131,14 +1132,15 @@ async fn update_settings_follow_the_turn_that_asked_for_them() {
 
         hub.tell(&c, NoticeKind::TurnEnd, "Ticket 7 session went idle")
             .await;
-        eventually("its turn is given the notice", async || {
-            let given = kept.given(c.id).await;
-            (given == [Some(turn.clone()), Some(format!("{turn}:1"))]).then_some(())
-        })
-        .await;
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert_eq!(
+            kept.given(c.id).await,
+            [Some(turn.clone()), None],
+            "the notice waits for a turn of its own"
+        );
         let said = asks_for("30m").await;
-        assert_eq!(roundup(), RoundupEvery::Minutes(120), "left as it was");
-        assert!(said.contains("Suggested to the person (card"), "{said}");
+        assert!(said.contains("Changed. Their updates now:"), "{said}");
+        assert_eq!(roundup(), RoundupEvery::Minutes(30), "still theirs alone");
         hub.cancel.cancel();
     })
     .await;

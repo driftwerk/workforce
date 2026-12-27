@@ -74,13 +74,16 @@ pub fn alike(notices: &[Notice], phones: &HashSet<Uuid>, limited: &HashSet<Uuid>
         .collect()
 }
 
-/// What of `pending` a turn is given: the person's own words alone when
-/// any are among them or the turn already heard some (`hearing`), with what
-/// hands their request to a helper (its brief, main's words to it), so the
-/// words it ends on answer only them; the rest wait for a turn of their own.
-pub fn apart(pending: Vec<Notice>, hearing: bool) -> Vec<Notice> {
+/// What of `pending` a turn is given: when any of the person's own words
+/// are among them, or the turn already heard some (`hearing`), those words
+/// alone, with what hands their request to a helper (its brief, main's
+/// words to it) and what of the kinds `beside` is with them, so the words
+/// it ends on answer only them; the rest wait for a turn of their own.
+pub fn apart(pending: Vec<Notice>, hearing: bool, beside: &[NoticeKind]) -> Vec<Notice> {
     let person = |n: &Notice| n.notice.kind == NoticeKind::Person;
-    let theirs = |n: &Notice| person(n) || n.notice.kind == NoticeKind::Handed;
+    let theirs = |n: &Notice| {
+        person(n) || n.notice.kind == NoticeKind::Handed || beside.contains(&n.notice.kind)
+    };
     match hearing || pending.iter().any(person) {
         true => pending.into_iter().filter(theirs).collect(),
         false => pending,
@@ -300,17 +303,25 @@ mod tests {
             notice(3, NoticeKind::WatchEnd, "PR #618 is green.", 0),
             notice(4, NoticeKind::Person, "And the epics.", 0),
         ];
-        assert_eq!(seqs(apart(mixed.clone(), false)), [2, 4]);
+        assert_eq!(seqs(apart(mixed.clone(), false, &[])), [2, 4]);
         let others = vec![
             notice(1, NoticeKind::TurnEnd, "Ticket 3 finished.", 0),
             notice(3, NoticeKind::WatchEnd, "PR #618 is green.", 0),
         ];
-        assert_eq!(seqs(apart(others.clone(), false)), [1, 3]);
+        assert_eq!(seqs(apart(others.clone(), false, &[])), [1, 3]);
         assert!(
-            apart(others, true).is_empty(),
+            apart(others, true, &NoticeKind::WAITED_ON).is_empty(),
             "a turn that heard them takes no other notice"
         );
-        assert_eq!(seqs(apart(mixed, true)), [2, 4]);
+        assert_eq!(seqs(apart(mixed.clone(), true, &[])), [2, 4]);
+        let asked = notice(5, NoticeKind::Asked, "Which bucket?", 0);
+        let waited = [mixed, vec![asked]].concat();
+        assert_eq!(seqs(apart(waited.clone(), false, &[])), [2, 4]);
+        assert_eq!(
+            seqs(apart(waited, false, &NoticeKind::WAITED_ON)),
+            [2, 4, 5],
+            "what a session waits on still reaches a turn that heard them"
+        );
     }
 
     #[test]
@@ -326,9 +337,9 @@ mod tests {
                 0,
             ),
         ];
-        assert_eq!(seqs(apart(started.clone(), false)), [1, 3]);
-        assert_eq!(seqs(apart(started, true)), [1, 3]);
+        assert_eq!(seqs(apart(started.clone(), false, &[])), [1, 3]);
+        assert_eq!(seqs(apart(started, true, &[])), [1, 3]);
         let briefed = vec![notice(1, NoticeKind::Handed, "Main: check CI too.", 0)];
-        assert_eq!(seqs(apart(briefed, false)), [1]);
+        assert_eq!(seqs(apart(briefed, false, &[])), [1]);
     }
 }

@@ -537,6 +537,7 @@ impl Hands for HubHands {
             free_within: crew.timing().free_within,
             front_soft: Some(crew.timing().front_soft),
             crew: Some(Arc::downgrade(&crew)),
+            teller: super::reply::Teller::Crew(Arc::downgrade(&crew)),
         };
         let _running = crew.running_turn(c.id, turn);
         self.turns.run(&service, c, input, turn, work, seat).await
@@ -790,6 +791,8 @@ pub(crate) struct Seat {
     /// The crew whose asks of the person its quick replies weigh as open,
     /// when on this hub's own Desk.
     pub crew: Option<Weak<CrewHub>>,
+    /// Where its turns' replies to the person are told.
+    pub teller: super::reply::Teller,
 }
 
 /// The turns of conversations on this hub: which run here now, so what a
@@ -1067,11 +1070,8 @@ async fn attempt(
     drop(watching);
     alive.abort();
     let _ = alive.await;
-    if let (Ending::Finished(Ok(result)), Some(crew)) = (
-        &conducted.ending,
-        seat.crew.as_ref().and_then(Weak::upgrade),
-    ) {
-        super::reply::deliver(&crew, turns.bosses.store.as_ref(), c, turn, result).await;
+    if let Ending::Finished(Ok(result)) = &conducted.ending {
+        super::reply::deliver(&seat.teller, turns.bosses.store.as_ref(), c, turn, result).await;
     }
     let (ended, reply_id) = match &conducted.ending {
         Ending::Finished(Ok(result)) => (

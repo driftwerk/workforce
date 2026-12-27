@@ -220,6 +220,7 @@ impl Hands for RemoteHands {
             free_within: FREE_WITHIN,
             front_soft: None,
             crew: None,
+            teller: crate::boss::reply::Teller::Remote(Arc::downgrade(&state)),
         };
         self.turns.run(&service, c, input, turn, work, seat).await
     }
