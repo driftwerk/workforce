@@ -716,6 +716,14 @@ async fn an_answered_call_reads_a_merges_checks_again_before_it_is_done() {
                     if in_turn {
                         let out = b.allow(a, json!([])).await;
                         assert_eq!(out["status"], "ok", "{out}");
+                        // She is told who hears of it when it is denied.
+                        let said = out["body"]["said"].as_str().unwrap_or_default();
+                        assert!(
+                            said.contains(
+                                "only its session is told why: neither you nor the person is"
+                            ),
+                            "{out}"
+                        );
                     } else {
                         let id = &given["decideId"];
                         b.decided(id, "ALLOW: its checks passed", Some(json!([])))

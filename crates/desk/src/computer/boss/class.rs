@@ -1137,14 +1137,20 @@ pub fn looks_like_merges(text: &str) -> usize {
     let graphql = words
         .iter()
         .any(|w| w.trim_matches('/').rsplit('/').next() == Some("graphql"));
+    // `curl`'s: `-d`, alone or last of several (`-sSd`), `--data`, `--json`.
+    let data = |flag: &str| match flag.strip_prefix("--") {
+        Some(long) => long.starts_with("data") || long == "json",
+        None => flag.starts_with('-') && flag.ends_with('d'),
+    };
     let unshown = words
         .iter()
-        .filter(|w| {
+        .enumerate()
+        .filter(|(i, w)| {
             graphql
                 && (w.contains("query=@")
                     || w.contains("query=$")
                     || w.starts_with("--input")
-                    || w.starts_with('@')
+                    || (w.starts_with('@') && *i > 0 && data(words[i - 1]))
                     || w.starts_with("-d@")
                     || (w.starts_with("--data") && w.contains("=@")))
         })
@@ -1891,6 +1897,8 @@ mod tests {
                 Some(vec![]),
             ),
             ("gh api repos/acme/web/issues --input issue.json", Some(vec![])),
+            ("npm install @nestjs/graphql", Some(vec![])),
+            ("npm install graphql @apollo/client", Some(vec![])),
             ("cargo test && git push", Some(vec![])),
             ("cat <<E\nmerge the branch\nE", Some(vec![])),
         ] {
@@ -1939,6 +1947,9 @@ mod tests {
             "gh api graphql -f query=\"$(cat merge.graphql)\"",
             "gh api graphql -f query=\"$(<merge.graphql)\"",
             "curl https://api.github.com/graphql -d @merge.json",
+            "curl -sSd @merge.json https://api.github.com/graphql",
+            "curl https://api.github.com/graphql --data-binary @merge.json",
+            "curl https://api.github.com/graphql --json @merge.json",
             "gh api --hostname ghe.example -X PUT repos/acme/web/pulls/7/merge",
             r#"gh api graphql -f query='mutation { mergePullRequest(input: {}) { clientMutationId } }'"#,
         ] {
