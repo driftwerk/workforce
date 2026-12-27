@@ -9978,31 +9978,32 @@ mod tests {
                 .expect("archive");
             writeln!(file, "{{not a message").expect("write");
         }
-        // Both start together and alternate one step at a time, so every
-        // remark's read and write of the archive meets appends in flight.
-        let start = std::sync::Arc::new(std::sync::Barrier::new(2));
+        // An append made while the mark is rewritten, between its read and
+        // its write: it waits for the rewrite, and lands after it.
+        let (go, gone) = std::sync::mpsc::channel::<()>();
+        let (appended, landed) = std::sync::mpsc::channel::<()>();
         let appending = std::thread::spawn({
-            let (store, sid, start) = (
-                std::sync::Arc::clone(&store),
-                session.id.clone(),
-                std::sync::Arc::clone(&start),
-            );
+            let (store, sid) = (std::sync::Arc::clone(&store), session.id.clone());
             move || {
-                start.wait();
-                for i in 0..50 {
-                    archive_msgs(&store, &sid, &format!("b{i}-"), 1);
-                    std::thread::yield_now();
-                }
+                gone.recv().expect("go");
+                archive_msgs(&store, &sid, "b", 1);
+                appended.send(()).expect("appended");
             }
         });
-        start.wait();
-        for _ in 0..50 {
-            store
-                .remark_archived(&session.id, "a0", &|mark| mark.retold = true)
-                .expect("remark");
-            std::thread::yield_now();
-        }
+        store
+            .remark_archived(&session.id, "a0", &|mark| {
+                mark.retold = true;
+                go.send(()).expect("go");
+                assert!(
+                    landed
+                        .recv_timeout(std::time::Duration::from_millis(200))
+                        .is_err(),
+                    "an append waits for the rewrite"
+                );
+            })
+            .expect("remark");
         appending.join().expect("appended");
+        landed.recv().expect("landed after the rewrite");
 
         let content = std::fs::read_to_string(store.archive_path(&session.id)).expect("read");
         assert!(
@@ -10010,7 +10011,7 @@ mod tests {
             "{content}"
         );
         let rows = store.read_archive_messages(&session.id).expect("rows");
-        assert_eq!(rows.len(), 52, "none archived meanwhile lost");
+        assert_eq!(rows.len(), 3, "none archived meanwhile lost");
         assert_eq!(
             rows[0].desk,
             Some(DeskMark {

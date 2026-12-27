@@ -75,10 +75,11 @@ pub(crate) struct Reply {
     /// own, so the same answer to words given again after a lost turn is
     /// posted once ([`reply_id`]).
     pub id: String,
-    /// Whether no reply settled the asks it answers yet: one posted to them
-    /// already, by a turn lost before it settled them, is this one however
-    /// worded ([`crate::desk_surface::Once`]).
-    pub unsettled: bool,
+    /// Whether an earlier turn was given the person's words too, one lost
+    /// before it ended ([`BossTurn::heard_again`]): a reply it posted to the
+    /// same asks is then this one, however worded
+    /// ([`crate::desk_surface::Once`]).
+    pub regiven: bool,
 }
 
 /// One of the person's words a turn heard and still holds, keyed `key`,
@@ -153,9 +154,7 @@ pub(crate) async fn reply(
         },
         id: reply_id(c, &heard, text),
         answers: answering.iter().map(|o| o.id(c)).collect(),
-        unsettled: answering
-            .iter()
-            .all(|o| o.ask.as_ref().is_none_or(|ask| ask.replied_at.is_none())),
+        regiven: turn.heard_again(),
         text: text.to_string(),
         finished,
     };
@@ -426,7 +425,7 @@ impl Reply {
         crate::desk_surface::Once {
             id: &self.id,
             answers: &self.answers,
-            unsettled: self.unsettled,
+            regiven: self.regiven,
         }
     }
 }

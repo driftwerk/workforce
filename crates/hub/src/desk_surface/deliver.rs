@@ -210,9 +210,10 @@ impl Delivery {
 pub(crate) struct Once<'a> {
     pub id: &'a str,
     pub answers: &'a [Uuid],
-    /// Whether no reply settled `answers` yet: one posted answering them
-    /// already is then the reply of a turn lost before it settled them.
-    pub unsettled: bool,
+    /// Whether the words it answers were given to an earlier turn too, one
+    /// lost before it ended: a reply posted answering them already is then
+    /// that turn's, and this one.
+    pub regiven: bool,
 }
 
 impl<'a> Once<'a> {
@@ -221,17 +222,20 @@ impl<'a> Once<'a> {
         Self {
             id,
             answers: &[],
-            unsettled: false,
+            regiven: false,
         }
     }
 
-    /// Whether `message` is it: saved as its id, or the reply to the same
-    /// asks, still unsettled, of a turn lost before it settled them, however
-    /// it was worded.
+    /// Whether `message` is it: saved as its id, or, its words given again,
+    /// the reply to the same asks of the turn lost before, however worded.
     fn is(&self, message: &SessionMessage) -> bool {
-        let asks = |of: &[Uuid]| of.iter().collect::<std::collections::BTreeSet<_>>();
+        let asks = |of: &[Uuid]| {
+            of.iter()
+                .copied()
+                .collect::<std::collections::BTreeSet<Uuid>>()
+        };
         message.id == self.id
-            || (self.unsettled
+            || (self.regiven
                 && !self.answers.is_empty()
                 && message
                     .desk
@@ -656,11 +660,11 @@ mod tests {
         assert_ne!(post_id(None), post_id(None));
     }
 
-    /// A boss's reply to the person's asks is known by them too while no
-    /// reply settled them: the reply of a turn lost before it did, however
-    /// worded; once settled, only by its id.
+    /// A boss's reply to words given again after a lost turn is known by
+    /// the asks it answers too: the lost turn's reply, however worded; to
+    /// words given for the first time, only by its id.
     #[tokio::test]
-    async fn a_reply_to_asks_not_yet_settled_is_known_by_them() {
+    async fn a_reply_to_words_given_again_is_known_by_the_asks_it_answers() {
         let store = workforce_common::session::InMemorySessionStore::new();
         let outbox = Outbox {
             agent_id: "scout",
@@ -671,23 +675,23 @@ mod tests {
         let first = Once {
             id: "reply-1",
             answers: &[one, two],
-            unsettled: true,
+            regiven: true,
         };
         let told = Delivery::told("Both are merged.", None).once(Some(first));
         deliver_as(outbox, "p1", &dm, told, post_id(Some(first.id)))
             .await
             .unwrap();
-        fn reworded(answers: &[Uuid], unsettled: bool) -> Once<'_> {
+        fn reworded(answers: &[Uuid], regiven: bool) -> Once<'_> {
             Once {
                 id: "reply-2",
                 answers,
-                unsettled,
+                regiven,
             }
         }
         assert!(posted(outbox, "p1", &dm, reworded(&[two, one], true)).unwrap());
         assert!(
             !posted(outbox, "p1", &dm, reworded(&[two, one], false)).unwrap(),
-            "a later answer to asks a reply settled"
+            "an answer to words given for the first time"
         );
         assert!(
             !posted(outbox, "p1", &dm, reworded(&[one], true)).unwrap(),

@@ -1803,7 +1803,7 @@ async fn what_is_done_while_its_person_cant_be_read_is_said_not_to_be_kept() {
 /// words in their Slack thread too, once however often their words are
 /// given after a lost turn: one row in their DM, one post in Slack, and
 /// their ask closed by the reply, the second time too. A different answer
-/// to them is posted as a reply of its own.
+/// to their words given for the first time is posted as a reply of its own.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reply_to_their_slack_words_is_posted_in_slack_once_after_a_lost_turn() {
     use crate::boss::closing::tests::result;
@@ -1881,7 +1881,14 @@ async fn a_reply_to_their_slack_words_is_posted_in_slack_once_after_a_lost_turn(
             })
             .await
             .unwrap();
-        let other = BossTurn::new(format!("{}:other", s.c.latest_turn()), &given);
+        let first: Vec<_> = given
+            .iter()
+            .map(|n| crate::boss::store::Notice {
+                gives: 0,
+                ..n.clone()
+            })
+            .collect();
+        let other = BossTurn::new(format!("{}:other", s.c.latest_turn()), &first);
         let second = deliver(&teller, s.store.as_ref(), &s.c, &other, &result(OTHER, &[])).await;
         assert!(second.is_some() && second != once, "{second:?}");
         let posts = s.slack.sent();
