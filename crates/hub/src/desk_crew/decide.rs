@@ -938,7 +938,7 @@ impl CrewHub {
             MergeCheck::NoneApply(why) => why,
             MergeCheck::Passed => MERGE_CHECKED.into(),
         };
-        (!self.desk.directed(boss).await).then(|| Verdict::Allow(why))
+        (!self.desk.directed(boss).await).then_some(Verdict::Allow(why))
     }
 
     /// What `view`'s push straight to its default branch is at Act fully
