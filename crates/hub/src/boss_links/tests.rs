@@ -4282,7 +4282,7 @@ mod uplink_tests {
             &request(&key(), "acme", "devbox"),
         )
         .unwrap();
-        open(
+        let Json(opened) = open(
             State(Arc::clone(&hub.fx.state)),
             bearer(&bearer_token),
             Path(acme.record.id.to_string()),
@@ -4290,6 +4290,7 @@ mod uplink_tests {
         )
         .await
         .unwrap();
+        assert_eq!(opened["runtime"], "conversation");
         let bosses = hub.fx.state.boss.clone().unwrap();
         let store = bosses.store.as_ref();
         let c = store
