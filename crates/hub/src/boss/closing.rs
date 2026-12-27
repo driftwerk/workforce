@@ -391,6 +391,21 @@ impl BossTurn {
             .chain(self.answers_for.as_ref().map(|(id, _)| id.as_str()))
     }
 
+    /// Whether the turn was given the person's words, or answers for a turn
+    /// that was, and other notices beside them, so far.
+    pub(crate) fn before(&self) -> super::inbox::Before {
+        super::inbox::Before {
+            words: self.answers_for.is_some() || !self.heard.lock().is_empty(),
+            beside: !self.beside.lock().is_empty(),
+        }
+    }
+
+    /// Whether the turn answers for one that left the person's words
+    /// unanswered, so it is given their words alone.
+    pub(crate) fn answers_for_another(&self) -> bool {
+        self.answers_for.is_some()
+    }
+
     /// `given`, given to the turn as the follow-up known as `external_id`.
     pub(crate) fn followed_up(&self, external_id: &str, given: &[Notice]) {
         self.given(Some(external_id), given);

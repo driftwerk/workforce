@@ -1127,13 +1127,22 @@ impl Runner {
         let pending = store.pending(id, ROUND_NOTICES).await?;
         let waited_on = NoticeKind::WAITED_ON;
         let held = turn.winds_down() && pending.iter().any(|n| !waited_on.contains(&n.notice.kind));
-        let pending = match held {
-            true => {
+        // The turn answering for one that left the person's words
+        // unanswered is given only theirs, so its closing words stay their
+        // reply.
+        let alone = turn.answers_for_another() && pending.iter().any(super::inbox::beside);
+        let pending = match (alone, held) {
+            (true, _) => {
+                store
+                    .pending_of(id, Some(&[NoticeKind::Person]), ROUND_NOTICES)
+                    .await?
+            }
+            (false, true) => {
                 store
                     .pending_of(id, Some(&waited_on), ROUND_NOTICES)
                     .await?
             }
-            false => pending,
+            (false, false) => pending,
         };
         let pending = self.alike(&pending, turn.phones()).await;
         let give = format!("{turn_id}:{}", gives.follow_ups.len() + 1);
@@ -1150,7 +1159,12 @@ impl Runner {
             kinds = %kinds(&batch),
             "a boss turn was followed up"
         );
-        let (text, words) = laid_out(held.then_some(HELD), &batch, self.hands.timezone());
+        let (text, words) = super::inbox::followed_up(
+            (held || alone).then_some(HELD),
+            &batch,
+            self.hands.timezone(),
+            turn.before(),
+        );
         turn.followed_up(&given_as(&give), &batch);
         turn.lays_out(Some(&given_as(&give)), words);
         match self.hands.follow_up(&c, text, given_as(&give)).await {

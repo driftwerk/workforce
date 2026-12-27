@@ -200,18 +200,20 @@ pub(crate) async fn reply(
 /// The keys of the person's words the turn of `c` that left `result` heard,
 /// still `c`'s, that no tell answered ([`Said::answers`]) in a round given
 /// other notices beside them ([`BossTurn::mixed`]), whose closing words
-/// reach no one: those the turn given them alone after it answers.
+/// reach no one: those the turn given them alone after it answers. None
+/// when the hub refused the turn, its notice told them already.
 pub(crate) async fn untold(
     store: &dyn BossStore,
     c: &Conversation,
     turn: &BossTurn,
     result: &RunResult,
 ) -> Vec<String> {
-    if !turn.mixed(result) {
+    let text = result.agent_response();
+    let refused = result.gate_notice.is_some() && text.trim().is_empty();
+    if refused || !turn.mixed(result) {
         return Vec::new();
     }
     let owed = owed(store, c, turn, result).await;
-    let text = result.agent_response();
     unanswered(&owed, &said_of(result), text.trim(), c.holds().is_none())
         .into_iter()
         .map(|o| o.key.clone())
@@ -238,8 +240,8 @@ fn unanswered<'o>(owed: &'o [Owed], said: &[Said], closing: &str, main: bool) ->
 }
 
 /// Whether `call` left work going on past its turn: a card put to the
-/// person, a session started, work passed to a session it runs, a wait
-/// started.
+/// person, a session started, work passed to a session it runs or a
+/// question it answers once its turn ends, a wait started.
 fn goes_on(call: &ToolInvocation) -> bool {
     let said = |key: &str, words: &[&str]| {
         call.input
@@ -251,7 +253,7 @@ fn goes_on(call: &ToolInvocation) -> bool {
     call.success
         && match call.tool_name.as_str() {
             crate::desk_crew::ASK => said("action", &["ask"]),
-            SEND => said("kind", &["tell"]),
+            SEND => true,
             super::watch::WATCH => said("action", &["start"]),
             name => name == super::tools::START,
         }
@@ -911,6 +913,10 @@ mod tests {
                 SEND,
                 json!({ "session_id": "s-1", "kind": "tell", "message": "Rerun it." }),
             ),
+            (
+                SEND,
+                json!({ "session_id": "s-1", "kind": "ask", "message": "Is it green?" }),
+            ),
         ] {
             let (store, c, turn) = heard(&["dm:m1"]).await;
             let left = closing("On it.", vec![tool_call(tool, input.clone(), true)]);
@@ -942,16 +948,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_watch_listed_or_ended_or_a_session_asked_leaves_nothing_going_on() {
+    async fn a_watch_listed_or_ended_leaves_nothing_going_on() {
         for (tool, input) in [
             (super::super::watch::WATCH, json!({ "action": "list" })),
             (
                 super::super::watch::WATCH,
                 json!({ "action": "end", "watch_id": "w-1" }),
-            ),
-            (
-                SEND,
-                json!({ "session_id": "s-1", "kind": "ask", "message": "Is it green?" }),
             ),
         ] {
             let (store, c, turn) = heard(&["dm:m1"]).await;
@@ -1022,6 +1024,21 @@ mod tests {
         assert_eq!(replied.finished, None);
         let ask = store.item(ask_of(&c, "dm:m1")).await.unwrap().unwrap();
         assert!(ask.state.is_open(), "the ask is still to do");
+        asks::replied(store.as_ref(), &c, None).await.unwrap();
+        let beside = Notice {
+            notice: NewNotice {
+                kind: NoticeKind::TurnEnd,
+                dedupe: "turn_end:s-9:1".into(),
+                ..said_in("unused").notice
+            },
+            ..said_in("unused")
+        };
+        let mixed = BossTurn::new("t:2".into(), &[said_in("dm:m1"), beside]);
+        assert_eq!(
+            mixed.closing(store.as_ref(), &c, &left).await,
+            crate::boss::closing::Closing::Answered,
+            "its notice told them: no turn after it is refused again"
+        );
         let (store, c, _) = heard(&[]).await;
         let none = BossTurn::new("t:1".into(), &[]);
         assert_eq!(

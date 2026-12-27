@@ -76,7 +76,7 @@ impl Main {
         c: &Conversation,
         given: &[Notice],
         words: &str,
-    ) -> (std::sync::Arc<BossTurn>, Closing) {
+    ) -> (Arc<BossTurn>, Closing) {
         let round = format!("{} {words}", crate::desk_surface::CHECK_IN);
         let turn = BossTurn::new(c.latest_turn(), given);
         let closing = self.ran(c, &round, &turn).await;
@@ -84,7 +84,7 @@ impl Main {
     }
 
     /// Runs `turn` of `c` on `round`.
-    async fn ran(&self, c: &Conversation, round: &str, turn: &BossTurn) -> Closing {
+    async fn ran(&self, c: &Conversation, round: &str, turn: &Arc<BossTurn>) -> Closing {
         let crate::boss::limit::Round::Run(work) = self.hands.before_round(c).await.unwrap() else {
             panic!("nothing holds it");
         };
@@ -318,7 +318,6 @@ async fn a_turn_of_notices_alone_shows_the_person_nothing() {
     with_stores(|pool, store| async move {
         let main = Main::readied(pool, &store).await;
         let c = &main.c;
-        const REMARK: &str = "Session s-9 finished its turn; nothing to do.";
         says_once(&main.llm, "Ticket 9 finished its turn.", REMARK).await;
 
         let closing = main.turn(c, &[], "Ticket 9 finished its turn.").await;
@@ -468,7 +467,6 @@ async fn a_helper_s_tell_lands_in_main_s_dm() {
 #[tokio::test(flavor = "multi_thread")]
 async fn main_s_reply_in_a_thread_stays_in_main_s_history() {
     const SEED: &str = "Ticket 3 is merged.";
-    const ASKED: &str = "Which tickets are open?";
     with_stores(|pool, store| async move {
         let main = Main::readied(pool, &store).await;
         let c = &main.c;
