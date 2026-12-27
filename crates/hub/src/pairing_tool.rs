@@ -24,7 +24,7 @@ use workforce_pairing::types::WhoCanConnect;
 use workforce_pairing::DevicePairingService;
 
 use crate::authz::IsAdminFn;
-use crate::device_link::{self, LinkChoice};
+use crate::device_link::{self, Approver, LinkChoice};
 
 /// The identity store, filled in once the hub has built it (after the agents
 /// and their tools); the same handle the admin policy reads.
@@ -213,9 +213,13 @@ impl Tool for PairingApproveTool {
         let caller_id = caller.id.to_string();
         let approval = match device_link::approve_and_link(
             &self.ctx.device_pairing,
-            Some(store.as_ref()),
+            Some(store),
             &code,
-            &format!("agent:{caller_id}"),
+            Approver {
+                name: format!("agent:{caller_id}"),
+                via: "agent",
+                person: Some(caller_id),
+            },
             LinkChoice::Identity {
                 id: target.id,
                 by_admin: via == "for",
@@ -226,7 +230,6 @@ impl Tool for PairingApproveTool {
             Ok(approval) => approval,
             Err(why) => return fail(why.message()),
         };
-        device_link::audit_device_pair("agent", Some(&caller_id), &approval);
         info!(device = %approval.device.device_name, identity_id = %target.id, "Pairing approved via pairing.approve tool");
 
         let account = match &target.email {

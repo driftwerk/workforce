@@ -14,13 +14,16 @@
 //!
 //! [`link_existing_device`] connects a device approved without one.
 
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
 use tracing::{info, warn};
 use workforce_identity::store::{IdentityStore, PeopleChange, Whom};
 use workforce_identity::types::{Identity, IdentityRole, IdentityStatus, ProvisioningSource};
 use workforce_pairing::types::{
     ApprovedDevice, DevicePairingRequest, PairingStatus, DEFAULT_DEVICE_KIND, DEVICE_KINDS,
 };
-use workforce_pairing::{DevicePairingService, Registered};
+use workforce_pairing::{DevicePairingService, Registered, Slot};
 
 /// Whom an approval connects the new device to.
 #[derive(Debug, Clone, Copy)]
@@ -350,6 +353,47 @@ impl Recipient {
     }
 }
 
+/// Who approves a device, and by which way.
+pub(crate) struct Approver {
+    /// How the request notes them.
+    pub name: String,
+    /// For the audit trail: the way, and the person, if one is known.
+    pub via: &'static str,
+    pub person: Option<String>,
+}
+
+/// [`approve`] on a thread it may block, with its outcome recorded. Once
+/// begun it is done whole, even when its caller is gone.
+pub(crate) async fn approve_and_link(
+    pairing: &DevicePairingService,
+    identity_store: Option<Arc<dyn IdentityStore>>,
+    code: &str,
+    approver: Approver,
+    choice: LinkChoice,
+) -> Result<DeviceApproval, ApproveError> {
+    let (pairing, code) = (pairing.clone(), code.to_string());
+    let approving = move || {
+        let store = identity_store.as_deref();
+        let approved = approve(&pairing, store, &code, &approver.name, choice);
+        match &approved {
+            Ok(approval) => audit_device_pair(approver.via, approver.person.as_deref(), approval),
+            Err(ApproveError::Failed(why)) => {
+                warn!(via = approver.via, %why, "Approving a device failed");
+            }
+            Err(_) => {}
+        }
+        approved
+    };
+    tokio::task::spawn_blocking(approving)
+        .await
+        .unwrap_or_else(|e| {
+            warn!(error = %e, "Approving a device ended early");
+            Err(ApproveError::Failed(
+                "Approving the device failed.".to_string(),
+            ))
+        })
+}
+
 /// Approve the pending device request `code` and connect the device as
 /// `choice` says.
 ///
@@ -359,58 +403,71 @@ impl Recipient {
 /// it concerns are held ([`register_for`]), and its token is given out once
 /// they are saved.
 ///
-/// A hint that matches nothing leaves the device paired and anonymous, as it
-/// always has. A device whose person can't be saved is revoked again and the
-/// approval fails, rather than the person being told it is theirs.
-pub(crate) async fn approve_and_link(
+/// A hint that matches nobody leaves the device paired and anonymous, as it
+/// always has. A device that can't be given to its person whole is revoked
+/// again and the approval fails, rather than the person being told it is
+/// theirs.
+fn approve(
     pairing: &DevicePairingService,
     identity_store: Option<&dyn IdentityStore>,
     code: &str,
     approved_by: &str,
     choice: LinkChoice,
 ) -> Result<DeviceApproval, ApproveError> {
-    let pending = pending_request(pairing, code).await?;
-    let device_kind = pending
-        .device_kind
-        .clone()
-        .unwrap_or_else(|| DEFAULT_DEVICE_KIND.to_string());
-    let to = match choice {
-        LinkChoice::FromHint => pending
-            .identity_hint
-            .as_deref()
-            .and_then(|hint| hinted(identity_store, hint)),
-        LinkChoice::Identity { id, by_admin } => Some(Recipient {
+    let pending = usable(pairing.check_status(code))?;
+    let to = match (choice, &pending.identity_hint, identity_store) {
+        (LinkChoice::Identity { id, by_admin }, _, _) => Some(Recipient {
             person: id,
             how: "identity",
             may_take: by_admin,
         }),
+        (LinkChoice::FromHint, Some(hint), Some(store)) => hinted(store, hint)?,
+        (LinkChoice::FromHint, _, _) => None,
     };
+    let approved = approve_for(pairing, identity_store, &pending, approved_by, to.as_ref());
+    let made = to.filter(|to| approved.is_err() && to.how == PROVISIONED);
+    if let (Some(made), Some(store)) = (made, identity_store) {
+        if let Err(e) = store.delete_unused(made.person) {
+            warn!(identity_id = %made.person, error = %e, "Removing an unused account failed");
+        }
+    }
+    approved
+}
 
+/// Approve `pending`, and give its device to `to`.
+fn approve_for(
+    pairing: &DevicePairingService,
+    identity_store: Option<&dyn IdentityStore>,
+    pending: &DevicePairingRequest,
+    approved_by: &str,
+    to: Option<&Recipient>,
+) -> Result<DeviceApproval, ApproveError> {
+    let device_kind = pending
+        .device_kind
+        .clone()
+        .unwrap_or_else(|| DEFAULT_DEVICE_KIND.to_string());
     let registered = match identity_store {
-        Some(store) => register_for(
-            pairing,
-            store,
-            &pending,
-            approved_by,
-            &device_kind,
-            to.as_ref(),
-        )?,
+        Some(store) => register_for(pairing, store, pending, approved_by, &device_kind, to)?,
         None if to.is_some() => {
             return Err(ApproveError::Failed(
                 "No identity store is configured on this hub.".to_string(),
             ))
         }
         None => {
-            let device_id = device_to_register(pairing, &pending)?;
-            register(pairing, &pending, &device_id, approved_by)?
+            let slot = slot_for(pairing, pending)?;
+            register(pairing, pending, &slot, approved_by, answers_by())?
         }
     };
     if let Err(e) = pairing.hand_over(&registered) {
-        return Err(withdrawn(pairing, &registered, &e));
+        let failed = withdrawn(pairing, &registered, &e);
+        if let (Some(store), Some(to)) = (identity_store, to) {
+            unlink_revoked(pairing, store, to.person, &registered.device.id);
+        }
+        return Err(failed);
     }
 
     let Registered { device, token, .. } = registered;
-    if let Some(to) = &to {
+    if let Some(to) = to {
         info!(
             identity_id = %to.person,
             device_id = %device.id,
@@ -427,6 +484,33 @@ pub(crate) async fn approve_and_link(
     })
 }
 
+/// How long the store of devices is waited for while people are held: less
+/// than others wait for those people.
+const DEVICES_ANSWER_WITHIN: Duration = Duration::from_secs(3);
+
+fn answers_by() -> Instant {
+    Instant::now() + DEVICES_ANSWER_WITHIN
+}
+
+/// What `ask` answers, waited for `until` then. An answer that comes later is
+/// `late`'s.
+fn answered<T: Send + 'static>(
+    until: Instant,
+    ask: impl FnOnce() -> eyre::Result<T> + Send + 'static,
+    late: impl FnOnce(T) + Send + 'static,
+) -> eyre::Result<T> {
+    // Without room for an answer, one is either taken or handed back.
+    let (answer, answers) = std::sync::mpsc::sync_channel(0);
+    tokio::task::spawn_blocking(move || {
+        if let Err(std::sync::mpsc::SendError(Ok(unheard))) = answer.send(ask()) {
+            late(unheard);
+        }
+    });
+    answers
+        .recv_timeout(until.saturating_duration_since(Instant::now()))
+        .map_err(|_| eyre::eyre!("the store of devices didn't answer in time"))?
+}
+
 /// Register the device `pending` asks for, and make it `to`'s as `kind`,
 /// while they and whoever holds it are held. Approvals of one device are made
 /// one after the other, so each finds the one before it whole: its device
@@ -441,16 +525,34 @@ fn register_for(
 ) -> Result<Registered, ApproveError> {
     let person = to.map_or(uuid::Uuid::nil(), |to| to.person);
     loop {
-        let device_id = device_to_register(pairing, pending)?;
+        let device_id = slot_for(pairing, pending)?.device_id;
         let mut done = None;
         let saved = change_holders(store, &device_id, person, &mut |people| {
+            let until = answers_by();
+            let (service, asked) = (pairing.clone(), pending.clone());
+            let (slot, now) = answered(
+                until,
+                move || {
+                    Ok((
+                        service.slot_for(&asked)?,
+                        service.check_status(&asked.code)?,
+                    ))
+                },
+                drop,
+            )?;
             // Another approval may have registered it as another device since.
-            if pairing.device_to_register(pending)? != device_id {
+            if slot.device_id != device_id {
                 return Ok(false);
             }
-            let registered = usable(pairing.check_status(&pending.code))
-                .and_then(|_| to.map_or(Ok(()), |to| to.can_take(people, &device_id)))
-                .and_then(|()| register(pairing, pending, &device_id, approved_by));
+            let registered = usable(Ok(now))
+                .and_then(|_| match to {
+                    Some(to) => to.can_take(people, &device_id),
+                    None if is_anothers(people, person, &device_id) => {
+                        Err(ApproveError::Identity(NAME_ITS_PERSON.to_string()))
+                    }
+                    None => Ok(()),
+                })
+                .and_then(|()| register(pairing, pending, &slot, approved_by, until));
             let is_given = registered.is_ok() && to.is_some();
             if is_given {
                 give(people, person, kind, &device_id);
@@ -463,7 +565,7 @@ fn register_for(
             (Some(registered), _) => return registered,
             (None, Err(e)) => {
                 return Err(ApproveError::Failed(format!(
-                    "Looking up the account failed: {e}"
+                    "Looking up the device's account failed: {e}"
                 )))
             }
             (None, Ok(())) => {}
@@ -471,31 +573,46 @@ fn register_for(
     }
 }
 
-fn device_to_register(
+/// Refuses an approval that names nobody for a device someone has.
+const NAME_ITS_PERSON: &str = "This device is already connected to an account. \
+                               Use “Approve into…” to choose whose it is.";
+
+fn slot_for(
     pairing: &DevicePairingService,
     pending: &DevicePairingRequest,
-) -> Result<String, ApproveError> {
+) -> Result<Slot, ApproveError> {
     pairing
-        .device_to_register(pending)
+        .slot_for(pending)
         .map_err(|e| ApproveError::Failed(format!("Looking up the device failed: {e}")))
 }
 
+/// Register the device `pending` asks for in `slot`, by `until`. One that is
+/// registered later is taken back.
 fn register(
     pairing: &DevicePairingService,
     pending: &DevicePairingRequest,
-    device_id: &str,
+    slot: &Slot,
     approved_by: &str,
+    until: Instant,
 ) -> Result<Registered, ApproveError> {
-    pairing
-        .register(pending, device_id, approved_by)
-        .map_err(|e| {
-            // Lost a race, or expired between the read and the write.
-            usable(pairing.check_status(&pending.code))
-                .err()
-                .unwrap_or_else(|| {
-                    ApproveError::Failed(format!("Approving the pairing code failed: {e}"))
-                })
-        })
+    let (service, asked, slot) = (pairing.clone(), pending.clone(), slot.clone());
+    let approved_by = approved_by.to_string();
+    let registering =
+        move || service.register(&asked, &slot, &approved_by, || Instant::now() < until);
+    let service = pairing.clone();
+    let late = move |registered: Option<Registered>| {
+        if let Some(registered) = registered {
+            withdrawn(&service, &registered, &eyre::eyre!("it came too late"));
+        }
+    };
+    match answered(until, registering, late) {
+        Ok(Some(registered)) => Ok(registered),
+        Ok(None) if pending.expires_at < chrono::Utc::now() => Err(ApproveError::NotFound),
+        Ok(None) => Err(ApproveError::AlreadyUsed),
+        Err(e) => Err(ApproveError::Failed(format!(
+            "Approving the pairing code failed: {e}"
+        ))),
+    }
 }
 
 /// Take back `registered`, an approval that `why` ended.
@@ -514,25 +631,46 @@ fn withdrawn(
     ))
 }
 
-/// Whom `hint` gives a device to: no one when it names nobody, or they
-/// couldn't be looked up.
-fn hinted(store: Option<&dyn IdentityStore>, hint: &str) -> Option<Recipient> {
-    let (person, how) = match hinted_person(store?, hint) {
-        Ok(Some(found)) => found,
-        Ok(None) => {
-            warn!(%hint, "Pairing hint did not match any identity; the device stays unlinked");
-            return None;
+/// Take `device_id` off its holders, `person` among them, while it is
+/// revoked: by now it may be paired again.
+fn unlink_revoked(
+    pairing: &DevicePairingService,
+    store: &dyn IdentityStore,
+    person: uuid::Uuid,
+    device_id: &str,
+) {
+    let unlinked = change_holders(store, device_id, person, &mut |people| {
+        let (service, id) = (pairing.clone(), device_id.to_string());
+        let device = answered(answers_by(), move || service.device(&id), drop)?;
+        if device.is_none_or(|device| !device.revoked) {
+            return Ok(false);
         }
-        Err(e) => {
-            warn!(%hint, error = %e, "Looking up a pairing hint failed; the device stays unlinked");
-            return None;
+        for who in people {
+            who.linked_ids.retain(|_, id| id != device_id);
         }
-    };
-    Some(Recipient {
+        Ok(true)
+    });
+    if let Err(e) = unlinked {
+        warn!(%device_id, error = %e, "Unlinking a revoked device failed");
+    }
+}
+
+/// How an account made for a hint was found ([`hinted_person`]).
+const PROVISIONED: &str = "auto_provisioned";
+
+/// Whom `hint` gives a device to: no one when it names nobody.
+fn hinted(store: &dyn IdentityStore, hint: &str) -> Result<Option<Recipient>, ApproveError> {
+    let found = hinted_person(store, hint).map_err(|e| {
+        ApproveError::Failed(format!("Looking up whom the device named failed: {e}"))
+    })?;
+    if found.is_none() {
+        warn!(%hint, "Pairing hint did not match any identity; the device stays unlinked");
+    }
+    Ok(found.map(|(person, how)| Recipient {
         person,
         how,
         may_take: true,
-    })
+    }))
 }
 
 /// Resolve `hint` to the identity a device is linked to. Mirrors the
@@ -579,7 +717,7 @@ pub(crate) fn hinted_person(
         return hinted_person(store, hint);
     }
     info!(identity_id = %identity.id, email = hint, "Auto-provisioned identity for device pairing by email");
-    Ok(Some((identity.id, "auto_provisioned")))
+    Ok(Some((identity.id, PROVISIONED)))
 }
 
 /// Resolve an identity an admin named (a UUID or an email) to an existing,
@@ -623,7 +761,7 @@ pub(crate) fn identity_summary(identity: &Identity) -> serde_json::Value {
 
 /// Record an approval on the access audit trail and the `audit.device_pair`
 /// log target: who approved, how, which device, into whose account.
-pub(crate) fn audit_device_pair(via: &str, approver: Option<&str>, approval: &DeviceApproval) {
+fn audit_device_pair(via: &str, approver: Option<&str>, approval: &DeviceApproval) {
     let owner = approval.link.as_ref().map(|(id, _)| id.as_str());
     let resource = format!("device:{}", approval.device.id);
     workforce_memory::access_audit::emit(workforce_memory::access_audit::AccessAuditEvent::new(
@@ -763,8 +901,6 @@ mod desktop_tests {
 mod tests {
     use super::*;
     use crate::meanwhile::{self, Hub, Hubs, Meanwhile};
-    use std::sync::Arc;
-    use std::time::Duration;
     use workforce_identity::sqlite::SqliteIdentityStore;
     use workforce_pairing::{PairingConfig, PairingStore, SqlitePairingStore};
 
@@ -788,6 +924,17 @@ mod tests {
 
     fn pairing() -> DevicePairingService {
         pairing_with_ttl(900)
+    }
+
+    /// [`approve`], as each case has one approval on a hub's own stores.
+    async fn approve_and_link(
+        pairing: &DevicePairingService,
+        people: Option<&dyn IdentityStore>,
+        code: &str,
+        approved_by: &str,
+        choice: LinkChoice,
+    ) -> Result<DeviceApproval, ApproveError> {
+        approve(pairing, people, code, approved_by, choice)
     }
 
     async fn request(
@@ -1002,7 +1149,9 @@ mod tests {
             id: alex.id,
             by_admin: is_admin,
         };
-        let Hub { people, devices } = there;
+        let Hub {
+            people, devices, ..
+        } = there;
         let approving = move || {
             let pairing = pairing_in(devices, 900);
             let people = Some(people.as_ref());
@@ -1019,7 +1168,7 @@ mod tests {
         // Alex's goes on beside Sam's when it isn't done within `most`.
         let begin = move |most: Duration| {
             let approval = std::thread::spawn(approving);
-            let since = std::time::Instant::now();
+            let since = Instant::now();
             tokio::task::block_in_place(|| {
                 while !approval.is_finished() && since.elapsed() < most {
                     std::thread::sleep(Duration::from_millis(5));
@@ -1102,6 +1251,238 @@ mod tests {
         assert!(pairing.list_devices().unwrap().iter().all(|d| d.revoked));
         let alex = store.get_by_id(alex.id).unwrap().unwrap();
         assert!(alex.linked_ids.is_empty());
+
+        let named = request(&pairing, Some("new@example.com"), None, None).await;
+        let unsaved = Meanwhile::during(Arc::clone(&store), || eyre::bail!("no"));
+        let hint = LinkChoice::FromHint;
+        let failed = approve_and_link(&pairing, Some(&unsaved), &named, "admin", hint).await;
+        assert!(matches!(failed.err(), Some(ApproveError::Failed(_))));
+        let made = store.get_by_email("new@example.com").unwrap();
+        assert!(made.is_none(), "an account for nothing");
+    }
+
+    /// Every device: its id, the hash of its token, and whether it is revoked.
+    fn devices(pairing: &DevicePairingService) -> Vec<(String, String, bool)> {
+        let devices = pairing.list_devices().unwrap().into_iter();
+        devices
+            .map(|device| (device.id, device.token_hash, device.revoked))
+            .collect()
+    }
+
+    /// The store of devices takes no writes for a while, as an admin moves
+    /// Sam's device to Alex.
+    async fn approving_unanswered([here, there]: Hubs) {
+        let store = here.people;
+        let pairing = pairing_in(here.devices, 900);
+        let [sam, alex] =
+            ["sam@example.com", "alex@example.com"].map(|email| person(store.as_ref(), email));
+        let code = async || request(&pairing, None, None, Some("client-1")).await;
+        let (first, again) = (code().await, code().await);
+        let choice = signed_in(sam.id);
+        approve_and_link(&pairing, Some(store.as_ref()), &first, "sam", choice)
+            .await
+            .unwrap();
+        let before = devices(&pairing);
+
+        let approving = |code: &str| {
+            let (pairing, people, code) = (pairing.clone(), Arc::clone(&store), code.to_string());
+            let to_alex = LinkChoice::Identity {
+                id: alex.id,
+                by_admin: true,
+            };
+            tokio::task::spawn_blocking(move || {
+                approve(&pairing, Some(people.as_ref()), &code, "admin", to_alex).err()
+            })
+        };
+        here.raw.hold_requests();
+        let unanswered = approving(&again);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let people = there.people;
+        let another = tokio::task::spawn_blocking(move || {
+            link_to_identity(people.as_ref(), sam.id, "d", "ios_device")
+        });
+        let another = another.await.unwrap();
+        here.raw.let_go();
+        let failed = unanswered.await.unwrap();
+        assert!(another.is_ok(), "another change: {another:?}");
+        assert!(
+            matches!(failed, Some(ApproveError::Failed(_))),
+            "{failed:?}"
+        );
+        assert_eq!(devices(&pairing), before);
+
+        assert_eq!(approving(&again).await.unwrap(), None);
+        let signed_in = collected(&pairing, store.as_ref(), &again).await;
+        assert_eq!(signed_in, Some(alex.id.to_string()));
+    }
+
+    /// The store of devices keeps no token to collect.
+    async fn approving_without_a_token([here, _]: Hubs) {
+        let store = here.people;
+        let pairing = pairing_in(here.devices, 900);
+        let sam = person(store.as_ref(), "sam@example.com");
+        here.raw.keep_no_token();
+        for (hint, choice) in [
+            (None, signed_in(sam.id)),
+            (Some("new@example.com"), LinkChoice::FromHint),
+        ] {
+            let code = request(&pairing, hint, None, None).await;
+            let failed = approve_and_link(&pairing, Some(store.as_ref()), &code, "a", choice).await;
+            assert!(matches!(failed.err(), Some(ApproveError::Failed(_))));
+            assert_eq!(collected(&pairing, store.as_ref(), &code).await, None);
+        }
+        let devices = devices(&pairing);
+        assert_eq!(devices.len(), 2);
+        assert!(devices.iter().all(|(_, _, is_revoked)| *is_revoked));
+        let sam = store.get_by_id(sam.id).unwrap().unwrap();
+        assert!(sam.linked_ids.is_empty(), "linked to a revoked device");
+        let made = store.get_by_email("new@example.com").unwrap();
+        assert!(made.is_none(), "an account for nothing");
+    }
+
+    /// An approval that names nobody, of a device Sam has.
+    async fn approving_for_nobody([here, _]: Hubs) {
+        let store = here.people;
+        let pairing = pairing_in(here.devices, 900);
+        let sam = person(store.as_ref(), "sam@example.com");
+        let code = async |hint| request(&pairing, hint, None, Some("client-1")).await;
+        let (first, choice) = (code(None).await, signed_in(sam.id));
+        approve_and_link(&pairing, Some(store.as_ref()), &first, "sam", choice)
+            .await
+            .unwrap();
+        for hint in [None, Some("nobody")] {
+            let before = devices(&pairing);
+            let again = code(hint).await;
+            let choice = LinkChoice::FromHint;
+            let refused =
+                approve_and_link(&pairing, Some(store.as_ref()), &again, "admin", choice).await;
+            assert_eq!(
+                refused.err(),
+                Some(ApproveError::Identity(NAME_ITS_PERSON.to_string()))
+            );
+            assert_eq!(devices(&pairing), before);
+            let choice = signed_in(sam.id);
+            let named = approve_and_link(&pairing, Some(store.as_ref()), &again, "sam", choice);
+            assert!(named.await.is_ok(), "the code stays good");
+            assert_eq!(devices(&pairing).len(), 1);
+            let again = code(Some("sam@example.com")).await;
+            let choice = LinkChoice::FromHint;
+            let hinted = approve_and_link(&pairing, Some(store.as_ref()), &again, "admin", choice);
+            assert!(hinted.await.is_ok());
+        }
+    }
+
+    /// A device registered after its approval was given up.
+    #[cfg(feature = "postgres")]
+    async fn approving_late([here, _]: Hubs) {
+        let store = here.people;
+        let pairing = pairing_in(here.devices, 900);
+        let sam = person(store.as_ref(), "sam@example.com");
+        let code = request(&pairing, None, None, None).await;
+        here.raw.hold_devices();
+        let choice = signed_in(sam.id);
+        let failed = approve_and_link(&pairing, Some(store.as_ref()), &code, "sam", choice).await;
+        assert!(matches!(failed.err(), Some(ApproveError::Failed(_))));
+        here.raw.let_go();
+        let since = Instant::now();
+        while !matches!(devices(&pairing)[..], [(_, _, true)]) {
+            let devices = devices(&pairing);
+            assert!(since.elapsed().as_secs() < 20, "it stays: {devices:?}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(collected(&pairing, store.as_ref(), &code).await, None);
+        let sam = store.get_by_id(sam.id).unwrap().unwrap();
+        assert!(sam.linked_ids.is_empty());
+    }
+
+    #[cfg(feature = "postgres")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_device_registered_late_in_postgres() {
+        meanwhile::with_postgres(approving_late).await;
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_comes_late() {
+        let (late, lates) = std::sync::mpsc::channel();
+        let (go, gone) = std::sync::mpsc::channel::<()>();
+        let until = Instant::now() + Duration::from_millis(20);
+        let ask = move || {
+            let _ = gone.recv();
+            Ok(7)
+        };
+        let answer = answered(until, ask, move |it| late.send(it).unwrap());
+        assert!(answer.is_err());
+        drop(go);
+        assert_eq!(lates.recv_timeout(Duration::from_secs(20)).unwrap(), 7);
+        assert_eq!(answered(answers_by(), || Ok(7), drop).unwrap(), 7);
+    }
+
+    /// Whoever asked for an approval goes while it is under way.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_approval_nobody_waits_for() {
+        let store: Arc<dyn IdentityStore> = Arc::new(SqliteIdentityStore::in_memory().unwrap());
+        let pairing = pairing();
+        let sam = person(store.as_ref(), "sam@example.com");
+        let code = pending(&pairing, None, None).await;
+        let (begin, begun) = tokio::sync::oneshot::channel();
+        let (go, gone) = std::sync::mpsc::channel::<()>();
+        let people = Meanwhile::during(Arc::clone(&store), move || {
+            begin.send(()).unwrap();
+            let _ = gone.recv();
+            Ok(())
+        });
+        let approving = {
+            let (pairing, code) = (pairing.clone(), code.clone());
+            let approver = Approver {
+                name: "sam".to_string(),
+                via: "self",
+                person: None,
+            };
+            tokio::spawn(async move {
+                let people: Arc<dyn IdentityStore> = Arc::new(people);
+                super::approve_and_link(&pairing, Some(people), &code, approver, signed_in(sam.id))
+                    .await
+                    .is_ok()
+            })
+        };
+        begun.await.unwrap();
+        approving.abort();
+        assert!(approving.await.unwrap_err().is_cancelled());
+        drop(go);
+        let since = Instant::now();
+        let signed_in = loop {
+            let asked = pairing.check_status(&code).unwrap().unwrap();
+            if asked.collectable_token(chrono::Utc::now()).is_some() {
+                break collected(&pairing, store.as_ref(), &code).await;
+            }
+            assert!(since.elapsed().as_secs() < 20, "it wasn't done");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        assert_eq!(signed_in, Some(sam.id.to_string()));
+    }
+
+    #[tokio::test]
+    async fn a_hint_that_cannot_be_looked_up() {
+        let store: Arc<dyn IdentityStore> = Arc::new(SqliteIdentityStore::in_memory().unwrap());
+        let sam = person(store.as_ref(), "sam@example.com");
+        let pairing = pairing();
+        let unread = crate::boss_links::tests::Flaky {
+            inner: Arc::clone(&store),
+            fail: Arc::default(),
+            fails_by_id: Arc::new(std::sync::atomic::AtomicUsize::new(1)),
+        };
+        let code = pending(&pairing, Some(&sam.id.to_string()), None).await;
+        let approve = async || {
+            let choice = LinkChoice::FromHint;
+            approve_and_link(&pairing, Some(&unread), &code, "admin", choice).await
+        };
+        assert!(matches!(
+            approve().await.err(),
+            Some(ApproveError::Failed(_))
+        ));
+        assert!(devices(&pairing).is_empty());
+        let link = approve().await.unwrap().link;
+        assert_eq!(link, Some((sam.id.to_string(), "id")));
     }
 
     /// Each case with two hubs on one store of either kind.
@@ -1136,6 +1517,10 @@ mod tests {
         two_codes_one_by_an_admin, two_codes_one_by_an_admin_in_postgres:
             |hubs| approving_two_codes(hubs, true, Alexs::During, true);
         a_person_who_is_not_saved, a_person_who_is_not_saved_in_postgres: approving_unsaved;
+        devices_that_do_not_answer, devices_that_do_not_answer_in_postgres: approving_unanswered;
+        a_token_that_is_not_kept, a_token_that_is_not_kept_in_postgres: approving_without_a_token;
+        a_device_of_someones_for_nobody, a_device_of_someones_for_nobody_in_postgres:
+            approving_for_nobody;
     }
 
     fn signed_in(id: uuid::Uuid) -> LinkChoice {

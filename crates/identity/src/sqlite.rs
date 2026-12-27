@@ -13,7 +13,8 @@ use std::sync::Arc;
 use crate::lifecycle::{LifecycleOp, LifecycleOpStore, OpStatus};
 use crate::remote_mcp_token::{RemoteMcpToken, RemoteMcpTokenStore};
 use crate::store::{
-    change_held, Held, IdentityAndTeamStore, IdentityFilter, IdentityStore, PeopleChange, Whom,
+    change_held, ensure_all_read, Held, IdentityAndTeamStore, IdentityFilter, IdentityStore,
+    PeopleChange, Whom,
 };
 use crate::team::{Team, TeamStore};
 use crate::types::{Identity, IdentityRole, IdentityStatus, ProvisioningSource};
@@ -274,10 +275,10 @@ impl SqliteIdentityStore {
                     keys.iter()
                         .any(|key| who.linked_ids.get(key).is_some_and(|id| id == linked))
                 };
-                Ok(held
+                let linked = held
                     .into_iter()
-                    .filter(|h| h.who.id == and || !h.has_links_read || has_link(&h.who))
-                    .collect())
+                    .filter(|h| h.who.id == and || !h.has_links_read || has_link(&h.who));
+                ensure_all_read(linked.collect())
             }
         }
     }
@@ -377,6 +378,20 @@ impl IdentityStore for SqliteIdentityStore {
             params![id.to_string()],
         )?;
         Ok(())
+    }
+
+    fn delete_unused(&self, id: Uuid) -> Result<bool> {
+        let deleted = self.lock()?.execute(
+            "DELETE FROM identities
+             WHERE id = ?1 AND status = ?2 AND role = ?3 AND display_name = email
+               AND password_hash IS NULL AND linked_ids = '{}'",
+            params![
+                id.to_string(),
+                IdentityStatus::AutoProvisioned.as_str(),
+                IdentityRole::Member.as_str(),
+            ],
+        )?;
+        Ok(deleted == 1)
     }
 
     fn list(&self, filter: &IdentityFilter) -> Result<Vec<Identity>> {
@@ -909,6 +924,11 @@ mod tests {
     async fn a_link_moved_between_people() {
         let store = Arc::new(SqliteIdentityStore::in_memory().unwrap());
         crate::store::contract::a_link_moved_between_people([store.clone(), store]).await;
+    }
+
+    #[test]
+    fn unused_ones_deleted() {
+        crate::store::contract::unused_ones_deleted(&make_store());
     }
 
     #[test]

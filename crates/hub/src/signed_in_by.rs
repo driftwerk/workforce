@@ -19,7 +19,7 @@ const LATELY: Duration = Duration::from_secs(1);
 /// How long a socket stays open while its device can't be read.
 pub(crate) const UNREAD_FOR: Duration = Duration::from_secs(5 * 60);
 /// How long one look may take.
-pub(crate) const READ_WITHIN: Duration = Duration::from_secs(5);
+const READ_WITHIN: Duration = Duration::from_secs(5);
 
 struct Looks {
     /// When it was last found to hold.

@@ -80,6 +80,9 @@ impl IdentityStore for Meanwhile {
     fn delete(&self, id: Uuid) -> Result<()> {
         self.store.delete(id)
     }
+    fn delete_unused(&self, id: Uuid) -> Result<bool> {
+        self.store.delete_unused(id)
+    }
     fn list(&self, filter: &IdentityFilter) -> Result<Vec<Identity>> {
         self.store.list(filter)
     }
@@ -93,6 +96,48 @@ impl IdentityStore for Meanwhile {
 pub(crate) struct Hub {
     pub people: Arc<dyn IdentityStore>,
     pub devices: Arc<dyn PairingStore>,
+    pub raw: RawDevices,
+}
+
+/// A connection of its own to a hub's devices, to run SQL on.
+#[cfg(test)]
+pub(crate) struct RawDevices {
+    run: Box<dyn Fn(&str) + Send + Sync>,
+    is_postgres: bool,
+}
+
+#[cfg(test)]
+impl RawDevices {
+    /// No one else writes requests until [`Self::let_go`].
+    pub(crate) fn hold_requests(&self) {
+        (self.run)(match self.is_postgres {
+            true => "BEGIN; LOCK TABLE device_pairing_requests IN SHARE ROW EXCLUSIVE MODE",
+            false => "BEGIN IMMEDIATE",
+        });
+    }
+
+    /// No one else writes devices until [`Self::let_go`], though they may
+    /// write requests. SQLite can't hold the one without the other.
+    #[cfg(feature = "postgres")]
+    pub(crate) fn hold_devices(&self) {
+        (self.run)("BEGIN; LOCK TABLE approved_devices IN SHARE ROW EXCLUSIVE MODE");
+    }
+
+    pub(crate) fn let_go(&self) {
+        (self.run)("COMMIT");
+    }
+
+    /// Keeping a token for a device to collect fails from now on.
+    pub(crate) fn keep_no_token(&self) {
+        (self.run)(match self.is_postgres {
+            true => "ALTER TABLE device_pairing_requests ADD CHECK (pending_token = '')",
+            false => {
+                "CREATE TRIGGER no_token BEFORE UPDATE OF pending_token
+                 ON device_pairing_requests WHEN NEW.pending_token <> ''
+                 BEGIN SELECT RAISE(ABORT, 'no'); END"
+            }
+        });
+    }
 }
 
 /// Two hubs, of the same people and devices.
@@ -106,9 +151,19 @@ pub(crate) async fn with_sqlite(case: impl AsyncFnOnce(Hubs)) {
     use workforce_pairing::SqlitePairingStore;
 
     let data = tempfile::tempdir().unwrap();
-    let hub = || Hub {
-        people: Arc::new(SqliteIdentityStore::new(data.path().join("people.db")).unwrap()),
-        devices: Arc::new(SqlitePairingStore::open(&data.path().join("devices.db")).unwrap()),
+    let hub = || {
+        let devices = data.path().join("devices.db");
+        let people = SqliteIdentityStore::new(data.path().join("people.db")).unwrap();
+        let store = SqlitePairingStore::open(&devices).unwrap();
+        let raw = Mutex::new(rusqlite::Connection::open(&devices).unwrap());
+        Hub {
+            people: Arc::new(people),
+            devices: Arc::new(store),
+            raw: RawDevices {
+                run: Box::new(move |sql| raw.lock().unwrap().execute_batch(sql).unwrap()),
+                is_postgres: false,
+            },
+        }
     };
     case([hub(), hub()]).await;
 }
@@ -116,13 +171,26 @@ pub(crate) async fn with_sqlite(case: impl AsyncFnOnce(Hubs)) {
 /// `case` with two hubs on one Postgres.
 #[cfg(all(test, feature = "postgres"))]
 pub(crate) async fn with_postgres(case: impl AsyncFnOnce(Hubs)) {
+    use tokio::runtime::Handle;
     use workforce_identity::postgres::PostgresIdentityStore;
     use workforce_pairing::postgres::PostgresPairingStore;
 
     workforce_postgres::test_support::with_test_database(|config| async move {
-        let hub = async || Hub {
-            people: PostgresIdentityStore::new(&config).await.unwrap(),
-            devices: PostgresPairingStore::new(&config).await.unwrap(),
+        let hub = async || {
+            let raw = PostgresPairingStore::build_pool(&config).unwrap();
+            let raw = raw.get().await.unwrap();
+            let run = move |sql: &str| {
+                let ran = async { raw.batch_execute(sql).await.unwrap() };
+                tokio::task::block_in_place(|| Handle::current().block_on(ran));
+            };
+            Hub {
+                people: PostgresIdentityStore::new(&config).await.unwrap(),
+                devices: PostgresPairingStore::new(&config).await.unwrap(),
+                raw: RawDevices {
+                    run: Box::new(run),
+                    is_postgres: true,
+                },
+            }
         };
         case([hub().await, hub().await]).await;
     })

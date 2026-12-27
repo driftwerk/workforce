@@ -9530,14 +9530,15 @@ async fn pair_approve(
     Query(query): Query<WsQuery>,
     headers: axum::http::HeaderMap,
     State(state): State<Arc<GatewayState>>,
-) -> Result<Json<serde_json::Value>, StatusCode> {
-    let _caller = require_scope(
+) -> Result<Json<serde_json::Value>, axum::response::Response> {
+    let caller = require_scope(
         &state,
         &headers,
         query.token.as_deref(),
         crate::jwt::SCOPE_ADMIN,
     )
-    .await?;
+    .await
+    .map_err(IntoResponse::into_response)?;
     // Try channel pairing first
     if let Some(ref pairing) = state.channel_pairing {
         if let Ok(req) = pairing
@@ -9558,38 +9559,52 @@ async fn pair_approve(
     // `identity_hint`; the person-confirmed paths are approve-self and the
     // admin assign below.
     if let Some(ref pairing) = state.device_pairing {
-        if let Ok(approval) = crate::device_link::approve_and_link(
+        let approval = crate::device_link::approve_and_link(
             pairing,
-            state.identity_store.as_deref(),
+            state.identity_store.clone(),
             &code,
-            "admin",
+            crate::device_link::Approver {
+                name: "admin".to_string(),
+                via: "admin_hint",
+                person: caller.identity_id,
+            },
             crate::device_link::LinkChoice::FromHint,
         )
         .await
-        {
-            crate::device_link::audit_device_pair(
-                "admin_hint",
-                _caller.identity_id.as_deref(),
-                &approval,
-            );
-            let device = &approval.device;
-            let mut response = serde_json::json!({
-                "type": "device",
-                "approved": true,
-                "device_name": device.device_name,
-                "device_id": device.id,
-                "token": approval.token,
-                "scopes": device.scopes,
-            });
-            if let Some((identity_id, kind)) = approval.link {
-                response["linked_identity_id"] = serde_json::json!(identity_id);
-                response["linked_via"] = serde_json::json!(kind);
-            }
-            return Ok(Json(response));
+        .map_err(|refused| hint_approval_refused(&refused))?;
+        let device = &approval.device;
+        let mut response = serde_json::json!({
+            "type": "device",
+            "approved": true,
+            "device_name": device.device_name,
+            "device_id": device.id,
+            "token": approval.token,
+            "scopes": device.scopes,
+        });
+        if let Some((identity_id, kind)) = approval.link {
+            response["linked_identity_id"] = serde_json::json!(identity_id);
+            response["linked_via"] = serde_json::json!(kind);
         }
+        return Ok(Json(response));
     }
 
-    Err(StatusCode::NOT_FOUND)
+    Err(StatusCode::NOT_FOUND.into_response())
+}
+
+/// The answer to an admin whose approval `refused`: 404 for a code that is no
+/// use, 503 when the hub couldn't tell or save.
+fn hint_approval_refused(refused: &crate::device_link::ApproveError) -> axum::response::Response {
+    use crate::device_link::ApproveError;
+    let status = match refused {
+        ApproveError::NotFound | ApproveError::AlreadyUsed => StatusCode::NOT_FOUND,
+        ApproveError::Identity(_) => StatusCode::UNPROCESSABLE_ENTITY,
+        ApproveError::Failed(_) => StatusCode::SERVICE_UNAVAILABLE,
+    };
+    (
+        status,
+        Json(serde_json::json!({ "error": refused.message() })),
+    )
+        .into_response()
 }
 
 /// Reject a pairing code.
@@ -10028,11 +10043,15 @@ async fn device_status(
             Ok(Json(serde_json::json!({ "status": "pending" })))
         }
         workforce_pairing::types::PairingStatus::Approved => {
-            let collectable = req.collectable_token(chrono::Utc::now()).is_some();
+            let now = chrono::Utc::now();
+            if req.awaits_token(now) {
+                return Ok(Json(serde_json::json!({ "status": "pending" })));
+            }
+            let collectable = req.collectable_token(now).is_some();
             // Taken, not read then cleared: of polls racing, one alone is
             // handed the token.
-            let taken = match req.pending_token {
-                Some(_) => pairing
+            let taken = match req.pending_token.as_deref() {
+                Some(token) if !token.is_empty() => pairing
                     .take_pending_token_async(req.id.clone())
                     .await
                     .map_err(|e| {
@@ -10040,7 +10059,7 @@ async fn device_status(
                         tracing::warn!(error = %e, "Couldn't take an approved device's token");
                         StatusCode::INTERNAL_SERVER_ERROR
                     })?,
-                None => None,
+                _ => None,
             };
             if taken.is_some() && !collectable {
                 // Not collected in time: the copy goes, and the code is as

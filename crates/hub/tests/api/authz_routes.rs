@@ -1095,6 +1095,7 @@ impl workforce_pairing::PairingStore for FailingPairingStore {
         fn update_device_request_status(&self, id: &str, status: workforce_pairing::PairingStatus, approved_by: Option<&str>) -> eyre::Result<()>;
         fn claim_device_request(&self, id: &str, approved_by: &str) -> eyre::Result<bool>;
         fn register_device(&self, device: &workforce_pairing::ApprovedDevice) -> eyre::Result<()>;
+        fn register_device_after(&self, device: &workforce_pairing::ApprovedDevice, earlier: Option<&str>) -> eyre::Result<bool>;
         fn get_device_by_id(&self, id: &str) -> eyre::Result<Option<workforce_pairing::ApprovedDevice>>;
         fn stated_device_kind(&self, id: &str) -> eyre::Result<Option<String>>;
         fn validate_device_token_hash(&self, token_hash: &str) -> eyre::Result<Option<(workforce_pairing::ApprovedDevice, workforce_pairing::TokenMatch)>>;
@@ -1175,6 +1176,29 @@ async fn agents_route_pairing_store_failure_gets_503_not_empty_roster() {
         StatusCode::SERVICE_UNAVAILABLE,
         "an unverifiable token must fail closed with 503, not fail open to anonymous"
     );
+}
+
+/// An admin approves a code that can't be looked up.
+#[tokio::test]
+async fn approving_a_code_with_no_pairing_store_gets_503() {
+    let (state, _fx) = state_with_parts(
+        false,
+        Some(pairing_service(Arc::new(FailingPairingStore))),
+        None,
+        None,
+        shared_skills_dir(),
+    );
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/pair/approve/ABCDEFGH")
+        .header("authorization", format!("Bearer {GATEWAY_TOKEN}"))
+        .body(Body::empty())
+        .unwrap();
+    let answer = router(state).oneshot(req).await.unwrap();
+    assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = axum::body::to_bytes(answer.into_body(), 4096).await;
+    let body = String::from_utf8(body.unwrap().to_vec()).unwrap();
+    assert!(body.contains("Reading the pairing code failed"), "{body}");
 }
 
 // ── /ws/agent: only the gateway token or a live paired device connects ──────

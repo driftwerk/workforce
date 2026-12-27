@@ -23,6 +23,7 @@
 //! sending rules changed, and `{"type": "pong"}` for each `{"type": "ping"}`.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
@@ -39,7 +40,7 @@ use crate::broadcast::{BroadcastMessage, DESK_DELIVERED};
 use crate::desk_phones::listen;
 use crate::desk_phones::reach::Reach;
 use crate::gateway::{authenticate_ws, desk_features, ws_token, GatewayState};
-use crate::signed_in_by::{self, SignedInBy, READ_WITHIN, UNREAD_FOR};
+use crate::signed_in_by::{self, SignedInBy, UNREAD_FOR};
 use crate::socket_limits::{admit, bounded, Origin};
 
 #[derive(Debug, Deserialize)]
@@ -166,6 +167,18 @@ struct Listener {
     holding: Holding,
 }
 
+/// How long a look at whether they hold the hub may take. A link that opens
+/// waits for it; missing one costs little, as the next ping looks again.
+const LOOKS_WITHIN: Duration = Duration::from_secs(2);
+
+/// What is said to those who hold the hub and to no one else.
+static HOLDERS: [LinkFrame<'static>; 4] = [
+    LinkFrame::FloorChanged,
+    LinkFrame::UsageChanged,
+    LinkFrame::AppearanceChanged,
+    LinkFrame::VoicesChanged,
+];
+
 /// Whether a link's person holds this hub, as last read.
 #[derive(Debug)]
 struct Holding {
@@ -199,7 +212,7 @@ impl Holding {
             let _looking = looking;
             read()
         });
-        if let Ok(Ok(Ok(holds))) = tokio::time::timeout(READ_WITHIN, read).await {
+        if let Ok(Ok(Ok(holds))) = tokio::time::timeout(LOOKS_WITHIN, read).await {
             self.holds = holds;
             self.read_at = Instant::now();
         }
@@ -479,12 +492,19 @@ async fn run(socket: WebSocket, state: Arc<GatewayState>, mut listener: Listener
                         }
                         // What changed while they didn't was not said.
                         let is_new = !held && listener.holding.now();
+                        let missed = HOLDERS
+                            .iter()
+                            .filter(|f| by.phone().is_none() || f.for_phones());
+                        for frame in missed.take_while(|_| is_new) {
+                            if !send(&mut sender, frame).await {
+                                return;
+                            }
+                        }
                         let now = talks_with(&state, &by).await;
-                        let has_moved = talks != now;
+                        // Said once: what was missed begins with it.
+                        let has_moved = talks != now && !is_new;
                         talks = now;
-                        if (is_new || has_moved)
-                            && !send(&mut sender, &LinkFrame::FloorChanged).await
-                        {
+                        if has_moved && !send(&mut sender, &LinkFrame::FloorChanged).await {
                             return;
                         }
                         if !send(&mut sender, &LinkFrame::Pong).await {
@@ -502,8 +522,6 @@ async fn run(socket: WebSocket, state: Arc<GatewayState>, mut listener: Listener
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use super::*;
     use workforce_common::channels::desk::{DeliveryKind, DeskPlace};
 
@@ -568,7 +586,7 @@ mod tests {
         });
         let time_passes = async {
             tokio::task::yield_now().await;
-            tokio::time::advance(READ_WITHIN).await;
+            tokio::time::advance(LOOKS_WITHIN).await;
         };
         tokio::join!(long, time_passes);
         assert!(holding.now());
@@ -744,6 +762,19 @@ mod tests {
     }
 
     #[test]
+    fn those_who_hold_the_hub_are_told_what_no_one_else_is() {
+        let told = |holds| {
+            HOLDERS.each_ref().map(|frame| {
+                let frame = serde_json::to_value(frame).unwrap();
+                let signal = DeskSignal::of_frame(frame["type"].as_str().unwrap()).unwrap();
+                let changed = BroadcastMessage::desk_signal(signal, None);
+                heard(&changed, &listener("person-1", holds)) == Some(frame)
+            })
+        };
+        assert_eq!([told(true), told(false)], [[true; 4], [false; 4]]);
+    }
+
+    #[test]
     fn a_link_hears_only_its_own_persons_talks_and_drafts() {
         for (signal, frame) in [
             (DeskSignal::Talks, "talks_changed"),
@@ -868,7 +899,8 @@ mod tests {
                 identities.update(&sam).unwrap();
                 link.send(ping()).await.unwrap();
                 if holds {
-                    hears!(link, "floor_changed");
+                    hears!(link, "floor_changed", "usage_changed");
+                    hears!(link, "appearance_changed", "voices_changed");
                 }
                 hears!(link, "pong");
                 changes();
@@ -885,7 +917,8 @@ mod tests {
             hears!(link, "notices_changed");
             unread.store(0, Ordering::SeqCst);
             link.send(ping()).await.unwrap();
-            hears!(link, "floor_changed", "pong");
+            hears!(link, "floor_changed", "usage_changed");
+            hears!(link, "appearance_changed", "voices_changed", "pong");
             changes();
             hears!(link, "floor_changed", "notices_changed");
         })

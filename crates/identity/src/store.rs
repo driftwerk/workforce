@@ -81,6 +81,15 @@ pub(crate) fn change_held(held: &mut [Held], change: PeopleChange<'_>) -> Result
     Ok(true)
 }
 
+/// `held`, whom a change to [`Whom::Linked`] is made to, if the links of each
+/// can be read: known before the change is begun.
+pub(crate) fn ensure_all_read(held: Vec<Held>) -> Result<Vec<Held>> {
+    match held.iter().find(|h| !h.has_links_read) {
+        Some(h) => eyre::bail!("the links of identity {} can't be read", h.who.id),
+        None => Ok(held),
+    }
+}
+
 /// Trait for identity persistence.
 pub trait IdentityStore: Send + Sync {
     fn create(&self, identity: &Identity) -> Result<()>;
@@ -121,6 +130,12 @@ pub trait IdentityStore: Send + Sync {
         Ok(changed.is_some())
     }
     fn delete(&self, id: Uuid) -> Result<()>;
+    /// Delete identity `id` if it is still as provisioning made it: a member
+    /// named by their email, with no link and no password. A store that can't
+    /// tell leaves it, as `Ok(false)` does.
+    fn delete_unused(&self, _id: Uuid) -> Result<bool> {
+        Ok(false)
+    }
     fn list(&self, filter: &IdentityFilter) -> Result<Vec<Identity>>;
 
     /// Total identities matching `filter`, ignoring its `limit`/`offset` — the
@@ -390,6 +405,35 @@ pub(crate) mod contract {
         assert_eq!(read(into.id).linked_ids, from.linked_ids);
     }
 
+    pub(crate) fn unused_ones_deleted(store: &dyn IdentityStore) {
+        let made = |email: &str| {
+            Identity::new(email, IdentityRole::Member)
+                .with_email(email)
+                .with_status(IdentityStatus::AutoProvisioned)
+        };
+        let [mut named, mut raised] = ["b@example.com", "c@example.com"].map(made);
+        named.display_name = "Sam".into();
+        raised.set_role(IdentityRole::SystemAdmin);
+        let used = [
+            named,
+            raised,
+            made("d@example.com").with_linked_id("slack", "U1"),
+            made("e@example.com").with_password_hash("x"),
+            made("f@example.com").with_status(IdentityStatus::Active),
+        ];
+        let unused = made("a@example.com");
+        for who in used.iter().chain([&unused]) {
+            store.create(who).unwrap();
+        }
+        for who in &used {
+            assert!(!store.delete_unused(who.id).unwrap(), "{who:?}");
+            assert!(store.get_by_id(who.id).unwrap().is_some());
+        }
+        assert!(store.delete_unused(unused.id).unwrap());
+        assert!(store.get_by_id(unused.id).unwrap().is_none());
+        assert!(!store.delete_unused(unused.id).unwrap());
+    }
+
     /// `id`'s links can't be read.
     pub(crate) fn only_suspended(store: &dyn IdentityStore, id: Uuid) {
         let other = Identity::new("Alex", IdentityRole::Member);
@@ -422,5 +466,17 @@ pub(crate) mod contract {
         assert!(suspended.unwrap().is_some());
         assert_eq!(status(id), IdentityStatus::Suspended);
         assert!(store.change_links(id, &|links| links.clear()).is_err());
+
+        let linked = Whom::Linked {
+            linked: "phone",
+            keys: &["ios_device".to_string()],
+            and: id,
+        };
+        let mut is_begun = false;
+        let changed = store.change_people(linked, &mut |_| {
+            is_begun = true;
+            Ok(true)
+        });
+        assert!(changed.is_err() && !is_begun);
     }
 }

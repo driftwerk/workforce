@@ -557,7 +557,8 @@ impl PairingStore for PostgresPairingStore {
             let changed = conn
                 .execute(
                     "UPDATE device_pairing_requests
-                     SET status = 'approved', approved_by = $1, approved_at = $2, requester = NULL
+                     SET status = 'approved', approved_by = $1, approved_at = $2,
+                         requester = NULL, pending_token = ''
                      WHERE id = $3 AND status = 'pending'",
                     &[&approved_by, &Utc::now(), &id],
                 )
@@ -599,6 +600,63 @@ impl PairingStore for PostgresPairingStore {
             .await
             .context("upsert approved_devices")?;
             Ok(())
+        })
+    }
+
+    fn register_device_after(
+        &self,
+        device: &ApprovedDevice,
+        earlier: Option<&str>,
+    ) -> Result<bool> {
+        self.block_on(async move {
+            let conn = self.pool.get().await?;
+            let scopes = serde_json::to_value(&device.scopes)?;
+            let changed = match earlier {
+                Some(token_hash) => {
+                    conn.execute(
+                        "UPDATE approved_devices
+                         SET device_name = $1, scopes = $2, token_hash = $3,
+                             prev_token_hash = NULL, created_at = $4, expires_at = $5,
+                             client_id = $6
+                         WHERE id = $7 AND token_hash = $8 AND revoked = FALSE",
+                        &[
+                            &device.device_name,
+                            &scopes,
+                            &device.token_hash,
+                            &device.created_at,
+                            &device.expires_at,
+                            &device.client_id,
+                            &device.id,
+                            &token_hash,
+                        ],
+                    )
+                    .await
+                }
+                None => {
+                    conn.execute(
+                        "INSERT INTO approved_devices
+                            (id, device_name, scopes, token_hash, created_at, revoked,
+                             expires_at, client_id)
+                         SELECT $1::TEXT, $2::TEXT, $3::JSONB, $4::TEXT, $5::TIMESTAMPTZ,
+                                $6::BOOLEAN, $7::TIMESTAMPTZ, $8::TEXT
+                         WHERE NOT EXISTS (SELECT 1 FROM approved_devices
+                                           WHERE client_id = $8 AND revoked = FALSE)
+                         ON CONFLICT (id) DO NOTHING",
+                        &[
+                            &device.id,
+                            &device.device_name,
+                            &scopes,
+                            &device.token_hash,
+                            &device.created_at,
+                            &device.revoked,
+                            &device.expires_at,
+                            &device.client_id,
+                        ],
+                    )
+                    .await
+                }
+            };
+            Ok(changed.context("register an approved device")? == 1)
         })
     }
 
@@ -1359,6 +1417,14 @@ mod tests {
                 "pre-rotation token_hash must not validate after re-pair"
             );
             assert!(s.validate_device_token_hash("tok_c").unwrap().is_some());
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_device_registered_after_another() {
+        with_embedded_pg(|store| async move {
+            crate::store::contract::a_device_registered_after_another(store.as_ref());
         })
         .await;
     }

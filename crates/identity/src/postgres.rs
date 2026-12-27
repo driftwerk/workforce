@@ -40,7 +40,8 @@ use workforce_postgres::{
 use crate::lifecycle::{LifecycleOp, LifecycleOpStore, OpStatus};
 use crate::remote_mcp_token::{RemoteMcpToken, RemoteMcpTokenStore};
 use crate::store::{
-    change_held, Held, IdentityAndTeamStore, IdentityFilter, IdentityStore, PeopleChange, Whom,
+    change_held, ensure_all_read, Held, IdentityAndTeamStore, IdentityFilter, IdentityStore,
+    PeopleChange, Whom,
 };
 use crate::team::{JoinRequest, Team, TeamStore};
 use crate::types::{Identity, IdentityRole, IdentityStatus, ProvisioningSource};
@@ -159,8 +160,14 @@ fn row_to_identity(row: &Row) -> Result<Identity> {
     })
 }
 
+/// How long a change waits for others that hold the same identities.
+const CHANGE_WAITS: &str = "5s";
+
 /// `whom` as they are now, held until the transaction ends.
 async fn hold_identities(tx: &impl GenericClient, whom: Whom<'_>) -> Result<Vec<Held>> {
+    tx.batch_execute(&format!("SET LOCAL lock_timeout = '{CHANGE_WAITS}'"))
+        .await
+        .context("limit the wait for identities")?;
     // Without this, a link that another change moves meanwhile could be
     // missed on whom it moved to.
     if whom.are_several() {
@@ -203,7 +210,10 @@ async fn hold_identities(tx: &impl GenericClient, whom: Whom<'_>) -> Result<Vec<
     if let Whom::These(ids) = whom {
         held.sort_by_key(|held| ids.iter().position(|id| *id == held.who.id));
     }
-    Ok(held)
+    match whom {
+        Whom::Linked { .. } => ensure_all_read(held),
+        _ => Ok(held),
+    }
 }
 
 async fn save_identity(client: &impl GenericClient, held: &Held) -> Result<()> {
@@ -389,6 +399,25 @@ impl IdentityStore for PostgresIdentityStore {
             conn.execute("DELETE FROM identities WHERE id = $1", &[&id])
                 .await?;
             Ok(())
+        })
+    }
+
+    fn delete_unused(&self, id: Uuid) -> Result<bool> {
+        self.block_on(async move {
+            let conn = self.pool.get().await?;
+            let deleted = conn
+                .execute(
+                    "DELETE FROM identities
+                     WHERE id = $1 AND status = $2 AND role = $3 AND display_name = email
+                       AND password_hash IS NULL AND linked_ids = '{}'::JSONB",
+                    &[
+                        &id,
+                        &IdentityStatus::AutoProvisioned.as_str(),
+                        &IdentityRole::Member.as_str(),
+                    ],
+                )
+                .await?;
+            Ok(deleted == 1)
         })
     }
 
@@ -1182,6 +1211,50 @@ mod tests {
                 .map(|who| who.id)
                 .collect();
             assert_eq!(holders, [robin.id]);
+        })
+        .await;
+    }
+
+    /// Someone's links stay held on one hub, while another waits to move one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_change_waits_only_so_long() {
+        with_test_pool(PostgresIdentityStore::build_pool, |pool| async move {
+            let store = PostgresIdentityStore::with_pool(pool).await.unwrap();
+            let sam = Identity::new("Sam", IdentityRole::Member);
+            store.create(&sam).unwrap();
+            let hub = tokio::runtime::Handle::current();
+            let waits = || {
+                let _on = hub.enter();
+                let whom = Whom::Linked {
+                    linked: "d",
+                    keys: &["ios_device:d".to_string()],
+                    and: sam.id,
+                };
+                store.change_people(whom, &mut |_| Ok(false)).is_err()
+            };
+            std::thread::scope(|scope| {
+                move_link(&store, sam.id, &mut || {
+                    let waiting = scope.spawn(&waits);
+                    let since = std::time::Instant::now();
+                    while !waiting.is_finished() {
+                        assert!(since.elapsed().as_secs() < 15, "it still waits");
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                    assert!(waiting.join().unwrap(), "it was made meanwhile");
+                });
+            });
+            assert_eq!(
+                store.get_by_id(sam.id).unwrap().unwrap().linked_ids.len(),
+                1
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn unused_ones_deleted() {
+        with_embedded_pg(|store| async move {
+            crate::store::contract::unused_ones_deleted(store.as_ref());
         })
         .await;
     }

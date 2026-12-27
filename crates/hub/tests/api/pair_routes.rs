@@ -498,6 +498,110 @@ async fn the_admin_route_still_links_by_hint() {
     assert!(approved["token"].as_str().is_some());
 }
 
+/// What the older admin route says of a code it doesn't approve.
+#[tokio::test]
+async fn an_admin_is_told_why_a_code_is_not_approved() {
+    let hub = hub().await;
+    let (sam, _) = hub.person("sam@example.com", IdentityRole::Member);
+    let ask = || {
+        let client = Some("client-1".to_string());
+        let asked = hub
+            .pairing
+            .initiate("Phone", device_scopes(), None, client, None, None);
+        asked.unwrap().code
+    };
+    let approve = async |code: &str| {
+        let path = format!("/api/pair/approve/{code}");
+        hub.call(Some(GATEWAY_TOKEN), Method::POST, &path, None)
+            .await
+    };
+    let says = |body: &Value, what: &str| body["error"].as_str().unwrap().contains(what);
+
+    let (status, body) = approve("NOSUCHCODE01").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(says(&body, "expired or doesn't exist"), "{body}");
+
+    let first = ask();
+    let (status, approved) = approve(&first).await;
+    assert_eq!(status, StatusCode::OK, "{approved}");
+    let (status, body) = approve(&first).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(says(&body, "already been used"), "{body}");
+
+    let device = approved["device_id"].as_str().unwrap();
+    hub.identities
+        .change_links(sam.id, &|links| {
+            links.insert(format!("ios_device:{device}"), device.to_string());
+        })
+        .unwrap();
+    let (status, body) = approve(&ask()).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(says(&body, "Approve into"), "{body}");
+}
+
+/// A device polls while its approval is still being finished.
+#[tokio::test]
+async fn an_approval_is_pending_until_its_token_can_be_collected() {
+    let hub = hub().await;
+    for is_finished in [true, false] {
+        let code = hub.request_code(None).await["code"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let asked = hub.pairing.check_status(&code).unwrap().unwrap();
+        let slot = hub.pairing.slot_for(&asked).unwrap();
+        let registered = hub.pairing.register(&asked, &slot, "admin", || true);
+        let registered = registered.unwrap().unwrap();
+        let (status, polled) = hub.status(&code).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(polled, json!({ "status": "pending" }));
+
+        match is_finished {
+            true => hub.pairing.hand_over(&registered).unwrap(),
+            false => hub.pairing.withdraw(&registered).unwrap(),
+        }
+        let (_, polled) = hub.status(&code).await;
+        assert_eq!(polled["status"], "approved");
+        assert_eq!(polled["token"].is_string(), is_finished, "{polled}");
+        let (_, again) = hub.status(&code).await;
+        assert_eq!(again["status"], "approved");
+        assert!(again.get("token").is_none(), "{again}");
+    }
+}
+
+/// A device's token is renewed elsewhere between being checked and renewed.
+#[tokio::test]
+async fn a_token_that_changes_meanwhile_is_not_renewed() {
+    let data = tempfile::tempdir().unwrap();
+    let file = data.path().join("devices.db");
+    let store = SqlitePairingStore::open(&file).unwrap();
+    let config = PairingConfig {
+        device_pairing_enabled: true,
+        ..PairingConfig::default()
+    };
+    let pairing = Arc::new(DevicePairingService::new(Arc::new(store), config));
+    let hub = hub_from(PairingConfig::default(), |parts| GatewayParts {
+        device_pairing: Some(Arc::clone(&pairing)),
+        ..parts
+    })
+    .await;
+    let asked = pairing
+        .initiate("Phone", device_scopes(), None, None, None, None)
+        .unwrap();
+    let (device, token) = pairing.approve(&asked.code, "admin").unwrap();
+    let raw = rusqlite::Connection::open(&file).unwrap();
+    raw.execute_batch(
+        "CREATE TRIGGER meanwhile AFTER UPDATE OF last_used ON approved_devices
+         BEGIN UPDATE approved_devices SET token_hash = 'another' WHERE id = NEW.id; END",
+    )
+    .unwrap();
+    let path = "/api/pair/device/rotate";
+    let (status, _) = hub.call(Some(&token), Method::POST, path, None).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let now = pairing.device(&device.id).unwrap().unwrap();
+    assert_eq!(now.token_hash, "another");
+}
+
 /// Desk's "Disconnect": a device unpairs itself, and only itself.
 #[tokio::test]
 async fn a_device_revokes_itself_and_nothing_else() {

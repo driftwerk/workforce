@@ -17,7 +17,16 @@ pub struct Registered {
     request_id: String,
 }
 
+/// Where approving a request registers its device, as found before it.
+#[derive(Debug, Clone)]
+pub struct Slot {
+    pub device_id: String,
+    /// The hash of the token of the device that is there, if one is.
+    earlier: Option<String>,
+}
+
 /// Service for managing device/API pairing.
+#[derive(Clone)]
 pub struct DevicePairingService {
     store: Arc<dyn PairingStore>,
     config: PairingConfig,
@@ -71,48 +80,67 @@ impl DevicePairingService {
                 req.status.as_str()
             ));
         }
-        let device_id = self.device_to_register(&req)?;
-        let registered = self.register(&req, &device_id, approved_by)?;
+        let slot = self.slot_for(&req)?;
+        let registered = self
+            .register(&req, &slot, approved_by, || true)?
+            .ok_or_else(|| eyre::eyre!("Device pairing request is no longer pending"))?;
         self.hand_over(&registered)?;
         Ok((registered.device, registered.token))
     }
 
-    /// The id approving `req` registers a device under now: that of the
-    /// device it pairs again, going by its `client_id`, else its own.
-    pub fn device_to_register(&self, req: &DevicePairingRequest) -> Result<String> {
+    /// Where approving `req` registers a device now: over the one it pairs
+    /// again, going by its `client_id`, else under its own id.
+    pub fn slot_for(&self, req: &DevicePairingRequest) -> Result<Slot> {
         let earlier = match &req.client_id {
             Some(client_id) => self.store.find_device_by_client_id(client_id)?,
             None => None,
         };
-        Ok(earlier.map_or_else(|| req.id.clone(), |device| device.id))
+        Ok(match earlier {
+            Some(device) => Slot {
+                device_id: device.id,
+                earlier: Some(device.token_hash),
+            },
+            None => Slot {
+                device_id: req.id.clone(),
+                earlier: None,
+            },
+        })
     }
 
     /// Approve the pending request `req`: claim it (once, however many
-    /// approvers race), then register its device as `device_id`, which
-    /// [`Self::device_to_register`] gave. The device can't collect its token
-    /// until [`Self::hand_over`].
+    /// approvers race), then register its device in `slot`, which
+    /// [`Self::slot_for`] gave. The device can't collect its token until
+    /// [`Self::hand_over`]. `None` means it isn't pending any more, or has
+    /// expired. Nothing more is written once `is_wanted` says it isn't.
     pub fn register(
         &self,
         req: &DevicePairingRequest,
-        device_id: &str,
+        slot: &Slot,
         approved_by: &str,
-    ) -> Result<Registered> {
+        is_wanted: impl Fn() -> bool,
+    ) -> Result<Option<Registered>> {
         let now = Utc::now();
         if req.expires_at < now {
             self.store
                 .update_device_request_status(&req.id, PairingStatus::Expired, None)?;
-            return Err(eyre::eyre!("Pairing code has expired"));
+            return Ok(None);
         }
+        let ensure_wanted = || {
+            eyre::ensure!(is_wanted(), "the approval was given up");
+            Ok(())
+        };
         // An approval is when tokens nobody collected in time are cleared.
         if let Err(e) = self.store.expire_stale_requests(now) {
             tracing::warn!(error = %e, "clearing stale pairing requests failed");
         }
+        ensure_wanted()?;
         if !self.store.claim_device_request(&req.id, approved_by)? {
-            return Err(eyre::eyre!("Device pairing request is no longer pending"));
+            return Ok(None);
         }
+        ensure_wanted()?;
         let (token, token_hash) = new_token();
         let device = ApprovedDevice {
-            id: device_id.to_string(),
+            id: slot.device_id.clone(),
             device_name: req.device_name.clone(),
             client_id: req.client_id.clone(),
             scopes: req.scopes.clone(),
@@ -122,12 +150,22 @@ impl DevicePairingService {
             revoked: false,
             expires_at: token_expiry(&self.config, now),
         };
-        self.store.register_device(&device)?;
-        Ok(Registered {
+        let registered = Registered {
             request_id: req.id.clone(),
             device,
             token,
-        })
+        };
+        let earlier = slot.earlier.as_deref();
+        let is_registered = self
+            .store
+            .register_device_after(&registered.device, earlier);
+        if !matches!(is_registered, Ok(true)) {
+            if let Err(e) = self.withdraw(&registered) {
+                tracing::warn!(error = %e, "taking back an unregistered device failed");
+            }
+        }
+        eyre::ensure!(is_registered?, "the device was changed meanwhile");
+        Ok(Some(registered))
     }
 
     /// Keep `registered`'s token for its device to collect, once.
@@ -614,16 +652,22 @@ mod tests {
     fn an_approval_taken_back() {
         let store = Arc::new(SqlitePairingStore::in_memory().unwrap());
         let svc = DevicePairingService::new(store, device_config());
+        let awaits = |req: &DevicePairingRequest| {
+            let now = svc.check_status(&req.code).unwrap().unwrap();
+            assert!(now.collectable_token(Utc::now()).is_none());
+            let later = Utc::now() + Duration::minutes(1);
+            assert!(!now.awaits_token(later), "for moments only");
+            now.awaits_token(Utc::now())
+        };
         let register = || {
             let client_id = Some("client-1".to_string());
             let req = svc
                 .initiate("phone", vec!["chat".into()], None, client_id, None, None)
                 .unwrap();
-            let device_id = svc.device_to_register(&req).unwrap();
-            let registered = svc.register(&req, &device_id, "admin").unwrap();
-            let kept = svc.check_status(&req.code).unwrap().unwrap().pending_token;
-            assert_eq!(kept, None, "not given out yet");
-            (req, registered)
+            let slot = svc.slot_for(&req).unwrap();
+            let registered = svc.register(&req, &slot, "admin", || true).unwrap();
+            assert!(awaits(&req), "not given out yet");
+            (req, registered.unwrap())
         };
         let signs_in = |r: &Registered| svc.validate_token(&r.token).unwrap().is_some();
 
@@ -636,8 +680,38 @@ mod tests {
         svc.hand_over(&again).unwrap();
         svc.withdraw(&again).unwrap();
         assert!(!signs_in(&again));
-        let kept = svc.check_status(&req.code).unwrap().unwrap().pending_token;
-        assert_eq!(kept, None);
+        assert!(!awaits(&req));
+    }
+
+    #[test]
+    fn an_approval_given_up() {
+        let store = Arc::new(SqlitePairingStore::in_memory().unwrap());
+        let svc = DevicePairingService::new(store, device_config());
+        let ask = || {
+            let client_id = Some("client-1".to_string());
+            svc.initiate("phone", vec!["chat".into()], None, client_id, None, None)
+                .unwrap()
+        };
+        let (_, token) = svc.approve(&ask().code, "admin").unwrap();
+        let status = |req: &DevicePairingRequest| svc.check_status(&req.code).unwrap().unwrap();
+
+        for (looks, left) in [(0, PairingStatus::Pending), (1, PairingStatus::Approved)] {
+            let req = ask();
+            let slot = svc.slot_for(&req).unwrap();
+            let looked = std::cell::Cell::new(0);
+            let is_wanted = || looked.replace(looked.get() + 1) < looks;
+            assert!(svc.register(&req, &slot, "admin", is_wanted).is_err());
+            assert_eq!(status(&req).status, left);
+            assert!(svc.validate_token(&token).unwrap().is_some());
+        }
+
+        let (req, other) = (ask(), ask());
+        let slot = svc.slot_for(&req).unwrap();
+        let (_, others) = svc.approve(&other.code, "admin").unwrap();
+        assert!(svc.register(&req, &slot, "admin", || true).is_err());
+        assert!(svc.validate_token(&others).unwrap().is_some());
+        let again = svc.register(&req, &slot, "admin", || true).unwrap();
+        assert!(again.is_none(), "it isn't pending any more");
     }
 
     /// The rotation endpoint must be able to refuse rotation when the
