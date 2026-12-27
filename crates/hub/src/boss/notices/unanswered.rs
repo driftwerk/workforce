@@ -145,9 +145,10 @@ pub(crate) fn claims_lapsed(crew: Option<&CrewHub>, now: DateTime<Utc>) -> DateT
 
 /// The seqs of the questions sessions asked the boss `agent` in
 /// `conversation`, of all a close may ask of its main
-/// ([`BossStore::unfinished_asks`]), that are known to be answered: never
-/// one no Desk here shows, however long it waited. One that can't be
-/// looked up isn't: whoever is asked it again looks past it once it is.
+/// ([`BossStore::unfinished_asks`]), that are known to be answered, or
+/// superseded: one no Desk here shows is never settled for its age. One
+/// that can't be looked up isn't: whoever is asked it again looks past it
+/// once it is.
 pub(crate) async fn settled_in(
     crew: &CrewHub,
     store: &dyn BossStore,
