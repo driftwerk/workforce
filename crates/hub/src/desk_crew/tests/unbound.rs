@@ -391,20 +391,17 @@ async fn at_act_what_waits_waits_its_minutes_and_nothing_sweeps() {
 /// The hook URL of `id`'s CLI started with `--permission-mode <mode>`.
 async fn started_in(dir: &Path, id: uuid::Uuid, mode: &str) -> String {
     let wanted = format!("--permission-mode\n{mode}\n");
-    let marker = format!("/hook/{id}/");
     for _ in 0..250 {
         for entry in std::fs::read_dir(dir).unwrap().flatten() {
             if !entry.file_name().to_string_lossy().starts_with("args-") {
                 continue;
             }
             let args = std::fs::read_to_string(entry.path()).unwrap_or_default();
-            if let (true, Some(at)) = (args.contains(&wanted), args.find(&marker)) {
-                let start = args[..at].rfind("http://").unwrap();
-                let token: String = args[at + marker.len()..]
-                    .chars()
-                    .take_while(char::is_ascii_hexdigit)
-                    .collect();
-                return args[start..at + marker.len() + token.len()].to_string();
+            if !args.contains(&wanted) {
+                continue;
+            }
+            if let Some(settings) = super::settings_of(&args, id) {
+                return super::url_in(&settings);
             }
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -627,7 +624,7 @@ async fn a_mode_waits_for_the_turn_and_bypass_is_only_on_a_session_it_runs() {
 
 /// The args files of `id`'s CLI starts.
 fn starts_of(dir: &Path, id: uuid::Uuid) -> Vec<String> {
-    let marker = format!("/hook/{id}/");
+    let marker = format!("/{}.claude-settings.json", id.simple());
     std::fs::read_dir(dir)
         .unwrap()
         .flatten()
@@ -1161,14 +1158,7 @@ async fn a_running_session_goes_back_to_its_own_mode_when_unbound_ends() {
             };
             assert!(!args.contains("--permission-mode"), "{ends:?}: {args}");
             // In its own mode, the deploy goes in, asking as any turn does.
-            let marker = format!("/hook/{}/", s.id);
-            let at = args.find(&marker).unwrap();
-            let token: String = args[at + marker.len()..]
-                .chars()
-                .take_while(char::is_ascii_hexdigit)
-                .collect();
-            let start = args[..at].rfind("http://").unwrap();
-            let new_url = format!("{}{token}", &args[start..at + marker.len()]);
+            let new_url = hook_of(&args, s.id);
             hook(
                 &new_url,
                 json!({"hook_event_name": "SessionStart", "session_id": "cli-1", "source": "resume"}),
@@ -1222,14 +1212,7 @@ async fn a_running_session_goes_back_to_its_own_mode_when_unbound_ends() {
 
 /// The hook URL a start of `id`'s CLI with `args` was given.
 fn hook_of(args: &str, id: uuid::Uuid) -> String {
-    let marker = format!("/hook/{id}/");
-    let at = args.find(&marker).unwrap();
-    let token: String = args[at + marker.len()..]
-        .chars()
-        .take_while(char::is_ascii_hexdigit)
-        .collect();
-    let start = args[..at].rfind("http://").unwrap();
-    format!("{}{token}", &args[start..at + marker.len()])
+    super::url_in(&super::settings_of(args, id).unwrap())
 }
 
 /// Another agent's `desk.prompt` and `desk.approve` never drive a session

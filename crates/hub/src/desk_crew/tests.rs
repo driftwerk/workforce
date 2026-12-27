@@ -490,29 +490,43 @@ async fn desk_on(
     .unwrap()
 }
 
-/// The hook URL a session's CLI was started with.
-pub(crate) async fn hook_url(dir: &Path, id: uuid::Uuid) -> String {
+/// The settings session `id`'s CLI was started with, when `args` are a start
+/// of its: they name the file, and say nothing of what is in it.
+pub(crate) fn settings_of(args: &str, id: uuid::Uuid) -> Option<Value> {
+    let name = format!("/{}.claude-settings.json", id.simple());
+    let file = args.lines().find(|a| a.ends_with(&name))?;
+    assert!(!args.contains("/hook/"), "{args}");
+    serde_json::from_slice(&std::fs::read(file).ok()?).ok()
+}
+
+/// The hook URL in a session's settings.
+pub(crate) fn url_in(settings: &Value) -> String {
+    settings["hooks"]["Stop"][0]["hooks"][0]["url"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+/// [`settings_of`] session `id`'s CLI, once it was started.
+pub(crate) async fn started_settings(dir: &Path, id: uuid::Uuid) -> Value {
     for _ in 0..200 {
         for entry in std::fs::read_dir(dir).unwrap().flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if !name.starts_with("args-") {
+            if !entry.file_name().to_string_lossy().starts_with("args-") {
                 continue;
             }
             let args = std::fs::read_to_string(entry.path()).unwrap_or_default();
-            let marker = format!("/hook/{id}/");
-            if let Some(at) = args.find(&marker) {
-                let start = args[..at].rfind("http://").unwrap();
-                let token: String = args[at + marker.len()..]
-                    .chars()
-                    .take_while(char::is_ascii_hexdigit)
-                    .collect();
-                let end = at + marker.len() + token.len();
-                return args[start..end].to_string();
+            if let Some(settings) = settings_of(&args, id) {
+                return settings;
             }
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     panic!("the session's CLI never started");
+}
+
+/// The hook URL a session's CLI was started with.
+pub(crate) async fn hook_url(dir: &Path, id: uuid::Uuid) -> String {
+    url_in(&started_settings(dir, id).await)
 }
 
 pub(crate) async fn hook(url: &str, body: Value) -> Value {

@@ -381,21 +381,7 @@ async fn a_served_boss_is_decided_by_its_grant_on_the_engine_that_holds_the_sess
         assert!(!crew.runs(started, "desk"));
         // Its CLI was started with a pre-tool hook that fails closed.
         let url = hook_url(dir.path(), started).await;
-        let args: String = std::fs::read_dir(dir.path())
-            .unwrap()
-            .flatten()
-            .filter(|e| e.file_name().to_string_lossy().starts_with("args-"))
-            .map(|e| std::fs::read_to_string(e.path()).unwrap_or_default())
-            .find(|a| a.contains(&format!("/hook/{started}/")))
-            .unwrap();
-        let settings: Value = args
-            .lines()
-            .find_map(|l| {
-                serde_json::from_str::<Value>(l)
-                    .ok()
-                    .filter(|v| v.get("hooks").is_some())
-            })
-            .unwrap();
+        let settings = super::started_settings(dir.path(), started).await;
         assert_eq!(
             settings["hooks"]["PreToolUse"][0]["hooks"][0]["type"],
             "command"
