@@ -4285,6 +4285,22 @@ async fn helper_starts_and_ends(store: &dyn BossStore) {
         Some(true),
         "a watch's end told main as well as it ended"
     );
+    for (family, dedupe, heard, why) in [
+        (main.id, "dm:m1", Some(id), "its ended helper heard them"),
+        (main.id, "wrote:dm:m1", None, "main is none beside itself"),
+        (
+            Uuid::new_v4(),
+            "dm:m1",
+            None,
+            "another family heard nothing",
+        ),
+    ] {
+        assert_eq!(
+            store.noticed_beside(family, dedupe).await.unwrap(),
+            heard,
+            "{why}"
+        );
+    }
     assert!(store.pending(id, 10).await.unwrap().is_empty());
     let (_, again) = store
         .end_helper(id, 1, "ended", &[], claims_lapsed(), &told)

@@ -483,8 +483,19 @@ async fn a_reply_on_the_row_of_an_open_ask_starts_the_helper_for_that_ask() {
     assert_eq!(store.item(f.ask_of(&parent, "m2")).await.unwrap(), None);
 }
 
-#[tokio::test]
-async fn a_reply_under_an_ask_main_handed_another_helper_reaches_that_helper() {
+/// What a helper is at the end of a reply main handed it the ask of.
+#[derive(Debug, Clone, Copy)]
+enum Then {
+    /// It answered the reply and ended.
+    Answered,
+    /// It ended before it acted on the reply.
+    Ended,
+}
+
+/// A reply under an ask main handed the helper on another thread reaches
+/// that helper; sent again once that helper answered it or ended without
+/// acting on it (`then`), it starts no helper of its own.
+async fn a_reply_under_an_ask_main_handed_another_helper_reaches_that_helper_once(then: Then) {
     let f = family().await;
     let store = f.bosses.store.as_ref();
     let first = store
@@ -513,10 +524,8 @@ async fn a_reply_under_an_ask_main_handed_another_helper_reaches_that_helper() {
     );
 
     let parent = person::row_id(f.main.id, "m2");
-    let (heard, given) = f
-        .given(&parent, "m3", "Use the staging data.")
-        .await
-        .unwrap();
+    let words = "Use the staging data.";
+    let (heard, given) = f.given(&parent, "m3", words).await.unwrap();
     assert_eq!(
         (heard.id, given),
         (helper.id, false),
@@ -528,6 +537,50 @@ async fn a_reply_under_an_ask_main_handed_another_helper_reaches_that_helper() {
         store.item(second.id).await.unwrap().unwrap().held_by,
         Some(helper.id)
     );
+
+    let reply = store
+        .record(&NewNotice {
+            conversation: helper.id,
+            ..f.heard(&parent, "m3", words)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    if let Then::Answered = then {
+        store.give(helper.id, &[reply], "turn-1").await.unwrap();
+        store.settle(helper.id, "turn-1").await.unwrap();
+        for done in [&first, &second] {
+            let now = store.item(done.id).await.unwrap().unwrap();
+            store
+                .save_item(&WorkItem {
+                    state: ItemState::Done,
+                    ..now
+                })
+                .await
+                .unwrap()
+                .unwrap();
+        }
+    }
+    assert!(ended(&f.bosses, &helper).await.unwrap());
+
+    let (again, _) = f.given(&parent, "m3", words).await.unwrap();
+    assert_eq!(again.id, helper.id, "sent again, it is where it was heard");
+    assert_eq!(
+        f.helpers().await.len(),
+        1,
+        "{then:?}: no helper is started for it"
+    );
+    assert_eq!(store.item(f.ask_of(&parent, "m3")).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn a_reply_a_helper_answered_starts_no_helper_sent_again() {
+    a_reply_under_an_ask_main_handed_another_helper_reaches_that_helper_once(Then::Answered).await;
+}
+
+#[tokio::test]
+async fn a_reply_a_helper_ended_on_starts_no_helper_sent_again() {
+    a_reply_under_an_ask_main_handed_another_helper_reaches_that_helper_once(Then::Ended).await;
 }
 
 #[tokio::test]

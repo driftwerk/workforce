@@ -197,7 +197,8 @@ fn row_of(there: Option<&Conversation>, main: Uuid) -> Row {
 /// there is no room for another helper beside main, or none could be
 /// started, the ask made of them for one forgotten again. However many
 /// replicas take words in that thread at once, it has one helper, and words
-/// heard already are given where they were heard again, never started on.
+/// heard already, in that thread or by the helper they were given to, are
+/// given where they were heard again, never started on.
 pub(crate) async fn on_row(
     bosses: &Bosses,
     sessions: &dyn SessionStore,
@@ -213,7 +214,7 @@ pub(crate) async fn on_row(
         if mains {
             break;
         }
-        if let Some(c) = heard_in(store, thread, &heard.dedupe).await? {
+        if let Some(c) = heard_in(store, (main.id, thread), &heard.dedupe).await? {
             return Ok(Some((c, tried)));
         }
         let there = store.conversation(thread).await?;
@@ -266,20 +267,26 @@ pub(crate) async fn on_row(
     if mains {
         return Ok(None);
     }
-    Ok(heard_in(store, thread, &heard.dedupe)
+    Ok(heard_in(store, (main.id, thread), &heard.dedupe)
         .await?
         .map(|c| (c, tried)))
 }
 
-/// The conversation `thread` is, when it heard the person's words keyed
-/// `dedupe` already.
+/// The conversation that heard the person's words keyed `dedupe` already,
+/// whatever became of it since: `thread`, the thread of `main`'s DM they
+/// were written in, or else the helper beside `main` on another thread
+/// that they were given to.
 async fn heard_in(
     store: &dyn BossStore,
-    thread: Uuid,
+    (main, thread): (Uuid, Uuid),
     dedupe: &str,
 ) -> Result<Option<Conversation>> {
-    match store.noticed(thread, dedupe).await? {
-        Some(_) => store.conversation(thread).await,
+    let heard = match store.noticed(thread, dedupe).await? {
+        Some(_) => Some(thread),
+        None => store.noticed_beside(main, dedupe).await?,
+    };
+    match heard {
+        Some(heard) => store.conversation(heard).await,
         None => Ok(None),
     }
 }
