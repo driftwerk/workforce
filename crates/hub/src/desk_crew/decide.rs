@@ -697,9 +697,7 @@ impl CrewHub {
             }
             // A boss on another hub can't press keys here.
             if workforce_desk::grant::is_served(&boss) {
-                return waits(
-                    "it asks in its own terminal, where no answer from Desk reaches it".into(),
-                );
+                return waits(super::left::ASKS_THERE.into());
             }
             // Only Claude Code's own permission prompts are cleared: a
             // question, Codex's request, an MCP server's dialog, its own
@@ -937,7 +935,8 @@ impl CrewHub {
         if times.len() >= CLEARS {
             return waits(format!(
                 "only its terminal's own dialog answers it, and clearing it {CLEARS} times didn't \
-                 bring it back to Desk; it needs you in its terminal"
+                 bring it back to Desk; {}",
+                super::left::NEEDS_THERE
             ));
         }
         times.push(now);
@@ -1018,24 +1017,17 @@ impl CrewHub {
             return Some("Desk didn't see all of what it runs, so it's the person's".into());
         }
         let only_reads = read_only_in(&view.cwd, p);
-        let (class, risky) = {
+        let risky = {
             let (desk, id, approval, boss) = (self.desk.clone(), view.id, p.id, boss.to_string());
-            match tokio::task::spawn_blocking(move || {
-                (
-                    desk.request_class(id, approval, &boss),
-                    desk.risk_why(id, approval, &boss),
-                )
-            })
-            .await
-            {
+            match tokio::task::spawn_blocking(move || desk.risk_why(id, approval, &boss)).await {
                 Ok(read) => read,
                 Err(_) => return Some("Desk couldn't read what it does just now".into()),
             }
         };
-        if class == Class::GhPrMerge {
-            if let Some(why) = self.desk.merge_refused(view.id, p).await {
-                return Some(workforce_desk::plan::merge_refused(&why));
-            }
+        // Whatever its class: a line that does more than merge is classed by
+        // the rest of it, and each merge in it is found where it runs.
+        if let Some(why) = self.desk.merge_refused(view.id, p).await {
+            return Some(workforce_desk::plan::merge_refused(&why));
         }
         if !(only_reads && risky.is_none()) {
             match self.hold_on(view.id).await {

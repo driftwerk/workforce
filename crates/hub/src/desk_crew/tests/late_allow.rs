@@ -399,6 +399,82 @@ async fn a_request_no_call_waits_on_is_hers_to_allow_and_held_to_the_same_checks
     .await;
 }
 
+/// Sarah's late allow of #7's merge, asked while its checks passed, once
+/// they say `status` and `conclusion`: refused however the merge is written
+/// or wherever it runs, and done once they pass again.
+async fn late_allow_reads_the_checks_again(status: &str, conclusion: &str) {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Devbox::start(dir.path(), pool).await;
+        // So each is asked of her, not allowed as a plain request is.
+        super::decides_at_once::directed(&b.d).await;
+        // None is pinned to a commit: GitHub says #7's head, without which
+        // its checks couldn't be read at all.
+        std::fs::write(
+            b.base.join("github/repos_acme_web_pulls_7"),
+            json!({"head": {"sha": b.head}}).to_string(),
+        )
+        .unwrap();
+        let web = b.base.join("web");
+        let mut allowed = Vec::new();
+        for command in [
+            format!("cd {} && gh pr merge 7 --squash", web.display()),
+            "gh pr merge 7 --squash | tail -3".to_string(),
+            "GH_TOKEN=x gh pr merge 7 --squash".to_string(),
+            // From a detached HEAD.
+            format!(
+                "cd {} && gh pr merge 7 --squash",
+                b.base.join("web-review").display()
+            ),
+        ] {
+            checks_say(&b.base, &b.head, "completed", r#""success""#);
+            let asked = ask(&b.url, &command);
+            let a = eventually(&command, async || {
+                b.d.view(b.session).unwrap().pending.map(|p| p.id)
+            })
+            .await;
+            let given = b.handed().await;
+            b.decided(&given["decideId"], "ASK: may it merge #7?", Some(json!([])))
+                .await;
+            b.left(a).await;
+
+            checks_say(&b.base, &b.head, status, conclusion);
+            let out = b.allow(a, json!([])).await;
+            assert!(
+                !out.to_string().contains("Taken as your decision"),
+                "{command}: no call waits on it: {out}"
+            );
+            if out["status"] == "ok" {
+                allowed.push(command);
+                answered(asked).await;
+                continue;
+            }
+            assert!(
+                out.to_string()
+                    .contains(workforce_desk::plan::MERGE_INSTEAD),
+                "{command}: refused by its checks: {out}"
+            );
+            assert!(b.still_waits(a) && !asked.is_finished(), "{command}");
+            checks_say(&b.base, &b.head, "completed", r#""success""#);
+            let out = b.allow(a, json!([])).await;
+            assert_eq!(out["status"], "ok", "{command}: {out}");
+            assert_eq!(behavior(&answered(asked).await), "allow", "{command}");
+        }
+        assert_eq!(allowed, Vec::<String>::new(), "allowed at {status}");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_allow_of_a_compound_merge_is_refused_once_a_check_failed() {
+    late_allow_reads_the_checks_again("completed", r#""failure""#).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_allow_of_a_compound_merge_is_refused_while_a_check_runs() {
+    late_allow_reads_the_checks_again("in_progress", "null").await;
+}
+
 /// Held in Desk too long, its request goes to its terminal's own dialog,
 /// where her allow can't reach it (#413, 27 Dec): she is told what clears
 /// it, and that does.
@@ -554,7 +630,8 @@ async fn once_act_fully_lapses_her_allow_is_refused_and_the_request_waits() {
         let (asked, a) = b.left_asking().await;
         b.take(false).await;
         eventually("lapsed", async || (!b.d.boss_unbound(SARAH)).then_some(())).await;
-        let out = b.allow(a, held_elsewhere()).await;
+        // No job held anywhere: only the lapse refuses it.
+        let out = b.allow(a, json!([])).await;
         assert_ne!(out["status"], "ok", "{out}");
         assert!(b.still_waits(a) && !asked.is_finished());
         b.d.decide(b.session, a, Decision::Deny, None).unwrap();

@@ -31,6 +31,13 @@ pub(crate) struct Of {
 pub(crate) const GONE: &str =
     "Desk no longer holds it, and only its session's terminal asks it now";
 
+/// Why a request waits that its session's terminal asked from the start.
+pub(crate) const ASKS_THERE: &str =
+    "it asks in its own terminal, where no answer from Desk reaches it";
+
+/// How a request ends its reason that Desk couldn't bring back.
+pub(crate) const NEEDS_THERE: &str = "it needs you in its terminal";
+
 /// What brings a request only its session's terminal asks back to Desk, for
 /// a boss Desk doesn't clear that dialog for (one relayed from its home).
 pub(crate) const CLEARS_IT: &str = "interrupt its session, which clears that dialog, then tell it \
@@ -167,8 +174,28 @@ impl Left {
         one
     }
 
-    /// What the person reads.
+    /// What the person reads: where they answer it too, when only its
+    /// session's terminal can and why it was left doesn't say so.
     pub(crate) fn words(&self) -> String {
+        let said = self.said();
+        let says_where = match self {
+            Self::Waits { why, .. } => {
+                why == GONE || why == ASKS_THERE || why.ends_with(NEEDS_THERE)
+            }
+            _ => false,
+        };
+        if says_where || !self.of().is_some_and(|of| of.terminal) {
+            return said;
+        }
+        let end = if said.ends_with(['.', '?', '!']) {
+            ""
+        } else {
+            "."
+        };
+        format!("{said}{end} Only its session's terminal can answer it now.")
+    }
+
+    fn said(&self) -> String {
         match self {
             Self::Asks { session, ask } => format!("{session} asks: {ask}"),
             Self::Unanswered {
@@ -291,7 +318,36 @@ impl Left {
 
 #[cfg(test)]
 mod tests {
-    use super::Left;
+    use super::{Left, Of, ASKS_THERE, GONE};
+
+    /// Two notices of one request as one: the person reads why it was left
+    /// and that only its terminal answers it, whichever came first, each
+    /// said once.
+    #[test]
+    fn joined_notices_say_why_and_where_it_is_answered() {
+        let waits = |why: &str, terminal: bool| Left::Waits {
+            session: "VEL-9".into(),
+            ask: "`gh pr merge 7`".into(),
+            why: why.into(),
+            of: Some(Of {
+                session: uuid::Uuid::nil(),
+                approval: uuid::Uuid::nil(),
+                failed: None,
+                told: false,
+                terminal,
+            }),
+        };
+        let (real, gone) = (waits("may it merge #7?", false), waits(GONE, true));
+        let both = "VEL-9 is waiting on you to allow `gh pr merge 7`: may it merge #7? Only its \
+                    session's terminal can answer it now.";
+        assert_eq!(gone.clone().over(real.clone()).words(), both);
+        assert_eq!(real.clone().over(gone.clone()).words(), both);
+        assert!(!real.words().contains("terminal"), "Desk still answers it");
+        for why in [GONE, ASKS_THERE] {
+            let words = waits(why, true).words();
+            assert_eq!(words.matches("terminal").count(), 1, "{words}");
+        }
+    }
 
     #[test]
     fn what_is_left_reads_the_same_wherever_it_is_said() {
