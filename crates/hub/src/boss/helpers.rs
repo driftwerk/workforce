@@ -198,7 +198,8 @@ fn row_of(there: Option<&Conversation>, main: Uuid) -> Row {
 /// started, the ask made of them for one forgotten again. However many
 /// replicas take words in that thread at once, it has one helper, and words
 /// heard already, in that thread or by the helper they were given to, are
-/// given where they were heard again, never started on.
+/// given where they were heard again, never started on. The ask made of
+/// them is forgotten again, while nothing holds it, when it fails.
 pub(crate) async fn on_row(
     bosses: &Bosses,
     sessions: &dyn SessionStore,
@@ -207,21 +208,41 @@ pub(crate) async fn on_row(
     (heard, shown): (&NewNotice, &SessionMessage),
     tz: Tz,
 ) -> Result<Option<(Conversation, bool)>> {
+    let (at, words, mut made) = ((thread, parent), (heard, shown), None);
+    let found = routed(bosses, sessions, main, at, words, tz, &mut made).await;
+    if let (Err(_), Some(ask)) = (&found, made) {
+        if let Err(e) = bosses.store.forget_unheld(ask).await {
+            tracing::warn!(target: HELPERS, main = %main.id, %ask, error = %format!("{e:#}"), "the ask of a reply in a thread no helper was found for wasn't forgotten");
+        }
+    }
+    found
+}
+
+/// [`on_row`], the ask it made of the person's words kept in `made`.
+async fn routed(
+    bosses: &Bosses,
+    sessions: &dyn SessionStore,
+    main: &Conversation,
+    (thread, parent): (Uuid, &str),
+    (heard, shown): (&NewNotice, &SessionMessage),
+    tz: Tz,
+    made: &mut Option<Uuid>,
+) -> Result<Option<(Conversation, bool)>> {
     let store = bosses.store.as_ref();
-    let (mut made, mut tried, mut mains) = (None, false, false);
+    let (mut tried, mut mains) = (false, false);
     for _ in 0..ROW_TRIES {
         mains = store.noticed(main.id, &heard.dedupe).await?.is_some();
         if mains {
             break;
         }
         if let Some(c) = heard_in(store, (main.id, thread), &heard.dedupe).await? {
-            heard_by(store, (main.id, thread), made, &c).await?;
+            heard_by(store, (main.id, thread), *made, &c).await?;
             return Ok(Some((c, tried)));
         }
         let there = store.conversation(thread).await?;
         match (row_of(there.as_ref(), main.id), there) {
             (Row::Heard, Some(c)) => {
-                if let Some(ask) = made {
+                if let Some(ask) = *made {
                     store.hand(ask, c.id).await?;
                 }
                 return Ok(Some((c, false)));
@@ -236,13 +257,13 @@ pub(crate) async fn on_row(
                 ..heard.clone()
             };
             if let Some(new) = store.record_open(&given).await? {
-                heard_by(store, (main.id, thread), made, &c).await?;
+                heard_by(store, (main.id, thread), *made, &c).await?;
                 return Ok(Some((c, new || tried)));
             }
             continue;
         }
         if let Some(c) = heard_in(store, (main.id, thread), &heard.dedupe).await? {
-            heard_by(store, (main.id, thread), made, &c).await?;
+            heard_by(store, (main.id, thread), *made, &c).await?;
             return Ok(Some((c, tried)));
         }
         if !channels::room(store, main).await? {
@@ -252,7 +273,7 @@ pub(crate) async fn on_row(
             Some(ask) => ask,
             None => {
                 let ask = reply_ask(store, thread, main.id, heard).await?;
-                made = Some(ask.id);
+                *made = Some(ask.id);
                 ask
             }
         };
@@ -266,7 +287,7 @@ pub(crate) async fn on_row(
             }
         }
     }
-    if let Some(ask) = made {
+    if let Some(ask) = *made {
         if !store.forget_unheld(ask).await? && !mains {
             let there = store.conversation(thread).await?;
             if let Some(c) = there.filter(|c| row_of(Some(c), main.id) == Row::Heard) {

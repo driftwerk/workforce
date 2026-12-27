@@ -4406,6 +4406,64 @@ async fn helper_starts_and_ends(store: &dyn BossStore) {
     );
 }
 
+/// The person's words recorded for one helper are given no other of its
+/// family, nor start one that never started, which is put by for no ask.
+async fn words_heard_beside_reach_no_other_helper(store: &dyn BossStore) {
+    let main = conversation(store, &unique("kingsley"), "main").await;
+    let theirs = store
+        .add_item(&item(main.id, "Audit the migrations", 0))
+        .await
+        .unwrap();
+    let helper = store
+        .ensure_helper(Uuid::new_v4(), &main, theirs.id, "row-1")
+        .await
+        .unwrap();
+    store
+        .start_helper(helper.id, 0, theirs.id, &[])
+        .await
+        .unwrap()
+        .unwrap();
+    let words = |to| notice(to, NoticeKind::Person, "thread:row-2:m3");
+    assert_eq!(
+        store.record_open(&words(helper.id)).await.unwrap(),
+        Some(true)
+    );
+
+    let reply = store
+        .add_item(&item(main.id, "Use the staging data", 1))
+        .await
+        .unwrap();
+    let other = store
+        .ensure_helper(Uuid::new_v4(), &main, reply.id, "row-2")
+        .await
+        .unwrap();
+    assert_eq!(
+        store.record_open(&words(other.id)).await.unwrap(),
+        None,
+        "given no other helper"
+    );
+    assert!(
+        store
+            .start_helper(other.id, 0, reply.id, &[words(other.id)])
+            .await
+            .unwrap()
+            .is_none(),
+        "nor start one"
+    );
+    let put_by = store.conversation(other.id).await.unwrap().unwrap();
+    let child = put_by.child.unwrap();
+    assert_eq!((child.state, child.item), (ChannelState::Archived, None));
+    assert!(store
+        .noticed(other.id, "thread:row-2:m3")
+        .await
+        .unwrap()
+        .is_none());
+    assert!(
+        store.forget_unheld(reply.id).await.unwrap(),
+        "the ask it was for is forgotten while nothing holds it"
+    );
+}
+
 async fn helper_starts_and_ends_racing(store: &dyn BossStore) {
     let main = conversation(store, &unique("kingsley"), "main").await;
     let ask = store
@@ -4501,6 +4559,7 @@ mod memory {
         unheld_items_forgotten,
         helper_starts_and_ends,
         helper_starts_and_ends_racing,
+        words_heard_beside_reach_no_other_helper,
         work_names
     );
 
@@ -4836,6 +4895,7 @@ mod postgres {
         unheld_items_forgotten,
         helper_starts_and_ends,
         helper_starts_and_ends_racing,
+        words_heard_beside_reach_no_other_helper,
         work_names
     );
 
