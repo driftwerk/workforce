@@ -254,12 +254,11 @@ mod tests {
         let bin = fake_gh(dir.path());
         let args = dir.path().join("args");
         let curl = bin.join("curl");
-        std::fs::write(
+        workforce_common::executable::write(
             &curl,
             format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n", args.display()),
         )
         .unwrap();
-        std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o755)).unwrap();
         let system = format!("{}:/usr/bin:/bin", bin.display());
         let shim = dir.path().join("shim");
         let url = "http://127.0.0.1:9/gh/s/t";

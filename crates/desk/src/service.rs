@@ -3509,6 +3509,7 @@ impl Desk {
                 _ = self.0.cancel.cancelled() => return,
                 _ = tick.tick() => {}
             }
+            self.keep_claude_files().await;
             if sampled.is_none_or(|at| at.elapsed() >= self.0.opts.sight.every) {
                 sampled = Some(std::time::Instant::now());
                 self.sight_pass().await;
@@ -4775,8 +4776,8 @@ impl Desk {
         if self.0.state.lock().live.contains_key(&id) {
             return Err(DeskError::Conflict("session is already running".into()));
         }
-        // Over by now. A Devin session's files are written under it too.
-        let _writing = (r.engine == Engine::Devin).then_some(ending);
+        // Over by now. A session's files are written under it too.
+        let _writing = matches!(r.engine, Engine::Devin | Engine::Claude).then_some(ending);
         // Started again and again by anyone but the person, a session that
         // ends the same way each time would only go on ending.
         if by
@@ -5237,9 +5238,9 @@ impl Desk {
         // A Devin session's files go once it has ended: now, when it wasn't
         // running; else as it exits ([`Self::on_exit`]).
         if live.is_none() {
+            let lock = self.run_lock(id);
+            let _ending = lock.lock().await;
             if devin {
-                let lock = self.run_lock(id);
-                let _ending = lock.lock().await;
                 self.devin_ended(id).await;
             }
             self.claude_ended(id);
@@ -7442,8 +7443,49 @@ impl Desk {
         claude::SessionFiles::of(&self.0.opts.run_dir, id).end();
     }
 
+    /// Sees that the hook file of every Claude Code session running here
+    /// (not in a terminal) is there and says where its hooks post.
+    async fn keep_claude_files(&self) {
+        let hook_url = |id: Uuid, l: &Live| format!("{}/hook/{id}/{}", self.0.hook_base, l.token);
+        let running: Vec<(Uuid, String)> = {
+            let st = self.0.state.lock();
+            st.live
+                .iter()
+                .filter(|(_, l)| l.terminal.is_none())
+                .filter(|(id, _)| {
+                    st.records
+                        .get(id)
+                        .is_some_and(|r| r.engine == Engine::Claude)
+                })
+                .map(|(id, l)| (*id, hook_url(*id, l)))
+                .collect()
+        };
+        let run_dir = &self.0.opts.run_dir;
+        for (id, url) in running {
+            let files = claude::SessionFiles::of(run_dir, id);
+            if files.hook_says(&url) {
+                continue;
+            }
+            // Read again under its lock: it may have ended, or started again
+            // with another address, meanwhile. One starting or ending now is
+            // left for the next look, never waited for.
+            let lock = self.run_lock(id);
+            let Ok(_ending) = lock.try_lock() else {
+                continue;
+            };
+            let now = self.0.state.lock().live.get(&id).map(|l| hook_url(id, l));
+            if now.as_deref() != Some(url.as_str()) {
+                continue;
+            }
+            if let Err(e) = files.restore_hook(run_dir, &url) {
+                tracing::warn!(%id, error = %e, "couldn't write a session's hook file again");
+            }
+        }
+    }
+
     /// Ends the files of Claude Code sessions that ended while the hub was
-    /// away, as [`Self::sweep_devin_files`] does Devin's.
+    /// away, as [`Self::sweep_devin_files`] does Devin's. Only this hub's own
+    /// sessions': another hub of this user's shares the folder.
     async fn sweep_claude_files(&self, running: &HashSet<Uuid>) {
         for id in claude::sessions_with_files(&self.0.opts.run_dir) {
             if running.contains(&id) {
@@ -7451,7 +7493,8 @@ impl Desk {
             }
             let lock = self.run_lock(id);
             let _ending = lock.lock().await;
-            if !self.0.state.lock().live.contains_key(&id) {
+            let ours = matches!(self.0.store.get(id).await, Ok(Some(_)));
+            if ours && !self.0.state.lock().live.contains_key(&id) {
                 self.claude_ended(id);
             }
         }
@@ -7638,11 +7681,6 @@ impl Desk {
             // Desk's own bosses alone judge Devin's calls (a served boss is
             // never given one, [`crate::engine::boss_safe`]): never closed.
             return Some(devin::answer(said, false));
-        }
-        let files = claude::SessionFiles::of(&self.0.opts.run_dir, id);
-        let hook_url = format!("{}/hook/{id}/{token}", self.0.hook_base);
-        if let Err(e) = files.keep_hook(&self.0.opts.run_dir, &hook_url) {
-            tracing::warn!(%id, error = %e, "couldn't write a session's hook file again");
         }
         let hook = match claude::parse_hook(body) {
             Ok(h) => h,
@@ -12872,7 +12910,7 @@ mod tests {
     }
 
     /// A Claude Code session's files are there while it runs (its hook file
-    /// written again if it goes missing), and go when it ends, a hub that was
+    /// written again if it goes missing or changes), and go when it ends, a hub that was
     /// away meanwhile clearing them at its start.
     #[tokio::test]
     async fn a_sessions_files_live_as_long_as_it_runs() {
@@ -12883,24 +12921,26 @@ mod tests {
             let files = claude::SessionFiles::of(&d.0.opts.run_dir, s.id);
             assert!(files.settings.exists() && files.hook.exists());
 
-            std::fs::remove_file(&files.hook).unwrap();
-            post(
-                &d,
-                s.id,
-                json!({"hook_event_name": "UserPromptSubmit", "prompt": "go"}),
-            )
-            .await;
-            assert!(files.hook.exists(), "written again");
-            let refused = d.hook(s.id, "not-its-token", b"{}").await;
-            assert!(refused.is_none());
+            let token = d.0.state.lock().live[&s.id].token.clone();
+            let url = format!("{}/hook/{}/{token}", d.0.hook_base, s.id);
+            assert!(files.hook_says(&url));
+            std::fs::write(&files.hook, "").unwrap();
+            d.keep_claude_files().await;
+            assert!(files.hook_says(&url), "written again");
 
-            // The start-up sweep leaves what runs, and only that.
-            let gone = claude::SessionFiles::of(&d.0.opts.run_dir, Uuid::new_v4());
-            std::fs::write(&gone.hook, "").unwrap();
-            let held = claude::SessionFiles::of(&d.0.opts.run_dir, Uuid::nil());
-            std::fs::write(&held.hook, "").unwrap();
-            d.sweep_claude_files(&HashSet::from([Uuid::nil()])).await;
-            assert!(!gone.hook.exists() && held.hook.exists() && files.hook.exists());
+            // The start-up sweep clears its own ended session's, never what
+            // runs, nor another hub's.
+            let ended = new_session(&d, dir.path()).await;
+            let ended_files = claude::SessionFiles::of(&d.0.opts.run_dir, ended.id);
+            drop(d.0.state.lock().live.remove(&ended.id));
+            d.persisted().await;
+            let others = claude::SessionFiles::of(&d.0.opts.run_dir, Uuid::new_v4());
+            std::fs::write(&others.hook, "").unwrap();
+            d.sweep_claude_files(&HashSet::from([ended.id])).await;
+            assert!(ended_files.hook.exists(), "the holder still runs it");
+            d.sweep_claude_files(&HashSet::new()).await;
+            assert!(!ended_files.hook.exists() && !ended_files.settings.exists());
+            assert!(others.hook.exists() && files.hook.exists());
 
             d.stop(s.id, None).unwrap();
             for _ in 0..200 {

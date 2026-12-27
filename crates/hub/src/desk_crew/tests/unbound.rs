@@ -622,14 +622,18 @@ async fn a_mode_waits_for_the_turn_and_bypass_is_only_on_a_session_it_runs() {
     .await;
 }
 
-/// The args files of `id`'s CLI starts.
+/// The args files of `id`'s CLI starts, each with its name first: two
+/// starts may have the same arguments.
 fn starts_of(dir: &Path, id: uuid::Uuid) -> Vec<String> {
     let marker = format!("/{}.claude-settings.json", id.simple());
     std::fs::read_dir(dir)
         .unwrap()
         .flatten()
         .filter(|e| e.file_name().to_string_lossy().starts_with("args-"))
-        .map(|e| std::fs::read_to_string(e.path()).unwrap_or_default())
+        .map(|e| {
+            let text = std::fs::read_to_string(e.path()).unwrap_or_default();
+            format!("{}\n{text}", e.file_name().to_string_lossy())
+        })
         .filter(|a| a.contains(&marker))
         .collect()
 }

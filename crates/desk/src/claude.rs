@@ -110,7 +110,8 @@ fn http_hook(url: &str, timeout_secs: u64) -> Value {
 pub const REACH_FOR_SECS: u64 = 60;
 
 /// A permission request's hook: posted to Desk, and posted again while Desk
-/// can't be reached (refused, reset, an empty reply) or answers with a
+/// can't be reached (refused, reset, an empty reply, its hook file gone
+/// until Desk writes it again) or answers with a
 /// server error, every 3 s for up to [`REACH_FOR_SECS`], so a hub restart
 /// never leaves the request to Claude Code's own dialog, where no answer
 /// from Desk reaches it. Any other answer stands as it is (a 404: no such
@@ -126,7 +127,7 @@ pub fn reaching_hook(hook_file: &Path, timeout_secs: u64) -> Result<Value> {
              o=$(printf '%s' \"$b\" | {post} -w '\\n%{{http_code}}'); r=$?; \
              c=$(printf '%s' \"$o\" | tail -n 1); o=$(printf '%s' \"$o\" | sed '$d'); \
              if [ $r -eq 0 ]; then case $c in 2??) printf '%s' \"$o\"; exit 0;; 5??) ;; *) exit 0;; esac; \
-             else case $r in 7|52|55|56) ;; *) exit 0;; esac; fi; \
+             else case $r in 2|7|26|52|55|56) ;; *) exit 0;; esac; fi; \
              [ $(( $(date +%s) - t0 )) -lt 10 ] || n=0; \
              n=$((n+1)); [ $n -le {tries} ] || exit 0; sleep 3; done"
         ),
@@ -281,18 +282,35 @@ impl SessionFiles {
         )
     }
 
-    /// Writes a running session's hook file again when it has gone (the
-    /// system clears old files out of its temp folder): without it a
-    /// permission request would never reach Desk.
-    pub fn keep_hook(&self, run_dir: &Path, hook_url: &str) -> Result<()> {
-        match self.hook.exists() {
-            true => Ok(()),
-            false => self.write_hook(run_dir, hook_url),
-        }
+    /// Whether the hook file says `hook_url`, as it was written.
+    /// Only a plain file is read: anything else there could hold the reader up.
+    pub fn hook_says(&self, hook_url: &str) -> bool {
+        let plain = std::fs::symlink_metadata(&self.hook).is_ok_and(|m| m.is_file());
+        plain
+            && crate::devin::curl_config(hook_url)
+                .is_ok_and(|said| std::fs::read_to_string(&self.hook).is_ok_and(|now| now == said))
+    }
+
+    /// Writes a running session's hook file again, at once (a hook reading
+    /// it never finds half): the system clears old files out of its temp
+    /// folder, and without it no command hook would reach Desk.
+    pub fn restore_hook(&self, run_dir: &Path, hook_url: &str) -> Result<()> {
+        crate::token_pipe::private_run_dir(run_dir)?;
+        let new = self.new_hook();
+        // Made afresh, never opened as whatever is there.
+        let _ = std::fs::remove_file(&new);
+        let config = crate::devin::curl_config(hook_url)?;
+        crate::devin_config::write_private_with(&new, config.as_bytes(), true)?;
+        Ok(std::fs::rename(&new, &self.hook)?)
+    }
+
+    /// Where its hook file is written before it takes its place.
+    fn new_hook(&self) -> PathBuf {
+        self.hook.with_extension("claude-hook-new")
     }
 
     pub fn end(&self) {
-        for f in [&self.settings, &self.hook] {
+        for f in [&self.settings, &self.hook, &self.new_hook()] {
             match std::fs::remove_file(f) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -987,8 +1005,7 @@ pub(crate) mod tests {
             assert!(!s.args.iter().any(|a| a.contains("/hook/")), "{:?}", s.args);
             assert!(!s.env.values().any(|v| v.contains("/hook/")), "{:?}", s.env);
             assert_eq!(s.env[HOOK_FILE], files.hook.display().to_string());
-            // A plugin that doesn't read the file is still told the address,
-            // on no command line.
+            // A plugin that doesn't read the file is still told the address.
             let old = spawned(Some(URL));
             assert_eq!(old.env[USAGE_URL], URL);
             assert!(!old.args.iter().any(|a| a.contains("/hook/")));
@@ -1004,23 +1021,44 @@ pub(crate) mod tests {
                 let mode = std::fs::metadata(f).unwrap().permissions().mode();
                 assert_eq!(mode & 0o777, 0o600, "{}", f.display());
             }
+            let folder = std::fs::metadata(files.hook.parent().unwrap()).unwrap();
+            assert_eq!(folder.permissions().mode() & 0o777, 0o700);
         }
     }
 
     #[test]
     fn a_sessions_files_are_its_own_and_go_with_it() {
+        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let run = dir.path().join("run");
         let files = files_in(dir.path(), URL, None, false);
         assert_eq!(sessions_with_files(&run), vec![Uuid::nil()]);
         assert!(crate::devin::sessions_with_files(&run).is_empty());
-        // One the system cleared away is written again; one there is left.
+        // One cleared away, or that says anything else, is written again.
+        assert!(files.hook_says(URL));
         std::fs::remove_file(&files.hook).unwrap();
-        files.keep_hook(&run, URL).unwrap();
-        files
-            .keep_hook(&run, "http://127.0.0.1:9/hook/other/x")
-            .unwrap();
-        assert!(std::fs::read_to_string(&files.hook).unwrap().contains(URL));
+        assert!(!files.hook_says(URL));
+        files.restore_hook(&run, URL).unwrap();
+        assert!(files.hook_says(URL));
+        let mode = std::fs::metadata(&files.hook).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        std::fs::write(&files.hook, "").unwrap();
+        assert!(!files.hook_says(URL));
+        // Whatever is at the name it is written under first is replaced.
+        std::os::unix::fs::symlink(dir.path().join("other"), files.new_hook()).unwrap();
+        files.restore_hook(&run, URL).unwrap();
+        assert!(files.hook_says(URL));
+        assert!(!dir.path().join("other").exists());
+        // Files already there, open to others, are the owner's alone once
+        // written.
+        for f in [&files.settings, &files.hook] {
+            std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let files = files_in(dir.path(), URL, None, false);
+        for f in [&files.settings, &files.hook] {
+            let mode = std::fs::metadata(f).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "{}", f.display());
+        }
         files.end();
         assert!(sessions_with_files(&run).is_empty());
         // A URL Desk wouldn't write leaves nothing behind.
@@ -1150,11 +1188,10 @@ pub(crate) mod tests {
 
     /// Runs the permission hook's command against `port`, the request on
     /// its stdin: what it printed.
-    fn run_reaching(port: u16) -> std::process::Child {
+    fn run_reaching(dir: &Path, port: u16) -> std::process::Child {
         use std::io::Write;
-        let dir = tempfile::tempdir().unwrap().keep();
         let url = format!("http://127.0.0.1:{port}/hook/s/t");
-        let hook = reaching_hook(&files_in(&dir, &url, None, false).hook, 30).unwrap();
+        let hook = reaching_hook(&files_in(dir, &url, None, false).hook, 30).unwrap();
         let mut child = std::process::Command::new("/bin/sh")
             .arg("-c")
             .arg(hook["command"].as_str().unwrap())
@@ -1183,7 +1220,8 @@ pub(crate) mod tests {
             .local_addr()
             .unwrap()
             .port();
-        let child = run_reaching(port);
+        let dir = tempfile::tempdir().unwrap();
+        let child = run_reaching(dir.path(), port);
         std::thread::sleep(std::time::Duration::from_secs(4));
         let listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
         let allow = r#"{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow"}}}"#;
@@ -1209,7 +1247,8 @@ pub(crate) mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let served = serve(listener, vec![(404, ""), (200, "{}")]);
-        let out = run_reaching(port).wait_with_output().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let out = run_reaching(dir.path(), port).wait_with_output().unwrap();
         assert!(out.status.success());
         assert!(out.stdout.is_empty(), "Claude Code's own dialog asks it");
         let probe = std::net::TcpStream::connect(("127.0.0.1", port));
@@ -1344,9 +1383,15 @@ pub(crate) mod tests {
     #[test]
     fn a_served_bosss_session_refuses_a_call_desk_doesnt_answer() {
         use std::io::{Read, Write};
-        let run = |url: &str| {
+        let run_with = |url: &str, hook_file: Option<&str>| {
             let dir = tempfile::tempdir().unwrap();
-            let s = read_settings(&files_in(dir.path(), url, None, true));
+            let files = files_in(dir.path(), url, None, true);
+            let s = read_settings(&files);
+            match hook_file {
+                Some("") => std::fs::remove_file(&files.hook).unwrap(),
+                Some(text) => std::fs::write(&files.hook, text).unwrap(),
+                None => {}
+            }
             let hook = &s["hooks"]["PreToolUse"][0]["hooks"][0];
             assert_eq!(hook["type"], "command");
             let mut child = std::process::Command::new("sh")
@@ -1357,14 +1402,20 @@ pub(crate) mod tests {
                 .stderr(std::process::Stdio::piped())
                 .spawn()
                 .unwrap();
-            child
+            // A curl with nowhere to post is gone before it reads this.
+            let _ = child
                 .stdin
                 .take()
                 .unwrap()
-                .write_all(br#"{"hook_event_name":"PreToolUse","tool_name":"Bash"}"#)
-                .unwrap();
+                .write_all(br#"{"hook_event_name":"PreToolUse","tool_name":"Bash"}"#);
             child.wait_with_output().unwrap()
         };
+        let run = |url: &str| run_with(url, None);
+        // Its hook file gone, or saying nothing: refused.
+        for said in ["", "\n"] {
+            let out = run_with("http://127.0.0.1:9/hook/a/b", Some(said));
+            assert_eq!(out.status.code(), Some(2), "{said:?}");
+        }
         // Nothing listens there: refused.
         let out = run("http://127.0.0.1:9/hook/a/b");
         assert_eq!(out.status.code(), Some(2));
