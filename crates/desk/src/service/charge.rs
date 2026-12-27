@@ -1179,11 +1179,13 @@ impl Desk {
     }
 
     /// Why `id`'s request `pending` doesn't run on a boss's word given after
-    /// it was asked, and what its session does instead: a check failed or
-    /// still running at the head of a pull request it merges, as
-    /// [`Self::merge_refused`] reads it now, or it seems to merge one Desk
-    /// can't tell ([`crate::computer::boss::merges_to_check`]). Checks
-    /// GitHub can't say are no reason to refuse it, as there.
+    /// it was asked, and what its session does instead: it seems to merge a
+    /// pull request Desk can't tell
+    /// ([`crate::computer::boss::merges_to_check`]), or, at the head of one
+    /// it merges, a check failed or is still running, or Desk can't read
+    /// them now. Unlike [`Self::merge_refused`], where checks GitHub can't
+    /// say are no reason to refuse: the account it merges with may be one
+    /// GitHub lets past its required checks.
     pub async fn merge_held(
         &self,
         id: Uuid,
@@ -1200,9 +1202,26 @@ impl Desk {
         else {
             return unclear();
         };
-        self.gate_targets(&id.to_string(), targets.into_iter().map(Ok).collect())
-            .await
-            .map(|why| (why, crate::plan::MERGE_INSTEAD))
+        let desk = self.clone();
+        tokio::task::spawn_blocking(move || {
+            targets.iter().find_map(|t| match desk.checks_at_head(t) {
+                Ok((pr, head, runs, status)) => crate::plan::merge_gate(&pr, &head, &runs, &status)
+                    .err()
+                    .map(|why| (why, crate::plan::MERGE_INSTEAD)),
+                Err(why) => {
+                    tracing::warn!(session = %id, %why, "a merge's checks weren't read: it isn't allowed");
+                    Some((why, crate::plan::MERGE_AGAIN))
+                }
+            })
+        })
+        .await
+        .unwrap_or_else(|e| {
+            tracing::warn!(session = %id, error = %e, "reading a merge's checks failed: it isn't allowed");
+            Some((
+                "Desk couldn't read its checks.".to_string(),
+                crate::plan::MERGE_AGAIN,
+            ))
+        })
     }
 
     /// Each pull request `id`'s request `pending` merges, none when one it

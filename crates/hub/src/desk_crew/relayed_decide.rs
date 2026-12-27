@@ -976,7 +976,7 @@ impl CrewHub {
         Some(match fresh {
             true => (
                 ServedStatus::Ok,
-                json!({"said": "Taken as your decision: Desk here checks it and does it as it does your decision call's, and the person hears if it holds it."}),
+                json!({"said": "Taken as your decision: Desk here checks it and does it as it does your decision call's. If it merges a pull request whose checks have failed, are unfinished or can't be read by then, or that Desk can't tell, it is denied and only its session is told why: neither you nor the person is. The person hears if Desk holds it for them."}),
             ),
             false => refused(
                 "Act fully isn't in force for you here just now, so the request is the person's.",

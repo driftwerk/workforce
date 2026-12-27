@@ -1089,8 +1089,9 @@ pub fn pull_merges(command: &str) -> Vec<Option<PrMerge>> {
 
 /// How many merges of a pull request `text` seems to run, read as loose
 /// words whatever its quotes, substitutions or shell keywords: `pr merge`
-/// (options between them or not), GitHub's REST merge, and GraphQL's
-/// mutations. It may see one that isn't, in a message say.
+/// (options between them or not), GitHub's REST merge, GraphQL's mutations,
+/// and a GraphQL query it doesn't show (read from a file, say). It may see
+/// one that isn't, in a message say.
 pub fn looks_like_merges(text: &str) -> usize {
     let bare: String = text
         .replace("\\\n", " ")
@@ -1119,18 +1120,45 @@ pub fn looks_like_merges(text: &str) -> usize {
         .count();
     let by_rest = words
         .iter()
-        .filter(|w| w.contains("pulls/") && w.trim_end_matches('/').ends_with("/merge"))
+        .filter(|w| {
+            let path = w.split(['?', '#']).next().unwrap_or(w);
+            path.contains("pulls/") && path.trim_end_matches('/').ends_with("/merge")
+        })
         .count();
-    let by_graphql = bare.matches("mergePullRequest").count()
-        + bare.matches("enablePullRequestAutoMerge").count();
-    by_cli + by_rest + by_graphql
+    let by_graphql: usize = [
+        "mergePullRequest",
+        "enablePullRequestAutoMerge",
+        "enqueuePullRequest",
+    ]
+    .iter()
+    .map(|m| bare.matches(m).count())
+    .sum();
+    // Its query in a file or a substitution, not in the command.
+    let graphql = words
+        .iter()
+        .any(|w| w.trim_matches('/').rsplit('/').next() == Some("graphql"));
+    let unshown = words
+        .iter()
+        .filter(|w| {
+            graphql
+                && (w.contains("query=@")
+                    || w.contains("query=$")
+                    || w.starts_with("--input")
+                    || w.starts_with('@')
+                    || w.starts_with("-d@")
+                    || (w.starts_with("--data") && w.contains("=@")))
+        })
+        .count();
+    by_cli + by_rest + by_graphql + unshown
 }
 
 /// Each merge of a pull request `command` runs, when Desk can tell every
 /// one that it seems to run ([`looks_like_merges`]): each a `gh` command of
 /// its own, never inside a shell, a wrapper or a substitution, its folder
-/// known where it names no repository, and nothing said of another
-/// repository in its environment. None when one of them can't be told.
+/// known where it names no repository, nothing said of another repository
+/// in its environment, and pinned to a commit after a `git push`, which may
+/// give it a new head whose checks haven't run. None when one of them can't
+/// be told.
 pub fn merges_to_check(command: &str) -> Option<Vec<PrMerge>> {
     let seems = looks_like_merges(command).max(pull_merges(command).len());
     if seems == 0 {
@@ -1145,6 +1173,7 @@ pub fn merges_to_check(command: &str) -> Option<Vec<PrMerge>> {
     let cmds = split(command).ok()?;
     let (mut merges, mut told) = (Vec::new(), 0);
     let mut dir: Option<PathBuf> = None;
+    let mut pushed = false;
     // Whether `dir` is where the line is by now; whether a `cd` that only
     // ran if what came before did led there; whether only `cd`s ran so far;
     // and whether the last one was a `cd`.
@@ -1164,6 +1193,14 @@ pub fn merges_to_check(command: &str) -> Option<Vec<PrMerge>> {
         let Some((program, args)) = words.split_first() else {
             continue;
         };
+        // However it is run: `git -C web push`, `sh -c 'git push'`.
+        let runs = |name: &str| {
+            words
+                .iter()
+                .flat_map(|w| w.split(|c: char| c.is_whitespace() || ";&|()/".contains(c)))
+                .any(|w| w == name)
+        };
+        pushed |= runs("git") && runs("push");
         match program_name(program) {
             Some("cd") => {
                 match cd_to(args) {
@@ -1189,7 +1226,7 @@ pub fn merges_to_check(command: &str) -> Option<Vec<PrMerge>> {
                     m.repo.is_some() || m.pull.as_deref().is_some_and(|p| p.contains('/'));
                 // Its folder's current branch's, when it names none.
                 let named = m.pull.is_some() || only_cds;
-                if !named || !(known || elsewhere) {
+                if !named || !(known || elsewhere) || (pushed && m.pin.is_none()) {
                     return None;
                 }
                 told += looks_like_merges(&args.join(" ")).max(1);
@@ -1840,10 +1877,20 @@ mod tests {
                 "gh pr merge 7 && gh pr merge 8",
                 Some(vec![("".into(), "7".into()), ("".into(), "8".into())]),
             ),
+            (
+                "git push && gh pr merge 7 --match-head-commit abc1234",
+                one("", "7"),
+            ),
+            ("gh pr merge 7 && git push", one("", "7")),
             ("gh pr merge 7 --disable-auto", Some(vec![])),
             ("gh pr comment 7 --body 'ready: pr merge'", Some(vec![])),
             ("gh pr view 7", Some(vec![])),
             ("gh api repos/acme/web/pulls/7/merge", Some(vec![])),
+            (
+                "gh api graphql -F owner=acme -f query='query($owner: String!) { viewer { login } }'",
+                Some(vec![]),
+            ),
+            ("gh api repos/acme/web/issues --input issue.json", Some(vec![])),
             ("cargo test && git push", Some(vec![])),
             ("cat <<E\nmerge the branch\nE", Some(vec![])),
         ] {
@@ -1872,9 +1919,26 @@ mod tests {
             "cd - && gh pr merge 7",
             "pushd web && gh pr merge 7",
             "git checkout other && gh pr merge",
+            "git push && gh pr merge 7",
+            "git push origin HEAD; gh pr merge 7 -R acme/web",
+            "git push 2>&1 | tail -3 && gh pr merge 7",
+            "git -C web push\ngh pr merge 7",
+            "timeout 60 git push && gh pr merge 7",
+            "sh -c 'git push; true' && gh pr merge 7",
+            "git push && gh api -X PUT repos/acme/web/pulls/7/merge",
             "curl -X PUT https://api.github.com/repos/acme/web/pulls/7/merge",
             "gh api -X PUT https://api.github.com/repos/acme/web/pulls/7/merge",
             "gh api --method=PUT repos/acme/web/pulls/{n}/merge",
+            "gh api -X PUT 'repos/acme/web/pulls/7/merge?merge_method=squash'",
+            "gh api -X PUT repos/acme/web/pulls/7/merge/?merge_method=squash",
+            r#"gh api graphql -f query='mutation { enqueuePullRequest(input: {}) { clientMutationId } }'"#,
+            "gh api graphql -F query=@merge.graphql",
+            "gh api graphql --field=query=@merge.graphql",
+            "gh api graphql --input merge.json",
+            "cat merge.json | gh api graphql --input -",
+            "gh api graphql -f query=\"$(cat merge.graphql)\"",
+            "gh api graphql -f query=\"$(<merge.graphql)\"",
+            "curl https://api.github.com/graphql -d @merge.json",
             "gh api --hostname ghe.example -X PUT repos/acme/web/pulls/7/merge",
             r#"gh api graphql -f query='mutation { mergePullRequest(input: {}) { clientMutationId } }'"#,
         ] {

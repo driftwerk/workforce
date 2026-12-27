@@ -495,7 +495,6 @@ async fn a_late_allow_of_a_compound_merge_is_refused_while_a_check_runs() {
 
 /// A merge Desk can't tell the pull request of isn't hers to allow late,
 /// whatever its checks say: it waits, and she is told how it is to be asked.
-/// One it can tell, whose checks GitHub can't say, is, as anywhere else.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_late_allow_of_a_merge_desk_cant_tell_is_refused() {
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
@@ -511,6 +510,11 @@ async fn a_late_allow_of_a_merge_desk_cant_tell_is_refused() {
             "gh pr merge 7 --squash &",
             "gh pr merge 7 --squash --body-file - <<E\nok\nE",
             "if true; then gh pr merge 7 --squash; fi",
+            "gh api -X PUT 'repos/acme/web/pulls/7/merge?merge_method=squash'",
+            "gh api graphql -f query='mutation { enqueuePullRequest(input: {}) { clientMutationId } }'",
+            "gh api graphql -F query=@merge.graphql",
+            "gh api graphql --input merge.json",
+            "gh api graphql -f query=\"$(cat merge.graphql)\"",
         ] {
             let (asked, a) = b.left_by_her_call(command).await;
             let out = b.allow(a, json!([])).await;
@@ -528,19 +532,91 @@ async fn a_late_allow_of_a_merge_desk_cant_tell_is_refused() {
             answered(asked).await;
         }
         assert_eq!(allowed, Vec::<&str>::new());
+    })
+    .await;
+}
 
-        // Told, and GitHub doesn't say its head: no reason to refuse it.
+/// A merge whose checks Desk can't read isn't hers to allow: late, it waits,
+/// and she is told they couldn't be read and to try again, which does once
+/// they can; by her decision call or in a turn of hers, its session is told.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_allow_of_a_merge_whose_checks_cant_be_read_is_refused() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Devbox::start(dir.path(), pool).await;
+        super::decides_at_once::directed(&b.d).await;
+        let passed = || checks_say(&b.base, &b.head, "completed", r#""success""#);
+        let github = b.base.join("github");
+        let unread = |what: &str| {
+            std::fs::remove_file(github.join(format!("repos_acme_web_commits_{}_{what}", b.head)))
+                .unwrap()
+        };
+        let refused = |out: &Value| {
+            let said = out.to_string();
+            said.contains("Desk couldn't read") && said.contains("try again in a minute")
+        };
+        let mut allowed = Vec::new();
+        for what in ["check-runs?per_page=100", "status"] {
+            passed();
+            let (asked, a) = b.left_by_her_call(&b.merge()).await;
+            unread(what);
+            let out = b.allow(a, json!([])).await;
+            if out["status"] == "ok" {
+                allowed.push(format!("late, no {what}"));
+                answered(asked).await;
+                continue;
+            }
+            assert!(refused(&out), "{what}: {out}");
+            assert!(b.still_waits(a) && !asked.is_finished(), "{what}");
+            passed();
+            let out = b.allow(a, json!([])).await;
+            assert_eq!(out["status"], "ok", "{what}: {out}");
+            assert_eq!(behavior(&answered(asked).await), "allow", "{what}");
+        }
+
+        // Not pinned: GitHub doesn't say its head.
         let (asked, a) = b.left_by_her_call("gh pr merge 7 --squash | tail -3").await;
         let out = b.allow(a, json!([])).await;
-        assert_eq!(out["status"], "ok", "{out}");
-        assert_eq!(behavior(&answered(asked).await), "allow");
+        if out["status"] == "ok" {
+            allowed.push("late, no head".into());
+        } else {
+            assert!(refused(&out), "{out}");
+            assert!(b.still_waits(a) && !asked.is_finished());
+            b.d.decide(b.session, a, Decision::Deny, None).unwrap();
+        }
+        answered(asked).await;
+
+        for in_turn in [false, true] {
+            passed();
+            let asked = ask(&b.url, &b.merge());
+            let a = pending(&b.d, b.session, &b.merge()).await;
+            let given = b.handed().await;
+            unread("status");
+            if in_turn {
+                let out = b.allow(a, json!([])).await;
+                assert_eq!(out["status"], "ok", "{out}");
+            } else {
+                let id = &given["decideId"];
+                b.decided(id, "ALLOW: its checks passed", Some(json!([])))
+                    .await;
+            }
+            let out = answered(asked).await;
+            if behavior(&out) == "allow" {
+                allowed.push(format!("answered, in turn {in_turn}"));
+                continue;
+            }
+            assert_eq!(behavior(&out), "deny", "{out}");
+            assert!(refused(&out), "{out}");
+        }
+        assert_eq!(allowed, Vec::<String>::new());
     })
     .await;
 }
 
 /// The checks Desk would read are another pull request's than the one the
-/// merge runs on, or can't be read as it names it: refused, though
-/// `origin`'s #7 has passed. Named by its repository, it is hers to allow.
+/// merge runs on, or another head's (a push before it), or can't be read as
+/// it names it: refused, though `origin`'s #7 has passed. Named by its
+/// repository, it is hers to allow.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_late_allow_of_a_merge_in_a_repository_desk_cant_tell_is_refused() {
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
@@ -558,6 +634,7 @@ async fn a_late_allow_of_a_merge_in_a_repository_desk_cant_tell_is_refused() {
         let mut allowed = Vec::new();
         for (command, set, unset) in [
             ("GH_REPO=o/other gh pr merge 7 --squash", None, None),
+            ("git push && gh pr merge 7 --squash", None, None),
             (
                 "gh api -X PUT 'repos/{owner}/{repo}/pulls/7/merge'",
                 None,
