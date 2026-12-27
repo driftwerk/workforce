@@ -405,9 +405,12 @@ async fn a_tell_naming_no_thread_answers_where_it_reached_them(on_it: bool) {
         )
         .await
         .unwrap();
-        heard(&store, c, "dm:m1", "When is the release?").await;
         let in_thread = format!("thread:{parent}:m2");
-        let given = heard(&store, c, &in_thread, ASKED).await;
+        let given = [
+            heard(&store, c, "dm:m1", "When is the release?").await,
+            heard(&store, c, &in_thread, ASKED).await,
+        ]
+        .concat();
         let answer = json!({ "text": ANSWER, "done": true });
         match on_it {
             true => {
