@@ -740,6 +740,17 @@ async fn a_ticket_whose_silent_ssh_build_moves_nothing_is_only_looked_at() {
             Shape::Silent.stall()
         );
         looked_until_woken(&d, &llm, &look).await;
+        // The first wake may be its plan's turn alone: the watcher's own
+        // line is waited for too before anything is counted.
+        eventually("its turn told and the watcher's line", async || {
+            d.sight_pass().await;
+            let (plan, watcher): (Vec<String>, Vec<String>) = woken_by(&llm, &look)
+                .await
+                .into_iter()
+                .partition(|l| l.contains("DES-1's session "));
+            (!plan.is_empty() && !watcher.is_empty()).then_some(())
+        })
+        .await;
         for _ in 0..15 {
             d.sight_pass().await;
             tokio::time::sleep(Duration::from_millis(100)).await;

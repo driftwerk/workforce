@@ -903,6 +903,10 @@ fn owned_by<T>(row: T, conversation: Uuid, of: impl Fn(&T) -> Uuid) -> Result<T>
 /// saying its work moved to main ([`BossStore::retire`]).
 pub const CLOSING_LINE: &str = "retired:slack";
 
+/// Whether a notice kept under a `dedupe`, given that, tells of the same
+/// event as one to be recorded ([`BossStore::record_unless`]).
+pub type SameEvent<'a> = dyn Fn(&str) -> bool + Send + Sync + 'a;
+
 #[async_trait]
 pub trait BossStore: Send + Sync {
     /// The store's clock, which every time it keeps is read on: a time
@@ -1088,6 +1092,16 @@ pub trait BossStore: Send + Sync {
     /// ([`workforce_desk::phone::speaker`]) when one is; its `seq`, or
     /// `None` when its `dedupe` was there.
     async fn record(&self, notice: &NewNotice) -> Result<Option<i64>>;
+    /// [`BossStore::record`], unless a notice kept for its conversation
+    /// whose `dedupe` begins with `prefix` is the same event by `same`,
+    /// given that `dedupe`: `None` then too. However many replicas record
+    /// one event at once, under whatever keys, it is one row.
+    async fn record_unless(
+        &self,
+        notice: &NewNotice,
+        prefix: &str,
+        same: &SameEvent<'_>,
+    ) -> Result<Option<i64>>;
     /// The notice recorded for `conversation` known by `dedupe`, whatever
     /// became of it since, until it is pruned.
     async fn noticed(&self, conversation: Uuid, dedupe: &str) -> Result<Option<Notice>>;
