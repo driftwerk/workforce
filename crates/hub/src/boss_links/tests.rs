@@ -3416,6 +3416,46 @@ mod uplink_tests {
                "at": chrono::Utc::now().to_rfc3339(), "text": text})
     }
 
+    /// VEL-150: a word a group's boss says once is one row of the group's
+    /// boss conversation, tried again when their settings would hold it.
+    #[cfg(feature = "postgres")]
+    #[tokio::test]
+    async fn a_word_a_groups_boss_says_once_is_one_row_of_its_conversation() {
+        use workforce_desk::update_cadence::Saying;
+        use workforce_desk::update_write::EventKind;
+
+        let (hub, mut s, acme, _, sam) = conversing().await;
+        send(
+            &mut s,
+            notice(acme.link.link_id, Uuid::new_v4(), "turn_end", "done"),
+        )
+        .await;
+        next(&mut s).await.unwrap();
+        let store = hub.fx.state.boss.clone().unwrap().store;
+        let key = crate::boss::remote::key_of(sam, "allan", &acme.link.group_key);
+        let c = store.find(&key).await.unwrap().unwrap();
+        let allan = hub.fx.state.registry.get("allan").unwrap();
+
+        let said = "I've stopped, and it waits on you.";
+        for saying in [Saying::Answer, Saying::Report(EventKind::Routine)] {
+            let word = crate::boss::deliver::Word {
+                text: said.into(),
+                thread: None,
+                saying,
+                event: "stuck:1".into(),
+            };
+            crate::boss::remote::told_once(hub.state(), store.as_ref(), &allan, &c, &word)
+                .await
+                .unwrap();
+        }
+
+        let session = allan.sessions.get(&c.id.to_string()).unwrap().unwrap();
+        let there = session.messages.iter().filter(|m| m.content == said);
+        assert_eq!(there.count(), 1);
+        let held = store.held(c.id).await.unwrap();
+        assert!(held.is_empty(), "{held:?}");
+    }
+
     #[cfg(feature = "postgres")]
     #[tokio::test]
     async fn an_engines_notices_are_kept_once_in_the_boss_conversation_and_acked_once_kept() {

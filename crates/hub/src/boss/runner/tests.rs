@@ -95,14 +95,18 @@ struct Fake {
     phones: Mutex<Vec<HashSet<Uuid>>>,
     /// The retired children whose turns it stopped.
     stopped: Mutex<Vec<Uuid>>,
-    /// The events of the words said once that are in the DM.
-    dm: Mutex<HashSet<String>>,
+    /// The words said once that are before the person: each one's row, and
+    /// the thread of the DM it is in.
+    dm: Mutex<HashSet<(Uuid, Option<String>)>>,
     /// Its hub stops as it says a word once: before it is in the DM, or
     /// after.
     stops_saying: Mutex<Option<Said>>,
     saying: Notify,
     /// A word said once can't be posted.
     unsayable: Mutex<bool>,
+    /// Its hub stops once a turn's notices are done with, before anything
+    /// more is made of it.
+    stops_kept: Mutex<bool>,
 }
 
 /// Whether a word is in the DM.
@@ -146,6 +150,7 @@ impl Fake {
             stops_saying: Mutex::default(),
             saying: Notify::new(),
             unsayable: Mutex::new(false),
+            stops_kept: Mutex::new(false),
         })
     }
 
@@ -220,6 +225,10 @@ impl Hands for Fake {
     }
 
     async fn keep_context(&self, _: &Conversation, mark: &Value) -> Result<()> {
+        if *self.stops_kept.lock() {
+            self.saying.notify_one();
+            std::future::pending::<()>().await;
+        }
         *self.kept.lock() = Some(mark.clone());
         Ok(())
     }
@@ -327,7 +336,8 @@ impl Hands for Fake {
         if *self.unsayable.lock() {
             eyre::bail!("the DM can't be written");
         }
-        if self.dm.lock().insert(word.event.clone()) {
+        let row = deliver::once_row(c, word);
+        if self.dm.lock().insert((row, word.thread.clone())) {
             self.say(c, word.clone()).await;
         }
         self.stop_if(Said::Already).await;
@@ -1283,11 +1293,12 @@ async fn person(store: &dyn BossStore, c: &Conversation, dedupe: &str, words: &s
 /// Makes `c`'s ask of the person's words `dedupe` owed back to the boss
 /// now, as its time having come.
 async fn time_comes(store: &dyn BossStore, c: &Conversation, dedupe: &str) {
-    let ask = store
-        .item(work::asks::ask_id(c.id, dedupe))
-        .await
-        .unwrap()
-        .unwrap();
+    comes_due(store, work::asks::ask_id(c.id, dedupe)).await;
+}
+
+/// [`time_comes`], of the ask `id`.
+async fn comes_due(store: &dyn BossStore, id: Uuid) {
+    let ask = store.item(id).await.unwrap().unwrap();
     let owed = ask.carry_at.expect("owed back to the boss");
     store.fire_carry(ask.id, owed, None).await.unwrap();
     store
@@ -1423,16 +1434,17 @@ async fn left_again(
     c: &Conversation,
     dedupe: &str,
 ) {
-    let turns = fake.inputs_of(c.id).len();
-    time_comes(store.as_ref(), c, dedupe).await;
+    left_by(store, r, fake, c.id, work::asks::ask_id(c.id, dedupe)).await;
+}
+
+/// [`left_again`], of the ask `id` that `acting` acts on.
+async fn left_by(store: &Arc<dyn BossStore>, r: &Arc<Runner>, fake: &Fake, acting: Uuid, id: Uuid) {
+    let turns = fake.inputs_of(acting).len();
+    comes_due(store.as_ref(), id).await;
     r.swept(Duration::ZERO).await.unwrap();
     until(|| async {
-        let ask = store
-            .item(work::asks::ask_id(c.id, dedupe))
-            .await
-            .unwrap()
-            .unwrap();
-        fake.inputs_of(c.id).len() == turns + 1
+        let ask = store.item(id).await.unwrap().unwrap();
+        fake.inputs_of(acting).len() == turns + 1
             && (ask.carry_at.is_some() || ask.holder != Holder::Boss)
     })
     .await;
@@ -1531,6 +1543,149 @@ pub(super) async fn an_ask_given_up_on_is_told_once_the_person_can_be(store: Arc
     })
     .await;
     assert_eq!(fake.said.lock().len(), 1);
+}
+
+/// A helper of `main`'s at work on its ask `ask`, its brief still to be
+/// given.
+async fn helper_on(store: &dyn BossStore, main: &Conversation, ask: Uuid) -> Conversation {
+    let helper = store
+        .ensure_helper(Uuid::new_v4(), main, ask, "row-1")
+        .await
+        .unwrap();
+    let brief = NewNotice {
+        conversation: helper.id,
+        kind: NoticeKind::Handed,
+        source: "boss".into(),
+        about: None,
+        dedupe: "helper:brief:1".into(),
+        text: "Sweep the Backlog.".into(),
+        at: Utc::now(),
+        digest: None,
+    };
+    store
+        .start_helper(helper.id, 0, ask, &brief)
+        .await
+        .unwrap()
+        .expect("started")
+}
+
+/// Runs `id` on `r`'s hub until `fake` stops it, and that hub is gone.
+async fn stopped_running(r: Arc<Runner>, fake: &Fake, id: Uuid) {
+    let hub = tokio::spawn(async move { r.woken(id).await });
+    tokio::time::timeout(Duration::from_secs(10), fake.saying.notified())
+        .await
+        .expect("it comes to where its hub stops");
+    hub.abort();
+    assert!(hub.await.unwrap_err().is_cancelled());
+}
+
+/// VEL-150: a helper's ask given up on is told once in all, though the hub
+/// stops as the helper tells of it and the helper ends before it is back:
+/// main, whose ask it is again, never tells of it anew.
+pub(super) async fn an_ask_a_helper_gave_up_on_is_told_once_when_main_has_it_again(
+    store: Arc<dyn BossStore>,
+) {
+    for said in [Said::NotYet, Said::Already] {
+        let fleet = Fleet::default();
+        let fake = Fake::new(&fleet, true, []);
+        let r = runner(&store, &fake);
+        let c = conversation(store.as_ref()).await;
+        person(store.as_ref(), &c, "dm:m1", "sweep the Backlog").await;
+        r.woken(c.id).await.unwrap();
+        let id = work::asks::ask_id(c.id, "dm:m1");
+        let helper = helper_on(store.as_ref(), &c, id).await;
+        r.woken(helper.id).await.unwrap();
+        for _ in 1..work::asks::CARRIES_MAX {
+            left_by(&store, &r, &fake, helper.id, id).await;
+        }
+        until(|| async { !fleet.lock().contains(&helper.id) }).await;
+        comes_due(store.as_ref(), id).await;
+        work::asks::tell_carried(store.as_ref(), 10, &HashSet::new())
+            .await
+            .unwrap();
+        *fake.stops_saying.lock() = Some(said);
+        stopped_running(runner(&store, &fake), &fake, helper.id).await;
+
+        store
+            .end_helper(helper.id, 1, "ended", &[], Utc::now(), &|_: &Notice| None)
+            .await
+            .unwrap()
+            .expect("ended");
+        let ask = store.item(id).await.unwrap().unwrap();
+        assert_eq!((ask.acting(), &ask.holder), (c.id, &Holder::Boss));
+
+        let back = Fake::new(&fleet, true, []);
+        *back.dm.lock() = fake.dm.lock().clone();
+        let r = runner(&store, &back);
+        r.swept(Duration::ZERO).await.unwrap();
+        the_persons(store.as_ref(), id).await;
+        assert_eq!(
+            (fake.said.lock().len(), back.said.lock().len()),
+            match said {
+                Said::NotYet => (0, 1),
+                Said::Already => (1, 0),
+            },
+            "{said:?}: told once in all"
+        );
+    }
+}
+
+/// VEL-150: a hub that stops once a turn's notices are done with, before it
+/// looks at what the turn left, still brings the ask back when it is up
+/// again: main's, or a helper's with nothing else to wake it.
+pub(super) async fn an_ask_left_by_a_turn_its_hub_stopped_after_still_comes_back(
+    store: Arc<dyn BossStore>,
+) {
+    for helped in [false, true] {
+        let fleet = Fleet::default();
+        let fake = Fake::new(&fleet, true, []);
+        let c = conversation(store.as_ref()).await;
+        person(store.as_ref(), &c, "dm:m1", "sweep the Backlog").await;
+        let id = work::asks::ask_id(c.id, "dm:m1");
+        let acting = match helped {
+            true => {
+                let helper = helper_on(store.as_ref(), &c, id).await;
+                runner(&store, &fake).woken(c.id).await.unwrap();
+                helper.id
+            }
+            false => c.id,
+        };
+        *fake.stops_kept.lock() = true;
+        stopped_running(runner(&store, &fake), &fake, acting).await;
+        assert!(store.pending(acting, 10).await.unwrap().is_empty());
+
+        let back = Fake::new(&fleet, true, []);
+        let r = runner(&store, &back);
+        left_by(&store, &r, &back, acting, id).await;
+    }
+}
+
+/// VEL-150: two hubs that find an ask given up on at once tell its person
+/// once.
+pub(super) async fn two_hubs_giving_up_on_an_ask_at_once_tell_the_person_once(
+    store: Arc<dyn BossStore>,
+) {
+    let fleet = Fleet::default();
+    let fake = Fake::new(&fleet, true, []);
+    let r = runner(&store, &fake);
+    let c = conversation(store.as_ref()).await;
+    person(store.as_ref(), &c, "dm:m1", "sweep the Backlog").await;
+    r.woken(c.id).await.unwrap();
+    let id = work::asks::ask_id(c.id, "dm:m1");
+    *fake.unsayable.lock() = true;
+    for _ in 0..work::asks::CARRIES_MAX {
+        left_again(&store, &r, &fake, &c, "dm:m1").await;
+    }
+    until(|| async { !fleet.lock().contains(&c.id) }).await;
+    *fake.unsayable.lock() = false;
+
+    let (one, other) = (runner(&store, &fake), runner(&store, &fake));
+    let (a, b) = tokio::join!(one.swept(Duration::ZERO), other.swept(Duration::ZERO));
+    a.unwrap();
+    b.unwrap();
+    the_persons(store.as_ref(), id).await;
+    until(|| async { !fleet.lock().contains(&c.id) }).await;
+    assert_eq!(fake.said.lock().len(), 1, "told once in all");
 }
 
 macro_rules! contract {
@@ -2191,6 +2346,9 @@ contract!(
     an_ask_the_boss_keeps_leaving_is_said_to_the_person_once,
     a_hub_stopped_as_it_gives_up_on_an_ask_tells_the_person_once,
     an_ask_given_up_on_is_told_once_the_person_can_be,
+    an_ask_a_helper_gave_up_on_is_told_once_when_main_has_it_again,
+    an_ask_left_by_a_turn_its_hub_stopped_after_still_comes_back,
+    two_hubs_giving_up_on_an_ask_at_once_tell_the_person_once,
 );
 
 #[test]

@@ -115,7 +115,9 @@ pub(crate) trait Hands: Send + Sync {
     /// let it: in the thread of its DM it names, or the DM.
     async fn say(&self, c: &Conversation, word: Word);
     /// [`Self::say`], once for the word's event however often it is tried,
-    /// by whichever replica: an error while it isn't known to have been.
+    /// by whichever replica and whichever of `c`'s family: in the thread of
+    /// main's DM it names, or that DM. An error while it isn't known to have
+    /// been.
     async fn say_once(&self, c: &Conversation, word: &Word) -> Result<()>;
     /// `c`'s boss's update settings, as its config gives them, and its
     /// person's timezone, while it runs `c` as one conversation here: the
@@ -865,6 +867,13 @@ impl Runner {
         } = &ended
         {
             self.goes_on(c, turn).await?;
+        }
+        // Owed before what the turn was given is done with: a hub that stops
+        // from here on leaves the ask a time to come back at.
+        if matches!(ended, Ended::Kept { .. }) {
+            if let Err(e) = work::asks::owe(store, c).await {
+                tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the asks a boss turn left couldn't be owed back yet");
+            }
         }
         for id in std::iter::once(turn.id()).chain(gives.follow_ups.iter().map(String::as_str)) {
             match &ended {

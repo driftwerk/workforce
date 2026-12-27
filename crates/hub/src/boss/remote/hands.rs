@@ -289,7 +289,7 @@ impl Hands for RemoteHands {
             &target.channel,
             &c.key.person,
             row,
-        ) {
+        )? {
             return Ok(());
         }
         crate::desk_surface::deliver_as(
