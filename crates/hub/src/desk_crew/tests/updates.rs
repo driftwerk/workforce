@@ -700,16 +700,23 @@ struct Apart {
     s: uuid::Uuid,
 }
 
+/// Suggest, with nothing that wakes the boss by itself.
+const APART: &str = "[oversight]\nenabled = true\nlevel = \"suggest\"\n\
+    wake = { quiet_minutes = 0, waiting_minutes = 0, on_finish = false }\n";
+
 async fn told_apart(dir: &std::path::Path, pool: &workforce_postgres::PostgresPool) -> Apart {
-    let (overseer, crew, d, llm) = overseeing(
-        dir,
-        pool.clone(),
-        "Here is where things are.",
-        "[oversight]\nenabled = true\nlevel = \"suggest\"\n\
-         wake = { quiet_minutes = 0, waiting_minutes = 0, on_finish = false }\n",
-        &[],
-    )
-    .await;
+    told_apart_at(dir, pool, FAST).await
+}
+
+/// [`told_apart`], its crew keeping `timing`.
+async fn told_apart_at(
+    dir: &std::path::Path,
+    pool: &workforce_postgres::PostgresPool,
+    timing: Timing,
+) -> Apart {
+    let reply = "Here is where things are.";
+    let (overseer, crew, d, llm) =
+        overseeing_at(dir, pool.clone(), reply, APART, &[], timing).await;
     let slow = Arc::new(Slow::default());
     crew.set_update_writer(Arc::clone(&slow) as Arc<dyn UpdateWriter>);
     begun(&crew).await;
@@ -842,6 +849,240 @@ async fn news_whose_turn_the_person_stopped_is_not_told_again() {
         // Past when news whose turn didn't run is told again.
         tokio::time::sleep(Duration::from_millis(1500)).await;
         assert_eq!(check_ins_with(&pool, NEWS, false).await, 1, "told again");
+    })
+    .await;
+}
+
+/// The boss's DM, held by another turn: no check-in runs meanwhile.
+async fn dm_held(boss: &Apart) -> (crate::live_turns::LiveTurn, crate::serve::TurnInbox) {
+    let dm = boss.overseer.sessions.find(DESK_CHANNEL, PERSON).unwrap();
+    hold_session(&boss.overseer, &dm.unwrap().id).await
+}
+
+/// Once `n` check-ins that say `news` were begun, and none is under way.
+async fn begun_with(
+    boss: &Apart,
+    pool: &workforce_postgres::PostgresPool,
+    news: &'static str,
+    n: i64,
+) {
+    eventually("the news tried", async || {
+        let begun = check_ins_with(pool, news, false).await;
+        (begun >= n && boss.crew.mind_holder("desk").is_none()).then_some(())
+    })
+    .await;
+}
+
+async fn told_with(pool: &workforce_postgres::PostgresPool, news: &'static str) {
+    eventually("the news told", async || {
+        (check_ins_with(pool, news, true).await > 0).then_some(())
+    })
+    .await;
+}
+
+/// Past when news is told again after its second time: 30 of the test's
+/// minutes.
+const PAST_THE_NEXT: Duration = Duration::from_millis(3500);
+
+/// Newer news about the same takes the place of news that waits to be told
+/// again: the boss never hears the older one, least of all last.
+#[tokio::test(flavor = "multi_thread")]
+async fn newer_news_takes_the_place_of_older_that_waits() {
+    const LOST: &str = "may never have received your message";
+    const ARRIVED: &str = "received your message after all";
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let boss = told_apart(dir.path(), &pool).await;
+        let about = format!("unreceived:{}", uuid::Uuid::new_v4());
+        let turn = dm_held(&boss).await;
+        boss.crew
+            .wake_about("desk", boss.s, about.clone(), LOST.into());
+        begun_with(&boss, &pool, LOST, 1).await;
+        boss.crew.wake_about("desk", boss.s, about, ARRIVED.into());
+        begun_with(&boss, &pool, ARRIVED, 1).await;
+        drop(turn);
+        told_with(&pool, ARRIVED).await;
+        tokio::time::sleep(PAST_THE_NEXT).await;
+        assert_eq!(check_ins_with(&pool, LOST, true).await, 0, "the older told");
+        assert_eq!(check_ins_with(&pool, ARRIVED, true).await, 1, "told once");
+    })
+    .await;
+}
+
+/// News that no longer holds isn't told again: a promise closed while it
+/// waited isn't said to be due.
+#[tokio::test(flavor = "multi_thread")]
+async fn news_that_no_longer_holds_is_not_told_again() {
+    use workforce_desk::open_item::ClosedBy;
+    use workforce_desk::open_item_store::Opened;
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let boss = told_apart(dir.path(), &pool).await;
+        // An update that says the promise is waited for a second at most.
+        boss.crew.set_mind_wait_max(Duration::from_secs(10));
+        let store = boss.d.store();
+        let promise = NewItem::ask(
+            "desk",
+            OpenKind::Promise,
+            Some(boss.s),
+            "Report the release",
+        );
+        let Opened::New(promise) = store.item_open(&promise).await.unwrap() else {
+            panic!("a new promise");
+        };
+        let turn = dm_held(&boss).await;
+        let about = format!("owed:{}", promise.id);
+        boss.crew
+            .wake_on("desk", boss.s, NEWS.into(), about, "a promise due");
+        // The next time is 30 of its minutes away: long after the close.
+        begun_with(&boss, &pool, NEWS, 2).await;
+        let closed = store.item_close(promise.id, ClosedBy::Boss, "brought in the DM");
+        assert!(closed.await.unwrap().is_some());
+        drop(turn);
+        tokio::time::sleep(PAST_THE_NEXT + Duration::from_secs(2)).await;
+        assert_eq!(
+            check_ins_with(&pool, NEWS, true).await,
+            0,
+            "told all the same"
+        );
+    })
+    .await;
+}
+
+/// Nor is news told that stopped holding before its first check-in: a
+/// promise closed while that waited for the person's own turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn news_that_stopped_holding_while_it_first_waited_is_not_told() {
+    use workforce_desk::open_item::ClosedBy;
+    use workforce_desk::open_item_store::Opened;
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let boss = told_apart(dir.path(), &pool).await;
+        // An update that says the promise is waited for a second at most.
+        boss.crew.set_mind_wait_max(Duration::from_secs(10));
+        let store = boss.d.store();
+        let promise = NewItem::ask(
+            "desk",
+            OpenKind::Promise,
+            Some(boss.s),
+            "Report the release",
+        );
+        let Opened::New(promise) = store.item_open(&promise).await.unwrap() else {
+            panic!("a new promise");
+        };
+        let person = boss.crew.person_turn_began("desk");
+        let about = format!("owed:{}", promise.id);
+        boss.crew
+            .wake_on("desk", boss.s, NEWS.into(), about, "a promise due");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(check_ins_with(&pool, NEWS, false).await, 0, "it waits");
+        let closed = store.item_close(promise.id, ClosedBy::Boss, "brought in the DM");
+        assert!(closed.await.unwrap().is_some());
+        drop(person);
+        // Well past when it would have been told, even after an update.
+        tokio::time::sleep(PAST_THE_NEXT + Duration::from_secs(2)).await;
+        assert_eq!(check_ins_with(&pool, NEWS, false).await, 0, "told as due");
+    })
+    .await;
+}
+
+/// The limit on telling news again is the boss's, not each item's: two that
+/// didn't reach it are told again in one check-in.
+#[tokio::test(flavor = "multi_thread")]
+async fn all_that_did_not_reach_a_boss_is_told_again_at_once() {
+    const FIRST: &str = "the first assignment wasn't sent";
+    const SECOND: &str = "the second assignment wasn't sent";
+    const AGAIN: &str = "(again, as the last check-in didn't run)";
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let boss = told_apart(dir.path(), &pool).await;
+        let turn = dm_held(&boss).await;
+        for line in [FIRST, SECOND] {
+            let about = format!("assignment:{}", uuid::Uuid::new_v4());
+            boss.crew.wake_about("desk", boss.s, about, line.into());
+        }
+        begun_with(&boss, &pool, AGAIN, 1).await;
+        // Past the first time either is told again, before the next.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(check_ins_with(&pool, AGAIN, false).await, 1, "one for both");
+        drop(turn);
+        told_with(&pool, FIRST).await;
+        told_with(&pool, SECOND).await;
+    })
+    .await;
+}
+
+/// A turn that began and failed may have acted: news is told in three of
+/// those at most.
+#[tokio::test(flavor = "multi_thread")]
+async fn news_whose_turns_fail_is_let_go_after_the_third() {
+    use wiremock::matchers::{body_string_contains, method, path};
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let boss = told_apart(dir.path(), &pool).await;
+        wiremock::Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(body_string_contains(NEWS))
+            .respond_with(
+                wiremock::ResponseTemplate::new(400)
+                    .set_body_json(json!({"error": {"message": "the request failed"}})),
+            )
+            .with_priority(1)
+            .mount(&boss.llm)
+            .await;
+        let about = format!("assignment:{}", uuid::Uuid::new_v4());
+        boss.crew.wake_about("desk", boss.s, about, NEWS.into());
+        begun_with(&boss, &pool, NEWS, 3).await;
+        tokio::time::sleep(PAST_THE_NEXT + Duration::from_secs(1)).await;
+        assert_eq!(
+            check_ins_with(&pool, NEWS, false).await,
+            3,
+            "told in a fourth"
+        );
+    })
+    .await;
+}
+
+/// A check-in that never ran counts for nothing: news the DM was too busy
+/// for four times still reaches the boss.
+#[tokio::test(flavor = "multi_thread")]
+async fn news_a_busy_dm_kept_back_time_and_again_is_still_told() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let boss = told_apart(dir.path(), &pool).await;
+        let turn = dm_held(&boss).await;
+        let about = format!("assignment:{}", uuid::Uuid::new_v4());
+        boss.crew.wake_about("desk", boss.s, about, NEWS.into());
+        begun_with(&boss, &pool, NEWS, 4).await;
+        drop(turn);
+        told_with(&pool, NEWS).await;
+    })
+    .await;
+}
+
+/// A boss gone for a moment (its config reloading) is told its news once it
+/// oversees again.
+#[tokio::test(flavor = "multi_thread")]
+async fn news_waits_for_a_boss_gone_for_a_moment() {
+    use super::directives::set_level;
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        // It is let go of after the fifth of these.
+        let timing = Timing {
+            minute: Duration::from_secs(1),
+            ..FAST
+        };
+        let boss = told_apart_at(dir.path(), &pool, timing).await;
+        set_level(&boss.overseer, "[oversight]\nenabled = false\n");
+        eventually("the boss gone", async || {
+            boss.crew.overseer_named("desk").is_none().then_some(())
+        })
+        .await;
+        let about = format!("assignment:{}", uuid::Uuid::new_v4());
+        boss.crew.wake_about("desk", boss.s, about, NEWS.into());
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        set_level(&boss.overseer, APART);
+        told_with(&pool, NEWS).await;
     })
     .await;
 }

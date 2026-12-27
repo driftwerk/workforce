@@ -973,14 +973,17 @@ impl CrewHub {
 
     /// `boss`'s update, once no other look holds it. Whoever holds it never
     /// waits for the boss's mind meanwhile, so this may be waited for while
-    /// holding that; not past a turn's length, should a look be stuck.
+    /// holding that; for a tenth of what others wait for that mind at most
+    /// (two minutes), however slow the look's writer is. Past it, what waited
+    /// goes on without the update, which its look still sends.
     async fn update_free(&self, boss: &str) -> Option<Updating<'_>> {
         let since = std::time::Instant::now();
+        let most = self.mind_wait_max() / 10;
         loop {
             if let Some(one) = Updating::begin(&self.updating, boss) {
                 return Some(one);
             }
-            if since.elapsed() >= self.timing.turn {
+            if since.elapsed() >= most {
                 tracing::warn!(%boss, "a boss's update stayed held; this goes on without it");
                 return None;
             }
@@ -1495,7 +1498,7 @@ impl CrewHub {
             },
         );
         // A check-in like any other: it counts against the hour's.
-        if let Some(reply) = self
+        if let Ok(reply) = self
             .check_in_on(service, owner, "wake", &prompt, 0, None, false)
             .await
         {

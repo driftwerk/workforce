@@ -71,6 +71,20 @@ const UNBOUND_SWEEP_NET_MINUTES: u32 = 60;
 /// What a check-in tried again is marked with: tried again once only.
 const RETRIED: &str = "(again, as the last check-in didn't run) ";
 
+/// How long, in minutes, news of its own that didn't reach a boss waits
+/// before it is told again, and before each time after that: a few an hour
+/// at most, which leaves its other check-ins their share.
+const TOLD_AGAIN: (u32, u32) = (1, 30);
+
+/// Why a check-in has no answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Unanswered {
+    /// The person stopped its turn.
+    Stopped,
+    /// Its turn didn't run, or failed.
+    NotRun,
+}
+
 /// Why an unbound overseer sweeps its scope now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Sweep {
@@ -1250,6 +1264,60 @@ impl CrewHub {
         }
     }
 
+    /// Wakes `boss` with `t`, news no look finds again, as `what`: as any
+    /// check-in begun by itself, after the person's own turn and holding its
+    /// mind, so nothing that waits for that to be free raises meanwhile. One
+    /// whose turn didn't run (the person's began as it waited, its model
+    /// failed) is tried again until it does ([`TOLD_AGAIN`]), while `boss`
+    /// oversees here: never one the person stopped, and not while Desk's
+    /// breaker holds `boss` or its check-ins are spent.
+    pub(super) fn wake_until_told(&self, boss: &str, what: &'static str, t: Trigger) {
+        let (me, boss) = (self.me.clone(), boss.to_string());
+        let minute = self.timing.minute;
+        tokio::spawn(async move {
+            let mut t = t;
+            let mut again = false;
+            loop {
+                // Not kept alive by what it still waits to say.
+                let Some(crew) = me.upgrade() else {
+                    return;
+                };
+                crew.yield_to_person(&boss).await;
+                let Some((service, o)) = crew
+                    .overseer_named(&boss)
+                    .filter(|_| crew.orchestrates(&boss) || crew.runs_classic(&boss))
+                else {
+                    tracing::warn!(%boss, what, line = %t.line, "news for a boss that no longer takes check-ins here is let go");
+                    return;
+                };
+                if again
+                    && (crew.desk.agent_held(&boss).is_some()
+                        || !matches!(crew.budget(&boss, &o).await, Ok(Budget::Open)))
+                {
+                    drop(crew);
+                    tokio::time::sleep(minute).await;
+                    continue;
+                }
+                let wake = crew.woken(service, o, vec![t.clone()]);
+                match crew.with_mind(&boss, what, wake).await {
+                    Ok(()) => return,
+                    Err(Unanswered::Stopped | Unanswered::NotRun) => {}
+                }
+                drop(crew);
+                let wait = match again {
+                    false => TOLD_AGAIN.0,
+                    true => TOLD_AGAIN.1,
+                };
+                if !again {
+                    t.line = format!("{RETRIED}{}", t.line);
+                }
+                again = true;
+                tracing::warn!(%boss, what, minutes = wait, "news didn't reach the boss; it is told again");
+                tokio::time::sleep(minute * wait).await;
+            }
+        });
+    }
+
     /// Wakes the overseer `service` with `triggers`, as one check-in: each
     /// in its scope, as it was routed.
     /// Whether its turn ran.
@@ -1259,9 +1327,19 @@ impl CrewHub {
         o: Oversight,
         triggers: Vec<Trigger>,
     ) -> bool {
+        self.woken(service, o, triggers).await.is_ok()
+    }
+
+    /// [`Self::wake`], and why its turn gave no answer.
+    async fn woken(
+        &self,
+        service: Arc<AgentService>,
+        o: Oversight,
+        triggers: Vec<Trigger>,
+    ) -> Result<(), Unanswered> {
         let Some(owner) = self.person(Some(&service)) else {
             tracing::info!("the overseer has no Desk conversation to check in on yet");
-            return false;
+            return Err(Unanswered::NotRun);
         };
         // At Act fully what it found is a notice in its own running
         // conversation (`super::orchestrator`), acted on there at once.
@@ -1274,7 +1352,7 @@ impl CrewHub {
                         super::orchestrator::Notice::of(t),
                     );
                 }
-                return true;
+                return Ok(());
             }
         }
         let lines: Vec<String> = triggers.iter().map(|t| format!("- {}", t.line)).collect();
@@ -1327,16 +1405,16 @@ impl CrewHub {
                 quiet,
             )
             .await;
-        if let (Some(reply), Some((p, _, _))) = (&reply, &update) {
+        if let (Ok(reply), Some((p, _, _))) = (&reply, &update) {
             self.update_answered(&service, p, reply).await;
         }
         // What it suggested where no message carries it goes with its
         // next update.
-        if quiet && reply.is_some() {
+        if quiet && reply.is_ok() {
             self.keep_quiet_suggestions(service.agent_id.as_str(), started)
                 .await;
         }
-        reply.is_some()
+        reply.map(drop)
     }
 
     /// Puts what `service`'s own scheduled check-in (its heartbeat) found
@@ -1371,6 +1449,7 @@ impl CrewHub {
     ) -> Option<String> {
         self.check_in_on(service, owner, kind, prompt, hop, listed, false)
             .await
+            .ok()
     }
 
     /// [`Self::check_in`], `quiet`: on the boss's own check-in channel off
@@ -1386,10 +1465,10 @@ impl CrewHub {
         hop: i16,
         listed: Option<Vec<MentionedApproval>>,
         quiet: bool,
-    ) -> Option<String> {
+    ) -> Result<String, Unanswered> {
         // A boss that runs as one conversation is woken by its notices.
         if !self.runs_classic(service.agent_id.as_str()) {
-            return None;
+            return Err(Unanswered::NotRun);
         }
         let record = CheckIn {
             id: crew::new_id(),
@@ -1424,7 +1503,7 @@ impl CrewHub {
         listed: Option<Vec<MentionedApproval>>,
         quiet: bool,
         mut record: CheckIn,
-    ) -> Option<String> {
+    ) -> Result<String, Unanswered> {
         let id = service.agent_id.as_str().to_string();
         self.wake_hop.lock().insert(id.clone(), hop);
         let ran = match quiet {
@@ -1452,11 +1531,14 @@ impl CrewHub {
                 if let Err(e) = self.desk.store().put_check_in(&record).await {
                     tracing::warn!(error = %e, "recording a check-in's answer failed");
                 }
-                Some(reply)
+                Ok(reply)
             }
             Err(e) => {
                 tracing::warn!(error = %e, "the overseer's check-in did not run");
-                None
+                Err(match super::deliver::stopped(&e) {
+                    true => Unanswered::Stopped,
+                    false => Unanswered::NotRun,
+                })
             }
         }
     }

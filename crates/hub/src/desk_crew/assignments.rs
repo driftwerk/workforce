@@ -1465,10 +1465,10 @@ impl CrewHub {
         about: String,
         line: String,
     ) {
-        let Some((service, o)) = self.overseer_named(boss) else {
+        if self.overseer_named(boss).is_none() {
             tracing::info!(%boss, line, "an assignment's news has no boss here to wake");
             return;
-        };
+        }
         let group = self
             .desk
             .view(session)
@@ -1483,15 +1483,7 @@ impl CrewHub {
             handed: None,
             routine: false,
         };
-        let crew = Arc::clone(self);
-        // As any check-in begun by itself: after the person's own turn, and
-        // holding the boss's mind.
-        tokio::spawn(async move {
-            let boss = service.agent_id.as_str().to_string();
-            crew.yield_to_person(&boss).await;
-            crew.with_mind(&boss, "a check-in", crew.wake(service, o, vec![t]))
-                .await;
-        });
+        self.wake_until_told(boss, "a check-in", t);
     }
 
     /// `m` came on a line: what it says of the assignments it carries or
