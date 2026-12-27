@@ -614,13 +614,16 @@ async fn suggesting_by_hand(
     (overseer, crew, d, writer, llm)
 }
 
+/// What the test's wake-ups are about.
+const WOKEN_FOR: &str = "acme-web opened PR #622.";
+
 /// A wake-up's check-in about the session's PR, under the boss's mind as
 /// the wake loop runs it: whether it ran.
 fn woken(crew: &Arc<CrewHub>) -> tokio::task::JoinHandle<bool> {
     let crew = Arc::clone(crew);
     tokio::spawn(async move {
         let (service, o) = crew.overseer_named("desk").unwrap();
-        let t = super::super::watcher::Trigger::line("acme-web opened PR #622.".into());
+        let t = super::super::watcher::Trigger::line(WOKEN_FOR.into());
         crew.with_mind("desk", "a check-in", crew.wake(service, o, vec![t]))
             .await
     })
@@ -737,14 +740,18 @@ async fn carried_unanswered(
     writer: &Holding,
     llm: &wiremock::MockServer,
 ) -> workforce_desk::update::Pending {
-    let _down = wiremock::Mock::given(wiremock::matchers::method("POST"))
+    // Mounted for its one call, never scoped: a guard's drop takes off
+    // whichever mock its index points at once priorities are sorted.
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
         .and(wiremock::matchers::path("/v1/chat/completions"))
+        .and(wiremock::matchers::body_string_contains(WOKEN_FOR))
         .respond_with(
             wiremock::ResponseTemplate::new(400)
                 .set_body_json(json!({"error": {"message": "down"}})),
         )
+        .up_to_n_times(1)
         .with_priority(1)
-        .mount_as_scoped(llm)
+        .mount(llm)
         .await;
     writer.open.notify_one();
     assert!(!woken(crew).await.unwrap(), "no reply");
@@ -1139,8 +1146,22 @@ async fn a_wake_up_takes_the_update_that_waits_for_the_bosss_mind() {
         let mut look = None;
         crew.with_mind("desk", "a test", async {
             let looking = {
-                let crew = Arc::clone(&crew);
-                tokio::spawn(async move { crew.look_at_update_once().await })
+                let (crew, d) = (Arc::clone(&crew), d.clone());
+                tokio::spawn(async move {
+                    // Looks until one hands the update on, past its gather;
+                    // that one waits for the mind.
+                    while d
+                        .store()
+                        .update_state("desk", chrono::Utc::now())
+                        .await
+                        .unwrap()
+                        .last_update_at
+                        .is_none()
+                    {
+                        crew.look_at_update_once().await;
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                })
             };
             look = Some(looking);
             eventually("the update handed to a check-in", async || {
@@ -1148,7 +1169,7 @@ async fn a_wake_up_takes_the_update_that_waits_for_the_bosss_mind() {
             })
             .await;
             let (service, o) = crew.overseer_named("desk").unwrap();
-            let t = super::super::watcher::Trigger::line("acme-web opened PR #622.".into());
+            let t = super::super::watcher::Trigger::line(WOKEN_FOR.into());
             assert!(crew.wake(service, o, vec![t]).await, "the wake-up ran");
         })
         .await;
