@@ -609,7 +609,7 @@ impl CrewHub {
         // owned, and what it gave the person listed with the rest.
         let written = match b.sessions.is_empty() {
             true => None,
-            false => Some(self.written(boss, owner, o, &b, now).await.0),
+            false => Some(self.written(boss, owner, o, &b, now).await?.0),
         };
         let open = store.items_not_closed(Some(boss)).await.unwrap_or_default();
         let asks = |i: &&OpenItem| i.waits_on_answer();
@@ -646,7 +646,7 @@ impl CrewHub {
         }
         let written = match written {
             Some(w) => w,
-            None => self.written(boss, owner, o, &b, now).await.0,
+            None => self.written(boss, owner, o, &b, now).await?.0,
         };
         let (sessions, decisions) = (written.sessions, written.decisions);
         let full = self.level_now(boss, o).0 == workforce_common::oversight::Level::Full;

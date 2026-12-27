@@ -734,6 +734,64 @@ async fn a_look_beside_a_wake_up_mid_gather_adds_no_post_of_its_own() {
     .await;
 }
 
+/// A wake-up whose check-in got no reply, the model down for it: the
+/// update it carried, handed and not yet told.
+async fn carried_unanswered(
+    crew: &Arc<CrewHub>,
+    d: &Desk,
+    writer: &Holding,
+    llm: &wiremock::MockServer,
+) -> workforce_desk::update::Pending {
+    let _down = wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/v1/chat/completions"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(400)
+                .set_body_json(json!({"error": {"message": "down"}})),
+        )
+        .with_priority(1)
+        .mount_as_scoped(llm)
+        .await;
+    writer.open.notify_one();
+    assert!(!woken(crew).await.unwrap(), "no reply");
+    d.store()
+        .update_state("desk", chrono::Utc::now())
+        .await
+        .unwrap()
+        .pending
+        .filter(|p| p.handed && p.sent.is_none())
+        .expect("handed, not told")
+}
+
+/// A check-in that carried `p` and answered, its reply kept but `p` never
+/// marked told: as a restart, or a failed mark, leaves it.
+async fn answered_unmarked(d: &Desk, p: &workforce_desk::update::Pending) {
+    let c = workforce_desk::CheckIn {
+        id: workforce_desk::crew::new_id(),
+        at: chrono::Utc::now(),
+        agent_id: "desk".into(),
+        kind: "wake".into(),
+        prompt: format!("Your update to the person is due (update {}).", p.id),
+        reply: Some("Here is where things are.".into()),
+    };
+    d.store().put_check_in(&c).await.unwrap();
+}
+
+/// The update is told, with `check_ins` check-ins since `since`.
+async fn told_after(d: &Desk, since: chrono::DateTime<chrono::Utc>, check_ins: i64) {
+    let state = d
+        .store()
+        .update_state("desk", chrono::Utc::now())
+        .await
+        .unwrap();
+    assert!(state.pending.is_none(), "{:?}", state.pending);
+    assert!(state.last_update_at.is_some(), "told");
+    assert_eq!(
+        d.store().wake_ups_since("desk", since).await.unwrap(),
+        check_ins,
+        "check-ins"
+    );
+}
+
 /// A wake-up whose check-in gets no reply leaves the update it carried
 /// for the next look, which posts it once in a check-in of its own.
 #[tokio::test(flavor = "multi_thread")]
@@ -742,23 +800,99 @@ async fn an_update_a_wake_up_carried_unanswered_goes_with_the_next_look() {
         let dir = tempfile::tempdir().unwrap();
         let since = chrono::Utc::now();
         let (overseer, crew, d, writer, llm) = suggesting_by_hand(dir.path(), pool).await;
-        let down = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let is_down = Arc::clone(&down);
-        wiremock::Mock::given(wiremock::matchers::method("POST"))
-            .and(wiremock::matchers::path("/v1/chat/completions"))
-            .and(move |_: &wiremock::Request| is_down.load(std::sync::atomic::Ordering::SeqCst))
-            .respond_with(
-                wiremock::ResponseTemplate::new(400)
-                    .set_body_json(json!({"error": {"message": "down"}})),
-            )
-            .with_priority(1)
-            .mount(&llm)
-            .await;
-        writer.open.notify_one();
-        assert!(!woken(&crew).await.unwrap(), "no reply");
-        down.store(false, std::sync::atomic::Ordering::SeqCst);
+        carried_unanswered(&crew, &d, &writer, &llm).await;
         crew.look_at_updates().await;
         told_once(&overseer, &d, since, 2, false).await;
+    })
+    .await;
+}
+
+/// A wake-up first after a restart, its update's check-in answered but
+/// never marked told, marks it told and carries it no second time.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wake_up_after_an_answered_unmarked_check_in_carries_its_update_no_second_time() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let since = chrono::Utc::now();
+        let (_overseer, crew, d, writer, llm) = suggesting_by_hand(dir.path(), pool).await;
+        let p = carried_unanswered(&crew, &d, &writer, &llm).await;
+        answered_unmarked(&d, &p).await;
+        assert!(woken(&crew).await.unwrap(), "the wake-up ran");
+        let c = d.store().latest_check_in("desk").await.unwrap().unwrap();
+        assert!(
+            !c.prompt.contains("Your update to the person is due"),
+            "carried again: {}",
+            c.prompt
+        );
+        crew.look_at_updates().await;
+        told_after(&d, since, 3).await;
+    })
+    .await;
+}
+
+/// A look queued behind a busy mind, whose update a wake-up's check-in
+/// answered meanwhile without marking it told, marks it told and posts
+/// nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_queued_look_after_a_failed_mark_posts_nothing_more() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let since = chrono::Utc::now();
+        let (_overseer, crew, d, writer, llm) = suggesting_by_hand(dir.path(), pool).await;
+        let p = carried_unanswered(&crew, &d, &writer, &llm).await;
+        let free = Arc::new(tokio::sync::Notify::new());
+        let busy = {
+            let (crew, free) = (Arc::clone(&crew), Arc::clone(&free));
+            tokio::spawn(async move { crew.with_mind("desk", "a test", free.notified()).await })
+        };
+        eventually("the mind busy", async || {
+            (!crew.mind_free("desk")).then_some(())
+        })
+        .await;
+        let queued = {
+            let crew = Arc::clone(&crew);
+            tokio::spawn(async move { crew.look_at_update_once().await })
+        };
+        eventually("a check-in queued", async || {
+            crew.handing.lock().contains("desk").then_some(())
+        })
+        .await;
+        answered_unmarked(&d, &p).await;
+        free.notify_one();
+        busy.await.unwrap();
+        assert!(queued.await.unwrap(), "a look of its own");
+        told_after(&d, since, 2).await;
+    })
+    .await;
+}
+
+/// A look whose writer outlasts its bound writes nothing: the wake-up
+/// waiting for it gathers the update itself and carries it as the one
+/// post.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_gather_past_its_bound_leaves_the_wake_up_the_one_post() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let since = chrono::Utc::now();
+        let (overseer, crew, d, writer, _llm) = suggesting_by_hand(dir.path(), pool).await;
+        crew.set_update_write_within(Duration::from_secs(1));
+        let looking = {
+            let (crew, writer) = (Arc::clone(&crew), Arc::clone(&writer));
+            tokio::spawn(async move {
+                while !writer.entered() {
+                    crew.look_at_updates().await;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+        };
+        eventually("the look gathering", async || {
+            writer.entered().then_some(())
+        })
+        .await;
+        assert!(woken(&crew).await.unwrap(), "the wake-up ran");
+        looking.await.unwrap();
+        crew.look_at_updates().await;
+        told_once(&overseer, &d, since, 1, true).await;
     })
     .await;
 }

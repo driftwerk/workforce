@@ -26,17 +26,24 @@ that it starts none.
 
 ## The rule
 
-A pending update is posted exactly once. Whoever holds the boss's update under its mind,
-and finds the pending row in Postgres still this update and not yet sent, posts it. It
-marks the update sent (`answered`) before it lets go.
+A pending update is posted exactly once. Its one owner is whoever holds the boss's update
+(`CrewHub::updating`):
+- a check-in that carries it (a wake-up's, or the look's own) holds it under the boss's
+  mind;
+- a look's `resume`, `send` and `catch_up` post under the hold alone, since they never
+  wait for the mind.
+
+The owner posts only what it reads afresh from Postgres under the hold: a pending update
+that is not yet sent, and whose check-in did not already answer it (`answered_check_in`).
+It marks the update sent (`answered`, `send`) before it lets go.
 
 ## Design
 
 ### 1. The look lets go before its check-in waits for the mind
 
-`update_of` and `resume` return `eyre::Result<Option<Handed>>`, where `Handed { owner, p }`
-is an update handed to a check-in of its own. `resume` returns `Some(Handed)` where it used
-to run `in_check_in`. Every other branch returns `None`, after the same work it does today.
+`update_of` and `resume` return `eyre::Result<bool>`: whether the update is handed to a
+check-in of its own. `resume` returns `true` where it used to run `in_check_in`. Every
+other branch returns `false`, after the same work it does today.
 
 `look_at_update` gathers under the hold as today, drops it, and only then runs
 `in_check_in`. At most one handed check-in per boss is queued: `CrewHub::handing` is held
@@ -47,14 +54,22 @@ update for the queued check-in, exactly as the old hold made later looks skip.
 
 `in_check_in` yields to the person's own turn as `check_in_on` does, then runs under the
 boss's mind (`with_mind`, which is reentrant). There it takes the hold again
-(`updating_for`) and re-reads the update state:
-- If the pending update is no longer `p`, or `p` is already sent, a wake-up carried it,
-  and the look posts nothing.
-- If the hour's check-ins are spent by now, it leaves `p`, and the next look's `resume`
-  sends it on its own.
+(`updating_for`) and re-reads the update state. It works only on the pending update it
+reads there, never on a copy from before the wait:
+- If no handed update is pending, or it is already sent, a wake-up carried it, and the
+  look posts nothing.
+- If a check-in already answered it without its being marked told (a restart between, a
+  failed mark), it marks it told (`answered`) and posts nothing.
+- If the hour's check-ins are spent by now, it leaves the update, and the next look's
+  `resume` sends it on its own.
 
 Otherwise it runs its check-in. On a reply it calls `answered` with the fresh state, still
-holding the update. With no reply, `p` stays handed for the next look.
+holding the update. With no reply, the update stays handed for the next look.
+
+`answered_check_in` (the latest answered check-in whose prompt carries the update's
+marker) is the one check for an answer not yet marked. `resume`, `in_check_in` and
+`update_for_wake` all use it, so a wake-up that comes first after a restart doesn't carry
+an answered update again.
 
 ### 3. A wake-up waits for a look's gather
 
@@ -62,7 +77,7 @@ holding the update. With no reply, `p` stays handed for the next look.
 held. `Hold` notifies a `tokio::sync::Notify` when it is dropped. The waiter makes its
 `notified()` future before it tries `begin`, so it never misses a release. The wait is
 bounded by `GATHER_WAIT` (2 minutes); past that, the wake-up carries nothing, as it does
-today.
+today. Gathers are bounded so that this never happens while a look may still post (5).
 
 ### 4. No deadlock
 
@@ -74,6 +89,19 @@ mind:
 Every wake-up runs under the mind. The one wake-up that didn't, in `assignments.rs`
 (`wake_about`), now does, as `stalls.rs` and the wake loop already did; it still yields to
 the person's own turn first. A wait for a gather that runs out is logged.
+
+### 5. A gather is bounded within the wait
+
+All of a gather's time that isn't Postgres reads is the update writer (the cheap model),
+and that had no bound. `composed` now gives the writer one deadline for an update, its
+re-ask included: `WRITE_WITHIN` (45 seconds), through `write_by`. Each call is paid for as
+it was taken, or given back when it fails or runs out of time.
+
+A gather writes at most twice: a roundup with nothing to say, then the update. A constant
+assertion keeps `2 * WRITE_WITHIN` below `GATHER_WAIT`. Past the deadline, `composed`,
+`written`, `pend`, `roundup` and `catch_up` return an error, and nothing is pended this
+round. The look logs it and lets go, and the waiting wake-up gathers the update itself and
+carries it as the one post. Otherwise the next look writes it.
 
 ## Edge cases
 
@@ -89,9 +117,13 @@ the person's own turn first. A wait for a gather that runs out is logged.
 - **No reply:** `p` stays handed and unsent, and the next look resumes it. It is never
   lost.
 - **A restart:** nothing in memory survives, and nothing in Postgres is left held.
-  `resume` finds an answered check-in by its marker, or hands `p` again.
-- **A gather longer than `GATHER_WAIT`:** the wake-up goes on without the update, as
-  before this change.
+  Whoever comes first, a look (`resume`) or a wake-up (`update_for_wake`), finds an
+  answered check-in by its marker and marks it told, or hands `p` again.
+- **A failed mark:** a wake-up's check-in answered but `answered` failed to keep it told.
+  A look queued behind the mind finds the answer by its marker, marks it told, and posts
+  nothing.
+- **A writer slower than its bound:** the look writes nothing this round and lets go well
+  within `GATHER_WAIT`. A waiting wake-up gathers and carries the update. One post.
 
 ## Not covered here
 
@@ -117,6 +149,14 @@ a writer that holds its first write until the test lets it go:
   one post, carrying the update, and a look after adds none.
 - **A wake-up with no reply:** the model refuses its check-in, the update stays handed, and
   the next look posts it once in a check-in of its own.
+- **A wake-up first after a restart:** a check-in answered the handed update, but it was
+  never marked told. The next wake-up marks it told and doesn't carry it again.
+- **A queued look after a failed mark:** a look's check-in is queued behind a busy mind
+  when an answered check-in for its update is kept unmarked. Once the mind is free, the
+  look marks the update told and adds no check-in.
+- **A gather past its bound:** the look's writer outlasts a shortened bound while a
+  wake-up waits. The look writes nothing, and the wake-up carries the update as the one
+  post.
 - **Looks behind a busy mind:** one look's check-in waits for the mind, a second look queues
   nothing more, and once the mind is free there is one post.
 - `at_suggest_the_check_in_is_the_one_post` is unchanged.

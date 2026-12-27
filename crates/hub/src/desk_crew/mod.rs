@@ -350,6 +350,9 @@ pub struct CrewHub {
     redecided: Mutex<picture::Redecided>,
     /// Who writes the updates' paragraphs; none: plainly.
     update_writer: Mutex<Option<Arc<dyn updates::UpdateWriter>>>,
+    /// How long the writer may take over one update
+    /// ([`updates::WRITE_WITHIN`], shorter in tests).
+    update_write_within: Mutex<Duration>,
     /// The bosses the person asked for a roundup now ("Roundup now").
     roundup_asked: Mutex<std::collections::HashSet<String>>,
     /// When each boss's full turn was last handed a stall of a session's
@@ -519,11 +522,7 @@ static CREWS: Mutex<Vec<Weak<CrewHub>>> = Mutex::new(Vec::new());
 /// (`updates::Hold`), in memory: one `[desk]` hub per desk store.
 #[doc(hidden)]
 pub fn runs_for(state: &Arc<GatewayState>) -> bool {
-    CREWS
-        .lock()
-        .iter()
-        .filter_map(Weak::upgrade)
-        .any(|c| Arc::ptr_eq(&c.state, state))
+    for_state(state).is_some()
 }
 
 /// `make`'s future, made and boxed in a frame of its own: a debug build
@@ -1157,6 +1156,7 @@ impl CrewHub {
             lanes: Mutex::default(),
             redecided: Mutex::default(),
             update_writer: Mutex::default(),
+            update_write_within: Mutex::new(updates::WRITE_WITHIN),
             roundup_asked: Mutex::default(),
             stalls_handed: Mutex::default(),
             updating: Mutex::default(),

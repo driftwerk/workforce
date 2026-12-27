@@ -18,6 +18,8 @@
 //!   one that doesn't fit is the row's). The text's decision lines, what
 //!   it kept and what still waits are the rows' own words. Off, failed or
 //!   past the day's ceiling, all of it is written plainly from the rows.
+//!   Past its bound ([`WRITE_WITHIN`]) nothing is written that time: the
+//!   next look writes it.
 //! - **Where.** At Act and Act fully the update is its own message
 //!   (`DeliveryKind::Update`). At Watch and Suggest it is handed to a
 //!   check-in, whose message (with its suggestions) is the one post; with
@@ -286,6 +288,12 @@ impl CrewHub {
         *self.update_writer.lock() = Some(writer);
     }
 
+    /// Shortens [`WRITE_WITHIN`], for tests.
+    #[cfg(test)]
+    pub(super) fn set_update_write_within(&self, within: std::time::Duration) {
+        *self.update_write_within.lock() = within;
+    }
+
     /// `n` of the crew's minutes: whole minutes but in tests.
     pub(crate) fn minutes(&self, n: u32) -> Duration {
         Duration::from_std(self.timing.minute).unwrap_or_default() * n as i32
@@ -485,19 +493,20 @@ impl CrewHub {
     /// The session paragraphs and decision lines of `b`: the cheap
     /// model's in the boss's voice when it is on and may be asked, else
     /// plainly from the rows; any it leaves out (or writes out of bounds)
-    /// plainly too.
+    /// plainly too. An error when the model outlasts its bound
+    /// ([`WRITE_WITHIN`]): nothing is written this time.
     pub(super) async fn composed(
         &self,
         boss: &str,
         owner: &str,
         o: &Oversight,
         b: &Batch,
-    ) -> (
+    ) -> eyre::Result<(
         Vec<UpdateSession>,
         Vec<DecisionLine>,
         Option<String>,
         HashMap<Uuid, write::Written>,
-    ) {
+    )> {
         let mut written = update::Composed::default();
         let writer = self.update_writer.lock().clone();
         // Only what it did is worth the model's words, the newest first: the
@@ -518,6 +527,7 @@ impl CrewHub {
         acted.sort_by_key(|d| d.at);
         let something = !b.sessions.is_empty() || !acted.is_empty();
         if let (true, Some(writer), true) = (o.updates.enabled, writer, something) {
+            let by = tokio::time::Instant::now() + *self.update_write_within.lock();
             let billing = writer.billing(boss).await;
             if self.desk.update_take(billing).await.unwrap_or(false) {
                 let input: Vec<(Uuid, String, &Account, Vec<&Done>)> = b
@@ -536,13 +546,10 @@ impl CrewHub {
                     .collect();
                 user.push_str(&update::composer_held(&held));
                 user.push_str(&update::composer_decisions(&acted));
-                let made = writer
-                    .write_billed(boss, owner, update::COMPOSER_SYSTEM, &user)
-                    .await;
-                self.desk
-                    .update_paid(billing, made.as_ref().map(|(_, s)| *s).map_err(|_| ()))
-                    .await;
-                match made.map(|(answer, _)| answer) {
+                let made = self
+                    .write_by(&*writer, billing, by, (boss, owner, &user))
+                    .await?;
+                match made {
                     Ok(answer) => match update::parse_composed(&answer) {
                         Some(got) => written = got,
                         None => tracing::info!(
@@ -563,13 +570,10 @@ impl CrewHub {
                     && self.desk.update_take(billing).await.unwrap_or(false)
                 {
                     user.push_str(&update::reask_for(&long, &broken));
-                    let made = writer
-                        .write_billed(boss, owner, update::COMPOSER_SYSTEM, &user)
-                        .await;
-                    self.desk
-                        .update_paid(billing, made.as_ref().map(|(_, s)| *s).map_err(|_| ()))
-                        .await;
-                    match made.map(|(a, _)| update::parse_composed(&a)) {
+                    let made = self
+                        .write_by(&*writer, billing, by, (boss, owner, &user))
+                        .await?;
+                    match made.map(|a| update::parse_composed(&a)) {
                         Ok(Some(again)) => {
                             written = update::merge_composed(std::mem::take(&mut written), again)
                         }
@@ -604,7 +608,31 @@ impl CrewHub {
             .collect();
         let decisions = update::decision_lines(&b.decisions, &written.decisions);
         let headline = written.headline.as_deref().and_then(update::headline_line);
-        (sessions, decisions, headline, written.said)
+        Ok((sessions, decisions, headline, written.said))
+    }
+
+    /// `writer`'s answer to `user` for `boss`'s update, by `by`, its call
+    /// paid as taken under `billing`, or given back when it failed or ran
+    /// out of time; an error past `by`.
+    async fn write_by(
+        &self,
+        writer: &dyn UpdateWriter,
+        billing: workforce_desk::account::Billing,
+        by: tokio::time::Instant,
+        (boss, owner, user): (&str, &str, &str),
+    ) -> eyre::Result<eyre::Result<String>> {
+        let made = tokio::time::timeout_at(
+            by,
+            writer.write_billed(boss, owner, update::COMPOSER_SYSTEM, user),
+        )
+        .await;
+        let paid = match &made {
+            Ok(Ok((_, served))) => Ok(*served),
+            _ => Err(()),
+        };
+        self.desk.update_paid(billing, paid).await;
+        made.map(|m| m.map(|(answer, _)| answer))
+            .map_err(|_| eyre::eyre!("the update's writer ran past its bound"))
     }
 
     /// What of `c`'s items for `b`'s sessions breaks the writing contract
@@ -707,7 +735,8 @@ impl CrewHub {
         }
     }
 
-    /// `b` written as an update for `owner`: its extras and its text.
+    /// `b` written as an update for `owner`: its extras and its text; an
+    /// error when its writer ran past its bound ([`Self::composed`]).
     pub(super) async fn written(
         &self,
         boss: &str,
@@ -715,8 +744,8 @@ impl CrewHub {
         o: &Oversight,
         b: &Batch,
         now: DateTime<Utc>,
-    ) -> (MentionedUpdate, String, bool) {
-        let (sessions, decisions, headline, wrote) = self.composed(boss, owner, o, b).await;
+    ) -> eyre::Result<(MentionedUpdate, String, bool)> {
+        let (sessions, decisions, headline, wrote) = self.composed(boss, owner, o, b).await?;
         let tz = self.desk.timezone();
         let composed_headline = headline.is_some();
         let full = self.level_now(boss, o).0 == workforce_common::oversight::Level::Full;
@@ -873,7 +902,7 @@ impl CrewHub {
             .map(BossDecision::said)
             .collect();
         let text = update::render(&u, &decided);
-        (u, text, composed_headline)
+        Ok((u, text, composed_headline))
     }
 
     /// Looks at every boss's update once: sends one written but not yet
@@ -941,8 +970,8 @@ impl CrewHub {
         // while it waits for this gather: let go of the update first.
         let checked = match handed {
             // One check-in of its own queued for a boss's update at a time.
-            Ok(Some(h)) => match Hold::begin(&self.handing, &self.updated, &boss) {
-                Some(_queued) => self.in_check_in(service, o, h).await,
+            Ok(true) => match Hold::begin(&self.handing, &self.updated, &boss) {
+                Some(_queued) => self.in_check_in(service, o).await,
                 None => Ok(()),
             },
             done => done.map(|_| ()),
@@ -953,18 +982,16 @@ impl CrewHub {
         true
     }
 
-    async fn update_of(
-        &self,
-        service: &Arc<AgentService>,
-        o: &Oversight,
-    ) -> eyre::Result<Option<Handed>> {
+    /// Looks at `service`'s update: whether it is handed to a check-in of
+    /// its own, which runs once the look lets go.
+    async fn update_of(&self, service: &Arc<AgentService>, o: &Oversight) -> eyre::Result<bool> {
         let boss = service.agent_id.as_str();
         // A boss that runs as one conversation tells the person itself.
         if !self.runs_classic(boss) {
-            return Ok(None);
+            return Ok(false);
         }
         let Some(owner) = self.person(Some(service)) else {
-            return Ok(None);
+            return Ok(false);
         };
         let now = Utc::now();
         let store = self.desk.store();
@@ -984,7 +1011,7 @@ impl CrewHub {
                 state.pending = None;
             } else if held && p.sent.is_none() {
                 self.poke_at_release(boss);
-                return Ok(None);
+                return Ok(false);
             } else {
                 return self.resume(service, &owner, o, &state, p).await;
             }
@@ -1000,11 +1027,11 @@ impl CrewHub {
                 return self
                     .catch_up(service, &owner, o, &state, since)
                     .await
-                    .map(|()| None);
+                    .map(|()| false);
             }
             (Some(_), None) => {
                 self.poke_at_release(boss);
-                return Ok(None);
+                return Ok(false);
             }
             (None, None) => false,
         };
@@ -1039,15 +1066,15 @@ impl CrewHub {
             // All of it waits for the roundup, or for the person's asking:
             // routed, and nothing goes now.
             store.update_routed(boss, now, &b.told).await?;
-            return Ok(None);
+            return Ok(false);
         }
         let gather_since = match (b.change, state.gather_since) {
-            (Change::None, None) => return Ok(None),
+            (Change::None, None) => return Ok(false),
             (Change::None, Some(_)) => {
                 // What was gathered no longer says anything (undone, or
                 // told another way): nothing to send.
                 store.update_regather(boss, &b.told).await?;
-                return Ok(None);
+                return Ok(false);
             }
             (c, since) => {
                 let result = c == Change::Result;
@@ -1059,7 +1086,7 @@ impl CrewHub {
         };
         if away || held {
             self.poke_at_release(boss);
-            return Ok(None);
+            return Ok(false);
         }
         let read = service
             .sessions
@@ -1079,7 +1106,7 @@ impl CrewHub {
             now,
             (every, max_wait, gap),
         ) {
-            return Ok(None);
+            return Ok(false);
         }
         let (level, _) = self.level_now(boss, o);
         let p = self.pend(boss, &owner, o, &b, now, !level.acts()).await?;
@@ -1113,7 +1140,7 @@ impl CrewHub {
             .await
             .unwrap_or_default();
         let b = self.batch(service, o, state, now, Some(since)).await;
-        let (mut u, _, composed) = self.written(boss, owner, o, &b, now).await;
+        let (mut u, _, composed) = self.written(boss, owner, o, &b, now).await?;
         let mut lines: Vec<(SectionKey, Said)> = Vec::new();
         // What the person can answer or lift, each with its session.
         for n in &u.needs_you {
@@ -1313,7 +1340,7 @@ impl CrewHub {
         now: DateTime<Utc>,
         handed: bool,
     ) -> eyre::Result<Pending> {
-        let (u, text, _) = self.written(boss, owner, o, b, now).await;
+        let (u, text, _) = self.written(boss, owner, o, b, now).await?;
         let p = Pending {
             id: Uuid::new_v4(),
             text,
@@ -1331,7 +1358,8 @@ impl CrewHub {
 
     /// Sends the pending `p`, as it was written: handed to a check-in while
     /// one may run (it ran already when its check-in answered), else as an
-    /// update of its own.
+    /// update of its own. Whether it waits for a check-in of its own,
+    /// once the look lets go ([`Self::in_check_in`]).
     async fn resume(
         &self,
         service: &Arc<AgentService>,
@@ -1339,38 +1367,25 @@ impl CrewHub {
         o: &Oversight,
         state: &UpdateState,
         p: Pending,
-    ) -> eyre::Result<Option<Handed>> {
+    ) -> eyre::Result<bool> {
         let boss = service.agent_id.as_str();
         // Its check-in answered it already: only what follows is left.
         if p.handed && p.sent.is_some() {
-            return self.told(service, owner, state, &p).await.map(|()| None);
+            return self.told(service, owner, state, &p).await.map(|()| false);
         }
         if p.handed {
-            // A check-in that answered it before a restart was its post.
-            let answered = self
-                .desk
-                .store()
-                .latest_check_in(boss)
-                .await
-                .ok()
-                .flatten()
-                .filter(|c| c.prompt.contains(&marker(&p)))
-                .and_then(|c| c.reply);
-            if let Some(reply) = answered {
+            if let Some(reply) = self.answered_check_in(boss, &p).await {
                 return self
                     .answered(service, owner, state, &p, &reply)
                     .await
-                    .map(|()| None);
+                    .map(|()| false);
             }
             if matches!(self.budget(boss, o).await, Ok(Budget::Open)) {
-                return Ok(Some(Handed {
-                    owner: owner.to_string(),
-                    p,
-                }));
+                return Ok(true);
             }
             // The check-ins are spent: the update goes out on its own.
         }
-        self.send(service, owner, state, p).await.map(|()| None)
+        self.send(service, owner, state, p).await.map(|()| false)
     }
 
     /// The prompt's part that hands `p` to a check-in, found again by its
@@ -1392,7 +1407,7 @@ impl CrewHub {
     /// None when nothing changed.
     pub(super) async fn update_for_wake(
         &self,
-        service: &AgentService,
+        service: &Arc<AgentService>,
         o: &Oversight,
     ) -> Option<(Pending, String, Hold<'_>)> {
         let boss = service.agent_id.as_str();
@@ -1405,7 +1420,15 @@ impl CrewHub {
             return None;
         }
         let p = match state.pending.clone() {
-            Some(p) if p.handed && p.sent.is_none() => p,
+            Some(p) if p.handed && p.sent.is_none() => {
+                if let Some(reply) = self.answered_check_in(boss, &p).await {
+                    if let Err(e) = self.answered(service, &owner, &state, &p, &reply).await {
+                        tracing::warn!(error = %format!("{e:#}"), "marking a check-in's update told failed");
+                    }
+                    return None;
+                }
+                p
+            }
             Some(_) => return None,
             None => {
                 let b = self.batch(service, o, &state, now, None).await;
@@ -1442,34 +1465,38 @@ impl CrewHub {
         }
     }
 
-    /// Gives `h`'s update a check-in of its own at Watch or Suggest: its
-    /// message, with its suggestions, is the update. Under the boss's mind
-    /// it takes the update again and reads it afresh: one a wake-up carried
-    /// meanwhile, or one the hour's check-ins no longer allow, is left be.
-    async fn in_check_in(
-        &self,
-        service: &Arc<AgentService>,
-        o: &Oversight,
-        h: Handed,
-    ) -> eyre::Result<()> {
+    /// Gives `service`'s handed update a check-in of its own at Watch or
+    /// Suggest: its message, with its suggestions, is the update. Under the
+    /// boss's mind it takes the update again and reads it afresh: one a
+    /// wake-up carried meanwhile, or one the hour's check-ins no longer
+    /// allow, is left be.
+    async fn in_check_in(&self, service: &Arc<AgentService>, o: &Oversight) -> eyre::Result<()> {
         let boss = service.agent_id.as_str();
         self.yield_to_person(boss).await;
         self.with_mind(boss, "a check-in", async {
-            let Some(_one) = self.updating_for(boss).await else {
+            let (Some(_one), Some(owner)) =
+                (self.updating_for(boss).await, self.person(Some(service)))
+            else {
                 return Ok(());
             };
             let state = self.desk.store().update_state(boss, Utc::now()).await?;
-            let still = state
+            let Some(p) = state
                 .pending
-                .as_ref()
-                .is_some_and(|p| p.id == h.p.id && p.sent.is_none());
-            if !still || !matches!(self.budget(boss, o).await, Ok(Budget::Open)) {
+                .clone()
+                .filter(|p| p.handed && p.sent.is_none())
+            else {
+                return Ok(());
+            };
+            if let Some(reply) = self.answered_check_in(boss, &p).await {
+                return self.answered(service, &owner, &state, &p, &reply).await;
+            }
+            if !matches!(self.budget(boss, o).await, Ok(Budget::Open)) {
                 return Ok(());
             }
             let (level, _) = self.level_now(boss, o);
             let prompt = format!(
                 "{CHECK_IN} {} (You oversee the crew at level {}.) {}",
-                Self::handing(&h.p),
+                Self::handing(&p),
                 level.as_str(),
                 match self.unbound_given(boss, o) {
                     true => Self::boss_hint(o),
@@ -1478,14 +1505,28 @@ impl CrewHub {
             );
             // A check-in like any other: it counts against the hour's.
             match self
-                .check_in_on(service, &h.owner, "wake", &prompt, 0, None, false)
+                .check_in_on(service, &owner, "wake", &prompt, 0, None, false)
                 .await
             {
-                Some(reply) => self.answered(service, &h.owner, &state, &h.p, &reply).await,
+                Some(reply) => self.answered(service, &owner, &state, &p, &reply).await,
                 None => Ok(()),
             }
         })
         .await
+    }
+
+    /// The reply of the check-in that carried `p`, when it answered but `p`
+    /// was never marked told (a restart between, a failed mark): it was
+    /// `p`'s post.
+    async fn answered_check_in(&self, boss: &str, p: &Pending) -> Option<String> {
+        self.desk
+            .store()
+            .latest_check_in(boss)
+            .await
+            .ok()
+            .flatten()
+            .filter(|c| c.prompt.contains(&marker(p)))
+            .and_then(|c| c.reply)
     }
 
     /// `boss`'s update, taken once the look holding it lets go: only ever
@@ -1868,6 +1909,14 @@ fn marker(p: &Pending) -> String {
 /// without the update.
 const GATHER_WAIT: std::time::Duration = std::time::Duration::from_secs(2 * 60);
 
+/// The longest an update's writer takes over one update, its re-ask
+/// included. A gather writes at most twice (a roundup with nothing to
+/// say, then the update), so it is done within [`GATHER_WAIT`]: a wake-up
+/// never stops waiting for a look that may still post.
+pub(super) const WRITE_WITHIN: std::time::Duration = std::time::Duration::from_secs(45);
+
+const _: () = assert!(2 * WRITE_WITHIN.as_secs() < GATHER_WAIT.as_secs());
+
 /// A boss's key in one of the crew's sets (its update being looked at, its
 /// update's check-in queued), held by one at a time; let go when dropped,
 /// waking whatever waits for it ([`CrewHub::updating_for`]). Held in
@@ -1897,12 +1946,6 @@ impl Drop for Hold<'_> {
         self.set.lock().remove(&self.boss);
         self.freed.notify_waiters();
     }
-}
-
-/// An update handed to a check-in of its own, once its look lets go.
-struct Handed {
-    owner: String,
-    p: Pending,
 }
 
 /// Looks at the bosses' updates every minute: an update gathers for
