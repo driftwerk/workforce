@@ -94,7 +94,7 @@ pub(super) fn answered_after(
         dm.messages[asked + 1..]
             .iter()
             .take_while(|m| m.role != MessageRole::User)
-            .filter(|m| !m.desk.as_ref().is_some_and(|d| d.delivery.is_some()))
+            .filter(|m| m.desk.as_ref().is_none_or(|d| d.delivery.is_none()))
             .last()
             .filter(|m| {
                 m.role == MessageRole::Assistant
