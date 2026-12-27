@@ -55,10 +55,9 @@ struct Fake {
     fleet: Fleet,
     mid_run: bool,
     script: Mutex<VecDeque<Turn>>,
-    inputs: Mutex<Vec<String>>,
-    /// The conversation each of [`Self::inputs`] was given to: a sweep on
-    /// a store the tests share wakes any conversation waiting there.
-    ran_for: Mutex<Vec<Uuid>>,
+    /// Each turn's input, with the conversation it was given to: a sweep
+    /// on a store the tests share wakes any conversation waiting there.
+    inputs: Mutex<Vec<(Uuid, String)>>,
     follow_ups: Mutex<Vec<String>>,
     followed: Mutex<Vec<String>>,
     said: Mutex<Vec<String>>,
@@ -105,7 +104,6 @@ impl Fake {
             mid_run,
             script: Mutex::new(script.into_iter().collect()),
             inputs: Mutex::default(),
-            ran_for: Mutex::default(),
             follow_ups: Mutex::default(),
             followed: Mutex::default(),
             said: Mutex::default(),
@@ -154,17 +152,16 @@ impl Fake {
     }
 
     fn inputs(&self) -> Vec<String> {
-        self.inputs.lock().clone()
+        self.inputs.lock().iter().map(|(_, i)| i.clone()).collect()
     }
 
     /// The inputs given to `c`'s turns alone, oldest first.
     fn inputs_of(&self, c: Uuid) -> Vec<String> {
-        let (inputs, ran_for) = (self.inputs.lock(), self.ran_for.lock());
-        inputs
+        self.inputs
+            .lock()
             .iter()
-            .zip(ran_for.iter())
-            .filter(|(_, of)| **of == c)
-            .map(|(input, _)| input.clone())
+            .filter(|(of, _)| *of == c)
+            .map(|(_, input)| input.clone())
             .collect()
     }
 }
@@ -243,8 +240,7 @@ impl Hands for Fake {
         }
         self.works.lock().push(work);
         self.phones.lock().push(turn.phones());
-        self.ran_for.lock().push(c.id);
-        self.inputs.lock().push(input.to_string());
+        self.inputs.lock().push((c.id, input.to_string()));
         let gate = self.gate.notified();
         self.began.notify_waiters();
         if *self.held.lock() {
@@ -344,6 +340,8 @@ impl Hands for Fake {
     async fn still_needs(&self, _: &Conversation, _: &str) -> bool {
         true
     }
+
+    async fn keep_up(&self, _: &Conversation) {}
 
     async fn stop_retired(&self, retired: &[Conversation]) {
         self.stopped.lock().extend(retired.iter().map(|c| c.id));
@@ -760,38 +758,11 @@ pub(super) async fn a_turn_lost_with_its_replica_is_given_again_said_so(store: A
     runner(&store, &next).swept(Duration::ZERO).await.unwrap();
     // The sweep wakes whatever waits in the store, which the Postgres run
     // shares with the tests before this one: only `c`'s turns are counted.
-    let given = async || {
-        let pending = store.pending(c.id, 10).await.unwrap().len();
-        (pending == 0 && next.inputs_of(c.id).len() == 1).then_some(())
-    };
-    let mut seen = None;
-    for _ in 0..200 {
-        seen = given().await;
-        if seen.is_some() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    if seen.is_none() {
-        let pending = store.pending(c.id, 10).await.unwrap().len();
-        let ran: Vec<(Uuid, String)> = next
-            .ran_for
-            .lock()
-            .iter()
-            .copied()
-            .zip(
-                next.inputs()
-                    .into_iter()
-                    .map(|i| i.chars().take(120).collect()),
-            )
-            .collect();
-        panic!(
-            "c ({}) not given again once: {pending} pending, turns {ran:?}",
-            c.id
-        );
-    }
+    until(|| async {
+        store.pending(c.id, 10).await.unwrap().is_empty() && next.inputs_of(c.id).len() == 1
+    })
+    .await;
     let inputs = next.inputs_of(c.id);
-    assert_eq!(inputs.len(), 1, "given again once");
     assert!(
         inputs[0].contains("(again: you may have seen this"),
         "the sweep found it, no new notice needed: {}",
