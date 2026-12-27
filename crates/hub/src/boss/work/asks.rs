@@ -2,8 +2,9 @@
 //! as an ask the hub keeps, not the model, tied to their words by their
 //! notice's key wherever they wrote them. An ask the boss leaves open with
 //! nothing it waits on when its turn ends comes back to it to carry on, at
-//! most [`CARRIES_MAX`] times and further apart each time; past that it
-//! waits on the person, who is told the boss stalled on it. Only the boss
+//! most [`CARRIES_MAX`] times and further apart each time; past that the
+//! person is told the boss stalled on it, and only once they were does it
+//! wait on them ([`given_up`]). Only the boss
 //! closes an ask, never the hub on its behalf: with `crew.work`, by saying
 //! `done` as it tells the person, or by a reaction that is the whole answer;
 //! and only once it replied to them where they asked it ([`replied`]).
@@ -346,6 +347,12 @@ fn stalled(item: &WorkItem) -> bool {
     the_boss_holds(item) && item.watch.is_none() && item.due_at.is_none() && item.waits_on.is_none()
 }
 
+/// Whether the boss is given up on for `item`: stalled past its most times
+/// back, with its person still to be told, since its `carry_at`.
+fn is_given_up(item: &WorkItem) -> bool {
+    stalled(item) && item.carries >= CARRIES_MAX && item.carry_at.is_some()
+}
+
 /// How long an ask that came back `carries` times waits to come back again.
 fn carry_wait(carries: i32) -> chrono::Duration {
     CARRY_FIRST * CARRY_GROWS.pow(u32::try_from(carries.clamp(0, CARRIES_MAX)).unwrap_or(0))
@@ -382,7 +389,8 @@ fn carry_notice(item: &WorkItem, at: DateTime<Utc>) -> NewNotice {
 
 /// Brings back to their bosses up to `limit` asks whose time to carry on
 /// has come, each once however many replicas sweep, past the items in
-/// `skipping`; one no longer stalled is let be.
+/// `skipping`; one no longer stalled is let be, and one given up on is left
+/// to its conversation, which tells the person.
 pub async fn tell_carried(
     store: &dyn BossStore,
     limit: usize,
@@ -396,6 +404,10 @@ pub async fn tell_carried(
         .take(limit)
     {
         let Some(at) = item.carry_at else { continue };
+        if is_given_up(&item) {
+            told.given_up.push((item.acting(), item.id));
+            continue;
+        }
         let notice = stalled(&item).then(|| carry_notice(&item, at));
         let fired = store.fire_carry(item.id, at, notice.as_ref());
         match speaking(phone(&item), fired).await {
@@ -412,41 +424,54 @@ pub async fn tell_carried(
 
 /// What a kept turn of `c` leaves its work list owing: stale items brought
 /// from the classic boss archived, each stalled ask owed back to the boss
-/// in its time, and one that came back its most times left waiting on the
-/// person; those, to tell the person of.
+/// in its time, and one that came back its most times given up on; those,
+/// to tell the person of ([`given_up`]).
 pub async fn after_turn(store: &dyn BossStore, c: &Conversation) -> Result<Vec<WorkItem>> {
     let items = super::held(store, c).await?;
     let now = store.now().await?;
     for item in super::stale::archived(&items, c.imported_at, now) {
         store.save_item(&item).await?;
     }
-    let mut stuck = Vec::new();
-    for ask in items.iter().filter(|i| stalled(i)) {
-        match ask.carries >= CARRIES_MAX {
-            true => {
-                store.uncarry(ask.id).await?;
-                stuck.extend(store.save_item(&left_to_person(ask)).await?);
-            }
-            false if ask.carry_at.is_none() => {
-                store.carry(ask.id, now + carry_wait(ask.carries)).await?;
-            }
-            false => {}
-        }
+    for ask in items.iter().filter(|i| stalled(i) && i.carry_at.is_none()) {
+        let at = match ask.carries >= CARRIES_MAX {
+            true => now,
+            false => now + carry_wait(ask.carries),
+        };
+        store.carry(ask.id, at).await?;
     }
-    Ok(stuck)
+    given_up(store, c).await
 }
 
-/// `ask`, stalled past its most times back, waiting on the person.
-fn left_to_person(ask: &WorkItem) -> WorkItem {
-    WorkItem {
-        state: ItemState::Waiting,
-        holder: Holder::Person,
-        waits_on: Some(format!(
-            "the person: it came back to you {} times unfinished, and they were told",
-            ask.carries
-        )),
-        ..ask.clone()
-    }
+/// The asks of `c` the boss is given up on, whose person is still to be
+/// told: each stays the boss's, and owed, until they were
+/// ([`left_to_person`]), so a hub that stops in between tells them later.
+pub async fn given_up(store: &dyn BossStore, c: &Conversation) -> Result<Vec<WorkItem>> {
+    let mut items = super::held(store, c).await?;
+    items.retain(is_given_up);
+    Ok(items)
+}
+
+/// Leaves `ask`, given up on, waiting on the person, who was told: whether
+/// it was still given up on as it is here.
+pub async fn left_to_person(store: &dyn BossStore, ask: &WorkItem) -> Result<bool> {
+    let Some(at) = ask.carry_at else {
+        return Ok(false);
+    };
+    let waits_on = format!(
+        "the person: it came back to you {} times unfinished, and they were told",
+        ask.carries
+    );
+    store.leave_to_person(ask.id, at, &waits_on).await
+}
+
+/// What telling the person of `ask`, given up on, is known by: the same
+/// however often it is tried, and another should the ask stall again.
+pub fn stuck_event(ask: &WorkItem) -> String {
+    format!(
+        "stuck:{}:{}",
+        ask.id,
+        ask.carry_at.map_or(0, |at| at.timestamp_micros())
+    )
 }
 
 /// What the person is told of `ask`, which the boss stalled on.

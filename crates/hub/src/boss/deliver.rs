@@ -351,18 +351,20 @@ pub(crate) async fn keep_card(
 }
 
 /// Posts `word`, the hub's own, in `c`'s person's DM or its thread the
-/// word names, as a notice weighed as `stamp` says.
+/// word names, as a notice weighed as `stamp` says: as its row `row`.
 pub(crate) async fn notice(
     service: &AgentService,
     c: &Conversation,
     word: &Word,
     stamp: Stamp,
+    row: Uuid,
 ) -> Result<()> {
-    crate::desk_surface::deliver(
+    crate::desk_surface::deliver_as(
         service,
         &c.key.person,
         &super::person::told_in(c, word.thread.clone()),
         crate::desk_surface::Delivery::text(DeliveryKind::Notice, &word.text).stamped(stamp),
+        row.to_string(),
     )
     .await
     .map(drop)
@@ -382,6 +384,49 @@ where
     F: FnOnce(Stamp) -> Fut,
     Fut: Future<Output = Result<()>>,
 {
+    let id = held_id(c.id, &word.event, &word.text);
+    deliver_as(store, c, cadence, tz, word, id, post).await
+}
+
+/// [`deliver`], once for the word's event however often it is tried: as one
+/// row, in the DM (`posted` says whether it is there) or held, whichever
+/// the person's settings said when it first went.
+pub(crate) async fn deliver_once<F, Fut>(
+    store: &dyn BossStore,
+    c: &Conversation,
+    cadence: &Cadence,
+    tz: Tz,
+    word: &Word,
+    posted: impl FnOnce(Uuid) -> bool,
+    post: F,
+) -> Result<()>
+where
+    F: FnOnce(Stamp, Uuid) -> Fut,
+    Fut: Future<Output = Result<()>>,
+{
+    let row = Uuid::new_v5(&c.id, format!("once:{}", word.event).as_bytes());
+    if posted(row) || store.was_held(row).await? {
+        return Ok(());
+    }
+    deliver_as(store, c, cadence, tz, word, row, |stamp| post(stamp, row))
+        .await
+        .map(drop)
+}
+
+/// [`deliver`], held as `id` when it is.
+async fn deliver_as<F, Fut>(
+    store: &dyn BossStore,
+    c: &Conversation,
+    cadence: &Cadence,
+    tz: Tz,
+    word: &Word,
+    id: Uuid,
+    post: F,
+) -> Result<Delivered>
+where
+    F: FnOnce(Stamp) -> Fut,
+    Fut: Future<Output = Result<()>>,
+{
     let now = Utc::now();
     match weighed(word.saying, cadence, now, &tz) {
         Ok(stamp) => {
@@ -390,7 +435,7 @@ where
         }
         Err(held) => {
             let holding = Holding {
-                id: held_id(c.id, &word.event, &word.text),
+                id,
                 about: None,
                 text: word.text.clone(),
                 card: None,
@@ -548,6 +593,43 @@ mod tests {
         .await
         .unwrap();
         (d, posted.into_inner())
+    }
+
+    /// Said once however its settings weigh it when it is tried again:
+    /// posted then held, or held then posted; and another event is said.
+    #[tokio::test]
+    async fn a_word_said_once_is_one_row_posted_or_held() {
+        let store = MemoryBossStore::default();
+        let c = conversation(&store).await;
+        let quiet = Cadence::preset("very_quiet").unwrap();
+        let rows = parking_lot::Mutex::new(Vec::new());
+        let say = |event: &str, saying| {
+            let word = Word {
+                event: event.into(),
+                ..word(saying, "I've stopped on it.")
+            };
+            let (store, c, quiet, rows) = (&store, &c, &quiet, &rows);
+            async move {
+                let posted = |row| rows.lock().contains(&row);
+                deliver_once(store, c, quiet, chrono_tz::UTC, &word, posted, |_, row| {
+                    rows.lock().push(row);
+                    async { Ok(()) }
+                })
+                .await
+                .unwrap();
+            }
+        };
+        let routine = Saying::Report(EventKind::Routine);
+        let so_far = async || (rows.lock().len(), store.held(c.id).await.unwrap().len());
+        say("stuck:1", Saying::Answer).await;
+        say("stuck:1", routine).await;
+        assert_eq!(so_far().await, (1, 0), "posted, never held too");
+        say("stuck:2", routine).await;
+        say("stuck:2", routine).await;
+        say("stuck:2", Saying::Answer).await;
+        assert_eq!(so_far().await, (1, 1), "held, never posted too");
+        say("stuck:3", routine).await;
+        assert_eq!(so_far().await, (1, 2), "the same words of another event");
     }
 
     #[tokio::test]

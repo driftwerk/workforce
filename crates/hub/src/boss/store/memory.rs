@@ -1935,12 +1935,29 @@ impl BossStore for MemoryBossStore {
             .is_some())
     }
 
-    async fn uncarry(&self, id: Uuid) -> Result<()> {
-        if let Some(item) = self.rows.lock().items.get_mut(&id) {
-            item.carries = 0;
-            item.carry_at = None;
-        }
-        Ok(())
+    async fn leave_to_person(
+        &self,
+        id: Uuid,
+        carry_at: DateTime<Utc>,
+        waits_on: &str,
+    ) -> Result<bool> {
+        Ok(self
+            .rows
+            .lock()
+            .items
+            .get_mut(&id)
+            .filter(|i| {
+                i.state.is_open() && i.holder == Holder::Boss && i.carry_at == Some(carry_at)
+            })
+            .map(|item| {
+                item.state = ItemState::Waiting;
+                item.holder = Holder::Person;
+                item.waits_on = Some(waits_on.into());
+                item.carries = 0;
+                item.carry_at = None;
+                item.updated_at = Utc::now();
+            })
+            .is_some())
     }
 
     async fn replied(&self, ids: &[Uuid], at: DateTime<Utc>) -> Result<()> {
@@ -2138,6 +2155,10 @@ impl BossStore for MemoryBossStore {
                 Ok(true)
             }
         }
+    }
+
+    async fn was_held(&self, id: Uuid) -> Result<bool> {
+        Ok(self.rows.lock().held.contains_key(&id))
     }
 
     async fn held(&self, conversation: Uuid) -> Result<Vec<Held>> {

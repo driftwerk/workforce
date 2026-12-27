@@ -690,12 +690,28 @@ impl Hands for HubHands {
             &o.updates.cadence,
             crew.desk().timezone(),
             &word,
-            |stamp| super::deliver::notice(&service, c, &word, stamp),
+            |stamp| super::deliver::notice(&service, c, &word, stamp, Uuid::new_v4()),
         )
         .await;
         if let Err(e) = delivered {
             tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the boss's word in its DM couldn't be posted");
         }
+    }
+
+    async fn say_once(&self, c: &Conversation, word: &Word) -> Result<()> {
+        let (crew, service, o) = self
+            .boss(c)
+            .ok_or_else(|| eyre!("the boss {} is gone", c.key.agent))?;
+        super::deliver::deliver_once(
+            self.bosses.store.as_ref(),
+            c,
+            &o.updates.cadence,
+            crew.desk().timezone(),
+            word,
+            |row| has_row(service.sessions.as_ref(), DESK_CHANNEL, &c.key.person, row),
+            |stamp, row| super::deliver::notice(&service, c, word, stamp, row),
+        )
+        .await
     }
 
     async fn compact(&self, c: &Conversation) {

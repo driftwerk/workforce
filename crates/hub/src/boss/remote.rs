@@ -36,7 +36,7 @@ use super::store::{BossStore, Conversation};
 use super::{BossKey, Bosses};
 use crate::boss_links::conversation::{boss_channel, is_desk_boss_channel, BossConversation};
 pub(crate) use crate::boss_links::links::{converses, takes_notices};
-use crate::desk_crew::conversing::cards::put_card;
+use crate::desk_crew::conversing::cards::{has_row, put_card};
 use crate::gateway::GatewayState;
 use crate::serve::AgentService;
 
@@ -155,6 +155,43 @@ pub(crate) async fn told(
             let delivery = crate::desk_surface::Delivery::told(&word.text, turn).stamped(stamp);
             crate::desk_surface::deliver(service, &c.key.person, &target(c), delivery).await?;
             Ok(())
+        },
+    )
+    .await
+}
+
+/// [`told`], by no turn, once for the word's event however often it is
+/// tried.
+pub(crate) async fn told_once(
+    state: &GatewayState,
+    store: &dyn BossStore,
+    service: &AgentService,
+    c: &Conversation,
+    word: &Word,
+) -> Result<()> {
+    let cadence = super::updates::of(
+        store,
+        c,
+        state.uplinks.oversight.of(service).updates.cadence,
+    )
+    .await;
+    let to = target(c);
+    super::deliver::deliver_once(
+        store,
+        c,
+        &cadence,
+        service.config.user_timezone(),
+        word,
+        |row| has_row(service.sessions.as_ref(), &to.channel, &c.key.person, row),
+        |stamp, row| {
+            let delivery = crate::desk_surface::Delivery::told(&word.text, None).stamped(stamp);
+            let row = row.to_string();
+            let to = &to;
+            async move {
+                crate::desk_surface::deliver_as(service, &c.key.person, to, delivery, row)
+                    .await
+                    .map(drop)
+            }
         },
     )
     .await
