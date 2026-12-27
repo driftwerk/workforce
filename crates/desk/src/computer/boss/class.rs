@@ -1177,6 +1177,9 @@ pub fn merges_to_check(command: &str) -> Option<Vec<PrMerge>> {
                 continue;
             }
             Some("gh") if gh_merges(args) => {
+                if args.iter().any(|a| a.starts_with("--hostname")) {
+                    return None;
+                }
                 let m = match args {
                     ["pr", "merge", rest @ ..] => pr_merge(dir.as_deref(), rest),
                     ["api", rest @ ..] => api_merge(dir.as_deref(), rest),
@@ -1197,6 +1200,21 @@ pub fn merges_to_check(command: &str) -> Option<Vec<PrMerge>> {
                 if match args {
                     ["pr", "merge", ..] => true,
                     ["pr", sub, ..] => !sub.starts_with('-'),
+                    // Only one that reads: a merge may be named another way
+                    // (its whole address).
+                    ["api", rest @ ..] => !rest.iter().any(|a| {
+                        [
+                            "-X",
+                            "--method",
+                            "-f",
+                            "--raw-field",
+                            "-F",
+                            "--field",
+                            "--input",
+                        ]
+                        .iter()
+                        .any(|w| a.starts_with(w))
+                    }),
                     [first, ..] => !first.starts_with('-'),
                     [] => true,
                 } =>
@@ -1825,6 +1843,7 @@ mod tests {
             ("gh pr merge 7 --disable-auto", Some(vec![])),
             ("gh pr comment 7 --body 'ready: pr merge'", Some(vec![])),
             ("gh pr view 7", Some(vec![])),
+            ("gh api repos/acme/web/pulls/7/merge", Some(vec![])),
             ("cargo test && git push", Some(vec![])),
             ("cat <<E\nmerge the branch\nE", Some(vec![])),
         ] {
@@ -1854,6 +1873,9 @@ mod tests {
             "pushd web && gh pr merge 7",
             "git checkout other && gh pr merge",
             "curl -X PUT https://api.github.com/repos/acme/web/pulls/7/merge",
+            "gh api -X PUT https://api.github.com/repos/acme/web/pulls/7/merge",
+            "gh api --method=PUT repos/acme/web/pulls/{n}/merge",
+            "gh api --hostname ghe.example -X PUT repos/acme/web/pulls/7/merge",
             r#"gh api graphql -f query='mutation { mergePullRequest(input: {}) { clientMutationId } }'"#,
         ] {
             assert_eq!(told(command), None, "{command}");

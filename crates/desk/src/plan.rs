@@ -1928,7 +1928,8 @@ pub const MERGE_UNCLEAR: &str =
 
 /// What a session does instead of one refused as [`MERGE_UNCLEAR`].
 pub const MERGE_PLAINLY: &str = "Run the merge as a command of its own that names it: \
-gh pr merge <number> -R <owner>/<repo>.";
+gh pr merge <number> -R <owner>/<repo>. If it merges nothing and only its text says so, put \
+that text in a file.";
 
 /// Why a session's merge is refused (`why`), as a refused call says it,
 /// with [`MERGE_INSTEAD`].

@@ -1218,6 +1218,12 @@ impl Desk {
             return (!seems).then(Vec::new);
         };
         if r.tool != "Bash" {
+            if r.input["command"]
+                .as_str()
+                .is_some_and(|c| crate::computer::boss::looks_like_merges(c) > 0)
+            {
+                return None;
+            }
             // A connector's own merge of one (`merge_pull_request`).
             let tool = r.tool.to_lowercase();
             let seems = [
@@ -1258,6 +1264,13 @@ impl Desk {
                         Err(_) => cwd.join(d),
                     },
                 };
+                // Where it names none, `gh` picks its repository from its
+                // folder's remotes: told only when that is `origin`'s, whose
+                // checks are read.
+                let named = m.repo.is_some() || m.pull.as_deref().is_some_and(|p| p.contains('/'));
+                if !named && !gh_acts_on_origin(&dir) {
+                    return None;
+                }
                 let target = crate::plan::merge_target(
                     &m,
                     || git_line(&dir, &["remote", "get-url", "origin"]),
@@ -1267,6 +1280,14 @@ impl Desk {
                     },
                 )
                 .ok()?;
+                // Never `gh`'s own placeholders (`{owner}`, `:repo`).
+                let plain = |n: &str| {
+                    n.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                };
+                if !plain(&target.owner) || !plain(&target.repo) {
+                    return None;
+                }
                 // GitHub answers, and has none open from its branch here (a
                 // fork's, say).
                 if let Pull::Branch(b) = &target.pull {
@@ -2961,36 +2982,56 @@ fn repo_of_own(own: &std::path::Path) -> Option<OwnRepo> {
             }
         }
     }
-    let mut remotes: Vec<String> = git_lines(own, &["remote", "-v"])
-        .iter()
-        .filter_map(|l| l.split_whitespace().nth(1).map(str::to_string))
-        .collect();
-    remotes.extend(
-        git_lines(
-            own,
-            &["config", "--get-regexp", r"^remote\..*\.(url|pushurl)$"],
-        )
-        .iter()
-        .filter_map(|l| l.split_whitespace().nth(1).map(str::to_string)),
-    );
-    remotes.sort();
-    remotes.dedup();
     Some(OwnRepo {
         // Where a push to it goes: its push address, when it has one.
         origin: git_line(own, &["remote", "get-url", "--push", "origin"]),
         checkouts,
-        remotes,
+        remotes: remotes_in(own),
         follow_tags: git_line(own, &["config", "--bool", "--get", "push.followTags"])
             .is_some_and(|v| v == "true"),
-        gh_resolved: git_lines(
-            own,
-            &["config", "--get-regexp", r"^remote\..*\.gh-resolved$"],
-        )
-        .iter()
-        .filter_map(|l| l.split_whitespace().nth(1).map(str::to_string))
-        .collect(),
+        gh_resolved: gh_resolved_in(own),
         hooks: has_hooks(own),
     })
+}
+
+/// Every address of every remote of the repository at `dir`, fetch and
+/// push, as git uses them and as they are written.
+fn remotes_in(dir: &std::path::Path) -> Vec<String> {
+    let mut remotes: Vec<String> = git_lines(dir, &["remote", "-v"])
+        .iter()
+        .chain(&git_lines(
+            dir,
+            &["config", "--get-regexp", r"^remote\..*\.(url|pushurl)$"],
+        ))
+        .filter_map(|l| l.split_whitespace().nth(1).map(str::to_string))
+        .collect();
+    remotes.sort();
+    remotes.dedup();
+    remotes
+}
+
+/// What `gh repo set-default` wrote in the repository at `dir`: each
+/// `remote.*.gh-resolved`.
+fn gh_resolved_in(dir: &std::path::Path) -> Vec<String> {
+    git_lines(
+        dir,
+        &["config", "--get-regexp", r"^remote\..*\.gh-resolved$"],
+    )
+    .iter()
+    .filter_map(|l| l.split_whitespace().nth(1).map(str::to_string))
+    .collect()
+}
+
+/// Whether `gh`, run in `dir` and told no repository, acts on `origin`'s:
+/// every remote and its default are that one, and nothing in the
+/// environment sessions start with (Desk's own) names another.
+fn gh_acts_on_origin(dir: &std::path::Path) -> bool {
+    let origin = git_line(dir, &["remote", "get-url", "origin"]);
+    let env = ["GH_REPO", "GH_HOST"]
+        .iter()
+        .any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()));
+    !env && charge::remotes_one_repo(origin.as_deref(), &remotes_in(dir))
+        && charge::gh_resolved_named(origin.as_deref(), &gh_resolved_in(dir))
 }
 
 /// Whether the repository at `own` has git hooks: anything in the folder

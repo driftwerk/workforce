@@ -219,6 +219,23 @@ impl Devbox {
         (asked, a)
     }
 
+    /// `command` asked, and left to the person by her home's ASK.
+    async fn left_by_her_call(
+        &self,
+        command: &str,
+    ) -> (tokio::task::JoinHandle<Value>, uuid::Uuid) {
+        let asked = ask(&self.url, command);
+        let a = eventually(command, async || {
+            self.d.view(self.session).unwrap().pending.map(|p| p.id)
+        })
+        .await;
+        let given = self.handed().await;
+        self.decided(&given["decideId"], "ASK: may it merge #7?", Some(json!([])))
+            .await;
+        self.left(a).await;
+        (asked, a)
+    }
+
     fn still_waits(&self, approval: uuid::Uuid) -> bool {
         self.d
             .view(self.session)
@@ -485,18 +502,6 @@ async fn a_late_allow_of_a_merge_desk_cant_tell_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         let b = Devbox::start(dir.path(), pool).await;
         super::decides_at_once::directed(&b.d).await;
-        let left = async |command: &str| {
-            let asked = ask(&b.url, command);
-            let a = eventually(command, async || {
-                b.d.view(b.session).unwrap().pending.map(|p| p.id)
-            })
-            .await;
-            let given = b.handed().await;
-            b.decided(&given["decideId"], "ASK: may it merge #7?", Some(json!([])))
-                .await;
-            b.left(a).await;
-            (asked, a)
-        };
         checks_say(&b.base, &b.head, "completed", r#""failure""#);
         let mut allowed = Vec::new();
         for command in [
@@ -506,9 +511,8 @@ async fn a_late_allow_of_a_merge_desk_cant_tell_is_refused() {
             "gh pr merge 7 --squash &",
             "gh pr merge 7 --squash --body-file - <<E\nok\nE",
             "if true; then gh pr merge 7 --squash; fi",
-            "GH_REPO=o/other gh pr merge 7 --squash",
         ] {
-            let (asked, a) = left(command).await;
+            let (asked, a) = b.left_by_her_call(command).await;
             let out = b.allow(a, json!([])).await;
             if out["status"] == "ok" {
                 allowed.push(command);
@@ -526,7 +530,84 @@ async fn a_late_allow_of_a_merge_desk_cant_tell_is_refused() {
         assert_eq!(allowed, Vec::<&str>::new());
 
         // Told, and GitHub doesn't say its head: no reason to refuse it.
-        let (asked, a) = left("gh pr merge 7 --squash | tail -3").await;
+        let (asked, a) = b.left_by_her_call("gh pr merge 7 --squash | tail -3").await;
+        let out = b.allow(a, json!([])).await;
+        assert_eq!(out["status"], "ok", "{out}");
+        assert_eq!(behavior(&answered(asked).await), "allow");
+    })
+    .await;
+}
+
+/// The checks Desk would read are another pull request's than the one the
+/// merge runs on, or can't be read as it names it: refused, though
+/// `origin`'s #7 has passed. Named by its repository, it is hers to allow.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_allow_of_a_merge_in_a_repository_desk_cant_tell_is_refused() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Devbox::start(dir.path(), pool).await;
+        super::decides_at_once::directed(&b.d).await;
+        std::fs::write(
+            b.base.join("github/repos_acme_web_pulls_7"),
+            json!({"head": {"sha": b.head}}).to_string(),
+        )
+        .unwrap();
+        let web = b.base.join("web");
+        let upstream = ["remote", "add", "upstream", "git@github.com:o/other.git"];
+        let default = ["config", "remote.origin.gh-resolved", "o/other"];
+        let mut allowed = Vec::new();
+        for (command, set, unset) in [
+            ("GH_REPO=o/other gh pr merge 7 --squash", None, None),
+            (
+                "gh api -X PUT 'repos/{owner}/{repo}/pulls/7/merge'",
+                None,
+                None,
+            ),
+            ("gh api -X PUT repos/:owner/:repo/pulls/7/merge", None, None),
+            (
+                "gh api -X PUT https://api.github.com/repos/acme/web/pulls/7/merge",
+                None,
+                None,
+            ),
+            (
+                "gh pr merge 7 --squash",
+                Some(&upstream[..]),
+                Some(&["remote", "remove", "upstream"][..]),
+            ),
+            (
+                "gh pr merge 7 --squash",
+                Some(&default[..]),
+                Some(&["config", "--unset", "remote.origin.gh-resolved"][..]),
+            ),
+        ] {
+            // As it is asked: its remotes may be changed since.
+            let (asked, a) = b.left_by_her_call(command).await;
+            if let Some(set) = set {
+                super::act_fully::git(&web, set);
+            }
+            let out = b.allow(a, json!([])).await;
+            if let Some(unset) = unset {
+                super::act_fully::git(&web, unset);
+            }
+            if out["status"] == "ok" {
+                allowed.push((command, set));
+                answered(asked).await;
+                continue;
+            }
+            assert!(
+                out.to_string().contains("which pull request it merges"),
+                "{command}: {out}"
+            );
+            assert!(b.still_waits(a) && !asked.is_finished(), "{command}");
+            b.d.decide(b.session, a, Decision::Deny, None).unwrap();
+            answered(asked).await;
+        }
+        assert_eq!(allowed, Vec::new());
+
+        super::act_fully::git(&web, &upstream);
+        let (asked, a) = b
+            .left_by_her_call("gh pr merge 7 --squash -R acme/web")
+            .await;
         let out = b.allow(a, json!([])).await;
         assert_eq!(out["status"], "ok", "{out}");
         assert_eq!(behavior(&answered(asked).await), "allow");
