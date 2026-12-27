@@ -134,10 +134,10 @@ pub async fn told(state: &GatewayState, draft: &Draft, done: Done) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn draft(state: DraftState) -> Draft {
+    pub(crate) fn draft(state: DraftState) -> Draft {
         let at = chrono::Utc::now();
         Draft {
             id: uuid::Uuid::nil(),

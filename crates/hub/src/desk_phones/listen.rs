@@ -804,11 +804,11 @@ impl Dm {
 /// of what was said there; nor a report a boss weighed, whose stamp is the
 /// person's setting for pop-ups.
 fn is_quiet(mark: &DeskMark) -> bool {
-    let is_of_more = mark.talk.is_some() || mark.draft.is_some() || mark.pointer.is_some();
+    let tells_of_something = mark.talk.is_some() || mark.draft.is_some() || mark.pointer.is_some();
     mark.delivery == Some(DeliveryKind::Notice)
         && mark.notify == Some(false)
         && mark.said.is_none()
-        && !is_of_more
+        && !tells_of_something
 }
 
 /// Whether `text`, from the phone, asks if the hub is still there.

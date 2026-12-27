@@ -27,6 +27,8 @@ use crate::hub_core::live_turns::{relay, Applied, Control, Ending, LiveTurn};
 use crate::serve::TurnInbox;
 use crate::session_push::{self, SessionPush};
 use crate::slack_manager::RESUME_PROMPT;
+use crate::slack_reading::sending::{Draft, DraftState};
+use crate::slack_reading::tell::{self, Done};
 
 const LISTEN: &str = "/api/desk/dm/scout/listen";
 const BOSS: &str = "[oversight]\nenabled = true\n";
@@ -1806,6 +1808,39 @@ async fn a_conversing_boss_is_heard_by_what_it_tells_and_which_message_that_answ
             (&back["id"], &back["speakable"], &back["answers"]),
             (&json!("m12"), &json!(true), &json!([typed]))
         );
+    })
+    .await;
+}
+
+/// What came of the person's Send on their agent's Slack draft is said to a
+/// phone unless the message went.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slack_draft_that_wasnt_sent_or_may_not_have_been_is_said_aloud() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(pool, dir.path()).await;
+        let shows = hub.phones.state.broadcast_tx.clone();
+        session_push::install(SessionPush::new(None, shows));
+        let phone = hub.paired(false).await;
+        let mut ws = hub.listening(phone).await;
+        for (state, is_spoken) in [
+            (DraftState::Held, true),
+            (DraftState::Unsure, true),
+            (DraftState::Sent, false),
+        ] {
+            let draft = Draft {
+                person: hub.person.clone(),
+                agent: "scout".into(),
+                ..tell::tests::draft(state)
+            };
+            tell::told(&hub.phones.state, &draft, Done::Sent).await;
+            let line = until(&mut ws, "message").await.pop().unwrap();
+            assert_eq!(
+                (&line["kind"], &line["speakable"]),
+                (&json!("notice"), &json!(is_spoken)),
+                "{line}"
+            );
+        }
     })
     .await;
 }
