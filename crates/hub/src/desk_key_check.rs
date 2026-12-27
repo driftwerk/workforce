@@ -429,8 +429,7 @@ impl TestCall for Live {
             speaker
                 .synthesize(&SpeechRequest {
                     text: "Hi",
-                    speed: None,
-                    voice: None,
+                    ..SpeechRequest::default()
                 })
                 .await
                 .map(drop)

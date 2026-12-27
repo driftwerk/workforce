@@ -170,6 +170,8 @@ pub mod desk_tools;
 #[cfg(feature = "postgres")]
 pub mod desk_uplink;
 pub mod desk_voice;
+#[cfg(feature = "postgres")]
+pub(crate) mod desk_voices;
 pub(crate) mod device_link;
 pub mod games_driver;
 pub mod gateway;

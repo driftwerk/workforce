@@ -131,6 +131,43 @@ impl Rows {
         Ok(said)
     }
 
+    /// Asks `root` each question its child `id` was asked and left
+    /// unanswered, whatever its state, but for those `settled` names: as it
+    /// was asked, from the phone it came from, once however often. Then
+    /// looks past all `id` was asked, at `now`. Whether `root` was asked any.
+    fn asks_moved(
+        &mut self,
+        id: Uuid,
+        root: Uuid,
+        settled: &[i64],
+        now: DateTime<Utc>,
+    ) -> Result<bool> {
+        let moved: Vec<(NewNotice, Option<Uuid>)> = self
+            .inbox
+            .values()
+            .filter(|n| n.notice.conversation == id && unanswered(n) && !settled.contains(&n.seq))
+            .map(|n| {
+                let notice = NewNotice {
+                    conversation: root,
+                    ..n.notice.clone()
+                };
+                (notice, n.phone)
+            })
+            .collect();
+        let mut asked = false;
+        for (notice, phone) in &moved {
+            let seq = self.record(notice)?;
+            if let Some(n) = seq.and_then(|seq| self.inbox.get_mut(&seq)) {
+                n.phone = *phone;
+            }
+            asked |= seq.is_some();
+        }
+        for n in self.notices(id).filter(|n| unanswered(n)) {
+            n.waited_at = Some(now);
+        }
+        Ok(asked)
+    }
+
     /// Hands what the child `id` acts on back to its main `root`, with the
     /// sessions on it: every item it acted on.
     fn given_back(&mut self, id: Uuid, root: Uuid) -> Vec<Uuid> {
@@ -158,16 +195,22 @@ impl Rows {
                 && !k.watch
                 && (k.retired_at.is_none()
                     || k.state != ChannelState::Archived
-                    || self
-                        .inbox
-                        .values()
-                        .any(|n| n.notice.conversation == c.id && n.state != NoticeState::Done)
+                    || self.inbox.values().any(|n| {
+                        n.notice.conversation == c.id
+                            && (n.state != NoticeState::Done || unanswered(n))
+                    })
                     || self
                         .items
                         .values()
                         .any(|i| i.held_by == Some(c.id) && i.conversation == k.parent))
         })
     }
+}
+
+/// Whether `n` is a question its conversation's boss was asked and never
+/// looked past.
+fn unanswered(n: &Notice) -> bool {
+    n.notice.kind == NoticeKind::Asked && n.waited_at.is_none()
 }
 
 #[cfg(test)]
@@ -626,6 +669,7 @@ impl BossStore for MemoryBossStore {
         id: Uuid,
         starts: i64,
         note: &str,
+        settled: &[i64],
         told: &(dyn for<'n> Fn(&'n Notice) -> Option<NewNotice> + Send + Sync),
     ) -> Result<Option<(Conversation, bool)>> {
         let now = Utc::now();
@@ -645,9 +689,10 @@ impl BossStore for MemoryBossStore {
             archived_at: child.archived_at.or(Some(now)),
             ..child.clone()
         };
+        let asked = rows.asks_moved(id, root, settled, now)?;
         let said = rows.left(id, note, now, told)?;
         rows.given_back(id, root);
-        Ok(Some((rows.conversation(id)?.clone(), said)))
+        Ok(Some((rows.conversation(id)?.clone(), asked || said)))
     }
 
     async fn ensure_watch(
@@ -705,6 +750,7 @@ impl BossStore for MemoryBossStore {
         &self,
         main: Uuid,
         note: &str,
+        settled: &[i64],
         told: &(dyn for<'n> Fn(&'n Conversation, &'n Notice) -> Option<NewNotice> + Send + Sync),
         back: &(dyn for<'w> Fn(&'w [WorkItem]) -> Option<NewNotice> + Send + Sync),
     ) -> Result<Vec<Conversation>> {
@@ -733,6 +779,7 @@ impl BossStore for MemoryBossStore {
                 ..child.clone()
             };
             let c = c.clone();
+            rows.asks_moved(id, main, settled, now)?;
             rows.left(id, note, now, |n| told(&c, n))?;
             came_back.extend(rows.given_back(id, main));
             for charge in rows

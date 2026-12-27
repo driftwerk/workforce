@@ -40,15 +40,20 @@ pub(super) enum Asking {
     Line(Uuid),
     /// A session's turn ended on it: the session.
     Turn(Uuid),
+    /// Something this hub's Desk can't show: a session on another machine,
+    /// an engine behind a link, or a key of a form unknown here.
+    Elsewhere,
 }
 
 impl Asking {
-    pub(super) fn of(dedupe: &str) -> Option<Self> {
-        let asked = dedupe.strip_prefix("asked:")?;
-        match asked.split_once(':') {
-            None => asked.parse().ok().map(Self::Line),
-            Some((session, _)) => session.parse().ok().map(Self::Turn),
-        }
+    pub(super) fn of(dedupe: &str) -> Self {
+        dedupe
+            .strip_prefix("asked:")
+            .and_then(|asked| match asked.split_once(':') {
+                None => asked.parse().ok().map(Self::Line),
+                Some((session, _)) => session.parse().ok().map(Self::Turn),
+            })
+            .unwrap_or(Self::Elsewhere)
     }
 }
 
@@ -113,16 +118,48 @@ async fn passed_on(crew: &CrewHub, store: &dyn BossStore, l: &Listener) {
 }
 
 /// The seqs of the turn questions in `asks` a later one of the same
-/// session's stands in for: it asked again since.
+/// session's stands in for: it asked again since. Later by when it was
+/// asked, as one moved from a retired child is recorded after those since.
 fn superseded(asks: &[Notice]) -> HashSet<i64> {
+    let mut asked: Vec<&Notice> = asks.iter().collect();
+    asked.sort_by_key(|n| (n.notice.at, n.seq));
     let mut later = HashSet::new();
-    asks.iter()
+    asked
+        .into_iter()
         .rev()
         .filter_map(|n| match Asking::of(&n.notice.dedupe) {
-            Some(Asking::Turn(s)) => (!later.insert(s)).then_some(n.seq),
+            Asking::Turn(s) => (!later.insert(s)).then_some(n.seq),
             _ => None,
         })
         .collect()
+}
+
+/// The seqs of the questions sessions asked the boss `agent` in
+/// `conversation` that are known to be answered. One that can't be looked
+/// up isn't: whoever is asked it again looks past it once it is.
+pub(crate) async fn settled_in(
+    crew: &CrewHub,
+    store: &dyn BossStore,
+    agent: &str,
+    conversation: Uuid,
+) -> Result<Vec<i64>> {
+    let asks = store.open_asks(conversation, usize::MAX).await?;
+    let mut settled = superseded(&asks);
+    for n in &asks {
+        match waiting(crew, agent, n).await {
+            Ok(Unanswered::Settled) => {
+                settled.insert(n.seq);
+            }
+            Ok(_) => {}
+            Err(e) => tracing::warn!(
+                %conversation,
+                notice = n.seq,
+                error = format!("{e:#}"),
+                "whether a question in a conversation being closed is answered couldn't be read: main is asked it"
+            ),
+        }
+    }
+    Ok(settled.into_iter().collect())
 }
 
 /// Looks past question `n` once it is settled or no longer `open`, or
@@ -178,23 +215,16 @@ async fn look_at(
 /// Where what `n` asked the boss `agent` stands.
 async fn waiting(crew: &CrewHub, agent: &str, n: &Notice) -> Result<Unanswered<Question>> {
     Ok(match Asking::of(&n.notice.dedupe) {
-        Some(Asking::Line(ask)) => {
-            let open = crew
-                .desk()
-                .store()
-                .line_message(ask)
-                .await?
-                .is_some_and(|m| m.asked == Some(Asked::Open));
-            match open {
-                true => Unanswered::Waiting(Question::Line(ask)),
-                false => Unanswered::Settled,
-            }
-        }
-        Some(Asking::Turn(s)) => crew
+        Asking::Line(ask) => match crew.desk().store().line_message(ask).await? {
+            Some(m) if m.asked == Some(Asked::Open) => Unanswered::Waiting(Question::Line(ask)),
+            Some(_) => Unanswered::Settled,
+            None => Unanswered::Unseen,
+        },
+        Asking::Turn(s) => crew
             .still_asks(agent, s, n.notice.at)
             .await?
             .map(|(view, q)| Question::Turn(view, q)),
-        None => Unanswered::Settled,
+        Asking::Elsewhere => Unanswered::Unseen,
     })
 }
 
