@@ -178,7 +178,8 @@ async fn a_damaged_copy_starts_a_fresh_transcript_given_what_it_is_owed_in_that_
 }
 
 /// A transcript that starts afresh is given the person's earlier asks in
-/// their own words, beside the work list, on the Claude Code path.
+/// their own words, beside the work list, on the Claude Code path: once,
+/// the round that gave them saying so in its catch-up.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_fresh_transcript_is_given_the_person_s_earlier_asks_in_their_own_words() {
     on_postgres(|_, kept| async move {
@@ -196,7 +197,7 @@ async fn a_fresh_transcript_is_given_the_person_s_earlier_asks_in_their_own_word
                 source: "desk".into(),
                 about: None,
                 dedupe: "dm:m0".into(),
-                text: "Ship the export by Friday, and keep the old CSV columns.".into(),
+                text: ASKED.into(),
                 at: Utc::now(),
                 digest: None,
             })
@@ -204,6 +205,22 @@ async fn a_fresh_transcript_is_given_the_person_s_earlier_asks_in_their_own_word
             .unwrap()
             .expect("recorded");
         store.give(c.id, &[ask], "c:0").await.unwrap();
+        let given = store
+            .person_words(c.id, Utc::now() - chrono::Duration::hours(1))
+            .await
+            .unwrap();
+        let (round, laid) = crate::boss::inbox::laid_out(None, &given, chrono_tz::UTC);
+        let round_of = crate::boss::closing::BossTurn::new("c:0".into(), &given);
+        round_of.lays_out(None, laid);
+        let mut dm = boss_main(&claude);
+        let dm = crate::boss::hands::within_boss_turn(Some(round_of), async move {
+            let row = dm.add_user_message(&round, None);
+            crate::boss::closing::mark_round(&mut dm, &row, None);
+            dm.add_assistant_message("On the export.", 1);
+            dm
+        })
+        .await;
+        claude.service.sessions.save(&dm).unwrap();
         claude.claude.script(
             Some(2),
             "echo 'No conversation found with session ID: gone' >&2\nexit 1\n",
@@ -213,14 +230,23 @@ async fn a_fresh_transcript_is_given_the_person_s_earlier_asks_in_their_own_word
 
         let fresh = claude.claude.calls()[2].text();
         assert!(
-            fresh.contains(crate::boss::runner::OWN_AGAIN_HEAD)
-                && fresh.contains("Ship the export by Friday, and keep the old CSV columns.")
-                && fresh.contains("Ticket B"),
+            fresh.contains(crate::boss::runner::OWN_AGAIN_HEAD) && fresh.contains("Ticket B"),
+            "{fresh}"
+        );
+        assert_eq!(fresh.matches(ASKED).count(), 1, "{fresh}");
+        assert!(
+            fresh.contains("[their words: given whole again with what the person said")
+                && fresh.contains("On the export."),
             "{fresh}"
         );
     })
     .await;
 }
+
+/// The person's ask a fresh transcript is given again.
+const ASKED: &str =
+    "Ship the export by Friday, keep the old CSV columns, and send finance the new \
+                     layout before you merge it, so their month-end report still reads it.";
 
 /// One of a Claude Code round's model calls, on a model it runs in a
 /// million tokens, reading `read` tokens.
