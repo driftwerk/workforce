@@ -315,10 +315,11 @@ async fn shown_channel(
     })
 }
 
-/// The work of `items` helper `helper` is at for its ask `ask`: the ask,
-/// everything under it, then the open work the helper holds, so what it
-/// closed for an earlier ask is left out.
+/// The work of `items` helper `helper` is at for its ask `ask`, each once:
+/// the ask, everything under it, then the open work the helper holds, so
+/// what it closed for an earlier ask is left out.
 fn helper_work<'a>(items: &'a [WorkItem], helper: Uuid, ask: &'a WorkItem) -> Vec<&'a WorkItem> {
+    let mut seen = HashSet::new();
     std::iter::once(ask)
         .chain(work::under(items, ask.id))
         .chain(
@@ -326,6 +327,7 @@ fn helper_work<'a>(items: &'a [WorkItem], helper: Uuid, ask: &'a WorkItem) -> Ve
                 .iter()
                 .filter(|i| i.held_by == Some(helper) && i.state.is_open()),
         )
+        .filter(|i| seen.insert(i.id))
         .collect()
 }
 

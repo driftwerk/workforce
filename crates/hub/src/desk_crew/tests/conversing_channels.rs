@@ -396,7 +396,8 @@ async fn desk_lists_and_stops_only_the_callers_own_helpers_and_says_channels_are
             .ensure_helper(Uuid::new_v4(), &anns, ask, "row-help")
             .await
             .unwrap();
-        let [finished, reading, importing, started, elsewhere] = [(); 5].map(|_| Uuid::new_v4());
+        let [finished, reading, importing, started, elsewhere, earlier] =
+            [(); 6].map(|_| Uuid::new_v4());
         let pull = |n: u32| format!("https://github.com/example/app/pull/{n}");
         for (title, parent, holder, held_by, pr, state) in [
             (
@@ -422,6 +423,14 @@ async fn desk_lists_and_stops_only_the_callers_own_helpers_and_says_channels_are
                 Some(helper.id),
                 Some(pull(9)),
                 ItemState::Open,
+            ),
+            (
+                "Export the receipts",
+                None,
+                earlier,
+                Some(helper.id),
+                Some(pull(7)),
+                ItemState::Done,
             ),
             (
                 "Billing export run",
