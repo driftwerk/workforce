@@ -580,8 +580,10 @@ impl Dm {
             (false, Some(turn)) => {
                 let mut given = self.given(turn).await;
                 if mark.told {
-                    // What it answers of theirs from phones is kept, those
-                    // of its turn it doesn't among them left out.
+                    // What it answers of theirs from phones is kept, and only
+                    // that is named. Of those written on a computer nothing
+                    // is kept, so all its turn is on are named, one it
+                    // doesn't answer too.
                     given.retain(|mark| sent_from(mark).is_none());
                 }
                 let mut answers: Vec<String> = given.iter().map(|mark| said_under(mark)).collect();
