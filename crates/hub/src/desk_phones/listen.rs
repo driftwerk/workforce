@@ -509,17 +509,9 @@ impl Dm {
         let over = msg.msg_type == TURN_END;
         for heard in self.hearing.hears(msg) {
             match heard {
-                Heard::Frame(frame) => frames.push(*frame),
+                Heard::Frame(frame) => frames.push(self.credited(*frame).await),
                 Heard::Kept(id) => frames.extend(self.kept(id).await),
                 Heard::Anew => self.asks(),
-            }
-        }
-        if !self.crew.runs_classic(&self.agent) {
-            for frame in frames
-                .iter_mut()
-                .filter(|f| f.answers_messages() && f.answers.is_empty())
-            {
-                frame.answers = self.given(None).await;
             }
         }
         if over {
@@ -568,6 +560,7 @@ impl Dm {
             mark.delivery == Some(workforce_common::channels::desk::DeliveryKind::QuickReply);
         // A helper tells the person in the DM, under what they asked.
         let helps = mark.told && mark.in_reply_to.is_some();
+        let has_turn = mark.turn.is_some();
         let answers = match (theirs, mark.turn) {
             (true, _) => Vec::new(),
             (false, Some(turn)) => {
@@ -594,7 +587,7 @@ impl Dm {
             (false, true) => "message",
             (false, false) => "image",
         };
-        Some(Frame {
+        let frame = Frame {
             content: said.text,
             speakable: !theirs && !aside,
             id: Some(said.id),
@@ -606,7 +599,27 @@ impl Dm {
             kind: kind.filter(|_| !answer),
             request_id: mark.request_id,
             ..Frame::of(msg_type, &self.on.sid)
+        };
+        Some(match has_turn {
+            true => frame,
+            false => self.credited(frame).await,
         })
+    }
+
+    /// `frame`, naming what the turn a boss runs now answers when it says
+    /// that of none: not for what names a turn of its own, which may be
+    /// another's.
+    async fn credited(&self, frame: Frame) -> Frame {
+        if !frame.answers_messages()
+            || !frame.answers.is_empty()
+            || self.crew.runs_classic(&self.agent)
+        {
+            return frame;
+        }
+        Frame {
+            answers: self.given(None).await,
+            ..frame
+        }
     }
 
     /// The messages from phones that `row` is kept as the answer to: those a

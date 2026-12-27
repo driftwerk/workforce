@@ -1659,8 +1659,8 @@ async fn a_conversing_boss_is_heard_by_what_it_tells_and_which_message_that_answ
         );
         let asks = told().await;
         assert_eq!(
-            (asks.0, asks.2, asks.5),
-            (json!("m5"), json!("approval"), json!("r1"))
+            (asks.0, asks.2, asks.4, asks.5),
+            (json!("m5"), json!("approval"), json!([typed]), json!("r1"))
         );
         // A helper's, to what was asked on the computer.
         let helped = told().await;
