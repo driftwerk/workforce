@@ -1393,10 +1393,10 @@ impl CrewHub {
     /// doing `what`: as any turn of the boss's begun by itself, after the
     /// person's own turn and holding its mind; at Act fully a notice,
     /// queued at once. Why its turn gave no answer decides what becomes of
-    /// `t`. Kept back by the person's own turn holding the DM, it goes to
-    /// the wake loop, told once they are done: tried once more there if
-    /// that doesn't run, never past their Stop. Stopped, not run
-    /// otherwise, or begun and failed (what it did stands), it is let be.
+    /// `t`. Kept back by another turn holding the DM, it goes to the wake
+    /// loop once that turn is over ([`Self::after_the_dms_turn`]), never
+    /// past the person's Stop. Stopped, not run otherwise, or begun and
+    /// failed (what it did stands), it is let be.
     pub(super) fn wake_on_its_own(&self, boss: &str, what: &'static str, t: Trigger) {
         let Some((service, o)) = self.overseer_named(boss) else {
             tracing::info!(%boss, what, line = %t.line, "no boss here to wake");
@@ -1411,18 +1411,34 @@ impl CrewHub {
             }
             crew.yield_to_person(&boss).await;
             let woken = crew
-                .with_mind(&boss, what, crew.woken(service, o, vec![t.clone()]))
+                .with_mind(
+                    &boss,
+                    what,
+                    crew.woken(Arc::clone(&service), o, vec![t.clone()]),
+                )
                 .await;
-            match woken {
-                Err(Unanswered::Held) => {
-                    let again = Trigger { routine: true, ..t };
-                    if crew.wake_back.0.send((boss.clone(), vec![again])).is_err() {
-                        tracing::warn!(%boss, what, "the wake loop is gone: news the person's turn kept back was let go");
-                    }
-                }
-                Ok(()) | Err(Unanswered::Stopped | Unanswered::NotRun | Unanswered::Failed) => {}
+            if woken == Err(Unanswered::Held) {
+                let again = Trigger { routine: true, ..t };
+                crew.after_the_dms_turn(&service, vec![again]).await;
             }
         });
+    }
+
+    /// Hands `triggers`, whose check-in another turn holding `service`'s
+    /// DM kept from running, back to the wake loop once that turn is over:
+    /// as they were, so a try the DM refused never counts as their one try
+    /// again, however long the turn runs.
+    pub(super) async fn after_the_dms_turn(&self, service: &AgentService, triggers: Vec<Trigger>) {
+        let boss = service.agent_id.as_str();
+        let dm = self
+            .person(Some(service))
+            .and_then(|owner| service.sessions.find(DESK_CHANNEL, &owner).ok().flatten());
+        if let Some(dm) = dm {
+            service.live_turns.ended(&dm.id).await;
+        }
+        if self.wake_back.0.send((boss.to_string(), triggers)).is_err() {
+            tracing::warn!(%boss, "the wake loop is gone: what the DM's turn kept back was let go");
+        }
     }
 
     /// Puts what `service`'s own scheduled check-in (its heartbeat) found
@@ -1984,7 +2000,11 @@ pub(super) fn wake_loop(
                 w.firing = Some(tokio::spawn(async move {
                     // Its prompt is written once it holds its mind.
                     let woke = crew
-                        .with_mind(&id, "a check-in", crew.woken(service, o, triggers))
+                        .with_mind(
+                            &id,
+                            "a check-in",
+                            crew.woken(Arc::clone(&service), o, triggers.clone()),
+                        )
                         .await;
                     match woke {
                         // A refused next step handed to it was its to take
@@ -1996,6 +2016,7 @@ pub(super) fn wake_loop(
                         }
                         // Never past the person's Stop.
                         Err(Unanswered::Stopped) => {}
+                        Err(Unanswered::Held) => crew.after_the_dms_turn(&service, triggers).await,
                         Err(_) if !again.is_empty() => {
                             let _ = retry.send((id, again));
                         }

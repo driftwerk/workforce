@@ -76,11 +76,13 @@ marked told:
   carries the update's marker, whatever check-ins of
   other kinds (a heartbeat) answered since. Before the row keeps its answer (a stop
   between the check-in's post and its row), the DM still has it: the check-in's prompt
-  carrying the marker, its turn ending on a settled answer (`away::answered_after`). A turn
-  is kept in the session only once it settles, so a stopped or failed one leaves none, and
-  one whose last row is a tool call is not taken as answered.
-  `answered` then tells the update. A store that can't be read is an error, not "still to
-  post".
+  carrying the marker, its turn ending on an answer of its own (`away::answered_after`).
+  Desk's own posts after the prompt (a needs-you card, an update) are passed over, and a
+  turn whose last row is a tool call is not taken as answered. A turn is kept in the
+  session as it settles, so this reads what a finished turn left; it can't tell a turn
+  whose answer was kept and whose run then failed from one that settled.
+  `answered` then tells the update. A store or a DM that can't be read is an error, never
+  "still to post".
 
 `resume`, `in_check_in` and `update_for_wake` all use it before they hand or carry a
 handed update. So a wake-up that comes first after a restart doesn't carry an answered
@@ -92,7 +94,7 @@ update again, and an update in the DM, or answered there, is not posted a second
 held. `Hold` notifies a `tokio::sync::Notify` when it is dropped. The waiter makes its
 `notified()` future before it tries `begin`, so it never misses a release. The wait is
 bounded by `GATHER_WAIT` (2 minutes); past that, the wake-up carries nothing, as it does
-today. Gathers are bounded so that this never happens while a look may still post (5).
+today. The gather's writer is bounded so that this doesn't happen on a slow writer (5).
 
 ### 4. No deadlock
 
@@ -106,10 +108,14 @@ stall's, a due promise's or a close's (`wake_on`), is woken through one function
 `CrewHub::wake_on_its_own` in `watcher.rs` (6), as the wake loop's check-ins are. A wait
 for a gather that runs out is logged.
 
-### 5. A gather is bounded within the wait
+### 5. A gather's writer is bounded within the wait
 
-Only the update writer (the cheap model) is bounded, because it is a gather's only
-unbounded part: the rest is Postgres reads and the DM. `composed` gives the writer one
+The update writer (the cheap model) is bounded, as a gather's slowest part. It is not its
+only part that can be slow: a gather can also send held answers and restart a session
+(`stalls.rs`, `held.rs`), and look up how the writer is billed, none of them bounded here.
+A wake-up that waits for a gather past `GATHER_WAIT` goes without the update, as it did
+before this change, says so in the log, and the update can then be a second post.
+`composed` gives the writer one
 deadline for an update, its re-ask included: `WRITE_WITHIN` (45 seconds), through
 `write_by`. A call cut short counts as made, and only a failed call is given back.
 
@@ -133,11 +139,16 @@ must not be lost when the person's own turn starts while its wake-up waits for t
 `woken` is `wake` that says why its turn gave no answer (`Unanswered`): the person
 stopped it, it never ran because another turn held the DM (`session_turn_claim::held`,
 whose claim-held error a crew turn now keeps by type), it never ran for another reason,
-or it began and failed (`deliver::failed`). Only the held case goes on: the trigger goes
-to the wake loop through `wake_back`, marked `routine`, and the loop tells it once the
-person's turn is over. A turn the person stopped is not tried again, and neither is one
-that failed, since what it did stands. The wake loop, which tries a check-in that didn't
-run once more, no longer does so for one the person stopped.
+or it began and failed (`deliver::failed`). Only the held case goes on:
+`after_the_dms_turn` waits for the turn live in the DM to end (`live_turns.ended`), however
+long it runs, past the person's yield too, and only then hands the trigger, marked
+`routine`, to the wake loop through `wake_back`. The wake loop does the same with a
+check-in of its own that the DM refused: its triggers go back as they were, their one
+retry unspent, so news is never dropped for a DM held through several tries. A turn the
+person stopped is not tried again, and neither is one that failed, since what it did
+stands. The wake loop, which tries a check-in that didn't run once more, no longer does
+so for one the person stopped. A DM held by a turn on another hub process has no live
+turn here to wait for, and is tried again at the loop's pace.
 
 An assignment's news is about the assignment (`assignment:{id}`), so two assignments in one
 session don't stand for each other. A close of a machine's sessions whose answer can't be
@@ -209,13 +220,15 @@ a writer that holds its first write until the test lets it go:
 - **A queued look after a failed mark:** a look's check-in is queued behind a busy mind
   when an answered check-in for its update is kept unmarked. Once the mind is free, the
   look marks the update told and adds no check-in.
-- **A gather past its bound:** the look's writer outlasts a shortened bound while a
-  wake-up waits. The look writes the update plainly and lets go, and the wake-up carries it
-  as the one post.
+- **A gather past its bound:** the look's writer fails, as one past its bound does, only
+  once a wake-up waits for its gather. The look writes the update plainly and lets go, and
+  the wake-up carries it as the one post.
 - **A wake-up's own gather past its bound:** with no look running, the wake-up carries the
   update written plainly, and a look after adds nothing.
 - **An update answered in the DM but never kept:** the check-in's prompt and answer are in
   the DM, its row has no reply. The next look tells it, and the DM has it once.
+- **A failed check-in, then a card:** the DM has the prompt and then a needs-you card of
+  Desk's own. The next look posts the update, once.
 - **An assignment's news** waits for the person's turn and then for the boss's busy mind
   before its check-in begins.
 - **A wake-up under the boss's mind** takes the update a look handed to a check-in of its
@@ -225,6 +238,9 @@ a writer that holds its first write until the test lets it go:
   nothing; once their turn is over the news is told, and told once.
 - **News whose turn the person stopped** is not told again, whether stopped as it is first
   told or once the wake loop tells it.
+- **A DM held past the wake loop's tries:** a turn holds the DM, without the person's
+  mark, through the wake loop's try and its retry. The news's check-in is tried once while
+  it runs, and the news is told once after.
 - **An update whose check-in never settled:** the DM ends on its tool call. The next look
   posts the update, once.
 - **Looks behind a busy mind:** one look's check-in waits for the mind, a second look queues

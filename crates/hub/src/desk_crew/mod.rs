@@ -353,6 +353,9 @@ pub struct CrewHub {
     /// How long the writer may take over one update
     /// ([`updates::WRITE_WITHIN`], shorter in tests).
     update_write_within: Mutex<Duration>,
+    /// How often an update was waited for, held ([`Self::update_waits`]).
+    #[cfg(test)]
+    update_waits: std::sync::atomic::AtomicUsize,
     /// The bosses the person asked for a roundup now ("Roundup now").
     roundup_asked: Mutex<std::collections::HashSet<String>>,
     /// When each boss's full turn was last handed a stall of a session's
@@ -1157,6 +1160,8 @@ impl CrewHub {
             redecided: Mutex::default(),
             update_writer: Mutex::default(),
             update_write_within: Mutex::new(updates::WRITE_WITHIN),
+            #[cfg(test)]
+            update_waits: Default::default(),
             roundup_asked: Mutex::default(),
             stalls_handed: Mutex::default(),
             updating: Mutex::default(),

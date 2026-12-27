@@ -287,6 +287,13 @@ impl CrewHub {
         *self.update_writer.lock() = Some(writer);
     }
 
+    /// How often a wake-up or a look's check-in has waited for a held
+    /// update.
+    #[cfg(test)]
+    pub(super) fn update_waits(&self) -> usize {
+        self.update_waits.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Shortens [`WRITE_WITHIN`], for tests.
     #[cfg(test)]
     pub(super) fn set_update_write_within(&self, within: std::time::Duration) {
@@ -1523,10 +1530,12 @@ impl CrewHub {
         state: &UpdateState,
         p: &Pending,
     ) -> Option<eyre::Result<()>> {
-        if super::away::posted_for(service, owner, &p.id.to_string()).is_some() {
-            return Some(self.send(service, owner, state, p.clone()).await);
+        match super::away::posted_for(service, owner, &p.id.to_string()) {
+            Ok(Some(_)) => return Some(self.send(service, owner, state, p.clone()).await),
+            Ok(None) => {}
+            Err(e) => return Some(Err(e)),
         }
-        let kept = self
+        let reply = self
             .desk
             .store()
             .answered_check_in(
@@ -1534,14 +1543,16 @@ impl CrewHub {
                 &marker(p),
                 p.cutoff.unwrap_or_default(),
             )
-            .await;
-        let reply = match kept {
-            Ok(kept) => kept
-                .and_then(|c| c.reply)
-                .or_else(|| super::away::answered_after(service, owner, &marker(p)))?,
-            Err(e) => return Some(Err(e)),
-        };
-        Some(self.answered(service, owner, state, p, &reply).await)
+            .await
+            .and_then(|kept| match kept.and_then(|c| c.reply) {
+                Some(reply) => Ok(Some(reply)),
+                None => super::away::answered_after(service, owner, &marker(p)),
+            });
+        match reply {
+            Ok(Some(reply)) => Some(self.answered(service, owner, state, p, &reply).await),
+            Ok(None) => None,
+            Err(e) => Some(Err(e)),
+        }
     }
 
     /// `boss`'s update, taken once the look holding it lets go: only ever
@@ -1554,6 +1565,9 @@ impl CrewHub {
                 if let Some(one) = Hold::begin(&self.updating, &self.updated, boss) {
                     return one;
                 }
+                #[cfg(test)]
+                self.update_waits
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 freed.await;
             }
         };
@@ -1633,10 +1647,10 @@ impl CrewHub {
     ) -> eyre::Result<()> {
         let boss = service.agent_id.as_str();
         let id = p.id.to_string();
-        let found = p
-            .sent
-            .clone()
-            .or_else(|| super::away::posted_for(service, owner, &id));
+        let found = match p.sent.clone() {
+            Some(m) => Some(m),
+            None => super::away::posted_for(service, owner, &id)?,
+        };
         let mut extras = Extras {
             update: Some(p.update.clone()),
             away: p.away.clone(),
@@ -1921,9 +1935,10 @@ const GATHER_WAIT: std::time::Duration = std::time::Duration::from_secs(2 * 60);
 
 /// The longest an update's writer takes over one update, its re-ask
 /// included, before the update is written plainly. A gather writes at
-/// most twice (a roundup with nothing to say, then the update), so it is
-/// done within [`GATHER_WAIT`]: a wake-up never stops waiting for a look
-/// that may still post.
+/// most twice (a roundup with nothing to say, then the update), so its
+/// writing is done within [`GATHER_WAIT`]. What else it does (held
+/// answers sent, a session restarted, the billing looked up) is not
+/// bounded here: a wake-up that waits past it goes without the update.
 pub(super) const WRITE_WITHIN: std::time::Duration = std::time::Duration::from_secs(45);
 
 const _: () = assert!(2 * WRITE_WITHIN.as_secs() < GATHER_WAIT.as_secs());
