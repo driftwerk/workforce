@@ -1684,14 +1684,15 @@ async fn a_conversing_boss_is_heard_by_what_it_tells_and_which_message_that_answ
         );
         let roundup = told().await;
         assert_eq!(
-            (roundup.0, roundup.2, roundup.4, roundup.6),
-            (json!("m7"), json!("update"), none(), none())
+            (roundup.0, roundup.2, roundup.3, roundup.4, roundup.6),
+            (json!("m7"), json!("update"), json!(true), none(), none())
         );
 
         // The next turn has begun by the time this one's end is heard.
         let next_turn = store.begin_turn(conversation).await.unwrap();
         let next_turn = format!("{conversation}:{next_turn}");
-        let body = json!({ "id": Uuid::new_v4(), "text": "And the site?" });
+        let site = Uuid::new_v4();
+        let body = json!({ "id": site, "text": "And the site?" });
         assert_eq!(ask(&app, "POST", SAY, body).await.0, StatusCode::OK);
         let said = store.pending(conversation, 10).await.unwrap();
         let said: Vec<i64> = said.iter().map(|n| n.seq).collect();
@@ -1716,27 +1717,47 @@ async fn a_conversing_boss_is_heard_by_what_it_tells_and_which_message_that_answ
         let ended = until(&mut ws, "turn_end").await.pop().unwrap();
         assert_eq!(ended["answers"], json!([typed]));
 
-        // Nothing runs now for it to be of.
-        let late = row(
-            "m8",
-            "Stretch.",
-            DeskMark {
-                delivery: Some(DeliveryKind::Reminder),
-                ..Default::default()
-            },
-        );
-        let mut dm = scout.sessions.get(&sid).unwrap().unwrap();
-        dm.push_message(late);
-        scout.sessions.save(&dm).unwrap();
-        hub.broadcasts(BroadcastMessage {
-            id: Some("m8".into()),
-            ..BroadcastMessage::new(sid, "message", "as it was pushed")
-        });
-        let reminded = next(&mut ws).await;
+        let posts = async |id: &str, mark: DeskMark| {
+            let mut dm = scout.sessions.get(&sid).unwrap().unwrap();
+            dm.push_message(row(id, "Stretch.", mark));
+            scout.sessions.save(&dm).unwrap();
+            hub.broadcasts(BroadcastMessage {
+                id: Some(id.into()),
+                ..BroadcastMessage::new(sid.clone(), "message", "as it was pushed")
+            });
+        };
+        let of_kind = |kind: DeliveryKind, notify: Option<bool>| DeskMark {
+            delivery: Some(kind),
+            notify,
+            ..Default::default()
+        };
+        // The next turn runs, though nothing of it was heard yet.
+        posts("m8", of_kind(DeliveryKind::Reminder, None)).await;
+        let beside = until(&mut ws, "message").await.pop().unwrap();
         assert_eq!(
-            (&reminded["id"], reminded.get("answers")),
-            (&json!("m8"), None)
+            (&beside["id"], &beside["speakable"], &beside["answers"]),
+            (&json!("m8"), &json!(true), &json!([site]))
         );
+
+        // It is over, though its end was lost.
+        hub.broadcasts(BroadcastMessage::new(sid.clone(), "typing", ""));
+        hub.broadcasts(BroadcastMessage::new(sid.clone(), "stream_start", ""));
+        until(&mut ws, "stream_start").await;
+        store.settle(conversation, &next_turn).await.unwrap();
+        for (id, mark, is_spoken) in [
+            ("m9", of_kind(DeliveryKind::Reminder, None), true),
+            ("m10", of_kind(DeliveryKind::Notice, None), false),
+            ("m11", of_kind(DeliveryKind::Notice, Some(true)), true),
+            ("m12", of_kind(DeliveryKind::Update, Some(false)), false),
+            ("m13", of_kind(DeliveryKind::Approval, Some(false)), true),
+        ] {
+            posts(id, mark).await;
+            let alone = until(&mut ws, "message").await.pop().unwrap();
+            assert_eq!(
+                (&alone["id"], &alone["speakable"], alone.get("answers")),
+                (&json!(id), &json!(is_spoken), None)
+            );
+        }
     })
     .await;
 }
@@ -1756,9 +1777,6 @@ async fn what_a_helper_says_is_of_what_it_was_asked_whatever_its_boss_is_on() {
         let phone = hub.paired(false).await;
         let app = hub.app(phone).await;
         let scout = hub.scout();
-        let approvals: Arc<dyn PendingApprovalStore> =
-            Arc::new(SqlitePendingApprovalStore::in_memory().unwrap());
-        scout.set_pending_approval_store(Arc::clone(&approvals));
         let begins = async |mark: String| {
             let kept = store.noticed(conversation, &format!("dm:{mark}"));
             let kept = kept.await.unwrap().unwrap();
@@ -1830,22 +1848,6 @@ async fn what_a_helper_says_is_of_what_it_was_asked_whatever_its_boss_is_on() {
             };
             put_card(&scout, &helper, &dm, shown).await.unwrap();
 
-            let session = scout.sessions.get(&helper.id.to_string()).unwrap().unwrap();
-            let core = workforce_agent::runner::PendingApprovalCore {
-                session_key: session.channel,
-                requester_user_id: hub.person.clone(),
-                ..crate::approvals::store::asked_on_its_own()
-            };
-            let until = chrono::Utc::now() + chrono::Duration::hours(1);
-            approvals.insert_core(&core, None, None, until).unwrap();
-            let approval = crate::desk_surface::Delivery {
-                request_id: Some(core.request_id),
-                ..crate::desk_surface::Delivery::text(DeliveryKind::Approval, "Allow it?")
-            };
-            crate::desk_surface::deliver(&scout, &hub.person, &dm, approval)
-                .await
-                .unwrap();
-
             let answer = "It reads every row.";
             let tell = scout.tools.get("crew.tell_person").unwrap();
             let tell = tell.execute(json!({ "text": answer, "done": true }));
@@ -1853,11 +1855,8 @@ async fn what_a_helper_says_is_of_what_it_was_asked_whatever_its_boss_is_on() {
             let told = told.unwrap();
             assert!(told.success, "{:?}", told.error);
 
-            for (kind, is_answer) in [
-                (json!("question"), Value::Null),
-                (json!("approval"), Value::Null),
-                (Value::Null, json!(true)),
-            ] {
+            for (kind, is_answer) in [(json!("question"), Value::Null), (Value::Null, json!(true))]
+            {
                 let heard = next(&mut ws).await;
                 assert_eq!(
                     (&heard["kind"], &heard["answer"], &heard["answers"]),

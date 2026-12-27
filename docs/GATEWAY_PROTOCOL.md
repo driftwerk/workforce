@@ -148,13 +148,14 @@ Before the upgrade, a refusal is what those routes answer, and `429` is too
 much open at once.
 
 Each frame is an object with `type`, `content`, `session_id` and `speakable`
-(the agent's words to the person), and those of these that apply:
+(the agent's words to the person, unless they were posted quietly), and those
+of these that apply:
 
 | Field | Meaning |
 |-------|---------|
 | `id` | The message the frame is of, as the conversation has it. On a turn's frames, the answer it is writing |
 | `turn_ref` | The turn: for one a phone began, the `id` it gave its message |
-| `answers` | The `id`s of the person's messages it answers, those that joined the turn included. A helper's answer to what was asked outside the DM names the message it is under. On `turn_snapshot`, `turn_alive`, `turn_end`, `message` and `image` |
+| `answers` | The `id`s of the person's messages it answers or, where `answer` isn't set, is about; those that joined the turn included. A helper's answer that can't name one names the row it is under. Missing when it is about none. On `turn_snapshot`, `turn_alive`, `turn_end`, `message` and `image` |
 | `answer` | `true` when the frame is the answer to `answers`, and not beside it. On `stream_delta`, `message` and `image` |
 | `kind` | Why a message came outside the answer: `quick_reply`, `approval`, `reminder` and the like, or `note` for an agent's note to itself |
 

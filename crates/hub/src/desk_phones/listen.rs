@@ -38,6 +38,7 @@ use serde_json::json;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::time::{Instant, MissedTickBehavior};
 use uuid::Uuid;
+use workforce_common::channels::desk::{DeliveryKind, DeskMark};
 use workforce_common::channels::DESK_CHANNEL;
 use workforce_desk::conversations::Author;
 use workforce_desk::phone::{Phone, PhoneRefused};
@@ -48,6 +49,7 @@ use self::heard::{said_under, Frame, Heard, Hearing, NOTE};
 use super::messages::{Message as Sent, Sent as Messages};
 use super::reach::{Reach, Unreached};
 use crate::boss::helpers::is_helper;
+use crate::boss::store::NoticeState;
 use crate::boss::work::asks::{is_ask, message_of, messages_of};
 use crate::boss::work::held;
 use crate::broadcast::{BroadcastMessage, RESYNC, TURN_END, USER_MESSAGE};
@@ -165,8 +167,8 @@ struct Dm {
     /// heard to its end.
     next: Option<Watched>,
     hearing: Hearing,
-    /// The turn a boss runs, as it was when first heard of: the next may
-    /// have begun by the time its end is.
+    /// The turn a boss runs, as last read when it was heard to begin a call
+    /// of its model: the next may have begun by the time its end is heard.
     turn: Option<String>,
     heard_at: Instant,
     standing: Standing,
@@ -546,14 +548,10 @@ impl Dm {
             let kept = crate::desk_surface::message_in_chain(store, &sid, &id)?;
             let said = kept
                 .and_then(|(_, entry)| crate::desk_conversations::shown_as(store, &entry, &agent));
-            let request = said
-                .as_ref()
-                .and_then(|s| s.mark.as_ref()?.request_id.as_deref());
-            let asked_in = request.and_then(|request| asked_in(&service, request));
-            eyre::Ok(said.map(|said| (said, asked_in)))
+            eyre::Ok(said)
         })
         .await;
-        let (said, asked_in) = read
+        let said = read
             .map_err(eyre::Report::from)
             .and_then(|read| read)
             .inspect_err(|e| {
@@ -566,6 +564,7 @@ impl Dm {
         }
         let theirs = said.from == Author::User;
         let aside = mark.note || mark.notice.is_some();
+        let quiet = is_quiet(&mark);
         let kind = match aside {
             true => Some(NOTE.to_string()),
             false => mark.delivery.and_then(|kind| {
@@ -573,8 +572,7 @@ impl Dm {
                 kind.as_str().map(str::to_string)
             }),
         };
-        let quick =
-            mark.delivery == Some(workforce_common::channels::desk::DeliveryKind::QuickReply);
+        let quick = mark.delivery == Some(DeliveryKind::QuickReply);
         // A helper tells the person in the DM, under what they asked.
         let helps = mark.told && mark.in_reply_to.is_some();
         let answers = match (theirs, mark.turn.as_deref()) {
@@ -600,7 +598,7 @@ impl Dm {
             (false, None) if mark.told => Vec::new(),
             (false, None) => {
                 let card = mark.card.as_ref().map(|card| card.id.as_str());
-                self.raised_on(asked_in, card).await
+                self.raised_on(card).await
             }
         };
         // A boss's own word to the person is kept as an update whichever it
@@ -616,7 +614,7 @@ impl Dm {
         };
         Some(Frame {
             content: said.text,
-            speakable: !theirs && !aside,
+            speakable: !theirs && !aside && !quiet,
             id: Some(said.id),
             author: theirs
                 .then(|| serde_json::to_value(&said.author).ok())
@@ -638,23 +636,23 @@ impl Dm {
         if self.turn.is_none() {
             self.turn = self.latest().await;
         }
-        Frame {
-            answers: self.given_now().await,
-            ..frame
-        }
+        let answers = match &self.turn {
+            Some(turn) => self.given(turn).await,
+            None => Vec::new(),
+        };
+        Frame { answers, ..frame }
     }
 
     /// The messages that something put before the person, in no turn's name,
-    /// is about: what its helper was asked, when one asked for it in the
-    /// conversation `asked_in` or made the `card`, else those of the turn
-    /// that runs.
-    async fn raised_on(&self, asked_in: Option<Uuid>, card: Option<&str>) -> Vec<String> {
-        let by = match (asked_in, card) {
-            (None, Some(card)) => self.maker_of(card).await,
-            (asked_in, _) => asked_in,
+    /// is about: what its helper was asked, when one made the `card`, else
+    /// those of the turn that runs.
+    async fn raised_on(&self, card: Option<&str>) -> Vec<String> {
+        let maker = match card {
+            Some(card) => self.maker_of(card).await,
+            None => None,
         };
-        let helped = match by {
-            Some(by) => self.asked_of(by, false).await,
+        let helped = match maker {
+            Some(maker) => self.asked_of(maker, false).await,
             None => None,
         };
         match helped {
@@ -748,13 +746,33 @@ impl Dm {
         read.ok()?.map(|c| c.latest_turn())
     }
 
-    /// The person's messages in the DM that the turn a boss is heard to run
-    /// answers.
+    /// The person's messages in the DM that the turn a boss runs answers:
+    /// the one heard of, or its latest, while it has still to settle what
+    /// it was given.
     async fn given_now(&self) -> Vec<String> {
-        match &self.turn {
-            Some(turn) => self.given(turn).await,
-            None => Vec::new(),
+        if let Some(turn) = &self.turn {
+            if self.runs_still(turn).await {
+                return self.given(turn).await;
+            }
         }
+        match self.latest().await {
+            Some(turn) if self.runs_still(&turn).await => self.given(&turn).await,
+            _ => Vec::new(),
+        }
+    }
+
+    /// Whether `turn` of the boss's conversation has still to settle some of
+    /// what it was given.
+    async fn runs_still(&self, turn: &str) -> bool {
+        let (Ok(conversation), Some(bosses)) = (self.on.sid.parse(), self.crew.bosses()) else {
+            return false;
+        };
+        let given = bosses.store.given(conversation, turn).await;
+        given
+            .inspect_err(|e| {
+                tracing::warn!(%turn, error = %format!("{e:#}"), "whether a boss's turn runs couldn't be read for a phone");
+            })
+            .is_ok_and(|given| given.iter().any(|n| n.state == NoticeState::Given))
     }
 
     /// The person's messages in the DM that `turn` of the boss's
@@ -773,20 +791,16 @@ impl Dm {
     }
 }
 
-/// The conversation the approval `request` was asked in, when `service`'s
-/// hub has both.
-fn asked_in(service: &AgentService, request: &str) -> Option<Uuid> {
-    let store = service.pending_approval_store.read().clone()?;
-    let read = store.get(request).and_then(|row| {
-        let session = row.map(|row| service.sessions.find(&row.session_key, &row.requester_id));
-        Ok(session.transpose()?.flatten())
-    });
-    let session = read
-        .inspect_err(|e| {
-            tracing::warn!(request, error = %format!("{e:#}"), "where an approval was asked couldn't be read for a phone");
-        })
-        .ok()??;
-    session.id.parse().ok()
+/// Whether the message `mark` is of was posted quietly, as Desk has it: a
+/// notice unless it notifies, and what the person's update settings keep from
+/// notifying. What waits for their answer never is: a card is stamped so where
+/// their Needs you list alerts them of it.
+fn is_quiet(mark: &DeskMark) -> bool {
+    match mark.delivery {
+        Some(DeliveryKind::Approval | DeliveryKind::Plan | DeliveryKind::Question) => false,
+        Some(DeliveryKind::Notice) => mark.notify != Some(true),
+        _ => mark.notify == Some(false),
+    }
 }
 
 /// Whether `text`, from the phone, asks if the hub is still there.
