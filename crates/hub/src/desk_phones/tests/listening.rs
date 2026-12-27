@@ -1750,6 +1750,8 @@ async fn a_conversing_boss_is_heard_by_what_it_tells_and_which_message_that_answ
             ("m11", of_kind(DeliveryKind::Notice, Some(true)), true),
             ("m12", of_kind(DeliveryKind::Update, Some(false)), false),
             ("m13", of_kind(DeliveryKind::Approval, Some(false)), true),
+            ("m14", of_kind(DeliveryKind::Plan, Some(false)), true),
+            ("m15", of_kind(DeliveryKind::Question, Some(false)), true),
         ] {
             posts(id, mark).await;
             let alone = until(&mut ws, "message").await.pop().unwrap();
