@@ -44,7 +44,7 @@ use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use workforce_common::oversight::{Cadence, Oversight, Runtime};
+use workforce_common::oversight::{Oversight, Runtime};
 
 use super::hands::HubHands;
 use super::remote::hands::RemoteHands;
@@ -393,14 +393,6 @@ impl Boss {
     fn service(&self) -> &Arc<AgentService> {
         match self {
             Self::Desks(service, _) | Self::Groups(service) => service,
-        }
-    }
-
-    /// Its update settings, before any of the person's own.
-    fn cadence(&self, state: &GatewayState) -> Cadence {
-        match self {
-            Self::Desks(_, o) => o.updates.cadence,
-            Self::Groups(service) => state.uplinks.oversight.of(service).updates.cadence,
         }
     }
 
