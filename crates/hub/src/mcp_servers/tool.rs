@@ -126,6 +126,10 @@ impl Tool for McpTool {
         self.input_schema.clone()
     }
 
+    fn made_elsewhere(&self) -> bool {
+        true
+    }
+
     fn reads_outside_content(&self) -> bool {
         is_external(&self.agent_id, &self.server_id)
     }
@@ -383,6 +387,16 @@ mod tests {
         let def =
             serde_json::from_value(serde_json::json!({"name": "search_conversations"})).unwrap();
         McpTool::new(server_id, "scout", client, def, None)
+    }
+
+    /// A connected server's tool is refused in a talk, and the person's own
+    /// conversation calls it as ever.
+    #[tokio::test]
+    async fn a_servers_tool_is_refused_in_a_talk() {
+        let tools = ToolRegistry::new();
+        tools.register(Arc::new(refused_tool("mcp-test-desk")));
+        let name = "mcp.mcp-test-desk.search_conversations";
+        crate::wasm_tool_invoker::tests::only_outside_a_talk(&tools, name);
     }
 
     fn lapsed_vault(server_id: &str) -> (tempfile::TempDir, Arc<Vault>) {
