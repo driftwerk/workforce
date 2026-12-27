@@ -289,12 +289,12 @@ impl SessionsTool {
     }
 
     /// The one scope rule both actions apply: the caller's own sessions,
-    /// never an eval's, nor one a boss left behind in a scope it no longer
+    /// never an eval's or a talk's, whose words are no person's, nor one a boss left behind in a scope it no longer
     /// oversees, nor one that read something private where that may not be
     /// read ([`crate::personal_access::seal_refusal`]).
     fn scope(&self, session_id: &str, identity_id: &str) -> Scope {
         match self.sessions.get(session_id) {
-            Ok(Some(s)) if crate::turn_extraction::is_eval_channel(&s.channel) => Scope::Hidden,
+            Ok(Some(s)) if crate::turn_extraction::speaks_for_no_one(&s.channel) => Scope::Hidden,
             // Had while a boss in a scope it has left: that scope's.
             Ok(Some(s)) if crate::memory_fence::left_behind(&s) => Scope::Hidden,
             Ok(Some(s))

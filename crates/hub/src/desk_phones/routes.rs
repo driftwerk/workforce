@@ -97,6 +97,14 @@ const ROUTES: &[Route] = &[
     always("GET", "/api/desk/threads/search"),
     always("GET", "/api/desk/voice/relay"),
     always("POST", "/api/desk/voice/session"),
+    always("GET", "/api/desk/voices"),
+    always("PUT", "/api/desk/voices/agent"),
+    always("POST", "/api/desk/voices/custom"),
+    always("POST", "/api/desk/voices/custom/remove"),
+    always("PUT", "/api/desk/voices/default"),
+    always("POST", "/api/desk/voices/lookup"),
+    always("POST", "/api/desk/voices/sample"),
+    always("POST", "/api/desk/voices/say"),
     always("GET", "/ws/desk"),
     // Start, resume and close sessions.
     may_run("GET", "/api/desk/engines"),
@@ -268,6 +276,14 @@ const ROUTES: &[Route] = &[
         "/api/desk/conversations/{agent}/channels/{conversation}/stop",
     ),
     never("POST", "/api/desk/conversations/{agent}/close"),
+    never(
+        "POST",
+        "/api/desk/conversations/{agent}/helpers/{conversation}/resume",
+    ),
+    never(
+        "POST",
+        "/api/desk/conversations/{agent}/helpers/{conversation}/stop",
+    ),
     never("POST", "/api/desk/conversations/{agent}/messages"),
     never(
         "DELETE",

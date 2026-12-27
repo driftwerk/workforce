@@ -215,18 +215,27 @@ impl Install {
     }
 }
 
-fn weekly(used: f64) -> Window {
+fn weekly(used: f64, resets_at: Option<DateTime<Utc>>) -> Window {
     Window {
         used_percent: used,
-        resets_at: Some(Utc::now() + chrono::Duration::days(2)),
+        resets_at,
         minutes: SEVEN_DAY,
     }
 }
 
+/// `replica`'s plan read now at `used` percent, resetting two days from now:
+/// a later call's reset is later, so a test reading one window twice says
+/// its reset itself ([`read_saying`]).
 pub(crate) fn read(replica: &Replica, used: f64) {
+    let now = Utc::now();
+    read_saying(replica, used, Some(now + chrono::Duration::days(2)), now);
+}
+
+/// `replica`'s plan read at `at`, the plan saying it resets at `resets_at`.
+fn read_saying(replica: &Replica, used: f64, resets_at: Option<DateTime<Utc>>, at: DateTime<Utc>) {
     replica
         .guard()
-        .observe(&replica.login, &[weekly(used)], Utc::now());
+        .observe(&replica.login, &[weekly(used, resets_at)], at);
 }
 
 pub(crate) fn memory() -> Arc<dyn BossStore> {
@@ -240,7 +249,8 @@ async fn coordinating_past_the_limit_is_on_by_default_and_said_once_without_a_mo
     let (a, limits) = install.replica();
     assert!(a.governor.coordinates_past(), "on by default");
     let c = install.conversation().await;
-    read(&a, 96.0);
+    let reset = Some(Utc::now() + chrono::Duration::days(2));
+    read_saying(&a, 96.0, reset, Utc::now());
 
     let Round::Run(work) = limits.before_round(&c).await.unwrap() else {
         panic!("the boss's turn runs past the limit");
@@ -272,7 +282,7 @@ async fn coordinating_past_the_limit_is_on_by_default_and_said_once_without_a_mo
     assert!(refused.starts_with("Not started: your weekly Claude plan is at 96%, past the person's 90% limit for starting new work. Ask them to say go on, or wait until "), "{refused}");
 
     let (b, again) = install.replica();
-    read(&b, 97.0);
+    read_saying(&b, 97.0, reset, Utc::now());
     assert!(matches!(
         again.before_round(&c).await.unwrap(),
         Round::Run(_)
@@ -303,6 +313,188 @@ async fn coordinating_past_the_limit_is_on_by_default_and_said_once_without_a_mo
         ),
         "other background work still waits at the limit"
     );
+}
+
+/// Each of `readings`, a reset said and when it was read, met in turn by a
+/// replica of its own past the limit: how often the person was told, was
+/// asked to go on, and the boss was told.
+async fn told_of(readings: &[(Option<DateTime<Utc>>, DateTime<Utc>)]) -> (usize, usize, usize) {
+    let install = Install::new(memory(), None);
+    let c = install.conversation().await;
+    for (resets_at, at) in readings {
+        let (replica, limits) = install.replica();
+        read_saying(&replica, 96.0, *resets_at, *at);
+        assert!(matches!(
+            limits.before_round(&c).await.unwrap(),
+            Round::Run(_)
+        ));
+    }
+    let cards = install.told.cards.lock().len();
+    let notices = install.limit_notices(c.id).await.len();
+    (install.told.said().len(), cards, notices)
+}
+
+#[tokio::test]
+async fn a_reset_that_shifts_a_little_between_readings_is_told_once() {
+    let now = Utc::now();
+    let reset = now + chrono::Duration::days(2);
+    let shifted = |seconds| Some(reset + chrono::Duration::seconds(seconds));
+    let readings = [shifted(0), shifted(1), shifted(-1), shifted(90)].map(|r| (r, now));
+    assert_eq!(told_of(&readings).await, (1, 1, 1));
+}
+
+#[tokio::test]
+async fn a_plan_that_says_no_reset_is_told_once_however_often_it_is_read() {
+    let now = Utc::now();
+    let readings = [3_600, 600, 5, 0].map(|ago| (None, now - chrono::Duration::seconds(ago)));
+    assert_eq!(told_of(&readings).await, (1, 1, 1));
+}
+
+#[tokio::test]
+async fn a_reset_said_by_only_some_readings_is_told_once() {
+    let now = Utc::now();
+    let reset = Some(now + chrono::Duration::days(2));
+    assert_eq!(
+        told_of(&[(reset, now), (None, now)]).await,
+        (1, 1, 1),
+        "said, then not"
+    );
+    assert_eq!(
+        told_of(&[(None, now), (reset, now)]).await,
+        (1, 1, 1),
+        "not said, then said"
+    );
+}
+
+#[tokio::test]
+async fn the_next_limit_period_is_told_again() {
+    let now = Utc::now();
+    let reset = now + chrono::Duration::days(2);
+    let next = reset + chrono::Duration::days(7);
+    assert_eq!(
+        told_of(&[(Some(reset), now), (Some(next), now)]).await,
+        (2, 2, 2)
+    );
+}
+
+/// The crossing of a weekly window held until `until`, `said` by the plan or
+/// not.
+fn held_until(until: DateTime<Utc>, said: bool) -> Held {
+    Held {
+        standing: crate::hub_core::plan_guard::PlanStanding {
+            plan: workforce_common::usage::PlanKind::Claude,
+            used_percent: 96.0,
+            window_minutes: SEVEN_DAY,
+            resets_at: said.then_some(until),
+        },
+        threshold: 90.0,
+        until,
+    }
+}
+
+#[test]
+fn a_crossing_told_is_of_the_same_limit_period_only_while_that_can_last() {
+    let now = Utc::now();
+    let days = chrono::Duration::days;
+    let seconds = chrono::Duration::seconds;
+    let same = |told: Held, held: Held| {
+        let told = crossing(Uuid::new_v4(), &told, now, chrono_tz::UTC);
+        same_period(&told.dedupe, &held, now)
+    };
+    let said = |until| held_until(until, true);
+    let unsaid = |until| held_until(until, false);
+    let reset = now + days(2);
+
+    assert!(same(said(reset), said(reset + seconds(60))));
+    assert!(same(said(reset), said(reset - seconds(60))));
+    assert!(!same(said(reset), said(reset + seconds(180))));
+    assert!(!same(said(reset), said(reset + days(7))), "the next week");
+
+    assert!(same(unsaid(now + days(6)), unsaid(now + days(7))));
+    assert!(!same(unsaid(now - seconds(1)), unsaid(now + days(7))));
+    assert!(same(said(reset), unsaid(now + days(7))));
+    assert!(!same(said(now - seconds(1)), unsaid(now + days(7))));
+    assert!(same(unsaid(now + days(6)), said(reset)));
+    assert!(!same(unsaid(now + days(1)), said(reset)), "a later period");
+
+    let mut other = said(reset);
+    other.standing.window_minutes = workforce_common::usage::FIVE_HOUR;
+    assert!(!same(other, said(reset)), "another window");
+}
+
+#[tokio::test]
+async fn a_plan_that_says_no_reset_is_told_again_once_the_period_told_is_over() {
+    let install = Install::new(memory(), None);
+    let (a, limits) = install.replica();
+    let c = install.conversation().await;
+    let now = Utc::now();
+    let over = held_until(now - chrono::Duration::seconds(1), false);
+    let told = crossing(c.id, &over, now, chrono_tz::UTC);
+    assert!(install.store.record(&told).await.unwrap().is_some());
+    read_saying(&a, 96.0, None, now);
+    limits.before_round(&c).await.unwrap();
+    assert_eq!(install.told.said().len(), 1, "the new period is told");
+}
+
+#[tokio::test]
+async fn going_back_to_a_login_already_told_of_is_not_told_again() {
+    let mut install = Install::new(memory(), None);
+    let c = install.conversation().await;
+    let now = Utc::now();
+    let mut logins = Vec::new();
+    for days in [2, 4] {
+        install.token = format!("limit-{}", Uuid::new_v4().simple());
+        let (replica, limits) = install.replica();
+        let reset = Some(now + chrono::Duration::days(days));
+        read_saying(&replica, 96.0, reset, now);
+        logins.push(limits);
+    }
+    for limits in [&logins[0], &logins[1], &logins[0]] {
+        limits.before_round(&c).await.unwrap();
+    }
+    assert_eq!(install.told.said().len(), 2, "each login's window once");
+}
+
+/// Two replicas whose own readings differ by a second meet a crossing at the
+/// same moment.
+async fn a_crossing_two_replicas_meet_at_once_is_told_once(store: Arc<dyn BossStore>) {
+    for resets in [true, false] {
+        for _ in 0..8 {
+            let mut install = Install::new(Arc::clone(&store), None);
+            let c = install.conversation().await;
+            let now = Utc::now();
+            let reset = |s: i64| resets.then(|| now + chrono::Duration::seconds(172_800 + s));
+            let (a, one) = install.replica();
+            // A usage store of its own, so each goes by its own reading.
+            install.usage = Arc::new(SqliteStore::in_memory().unwrap());
+            let (b, two) = install.replica();
+            read_saying(&a, 96.0, reset(0), now - chrono::Duration::seconds(1));
+            read_saying(&b, 96.0, reset(1), now);
+            let (x, y) = tokio::join!(one.before_round(&c), two.before_round(&c));
+            assert!(matches!(
+                (x.unwrap(), y.unwrap()),
+                (Round::Run(_), Round::Run(_))
+            ));
+            assert_eq!(install.told.said().len(), 1, "reset said: {resets}");
+            assert_eq!(install.told.cards.lock().len(), 1);
+            assert_eq!(install.limit_notices(c.id).await.len(), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_crossing_two_replicas_meet_at_once_is_told_once_in_memory() {
+    a_crossing_two_replicas_meet_at_once_is_told_once(memory()).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_crossing_two_replicas_meet_at_once_is_told_once_on_postgres() {
+    use crate::boss::store::postgres::PostgresBossStore;
+    workforce_postgres::test_support::with_test_pool(PostgresBossStore::build_pool, |pool| async {
+        let store = PostgresBossStore::with_pool(pool).await.unwrap();
+        a_crossing_two_replicas_meet_at_once_is_told_once(Arc::new(store)).await;
+    })
+    .await;
 }
 
 #[tokio::test]

@@ -675,6 +675,76 @@ pub(crate) fn parent_in_dm(
     Ok(found)
 }
 
+/// The rows of `owner`'s DM with the boss `agent` whose threads are left
+/// out ([`crate::boss::channels::retired_rows`]): none when they can't be
+/// read.
+async fn retired_of(
+    state: &GatewayState,
+    owner: &str,
+    agent: &str,
+) -> HashMap<String, DateTime<Utc>> {
+    let Some(bosses) = state.boss.as_ref() else {
+        return HashMap::new();
+    };
+    crate::boss::channels::retired_rows(bosses.store.as_ref(), owner, agent)
+        .await
+        .unwrap_or_else(|e| {
+            tracing::warn!(agent, error = %format!("{e:#}"), "reading a boss's retired threads failed");
+            HashMap::new()
+        })
+}
+
+/// How far the boss store's clock, which stamps a retirement, may be from
+/// the hub's, which stamps a message.
+const CLOCKS_APART: chrono::TimeDelta = chrono::TimeDelta::seconds(2);
+
+/// Whether the thread on `channel`, its newest session `session` last
+/// changed `updated_at`, is on one of the `retired` rows and the person
+/// hasn't written in it since ([`persons`](crate::desk_surface::persons)):
+/// kept, but no thread to list. Its chain is read back a page at a time
+/// until a row comes before the retirement.
+pub(crate) fn left_retired(
+    store: &dyn SessionStore,
+    retired: &HashMap<String, DateTime<Utc>>,
+    channel: &str,
+    session: &str,
+    updated_at: DateTime<Utc>,
+) -> Result<bool, ConversationError> {
+    let Some(since) = workforce_core::desk::dm_thread_parent(channel)
+        .and_then(|row| retired.get(row))
+        .map(|at| *at - CLOCKS_APART)
+    else {
+        return Ok(false);
+    };
+    if updated_at <= since {
+        return Ok(true);
+    }
+    let mut before: Option<(String, String)> = None;
+    loop {
+        let page = store
+            .read_thread_page(
+                session,
+                before.as_ref().map(|(older, _)| older.as_str()),
+                before.as_ref().map(|(_, id)| id.as_str()),
+                workforce_desk::conversations::PAGE_MAX,
+            )
+            .map_err(|e| ConversationError::Internal(format!("{e:#}")))?;
+        if page
+            .messages
+            .iter()
+            .any(|e| e.timestamp > since && crate::desk_surface::persons(e))
+        {
+            return Ok(false);
+        }
+        match page.messages.first() {
+            Some(oldest) if page.has_more && oldest.timestamp > since => {
+                before = Some((oldest.session_id.clone(), oldest.id.clone()));
+            }
+            _ => return Ok(true),
+        }
+    }
+}
+
 /// Appends the person's reply in a thread to their DM, in its transcript and
 /// its context, marked as the thread's and as a copy. No turn runs for it.
 /// In a boss's conversation it is shown alone: the reply reaches the boss
@@ -884,6 +954,57 @@ impl HubConversations {
         )
     }
 
+    /// The page `page` of the threads of `owner`'s DM with `agent`, but for
+    /// the retired ones ([`left_retired`]). A boss's say what each waits on,
+    /// read from its family as it stands in the store every replica shares;
+    /// what can't be read leaves them listed as any DM's are, none left out.
+    pub(crate) async fn listed(
+        &self,
+        owner: &str,
+        agent: &str,
+        page: ThreadsPage,
+    ) -> Result<Threads, ConversationError> {
+        let service = self.agent(agent)?;
+        let speaker = Speaker::agent(
+            agent,
+            &service.display_name().unwrap_or_else(|| agent.to_string()),
+        );
+        let family = crate::desk_threads::Family::of(&self.0, owner, agent)
+            .await
+            .unwrap_or_else(|e| {
+                tracing::warn!(agent, error = %format!("{e:#}"), "reading a boss's family for its threads failed");
+                None
+            });
+        let retired = retired_of(&self.0, owner, agent).await;
+        let store = service.sessions.as_ref();
+        let floor = store.desk_read_floor(owner).unwrap_or_else(|e| {
+            tracing::warn!(agent, error = %e, "reading where a person's reads begin failed");
+            None
+        });
+        let reading = crate::desk_threads::Reading {
+            store,
+            speaker: &speaker,
+            owner,
+            floor,
+            retired,
+        };
+        let mut listed = crate::desk_threads::listed(
+            &reading,
+            &page,
+            |parent| family.as_ref().is_some_and(|f| f.child(parent).is_some()),
+            |session| service.live_turns.running(session),
+        )?;
+        if let Some(family) = &family {
+            if let Err(e) = family
+                .shown(&self.0, owner, agent, &mut listed.threads)
+                .await
+            {
+                tracing::warn!(agent, error = %format!("{e:#}"), "reading what a boss's threads wait on failed");
+            }
+        }
+        Ok(listed)
+    }
+
     pub(crate) fn agent(
         &self,
         agent: &str,
@@ -1020,9 +1141,7 @@ impl Conversations for HubConversations {
         )
     }
 
-    /// A boss's threads say what each waits on, read from its family as it
-    /// stands in the store every replica shares; when that can't be read
-    /// they are listed as any DM's are.
+    /// The caller's own threads ([`HubConversations::listed`]).
     async fn threads(
         &self,
         headers: &HeaderMap,
@@ -1031,43 +1150,7 @@ impl Conversations for HubConversations {
         page: ThreadsPage,
     ) -> Result<Threads, ConversationError> {
         let owner = self.person(headers, token).await?;
-        let service = self.agent(agent)?;
-        let speaker = Speaker::agent(
-            agent,
-            &service.display_name().unwrap_or_else(|| agent.to_string()),
-        );
-        let family = crate::desk_threads::Family::of(&self.0, &owner, agent)
-            .await
-            .unwrap_or_else(|e| {
-                tracing::warn!(agent, error = %format!("{e:#}"), "reading a boss's family for its threads failed");
-                None
-            });
-        let store = service.sessions.as_ref();
-        let floor = store.desk_read_floor(&owner).unwrap_or_else(|e| {
-            tracing::warn!(agent, error = %e, "reading where a person's reads begin failed");
-            None
-        });
-        let reading = crate::desk_threads::Reading {
-            store,
-            speaker: &speaker,
-            owner: &owner,
-            floor,
-        };
-        let mut listed = crate::desk_threads::listed(
-            &reading,
-            &page,
-            |parent| family.as_ref().is_some_and(|f| f.child(parent).is_some()),
-            |session| service.live_turns.running(session),
-        )?;
-        if let Some(family) = &family {
-            if let Err(e) = family
-                .shown(&self.0, &owner, agent, &mut listed.threads)
-                .await
-            {
-                tracing::warn!(agent, error = %format!("{e:#}"), "reading what a boss's threads wait on failed");
-            }
-        }
-        Ok(listed)
+        self.listed(&owner, agent, page).await
     }
 
     /// Every agent here is searched for the caller's own threads alone:
@@ -1273,6 +1356,7 @@ mod tests {
         store: &dyn SessionStore,
         speaker: &Speaker,
         owner: &str,
+        retired: &HashMap<String, DateTime<Utc>>,
         running: impl Fn(&str) -> bool,
     ) -> Result<Threads, ConversationError> {
         let reading = crate::desk_threads::Reading {
@@ -1280,6 +1364,7 @@ mod tests {
             speaker,
             owner,
             floor: None,
+            retired: retired.clone(),
         };
         crate::desk_threads::listed(&reading, &ThreadsPage::default(), |_| false, running)
     }
@@ -1325,7 +1410,7 @@ mod tests {
         store.get_or_create("desk:planning", ME, "scout").unwrap();
 
         let running = |id: &str| id == thread.id;
-        let listed = threads_of(&store, &scout(), ME, running).unwrap();
+        let listed = threads_of(&store, &scout(), ME, &HashMap::new(), running).unwrap();
         assert_eq!(listed.threads.len(), 1);
         let one = &listed.threads[0];
         assert_eq!(
@@ -1334,7 +1419,12 @@ mod tests {
             "a reaction is no reply"
         );
         assert_eq!(one.authors, [Author::User, Author::Agent]);
-        assert!(!threads_of(&store, &scout(), ME, |_| false).unwrap().threads[0].working);
+        assert!(
+            !threads_of(&store, &scout(), ME, &HashMap::new(), |_| false)
+                .unwrap()
+                .threads[0]
+                .working
+        );
 
         let copied = copy_to_dm(
             &store,
@@ -1388,6 +1478,441 @@ mod tests {
             );
             assert!(refused.is_err(), "{thread_of}");
         }
+    }
+
+    /// `owner`'s DM with scout holding `n` messages, each with a thread of one
+    /// reply under it: the messages' ids.
+    fn threaded(store: &dyn SessionStore, owner: &str, n: usize) -> Vec<String> {
+        let mut dm = store.get_or_create(DESK_CHANNEL, owner, "scout").unwrap();
+        (0..n).for_each(|i| {
+            dm.add_user_message(&format!("row {i}"), None);
+        });
+        store.save(&dm).unwrap();
+        dm.messages
+            .iter()
+            .map(|row| {
+                store.append_to_archive(&dm.id, row).unwrap();
+                let channel = workforce_core::desk::dm_thread_channel(&row.id);
+                let mut thread = store.get_or_create(&channel, owner, "scout").unwrap();
+                thread.add_assistant_message("on it", 1);
+                store.save(&thread).unwrap();
+                store
+                    .append_to_archive(&thread.id, &thread.messages[0])
+                    .unwrap();
+                row.id.clone()
+            })
+            .collect()
+    }
+
+    fn parents(threads: &Threads) -> HashSet<String> {
+        threads.threads.iter().map(|t| t.parent.clone()).collect()
+    }
+
+    /// Writes `text` in the thread on `row` of `owner`'s DM, said by the
+    /// person or, when not, by scout.
+    fn written(store: &dyn SessionStore, owner: &str, row: &str, text: &str, person: bool) {
+        let channel = workforce_core::desk::dm_thread_channel(row);
+        let mut thread = store.find(&channel, owner).unwrap().unwrap();
+        match person {
+            true => thread.add_user_message(text, None),
+            false => thread.add_assistant_message(text, 1),
+        };
+        store.save(&thread).unwrap();
+        store
+            .append_to_archive(&thread.id, thread.messages.last().unwrap())
+            .unwrap();
+    }
+
+    /// A thread on a retired row is kept but left out of the listing until
+    /// the person writes in it again, whatever else changes it, and the rest
+    /// are listed as they were.
+    #[test]
+    fn threads_on_retired_rows_are_left_out_until_the_person_writes_in_them() {
+        let store = InMemorySessionStore::new();
+        let rows = threaded(&store, ME, 4);
+        let all = threads_of(&store, &scout(), ME, &HashMap::new(), |_| false).unwrap();
+        assert_eq!(parents(&all), rows.iter().cloned().collect());
+
+        let since = Utc::now();
+        let retired: HashMap<String, DateTime<Utc>> =
+            rows[1..].iter().map(|row| (row.clone(), since)).collect();
+        let listed = threads_of(&store, &scout(), ME, &retired, |_| false).unwrap();
+        assert_eq!(parents(&listed), HashSet::from([rows[0].clone()]));
+        assert_eq!(
+            listed.threads,
+            all.threads
+                .iter()
+                .filter(|t| t.parent == rows[0])
+                .cloned()
+                .collect::<Vec<_>>(),
+            "the rest unchanged"
+        );
+        for row in &rows[1..] {
+            let kept = workforce_core::desk::dm_thread_channel(row);
+            assert!(store.find(&kept, ME).unwrap().is_some(), "nothing deleted");
+        }
+
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        written(&store, ME, &rows[2], "a turn stopped", false);
+        let channel = workforce_core::desk::dm_thread_channel(&rows[2]);
+        let mut thread = store.find(&channel, ME).unwrap().unwrap();
+        thread.messages.push(SessionMessage {
+            desk: Some(workforce_core::desk::DeskMark {
+                speaker: Some(workforce_core::desk::DeskSpeaker::Agent {
+                    name: "Other".into(),
+                }),
+                ..Default::default()
+            }),
+            ..SessionMessage::user("handed over", None, None, None)
+        });
+        store.save(&thread).unwrap();
+        store
+            .append_to_archive(&thread.id, thread.messages.last().unwrap())
+            .unwrap();
+        let channel = workforce_core::desk::dm_thread_channel(&rows[3]);
+        let mut thread = store.find(&channel, ME).unwrap().unwrap();
+        thread
+            .messages
+            .push(SessionMessage::user("", None, None, None));
+        store.save(&thread).unwrap();
+        store
+            .append_to_archive(&thread.id, thread.messages.last().unwrap())
+            .unwrap();
+        written(&store, ME, &rows[1], "is the release out?", true);
+        written(&store, ME, &rows[1], "it is", false);
+        let listed = threads_of(&store, &scout(), ME, &retired, |_| false).unwrap();
+        assert_eq!(
+            parents(&listed),
+            HashSet::from([rows[0].clone(), rows[1].clone(), rows[3].clone()]),
+            "written in since by the person, a reply whose files were dropped too, never by another agent or a stopped turn"
+        );
+        assert_eq!(listed.threads.len(), 3, "counted once each");
+        let answered = listed.threads.iter().find(|t| t.parent == rows[1]).unwrap();
+        assert_eq!(answered.replies, 3);
+    }
+
+    /// The thread on the one row of `ME`'s DM, retired at `at`, is listed.
+    fn listed_retired_at(store: &dyn SessionStore, row: &str, at: DateTime<Utc>) -> bool {
+        let retired = HashMap::from([(row.to_string(), at)]);
+        threads_of(store, &scout(), ME, &retired, |_| false)
+            .unwrap()
+            .threads
+            .iter()
+            .any(|t| t.parent == row)
+    }
+
+    /// The person's reply in an older, sealed session of a retired thread,
+    /// beneath more of the agent's rows than a page holds, keeps it listed.
+    #[test]
+    fn a_reply_in_a_sealed_session_beneath_a_page_keeps_a_retired_thread_listed() {
+        let store = InMemorySessionStore::new();
+        let row = threaded(&store, ME, 1).remove(0);
+        let channel = workforce_core::desk::dm_thread_channel(&row);
+        let since = Utc::now();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        written(&store, ME, &row, "is it out?", true);
+        let mut sealed = store.find(&channel, ME).unwrap().unwrap();
+        sealed.seal();
+        store.save(&sealed).unwrap();
+        let mut successor = store.get_or_create(&channel, ME, "scout").unwrap();
+        assert_ne!(successor.id, sealed.id);
+        successor.set_prev_session_id(&sealed.id);
+        (0..=workforce_desk::conversations::PAGE_MAX).for_each(|i| {
+            successor.add_assistant_message(&format!("step {i}"), 1);
+        });
+        store.save(&successor).unwrap();
+        successor
+            .messages
+            .iter()
+            .for_each(|m| store.append_to_archive(&successor.id, m).unwrap());
+
+        assert!(listed_retired_at(&store, &row, since));
+        let answered = sealed.messages.last().unwrap().timestamp;
+        assert!(
+            !listed_retired_at(&store, &row, answered + chrono::TimeDelta::seconds(3)),
+            "retired after it"
+        );
+    }
+
+    /// The person's reply a moment before the boss store stamped its
+    /// retirement is read as after it, the two clocks being apart.
+    #[test]
+    fn a_reply_within_the_clocks_drift_of_a_retirement_keeps_its_thread_listed() {
+        let store = InMemorySessionStore::new();
+        let row = threaded(&store, ME, 1).remove(0);
+        written(&store, ME, &row, "is it out?", true);
+        let channel = workforce_core::desk::dm_thread_channel(&row);
+        let said = store
+            .find(&channel, ME)
+            .unwrap()
+            .unwrap()
+            .messages
+            .last()
+            .unwrap()
+            .timestamp;
+        assert!(listed_retired_at(
+            &store,
+            &row,
+            said + chrono::TimeDelta::seconds(1)
+        ));
+        assert!(!listed_retired_at(
+            &store,
+            &row,
+            said + CLOCKS_APART + chrono::TimeDelta::seconds(1)
+        ));
+    }
+
+    /// Every page Desk reads of a boss's threads, `limit` at a time from the
+    /// first.
+    async fn paged(
+        conversations: &HubConversations,
+        headers: &HeaderMap,
+        limit: usize,
+    ) -> Vec<Threads> {
+        let mut pages: Vec<Threads> = Vec::new();
+        loop {
+            let before = match pages.last() {
+                Some(last) => match &last.next {
+                    Some(next) => Some(next.parse().unwrap()),
+                    None => break,
+                },
+                None => None,
+            };
+            let got = conversations
+                .threads(headers, None, "scout", ThreadsPage { before, limit })
+                .await
+                .unwrap();
+            assert_eq!(got.more, got.next.is_some(), "a next page only when more");
+            pages.push(got);
+        }
+        pages
+    }
+
+    /// The listing Desk reads leaves out, on every page and with every page
+    /// full, the work channels the person's boss retired: the newest thread,
+    /// written in since by the boss alone, the oldest, one with nothing said
+    /// in it and one of a main set aside. It lists one a helper took up
+    /// beside its retired channel as the helper's, one the person wrote in
+    /// since, a retired plain thread and a thread with no child at all. What
+    /// it read with, and the rows.
+    async fn retired_channels_are_on_no_page(
+        store: Arc<dyn crate::boss::store::BossStore>,
+    ) -> (HubConversations, HeaderMap, Vec<String>) {
+        use crate::boss::store::WorkItem;
+        use crate::boss::BossKey;
+        let dir = tempfile::tempdir().unwrap();
+        let (scout, _llm) = crate::desk_attachments::tests::agent(
+            dir.path(),
+            "scout",
+            "Seen.",
+            std::time::Duration::ZERO,
+        )
+        .await;
+        let (state, [(alice, token), _]) = crate::desk_attachments::tests::gateway(&scout);
+        let bosses = crate::boss::Bosses::local(store);
+        let state = Arc::new(GatewayState {
+            boss: Some(bosses.clone()),
+            ..Arc::try_unwrap(state)
+                .ok()
+                .expect("the gateway's only handle")
+        });
+        let sessions = scout.sessions.as_ref();
+        let rows = threaded(sessions, &alice, 8);
+        let empty = {
+            let mut dm = sessions.find(DESK_CHANNEL, &alice).unwrap().unwrap();
+            let row = dm.add_user_message("row empty", None);
+            sessions.save(&dm).unwrap();
+            sessions
+                .append_to_archive(&dm.id, dm.messages.last().unwrap())
+                .unwrap();
+            let thread = sessions
+                .get_or_create(
+                    &workforce_core::desk::dm_thread_channel(&row),
+                    &alice,
+                    "scout",
+                )
+                .unwrap();
+            sessions.save(&thread).unwrap();
+            row
+        };
+        let store = bosses.store.as_ref();
+        let ensured = async |scope: &str| {
+            store
+                .ensure(
+                    uuid::Uuid::new_v4(),
+                    &BossKey {
+                        scope: scope.to_string(),
+                        ..BossKey::main("scout", alice.as_str())
+                    },
+                )
+                .await
+                .unwrap()
+        };
+        let main = ensured(BossKey::MAIN).await;
+        let aside = ensured(
+            format!(
+                "{}{}old",
+                BossKey::MAIN,
+                crate::boss::conversation::SET_ASIDE
+            )
+            .as_str(),
+        )
+        .await;
+        let now = Utc::now();
+        let work = async |on: &crate::boss::store::Conversation, title: String| {
+            store
+                .add_item(&WorkItem {
+                    title,
+                    ..crate::boss::work::blank(uuid::Uuid::new_v4(), on.id, now, now)
+                })
+                .await
+                .unwrap()
+                .id
+        };
+        let channel = async |on: &crate::boss::store::Conversation, row: &str| {
+            let item = work(on, format!("Work on {row}")).await;
+            store
+                .ensure_child(uuid::Uuid::new_v4(), on, Some(item), row)
+                .await
+                .unwrap()
+        };
+        for row in [&rows[0], &rows[2], &rows[5], &rows[6], &rows[7], &empty] {
+            channel(&main, row.as_str()).await;
+        }
+        channel(&aside, rows[4].as_str()).await;
+        store
+            .ensure_child(uuid::Uuid::new_v4(), &main, None, &rows[3])
+            .await
+            .unwrap();
+        for of in [main.id, aside.id] {
+            assert!(!crate::boss::channels::retire(&bosses, of)
+                .await
+                .unwrap()
+                .is_empty());
+        }
+        let ask = work(&main, "Ship the importer".to_string()).await;
+        store
+            .name_item(ask, main.id, "Importer")
+            .await
+            .unwrap()
+            .unwrap();
+        store
+            .ensure_helper(uuid::Uuid::new_v4(), &main, ask, &rows[6])
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        written(sessions, &alice, &rows[2], "is it out?", true);
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        written(sessions, &alice, &rows[7], "Still on it.", false);
+
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
+        let conversations = HubConversations::new(Arc::clone(&state));
+        let pages = paged(&conversations, &headers, 1).await;
+        let listed: Vec<&workforce_desk::Thread> = pages.iter().flat_map(|p| &p.threads).collect();
+        assert_eq!(
+            listed
+                .iter()
+                .map(|t| t.parent.clone())
+                .collect::<HashSet<_>>(),
+            HashSet::from([1, 2, 3, 6].map(|i| rows[i].clone()))
+        );
+        assert!(
+            listed.windows(2).all(|w| w[0].key() > w[1].key()),
+            "each listed once, newest first"
+        );
+        assert_eq!(listed[0].parent, rows[2], "written in since");
+        assert_eq!(
+            pages.iter().map(|p| p.more).collect::<Vec<_>>(),
+            [true, true, true, false],
+            "a page of one for each, none past the last listed counted"
+        );
+        for (limit, sizes) in [(2, vec![2, 2]), (3, vec![3, 1])] {
+            let pages = paged(&conversations, &headers, limit).await;
+            assert_eq!(
+                pages.iter().map(|p| p.threads.len()).collect::<Vec<_>>(),
+                sizes,
+                "{limit} a page"
+            );
+            assert_eq!(
+                pages.iter().flat_map(|p| &p.threads).collect::<Vec<_>>(),
+                listed,
+                "{limit} a page"
+            );
+        }
+        let helped = listed.iter().find(|t| t.parent == rows[6]).unwrap();
+        assert_eq!(
+            helped.name.as_deref(),
+            Some("Importer"),
+            "the helper's ask's name, not its retired channel's"
+        );
+        let written_in = listed.iter().find(|t| t.parent == rows[2]).unwrap();
+        assert!(
+            written_in
+                .name
+                .as_deref()
+                .is_some_and(|n| n.starts_with("Work on ")),
+            "an unnamed item's title: {written_in:?}"
+        );
+        let whole = paged(
+            &conversations,
+            &headers,
+            workforce_desk::conversations::THREADS_MAX,
+        )
+        .await;
+        assert_eq!(whole.len(), 1);
+        assert_eq!(
+            whole[0].threads,
+            listed.into_iter().cloned().collect::<Vec<_>>()
+        );
+        (conversations, headers, rows)
+    }
+
+    /// [`retired_channels_are_on_no_page`] on a memory store, and every
+    /// thread with something said in it listed, a page full at a time, once
+    /// the store can't be read.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_bosss_retired_channels_are_left_out_of_its_listing() {
+        let memory = Arc::new(crate::boss::store::MemoryBossStore::default());
+        let (conversations, headers, rows) = retired_channels_are_on_no_page(memory.clone()).await;
+        memory.fail_people_reads();
+        let pages = paged(&conversations, &headers, 3).await;
+        assert_eq!(
+            pages.iter().map(|p| p.threads.len()).collect::<Vec<_>>(),
+            [3, 3, 2]
+        );
+        assert_eq!(
+            pages
+                .iter()
+                .flat_map(|p| p.threads.iter().map(|t| t.parent.clone()))
+                .collect::<HashSet<_>>(),
+            rows.into_iter().collect(),
+            "none left out when the boss store can't be read"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_bosss_retired_channels_are_left_out_of_its_listing_in_postgres() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use crate::boss::store::postgres::PostgresBossStore;
+        let ran = Arc::new(AtomicBool::new(false));
+        let reached = Arc::clone(&ran);
+        workforce_postgres::test_support::with_test_pool(
+            PostgresBossStore::build_pool,
+            |pool| async move {
+                retired_channels_are_on_no_page(Arc::new(
+                    PostgresBossStore::with_pool(pool).await.expect("store"),
+                ))
+                .await;
+                reached.store(true, Ordering::SeqCst);
+            },
+        )
+        .await;
+        assert!(
+            ran.load(Ordering::SeqCst) || std::env::var("WORKFORCE_SKIP_POSTGRES_TESTS").is_ok(),
+            "the Postgres test body ran"
+        );
     }
 
     /// A boss reads the person's reply in a thread from the thread, so the
@@ -1490,14 +2015,14 @@ mod tests {
 
         // Listed while its first turn runs, before any reply.
         let running = |id: &str| id == thread.id;
-        let listed = threads_of(&store, &scout(), ME, running).unwrap();
+        let listed = threads_of(&store, &scout(), ME, &HashMap::new(), running).unwrap();
         assert_eq!(listed.threads.len(), 1);
         assert_eq!(
             (listed.threads[0].replies, listed.threads[0].working),
             (0, true)
         );
         assert!(listed.threads[0].authors.is_empty());
-        assert!(threads_of(&store, &scout(), ME, |_| false)
+        assert!(threads_of(&store, &scout(), ME, &HashMap::new(), |_| false)
             .unwrap()
             .threads
             .is_empty());
@@ -1511,7 +2036,7 @@ mod tests {
         // The thread reads as its replies, the question shown in the DM alone.
         let own = page(&store, &scout(), ME, &channel, Cursor::Newest, 10).unwrap();
         assert_eq!(texts(&own), [("the importer", Author::Agent)]);
-        let listed = threads_of(&store, &scout(), ME, |_| false).unwrap();
+        let listed = threads_of(&store, &scout(), ME, &HashMap::new(), |_| false).unwrap();
         assert_eq!(listed.threads.len(), 1);
         assert_eq!(
             (listed.threads[0].parent.as_str(), listed.threads[0].replies),

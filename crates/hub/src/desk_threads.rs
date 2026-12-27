@@ -25,18 +25,21 @@ use workforce_desk::{
     Thread, ThreadMark, ThreadMatch, ThreadOrigin, Threads, ThreadsPage, ThreadsSearch,
 };
 
-use crate::boss::store::{ChannelState, Conversation, Holder, Tally, WorkItem};
+use crate::boss::store::{ChannelState, Child, Conversation, Holder, Tally, WorkItem};
 use crate::desk_crew::CrewHub;
 use crate::gateway::GatewayState;
 
 /// Whose threads a listing reads, and where: the person's, with the agent
 /// `speaker`, in its `store`, unread after `floor` on a hub that keeps read
-/// points.
+/// points, but for the threads on `retired` rows
+/// ([`crate::boss::channels::retired_rows`]) the person hasn't written in
+/// since.
 pub(crate) struct Reading<'a> {
     pub store: &'a dyn SessionStore,
     pub speaker: &'a Speaker,
     pub owner: &'a str,
     pub floor: Option<DateTime<Utc>>,
+    pub retired: HashMap<String, DateTime<Utc>>,
 }
 
 /// A thread's channel and its newest session: the one a turn runs in, and
@@ -47,9 +50,11 @@ struct Head {
     updated_at: DateTime<Utc>,
 }
 
-/// The page `page` of the threads on messages of the person's DM. A thread
-/// with no replies yet is listed while the agent answers in it (`running`,
-/// by its session) and when `kept` says something stands on its parent.
+/// The page `page` of the threads on messages of the person's DM, those
+/// [`left_retired`](crate::desk_conversations::left_retired) on no page and
+/// in no count. A thread with no replies yet is listed while the agent
+/// answers in it (`running`, by its session) and when `kept` says something
+/// stands on its parent.
 pub(crate) fn listed(
     r: &Reading<'_>,
     page: &ThreadsPage,
@@ -60,7 +65,22 @@ pub(crate) fn listed(
     let Some(dm) = r.store.find(DESK_CHANNEL, r.owner).map_err(internal)? else {
         return Ok(Threads::default());
     };
-    let mut listed = walk(heads(r.store, r.owner).map_err(internal)?, page, |head| {
+    let heads = heads(r.store, r.owner)
+        .map_err(internal)?
+        .into_iter()
+        .map(|head| {
+            crate::desk_conversations::left_retired(
+                r.store,
+                &r.retired,
+                &head.channel,
+                &head.session,
+                head.updated_at,
+            )
+            .map(|left| (!left).then_some(head))
+        })
+        .filter_map(Result::transpose)
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut listed = walk(heads, page, |head| {
         let parent = workforce_core::desk::dm_thread_parent(&head.channel).unwrap_or_default();
         match crate::desk_conversations::parent_in_dm(r.store, &dm.id, r.owner, parent)
             .map_err(internal)?
@@ -222,9 +242,13 @@ impl Family {
         Ok(Some(Self { children, items }))
     }
 
-    /// The child hanging on the row `parent`.
+    /// The child hanging on the row `parent`: one standing there before one
+    /// retired from it, as a helper that took up a retired row is the row's.
     pub(crate) fn child(&self, parent: &str) -> Option<&Conversation> {
-        self.children.iter().find(|c| c.anchor() == Some(parent))
+        self.children
+            .iter()
+            .filter(|c| c.anchor() == Some(parent))
+            .min_by_key(|c| c.child.as_ref().is_some_and(Child::is_retired))
     }
 
     /// The work `child` is for.
@@ -236,20 +260,27 @@ impl Family {
             .and_then(|id| self.items.iter().find(|i| i.id == id))
     }
 
-    /// The name of the work the thread on `parent` is for.
+    /// The name of the work the thread on `parent` is for: its own, else
+    /// its title.
     fn work_name(&self, parent: &str) -> Option<String> {
         self.child(parent)
             .and_then(|c| self.item_of(c))
-            .map(|item| clip(&item.title, THREAD_NAME_CHARS))
+            .map(|item| clip(&crate::boss::work::name_of(item), THREAD_NAME_CHARS))
     }
 
-    /// The parents of the threads whose child, or its work, is done.
+    /// The parents of the threads whose child ([`Self::child`]), or its
+    /// work, is done.
     fn finished(&self) -> Vec<String> {
-        self.children
+        let mut rows: Vec<String> = self
+            .children
             .iter()
-            .filter(|c| done(c, self.item_of(c)))
-            .filter_map(|c| c.anchor().map(str::to_string))
-            .collect()
+            .filter_map(Conversation::anchor)
+            .filter(|row| self.child(row).is_some_and(|c| done(c, self.item_of(c))))
+            .map(str::to_string)
+            .collect();
+        rows.sort();
+        rows.dedup();
+        rows
     }
 
     /// `threads`, every one on a row of `owner`'s main with the boss

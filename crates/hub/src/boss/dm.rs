@@ -233,7 +233,7 @@ pub(crate) async fn react(
     let (via, on) = match via {
         Via::Slack => return Ok(Reacted::InSlack),
         Via::Thread(parent) if parent == id => (Via::Desk, parent.to_string()),
-        Via::Thread(_) | Via::Desk => (via, row_id(c.id, id)),
+        Via::Thread(_) | Via::Desk => (via, row_id(c.root(), id)),
     };
     let reaction = reaction(c.id, &on, emoji);
     let (session, new) = keep_once_where(sessions, c, via, &reaction)?;

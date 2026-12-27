@@ -7,7 +7,7 @@
 //!   claims its opening and posts its first message, and every other waits
 //!   for it.
 //! - **The person's words there are `person` notices**, as in their Desk DM
-//!   ([`person::spoke`]), keyed by Slack's own ids, so a retry of Slack's or
+//!   ([`person::spoke_after`]), keyed by Slack's own ids, so a retry of Slack's or
 //!   another replica keeps them once. An edit is given as their newer words,
 //!   a delete as their taking a message back. Only the person's own Slack
 //!   account, in their own DM with the agent, is heard there.
@@ -46,7 +46,8 @@ use workforce_desk::update_write::capitalised;
 
 use super::person::{self, Via, Waited, Words};
 use super::store::{
-    BossStore, Conversation, NewNotice, NewSlackLine, NoticeKind, SlackDone, SlackLine, SlackThread,
+    BossStore, Conversation, NewNotice, NewSlackLine, NoticeKind, SlackDone, SlackLine,
+    SlackThread, CLOSING_LINE,
 };
 use super::{conversation, Bosses};
 use crate::desk_crew::{goes_to_boss, CrewHub};
@@ -390,6 +391,75 @@ async fn first_line(
     })
 }
 
+/// What the Slack thread of a retired channel or thread says last
+/// ([`CLOSING_LINE`]).
+pub(crate) const CLOSING: &str = "This work moved to your main conversation with Desk.";
+
+/// How many of the children owed [`CLOSING`] are read at once.
+const CLOSING_PER_PAGE: usize = 50;
+
+/// How long after a child is retired [`CLOSING`] is tried again when Slack
+/// doesn't take it: a thread gone or a token revoked never will.
+const CLOSING_TRIED_FOR: chrono::Duration = chrono::Duration::days(1);
+
+/// Says [`CLOSING`] once in the Slack thread of each child retired with one
+/// ([`BossStore::retire`]): owed again when Slack didn't take it, for
+/// [`CLOSING_TRIED_FOR`]; let go when the thread is gone or its person no
+/// longer has their boss in Slack; kept for later while their boss's config
+/// isn't read yet. What the person writes there after it reaches main
+/// ([`bound`]).
+pub(crate) async fn close_retired(crew: &CrewHub, bosses: &Bosses) {
+    let store = bosses.store.as_ref();
+    let mut after = None;
+    loop {
+        let owed = match store.owed(CLOSING_LINE, after, CLOSING_PER_PAGE).await {
+            Ok(owed) => owed,
+            Err(e) => {
+                tracing::warn!(error = %format!("{e:#}"), "the retired channels owed a last line in Slack couldn't be read");
+                return;
+            }
+        };
+        let Some(last) = owed.last().map(|c| c.id) else {
+            return;
+        };
+        for c in &owed {
+            if let Err(e) = closed(crew, store, c).await {
+                tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "a retired channel's last line in Slack wasn't said: the next sweep tries again");
+            }
+        }
+        after = Some(last);
+    }
+}
+
+/// Says [`CLOSING`] in `c`'s Slack thread, as [`close_retired`] says.
+async fn closed(crew: &CrewHub, store: &dyn BossStore, c: &Conversation) -> eyre::Result<()> {
+    let service = match in_slack(crew, c) {
+        Some(service) => Some(service),
+        None if crew.oversight_read(&c.key.agent) => None,
+        None => return Ok(()),
+    };
+    let thread = store.slack_thread(c.id).await?.filter(|t| t.ts.is_some());
+    let tried_since = store.now().await? - CLOSING_TRIED_FOR;
+    if !store.claim_owed(c.id, CLOSING_LINE).await? {
+        return Ok(());
+    }
+    let (Some(service), Some(t)) = (service, thread) else {
+        return Ok(());
+    };
+    if send(&service, &t, CLOSING, Vec::new()).await.is_ok() {
+        return Ok(());
+    }
+    let retrying = c
+        .child
+        .as_ref()
+        .and_then(|k| k.retired_at)
+        .is_some_and(|at| at > tried_since);
+    if retrying {
+        store.owe_again(c.id, CLOSING_LINE).await?;
+    }
+    Ok(())
+}
+
 /// `t`'s session key, as Slack's dispatch keys a DM thread.
 fn key_of(t: &SlackThread) -> String {
     crate::slack_manager::thread_session_key(
@@ -606,6 +676,18 @@ pub(crate) async fn bound(
         };
         let Some(c) = store.conversation(t.conversation).await? else {
             return Ok(None);
+        };
+        let main = c
+            .child
+            .as_ref()
+            .filter(|k| !k.hears_the_person())
+            .map(|k| k.parent);
+        let c = match main {
+            Some(main) => match store.conversation(main).await? {
+                Some(main) => main,
+                None => return Ok(None),
+            },
+            None => c,
         };
         let identities = service
             .as_ref()

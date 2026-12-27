@@ -71,6 +71,7 @@ fn reading<'a>(
         speaker,
         owner: ME,
         floor,
+        retired: HashMap::new(),
     }
 }
 
@@ -289,6 +290,79 @@ fn a_page_from_a_cursor_holds_only_older_threads() {
     assert_eq!((last.more, last.next), (false, None));
 }
 
+/// Every page of the threads `r` reads, `limit` at a time from the first.
+fn pages(r: &Reading<'_>, limit: usize, kept: impl Fn(&str) -> bool) -> Vec<Threads> {
+    let mut pages: Vec<Threads> = Vec::new();
+    loop {
+        let before = match pages.last() {
+            Some(last) => match &last.next {
+                Some(next) => Some(next.parse().unwrap()),
+                None => break,
+            },
+            None => None,
+        };
+        pages.push(listed(r, &ThreadsPage { before, limit }, &kept, |_| false).unwrap());
+    }
+    pages
+}
+
+/// The threads on retired rows the person hasn't written in since are on
+/// no page, with every page full, and in no unread count; one with nothing
+/// said in it never comes back for what stands on its row.
+#[test]
+fn a_thread_left_retired_is_on_no_page_and_in_no_count() {
+    let store = InMemorySessionStore::new();
+    let asks: Vec<String> = (0..6).map(|i| format!("ask {i}")).collect();
+    let parents = dm_of(&store, &asks);
+    for (i, parent) in parents[..5].iter().enumerate() {
+        thread_on(
+            &store,
+            parent,
+            vec![reply("r", t0() + Duration::seconds(i as i64))],
+        );
+    }
+    thread_on(&store, &parents[5], Vec::new());
+    let speaker = scout();
+    let since = Utc::now();
+    let r = Reading {
+        retired: [4, 2, 5]
+            .into_iter()
+            .map(|i| (parents[i].clone(), since))
+            .collect(),
+        ..reading(&store, &speaker, Some(t0() - Duration::seconds(1)))
+    };
+    let unread = |pages: &[Threads]| -> i64 {
+        pages
+            .iter()
+            .flat_map(|p| &p.threads)
+            .filter_map(|t| t.unread.as_ref())
+            .map(|u| u.for_you)
+            .sum()
+    };
+    let order = |pages: &[Threads]| -> Vec<String> {
+        pages
+            .iter()
+            .flat_map(|p| p.threads.iter().map(|t| t.parent.clone()))
+            .collect()
+    };
+
+    let all = pages(&reading(&store, &speaker, r.floor), 1, |_| true);
+    assert_eq!(order(&all), [5, 4, 3, 2, 1, 0].map(|i| parents[i].clone()));
+    assert_eq!(unread(&all), 5);
+
+    let left = pages(&r, 1, |_| true);
+    assert_eq!(order(&left), [3, 1, 0].map(|i| parents[i].clone()));
+    assert_eq!(left.len(), 3);
+    assert!(left.iter().all(|p| p.threads.len() == 1));
+    assert_eq!(
+        left.iter().map(|p| p.more).collect::<Vec<_>>(),
+        [true, true, false]
+    );
+    assert_eq!(left.last().unwrap().next, None);
+    assert_eq!(unread(&left), 3, "the hidden threads' replies uncounted");
+    assert_eq!(order(&pages(&r, 2, |_| false)), order(&left));
+}
+
 fn child(state: ChannelState, pause: Option<PauseWhy>) -> Conversation {
     let main = Uuid::from_u128(1);
     Conversation {
@@ -317,8 +391,46 @@ fn child(state: ChannelState, pause: Option<PauseWhy>) -> Conversation {
             watch: false,
             helper: false,
             starts: 0,
+            retired_at: None,
+            retired_item: None,
         }),
     }
+}
+
+/// A row is finished by the child standing on it: a helper that took up a
+/// retired channel's row keeps its thread unfinished while it is open.
+#[test]
+fn a_row_is_finished_by_the_child_standing_on_it() {
+    let archived = child(ChannelState::Archived, None);
+    let retired = Conversation {
+        child: archived.child.clone().map(|c| Child {
+            item: None,
+            retired_at: Some(t0()),
+            retired_item: c.item,
+            ..c
+        }),
+        ..archived
+    };
+    let open = child(ChannelState::Open, None);
+    let helper = Conversation {
+        id: Uuid::from_u128(4),
+        child: open.child.clone().map(|c| Child {
+            item: Some(Uuid::from_u128(5)),
+            helper: true,
+            ..c
+        }),
+        ..open
+    };
+    let alone = Family {
+        children: vec![retired.clone()],
+        items: Vec::new(),
+    };
+    assert_eq!(alone.finished(), ["row-1"]);
+    let shared = Family {
+        children: vec![retired, helper],
+        items: Vec::new(),
+    };
+    assert!(shared.finished().is_empty(), "the helper's");
 }
 
 fn item(id: u128, parent: Option<u128>, state: ItemState, holder: Holder) -> WorkItem {
@@ -329,6 +441,7 @@ fn item(id: u128, parent: Option<u128>, state: ItemState, holder: Holder) -> Wor
         position: 0,
         kind: ItemKind::Goal,
         title: "Larkspur PRs".into(),
+        name: None,
         detail: String::new(),
         state,
         holder,

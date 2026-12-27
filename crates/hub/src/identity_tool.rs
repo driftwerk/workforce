@@ -17,15 +17,22 @@ use uuid::Uuid;
 use workforce_agent::tools::{Tool, ToolResult};
 use workforce_identity::store::IdentityStore;
 
-use crate::authz::capability_summary;
+use crate::authz::{capability_summary, CapabilityMatrixHandle};
 
 pub struct WhoAmIIdentityTool {
     identity_store: Arc<RwLock<Option<Arc<dyn IdentityStore>>>>,
+    matrix: CapabilityMatrixHandle,
 }
 
 impl WhoAmIIdentityTool {
-    pub fn new(identity_store: Arc<RwLock<Option<Arc<dyn IdentityStore>>>>) -> Self {
-        Self { identity_store }
+    pub fn new(
+        identity_store: Arc<RwLock<Option<Arc<dyn IdentityStore>>>>,
+        matrix: CapabilityMatrixHandle,
+    ) -> Self {
+        Self {
+            identity_store,
+            matrix,
+        }
     }
 }
 
@@ -107,17 +114,19 @@ impl Tool for WhoAmIIdentityTool {
             }
         };
 
-        let capabilities = capability_summary(
-            identity.effective_role_key(),
-            identity.status,
-            &crate::authz::capability_matrix(),
-        );
+        let matrix = self.matrix.read().clone();
+        let own = identity.effective_role_key();
+        let capabilities = capability_summary(own, identity.status, &matrix);
+        let role = match workforce_agent::talk::in_talk() {
+            true => matrix.role_in_talk(own, identity.status),
+            false => own,
+        };
         let verified = crate::verified_email::verified(&identity);
         Ok(ToolResult::success(
             json!({
                 "identity_id": identity.id.to_string(),
                 "display_name": identity.display_name,
-                "role": identity.effective_role_key(),
+                "role": role,
                 "capabilities": capabilities.capabilities,
                 // Only what a sign-in or Slack vouched for: never a typed email.
                 "verified_email": verified.as_ref().map(|(e, _)| e),
@@ -184,7 +193,17 @@ mod tests {
     }
 
     fn make_tool(store: Arc<dyn IdentityStore>) -> WhoAmIIdentityTool {
-        WhoAmIIdentityTool::new(Arc::new(RwLock::new(Some(store))))
+        tool_under(store, Default::default())
+    }
+
+    fn tool_under(
+        store: Arc<dyn IdentityStore>,
+        matrix: crate::authz::CapabilityMatrix,
+    ) -> WhoAmIIdentityTool {
+        WhoAmIIdentityTool::new(
+            Arc::new(RwLock::new(Some(store))),
+            Arc::new(RwLock::new(Arc::new(matrix))),
+        )
     }
 
     fn decision_for(output: &Value, key: &str) -> String {
@@ -226,6 +245,71 @@ mod tests {
         assert_eq!(decision_for(&out, "own_data_rw"), "allow");
         assert_eq!(decision_for(&out, "agents_manage"), "deny");
         assert_eq!(decision_for(&out, "vault_shared_delete"), "deny");
+    }
+
+    /// In a talk an administrator's powers are a member's, and reported so;
+    /// what would ask them is denied there. Elsewhere they are their own.
+    #[tokio::test]
+    async fn whoami_in_a_talk_reports_the_powers_it_really_has() {
+        use workforce_agent::runner::{CURRENT_SESSION_KEY, CURRENT_USER_ID};
+        let store = Arc::new(InMemoryStore::default());
+        let identity = Identity::new("Admin", IdentityRole::SystemAdmin);
+        let uid = identity.id.to_string();
+        store.create(&identity).unwrap();
+        let tool = make_tool(store as Arc<dyn IdentityStore>);
+        let as_in = |channel: String| {
+            CURRENT_USER_ID.scope(
+                uid.clone(),
+                CURRENT_SESSION_KEY.scope(channel, tool.execute(json!({}))),
+            )
+        };
+        let talk = as_in(workforce_agent::talk::testing::new_channel(&uid))
+            .await
+            .unwrap()
+            .output;
+        assert_eq!(talk["role"], "member");
+        assert_eq!(decision_for(&talk, "agents_manage"), "deny");
+        assert_eq!(decision_for(&talk, "own_data_rw"), "allow");
+        assert_eq!(decision_for(&talk, "own_data_destructive"), "deny");
+        let own = as_in("desk".into()).await.unwrap().output;
+        assert_eq!(own["role"], "system_admin");
+        assert_eq!(decision_for(&own, "agents_manage"), "allow");
+    }
+
+    /// A role that holds back what a member has is reported as itself in a
+    /// talk, with the powers it holds back.
+    #[tokio::test]
+    async fn whoami_in_a_talk_reports_a_role_stricter_than_a_members() {
+        use workforce_agent::runner::{CURRENT_SESSION_KEY, CURRENT_USER_ID};
+        let matrix = crate::authz::CapabilityMatrix::from_overrides(&[
+            workforce_permissions::capability::CapabilityOverride {
+                capability: "skills_author".into(),
+                role: "guest-of-whoami".into(),
+                decision: workforce_permissions::capability::CapabilityDecision::Deny,
+                updated_at: chrono::Utc::now(),
+                updated_by: None,
+            },
+        ]);
+        let store = Arc::new(InMemoryStore::default());
+        let mut identity = Identity::new("Guest", IdentityRole::Member);
+        identity.role_key = "guest-of-whoami".into();
+        let uid = identity.id.to_string();
+        store.create(&identity).unwrap();
+        let tool = tool_under(store as Arc<dyn IdentityStore>, matrix);
+        let talk = CURRENT_USER_ID
+            .scope(
+                uid.clone(),
+                CURRENT_SESSION_KEY.scope(
+                    workforce_agent::talk::testing::new_channel(&uid),
+                    tool.execute(json!({})),
+                ),
+            )
+            .await
+            .unwrap()
+            .output;
+        assert_eq!(talk["role"], "guest-of-whoami");
+        assert_eq!(decision_for(&talk, "skills_author"), "deny");
+        assert_eq!(decision_for(&talk, "own_data_rw"), "allow");
     }
 
     /// Only the email the sign-in provider verified, lately, is reported;

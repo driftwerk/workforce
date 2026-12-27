@@ -260,8 +260,8 @@ impl PostgresSessionStore {
 
     /// Same store shape with an explicit owner identity — tests use this to
     /// model a second hub process on the shared pool.
-    #[cfg(test)]
-    fn with_shared_pool_as(
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_shared_pool_as(
         pool: PostgresPool,
         agent_id: impl Into<String>,
         instance_id: impl Into<String>,

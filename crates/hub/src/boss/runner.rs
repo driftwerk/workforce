@@ -141,9 +141,15 @@ pub(crate) trait Hands: Send + Sync {
     /// Whether what `about` names still needs `c`'s person: an item still
     /// open, a card still unanswered.
     async fn still_needs(&self, c: &Conversation, about: &str) -> bool;
-    /// Opens a channel beside `c`, a main conversation, for each piece of
-    /// its work a session took up that has none yet.
-    async fn spread(&self, c: &Conversation);
+    /// Stops the turn of each of `retired`, children just retired
+    /// ([`super::channels::retire`]), wherever it runs, and tells their
+    /// person's Desks.
+    async fn stop_retired(&self, retired: &[Conversation]);
+    /// Retires the channels of `c`, a main conversation, once its turn is
+    /// over ([`super::channels::retire`]), then keeps up its Watch and
+    /// helpers, as a sweep does ([`super::channels::kept_up`]): a helper an
+    /// earlier build paused as a channel goes on at once, not a sweep later.
+    async fn keep_up(&self, c: &Conversation);
     /// Compacts `c`'s context ahead of its next round, between its rounds
     /// or while it is idle, when it has grown enough to: apart from its
     /// turns, which run meanwhile as ever.
@@ -598,6 +604,11 @@ impl Runner {
                     false => continue,
                 }
             }
+            if let Some(main) = retired(&c) {
+                let retired = super::channels::retire(&self.bosses, main).await?;
+                self.hands.stop_retired(&retired).await;
+                return Ok(true);
+            }
             if c.pause.is_some() {
                 return Ok(true);
             }
@@ -730,6 +741,9 @@ impl Runner {
         let begun = Utc::now();
         let ended = self.ran(c, &input, &turn, gives, work.clone()).await?;
         timed(c, &batch, [building, begun], &ended, &turn);
+        if !matches!(ended, Ended::Kept { .. }) && self.retired_now(c).await? {
+            return Ok(true);
+        }
         Ok(match &ended {
             Ended::Kept { closing, .. } => {
                 let stopped = self.closed(c, &turn, closing, gives, work).await?;
@@ -775,6 +789,13 @@ impl Runner {
                 super::helpers::is_helper(c)
             }
         })
+    }
+
+    /// Whether `c` was retired since it was read: how its turn ended is let
+    /// be, and what it left is told to main by the next pass.
+    async fn retired_now(&self, c: &Conversation) -> Result<bool> {
+        let now = self.bosses.store.conversation(c.id).await?;
+        Ok(now.as_ref().and_then(retired).is_some())
     }
 
     /// `c`'s `turn` stalled: counted as failing, started again at once the
@@ -933,7 +954,7 @@ impl Runner {
     /// boss stalled on, where they asked it.
     async fn carry_on(&self, c: &Conversation) {
         if c.child.is_none() {
-            self.hands.spread(c).await;
+            self.hands.keep_up(c).await;
         }
         match work::asks::after_turn(self.bosses.store.as_ref(), c).await {
             Ok(stuck) => {
@@ -1191,6 +1212,14 @@ fn timed(
         ended = how,
         "a boss turn ended"
     );
+}
+
+/// The main conversation of `c`, when `c` is a retired child.
+fn retired(c: &Conversation) -> Option<Uuid> {
+    c.child
+        .as_ref()
+        .filter(|k| k.is_retired())
+        .map(|k| k.parent)
 }
 
 /// What `c` is to its family, as its turns' timings say.
