@@ -12,8 +12,8 @@ use serde_json::{json, Value};
 use workforce_desk::board_sync::{Remote, RemoteError};
 use workforce_desk::Desk;
 
-use super::{FAILURES_MAX, FAILURES_UPDATING};
-use crate::desk_board_sync::{HubRemote, NO_AGENT_LETS_YOU_IN};
+use super::FAILURES_UPDATING;
+use crate::desk_board_sync::{hub_http, HubRemote, NO_AGENT_LETS_YOU_IN};
 use crate::gateway::GatewayState;
 
 /// Whom a step reaches: the person's linked `hub`, known by `origin` when
@@ -55,9 +55,8 @@ pub enum PeerError {
     /// if any, is in the session.
     #[error("the remote turn is no longer held")]
     Unknown,
-    /// The hub offers no such agent, or takes no talks. Before a talk began
-    /// there it won't; once one has, a replica not updated yet may have
-    /// answered.
+    /// The hub offers no such agent, or takes no talks. Checked before a talk
+    /// opens, so likely a replica not updated yet.
     #[error("{0}")]
     Missing(String),
     #[error("{0}")]
@@ -65,14 +64,12 @@ pub enum PeerError {
 }
 
 impl PeerError {
-    /// How many steps in a row may fail like this before the talk does,
-    /// `begun` once its hub has kept a session of it.
-    pub fn most(&self, begun: bool) -> i32 {
+    /// How many steps in a row may fail before the talk does, the last like
+    /// this.
+    pub fn most(&self) -> i32 {
         match self {
             Self::Gone(_) => 1,
-            _ if begun => FAILURES_UPDATING,
-            Self::Missing(_) => 1,
-            Self::Unknown | Self::Again(_) => FAILURES_MAX,
+            Self::Missing(_) | Self::Unknown | Self::Again(_) => FAILURES_UPDATING,
         }
     }
 }
@@ -136,7 +133,7 @@ pub fn last_reply_of(answer: &Value) -> Option<String> {
 pub fn answered(answer: Value) -> Result<Value, PeerError> {
     match answer.get("status").and_then(Value::as_str) {
         Some("approval_pending") => Err(PeerError::Gone(
-            "the hub asks for the person's OK before the agent may be reached: once it's given there, ask again".into(),
+            "the hub asks for an OK there before the agent may be reached: once it's given, ask again".into(),
         )),
         _ => Ok(answer),
     }
@@ -153,10 +150,10 @@ pub fn peer_error(e: RemoteError) -> PeerError {
     let gone = |why: &str| PeerError::Gone(why.into());
     let again = |why: &str| PeerError::Again(why.into());
     match e {
-        RemoteError::NoToken => gone("the hub turned the person's token away"),
+        RemoteError::NoToken => gone("the hub no longer takes the key kept for it: it needs linking again in Desk"),
         RemoteError::Refused(why) if why == NO_AGENT_LETS_YOU_IN => PeerError::Gone(why),
         RemoteError::Missing(_) => {
-            PeerError::Missing("that agent isn't there for the person, or its hub doesn't take talks: it needs updating, or its admin has them off".into())
+            PeerError::Missing("that agent isn't there for this account, or its hub doesn't take talks: it needs updating, or its admin has them off".into())
         }
         RemoteError::Failed(said) if said.starts_with("unknown turn") => PeerError::Unknown,
         // It ran: sent again, it would do again whatever it did.
@@ -187,16 +184,10 @@ pub struct HubPeers {
 
 impl HubPeers {
     pub fn new(state: Arc<GatewayState>, desk: Desk) -> Self {
-        let http = reqwest::Client::builder()
-            .timeout(CALL_TIMEOUT)
-            .connect_timeout(Duration::from_secs(10))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .unwrap_or_default();
         Self {
             state,
             desk,
-            http: Arc::new(http),
+            http: hub_http(CALL_TIMEOUT),
         }
     }
 
@@ -205,6 +196,13 @@ impl HubPeers {
     async fn remote(&self, at: &Reach<'_>) -> Result<HubRemote, PeerError> {
         let linked = super::link(&self.state, &self.desk, at.person, at.hub)
             .await
+            .map_err(|e| {
+                tracing::warn!(
+                    error = %workforce_common::redact::redact_secrets(&format!("{e:#}")),
+                    "a talk's linked hub couldn't be looked up"
+                );
+                PeerError::Again("the link to that hub couldn't be read here".into())
+            })?
             .ok_or_else(|| PeerError::Gone("the hub is no longer linked".into()))?;
         if linked.origin != at.origin {
             return Err(PeerError::Gone(

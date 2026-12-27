@@ -4,7 +4,8 @@
 //! - `GET /api/desk/agent-talks/{id}?after=<seq>`: one, and its messages.
 //! - `POST /api/desk/agent-talks/{id}/decide` `{choice, until?}`: their
 //!   answer to a request, the only way one is answered. Allowing needs its
-//!   hub linked (`409 hub_not_linked`, so Desk links it first).
+//!   hub linked (`409 hub_not_linked`, so Desk links it first) and its agent
+//!   to take talks (`409 talks_not_offered`, with why).
 //! - `POST /api/desk/agent-talks/{id}/say` `{text}`: they step in.
 //! - `POST /api/desk/agent-talks/{id}/stop` and `/resume`.
 //! - `GET /api/desk/agent-grants`, `DELETE /api/desk/agent-grants/{id}`, and
@@ -94,6 +95,10 @@ pub(super) fn answer_of(e: &TalkError) -> (StatusCode, Value) {
             json!({ "error": "settled", "state": state }),
         ),
         TalkError::Unlinked => (StatusCode::CONFLICT, json!({ "error": "hub_not_linked" })),
+        TalkError::NotOffered(why) => (
+            StatusCode::CONFLICT,
+            json!({ "error": "talks_not_offered", "reason": why, "said": why.words() }),
+        ),
         TalkError::Pg(_) | TalkError::Pool(_) | TalkError::Internal(_) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             json!({ "error": "unavailable" }),

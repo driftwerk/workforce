@@ -39,7 +39,7 @@ pub const HISTORY: &str = "talk.history";
 /// be itself sent twice, before its sender is told to try again.
 const SETTING_UP: Duration = Duration::from_secs(10);
 const LOOK_AGAIN: Duration = Duration::from_millis(200);
-const BUSY: &str =
+pub(super) const BUSY: &str =
     "this talk is still taking another message; send this one again shortly, under the same id";
 const CUT_SHORT: &str = "turn failed: this message was taken before and its turn was cut short, so it isn't run again; what it did before that is in talk.history";
 const UNKNOWN: &str = "unknown turn: this hub holds no such talk, as happens once the hub that ran it restarts; what it answered is in talk.history";

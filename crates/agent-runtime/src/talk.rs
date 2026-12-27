@@ -354,7 +354,8 @@ fn lasting_field(input: &Value) -> Option<&str> {
 /// Whether `input` changes the status of a FreeAgent invoice, estimate or
 /// credit note that `tool` writes: its body goes to FreeAgent as given, so
 /// that would be `*_transition` by another way. A new one may say it is a
-/// Draft; an update may say nothing, as Draft would take back one sent.
+/// Draft, or nothing; an update may not name it, as Draft would take back one
+/// sent.
 fn changes_status(tool: &str, input: &Value) -> bool {
     const DOCUMENTS: &[&str] = &[
         "freeagent.credit_note_",
@@ -364,7 +365,7 @@ fn changes_status(tool: &str, input: &Value) -> bool {
     fn changed(input: &Value, new: bool) -> bool {
         match input {
             Value::Object(fields) => fields.iter().any(|(key, value)| {
-                (key == "status" && !value.is_null() && !(new && value == "Draft"))
+                (key == "status" && !(new && (value.is_null() || value == "Draft")))
                     || changed(value, new)
             }),
             Value::Array(items) => items.iter().any(|item| changed(item, new)),
@@ -706,7 +707,8 @@ mod tests {
                 }
                 let draft = call(serde_json::json!({ "status": "Draft" }));
                 assert_eq!(draft.is_none(), does == "create", "{tool}: {draft:?}");
-                assert_eq!(call(serde_json::json!({ "status": null })), None);
+                let unset = call(serde_json::json!({ "status": null }));
+                assert_eq!(unset.is_none(), does == "create", "{tool}: {unset:?}");
                 assert_eq!(call(serde_json::json!({ "comments": "Thanks" })), None);
             }
         }
