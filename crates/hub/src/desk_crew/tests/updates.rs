@@ -1779,7 +1779,7 @@ fn asked_by_update(crew: &CrewHub, item: uuid::Uuid) {
         options: vec![],
         detail: None,
     }];
-    crew.asks_told("desk", &p);
+    crew.last_told_is("desk", &p);
 }
 
 /// Session `s`'s question, as the watcher wakes the boss for it.

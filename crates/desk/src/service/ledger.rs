@@ -401,6 +401,11 @@ impl Desk {
         self.spend_read(id);
     }
 
+    /// Whether `id`'s turn end waits for its records to be read.
+    pub(super) fn spend_ending(&self, id: Uuid) -> bool {
+        self.0.ledger.ending.lock().contains(&id)
+    }
+
     /// Reads `id`'s records before anything else the worker has waiting:
     /// it is about to compact, and what it said is kept first. Never waits.
     pub(super) fn spend_read_soon(&self, id: Uuid) {

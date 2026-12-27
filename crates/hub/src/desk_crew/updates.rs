@@ -1766,7 +1766,6 @@ impl CrewHub {
         let now = Utc::now();
         let cutoff = p.cutoff.unwrap_or(now);
         let boss = service.agent_id.as_str();
-        self.asks_told(boss, p);
         // What a wake-up said by its line since `p` was written is told too.
         let mut told = p.told.clone();
         let lined = self.fold_lined(boss, &mut told).await;
@@ -1800,6 +1799,7 @@ impl CrewHub {
         // The last one unread as this one goes: one more in a row.
         let unread = update::streak(state.unread, state.last_update_at, read) + 1;
         store.update_sent(boss, cutoff, &told, unread).await?;
+        self.last_told_is(boss, p);
         self.lined_told(boss, &lined);
         Ok(())
     }

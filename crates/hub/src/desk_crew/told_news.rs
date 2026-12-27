@@ -24,6 +24,35 @@ use crate::serve::AgentService;
 /// what the person was told.
 const LINED_FOR: chrono::TimeDelta = chrono::TimeDelta::days(1);
 
+/// What an update told the person of: the sessions it named, and the items
+/// it put to them.
+#[derive(Debug, Clone, Default)]
+pub(super) struct LastTold {
+    sessions: HashSet<Uuid>,
+    asks: Vec<Uuid>,
+}
+
+impl LastTold {
+    fn of(p: &Pending) -> Self {
+        Self {
+            sessions: p
+                .update
+                .sessions
+                .iter()
+                .filter_map(|s| s.session_id.parse().ok())
+                .collect(),
+            asks: p
+                .update
+                .waiting
+                .iter()
+                .map(|w| w.item_id.as_str())
+                .chain(p.update.needs_you.iter().map(|n| n.item_id.as_str()))
+                .filter_map(|id| id.parse().ok())
+                .collect(),
+        }
+    }
+}
+
 impl CrewHub {
     /// Wakes `service`'s boss with `triggers` under its mind (held for
     /// `what`), once the turn ends they say have their accounts where its
@@ -68,7 +97,8 @@ impl CrewHub {
     }
 
     /// Which of `triggers` the boss's update tells: the one `carried` with
-    /// the wake-up's check-in, or what the person was told as of `state`.
+    /// the wake-up's check-in, or the last, as the person was told it in
+    /// `state`.
     pub(super) async fn already_told(
         &self,
         boss: &str,
@@ -85,22 +115,33 @@ impl CrewHub {
             .collect();
         let accounts: HashMap<Uuid, Account> = match sessions.is_empty() {
             true => HashMap::new(),
-            false => self
-                .desk
-                .session_accounts_of(&sessions)
-                .await
-                .unwrap_or_default()
-                .into_iter()
-                .map(|a| (a.session, a))
-                .collect(),
+            false => match self.desk.session_accounts_of(&sessions).await {
+                Ok(a) => a.into_iter().map(|a| (a.session, a)).collect(),
+                Err(e) => {
+                    tracing::warn!(error = %e, "reading the accounts a wake-up is about failed");
+                    HashMap::new()
+                }
+            },
         };
+        let last = self.last_told.lock().get(boss).cloned().unwrap_or_default();
+        let carried_told = carried.map(LastTold::of);
         let asks = match triggers.iter().any(|t| t.about.is_some()) {
-            true => self.asks_open(boss, carried).await,
+            true => {
+                let ids: Vec<Uuid> = last
+                    .asks
+                    .iter()
+                    .chain(carried_told.iter().flat_map(|c| &c.asks))
+                    .copied()
+                    .collect();
+                self.asks_open(&ids).await
+            }
             false => Vec::new(),
         };
+        let named = carried_told.map_or(last.sessions, |c| c.sessions);
         let told_by = Telling {
             settled,
             accounts: &accounts,
+            named: &named,
             state,
             carried,
             asks: &asks,
@@ -108,15 +149,13 @@ impl CrewHub {
         triggers.iter().map(|t| told_by.tells(t)).collect()
     }
 
-    /// The keys of what `boss`'s last update, and the one `carried`, put to
-    /// the person and still waits on them.
-    async fn asks_open(&self, boss: &str, carried: Option<&Pending>) -> Vec<String> {
-        let mut ids = self.told_asks.lock().get(boss).cloned().unwrap_or_default();
-        ids.extend(carried.map(asks_of).unwrap_or_default());
+    /// The keys of the items `ids` an update put to the person that still
+    /// wait on them.
+    async fn asks_open(&self, ids: &[Uuid]) -> Vec<String> {
         if ids.is_empty() {
             return Vec::new();
         }
-        match self.desk.store().open_items_of(&ids).await {
+        match self.desk.store().open_items_of(ids).await {
             Ok(items) => items
                 .into_iter()
                 .filter(|i| i.state != OpenState::Closed)
@@ -129,10 +168,12 @@ impl CrewHub {
         }
     }
 
-    /// `boss`'s person was told `p`: what it asks stays told until the next
-    /// update, for its wake-ups to leave be.
-    pub(super) fn asks_told(&self, boss: &str, p: &Pending) {
-        self.told_asks.lock().insert(boss.to_string(), asks_of(p));
+    /// `boss`'s person was told `p`: what it named and asks stays told until
+    /// the next update, for its wake-ups to leave be.
+    pub(super) fn last_told_is(&self, boss: &str, p: &Pending) {
+        self.last_told
+            .lock()
+            .insert(boss.to_string(), LastTold::of(p));
     }
 
     /// `boss`'s wake-up said `news` by its lines: kept, so what each
@@ -150,9 +191,14 @@ impl CrewHub {
     /// Folds into `told` what `boss`'s wake-ups said by their lines of turn
     /// ends whose accounts caught up: the done lines of each such turn
     /// told, what it does next and waits on as `told` has them, so the
-    /// update tells only what the account adds. The sessions it folded.
-    pub(super) async fn fold_lined(&self, boss: &str, told: &mut HashMap<Uuid, Told>) -> Vec<Uuid> {
-        let caught: HashMap<Uuid, DateTime<Utc>> = {
+    /// update tells only what the account adds. The lines it folded, by
+    /// session and when their turns ended.
+    pub(super) async fn fold_lined(
+        &self,
+        boss: &str,
+        told: &mut HashMap<Uuid, Told>,
+    ) -> Vec<(Uuid, DateTime<Utc>)> {
+        let caught: HashMap<Uuid, (DateTime<Utc>, DateTime<Utc>)> = {
             let mut lined = self.lined.lock();
             let now = Utc::now();
             lined.retain(|_, at| now - *at < LINED_FOR);
@@ -160,7 +206,9 @@ impl CrewHub {
                 .iter()
                 .filter(|((b, _), _)| b == boss)
                 .filter_map(|((_, s), at)| {
-                    self.desk.account_caught_up_with(*s, *at).map(|c| (*s, c))
+                    self.desk
+                        .account_caught_up_with(*s, *at)
+                        .map(|c| (*s, (*at, c)))
                 })
                 .collect()
         };
@@ -178,7 +226,7 @@ impl CrewHub {
         accounts
             .iter()
             .filter_map(|a| caught.get(&a.session).map(|c| (a, *c)))
-            .map(|(a, caught)| {
+            .map(|(a, (at, caught))| {
                 let said = a
                     .done
                     .iter()
@@ -187,40 +235,42 @@ impl CrewHub {
                     .max();
                 let was = told.entry(a.session).or_default();
                 was.done_at = was.done_at.max(said);
-                a.session
+                (a.session, at)
             })
             .collect()
     }
 
-    /// [`Self::fold_lined`] into `state`, kept with it when it folded
-    /// anything.
+    /// [`Self::fold_lined`] into `state`, kept with it when that moved what
+    /// the person was told. With no update waiting to go, which would
+    /// carry what they were told before, the lines are told for good.
     pub(super) async fn fold_lined_into(&self, boss: &str, state: &mut UpdateState) {
-        if self.fold_lined(boss, &mut state.told).await.is_empty() {
+        let was = state.told.clone();
+        let folded = self.fold_lined(boss, &mut state.told).await;
+        if folded.is_empty() {
             return;
         }
-        if let Err(e) = self.desk.store().update_told(boss, &state.told).await {
-            tracing::warn!(error = %format!("{e:#}"), "keeping what a wake-up said failed");
+        if state.told != was {
+            if let Err(e) = self.desk.store().update_told(boss, &state.told).await {
+                tracing::warn!(error = %format!("{e:#}"), "keeping what a wake-up said failed");
+                return;
+            }
+        }
+        if state.pending.is_none() {
+            self.lined_told(boss, &folded);
         }
     }
 
-    /// What `boss`'s wake-ups said of `sessions` is told for good now.
-    pub(super) fn lined_told(&self, boss: &str, sessions: &[Uuid]) {
+    /// What `boss`'s wake-ups said by the lines `folded` is told for good,
+    /// unless a newer line of the same session came since.
+    pub(super) fn lined_told(&self, boss: &str, folded: &[(Uuid, DateTime<Utc>)]) {
         let mut lined = self.lined.lock();
-        for s in sessions {
-            lined.remove(&(boss.to_string(), *s));
+        for (s, at) in folded {
+            let key = (boss.to_string(), *s);
+            if lined.get(&key) == Some(at) {
+                lined.remove(&key);
+            }
         }
     }
-}
-
-/// The ids of the items `p` puts to the person.
-fn asks_of(p: &Pending) -> Vec<Uuid> {
-    p.update
-        .waiting
-        .iter()
-        .map(|w| w.item_id.as_str())
-        .chain(p.update.needs_you.iter().map(|n| n.item_id.as_str()))
-        .filter_map(|id| id.parse().ok())
-        .collect()
 }
 
 /// What a wake-up's triggers are checked against: the update it carries,
@@ -228,6 +278,8 @@ fn asks_of(p: &Pending) -> Vec<Uuid> {
 struct Telling<'a> {
     settled: &'a HashSet<Uuid>,
     accounts: &'a HashMap<Uuid, Account>,
+    /// The sessions the update carried names, or with none the last.
+    named: &'a HashSet<Uuid>,
     state: Option<&'a UpdateState>,
     carried: Option<&'a Pending>,
     asks: &'a [String],
@@ -235,16 +287,16 @@ struct Telling<'a> {
 
 impl Telling<'_> {
     /// Whether the boss's update tells what `t` says:
-    /// - a turn end whose account caught up, as the update `carried` tells
-    ///   it, or with none, as the person was told it by an update that
-    ///   went after that turn ended;
+    /// - a turn end whose account caught up, named by the update `carried`
+    ///   as its account says it now, or with none, by an update that went
+    ///   after that turn ended;
     /// - a question still put to the person, unless `t` reminds of it.
     fn tells(&self, t: &Trigger) -> bool {
         let news = t.news.is_some_and(|n| {
             let Some(now) = self
                 .accounts
                 .get(&n.session)
-                .filter(|_| self.settled.contains(&n.session))
+                .filter(|_| self.settled.contains(&n.session) && self.named.contains(&n.session))
                 .map(Told::of)
             else {
                 return false;
@@ -343,17 +395,34 @@ mod tests {
         let older = HashMap::from([(s, Told::of(&account(s, "Open a PR")))]);
         let after = Some(at + chrono::TimeDelta::seconds(5));
         let before = Some(at - chrono::TimeDelta::seconds(5));
-        let tells = |settled: &HashSet<Uuid>, s: Option<&UpdateState>, p: Option<&Pending>| {
+        let named = HashSet::from([s]);
+        let unnamed = HashSet::new();
+        let told_by = |settled: &HashSet<Uuid>,
+                       named: &HashSet<Uuid>,
+                       s: Option<&UpdateState>,
+                       p: Option<&Pending>| {
             Telling {
                 settled,
                 accounts: &accounts,
+                named,
                 state: s,
                 carried: p,
                 asks: &[],
             }
             .tells(&t)
         };
+        let tells = |settled: &HashSet<Uuid>, s: Option<&UpdateState>, p: Option<&Pending>| {
+            told_by(settled, &named, s, p)
+        };
         assert!(tells(&settled, Some(&state(said.clone(), after)), None));
+        assert!(
+            !told_by(&settled, &unnamed, Some(&state(said.clone(), after)), None),
+            "the last update didn't name it, its account unchanged"
+        );
+        assert!(
+            !told_by(&settled, &unnamed, None, Some(&pending(said.clone()))),
+            "the update carried doesn't name it, its account unchanged"
+        );
         assert!(
             !tells(&settled, Some(&state(said.clone(), before)), None),
             "told before it ended"
@@ -385,6 +454,7 @@ mod tests {
             Telling {
                 settled: &HashSet::new(),
                 accounts: &HashMap::new(),
+                named: &HashSet::new(),
                 state: None,
                 carried: None,
                 asks: &asks,

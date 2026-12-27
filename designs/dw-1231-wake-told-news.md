@@ -106,15 +106,17 @@ pub async fn account_settled(&self, id: Uuid, at: DateTime<Utc>, within: Duratio
 ```
 
 A turn's account has caught up once a turn-end refresh comes through at or after the turn
-ended. Comparing the refresh's completion, not the harvest's start, holds whichever came
-first: the turn-end event, or the harvest (Codex queues its harvest before the event).
+ended, and no turn end from then on still waits: neither one whose records are still to be
+read (the ledger's `ending`), nor one harvested at or after it whose refresh hasn't come
+(`ended`). Comparing the refresh's completion, not the harvest's start, holds whichever came
+first: the turn-end event, or the harvest (Codex queues its harvest before the event). The
+waiting turn ends keep a refresh for an earlier turn, finishing late, from counting for a
+newer one it never read.
 
 `account_settled` returns at once in two cases:
 - **No account:** the session keeps none (`account_kept_for`).
-- **Nothing coming:** no turn end is waiting on a refresh (`ended`). This covers an engine
-  whose turn ends aren't harvested, and a turn end the harvest hasn't reached yet. The wake
-  loop gathers triggers for `coalesce` first, which in production leaves a harvest time to
-  start.
+- **Nothing coming:** no turn end waits for its records to be read (`ending`) or for its
+  refresh (`ended`). This covers an engine whose turn ends aren't harvested.
 
 A line said without waiting is still never repeated (section 6). `account_settled` makes its
 `notified()` before each check, so it misses no notification.
@@ -136,7 +138,7 @@ pub(super) async fn wake_settled(self: &Arc<Self>, service, o, triggers) -> bool
 A batch that mixes a turn end with other triggers waits as one. The wait is bounded, and
 the batch's `w.firing` slot is taken meanwhile, as it is during the check-in itself.
 
-`Timing` gains `gather: Duration`: 2 minutes by default, and short in the tests' `FAST`.
+`Timing` gains `gather: Duration`: 2 minutes by default, and 30 seconds in the tests' `FAST`.
 #894's `GATHER_WAIT` becomes `timing.gather`, so there is one bound. stalls.rs and
 assignments.rs have no `News`, so they call `wake` under the mind with an empty set.
 
@@ -149,11 +151,15 @@ there, with section 6's fold applied. It returns a `ForWake`:
   changed). The hold is kept with it until the update is told.
 
 The wake-up drops a trigger when `Telling::tells` holds, on evidence of what was told:
-- **Turn end** (`news: Some(n)`): the session settled, and the update says what its account
-  says now (`Told::of(account)`):
-  - with an update carried, `p.told[S]` matches;
-  - with none, `state.told[S]` matches and `state.last_update_at >= n.at` (it was told by an
-    update after the turn ended, not only routed).
+- **Turn end** (`news: Some(n)`): the session settled, the update names it, and says what its
+  account says now (`Told::of(account)`):
+  - with an update carried, it names S (`p.update.sessions`) and `p.told[S]` matches;
+  - with none, the last update told named S, `state.told[S]` matches, and
+    `state.last_update_at >= n.at` (it was told by an update after the turn ended, not only
+    routed).
+
+  `told` alone isn't enough: a batch copies it for every session, so a session whose account
+  added nothing matches it without the update saying a word of it.
 - **Question** (`about: Some(key)`): an ask still put to the person covers it, and the
   trigger is no reminder (section 5).
 
@@ -169,9 +175,10 @@ What is left:
 
 ### 5. An update that lists a question raises it
 
-When an update is told, the ids of its `waiting` and `needs_you` items are kept as the boss's
-told asks, until the next update. This happens in `told`, the one place all three ways an
-update goes pass through.
+When an update is told, what it told is kept as the boss's `LastTold`, until the next update:
+the sessions it named, and the ids of its `waiting` and `needs_you` items. This happens in
+`told`, once `update_sent` keeps it, the one place all three ways an update goes pass
+through. A restart loses it, and a wake-up then says its lines.
 
 At wake time, the asks still open (the told ones and the carried update's, read with
 `open_items_of`, closed ones left out) give their keys. A question trigger is dropped when
@@ -200,14 +207,20 @@ its turn (`account_caught_up_with(session, at)` gives when):
   to nothing for a session never told.
 
 It is applied:
-- **Before every batch** (`update_of`, `update_for_wake`): on the state, which is then kept
-  (`update_told`). Entries stay, because the fold is idempotent.
+- **Before every batch** (`update_of`, `update_for_wake`): on the state, kept
+  (`update_told`) only when it moved what the person was told. With no update pending, the
+  entries it folded go: every later batch starts from that state.
 - **As an update is told** (`told`): on a copy of its `told`, so that an update written before
   the account came doesn't put it back. The entries it folded go once `update_sent` keeps
   it.
 
+An entry goes only while it still holds the turn end that was folded, so a newer line of the
+same session stored meanwhile stays.
+
 What the batch then tells of the session is only what the account adds beyond the line: a
-new next step, or a new wait. If it adds nothing, nothing is said. A restart loses the
+new next step, or a new wait. If it adds nothing, nothing is said. That holds for a roundup
+too: with finished work for the roundup, a turn end a wake-up's check-in already posted at
+Watch or Suggest isn't listed again. A restart loses the
 entries, and the late account is then told in full once, as before this change.
 
 ### Ordering, case by case
@@ -252,15 +265,18 @@ The real path is the desk tests' to prove. Each test calls `wake_settled`. Times
 - `an_act_level_wake_up_never_waits_for_an_account`: at Act, with a refresh pending and a
   30-second bound.
 
-`FAST.gather` is 30 seconds, so the tests that wait for a gather don't race a loaded CI.
+`FAST.gather` is 30 seconds, so the tests that wait for a gather don't race a loaded CI;
+only the busy-update test, which waits it out, takes 1 second.
 
 Desk tests, `service::session_account_tests`:
 - `account_settled` waits while the turn end's refresh runs and gives when it came through;
-- a read's refresh after that doesn't count as a turn end's;
+- a read's refresh after that doesn't count as a turn end's, nor a refresh while a later turn
+  end waits;
 - it returns at once with nothing coming, or with no account kept.
 
 Unit tests, `told_news::tests`:
 - `Telling::tells` with the update carried and with it gone;
+- an unchanged account the update doesn't name;
 - an older account told;
 - an update told before the turn ended;
 - an account late;

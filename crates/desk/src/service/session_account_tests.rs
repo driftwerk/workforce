@@ -1688,6 +1688,13 @@ async fn a_turn_end_is_settled_once_its_own_refresh_comes_through() {
             .expect("caught up");
         assert!(caught >= ended);
         assert_eq!(d.account_caught_up_with(id, ended), Some(caught));
+        d.0.accounts.ended.lock().insert(id, crate::crew::now());
+        assert_eq!(
+            d.account_caught_up_with(id, ended),
+            None,
+            "not while a later turn end waits for its refresh"
+        );
+        d.0.accounts.ended.lock().remove(&id);
         *fake.slow.lock() = Duration::ZERO;
         let later = crate::crew::now();
         harvested(
@@ -1712,6 +1719,7 @@ async fn a_session_with_no_turn_ends_refresh_coming_is_never_waited_for() {
         let dir = tempfile::tempdir().unwrap();
         let fake = Fake::answering(&[ANSWER]);
         let (d, id, _cancel) = start(&pool, dir.path(), &fake).await;
+        assert!(!d.account_turn_pending(id));
         let started = std::time::Instant::now();
         assert!(d
             .account_settled(id, crate::crew::now(), Duration::from_secs(30))

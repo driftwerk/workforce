@@ -362,9 +362,9 @@ pub struct CrewHub {
     stalls_handed: Mutex<HashMap<(String, uuid::Uuid), DateTime<Utc>>>,
     /// The bosses whose update is being looked at now.
     updating: Mutex<std::collections::HashSet<String>>,
-    /// What each boss's last update put to the person, by its items' ids
+    /// What each boss's last update named and put to the person
     /// ([`told_news`]).
-    told_asks: Mutex<HashMap<String, Vec<uuid::Uuid>>>,
+    last_told: Mutex<HashMap<String, told_news::LastTold>>,
     /// When the turn ends each boss's wake-ups said by their lines ended,
     /// by session, until what their accounts say of them is told
     /// ([`told_news`]).
@@ -1162,7 +1162,7 @@ impl CrewHub {
             roundup_asked: Mutex::default(),
             stalls_handed: Mutex::default(),
             updating: Mutex::default(),
-            told_asks: Mutex::default(),
+            last_told: Mutex::default(),
             lined: Mutex::default(),
             handing: Mutex::default(),
             updated: tokio::sync::Notify::new(),

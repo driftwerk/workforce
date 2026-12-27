@@ -465,8 +465,19 @@ impl Desk {
 
     /// When session `id`'s account caught up with a turn of it that ended
     /// at `at`: the first of its turn ends' refreshes to come through
-    /// since, which read that turn's exchanges.
+    /// since, once no turn end from then on waits to be read.
     pub fn account_caught_up_with(&self, id: Uuid, at: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        let behind = self.spend_ending(id)
+            || self
+                .0
+                .accounts
+                .ended
+                .lock()
+                .get(&id)
+                .is_some_and(|e| *e >= at);
+        if behind {
+            return None;
+        }
         self.0
             .accounts
             .turn_caught
@@ -475,10 +486,10 @@ impl Desk {
             .and_then(|caught| caught.iter().find(|c| **c >= at).copied())
     }
 
-    /// Whether session `id`'s account is behind a turn end it is being
-    /// refreshed for.
+    /// Whether session `id`'s account is behind a turn end: its records
+    /// still to be read, or its refresh under way.
     fn account_turn_pending(&self, id: Uuid) -> bool {
-        self.0.accounts.ended.lock().contains_key(&id)
+        self.spend_ending(id) || self.0.accounts.ended.lock().contains_key(&id)
     }
 
     /// [`Self::account_caught_up_with`], waited for at most `within` while
