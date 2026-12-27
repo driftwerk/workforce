@@ -1,6 +1,6 @@
 //! SSE on POST for the remote MCP calls that wait on an agent turn.
 //!
-//! `agent.chat` and `approval.decide` hold the request while the turn runs.
+//! `agent.chat`, `talk.send` and `approval.decide` hold the request while the turn runs.
 //! Answered as one JSON body that is a silent connection, and a proxy's idle
 //! cut (Cloudflare's 100 s, an ALB's 60 s) drops it before the reply arrives,
 //! taking the poll handle with it. A client that accepts `text/event-stream`
@@ -24,7 +24,7 @@ use crate::mcp::normalise_tool_name;
 /// Inside every idle budget between a caller and the hub.
 pub(super) const KEEPALIVE: Duration = Duration::from_secs(25);
 
-const STREAMED_TOOLS: [&str; 2] = ["agent.chat", "approval.decide"];
+const STREAMED_TOOLS: [&str; 3] = ["agent.chat", "approval.decide", super::talk_tools::SEND];
 
 tokio::task_local! {
     static STREAMED: ();
