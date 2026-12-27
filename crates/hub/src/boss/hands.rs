@@ -690,7 +690,7 @@ impl Hands for HubHands {
             &o.updates.cadence,
             crew.desk().timezone(),
             &word,
-            |stamp| super::deliver::notice(&service, c, &word, stamp, Uuid::new_v4()),
+            |stamp| super::deliver::notice(&service, c, &word, stamp),
         )
         .await;
         if let Err(e) = delivered {
@@ -709,7 +709,7 @@ impl Hands for HubHands {
             crew.desk().timezone(),
             word,
             |row| has_row(service.sessions.as_ref(), DESK_CHANNEL, &c.key.person, row),
-            |stamp, row| super::deliver::notice(&service, c, word, stamp, row),
+            |stamp, row| super::deliver::notice_as(&service, c, word, stamp, row),
         )
         .await
     }

@@ -351,8 +351,18 @@ pub(crate) async fn keep_card(
 }
 
 /// Posts `word`, the hub's own, in `c`'s person's DM or its thread the
-/// word names, as a notice weighed as `stamp` says: as its row `row`.
+/// word names, as a notice weighed as `stamp` says.
 pub(crate) async fn notice(
+    service: &AgentService,
+    c: &Conversation,
+    word: &Word,
+    stamp: Stamp,
+) -> Result<()> {
+    notice_as(service, c, word, stamp, Uuid::new_v4()).await
+}
+
+/// [`notice`], as the row `row`.
+pub(crate) async fn notice_as(
     service: &AgentService,
     c: &Conversation,
     word: &Word,
