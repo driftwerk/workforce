@@ -7,7 +7,7 @@
 //!   claims its opening and posts its first message, and every other waits
 //!   for it.
 //! - **The person's words there are `person` notices**, as in their Desk DM
-//!   ([`person::spoke`]), keyed by Slack's own ids, so a retry of Slack's or
+//!   ([`person::spoke_after`]), keyed by Slack's own ids, so a retry of Slack's or
 //!   another replica keeps them once. An edit is given as their newer words,
 //!   a delete as their taking a message back. Only the person's own Slack
 //!   account, in their own DM with the agent, is heard there.

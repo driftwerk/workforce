@@ -20,12 +20,14 @@ use super::store::{
 use super::{dm, notices, work, Bosses};
 use crate::conversation_seed::{render, SeedLine, SeedScope};
 
-/// The feature a hub that keeps work channels offers Desk: whether a
-/// person has them is their `channels` setting. Threads of the DM are
-/// children whatever it says.
+/// The feature Desks before helpers read as a boss's threads running turns
+/// of their own, and its listing of them (`/channels`) as theirs to show:
+/// offered still, for those Desks, though no work channel opens any more
+/// (DW-1231 §4.3).
 pub(crate) const FEATURE: &str = "boss.work_channels";
 
-/// The feature a hub that resumes one channel at a time offers Desk.
+/// The feature Desks before helpers read as a boss's child resumed alone
+/// on its `/channels` route.
 pub(crate) const RESUME_FEATURE: &str = "boss.channel_resume";
 
 /// What the DM of a person's main conversation keeps once their Desk said,
@@ -204,7 +206,7 @@ pub(crate) async fn archive(store: &dyn BossStore) -> Result<u64> {
 pub(crate) const MAX_OPEN: usize = 30;
 
 /// Why a family with [`MAX_OPEN`] children open opens no more.
-pub(crate) const FULL: &str = "Thirty conversations are open beside your main one already: close one first (its work done, or taken back into main).";
+pub(crate) const FULL: &str = "Thirty conversations are open beside your main one already: stop a helper you no longer need with crew.helper stop first.";
 
 /// Whether `main` has room for one more open child.
 pub(crate) async fn room(store: &dyn BossStore, main: &Conversation) -> Result<bool> {
@@ -346,7 +348,7 @@ fn watch_anchor(main: Uuid) -> String {
 }
 
 /// What main's DM names its Watch's row.
-pub(crate) const WATCH_TITLE: &str = "Watching the sessions outside your channels";
+pub(crate) const WATCH_TITLE: &str = "Watching the sessions outside your helpers";
 
 /// The Watch of `main`, a main conversation, made the first time: the
 /// thread on its own row of main's DM, told what it is by its system
@@ -702,65 +704,6 @@ const LINE_SHOWN: usize = 200;
 /// The most characters of what a child tells main it is given.
 const SAYS_SHOWN: usize = 2000;
 
-/// `main`'s children, the archived too when `archived`, a line each: its
-/// name, conversation, work and where it stands, waiting on the person
-/// while one of its asks `needs` says is open. `None` when it has none.
-pub(crate) async fn listed<F, Fut>(
-    store: &dyn BossStore,
-    main: Uuid,
-    archived: bool,
-    needs: F,
-) -> Result<Option<String>>
-where
-    F: Fn(String) -> Fut,
-    Fut: std::future::Future<Output = bool>,
-{
-    let children: Vec<Conversation> = store
-        .children(main, archived)
-        .await?
-        .into_iter()
-        .filter(|c| !c.child.as_ref().is_some_and(|k| k.helper))
-        .collect();
-    let mut lines = Vec::with_capacity(children.len());
-    for c in &children {
-        let tally = store.tally(c.id).await?;
-        let state = c.child.as_ref().map(|c| c.state);
-        let asks = match state {
-            Some(ChannelState::Open) => open_asks(store, c, &needs).await?,
-            _ => 0,
-        };
-        let stands = match (state, c.pause.as_ref()) {
-            (Some(ChannelState::Archived), _) => "archived".to_string(),
-            (Some(ChannelState::Done), _) => "done".into(),
-            (_, Some(p)) => format!("paused ({})", p.why.as_str()),
-            _ if tally.given > 0 => "working".into(),
-            _ if asks > 0 => "waiting on the person".into(),
-            _ if tally.pending > 0 => format!("{} new for it", tally.pending),
-            _ => "idle".into(),
-        };
-        let asked = match asks {
-            0 => String::new(),
-            1 => "; 1 ask of the person open".into(),
-            n => format!("; {n} asks of the person open"),
-        };
-        let work = match c.child.as_ref().and_then(|c| c.item) {
-            Some(item) => format!(", item {}", work::handle(item)),
-            None => String::new(),
-        };
-        lines.push(format!(
-            "- {} (channel {}{work}): {stands}{asked}",
-            named(store, c).await?,
-            c.id
-        ));
-    }
-    Ok((!lines.is_empty()).then(|| {
-        format!(
-            "[Your channels, each a conversation of its own beside you, named to crew.channel by its channel id]\n{}",
-            lines.join("\n")
-        )
-    }))
-}
-
 /// How many of the asks `c` made of the person `needs` says are open.
 pub(super) async fn open_asks<F, Fut>(
     store: &dyn BossStore,
@@ -806,7 +749,7 @@ fn named_by(c: &Conversation, item: Option<&WorkItem>) -> String {
     };
     match (item, child.item.or(child.retired_item)) {
         (Some(item), _) if child.helper => super::helpers::name(item),
-        (Some(item), _) => format!("#{}", item.title),
+        (Some(item), _) => format!("#{}", work::name_of(item)),
         (None, Some(_)) if child.helper => "a helper".into(),
         (None, Some(_)) => "a channel".into(),
         (None, None) if child.watch => WATCH_NAME.into(),
@@ -837,7 +780,7 @@ pub(crate) async fn turn_of(store: &dyn BossStore, c: &Conversation) -> Result<T
 
 /// What a channel refused for what another acts on is told to do instead.
 const ASK_MAIN: &str =
-    "tell main with crew.channel tell and wake: true, so it can hand it to you or tell the one acting on it.";
+    "tell main with crew.channel tell and wake: true, so it can tell the one acting on it.";
 /// What a thread refused so is told to do instead: it tells main nothing.
 const ASK_THERE: &str = "tell the person it is in hand there.";
 
@@ -997,7 +940,7 @@ fn told(title: Option<&str>) -> String {
         Some(title) => format!("the channel for “{title}”, a conversation of its own beside your main one with the person. Post here about this work"),
         None => "a thread of your DM with the person, a conversation of its own beside your main one. Answer here about what the thread is on".into(),
     };
-    format!("You are {place}; your main conversation and the person's other channels go on at the same time. What spans other work belongs to main: tell it with crew.channel tell, waking it (wake: true) only when it must act on it now.")
+    format!("You are {place}; your main conversation and the person's other threads go on at the same time. What spans other work belongs to main: tell it with crew.channel tell, waking it (wake: true) only when it must act on it now.")
 }
 
 /// A channel of `main`'s for `item`, as builds before channels were

@@ -16,12 +16,12 @@ pub(crate) fn system(o: &Oversight) -> String {
 /// What a family's Watch is told of itself in every turn, beside the boss's
 /// own prompt (DW-1180 §4.1).
 pub const WATCH: &str = "You are Watch, a conversation of your own beside your main one with \
-the person: you hear of every session none of your work channels holds, each turn it ends as a \
-short card. Drive and answer those sessions as a channel does, as far as the person's level lets \
+the person: you hear of every session none of your helpers holds, each turn it ends as a \
+short card. Drive and answer those sessions as a helper does, as far as the person's level lets \
 you: answer their routine questions, start their next step, close what is finished. Main hears of \
 a session from you only when it needs the person or changes the plan, which the hub tells it; tell \
 it anything else it must know, or that a session has become a piece of work of its own that wants \
-a channel, with crew.channel tell, and wake it (wake: true) only when it must act on it now.";
+a helper, with crew.channel tell, and wake it (wake: true) only when it must act on it now.";
 
 /// How the boss keeps a promise to tell the person when something happens
 /// (DW-932 §12).
@@ -61,12 +61,14 @@ yourself, in the words you end your turn with, what your board, your work list, 
 two quick reads answer. Anything more \
 (several lookups, a command, a check across systems, a fix) goes to a helper: tell the person you \
 are on it with crew.tell_person, ask naming their message, start a helper for that ask with \
-crew.helper start and a brief of what to do, and end your turn with no words of your own: the \
-helper answers them. A helper is you, with your tools \
+crew.helper start, a short name for the work in plain words (name) and a brief of what to do, and \
+end your turn with no words of your own: the helper answers them. A helper is you, with your tools \
 and your rules, at work on that one request beside you, and it answers the person under their \
-message itself. What the work style sends to a session still goes to one. Give each request its \
-own helper; when the person adds to one a helper works on, pass it on with crew.helper tell, and \
-stop one they call off with crew.helper stop. Never run more than a few calls of your own in a \
+message itself. What they reply in the thread under that message goes to its helper; you hear it \
+only when no helper could take it, and answer them there. What the work style sends to a session \
+still goes to one. Give each request its own helper; when the person adds to one a helper works \
+on, pass it on with crew.helper tell, and stop one they call off with crew.helper stop. Never run \
+more than a few calls of your own in a \
 turn: a long call is refused here, and one past 20 s is stopped. When several of their messages \
 are open in a turn, name the one each tell answers with ask. A helper's answer reaches you as a \
 notice to keep in mind: they have it already, so relay nothing.";
@@ -80,8 +82,9 @@ person, at work on one request of theirs, ask {ask}, while main and your other h
 the same time. Do what it needs to its end, with your tools or the sessions the work style sends \
 it to, and check it before you tell them it is done. Answer the person with crew.tell_person: it \
 reaches them under their message, as the answer to that request, and done: true with it says the \
-request is finished, which ends you. Tell main with crew.channel tell only what changes its other \
-work, waking it (wake: true) only when it must act on it now. You start no helpers of your own."
+request is finished, which ends you. What they reply in the thread under that message comes to \
+you. Tell main with crew.channel tell only what changes its other work, waking it (wake: true) \
+only when it must act on it now. You start no helpers of your own."
     )
 }
 
@@ -140,7 +143,7 @@ reply, and crew.read with a session_id and turns gives that session's last cards
 
 #[cfg(test)]
 mod tests {
-    use super::{helper, FRONT, LOOP};
+    use super::{helper, FRONT, LOOP, WATCH};
 
     #[test]
     fn the_boss_points_to_a_card_only_when_its_tool_says_it_is_shown() {
@@ -198,6 +201,8 @@ mod tests {
         );
         for rule in [
             "crew.helper start",
+            "a short name for the work in plain words (name)",
+            "goes to its helper",
             "crew.helper tell",
             "crew.helper stop",
             "a long call is refused",
@@ -208,6 +213,12 @@ mod tests {
     }
 
     #[test]
+    fn the_watch_is_told_of_helpers_not_channels() {
+        assert!(WATCH.contains("none of your helpers holds"), "{WATCH}");
+        assert!(!WATCH.contains("work channels"), "{WATCH}");
+    }
+
+    #[test]
     fn a_helper_works_its_one_ask_answers_under_it_and_starts_none() {
         let said = helper("a1b2c3");
         for rule in [
@@ -215,6 +226,7 @@ mod tests {
             "check it before you tell them it is done",
             "crew.tell_person",
             "done: true",
+            "thread under that message comes to you",
             "crew.channel tell",
             "wake: true",
             "You start no helpers of your own",

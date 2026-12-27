@@ -92,6 +92,7 @@ async fn a_boss_acting_fully_uses_the_persons_chrome_in_main_its_watch_and_helpe
                 position: 0,
                 kind: ItemKind::Task,
                 title: "The mockup".into(),
+                name: None,
                 detail: String::new(),
                 state: ItemState::Doing,
                 holder: Holder::Boss,
@@ -119,6 +120,7 @@ async fn a_boss_acting_fully_uses_the_persons_chrome_in_main_its_watch_and_helpe
             &main,
             &item,
             "",
+            None,
             chrono_tz::Tz::UTC,
         )
         .await

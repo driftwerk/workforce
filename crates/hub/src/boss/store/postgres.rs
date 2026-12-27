@@ -583,6 +583,7 @@ fn item_of(row: &Row) -> Result<WorkItem> {
         position: row.try_get("position")?,
         kind: ItemKind::parse(row.try_get("kind")?)?,
         title: row.try_get("title")?,
+        name: row.try_get("name")?,
         detail: row.try_get("detail")?,
         state: ItemState::parse(row.try_get("state")?)?,
         holder: Holder::parse(row.try_get("holder")?)?,
@@ -836,6 +837,7 @@ impl BossStore for PostgresBossStore {
         Ok(made)
     }
 
+    #[cfg(test)]
     async fn ensure_child(
         &self,
         id: Uuid,
@@ -957,8 +959,10 @@ impl BossStore for PostgresBossStore {
         stop_kept(&tx, &key.person).await?;
         let made = tx
             .query_opt(
-                "SELECT * FROM conversations WHERE parent = $1 AND item = $2",
-                &[&parent.id, &ask],
+                "SELECT * FROM conversations WHERE parent = $1 \
+                     AND (item = $2 OR (id = $3 AND role = $4)) \
+                 ORDER BY item = $2 DESC LIMIT 1",
+                &[&parent.id, &ask, &id, &HELPER_ROLE],
             )
             .await?
             .ok_or_else(|| {
@@ -980,21 +984,33 @@ impl BossStore for PostgresBossStore {
         id: Uuid,
         starts: i64,
         ask: Uuid,
-        brief: &NewNotice,
+        given: &[NewNotice],
     ) -> Result<Option<Conversation>> {
         let mut client = self.pool.get().await?;
         let tx = client.transaction().await?;
+        let Some(there) = tx
+            .query_opt("SELECT * FROM conversations WHERE id = $1", &[&id])
+            .await?
+            .as_ref()
+            .map(conversation_of)
+            .transpose()?
+        else {
+            return Ok(None);
+        };
+        let scope = there.key.helper_for(ask).scope;
         if tx
             .query_opt(
                 "UPDATE conversations c SET channel_state = 'open', done_at = NULL, \
-                     archived_at = NULL, starts = starts + 1 \
+                     archived_at = NULL, starts = starts + 1, \
+                     item = CASE WHEN c.channel_state = 'open' THEN c.item ELSE $4 END, \
+                     scope = CASE WHEN c.channel_state = 'open' THEN c.scope ELSE $5 END \
                  WHERE c.id = $1 AND c.role = $2 AND c.starts = $3 \
                    AND NOT (c.channel_state = 'open' \
                      AND EXISTS (SELECT 1 FROM work_items w WHERE w.id = $4 AND w.held_by = c.id) \
                      AND EXISTS (SELECT 1 FROM inbox i \
                          WHERE i.conversation = c.id AND i.state <> 'done')) \
                  RETURNING id",
-                &[&id, &HELPER_ROLE, &starts, &ask],
+                &[&id, &HELPER_ROLE, &starts, &ask, &scope],
             )
             .await?
             .is_none()
@@ -1004,7 +1020,9 @@ impl BossStore for PostgresBossStore {
         if !handed_in(&tx, ask, None, id).await? {
             return Err(eyre!("ask {ask} can't be handed to the helper {id}"));
         }
-        record_in(&*tx, brief).await?;
+        for notice in given {
+            record_in(&*tx, notice).await?;
+        }
         resumed_in(&tx, id, &PauseWhy::STARTED).await?;
         let started = conversation_of(
             &tx.query_one("SELECT * FROM conversations WHERE id = $1", &[&id])
@@ -2163,11 +2181,11 @@ impl BossStore for PostgresBossStore {
             .query_opt(
                 "INSERT INTO work_items (id, conversation, parent, position, kind, title, \
                      detail, state, holder, ticket, pr, watch, waits_on, due_at, due_told_at, \
-                     evidence, source, created_at, updated_at, done_at, held_by) \
+                     evidence, source, created_at, updated_at, done_at, held_by, name) \
                  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, \
                      $16, $17, $18, $19, $20, CASE WHEN $3::uuid IS NULL THEN $21 ELSE \
                          (SELECT held_by FROM work_items WHERE id = $3 AND conversation = $2) \
-                     END) \
+                     END, $22) \
                  ON CONFLICT DO NOTHING RETURNING *",
                 &[
                     &item.id,
@@ -2191,6 +2209,7 @@ impl BossStore for PostgresBossStore {
                     &item.updated_at,
                     &item.done_at,
                     &item.held_by,
+                    &item.name,
                 ],
             )
             .await?;
@@ -2219,7 +2238,7 @@ impl BossStore for PostgresBossStore {
             .many(
                 "UPDATE work_items SET parent = $3, position = $4, kind = $5, title = $6, \
                      detail = $7, state = $8, holder = $9, ticket = $10, pr = $11, watch = $12, \
-                     waits_on = $13, due_at = $14, evidence = $15, done_at = $16, \
+                     waits_on = $13, due_at = $14, evidence = $15, done_at = $16, name = $18, \
                      updated_at = now() \
                  WHERE id = $1 AND conversation = $2 AND held_by IS NOT DISTINCT FROM $17 \
                  RETURNING *",
@@ -2241,11 +2260,41 @@ impl BossStore for PostgresBossStore {
                     &item.evidence,
                     &item.done_at,
                     &item.held_by,
+                    &item.name,
                 ],
                 item_of,
             )
             .await?
             .pop())
+    }
+
+    async fn name_item(
+        &self,
+        id: Uuid,
+        conversation: Uuid,
+        name: &str,
+    ) -> Result<Option<WorkItem>> {
+        self.first(
+            "UPDATE work_items SET name = $3, updated_at = now() \
+             WHERE id = $1 AND conversation = $2 RETURNING *",
+            &[&id, &conversation, &name],
+            item_of,
+        )
+        .await
+    }
+
+    async fn forget_unheld(&self, id: Uuid) -> Result<bool> {
+        Ok(self
+            .changed(
+                "DELETE FROM work_items w WHERE w.id = $1 AND w.held_by IS NULL \
+                   AND NOT EXISTS (SELECT 1 FROM work_items u \
+                       WHERE u.conversation = w.conversation AND u.parent = w.id) \
+                   AND NOT EXISTS (SELECT 1 FROM conversations c \
+                       WHERE c.parent = w.conversation AND c.item = w.id)",
+                &[&id],
+            )
+            .await?
+            == 1)
     }
 
     async fn items(&self, conversation: Uuid, open_only: bool) -> Result<Vec<WorkItem>> {
