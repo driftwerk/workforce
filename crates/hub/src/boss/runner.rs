@@ -145,6 +145,11 @@ pub(crate) trait Hands: Send + Sync {
     /// ([`super::channels::retire`]), wherever it runs, and tells their
     /// person's Desks.
     async fn stop_retired(&self, retired: &[Conversation]);
+    /// Keeps up the Watch and helpers of `c`, a main conversation, once its
+    /// turn is over, as a sweep does ([`super::channels::kept_up`]): a
+    /// helper an earlier build paused as a channel goes on at once, not a
+    /// sweep later.
+    async fn keep_up(&self, _c: &Conversation) {}
     /// Compacts `c`'s context ahead of its next round, between its rounds
     /// or while it is idle, when it has grown enough to: apart from its
     /// turns, which run meanwhile as ever.
@@ -946,6 +951,9 @@ impl Runner {
     /// ([`work::asks::after_turn`]), and tells the person of each ask the
     /// boss stalled on, where they asked it.
     async fn carry_on(&self, c: &Conversation) {
+        if c.child.is_none() {
+            self.hands.keep_up(c).await;
+        }
         match work::asks::after_turn(self.bosses.store.as_ref(), c).await {
             Ok(stuck) => {
                 for ask in &stuck {

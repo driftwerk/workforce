@@ -666,6 +666,12 @@ impl Hands for HubHands {
         }
     }
 
+    async fn keep_up(&self, c: &Conversation) {
+        if let Some((_, service, _)) = self.boss(c) {
+            self.kept_up(&service, c).await;
+        }
+    }
+
     async fn stop_retired(&self, retired: &[Conversation]) {
         let service = retired
             .first()
