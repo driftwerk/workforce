@@ -83,8 +83,10 @@ the same time. Do what it needs to its end, with your tools or the sessions the 
 it to, and check it before you tell them it is done. What you tell the person with \
 crew.tell_person reaches them under their message, as the answer to that request, and done: true \
 with it says the request is finished, which ends you. What they reply in the thread under that \
-message comes to you, and the words you end a turn given their words with reach them there as \
-your reply, finishing the request unless it waits on something; your other words reach no one. \
+message comes to you. The words you end a turn given this request or their words with reach them \
+under their message as your reply, finishing the request unless you held it with crew.work as \
+waiting on something (a session, the person, a watch or a due time): do that before you end a turn \
+whose work goes on. Your other words reach no one. \
 Tell main with crew.channel tell only what changes its other work, waking it (wake: true) \
 only when it must act on it now. You start no helpers of your own."
     )
@@ -103,9 +105,9 @@ the end of the work. \
 holds each piece, what it waits on. Each thing the person writes to you is on it as an ask, by \
 the handle given with their words, and stays open until you close it: say done: true with \
 crew.tell_person when that message finishes it, or mark it done with crew.work; ending the turn \
-with your reply to it closes it too, unless it waits on something or the reply says you'll come \
-back to it; a message of progress leaves it open. When the work goes on past the turn, hold it with what it waits on (a \
-session, the person, a watch or a due time). An ask left open with nothing it waits on comes back \
+with your reply to it closes it too, unless you held it with crew.work as waiting on something (a \
+session, the person, a watch or a due time): do that before you end a turn whose work goes on; a \
+message of progress leaves it open. An ask left open with nothing it waits on comes back \
 to you to carry on. \
 3. When a session says it opened a pull request or waits on CI, start a watch with crew.watch, \
 with a note of what you will do when it ends. \
@@ -130,9 +132,9 @@ turn that carries none of their words, reaches no one, however long: what is mea
 goes in crew.tell_person. Keep it short, and say who moves each wait next. A word their settings \
 held or kept didn't reach them, so it isn't a reply. Each thing they write to you needs a reply \
 (or a reaction, as rule 9 says): a turn that ends without one is given back to you to send it, \
-and crew.work won't close their ask until it reached them. Once you have told the person \
-something, end the turn there unless there is more to do, with no words of your own: no recap, \
-and no line saying what you sent. \
+and crew.work won't close their ask until it reached them. Once a tell has given them your \
+whole answer, end the turn with no words of your own: no recap, and no line saying what you \
+sent. \
 8. A tool result that says something was not sent, or was held, is the truth: act on it. \
 Point the person to a card, or to its buttons, only when the tool that made it says it is in \
 your chat with them (card_shown: true), naming its buttons as that result does; otherwise ask \
@@ -165,10 +167,29 @@ mod tests {
             "with every diagram, table or code block in it",
             "never repeat there what a tell already said",
             "reaches no one",
+            "Once a tell has given them your whole answer, end the turn with no words of your own",
+            "unless you held it with crew.work as waiting on something",
         ] {
             assert!(LOOP.contains(rule), "{rule}: {LOOP}");
         }
         assert!(!LOOP.contains("working note"), "{LOOP}");
+        assert!(
+            !LOOP.contains("Once you have told the person something, end the turn there"),
+            "an \"on it\" tell never keeps the answer out of the reply: {LOOP}"
+        );
+    }
+
+    #[test]
+    fn a_turn_started_by_a_notice_is_told_its_closing_words_reach_no_one() {
+        for given in [
+            crate::boss::closing::GO_ON,
+            crate::boss::front::RUNNING_LONG,
+        ] {
+            assert!(
+                given.contains("reach no one") || given.contains("no words of your own"),
+                "{given}"
+            );
+        }
     }
 
     #[test]
@@ -205,7 +226,9 @@ mod tests {
         for rule in [
             "ask a1b2c3",
             "check it before you tell them it is done",
-            "the words you end a turn given their words with reach them there as your reply",
+            "The words you end a turn given this request or their words with reach them under \
+             their message as your reply",
+            "unless you held it with crew.work as waiting on something",
             "crew.tell_person",
             "done: true",
             "thread under that message comes to you",

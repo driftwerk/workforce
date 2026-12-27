@@ -1132,10 +1132,15 @@ async fn update_settings_follow_the_turn_that_asked_for_them() {
 
         hub.tell(&c, NoticeKind::TurnEnd, "Ticket 7 session went idle")
             .await;
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        hub.tell(&c, NoticeKind::Person, "and the digest too").await;
+        eventually("their later words are given past the notice", async || {
+            let given = kept.given(c.id).await;
+            (given.len() == 3 && given[2].is_some()).then_some(given)
+        })
+        .await;
         assert_eq!(
             kept.given(c.id).await,
-            [Some(turn.clone()), None],
+            [Some(turn.clone()), None, Some(format!("{turn}:1"))],
             "the notice waits for a turn of its own"
         );
         let said = asks_for("30m").await;

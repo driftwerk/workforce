@@ -1070,9 +1070,12 @@ async fn attempt(
     drop(watching);
     alive.abort();
     let _ = alive.await;
-    if let Ending::Finished(Ok(result)) = &conducted.ending {
-        super::reply::deliver(&seat.teller, turns.bosses.store.as_ref(), c, turn, result).await;
-    }
+    let replied = match &conducted.ending {
+        Ending::Finished(Ok(result)) => {
+            super::reply::deliver(&seat.teller, turns.bosses.store.as_ref(), c, turn, result).await
+        }
+        _ => false,
+    };
     let (ended, reply_id) = match &conducted.ending {
         Ending::Finished(Ok(result)) => (
             Ended::Kept {
@@ -1089,7 +1092,18 @@ async fn attempt(
                 .get(&session_id)
                 .ok()
                 .flatten()
-                .and_then(|session| super::closing::closing_row(&session, turn)),
+                .and_then(|session| super::closing::closing_row(&session, turn))
+                .and_then(|row| match replied {
+                    true if super::closing::quieted(
+                        service.sessions.as_ref(),
+                        &session_id,
+                        &row,
+                    ) =>
+                    {
+                        None
+                    }
+                    _ => Some(row),
+                }),
         ),
         _ if crate::shutdown::in_progress() => (Ended::Cut, None),
         Ending::Finished(Err(e)) => (Ended::Failed(format!("{e:#}")), None),

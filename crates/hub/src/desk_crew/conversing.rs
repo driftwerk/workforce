@@ -46,13 +46,16 @@ pub(crate) use route::{
 /// What the boss tells the person with `crew.tell_person`: `text`, in the
 /// thread of its DM `place` names, or the DM; of `kind` when it isn't their
 /// answer; finishing what they asked when `done`, those of their messages
-/// `asks` names by their handles when it names any.
+/// `asks` names by their handles when it names any. A turn's reply is
+/// their `answer`, posted as the id it names once however often it is
+/// told, never held by their settings.
 pub(crate) struct Telling<'a> {
     pub text: &'a str,
     pub place: Option<&'a str>,
     pub kind: Option<EventKind>,
     pub done: bool,
     pub asks: &'a [String],
+    pub answer: Option<&'a str>,
 }
 
 /// What a tell Desk couldn't post just now is answered with.
@@ -1011,12 +1014,15 @@ impl CrewHub {
             kind,
             done,
             asks,
+            answer,
         } = told;
         let bosses = self.bosses().ok_or("Not told: Desk is not running.")?;
         let store = bosses.store.as_ref();
         let named = crate::boss::helpers::asks_named(store, c, asks).await?;
         if crate::boss::helpers::is_helper(c) {
-            return self.helper_tells(b, c, text, kind, done, &named).await;
+            return self
+                .helper_tells(b, c, text, (kind, answer), done, &named)
+                .await;
         }
         let given = crate::boss::dm::last_given(store, c.id, place)
             .await
@@ -1040,34 +1046,51 @@ impl CrewHub {
         let word = Word {
             text: text.to_string(),
             thread: thread.clone(),
-            saying: deliver::telling(answers, kind),
+            saying: match answer {
+                Some(_) => Saying::Answer,
+                None => deliver::telling(answers, kind),
+            },
             event: c.latest_turn(),
         };
         let tz = self.desk().timezone();
-        let delivered = deliver::deliver(
-            store,
-            c,
-            &b.oversight.updates.cadence,
-            tz,
-            &word,
-            |stamp| async {
-                let delivery =
-                    crate::desk_surface::Delivery::told(text, Some(c.latest_turn())).stamped(stamp);
-                crate::desk_surface::deliver(
-                    &b.service,
-                    &c.key.person,
-                    &person::told_in(c, thread.clone()),
-                    delivery,
-                )
-                .await
-                .map(drop)
-            },
-        )
-        .await
-        .map_err(|e| {
-            tracing::warn!(error = %format!("{e:#}"), "a boss's post to the person failed");
-            UNTOLD.to_string()
-        })?;
+        let target = person::told_in(c, thread.clone());
+        let posted = answer.is_some_and(|id| {
+            b.service
+                .sessions
+                .find(&target.channel, &c.key.person)
+                .ok()
+                .flatten()
+                .is_some_and(|s| s.messages.iter().any(|m| m.id == id))
+        });
+        let delivered = match posted {
+            true => deliver::Delivered::Now,
+            false => deliver::deliver(
+                store,
+                c,
+                &b.oversight.updates.cadence,
+                tz,
+                &word,
+                |stamp| async {
+                    let delivery = crate::desk_surface::Delivery::told(text, Some(c.latest_turn()))
+                        .stamped(stamp);
+                    let id = answer.map_or_else(|| Uuid::new_v4().to_string(), str::to_string);
+                    crate::desk_surface::deliver_as(
+                        &b.service,
+                        &c.key.person,
+                        &target,
+                        delivery,
+                        id,
+                    )
+                    .await
+                    .map(drop)
+                },
+            )
+            .await
+            .map_err(|e| {
+                tracing::warn!(error = %format!("{e:#}"), "a boss's post to the person failed");
+                UNTOLD.to_string()
+            })?,
+        };
         if let Some(unsent) = delivered.unsent(tz) {
             return Ok(deliver::unsent_answer(unsent));
         }
@@ -1091,8 +1114,10 @@ impl CrewHub {
             };
             self.told_main(c, &said).await;
         }
-        let slack = slack::post(self, c, slack::Post::Text(text)).await;
-        let said = slack::said_with(told, slack);
+        let said = match posted {
+            true => "Told the person already.".to_string(),
+            false => slack::said_with(told, slack::post(self, c, slack::Post::Text(text)).await),
+        };
         Ok(json!(
             crate::boss::work::asks::told_naming(store, c, said, done, Some(&answered), &named)
                 .await
@@ -1113,7 +1138,7 @@ impl CrewHub {
         b: &Bound,
         c: &Conversation,
         text: &str,
-        kind: Option<EventKind>,
+        (kind, answer): (Option<EventKind>, Option<&str>),
         done: bool,
         named: &[Uuid],
     ) -> Result<Value, String> {
@@ -1135,9 +1160,11 @@ impl CrewHub {
             tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "whether a helper's answer was posted couldn't be read");
             UNTOLD
         };
-        let once = (done && !answers.is_empty()).then(|| {
-            let starts = c.child.as_ref().map_or(0, |k| k.starts);
-            helpers::answer_id(c.id, starts, &answers)
+        let once = answer.map(str::to_string).or_else(|| {
+            (done && !answers.is_empty()).then(|| {
+                let starts = c.child.as_ref().map_or(0, |k| k.starts);
+                helpers::answer_id(c.id, starts, &answers)
+            })
         });
         let posted = match &once {
             Some(id) => sessions
@@ -1154,7 +1181,10 @@ impl CrewHub {
                 let word = Word {
                     text: text.to_string(),
                     thread: None,
-                    saying: deliver::telling(done || kind.is_none(), kind),
+                    saying: match answer {
+                        Some(_) => Saying::Answer,
+                        None => deliver::telling(done || kind.is_none(), kind),
+                    },
                     event: c.latest_turn(),
                 };
                 let tz = self.desk().timezone();

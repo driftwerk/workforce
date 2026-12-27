@@ -20,9 +20,10 @@ pub const ROUND_CHARS: usize = 48_000;
 const HEAD: &str = "[Notices since your last look, oldest first]";
 /// What a round carrying the person's own words tells the boss first.
 pub const REPLYING: &str = "[The person wrote to you] The words you end this turn with reach them \
-as your reply to what they wrote: answer only that there, whole, with every diagram, table, code \
-block or image in it. Words between your calls reach no one. Keep the other notices out of those \
-words: what of them matters to the person, tell them with crew.tell_person.";
+as your reply to what they wrote: give your whole answer there, with every diagram, table, code \
+block or image in it. Words between your calls reach no one.";
+/// What the key of the notice briefing a helper on its ask starts with.
+pub const BRIEF: &str = "helper:brief:";
 /// What a round's parts, and its entries, are set apart by.
 const APART: &str = "\n\n";
 pub(crate) const AGAIN: &str = "(again: you may have seen this before the last turn ended)";
@@ -77,17 +78,20 @@ pub fn alike(notices: &[Notice], phones: &HashSet<Uuid>, limited: &HashSet<Uuid>
 /// What of `pending` a turn is given: when any of the person's own words
 /// are among them, or the turn already heard some (`hearing`), those words
 /// alone, with what hands their request to a helper (its brief, main's
-/// words to it) and what of the kinds `beside` is with them, so the words
-/// it ends on answer only them; the rest wait for a turn of their own.
-pub fn apart(pending: Vec<Notice>, hearing: bool, beside: &[NoticeKind]) -> Vec<Notice> {
+/// words to it), so the words it ends on answer only them; the rest wait
+/// for a turn of their own.
+pub fn apart(pending: Vec<Notice>, hearing: bool) -> Vec<Notice> {
     let person = |n: &Notice| n.notice.kind == NoticeKind::Person;
-    let theirs = |n: &Notice| {
-        person(n) || n.notice.kind == NoticeKind::Handed || beside.contains(&n.notice.kind)
-    };
+    let theirs = |n: &Notice| person(n) || n.notice.kind == NoticeKind::Handed;
     match hearing || pending.iter().any(person) {
         true => pending.into_iter().filter(theirs).collect(),
         false => pending,
     }
+}
+
+/// Whether `n` briefs a helper on the person's ask it helps with.
+pub fn briefs(n: &Notice) -> bool {
+    n.notice.kind == NoticeKind::Handed && n.notice.dedupe.starts_with(BRIEF)
 }
 
 /// A round's input: Desk's mark that it isn't the person's own message,
@@ -119,7 +123,7 @@ pub fn laid_out(regiven: Option<&str>, batch: &[Notice], tz: Tz) -> (String, Vec
     });
     let replying = batch
         .iter()
-        .any(|n| n.notice.kind == NoticeKind::Person)
+        .any(|n| n.notice.kind == NoticeKind::Person || briefs(n))
         .then(|| REPLYING.to_string());
     let text = std::iter::once(CHECK_IN.to_string())
         .chain(regiven.map(str::to_string))
@@ -292,6 +296,18 @@ mod tests {
         );
         let others = [notice(1, NoticeKind::TurnEnd, "Ticket 3 finished.", 0)];
         assert!(!laid_out(None, &others, chrono_tz::UTC).0.contains(REPLYING));
+        let mut brief = notice(1, NoticeKind::Handed, "You are at work on ask ab12cd34.", 0);
+        brief.notice.dedupe = format!("{BRIEF}1");
+        assert!(
+            laid_out(None, &[brief.clone()], chrono_tz::UTC)
+                .0
+                .contains(REPLYING),
+            "a helper briefed on their ask replies to them"
+        );
+        brief.notice.dedupe = "handed:7".into();
+        assert!(!laid_out(None, &[brief], chrono_tz::UTC)
+            .0
+            .contains(REPLYING));
     }
 
     #[test]
@@ -302,25 +318,22 @@ mod tests {
             notice(2, NoticeKind::Person, "Draw the release flow.", 0),
             notice(3, NoticeKind::WatchEnd, "PR #618 is green.", 0),
             notice(4, NoticeKind::Person, "And the epics.", 0),
+            notice(5, NoticeKind::Asked, "Which bucket?", 0),
         ];
-        assert_eq!(seqs(apart(mixed.clone(), false, &[])), [2, 4]);
+        assert_eq!(seqs(apart(mixed.clone(), false)), [2, 4]);
+        assert_eq!(
+            seqs(apart(mixed, true)),
+            [2, 4],
+            "at a turn's start and in its follow-ups alike"
+        );
         let others = vec![
             notice(1, NoticeKind::TurnEnd, "Ticket 3 finished.", 0),
-            notice(3, NoticeKind::WatchEnd, "PR #618 is green.", 0),
+            notice(3, NoticeKind::Asked, "Which bucket?", 0),
         ];
-        assert_eq!(seqs(apart(others.clone(), false, &[])), [1, 3]);
+        assert_eq!(seqs(apart(others.clone(), false)), [1, 3]);
         assert!(
-            apart(others, true, &NoticeKind::WAITED_ON).is_empty(),
+            apart(others, true).is_empty(),
             "a turn that heard them takes no other notice"
-        );
-        assert_eq!(seqs(apart(mixed.clone(), true, &[])), [2, 4]);
-        let asked = notice(5, NoticeKind::Asked, "Which bucket?", 0);
-        let waited = [mixed, vec![asked]].concat();
-        assert_eq!(seqs(apart(waited.clone(), false, &[])), [2, 4]);
-        assert_eq!(
-            seqs(apart(waited, false, &NoticeKind::WAITED_ON)),
-            [2, 4, 5],
-            "what a session waits on still reaches a turn that heard them"
         );
     }
 
@@ -337,9 +350,9 @@ mod tests {
                 0,
             ),
         ];
-        assert_eq!(seqs(apart(started.clone(), false, &[])), [1, 3]);
-        assert_eq!(seqs(apart(started, true, &[])), [1, 3]);
+        assert_eq!(seqs(apart(started.clone(), false)), [1, 3]);
+        assert_eq!(seqs(apart(started, true)), [1, 3]);
         let briefed = vec![notice(1, NoticeKind::Handed, "Main: check CI too.", 0)];
-        assert_eq!(seqs(apart(briefed, false, &[])), [1]);
+        assert_eq!(seqs(apart(briefed, false)), [1]);
     }
 }

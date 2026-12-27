@@ -1,11 +1,13 @@
 //! A turn's reply to the person (DW-1231): a turn that heard their own
-//! words answers them with the words it ends on, delivered to them as its
-//! message where they wrote, as its tell is. Its words between its calls,
-//! and the closing words of a turn that heard none of theirs, reach no one.
-//! Nothing more is delivered once each of their words it still holds was
-//! answered, by a reaction or a tell that closed its ask or by a tell its
-//! closing words add nothing to, unless those words hold a block (a
-//! diagram, a table, code, an image) of a kind none of its tells carried.
+//! words, or a helper's turn briefed with them, answers them with the words
+//! it ends on, delivered to them as its message where they wrote, as its
+//! tell is. Its words between its calls, and the closing words of a turn
+//! that heard none of theirs, reach no one. Nothing more is delivered once
+//! each of their words it still holds was answered: by a reaction or a
+//! tell that closed its ask, or a tell to the place they wrote it that the
+//! closing words only point back to; unless those words hold a block (a
+//! diagram, a table, code, an image) no tell carried. The reply is text
+//! alone: files go with a tell, as they always have.
 
 use std::collections::BTreeSet;
 use std::sync::Weak;
@@ -17,7 +19,7 @@ use workforce_agent::runner::{RunResult, ToolInvocation};
 use super::closing::BossTurn;
 use super::person;
 use super::store::{BossStore, Conversation, WorkItem};
-use super::work::{asks, handle};
+use super::work::{self, asks};
 use crate::desk_crew::conversing::Telling;
 use crate::desk_crew::CrewHub;
 use crate::gateway::GatewayState;
@@ -28,32 +30,11 @@ const FENCES: [char; 2] = ['`', '~'];
 /// long the first retry waits, each doubling it.
 const TRIES: u32 = 3;
 const RETRY: std::time::Duration = std::time::Duration::from_millis(250);
-/// Words a closing adds nothing with: acknowledgements and pointers back
-/// to what was told.
-const FILLER: [&str; 24] = [
-    "done", "sent", "above", "here", "there", "see", "all", "set", "that", "this", "the", "and",
-    "for", "you", "your", "its", "now", "noted", "told", "just", "with", "have", "has", "was",
-];
-/// What says the closing words put the person off to work still to come,
-/// so they finish nothing.
-const DEFERS: [&str; 16] = [
-    "i'll ",
-    "i will ",
-    "get back to you",
-    "come back to you",
-    "let you know",
-    "report back",
-    "follow up",
-    "keep you posted",
-    "once it",
-    "once the",
-    "when it finishes",
-    "when it's done",
-    "shortly",
-    "in a moment",
-    "checking now",
-    "looking into",
-];
+/// The words of closing words that only point back to what a tell said.
+const POINTERS: [&str; 5] = ["above", "noted", "see", "sent", "told"];
+/// What a call's output carries when a routed approval stopped the run:
+/// the work waits on the approver.
+const ROUTED: &str = "approval_request_id";
 
 /// Where a boss conversation's turns tell the person.
 #[derive(Clone)]
@@ -72,9 +53,14 @@ pub(crate) struct Reply {
     /// Where it goes: the thread of their DM the last words it answers were
     /// said in, else their DM, or for a helper its own thread.
     pub place: Option<String>,
-    /// The handles of the asks it finishes: those it answers that wait on
-    /// nothing, unless the turn ran out of rounds.
-    pub finished: Vec<String>,
+    /// The asks it finishes: those it answers, said where it goes, that
+    /// wait on nothing, unless the turn didn't finish its work.
+    pub finished: Vec<Uuid>,
+    /// The asks it answers, wherever they were said.
+    pub answers: Vec<Uuid>,
+    /// The id it is posted as: the turn's, so a turn given again posts it
+    /// once.
+    pub id: String,
 }
 
 /// One of the person's words a turn heard and still holds, keyed `key`,
@@ -92,14 +78,19 @@ impl Owed {
     fn closed(&self) -> bool {
         self.ask.as_ref().is_some_and(|ask| !ask.state.is_open())
     }
+
+    /// The thread of the DM its words were said in, if any.
+    fn thread(&self) -> Option<String> {
+        person::thread_of(&self.key)
+    }
 }
 
 /// What the turn of `c` that left `result` replies to the person with: its
 /// closing words, when it was not cut at its budget and of the words it
 /// heard, still `c`'s, one is unanswered ([`Owed::closed`],
 /// [`Said::answers`]), or any is and those words hold a block no tell
-/// carried. They finish the asks they answer unless the turn ran out of
-/// rounds or they put the person off ([`defers`]).
+/// carried. They finish the asks they answer where they go, unless the
+/// turn ran out of rounds or waits on an approver.
 pub(crate) async fn reply(
     store: &dyn BossStore,
     c: &Conversation,
@@ -111,43 +102,64 @@ pub(crate) async fn reply(
         return None;
     }
     let owed = owed(store, c, turn, result).await;
+    let items: Vec<WorkItem> = owed.iter().filter_map(|o| o.ask.clone()).collect();
+    let main = c.holds().is_none();
     let said: Vec<Said> = result
         .tool_invocations
         .iter()
         .filter_map(Said::of)
         .collect();
-    let told_kinds: BTreeSet<String> = said.iter().flat_map(|s| blocks(&s.text)).collect();
-    let unsaid_block = blocks(&text).iter().any(|k| !told_kinds.contains(k));
+    let told_blocks: BTreeSet<String> = said.iter().flat_map(|s| blocks(&s.text)).collect();
+    let unsaid_block = blocks(&text).iter().any(|b| !told_blocks.contains(b));
     let repeats = said
         .iter()
-        .any(|s| squeezed(&s.text).contains(&squeezed(&text)));
+        .filter(|s| s.answering)
+        .any(|s| s.repeats(&text));
     let unanswered: Vec<&Owed> = owed
         .iter()
-        .filter(|o| !o.closed() && !said.iter().any(|s| s.answers(o, &text)))
+        .filter(|o| !o.closed() && !said.iter().any(|s| s.answers(o, &text, &items, main)))
         .collect();
     let answering = match unanswered.is_empty() && unsaid_block {
         true => owed.iter().collect(),
         false => unanswered,
     };
     let last = answering.last().filter(|_| !repeats)?;
-    let finishes = !result.hit_round_cap && !defers(&text);
+    let thread = last.thread();
+    let finishes = !result.hit_round_cap
+        && !result
+            .tool_invocations
+            .iter()
+            .any(|t| t.output.get(ROUTED).is_some());
     let finished = answering
         .iter()
+        .filter(|o| !main || o.thread() == thread)
         .filter_map(|o| o.ask.as_ref())
         .filter(|ask| finishes && asks::closed_by_reply(c, ask))
-        .map(|ask| handle(ask.id))
+        .map(|ask| ask.id)
         .collect();
     Some(Reply {
-        place: person::thread_of(&last.key)
-            .or_else(|| c.holds().is_none().then(|| person::DM.to_string())),
+        place: match main {
+            true => Some(thread.unwrap_or_else(|| person::DM.to_string())),
+            false => None,
+        },
+        answers: answering
+            .iter()
+            .map(|o| {
+                o.ask
+                    .as_ref()
+                    .map_or_else(|| asks::ask_id(c.id, &o.key), |a| a.id)
+            })
+            .collect(),
+        id: Uuid::new_v5(&c.id, format!("reply:{}", turn.id()).as_bytes()).to_string(),
         text,
         finished,
     })
 }
 
-/// The person's words the turn of `c` that left `result` heard and `c`
-/// still holds: none handed to a helper. Words whose ask can't be read are
-/// held, so a reply is never lost to a store that failed.
+/// The person's words the turn of `c` that left `result` heard, and the
+/// ask a helper's turn was briefed on ([`BossTurn::asks`]), that `c` still
+/// holds: none handed on. Words whose ask can't be read are held, so a
+/// reply is never lost to a store that failed.
 async fn owed(
     store: &dyn BossStore,
     c: &Conversation,
@@ -155,45 +167,41 @@ async fn owed(
     result: &RunResult,
 ) -> Vec<Owed> {
     let opened_on = turn.opened_on();
-    let mut owed = Vec::new();
-    for key in turn.heard(result) {
-        let ask = match store.item(asks::ask_id(c.id, &key)).await {
-            Ok(ask) => ask,
-            Err(e) => {
-                tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "whether a boss still holds the person's ask couldn't be read");
-                None
-            }
-        };
-        if ask.as_ref().is_none_or(|a| a.held_by == c.holds()) {
-            owed.push(Owed {
-                opened_on: opened_on.contains(&key),
-                key,
-                ask,
-            });
-        }
-    }
-    owed
+    turn.asks(store, c, result)
+        .await
+        .into_iter()
+        .filter(|(_, ask)| ask.as_ref().is_none_or(|a| a.held_by == c.holds()))
+        .map(|(key, ask)| Owed {
+            opened_on: opened_on.contains(&key)
+                || ask
+                    .as_ref()
+                    .is_some_and(|a| c.child.as_ref().and_then(|k| k.helps()) == Some(a.id)),
+            key,
+            ask,
+        })
+        .collect()
 }
 
 /// Delivers the reply of `turn` of `c`, which left `result`, to the person
 /// ([`reply`]) as `teller` tells them: kept as its reply on their asks,
-/// closing those it finished. Tried [`TRIES`] times; past them the asks of
-/// the words it heard are left unreplied, so the turn closes unanswered and
-/// the person is told, as the runner sees to for any turn that does.
+/// closing those it finished. Whether it was. Tried [`TRIES`] times; past
+/// them the asks it answers are left unreplied, so the turn closes
+/// unanswered and the person is told, as the runner sees to for any turn
+/// that does.
 pub(crate) async fn deliver(
     teller: &Teller,
     store: &dyn BossStore,
     c: &Conversation,
     turn: &BossTurn,
     result: &RunResult,
-) {
+) -> bool {
     let Some(reply) = reply(store, c, turn, result).await else {
-        return;
+        return false;
     };
     let mut wait = RETRY;
     for tried in 1..=TRIES {
         match told(teller, store, c, &reply).await {
-            Ok(_) => return,
+            Ok(()) => return true,
             Err(why) if tried < TRIES => {
                 tracing::info!(conversation = %c.id, turn = turn.id(), %why, tried, "a boss turn's reply wasn't delivered yet: trying again");
                 tokio::time::sleep(wait).await;
@@ -204,49 +212,59 @@ pub(crate) async fn deliver(
             }
         }
     }
-    let asks: Vec<Uuid> = turn
-        .heard(result)
-        .iter()
-        .map(|key| asks::ask_id(c.id, key))
-        .collect();
-    if let Err(e) = store.unreplied(&asks).await {
-        tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the asks of an undelivered reply weren't left unreplied");
+    if let Err(e) = store.unreplied(&reply.answers).await {
+        tracing::error!(conversation = %c.id, turn = turn.id(), error = %format!("{e:#}"), "a boss turn's reply was never delivered and its asks couldn't be left unreplied: the person may never hear it");
     }
+    false
 }
 
-/// Tells `c`'s person `reply` as `teller` does.
+/// Tells `c`'s person `reply` as `teller` does, as their answer: never held
+/// by their settings.
 async fn told(
     teller: &Teller,
     store: &dyn BossStore,
     c: &Conversation,
     reply: &Reply,
-) -> Result<Value, String> {
+) -> Result<(), String> {
     let c = store
         .conversation(c.id)
         .await
         .map_err(|e| format!("{e:#}"))?
         .ok_or("its conversation is gone")?;
     let done = !reply.finished.is_empty();
-    match teller {
+    let answered = match teller {
         Teller::Crew(crew) => {
             let crew = crew.upgrade().ok_or("Desk is not running")?;
             let (_, o) = crew
                 .overseer_named(&c.key.agent)
                 .ok_or("its boss no longer oversees")?;
             let b = crew.conversing_bound(&c.key.agent, &o.scope)?;
+            let finished: Vec<String> = reply.finished.iter().map(|id| work::handle(*id)).collect();
             let telling = Telling {
                 text: &reply.text,
                 place: reply.place.as_deref(),
                 kind: None,
                 done,
-                asks: &reply.finished,
+                asks: &finished,
+                answer: Some(&reply.id),
             };
-            crew.tell_person(&b, &c, telling).await
+            crew.tell_person(&b, &c, telling).await?
         }
         Teller::Remote(state) => {
             let state = state.upgrade().ok_or("this hub is stopping")?;
-            super::remote::tools::tell(&state, store, &c, reply.text.clone(), None, done).await
+            let telling = super::remote::tools::Telling {
+                text: reply.text.clone(),
+                kind: None,
+                done,
+                named: &reply.finished,
+                answer: Some(&reply.id),
+            };
+            super::remote::tools::tell(&state, store, &c, telling).await?
         }
+    };
+    match answered.get("unsent") {
+        Some(_) => Err("their settings held it".into()),
+        None => Ok(()),
     }
 }
 
@@ -258,15 +276,19 @@ struct Said {
     answering: bool,
     /// Whether it says it finishes what they asked.
     finishes: bool,
-    /// The handles of the asks it names: none for all it was given.
+    /// The handles of the asks it names: none for those it was given.
     names: Vec<String>,
+    /// The thread of their DM it named, if any.
+    thread: Option<String>,
 }
 
 impl Said {
+    /// What `call` told the person: none when it failed, or their settings
+    /// held it.
     fn of(call: &ToolInvocation) -> Option<Self> {
         let field = |key: &str| call.input.get(key).and_then(Value::as_str);
         match call.tool_name.as_str() {
-            _ if !call.success => None,
+            _ if !call.success || call.output.get("unsent").is_some() => None,
             TELL => {
                 let finishes = call.input.get("done").and_then(Value::as_bool) == Some(true);
                 Some(Self {
@@ -274,30 +296,38 @@ impl Said {
                     answering: field("kind").is_none() || finishes,
                     finishes,
                     names: named(call.input.get("ask").unwrap_or(&Value::Null)),
+                    thread: field("thread")
+                        .map(str::trim)
+                        .filter(|t| !t.is_empty() && *t != person::DM)
+                        .map(str::to_string),
                 })
             }
             _ => None,
         }
     }
 
-    /// Whether it answered `owed`, so `closing`, the turn's closing words,
-    /// is no reply to it: it names that ask, or names none and the turn was
-    /// given those words before its calls; and it says it finishes what they
-    /// asked, carries a block, which no word of work under way does, or
-    /// `closing` adds nothing to it ([`adds_nothing`]).
-    fn answers(&self, owed: &Owed, closing: &str) -> bool {
+    /// Whether `closing`, the turn's closing words, only says again what it
+    /// said: the same words, or a block it carried whole.
+    fn repeats(&self, closing: &str) -> bool {
+        let (said, words) = (squeezed(&self.text), squeezed(closing));
+        said == words || (!blocks(closing).is_empty() && said.contains(&words))
+    }
+
+    /// Whether it answered `owed`, one of `asks`, so `closing`, the turn's
+    /// closing words, is no reply to it: it names that ask, or names none,
+    /// the turn was given those words before its calls and, in `main`, it
+    /// went where they were said; and it says it finishes what they asked,
+    /// or `closing` only points back to it ([`points_back`]).
+    fn answers(&self, owed: &Owed, closing: &str, asks: &[WorkItem], main: bool) -> bool {
         let of_it = match self.names.as_slice() {
-            [] => owed.opened_on,
-            names => owed
-                .ask
-                .as_ref()
-                .is_some_and(|ask| names.iter().any(|n| names_ask(n, ask.id))),
+            [] => owed.opened_on && (!main || owed.thread() == self.thread),
+            names => owed.ask.as_ref().is_some_and(|ask| {
+                names
+                    .iter()
+                    .any(|n| work::resolved(asks, n).is_ok_and(|id| id == ask.id))
+            }),
         };
-        self.answering
-            && of_it
-            && (self.finishes
-                || !blocks(&self.text).is_empty()
-                || adds_nothing(closing, &self.text))
+        self.answering && of_it && (self.finishes || points_back(closing))
     }
 }
 
@@ -305,8 +335,9 @@ impl Said {
 fn named(ask: &Value) -> Vec<String> {
     let handle = |v: &Value| {
         v.as_str()
-            .map(|h| h.trim().to_ascii_lowercase())
+            .map(str::trim)
             .filter(|h| !h.is_empty())
+            .map(str::to_string)
     };
     match ask {
         Value::Array(all) => all.iter().filter_map(handle).collect(),
@@ -314,33 +345,15 @@ fn named(ask: &Value) -> Vec<String> {
     }
 }
 
-/// Whether `named`, a handle a tell gave, names the ask `id`.
-fn names_ask(named: &str, id: Uuid) -> bool {
-    id.to_string().starts_with(named)
-}
-
-/// Whether `closing` adds nothing to `told`: each of its words that says
-/// anything, beside [`FILLER`], is one `told` said.
-fn adds_nothing(closing: &str, told: &str) -> bool {
-    let told = words(told);
-    words(closing)
-        .iter()
-        .all(|w| FILLER.contains(&w.as_str()) || told.contains(w))
-}
-
-/// The words of `text` that may say anything: three letters or more, in
-/// lower case.
-fn words(text: &str) -> BTreeSet<String> {
-    text.split(|c: char| !c.is_alphanumeric())
-        .filter(|w| w.chars().count() >= 3)
+/// Whether `closing` only points back to what was told ("Sent above.",
+/// "See above."): each of its words one of [`POINTERS`].
+fn points_back(closing: &str) -> bool {
+    let words: Vec<String> = closing
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
         .map(str::to_lowercase)
-        .collect()
-}
-
-/// Whether `closing` puts the person off to work still to come ([`DEFERS`]).
-fn defers(closing: &str) -> bool {
-    let said = closing.to_lowercase().replace('\u{2019}', "'");
-    DEFERS.iter().any(|d| said.contains(d))
+        .collect();
+    !words.is_empty() && words.iter().all(|w| POINTERS.contains(&w.as_str()))
 }
 
 /// `text` with every run of whitespace one space.
@@ -348,43 +361,120 @@ fn squeezed(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// The kinds of block `text` holds: each fenced block by its language
-/// (`fence:mermaid`, `fence:` for none), a table, an image.
-fn blocks(text: &str) -> BTreeSet<String> {
-    text.lines()
-        .fold(
-            (BTreeSet::new(), None::<char>),
-            |(mut kinds, open), line| {
-                let line = line.trim();
-                match open {
-                    Some(mark) => {
-                        let closes = fence(line, mark) && line.trim_start_matches(mark).is_empty();
-                        (kinds, (!closes).then_some(mark))
-                    }
-                    None => match FENCES.into_iter().find(|mark| fence(line, *mark)) {
-                        Some(mark) => {
-                            let lang = line.trim_start_matches(mark).split_whitespace().next();
-                            kinds.insert(format!(
-                                "fence:{}",
-                                lang.unwrap_or_default().to_lowercase()
-                            ));
-                            (kinds, Some(mark))
-                        }
-                        None => {
-                            kinds.extend(table_rule(line).then(|| "table".to_string()));
-                            kinds.extend(image(line).then(|| "image".to_string()));
-                            (kinds, None)
-                        }
-                    },
-                }
-            },
-        )
-        .0
+/// Where [`blocks`] is in its text: in a fence opened by a run of `mark`
+/// `long`, of language `lang`, with the lines so far; in a run of lines
+/// that may be a table; or neither.
+enum Within {
+    Prose,
+    Table(Vec<String>),
+    Fence {
+        mark: char,
+        long: usize,
+        lang: String,
+        body: Vec<String>,
+    },
 }
 
-/// Whether `line` starts with a fence of `mark`: three of it.
-fn fence(line: &str, mark: char) -> bool {
-    line.chars().take(3).filter(|c| *c == mark).count() == 3
+/// The blocks `text` holds, each by what it holds: a fenced block by its
+/// language and lines (`fence:mermaid:…`), a table by its rows, an image by
+/// where it is.
+fn blocks(text: &str) -> BTreeSet<String> {
+    let (mut found, within) = text.lines().map(str::trim).fold(
+        (BTreeSet::new(), Within::Prose),
+        |(mut found, within), line| match within {
+            Within::Fence {
+                mark,
+                long,
+                lang,
+                mut body,
+            } => match fence(line, mark).filter(|(run, rest)| *run >= long && rest.is_empty()) {
+                Some(_) => {
+                    found.insert(fenced(&lang, &body));
+                    (found, Within::Prose)
+                }
+                None => {
+                    body.push(line.to_string());
+                    let within = Within::Fence {
+                        mark,
+                        long,
+                        lang,
+                        body,
+                    };
+                    (found, within)
+                }
+            },
+            Within::Table(rows) if line.contains('|') => (
+                found,
+                Within::Table([rows, vec![line.to_string()]].concat()),
+            ),
+            Within::Table(rows) => {
+                found.extend(table(&rows));
+                prose(found, line)
+            }
+            Within::Prose => prose(found, line),
+        },
+    );
+    match within {
+        Within::Table(rows) => found.extend(table(&rows)),
+        Within::Fence { lang, body, .. } => {
+            found.insert(fenced(&lang, &body));
+        }
+        Within::Prose => {}
+    }
+    found
+}
+
+/// [`blocks`] past `line`, a line of prose after those that left `found`:
+/// one that opens a fence, or a fence whole on the one line, starts a table,
+/// or shows an image.
+fn prose(mut found: BTreeSet<String>, line: &str) -> (BTreeSet<String>, Within) {
+    found.extend(image(line));
+    let opened = FENCES
+        .into_iter()
+        .find_map(|mark| fence(line, mark).map(|(long, rest)| (mark, long, rest)));
+    let within = match opened {
+        Some((mark, _, rest)) if rest.contains(&mark.to_string().repeat(3)) => {
+            let body = rest
+                .split(&mark.to_string().repeat(3))
+                .next()
+                .unwrap_or_default();
+            found.insert(fenced("", &[body.to_string()]));
+            Within::Prose
+        }
+        Some((mark, long, rest)) => Within::Fence {
+            mark,
+            long,
+            lang: rest
+                .split_whitespace()
+                .next()
+                .unwrap_or_default()
+                .to_lowercase(),
+            body: Vec::new(),
+        },
+        None if line.contains('|') => Within::Table(vec![line.to_string()]),
+        None => Within::Prose,
+    };
+    (found, within)
+}
+
+/// The key of a fenced block of `lang` holding `body`.
+fn fenced(lang: &str, body: &[String]) -> String {
+    format!("fence:{lang}:{}", squeezed(&body.join("\n")))
+}
+
+/// The key of the table `rows` are, when a rule sets its header apart.
+fn table(rows: &[String]) -> Option<String> {
+    rows.iter()
+        .any(|r| table_rule(r))
+        .then(|| format!("table:{}", squeezed(&rows.join("\n"))))
+}
+
+/// The run of `mark` `line` starts with, three or more long, and what
+/// follows it.
+fn fence(line: &str, mark: char) -> Option<(usize, &str)> {
+    let rest = line.trim_start_matches(mark);
+    let long = line.len() - rest.len();
+    (long >= 3).then_some((long, rest.trim()))
 }
 
 /// Whether `line` is the rule under a table's header: cells of dashes,
@@ -398,9 +488,12 @@ fn table_rule(line: &str) -> bool {
         })
 }
 
-/// Whether `line` shows an image: `![what](where)`.
-fn image(line: &str) -> bool {
-    line.find("![").is_some_and(|at| line[at..].contains("]("))
+/// The key of the image `line` shows, `![what](where)`, by where it is.
+fn image(line: &str) -> Option<String> {
+    let at = line.find("![")?;
+    let from = at + line[at..].find("](")? + 2;
+    let to = from + line[from..].find(')')?;
+    Some(format!("image:{}", &line[from..to]))
 }
 
 #[cfg(test)]
@@ -412,6 +505,7 @@ mod tests {
 
     use super::*;
     use crate::boss::closing::tests::{asked, result, said_in};
+    use crate::boss::store::ItemState;
 
     const DIAGRAM: &str =
         "Here is the release flow:\n\n```mermaid\nflowchart LR\n  A[Build] --> B[Ship]\n```";
@@ -425,7 +519,7 @@ mod tests {
         (store, c, BossTurn::new("t:1".into(), &given))
     }
 
-    fn told(tool: &str, input: Value, success: bool) -> ToolInvocation {
+    fn tool_call(tool: &str, input: Value, success: bool) -> ToolInvocation {
         ToolInvocation {
             tool_name: tool.into(),
             input,
@@ -436,6 +530,10 @@ mod tests {
             denial_reason: None,
             error: None,
         }
+    }
+
+    fn tell(input: Value) -> ToolInvocation {
+        tool_call(TELL, input, true)
     }
 
     fn closing(words: &str, calls: Vec<ToolInvocation>) -> RunResult {
@@ -453,34 +551,42 @@ mod tests {
             .map(|r| r.text)
     }
 
-    fn ask_of(c: &Conversation, key: &str) -> String {
-        handle(asks::ask_id(c.id, key))
+    fn ask_of(c: &Conversation, key: &str) -> Uuid {
+        asks::ask_id(c.id, key)
     }
 
     #[tokio::test]
     async fn a_diagram_left_only_in_the_closing_words_is_the_reply_and_finishes_its_ask() {
         let (store, c, turn) = heard(&["dm:m1"]).await;
-        assert_eq!(
-            reply(store.as_ref(), &c, &turn, &closing(DIAGRAM, Vec::new())).await,
-            Some(Reply {
-                text: DIAGRAM.into(),
-                place: Some(person::DM.into()),
-                finished: vec![ask_of(&c, "dm:m1")],
-            })
-        );
+        let replied = reply(store.as_ref(), &c, &turn, &closing(DIAGRAM, Vec::new()))
+            .await
+            .unwrap();
+        assert_eq!(replied.text, DIAGRAM);
+        assert_eq!(replied.place.as_deref(), Some(person::DM));
+        assert_eq!(replied.finished, [ask_of(&c, "dm:m1")]);
+        assert_eq!(replied.answers, [ask_of(&c, "dm:m1")]);
     }
 
     #[tokio::test]
-    async fn the_answer_after_saying_it_is_on_it_is_the_reply() {
-        let answer = format!("Grouped by state:\n\n{TABLE}");
-        let on_it = told(TELL, json!({ "text": "On it, checking the board." }), true);
-        assert_eq!(replied(closing(&answer, vec![on_it])).await, Some(answer));
-        let short = "Yes: PR 12 merged at noon and its ticket is closed.";
-        let on_it = told(TELL, json!({ "text": "On it." }), true);
+    async fn the_answer_after_saying_it_is_on_it_is_the_reply_however_short() {
+        let on_it = || tell(json!({ "text": "On it." }));
+        for answer in ["No.", "42", "Up.", "It has."] {
+            assert_eq!(
+                replied(closing(answer, vec![on_it()])).await.as_deref(),
+                Some(answer)
+            );
+        }
+        let checking = tell(json!({ "text": "On it, checking whether PR 12 is merged." }));
         assert_eq!(
-            replied(closing(short, vec![on_it])).await.as_deref(),
-            Some(short)
+            replied(closing("PR 12 is merged.", vec![checking]))
+                .await
+                .as_deref(),
+            Some("PR 12 is merged."),
+            "its words in the tell are no answer"
         );
+        let grouped = format!("Grouped by state:\n\n{TABLE}");
+        let on_it = tell(json!({ "text": "On it, checking the board." }));
+        assert_eq!(replied(closing(&grouped, vec![on_it])).await, Some(grouped));
     }
 
     #[tokio::test]
@@ -493,67 +599,107 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_answer_already_told_is_never_delivered_twice_nor_a_leftover_after_it() {
-        let full = told(TELL, json!({ "text": DIAGRAM }), true);
+    async fn an_answer_already_told_is_never_delivered_twice_nor_a_pointer_after_it() {
+        let full = tell(json!({ "text": DIAGRAM, "done": true }));
         assert_eq!(replied(closing(DIAGRAM, vec![full.clone()])).await, None);
-        assert_eq!(replied(closing("Done.", vec![full])).await, None);
-        let finished = told(TELL, json!({ "text": "It's merged.", "done": true }), true);
+        assert_eq!(replied(closing("Sent above.", vec![full])).await, None);
+        let finished = tell(json!({ "text": "It's merged.", "done": true }));
         let recap = "Recap: I merged PR 12 after its checks went green.";
         assert_eq!(replied(closing(recap, vec![finished])).await, None);
+        let unfinished = tell(json!({ "text": format!("Drawn for you.\n\n{DIAGRAM}") }));
+        assert_eq!(
+            replied(closing(DIAGRAM, vec![unfinished.clone()])).await,
+            None,
+            "the block it carried"
+        );
+        let short = tell(json!({ "text": "All three are green." }));
+        assert_eq!(
+            replied(closing("All three  are\ngreen. ", vec![short])).await,
+            None,
+            "the same words"
+        );
+        let unfinished = tell(json!({ "text": "Checking the logs now." }));
+        assert_eq!(
+            replied(closing("See above.", vec![unfinished])).await,
+            None,
+            "words only pointing back to what was told"
+        );
+    }
+
+    #[tokio::test]
+    async fn closing_words_in_a_report_of_other_work_are_still_the_reply() {
+        let report = tell(json!({
+            "text": "A session you started finished: Merged.",
+            "kind": "finished",
+        }));
+        assert_eq!(
+            replied(closing("Merged.", vec![report])).await.as_deref(),
+            Some("Merged.")
+        );
     }
 
     #[tokio::test]
     async fn a_reaction_answers_only_the_words_it_reacted_to() {
         let (store, c, turn) = heard(&["dm:m1", "dm:m2"]).await;
-        asks::answered(
-            store.as_ref(),
-            &c,
-            "dm:m2",
-            "Reacted 👍: it needed no answer.",
-        )
-        .await
-        .unwrap();
+        let reacted = "Reacted 👍: it needed no answer.";
+        asks::answered(store.as_ref(), &c, "dm:m2", reacted)
+            .await
+            .unwrap();
         let left = closing("The first: both PRs are green.", Vec::new());
         let replied = reply(store.as_ref(), &c, &turn, &left).await.unwrap();
         assert_eq!(replied.finished, [ask_of(&c, "dm:m1")]);
-        asks::answered(
-            store.as_ref(),
-            &c,
-            "dm:m1",
-            "Reacted 👍: it needed no answer.",
-        )
-        .await
-        .unwrap();
+        asks::answered(store.as_ref(), &c, "dm:m1", reacted)
+            .await
+            .unwrap();
         let noted = closing("Noted.", Vec::new());
         assert_eq!(reply(store.as_ref(), &c, &turn, &noted).await, None);
     }
 
     #[tokio::test]
-    async fn a_long_word_of_work_under_way_leaves_a_short_answer_to_the_reply() {
-        let checking = told(
-            TELL,
-            json!({ "text": "I'm checking the CI of every repo you named now and will go through each run's logs." }),
-            true,
+    async fn a_reply_finishes_only_the_asks_said_where_it_goes() {
+        let (store, c, turn) = heard(&["dm:m1", "thread:p-1:m2"]).await;
+        let left = closing(
+            "Both PRs are green, and the release is at five.",
+            Vec::new(),
+        );
+        let replied = reply(store.as_ref(), &c, &turn, &left).await.unwrap();
+        assert_eq!(replied.place.as_deref(), Some("p-1"));
+        assert_eq!(
+            replied.finished,
+            [ask_of(&c, "thread:p-1:m2")],
+            "their DM's words stay open, so the turn closes unanswered"
         );
         assert_eq!(
-            replied(closing("All green.", vec![checking.clone()]))
-                .await
-                .as_deref(),
-            Some("All green.")
-        );
-        assert_eq!(
-            replied(closing("Sent above: the CI of every repo.", vec![checking])).await,
-            None,
-            "it adds nothing to what was told"
+            replied.answers,
+            [ask_of(&c, "dm:m1"), ask_of(&c, "thread:p-1:m2")]
         );
     }
 
     #[tokio::test]
-    async fn a_reply_that_puts_the_person_off_finishes_nothing() {
+    async fn a_tell_to_one_thread_answers_none_of_the_words_said_elsewhere() {
+        let (store, c, turn) = heard(&["dm:m1", "thread:p-1:m2"]).await;
+        let there = tell(json!({ "text": "Yes, merged.", "thread": "p-1", "done": true }));
+        let left = closing("And the release is at five.", vec![there]);
+        let replied = reply(store.as_ref(), &c, &turn, &left).await.unwrap();
+        assert_eq!(replied.place.as_deref(), Some(person::DM));
+        assert_eq!(replied.answers, [ask_of(&c, "dm:m1")]);
+        assert_eq!(replied.finished, [ask_of(&c, "dm:m1")]);
+    }
+
+    #[tokio::test]
+    async fn work_held_as_waiting_on_something_is_not_finished_by_the_reply() {
         let (store, c, turn) = heard(&["dm:m1"]).await;
+        let ask = store.item(ask_of(&c, "dm:m1")).await.unwrap().unwrap();
+        store
+            .save_item(&WorkItem {
+                waits_on: Some("the deploy".into()),
+                ..ask
+            })
+            .await
+            .unwrap();
         for later in [
-            "I’ll check the release and come back to you.",
-            "Looking into it: the deploy log is long.",
+            "I'll check the release once the deploy is out.",
+            "If you want, I'll also draw the auth flow.",
         ] {
             let replied = reply(store.as_ref(), &c, &turn, &closing(later, Vec::new()))
                 .await
@@ -561,50 +707,108 @@ mod tests {
             assert_eq!(replied.text, later);
             assert!(replied.finished.is_empty(), "{later}");
         }
+        let (store, c, turn) = heard(&["dm:m1"]).await;
+        let offer = "Done. If you want, I'll also draw the auth flow.";
+        let replied = reply(store.as_ref(), &c, &turn, &closing(offer, Vec::new()))
+            .await
+            .unwrap();
+        assert_eq!(
+            replied.finished,
+            [ask_of(&c, "dm:m1")],
+            "nothing held: the reply closes it"
+        );
     }
 
     #[tokio::test]
-    async fn a_reply_that_couldn_t_be_delivered_leaves_its_asks_unreplied() {
+    async fn a_turn_stopped_for_an_approval_finishes_nothing() {
         let (store, c, turn) = heard(&["dm:m1"]).await;
+        let routed = ToolInvocation {
+            output: json!({ "approval_request_id": "req-1", "status": "pending" }),
+            ..tool_call("github.merge", json!({ "pr": 12 }), true)
+        };
+        let left = closing("Asked Sam to approve the merge.", vec![routed]);
+        let replied = reply(store.as_ref(), &c, &turn, &left).await.unwrap();
+        assert_eq!(replied.text, "Asked Sam to approve the merge.");
+        assert!(replied.finished.is_empty(), "it waits on the approver");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reply_that_couldn_t_be_delivered_leaves_only_its_asks_unreplied() {
+        let (store, c, turn) = heard(&["dm:m1", "thread:p-1:m2"]).await;
         asks::replied(store.as_ref(), &c, None).await.unwrap();
-        let on_it = told(TELL, json!({ "text": "On it." }), true);
-        let left = closing("Both PRs are green.", vec![on_it]);
-        deliver(&Teller::Crew(Weak::new()), store.as_ref(), &c, &turn, &left).await;
-        let ask = store
-            .item(asks::ask_id(c.id, "dm:m1"))
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(asks::unreplied(&ask), "the turn closes unanswered: {ask:?}");
+        let there = tell(json!({ "text": "Yes, merged.", "thread": "p-1", "done": true }));
+        let left = closing("Both PRs are green.", vec![there]);
+        assert!(!deliver(&Teller::Crew(Weak::new()), store.as_ref(), &c, &turn, &left).await);
+        let ask = |key: &'static str| {
+            let (store, id) = (Arc::clone(&store), ask_of(&c, key));
+            async move { store.item(id).await.unwrap().unwrap() }
+        };
+        let dm = ask("dm:m1").await;
+        assert!(asks::unreplied(&dm), "the turn closes unanswered: {dm:?}");
+        let thread = ask("thread:p-1:m2").await;
+        assert!(
+            !asks::unreplied(&thread),
+            "what a tell answered isn't answered again: {thread:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_tell_their_settings_held_said_nothing() {
+        let held = ToolInvocation {
+            output: json!({ "unsent": "Held for the roundup at five." }),
+            ..tell(json!({ "text": DIAGRAM, "done": true }))
+        };
+        assert_eq!(
+            replied(closing("All three are green.", vec![held]))
+                .await
+                .as_deref(),
+            Some("All three are green.")
+        );
     }
 
     #[tokio::test]
     async fn a_block_no_tell_carried_is_delivered_though_a_tell_answered() {
-        let pointer = told(
-            TELL,
-            json!({ "text": "Here's the diagram you asked for, with every step of the release.", "done": true }),
-            true,
-        );
+        let pointer = tell(json!({
+            "text": "Here's the diagram you asked for, with every step of the release.",
+            "done": true,
+        }));
         assert_eq!(
             replied(closing(DIAGRAM, vec![pointer])).await.as_deref(),
             Some(DIAGRAM)
+        );
+        let first = tell(json!({ "text": DIAGRAM, "done": true }));
+        let corrected = DIAGRAM.replace("B[Ship]", "B[Release]");
+        assert_eq!(
+            replied(closing(&corrected, vec![first])).await,
+            Some(corrected),
+            "a diagram of the same kind but other content"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_block_in_a_report_answers_no_prose_reply() {
+        let report = tell(json!({ "text": TABLE, "kind": "progress" }));
+        assert_eq!(
+            replied(closing("All three are green.", vec![report]))
+                .await
+                .as_deref(),
+            Some("All three are green.")
         );
     }
 
     #[tokio::test]
     async fn a_tell_that_failed_or_reports_other_work_answers_nothing() {
         let green = "All three are green.";
-        let failed = told(TELL, json!({ "text": DIAGRAM, "done": true }), false);
+        let failed = tool_call(TELL, json!({ "text": DIAGRAM, "done": true }), false);
         assert_eq!(
             replied(closing(green, vec![failed])).await.as_deref(),
             Some(green)
         );
         for kind in ["progress", "finished"] {
-            let report = told(
-                TELL,
-                json!({ "text": "A session you started finished its migration.", "kind": kind }),
-                true,
-            );
+            let report = tell(json!({
+                "text": "A session you started finished its migration.",
+                "kind": kind,
+            }));
             assert_eq!(
                 replied(closing(green, vec![report])).await.as_deref(),
                 Some(green),
@@ -675,11 +879,10 @@ mod tests {
         let (store, c) = asked(&[said_in("dm:m1"), said_in("dm:m2")]).await;
         let turn = BossTurn::new("t:1".into(), &[said_in("dm:m1")]);
         turn.followed_up("boss:t:1:1", &[said_in("dm:m2")]);
-        let first = told(
-            TELL,
-            json!({ "text": "Billing is done and auth is still open, both checked just now.", "done": true }),
-            true,
-        );
+        let first = tell(json!({
+            "text": "Billing is done and auth is still open, both checked just now.",
+            "done": true,
+        }));
         let left = RunResult {
             tool_invocations: vec![first],
             ..result("And the epics: two open.", &["boss:t:1:1"])
@@ -702,56 +905,145 @@ mod tests {
                     .id
             }
         };
-        let helped = asks::ask_id(c.id, "dm:m1");
+        let helped = ask_of(&c, "dm:m1");
         assert!(store.hand(helped, helper("row-1").await).await.unwrap());
-        let on_it = told(
-            TELL,
-            json!({ "text": "On it.", "ask": handle(helped) }),
-            true,
-        );
+        let on_it = tell(json!({ "text": "On it.", "ask": work::handle(helped) }));
         let left = closing("The other one: both PRs are green.", vec![on_it.clone()]);
         let replied = reply(store.as_ref(), &c, &turn, &left).await.unwrap();
         assert_eq!(replied.place.as_deref(), Some("p-1"));
         assert_eq!(replied.finished, [ask_of(&c, "thread:p-1:m2")]);
-        let other = asks::ask_id(c.id, "thread:p-1:m2");
+        let other = ask_of(&c, "thread:p-1:m2");
         assert!(store.hand(other, helper("row-2").await).await.unwrap());
         let handed = closing("Handed both to helpers.", vec![on_it]);
         assert_eq!(reply(store.as_ref(), &c, &turn, &handed).await, None);
     }
 
     #[tokio::test]
-    async fn a_tell_that_finishes_one_ask_leaves_the_other_to_the_reply() {
+    async fn a_tell_that_finishes_one_named_ask_leaves_the_other_to_the_reply() {
         let (store, c, turn) = heard(&["dm:m1", "dm:m2"]).await;
-        let first = told(
-            TELL,
-            json!({ "text": "Yes, it's merged.", "done": true, "ask": [ask_of(&c, "dm:m1")] }),
-            true,
-        );
+        let first = tell(json!({
+            "text": "Yes, it's merged.",
+            "done": true,
+            "ask": [work::handle(ask_of(&c, "dm:m1"))],
+        }));
         let left = closing("And the release goes out at five.", vec![first]);
         let replied = reply(store.as_ref(), &c, &turn, &left).await.unwrap();
         assert_eq!(replied.text, "And the release goes out at five.");
         assert_eq!(replied.finished, [ask_of(&c, "dm:m2")]);
     }
 
+    #[tokio::test]
+    async fn a_turn_s_reply_is_posted_under_one_id_however_often_it_is_given() {
+        let (store, c, turn) = heard(&["dm:m1"]).await;
+        let left = closing(DIAGRAM, Vec::new());
+        let once = reply(store.as_ref(), &c, &turn, &left).await.unwrap();
+        let again = reply(store.as_ref(), &c, &turn, &left).await.unwrap();
+        assert_eq!(once.id, again.id);
+        let other = BossTurn::new("t:2".into(), &[said_in("dm:m1")]);
+        let next = reply(store.as_ref(), &c, &other, &left).await.unwrap();
+        assert_ne!(once.id, next.id, "another turn posts its own");
+    }
+
+    #[tokio::test]
+    async fn a_helper_briefed_on_its_ask_replies_with_its_closing_words() {
+        let (store, main) = asked(&[said_in("dm:m1")]).await;
+        let ask = ask_of(&main, "dm:m1");
+        let helper = store
+            .ensure_helper(Uuid::new_v4(), &main, ask, "row-1")
+            .await
+            .unwrap();
+        assert!(store.hand(ask, helper.id).await.unwrap());
+        let helper = store.conversation(helper.id).await.unwrap().unwrap();
+        let brief = Notice {
+            notice: crate::boss::store::NewNotice {
+                kind: crate::boss::store::NoticeKind::Handed,
+                dedupe: format!("{}1", crate::boss::inbox::BRIEF),
+                ..said_in("unused").notice
+            },
+            ..said_in("unused")
+        };
+        let turn = BossTurn::new("t:1".into(), &[brief]);
+        assert!(turn.briefed() && turn.hears_person());
+        let replied = reply(
+            store.as_ref(),
+            &helper,
+            &turn,
+            &closing(DIAGRAM, Vec::new()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(replied.text, DIAGRAM);
+        assert_eq!(
+            replied.place, None,
+            "under their message, as a helper tells"
+        );
+        assert_eq!(replied.answers, [ask]);
+        let unbriefed = BossTurn::new("t:2".into(), &[]);
+        assert_eq!(
+            reply(
+                store.as_ref(),
+                &helper,
+                &unbriefed,
+                &closing(DIAGRAM, Vec::new())
+            )
+            .await,
+            None,
+            "a turn given no brief heard none of their words"
+        );
+        let item = store.item(ask).await.unwrap().unwrap();
+        assert_eq!(item.state, ItemState::Open);
+    }
+
     #[test]
-    fn blocks_are_known_by_their_kind_outside_fences_only() {
+    fn blocks_are_known_by_what_they_hold_outside_fences_only() {
+        let keys = |text: &str| blocks(text).into_iter().collect::<Vec<_>>();
         assert_eq!(
-            blocks(DIAGRAM).into_iter().collect::<Vec<_>>(),
-            ["fence:mermaid"]
+            keys(DIAGRAM),
+            ["fence:mermaid:flowchart LR A[Build] --> B[Ship]"]
         );
-        assert_eq!(blocks(TABLE).into_iter().collect::<Vec<_>>(), ["table"]);
+        assert_eq!(keys(DIAGRAM.replace("Ship", "Release").as_str()).len(), 1);
+        assert_ne!(keys(DIAGRAM), keys(&DIAGRAM.replace("Ship", "Release")));
         assert_eq!(
-            blocks("See ![the chart](https://example.com/c.png).")
-                .into_iter()
-                .collect::<Vec<_>>(),
-            ["image"]
+            keys(TABLE),
+            ["table:| Ticket | State | |:--|--:| | Billing | Done | | Auth | Open |"]
         );
         assert_eq!(
-            blocks("```\n| a | b |\n|---|---|\n```")
-                .into_iter()
-                .collect::<Vec<_>>(),
-            ["fence:"]
+            keys("See ![the chart](https://example.com/c.png)."),
+            ["image:https://example.com/c.png"]
         );
-        assert!(blocks("Plain words.\n\n---\n\nMore words | and a bar.").is_empty());
+        assert_eq!(
+            keys("```\n| a | b |\n|---|---|\n```"),
+            ["fence::| a | b | |---|---|"],
+            "a table in a fence is the fence's"
+        );
+        assert!(keys("Plain words.\n\n---\n\nMore words | and a bar.").is_empty());
+    }
+
+    #[test]
+    fn a_one_line_fence_and_a_longer_fence_close_where_they_should() {
+        let keys = |text: &str| blocks(text).into_iter().collect::<Vec<_>>();
+        assert_eq!(
+            keys(&format!("```make test```\n\nThen:\n\n{TABLE}")),
+            [
+                "fence::make test".to_string(),
+                format!("table:{}", squeezed(TABLE))
+            ],
+            "a fence whole on its line hides nothing after it"
+        );
+        assert_eq!(
+            keys("````md\n```\ninner\n```\n````\n\nAfter."),
+            ["fence:md:``` inner ```"],
+            "three marks never close a fence of four"
+        );
+    }
+
+    #[test]
+    fn closing_words_point_back_only_with_words_of_pointing() {
+        for back in ["Sent above.", "See above.", "Noted.", "Told."] {
+            assert!(points_back(back), "{back}");
+        }
+        for answer in ["No.", "Done: merged.", "It has.", "", "Merged."] {
+            assert!(!points_back(answer), "{answer}");
+        }
     }
 }
