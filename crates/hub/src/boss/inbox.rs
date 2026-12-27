@@ -18,6 +18,11 @@ pub const ROUND_NOTICES: usize = 40;
 pub const ROUND_CHARS: usize = 48_000;
 
 const HEAD: &str = "[Notices since your last look, oldest first]";
+/// What a round carrying the person's own words tells the boss first.
+pub const REPLYING: &str = "[The person wrote to you] The words you end this turn with reach them \
+as your reply to what they wrote: answer only that there, whole, with every diagram, table, code \
+block or image in it. Words between your calls reach no one. Keep the other notices out of those \
+words: what of them matters to the person, tell them with crew.tell_person.";
 /// What a round's parts, and its entries, are set apart by.
 const APART: &str = "\n\n";
 pub(crate) const AGAIN: &str = "(again: you may have seen this before the last turn ended)";
@@ -69,9 +74,22 @@ pub fn alike(notices: &[Notice], phones: &HashSet<Uuid>, limited: &HashSet<Uuid>
         .collect()
 }
 
+/// What of `pending` a turn is given: the person's own words alone when
+/// any are among them or the turn already heard some (`hearing`), so the
+/// words it ends on answer only them; the rest wait for a turn of their own.
+pub fn apart(pending: Vec<Notice>, hearing: bool) -> Vec<Notice> {
+    let theirs = |n: &Notice| n.notice.kind == NoticeKind::Person;
+    match hearing || pending.iter().any(theirs) {
+        true => pending.into_iter().filter(theirs).collect(),
+        false => pending,
+    }
+}
+
 /// A round's input: Desk's mark that it isn't the person's own message,
-/// what is owed whole first (`regiven`), then `batch` numbered in order;
-/// and where each of the person's words in it sits.
+/// what is owed whole first (`regiven`), that its closing words are its
+/// reply when `batch` carries the person's words ([`REPLYING`]), then
+/// `batch` numbered in order; and where each of the person's words in it
+/// sits.
 pub fn laid_out(regiven: Option<&str>, batch: &[Notice], tz: Tz) -> (String, Vec<WordsAt>) {
     let entries: Vec<(String, Option<usize>)> = batch
         .iter()
@@ -94,8 +112,13 @@ pub fn laid_out(regiven: Option<&str>, batch: &[Notice], tz: Tz) -> (String, Vec
         let lines: Vec<String> = entries.into_iter().map(|(line, _)| line).collect();
         format!("{HEAD}\n\n{}", lines.join(APART))
     });
+    let replying = batch
+        .iter()
+        .any(|n| n.notice.kind == NoticeKind::Person)
+        .then(|| REPLYING.to_string());
     let text = std::iter::once(CHECK_IN.to_string())
         .chain(regiven.map(str::to_string))
+        .chain(replying)
         .chain(notices)
         .collect::<Vec<_>>()
         .join(APART);
@@ -246,5 +269,45 @@ mod tests {
             "the person's alone: {said}"
         );
         assert!(laid_out(None, &[], chrono_tz::UTC).1.is_empty());
+    }
+
+    #[test]
+    fn a_round_of_the_person_s_words_says_its_closing_words_are_its_reply_and_no_other_does() {
+        let theirs = [notice(1, NoticeKind::Person, "Draw the release flow.", 0)];
+        let (said, words) = laid_out(Some("[Your work list]"), &theirs, chrono_tz::UTC);
+        let (list, replying, notices) = (
+            said.find("[Your work list]").unwrap(),
+            said.find(REPLYING).unwrap(),
+            said.find(HEAD).unwrap(),
+        );
+        assert!(list < replying && replying < notices, "{said}");
+        assert_eq!(
+            &said[words[0].within(&said).unwrap()],
+            "Draw the release flow."
+        );
+        let others = [notice(1, NoticeKind::TurnEnd, "Ticket 3 finished.", 0)];
+        assert!(!laid_out(None, &others, chrono_tz::UTC).0.contains(REPLYING));
+    }
+
+    #[test]
+    fn the_person_s_words_are_given_apart_from_every_other_notice() {
+        let seqs = |given: Vec<Notice>| given.iter().map(|n| n.seq).collect::<Vec<_>>();
+        let mixed = vec![
+            notice(1, NoticeKind::TurnEnd, "Ticket 3 finished.", 0),
+            notice(2, NoticeKind::Person, "Draw the release flow.", 0),
+            notice(3, NoticeKind::WatchEnd, "PR #618 is green.", 0),
+            notice(4, NoticeKind::Person, "And the epics.", 0),
+        ];
+        assert_eq!(seqs(apart(mixed.clone(), false)), [2, 4]);
+        let others = vec![
+            notice(1, NoticeKind::TurnEnd, "Ticket 3 finished.", 0),
+            notice(3, NoticeKind::WatchEnd, "PR #618 is green.", 0),
+        ];
+        assert_eq!(seqs(apart(others.clone(), false)), [1, 3]);
+        assert!(
+            apart(others, true).is_empty(),
+            "a turn that heard them takes no other notice"
+        );
+        assert_eq!(seqs(apart(mixed, true)), [2, 4]);
     }
 }

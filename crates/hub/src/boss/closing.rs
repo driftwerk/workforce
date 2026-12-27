@@ -1,12 +1,13 @@
 //! How a boss conversation's turn ends toward the person (DW-868, DW-954).
-//! Only a word it tells them with `crew.tell_person`, or a reaction that is
-//! the whole answer, reaches them: at once, and kept on their asks as its
-//! reply there ([`super::work::asks::replied`]). Every other word of its
-//! turn, between its calls or closing it, is a working note. A turn that
-//! heard the person and left an ask of theirs with no reply since they
-//! asked it left them unanswered, which its runner sees to; a turn cut off
-//! keeps what it said between its calls as its notes, for the turn given
-//! its notices again to see.
+//! A word it tells them with `crew.tell_person`, a reaction that is the
+//! whole answer, and the reply of a turn that heard their words
+//! ([`super::reply`]) reach them, kept on their asks as its reply there
+//! ([`super::work::asks::replied`]). Every other word of its turn, between
+//! its calls or closing one that heard none of theirs, is a working note.
+//! A turn that heard the person and left an ask of theirs with no reply
+//! since they asked it left them unanswered, which its runner sees to; a
+//! turn cut off keeps what it said between its calls as its notes, for the
+//! turn given its notices again to see.
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -244,6 +245,11 @@ impl BossTurn {
     fn told(&self, at: DateTime<Utc>) {
         self.first_words.lock().get_or_insert(at);
         *self.told.lock() = Some(at);
+    }
+
+    /// Whether it was given the person's words, or given to answer some.
+    pub(crate) fn hears_person(&self) -> bool {
+        self.answers_for.is_some() || !self.heard.lock().is_empty()
     }
 
     /// Whether an earlier turn was given any of the person's words it was.
@@ -607,7 +613,7 @@ impl BossTurn {
     /// The keys of the person's words the turn that left `result` heard:
     /// those it was given at its start, in the follow-ups it took, and
     /// those it was given to answer for.
-    fn heard(&self, result: &RunResult) -> Vec<String> {
+    pub(super) fn heard(&self, result: &RunResult) -> Vec<String> {
         let took: HashSet<&str> = result
             .injected_user_messages
             .iter()
@@ -716,10 +722,11 @@ pub(crate) fn unanswered(c: &Conversation, owed: &[String]) -> String {
     format!(
         "{}
 
-[Unanswered] Your last turn ended without a reply to what the person wrote (ask {}). Only \
-         crew.tell_person reaches them: your other words, between your calls or ending the turn, \
-         are working notes they may never see. Tell them now with crew.tell_person what you found \
-         or did, and what is still to do.",
+[Unanswered] Your last turn ended without a reply to what the person wrote (ask {}). Reply \
+         to them now: the words you end this turn with reach them as your reply where they wrote \
+         last; answer what they wrote anywhere else with crew.tell_person, naming its thread. Give \
+         them your answer whole, every diagram, table, code block or image in it, never a pointer \
+         to your earlier words, which they never saw; and what is still to do.",
         crate::desk_surface::CHECK_IN,
         handles.join(", ")
     )
@@ -965,7 +972,7 @@ pub(crate) mod tests {
 
     /// What a turn left, closing on `response` and taking the follow-ups
     /// known as `took`.
-    fn result(response: &str, took: &[&str]) -> RunResult {
+    pub(crate) fn result(response: &str, took: &[&str]) -> RunResult {
         RunResult {
             response: response.into(),
             total_usage: Default::default(),

@@ -659,7 +659,7 @@ impl Runner {
             .find(|n| super::channels::wakes(&n.notice))
             .or(pending.first());
         let oldest = super::inbox::phones(first.map(std::slice::from_ref).unwrap_or_default());
-        let pending = self.alike(pending, oldest).await;
+        let pending = super::inbox::apart(self.alike(pending, oldest).await, false);
         let batch = self.give(c, &pending, &turn).await?;
         if batch.is_empty() {
             return Ok(true);
@@ -1114,7 +1114,10 @@ impl Runner {
             }
             false => pending,
         };
-        let pending = self.alike(&pending, turn.phones()).await;
+        let pending = super::inbox::apart(
+            self.alike(&pending, turn.phones()).await,
+            turn.hears_person(),
+        );
         let give = format!("{turn_id}:{}", gives.follow_ups.len() + 1);
         let batch = self.give(&c, &pending, &give).await?;
         if batch.is_empty() {

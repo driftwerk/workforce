@@ -1,0 +1,234 @@
+//! A turn that heard the person replies to them with the words it ends on
+//! (DW-1231): delivered as its message where they wrote, its words between
+//! calls and a turn of notices alone reaching no one, and an answer it
+//! already told never delivered twice.
+
+use uuid::Uuid;
+use workforce_common::session::SessionMessage;
+
+use super::conversing::{conversing, heard, with_stores};
+use super::*;
+use crate::boss::closing::{BossTurn, Closing};
+use crate::boss::hands::HubHands;
+use crate::boss::runner::{Ended, Hands as _};
+use crate::boss::store::{Conversation, ItemState, Notice};
+use crate::boss::{BossKey, BossStore};
+
+const DIAGRAM: &str = "The release flow:\n\n```mermaid\nflowchart LR\n  A[Build] --> B[Ship]\n```";
+const TABLE: &str =
+    "Grouped by state:\n\n| Ticket | State |\n|---|---|\n| Billing | Done |\n| Auth | Open |";
+
+/// A conversing boss's main conversation, readied, with what runs it.
+struct Main {
+    overseer: Arc<AgentService>,
+    _crew: Arc<CrewHub>,
+    llm: wiremock::MockServer,
+    hands: HubHands,
+    c: Conversation,
+    _desk: Desk,
+    _dir: tempfile::TempDir,
+}
+
+impl Main {
+    async fn readied(pool: workforce_postgres::PostgresPool, store: &Arc<dyn BossStore>) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let (overseer, crew, desk, llm) = overseeing_conversing(
+            dir.path(),
+            pool,
+            &conversing("act", "nudge = true"),
+            Arc::clone(store),
+        )
+        .await;
+        let dm = overseer
+            .sessions
+            .get_or_create(DESK_CHANNEL, PERSON, "desk")
+            .unwrap();
+        overseer.sessions.save(&dm).unwrap();
+        let hands = HubHands::new(&crew, crate::boss::Bosses::local(Arc::clone(store)));
+        hands.ready().await;
+        let c = store
+            .find(&BossKey::main("desk", PERSON))
+            .await
+            .unwrap()
+            .expect("made when readied");
+        Self {
+            overseer,
+            _crew: crew,
+            llm,
+            hands,
+            c,
+            _desk: desk,
+            _dir: dir,
+        }
+    }
+
+    /// Runs a turn of `c` given `given`, on a round carrying `words`.
+    async fn turn(&self, c: &Conversation, given: &[Notice], words: &str) -> Closing {
+        let crate::boss::limit::Round::Run(work) = self.hands.before_round(c).await.unwrap() else {
+            panic!("nothing holds it");
+        };
+        let round = format!("{} {words}", crate::desk_surface::CHECK_IN);
+        let turn = BossTurn::new(c.latest_turn(), given);
+        match self.hands.run(c, &round, &turn, work).await {
+            Ended::Kept { closing, .. } => closing,
+            ended => panic!("{ended:?}"),
+        }
+    }
+
+    /// The rows of `c`'s session.
+    fn rows(&self, c: &Conversation) -> Vec<SessionMessage> {
+        self.overseer
+            .sessions
+            .get(&c.id.to_string())
+            .unwrap()
+            .unwrap()
+            .messages
+    }
+}
+
+/// The rows of `rows` told to the person, by their text.
+fn told(rows: &[SessionMessage]) -> Vec<&str> {
+    rows.iter()
+        .filter(|m| m.desk.as_ref().is_some_and(|mark| mark.told))
+        .map(|m| m.content.as_str())
+        .collect()
+}
+
+/// The text of the working notes among `rows`.
+fn notes(rows: &[SessionMessage]) -> Vec<&str> {
+    rows.iter()
+        .filter(|m| m.desk.as_ref().is_some_and(|mark| mark.note && !mark.told))
+        .map(|m| m.content.as_str())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_diagram_left_only_in_the_closing_words_reaches_the_person_and_finishes_their_ask() {
+    with_stores(|pool, store| async move {
+        let main = Main::readied(pool, &store).await;
+        let c = &main.c;
+        let given = heard(&store, c, "dm:m1", "Draw me the release flow.").await;
+        says_once(&main.llm, "Draw me the release flow.", DIAGRAM).await;
+
+        let closing = main.turn(c, &given, "Draw me the release flow.").await;
+
+        assert_eq!(closing, Closing::Answered);
+        let rows = main.rows(c);
+        assert_eq!(told(&rows), [DIAGRAM], "told whole, once");
+        let reply = rows
+            .iter()
+            .find(|m| m.desk.as_ref().is_some_and(|mark| mark.told))
+            .and_then(|m| m.desk.clone())
+            .unwrap();
+        assert_eq!(
+            reply.turn,
+            Some(c.latest_turn()),
+            "of the turn that said it"
+        );
+        let ask = store
+            .item(crate::boss::work::asks::ask_id(c.id, "dm:m1"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(ask.replied_at.is_some(), "kept as its reply");
+        assert_eq!(ask.state, ItemState::Done, "it waited on nothing more");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_answer_after_saying_it_is_on_it_reaches_the_person() {
+    with_stores(|pool, store| async move {
+        let main = Main::readied(pool, &store).await;
+        let c = &main.c;
+        let given = heard(&store, c, "dm:m1", "Group the todo tickets by state.").await;
+        calls_tool_once(
+            &main.llm,
+            "Group the todo tickets by state.",
+            "crew_tell_person",
+            json!({ "text": "On it." }),
+        )
+        .await;
+        says_once(&main.llm, "Told the person.", TABLE).await;
+
+        let closing = main
+            .turn(c, &given, "Group the todo tickets by state.")
+            .await;
+
+        assert_eq!(closing, Closing::Answered);
+        assert_eq!(told(&main.rows(c)), ["On it.", TABLE]);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_of_notices_alone_shows_the_person_nothing() {
+    with_stores(|pool, store| async move {
+        let main = Main::readied(pool, &store).await;
+        let c = &main.c;
+        const REMARK: &str = "Session s-9 finished its turn; nothing to do.";
+        says_once(&main.llm, "Ticket 9 finished its turn.", REMARK).await;
+
+        let closing = main.turn(c, &[], "Ticket 9 finished its turn.").await;
+
+        assert_eq!(closing, Closing::Answered);
+        let rows = main.rows(c);
+        assert!(told(&rows).is_empty(), "{:?}", told(&rows));
+        assert_eq!(notes(&rows), [REMARK]);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_told_whole_is_never_delivered_again_nor_a_leftover_after_it() {
+    with_stores(|pool, store| async move {
+        let main = Main::readied(pool, &store).await;
+        let c = &main.c;
+        let given = heard(&store, c, "dm:m1", "Draw me the release flow.").await;
+        calls_tool_once(
+            &main.llm,
+            "Draw me the release flow.",
+            "crew_tell_person",
+            json!({ "text": DIAGRAM }),
+        )
+        .await;
+        says_once(&main.llm, "Told the person.", "Done.").await;
+
+        let closing = main.turn(c, &given, "Draw me the release flow.").await;
+
+        assert_eq!(closing, Closing::Answered);
+        let rows = main.rows(c);
+        assert_eq!(told(&rows), [DIAGRAM]);
+        assert_eq!(notes(&rows), ["Done."]);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_thread_s_turn_replies_in_the_thread_alone() {
+    use workforce_common::channels::desk::dm_thread_channel;
+    with_stores(|pool, store| async move {
+        let main = Main::readied(pool, &store).await;
+        let parent = Uuid::new_v4().to_string();
+        let session = main
+            .overseer
+            .sessions
+            .get_or_create(&dm_thread_channel(&parent), PERSON, "desk")
+            .unwrap();
+        main.overseer.sessions.save(&session).unwrap();
+        let c = store
+            .ensure_child(session.id.parse().unwrap(), &main.c, None, &parent)
+            .await
+            .unwrap();
+        let place = format!("thread:{parent}:m1");
+        let given = heard(&store, &c, &place, "Which tickets are open?").await;
+        says_once(&main.llm, "Which tickets are open?", TABLE).await;
+
+        let closing = main.turn(&c, &given, "Which tickets are open?").await;
+
+        assert_eq!(closing, Closing::Answered);
+        assert_eq!(told(&main.rows(&c)), [TABLE], "told in the thread");
+        assert!(told(&main.rows(&main.c)).is_empty(), "never in the DM");
+    })
+    .await;
+}

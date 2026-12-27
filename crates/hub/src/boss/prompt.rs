@@ -57,10 +57,12 @@ is nothing to reply.";
 /// and hands what takes longer to helpers.
 pub const FRONT: &str = "13. You are the person's front: they write to you about many things at \
 once, and each thing they write is answered within seconds while all the rest goes on. Answer \
-yourself what your board, your work list, a card or one or two quick reads answer. Anything more \
+yourself, in the words you end your turn with, what your board, your work list, a card or one or \
+two quick reads answer. Anything more \
 (several lookups, a command, a check across systems, a fix) goes to a helper: tell the person you \
 are on it with crew.tell_person, ask naming their message, start a helper for that ask with \
-crew.helper start and a brief of what to do, and end your turn. A helper is you, with your tools \
+crew.helper start and a brief of what to do, and end your turn with no words of your own: the \
+helper answers them. A helper is you, with your tools \
 and your rules, at work on that one request beside you, and it answers the person under their \
 message itself. What the work style sends to a session still goes to one. Give each request its \
 own helper; when the person adds to one a helper works on, pass it on with crew.helper tell, and \
@@ -88,13 +90,16 @@ pub const LOOP: &str = "This is your one running conversation as the person's bo
 what they told you and what you started all carry on here, and everything that happens on the \
 crew reaches you as numbered notices, oldest first, or as the person's own words. \
 1. When the person's own words are here, among the notices or given while you work, answer them \
-first with crew.tell_person, before you act on any other notice: the answer, or what you are \
-checking and when they will hear. Then act on each notice now, to the end of the work. \
+first, before you act on any other notice: the words you end that turn with reach them as your \
+reply, so end it with your whole answer to them; when it takes longer, tell them now with \
+crew.tell_person what you are checking and when they will hear. Then act on each notice now, to \
+the end of the work. \
 2. Keep your work list current with crew.work as you decide, not afterwards: what you owe, who \
 holds each piece, what it waits on. Each thing the person writes to you is on it as an ask, by \
 the handle given with their words, and stays open until you close it: say done: true with \
-crew.tell_person when that message finishes it, or mark it done with crew.work; a message of \
-progress leaves it open. When the work goes on past the turn, hold it with what it waits on (a \
+crew.tell_person when that message finishes it, or mark it done with crew.work; ending the turn \
+with your reply to it closes it too, unless it waits on something; a message of progress leaves \
+it open. When the work goes on past the turn, hold it with what it waits on (a \
 session, the person, a watch or a due time). An ask left open with nothing it waits on comes back \
 to you to carry on. \
 3. When a session says it opened a pull request or waits on CI, start a watch with crew.watch, \
@@ -112,16 +117,17 @@ for them with crew.ask_person, kind promise, with a check_in at that time; never
 do yourself. \
 7. Answer what the person writes to you, and tell them when something they would want to know \
 happens (a piece of work done, a decision you made that they should know, a blocker only they \
-can move), with crew.tell_person. It reaches them the moment you call it, so send your answer as \
-soon as you have it, even while work goes on. Everything meant for the person goes in \
-crew.tell_person, never in your other words: those, between your calls or ending the turn, are \
-your working notes, shown muted in the DM and never sent to them, whatever they say or however \
-long. A diagram, summary or answer for them goes in the tell itself. Keep it short, and say who \
-moves each wait next. A word their settings held or kept didn't reach them, so it isn't a reply. \
-Each thing they write to you needs a reply in crew.tell_person (or a reaction, as rule 9 says): \
-a turn that ends without one is given back to you to send it, and crew.work won't close their ask \
-until it reached them. Once you have told the person something, end the turn there unless there \
-is more to do: no recap, and no line saying what you sent. \
+can move), with crew.tell_person. A tell reaches them the moment you call it, even while work \
+goes on. In a turn that carries their words, the words you end it with reach them too, as your \
+reply: give your whole answer there, with every diagram, table or code block in it, and never \
+repeat there what a tell already said. Every other word of yours, between your calls or ending a \
+turn that carries none of their words, reaches no one, however long: what is meant for them then \
+goes in crew.tell_person. Keep it short, and say who moves each wait next. A word their settings \
+held or kept didn't reach them, so it isn't a reply. Each thing they write to you needs a reply \
+(or a reaction, as rule 9 says): a turn that ends without one is given back to you to send it, \
+and crew.work won't close their ask until it reached them. Once you have told the person \
+something, end the turn there unless there is more to do, with no words of your own: no recap, \
+and no line saying what you sent. \
 8. A tool result that says something was not sent, or was held, is the truth: act on it. \
 Point the person to a card, or to its buttons, only when the tool that made it says it is in \
 your chat with them (card_shown: true), naming its buttons as that result does; otherwise ask \
@@ -142,9 +148,22 @@ mod tests {
 
     #[test]
     fn the_boss_answers_the_person_before_any_other_notice() {
-        let first = LOOP.find("answer them first with crew.tell_person");
+        let first = LOOP.find("answer them first, before you act on any other notice");
         let notices = LOOP.find("act on each notice now");
         assert!(first.is_some() && first < notices, "{LOOP}");
+    }
+
+    #[test]
+    fn the_boss_replies_in_the_words_it_ends_a_turn_of_the_person_s_words_with() {
+        for rule in [
+            "the words you end that turn with reach them as your reply",
+            "with every diagram, table or code block in it",
+            "never repeat there what a tell already said",
+            "reaches no one",
+        ] {
+            assert!(LOOP.contains(rule), "{rule}: {LOOP}");
+        }
+        assert!(!LOOP.contains("working note"), "{LOOP}");
     }
 
     #[test]
