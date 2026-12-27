@@ -1522,7 +1522,7 @@ impl CrewHub {
         state: &UpdateState,
         p: &Pending,
     ) -> Option<eyre::Result<()>> {
-        if Self::in_dm(service, owner, p).is_some() {
+        if super::away::posted_for(service, owner, &p.id.to_string()).is_some() {
             return Some(self.send(service, owner, state, p.clone()).await);
         }
         let reply = self
@@ -1538,20 +1538,6 @@ impl CrewHub {
             .flatten()
             .and_then(|c| c.reply)?;
         Some(self.answered(service, owner, state, p, &reply).await)
-    }
-
-    /// The message in `owner`'s DM that `p` went out as, found by its
-    /// request id.
-    fn in_dm(service: &AgentService, owner: &str, p: &Pending) -> Option<String> {
-        let id = p.id.to_string();
-        super::conversing::cards::conversation_of(service.sessions.as_ref(), DESK_CHANNEL, owner)
-            .and_then(|s| {
-                s.messages
-                    .iter()
-                    .rev()
-                    .find(|m| m.desk.as_ref().and_then(|d| d.request_id.as_deref()) == Some(&id))
-                    .map(|m| m.id.clone())
-            })
     }
 
     /// `boss`'s update, taken once the look holding it lets go: only ever
@@ -1643,7 +1629,10 @@ impl CrewHub {
     ) -> eyre::Result<()> {
         let boss = service.agent_id.as_str();
         let id = p.id.to_string();
-        let found = p.sent.clone().or_else(|| Self::in_dm(service, owner, &p));
+        let found = p
+            .sent
+            .clone()
+            .or_else(|| super::away::posted_for(service, owner, &p.id.to_string()));
         let mut extras = Extras {
             update: Some(p.update.clone()),
             away: p.away.clone(),

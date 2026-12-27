@@ -49,6 +49,17 @@ pub(super) struct DmLook {
     pub away: Option<DateTime<Utc>>,
 }
 
+/// The message in `owner`'s DM with `service` posted for `request`.
+pub(super) fn posted_for(service: &AgentService, owner: &str, request: &str) -> Option<String> {
+    conversation_of(service.sessions.as_ref(), DESK_CHANNEL, owner).and_then(|dm| {
+        dm.messages
+            .iter()
+            .rev()
+            .find(|m| m.desk.as_ref().and_then(|d| d.request_id.as_deref()) == Some(request))
+            .map(|m| m.id.clone())
+    })
+}
+
 impl CrewHub {
     /// `minutes` of the crew's minute.
     fn of_minutes(&self, minutes: f64) -> Duration {
@@ -372,12 +383,7 @@ impl CrewHub {
         let Some(owner) = self.person(Some(&service)) else {
             return false;
         };
-        conversation_of(service.sessions.as_ref(), DESK_CHANNEL, &owner).is_some_and(|dm| {
-            dm.messages
-                .iter()
-                .rev()
-                .any(|m| m.desk.as_ref().and_then(|d| d.request_id.as_deref()) == Some(request))
-        })
+        posted_for(&service, &owner, request).is_some()
     }
 
     /// Moves the cards the Desk store holds for `c`'s boss, a conversation
