@@ -357,6 +357,8 @@ pub struct CrewHub {
     stalls_handed: Mutex<HashMap<(String, uuid::Uuid), DateTime<Utc>>>,
     /// The bosses whose update is being looked at now.
     updating: Mutex<std::collections::HashSet<String>>,
+    /// Woken as a boss's update is let go ([`updates::Updating`]).
+    updated: tokio::sync::Notify,
     /// The suggestions each boss's quiet check-ins made, and when, for its
     /// next update to show.
     quiet_made:
@@ -1133,6 +1135,7 @@ impl CrewHub {
             roundup_asked: Mutex::default(),
             stalls_handed: Mutex::default(),
             updating: Mutex::default(),
+            updated: tokio::sync::Notify::new(),
             quiet_made: Mutex::default(),
             closing: Mutex::default(),
             github_seen: Mutex::default(),

@@ -69,14 +69,55 @@ impl DeskStore {
         Ok(())
     }
 
-    /// Keeps `p` as `boss`'s update about to go out.
+    /// Keeps `p` as `boss`'s update about to go out: a claim on another
+    /// update goes with it, one on `p` stays.
     pub async fn update_pend(&self, boss: &str, p: &Pending) -> Result<()> {
         let client = self.pool().get().await?;
         let v = serde_json::to_value(p)?;
         client
             .execute(
-                "UPDATE boss_update_state SET pending_id = $2, pending = $3 WHERE boss = $1",
+                "UPDATE boss_update_state SET pending_id = $2, pending = $3, \
+                   pending_claim = CASE WHEN pending_id = $2 THEN pending_claim END, \
+                   pending_claimed_until = CASE WHEN pending_id = $2 THEN pending_claimed_until END \
+                 WHERE boss = $1",
                 &[&boss, &p.id, &v],
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Claims `boss`'s pending update `pending` for `claim` to post, until
+    /// `until`: whether this call took it. A sent update, another pending
+    /// one, or one another claim holds isn't taken; a claim past its
+    /// `until` holds nothing.
+    pub async fn update_claim(
+        &self,
+        boss: &str,
+        pending: Uuid,
+        claim: Uuid,
+        until: DateTime<Utc>,
+    ) -> Result<bool> {
+        let client = self.pool().get().await?;
+        let n = client
+            .execute(
+                "UPDATE boss_update_state SET pending_claim = $3, pending_claimed_until = $4 \
+                 WHERE boss = $1 AND pending_id = $2 AND pending->>'sent' IS NULL \
+                   AND (pending_claimed_until IS NULL OR pending_claimed_until < now())",
+                &[&boss, &pending, &claim, &until],
+            )
+            .await?;
+        Ok(n == 1)
+    }
+
+    /// Lets go of `claim` on `boss`'s pending update `pending`, which it
+    /// couldn't post: the next look takes it up.
+    pub async fn update_unclaim(&self, boss: &str, pending: Uuid, claim: Uuid) -> Result<()> {
+        let client = self.pool().get().await?;
+        client
+            .execute(
+                "UPDATE boss_update_state SET pending_claim = NULL, pending_claimed_until = NULL \
+                 WHERE boss = $1 AND pending_id = $2 AND pending_claim = $3",
+                &[&boss, &pending, &claim],
             )
             .await?;
         Ok(())

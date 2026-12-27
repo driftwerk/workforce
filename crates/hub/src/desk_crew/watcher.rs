@@ -1306,7 +1306,7 @@ impl CrewHub {
             why.map(|w| format!(" {w} Tell the person once if it matters.")).unwrap_or_default(),
             update
                 .as_ref()
-                .map(|(_, handing, _)| format!("\n\n{handing}"))
+                .map(|c| format!("\n\n{}", c.handing))
                 .unwrap_or_default(),
         );
         let hop = triggers.iter().map(|t| t.hop).max().unwrap_or(0);
@@ -1327,8 +1327,8 @@ impl CrewHub {
                 quiet,
             )
             .await;
-        if let (Some(reply), Some((p, _, _))) = (&reply, &update) {
-            self.update_answered(&service, p, reply).await;
+        if let Some(c) = &update {
+            self.update_carried(&service, c, reply.as_deref()).await;
         }
         // What it suggested where no message carries it goes with its
         // next update.
