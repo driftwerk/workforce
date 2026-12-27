@@ -1195,6 +1195,20 @@ impl Desk {
             let m = crate::computer::boss::sole_pull_merge(&command)
                 .ok_or("it isn't one plain gh pr merge and nothing else")?;
             let dir = m.dir.as_deref().map_or(cwd.clone(), |d| cwd.join(d));
+            // Read where `gh` merges it, as [`Self::merges_told`] does.
+            if m.repo
+                .as_deref()
+                .is_some_and(|r| crate::plan::repo_on_github(r).is_none())
+            {
+                return Err("it names a repository that isn't on GitHub.com".into());
+            }
+            let named = m.repo.is_some() || m.pull.as_deref().is_some_and(|p| p.contains('/'));
+            if !named && !gh_acts_on_origin(&dir) {
+                return Err(
+                    "gh may merge it in another repository than origin's: name it with --repo"
+                        .into(),
+                );
+            }
             let target = crate::plan::merge_target(
                 &m,
                 || git_line(&dir, &["remote", "get-url", "origin"]),

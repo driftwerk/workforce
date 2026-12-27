@@ -1089,8 +1089,12 @@ pub fn pull_merges(command: &str) -> Vec<Option<PrMerge>> {
 
 /// The merge of a pull request `command` runs, when it is a plain `gh`
 /// command and all `command` runs, but for the `cd`s before it: none when
-/// anything else runs beside it, or it can't be read.
+/// anything else runs beside it, it has a redirect (any `<` or `>`, quoted
+/// or not), or it can't be read.
 pub fn sole_pull_merge(command: &str) -> Option<PrMerge> {
+    if command.contains(['<', '>']) {
+        return None;
+    }
     let cmds = split(command).ok()?;
     let (last, before) = cmds.split_last()?;
     let first = |cmd: &Cmd| texts(&cmd.words).first().map(|w| w.to_string());
@@ -1873,6 +1877,11 @@ mod tests {
             "npm publish; gh pr merge 7",
             "gh pr merge 7 && gh pr merge 8",
             "gh pr merge 7 | sh",
+            "gh pr merge 7 > merged.txt",
+            "gh pr merge 7 >> ~/.zshrc",
+            "gh pr merge 7 2>&1",
+            "gh pr merge 7 < answers",
+            "cd web > where && gh pr merge 7",
             "sh -c 'gh pr merge 7'",
             "gh pr merge $(npm publish)",
             "gh pr merge 7 --body \"$(npm publish)\"",

@@ -237,6 +237,42 @@ impl Devbox {
         (asked, a)
     }
 
+    /// Its merge as it was asked, and allowed: a request to compare others
+    /// like it from ([`Self::conflict`]).
+    async fn request(&self) -> workforce_desk::model::PendingApproval {
+        let merge = self.merge();
+        let asked = ask(&self.url, &merge);
+        pending(&self.d, self.session, &merge).await;
+        let request = self.d.view(self.session).unwrap().pending.unwrap();
+        let given = self.handed().await;
+        self.decided(
+            &given["decideId"],
+            "ALLOW: its checks passed",
+            Some(json!([])),
+        )
+        .await;
+        assert_eq!(behavior(&answered(asked).await), "allow");
+        request
+    }
+
+    /// What `command`, asked as `request` was, conflicts with (R5), her
+    /// home's sessions holding `jobs`.
+    async fn conflict(
+        &self,
+        request: &workforce_desk::model::PendingApproval,
+        command: &str,
+        jobs: &[Value],
+    ) -> Option<String> {
+        let mut p = request.clone();
+        p.detail = command.into();
+        p.request.as_mut().unwrap().input["command"] = json!(command);
+        let jobs: Vec<workforce_desk::assignment::Assignment> =
+            serde_json::from_value(json!(jobs)).unwrap();
+        self.crew
+            .request_conflict(SARAH, self.session, &p, Some(&jobs))
+            .await
+    }
+
     fn still_waits(&self, approval: uuid::Uuid) -> bool {
         self.d
             .view(self.session)
@@ -259,16 +295,33 @@ fn held_elsewhere() -> Value {
     json!([held(uuid::Uuid::new_v4(), Some("acme/web/release/4"))])
 }
 
-/// A job that can't be undone, `key` its own, held by `session`.
+/// A job that can't be undone, `key` its own, held by `session`: a merge's
+/// order asks for that merge alone.
 fn held(session: uuid::Uuid, key: Option<&str>) -> Value {
-    let text = format!("Do {} now.", key.unwrap_or("release 4"));
-    let mut a = workforce_desk::assignment::Assignment::new("desk", session, &text);
+    let text = match key.and_then(|k| k.split_once("/merge/")) {
+        Some((_, n)) => format!("Merge #{n} now."),
+        None => format!("Do {} now.", key.unwrap_or("release 4")),
+    };
+    ordered(session, key, &text)
+}
+
+/// [`held`], its order saying `text`.
+fn ordered(session: uuid::Uuid, key: Option<&str>, text: &str) -> Value {
+    json!(order(session, key, text).compared())
+}
+
+fn order(
+    session: uuid::Uuid,
+    key: Option<&str>,
+    text: &str,
+) -> workforce_desk::assignment::Assignment {
+    let mut a = workforce_desk::assignment::Assignment::new("desk", session, text);
     a.job_key = key.map(str::to_string);
     a.job = key.map(str::to_string);
     a.irreversible = true;
     a.claims = true;
     a.state = workforce_desk::assignment::AssignmentState::Open;
-    json!(a.compared())
+    a
 }
 
 /// The first merge since devbox's hub started, no directive of the person's
@@ -845,30 +898,9 @@ async fn a_merge_beside_another_pull_requests_is_no_conflict_and_beside_anything
         let web = b.base.join("web");
         let other = uuid::Uuid::new_v4();
         let merge = b.merge();
-        let asked = ask(&b.url, &merge);
-        pending(&b.d, b.session, &merge).await;
-        let request = b.d.view(b.session).unwrap().pending.unwrap();
-        let given = b.handed().await;
-        b.decided(
-            &given["decideId"],
-            "ALLOW: its checks passed",
-            Some(json!([])),
-        )
-        .await;
-        assert_eq!(behavior(&answered(asked).await), "allow");
-        let to_run = |command: &str| {
-            let mut p = request.clone();
-            p.detail = command.into();
-            p.request.as_mut().unwrap().input["command"] = json!(command);
-            p
-        };
-        let conflict = async |command: &str, jobs: &[Value]| {
-            let jobs: Vec<workforce_desk::assignment::Assignment> =
-                serde_json::from_value(json!(jobs)).unwrap();
-            b.crew
-                .request_conflict(SARAH, b.session, &to_run(command), Some(&jobs))
-                .await
-        };
+        let request = b.request().await;
+        let conflict =
+            async |command: &str, jobs: &[Value]| b.conflict(&request, command, jobs).await;
         let another = held(other, Some("acme/web/merge/8"));
         assert_eq!(conflict(&merge, std::slice::from_ref(&another)).await, None);
         // As #348 was asked, and as her home answers it: that other merge
@@ -968,7 +1000,7 @@ async fn a_merge_beside_another_pull_requests_is_no_conflict_and_beside_anything
         // No list said is never no conflict.
         let said = b
             .crew
-            .request_conflict(SARAH, b.session, &to_run(&merge), None)
+            .request_conflict(SARAH, b.session, &request, None)
             .await;
         assert!(said.is_some_and(|w| w.contains("didn't say which jobs")));
 
@@ -994,6 +1026,175 @@ async fn a_merge_beside_another_pull_requests_is_no_conflict_and_beside_anything
         let out = b.allow(a, json!(jobs)).await;
         assert_eq!(out["status"], "ok", "{out}");
         assert_eq!(behavior(&answered(asked).await), "allow");
+    })
+    .await;
+}
+
+/// The other job let by is an order for its merge and no more: whatever its
+/// key says, one that asks for anything else that can't be undone, or
+/// whose home doesn't say, is a conflict. Its whole text is read, at home,
+/// though little of it is sent, and of one held here too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merge_beside_an_order_for_more_than_another_merge_stays_the_persons() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Devbox::start(dir.path(), pool).await;
+        let request = b.request().await;
+        let merge = b.merge();
+        let other = uuid::Uuid::new_v4();
+        let eight = Some("acme/web/merge/8");
+        let watch = "Watch it through. ".repeat(400);
+
+        let whole = format!("Merge #8. {watch}");
+        let alone = ordered(other, eight, &whole);
+        assert_eq!(b.conflict(&request, &merge, &[alone.clone()]).await, None);
+
+        // As a boss keys one it calls r4, or v4: a merge keyed 4.
+        let four = |key: &str| {
+            let job = workforce_desk::assignment::Job::new("merge", "acme/web", key).unwrap();
+            assert_eq!(job.as_key(), "acme/web/merge/4", "{key}");
+            job.as_key()
+        };
+        let (r4, v4) = (four("r4"), four("v4"));
+        let mut let_by = Vec::new();
+        for (key, text) in [
+            (eight, "Merge #8, then dispatch release 4.".to_string()),
+            (eight, format!("Merge #8. {watch} Then dispatch release 4.")),
+            // Moved to it with `replaces`, the key inherited.
+            (eight, "Dispatch release 4 now.".into()),
+            (eight, "Merge #9 now.".into()),
+            (eight, "Merge #8 and #9.".into()),
+            (eight, "Ticket VEL-9 is yours to work on.".into()),
+            (Some(r4.as_str()), "Merge r4 now.".into()),
+            (Some(v4.as_str()), "Merge v4 now.".into()),
+            (Some(r4.as_str()), "Dispatch release 4 now.".into()),
+        ] {
+            let job = ordered(other, key, &text);
+            if b.conflict(&request, &merge, &[job]).await.is_none() {
+                let_by.push((key.unwrap().to_string(), text));
+            }
+        }
+        // From a home that doesn't say, or says it of another.
+        for says in [None, Some(9)] {
+            let mut job = alone.clone();
+            match says {
+                None => drop(job.as_object_mut().unwrap().remove("mergesOnly")),
+                Some(n) => job["mergesOnly"] = json!(n),
+            }
+            if b.conflict(&request, &merge, &[job]).await.is_none() {
+                let_by.push(("home".into(), format!("{says:?}")));
+            }
+        }
+        // Held on devbox itself: read there from its whole text.
+        let keep = async |n: i64, text: &str| {
+            let key = format!("acme/web/merge/{n}");
+            let mut a = order(uuid::Uuid::new_v4(), Some(&key), text);
+            a.boss = "another".into();
+            a.state = workforce_desk::assignment::AssignmentState::Sending;
+            b.d.store().assignment_reserve(&a, None).await.unwrap();
+        };
+        keep(8, &whole).await;
+        assert_eq!(b.conflict(&request, &merge, &[]).await, None);
+        keep(9, &format!("Merge #9. {watch} Then dispatch release 4.")).await;
+        if b.conflict(&request, &merge, &[]).await.is_none() {
+            let_by.push(("here".into(), "more".into()));
+        }
+        assert_eq!(let_by, Vec::<(String, String)>::new());
+    })
+    .await;
+}
+
+/// The session's merge is let by only where Desk reads the checks of the
+/// pull request `gh` merges, with nothing written beside it, and as its own
+/// by the branch it has checked out, a merge it was given and no longer
+/// waits for, or the one it was started for.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merge_beside_anothers_is_let_by_only_where_it_is_read_and_is_its_own() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Devbox::start(dir.path(), pool).await;
+        let request = b.request().await;
+        let merge = b.merge();
+        let web = b.base.join("web");
+        let another = held(uuid::Uuid::new_v4(), Some("acme/web/merge/8"));
+        let beside = std::slice::from_ref(&another);
+        let mut let_by = Vec::new();
+        let mut because = async |what: &str, command: &str, jobs: &[Value], why: &str| match b
+            .conflict(&request, command, jobs)
+            .await
+        {
+            None => let_by.push(what.to_string()),
+            Some(said) => assert!(said.contains(why), "{what}: {why}: {said}"),
+        };
+
+        // Where `gh` merges in another repository than the one read.
+        let in_web = format!("{merge} --repo acme/web");
+        git(
+            &web,
+            &["remote", "add", "upstream", "git@github.com:o/other.git"],
+        );
+        because("upstream", &merge, beside, "another repository").await;
+        assert_eq!(b.conflict(&request, &in_web, beside).await, None);
+        git(&web, &["remote", "remove", "upstream"]);
+        let elsewhere = format!("{merge} --repo ghe.example/acme/web");
+        because("another host", &elsewhere, beside, "isn't on GitHub.com").await;
+        // Another repository's #7, its checks passed too: no merge beside
+        // one in acme/web.
+        for what in ["check-runs?per_page=100", "status"] {
+            let at = |repo: &str| {
+                b.base
+                    .join("github")
+                    .join(format!("repos_{repo}_commits_{}_{what}", b.head))
+            };
+            std::fs::copy(at("acme_web"), at("o_other")).unwrap();
+        }
+        let other = format!("{merge} --repo o/other");
+        because("another repository", &other, beside, "run it twice").await;
+
+        for redirect in ["> merged.txt", ">> ~/.zshrc", "2>&1", "< answers"] {
+            let command = format!("{merge} {redirect}");
+            because(redirect, &command, beside, "nothing else").await;
+        }
+        let short = format!(
+            "gh pr merge 7 --squash --match-head-commit {}",
+            &b.head[..7]
+        );
+        because("a short pin", &short, beside, "isn't pinned").await;
+
+        // No branch checked out, though it is at that commit.
+        git(&web, &["checkout", "-q", "--detach"]);
+        because("detached", &merge, beside, "this session's own").await;
+        git(&web, &["checkout", "-q", "dw-761"]);
+        assert_eq!(b.conflict(&request, &merge, beside).await, None);
+
+        // On another commit: its own by the merge it was given, not one
+        // still held for its old holder.
+        git(&web, &["commit", "-q", "--allow-empty", "-m", "More"]);
+        let mut given = held(b.session, Some("acme/web/merge/7"));
+        given["state"] = json!("held");
+        let waits = [another.clone(), given.clone()];
+        because("a held job", &merge, &waits, "this session's own").await;
+        given["state"] = json!("open");
+        let has = [another.clone(), given];
+        assert_eq!(b.conflict(&request, &merge, &has).await, None);
+
+        // Or by the pull request it was started for, and no other.
+        let started = async |number: i64| {
+            let pr = workforce_desk::plan::PrRef {
+                owner: "acme".into(),
+                repo: "web".into(),
+                number,
+            };
+            b.d.store()
+                .session_pull_link(b.session, SARAH, &pr)
+                .await
+                .unwrap();
+        };
+        started(9).await;
+        because("started for #9", &merge, beside, "this session's own").await;
+        started(7).await;
+        assert_eq!(b.conflict(&request, &merge, beside).await, None);
+        assert_eq!(let_by, Vec::<String>::new());
     })
     .await;
 }

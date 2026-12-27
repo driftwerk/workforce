@@ -1349,8 +1349,10 @@ impl CrewHub {
     /// should have come with it and didn't, which is the person's too.
     ///
     /// A merge of one pull request beside the merge of another is no
-    /// conflict, when the session's is its own and its checks passed
-    /// ([`Self::own_checked_merge`]).
+    /// conflict, when that merge is all the other job's order asks for that
+    /// can't be undone ([`assignment::merges_only`], said by its home of one
+    /// held there; one not said to be is a conflict), and the session's is
+    /// its own and its checks passed ([`Self::own_checked_merge`]).
     pub(super) async fn request_conflict(
         &self,
         boss: &str,
@@ -1368,8 +1370,9 @@ impl CrewHub {
                     .into(),
             );
         };
-        let live = match self.desk.store().assignments_live().await {
-            Ok(l) => l,
+        let live: Vec<Assignment> = match self.desk.store().assignments_live().await {
+            // As a home's come: what each asks for read from its whole text.
+            Ok(l) => l.into_iter().map(Assignment::compared).collect(),
             Err(e) => {
                 tracing::warn!(error = %format!("{e:#}"), "which jobs a boss's sessions hold couldn't be read for a request");
                 return Some(
@@ -1405,10 +1408,19 @@ impl CrewHub {
         let mine: Vec<Job> = live
             .iter()
             .chain(elsewhere)
-            .filter(|a| a.state.live() && a.session == session)
+            // One still held for its old holder isn't given to it yet.
+            .filter(|a| matches!(a.state, AssignmentState::Sending | AssignmentState::Open))
+            .filter(|a| a.session == session)
             .filter_map(job)
             .collect();
-        let merges = |a: &Assignment| job(a).and_then(|j| j.merges().map(|n| (j.target, n)));
+        // By its job and by its order's words, both: a job is moved with its
+        // key to an order that asks for something else, and `r4` keys a
+        // merge as `4`.
+        let merges = |a: &Assignment| {
+            let j = job(a)?;
+            let n = j.merges().filter(|n| a.merges_only == Some(*n))?;
+            Some((j.target, n))
+        };
         // Read only once it could matter: when a merge is beside it.
         let merging = match beside.iter().any(|a| merges(a).is_some()) {
             true => Some(self.own_checked_merge(session, pending, &mine).await),

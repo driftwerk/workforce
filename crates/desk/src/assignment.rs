@@ -107,6 +107,11 @@ pub struct Assignment {
     /// What it names ([`Target::key`]).
     pub targets: Vec<String>,
     pub irreversible: bool,
+    /// As its home sends it to a machine: the pull request whose merge is
+    /// all it asks for that can't be undone, read from its whole text
+    /// ([`merges_only`]). None when it asks for more, or nothing says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merges_only: Option<i64>,
     pub urgent: bool,
     /// Whether it holds its job against every other session: irreversible,
     /// or a job the boss named.
@@ -153,6 +158,7 @@ impl Assignment {
             repo: None,
             targets: Vec::new(),
             irreversible: false,
+            merges_only: None,
             urgent: false,
             claims: false,
             state: AssignmentState::Sending,
@@ -186,7 +192,9 @@ impl Assignment {
 
     /// It as a machine compares a request with it (R5): what it is, who
     /// holds it, and of its text only what [`Self::about`] reads, so a boss
-    /// holding many long briefs still fits in a call to the machine. Each
+    /// holding many long briefs still fits in a call to the machine. Whether
+    /// it asks for a merge and no more is read first, while its text is
+    /// whole. Each
     /// field is named, so one added is decided here: kept when R5 or
     /// `about` reads it, else cleared.
     pub fn compared(self) -> Self {
@@ -207,6 +215,7 @@ impl Assignment {
             delivered_at,
             acked_at,
             closed_at,
+            merges_only: _,
             line_message: _,
             repo: _,
             closed_by: _,
@@ -219,6 +228,7 @@ impl Assignment {
             action: _,
             basis: _,
         } = self;
+        let merges_only = merges_only(&text);
         Self {
             id,
             boss,
@@ -231,6 +241,7 @@ impl Assignment {
             repo: None,
             targets,
             irreversible,
+            merges_only,
             urgent,
             claims,
             state,
@@ -920,6 +931,194 @@ pub fn irreversible(text: &str) -> bool {
     !acts(&ws, has).is_empty()
 }
 
+/// Parts of words that speak of something else than a merge that ships, or
+/// can't be taken back.
+const MORE_THAN_A_MERGE: &[&str] = &[
+    "releas",
+    "deploy",
+    "promot",
+    "dispatch",
+    "publish",
+    "rollback",
+    "rollout",
+    "delet",
+    "drop",
+    "migrat",
+    "workflow",
+    "ship",
+    "push",
+    "apply",
+    "force",
+    "destroy",
+    "purge",
+    "wipe",
+    "erase",
+    "revert",
+    "restor",
+    "install",
+    "upgrad",
+    "terraform",
+    "launch",
+    "trigger",
+    "execut",
+    "invok",
+    "script",
+    "email",
+    "announc",
+];
+
+/// The same, as whole words.
+const MORE_THAN_A_MERGE_WORDS: &[&str] = &[
+    "tag",
+    "tags",
+    "tagged",
+    "tagging",
+    "cut",
+    "cuts",
+    "run",
+    "rerun",
+    "re-run",
+    "start",
+    "starts",
+    "restart",
+    "begin",
+    "proceed",
+    "kick",
+    "fire",
+    "roll",
+    "reset",
+    "live",
+    "send",
+    "post",
+    "prs",
+    "requests",
+    "prod",
+    "production",
+];
+
+/// What a bare number may count, so it is no pull request's.
+const COUNTED: &[&str] = &[
+    "check",
+    "checks",
+    "job",
+    "jobs",
+    "test",
+    "tests",
+    "review",
+    "reviews",
+    "approval",
+    "approvals",
+    "commit",
+    "commits",
+    "file",
+    "files",
+    "minutes",
+    "hours",
+    "days",
+    "utc",
+];
+
+/// What may stand between "merge" and the pull request it merges.
+const BEFORE_A_PULL: &[&str] = &["pr", "pull", "request", "the", "your", "own", "this"];
+
+/// The number of the pull request whose merge is all `text`, an order,
+/// asks for that can't be taken back: it asks for that merge, naming it as
+/// a pull request, and names no other, nothing else that ships or acts for
+/// good, and no other number that might be one. Strict, for what follows
+/// from it is that another merge may go beside it: said to be done or not,
+/// anything else that might be such an act, or that isn't clear, is None.
+pub fn merges_only(text: &str) -> Option<i64> {
+    let ws = words(text);
+    let found = targets_at(&ws);
+    let mut number: Option<i64> = None;
+    for (_, t) in &found {
+        match t.kind {
+            TargetKind::Pr => {
+                let n = t.id.parse::<i64>().ok().filter(|n| *n > 0)?;
+                if number.is_some_and(|was| was != n) {
+                    return None;
+                }
+                number = Some(n);
+            }
+            TargetKind::Release | TargetKind::Workflow | TargetKind::Environment => return None,
+            TargetKind::Commit | TargetKind::Run => {}
+        }
+    }
+    let number = number?;
+    let is = |w: &str| w.parse::<i64>().is_ok_and(|n| n == number);
+    let word = |i: usize| ws.get(i).map(|w| w.text.as_str());
+    for (i, w) in ws.iter().enumerate() {
+        let t = w.text.as_str();
+        // Part of the merge itself (`gh pr merge 8 --delete-branch`).
+        if t == "--delete-branch" {
+            continue;
+        }
+        if MORE_THAN_A_MERGE.iter().any(|m| t.contains(*m))
+            || MORE_THAN_A_MERGE_WORDS.contains(&t)
+            || [".sh", ".py", ".js", ".ts", ".rb"]
+                .iter()
+                .any(|e| t.ends_with(*e))
+            // A command by its path (`./go`, its dot dropped as a word).
+            || t.starts_with('/')
+        {
+            return None;
+        }
+        // Another repository's (`o/other#8`), or another one's address.
+        if let Some((before, n)) = t.split_once('#') {
+            if !matches!(before, "" | "pr") || !is(n) {
+                return None;
+            }
+        }
+        for at in ["pull/", "pulls/"] {
+            if let Some((_, n)) = t.split_once(at) {
+                if !is(n.split(['/', '?']).next().unwrap_or(n)) {
+                    return None;
+                }
+            }
+        }
+        // "#8 and 9", "8-10": a number that counts nothing may be another's.
+        let numbers = t.chars().any(|c| c.is_ascii_digit())
+            && t.chars()
+                .all(|c| c.is_ascii_digit() || matches!(c, '-' | '/' | '&' | '+'));
+        if numbers && !is(t) && word(i + 1).is_none_or(|n| !COUNTED.contains(&n)) {
+            return None;
+        }
+        // One it doesn't number ("the docs PR").
+        if matches!(t, "pr" | "request") {
+            let numbered =
+                word(i + 1).is_some_and(|n| n == "merge" || is(n.strip_prefix('#').unwrap_or(n)));
+            let meant = i
+                .checked_sub(1)
+                .and_then(word)
+                .is_some_and(|p| BEFORE_A_PULL.contains(&p) || matches!(p, "that" | "its"));
+            if !numbered && !meant {
+                return None;
+            }
+        }
+    }
+    let names = |w: &str| {
+        let n = ["#", "pr#", "pr-", "pull/"]
+            .iter()
+            .find_map(|p| w.strip_prefix(*p))
+            .unwrap_or(w);
+        is(n)
+    };
+    let acts = acts(&ws, true);
+    let merges_it = |&at: &usize| {
+        // "It" is the one named by then, never one before it is.
+        let named = ws[..at].iter().any(|w| names(&w.text));
+        let after = ws[at + 1..]
+            .iter()
+            .take_while(|n| n.sentence == ws[at].sentence)
+            .map(|n| n.text.as_str());
+        let mut object = after.skip_while(|n| BEFORE_A_PULL.contains(n));
+        ws[at].text == "merge"
+            && ((named && word(at + 1).is_some_and(|n| matches!(n, "it" | "this" | "that")))
+                || object.next().is_some_and(names))
+    };
+    (!acts.is_empty() && acts.iter().all(merges_it)).then_some(number)
+}
+
 /// Whether `ws` asks for an irreversible act only to say not to do it.
 fn is_negated_order(ws: &[Word]) -> bool {
     ws.iter().enumerate().any(|(i, w)| {
@@ -1270,6 +1469,74 @@ mod tests {
                 (a.irreversible, a.claims, a.state, a.boss)
             );
         }
+    }
+
+    /// Only an order that plainly asks for one pull request's merge, and
+    /// nothing else that can't be taken back, says so on a machine: from its
+    /// whole text, however far in the rest is said.
+    #[test]
+    fn an_order_merges_only_when_its_whole_text_asks_for_nothing_more() {
+        for text in [
+            "Merge #8.",
+            "Merge #8 now, pinned to its head, once its 26 checks pass.",
+            "#8 is green. Merge it.",
+            "Merge PR #8 when it's approved, then tell me.",
+            "Merge your own pull request #8.",
+            "gh pr merge 8 --squash --delete-branch --match-head-commit 4cf2a3c7",
+            "Merge pr-8. It is https://github.com/acme/web/pull/8.",
+        ] {
+            assert_eq!(merges_only(text), Some(8), "{text}");
+        }
+        for text in [
+            "Merge #8, then dispatch release 4.",
+            "Merge #8. Then ship it.",
+            "Merge #8 and cut the tag v1.4.0.",
+            "Merge #8, then run scripts/after.",
+            "Merge #8, then ./go.sh",
+            "Merge #8, then ./go",
+            "Merge #8 and push main.",
+            "Merge #8, then roll out to everyone.",
+            "Merge #8 into production.",
+            "Merge #8, then start promote.yml.",
+            "Don't wait: merge #8 and don't stop until it's deployed.",
+            // More than one, however said.
+            "Merge #8 and #9.",
+            "Merge #8 and 9.",
+            "Merge #8. Also 9.",
+            "Merge #8-10.",
+            "Merge #8, then https://github.com/acme/web/pull/9.",
+            "Merge the docs PR, then #8.",
+            "VEL-9 is green: merge it, then merge #8.",
+            "Merge #8, then merge main.",
+            "Merge both PRs, #8 first.",
+            // Another's, or none at all.
+            "Merge o/other#8.",
+            "Dispatch release 4 now.",
+            "Merge r4.",
+            "Merge v4.",
+            "Merge 8.",
+            "Review #8.",
+            "Don't merge #8.",
+            "Ticket VEL-9 is yours to work on.",
+            "",
+        ] {
+            assert_eq!(merges_only(text), None, "{text}");
+        }
+
+        let long = format!("Merge #8.{}", " Watch it through.".repeat(400));
+        let sent = |text: &str| {
+            let mut a = Assignment::new("desk", Uuid::new_v4(), text);
+            // Never as it was said to be: only as its text reads.
+            a.merges_only = Some(9);
+            serde_json::to_value(a.compared()).unwrap()
+        };
+        assert_eq!(sent(&long)["mergesOnly"], 8);
+        // Past what is sent of the text.
+        let more = sent(&format!("{long} Then dispatch release 4."));
+        assert_eq!(more.get("mergesOnly"), None);
+        // From a home that doesn't say it yet.
+        let read: Assignment = serde_json::from_value(more).unwrap();
+        assert_eq!(read.merges_only, None);
     }
 
     #[test]
