@@ -71,7 +71,8 @@ marked told:
 - **In the DM by its request id** (`in_dm`, which `send` uses too): a send whose mark
   failed. `send` then keeps the message it finds and tells the update.
 - **Answered by the check-in that carried it:** the store's `answered_check_in` finds the
-  latest answered check-in whose prompt carries the update's marker, whatever check-ins of
+  latest answered check-in since the update was written (its `cutoff`) whose prompt
+  carries the update's marker, whatever check-ins of
   other kinds (a heartbeat) answered since. `answered` then tells the update.
 
 `resume`, `in_check_in` and `update_for_wake` all use it before they hand or carry a

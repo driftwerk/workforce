@@ -1528,7 +1528,11 @@ impl CrewHub {
         let reply = self
             .desk
             .store()
-            .answered_check_in(service.agent_id.as_str(), &marker(p))
+            .answered_check_in(
+                service.agent_id.as_str(),
+                &marker(p),
+                p.cutoff.unwrap_or_default(),
+            )
             .await
             .ok()
             .flatten()
