@@ -2641,7 +2641,7 @@ pub(super) async fn retirements(store: &dyn BossStore) {
     let main = store
         .ensure(
             Uuid::new_v4(),
-            &BossKey::main(&unique("unserved"), &unique("person")),
+            &BossKey::main(unique("unserved"), unique("person")),
         )
         .await
         .unwrap();
