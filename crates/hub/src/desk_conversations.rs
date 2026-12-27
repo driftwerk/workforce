@@ -1476,7 +1476,7 @@ mod tests {
     /// child at all.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_bosss_retired_threads_are_left_out_of_its_listing() {
-        use crate::boss::store::{BossStore as _, MemoryBossStore};
+        use crate::boss::store::MemoryBossStore;
         let dir = tempfile::tempdir().unwrap();
         let (scout, _llm) = crate::desk_attachments::tests::agent(
             dir.path(),
