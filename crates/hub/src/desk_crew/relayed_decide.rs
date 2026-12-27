@@ -922,7 +922,8 @@ impl CrewHub {
     /// `boss`'s own call on request `approval` of a session of `group`,
     /// relayed from one of its turns at home (`crew.decide`): taken by the
     /// decision call waiting on it here as its home's answer, so it is
-    /// judged and done as that answer is. None when no call waits on it.
+    /// judged and done as that answer is, by the jobs `input`, the call's,
+    /// carries. None when no call waits on it.
     pub(crate) fn relayed_decided_in_turn(
         &self,
         boss: &BossRef,
@@ -930,12 +931,22 @@ impl CrewHub {
         approval: Uuid,
         allow: bool,
         reason: &str,
+        input: &Value,
     ) -> Option<(ServedStatus, Value)> {
         let key = key_of(boss, group)?;
+        // The jobs its home holds come with an allow, as with its answer to
+        // a decision (R5): the request is compared with these.
+        let held = input
+            .get(super::assignments::HELD_JOBS)
+            .and_then(|v| serde_json::from_value(v.clone()).ok());
         let (waiting, fresh) = {
             let mut out = self.relayed.lock();
             let fresh = out.homes.get(&key).is_some_and(|h| h.at.elapsed() < FRESH);
-            (out.waiting_on(&key, approval)?, fresh)
+            let waiting = out.waiting_on(&key, approval)?;
+            if allow {
+                out.held.insert(key, held);
+            }
+            (waiting, fresh)
         };
         let word = if allow { "ALLOW" } else { "DENY" };
         let verdict = format!(
@@ -1451,6 +1462,37 @@ async fn take(
         p.notes_taken.retain(|id| !notes_taken.contains(id));
     }
     for note in notes {
+        // A boss that runs as one conversation is told itself, too, of a
+        // request no decision call is deciding: what is said in its DM never
+        // wakes it. One that couldn't be kept is handed again.
+        if o.runtime == workforce_common::oversight::Runtime::Conversation {
+            let heard = crate::boss::notices::machine::left(
+                machine,
+                note.id,
+                &tidied(note.left.clone()),
+                chrono::Utc::now(),
+            );
+            let heard: Vec<_> = heard.into_iter().collect();
+            if let Err(e) = crate::boss::notices::machine::record(&crew, &service, &o, &heard).await
+            {
+                tracing::warn!(
+                    %machine,
+                    error = %format!("{e:#}"),
+                    "what a machine left of a request wasn't kept for its boss: heard again from a later take"
+                );
+                continue;
+            }
+        }
+        // The person was told the same of another request: not again.
+        if note.left.of().is_some_and(|of| of.told) {
+            pumps
+                .lock()
+                .entry(k.clone())
+                .or_default()
+                .notes_taken
+                .push(note.id);
+            continue;
+        }
         let (say, said) = {
             let mut t = told.lock();
             let say = t.says(&agent, note.id, Instant::now());

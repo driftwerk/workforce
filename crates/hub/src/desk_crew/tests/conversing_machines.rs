@@ -39,6 +39,8 @@ struct Devbox {
     report: Uuid,
     approval: Uuid,
     carried: Arc<parking_lot::Mutex<Vec<RelayCall>>>,
+    /// What it leaves for the boss, handed until a take says it was taken.
+    notes: Arc<parking_lot::Mutex<Vec<Value>>>,
     poller: tokio::task::JoinHandle<()>,
 }
 
@@ -46,6 +48,7 @@ impl Devbox {
     fn start(crew: &Arc<CrewHub>, vel9: Uuid, holds: bool) -> Self {
         let (ask, report, approval) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
         let carried: Arc<parking_lot::Mutex<Vec<RelayCall>>> = Arc::default();
+        let notes: Arc<parking_lot::Mutex<Vec<Value>>> = Arc::default();
         let handed = Arc::new(AtomicBool::new(false));
         let taken = json!({
             "now": 0,
@@ -57,7 +60,8 @@ impl Devbox {
                       "inReplyTo": null, "text": "Ship VEL-9 now?"}],
         });
         let poller = {
-            let (crew, carried) = (Arc::clone(crew), Arc::clone(&carried));
+            let (crew, carried, notes) =
+                (Arc::clone(crew), Arc::clone(&carried), Arc::clone(&notes));
             tokio::spawn(async move {
                 loop {
                     for c in crew.relay_take(Duration::from_millis(200)).await {
@@ -90,6 +94,12 @@ impl Devbox {
                                 };
                                 let mut t = json!({"full": in_force, "decisions": decisions,
                                        "countFrom": c.input["countFrom"], "spentUsd": 0.0});
+                                notes.lock().retain(|n| {
+                                    !c.input["notesTaken"]
+                                        .as_array()
+                                        .is_some_and(|t| t.contains(&n["id"]))
+                                });
+                                t["notes"] = json!(*notes.lock());
                                 if let (true, Some(_)) = (holds, c.input.get("holdMs")) {
                                     t["held"] = json!(true);
                                 }
@@ -123,6 +133,7 @@ impl Devbox {
             report,
             approval,
             carried,
+            notes,
             poller,
         }
     }
@@ -373,6 +384,50 @@ async fn a_relayed_request_left_to_the_boss_is_a_notice_it_decides_through_the_r
             approve.input["approval_id"],
             json!(devbox.approval.to_string())
         );
+    })
+    .await;
+}
+
+/// A request left with no decision call deciding it is a notice of the
+/// boss's own, once, with why; the person's DM says it once a reason.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_no_decision_call_settled_is_a_notice_that_says_why_and_how_to_decide_it() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (b, devbox) = acme_on_devbox(dir.path(), pool, store, "full", "").await;
+        b.crew.read_spent_today(&b.crew.overseers()).await;
+        let why = "I couldn't decide it, as its home's link went down. It's yours to answer";
+        let note = |approval: Uuid, told: bool| {
+            json!({"id": Uuid::new_v4(), "kind": "waits", "session": "VEL-9",
+                   "ask": "`gh pr merge 7`", "why": why,
+                   "of": {"session": devbox.vel9, "approval": approval, "told": told}})
+        };
+        let (first, second) = (Uuid::new_v4(), Uuid::new_v4());
+        devbox
+            .notes
+            .lock()
+            .extend([note(first, false), note(second, true)]);
+        eventually("both taken", async || {
+            devbox.notes.lock().is_empty().then_some(())
+        })
+        .await;
+        let left: Vec<_> = b
+            .notices()
+            .await
+            .into_iter()
+            .filter(|n| n.dedupe.starts_with("left:"))
+            .collect();
+        assert_eq!(left.len(), 2, "{left:?}");
+        for approval in [first, second] {
+            let n = left
+                .iter()
+                .find(|n| n.text.contains(&approval.to_string()))
+                .expect("its notice");
+            assert_eq!(n.kind, NoticeKind::Request);
+            assert_eq!(n.about, Some(format!("session:{}", devbox.named())));
+            assert!(n.text.contains("its home's link went down"), "{}", n.text);
+            assert!(n.text.contains("crew.decide"), "{}", n.text);
+        }
     })
     .await;
 }

@@ -4,6 +4,32 @@
 //! the machine tells only these fields ([`super::relayed_decide`]).
 
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+/// The request something left is about, for a boss on the Mac that runs as
+/// one conversation to be told of it, and to decide it still. A Mac older
+/// than this reads past it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Of {
+    pub session: Uuid,
+    pub approval: Uuid,
+    /// Why its decision call made no decision, when one failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed: Option<String>,
+    /// The person was told the same of another request still open, so only
+    /// the boss is told of this one.
+    #[serde(default)]
+    pub told: bool,
+}
+
+impl Of {
+    fn with_text(self, f: impl Fn(String) -> String) -> Self {
+        Self {
+            failed: self.failed.map(f),
+            ..self
+        }
+    }
+}
 
 /// One thing a boss leaves to the person, of the session `session` (as the
 /// person knows it).
@@ -49,6 +75,8 @@ pub(crate) enum Left {
         session: String,
         ask: String,
         why: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        of: Option<Of>,
     },
     /// Its request `ask` is still the boss's, slow as `why`; once its
     /// decision is `given_up`, its session goes on without it.
@@ -57,6 +85,8 @@ pub(crate) enum Left {
         ask: String,
         why: String,
         given_up: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        of: Option<Of>,
     },
     /// Its request is the person's again: Act fully isn't in force for it.
     YoursAgain { session: String },
@@ -66,6 +96,22 @@ pub(crate) enum Left {
 }
 
 impl Left {
+    /// The request it is about, when it says.
+    pub(crate) fn of(&self) -> Option<&Of> {
+        match self {
+            Self::Waits { of, .. } | Self::Slow { of, .. } => of.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// It, the person told the same already: only its boss is told.
+    pub(crate) fn told_already(mut self) -> Self {
+        if let Self::Waits { of: Some(o), .. } | Self::Slow { of: Some(o), .. } = &mut self {
+            o.told = true;
+        }
+        self
+    }
+
     /// What the person reads.
     pub(crate) fn words(&self) -> String {
         match self {
@@ -91,7 +137,9 @@ impl Left {
             Self::PlanRefused { session, plan, why } => format!(
                 "{session}'s plan “{plan}” waits for you: I reviewed it, but Desk refused it: {why}"
             ),
-            Self::Waits { session, ask, why } => {
+            Self::Waits {
+                session, ask, why, ..
+            } => {
                 format!("{session} is waiting on you to allow {ask}: {why}")
             }
             Self::Slow {
@@ -99,6 +147,7 @@ impl Left {
                 ask,
                 why,
                 given_up,
+                ..
             } => match given_up {
                 true => format!(
                     "{session} asks for {ask}, and I couldn't decide it, as {why}. I told it to go on with everything else and ask again later."
@@ -152,21 +201,29 @@ impl Left {
                 plan: f(plan),
                 why: f(why),
             },
-            Self::Waits { session, ask, why } => Self::Waits {
+            Self::Waits {
+                session,
+                ask,
+                why,
+                of,
+            } => Self::Waits {
                 session: f(session),
                 ask: f(ask),
                 why: f(why),
+                of: of.map(|o| o.with_text(f)),
             },
             Self::Slow {
                 session,
                 ask,
                 why,
                 given_up,
+                of,
             } => Self::Slow {
                 session: f(session),
                 ask: f(ask),
                 why: f(why),
                 given_up,
+                of: of.map(|o| o.with_text(f)),
             },
             Self::YoursAgain { session } => Self::YoursAgain {
                 session: f(session),
@@ -203,5 +260,22 @@ mod tests {
             serde_json::from_value::<Left>(serde_json::json!({"kind": "said", "text": "hi"}))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn a_machine_that_doesnt_say_which_request_is_read_and_one_that_does_too() {
+        let old = serde_json::json!({"kind": "waits", "session": "VEL-9", "ask": "`ls`",
+                                     "why": "x"});
+        let left: Left = serde_json::from_value(old.clone()).unwrap();
+        assert!(left.of().is_none());
+        assert_eq!(serde_json::to_value(&left).unwrap(), old);
+        let id = uuid::Uuid::new_v4();
+        let mut new = old;
+        new["of"] = serde_json::json!({"session": id, "approval": id, "failed": "down"});
+        let left: Left = serde_json::from_value(new).unwrap();
+        let hidden = left.told_already().with_text(|t| t.to_uppercase());
+        let of = hidden.of().unwrap();
+        assert!(of.told && of.approval == id);
+        assert_eq!(of.failed.as_deref(), Some("DOWN"));
     }
 }

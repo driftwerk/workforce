@@ -103,6 +103,12 @@ pub(super) fn with_held(
     Err(input)
 }
 
+/// Whether `pending` looks like it can't be taken back: one R5 compares
+/// with the jobs other sessions hold ([`CrewHub::request_conflict`]).
+pub(super) fn cant_be_undone(pending: &workforce_desk::model::PendingApproval) -> bool {
+    assignment::irreversible(&format!("{} {}", pending.tool, pending.detail))
+}
+
 /// What a boss's order says of the job it hands out: the job it declares,
 /// never one read from its words.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1297,8 +1303,7 @@ impl CrewHub {
         pending: &workforce_desk::model::PendingApproval,
         elsewhere: Option<&[Assignment]>,
     ) -> Option<String> {
-        let asked = format!("{} {}", pending.tool, pending.detail);
-        if !assignment::irreversible(&asked) {
+        if !cant_be_undone(pending) {
             return None;
         }
         let Some(elsewhere) = elsewhere else {

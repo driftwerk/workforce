@@ -50,7 +50,7 @@ use workforce_desk::update_cadence::Saying;
 
 use super::actions::Action;
 use super::down::Stuck;
-use super::left::Left;
+use super::left::{Left, Of};
 use super::read_only::read_only_in;
 use super::remote_decide::Undecided;
 use super::watcher::tracked;
@@ -183,8 +183,9 @@ pub(crate) enum Outcome {
     Handed,
     /// It waits on the person: why, as said in the boss's DM.
     Waits(String),
-    /// Its decision call failed: it is decided again soon, why said once.
-    Retry(String),
+    /// Its decision call failed: it is decided again soon, said once, and
+    /// how it failed.
+    Retry { why: String, failed: String },
     /// The boss decided it but Desk refused it for now (its breaker, its
     /// hold, its own settings): why, and the decision, done again each
     /// sweep until Desk takes it or the person answers.
@@ -547,6 +548,17 @@ pub(super) fn pending_for_boss(p: &PendingApproval) -> serde_json::Value {
     shown
 }
 
+/// `view`'s request `p`, as what is left of it names it, its decision call
+/// having `failed` so when it did.
+fn of_request(view: &SessionView, p: &PendingApproval, failed: Option<String>) -> Of {
+    Of {
+        session: view.id,
+        approval: p.id,
+        failed,
+        told: false,
+    }
+}
+
 /// A request's text, quoted where a model reads it as the session's words,
 /// never Desk's.
 fn quoted(ask: &str) -> String {
@@ -617,6 +629,7 @@ impl CrewHub {
                     session: view.label().to_string(),
                     ask: quoted(&shown(&p)),
                     why: why.clone(),
+                    of: Some(of_request(&view, &p, None)),
                 }),
                 again: None,
                 answerable: p.answerable,
@@ -744,13 +757,13 @@ impl CrewHub {
         decided: Outcome,
     ) {
         // However it ended but a retry, it is no longer its decision call's.
-        if !matches!(decided, Outcome::Retry(_)) {
+        if !matches!(decided, Outcome::Retry { .. }) {
             self.undecided.lock().remove(&p.id);
         }
-        let (why, again, retry) = match decided {
-            Outcome::Waits(why) => (why, None, false),
-            Outcome::Retry(why) => (why, None, true),
-            Outcome::Refused(why, again) => (why, Some(*again), false),
+        let (why, again, failed) = match decided {
+            Outcome::Waits(why) => (why, None, None),
+            Outcome::Retry { why, failed } => (why, None, Some(failed)),
+            Outcome::Refused(why, again) => (why, Some(*again), None),
             Outcome::Handed => {
                 let _ = tx.send(Said {
                     session: view.id,
@@ -766,6 +779,8 @@ impl CrewHub {
             }
             _ => return,
         };
+        let retry = failed.is_some();
+        let of = Some(of_request(view, p, failed));
         let (session, ask) = (view.label().to_string(), quoted(&shown(p)));
         let left = match retry {
             // Still the boss's: the person only hears why it is slow.
@@ -774,11 +789,13 @@ impl CrewHub {
                 ask,
                 why: why.clone(),
                 given_up: false,
+                of,
             },
             false => Left::Waits {
                 session,
                 ask,
                 why: why.clone(),
+                of,
             },
         };
         let _ = tx.send(Said {
@@ -833,7 +850,9 @@ impl CrewHub {
     }
 
     /// Says `s` in its boss's DM, unless that reason was said already for
-    /// a request still open, or for this one.
+    /// a request still open, or for this one. A boss relayed from its home
+    /// hears of each request itself, so none of its waits unsaid: the
+    /// person is told a reason once all the same ([`Of::told`]).
     async fn say_waits(&self, s: Said, refused: bool, told: &mut Told) {
         if told.get(&s.approval).is_some_and(|(_, w)| *w == s.why) {
             return;
@@ -846,8 +865,15 @@ impl CrewHub {
         }
         let said = told.values().any(|(b, w)| *b == s.boss && *w == s.why);
         told.insert(s.approval, (s.boss.clone(), s.why.clone()));
-        if let Some(left) = s.left.filter(|_| !said) {
-            self.leave(&s.boss, left).await;
+        if !s.retry {
+            tracing::warn!(session = %s.session, request = %s.approval, boss = %s.boss, why = %s.why, "a request waits, and no decision call is deciding it");
+        }
+        match s.left {
+            Some(left) if !said => self.leave(&s.boss, left).await,
+            Some(left) if super::relayed_decide::relayed_party(&s.boss) => {
+                self.leave(&s.boss, left.told_already()).await;
+            }
+            _ => {}
         }
     }
 
@@ -936,6 +962,60 @@ impl CrewHub {
         }
     }
 
+    /// Why `boss`, relayed from its home and at Act fully, may not allow
+    /// `view`'s open request `p` in a turn of its own while no decision call
+    /// waits on it: what its decision call is held to as well. Its word is
+    /// the verdict, as it is where a call waits
+    /// ([`Self::relayed_decided_in_turn`]), and never a way round a check:
+    /// a merge's checks are read again now, and a held session only reads.
+    /// The jobs other sessions hold (R5) are compared as it is done
+    /// ([`Self::perform_with`]), as is whatever Desk itself refuses.
+    pub(super) async fn late_allow_refused(
+        &self,
+        view: &SessionView,
+        p: &PendingApproval,
+        boss: &str,
+    ) -> Option<String> {
+        if !p.answerable {
+            return Some(
+                "it asks in its terminal's own dialog, where no answer from Desk reaches it".into(),
+            );
+        }
+        if !p.choices.is_empty() && !seen_whole(p) {
+            return Some("Desk didn't see all of what it runs, so it's the person's".into());
+        }
+        let only_reads = read_only_in(&view.cwd, p);
+        let (class, risky) = {
+            let (desk, id, approval, boss) = (self.desk.clone(), view.id, p.id, boss.to_string());
+            match tokio::task::spawn_blocking(move || {
+                (
+                    desk.request_class(id, approval, &boss),
+                    desk.risk_why(id, approval, &boss),
+                )
+            })
+            .await
+            {
+                Ok(read) => read,
+                Err(_) => return Some("Desk couldn't read what it does just now".into()),
+            }
+        };
+        if class == Class::GhPrMerge {
+            if let Some(why) = self.desk.merge_refused(view.id, p).await {
+                return Some(workforce_desk::plan::merge_refused(&why));
+            }
+        }
+        if !(only_reads && risky.is_none()) {
+            match self.hold_on(view.id).await {
+                Ok(None) => {}
+                Ok(Some(_)) => {
+                    return Some("its session is held, and a hold stops new work".into());
+                }
+                Err(why) => return Some(why),
+            }
+        }
+        None
+    }
+
     /// What `view`'s push straight to its default branch is at Act fully
     /// under `boss`: allowed at once, or, while the person has standing
     /// directives, none: the boss decides it by them.
@@ -992,6 +1072,12 @@ impl CrewHub {
             if workforce_desk::grant::is_served(boss) {
                 self.left_by_served(boss, view.id, p.id);
             }
+            // One relayed from its home, whose word lapsed as this began: it
+            // is looked at again, and decided once its home holds it again.
+            if super::relayed_decide::relayed_party(boss) {
+                tracing::warn!(session = %view.id, request = %p.id, %boss, "a request's boss lapsed as it was to be decided: looked at again");
+                return Outcome::Handed;
+            }
             return Outcome::NotOurs;
         };
         let name = decider.name.clone();
@@ -1046,6 +1132,21 @@ impl CrewHub {
                     .map(Verdict::Allow),
             },
         };
+        // A boss relayed from its home, and a step that can't be taken back:
+        // the jobs its other sessions hold come only with its home's answer
+        // (R5, below), and are the home's reading of them then. So one Desk
+        // would allow with no call is its home's to decide after all, never
+        // left waiting on a list nobody was asked for.
+        let mut checked = None;
+        if let Some(Verdict::Allow(why)) = &decided {
+            if why != ACT_FULLY_ALLOWS
+                && super::relayed_decide::relayed_party(boss)
+                && super::assignments::cant_be_undone(p)
+            {
+                checked = Some(why.clone());
+                decided = None;
+            }
+        }
         // Allowed by default at Act fully (no call, nothing asked of a home).
         let defaulted = matches!(&decided, Some(Verdict::Allow(w)) if w == ACT_FULLY_ALLOWS);
         let prompt = match decided {
@@ -1056,10 +1157,16 @@ impl CrewHub {
                 if let Some(notices) = self.conversation_notices() {
                     notices.request_left(view, p, class, boss).await;
                 }
-                Some(
-                    self.decision_prompt(boss, view, p, class, &decider.oversight)
-                        .await,
-                )
+                let mut prompt = self
+                    .decision_prompt(boss, view, p, class, &decider.oversight)
+                    .await;
+                if let Some(why) = &checked {
+                    prompt.push_str(&format!(
+                        "\n\nDesk checked it already and would allow it ({why}). It is asked of you \
+                         as it can't be taken back: ALLOW it unless a directive or a hold forbids it."
+                    ));
+                }
+                Some(prompt)
             }
         };
         let asking = super::relayed_decide::Asking::of(view, p, class);
@@ -1134,10 +1241,13 @@ impl CrewHub {
                     tracing::warn!(session = %view.id, %boss, failed, failures, "the boss couldn't decide a request: deciding it again");
                     // Said once however often it fails, and however: why
                     // each time is in the log.
-                    return Outcome::Retry(slow(match remote {
-                        true => "it's yours to answer",
-                        false => "its session goes on without it and you're told why",
-                    }));
+                    return Outcome::Retry {
+                        why: slow(match remote {
+                            true => "it's yours to answer",
+                            false => "its session goes on without it and you're told why",
+                        }),
+                        failed,
+                    };
                 }
                 if undecided == Undecided::NotInForce || remote {
                     return self.left_not_in_force(boss, view, p, &failed).await;
@@ -1262,7 +1372,10 @@ impl CrewHub {
             // it refused as below, for the person.
             Err(refused) if self.starting_retry(p.id, &refused).is_some() => {
                 tracing::warn!(session = %view.id, %boss, %refused, "Desk couldn't take a boss's decision yet: deciding it again");
-                Outcome::Retry(slow("its session goes on without it and you're told why"))
+                Outcome::Retry {
+                    why: slow("its session goes on without it and you're told why"),
+                    failed: refused,
+                }
             }
             Err(refused) => {
                 tracing::warn!(session = %view.id, %boss, %refused, "a boss's decision on a request was refused");
@@ -1497,6 +1610,7 @@ impl CrewHub {
                     ask,
                     why,
                     given_up: true,
+                    of: Some(of_request(view, p, Some(failed.to_string()))),
                 },
             )
             .await;
