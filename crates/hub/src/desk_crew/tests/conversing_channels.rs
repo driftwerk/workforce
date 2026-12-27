@@ -675,16 +675,10 @@ async fn a_retired_channels_question_stays_in_needs_you_and_its_answer_goes_to_m
         "Answered."
     );
     let answered = store
-        .pending(main.id, 100)
+        .noticed(main.id, &format!("item:{asked}:answered:Yes, ship it"))
         .await
         .unwrap()
-        .into_iter()
-        .find(|n| {
-            n.notice
-                .dedupe
-                .starts_with(&format!("item:{asked}:answered"))
-        })
-        .unwrap_or_else(|| panic!("main isn't told the answer"));
+        .expect("main is told the answer");
     assert!(
         answered.notice.text.contains("Yes, ship it"),
         "{:?}",
