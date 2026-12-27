@@ -490,7 +490,7 @@ pub(crate) async fn tell(
         crate::boss::work::asks::told_naming(
             store,
             c,
-            "Told the person.".into(),
+            crate::boss::person::told_there(None),
             done,
             None,
             named

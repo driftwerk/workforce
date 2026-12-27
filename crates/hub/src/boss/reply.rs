@@ -37,8 +37,8 @@ const POINTERS: [&str; 5] = ["above", "noted", "see", "sent", "told"];
 const ACKS: [&str; 3] = ["all", "done", "set"];
 /// The words a pointer back says where or to whom it pointed with: none
 /// says anything alone.
-const WHERE: [&str; 9] = [
-    "in", "it", "person", "the", "their", "them", "thread", "to", "you",
+const WHERE: [&str; 12] = [
+    "dm", "in", "it", "of", "person", "the", "their", "them", "thread", "to", "you", "your",
 ];
 /// What a call's output carries when a routed approval stopped the run:
 /// the work waits on the approver.
@@ -301,7 +301,8 @@ struct Said {
     finishes: bool,
     /// The handles of the asks it names: none for those it was given.
     names: Vec<String>,
-    /// The thread of their DM it named, if any.
+    /// The thread of their DM it reached them in, if any: the one it named,
+    /// or where they wrote last when it named none.
     thread: Option<String>,
     /// Whether it was the turn's last call.
     last: bool,
@@ -321,8 +322,11 @@ impl Said {
                     answering: field("kind").is_none() || finishes,
                     finishes,
                     names: named(call.input.get("ask").unwrap_or(&Value::Null)),
-                    thread: field("thread")
-                        .map(str::trim)
+                    thread: call
+                        .output
+                        .as_str()
+                        .and_then(person::told_thread)
+                        .or_else(|| field("thread").map(str::trim))
                         .filter(|t| !t.is_empty() && *t != person::DM)
                         .map(str::to_string),
                     last,
@@ -342,8 +346,8 @@ impl Said {
     /// Whether it answered `owed`, one of `asks`, so `closing`, the turn's
     /// closing words, is no reply to it: it names that ask, or names none,
     /// the turn was given those words before its calls and, in `main`, it
-    /// went where they were said; and it says it finishes what they asked,
-    /// or `closing` only points back to it ([`points_back`]).
+    /// reached them where they were said; and it says it finishes what they
+    /// asked, or `closing` only points back to it ([`points_back`]).
     fn answers(&self, owed: &Owed, closing: &str, asks: &[WorkItem], main: bool) -> bool {
         let of_it = match self.names.as_slice() {
             [] => owed.opened_on && (!main || owed.thread() == self.thread),
@@ -372,10 +376,15 @@ fn named(ask: &Value) -> Vec<String> {
 }
 
 /// Whether `closing` only points back to what was told ("Sent above.",
-/// "Told them."): each of its words one of [`POINTERS`], [`WHERE`] or
-/// [`ACKS`], with a pointer among them, or an acknowledgement ("Done.") when
-/// nothing ran after the tell (`last`).
+/// "Told them.", or what the boss was told of a tell, its thread aside):
+/// each of its words one of [`POINTERS`], [`WHERE`] or [`ACKS`], with a
+/// pointer among them, or an acknowledgement ("Done.") when nothing ran
+/// after the tell (`last`).
 fn points_back(closing: &str, last: bool) -> bool {
+    let closing = person::told_thread(closing).map_or_else(
+        || closing.to_string(),
+        |thread| closing.replacen(thread, "", 1),
+    );
     let words: Vec<String> = closing
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
@@ -731,6 +740,35 @@ mod tests {
         assert_eq!(replied.place.as_deref(), Some(person::DM));
         assert_eq!(replied.answers, [ask_of(&c, "dm:m1")]);
         assert_eq!(replied.finished, [ask_of(&c, "dm:m1")]);
+    }
+
+    /// A tell that reached the person in `thread` of their DM, or the DM,
+    /// naming neither.
+    fn told_in(text: &str, done: bool, thread: Option<&str>) -> ToolInvocation {
+        ToolInvocation {
+            output: json!(person::told_there(thread)),
+            ..tell(json!({ "text": text, "done": done }))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tell_naming_no_thread_answers_only_the_words_said_where_it_reached_them() {
+        let on_it = told_in("On it.", false, Some("p-1"));
+        let answer = told_in("Yes, merged.", true, Some("p-1"));
+        for calls in [vec![answer.clone()], vec![on_it, answer]] {
+            let (store, c, turn) = heard(&["dm:m1", "thread:p-1:m2"]).await;
+            let left = closing("And the release is at five.", calls);
+            let replied = reply(store.as_ref(), &c, &turn, &left).await.unwrap();
+            assert_eq!(replied.place.as_deref(), Some(person::DM));
+            assert_eq!(replied.answers, [ask_of(&c, "dm:m1")]);
+            assert_eq!(replied.finished, [ask_of(&c, "dm:m1")]);
+        }
+        let (store, c, turn) = heard(&["thread:p-1:m1", "dm:m2"]).await;
+        let in_dm = told_in("Yes, merged.", true, None);
+        let left = closing("And the release is at five.", vec![in_dm]);
+        let replied = reply(store.as_ref(), &c, &turn, &left).await.unwrap();
+        assert_eq!(replied.place.as_deref(), Some("p-1"));
+        assert_eq!(replied.answers, [ask_of(&c, "thread:p-1:m1")]);
     }
 
     #[tokio::test]
@@ -1104,6 +1142,8 @@ mod tests {
             "Done, see above.",
             "Told them.",
             "Told the person, in their thread.",
+            person::told_there(Some("6f1c-2b")).as_str(),
+            "See your DM.",
         ] {
             assert!(
                 points_back(back, true) && points_back(back, false),
@@ -1125,6 +1165,8 @@ mod tests {
         ] {
             assert!(!points_back(answer, true), "{answer}");
         }
+        let more = format!("{} The build is red.", person::told_there(Some("p-1")));
+        assert!(!points_back(&more, true), "{more}");
     }
 
     #[tokio::test]

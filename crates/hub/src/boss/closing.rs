@@ -828,11 +828,12 @@ pub(crate) fn unanswered(c: &Conversation, owed: &[String]) -> String {
 
 [Unanswered] Your last turn ended without a reply to what the person wrote (ask {}). Reply \
          to them now: the words you end this turn with reach them as your reply where they wrote \
-         last; answer what they wrote anywhere else with crew.tell_person, naming its thread. Give \
-         them your answer whole, every diagram, table, code block or image in it, never a pointer \
-         to your earlier words, which they never saw; and what is still to do.",
+         last; answer what they wrote anywhere else with crew.tell_person, naming its thread, or \
+         {dm} for the DM. Give them your answer whole, every diagram, table, code block or image in \
+         it, never a pointer to your earlier words, which they never saw; and what is still to do.",
         crate::desk_surface::CHECK_IN,
-        handles.join(", ")
+        handles.join(", "),
+        dm = super::person::DM,
     )
 }
 

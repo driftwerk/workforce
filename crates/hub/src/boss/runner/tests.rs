@@ -1775,6 +1775,14 @@ pub(super) async fn a_turn_that_left_the_person_unanswered_is_given_one_more_to_
     );
     assert!(inputs[1].contains("[Unanswered]"), "{}", inputs[1]);
     assert!(
+        inputs[1].contains(&format!(
+            "naming its thread, or {} for the DM",
+            crate::boss::person::DM
+        )),
+        "names how the DM is named: {}",
+        inputs[1]
+    );
+    assert!(
         inputs[1].contains(&work::handle(work::asks::ask_id(c.id, UNSAID))),
         "names the ask it owes a reply: {}",
         inputs[1]
