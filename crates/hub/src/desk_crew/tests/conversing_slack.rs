@@ -1802,7 +1802,8 @@ async fn what_is_done_while_its_person_cant_be_read_is_said_not_to_be_kept() {
 /// A turn given the person's words from Slack replies with its closing
 /// words in their Slack thread too, once however often their words are
 /// given after a lost turn: one row in their DM, one post in Slack, and
-/// their ask closed by the reply, the second time too.
+/// their ask closed by the reply, the second time too. A different answer
+/// to them is posted as a reply of its own.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reply_to_their_slack_words_is_posted_in_slack_once_after_a_lost_turn() {
     use crate::boss::closing::tests::result;
@@ -1871,6 +1872,38 @@ async fn a_reply_to_their_slack_words_is_posted_in_slack_once_after_a_lost_turn(
             crate::boss::store::ItemState::Done,
             "the reply posted already closes it all the same"
         );
+
+        const OTHER: &str = "Billing and auth are both done.";
+        s.store
+            .save_item(&crate::boss::store::WorkItem {
+                state: crate::boss::store::ItemState::Open,
+                ..again
+            })
+            .await
+            .unwrap();
+        let other = BossTurn::new(format!("{}:other", s.c.latest_turn()), &given);
+        let second = deliver(&teller, s.store.as_ref(), &s.c, &other, &result(OTHER, &[])).await;
+        assert!(second.is_some() && second != once, "{second:?}");
+        let posts = s.slack.sent();
+        let posted = |words: &str| posts.iter().filter(|(_, _, t)| t.contains(words)).count();
+        assert_eq!(
+            (posted("auth is still open"), posted("both done")),
+            (1, 1),
+            "a different answer is a post of its own: {posts:?}"
+        );
+        let dm = s
+            .overseer
+            .sessions
+            .get(&s.c.id.to_string())
+            .unwrap()
+            .unwrap();
+        let told: Vec<&str> = dm
+            .messages
+            .iter()
+            .filter(|m| m.desk.as_ref().is_some_and(|mark| mark.told))
+            .map(|m| m.content.as_str())
+            .collect();
+        assert_eq!(told, [ANSWER, OTHER]);
     })
     .await;
 }

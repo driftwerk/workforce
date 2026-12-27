@@ -147,6 +147,27 @@ pub async fn answered(
     Ok(())
 }
 
+/// What the evidence of an ask a reaction to the person's words answered
+/// whole starts with ([`reacted`]).
+const REACTED: &str = "Reacted ";
+
+/// What shows an ask done that the reaction `emoji` to the person's words
+/// answered whole.
+pub(crate) fn reacted(emoji: &str) -> String {
+    format!("{REACTED}{emoji}: it needed no answer.")
+}
+
+/// Whether `ask` was closed by what answered the person: a reaction to
+/// their words, or a tell that said it finished it; not by marking it done
+/// with `crew.work`, which tells them nothing.
+pub(crate) fn answered_whole(ask: &WorkItem) -> bool {
+    ask.state == ItemState::Done
+        && ask
+            .evidence
+            .as_deref()
+            .is_some_and(|e| e == ANSWERED || e.starts_with(REACTED))
+}
+
 /// What the boss is told when it closes an ask it never replied to.
 pub const UNREPLIED: &str = "Not closed: you haven't replied to the person since they asked \
      this. Tell them your answer with crew.tell_person (done: true closes it as you tell them). \

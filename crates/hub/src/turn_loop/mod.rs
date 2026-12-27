@@ -70,13 +70,14 @@ use workforce_agent::runner::AgentRunner;
 use crate::hosts::TurnHost;
 use crate::serve::{
     answer_is_code_shaped, build_prior_messages_reading, data_claim_grounding_skip,
-    end_turn_record, infer_task_type, is_person, is_workflow_step_session, prompt_privacy,
-    prompt_visibility, record_round_cap_continuation, render_shared_visibility_block,
-    render_slack_identity_block, reply_only, save_refreshing_archiving, save_turn,
-    select_visible_other_sessions, session_owner_for_turn, stop_turn_record, worker_tool_patterns,
-    AgentService, IsolatedRoute, IsolatedRun, MessageProgress, PromptPrivacy, RunAuthor,
-    SharedReplay, Skip, TurnInbox, TurnOutcome, CLAIM_GROUNDING_MIN_RESPONSE,
-    COMMITMENT_CHECK_TIMEOUT_SECS, CURATION_DATABASE_READ_TOOLS, REPLY_REVIEW_BACKSTOP_SLACK,
+    end_turn_record, infer_task_type, is_person, is_workflow_step_session, notice_only,
+    prompt_privacy, prompt_visibility, record_round_cap_continuation,
+    render_shared_visibility_block, render_slack_identity_block, reply_only,
+    save_refreshing_archiving, save_turn, select_visible_other_sessions, session_owner_for_turn,
+    stop_turn_record, worker_tool_patterns, AgentService, IsolatedRoute, IsolatedRun,
+    MessageProgress, PromptPrivacy, RunAuthor, SharedReplay, Skip, TurnInbox, TurnOutcome,
+    CLAIM_GROUNDING_MIN_RESPONSE, COMMITMENT_CHECK_TIMEOUT_SECS, CURATION_DATABASE_READ_TOOLS,
+    REPLY_REVIEW_BACKSTOP_SLACK,
 };
 
 /// Per-session runner-slot lifecycle (single write-lock acquisition each, no
@@ -5288,7 +5289,7 @@ pub(crate) async fn process_message_with_progress(
                     tool_count: 0,
                 })
                 .await;
-            Ok(reply_only(denied))
+            Ok(notice_only(denied))
         });
         return Ok(MessageProgress {
             progress_rx,
@@ -6358,7 +6359,7 @@ pub(crate) async fn stream_admitted(
                         turn_journal.clear();
                         end_turn_record(&sessions, &session.id, &turn_token_for_task);
                         saved?;
-                        return Ok(reply_only(text));
+                        return Ok(notice_only(text));
                     }
                 };
                 if let Some(kept) = crate::spoken_text::kept_answer(&session, &result.response) {

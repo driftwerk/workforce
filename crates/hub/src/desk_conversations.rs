@@ -105,7 +105,8 @@ fn said(
         MessageRole::System | MessageRole::Tool => return None,
     };
     let trimmed = entry.content.trim();
-    if entry.tool_metadata.is_some() || crate::desk_surface::hub_note(trimmed) {
+    let retold = entry.desk.as_ref().is_some_and(|mark| mark.retold);
+    if retold || entry.tool_metadata.is_some() || crate::desk_surface::hub_note(trimmed) {
         return None;
     }
     let mut mark = entry.desk.clone();

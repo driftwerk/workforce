@@ -18,12 +18,18 @@ pub const ROUND_NOTICES: usize = 40;
 pub const ROUND_CHARS: usize = 48_000;
 
 const HEAD: &str = "[Notices since your last look, oldest first]";
-/// What a round carrying the person's own words tells the boss first.
+/// What a round carrying the person's own words alone tells the boss
+/// first.
 pub const REPLYING: &str = "[The person wrote to you] The words you end this turn with reach them \
 as your reply to what they wrote: give your whole answer there, with every diagram, table, code \
-block or image in it. Words between your calls reach no one. Use the other notices to answer them, \
-but say nothing about those notices there: tell the person what else of them matters with \
-crew.tell_person.";
+block or image in it. Words between your calls reach no one.";
+/// What a round carrying the person's own words among other notices tells
+/// the boss first: its closing words may be about those, so they reach no
+/// one.
+pub const TELLING: &str = "[The person wrote to you, among other notices] Answer them with \
+crew.tell_person, your whole answer with every diagram, table, code block or image in it, and \
+done: true when it finishes what they asked. This turn carries other notices too, so the words \
+you end it with reach no one, nor do words between your calls.";
 /// What the key of the notice briefing a helper on its ask starts with.
 pub const BRIEF: &str = "helper:brief:";
 /// What a round's parts, and its entries, are set apart by.
@@ -77,6 +83,12 @@ pub fn alike(notices: &[Notice], phones: &HashSet<Uuid>, limited: &HashSet<Uuid>
         .collect()
 }
 
+/// Whether `n` is a notice beside the person's words: neither theirs nor a
+/// helper's brief on their ask.
+pub fn beside(n: &Notice) -> bool {
+    n.notice.kind != NoticeKind::Person && !briefs(n)
+}
+
 /// Whether `n` briefs a helper on the person's ask it helps with.
 pub fn briefs(n: &Notice) -> bool {
     n.notice.kind == NoticeKind::Handed && n.notice.dedupe.starts_with(BRIEF)
@@ -84,7 +96,8 @@ pub fn briefs(n: &Notice) -> bool {
 
 /// A round's input: Desk's mark that it isn't the person's own message,
 /// what is owed whole first (`regiven`), that its closing words are its
-/// reply when `batch` carries the person's words ([`REPLYING`]), then
+/// reply when `batch` carries the person's words alone ([`REPLYING`]) or
+/// that a tell is when it carries other notices too ([`TELLING`]), then
 /// `batch` numbered in order; and where each of the person's words in it
 /// sits.
 pub fn laid_out(regiven: Option<&str>, batch: &[Notice], tz: Tz) -> (String, Vec<WordsAt>) {
@@ -112,7 +125,10 @@ pub fn laid_out(regiven: Option<&str>, batch: &[Notice], tz: Tz) -> (String, Vec
     let replying = batch
         .iter()
         .any(|n| n.notice.kind == NoticeKind::Person || briefs(n))
-        .then(|| REPLYING.to_string());
+        .then(|| match batch.iter().any(beside) {
+            true => TELLING.to_string(),
+            false => REPLYING.to_string(),
+        });
     let text = std::iter::once(CHECK_IN.to_string())
         .chain(regiven.map(str::to_string))
         .chain(replying)
@@ -269,7 +285,8 @@ mod tests {
     }
 
     #[test]
-    fn a_round_of_the_person_s_words_says_its_closing_words_are_its_reply_and_no_other_does() {
+    fn a_round_of_the_person_s_words_alone_says_its_closing_words_are_its_reply_and_no_other_does()
+    {
         let theirs = [notice(1, NoticeKind::Person, "Draw the release flow.", 0)];
         let (said, words) = laid_out(Some("[Your work list]"), &theirs, chrono_tz::UTC);
         let (list, replying, notices) = (
@@ -290,8 +307,10 @@ mod tests {
         ];
         let (said, words) = laid_out(None, &mixed, chrono_tz::UTC);
         assert!(
-            said.contains(REPLYING) && said.contains("Ticket 3 finished."),
-            "a round mixing their words with notices replies to their words: {said}"
+            said.contains(TELLING)
+                && !said.contains(REPLYING)
+                && said.contains("Ticket 3 finished."),
+            "a round mixing their words with notices answers them with a tell: {said}"
         );
         assert_eq!(
             &said[words[0].within(&said).unwrap()],

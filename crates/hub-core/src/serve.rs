@@ -3273,6 +3273,16 @@ pub fn reply_only(response: String) -> RunResult {
     }
 }
 
+/// A turn's result that is only the hub's notice `notice`, as when the turn
+/// wasn't admitted or no route could serve it: its whole response, and none
+/// of it the agent's words ([`RunResult::agent_response`]).
+pub fn notice_only(notice: String) -> RunResult {
+    RunResult {
+        gate_notice: Some(notice.clone()),
+        ..reply_only(notice)
+    }
+}
+
 /// The streaming handle returned by [`AgentService::process_message_with_progress`]:
 /// the live `ProgressEvent` stream, the run's join handle, the resolved session
 /// id, the cancellation token, and the turn's deterministic code citations.

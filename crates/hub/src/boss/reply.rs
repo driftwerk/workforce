@@ -25,6 +25,8 @@ use crate::desk_crew::CrewHub;
 use crate::gateway::GatewayState;
 
 const TELL: &str = "crew.tell_person";
+/// The tool that passes work to a session the boss runs, as a message.
+const SEND: &str = "crew.send";
 const FENCES: [char; 2] = ['`', '~'];
 /// How often a reply is tried before its asks are left unreplied, and how
 /// long the first retry waits, each doubling it.
@@ -67,8 +69,9 @@ pub(crate) struct Reply {
     pub finished: Option<Uuid>,
     /// The asks it answers, wherever they were said.
     pub answers: Vec<Uuid>,
-    /// The id it is posted as: that of the person's words the turn heard,
-    /// so words given again after a lost turn are replied to once.
+    /// The id it is posted as: of the person's words the turn heard and its
+    /// own, so the same answer to words given again after a lost turn is
+    /// posted once ([`reply_id`]).
     pub id: String,
 }
 
@@ -82,10 +85,10 @@ struct Owed {
 }
 
 impl Owed {
-    /// Whether its ask was closed: by a reaction to its words, or a tell
-    /// that finished it.
+    /// Whether its ask was closed by what answered the person: a reaction
+    /// to its words, or a tell that finished it ([`asks::answered_whole`]).
     fn closed(&self) -> bool {
-        self.ask.as_ref().is_some_and(|ask| !ask.state.is_open())
+        self.ask.as_ref().is_some_and(asks::answered_whole)
     }
 
     /// The thread of the DM its words were said in, if any.
@@ -101,44 +104,61 @@ impl Owed {
     }
 }
 
-/// What the turn of `c` that left `result` replies to the person with: its
-/// closing words, when it was not cut at its budget and of the words it
-/// heard, still `c`'s, one is unanswered ([`Owed::closed`],
+/// What the turn of `c` that left `result` replies to the person with, when
+/// it was not cut at its budget and of the words it heard, still `c`'s, any
+/// is owed one: only the hub's notice, finishing nothing, when the turn ran
+/// no words of its own (it wasn't admitted, or no route served it); else
+/// its closing words, when one is unanswered ([`Owed::closed`],
 /// [`Said::answers`]), or any is and those words hold a block no tell
 /// carried, told with what the compile gate added to them; else that
 /// alone, when it added any to words that told every one of them already,
-/// left to the turn given those still unanswered otherwise. They finish
-/// the one ask they answer where they go, unless the turn ran out of
-/// rounds, waits on an approver or left work going on ([`goes_on`]).
+/// left to the turn given those still unanswered otherwise. Closing words
+/// of a round given other notices beside the person's words
+/// ([`BossTurn::mixed`]) reach no one: such a round answers them with a
+/// tell, or the turn given them alone after it ([`untold`]) does. They
+/// finish the one ask they answer where they go, unless the turn ran out
+/// of rounds, waits on an approver, left work going on ([`goes_on`]) or
+/// answers for a turn that left them unanswered, whose reply says what is
+/// still to do.
 pub(crate) async fn reply(
     store: &dyn BossStore,
     c: &Conversation,
     turn: &BossTurn,
     result: &RunResult,
 ) -> Option<Reply> {
-    let text = result.agent_response().trim().to_string();
-    if text.is_empty() || result.budget_capped {
+    if result.budget_capped {
         return None;
     }
+    let text = result.agent_response().trim().to_string();
+    let gated = result
+        .gate_notice
+        .as_deref()
+        .map(str::trim)
+        .filter(|notice| !notice.is_empty());
     let owed = owed(store, c, turn, result).await;
-    let items: Vec<WorkItem> = owed.iter().filter_map(|o| o.ask.clone()).collect();
     let main = c.holds().is_none();
-    let calls = &result.tool_invocations;
-    let said: Vec<Said> = calls
-        .iter()
-        .enumerate()
-        .filter_map(|(at, call)| Said::of(call, at + 1 == calls.len()))
-        .collect();
+    let heard: Vec<Uuid> = owed.iter().map(|o| o.id(c)).collect();
+    let posted = |last: &Owed, text: &str, answering: &[&Owed], finished| Reply {
+        place: match main {
+            true => Some(last.thread().unwrap_or_else(|| person::DM.to_string())),
+            false => None,
+        },
+        id: reply_id(c, &heard, text),
+        answers: answering.iter().map(|o| o.id(c)).collect(),
+        text: text.to_string(),
+        finished,
+    };
+    if text.is_empty() {
+        return Some(posted(owed.last()?, gated?, &[], None));
+    }
+    let said = said_of(result);
     let told_blocks: BTreeSet<String> = said.iter().flat_map(|s| blocks(&s.text)).collect();
     let unsaid_block = blocks(&text).iter().any(|b| !told_blocks.contains(b));
     let repeats = said
         .iter()
         .filter(|s| s.answering)
         .any(|s| s.repeats(&text));
-    let unanswered: Vec<&Owed> = owed
-        .iter()
-        .filter(|o| !o.closed() && !said.iter().any(|s| s.answers(o, &text, &items, main)))
-        .collect();
+    let unanswered = unanswered(&owed, &said, &text, main);
     let all_answered = unanswered.is_empty();
     let retold = all_answered && unsaid_block;
     let answering: Vec<&Owed> = match retold {
@@ -149,19 +169,16 @@ pub(crate) async fn reply(
         .last()
         .copied()
         .or_else(|| owed.last().filter(|_| retold))
-        .filter(|_| !repeats);
-    let gated = result
-        .gate_notice
-        .as_deref()
-        .map(str::trim)
-        .filter(|notice| all_answered && !notice.is_empty());
-    let (last, text, answering) = match (last, gated) {
+        .filter(|_| !repeats && !turn.mixed(result));
+    let (last, text, answering) = match (last, gated.filter(|_| all_answered)) {
         (Some(last), _) => (last, result.response.trim(), answering),
-        (None, Some(notice)) => (owed.last()?, notice, Vec::new()),
+        (None, Some(notice)) => return Some(posted(owed.last()?, notice, &[], None)),
         (None, None) => return None,
     };
     let thread = last.thread();
+    let calls = &result.tool_invocations;
     let finishes = !result.hit_round_cap
+        && turn.answering().count() == 1
         && !calls
             .iter()
             .any(|t| t.output.get(ROUTED).is_some() || goes_on(t));
@@ -177,43 +194,80 @@ pub(crate) async fn reply(
             .map(|ask| ask.id),
         _ => None,
     };
-    let heard: Vec<Uuid> = owed.iter().map(|o| o.id(c)).collect();
-    Some(Reply {
-        place: match main {
-            true => Some(thread.unwrap_or_else(|| person::DM.to_string())),
-            false => None,
-        },
-        id: reply_id(c, &heard),
-        answers: answering.iter().map(|o| o.id(c)).collect(),
-        text: text.to_string(),
-        finished,
-    })
+    Some(posted(last, text, &answering, finished))
+}
+
+/// The keys of the person's words the turn of `c` that left `result` heard,
+/// still `c`'s, that no tell answered ([`Said::answers`]) in a round given
+/// other notices beside them ([`BossTurn::mixed`]), whose closing words
+/// reach no one: those the turn given them alone after it answers.
+pub(crate) async fn untold(
+    store: &dyn BossStore,
+    c: &Conversation,
+    turn: &BossTurn,
+    result: &RunResult,
+) -> Vec<String> {
+    if !turn.mixed(result) {
+        return Vec::new();
+    }
+    let owed = owed(store, c, turn, result).await;
+    let text = result.agent_response();
+    unanswered(&owed, &said_of(result), text.trim(), c.holds().is_none())
+        .into_iter()
+        .map(|o| o.key.clone())
+        .collect()
+}
+
+/// What the calls of the run that left `result` told the person.
+fn said_of(result: &RunResult) -> Vec<Said> {
+    let calls = &result.tool_invocations;
+    calls
+        .iter()
+        .enumerate()
+        .filter_map(|(at, call)| Said::of(call, at + 1 == calls.len()))
+        .collect()
+}
+
+/// Those of `owed` neither closed by what answered the person nor answered
+/// by any of `said`, a turn ending on `closing` in `main` or not.
+fn unanswered<'o>(owed: &'o [Owed], said: &[Said], closing: &str, main: bool) -> Vec<&'o Owed> {
+    let items: Vec<WorkItem> = owed.iter().filter_map(|o| o.ask.clone()).collect();
+    owed.iter()
+        .filter(|o| !o.closed() && !said.iter().any(|s| s.answers(o, closing, &items, main)))
+        .collect()
 }
 
 /// Whether `call` left work going on past its turn: a card put to the
-/// person, a session started, a wait set.
+/// person, a session started, work passed to a session it runs, a wait
+/// started.
 fn goes_on(call: &ToolInvocation) -> bool {
+    let said = |key: &str, words: &[&str]| {
+        call.input
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_none_or(|said| said.is_empty() || words.contains(&said))
+    };
     call.success
         && match call.tool_name.as_str() {
-            crate::desk_crew::ASK => call
-                .input
-                .get("action")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .is_none_or(|action| action.is_empty() || action == "ask"),
-            name => name == super::tools::START || name == super::watch::WATCH,
+            crate::desk_crew::ASK => said("action", &["ask"]),
+            SEND => said("kind", &["tell"]),
+            super::watch::WATCH => said("action", &["start"]),
+            name => name == super::tools::START,
         }
 }
 
-/// The id `c` posts the reply of a turn that heard the asks `heard` as:
-/// the same for any turn of the same start of `c` given them.
-fn reply_id(c: &Conversation, heard: &[Uuid]) -> String {
+/// The id `c` posts `text` as, the reply of a turn that heard the asks
+/// `heard`: the same for any turn of the same start of `c` given them that
+/// replies with the same words, so they are posted once however often they
+/// are given, and a different answer is posted as a reply of its own.
+fn reply_id(c: &Conversation, heard: &[Uuid], text: &str) -> String {
     let starts = c.child.as_ref().map_or(0, |k| k.starts);
     let ids: BTreeSet<String> = heard.iter().map(Uuid::to_string).collect();
     let ids: Vec<String> = ids.into_iter().collect();
     Uuid::new_v5(
         &c.id,
-        format!("reply:{starts}:{}", ids.join(",")).as_bytes(),
+        format!("reply:{starts}:{}:{}", ids.join(","), squeezed(text)).as_bytes(),
     )
     .to_string()
 }
@@ -845,6 +899,18 @@ mod tests {
                 json!({ "goal": "Fix the flaky login test" }),
             ),
             (super::super::watch::WATCH, json!({ "minutes": 30 })),
+            (
+                super::super::watch::WATCH,
+                json!({ "action": "start", "minutes": 30 }),
+            ),
+            (
+                SEND,
+                json!({ "session_id": "s-1", "message": "Rerun the suite." }),
+            ),
+            (
+                SEND,
+                json!({ "session_id": "s-1", "kind": "tell", "message": "Rerun it." }),
+            ),
         ] {
             let (store, c, turn) = heard(&["dm:m1"]).await;
             let left = closing("On it.", vec![tool_call(tool, input.clone(), true)]);
@@ -873,6 +939,115 @@ mod tests {
             let replied = reply(store.as_ref(), &c, &turn, &left).await.unwrap();
             assert_eq!(replied.finished, Some(ask_of(&c, "dm:m1")), "{action}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_watch_listed_or_ended_or_a_session_asked_leaves_nothing_going_on() {
+        for (tool, input) in [
+            (super::super::watch::WATCH, json!({ "action": "list" })),
+            (
+                super::super::watch::WATCH,
+                json!({ "action": "end", "watch_id": "w-1" }),
+            ),
+            (
+                SEND,
+                json!({ "session_id": "s-1", "kind": "ask", "message": "Is it green?" }),
+            ),
+        ] {
+            let (store, c, turn) = heard(&["dm:m1"]).await;
+            let left = closing(
+                "PR 12 is green.",
+                vec![tool_call(tool, input.clone(), true)],
+            );
+            let replied = reply(store.as_ref(), &c, &turn, &left).await.unwrap();
+            assert_eq!(replied.finished, Some(ask_of(&c, "dm:m1")), "{input}");
+        }
+    }
+
+    /// The turn given to answer for one that left the person's words
+    /// unanswered says what is still to do, so its reply finishes nothing.
+    #[tokio::test]
+    async fn a_reply_answering_for_a_turn_that_left_it_unanswered_finishes_nothing() {
+        let (store, c, turn) = heard(&["dm:m1"]).await;
+        let again = BossTurn::answering_for("t:2".into(), &turn, vec!["dm:m1".into()]);
+        let left = closing(
+            "The export is fixed; the import is still to do.",
+            Vec::new(),
+        );
+        let replied = reply(store.as_ref(), &c, &again, &left).await.unwrap();
+        assert_eq!(replied.answers, [ask_of(&c, "dm:m1")]);
+        assert_eq!(replied.finished, None, "{replied:?}");
+    }
+
+    /// "On it.", the ask marked done with crew.work, then the answer: the
+    /// work list closing it told the person nothing, so the answer is the
+    /// reply.
+    #[tokio::test]
+    async fn the_answer_after_on_it_and_crew_work_done_reaches_the_person() {
+        let (store, c, turn) = heard(&["dm:m1"]).await;
+        let on_it = tell(json!({ "text": "On it." }));
+        asks::replied(store.as_ref(), &c, None).await.unwrap();
+        let ask = store.item(ask_of(&c, "dm:m1")).await.unwrap().unwrap();
+        store
+            .save_item(&WorkItem {
+                state: crate::boss::store::ItemState::Done,
+                evidence: Some("PR 12 merged".into()),
+                done_at: Some(chrono::Utc::now()),
+                ..ask
+            })
+            .await
+            .unwrap();
+        let work_done = tool_call(
+            work::NAME,
+            json!({ "action": "done", "id": "x", "evidence": "PR 12 merged" }),
+            true,
+        );
+        let left = closing("PR 12 is merged.", vec![on_it, work_done]);
+        let replied = reply(store.as_ref(), &c, &turn, &left).await.unwrap();
+        assert_eq!(replied.text, "PR 12 is merged.");
+        assert_eq!(replied.answers, [ask_of(&c, "dm:m1")]);
+        assert_eq!(replied.finished, None, "closed already");
+    }
+
+    /// The hub's refusal of a turn (its budget, no route) is told the
+    /// person as a notice, answering and finishing nothing.
+    #[tokio::test]
+    async fn a_turn_the_hub_refused_tells_its_notice_and_finishes_nothing() {
+        let (store, c, turn) = heard(&["dm:m1"]).await;
+        let refused = "Your daily budget is spent; this agent answers again tomorrow.";
+        let left = crate::serve::notice_only(refused.into());
+        let replied = reply(store.as_ref(), &c, &turn, &left).await.unwrap();
+        assert_eq!(replied.text, refused);
+        assert!(replied.answers.is_empty(), "{replied:?}");
+        assert_eq!(replied.finished, None);
+        let ask = store.item(ask_of(&c, "dm:m1")).await.unwrap().unwrap();
+        assert!(ask.state.is_open(), "the ask is still to do");
+        let (store, c, _) = heard(&[]).await;
+        let none = BossTurn::new("t:1".into(), &[]);
+        assert_eq!(
+            reply(store.as_ref(), &c, &none, &left).await,
+            None,
+            "a turn that heard no one tells no one"
+        );
+    }
+
+    /// A reply is posted under an id of the words it heard and its own: the
+    /// same answer once however often it is given, a different one apart.
+    #[tokio::test]
+    async fn a_reply_s_id_is_of_the_words_it_heard_and_its_own() {
+        let (store, c, turn) = heard(&["dm:m1"]).await;
+        let id = |words: &'static str| {
+            let (store, c, turn) = (store.clone(), c.clone(), turn.clone());
+            async move {
+                reply(store.as_ref(), &c, &turn, &closing(words, Vec::new()))
+                    .await
+                    .unwrap()
+                    .id
+            }
+        };
+        let first = id("Billing is done.").await;
+        assert_eq!(id("Billing  is\ndone.").await, first, "the same words");
+        assert_ne!(id("Billing and auth are done.").await, first);
     }
 
     #[tokio::test]
