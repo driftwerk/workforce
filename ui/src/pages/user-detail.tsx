@@ -237,6 +237,12 @@ export default function UserDetailPage() {
     );
   };
 
+  const refused = update.error && (
+    <p className="text-sm text-destructive dark:text-red-400" role="alert">
+      {apiErrorMessage(update.error)}
+    </p>
+  );
+
   const linkedEntries = Object.entries(user.linked_ids ?? {});
 
   const handleLinkAdd = () => {
@@ -286,6 +292,7 @@ export default function UserDetailPage() {
           )}
         </div>
       </div>
+      {!update.variables?.linked_ids && refused}
 
       <UserDetailTabs
         userId={user.id}
@@ -376,6 +383,7 @@ export default function UserDetailPage() {
           <CardTitle className="text-base">Linked Identities</CardTitle>
         </CardHeader>
         <CardContent className="space-y-3">
+          {update.variables?.linked_ids && refused}
           {linkedEntries.map(([platform, platformId]) => (
             <div
               key={platform}
