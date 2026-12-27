@@ -17,6 +17,7 @@ use super::{
 };
 use crate::boss::channels::MAX_OPEN;
 use crate::boss::helpers::is_ended;
+use crate::boss::work::asks;
 use crate::boss::BossKey;
 use crate::hub_core::subscriptions::CliKind;
 
@@ -102,7 +103,8 @@ impl Rows {
 impl Rows {
     /// Leaves every notice of `id`'s not done done with `note` at `now`,
     /// recording first, oldest first, each one `told` words for its main,
-    /// from the phone it came from: whether any was.
+    /// from the phone it came from, the person's words an ask of main's
+    /// unless they have one: whether any was.
     fn left(
         &mut self,
         id: Uuid,
@@ -110,13 +112,27 @@ impl Rows {
         now: DateTime<Utc>,
         told: impl Fn(&Notice) -> Option<NewNotice>,
     ) -> Result<bool> {
-        let left: Vec<(NewNotice, Option<bool>, Option<Uuid>)> = self
+        let mut left: Vec<(NewNotice, Option<bool>, Option<Uuid>)> = Vec::new();
+        let mut asked: Vec<WorkItem> = Vec::new();
+        for n in self
             .inbox
             .values()
             .filter(|n| n.notice.conversation == id && n.state != NoticeState::Done)
-            .filter_map(|n| told(n).map(|notice| (notice, n.ended_well, n.phone)))
-            .collect();
+        {
+            if let Some(notice) = told(n) {
+                asked.extend(asks::asked(id, notice.conversation, &n.notice, now));
+                left.push((notice, n.ended_well, n.phone));
+            }
+        }
         let said = self.copied(&left)?;
+        for ask in asked {
+            let there = self.items.values().any(|i| {
+                i.id == ask.id || (i.conversation == ask.conversation && i.source == ask.source)
+            });
+            if !there {
+                self.items.insert(ask.id, ask);
+            }
+        }
         for n in self.notices(id).filter(|n| n.state != NoticeState::Done) {
             n.state = NoticeState::Done;
             n.done_at = Some(now);

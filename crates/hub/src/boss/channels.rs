@@ -17,6 +17,7 @@ use super::notices::quoted_own;
 use super::store::{
     BossStore, ChannelState, Child, Conversation, NewNotice, Notice, NoticeKind, PauseWhy, WorkItem,
 };
+use super::work::asks;
 use super::{dm, notices, work, Bosses};
 use crate::conversation_seed::{render, SeedLine, SeedScope};
 
@@ -613,6 +614,42 @@ pub(crate) async fn left_for_main(
 /// kept there by, before the row they were moved from.
 const MOVED: &str = "moved:";
 
+/// What tells main the person's words `text`, kept by `dedupe`, which the
+/// child `to`, named `name`, can't answer now: with the ask of them, which
+/// main's answer must name, as they weren't written to it.
+fn wrote(to: Uuid, name: &str, dedupe: &str, text: &str) -> String {
+    format!(
+        "{}\nThis is ask {} on your work list: name it with ask as you tell them your answer.",
+        Event::Wrote.told(name, text),
+        work::handle(asks::ask_id(to, dedupe))
+    )
+}
+
+/// Tells `child`'s main the person's words `heard`, said as `text`, which
+/// `child` can't answer now, an ask of main's first, so they are owed until
+/// they are answered. A thread tells main nothing ([`tell_main`]).
+pub(crate) async fn wrote_to_main(
+    bosses: &Bosses,
+    child: &Conversation,
+    heard: &NewNotice,
+    text: &str,
+) -> Result<()> {
+    if child.child.as_ref().is_none_or(Child::is_thread) {
+        return Ok(());
+    }
+    let store = bosses.store.as_ref();
+    // Masked as a notice of them is kept, as the ask is made of one.
+    let kept = NewNotice {
+        text: workforce_common::financial::masked_text(&heard.text),
+        ..heard.clone()
+    };
+    if let Some(ask) = asks::asked(child.id, child.root(), &kept, store.now().await?) {
+        store.add_item(&ask).await?;
+    }
+    let told = |name: &str| wrote(child.id, name, &heard.dedupe, text);
+    tell_main_as(bosses, child, Event::Wrote, &heard.dedupe, told).await
+}
+
 /// What [`left_for_main`] tells `child`'s main of `left`, `child` named
 /// `name`, at `at`: the person's words, moved to it from main too, as theirs.
 fn left_told(
@@ -627,7 +664,12 @@ fn left_told(
         to_main(child, event, &left.notice.dedupe, text, at)
     };
     match left.notice.kind {
-        NoticeKind::Person | NoticeKind::PersonElsewhere => Some(told(Event::Wrote)),
+        NoticeKind::Person => {
+            let key = &left.notice.dedupe;
+            let text = wrote(child.id, name, key, &left.notice.text);
+            Some(to_main(child, Event::Wrote, key, text, at))
+        }
+        NoticeKind::PersonElsewhere => Some(told(Event::Wrote)),
         NoticeKind::Handed if left.notice.dedupe.starts_with(MOVED) => Some(told(Event::Wrote)),
         NoticeKind::Handed if super::helpers::from_main(&left.notice) => {
             (!by_main).then(|| told(Event::Unheard))

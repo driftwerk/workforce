@@ -7,6 +7,7 @@ use uuid::Uuid;
 use workforce_common::session::reassigned_channel;
 
 use super::*;
+use crate::boss::work::asks;
 
 /// A time a store keeps exactly: Postgres keeps microseconds.
 fn exact(at: DateTime<Utc>) -> DateTime<Utc> {
@@ -4084,6 +4085,61 @@ async fn started_helper(store: &dyn BossStore, main: &Conversation) -> (Conversa
     (started, ask)
 }
 
+/// The person's words a helper leaves as it ends, or that come after, are
+/// each an ask of main's, once; those that have one keep it as it is.
+async fn words_an_ended_helper_left_are_asks_of_mains(store: &dyn BossStore) {
+    let main = conversation(store, &unique("person"), "main").await;
+    let (helper, _) = started_helper(store, &main).await;
+    let ask_of = |dedupe: &str| asks::ask_id(helper.id, dedupe);
+    let seq = |dedupe: &'static str| async move {
+        store
+            .record(&notice(helper.id, NoticeKind::Person, dedupe))
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    let taken = seq("dm:taken").await;
+    store.give(helper.id, &[taken], "turn-1").await.unwrap();
+    let given = store.noticed(helper.id, "dm:taken").await.unwrap().unwrap();
+    asks::track(store, &helper, &[given]).await.unwrap();
+    let answered = store.item(ask_of("dm:taken")).await.unwrap().unwrap();
+    store
+        .save_item(&WorkItem {
+            state: ItemState::Done,
+            ..answered
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    seq("dm:left").await;
+
+    let told = told_main(main.id);
+    let end = || store.end_helper(helper.id, 1, "ended", &[], claims_lapsed(), &told);
+    end().await.unwrap().unwrap();
+    let left = store.item(ask_of("dm:left")).await.unwrap().unwrap();
+    assert_eq!(
+        (left.conversation, left.held_by, left.kind, left.state),
+        (main.id, None, ItemKind::Ask, ItemState::Open),
+        "main's to answer"
+    );
+    assert_eq!(left.title, "notice dm:left");
+    assert_eq!(left.source.as_deref(), Some("asked:dm:left"));
+    assert_eq!(left.replied_at, None);
+    let kept = store.item(ask_of("dm:taken")).await.unwrap().unwrap();
+    assert_eq!(kept.state, ItemState::Done, "answered already");
+
+    seq("dm:late").await;
+    end().await.unwrap().unwrap();
+    end().await.unwrap().unwrap();
+    let open = store.items(main.id, true).await.unwrap();
+    let open: HashSet<Uuid> = open
+        .iter()
+        .filter(|i| asks::is_ask(i))
+        .map(|i| i.id)
+        .collect();
+    assert_eq!(open, HashSet::from([ask_of("dm:left"), ask_of("dm:late")]));
+}
+
 /// A turn that runs on past the end of its helper leaves the work it adds
 /// to main: nothing hands back what a helper that ended is given later.
 async fn work_added_for_an_ended_helper_is_mains(store: &dyn BossStore) {
@@ -4418,10 +4474,11 @@ mod memory {
         archiving,
         charges,
         digests,
+        work_added_for_an_ended_helper_is_mains,
+        words_an_ended_helper_left_are_asks_of_mains,
         watch_children,
         helper_children,
         helper_starts_and_ends,
-        work_added_for_an_ended_helper_is_mains,
         helper_starts_and_ends_racing
     );
 
@@ -4541,10 +4598,11 @@ mod postgres {
         archiving,
         charges,
         digests,
+        work_added_for_an_ended_helper_is_mains,
+        words_an_ended_helper_left_are_asks_of_mains,
         watch_children,
         helper_children,
         helper_starts_and_ends,
-        work_added_for_an_ended_helper_is_mains,
         helper_starts_and_ends_racing
     );
 

@@ -919,6 +919,77 @@ pub(super) async fn an_ask_closes_only_once_a_reply_reached_the_person(store: Ar
     );
 }
 
+/// Main's word on something else is no reply to what a helper has, nor to
+/// what the person wrote to one that ended: main says which it answers.
+pub(super) async fn main_replies_by_name_to_what_a_helper_has_or_left(store: Arc<dyn BossStore>) {
+    let main = conversation(store.as_ref()).await;
+    let ask = asked(store.as_ref(), &main, "m1", "why is the export slow?").await;
+    let helper = store
+        .ensure_helper(Uuid::new_v4(), &main, ask.id, "row-1")
+        .await
+        .unwrap();
+    let notice = |kind, dedupe: &str, text: &str| NewNotice {
+        conversation: helper.id,
+        kind,
+        source: "desk".into(),
+        about: None,
+        dedupe: dedupe.into(),
+        text: text.into(),
+        at: Utc::now().trunc_subsecs(6),
+        digest: None,
+    };
+    let brief = notice(NoticeKind::Handed, "helper:brief:1", "Find why.");
+    store
+        .start_helper(helper.id, 0, ask.id, &brief)
+        .await
+        .unwrap()
+        .unwrap();
+    let tells = |done: bool, named: Vec<Uuid>| {
+        let (store, main) = (Arc::clone(&store), main.clone());
+        async move {
+            let (said, place) = (
+                "Told the person.".to_string(),
+                Some(crate::boss::person::DM),
+            );
+            asks::told_naming(store.as_ref(), &main, said, done, place, &named).await
+        }
+    };
+    let replied = |id: Uuid| {
+        let store = Arc::clone(&store);
+        async move { !asks::unreplied(&store.item(id).await.unwrap().unwrap()) }
+    };
+    tells(false, Vec::new()).await;
+    assert!(!replied(ask.id).await, "its helper has yet to answer it");
+    tells(false, vec![ask.id]).await;
+    assert!(replied(ask.id).await, "main answered it itself, by name");
+
+    let words = notice(NoticeKind::Person, "dm:m2", "and the import?");
+    store.record(&words).await.unwrap().unwrap();
+    let told = |left: &Notice| {
+        (left.notice.kind == NoticeKind::Person).then(|| NewNotice {
+            conversation: main.id,
+            kind: NoticeKind::Channel,
+            ..left.notice.clone()
+        })
+    };
+    store
+        .end_helper(helper.id, 1, "ended", &[], Utc::now(), &told)
+        .await
+        .unwrap()
+        .unwrap();
+    let left = asks::ask_id(helper.id, "dm:m2");
+    tells(true, Vec::new()).await;
+    assert!(!replied(left).await, "said of something else");
+    let done = json!({ "action": "done", "id": handle(left) });
+    let (ok, said) = call(&store, &main, done.clone()).await;
+    assert!(!ok && said == asks::UNREPLIED, "{said}");
+
+    let said = tells(false, vec![left]).await;
+    assert_eq!(said, "Told the person.", "progress closes nothing");
+    let (ok, said) = call(&store, &main, done).await;
+    assert!(ok, "{said}");
+}
+
 /// The asks one sweep brings back, skipping nothing.
 async fn told_carried(store: &Arc<dyn BossStore>) -> Vec<(Uuid, i64)> {
     asks::tell_carried(store.as_ref(), 10, &HashSet::new())
@@ -1427,6 +1498,7 @@ mod memory {
         an_ask_is_closed_only_when_the_boss_says_it_is_done,
         the_turn_answering_for_an_unanswered_one_closes_its_asks,
         an_ask_closes_only_once_a_reply_reached_the_person,
+        main_replies_by_name_to_what_a_helper_has_or_left,
         a_full_imported_list_never_blocks_an_ask
     );
 }
@@ -1493,6 +1565,7 @@ mod postgres {
             an_ask_is_closed_only_when_the_boss_says_it_is_done(Arc::clone(&store)).await;
             the_turn_answering_for_an_unanswered_one_closes_its_asks(Arc::clone(&store)).await;
             an_ask_closes_only_once_a_reply_reached_the_person(Arc::clone(&store)).await;
+            main_replies_by_name_to_what_a_helper_has_or_left(Arc::clone(&store)).await;
             a_full_imported_list_never_blocks_an_ask(store).await;
             reached.store(true, Ordering::SeqCst);
         })

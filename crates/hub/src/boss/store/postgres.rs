@@ -22,6 +22,7 @@ use super::{
 };
 use crate::boss::channels::MAX_OPEN;
 use crate::boss::helpers::is_ended;
+use crate::boss::work::asks;
 use crate::boss::BossKey;
 use crate::hub_core::subscriptions::CliKind;
 
@@ -261,9 +262,40 @@ async fn handed_in(
     Ok(true)
 }
 
+/// Puts the ask of the person's words `left`, told to their main `root`,
+/// on its list, main's, unless they have one: what is told alone is owed
+/// by nobody.
+async fn asked_in(tx: &Transaction<'_>, left: &Notice, root: Uuid) -> Result<()> {
+    let at = left.done_at.unwrap_or(left.recorded_at);
+    let Some(ask) = asks::asked(left.notice.conversation, root, &left.notice, at) else {
+        return Ok(());
+    };
+    tx.execute(
+        "INSERT INTO work_items (id, conversation, kind, title, detail, state, holder, source, \
+             created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) ON CONFLICT DO NOTHING",
+        &[
+            &ask.id,
+            &ask.conversation,
+            &ask.kind.as_str(),
+            &ask.title,
+            &ask.detail,
+            &ask.state.as_str(),
+            &ask.holder.to_string(),
+            &ask.source,
+            &ask.created_at,
+            &ask.updated_at,
+        ],
+    )
+    .await?;
+    Ok(())
+}
+
 /// Leaves every notice of `id`'s not done done with `note`, recording
 /// first, oldest first, each one `told` words for its main, from the phone
-/// it came from: whether any was.
+/// it came from, the person's words an ask of main's ([`asked_in`]):
+/// whether any was. Under the family's [`hands_locked`] the caller holds,
+/// as a turn there puts the same asks on the list under it.
 async fn left_in(
     tx: &Transaction<'_>,
     id: Uuid,
@@ -292,6 +324,7 @@ async fn left_in(
         said |= workforce_desk::phone::speaking(n.phone, recorded)
             .await?
             .is_some();
+        asked_in(tx, n, notice.conversation).await?;
     }
     Ok(said)
 }
@@ -1070,9 +1103,9 @@ impl BossStore for PostgresBossStore {
         else {
             return Ok(None);
         };
+        hands_locked(&tx, ended.root()).await?;
         let asked = asks_moved_in(&tx, id, ended.root(), settled, lapsed_before).await?;
         let said = left_in(&tx, id, note, told).await?;
-        hands_locked(&tx, ended.root()).await?;
         given_back_in(&tx, id, ended.root()).await?;
         tx.commit().await?;
         Ok(Some((ended, asked || said)))

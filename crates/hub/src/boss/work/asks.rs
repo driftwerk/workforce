@@ -78,11 +78,22 @@ pub fn ask_handle(n: &Notice) -> Option<String> {
         .then(|| handle(ask_id(n.notice.conversation, &n.notice.dedupe)))
 }
 
-/// The ask of `n`, when it is the person's words, made at `now`: open, the
-/// boss's, titled by their first line with all of them in its detail.
+/// The ask of `n`, when it is the person's words, made at `now`, held by
+/// `c` ([`asked`]).
 fn ask_of(c: &Conversation, n: &Notice, now: DateTime<Utc>) -> Option<WorkItem> {
-    let words = (n.notice.kind == NoticeKind::Person).then(|| words_of(&n.notice.text))?;
-    let dedupe = &n.notice.dedupe;
+    asked(c.id, c.root(), &n.notice, now).map(|ask| WorkItem {
+        held_by: c.holds(),
+        ..ask
+    })
+}
+
+/// The ask of `notice`, when it is the person's words given the
+/// conversation `to` of the family whose main is `root`, made at `now`:
+/// open, main's and the boss's, titled by their first line with all of them
+/// in its detail.
+pub fn asked(to: Uuid, root: Uuid, notice: &NewNotice, now: DateTime<Utc>) -> Option<WorkItem> {
+    let words = (notice.kind == NoticeKind::Person).then(|| words_of(&notice.text))?;
+    let dedupe = &notice.dedupe;
     Some(WorkItem {
         kind: ItemKind::Ask,
         title: first_line(&words),
@@ -90,8 +101,7 @@ fn ask_of(c: &Conversation, n: &Notice, now: DateTime<Utc>) -> Option<WorkItem> 
             .map(|w| clip(&w, TEXT_MAX))
             .unwrap_or_default(),
         source: Some(format!("{SOURCE}{dedupe}")),
-        held_by: c.holds(),
-        ..blank(ask_id(c.id, dedupe), c.root(), n.notice.at, now)
+        ..blank(ask_id(to, dedupe), root, notice.at, now)
     })
 }
 
@@ -138,7 +148,8 @@ pub async fn answered(
 /// What the boss is told when it closes an ask it never replied to.
 pub const UNREPLIED: &str = "Not closed: you haven't replied to the person since they asked \
      this, and only crew.tell_person reaches them: your other words are working notes. Send them \
-     your answer with crew.tell_person first (done: true closes it as you tell them).";
+     your answer with crew.tell_person first (done: true closes it as you tell them), naming it \
+     with ask when they wrote it to a helper or a channel, or one has it.";
 
 /// Whether the person still waits on a reply to `ask`, one of theirs: it is
 /// open, and nothing the boss said since reached them where they asked it.
@@ -148,17 +159,25 @@ pub fn unreplied(ask: &WorkItem) -> bool {
 
 /// Has the boss replied to the person on each open ask of their words to
 /// `c` said where it named `place` ([`Via::said_in`]), or anywhere when it
-/// named none: a word of its reached them there now.
+/// named none: a word of its reached them there now. Not on one a child of
+/// `c` has, which that child answers: `c`'s word there is one on it only
+/// when it names it ([`told_naming`]).
 pub async fn replied(store: &dyn BossStore, c: &Conversation, place: Option<&str>) -> Result<()> {
     let now = store.now().await?;
     let asks: Vec<Uuid> = store
         .items(c.root(), true)
         .await?
         .iter()
+        .filter(|i| c.child.is_some() || i.held_by.is_none())
         .filter(|i| asked_of(c, i).is_some_and(|via| place.is_none_or(|p| via.said_in(p))))
         .map(|i| i.id)
         .collect();
     store.replied(&asks, now).await
+}
+
+/// Has the boss replied to the person now on the asks `named`.
+async fn replied_on(store: &dyn BossStore, named: &[Uuid]) -> Result<()> {
+    store.replied(named, store.now().await?).await
 }
 
 /// Forgets what the boss told the person on the asks of their words to `c`
@@ -313,7 +332,9 @@ pub async fn told_with(
 }
 
 /// [`told_with`], closing those of the asks it answers `named` alone when
-/// it names any.
+/// it names any, and kept as its reply on each it names, wherever they
+/// asked it: nothing else says a word of main's answers what they wrote to
+/// a helper that gave it back.
 pub async fn told_naming(
     store: &dyn BossStore,
     c: &Conversation,
@@ -322,7 +343,11 @@ pub async fn told_naming(
     place: Option<&str>,
     named: &[Uuid],
 ) -> String {
-    if let Err(e) = replied(store, c, place).await {
+    let kept = match replied(store, c, place).await {
+        Ok(()) if !named.is_empty() => replied_on(store, named).await,
+        kept => kept,
+    };
+    if let Err(e) = kept {
         tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "a boss's reply to the person wasn't kept on their asks");
     }
     if !done {
