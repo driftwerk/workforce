@@ -473,6 +473,7 @@ impl Reply {
     fn once(&self) -> crate::desk_surface::Once<'_> {
         crate::desk_surface::Once {
             id: &self.id,
+            asks: self.named(),
             heard: Some(&self.heard),
             regiven: self.regiven,
             finishes: self.finished.is_some(),
@@ -501,13 +502,12 @@ async fn told(
                 .overseer_named(&c.key.agent)
                 .ok_or("its boss no longer oversees")?;
             let b = crew.conversing_bound(&c.key.agent, &o.scope)?;
-            let named: Vec<String> = reply.named().iter().map(|id| work::handle(*id)).collect();
             let telling = Telling {
                 text: &reply.text,
                 place: reply.place.as_deref(),
                 kind: None,
                 done,
-                asks: &named,
+                asks: &[],
                 answer: Some(reply.once()),
             };
             crew.tell_person(&b, &c, telling).await?

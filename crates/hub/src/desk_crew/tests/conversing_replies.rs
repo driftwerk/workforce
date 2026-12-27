@@ -903,3 +903,56 @@ async fn a_helper_s_reply_while_its_work_goes_on_answers_the_words_it_was_given(
     })
     .await;
 }
+
+/// The ask of `key` in `c`, marked done with crew.work after a tell said
+/// the turn was on it.
+async fn worked_done(store: &Arc<dyn BossStore>, c: &Conversation, key: &str) -> Uuid {
+    crate::boss::work::asks::replied(store.as_ref(), c, None)
+        .await
+        .unwrap();
+    let id = crate::boss::work::asks::ask_id(c.id, key);
+    let open = store.item(id).await.unwrap().unwrap();
+    store
+        .save_item(&WorkItem {
+            state: ItemState::Done,
+            evidence: Some("PR 12 merged".into()),
+            done_at: Some(chrono::Utc::now()),
+            ..open
+        })
+        .await
+        .unwrap();
+    id
+}
+
+/// "On it.", the ask marked done with crew.work, then the answer, in main
+/// and in a helper: the answer is posted, and the ask stays done.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_answer_after_on_it_and_crew_work_done_is_posted_in_main_and_a_helper() {
+    use crate::boss::closing::tests::result;
+    use crate::boss::reply::{deliver, Teller};
+    const WHOLE: &str = "PR 12 is merged, and its checks are green.";
+    with_stores(|pool, store| async move {
+        let main = Main::readied(pool, &store).await;
+        let teller = Teller::Crew(Arc::downgrade(&main.crew));
+        let c = &main.c;
+        let given = heard(&store, c, "dm:m0", ASKED).await;
+        let ask = worked_done(&store, c, "dm:m0").await;
+        let turn = BossTurn::new(c.latest_turn(), &given);
+        let replied = deliver(&teller, store.as_ref(), c, &turn, &result(WHOLE, &[])).await;
+        assert!(replied.is_some(), "main's answer");
+        assert_eq!(told(&main.rows(c)), [WHOLE]);
+        let done = store.item(ask).await.unwrap().unwrap();
+        assert_eq!(done.state, ItemState::Done, "{done:?}");
+
+        let (helper, _) = main.helped(&store, "Draw me the release flow.").await;
+        let given = heard(&store, &helper, "dm:m2", "Is PR 12 merged?").await;
+        let ask = worked_done(&store, &helper, "dm:m2").await;
+        let turn = BossTurn::new(helper.latest_turn(), &given);
+        let replied = deliver(&teller, store.as_ref(), &helper, &turn, &result(WHOLE, &[])).await;
+        assert!(replied.is_some(), "the helper's answer");
+        assert_eq!(told(&main.rows(c)), [WHOLE, WHOLE]);
+        let done = store.item(ask).await.unwrap().unwrap();
+        assert_eq!(done.state, ItemState::Done, "{done:?}");
+    })
+    .await;
+}
