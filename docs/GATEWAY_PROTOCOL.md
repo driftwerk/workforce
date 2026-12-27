@@ -148,9 +148,8 @@ Before the upgrade, a refusal is what those routes answer, and `429` is too
 much open at once.
 
 Each frame is an object with `type`, `content`, `session_id` and `speakable`
-(the agent's words to the person, unless they were posted quietly; an approval,
-a plan or a question that waits for their answer is speakable even then), and
-those of these that apply:
+(the agent's words to the person, all but a notice posted quietly that asks
+nothing of them), and those of these that apply:
 
 | Field | Meaning |
 |-------|---------|

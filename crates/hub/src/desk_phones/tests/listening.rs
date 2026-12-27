@@ -8,7 +8,7 @@ use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_util::task::AbortOnDropHandle;
 use workforce_agent::runner::ProgressEvent;
 use workforce_common::channels::desk::{
-    DeliveryKind, DeskCard, DeskMark, DeskPlace, DeskTurn, DeskTurnContext, TurnEnd,
+    DeliveryKind, DeskCard, DeskMark, DeskPlace, DeskPointer, DeskTurn, DeskTurnContext, TurnEnd,
 };
 use workforce_desk::crew::{Suggestion, SuggestionState};
 use workforce_desk::phone_message_store::{Begun, MessageState};
@@ -1744,10 +1744,39 @@ async fn a_conversing_boss_is_heard_by_what_it_tells_and_which_message_that_answ
         hub.broadcasts(BroadcastMessage::new(sid.clone(), "stream_start", ""));
         until(&mut ws, "stream_start").await;
         store.settle(conversation, &next_turn).await.unwrap();
+        let quiet = || of_kind(DeliveryKind::Notice, Some(false));
+        let points = |item_id: Option<Uuid>| DeskMark {
+            pointer: Some(DeskPointer {
+                conversation: Uuid::new_v4().to_string(),
+                updates: 1,
+                item_id,
+            }),
+            ..quiet()
+        };
+        let talks = DeskMark {
+            talk: Some(Uuid::new_v4()),
+            ..quiet()
+        };
+        let drafts = DeskMark {
+            draft: Some(Uuid::new_v4()),
+            ..quiet()
+        };
+        let reports = DeskMark {
+            said: Some("problem".into()),
+            ..quiet()
+        };
         for (id, mark, is_spoken) in [
             ("m9", of_kind(DeliveryKind::Reminder, None), true),
-            ("m10", of_kind(DeliveryKind::Notice, None), false),
+            // As the directives' card, an answer that didn't reach its boss
+            // and what an agent sends with its messaging tool are kept.
+            ("m10", of_kind(DeliveryKind::Notice, None), true),
             ("m11", of_kind(DeliveryKind::Notice, Some(true)), true),
+            ("quiet", quiet(), false),
+            ("points", points(None), false),
+            ("asks", points(Some(Uuid::new_v4())), true),
+            ("talks", talks, true),
+            ("drafts", drafts, true),
+            ("reports", reports, true),
             ("m13", of_kind(DeliveryKind::Approval, Some(false)), true),
             ("m14", of_kind(DeliveryKind::Plan, Some(false)), true),
             ("m15", of_kind(DeliveryKind::Question, Some(false)), true),

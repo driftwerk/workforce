@@ -798,11 +798,18 @@ impl Dm {
     }
 }
 
-/// Whether the message `mark` is of was posted quietly, as Desk has it: a
-/// notice unless it notifies. A boss's own words to them never are, whatever
-/// their settings say of pop-ups.
+/// Whether the message `mark` is of is a notice its sender posted quietly.
+/// One of a talk, a draft or a channel that waits for the person isn't: its
+/// stamp only leaves the pop-up to their Needs you list. Nor is a report a
+/// boss weighed, whose stamp is the person's setting for pop-ups.
 fn is_quiet(mark: &DeskMark) -> bool {
-    mark.delivery == Some(DeliveryKind::Notice) && !mark.told && mark.notify != Some(true)
+    let asks = mark.talk.is_some()
+        || mark.draft.is_some()
+        || mark.pointer.as_ref().is_some_and(|p| p.item_id.is_some());
+    mark.delivery == Some(DeliveryKind::Notice)
+        && mark.notify == Some(false)
+        && mark.said.is_none()
+        && !asks
 }
 
 /// Whether `text`, from the phone, asks if the hub is still there.
