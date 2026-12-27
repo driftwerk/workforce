@@ -241,7 +241,7 @@ async fn last_turn(store: &dyn BossStore, sessions: &[Uuid]) -> Result<Option<Tu
 }
 
 /// A session id as a charge names it, on a machine with its machine first.
-fn session_of(charged: &str) -> Option<Uuid> {
+pub(crate) fn session_of(charged: &str) -> Option<Uuid> {
     charged.rsplit('/').next()?.parse().ok()
 }
 

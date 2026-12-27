@@ -562,6 +562,7 @@ async fn a_watch_is_for_one_of_its_own_work_items_and_at_most_fifty_are_open() {
         position: 0,
         kind: ItemKind::Task,
         title: "ship it".into(),
+        name: None,
         detail: String::new(),
         state: ItemState::Doing,
         holder: crate::boss::store::Holder::Boss,

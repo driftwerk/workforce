@@ -684,6 +684,9 @@ pub struct WorkItem {
     pub position: i32,
     pub kind: ItemKind,
     pub title: String,
+    /// Its short name in plain words (DW-1231 §2.2), kept apart from its
+    /// title, which holds the person's own words of an ask.
+    pub name: Option<String>,
     pub detail: String,
     pub state: ItemState,
     pub holder: Holder,
@@ -960,11 +963,13 @@ pub trait BossStore: Send + Sync {
     async fn conversation(&self, id: Uuid) -> Result<Option<Conversation>>;
     async fn find(&self, key: &BossKey) -> Result<Option<Conversation>>;
     /// The child of `parent`, a main conversation, for the work `item` or,
-    /// with none, the thread on `anchor`, made with `id` when there is none.
-    /// An error when `parent` is a child itself, when the child its key
-    /// names is another conversation's, or when one would be made while
-    /// [`MAX_OPEN`](crate::boss::channels::MAX_OPEN) are open beside it
-    /// already: the cap holds however many replicas open one at once.
+    /// with none, the thread on `anchor`, made with `id` when there is none,
+    /// as builds before channels were retired (DW-1231 §3.5) made the rows a
+    /// sweep now retires. An error when `parent` is a child itself, when the
+    /// child its key names is another conversation's, or when one would be
+    /// made while [`MAX_OPEN`](crate::boss::channels::MAX_OPEN) are open
+    /// beside it already.
+    #[cfg(test)]
     async fn ensure_child(
         &self,
         id: Uuid,
@@ -975,9 +980,11 @@ pub trait BossStore: Send + Sync {
     /// The helper of `parent`, a main conversation, for its ask `ask`, its
     /// view the thread on `anchor`: made with `id` when there is none, or
     /// the open or retired thread `id` is, adopted (a retired one opened
-    /// again while there is room). An error when `parent` is a child,
-    /// `ask` has a channel, `id` is another's, or [`MAX_OPEN`](crate::boss::channels::MAX_OPEN)
-    /// are open beside it: one helper an ask however many replicas start it.
+    /// again while there is room); else the helper `id` is already, made
+    /// for another of the person's asks on the same thread. An error when
+    /// `parent` is a child, `ask` has a channel, `id` is another's, or
+    /// [`MAX_OPEN`](crate::boss::channels::MAX_OPEN) are open beside it: one
+    /// helper an ask, and one a thread, however many replicas start it.
     async fn ensure_helper(
         &self,
         id: Uuid,
@@ -986,8 +993,10 @@ pub trait BossStore: Send + Sync {
         anchor: &str,
     ) -> Result<Conversation>;
     /// Starts the helper `id` once more, as it stood when it had been
-    /// started `starts` times ([`Child::starts`]), in one step: opened, its
-    /// ask `ask` handed to it, `brief` recorded for it and its pauses of
+    /// started `starts` times ([`Child::starts`]), in one step: opened (one
+    /// that ended taken up for `ask`, its key and work moved onto it), its
+    /// ask `ask` handed to it, the notices `given` (its brief, and the
+    /// person's words that started it) recorded for it and its pauses of
     /// [`PauseWhy::STARTED`] lifted. The helper as it
     /// is now, or `None` when another start came first, it is open and at
     /// work on `ask` already (it holds it and has notices not done), or it
@@ -997,7 +1006,7 @@ pub trait BossStore: Send + Sync {
         id: Uuid,
         starts: i64,
         ask: Uuid,
-        brief: &NewNotice,
+        given: &[NewNotice],
     ) -> Result<Option<Conversation>>;
     /// Ends the helper `id`, as it stood when it had been started `starts`
     /// times, in one step: archived, each question it left
@@ -1162,6 +1171,10 @@ pub trait BossStore: Send + Sync {
     /// The notice recorded for `conversation` known by `dedupe`, whatever
     /// became of it since, until it is pruned.
     async fn noticed(&self, conversation: Uuid, dedupe: &str) -> Result<Option<Notice>>;
+    /// The child of `main`'s, ended and archived ones too, that a notice
+    /// known by `dedupe` was recorded for, the first when more were; until
+    /// it is pruned.
+    async fn noticed_beside(&self, main: Uuid, dedupe: &str) -> Result<Option<Uuid>>;
     /// The oldest `limit` pending notices.
     async fn pending(&self, conversation: Uuid, limit: usize) -> Result<Vec<Notice>> {
         self.pending_of(conversation, None, limit).await
@@ -1307,6 +1320,14 @@ pub trait BossStore: Send + Sync {
     /// the one it says; `None` when there is no such item, or another
     /// conversation of its family took it meanwhile.
     async fn save_item(&self, item: &WorkItem) -> Result<Option<WorkItem>>;
+    /// Names the item `id` of `conversation`'s list `name`, whoever acts on
+    /// it, its title left as it is: the item as it is now, or `None` when
+    /// there is no such item.
+    async fn name_item(&self, id: Uuid, conversation: Uuid, name: &str)
+        -> Result<Option<WorkItem>>;
+    /// Forgets the item `id` while no conversation acts on it, none is
+    /// for it, and nothing is under it: whether it did.
+    async fn forget_unheld(&self, id: Uuid) -> Result<bool>;
     /// The conversation's items, ordered by position, then age.
     async fn items(&self, conversation: Uuid, open_only: bool) -> Result<Vec<WorkItem>>;
     async fn item(&self, id: Uuid) -> Result<Option<WorkItem>>;

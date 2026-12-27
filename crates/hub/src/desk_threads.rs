@@ -289,7 +289,7 @@ impl Family {
                 t.origin = ThreadOrigin::Slack;
             }
             if let Some(item) = item {
-                t.name = Some(clip(&item.title, THREAD_NAME_CHARS));
+                t.name = Some(clip(&crate::boss::work::name_of(item), THREAD_NAME_CHARS));
             }
             t.mark = mark(
                 child,

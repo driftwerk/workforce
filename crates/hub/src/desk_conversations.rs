@@ -1746,6 +1746,11 @@ mod tests {
         }
         let ask = work(&main, "Ship the importer".to_string()).await;
         store
+            .name_item(ask, main.id, "Importer")
+            .await
+            .unwrap()
+            .unwrap();
+        store
             .ensure_helper(uuid::Uuid::new_v4(), &main, ask, &rows[6])
             .await
             .unwrap();
@@ -1792,8 +1797,16 @@ mod tests {
         let helped = listed.iter().find(|t| t.parent == rows[6]).unwrap();
         assert_eq!(
             helped.name.as_deref(),
-            Some("Ship the importer"),
-            "the helper's, not its retired channel's"
+            Some("Importer"),
+            "the helper's ask's name, not its retired channel's"
+        );
+        let written_in = listed.iter().find(|t| t.parent == rows[2]).unwrap();
+        assert!(
+            written_in
+                .name
+                .as_deref()
+                .is_some_and(|n| n.starts_with("Work on ")),
+            "an unnamed item's title: {written_in:?}"
         );
         let whole = paged(
             &conversations,

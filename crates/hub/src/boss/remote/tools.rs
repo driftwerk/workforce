@@ -187,6 +187,11 @@ impl RemoteTool {
             Call::Act(tool, mut input) => {
                 let since = self.store.now().await.map_err(unread)?;
                 let c = self.conversation().await?;
+                if self.name == "crew.start" {
+                    let named = input["name"].as_str();
+                    crate::boss::work::asks::named_for_start(self.store.as_ref(), &c, named)
+                        .await?;
+                }
                 let engine = classic::aim(tool, &mut input)?;
                 let about: Vec<String> = match (&engine, input["session_id"].as_str()) {
                     (Some(engine), Some(id)) => vec![format!("session:{engine}/{id}")],

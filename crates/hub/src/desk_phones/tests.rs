@@ -740,7 +740,9 @@ async fn starts_only_for_a_phone_that_may_run_things(conversing: bool) {
         std::fs::create_dir_all(&folder).unwrap();
         let phone = hub.paired(false).await;
         let app = hub.phones.router(&hub.phones.connect(phone).await.unwrap());
-        let start = |goal: &str| json!({ "folder": folder, "goal": goal, "reason": "They asked." });
+        let start = |goal: &str| {
+            json!({ "folder": folder, "goal": goal, "name": goal, "reason": "They asked." })
+        };
         let goals = || -> Vec<String> {
             let sessions = hub.phones.desk.list();
             sessions.into_iter().map(|s| s.goal).collect()

@@ -1889,11 +1889,14 @@ fn features_with(of_a_person: bool, talks_kept: bool) -> Vec<String> {
         .chain(deliveries.then_some(DESK_DM_THREADS))
         .chain(deliveries.then_some(DESK_THREADS))
         .chain(deliveries.then_some(DESK_THREAD_STARTS))
-        // A boss's channels are threads of its DM, kept where they are.
+        // A boss's threads are conversations of their own, each resumed
+        // alone: what Desks before helpers read these two as.
         .chain(deliveries.then_some(crate::boss::channels::FEATURE))
         .chain(deliveries.then_some(crate::boss::channels::RESUME_FEATURE))
-        // A boss's helpers are threads under the person's messages.
+        // A boss's helpers are threads under the person's messages, and a
+        // reply in one of its threads goes to the helper there.
         .chain(deliveries.then_some(crate::boss::helpers::FEATURE))
+        .chain(deliveries.then_some(crate::boss::helpers::THREADS_FEATURE))
         // A boss's quick replies reach the person while its turn runs, by
         // voice as soon as words.
         .chain(deliveries.then_some(crate::boss::quick::FEATURE))
@@ -1965,6 +1968,7 @@ const DM_ALONE: &[&str] = &[
     crate::boss::channels::FEATURE,
     crate::boss::channels::RESUME_FEATURE,
     crate::boss::helpers::FEATURE,
+    crate::boss::helpers::THREADS_FEATURE,
     DESK_THREAD_STARTS,
     DESK_DELETE,
     DESK_EDIT,

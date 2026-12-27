@@ -405,6 +405,7 @@ fn item(id: u128, parent: Option<u128>, state: ItemState, holder: Holder) -> Wor
         position: 0,
         kind: ItemKind::Goal,
         title: "Larkspur PRs".into(),
+        name: None,
         detail: String::new(),
         state,
         holder,
