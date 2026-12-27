@@ -19,9 +19,7 @@ const DIAGRAM: &str = "The release flow:\n\n```mermaid\nflowchart LR\n  A[Build]
 const TABLE: &str =
     "Grouped by state:\n\n| Ticket | State |\n|---|---|\n| Billing | Done |\n| Auth | Open |";
 
-/// A conversing boss's main conversation, readied, with what runs it: its
-/// crew's loops stopped, so no sweep retires a child and no round runs but
-/// as the test runs it.
+/// A conversing boss's main conversation, readied, with what runs it.
 struct Main {
     overseer: Arc<AgentService>,
     crew: Arc<CrewHub>,
@@ -33,15 +31,30 @@ struct Main {
 }
 
 impl Main {
+    /// Its crew's loops stopped, so no sweep retires a child and no round
+    /// runs but as the test runs it.
     async fn readied(pool: workforce_postgres::PostgresPool, store: &Arc<dyn BossStore>) -> Self {
+        Self::with(pool, store, false).await
+    }
+
+    /// Its crew's loops running: its rounds run as the hub runs them.
+    async fn running(pool: workforce_postgres::PostgresPool, store: &Arc<dyn BossStore>) -> Self {
+        Self::with(pool, store, true).await
+    }
+
+    async fn with(
+        pool: workforce_postgres::PostgresPool,
+        store: &Arc<dyn BossStore>,
+        running: bool,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let (overseer, crew, desk, llm) = overseeing_conversing_unswept(
-            dir.path(),
-            pool,
-            &conversing("act", "nudge = true"),
-            Arc::clone(store),
-        )
-        .await;
+        let oversight = conversing("act", "nudge = true");
+        let (overseer, crew, desk, llm) = match running {
+            true => overseeing_conversing(dir.path(), pool, &oversight, Arc::clone(store)).await,
+            false => {
+                overseeing_conversing_unswept(dir.path(), pool, &oversight, Arc::clone(store)).await
+            }
+        };
         let dm = overseer
             .sessions
             .get_or_create(DESK_CHANNEL, PERSON, "desk")
@@ -285,7 +298,7 @@ async fn a_helper_given_the_person_s_words_replies_under_their_message_with_its_
         dm_thread_channel, DeskPlace, DeskTarget, DeskTurn, DeskTurnContext,
     };
     with_stores(|pool, store| async move {
-        let main = Main::readied(pool, &store).await;
+        let main = Main::running(pool, &store).await;
         let parent = Uuid::new_v4();
         crate::desk_surface::deliver_as(
             &main.overseer,
