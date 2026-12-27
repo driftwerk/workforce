@@ -205,8 +205,7 @@ pub(crate) async fn archive(store: &dyn BossStore) -> Result<u64> {
 /// The rows of `person`'s DM with the boss `agent` whose threads are work
 /// channels retired with no helper on them since, each with when it was
 /// retired: kept, but left out of the DM's threads. A row another child
-/// stands on is that child's, and one whose channel asks the person
-/// something still is the channel's.
+/// stands on is that child's.
 pub(crate) async fn retired_rows(
     store: &dyn BossStore,
     person: &str,
@@ -221,24 +220,16 @@ pub(crate) async fn retired_rows(
     {
         children.extend(store.children(main.id, true).await?);
     }
-    let (retired, standing): (Vec<Conversation>, Vec<Conversation>) = children
+    let (retired, standing): (Vec<Child>, Vec<Child>) = children
         .into_iter()
-        .partition(|c| c.child.as_ref().is_some_and(Child::is_retired_channel));
-    let standing: HashSet<&str> = standing.iter().filter_map(Conversation::anchor).collect();
-    let mut rows = HashMap::new();
-    for (c, row, at) in retired
+        .filter_map(|c| c.child)
+        .partition(Child::is_retired_channel);
+    let standing: HashSet<&str> = standing.iter().map(|k| k.anchor.as_str()).collect();
+    Ok(retired
         .iter()
-        .filter_map(|c| {
-            let k = c.child.as_ref()?;
-            Some((c, k.anchor.as_str(), k.retired_at?))
-        })
-        .filter(|(_, row, _)| !standing.contains(row))
-    {
-        if store.open_asks(c.id, 1).await?.is_empty() {
-            rows.insert(row.to_string(), at);
-        }
-    }
-    Ok(rows)
+        .filter(|k| !standing.contains(k.anchor.as_str()))
+        .filter_map(|k| Some((k.anchor.clone(), k.retired_at?)))
+        .collect())
 }
 
 /// How many children a family keeps open at once.
