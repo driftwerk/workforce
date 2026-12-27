@@ -294,12 +294,40 @@ async fn given_back_in(tx: &Transaction<'_>, id: Uuid, root: Uuid) -> Result<Vec
 }
 
 /// Which of a main `$1`'s children [`BossStore::retire`] retires: those
-/// neither a helper nor the Watch not retired, or opened, handed work or
-/// sent a notice since.
+/// neither a helper nor the Watch not retired, or opened, handed work, sent
+/// a notice or left a question unanswered since.
 const RETIRING: &str = "c.parent = $1 AND c.role IS NULL AND (c.retired_at IS NULL \
      OR c.channel_state <> 'archived' \
-     OR EXISTS (SELECT 1 FROM inbox i WHERE i.conversation = c.id AND i.state IN ('pending', 'given')) \
+     OR EXISTS (SELECT 1 FROM inbox i WHERE i.conversation = c.id AND (i.state IN ('pending', 'given') \
+         OR (i.kind = 'asked' AND i.waited_at IS NULL))) \
      OR EXISTS (SELECT 1 FROM work_items w WHERE w.held_by = c.id AND w.conversation = c.parent))";
+
+/// Looks past all its child `id` was asked and left unanswered, whatever
+/// its state, and asks `root` each but for those `settled` names, in one
+/// statement, so what is asked of `id` meanwhile stays for its close: as it
+/// was asked, from the phone it came from, once however often. Whether
+/// `root` was asked any.
+async fn asks_moved_in(
+    tx: &Transaction<'_>,
+    id: Uuid,
+    root: Uuid,
+    settled: &[i64],
+) -> Result<bool> {
+    let moved = tx
+        .execute(
+            "WITH asked AS (UPDATE inbox SET waited_at = now() \
+                 WHERE conversation = $1 AND kind = 'asked' AND waited_at IS NULL \
+                 RETURNING *) \
+             INSERT INTO inbox (conversation, kind, source, about, dedupe, text, at, phone, \
+                 digest) \
+             SELECT $2::uuid, kind, source, about, dedupe, text, at, phone, digest FROM asked \
+             WHERE NOT seq = ANY($3) \
+             ORDER BY seq ON CONFLICT (conversation, dedupe) DO NOTHING",
+            &[&id, &root, &settled],
+        )
+        .await?;
+    Ok(moved > 0)
+}
 
 /// Records `notice` in `tx` as [`record_in`] does, the watch it tells of
 /// having ended `well` when said.
@@ -983,6 +1011,7 @@ impl BossStore for PostgresBossStore {
         id: Uuid,
         starts: i64,
         note: &str,
+        settled: &[i64],
         told: &(dyn for<'n> Fn(&'n Notice) -> Option<NewNotice> + Send + Sync),
     ) -> Result<Option<(Conversation, bool)>> {
         let mut client = self.pool.get().await?;
@@ -1001,11 +1030,12 @@ impl BossStore for PostgresBossStore {
         else {
             return Ok(None);
         };
+        let asked = asks_moved_in(&tx, id, ended.root(), settled).await?;
         let said = left_in(&tx, id, note, told).await?;
         hands_locked(&tx, ended.root()).await?;
         given_back_in(&tx, id, ended.root()).await?;
         tx.commit().await?;
-        Ok(Some((ended, said)))
+        Ok(Some((ended, asked || said)))
     }
 
     async fn ensure_watch(
@@ -1090,6 +1120,7 @@ impl BossStore for PostgresBossStore {
         &self,
         main: Uuid,
         note: &str,
+        settled: &[i64],
         told: &(dyn for<'n> Fn(&'n Conversation, &'n Notice) -> Option<NewNotice> + Send + Sync),
         back: &(dyn for<'w> Fn(&'w [WorkItem]) -> Option<NewNotice> + Send + Sync),
     ) -> Result<Vec<Conversation>> {
@@ -1118,6 +1149,7 @@ impl BossStore for PostgresBossStore {
         retired.sort_by_key(|(c, _)| (c.created_at, c.id));
         let mut back_items = Vec::new();
         for (child, _) in &retired {
+            asks_moved_in(&tx, child.id, main, settled).await?;
             left_in(&tx, child.id, note, |n| told(child, n)).await?;
             back_items.extend(given_back_in(&tx, child.id, main).await?);
         }

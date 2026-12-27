@@ -17,7 +17,7 @@ use super::notices::quoted_own;
 use super::store::{
     BossStore, ChannelState, Child, Conversation, NewNotice, Notice, NoticeKind, PauseWhy, WorkItem,
 };
-use super::{dm, work, Bosses};
+use super::{dm, notices, work, Bosses};
 use crate::conversation_seed::{render, SeedLine, SeedScope};
 
 /// The feature a hub that keeps work channels offers Desk: whether a
@@ -62,14 +62,22 @@ const RETIRED_NOTE: &str = "its channel was retired";
 
 /// Retires `main`'s channels and the plain threads of its DM
 /// ([`BossStore::retire`]): what they acted on main's again, what was left
-/// for them told to main, and main told once of the open work that came
-/// back. Any replica may call it, however often and however many at once:
-/// each child is retired by one call. The children retired now.
+/// for them told to main, what they were asked and left unanswered asked of
+/// main ([`settled`]), and main told once of the open work that came back.
+/// Any replica may call it, however often and however many at once: each
+/// child is retired by one call. The children retired now.
 pub(crate) async fn retire(bosses: &Bosses, main: Uuid) -> Result<Vec<Conversation>> {
     let store = bosses.store.as_ref();
     if !store.retire_due(main).await? {
         return Ok(Vec::new());
     }
+    let retiring: Vec<Conversation> = store
+        .children(main, true)
+        .await?
+        .into_iter()
+        .filter(|c| c.child.as_ref().is_some_and(|k| !k.helper && !k.watch))
+        .collect();
+    let settled = settled(bosses, &retiring).await;
     let items = store.items(main, false).await?;
     let at = store.now().await?;
     let told = |child: &Conversation, left: &Notice| {
@@ -81,12 +89,36 @@ pub(crate) async fn retire(bosses: &Bosses, main: Uuid) -> Result<Vec<Conversati
         left_told(child, &named_by(child, item), false, at, left)
     };
     let back = |came: &[WorkItem]| came_back(main, came, at);
-    let retired = store.retire(main, RETIRED_NOTE, &told, &back).await?;
+    let retired = store
+        .retire(main, RETIRED_NOTE, &settled, &told, &back)
+        .await?;
     if !retired.is_empty() {
         tracing::info!(%main, retired = retired.len(), "a main conversation's channels were retired");
         bosses.bus.kick(main).await;
     }
     Ok(retired)
+}
+
+/// The seqs of the questions `children` were asked that their boss's Desk
+/// here knows are answered ([`notices::settled_in`]): none where it can't
+/// say, so their main is asked those.
+pub(crate) async fn settled(bosses: &Bosses, children: &[Conversation]) -> Vec<i64> {
+    let Some(crew) = crate::desk_crew::for_bosses(&bosses.store) else {
+        return Vec::new();
+    };
+    let (crew, store) = (crew.as_ref(), bosses.store.as_ref());
+    futures::future::join_all(children.iter().map(|c| async move {
+        notices::settled_in(crew, store, &c.key.agent, c.id)
+            .await
+            .unwrap_or_else(|e| {
+                tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the questions of a conversation being closed couldn't be read: main is asked them all");
+                Vec::new()
+            })
+    }))
+    .await
+    .into_iter()
+    .flatten()
+    .collect()
 }
 
 /// What tells `main` of `came`, the open work its retired channels held,

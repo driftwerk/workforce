@@ -1014,3 +1014,5 @@ pub(crate) mod remote;
 #[cfg(test)]
 mod tests;
 mod unanswered;
+
+pub(crate) use unanswered::settled_in;

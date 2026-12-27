@@ -659,7 +659,6 @@ async fn a_ticket_stuck_on_its_build_is_said_once_and_its_turn_told_once(shape: 
         let s = sessions[0].id;
         looks_inside_when_told(&llm, s).await;
         at_work_as(&d, &base, s, shape).await;
-        let told = "DES-1's session ";
         let plan_line = format!("{}. Look inside (crew.inside)", shape.stall());
         looked_until_woken(&d, &llm, &plan_line).await;
         let stalls = || {
@@ -680,16 +679,10 @@ async fn a_ticket_stuck_on_its_build_is_said_once_and_its_turn_told_once(shape: 
             (!s.is_empty()).then_some(s)
         })
         .await;
-        assert!(said[0].contains(told), "{said:?}");
+        assert!(said[0].contains(PLANS_LINE), "{said:?}");
         assert!(said[0].contains(shape.stall()), "{said:?}");
-        let woken = async || -> (Vec<String>, Vec<String>) {
-            woken_by(&llm, &plan_line)
-                .await
-                .into_iter()
-                .partition(|l| l.contains(told))
-        };
         eventually("its turn told and the watcher's line", async || {
-            let (plan, watcher) = woken().await;
+            let (plan, watcher) = plan_and_watcher(&llm, &plan_line).await;
             (!plan.is_empty() && !watcher.is_empty()).then_some(())
         })
         .await;
@@ -698,13 +691,25 @@ async fn a_ticket_stuck_on_its_build_is_said_once_and_its_turn_told_once(shape: 
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         assert_eq!(stalls().len(), 1, "said once");
-        let (plan, watcher) = woken().await;
+        let (plan, watcher) = plan_and_watcher(&llm, &plan_line).await;
         assert_eq!(plan.len(), 1, "its turn told once: {plan:?}");
         assert_eq!(watcher.len(), 1, "the watcher's line once: {watcher:?}");
         looked_inside_never_asked(&llm, &d, s).await;
         builds_stop(&base);
     })
     .await;
+}
+
+/// What the line its plan's turn is told begins with.
+const PLANS_LINE: &str = "DES-1's session ";
+
+/// The boss's turns woken by `line` ([`woken_by`]): its plan's turn's, then
+/// the watcher's own.
+async fn plan_and_watcher(llm: &wiremock::MockServer, line: &str) -> (Vec<String>, Vec<String>) {
+    woken_by(llm, line)
+        .await
+        .into_iter()
+        .partition(|l| l.contains(PLANS_LINE))
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -740,18 +745,11 @@ async fn a_ticket_whose_silent_ssh_build_moves_nothing_is_only_looked_at() {
             Shape::Silent.stall()
         );
         looked_until_woken(&d, &llm, &look).await;
-        let plans_line = "DES-1's session ";
-        let woken = async || -> (Vec<String>, Vec<String>) {
-            woken_by(&llm, &look)
-                .await
-                .into_iter()
-                .partition(|l| l.contains(plans_line))
-        };
         // The first wake may be its plan's turn alone: the watcher's own
         // line is waited for too before anything is counted.
         eventually("its turn told and the watcher's line", async || {
             d.sight_pass().await;
-            let (plan, watcher) = woken().await;
+            let (plan, watcher) = plan_and_watcher(&llm, &look).await;
             (!plan.is_empty() && !watcher.is_empty()).then_some(())
         })
         .await;
@@ -770,7 +768,7 @@ async fn a_ticket_whose_silent_ssh_build_moves_nothing_is_only_looked_at() {
             .map(|m| m.content)
             .collect();
         assert!(told.is_empty(), "never the person's: {told:?}");
-        let (plan, watcher) = woken().await;
+        let (plan, watcher) = plan_and_watcher(&llm, &look).await;
         assert_eq!(plan.len(), 1, "its turn told once: {plan:?}");
         assert_eq!(watcher.len(), 1, "the watcher's line once: {watcher:?}");
         let moved = woken_by(&llm, "free what it waits on").await;

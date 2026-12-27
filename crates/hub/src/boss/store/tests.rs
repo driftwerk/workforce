@@ -2738,7 +2738,13 @@ pub(super) async fn retirements(store: &dyn BossStore) {
 
     assert!(store.retire_due(main.id).await.unwrap());
     let retired = store
-        .retire(main.id, "retired", &retire_told_main, &came_back(main.id))
+        .retire(
+            main.id,
+            "retired",
+            &[],
+            &retire_told_main,
+            &came_back(main.id),
+        )
         .await
         .unwrap();
     assert!(
@@ -2832,7 +2838,13 @@ pub(super) async fn retirements(store: &dyn BossStore) {
 
     assert!(
         store
-            .retire(main.id, "retired", &retire_told_main, &came_back(main.id))
+            .retire(
+                main.id,
+                "retired",
+                &[],
+                &retire_told_main,
+                &came_back(main.id)
+            )
             .await
             .unwrap()
             .is_empty(),
@@ -2859,7 +2871,13 @@ pub(super) async fn retirements(store: &dyn BossStore) {
         "what reached it after is due"
     );
     let drained = store
-        .retire(main.id, "retired", &retire_told_main, &came_back(main.id))
+        .retire(
+            main.id,
+            "retired",
+            &[],
+            &retire_told_main,
+            &came_back(main.id),
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -2910,7 +2928,13 @@ pub(super) async fn retirements(store: &dyn BossStore) {
     assert_eq!((still.key, still.child), (main.key.clone(), None));
     assert!(
         store
-            .retire(main.id, "retired", &retire_told_main, &came_back(main.id))
+            .retire(
+                main.id,
+                "retired",
+                &[],
+                &retire_told_main,
+                &came_back(main.id)
+            )
             .await
             .unwrap()
             .is_empty(),
@@ -3658,6 +3682,157 @@ async fn helper_children(store: &dyn BossStore) {
     );
 }
 
+/// Records the `asked` notice `dedupe` in `conversation`, from `phone`,
+/// given to a turn that ended with it unanswered: its seq.
+async fn taken_unanswered(
+    store: &dyn BossStore,
+    conversation: Uuid,
+    dedupe: &str,
+    phone: Option<Uuid>,
+) -> i64 {
+    let asked = notice(conversation, NoticeKind::Asked, dedupe);
+    let seq = workforce_desk::phone::speaking(phone, store.record(&asked))
+        .await
+        .unwrap()
+        .unwrap();
+    let turn = format!("turn:{dedupe}");
+    assert_eq!(
+        store.give(conversation, &[seq], &turn).await.unwrap(),
+        [seq]
+    );
+    store.settle(conversation, &turn).await.unwrap();
+    seq
+}
+
+/// The `asked` notices of `conversation` not looked past, by key.
+async fn open_asked(store: &dyn BossStore, conversation: Uuid) -> HashSet<String> {
+    store
+        .open_asks(conversation, 10)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|n| n.notice.dedupe)
+        .collect()
+}
+
+async fn unanswered_questions_go_to_main(store: &dyn BossStore) {
+    let main = conversation(store, &unique("person"), "main").await;
+    let channel = store
+        .ensure_child(Uuid::new_v4(), &main, None, "row-asks")
+        .await
+        .unwrap();
+    let phone = Uuid::new_v4();
+    taken_unanswered(store, channel.id, "asked:taken", Some(phone)).await;
+    let answered = taken_unanswered(store, channel.id, "asked:answered", None).await;
+    let looked = taken_unanswered(store, channel.id, "asked:looked", None).await;
+    assert!(store.mark_waited(channel.id, looked).await.unwrap());
+    store
+        .record(&notice(channel.id, NoticeKind::Asked, "asked:pending"))
+        .await
+        .unwrap()
+        .unwrap();
+    let asked = store
+        .noticed(channel.id, "asked:taken")
+        .await
+        .unwrap()
+        .unwrap();
+
+    let retired = store
+        .retire(
+            main.id,
+            "retired",
+            &[answered],
+            &retire_told_main,
+            &came_back(main.id),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        retired.iter().map(|c| c.id).collect::<Vec<_>>(),
+        [channel.id]
+    );
+    assert_eq!(
+        open_asked(store, channel.id).await,
+        HashSet::new(),
+        "all it was asked looked past"
+    );
+    let moved = store
+        .noticed(main.id, "asked:taken")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (moved.state, moved.notice.at, moved.notice.text, moved.phone),
+        (
+            NoticeState::Pending,
+            asked.notice.at,
+            asked.notice.text,
+            Some(phone)
+        ),
+        "a question a turn took and left unanswered is main's, as it was asked"
+    );
+    assert_eq!(
+        open_asked(store, main.id).await,
+        HashSet::from(["asked:taken".to_string(), "asked:pending".to_string()]),
+        "never one answered or looked past"
+    );
+    assert!(
+        !store.retire_due(main.id).await.unwrap(),
+        "none left to retire"
+    );
+
+    taken_unanswered(store, channel.id, "asked:late", None).await;
+    assert!(
+        store.retire_due(main.id).await.unwrap(),
+        "a question a retired channel's turn left unanswered is due"
+    );
+    let again = store
+        .retire(
+            main.id,
+            "retired",
+            &[],
+            &retire_told_main,
+            &came_back(main.id),
+        )
+        .await
+        .unwrap();
+    assert_eq!(again.iter().map(|c| c.id).collect::<Vec<_>>(), [channel.id]);
+    assert!(open_asked(store, main.id).await.contains("asked:late"));
+    assert!(!store.retire_due(main.id).await.unwrap());
+
+    let ask = store
+        .add_item(&item(main.id, "Audit the migrations", 0))
+        .await
+        .unwrap();
+    let helper = store
+        .ensure_helper(Uuid::new_v4(), &main, ask.id, "row-helper")
+        .await
+        .unwrap();
+    let starts = helper.child.as_ref().unwrap().starts;
+    taken_unanswered(store, helper.id, "asked:helper", None).await;
+    let settled = taken_unanswered(store, helper.id, "asked:helper-answered", None).await;
+    let told = told_main(main.id);
+    let (_, said) = store
+        .end_helper(helper.id, starts, "ended", &[settled], &told)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(said, "main asked what the helper left unanswered");
+    assert_eq!(open_asked(store, helper.id).await, HashSet::new());
+    let open = open_asked(store, main.id).await;
+    assert!(open.contains("asked:helper"));
+    assert!(
+        !open.contains("asked:helper-answered"),
+        "never one answered"
+    );
+    let (_, again) = store
+        .end_helper(helper.id, starts, "ended", &[], &told)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!again, "asked once");
+}
+
 /// What a helper's end tells main of what it left undone, in a test: all
 /// but its briefs.
 fn told_main(main: Uuid) -> impl Fn(&Notice) -> Option<NewNotice> + Send + Sync {
@@ -3748,7 +3923,7 @@ async fn helper_starts_and_ends(store: &dyn BossStore) {
     assert!(store.hand(moved.id, elsewhere.id).await.unwrap());
 
     let (ended, said) = store
-        .end_helper(id, 1, "ended", &told)
+        .end_helper(id, 1, "ended", &[], &told)
         .await
         .unwrap()
         .unwrap();
@@ -3787,7 +3962,7 @@ async fn helper_starts_and_ends(store: &dyn BossStore) {
     );
     assert!(store.pending(id, 10).await.unwrap().is_empty());
     let (_, again) = store
-        .end_helper(id, 1, "ended", &told)
+        .end_helper(id, 1, "ended", &[], &told)
         .await
         .unwrap()
         .unwrap();
@@ -3807,7 +3982,7 @@ async fn helper_starts_and_ends(store: &dyn BossStore) {
         .unwrap();
     assert!(
         store
-            .end_helper(id, 1, "ended", &told)
+            .end_helper(id, 1, "ended", &[], &told)
             .await
             .unwrap()
             .is_none(),
@@ -3822,7 +3997,7 @@ async fn helper_starts_and_ends(store: &dyn BossStore) {
         .unwrap();
     assert!(
         store
-            .end_helper(id, starts(&open), "ended", &told)
+            .end_helper(id, starts(&open), "ended", &[], &told)
             .await
             .unwrap()
             .is_none(),
@@ -3852,7 +4027,7 @@ async fn helper_starts_and_ends(store: &dyn BossStore) {
         .unwrap()
         .is_none());
     assert!(store
-        .end_helper(channel.id, 0, "ended", &told)
+        .end_helper(channel.id, 0, "ended", &[], &told)
         .await
         .unwrap()
         .is_none());
@@ -3911,11 +4086,11 @@ async fn helper_starts_and_ends_racing(store: &dyn BossStore) {
         let words = notice(id, NoticeKind::Person, &format!("dm:m{n}"));
         let (recorded, ended) = tokio::join!(
             store.record(&words),
-            store.end_helper(id, 1, "ended", &told)
+            store.end_helper(id, 1, "ended", &[], &told)
         );
         recorded.unwrap().unwrap();
         assert!(ended.unwrap().is_some());
-        store.end_helper(id, 1, "ended", &told).await.unwrap();
+        store.end_helper(id, 1, "ended", &[], &told).await.unwrap();
         assert!(
             store
                 .noticed(main.id, &format!("wrote:dm:m{n}"))
@@ -3964,6 +4139,7 @@ mod memory {
         children,
         families,
         retirements,
+        unanswered_questions_go_to_main,
         open_cap,
         archiving,
         charges,
@@ -4083,6 +4259,7 @@ mod postgres {
         children,
         families,
         retirements,
+        unanswered_questions_go_to_main,
         open_cap,
         archiving,
         charges,
@@ -4153,8 +4330,8 @@ mod postgres {
             }
             let back = came_back(main.id);
             let (x, y) = tokio::join!(
-                a.retire(main.id, "retired", &retire_told_main, &back),
-                b.retire(main.id, "retired", &retire_told_main, &back),
+                a.retire(main.id, "retired", &[], &retire_told_main, &back),
+                b.retire(main.id, "retired", &[], &retire_told_main, &back),
             );
             let mut ids: Vec<Uuid> = x
                 .unwrap()
@@ -4245,7 +4422,7 @@ mod postgres {
                     .unwrap();
                 let elsewhere = (n % 2 == 1).then_some(channel.id);
                 let (ended, taken) =
-                    tokio::join!(a.end_helper(helper.id, n + 1, "ended", &told), async {
+                    tokio::join!(a.end_helper(helper.id, n + 1, "ended", &[], &told), async {
                         match elsewhere {
                             Some(to) => b.hand(ask.id, to).await,
                             None => b.hand_from(ask.id, Some(helper.id), main.id).await,
@@ -4289,7 +4466,7 @@ mod postgres {
                     .await
                     .unwrap();
                 let (ended, handed) = tokio::join!(
-                    a.end_helper(helper.id, n + 1, "ended", &told),
+                    a.end_helper(helper.id, n + 1, "ended", &[], &told),
                     b.hand(more.id, helper.id)
                 );
                 assert!(ended.unwrap().is_some(), "ended, round {n}");
@@ -4297,6 +4474,55 @@ mod postgres {
                 for id in [ask.id, more.id] {
                     assert_eq!(held_by(&*a, id).await, None, "round {n}");
                 }
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_question_asked_of_a_helper_as_it_ends_reaches_main() {
+        on_postgres(|a, b, _, _| async move {
+            let main = conversation(&*a, &unique("person"), "main").await;
+            let ask = a
+                .add_item(&item(main.id, "Audit the migrations", 0))
+                .await
+                .unwrap();
+            let helper = a
+                .ensure_helper(Uuid::new_v4(), &main, ask.id, "row-1")
+                .await
+                .unwrap();
+            let told = |n: &Notice| {
+                (n.notice.kind == NoticeKind::Asked && n.waited_at.is_none()).then(|| NewNotice {
+                    conversation: main.id,
+                    ..n.notice.clone()
+                })
+            };
+            for n in 0..40 {
+                let brief = notice(helper.id, NoticeKind::Handed, &format!("brief:{n}"));
+                a.start_helper(helper.id, n, ask.id, &brief)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let asked = notice(helper.id, NoticeKind::Asked, &format!("asked:{n}"));
+                let (ended, recorded) = tokio::join!(
+                    a.end_helper(helper.id, n + 1, "ended", &[], &told),
+                    b.record(&asked)
+                );
+                assert!(ended.unwrap().is_some(), "ended, round {n}");
+                recorded.unwrap().unwrap();
+                a.end_helper(helper.id, n + 1, "ended", &[], &told)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(
+                    a.noticed(main.id, &asked.dedupe).await.unwrap().is_some(),
+                    "main asked it, round {n}"
+                );
+                assert_eq!(
+                    a.open_asks(helper.id, 10).await.unwrap(),
+                    Vec::new(),
+                    "round {n}"
+                );
             }
         })
         .await;
@@ -4390,7 +4616,7 @@ mod postgres {
 
                 let turn = format!("turn-{n}");
                 let (ended, ran) =
-                    tokio::join!(a.end_helper(id, starts + 1, "ended", &told), async {
+                    tokio::join!(a.end_helper(id, starts + 1, "ended", &[], &told), async {
                         b.give(id, &seqs, &turn).await?;
                         match n % 4 {
                             0 => b.settle(id, &turn).await,
@@ -4404,7 +4630,9 @@ mod postgres {
                     });
                 assert!(ended.unwrap().is_some(), "ended, round {n}");
                 ran.unwrap();
-                a.end_helper(id, starts + 1, "ended", &told).await.unwrap();
+                a.end_helper(id, starts + 1, "ended", &[], &told)
+                    .await
+                    .unwrap();
                 for (_, dedupe) in &left {
                     let notice = a.noticed(id, dedupe).await.unwrap().unwrap();
                     assert_eq!(notice.state, NoticeState::Done, "{dedupe}");

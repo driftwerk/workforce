@@ -957,17 +957,21 @@ pub trait BossStore: Send + Sync {
         brief: &NewNotice,
     ) -> Result<Option<Conversation>>;
     /// Ends the helper `id`, as it stood when it had been started `starts`
-    /// times, in one step: archived, each notice of its not done that `told`
-    /// words for its main recorded there, oldest first, each watch's end as
-    /// well as it ended, what it holds handed back to main with the sessions
-    /// on it, and every notice of its not done left done with `note`. The
-    /// helper as it is now and whether main was told anything, or `None`
-    /// when it was started again since or is no helper.
+    /// times, in one step: archived, each question it was asked and left
+    /// unanswered, whatever its state, but for those `settled` names, asked
+    /// of its main, and all it was asked looked past; each notice of its not
+    /// done that `told` words for its main recorded there, oldest first,
+    /// each watch's end as well as it ended, what it holds handed back to
+    /// main with the sessions on it, and every notice of its not done left
+    /// done with `note`. The helper as it is now and whether main was told
+    /// or asked anything, or `None` when it was started again since or is
+    /// no helper.
     async fn end_helper(
         &self,
         id: Uuid,
         starts: i64,
         note: &str,
+        settled: &[i64],
         told: &(dyn for<'n> Fn(&'n Notice) -> Option<NewNotice> + Send + Sync),
     ) -> Result<Option<(Conversation, bool)>>;
     /// The Watch of `parent`, a main conversation, on `anchor`, made with
@@ -988,22 +992,25 @@ pub trait BossStore: Send + Sync {
     /// Retires `main`'s channels and plain threads (DW-1231 §3.5) in one
     /// step, under its family's hand lock, so however many replicas retire
     /// it at once each is retired once: each child neither a helper nor the
-    /// Watch that isn't retired, or was opened, handed work or sent a
-    /// notice since, archived and marked retired, its work kept as
-    /// [`Child::retired_item`] and let go of so a helper may take it up;
-    /// what it acts on handed back to main with the sessions on it, and its
-    /// charges main's; each notice of its not done that `told` words for
-    /// main recorded there, oldest first, from the phone it came from, and
-    /// left done with `note`; and, retired for the first time, not archived
-    /// already, with a Slack thread, owed [`CLOSING_LINE`]. Then the notice
-    /// `back` words of the open work that came back, but for what is under
-    /// other open work that came back, when it words one, recorded in main.
-    /// The children it retired, as they are now: none when there were none
-    /// to retire.
+    /// Watch that isn't retired, or was opened, handed work, sent a notice
+    /// or left a question unanswered since, archived and marked retired,
+    /// its work kept as [`Child::retired_item`] and let go of so a helper
+    /// may take it up; what it acts on handed back to main with the sessions
+    /// on it, and its charges main's; each question it was asked and left
+    /// unanswered, whatever its state, but for those `settled` names, asked
+    /// of main, and all it was asked looked past; each notice of its not
+    /// done that `told` words for main recorded there, oldest first, from
+    /// the phone it came from, and left done with `note`; and, retired for
+    /// the first time, not archived already, with a Slack thread, owed
+    /// [`CLOSING_LINE`]. Then the notice `back` words of the open work that
+    /// came back, but for what is under other open work that came back,
+    /// when it words one, recorded in main. The children it retired, as
+    /// they are now: none when there were none to retire.
     async fn retire(
         &self,
         main: Uuid,
         note: &str,
+        settled: &[i64],
         told: &(dyn for<'n> Fn(&'n Conversation, &'n Notice) -> Option<NewNotice> + Send + Sync),
         back: &(dyn for<'w> Fn(&'w [WorkItem]) -> Option<NewNotice> + Send + Sync),
     ) -> Result<Vec<Conversation>>;
