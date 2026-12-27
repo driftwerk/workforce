@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -2847,12 +2847,17 @@ pub(super) async fn retirements(store: &dyn BossStore) {
             "left as it was"
         );
     }
-    let retired_rows =
-        || crate::boss::channels::retired_rows(store, &main.key.person, &main.key.agent);
+    let retired_rows = async || {
+        crate::boss::channels::retired_rows(store, &main.key.person, &main.key.agent)
+            .await
+            .unwrap()
+            .into_keys()
+            .collect::<HashSet<_>>()
+    };
     assert_eq!(
-        retired_rows().await.unwrap(),
-        HashSet::from(["row-goal", "row-thread", "row-old"].map(String::from)),
-        "the retired ones' rows, never the Watch's or a helper's"
+        retired_rows().await,
+        HashSet::from(["row-goal", "row-old"].map(String::from)),
+        "the retired work channels' rows, never a plain thread's, the Watch's or a helper's"
     );
     assert!(
         crate::boss::channels::retired_rows(store, &main.key.person, "another-boss")
@@ -3004,7 +3009,7 @@ pub(super) async fn retirements(store: &dyn BossStore) {
         .await
         .unwrap();
     assert_eq!(
-        retired_rows().await.unwrap(),
+        retired_rows().await,
         HashSet::from(["row-goal".to_string()]),
         "a row a helper stands on is the helper's"
     );
@@ -3962,6 +3967,66 @@ async fn unanswered_questions_go_to_main(store: &dyn BossStore) {
 /// asked as its channel retires or its helper ends, and nothing is due
 /// while the claim holds; once it lapses the channel is retired again, the
 /// helper is among those left to end again, and main is asked it.
+async fn retired_channels_rows(store: &dyn BossStore) {
+    let main = conversation(store, &unique("person"), "main").await;
+    let rows = async || {
+        crate::boss::channels::retired_rows(store, &main.key.person, &main.key.agent)
+            .await
+            .unwrap()
+    };
+    let mut retiring = Vec::new();
+    for (position, row) in ["row-quiet", "row-asking"].into_iter().enumerate() {
+        let work = store
+            .add_item(&item(main.id, row, position as i32))
+            .await
+            .unwrap();
+        retiring.push(
+            store
+                .ensure_child(Uuid::new_v4(), &main, Some(work.id), row)
+                .await
+                .unwrap(),
+        );
+    }
+    let asking = retiring[1].id;
+    let seq = store
+        .record(&notice(asking, NoticeKind::Asked, "asked:claimed"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(store.claim_ask(asking, seq, Utc::now()).await.unwrap());
+    assert!(rows().await.is_empty(), "none retired yet");
+
+    store
+        .retire(
+            main.id,
+            "retired",
+            &[],
+            claims_lapsed(),
+            &retire_told_main,
+            &came_back(main.id),
+        )
+        .await
+        .unwrap();
+    let retired_at = |c: Conversation| c.child.and_then(|k| k.retired_at).unwrap();
+    let quiet = retired_at(store.conversation(retiring[0].id).await.unwrap().unwrap());
+    assert_eq!(
+        rows().await,
+        HashMap::from([("row-quiet".to_string(), quiet)]),
+        "one asking the person something is still listed"
+    );
+
+    assert!(store.mark_waited(asking, seq).await.unwrap());
+    let looked_past = retired_at(store.conversation(asking).await.unwrap().unwrap());
+    assert_eq!(
+        rows().await,
+        HashMap::from([
+            ("row-quiet".to_string(), quiet),
+            ("row-asking".to_string(), looked_past),
+        ]),
+        "once its question is looked past"
+    );
+}
+
 async fn a_claimed_question_waits_for_its_claim_to_lapse(store: &dyn BossStore) {
     let main = conversation(store, &unique("person"), "main").await;
     let channel = store
@@ -4389,6 +4454,7 @@ mod memory {
         unanswered_questions_go_to_main,
         stopped_channels_work_waits_on_the_person,
         a_claimed_question_waits_for_its_claim_to_lapse,
+        retired_channels_rows,
         open_cap,
         archiving,
         charges,
@@ -4511,6 +4577,7 @@ mod postgres {
         unanswered_questions_go_to_main,
         stopped_channels_work_waits_on_the_person,
         a_claimed_question_waits_for_its_claim_to_lapse,
+        retired_channels_rows,
         open_cap,
         archiving,
         charges,

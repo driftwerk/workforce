@@ -300,6 +300,12 @@ impl Child {
     pub fn is_retired(&self) -> bool {
         self.retired_at.is_some()
     }
+
+    /// Whether it is a work channel that was retired and no helper took up
+    /// since.
+    pub fn is_retired_channel(&self) -> bool {
+        self.is_retired() && self.retired_item.is_some() && self.helps().is_none()
+    }
 }
 
 /// The single conversation of a family that acts on a crew session.

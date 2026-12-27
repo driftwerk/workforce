@@ -666,14 +666,47 @@ pub(crate) fn parent_in_dm(
     Ok(found)
 }
 
+/// Whether the thread on `channel`, last changed `updated_at`, is on one of
+/// the `retired` rows ([`crate::boss::channels::retired_rows`]) and the
+/// person hasn't written in it since: kept, but no thread to list.
+pub(crate) fn left_retired(
+    store: &dyn SessionStore,
+    speaker: &Speaker,
+    owner: &str,
+    retired: &HashMap<String, DateTime<Utc>>,
+    channel: &str,
+    updated_at: DateTime<Utc>,
+) -> Result<bool, ConversationError> {
+    let Some(since) =
+        workforce_core::desk::dm_thread_parent(channel).and_then(|row| retired.get(row))
+    else {
+        return Ok(false);
+    };
+    if updated_at <= *since {
+        return Ok(true);
+    }
+    let (page, _) = read(
+        store,
+        speaker,
+        owner,
+        channel,
+        Cursor::Newest,
+        workforce_desk::conversations::PAGE_MAX,
+    )?;
+    Ok(!page
+        .messages
+        .iter()
+        .any(|m| m.from == Author::User && m.at > *since))
+}
+
 /// The threads on messages of `owner`'s DM with `service`'s agent, but for
-/// those on the `retired` rows: each thread's conversation is a session of
-/// its own on its channel.
+/// those [`left_retired`]: each thread's conversation is a session of its
+/// own on its channel.
 fn threads_of(
     store: &dyn SessionStore,
     speaker: &Speaker,
     owner: &str,
-    retired: &HashSet<String>,
+    retired: &HashMap<String, DateTime<Utc>>,
     running: impl Fn(&str) -> bool,
 ) -> Result<Threads, ConversationError> {
     let internal = |e: eyre::Report| ConversationError::Internal(format!("{e:#}"));
@@ -681,10 +714,6 @@ fn threads_of(
         .map_err(internal)?
         .into_iter()
         .filter(|s| !s.is_sealed())
-        .filter(|s| {
-            workforce_core::desk::dm_thread_parent(&s.channel)
-                .is_none_or(|parent| !retired.contains(parent))
-        })
         .collect();
     heads.sort_by_key(|s| std::cmp::Reverse(s.updated_at));
     // A thread is on a message of the DM: one whose parent the DM doesn't
@@ -692,6 +721,16 @@ fn threads_of(
     let dm = store.find(DESK_CHANNEL, owner).map_err(internal)?;
     let mut held = Vec::new();
     for head in heads {
+        if left_retired(
+            store,
+            speaker,
+            owner,
+            retired,
+            &head.channel,
+            head.updated_at,
+        )? {
+            continue;
+        }
         let parent = workforce_core::desk::dm_thread_parent(&head.channel).unwrap_or_default();
         let on_a_message = match &dm {
             Some(dm) => parent_in_dm(store, &dm.id, owner, parent).map_err(internal)?,
@@ -1120,10 +1159,10 @@ impl Conversations for HubConversations {
                     .await
                     .unwrap_or_else(|e| {
                         tracing::warn!(agent, error = %format!("{e:#}"), "reading a boss's retired threads failed");
-                        HashSet::new()
+                        HashMap::new()
                     })
             }
-            None => HashSet::new(),
+            None => HashMap::new(),
         };
         threads_of(
             service.sessions.as_ref(),
@@ -1340,7 +1379,7 @@ mod tests {
         store.get_or_create("desk:planning", ME, "scout").unwrap();
 
         let running = |id: &str| id == thread.id;
-        let listed = threads_of(&store, &scout(), ME, &HashSet::new(), running).unwrap();
+        let listed = threads_of(&store, &scout(), ME, &HashMap::new(), running).unwrap();
         assert_eq!(listed.threads.len(), 1);
         let one = &listed.threads[0];
         assert_eq!(
@@ -1350,7 +1389,7 @@ mod tests {
         );
         assert_eq!(one.authors, [Author::User, Author::Agent]);
         assert!(
-            !threads_of(&store, &scout(), ME, &HashSet::new(), |_| false)
+            !threads_of(&store, &scout(), ME, &HashMap::new(), |_| false)
                 .unwrap()
                 .threads[0]
                 .working
@@ -1438,44 +1477,69 @@ mod tests {
         threads.threads.iter().map(|t| t.parent.clone()).collect()
     }
 
-    /// A thread on a retired row is kept but left out of the listing, and
-    /// the rest are listed as they were.
+    /// Writes `text` in the thread on `row` of `owner`'s DM, said by the
+    /// person or, when not, by scout.
+    fn written(store: &dyn SessionStore, owner: &str, row: &str, text: &str, person: bool) {
+        let channel = workforce_core::desk::dm_thread_channel(row);
+        let mut thread = store.find(&channel, owner).unwrap().unwrap();
+        match person {
+            true => thread.add_user_message(text, None),
+            false => thread.add_assistant_message(text, 1),
+        };
+        store.save(&thread).unwrap();
+        store
+            .append_to_archive(&thread.id, thread.messages.last().unwrap())
+            .unwrap();
+    }
+
+    /// A thread on a retired row is kept but left out of the listing until
+    /// the person writes in it again, whatever else changes it, and the rest
+    /// are listed as they were.
     #[test]
-    fn threads_on_retired_rows_are_left_out_and_the_rest_listed_as_before() {
+    fn threads_on_retired_rows_are_left_out_until_the_person_writes_in_them() {
         let store = InMemorySessionStore::new();
         let rows = threaded(&store, ME, 3);
-        let all = threads_of(&store, &scout(), ME, &HashSet::new(), |_| false).unwrap();
+        let all = threads_of(&store, &scout(), ME, &HashMap::new(), |_| false).unwrap();
         assert_eq!(parents(&all), rows.iter().cloned().collect());
 
-        let retired = HashSet::from([rows[1].clone()]);
+        let since = Utc::now();
+        let retired = HashMap::from([(rows[1].clone(), since), (rows[2].clone(), since)]);
         let listed = threads_of(&store, &scout(), ME, &retired, |_| false).unwrap();
-        assert_eq!(
-            parents(&listed),
-            HashSet::from([rows[0].clone(), rows[2].clone()])
-        );
-        assert_eq!(
-            listed.threads.len(),
-            all.threads.len() - 1,
-            "counted once each"
-        );
+        assert_eq!(parents(&listed), HashSet::from([rows[0].clone()]));
         assert_eq!(
             listed.threads,
             all.threads
                 .iter()
-                .filter(|t| t.parent != rows[1])
+                .filter(|t| t.parent == rows[0])
                 .cloned()
                 .collect::<Vec<_>>(),
             "the rest unchanged"
         );
-        let kept = workforce_core::desk::dm_thread_channel(&rows[1]);
-        assert!(store.find(&kept, ME).unwrap().is_some(), "nothing deleted");
+        for row in &rows[1..] {
+            let kept = workforce_core::desk::dm_thread_channel(row);
+            assert!(store.find(&kept, ME).unwrap().is_some(), "nothing deleted");
+        }
+
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        written(&store, ME, &rows[2], "a turn stopped", false);
+        written(&store, ME, &rows[1], "is the release out?", true);
+        written(&store, ME, &rows[1], "it is", false);
+        let listed = threads_of(&store, &scout(), ME, &retired, |_| false).unwrap();
+        assert_eq!(
+            parents(&listed),
+            HashSet::from([rows[0].clone(), rows[1].clone()]),
+            "written in since, by the person alone"
+        );
+        assert_eq!(listed.threads.len(), 2, "counted once each");
+        let answered = listed.threads.iter().find(|t| t.parent == rows[1]).unwrap();
+        assert_eq!(answered.replies, 3);
     }
 
-    /// The listing Desk reads leaves out the threads of the person's boss
-    /// family it retired, and lists one a helper took up and one with no
-    /// child at all.
+    /// The listing Desk reads leaves out the work channels of the person's
+    /// boss family it retired, and lists one a helper took up, a retired
+    /// plain thread and a thread with no child at all.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_bosss_retired_threads_are_left_out_of_its_listing() {
+    async fn a_bosss_retired_channels_are_left_out_of_its_listing() {
         use crate::boss::store::MemoryBossStore;
         let dir = tempfile::tempdir().unwrap();
         let (scout, _llm) = crate::desk_attachments::tests::agent(
@@ -1493,7 +1557,7 @@ mod tests {
                 .ok()
                 .expect("the gateway's only handle")
         });
-        let rows = threaded(scout.sessions.as_ref(), &alice, 3);
+        let rows = threaded(scout.sessions.as_ref(), &alice, 4);
         let store = bosses.store.as_ref();
         let main = store
             .ensure(
@@ -1502,11 +1566,25 @@ mod tests {
             )
             .await
             .unwrap();
+        let now = Utc::now();
         let mut children = Vec::new();
-        for row in &rows[..2] {
+        for (row, work) in rows[..3].iter().zip([true, true, false]) {
+            let item = match work {
+                true => Some(
+                    store
+                        .add_item(&crate::boss::store::WorkItem {
+                            title: format!("Work on {row}"),
+                            ..crate::boss::work::blank(uuid::Uuid::new_v4(), main.id, now, now)
+                        })
+                        .await
+                        .unwrap()
+                        .id,
+                ),
+                false => None,
+            };
             children.push(
                 store
-                    .ensure_child(uuid::Uuid::new_v4(), &main, None, row)
+                    .ensure_child(uuid::Uuid::new_v4(), &main, item, row)
                     .await
                     .unwrap(),
             );
@@ -1525,11 +1603,8 @@ mod tests {
             .threads(&headers, None, "scout")
             .await
             .unwrap();
-        assert_eq!(
-            parents(&listed),
-            HashSet::from([rows[1].clone(), rows[2].clone()])
-        );
-        assert_eq!(listed.threads.len(), 2);
+        assert_eq!(parents(&listed), rows[1..].iter().cloned().collect());
+        assert_eq!(listed.threads.len(), 3);
     }
 
     /// A boss reads the person's reply in a thread from the thread, so the
@@ -1632,14 +1707,14 @@ mod tests {
 
         // Listed while its first turn runs, before any reply.
         let running = |id: &str| id == thread.id;
-        let listed = threads_of(&store, &scout(), ME, &HashSet::new(), running).unwrap();
+        let listed = threads_of(&store, &scout(), ME, &HashMap::new(), running).unwrap();
         assert_eq!(listed.threads.len(), 1);
         assert_eq!(
             (listed.threads[0].replies, listed.threads[0].working),
             (0, true)
         );
         assert!(listed.threads[0].authors.is_empty());
-        assert!(threads_of(&store, &scout(), ME, &HashSet::new(), |_| false)
+        assert!(threads_of(&store, &scout(), ME, &HashMap::new(), |_| false)
             .unwrap()
             .threads
             .is_empty());
@@ -1653,7 +1728,7 @@ mod tests {
         // The thread reads as its replies, the question shown in the DM alone.
         let own = page(&store, &scout(), ME, &channel, Cursor::Newest, 10).unwrap();
         assert_eq!(texts(&own), [("the importer", Author::Agent)]);
-        let listed = threads_of(&store, &scout(), ME, &HashSet::new(), |_| false).unwrap();
+        let listed = threads_of(&store, &scout(), ME, &HashMap::new(), |_| false).unwrap();
         assert_eq!(listed.threads.len(), 1);
         assert_eq!(
             (listed.threads[0].parent.as_str(), listed.threads[0].replies),

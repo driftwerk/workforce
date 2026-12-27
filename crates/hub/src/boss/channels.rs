@@ -4,7 +4,7 @@
 //! conversation with its own turns, inbox and transcript, so none of them
 //! waits on another; its Desk view is the thread on a row of main's DM.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use eyre::{eyre, Result};
@@ -202,14 +202,16 @@ pub(crate) async fn archive(store: &dyn BossStore) -> Result<u64> {
     store.archive_due(store.now().await? - ARCHIVE_AFTER).await
 }
 
-/// The rows of `person`'s DM with the boss `agent` whose threads are
-/// retired children no helper took up, and on which no other child stands:
-/// kept, but left out of the DM's threads.
+/// The rows of `person`'s DM with the boss `agent` whose threads are work
+/// channels retired with no helper on them since, each with when it was
+/// retired: kept, but left out of the DM's threads. A row another child
+/// stands on is that child's, and one whose channel asks the person
+/// something still is the channel's.
 pub(crate) async fn retired_rows(
     store: &dyn BossStore,
     person: &str,
     agent: &str,
-) -> Result<HashSet<String>> {
+) -> Result<HashMap<String, DateTime<Utc>>> {
     let mut children = Vec::new();
     for main in store
         .of_person(person)
@@ -217,22 +219,26 @@ pub(crate) async fn retired_rows(
         .iter()
         .filter(|c| c.key.agent == agent)
     {
-        children.extend(
-            store
-                .children(main.id, true)
-                .await?
-                .into_iter()
-                .filter_map(|c| c.child),
-        );
+        children.extend(store.children(main.id, true).await?);
     }
-    let (retired, standing): (Vec<Child>, Vec<Child>) = children
+    let (retired, standing): (Vec<Conversation>, Vec<Conversation>) = children
         .into_iter()
-        .partition(|k| k.is_retired() && k.helps().is_none());
-    Ok(retired
-        .into_iter()
-        .map(|k| k.anchor)
-        .filter(|row| standing.iter().all(|k| &k.anchor != row))
-        .collect())
+        .partition(|c| c.child.as_ref().is_some_and(Child::is_retired_channel));
+    let standing: HashSet<&str> = standing.iter().filter_map(Conversation::anchor).collect();
+    let mut rows = HashMap::new();
+    for (c, row, at) in retired
+        .iter()
+        .filter_map(|c| {
+            let k = c.child.as_ref()?;
+            Some((c, k.anchor.as_str(), k.retired_at?))
+        })
+        .filter(|(_, row, _)| !standing.contains(row))
+    {
+        if store.open_asks(c.id, 1).await?.is_empty() {
+            rows.insert(row.to_string(), at);
+        }
+    }
+    Ok(rows)
 }
 
 /// How many children a family keeps open at once.
