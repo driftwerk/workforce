@@ -673,7 +673,7 @@ impl BossTurn {
     /// the person's words, at its start or in a follow-up it took: then its
     /// closing words may be about those, and reach no one.
     pub(crate) fn mixed(&self, result: &RunResult) -> bool {
-        let took = taken(result);
+        let took = follow_ups_taken(result);
         self.beside
             .lock()
             .iter()
@@ -684,7 +684,7 @@ impl BossTurn {
     /// those it was given at its start, in the follow-ups it took, and
     /// those it was given to answer for.
     pub(super) fn heard(&self, result: &RunResult) -> Vec<String> {
-        let took = taken(result);
+        let took = follow_ups_taken(result);
         self.heard
             .lock()
             .iter()
@@ -965,7 +965,7 @@ pub(crate) fn unanswered(c: &Conversation, owed: &[String], told: Option<&str>) 
 }
 
 /// The external ids of the follow-ups the run that left `result` took in.
-fn taken(result: &RunResult) -> HashSet<&str> {
+fn follow_ups_taken(result: &RunResult) -> HashSet<&str> {
     result
         .injected_user_messages
         .iter()
@@ -1401,7 +1401,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn the_turn_given_its_unanswered_words_is_told_which_and_how_to_reply() {
         let (_, c) = asked(&[]).await;
-        let said = unanswered(&c, &["dm:m1".into(), "thread:p-1:m2".into()]);
+        let said = unanswered(&c, &["dm:m1".into(), "thread:p-1:m2".into()], None);
         assert!(said.starts_with(crate::desk_surface::CHECK_IN), "{said}");
         for dedupe in ["dm:m1", "thread:p-1:m2"] {
             let handle = super::super::work::handle(asks::ask_id(c.id, dedupe));
@@ -1422,7 +1422,7 @@ pub(crate) mod tests {
             .ensure_helper(Uuid::new_v4(), &main, ask, "row-1")
             .await
             .unwrap();
-        let said = unanswered(&helper, &["dm:m1".into()]);
+        let said = unanswered(&helper, &["dm:m1".into()], None);
         assert!(
             said.contains("reach them under their message as your reply"),
             "{said}"
