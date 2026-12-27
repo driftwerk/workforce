@@ -12,7 +12,7 @@ use super::*;
 use crate::boss::closing::{BossTurn, Closing};
 use crate::boss::hands::HubHands;
 use crate::boss::runner::{Ended, Hands as _};
-use crate::boss::store::{Conversation, ItemState, Notice};
+use crate::boss::store::{Conversation, ItemState, Notice, WorkItem};
 use crate::boss::{BossKey, BossStore};
 
 const DIAGRAM: &str = "The release flow:\n\n```mermaid\nflowchart LR\n  A[Build] --> B[Ship]\n```";
@@ -91,6 +91,31 @@ impl Main {
         }
     }
 
+    /// A helper main started, briefed, on the ask of the person's words
+    /// `asked` in their DM, and that ask.
+    async fn helped(&self, store: &Arc<dyn BossStore>, asked: &str) -> (Conversation, WorkItem) {
+        heard(store, &self.c, "dm:m1", asked).await;
+        let ask = store
+            .item(crate::boss::work::asks::ask_id(self.c.id, "dm:m1"))
+            .await
+            .unwrap()
+            .unwrap();
+        let bosses = crate::boss::Bosses::local(Arc::clone(store));
+        let (helper, briefed) = crate::boss::helpers::start(
+            &bosses,
+            self.overseer.sessions.as_ref(),
+            &self.c,
+            &ask,
+            "Draw it.",
+            None,
+            chrono_tz::UTC,
+        )
+        .await
+        .unwrap();
+        assert!(briefed);
+        (helper, ask)
+    }
+
     /// The rows where main tells the person in `thread` of their DM, or in
     /// the DM.
     fn rows_in(&self, thread: Option<&str>) -> Vec<SessionMessage> {
@@ -163,6 +188,7 @@ async fn a_diagram_left_only_in_the_closing_words_reaches_the_person_and_finishe
             .last()
             .expect("its frames");
         let replied = rows.iter().find(|m| m.content == DIAGRAM).unwrap();
+        assert!(replied.is_replayed(), "the model reads it as its words");
         assert_eq!(
             (end.msg_type.as_str(), end.id.as_deref()),
             ("turn_end", Some(replied.id.as_str())),
@@ -369,26 +395,7 @@ async fn a_helper_given_the_person_s_words_replies_under_their_message_with_its_
 async fn a_helper_main_started_answers_the_person_with_its_closing_words() {
     with_stores(|pool, store| async move {
         let main = Main::readied(pool, &store).await;
-        let asked = "Draw me the release flow.";
-        heard(&store, &main.c, "dm:m1", asked).await;
-        let ask = store
-            .item(crate::boss::work::asks::ask_id(main.c.id, "dm:m1"))
-            .await
-            .unwrap()
-            .unwrap();
-        let bosses = crate::boss::Bosses::local(Arc::clone(&store));
-        let (helper, briefed) = crate::boss::helpers::start(
-            &bosses,
-            main.overseer.sessions.as_ref(),
-            &main.c,
-            &ask,
-            "Draw it.",
-            None,
-            chrono_tz::UTC,
-        )
-        .await
-        .unwrap();
-        assert!(briefed);
+        let (helper, ask) = main.helped(&store, "Draw me the release flow.").await;
         let brief = store
             .noticed(helper.id, &format!("{}1", crate::boss::inbox::BRIEF))
             .await
@@ -415,6 +422,41 @@ async fn a_helper_main_started_answers_the_person_with_its_closing_words() {
         let ask = store.item(ask.id).await.unwrap().unwrap();
         assert!(ask.replied_at.is_some(), "kept as its reply");
         assert_eq!(ask.state, ItemState::Done);
+    })
+    .await;
+}
+
+/// A helper's tell says it reached the person in main's DM, under their
+/// message, wherever it names.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_helper_s_tell_lands_in_main_s_dm() {
+    with_stores(|pool, store| async move {
+        let main = Main::readied(pool, &store).await;
+        let (helper, _) = main.helped(&store, "Draw me the release flow.").await;
+        let (_, oversight) = main.crew.overseer_named(&helper.key.agent).unwrap();
+        let bound = main
+            .crew
+            .conversing_bound(&helper.key.agent, &oversight.scope)
+            .unwrap();
+        let telling = crate::desk_crew::conversing::Telling {
+            text: "On it, drawing it now.",
+            place: Some("a-thread"),
+            kind: None,
+            done: false,
+            asks: &[],
+            answer: None,
+        };
+        assert_eq!(
+            main.crew
+                .tell_person(&bound, &helper, telling)
+                .await
+                .unwrap(),
+            serde_json::json!({
+                "told": "Told the person, under their message.",
+                (crate::boss::person::LANDED): crate::boss::person::DM,
+            })
+        );
+        assert_eq!(told(&main.rows(&main.c)), ["On it, drawing it now."]);
     })
     .await;
 }

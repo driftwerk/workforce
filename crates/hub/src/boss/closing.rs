@@ -809,6 +809,11 @@ pub(crate) fn quieted(sessions: &dyn SessionStore, session_id: &str, row: &str) 
             }
         }
     }
+    tracing::warn!(
+        session = session_id,
+        tries = QUIETING,
+        "a told reply's closing note couldn't be weighed routine, its session changing under every try"
+    );
 }
 
 /// Takes the closing note `row` out of session `session_id`, its words

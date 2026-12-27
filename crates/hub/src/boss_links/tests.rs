@@ -4327,6 +4327,25 @@ mod uplink_tests {
             once,
             "their words given again after a lost turn"
         );
+        let retold = crate::boss::remote::tools::tell(
+            &hub.fx.state,
+            store,
+            &c,
+            crate::boss::remote::tools::Telling {
+                text: DIAGRAM.into(),
+                kind: None,
+                done: false,
+                named: &[],
+                answer: once.as_deref(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            retold,
+            json!({ "told": "Told the person.", (crate::boss::person::LANDED): crate::boss::person::DM }),
+            "a boss of a Desk elsewhere tells only its DM, its reply posted once"
+        );
 
         let channel = crate::boss_links::conversation::boss_channel(&acme.link.group_key);
         let allan = hub.fx.state.registry.get("allan").unwrap();
