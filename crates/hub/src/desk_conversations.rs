@@ -682,7 +682,7 @@ pub(crate) fn left_retired(
     if updated_at <= *since {
         return Ok(true);
     }
-    let (page, _) = read(
+    let said = page(
         store,
         speaker,
         owner,
@@ -690,7 +690,7 @@ pub(crate) fn left_retired(
         Cursor::Newest,
         workforce_desk::conversations::PAGE_MAX,
     )?;
-    Ok(!page
+    Ok(!said
         .messages
         .iter()
         .any(|m| m.from == Author::User && m.at > *since))
@@ -1042,8 +1042,9 @@ impl Conversations for HubConversations {
     }
 
     /// A boss's threads say what each waits on, read from its family as it
-    /// stands in the store every replica shares; when that can't be read
-    /// they are listed as any DM's are.
+    /// stands in the store every replica shares, and leave out its retired
+    /// work channels; when that can't be read they are listed as any DM's
+    /// are.
     async fn threads(
         &self,
         headers: &HeaderMap,
@@ -1063,6 +1064,17 @@ impl Conversations for HubConversations {
                 tracing::warn!(agent, error = %format!("{e:#}"), "reading a boss's family for its threads failed");
                 None
             });
+        let retired = match &self.0.boss {
+            Some(bosses) => {
+                crate::boss::channels::retired_rows(bosses.store.as_ref(), &owner, agent)
+                    .await
+                    .unwrap_or_else(|e| {
+                        tracing::warn!(agent, error = %format!("{e:#}"), "reading a boss's retired threads failed");
+                        HashMap::new()
+                    })
+            }
+            None => HashMap::new(),
+        };
         let store = service.sessions.as_ref();
         let floor = store.desk_read_floor(&owner).unwrap_or_else(|e| {
             tracing::warn!(agent, error = %e, "reading where a person's reads begin failed");
@@ -1073,6 +1085,7 @@ impl Conversations for HubConversations {
             speaker: &speaker,
             owner: &owner,
             floor,
+            retired,
         };
         let mut listed = crate::desk_threads::listed(
             &reading,
@@ -1260,6 +1273,7 @@ mod tests {
         store: &dyn SessionStore,
         speaker: &Speaker,
         owner: &str,
+        retired: &HashMap<String, DateTime<Utc>>,
         running: impl Fn(&str) -> bool,
     ) -> Result<Threads, ConversationError> {
         let reading = crate::desk_threads::Reading {
@@ -1267,6 +1281,7 @@ mod tests {
             speaker,
             owner,
             floor: None,
+            retired: retired.clone(),
         };
         crate::desk_threads::listed(&reading, &ThreadsPage::default(), |_| false, running)
     }
@@ -1468,12 +1483,41 @@ mod tests {
         assert_eq!(answered.replies, 3);
     }
 
-    /// The listing Desk reads leaves out the work channels of the person's
-    /// boss family it retired, and lists one a helper took up, a retired
+    /// Every page Desk reads of a boss's threads, `limit` at a time from the
+    /// first.
+    async fn paged(
+        conversations: &HubConversations,
+        headers: &HeaderMap,
+        limit: usize,
+    ) -> Vec<Threads> {
+        let mut pages: Vec<Threads> = Vec::new();
+        loop {
+            let before = match pages.last() {
+                Some(last) => match &last.next {
+                    Some(next) => Some(next.parse().unwrap()),
+                    None => break,
+                },
+                None => None,
+            };
+            let got = conversations
+                .threads(headers, None, "scout", ThreadsPage { before, limit })
+                .await
+                .unwrap();
+            assert_eq!(got.more, got.next.is_some(), "a next page only when more");
+            pages.push(got);
+        }
+        pages
+    }
+
+    /// The listing Desk reads leaves out, on every page and with every page
+    /// full, the work channels the person's boss retired: the newest thread,
+    /// one with nothing said in it and one of a main set aside. It lists one
+    /// a helper took up beside its retired channel as the helper's, one
+    /// asking the person something, one the person wrote in since, a retired
     /// plain thread and a thread with no child at all.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_bosss_retired_channels_are_left_out_of_its_listing() {
-        use crate::boss::store::MemoryBossStore;
+    async fn retired_channels_are_on_no_page(store: Arc<dyn crate::boss::store::BossStore>) {
+        use crate::boss::store::{NewNotice, NoticeKind, WorkItem};
+        use crate::boss::BossKey;
         let dir = tempfile::tempdir().unwrap();
         let (scout, _llm) = crate::desk_attachments::tests::agent(
             dir.path(),
@@ -1483,61 +1527,183 @@ mod tests {
         )
         .await;
         let (state, [(alice, token), _]) = crate::desk_attachments::tests::gateway(&scout);
-        let bosses = crate::boss::Bosses::local(Arc::new(MemoryBossStore::default()));
+        let bosses = crate::boss::Bosses::local(store);
         let state = Arc::new(GatewayState {
             boss: Some(bosses.clone()),
             ..Arc::try_unwrap(state)
                 .ok()
                 .expect("the gateway's only handle")
         });
-        let rows = threaded(scout.sessions.as_ref(), &alice, 4);
+        let sessions = scout.sessions.as_ref();
+        let rows = threaded(sessions, &alice, 8);
+        let empty = {
+            let mut dm = sessions.find(DESK_CHANNEL, &alice).unwrap().unwrap();
+            let row = dm.add_user_message("row empty", None);
+            sessions.save(&dm).unwrap();
+            sessions
+                .append_to_archive(&dm.id, dm.messages.last().unwrap())
+                .unwrap();
+            let thread = sessions
+                .get_or_create(
+                    &workforce_core::desk::dm_thread_channel(&row),
+                    &alice,
+                    "scout",
+                )
+                .unwrap();
+            sessions.save(&thread).unwrap();
+            row
+        };
         let store = bosses.store.as_ref();
-        let main = store
-            .ensure(
-                uuid::Uuid::new_v4(),
-                &crate::boss::BossKey::main("scout", alice.as_str()),
+        let ensured = async |scope: &str| {
+            store
+                .ensure(
+                    uuid::Uuid::new_v4(),
+                    &BossKey {
+                        scope: scope.to_string(),
+                        ..BossKey::main("scout", alice.as_str())
+                    },
+                )
+                .await
+                .unwrap()
+        };
+        let main = ensured(BossKey::MAIN).await;
+        let aside = ensured(
+            format!(
+                "{}{}old",
+                BossKey::MAIN,
+                crate::boss::conversation::SET_ASIDE
             )
-            .await
-            .unwrap();
+            .as_str(),
+        )
+        .await;
         let now = Utc::now();
-        let mut children = Vec::new();
-        for (row, work) in rows[..3].iter().zip([true, true, false]) {
-            let item = match work {
-                true => Some(
-                    store
-                        .add_item(&crate::boss::store::WorkItem {
-                            title: format!("Work on {row}"),
-                            ..crate::boss::work::blank(uuid::Uuid::new_v4(), main.id, now, now)
-                        })
-                        .await
-                        .unwrap()
-                        .id,
-                ),
-                false => None,
-            };
-            children.push(
-                store
-                    .ensure_child(uuid::Uuid::new_v4(), &main, item, row)
-                    .await
-                    .unwrap(),
-            );
+        let work = async |on: &crate::boss::store::Conversation, title: String| {
+            store
+                .add_item(&WorkItem {
+                    title,
+                    ..crate::boss::work::blank(uuid::Uuid::new_v4(), on.id, now, now)
+                })
+                .await
+                .unwrap()
+                .id
+        };
+        let channel = async |on: &crate::boss::store::Conversation, row: &str| {
+            let item = work(on, format!("Work on {row}")).await;
+            store
+                .ensure_child(uuid::Uuid::new_v4(), on, Some(item), row)
+                .await
+                .unwrap()
+        };
+        for row in [&rows[1], &rows[2], &rows[6], &rows[7], &empty] {
+            channel(&main, row.as_str()).await;
         }
-        crate::boss::channels::retire(&bosses, main.id)
-            .await
-            .unwrap();
+        channel(&aside, rows[4].as_str()).await;
         store
-            .ensure_helper(children[1].id, &main, uuid::Uuid::new_v4(), &rows[1])
+            .ensure_child(uuid::Uuid::new_v4(), &main, None, &rows[3])
             .await
             .unwrap();
+        let asking = channel(&main, rows[5].as_str()).await.id;
+        let seq = store
+            .record(&NewNotice {
+                conversation: asking,
+                kind: NoticeKind::Asked,
+                source: "desk".into(),
+                about: None,
+                dedupe: "asked:retiring".into(),
+                text: "Is the release out?".into(),
+                at: now,
+                digest: None,
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(store.claim_ask(asking, seq, Utc::now()).await.unwrap());
+        for of in [main.id, aside.id] {
+            assert!(!crate::boss::channels::retire(&bosses, of)
+                .await
+                .unwrap()
+                .is_empty());
+        }
+        let ask = work(&main, "Ship the importer".to_string()).await;
+        store
+            .ensure_helper(uuid::Uuid::new_v4(), &main, ask, &rows[6])
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        written(sessions, &alice, &rows[2], "is it out?", true);
 
         let mut headers = HeaderMap::new();
         headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
-        let listed = HubConversations::new(Arc::clone(&state))
-            .threads(&headers, None, "scout")
-            .await
-            .unwrap();
-        assert_eq!(parents(&listed), rows[1..].iter().cloned().collect());
-        assert_eq!(listed.threads.len(), 3);
+        let conversations = HubConversations::new(Arc::clone(&state));
+        let pages = paged(&conversations, &headers, 2).await;
+        let listed: Vec<&workforce_desk::Thread> = pages.iter().flat_map(|p| &p.threads).collect();
+        assert_eq!(
+            listed
+                .iter()
+                .map(|t| t.parent.clone())
+                .collect::<HashSet<_>>(),
+            HashSet::from([0, 2, 3, 5, 6].map(|i| rows[i].clone()))
+        );
+        assert!(
+            listed.windows(2).all(|w| w[0].key() > w[1].key()),
+            "each listed once, newest first"
+        );
+        assert_eq!(listed[0].parent, rows[2], "written in since");
+        assert_eq!(
+            pages.iter().map(|p| p.threads.len()).collect::<Vec<_>>(),
+            [2, 2, 1]
+        );
+        assert_eq!(
+            pages.last().map(|p| (p.more, p.next.clone())),
+            Some((false, None))
+        );
+        let helped = listed.iter().find(|t| t.parent == rows[6]).unwrap();
+        assert_eq!(
+            helped.name.as_deref(),
+            Some("Ship the importer"),
+            "the helper's, not its retired channel's"
+        );
+        let whole = paged(
+            &conversations,
+            &headers,
+            workforce_desk::conversations::THREADS_MAX,
+        )
+        .await;
+        assert_eq!(whole.len(), 1);
+        assert_eq!(
+            whole[0].threads,
+            listed.into_iter().cloned().collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_bosss_retired_channels_are_on_no_page_of_its_listing() {
+        retired_channels_are_on_no_page(Arc::new(crate::boss::store::MemoryBossStore::default()))
+            .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_bosss_retired_channels_are_on_no_page_of_its_listing_in_postgres() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use crate::boss::store::postgres::PostgresBossStore;
+        let ran = Arc::new(AtomicBool::new(false));
+        let reached = Arc::clone(&ran);
+        workforce_postgres::test_support::with_test_pool(
+            PostgresBossStore::build_pool,
+            |pool| async move {
+                retired_channels_are_on_no_page(Arc::new(
+                    PostgresBossStore::with_pool(pool).await.expect("store"),
+                ))
+                .await;
+                reached.store(true, Ordering::SeqCst);
+            },
+        )
+        .await;
+        assert!(
+            ran.load(Ordering::SeqCst) || std::env::var("WORKFORCE_SKIP_POSTGRES_TESTS").is_ok(),
+            "the Postgres test body ran"
+        );
     }
 
     /// A boss reads the person's reply in a thread from the thread, so the
