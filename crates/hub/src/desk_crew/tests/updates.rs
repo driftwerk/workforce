@@ -5,6 +5,7 @@
 
 use super::super::actions::{Action, Target};
 use super::super::updates::UpdateWriter;
+use super::slow_bosses::failing;
 use super::*;
 use workforce_common::channels::desk::{DeliveryKind, DeskPlace, DeskTarget};
 use workforce_desk::account::{Account, Done, Ref, RefKind};
@@ -2107,21 +2108,6 @@ async fn told_with(pool: &workforce_postgres::PostgresPool, news: &'static str) 
     .await;
 }
 
-/// The model refuses every turn that says `news`, until this is dropped.
-async fn refuses(boss: &Apart, news: &'static str) -> wiremock::MockGuard {
-    use wiremock::matchers::{body_string_contains, method, path};
-    wiremock::Mock::given(method("POST"))
-        .and(path("/v1/chat/completions"))
-        .and(body_string_contains(news))
-        .respond_with(
-            wiremock::ResponseTemplate::new(400)
-                .set_body_json(json!({"error": {"message": "the request failed"}})),
-        )
-        .with_priority(1)
-        .mount_as_scoped(&boss.llm)
-        .await
-}
-
 /// Past when news is told again after its second time: 30 of the test's
 /// minutes.
 const PAST_THE_NEXT: Duration = Duration::from_millis(3500);
@@ -2153,7 +2139,7 @@ async fn news_whose_turns_fail_is_let_go_after_the_third() {
         let dir = tempfile::tempdir().unwrap();
         let boss = told_apart(dir.path(), &pool).await;
         boss.writer.open.notify_one();
-        let _refuses = refuses(&boss, NEWS).await;
+        failing(&boss.llm, NEWS, 3).await;
         boss.crew
             .wake_about("desk", boss.s, assignment(), NEWS.into());
         begun_with(&boss, &pool, NEWS, 3).await;
@@ -2231,7 +2217,7 @@ async fn news_told_again_waits_while_the_person_types() {
         let dir = tempfile::tempdir().unwrap();
         let boss = told_apart_at(dir.path(), &pool, A_SECOND).await;
         boss.writer.open.notify_one();
-        let refuses = refuses(&boss, NEWS).await;
+        failing(&boss.llm, NEWS, 1).await;
         boss.crew
             .wake_about("desk", boss.s, assignment(), NEWS.into());
         begun_with(&boss, &pool, NEWS, 1).await;
@@ -2247,7 +2233,6 @@ async fn news_told_again_waits_while_the_person_types() {
             1,
             "told as they type"
         );
-        drop(refuses);
         told_with(&pool, NEWS).await;
     })
     .await;
@@ -2265,13 +2250,11 @@ async fn newer_news_takes_the_place_of_older_that_waits() {
         let boss = told_apart(dir.path(), &pool).await;
         boss.writer.open.notify_one();
         let about = format!("unreceived:{}", uuid::Uuid::new_v4());
-        let refuses = refuses(&boss, LOST).await;
+        failing(&boss.llm, LOST, 2).await;
         boss.crew
             .wake_about("desk", boss.s, about.clone(), LOST.into());
         // Told next in 30 of its minutes.
         begun_with(&boss, &pool, LOST, 2).await;
-        // Its prompt is in the DM: the newer one's turn says it too.
-        drop(refuses);
         boss.crew.wake_about("desk", boss.s, about, ARRIVED.into());
         told_with(&pool, ARRIVED).await;
         tokio::time::sleep(PAST_THE_NEXT).await;

@@ -23,7 +23,7 @@ const FULL: &str = "[oversight]\nenabled = true\nlevel = \"full\"\nact = { nudge
     updates = { enabled = false }\n[oversight.full]\nanywhere = true\n";
 
 /// The boss's model fails the next `times` turns whose prompt has `mark`.
-async fn failing(llm: &wiremock::MockServer, mark: &str, times: u64) {
+pub(super) async fn failing(llm: &wiremock::MockServer, mark: &str, times: u64) {
     Mock::given(method("POST"))
         .and(path("/v1/chat/completions"))
         .and(body_string_contains(mark))

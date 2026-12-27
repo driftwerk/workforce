@@ -676,8 +676,8 @@ async fn a_promise_closed_while_its_notice_waits_is_not_told() {
 #[tokio::test(flavor = "multi_thread")]
 async fn notices_given_again_say_whether_their_turn_began() {
     use super::super::watcher::UNFINISHED;
+    use super::slow_bosses::failing;
     use super::updates::check_ins_with;
-    use wiremock::matchers::{body_string_contains, method, path};
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
         let gh = github(0).await;
@@ -700,16 +700,7 @@ async fn notices_given_again_say_whether_their_turn_began() {
         })
         .await;
 
-        let _refuses = wiremock::Mock::given(method("POST"))
-            .and(path("/v1/chat/completions"))
-            .and(body_string_contains("FAILED-NOTICE"))
-            .respond_with(
-                wiremock::ResponseTemplate::new(400)
-                    .set_body_json(json!({"error": {"message": "the request failed"}})),
-            )
-            .with_priority(1)
-            .mount_as_scoped(&llm)
-            .await;
+        failing(&llm, "FAILED-NOTICE", 1).await;
         crew.notify("desk", PERSON, Notice::new("FAILED-NOTICE"));
         eventually("the failed one given again", async || {
             let again = format!("{UNFINISHED}FAILED-NOTICE");
