@@ -75,11 +75,13 @@ pub fn alike(notices: &[Notice], phones: &HashSet<Uuid>, limited: &HashSet<Uuid>
 }
 
 /// What of `pending` a turn is given: the person's own words alone when
-/// any are among them or the turn already heard some (`hearing`), so the
+/// any are among them or the turn already heard some (`hearing`), with what
+/// hands their request to a helper (its brief, main's words to it), so the
 /// words it ends on answer only them; the rest wait for a turn of their own.
 pub fn apart(pending: Vec<Notice>, hearing: bool) -> Vec<Notice> {
-    let theirs = |n: &Notice| n.notice.kind == NoticeKind::Person;
-    match hearing || pending.iter().any(theirs) {
+    let person = |n: &Notice| n.notice.kind == NoticeKind::Person;
+    let theirs = |n: &Notice| person(n) || n.notice.kind == NoticeKind::Handed;
+    match hearing || pending.iter().any(person) {
         true => pending.into_iter().filter(theirs).collect(),
         false => pending,
     }
@@ -309,5 +311,24 @@ mod tests {
             "a turn that heard them takes no other notice"
         );
         assert_eq!(seqs(apart(mixed, true)), [2, 4]);
+    }
+
+    #[test]
+    fn a_helper_is_given_the_person_s_words_with_what_hands_them_to_it() {
+        let seqs = |given: Vec<Notice>| given.iter().map(|n| n.seq).collect::<Vec<_>>();
+        let started = vec![
+            notice(1, NoticeKind::Handed, "You are at work on ask 1a2b3c4d.", 0),
+            notice(2, NoticeKind::TurnEnd, "Ticket 3 finished.", 0),
+            notice(
+                3,
+                NoticeKind::Person,
+                "Start a session on the login test.",
+                0,
+            ),
+        ];
+        assert_eq!(seqs(apart(started.clone(), false)), [1, 3]);
+        assert_eq!(seqs(apart(started, true)), [1, 3]);
+        let briefed = vec![notice(1, NoticeKind::Handed, "Main: check CI too.", 0)];
+        assert_eq!(seqs(apart(briefed, false)), [1]);
     }
 }

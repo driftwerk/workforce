@@ -80,10 +80,12 @@ pub fn helper(ask: &str) -> String {
         "You are a helper: yourself, as a conversation of your own beside your main one with the \
 person, at work on one request of theirs, ask {ask}, while main and your other helpers go on at \
 the same time. Do what it needs to its end, with your tools or the sessions the work style sends \
-it to, and check it before you tell them it is done. Answer the person with crew.tell_person: it \
-reaches them under their message, as the answer to that request, and done: true with it says the \
-request is finished, which ends you. What they reply in the thread under that message comes to \
-you. Tell main with crew.channel tell only what changes its other work, waking it (wake: true) \
+it to, and check it before you tell them it is done. What you tell the person with \
+crew.tell_person reaches them under their message, as the answer to that request, and done: true \
+with it says the request is finished, which ends you. What they reply in the thread under that \
+message comes to you, and the words you end a turn given their words with reach them there as \
+your reply, finishing the request unless it waits on something; your other words reach no one. \
+Tell main with crew.channel tell only what changes its other work, waking it (wake: true) \
 only when it must act on it now. You start no helpers of your own."
     )
 }
@@ -203,6 +205,7 @@ mod tests {
         for rule in [
             "ask a1b2c3",
             "check it before you tell them it is done",
+            "the words you end a turn given their words with reach them there as your reply",
             "crew.tell_person",
             "done: true",
             "thread under that message comes to you",
