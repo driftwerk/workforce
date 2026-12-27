@@ -14,8 +14,11 @@
 //!   nothing.
 //! - **A boss gone for a moment** (its config reloading) is told once it is
 //!   back; one gone for good lets its news go.
+//! - **The newest word stands.** News that newer news about the same thing
+//!   replaced isn't told, wherever it waited (here, for the DM's turn, in
+//!   the wake loop, or for its boss's mind).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -42,6 +45,10 @@ const KEPT_FOR: chrono::Duration = chrono::Duration::days(1);
 
 /// The latest news about one thing.
 struct Latest {
+    /// What it says, as it was first told.
+    line: String,
+    /// What it said before: said no more.
+    replaced: HashSet<String>,
     /// The turns it was told in that began and then failed.
     failed: u32,
     /// When it was last told, or kept to be.
@@ -64,44 +71,95 @@ pub(super) struct News {
 }
 
 impl News {
-    /// The latest about what `t` is about; none when `t` is no news.
+    /// The latest about what `t` is about; none when `t` is no news, or
+    /// newer news replaced it.
     fn of(&mut self, t: &Trigger) -> Option<&mut Latest> {
-        self.latest.get_mut(t.about.as_deref()?)
+        self.latest
+            .get_mut(t.about.as_deref()?)
+            .filter(|l| !l.replaced.contains(first_told(t)))
     }
-}
 
-impl CrewHub {
-    /// `t` is news for `boss` from now on ([`Self::is_news`]).
-    pub(super) fn news_begun(&self, boss: &str, t: &Trigger) {
+    /// Whether newer news about the same thing replaced `t`. Another line
+    /// about it, that was never news, is not replaced.
+    fn replaced(&self, t: &Trigger) -> bool {
+        t.about
+            .as_ref()
+            .and_then(|about| self.latest.get(about))
+            .is_some_and(|l| l.replaced.contains(first_told(t)))
+    }
+
+    /// `t` is the latest about what it is about, from `now` on.
+    fn begun(&mut self, t: &Trigger, now: DateTime<Utc>) {
         let Some(about) = t.about.clone() else {
             return;
         };
-        let now = Utc::now();
-        let mut all = self.news.lock();
-        let News {
-            latest, waiting, ..
-        } = all.entry(boss.to_string()).or_default();
-        latest.retain(|about, l| {
+        self.waiting.retain(|w| w.about.as_ref() != Some(&about));
+        let waiting = &self.waiting;
+        self.latest.retain(|about, l| {
             now - l.used < KEPT_FOR || waiting.iter().any(|w| w.about.as_ref() == Some(about))
         });
-        latest.insert(
+        let line = first_told(t).to_string();
+        let mut replaced = HashSet::new();
+        if let Some(before) = self.latest.remove(&about) {
+            replaced = before.replaced;
+            replaced.insert(before.line);
+        }
+        replaced.remove(&line);
+        self.latest.insert(
             about,
             Latest {
+                line,
+                replaced,
                 failed: 0,
                 used: now,
             },
         );
     }
+}
+
+/// What `t` says, without the mark of one told again.
+fn first_told(t: &Trigger) -> &str {
+    t.line.strip_prefix(RETRIED).unwrap_or(&t.line)
+}
+
+impl CrewHub {
+    /// `t` is news for `boss` from now on ([`Self::is_news`]).
+    pub(super) fn news_begun(&self, boss: &str, t: &Trigger) {
+        let mut all = self.news.lock();
+        all.entry(boss.to_string())
+            .or_default()
+            .begun(t, Utc::now());
+    }
+
+    /// Takes out of `triggers` for `boss` the news that newer news replaced.
+    pub(super) fn drop_replaced(&self, boss: &str, triggers: &mut Vec<Trigger>) {
+        let all = self.news.lock();
+        let Some(news) = all.get(boss) else {
+            return;
+        };
+        triggers.retain(|t| {
+            let replaced = news.replaced(t);
+            if replaced {
+                tracing::info!(%boss, line = %t.line, "newer news took this one's place: it isn't told");
+            }
+            !replaced
+        });
+    }
 
     /// Whether `t` is news for `boss`, told again from here when its turn
     /// fails.
     pub(super) fn is_news(&self, boss: &str, t: &Trigger) -> bool {
-        let mut all = self.news.lock();
-        all.get_mut(boss).is_some_and(|n| n.of(t).is_some())
+        let all = self.news.lock();
+        all.get(boss).is_some_and(|n| {
+            t.about
+                .as_ref()
+                .is_some_and(|about| n.latest.contains_key(about))
+        })
     }
 
     /// The news of `triggers`, whose check-in gave `boss` no answer (`why`),
-    /// waits to be told again: not what failed too often.
+    /// waits to be told again: not what failed too often, nor what newer
+    /// news replaced meanwhile.
     pub(super) fn news_failed(&self, boss: &str, triggers: Vec<Trigger>, why: Unanswered) {
         let mut again = Vec::new();
         let mut minutes = TOLD_AGAIN.0;
@@ -293,5 +351,45 @@ async fn tell(me: Weak<CrewHub>, boss: String, came: Arc<Notify>, minute: Durati
             Err(Unanswered::Held) => crew.after_the_dms_turn(&service, told).await,
             Err(why) => crew.news_failed(&boss, told, why),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn about(about: &str, line: &str) -> Trigger {
+        Trigger {
+            about: Some(about.into()),
+            ..Trigger::line(line.into())
+        }
+    }
+
+    #[test]
+    fn only_what_newer_news_replaced_is_dropped() {
+        let (older, newer) = (
+            about("unreceived:1", "lost"),
+            about("unreceived:1", "found"),
+        );
+        let mut news = News::default();
+        news.begun(&older, Utc::now());
+        news.waiting.push(older.clone());
+        assert!(!news.replaced(&older));
+
+        news.begun(&newer, Utc::now());
+        assert!(news.replaced(&older));
+        assert!(news.of(&older).is_none(), "its failure isn't the newer's");
+        assert!(news.waiting.is_empty(), "nor does it wait on");
+        let again = about("unreceived:1", &format!("{RETRIED}lost"));
+        assert!(news.replaced(&again), "marked as told again");
+        assert!(!news.replaced(&newer));
+        assert!(!news.replaced(&about("unreceived:1", "a look's own line")));
+        assert!(!news.replaced(&about("unreceived:2", "lost")));
+        assert!(!news.replaced(&Trigger::line("lost".into())));
+
+        // The same news once more is the newest.
+        news.begun(&older, Utc::now());
+        assert!(!news.replaced(&older));
+        assert!(news.replaced(&newer));
     }
 }

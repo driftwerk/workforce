@@ -2238,3 +2238,86 @@ async fn news_told_again_waits_while_the_person_types() {
     })
     .await;
 }
+
+const LOST: &str = "may never have received your message";
+const ARRIVED: &str = "received your message after all";
+
+/// Newer news about the same takes the place of news that waits to be told
+/// again: the boss never hears the older one, least of all last.
+#[tokio::test(flavor = "multi_thread")]
+async fn newer_news_takes_the_place_of_older_that_waits() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let boss = told_apart(dir.path(), &pool).await;
+        boss.writer.open.notify_one();
+        let about = format!("unreceived:{}", uuid::Uuid::new_v4());
+        let refuses = refuses(&boss, LOST).await;
+        boss.crew
+            .wake_about("desk", boss.s, about.clone(), LOST.into());
+        // Told next in 30 of its minutes.
+        begun_with(&boss, &pool, LOST, 2).await;
+        // Its prompt is in the DM: the newer one's turn says it too.
+        drop(refuses);
+        boss.crew.wake_about("desk", boss.s, about, ARRIVED.into());
+        told_with(&pool, ARRIVED).await;
+        tokio::time::sleep(PAST_THE_NEXT).await;
+        assert_eq!(check_ins_with(&pool, LOST, true).await, 0, "the older told");
+        assert_eq!(check_ins_with(&pool, ARRIVED, true).await, 1, "told once");
+    })
+    .await;
+}
+
+/// Nor is it told when newer news about the same came while both waited for
+/// the person's own turn, before either was first told.
+#[tokio::test(flavor = "multi_thread")]
+async fn older_news_is_not_told_once_newer_waits_with_it() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let boss = told_apart(dir.path(), &pool).await;
+        boss.writer.open.notify_one();
+        let about = format!("unreceived:{}", uuid::Uuid::new_v4());
+        let person = boss.crew.person_turn_began("desk");
+        for line in [LOST, ARRIVED] {
+            boss.crew
+                .wake_about("desk", boss.s, about.clone(), line.into());
+        }
+        drop(person);
+        told_with(&pool, ARRIVED).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(check_ins_with(&pool, LOST, false).await, 0, "told too");
+    })
+    .await;
+}
+
+/// Older news handed back once the DM's turn is over comes after newer news
+/// about the same: it is not told, and takes no newer one's place as they
+/// wait in the wake loop.
+#[tokio::test(flavor = "multi_thread")]
+async fn older_news_handed_back_never_follows_newer() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let boss = told_apart(dir.path(), &pool).await;
+        boss.writer.open.notify_one();
+        let about = format!("unreceived:{}", uuid::Uuid::new_v4());
+        for line in [LOST, ARRIVED] {
+            boss.crew
+                .wake_about("desk", boss.s, about.clone(), line.into());
+            told_with(&pool, line).await;
+        }
+        // As the DM's turn hands them back: the newer, then the older.
+        for line in [ARRIVED, LOST] {
+            let t = boss
+                .crew
+                .news_about("desk", boss.s, about.clone(), line.into());
+            let back = ("desk".to_string(), vec![t]);
+            boss.crew.wake_back.0.send(back).unwrap();
+        }
+        eventually("the newer told again", async || {
+            (check_ins_with(&pool, ARRIVED, true).await == 2).then_some(())
+        })
+        .await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(check_ins_with(&pool, LOST, false).await, 1, "told after it");
+    })
+    .await;
+}

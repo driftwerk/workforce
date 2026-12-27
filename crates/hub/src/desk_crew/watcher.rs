@@ -1281,8 +1281,16 @@ impl CrewHub {
         &self,
         service: Arc<AgentService>,
         o: Oversight,
-        triggers: Vec<Trigger>,
+        mut triggers: Vec<Trigger>,
     ) -> Result<(), Unanswered> {
+        // Asked here, with the boss's mind held: news that waited for it may
+        // have been overtaken meanwhile.
+        if !triggers.is_empty() {
+            self.drop_replaced(service.agent_id.as_str(), &mut triggers);
+            if triggers.is_empty() {
+                return Ok(());
+            }
+        }
         let Some(owner) = self.person(Some(&service)) else {
             tracing::info!("the overseer has no Desk conversation to check in on yet");
             return Err(Unanswered::NotRun);
@@ -1815,10 +1823,14 @@ pub(super) fn wake_loop(
                         }
                     }
                 }
-                Some((id, back)) = handed_back.recv() => {
-                    let w = waking.entry(id).or_default();
-                    w.window.get_or_insert_with(Instant::now);
-                    hold(&mut w.pending, back);
+                Some((id, mut back)) = handed_back.recv() => {
+                    // Before it takes the place of newer news that waits here.
+                    crew.drop_replaced(&id, &mut back);
+                    if !back.is_empty() {
+                        let w = waking.entry(id).or_default();
+                        w.window.get_or_insert_with(Instant::now);
+                        hold(&mut w.pending, back);
+                    }
                 }
                 Some((id, again)) = retried.recv() => {
                     tracing::warn!(agent = %id, held = again.len(), "the overseer's check-in didn't run; trying it again");

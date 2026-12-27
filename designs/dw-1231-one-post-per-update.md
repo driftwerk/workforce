@@ -157,6 +157,10 @@ failed may have acted, so news is told in three of those at most. A boss gone fo
 (its config reloading) is looked for five times, a minute apart, then its news is let go.
 A hub restart loses what waits.
 
+Newer news about the same thing (its `about`) replaces the older. `woken` asks it with the
+boss's mind held, so older news isn't told after it wherever it waited, and the wake loop
+asks it of what is handed back, which so never takes a newer one's place there.
+
 An assignment's news is about the assignment (`assignment:{id}`), so two assignments in one
 session don't stand for each other. A close of a machine's sessions whose answer can't be
 read is about those sessions (`closes_about`). News is in its session's group, else the
@@ -250,6 +254,8 @@ a writer that holds its first write until the test lets it go:
 - **A boss gone for a moment** is told all that waited in one check-in, or by notices at Act
   fully; one gone for good has it let go. What waited of a group that became another boss's
   isn't told.
+- **Older news** that waited, or is handed back late, is never told after newer news about
+  the same thing.
 - **A DM held past the wake loop's tries:** a turn holds the DM, without the person's
   mark, through the wake loop's try and its retry. The news's check-in is tried once while
   it runs, and the news is told once after.
