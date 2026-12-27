@@ -1183,7 +1183,11 @@ async fn a_wake_up_takes_the_update_that_waits_for_the_bosss_mind() {
 const NEWS: &str = "a held assignment wasn't sent";
 
 /// How many of the boss's check-ins that say `news` ran, or were begun.
-async fn check_ins_with(pool: &workforce_postgres::PostgresPool, news: &str, ran: bool) -> i64 {
+pub(super) async fn check_ins_with(
+    pool: &workforce_postgres::PostgresPool,
+    news: &str,
+    ran: bool,
+) -> i64 {
     let client = pool.get().await.unwrap();
     let sql = "SELECT count(*) FROM check_ins \
                WHERE strpos(prompt, $1) > 0 AND (reply IS NOT NULL OR NOT $2)";
@@ -1202,15 +1206,22 @@ struct Apart {
 }
 
 async fn told_apart(dir: &Path, pool: &workforce_postgres::PostgresPool) -> Apart {
-    let (overseer, crew, d, llm) = overseeing(
-        dir,
-        pool.clone(),
-        "Here is where things are.",
-        "[oversight]\nenabled = true\nlevel = \"suggest\"\n\
-         wake = { quiet_minutes = 0, waiting_minutes = 0, on_finish = false }\n",
-        &[],
-    )
-    .await;
+    told_apart_at(dir, pool, FAST).await
+}
+
+/// Suggest, with nothing that wakes the boss by itself.
+const APART: &str = "[oversight]\nenabled = true\nlevel = \"suggest\"\n\
+    wake = { quiet_minutes = 0, waiting_minutes = 0, on_finish = false }\n";
+
+/// [`told_apart`], its crew keeping `timing`.
+async fn told_apart_at(
+    dir: &Path,
+    pool: &workforce_postgres::PostgresPool,
+    timing: Timing,
+) -> Apart {
+    let reply = "Here is where things are.";
+    let (overseer, crew, d, llm) =
+        overseeing_at(dir, pool.clone(), reply, APART, &[], timing).await;
     let writer = Arc::new(Holding::default());
     crew.set_update_writer(writer.clone());
     begun(&crew).await;
@@ -2063,6 +2074,167 @@ async fn a_look_waited_for_waits_its_turn_behind_the_loops_own() {
             .await
             .unwrap();
         assert!(state.since <= looked, "{} > {looked}", state.since);
+    })
+    .await;
+}
+
+/// Once `n` check-ins that say `news` were begun, and none is under way.
+async fn begun_with(
+    boss: &Apart,
+    pool: &workforce_postgres::PostgresPool,
+    news: &'static str,
+    n: i64,
+) {
+    eventually("the news tried", async || {
+        let begun = check_ins_with(pool, news, false).await;
+        (begun >= n && boss.crew.mind_holder("desk").is_none()).then_some(())
+    })
+    .await;
+}
+
+async fn told_with(pool: &workforce_postgres::PostgresPool, news: &'static str) {
+    eventually("the news told", async || {
+        (check_ins_with(pool, news, true).await > 0).then_some(())
+    })
+    .await;
+}
+
+/// The model refuses every turn that says `news`, until this is dropped.
+async fn refuses(boss: &Apart, news: &'static str) -> wiremock::MockGuard {
+    use wiremock::matchers::{body_string_contains, method, path};
+    wiremock::Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(body_string_contains(news))
+        .respond_with(
+            wiremock::ResponseTemplate::new(400)
+                .set_body_json(json!({"error": {"message": "the request failed"}})),
+        )
+        .with_priority(1)
+        .mount_as_scoped(&boss.llm)
+        .await
+}
+
+/// Past when news is told again after its second time: 30 of the test's
+/// minutes.
+const PAST_THE_NEXT: Duration = Duration::from_millis(3500);
+
+/// The crew's minute long enough to act within one.
+const A_SECOND: Timing = Timing {
+    minute: Duration::from_secs(1),
+    ..FAST
+};
+
+fn assignment() -> String {
+    format!("assignment:{}", uuid::Uuid::new_v4())
+}
+
+/// The boss's config no longer has it oversee.
+async fn gone(boss: &Apart) {
+    super::directives::set_level(&boss.overseer, "[oversight]\nenabled = false\n");
+    eventually("the boss gone", async || {
+        boss.crew.overseer_named("desk").is_none().then_some(())
+    })
+    .await;
+}
+
+/// A turn that began and failed may have acted: news is told in three of
+/// those at most.
+#[tokio::test(flavor = "multi_thread")]
+async fn news_whose_turns_fail_is_let_go_after_the_third() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let boss = told_apart(dir.path(), &pool).await;
+        boss.writer.open.notify_one();
+        let _refuses = refuses(&boss, NEWS).await;
+        boss.crew
+            .wake_about("desk", boss.s, assignment(), NEWS.into());
+        begun_with(&boss, &pool, NEWS, 3).await;
+        tokio::time::sleep(PAST_THE_NEXT + Duration::from_secs(1)).await;
+        assert_eq!(
+            check_ins_with(&pool, NEWS, false).await,
+            3,
+            "told in a fourth"
+        );
+    })
+    .await;
+}
+
+/// A boss gone for a moment (its config reloading) is told its news once it
+/// oversees again, all of it in one check-in.
+#[tokio::test(flavor = "multi_thread")]
+async fn all_that_waits_for_a_boss_gone_for_a_moment_is_told_at_once() {
+    const FIRST: &str = "the first assignment wasn't sent";
+    const SECOND: &str = "the second assignment wasn't sent";
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let boss = told_apart_at(dir.path(), &pool, A_SECOND).await;
+        boss.writer.open.notify_one();
+        gone(&boss).await;
+        for line in [FIRST, SECOND] {
+            boss.crew
+                .wake_about("desk", boss.s, assignment(), line.into());
+        }
+        super::directives::set_level(&boss.overseer, APART);
+        told_with(&pool, FIRST).await;
+        told_with(&pool, SECOND).await;
+        let client = pool.get().await.unwrap();
+        let sql = "SELECT count(*) FROM check_ins \
+                   WHERE strpos(prompt, $1) > 0 OR strpos(prompt, $2) > 0";
+        let row = client.query_one(sql, &[&FIRST, &SECOND]).await.unwrap();
+        assert_eq!(row.get::<_, i64>(0), 1, "one for both");
+    })
+    .await;
+}
+
+/// A boss gone for good has its news let go: none is kept for one that
+/// comes much later.
+#[tokio::test(flavor = "multi_thread")]
+async fn news_for_a_boss_gone_for_good_is_let_go() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let boss = told_apart(dir.path(), &pool).await;
+        boss.writer.open.notify_one();
+        gone(&boss).await;
+        boss.crew
+            .wake_about("desk", boss.s, assignment(), NEWS.into());
+        assert!(!boss.crew.news_settled("desk"), "it waits a moment");
+        eventually("the news let go", async || {
+            boss.crew.news_settled("desk").then_some(())
+        })
+        .await;
+        super::directives::set_level(&boss.overseer, APART);
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(check_ins_with(&pool, NEWS, false).await, 0, "told late");
+    })
+    .await;
+}
+
+/// News isn't told again while the person types to the boss, but once they
+/// pause.
+#[tokio::test(flavor = "multi_thread")]
+async fn news_told_again_waits_while_the_person_types() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let boss = told_apart_at(dir.path(), &pool, A_SECOND).await;
+        boss.writer.open.notify_one();
+        let refuses = refuses(&boss, NEWS).await;
+        boss.crew
+            .wake_about("desk", boss.s, assignment(), NEWS.into());
+        begun_with(&boss, &pool, NEWS, 1).await;
+        // Told again a second from now; their typing holds it for three at
+        // most.
+        let typing = std::time::Instant::now();
+        while typing.elapsed() < Duration::from_millis(1600) {
+            assert!(boss.crew.typing_in("desk"));
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            check_ins_with(&pool, NEWS, false).await,
+            1,
+            "told as they type"
+        );
+        drop(refuses);
+        told_with(&pool, NEWS).await;
     })
     .await;
 }

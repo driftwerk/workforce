@@ -564,3 +564,39 @@ async fn a_notices_turn_that_runs_too_long_is_cut_off_and_its_notices_given_agai
     })
     .await;
 }
+
+/// News that waited for a boss gone for a moment is a notice in its running
+/// conversation when it is back at Act fully.
+#[tokio::test(flavor = "multi_thread")]
+async fn news_that_waited_is_a_notice_at_act_fully() {
+    use super::directives::set_level;
+    const NEWS: &str = "a held assignment wasn't sent";
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let gh = github(0).await;
+        // It is let go of after the fifth of these.
+        let timing = Timing {
+            minute: Duration::from_secs(1),
+            ..FAST
+        };
+        let (overseer, crew, _d, llm) = hub_on(dir.path(), pool, &gh, timing).await;
+        set_level(&overseer, "[oversight]\nenabled = false\n");
+        eventually("the boss gone", async || {
+            crew.overseer_named("desk").is_none().then_some(())
+        })
+        .await;
+        let about = format!("assignment:{}", uuid::Uuid::new_v4());
+        crew.wake_about("desk", uuid::Uuid::nil(), about, NEWS.into());
+        set_level(&overseer, FULL);
+        eventually("the news a notice", async || {
+            llm.received_requests()
+                .await?
+                .iter()
+                .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+                .any(|b| b.contains(NOTICES) && b.contains(NEWS))
+                .then_some(())
+        })
+        .await;
+    })
+    .await;
+}

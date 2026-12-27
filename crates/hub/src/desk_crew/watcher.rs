@@ -68,8 +68,9 @@ const UNBOUND_SWEEP_MINUTES: u32 = 2;
 /// found, while it keeps work (open goals, running plans or sessions): the
 /// net under the deterministic looks, its hour counted from Desk's start.
 const UNBOUND_SWEEP_NET_MINUTES: u32 = 60;
-/// What a check-in tried again is marked with: tried again once only.
-const RETRIED: &str = "(again, as the last check-in didn't run) ";
+/// What a check-in tried again is marked with: the wake loop's once only,
+/// news of Desk's own ([`super::news`]) for as long as it is told again.
+pub(super) const RETRIED: &str = "(again, as the last check-in didn't run) ";
 
 /// Why a check-in has no answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1395,18 +1396,22 @@ impl CrewHub {
     /// queued at once. Why its turn gave no answer decides what becomes of
     /// `t`. Kept back by another turn holding the DM, it goes to the wake
     /// loop once that turn is over ([`Self::after_the_dms_turn`]), never
-    /// past the person's Stop. Stopped, not run otherwise, or begun and
-    /// failed (what it did stands), it is let be.
+    /// past the person's Stop. Not run otherwise, or begun and failed, or
+    /// its boss gone, it waits to be told again ([`super::news`]). Stopped,
+    /// it is let be.
     pub(super) fn wake_on_its_own(&self, boss: &str, what: &'static str, t: Trigger) {
+        self.news_begun(boss, &t);
         let Some((service, o)) = self.overseer_named(boss) else {
-            tracing::info!(%boss, what, line = %t.line, "no boss here to wake");
+            self.news_waits(boss, vec![t], 0);
             return;
         };
         let crew = self.me();
         let boss = boss.to_string();
         tokio::spawn(async move {
             if crew.orchestrates(&boss) {
-                crew.wake(service, o, vec![t]).await;
+                if !crew.wake(service, o, vec![t.clone()]).await {
+                    crew.news_failed(&boss, vec![t], Unanswered::NotRun);
+                }
                 return;
             }
             crew.yield_to_person(&boss).await;
@@ -1417,9 +1422,13 @@ impl CrewHub {
                     crew.woken(Arc::clone(&service), o, vec![t.clone()]),
                 )
                 .await;
-            if woken == Err(Unanswered::Held) {
-                let again = Trigger { routine: true, ..t };
-                crew.after_the_dms_turn(&service, vec![again]).await;
+            match woken {
+                Ok(()) | Err(Unanswered::Stopped) => {}
+                Err(Unanswered::Held) => {
+                    let again = Trigger { routine: true, ..t };
+                    crew.after_the_dms_turn(&service, vec![again]).await;
+                }
+                Err(why) => crew.news_failed(&boss, vec![t], why),
             }
         });
     }
@@ -1874,8 +1883,15 @@ pub(super) fn wake_loop(
                             }));
                         }
                     }
-                    // An overseer gone has nothing waiting.
-                    waking.retain(|id, _| overseers.iter().any(|(s, _)| s.agent_id.as_str() == id));
+                    // An overseer gone has nothing waiting here: its news,
+                    // which outlasts a moment's absence, waits elsewhere.
+                    waking.retain(|id, w| {
+                        let here = overseers.iter().any(|(s, _)| s.agent_id.as_str() == id);
+                        if !here {
+                            crew.news_waits(id, std::mem::take(&mut w.pending), 0);
+                        }
+                        here
+                    });
                 }
             }
             let now = Utc::now();
@@ -1924,7 +1940,7 @@ pub(super) fn wake_loop(
                     .filter(|(_, o)| o.runtime == Runtime::Classic)
                 else {
                     w.window = None;
-                    w.pending.clear();
+                    crew.news_waits(&id, std::mem::take(&mut w.pending), 0);
                     continue;
                 };
                 // A check-in that speaks in the DM waits while the person types
@@ -1946,7 +1962,7 @@ pub(super) fn wake_loop(
                 // checked in on is on the Floor for the person.
                 if crew.desk.agent_held(&id).is_some() {
                     w.window = None;
-                    w.pending.clear();
+                    crew.news_waits(&id, std::mem::take(&mut w.pending), 1);
                     continue;
                 }
                 // What it gathered of a group that has since become another's
@@ -1989,7 +2005,7 @@ pub(super) fn wake_loop(
                 let retry = retry.clone();
                 let again: Vec<Trigger> = triggers
                     .iter()
-                    .filter(|t| !t.line.starts_with(RETRIED))
+                    .filter(|t| !t.line.starts_with(RETRIED) && !crew.is_news(&id, t))
                     .map(|t| Trigger {
                         line: format!("{RETRIED}{}", t.line),
                         routine: true,
@@ -2017,10 +2033,12 @@ pub(super) fn wake_loop(
                         // Never past the person's Stop.
                         Err(Unanswered::Stopped) => {}
                         Err(Unanswered::Held) => crew.after_the_dms_turn(&service, triggers).await,
-                        Err(_) if !again.is_empty() => {
-                            let _ = retry.send((id, again));
+                        Err(why) => {
+                            crew.news_failed(&id, triggers, why);
+                            if !again.is_empty() {
+                                let _ = retry.send((id, again));
+                            }
                         }
-                        Err(_) => {}
                     }
                 }));
             }
