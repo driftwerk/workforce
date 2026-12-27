@@ -429,6 +429,14 @@ impl Desk {
             .collect()
     }
 
+    /// A turn of session `id` ended and its records are being read: its
+    /// account is behind it from now, until its refresh comes through.
+    pub(super) fn account_turn_harvesting(&self, id: Uuid) {
+        if self.account_kept_for(id) {
+            self.0.accounts.ended.lock().insert(id, crate::crew::now());
+        }
+    }
+
     /// A turn of session `id` ended and the harvest read it: its account
     /// is refreshed off the caller.
     pub(super) fn account_turn_ended(&self, id: Uuid) {
@@ -487,8 +495,8 @@ impl Desk {
     }
 
     /// Whether session `id`'s account is behind a turn end: its records
-    /// still to be read, or its refresh under way.
-    fn account_turn_pending(&self, id: Uuid) -> bool {
+    /// still to be read, or being read and refreshed.
+    pub(super) fn account_turn_pending(&self, id: Uuid) -> bool {
         self.spend_ending(id) || self.0.accounts.ended.lock().contains_key(&id)
     }
 

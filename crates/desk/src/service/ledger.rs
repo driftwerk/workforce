@@ -610,6 +610,7 @@ impl Desk {
         id: Uuid,
         forced: Option<Harvest>,
     ) -> eyre::Result<()> {
+        let ending = self.0.ledger.ending.lock().remove(&id);
         let Some(r) = self.session_record(id).await else {
             return Ok(());
         };
@@ -618,6 +619,9 @@ impl Desk {
             || ledger::agent_turn(&r.cwd, &r.name)
         {
             return Ok(());
+        }
+        if ending {
+            self.account_turn_harvesting(id);
         }
         let known = self.0.ledger.projects.lock().get(&id).cloned();
         let (records, project) = {
@@ -632,7 +636,6 @@ impl Desk {
             .unwrap_or_else(|_| (Vec::new(), cwd))
         };
         self.0.ledger.projects.lock().insert(id, project.clone());
-        let ending = self.0.ledger.ending.lock().remove(&id);
         let modes = match forced {
             Some(mode) => vec![mode; records.len()],
             None => self.harvest_modes(&r, &records).await,

@@ -91,6 +91,10 @@ caught up. Desk keeps that in memory instead:
   session, when each turn-end refresh came through, the newest last, at most `TURNS_CAUGHT`
   (8). It is recorded only on the turn-end path's success; a read's refresh may start before
   the turn is harvested.
+- **While the records are read.** The harvest takes the turn end off `ending` before
+  anything else, even a session it then passes over, and marks a session that keeps an
+  account behind (`ended`) before it reads the records. So the turn is pending at every point
+  until its refresh comes through.
 - **How waiters hear of it.** `turn_settled: Notify` is notified when each turn-end refresh
   ends, whether it came through or not.
 
