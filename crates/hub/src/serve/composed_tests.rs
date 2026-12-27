@@ -6390,7 +6390,7 @@ async fn a_desk_message_that_starts_a_thread_is_kept_in_the_dm_and_answered_in_t
 /// An ordinary agent's turn in a thread of the person's DM: told it is in
 /// that thread with the DM's lines up to its message, answered in the
 /// thread under the id the client was promised, the DM left as it was, and
-/// the thread listed among the DM's.
+/// the thread listed among the DM's: on a message of it, and that person's.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_ordinary_agents_dm_thread_turn_is_told_its_thread_and_answered_there() {
     use workforce_common::channels::desk::{
@@ -6404,14 +6404,20 @@ async fn an_ordinary_agents_dm_thread_turn_is_told_its_thread_and_answered_there
     desk_dm_ask(&service, "the deploy failed overnight", asked, None)
         .await
         .unwrap();
-    let dm_before = service
+    let dm = service
         .sessions
         .find(DESK_CHANNEL, "owner-1")
         .unwrap()
-        .unwrap()
+        .unwrap();
+    let dm_before = dm.messages.len();
+    // Desk starts a thread on the message as the hub keeps it, by its id.
+    let parent = dm
         .messages
-        .len();
-    let parent = asked.to_string();
+        .iter()
+        .find(|m| m.external_id.as_deref() == Some(asked.to_string().as_str()))
+        .expect("the DM keeps the person's message")
+        .id
+        .clone();
     let channel = dm_thread_channel(&parent);
     let reply = uuid::Uuid::from_u128(42);
     let turn = DeskTurn {
@@ -6525,6 +6531,16 @@ async fn an_ordinary_agents_dm_thread_turn_is_told_its_thread_and_answered_there
             .len(),
         dm_before,
         "answered in the thread, not the DM"
+    );
+    assert!(
+        crate::desk_conversations::parent_in_dm(
+            service.sessions.as_ref(),
+            &dm.id,
+            "owner-1",
+            &parent
+        )
+        .unwrap(),
+        "the thread is on a message of the DM, so the DM lists it"
     );
     let listed: Vec<String> =
         crate::desk_surface::dm_threads(service.sessions.as_ref(), "owner-1", 10)
