@@ -216,6 +216,9 @@ impl Delivery {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Once<'a> {
     pub id: &'a str,
+    /// The asks of the person's words a boss's reply names: its turn's own
+    /// reading of them, open or closed since, taken as they are.
+    pub asks: &'a [Uuid],
     pub heard: Option<&'a str>,
     /// Whether those words were given to an earlier turn too, one lost
     /// before it ended: a reply it posted to them that finished what they
@@ -229,6 +232,7 @@ impl<'a> Once<'a> {
     pub(crate) fn of(id: &'a str) -> Self {
         Self {
             id,
+            asks: &[],
             heard: None,
             regiven: false,
             finishes: false,
@@ -683,6 +687,7 @@ mod tests {
         fn reply<'a>(id: &'a str, heard: &'a str, regiven: bool, finishes: bool) -> Once<'a> {
             Once {
                 id,
+                asks: &[],
                 heard: Some(heard),
                 regiven,
                 finishes,

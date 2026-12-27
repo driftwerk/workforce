@@ -47,8 +47,8 @@ pub(crate) use route::{
 /// thread of its DM `place` names, or the DM; of `kind` when it isn't their
 /// answer; finishing what they asked when `done`, those of their messages
 /// `asks` names by their handles when it names any. A turn's reply is
-/// their `answer`, posted once however often it is told
-/// ([`crate::desk_surface::posted`]), never held by their settings.
+/// their `answer`, naming its asks itself, posted once however often it is
+/// told ([`crate::desk_surface::posted`]), never held by their settings.
 pub(crate) struct Telling<'a> {
     pub text: &'a str,
     pub place: Option<&'a str>,
@@ -1010,7 +1010,10 @@ impl CrewHub {
     ) -> Result<Value, String> {
         let bosses = self.bosses().ok_or("Not told: Desk is not running.")?;
         let store = bosses.store.as_ref();
-        let named = crate::boss::helpers::asks_named(store, c, told.asks).await?;
+        let named = match told.answer {
+            Some(reply) => reply.asks.to_vec(),
+            None => crate::boss::helpers::asks_named(store, c, told.asks).await?,
+        };
         if crate::boss::helpers::is_helper(c) {
             return self.helper_tells(b, c, told, &named).await;
         }
