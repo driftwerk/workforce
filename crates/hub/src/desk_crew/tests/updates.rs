@@ -681,6 +681,205 @@ async fn a_wake_up_takes_the_update_that_waits_for_the_bosss_mind() {
     .await;
 }
 
+/// How many of the boss's check-ins that say `news` ran, or were begun.
+async fn check_ins_with(pool: &workforce_postgres::PostgresPool, news: &str, ran: bool) -> i64 {
+    let client = pool.get().await.unwrap();
+    let sql = "SELECT count(*) FROM check_ins \
+               WHERE strpos(prompt, $1) > 0 AND (reply IS NOT NULL OR NOT $2)";
+    client.query_one(sql, &[&news, &ran]).await.unwrap().get(0)
+}
+
+/// A boss at Suggest that nothing else wakes, with what writes its updates
+/// and a session.
+struct Apart {
+    overseer: Arc<AgentService>,
+    crew: Arc<CrewHub>,
+    d: Desk,
+    llm: wiremock::MockServer,
+    slow: Arc<Slow>,
+    s: uuid::Uuid,
+}
+
+async fn told_apart(dir: &std::path::Path, pool: &workforce_postgres::PostgresPool) -> Apart {
+    let (overseer, crew, d, llm) = overseeing(
+        dir,
+        pool.clone(),
+        "Here is where things are.",
+        "[oversight]\nenabled = true\nlevel = \"suggest\"\n\
+         wake = { quiet_minutes = 0, waiting_minutes = 0, on_finish = false }\n",
+        &[],
+    )
+    .await;
+    let slow = Arc::new(Slow::default());
+    crew.set_update_writer(Arc::clone(&slow) as Arc<dyn UpdateWriter>);
+    begun(&crew).await;
+    let s = new_session(&d, dir, "acme-web").await.id;
+    Apart {
+        overseer,
+        crew,
+        d,
+        llm,
+        slow,
+        s,
+    }
+}
+
+const NEWS: &str = "a held assignment wasn't sent";
+
+/// `tell` tells the boss [`NEWS`] about a session as an update is being
+/// written, and the person's own turn begins while that is waited for: the
+/// news still reaches the boss once their turn is over, and once only.
+async fn news_outlasts_the_persons_turn(tell: fn(&Arc<CrewHub>, uuid::Uuid)) {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let boss = told_apart(dir.path(), &pool).await;
+        let (overseer, crew, d, slow, s) =
+            (&boss.overseer, &boss.crew, &boss.d, &boss.slow, boss.s);
+        account(d, s, &["Opened PR #622"], "", "Merge it").await;
+        slow.began.notified().await;
+        tell(crew, s);
+        eventually("the news waits for the update", async || {
+            crew.mind_holder("desk").map(|_| ())
+        })
+        .await;
+        let person = crew.person_turn_began("desk");
+        let dm = overseer.sessions.find(DESK_CHANNEL, PERSON).unwrap();
+        let turn = hold_session(overseer, &dm.unwrap().id).await;
+        slow.go.notify_one();
+        eventually("its check-in found the DM busy", async || {
+            let begun = check_ins_with(&pool, NEWS, false).await;
+            (begun == 1 && crew.mind_holder("desk").is_none()).then_some(())
+        })
+        .await;
+        assert_eq!(check_ins_with(&pool, NEWS, true).await, 0, "none ran");
+        drop(turn);
+        drop(person);
+        eventually("the news told", async || {
+            (check_ins_with(&pool, NEWS, true).await > 0).then_some(())
+        })
+        .await;
+        // Past when it would have been told again: 30 of its minutes.
+        tokio::time::sleep(Duration::from_millis(3500)).await;
+        assert_eq!(check_ins_with(&pool, NEWS, true).await, 1, "told once");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_assignments_news_outlasts_the_persons_turn_and_is_told_once() {
+    news_outlasts_the_persons_turn(|crew, s| {
+        crew.wake_about("desk", s, format!("assignment:{s}"), NEWS.into());
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stalls_news_outlasts_the_persons_turn_and_is_told_once() {
+    news_outlasts_the_persons_turn(|crew, s| {
+        crew.wake_on("desk", s, NEWS.into(), format!("stall:{s}"), "a stall");
+    })
+    .await;
+}
+
+/// An assignment's news waits for the person's own turn and for the boss's
+/// mind before its check-in is written.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_assignments_news_is_written_once_the_bosss_mind_is_free() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let boss = told_apart(dir.path(), &pool).await;
+        let (crew, s) = (&boss.crew, boss.s);
+        let person = crew.person_turn_began("desk");
+        crew.wake_about("desk", s, format!("assignment:{s}"), NEWS.into());
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let begun = check_ins_with(&pool, NEWS, false).await;
+        assert_eq!(begun, 0, "the person's turn first");
+        crew.with_mind("desk", "a plan", async {
+            drop(person);
+            tokio::time::sleep(Duration::from_millis(800)).await;
+            let begun = check_ins_with(&pool, NEWS, false).await;
+            assert_eq!(begun, 0, "the boss's mind first");
+        })
+        .await;
+        eventually("the news told", async || {
+            (check_ins_with(&pool, NEWS, true).await == 1).then_some(())
+        })
+        .await;
+    })
+    .await;
+}
+
+/// News whose turn the person stopped isn't told again: Desk never goes past
+/// their Stop.
+#[tokio::test(flavor = "multi_thread")]
+async fn news_whose_turn_the_person_stopped_is_not_told_again() {
+    use wiremock::matchers::{body_string_contains, method, path};
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let boss = told_apart(dir.path(), &pool).await;
+        let (overseer, crew, s) = (&boss.overseer, &boss.crew, boss.s);
+        wiremock::Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(body_string_contains(NEWS))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_delay(Duration::from_secs(60)))
+            .with_priority(1)
+            .mount(&boss.llm)
+            .await;
+        crew.wake_about("desk", s, format!("assignment:{s}"), NEWS.into());
+        eventually("its turn asks the model", async || {
+            let asked = boss.llm.received_requests().await.unwrap_or_default();
+            let mut asked = asked.iter().map(|r| String::from_utf8_lossy(&r.body));
+            asked.any(|b| b.contains(NEWS)).then_some(())
+        })
+        .await;
+        let dm = overseer.sessions.find(DESK_CHANNEL, PERSON).unwrap();
+        let dm = dm.unwrap().id;
+        assert!(crate::session_handlers::stop_turn(&crew.state, overseer, &dm).await);
+        eventually("the turn over", async || {
+            crew.mind_holder("desk").is_none().then_some(())
+        })
+        .await;
+        // Past when news whose turn didn't run is told again.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(check_ins_with(&pool, NEWS, false).await, 1, "told again");
+    })
+    .await;
+}
+
+/// A wake-up waits only so long for an update that is still being written:
+/// it goes out without it, and the update is told once it is written.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wake_up_goes_on_without_an_update_whose_writer_is_stuck() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let boss = told_apart(dir.path(), &pool).await;
+        let (crew, d, slow, s) = (&boss.crew, &boss.d, &boss.slow, boss.s);
+        // A tenth of it is what an update is waited for.
+        crew.set_mind_wait_max(Duration::from_secs(10));
+        account(d, s, &["Opened PR #622"], "", "Merge it").await;
+        slow.began.notified().await;
+        crew.wake_about("desk", s, format!("assignment:{s}"), NEWS.into());
+        eventually("the news told", async || {
+            (check_ins_with(&pool, NEWS, true).await == 1).then_some(())
+        })
+        .await;
+        let due = "Your update to the person is due";
+        assert_eq!(check_ins_with(&pool, due, false).await, 0, "without it");
+        let state = d.store().update_state("desk", chrono::Utc::now()).await;
+        assert_eq!(state.unwrap().last_update_at, None, "the update waits");
+        slow.go.notify_one();
+        eventually("the update told", async || {
+            let state = d.store().update_state("desk", chrono::Utc::now()).await;
+            let state = state.unwrap();
+            (state.pending.is_none() && state.last_update_at.is_some()).then_some(())
+        })
+        .await;
+        assert_eq!(check_ins_with(&pool, due, true).await, 1, "told once");
+        assert_eq!(check_ins_with(&pool, NEWS, true).await, 1);
+    })
+    .await;
+}
+
 /// An update written but not sent when the hub stopped goes out once
 /// after; one already in the DM isn't sent again.
 #[tokio::test(flavor = "multi_thread")]
