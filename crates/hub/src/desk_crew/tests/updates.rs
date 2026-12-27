@@ -952,6 +952,14 @@ async fn an_update_answered_in_the_dm_but_never_kept_is_not_posted_again() {
     in_the_dm_after_its_check_in(vec![said("Here is where things are.")], true).await;
 }
 
+/// A check-in cut off by a restart, whose rerun failed too, leaves its update
+/// to be posted: the hub's apology is no answer of the check-in's.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_update_whose_cut_off_check_in_was_only_apologised_for_is_still_posted() {
+    let apology = said(crate::slack_manager::RESUME_APOLOGY);
+    in_the_dm_after_its_check_in(vec![apology], false).await;
+}
+
 /// A check-in that failed, followed by a card of Desk's own, leaves its
 /// update to be posted: the card is no answer of the check-in's.
 #[tokio::test(flavor = "multi_thread")]

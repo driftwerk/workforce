@@ -242,6 +242,8 @@ a writer that holds its first write until the test lets it go:
   the DM, its row has no reply. The next look tells it, and the DM has it once.
 - **A failed check-in, then a card:** the DM has the prompt and then a needs-you card of
   Desk's own. The next look posts the update, once.
+- **A check-in cut off by a restart, whose rerun failed too:** the DM has the prompt and
+  then only the hub's apology, which is no answer. The next look posts the update, once.
 - **An assignment's news** waits for the person's turn and then for the boss's busy mind
   before its check-in begins.
 - **A wake-up under the boss's mind** takes the update a look handed to a check-in of its

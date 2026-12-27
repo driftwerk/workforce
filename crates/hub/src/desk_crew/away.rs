@@ -95,6 +95,9 @@ pub(super) fn answered_after(
             .iter()
             .take_while(|m| m.role != MessageRole::User)
             .filter(|m| m.desk.as_ref().is_none_or(|d| d.delivery.is_none()))
+            // The hub's own word that the rerun of a turn cut off by a
+            // restart failed too, which bears no mark of Desk's.
+            .filter(|m| m.content != crate::slack_manager::RESUME_APOLOGY)
             .last()
             .filter(|m| {
                 m.role == MessageRole::Assistant

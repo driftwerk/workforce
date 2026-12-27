@@ -12302,7 +12302,8 @@ async fn resume_in_session(
     }
 }
 
-const RESUME_APOLOGY: &str = "Sorry, I was interrupted by a server restart and couldn't fully \
+pub(crate) const RESUME_APOLOGY: &str =
+    "Sorry, I was interrupted by a server restart and couldn't fully \
      recover. Please re-send your request.";
 
 /// Keep `text` as the session's answer, for a client that reads it there
