@@ -1802,7 +1802,7 @@ async fn what_is_done_while_its_person_cant_be_read_is_said_not_to_be_kept() {
 /// A turn given the person's words from Slack replies with its closing
 /// words in their Slack thread too, once however often their words are
 /// given after a lost turn: one row in their DM, one post in Slack, and
-/// their ask closed by the reply.
+/// their ask closed by the reply, the second time too.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reply_to_their_slack_words_is_posted_in_slack_once_after_a_lost_turn() {
     use crate::boss::closing::tests::result;
@@ -1827,11 +1827,13 @@ async fn a_reply_to_their_slack_words_is_posted_in_slack_once_after_a_lost_turn(
         let once = deliver(&teller, s.store.as_ref(), &s.c, &turn, &left).await;
         assert!(once.is_some(), "replied");
         let ask = crate::boss::work::asks::ask_id(s.c.id, key);
-        let open = s.store.item(ask).await.unwrap().unwrap();
+        let answered = s.store.item(ask).await.unwrap().unwrap();
+        assert!(answered.replied_at.is_some(), "kept as its reply");
+        assert_eq!(answered.state, crate::boss::store::ItemState::Done);
         s.store
             .save_item(&crate::boss::store::WorkItem {
                 state: crate::boss::store::ItemState::Open,
-                ..open.clone()
+                ..answered
             })
             .await
             .unwrap();
@@ -1863,8 +1865,12 @@ async fn a_reply_to_their_slack_words_is_posted_in_slack_once_after_a_lost_turn(
             .map(|m| m.content.as_str())
             .collect();
         assert_eq!(told, [ANSWER], "one row in their DM");
-        assert!(open.replied_at.is_some(), "kept as its reply");
-        assert_eq!(open.state, crate::boss::store::ItemState::Done);
+        let again = s.store.item(ask).await.unwrap().unwrap();
+        assert_eq!(
+            again.state,
+            crate::boss::store::ItemState::Done,
+            "the reply posted already closes it all the same"
+        );
     })
     .await;
 }
