@@ -85,7 +85,7 @@ The defaults are tuned for a 200,000-token context window and aim to keep usage 
 | `prune_tool_output_max_chars` | 2000 | Maximum characters in a tool output before it's truncated. |
 | `prune_tool_input_max_chars` | 1024 | Maximum characters in a tool input before it's truncated in older messages. |
 | `enable_memory_flush` | `true` | Extract important context to long-term memory files before compacting. |
-| `compaction_model` | `None` | Use the agent's default model for summarisation tasks. Can be set to a faster model (like Claude Haiku) for speed. |
+| `compaction_model` | `None` | When unset, the agent's heavy background model (`[llm] heavy_model`) is used for summarisation, memory flush and rollover summaries. Set it to use a different model. |
 | `max_compaction_passes` | 3 | Maximum compaction iterations per cycle — safety valve. |
 | `min_messages_to_compact` | 5 | Minimum messages to compact — skip if fewer non-system messages would be replaced. |
 | `rollover_keep_recent` | 4 | Recent turns carried verbatim into a rolled-over session, on top of the carry-over summary. |
