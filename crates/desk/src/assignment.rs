@@ -1055,7 +1055,9 @@ pub fn merges_only(text: &str) -> Option<i64> {
         if t == "--delete-branch" {
             continue;
         }
-        let bare = t.replace('-', "");
+        // This repository's name forces nothing: left out first, so no two
+        // parts of a word (`network-force`) join into it.
+        let bare = t.replace("workforce", "").replace('-', "");
         // R4, v4: a release, whatever is said of it.
         let numbered_release = bare.strip_prefix(['r', 'v']).is_some_and(digits);
         if numbered_release
@@ -1492,6 +1494,30 @@ mod tests {
             "Merge pr-8. It is https://github.com/acme/web/pull/8.",
         ] {
             assert_eq!(merges_only(text), Some(8), "{text}");
+        }
+        // "force" is read in a word, but not in the repository's name.
+        for text in [
+            "Merge #893 in driftwerk/workforce.",
+            "gh pr merge 893 --repo driftwerk/workforce --squash",
+            "Merge #893: https://github.com/driftwerk/workforce/pull/893",
+            "Merge #893 from vel-132-r5.",
+            "Merge #893 from v2-picker.",
+        ] {
+            assert_eq!(merges_only(text), Some(893), "{text}");
+        }
+        for force in [
+            "--force",
+            "--force-with-lease",
+            "force-push",
+            "--network-force",
+        ] {
+            for text in [
+                format!("Merge #893, with {force}."),
+                format!("Merge #893 in driftwerk/workforce, with {force}."),
+                format!("gh pr merge 893 --repo driftwerk/workforce {force}"),
+            ] {
+                assert_eq!(merges_only(&text), None, "{text}");
+            }
         }
         for text in [
             "Merge #8, then dispatch release 4.",
