@@ -465,6 +465,10 @@ async fn what_was_left_of_a_request_waits_for_the_bosss_first_conversation() {
             main,
         )
         .await;
+        b.overseer
+            .sessions
+            .get_or_create(DESK_CHANNEL, PERSON, "desk")
+            .unwrap();
         let vel9 = Uuid::new_v4();
         b.d.change_layout(|l| l.create("acme", "Acme", &[format!("session:devbox/{vel9}")], None))
             .await
