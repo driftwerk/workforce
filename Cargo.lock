@@ -13211,6 +13211,7 @@ dependencies = [
  "tracing",
  "uuid",
  "workforce-agent",
+ "workforce-common",
 ]
 
 [[package]]

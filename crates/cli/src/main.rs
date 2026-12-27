@@ -3892,6 +3892,21 @@ rules:
             use tokio::sync::broadcast;
             use workforce_common::settings::WorkforceConfig;
 
+            // Before anything of the hub's opens files of its own: a Mac app
+            // starts with room for 256.
+            #[cfg(unix)]
+            match workforce_common::open_files::raise(workforce_common::open_files::SERVER) {
+                Ok(limit) => tracing::info!(
+                    from = limit.from,
+                    to = limit.to,
+                    "the hub's open files limit"
+                ),
+                Err(error) => tracing::warn!(
+                    %error,
+                    "the hub's open files limit could not be raised; it may run out of open files"
+                ),
+            }
+
             let config_path = config.clone();
             let mut wf_config = if config.exists() {
                 WorkforceConfig::load(&config)?
