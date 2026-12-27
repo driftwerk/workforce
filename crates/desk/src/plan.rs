@@ -1862,6 +1862,17 @@ impl PrRef {
     }
 }
 
+/// A session's merge of a pull request, every check GitHub has at the head
+/// it is pinned to read and passed
+/// ([`crate::Desk::merge_checked`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckedMerge {
+    pub pr: PrRef,
+    /// Whether the session's own folder has a branch checked out at that
+    /// head.
+    pub checked_out: bool,
+}
+
 /// What a review session is started to review: a pull request, at its
 /// head as it starts, which its verdict names ([`REVIEW_VERDICT`]), and
 /// the session whose work it is, when its boss runs one.

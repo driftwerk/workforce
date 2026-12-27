@@ -1087,6 +1087,22 @@ pub fn pull_merges(command: &str) -> Vec<Option<PrMerge>> {
     found.into_inner()
 }
 
+/// The merge of a pull request `command` runs, when it is a plain `gh`
+/// command and all `command` runs, but for the `cd`s before it: none when
+/// anything else runs beside it, or it can't be read.
+pub fn sole_pull_merge(command: &str) -> Option<PrMerge> {
+    let cmds = split(command).ok()?;
+    let (last, before) = cmds.split_last()?;
+    let first = |cmd: &Cmd| texts(&cmd.words).first().map(|w| w.to_string());
+    let plain = first(last).as_deref() == Some("gh")
+        && before.iter().all(|c| first(c).as_deref() == Some("cd"));
+    let mut merges = pull_merges(command);
+    match (plain, merges.len()) {
+        (true, 1) => merges.pop().flatten(),
+        _ => None,
+    }
+}
+
 /// Whether `found` holds for a program, its arguments and the folder it
 /// runs in, that `command` runs: chained, in a shell (`sh -c`, `eval`) or
 /// by a wrapper (`env`, `xargs`, `timeout`, [`unwrapped`]). Its folder is
@@ -1657,6 +1673,24 @@ mod tests {
         );
         assert_eq!(pull_merges("gh pr merge 7 --unknown"), vec![None]);
         assert_eq!(pull_merges("gh pr merge 7 8"), vec![None]);
+        let sole = |c: &str| super::sole_pull_merge(c).and_then(|m| m.pull);
+        assert_eq!(sole("gh pr merge 7 --squash").as_deref(), Some("7"));
+        assert_eq!(sole("cd web && gh pr merge 7").as_deref(), Some("7"));
+        for more in [
+            "gh pr merge 7 && gh workflow run release.yml",
+            "npm publish; gh pr merge 7",
+            "gh pr merge 7 && gh pr merge 8",
+            "gh pr merge 7 | sh",
+            "sh -c 'gh pr merge 7'",
+            "gh pr merge $(npm publish)",
+            "gh pr merge 7 --body \"$(npm publish)\"",
+            "gh pr merge 7 --body \"`npm publish`\"",
+            "GH_TOKEN=x gh pr merge 7",
+            "gh pr merge 7 --unknown",
+            "gh pr view 7",
+        ] {
+            assert_eq!(super::sole_pull_merge(more), None, "{more}");
+        }
         assert!(pull_merges("gh pr view 7 && echo gh pr merge 7").is_empty());
         assert!(pull_merges("gh pr merge 7 --disable-auto").is_empty());
         assert!(!super::merges_a_pull("gh pr merge 7 --disable-auto"));

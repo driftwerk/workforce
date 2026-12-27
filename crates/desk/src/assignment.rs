@@ -967,6 +967,14 @@ impl Job {
         })
     }
 
+    /// The pull request it merges, when it is a merge keyed by its number.
+    pub fn merges(&self) -> Option<i64> {
+        (self.kind == "merge")
+            .then(|| self.key.parse().ok())
+            .flatten()
+            .filter(|n| *n > 0)
+    }
+
     /// As the person reads it: "release 4 of mantis-crm/monorepo".
     pub fn said(&self) -> String {
         let what = match self.kind.as_str() {
@@ -1472,6 +1480,11 @@ mod tests {
     fn the_backstop_sees_a_held_job_said_only_when_it_is_asked_for() {
         let four = Job::new("release", "harbor/monorepo", "4").unwrap();
         let pr = Job::new("merge", "harbor/monorepo", "711").unwrap();
+        assert_eq!((pr.merges(), four.merges()), (Some(711), None));
+        for key in ["next", "0", "711-712"] {
+            let j = Job::new("merge", "harbor/monorepo", key).unwrap();
+            assert_eq!(j.merges(), None, "{key}");
+        }
         assert!(looks_like("Pick up release 4 and watch it through.", &four));
         assert!(
             looks_like("Review #711.", &pr),

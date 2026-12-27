@@ -18,6 +18,7 @@ use workforce_desk::model::Decision;
 
 use super::super::relayed_decide::{DECIDED, TAKE};
 use super::super::served::{ServedCall, ServedStatus};
+use super::act_fully::git;
 use super::decides_at_once::behavior;
 use super::relayed_decide::{ask, counted, grant, pending, post, relayed, waits_on_person, SARAH};
 use super::served::native;
@@ -424,6 +425,154 @@ async fn she_is_told_her_decision_call_failed_and_why_while_the_request_waits() 
         );
         assert!(b.still_waits(a));
         let out = b.allow(a, json!([])).await;
+        assert_eq!(out["status"], "ok", "{out}");
+        assert_eq!(behavior(&answered(asked).await), "allow");
+    })
+    .await;
+}
+
+/// Beside the merge of another pull request, her session's own green merge
+/// is no conflict (VEL-16's #413, 27 Dec, others queued to merge). Beside
+/// anything else it stays the person's, as does one that isn't its own,
+/// isn't pinned, does more than merge, or whose checks can't be read.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merge_beside_another_pull_requests_is_no_conflict_and_beside_anything_else_is() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Devbox::start(dir.path(), pool).await;
+        let web = b.base.join("web");
+        let other = uuid::Uuid::new_v4();
+        let merge = b.merge();
+        let asked = ask(&b.url, &merge);
+        pending(&b.d, b.session, &merge).await;
+        let request = b.d.view(b.session).unwrap().pending.unwrap();
+        let given = b.handed().await;
+        b.decided(
+            &given["decideId"],
+            "ALLOW: its checks passed",
+            Some(json!([])),
+        )
+        .await;
+        assert_eq!(behavior(&answered(asked).await), "allow");
+        let to_run = |command: &str| {
+            let mut p = request.clone();
+            p.detail = command.into();
+            p.request.as_mut().unwrap().input["command"] = json!(command);
+            p
+        };
+        let conflict = async |command: &str, jobs: &[Value]| {
+            let jobs: Vec<workforce_desk::assignment::Assignment> =
+                serde_json::from_value(json!(jobs)).unwrap();
+            b.crew
+                .request_conflict(SARAH, b.session, &to_run(command), Some(&jobs))
+                .await
+        };
+        let another = held(other, Some("acme/web/merge/8"));
+        assert_eq!(conflict(&merge, std::slice::from_ref(&another)).await, None);
+
+        for key in [
+            Some("acme/web/merge/7"),
+            Some("acme/web/merge/next"),
+            Some("acme/web/release/4"),
+            Some("acme/web/deploy/4"),
+            Some("acme/web/migration/4"),
+            Some("acme/web/publish/4"),
+            Some("acme/web/dispatch/4"),
+            Some("acme/web/rollback/4"),
+            Some("unreadable"),
+            None,
+        ] {
+            let said = conflict(&merge, &[another.clone(), held(other, key)]).await;
+            assert!(
+                said.as_ref().is_some_and(|w| w.contains("run it twice")),
+                "{key:?}: {said:?}"
+            );
+        }
+
+        let beside = std::slice::from_ref(&another);
+        let because = async |command: &str, jobs: &[Value], why: &str| {
+            let said = conflict(command, jobs).await;
+            assert!(
+                said.as_ref().is_some_and(|w| w.contains(why)),
+                "{command}: {why}: {said:?}"
+            );
+        };
+        because("gh pr merge 7 --squash", beside, "isn't pinned").await;
+        because(
+            &format!("{merge} && gh workflow run release.yml"),
+            beside,
+            "nothing else",
+        )
+        .await;
+        checks_say(&b.base, &b.head, "completed", r#""failure""#);
+        because(&merge, beside, "Checks failed").await;
+        checks_say(&b.base, &b.head, "in_progress", "null");
+        because(&merge, beside, "still running").await;
+        std::fs::remove_file(
+            b.base
+                .join("github")
+                .join(format!("repos_acme_web_commits_{}_status", b.head)),
+        )
+        .unwrap();
+        because(&merge, beside, "couldn't read the checks").await;
+        checks_say(&b.base, &b.head, "completed", r#""success""#);
+
+        // Its folder on another commit: its own only by the job it was
+        // given, never by a `cd` to a folder that has it checked out.
+        git(&web, &["commit", "-q", "--allow-empty", "-m", "More"]);
+        because(&merge, beside, "this session's own").await;
+        let theirs = b.base.join("web-theirs");
+        git(
+            &web,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "theirs",
+                &theirs.to_string_lossy(),
+                &b.head,
+            ],
+        );
+        because(
+            &format!("cd {} && {merge}", theirs.display()),
+            beside,
+            "this session's own",
+        )
+        .await;
+        let given = held(b.session, Some("acme/web/merge/7"));
+        let jobs = [another.clone(), given];
+        assert_eq!(conflict(&merge, &jobs).await, None);
+        let wrong = held(b.session, Some("acme/web/merge/9"));
+        because(&merge, &[another.clone(), wrong], "this session's own").await;
+
+        // No list said is never no conflict.
+        let said = b
+            .crew
+            .request_conflict(SARAH, b.session, &to_run(&merge), None)
+            .await;
+        assert!(said.is_some_and(|w| w.contains("didn't say which jobs")));
+
+        // As her home answers it, both merges among its jobs.
+        let asked = ask(&b.url, &merge);
+        pending(&b.d, b.session, &merge).await;
+        let given = b.handed().await;
+        b.decided(
+            &given["decideId"],
+            "ALLOW: its checks passed",
+            Some(json!(jobs)),
+        )
+        .await;
+        assert_eq!(behavior(&answered(asked).await), "allow");
+
+        // And as she allows it herself with no call waiting: told why not
+        // without its job, done with it.
+        let (asked, a) = b.left_asking().await;
+        let out = b.allow(a, json!([another])).await;
+        assert_ne!(out["status"], "ok", "{out}");
+        assert!(out.to_string().contains("give it the job"), "{out}");
+        assert!(b.still_waits(a) && !asked.is_finished());
+        let out = b.allow(a, json!(jobs)).await;
         assert_eq!(out["status"], "ok", "{out}");
         assert_eq!(behavior(&answered(asked).await), "allow");
     })

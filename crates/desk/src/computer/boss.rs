@@ -50,7 +50,9 @@ use std::path::{Component, Path, PathBuf};
 
 mod class;
 pub(crate) use class::shipping;
-pub use class::{api_merges, class_of, merges_a_pull, pull_merges, Class, PrMerge, Repo};
+pub use class::{
+    api_merges, class_of, merges_a_pull, pull_merges, sole_pull_merge, Class, PrMerge, Repo,
+};
 
 /// Where a command is judged.
 pub struct Here<'a> {
