@@ -1125,6 +1125,99 @@ async fn a_system_admins_account_is_a_system_admins_to_change() {
     workforce_hub::authz::set_capability_matrix(workforce_hub::authz::CapabilityMatrix::default());
 }
 
+/// `change`, asked for the member by an account manager and by an admin while
+/// another person has `links`, is refused, and made once they don't.
+async fn give_what_another_has(links: &[(&str, &str)], change: serde_json::Value) {
+    let _cells = lock_global_cap_cells().await;
+    wire_fresh_capability_store();
+    let (state, fx) = state_with_fixtures();
+    let admin = fx.token(&fx.admin);
+    let manager = account_manager(&state, &admin).await;
+    let store = state.identity_store.clone().unwrap();
+    let kim = links
+        .iter()
+        .fold(Identity::new("Kim", IdentityRole::Member), |kim, link| {
+            kim.with_linked_id(link.0, link.1)
+        });
+    store.create(&kim).unwrap();
+    let path = format!("/api/identities/{}", fx.member.id);
+    let before = store.get_by_id(fx.member.id).unwrap().unwrap().linked_ids;
+    let body = serde_json::json!({ "linked_ids": change });
+    for token in [&manager, &admin] {
+        let answer = status(state.clone(), "PUT", &path, Some(token), Some(body.clone())).await;
+        assert_eq!(answer, StatusCode::CONFLICT, "{body}");
+    }
+    let after = store.get_by_id(fx.member.id).unwrap().unwrap().linked_ids;
+    assert_eq!(after, before);
+
+    // Once it is no longer theirs, it can be given.
+    store.change_links(kim.id, &|links| links.clear()).unwrap();
+    let answer = status(state.clone(), "PUT", &path, Some(&manager), Some(body)).await;
+    assert_eq!(answer, StatusCode::OK);
+
+    workforce_hub::authz::set_capability_matrix(workforce_hub::authz::CapabilityMatrix::default());
+}
+
+#[tokio::test]
+async fn a_device_is_one_persons_whatever_its_kind() {
+    use serde_json::json;
+
+    let paired = [("desktop_device:mac", "mac")];
+    for change in [
+        json!({ "desktop_device:mac": "mac" }),
+        json!({ "ios_device:mac": "mac" }),
+        json!({ "voice_device": "mac" }),
+        json!({ "desk": "mac" }),
+        json!({ "Desktop_Device:MAC": "MAC" }),
+        json!({ "tablet:mac": "mac" }),
+    ] {
+        give_what_another_has(&paired, change).await;
+    }
+    give_what_another_has(&[("desk", "mac")], json!({ "ios_device:mac": "mac" })).await;
+}
+
+#[tokio::test]
+async fn a_slack_account_is_one_persons() {
+    give_what_another_has(&[("slack", "U1")], serde_json::json!({ "slack": "U1" })).await;
+}
+
+#[tokio::test]
+async fn a_sign_in_is_one_persons() {
+    give_what_another_has(&[("oidc", "sub-1")], serde_json::json!({ "oidc": "sub-1" })).await;
+}
+
+/// Links an account has already, and ids nobody is found by, are no other
+/// account's to hold back.
+#[tokio::test]
+async fn an_edit_keeps_the_links_an_account_has() {
+    use serde_json::json;
+
+    let (state, fx) = state_with_fixtures();
+    let admin = fx.token(&fx.admin);
+    let store = state.identity_store.clone().unwrap();
+    let person = |name: &str| {
+        Identity::new(name, IdentityRole::Member)
+            .with_linked_id("slack", "U1")
+            .with_linked_id("jira", "team")
+    };
+    let (kim, sam) = (person("Kim"), person("Sam"));
+    store.create(&kim).unwrap();
+    store.create(&sam).unwrap();
+    let path = |who: &Identity| format!("/api/identities/{}", who.id);
+    for (who, links) in [
+        (
+            &kim,
+            json!({ "slack": "U1", "jira": "team", "github": "kim" }),
+        ),
+        (&kim, json!({ "jira": "team" })),
+        (&fx.member, json!({ "jira": "team", "slack": "U2" })),
+    ] {
+        let body = json!({ "linked_ids": links });
+        let answer = status(state.clone(), "PUT", &path(who), Some(&admin), Some(body)).await;
+        assert_eq!(answer, StatusCode::OK, "{links}");
+    }
+}
+
 // ── /api/agents: device-token outcome classification ──────────────────────
 //
 // The roster route must tell apart "no credential" (anonymous → empty 200,

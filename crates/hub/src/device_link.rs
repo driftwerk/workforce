@@ -98,6 +98,15 @@ fn lookup_kinds() -> impl Iterator<Item = &'static str> {
     )
 }
 
+/// Whether the hub finds a person by what is linked under `key`: a sign-in, a
+/// Slack account, or a device of any kind.
+pub(crate) fn finds_a_person(key: &str) -> bool {
+    let kind = key.split(':').next().unwrap_or(key);
+    lookup_kinds()
+        .chain(crate::verified_email::Source::ALL.map(|source| source.link()))
+        .any(|known| known.eq_ignore_ascii_case(kind))
+}
+
 /// The identity holding `device_id`, under whichever key it was linked:
 /// its own `{kind}:{device_id}` key, or one kind's single slot as pairing
 /// used to record it (including the `desk` alias Desk once paired under).

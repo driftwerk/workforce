@@ -4,7 +4,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
 use serde::Deserialize;
-use workforce_identity::store::IdentityFilter;
+use workforce_identity::store::{IdentityFilter, IdentityStore};
 use workforce_identity::team::{Team, TeamStore};
 use workforce_identity::types::{Identity, IdentityRole, IdentityStatus, ProvisioningSource};
 
@@ -173,6 +173,47 @@ fn may_change_account(caller: &crate::authz::Principal, who: &Identity) -> bool 
 }
 
 const SYSTEM_ADMINS_ACCOUNT: &str = "Only a System Admin may change a System Admin's account";
+
+/// A sign-in, a Slack account or a device is one person's: refuse a link that
+/// `after` has and `before` didn't if another account has its id, whatever
+/// kind it is linked as there.
+fn ensure_links_are_free(
+    store: &dyn IdentityStore,
+    before: &Identity,
+    after: &Identity,
+) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    let given: Vec<_> = after
+        .linked_ids
+        .iter()
+        .filter(|(key, id)| before.linked_ids.get(*key) != Some(*id))
+        .collect();
+    if given.is_empty() {
+        return Ok(());
+    }
+    // A filter with no limit answers one page.
+    let everyone = IdentityFilter {
+        limit: Some(i64::MAX as usize),
+        ..IdentityFilter::default()
+    };
+    let people = store
+        .list(&everyone)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+    let finds = crate::device_link::finds_a_person;
+    let is_taken = people.iter().filter(|who| who.id != after.id).any(|who| {
+        who.linked_ids.iter().any(|(held_key, held)| {
+            given
+                .iter()
+                .any(|(key, id)| held.eq_ignore_ascii_case(id) && (finds(key) || finds(held_key)))
+        })
+    });
+    if is_taken {
+        return Err(err(
+            StatusCode::CONFLICT,
+            "That sign-in link or device belongs to another account. Remove it there first.",
+        ));
+    }
+    Ok(())
+}
 
 /// Allow SystemAdmin or Manager. Used by stats endpoints that expose
 /// other-user data (leaderboards, per-agent breakdowns).
@@ -569,6 +610,7 @@ pub async fn update_identity(
     {
         return Err(err(StatusCode::FORBIDDEN, SYSTEM_ADMINS_ACCOUNT));
     }
+    ensure_links_are_free(store.as_ref(), &before, &identity)?;
     // Suspended here as through the lifecycle: the verified email goes.
     if identity.status == IdentityStatus::Suspended {
         crate::verified_email::forget_verified_email(&mut identity);
