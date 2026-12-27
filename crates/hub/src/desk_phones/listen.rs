@@ -47,8 +47,12 @@ use workforce_nats::chat::TurnControl;
 use self::heard::{said_under, Frame, Heard, Hearing, NOTE};
 use super::messages::{Message as Sent, Sent as Messages};
 use super::reach::{Reach, Unreached};
-use crate::boss::work::asks::messages_of;
+use crate::boss::helpers::is_helper;
+use crate::boss::work::asks::{is_ask, message_of, messages_of};
+use crate::boss::work::held;
 use crate::broadcast::{BroadcastMessage, RESYNC, TURN_END, USER_MESSAGE};
+use crate::desk_crew::conversing::cards::{made_in, MadeIn};
+use crate::desk_crew::deliver::sent_from;
 use crate::desk_crew::{name_of, CrewHub};
 use crate::gateway::{room_to_resync, steer, GatewayState, WatchGuard};
 use crate::serve::AgentService;
@@ -161,6 +165,9 @@ struct Dm {
     /// heard to its end.
     next: Option<Watched>,
     hearing: Hearing,
+    /// The turn a boss runs, as it was when first heard of: the next may
+    /// have begun by the time its end is.
+    turn: Option<String>,
     heard_at: Instant,
     standing: Standing,
 }
@@ -245,6 +252,7 @@ impl Dm {
             hearing: Hearing::of(!crew.runs_classic(&agent)),
             person: allowed.person,
             next: None,
+            turn: None,
             heard_at: Instant::now(),
             standing: Standing {
                 named,
@@ -303,6 +311,7 @@ impl Dm {
                                 return Err(Over::Closed(Closing::TooSlow));
                             }
                             self.hearing.missed();
+                            self.turn = None;
                             self.asks();
                             vec![self.anew(RESYNC).await]
                         }
@@ -483,6 +492,7 @@ impl Dm {
     fn moves_on(&mut self) -> Option<Frame> {
         self.on = self.next.take()?;
         self.hearing = self.unheard();
+        self.turn = None;
         self.asks();
         Some(Frame {
             content: self.on.sid.clone(),
@@ -507,6 +517,9 @@ impl Dm {
         self.heard_at = Instant::now();
         let mut frames: Vec<Frame> = moved.into_iter().collect();
         let over = msg.msg_type == TURN_END;
+        if msg.msg_type == "typing" {
+            self.turn = self.latest().await;
+        }
         for heard in self.hearing.hears(msg) {
             match heard {
                 Heard::Frame(frame) => frames.push(self.credited(*frame).await),
@@ -515,6 +528,7 @@ impl Dm {
             }
         }
         if over {
+            self.turn = None;
             let ended = frames.iter().filter(|f| f.msg_type == TURN_END);
             self.standing.ended = Some(ended.flat_map(|f| f.answers.clone()).collect());
             frames.extend(self.moves_on());
@@ -526,17 +540,20 @@ impl Dm {
     /// none for one it doesn't show there, or that is in a thread.
     async fn kept(&self, id: String) -> Option<Frame> {
         let (service, sid) = (Arc::clone(&self.service), self.on.sid.clone());
-        let read =
-            tokio::task::spawn_blocking(move || {
-                let store = service.sessions.as_ref();
-                let agent = Speaker::agent(service.agent_id.as_str(), &name_of(&service));
-                let kept = crate::desk_surface::message_in_chain(store, &sid, &id)?;
-                eyre::Ok(kept.and_then(|(_, entry)| {
-                    crate::desk_conversations::shown_as(store, &entry, &agent)
-                }))
-            })
-            .await;
-        let said = read
+        let read = tokio::task::spawn_blocking(move || {
+            let store = service.sessions.as_ref();
+            let agent = Speaker::agent(service.agent_id.as_str(), &name_of(&service));
+            let kept = crate::desk_surface::message_in_chain(store, &sid, &id)?;
+            let said = kept
+                .and_then(|(_, entry)| crate::desk_conversations::shown_as(store, &entry, &agent));
+            let request = said
+                .as_ref()
+                .and_then(|s| s.mark.as_ref()?.request_id.as_deref());
+            let asked_in = request.and_then(|request| asked_in(&service, request));
+            eyre::Ok(said.map(|said| (said, asked_in)))
+        })
+        .await;
+        let (said, asked_in) = read
             .map_err(eyre::Report::from)
             .and_then(|read| read)
             .inspect_err(|e| {
@@ -560,21 +577,31 @@ impl Dm {
             mark.delivery == Some(workforce_common::channels::desk::DeliveryKind::QuickReply);
         // A helper tells the person in the DM, under what they asked.
         let helps = mark.told && mark.in_reply_to.is_some();
-        let has_turn = mark.turn.is_some();
-        let answers = match (theirs, mark.turn) {
+        let answers = match (theirs, mark.turn.as_deref()) {
             (true, _) => Vec::new(),
             (false, Some(turn)) => {
-                let mut answers = self.given(Some(turn)).await;
+                let mut answers = self.given(turn).await;
                 if mark.told {
                     let named = self.answered_by(&said.id).await;
                     answers.extend(named);
                     let mut seen = HashSet::new();
                     answers.retain(|id| seen.insert(id.clone()));
                 }
-                answers
+                match mark.in_reply_to.filter(|_| helps && answers.is_empty()) {
+                    Some(row) => self.answered_beside(turn, row).await,
+                    None => answers,
+                }
             }
-            (false, None) if quick => self.hearing.answers().to_vec(),
-            (false, None) => Vec::new(),
+            (false, None) if self.crew.runs_classic(&self.agent) => match quick {
+                true => self.hearing.answers().to_vec(),
+                false => Vec::new(),
+            },
+            // A roundup is of no message.
+            (false, None) if mark.told => Vec::new(),
+            (false, None) => {
+                let card = mark.card.as_ref().map(|card| card.id.as_str());
+                self.raised_on(asked_in, card).await
+            }
         };
         // A boss's own word to the person is kept as an update whichever it
         // is: one that answers them is weighed as no report.
@@ -587,7 +614,7 @@ impl Dm {
             (false, true) => "message",
             (false, false) => "image",
         };
-        let frame = Frame {
+        Some(Frame {
             content: said.text,
             speakable: !theirs && !aside,
             id: Some(said.id),
@@ -599,27 +626,99 @@ impl Dm {
             kind: kind.filter(|_| !answer),
             request_id: mark.request_id,
             ..Frame::of(msg_type, &self.on.sid)
-        };
-        Some(match has_turn {
-            true => frame,
-            false => self.credited(frame).await,
         })
     }
 
-    /// `frame`, naming what the turn a boss runs now answers when it says
-    /// that of none: not for what names a turn of its own, which may be
-    /// another's.
-    async fn credited(&self, frame: Frame) -> Frame {
-        if !frame.answers_messages()
-            || !frame.answers.is_empty()
-            || self.crew.runs_classic(&self.agent)
-        {
+    /// `frame`, of the turn a boss runs, naming what that answers when it
+    /// says it of none.
+    async fn credited(&mut self, frame: Frame) -> Frame {
+        if !frame.answers_messages() || !frame.answers.is_empty() {
             return frame;
         }
+        if self.turn.is_none() {
+            self.turn = self.latest().await;
+        }
         Frame {
-            answers: self.given(None).await,
+            answers: self.given_now().await,
             ..frame
         }
+    }
+
+    /// The messages that something put before the person, in no turn's name,
+    /// is about: what its helper was asked, when one asked for it in the
+    /// conversation `asked_in` or made the `card`, else those of the turn
+    /// that runs.
+    async fn raised_on(&self, asked_in: Option<Uuid>, card: Option<&str>) -> Vec<String> {
+        let by = match (asked_in, card) {
+            (None, Some(card)) => self.maker_of(card).await,
+            (asked_in, _) => asked_in,
+        };
+        let helped = match by {
+            Some(by) => self.asked_of(by, false).await,
+            None => None,
+        };
+        match helped {
+            Some(asked) => asked,
+            None => self.given_now().await,
+        }
+    }
+
+    /// The conversation here that the boss's card `id` was made in.
+    async fn maker_of(&self, id: &str) -> Option<Uuid> {
+        let card = self.crew.desk().store().suggestion(id).await;
+        let card = card
+            .inspect_err(|e| {
+                tracing::warn!(card = id, error = %format!("{e:#}"), "where a boss's card was made couldn't be read for a phone");
+            })
+            .ok()??;
+        match made_in(&card)? {
+            MadeIn::Conversation(c) => Some(c),
+            MadeIn::Link { .. } => None,
+        }
+    }
+
+    /// What a helper answered in its `turn`, under the DM's `row`, when that
+    /// is kept as the answer to no phone's message.
+    async fn answered_beside(&self, turn: &str, row: Uuid) -> Vec<String> {
+        let helper = turn.split(':').next().and_then(|id| id.parse().ok());
+        let asked = match helper {
+            Some(helper) => self.asked_of(helper, true).await,
+            None => None,
+        };
+        asked.unwrap_or_else(|| vec![row.to_string()])
+    }
+
+    /// The person's messages in the DM that the helper `conversation` was
+    /// asked, or the row it hangs on there when they asked it elsewhere;
+    /// `beside` those from phones, unless one is all it was asked. None when
+    /// it is no helper.
+    async fn asked_of(&self, conversation: Uuid, beside: bool) -> Option<Vec<String>> {
+        let read = async {
+            let Some(bosses) = self.crew.bosses() else {
+                return Ok(None);
+            };
+            let store = bosses.store.as_ref();
+            let helper = store.conversation(conversation).await?;
+            let Some(helper) = helper.filter(is_helper) else {
+                return Ok(None);
+            };
+            let mut asks = held(store, &helper).await?;
+            asks.retain(is_ask);
+            let any = !beside || asks.len() == 1;
+            let marks = asks.iter().filter_map(message_of);
+            let named: Vec<String> = marks
+                .filter(|mark| any || sent_from(mark).is_none())
+                .map(said_under)
+                .collect();
+            eyre::Ok(Some(match named.is_empty() {
+                true => helper.anchor().map(str::to_string).into_iter().collect(),
+                false => named,
+            }))
+        };
+        read.await.unwrap_or_else(|e| {
+            tracing::warn!(%conversation, error = %format!("{e:#}"), "what a helper was asked couldn't be read for a phone");
+            None
+        })
     }
 
     /// The messages from phones that `row` is kept as the answer to: those a
@@ -635,26 +734,59 @@ impl Dm {
         ids.iter().map(Uuid::to_string).collect()
     }
 
-    /// The person's messages in the DM that `turn` of the boss's
-    /// conversation answers, or its latest.
-    async fn given(&self, turn: Option<String>) -> Vec<String> {
-        let read = async {
-            let conversation = self.on.sid.parse::<Uuid>().ok()?;
-            let store = &self.crew.bosses()?.store;
-            let turn = match turn {
-                Some(turn) => turn,
-                None => store.conversation(conversation).await.ok()??.latest_turn(),
-            };
-            let marks = messages_of(store.as_ref(), conversation, &turn).await;
-            let marks = marks
-                .inspect_err(|e| {
-                    tracing::warn!(%turn, error = %format!("{e:#}"), "which messages a boss's turn answers couldn't be read for a phone");
-                })
-                .ok()?;
-            Some(marks.iter().map(|mark| said_under(mark)).collect())
-        };
-        read.await.unwrap_or_default()
+    /// The latest turn of the boss's conversation; none of an agent that
+    /// runs as none.
+    async fn latest(&self) -> Option<String> {
+        if self.crew.runs_classic(&self.agent) {
+            return None;
+        }
+        let conversation = self.on.sid.parse::<Uuid>().ok()?;
+        let read = self.crew.bosses()?.store.conversation(conversation).await;
+        let read = read.inspect_err(|e| {
+            tracing::warn!(%conversation, error = %format!("{e:#}"), "which turn a boss runs couldn't be read for a phone");
+        });
+        read.ok()?.map(|c| c.latest_turn())
     }
+
+    /// The person's messages in the DM that the turn a boss is heard to run
+    /// answers.
+    async fn given_now(&self) -> Vec<String> {
+        match &self.turn {
+            Some(turn) => self.given(turn).await,
+            None => Vec::new(),
+        }
+    }
+
+    /// The person's messages in the DM that `turn` of the boss's
+    /// conversation answers.
+    async fn given(&self, turn: &str) -> Vec<String> {
+        let (Ok(conversation), Some(bosses)) = (self.on.sid.parse(), self.crew.bosses()) else {
+            return Vec::new();
+        };
+        let marks = messages_of(bosses.store.as_ref(), conversation, turn).await;
+        let marks = marks
+            .inspect_err(|e| {
+                tracing::warn!(%turn, error = %format!("{e:#}"), "which messages a boss's turn answers couldn't be read for a phone");
+            })
+            .unwrap_or_default();
+        marks.iter().map(|mark| said_under(mark)).collect()
+    }
+}
+
+/// The conversation the approval `request` was asked in, when `service`'s
+/// hub has both.
+fn asked_in(service: &AgentService, request: &str) -> Option<Uuid> {
+    let store = service.pending_approval_store.read().clone()?;
+    let read = store.get(request).and_then(|row| {
+        let session = row.map(|row| service.sessions.find(&row.session_key, &row.requester_id));
+        Ok(session.transpose()?.flatten())
+    });
+    let session = read
+        .inspect_err(|e| {
+            tracing::warn!(request, error = %format!("{e:#}"), "where an approval was asked couldn't be read for a phone");
+        })
+        .ok()??;
+    session.id.parse().ok()
 }
 
 /// Whether `text`, from the phone, asks if the hub is still there.

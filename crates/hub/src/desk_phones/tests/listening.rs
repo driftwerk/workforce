@@ -8,8 +8,9 @@ use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_util::task::AbortOnDropHandle;
 use workforce_agent::runner::ProgressEvent;
 use workforce_common::channels::desk::{
-    DeliveryKind, DeskMark, DeskPlace, DeskTurn, DeskTurnContext, TurnEnd,
+    DeliveryKind, DeskCard, DeskMark, DeskPlace, DeskTurn, DeskTurnContext, TurnEnd,
 };
+use workforce_desk::crew::{Suggestion, SuggestionState};
 use workforce_desk::phone_message_store::{Begun, MessageState};
 use workforce_postgres::test_support::with_test_database;
 
@@ -19,6 +20,7 @@ use crate::boss::inbox::given_as;
 use crate::boss::person::SPOKEN;
 use crate::boss::store::NewNotice;
 use crate::boss::work::asks::{self, TAKEN_BACK};
+use crate::desk_crew::conversing::cards::put_card;
 use crate::desk_crew::phone_said::turn_over;
 use crate::desk_crew::tests::{agent_configured, eventually};
 use crate::hub_core::live_turns::{relay, Applied, Control, Ending, LiveTurn};
@@ -1531,6 +1533,7 @@ async fn a_conversing_boss_is_heard_by_what_it_tells_and_which_message_that_answ
 
         let mut ws = hub.listening(phone).await;
         let sid = hub.sid();
+        hub.broadcasts(BroadcastMessage::new(sid.clone(), "typing", ""));
         hub.broadcasts(BroadcastMessage::new(sid.clone(), "stream_start", ""));
         hub.broadcasts(BroadcastMessage::new(
             sid.clone(),
@@ -1546,6 +1549,7 @@ async fn a_conversing_boss_is_heard_by_what_it_tells_and_which_message_that_answ
             turn: Some(turn.into()),
             ..Default::default()
         };
+        let elsewhere = Uuid::new_v4();
         let rows = [
             row(
                 "m1",
@@ -1595,8 +1599,18 @@ async fn a_conversing_boss_is_heard_by_what_it_tells_and_which_message_that_answ
                 DeskMark {
                     delivery: Some(DeliveryKind::Update),
                     told: true,
-                    in_reply_to: Some(Uuid::new_v4()),
+                    in_reply_to: Some(elsewhere),
                     ..of(&format!("{}:1", Uuid::new_v4()))
+                },
+            ),
+            row(
+                "m7",
+                "Two pull requests merged.",
+                DeskMark {
+                    delivery: Some(DeliveryKind::Update),
+                    told: true,
+                    said: Some("roundup".into()),
+                    ..Default::default()
                 },
             ),
         ];
@@ -1662,12 +1676,26 @@ async fn a_conversing_boss_is_heard_by_what_it_tells_and_which_message_that_answ
             (asks.0, asks.2, asks.4, asks.5),
             (json!("m5"), json!("approval"), json!([typed]), json!("r1"))
         );
-        // A helper's, to what was asked on the computer.
+        // Under what the phone never said, as that says itself.
         let helped = told().await;
         assert_eq!(
             (helped.0, helped.2, helped.4, helped.6),
-            (json!("m6"), none(), none(), json!(true))
+            (json!("m6"), none(), json!([elsewhere]), json!(true))
         );
+        let roundup = told().await;
+        assert_eq!(
+            (roundup.0, roundup.2, roundup.4, roundup.6),
+            (json!("m7"), json!("update"), none(), none())
+        );
+
+        // The next turn has begun by the time this one's end is heard.
+        let next_turn = store.begin_turn(conversation).await.unwrap();
+        let next_turn = format!("{conversation}:{next_turn}");
+        let body = json!({ "id": Uuid::new_v4(), "text": "And the site?" });
+        assert_eq!(ask(&app, "POST", SAY, body).await.0, StatusCode::OK);
+        let said = store.pending(conversation, 10).await.unwrap();
+        let said: Vec<i64> = said.iter().map(|n| n.seq).collect();
+        store.give(conversation, &said, &next_turn).await.unwrap();
 
         let since = chrono::Utc::now();
         hub.broadcasts(BroadcastMessage::turn_alive(
@@ -1677,18 +1705,167 @@ async fn a_conversing_boss_is_heard_by_what_it_tells_and_which_message_that_answ
             None,
         ));
         hub.broadcasts(BroadcastMessage::turn_alive(sid.clone(), since, None, None));
-        let alive = next(&mut ws).await;
-        assert_eq!(
-            (&alive["type"], &alive["answers"]),
-            (&json!("turn_alive"), &json!([typed]))
-        );
+        let alive = until(&mut ws, "turn_alive").await.pop().unwrap();
+        assert_eq!(alive["answers"], json!([typed]));
         let end = TurnEnd {
             turn_ref: None,
             reply_id: None,
             command: false,
         };
-        hub.broadcasts(BroadcastMessage::turn_end(sid, end));
-        assert_eq!(next(&mut ws).await["answers"], json!([typed]));
+        hub.broadcasts(BroadcastMessage::turn_end(sid.clone(), end));
+        let ended = until(&mut ws, "turn_end").await.pop().unwrap();
+        assert_eq!(ended["answers"], json!([typed]));
+
+        // Nothing runs now for it to be of.
+        let late = row(
+            "m8",
+            "Stretch.",
+            DeskMark {
+                delivery: Some(DeliveryKind::Reminder),
+                ..Default::default()
+            },
+        );
+        let mut dm = scout.sessions.get(&sid).unwrap().unwrap();
+        dm.push_message(late);
+        scout.sessions.save(&dm).unwrap();
+        hub.broadcasts(BroadcastMessage {
+            id: Some("m8".into()),
+            ..BroadcastMessage::new(sid, "message", "as it was pushed")
+        });
+        let reminded = next(&mut ws).await;
+        assert_eq!(
+            (&reminded["id"], reminded.get("answers")),
+            (&json!("m8"), None)
+        );
+    })
+    .await;
+}
+
+/// What a helper answers, and what it puts before the person, is of what it
+/// was asked, on the phone or on the computer, though the boss itself is on
+/// another message from the phone by then.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_helper_says_is_of_what_it_was_asked_whatever_its_boss_is_on() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub_conversing(pool, dir.path()).await;
+        hub.gated().await;
+        let shows = hub.phones.state.broadcast_tx.clone();
+        session_push::install(SessionPush::new(None, shows));
+        let (conversation, store) = hub.conversation().await;
+        let phone = hub.paired(false).await;
+        let app = hub.app(phone).await;
+        let scout = hub.scout();
+        let approvals: Arc<dyn PendingApprovalStore> =
+            Arc::new(SqlitePendingApprovalStore::in_memory().unwrap());
+        scout.set_pending_approval_store(Arc::clone(&approvals));
+        let begins = async |mark: String| {
+            let kept = store.noticed(conversation, &format!("dm:{mark}"));
+            let kept = kept.await.unwrap().unwrap();
+            store.begin_turn(conversation).await.unwrap();
+            let main = store.conversation(conversation).await.unwrap().unwrap();
+            let turn = main.latest_turn();
+            store.give(conversation, &[kept.seq], &turn).await.unwrap();
+            asks::track(store.as_ref(), &main, std::slice::from_ref(&kept))
+                .await
+                .unwrap();
+            let asked = asks::ask_id(conversation, &kept.notice.dedupe);
+            (main, store.item(asked).await.unwrap().unwrap())
+        };
+        let says = async |id: Uuid, text: &str| {
+            let body = json!({ "id": id, "text": text });
+            assert_eq!(ask(&app, "POST", SAY, body).await.0, StatusCode::OK);
+            theirs_mark(Some(phone), &id.to_string())
+        };
+
+        let (from_phone, from_computer) = (Uuid::new_v4(), Uuid::new_v4());
+        let mark = theirs_mark(None, &from_computer.to_string());
+        let there = NewNotice {
+            conversation,
+            kind: NoticeKind::Person,
+            source: "desk".into(),
+            about: None,
+            dedupe: format!("dm:{mark}"),
+            text: "Why is the build slow?".into(),
+            at: chrono::Utc::now(),
+            digest: None,
+        };
+        store.record(&there).await.unwrap().unwrap();
+        let marks = [mark, says(from_phone, "Why is the export slow?").await];
+        let bosses = hub.phones.state.boss.as_ref().unwrap();
+        let mut at_work = Vec::new();
+        for (mark, id) in marks.into_iter().zip([from_computer, from_phone]) {
+            let (main, asked) = begins(mark).await;
+            let sessions = scout.sessions.as_ref();
+            let started = helpers::start(bosses, sessions, &main, &asked, "", chrono_tz::UTC);
+            let (helper, _) = started.await.unwrap();
+            store
+                .settle(conversation, &main.latest_turn())
+                .await
+                .unwrap();
+            store.begin_turn(helper.id).await.unwrap();
+            at_work.push((store.conversation(helper.id).await.unwrap().unwrap(), id));
+        }
+        let mark = says(Uuid::new_v4(), "Is it out?").await;
+        begins(mark).await;
+        let mut ws = hub.listening(phone).await;
+        hub.broadcasts(BroadcastMessage::new(hub.sid(), "typing", ""));
+
+        let dm = crate::boss::person::told_target(None);
+        for (helper, id) in at_work {
+            let card = Suggestion {
+                id: Uuid::new_v4().to_string(),
+                at: chrono::Utc::now(),
+                text: "Add an index".into(),
+                action: json!({ (crate::boss::tools::CONVERSATION): helper.id }),
+                state: SuggestionState::Open,
+                subject: None,
+                agent_id: "scout".into(),
+            };
+            let phones = hub.other.store();
+            phones.put_suggestion(&card).await.unwrap();
+            let shown = DeskCard {
+                id: card.id,
+                text: card.text,
+            };
+            put_card(&scout, &helper, &dm, shown).await.unwrap();
+
+            let session = scout.sessions.get(&helper.id.to_string()).unwrap().unwrap();
+            let core = workforce_agent::runner::PendingApprovalCore {
+                session_key: session.channel,
+                requester_user_id: hub.person.clone(),
+                ..crate::approvals::store::asked_on_its_own()
+            };
+            let until = chrono::Utc::now() + chrono::Duration::hours(1);
+            approvals.insert_core(&core, None, None, until).unwrap();
+            let approval = crate::desk_surface::Delivery {
+                request_id: Some(core.request_id),
+                ..crate::desk_surface::Delivery::text(DeliveryKind::Approval, "Allow it?")
+            };
+            crate::desk_surface::deliver(&scout, &hub.person, &dm, approval)
+                .await
+                .unwrap();
+
+            let answer = "It reads every row.";
+            let tell = scout.tools.get("crew.tell_person").unwrap();
+            let tell = tell.execute(json!({ "text": answer, "done": true }));
+            let told = CURRENT_SESSION_ID.scope(helper.id.to_string(), tell).await;
+            let told = told.unwrap();
+            assert!(told.success, "{:?}", told.error);
+
+            for (kind, is_answer) in [
+                (json!("question"), Value::Null),
+                (json!("approval"), Value::Null),
+                (Value::Null, json!(true)),
+            ] {
+                let heard = next(&mut ws).await;
+                assert_eq!(
+                    (&heard["kind"], &heard["answer"], &heard["answers"]),
+                    (&kind, &is_answer, &json!([id])),
+                    "{heard}"
+                );
+            }
+        }
     })
     .await;
 }
