@@ -1659,3 +1659,81 @@ async fn a_boss_reads_an_account_as_stale_once_its_session_did_more_since() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn a_turn_end_is_settled_once_its_own_refresh_comes_through() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = Fake::answering(&[ANSWER, ANSWER]);
+        let (d, id, _cancel) = start(&pool, dir.path(), &fake).await;
+        let store = DeskStore::from_pool(pool.clone());
+        harvested(
+            &store,
+            id,
+            &[exchange("x1", 10, &"I found the bug. ".repeat(40), 3)],
+        )
+        .await;
+        let ended = crate::crew::now();
+        *fake.slow.lock() = Duration::from_millis(400);
+        d.account_turn_ended(id);
+        assert!(
+            d.account_settled(id, ended, Duration::from_millis(50))
+                .await
+                .is_none(),
+            "not while its refresh runs"
+        );
+        let caught = d
+            .account_settled(id, ended, Duration::from_secs(10))
+            .await
+            .expect("caught up");
+        assert!(caught >= ended);
+        assert_eq!(d.account_caught_up_with(id, ended), Some(caught));
+        d.0.accounts.ended.lock().insert(id, crate::crew::now());
+        assert_eq!(
+            d.account_caught_up_with(id, ended),
+            None,
+            "not while a later turn end waits for its refresh"
+        );
+        d.0.accounts.ended.lock().remove(&id);
+        *fake.slow.lock() = Duration::ZERO;
+        let later = crate::crew::now();
+        harvested(
+            &store,
+            id,
+            &[exchange("x2", 1, &"Then the fix. ".repeat(40), 2)],
+        )
+        .await;
+        d.account_read(id).await.unwrap();
+        assert_eq!(
+            d.account_caught_up_with(id, later),
+            None,
+            "a read's refresh is no turn end's"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_session_with_no_turn_ends_refresh_coming_is_never_waited_for() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = Fake::answering(&[ANSWER]);
+        let (d, id, _cancel) = start(&pool, dir.path(), &fake).await;
+        assert!(!d.account_turn_pending(id));
+        let started = std::time::Instant::now();
+        assert!(d
+            .account_settled(id, crate::crew::now(), Duration::from_secs(30))
+            .await
+            .is_none());
+        d.set_bosses(vec![]);
+        d.0.accounts.ended.lock().insert(id, crate::crew::now());
+        assert!(
+            d.account_settled(id, crate::crew::now(), Duration::from_secs(30))
+                .await
+                .is_none(),
+            "nor one that keeps no account"
+        );
+        assert!(started.elapsed() < Duration::from_secs(5), "at once");
+    })
+    .await;
+}

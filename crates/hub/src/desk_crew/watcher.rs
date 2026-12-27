@@ -144,6 +144,10 @@ fn quiet_key(item: &crew::Item) -> String {
     format!("quiet:{}:{}", item.id, moved_at(item))
 }
 
+/// What a wake-up's check-in says happened when its update is all it
+/// carries.
+const NOTHING_ELSE: &str = "Nothing beyond your update, below.";
+
 /// One thing worth waking the overseer for.
 #[derive(Debug, Clone)]
 pub(super) struct Trigger {
@@ -164,6 +168,19 @@ pub(super) struct Trigger {
     /// still waits, the regular sweep, a check-in tried again. At Act fully
     /// it never lifts a turn the person stopped.
     pub routine: bool,
+    /// The session's turn end it says, which the boss's update tells by
+    /// its account.
+    pub news: Option<News>,
+    /// A question raised before, raised again once the person was given
+    /// time to answer it.
+    pub reminder: bool,
+}
+
+/// A session's turn end, which its account tells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct News {
+    pub session: uuid::Uuid,
+    pub at: DateTime<Utc>,
 }
 
 impl Trigger {
@@ -177,6 +194,8 @@ impl Trigger {
             group: None,
             handed: None,
             routine: false,
+            news: None,
+            reminder: false,
         }
     }
 }
@@ -257,6 +276,9 @@ pub(super) fn budget(
     Budget::Open
 }
 
+/// What a question raised before starts with, when it is raised again.
+const REMINDER: &str = "Reminder, still open: ";
+
 /// Whether `t` is worth a check-in given the questions `raised` and when:
 /// anything not about one is, as is one never raised; one raised before
 /// only as a reminder, `remind` after it was.
@@ -270,7 +292,8 @@ pub(super) fn fresh(
         return true;
     };
     if remind.is_some_and(|r| now - *at >= r) {
-        t.line = format!("Reminder, still open: {}", t.line);
+        t.line = format!("{REMINDER}{}", t.line);
+        t.reminder = true;
         return true;
     }
     false
@@ -736,6 +759,15 @@ impl CrewHub {
                 self.reply_says_more(event).unwrap_or_default()
             ),
         };
+        let news = subject
+            .id
+            .parse()
+            .ok()
+            .filter(|_| event.kind == Kind::Finished && subject.kind == PartyKind::Session)
+            .map(|session| News {
+                session,
+                at: event.at,
+            });
         wanted.then(|| Trigger {
             line,
             approvals: Vec::new(),
@@ -744,6 +776,8 @@ impl CrewHub {
             group: event.group.clone(),
             handed: None,
             routine: false,
+            news,
+            reminder: false,
         })
     }
 
@@ -937,6 +971,8 @@ impl CrewHub {
                             group: item.group_id.clone(),
                             handed: None,
                             routine: false,
+                            news: None,
+                            reminder: false,
                         },
                     )
                 }
@@ -953,6 +989,8 @@ impl CrewHub {
                             group: item.group_id.clone(),
                             handed: None,
                             routine: false,
+                            news: None,
+                            reminder: false,
                         },
                     )
                 }
@@ -986,6 +1024,8 @@ impl CrewHub {
                             group: item.group_id.clone(),
                             handed: None,
                             routine: false,
+                            news: None,
+                            reminder: false,
                         },
                     )
                 }
@@ -1077,6 +1117,8 @@ impl CrewHub {
                 group: item.group_id.clone(),
                 handed: None,
                 routine: false,
+                news: None,
+                reminder: false,
             },
             behind_person,
         })
@@ -1258,6 +1300,7 @@ impl CrewHub {
         service: Arc<AgentService>,
         o: Oversight,
         triggers: Vec<Trigger>,
+        settled: &HashSet<uuid::Uuid>,
     ) -> bool {
         let Some(owner) = self.person(Some(&service)) else {
             tracing::info!("the overseer has no Desk conversation to check in on yet");
@@ -1277,7 +1320,6 @@ impl CrewHub {
                 return true;
             }
         }
-        let lines: Vec<String> = triggers.iter().map(|t| format!("- {}", t.line)).collect();
         let (level, why) = self.level_now(service.agent_id.as_str(), &o);
         let hint = match self.unbound_given(service.agent_id.as_str(), &o) {
             true => Self::boss_hint(&o),
@@ -1293,19 +1335,51 @@ impl CrewHub {
         };
         // At Watch and Suggest its message is also the boss's update: one
         // post, not two.
-        let update = match !level.acts() && o.updates.enabled {
+        let boss = service.agent_id.as_str();
+        let tells = self.tells_updates(boss, &o);
+        let update = match tells {
             true => self.update_for_wake(&service, &o).await,
             false => None,
+        };
+        let carried = update.as_ref().and_then(|u| u.carried.as_ref());
+        // What its update tells, carried now or gone already, isn't said
+        // again ([`super::told_news`]).
+        let told = match tells {
+            true => {
+                self.already_told(
+                    boss,
+                    &triggers,
+                    settled,
+                    update.as_ref().map(|u| &u.state),
+                    carried.map(|(p, _, _)| p),
+                )
+                .await
+            }
+            false => vec![false; triggers.len()],
+        };
+        let said: Vec<&Trigger> = triggers
+            .iter()
+            .zip(&told)
+            .filter(|(_, told)| !**told)
+            .map(|(t, _)| t)
+            .collect();
+        if said.is_empty() && carried.is_none() {
+            return true;
+        }
+        let lined: Vec<News> = said.iter().filter_map(|t| t.news).collect();
+        let lines: Vec<String> = said.iter().map(|t| format!("- {}", t.line)).collect();
+        let happened = match lines.is_empty() {
+            true => NOTHING_ELSE.to_string(),
+            false => reported(&lines.join("\n"), "the crew's sessions and agents"),
         };
         let prompt = format!(
             "{CHECK_IN} Here is what happened on the crew since you last looked (you oversee it at level {}):\n{}\n\n\
              {ask} {}{}{}",
             level.as_str(),
-            reported(&lines.join("\n"), "the crew's sessions and agents"),
+            happened,
             hint,
             why.map(|w| format!(" {w} Tell the person once if it matters.")).unwrap_or_default(),
-            update
-                .as_ref()
+            carried
                 .map(|(_, handing, _)| format!("\n\n{handing}"))
                 .unwrap_or_default(),
         );
@@ -1327,8 +1401,11 @@ impl CrewHub {
                 quiet,
             )
             .await;
-        if let (Some(reply), Some((p, _, _))) = (&reply, &update) {
+        if let (Some(reply), Some((p, _, _))) = (&reply, carried) {
             self.update_answered(&service, p, reply).await;
+        }
+        if tells && reply.is_some() {
+            self.lined(boss, &lined);
         }
         // What it suggested where no message carries it goes with its
         // next update.
@@ -1760,6 +1837,8 @@ pub(super) fn wake_loop(
                                 group: None,
                                 handed: None,
                                 routine: true,
+                                news: None,
+                                reminder: false,
                             }));
                         }
                     }
@@ -1888,9 +1967,7 @@ pub(super) fn wake_loop(
                 let handed: Vec<uuid::Uuid> = triggers.iter().filter_map(|t| t.handed).collect();
                 w.firing = Some(tokio::spawn(async move {
                     // Its prompt is written once it holds its mind.
-                    let woke = crew
-                        .with_mind(&id, "a check-in", crew.wake(service, o, triggers))
-                        .await;
+                    let woke = crew.wake_settled(service, o, triggers, "a check-in").await;
                     if woke {
                         // A refused next step handed to it was its to take
                         // (`super::idle`).
@@ -2041,6 +2118,8 @@ mod budget_tests {
             group: None,
             handed: None,
             routine: false,
+            news: None,
+            reminder: false,
         }
     }
 

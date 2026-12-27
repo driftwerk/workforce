@@ -5,6 +5,7 @@
 
 use super::super::actions::{Action, Target};
 use super::super::updates::UpdateWriter;
+use super::super::watcher::Trigger;
 use super::*;
 use workforce_common::channels::desk::{DeliveryKind, DeskPlace, DeskTarget};
 use workforce_desk::account::{Account, Done, Ref, RefKind};
@@ -549,6 +550,375 @@ async fn at_suggest_the_check_in_is_the_one_post() {
                 .count(),
             1
         );
+    })
+    .await;
+}
+
+/// A writer that holds its first write until the test lets it go: what
+/// gathers an update caught mid-gather.
+#[derive(Default)]
+struct Holding {
+    entered: std::sync::atomic::AtomicBool,
+    open: tokio::sync::Notify,
+    /// What each write was given, the first first.
+    given: parking_lot::Mutex<Vec<String>>,
+}
+
+impl Holding {
+    fn entered(&self) -> bool {
+        self.entered.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[async_trait::async_trait]
+impl UpdateWriter for Holding {
+    async fn write(
+        &self,
+        boss: &str,
+        owner: &str,
+        system: &str,
+        user: &str,
+    ) -> eyre::Result<String> {
+        if !self.entered.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            self.open.notified().await;
+        }
+        self.given.lock().push(user.to_string());
+        Writer(Some("Opened PR #622.".into()))
+            .write(boss, owner, system, user)
+            .await
+    }
+}
+
+/// A boss at Suggest whose crew's loops stop as they start, so the looks
+/// and wake-ups that matter are the test's own, its update written by a
+/// [`Holding`] writer, and a session's PR as its news.
+async fn suggesting_by_hand(
+    dir: &Path,
+    pool: workforce_postgres::PostgresPool,
+) -> (
+    Arc<AgentService>,
+    Arc<CrewHub>,
+    Desk,
+    Arc<Holding>,
+    wiremock::MockServer,
+) {
+    let d = desk(pool, dir).await;
+    let (overseer, crew, d, writer, llm, _) = by_hand_on(dir, d, "level = \"suggest\"", FAST).await;
+    (overseer, crew, d, writer, llm)
+}
+
+/// As [`suggesting_by_hand`] overseeing as `oversight` says, on the desk
+/// `d`; and the session.
+async fn by_hand_on(
+    dir: &Path,
+    d: Desk,
+    oversight: &str,
+    timing: Timing,
+) -> (
+    Arc<AgentService>,
+    Arc<CrewHub>,
+    Desk,
+    Arc<Holding>,
+    wiremock::MockServer,
+    uuid::Uuid,
+) {
+    let stopped = CancellationToken::new();
+    stopped.cancel();
+    let (overseer, crew, d, llm) = overseeing_until(
+        dir,
+        d,
+        "Here is where things are.",
+        &format!("[oversight]\nenabled = true\n{oversight}\n"),
+        &[],
+        timing,
+        stopped,
+    )
+    .await;
+    let writer = Arc::new(Holding::default());
+    crew.set_update_writer(writer.clone());
+    begun(&crew).await;
+    let s = new_session(&d, dir, "acme-web").await;
+    account(&d, s.id, &["Opened PR #622"], "", "Merge it").await;
+    (overseer, crew, d, writer, llm, s.id)
+}
+
+/// A model for sessions' accounts that is never reached: the tests say
+/// when an account caught up with a turn end.
+struct NoModel;
+
+#[async_trait::async_trait]
+impl workforce_desk::account::Accountant for NoModel {
+    async fn answer(
+        &self,
+        _: uuid::Uuid,
+        _: workforce_desk::engine::Engine,
+        _: &str,
+        _: &str,
+        _: workforce_desk::account::Call,
+    ) -> eyre::Result<workforce_desk::memory::derive::Answered> {
+        eyre::bail!("no model for accounts here")
+    }
+
+    async fn gist(&self, _: uuid::Uuid, _: Option<String>, _: Option<String>, _: bool) {}
+}
+
+/// A boss at `level` as [`by_hand_on`] has it, on a desk that keeps its
+/// sessions' accounts, telling finished work and progress at once at any
+/// hour.
+async fn accounted_by_hand(
+    dir: &Path,
+    pool: workforce_postgres::PostgresPool,
+    level: &str,
+    timing: Timing,
+) -> (
+    Arc<AgentService>,
+    Arc<CrewHub>,
+    Desk,
+    Arc<Holding>,
+    wiremock::MockServer,
+    uuid::Uuid,
+) {
+    let d = desk_with(
+        pool,
+        dir,
+        workforce_desk::Floor {
+            accountant: Some(Arc::new(NoModel)),
+            ..Default::default()
+        },
+    )
+    .await;
+    let oversight = format!(
+        "level = \"{level}\"\nupdates = {{ finished = \"right_away\", progress = \"right_away\", quiet_hours = \"\" }}"
+    );
+    by_hand_on(dir, d, &oversight, timing).await
+}
+
+/// Session `s`'s turn end at `at`, as the watcher has it.
+fn turn_end(s: uuid::Uuid, at: chrono::DateTime<chrono::Utc>) -> Trigger {
+    Trigger {
+        news: Some(super::super::watcher::News { session: s, at }),
+        ..Trigger::line("acme-web finished · Opened PR #622.".into())
+    }
+}
+
+/// A wake-up's check-in with `triggers`, as the wake loop runs it: whether
+/// it ran.
+fn woken_by(crew: &Arc<CrewHub>, triggers: Vec<Trigger>) -> tokio::task::JoinHandle<bool> {
+    let crew = Arc::clone(crew);
+    tokio::spawn(async move {
+        let (service, o) = crew.overseer_named("desk").unwrap();
+        crew.wake_settled(service, o, triggers, "a check-in").await
+    })
+}
+
+/// The boss's update told by a look's own check-in, its update written
+/// at once.
+async fn told_by_a_look(crew: &CrewHub, d: &Desk, writer: &Holding) {
+    writer.open.notify_one();
+    while !writer.entered() {
+        crew.look_at_updates().await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    eventually("the update told", async || {
+        let s = d
+            .store()
+            .update_state("desk", chrono::Utc::now())
+            .await
+            .ok()?;
+        (s.pending.is_none() && s.last_update_at.is_some()).then_some(())
+    })
+    .await;
+}
+
+/// The person's posts carrying the boss's words.
+fn posts(overseer: &AgentService) -> usize {
+    overseer
+        .sessions
+        .find(DESK_CHANNEL, PERSON)
+        .unwrap()
+        .unwrap()
+        .messages
+        .iter()
+        .filter(|m| m.content.contains("Here is where things are."))
+        .count()
+}
+
+/// A wake-up's check-in about the session's PR, under the boss's mind as
+/// the wake loop runs it: whether it ran.
+fn woken(crew: &Arc<CrewHub>) -> tokio::task::JoinHandle<bool> {
+    woken_by(crew, vec![Trigger::line("acme-web opened PR #622.".into())])
+}
+
+/// The person was told once since `since`: one post, the last of
+/// `check_ins` check-ins carrying the update (a wake-up's when `by_wake`,
+/// else one of its own), no update of its own, and the update told.
+async fn told_once(
+    overseer: &AgentService,
+    d: &Desk,
+    since: chrono::DateTime<chrono::Utc>,
+    check_ins: i64,
+    by_wake: bool,
+) {
+    let dm = overseer
+        .sessions
+        .find(DESK_CHANNEL, PERSON)
+        .unwrap()
+        .unwrap();
+    let posts = dm
+        .messages
+        .iter()
+        .filter(|m| m.content.contains("Here is where things are."))
+        .count();
+    assert_eq!(posts, 1, "one post");
+    assert!(updates(overseer).is_empty(), "no update of its own");
+    assert_eq!(
+        d.store().wake_ups_since("desk", since).await.unwrap(),
+        check_ins,
+        "check-ins"
+    );
+    let c = d.store().latest_check_in("desk").await.unwrap().unwrap();
+    assert!(
+        c.prompt.contains("Your update to the person is due")
+            && c.prompt.contains("Here is what happened on the crew") == by_wake,
+        "carrying the update: {}",
+        c.prompt
+    );
+    let state = d
+        .store()
+        .update_state("desk", chrono::Utc::now())
+        .await
+        .unwrap();
+    assert!(state.pending.is_none(), "{:?}", state.pending);
+    assert!(state.last_update_at.is_some(), "told");
+}
+
+/// A wake-up while a look is gathering the update waits for the gather,
+/// then carries the update: the look's own check-in finds it told when it
+/// reads it again under the boss's mind, and posts nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wake_up_beside_a_look_mid_gather_carries_its_update_as_the_one_post() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let since = chrono::Utc::now();
+        let (overseer, crew, d, writer, _llm) = suggesting_by_hand(dir.path(), pool).await;
+        let looking = {
+            let (crew, writer) = (Arc::clone(&crew), Arc::clone(&writer));
+            tokio::spawn(async move {
+                while !writer.entered() {
+                    crew.look_at_updates().await;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+        };
+        eventually("the look gathering", async || {
+            writer.entered().then_some(())
+        })
+        .await;
+        let wake = woken(&crew);
+        eventually("the wake-up holding the mind", async || {
+            (!crew.mind_free("desk")).then_some(())
+        })
+        .await;
+        writer.open.notify_one();
+        assert!(wake.await.unwrap(), "the wake-up ran");
+        looking.await.unwrap();
+        told_once(&overseer, &d, since, 1, true).await;
+    })
+    .await;
+}
+
+/// A look while a wake-up is gathering the update finds it held, and adds
+/// nothing once the wake-up's check-in carried it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_look_beside_a_wake_up_mid_gather_adds_no_post_of_its_own() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let since = chrono::Utc::now();
+        let (overseer, crew, d, writer, _llm) = suggesting_by_hand(dir.path(), pool).await;
+        let wake = woken(&crew);
+        eventually("the wake-up gathering", async || {
+            writer.entered().then_some(())
+        })
+        .await;
+        assert!(
+            !crew.look_at_update_once().await,
+            "the wake-up holds the update"
+        );
+        writer.open.notify_one();
+        assert!(wake.await.unwrap(), "the wake-up ran");
+        crew.look_at_updates().await;
+        told_once(&overseer, &d, since, 1, true).await;
+    })
+    .await;
+}
+
+/// A wake-up whose check-in gets no reply leaves the update it carried
+/// for the next look, which posts it once in a check-in of its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_update_a_wake_up_carried_unanswered_goes_with_the_next_look() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let since = chrono::Utc::now();
+        let (overseer, crew, d, writer, llm) = suggesting_by_hand(dir.path(), pool).await;
+        let down = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let is_down = Arc::clone(&down);
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/v1/chat/completions"))
+            .and(move |_: &wiremock::Request| is_down.load(std::sync::atomic::Ordering::SeqCst))
+            .respond_with(
+                wiremock::ResponseTemplate::new(400)
+                    .set_body_json(json!({"error": {"message": "down"}})),
+            )
+            .with_priority(1)
+            .mount(&llm)
+            .await;
+        writer.open.notify_one();
+        assert!(!woken(&crew).await.unwrap(), "no reply");
+        down.store(false, std::sync::atomic::Ordering::SeqCst);
+        crew.look_at_updates().await;
+        told_once(&overseer, &d, since, 2, false).await;
+    })
+    .await;
+}
+
+/// Looks while the boss's mind is busy queue one check-in of its own for
+/// the update between them, which posts it once the mind is free.
+#[tokio::test(flavor = "multi_thread")]
+async fn looks_behind_a_busy_mind_queue_one_check_in_for_the_update() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let since = chrono::Utc::now();
+        let (overseer, crew, d, writer, _llm) = suggesting_by_hand(dir.path(), pool).await;
+        writer.open.notify_one();
+        let free = Arc::new(tokio::sync::Notify::new());
+        let busy = {
+            let (crew, free) = (Arc::clone(&crew), Arc::clone(&free));
+            tokio::spawn(async move { crew.with_mind("desk", "a test", free.notified()).await })
+        };
+        eventually("the mind busy", async || {
+            (!crew.mind_free("desk")).then_some(())
+        })
+        .await;
+        // Looks until one writes the update, which then waits for the mind.
+        let queued = {
+            let (crew, writer) = (Arc::clone(&crew), Arc::clone(&writer));
+            tokio::spawn(async move {
+                while !writer.entered() {
+                    crew.look_at_update_once().await;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+        };
+        eventually("a check-in queued", async || {
+            crew.handing.lock().contains("desk").then_some(())
+        })
+        .await;
+        assert!(crew.look_at_update_once().await, "a look of its own");
+        assert!(!queued.is_finished(), "the first still waits for the mind");
+        free.notify_one();
+        busy.await.unwrap();
+        queued.await.unwrap();
+        told_once(&overseer, &d, since, 1, false).await;
     })
     .await;
 }
@@ -1146,6 +1516,342 @@ async fn a_look_waited_for_waits_its_turn_behind_the_loops_own() {
             .await
             .unwrap();
         assert!(state.since <= looked, "{} > {looked}", state.since);
+    })
+    .await;
+}
+
+/// A turn end of session `s` that ends now, its account caught up with
+/// it: when it ended.
+fn caught_up(d: &Desk, s: uuid::Uuid) -> chrono::DateTime<chrono::Utc> {
+    let ended = workforce_desk::crew::now();
+    d.account_turn_harvested_now(s);
+    d.account_turn_caught_now(s);
+    ended
+}
+
+/// A wake-up about a turn end the update already told, after its account
+/// caught up, posts nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_end_wake_up_after_the_update_told_it_posts_nothing() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let since = chrono::Utc::now();
+        let (overseer, crew, d, writer, _llm, s) =
+            accounted_by_hand(dir.path(), pool, "suggest", FAST).await;
+        let ended = caught_up(&d, s);
+        told_by_a_look(&crew, &d, &writer).await;
+        assert!(woken_by(&crew, vec![turn_end(s, ended)]).await.unwrap());
+        assert_eq!(posts(&overseer), 1, "one post");
+        assert_eq!(d.store().wake_ups_since("desk", since).await.unwrap(), 1);
+    })
+    .await;
+}
+
+/// A wake-up about a turn end the update told and something more says
+/// only the more.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wake_up_about_told_news_and_more_posts_only_the_more() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let since = chrono::Utc::now();
+        let (_overseer, crew, d, writer, _llm, s) =
+            accounted_by_hand(dir.path(), pool, "suggest", FAST).await;
+        let ended = caught_up(&d, s);
+        told_by_a_look(&crew, &d, &writer).await;
+        let more = Trigger::line("web asks for a review of PR #640.".into());
+        assert!(woken_by(&crew, vec![turn_end(s, ended), more])
+            .await
+            .unwrap());
+        assert_eq!(d.store().wake_ups_since("desk", since).await.unwrap(), 2);
+        let c = d.store().latest_check_in("desk").await.unwrap().unwrap();
+        assert!(c.prompt.contains("PR #640"), "{}", c.prompt);
+        assert!(!c.prompt.contains("acme-web finished"), "{}", c.prompt);
+    })
+    .await;
+}
+
+/// A turn end's wake-up waits for its account, holding nothing, then its
+/// one post is the update that tells it, without its line.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_end_wake_up_waits_for_its_account_then_posts_once() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let since = chrono::Utc::now();
+        let (overseer, crew, d, writer, _llm, s) =
+            accounted_by_hand(dir.path(), pool, "suggest", FAST).await;
+        writer.open.notify_one();
+        let ended = workforce_desk::crew::now();
+        d.account_turn_harvested_now(s);
+        let wake = woken_by(&crew, vec![turn_end(s, ended)]);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!wake.is_finished(), "it waits for the account");
+        assert!(crew.mind_free("desk"), "holding nothing");
+        d.account_turn_caught_now(s);
+        assert!(wake.await.unwrap());
+        assert_eq!(posts(&overseer), 1, "one post");
+        assert_eq!(d.store().wake_ups_since("desk", since).await.unwrap(), 1);
+        let c = d.store().latest_check_in("desk").await.unwrap().unwrap();
+        assert!(
+            c.prompt.contains("Your update to the person is due"),
+            "{}",
+            c.prompt
+        );
+        assert!(!c.prompt.contains("acme-web finished"), "{}", c.prompt);
+    })
+    .await;
+}
+
+/// Looks as the loop makes them, until one gives `writer` a write past its
+/// `written`th or a gather's worth of them wrote nothing: what they gave.
+async fn looked(crew: &CrewHub, writer: &Holding, written: usize) -> Vec<String> {
+    for _ in 0..20 {
+        crew.look_at_updates().await;
+        if writer.given.lock().len() > written {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    writer.given.lock()[written..].to_vec()
+}
+
+/// The wake-up said by its line with no account's refresh coming, then
+/// the account coming with `next` as its next step and a new done line:
+/// `check` given the person's posts after the next looks, and what they
+/// gave the update's writer.
+async fn late_account(next: &'static str, check: fn(usize, &[String])) {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (overseer, crew, d, writer, _llm, s) =
+            accounted_by_hand(dir.path(), pool, "suggest", FAST).await;
+        caught_up(&d, s);
+        told_by_a_look(&crew, &d, &writer).await;
+        let written = writer.given.lock().len();
+        assert!(
+            woken_by(&crew, vec![turn_end(s, workforce_desk::crew::now())])
+                .await
+                .unwrap()
+        );
+        assert_eq!(posts(&overseer), 2, "the line went");
+        account(&d, s, &["Merged PR #622"], "", next).await;
+        d.account_turn_caught_now(s);
+        let given = looked(&crew, &writer, written).await;
+        check(posts(&overseer), &given);
+    })
+    .await;
+}
+
+/// An account that comes after its line went tells only what it adds:
+/// its next step, never the done lines the line said.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_account_adds_only_its_next_step_after_the_line() {
+    late_account("Deploy it", |posts, given| {
+        assert_eq!(posts, 3, "one more, with what it adds");
+        let given = given.join("\n");
+        assert!(given.contains("next: Deploy it"), "{given}");
+        assert!(!given.contains("did: Merged PR #622"), "{given}");
+    })
+    .await;
+}
+
+/// An account that comes after its line went and adds nothing to it is
+/// told without a word.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_account_adding_nothing_beyond_the_line_is_told_silently() {
+    late_account("Merge it", |posts, given| {
+        assert_eq!(posts, 2, "nothing more");
+        assert!(given.is_empty(), "{given:?}");
+    })
+    .await;
+}
+
+/// A turn end said by its line, its account caught up, while a look held
+/// the update, is told by the update after only for what the line didn't
+/// say.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_caught_up_turn_end_said_beside_a_busy_update_is_not_told_again() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let timing = Timing {
+            gather: Duration::from_secs(1),
+            ..FAST
+        };
+        let (overseer, crew, d, writer, _llm, s) =
+            accounted_by_hand(dir.path(), pool, "suggest", timing).await;
+        writer.open.notify_one();
+        let ended = caught_up(&d, s);
+        assert!(crew.updating.lock().insert("desk".to_string()));
+        assert!(woken_by(&crew, vec![turn_end(s, ended)]).await.unwrap());
+        crew.updating.lock().remove("desk");
+        assert_eq!(posts(&overseer), 1, "the line went");
+        let given = looked(&crew, &writer, 0).await.join("\n");
+        assert!(given.contains("next: Merge it"), "{given}");
+        assert!(!given.contains("did: Opened PR #622"), "{given}");
+    })
+    .await;
+}
+
+/// An update written before a line's account came, sent after, keeps
+/// what the line said told.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_update_sent_after_a_lines_account_came_keeps_it_told() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (_overseer, crew, d, writer, _llm, s) =
+            accounted_by_hand(dir.path(), pool, "suggest", FAST).await;
+        caught_up(&d, s);
+        told_by_a_look(&crew, &d, &writer).await;
+        assert!(
+            woken_by(&crew, vec![turn_end(s, workforce_desk::crew::now())])
+                .await
+                .unwrap()
+        );
+        let other = new_session(&d, dir.path(), "acme-api").await;
+        account(&d, other.id, &["Opened PR #700"], "", "Merge it").await;
+        let free = Arc::new(tokio::sync::Notify::new());
+        let busy = {
+            let (crew, free) = (Arc::clone(&crew), Arc::clone(&free));
+            tokio::spawn(async move { crew.with_mind("desk", "a test", free.notified()).await })
+        };
+        eventually("the mind busy", async || {
+            (!crew.mind_free("desk")).then_some(())
+        })
+        .await;
+        let written = writer.given.lock().len();
+        let queued = {
+            let (crew, writer) = (Arc::clone(&crew), Arc::clone(&writer));
+            tokio::spawn(async move {
+                while writer.given.lock().len() == written {
+                    crew.look_at_update_once().await;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+        };
+        eventually("its check-in queued", async || {
+            crew.handing.lock().contains("desk").then_some(())
+        })
+        .await;
+        account(&d, s, &["Merged PR #622"], "", "Merge it").await;
+        d.account_turn_caught_now(s);
+        free.notify_one();
+        busy.await.unwrap();
+        queued.await.unwrap();
+        let after = writer.given.lock().len();
+        let given = looked(&crew, &writer, after).await;
+        assert!(given.is_empty(), "{given:?}");
+    })
+    .await;
+}
+
+/// The person's waiting item for session `s`'s question.
+async fn waiting_on_person(d: &Desk, s: uuid::Uuid) -> uuid::Uuid {
+    d.store()
+        .item_open(&NewItem::raised(
+            "desk",
+            &format!("{}{s}:1", workforce_desk::open_item::WAITING_KEY),
+            Some(s),
+            "Which port?",
+        ))
+        .await
+        .unwrap()
+        .item()
+        .id
+}
+
+/// The last update put `item` to the person.
+fn asked_by_update(crew: &CrewHub, item: uuid::Uuid) {
+    let mut p = workforce_desk::update::Pending {
+        id: uuid::Uuid::new_v4(),
+        text: "Here is where things are.".into(),
+        update: Default::default(),
+        told: Default::default(),
+        restated: vec![],
+        cutoff: None,
+        handed: false,
+        sent: None,
+        away: None,
+    };
+    p.update.waiting = vec![workforce_desk::update::WaitingItem {
+        item_id: item.to_string(),
+        text: "Which port?".into(),
+        age: String::new(),
+        holding_up: None,
+        recommendation: None,
+        options: vec![],
+        detail: None,
+    }];
+    crew.last_told_is("desk", &p);
+}
+
+/// Session `s`'s question, as the watcher wakes the boss for it.
+fn asking(s: uuid::Uuid) -> Trigger {
+    Trigger {
+        about: Some(format!("asked:{s}:Which port?")),
+        ..Trigger::line("acme-web asks “Which port?”".into())
+    }
+}
+
+/// A wake-up about a question the last update put to the person, still
+/// waiting on them, posts nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wake_up_about_a_question_the_update_listed_posts_nothing() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let since = chrono::Utc::now();
+        let (overseer, crew, d, writer, _llm, s) =
+            accounted_by_hand(dir.path(), pool, "suggest", FAST).await;
+        let item = waiting_on_person(&d, s).await;
+        told_by_a_look(&crew, &d, &writer).await;
+        asked_by_update(&crew, item);
+        assert!(woken_by(&crew, vec![asking(s)]).await.unwrap());
+        assert_eq!(posts(&overseer), 1, "the update's alone");
+        assert_eq!(d.store().wake_ups_since("desk", since).await.unwrap(), 1);
+    })
+    .await;
+}
+
+/// A question the last update put to the person that they have since
+/// settled leaves a new one of its session's to be said.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_after_the_one_the_update_listed_was_settled_is_said() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (overseer, crew, d, writer, _llm, s) =
+            accounted_by_hand(dir.path(), pool, "suggest", FAST).await;
+        let item = waiting_on_person(&d, s).await;
+        told_by_a_look(&crew, &d, &writer).await;
+        asked_by_update(&crew, item);
+        d.store()
+            .item_close(
+                item,
+                workforce_desk::open_item::ClosedBy::Person,
+                "answered",
+            )
+            .await
+            .unwrap();
+        assert!(woken_by(&crew, vec![asking(s)]).await.unwrap());
+        assert_eq!(posts(&overseer), 2, "the new question said");
+        let c = d.store().latest_check_in("desk").await.unwrap().unwrap();
+        assert!(c.prompt.contains("acme-web asks"), "{}", c.prompt);
+    })
+    .await;
+}
+
+/// At Act a turn end's wake-up never waits for its account.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_act_level_wake_up_never_waits_for_an_account() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (_overseer, crew, d, _writer, _llm, s) =
+            accounted_by_hand(dir.path(), pool, "act", FAST).await;
+        let ended = workforce_desk::crew::now();
+        d.account_turn_harvested_now(s);
+        let started = std::time::Instant::now();
+        assert!(woken_by(&crew, vec![turn_end(s, ended)]).await.unwrap());
+        assert!(
+            started.elapsed() < FAST.gather / 2,
+            "{:?}",
+            started.elapsed()
+        );
     })
     .await;
 }

@@ -899,6 +899,17 @@ impl CrewHub {
         }
     }
 
+    /// One look at every boss's update, as the loop makes it: whether each
+    /// had one of its own, rather than finding its update held.
+    #[cfg(test)]
+    pub(crate) async fn look_at_update_once(&self) -> bool {
+        let mut looked = true;
+        for (service, o) in self.overseers() {
+            looked &= self.look_at_update(&service, &o).await;
+        }
+        looked
+    }
+
     /// As [`Self::look_at_updates`], each boss's look in a task of its own:
     /// one whose check-in waits for its busy mind ([`super::mind`]) holds
     /// no other boss's update, nor the loop, back.
@@ -917,26 +928,43 @@ impl CrewHub {
         let boss = service.agent_id.to_string();
         // One look at a boss's update at a time: a wake-up's check-in may
         // be writing it.
-        let Some(_one) = Updating::begin(&self.updating, &boss) else {
-            return false;
+        let handed = {
+            let Some(_one) = Hold::begin(&self.updating, &self.updated, &boss) else {
+                return false;
+            };
+            // What the person settled in a session themselves is no longer
+            // theirs to answer here.
+            self.settle_in_sessions(&boss).await;
+            self.update_of(service, o).await
         };
-        // What the person settled in a session themselves is no longer
-        // theirs to answer here.
-        self.settle_in_sessions(&boss).await;
-        if let Err(e) = self.update_of(service, o).await {
+        // Its check-in waits for the boss's mind, which a wake-up may hold
+        // while it waits for this gather: let go of the update first.
+        let checked = match handed {
+            // One check-in of its own queued for a boss's update at a time.
+            Ok(Some(h)) => match Hold::begin(&self.handing, &self.updated, &boss) {
+                Some(_queued) => self.in_check_in(service, o, h).await,
+                None => Ok(()),
+            },
+            done => done.map(|_| ()),
+        };
+        if let Err(e) = checked {
             tracing::warn!(agent = %service.agent_id, error = %format!("{e:#}"), "a boss's update failed");
         }
         true
     }
 
-    async fn update_of(&self, service: &Arc<AgentService>, o: &Oversight) -> eyre::Result<()> {
+    async fn update_of(
+        &self,
+        service: &Arc<AgentService>,
+        o: &Oversight,
+    ) -> eyre::Result<Option<Handed>> {
         let boss = service.agent_id.as_str();
         // A boss that runs as one conversation tells the person itself.
         if !self.runs_classic(boss) {
-            return Ok(());
+            return Ok(None);
         }
         let Some(owner) = self.person(Some(service)) else {
-            return Ok(());
+            return Ok(None);
         };
         let now = Utc::now();
         let store = self.desk.store();
@@ -946,6 +974,7 @@ impl CrewHub {
         // nothing of this goes out: the next look sends it.
         let held = self.update_held(boss, dm.session.as_deref());
         let mut state = state;
+        self.fold_lined_into(boss, &mut state).await;
         if let Some(p) = state.pending.clone() {
             // An update that didn't go before the person went away (a
             // failed send, a restart): the catch-up covers it, rather than
@@ -956,7 +985,7 @@ impl CrewHub {
                 state.pending = None;
             } else if held && p.sent.is_none() {
                 self.poke_at_release(boss);
-                return Ok(());
+                return Ok(None);
             } else {
                 return self.resume(service, &owner, o, &state, p).await;
             }
@@ -969,11 +998,14 @@ impl CrewHub {
             }
             (Some(_), Some(_)) => true,
             (Some(since), None) if !held => {
-                return self.catch_up(service, &owner, o, &state, since).await;
+                return self
+                    .catch_up(service, &owner, o, &state, since)
+                    .await
+                    .map(|()| None);
             }
             (Some(_), None) => {
                 self.poke_at_release(boss);
-                return Ok(());
+                return Ok(None);
             }
             (None, None) => false,
         };
@@ -1008,15 +1040,15 @@ impl CrewHub {
             // All of it waits for the roundup, or for the person's asking:
             // routed, and nothing goes now.
             store.update_routed(boss, now, &b.told).await?;
-            return Ok(());
+            return Ok(None);
         }
         let gather_since = match (b.change, state.gather_since) {
-            (Change::None, None) => return Ok(()),
+            (Change::None, None) => return Ok(None),
             (Change::None, Some(_)) => {
                 // What was gathered no longer says anything (undone, or
                 // told another way): nothing to send.
                 store.update_regather(boss, &b.told).await?;
-                return Ok(());
+                return Ok(None);
             }
             (c, since) => {
                 let result = c == Change::Result;
@@ -1028,7 +1060,7 @@ impl CrewHub {
         };
         if away || held {
             self.poke_at_release(boss);
-            return Ok(());
+            return Ok(None);
         }
         let read = service
             .sessions
@@ -1048,7 +1080,7 @@ impl CrewHub {
             now,
             (every, max_wait, gap),
         ) {
-            return Ok(());
+            return Ok(None);
         }
         let (level, _) = self.level_now(boss, o);
         let p = self.pend(boss, &owner, o, &b, now, !level.acts()).await?;
@@ -1308,11 +1340,11 @@ impl CrewHub {
         o: &Oversight,
         state: &UpdateState,
         p: Pending,
-    ) -> eyre::Result<()> {
+    ) -> eyre::Result<Option<Handed>> {
         let boss = service.agent_id.as_str();
         // Its check-in answered it already: only what follows is left.
         if p.handed && p.sent.is_some() {
-            return self.told(service, owner, state, &p).await;
+            return self.told(service, owner, state, &p).await.map(|()| None);
         }
         if p.handed {
             // A check-in that answered it before a restart was its post.
@@ -1326,14 +1358,20 @@ impl CrewHub {
                 .filter(|c| c.prompt.contains(&marker(&p)))
                 .and_then(|c| c.reply);
             if let Some(reply) = answered {
-                return self.answered(service, owner, state, &p, &reply).await;
+                return self
+                    .answered(service, owner, state, &p, &reply)
+                    .await
+                    .map(|()| None);
             }
             if matches!(self.budget(boss, o).await, Ok(Budget::Open)) {
-                return self.in_check_in(service, owner, o, state, p).await;
+                return Ok(Some(Handed {
+                    owner: owner.to_string(),
+                    p,
+                }));
             }
             // The check-ins are spent: the update goes out on its own.
         }
-        self.send(service, owner, state, p).await
+        self.send(service, owner, state, p).await.map(|()| None)
     }
 
     /// The prompt's part that hands `p` to a check-in, found again by its
@@ -1349,36 +1387,57 @@ impl CrewHub {
         )
     }
 
-    /// What a wake-up's check-in at Watch or Suggest also carries: the
-    /// boss's update, written now from what changed, as its one post. None
-    /// when nothing changed, or another look is writing it.
+    /// The boss's update as a wake-up's check-in at Watch or Suggest has
+    /// it, once a look gathering it is done: what the person was told, and
+    /// what it carries as its one post.
     pub(super) async fn update_for_wake(
         &self,
         service: &AgentService,
         o: &Oversight,
-    ) -> Option<(Pending, String, Updating<'_>)> {
+    ) -> Option<ForWake<'_>> {
         let boss = service.agent_id.as_str();
-        let one = Updating::begin(&self.updating, boss)?;
+        let one = self.updating_for(boss).await?;
         let owner = self.person(Some(service))?;
         let now = Utc::now();
-        let state = self.desk.store().update_state(boss, now).await.ok()?;
-        // Away, it gathers for their catch-up instead.
+        let mut state = self.desk.store().update_state(boss, now).await.ok()?;
+        self.fold_lined_into(boss, &mut state).await;
+        let carried = self
+            .carried_by_wake(service, o, &owner, &state, now)
+            .await
+            .map(|p| {
+                let handing = Self::handing(&p);
+                (p, handing, one)
+            });
+        Some(ForWake { state, carried })
+    }
+
+    /// What a wake-up's check-in carries of `state`: the update handed to
+    /// a check-in, or one written now from what changed. None away (it
+    /// gathers for their catch-up), or when nothing changed.
+    async fn carried_by_wake(
+        &self,
+        service: &AgentService,
+        o: &Oversight,
+        owner: &str,
+        state: &UpdateState,
+        now: DateTime<Utc>,
+    ) -> Option<Pending> {
         if state.away_since.is_some() {
             return None;
         }
-        let p = match state.pending.clone() {
-            Some(p) if p.handed && p.sent.is_none() => p,
-            Some(_) => return None,
+        match state.pending.clone() {
+            Some(p) if p.handed && p.sent.is_none() => Some(p),
+            Some(_) => None,
             None => {
-                let b = self.batch(service, o, &state, now, None).await;
+                let b = self.batch(service, o, state, now, None).await;
                 if b.change == Change::None {
                     return None;
                 }
-                self.pend(boss, &owner, o, &b, now, true).await.ok()?
+                self.pend(service.agent_id.as_str(), owner, o, &b, now, true)
+                    .await
+                    .ok()
             }
-        };
-        let handing = Self::handing(&p);
-        Some((p, handing, one))
+        }
     }
 
     /// A wake-up's check-in carried `p` and answered `reply`: told.
@@ -1404,34 +1463,70 @@ impl CrewHub {
         }
     }
 
-    /// Hands `p` to a check-in of its own at Watch or Suggest: its message,
-    /// with its suggestions, is the update.
+    /// Gives `h`'s update a check-in of its own at Watch or Suggest: its
+    /// message, with its suggestions, is the update. Under the boss's mind
+    /// it takes the update again and reads it afresh: one a wake-up carried
+    /// meanwhile, or one the hour's check-ins no longer allow, is left be.
     async fn in_check_in(
         &self,
         service: &Arc<AgentService>,
-        owner: &str,
         o: &Oversight,
-        state: &UpdateState,
-        p: Pending,
+        h: Handed,
     ) -> eyre::Result<()> {
-        let (level, _) = self.level_now(service.agent_id.as_str(), o);
-        let prompt = format!(
-            "{CHECK_IN} {} (You oversee the crew at level {}.) {}",
-            Self::handing(&p),
-            level.as_str(),
-            match self.unbound_given(service.agent_id.as_str(), o) {
-                true => Self::boss_hint(o),
-                false => Self::level_hint(level, o),
-            },
-        );
-        // A check-in like any other: it counts against the hour's.
-        if let Some(reply) = self
-            .check_in_on(service, owner, "wake", &prompt, 0, None, false)
-            .await
-        {
-            self.answered(service, owner, state, &p, &reply).await?;
+        let boss = service.agent_id.as_str();
+        self.yield_to_person(boss).await;
+        self.with_mind(boss, "a check-in", async {
+            let Some(_one) = self.updating_for(boss).await else {
+                return Ok(());
+            };
+            let state = self.desk.store().update_state(boss, Utc::now()).await?;
+            let still = state
+                .pending
+                .as_ref()
+                .is_some_and(|p| p.id == h.p.id && p.sent.is_none());
+            if !still || !matches!(self.budget(boss, o).await, Ok(Budget::Open)) {
+                return Ok(());
+            }
+            let (level, _) = self.level_now(boss, o);
+            let prompt = format!(
+                "{CHECK_IN} {} (You oversee the crew at level {}.) {}",
+                Self::handing(&h.p),
+                level.as_str(),
+                match self.unbound_given(boss, o) {
+                    true => Self::boss_hint(o),
+                    false => Self::level_hint(level, o),
+                },
+            );
+            // A check-in like any other: it counts against the hour's.
+            match self
+                .check_in_on(service, &h.owner, "wake", &prompt, 0, None, false)
+                .await
+            {
+                Some(reply) => self.answered(service, &h.owner, &state, &h.p, &reply).await,
+                None => Ok(()),
+            }
+        })
+        .await
+    }
+
+    /// `boss`'s update, taken once the look holding it lets go: only ever
+    /// waited for under the boss's mind, which a look never waits on while
+    /// it holds the update. None past [`super::Timing::gather`].
+    async fn updating_for(&self, boss: &str) -> Option<Hold<'_>> {
+        let taken = async {
+            loop {
+                let freed = self.updated.notified();
+                if let Some(one) = Hold::begin(&self.updating, &self.updated, boss) {
+                    return one;
+                }
+                freed.await;
+            }
+        };
+        let taken = tokio::time::timeout(self.timing.gather, taken).await.ok();
+        if taken.is_none() {
+            tracing::info!(%boss, "a look's gather outlasted the wait for it: going on without the update");
         }
-        Ok(())
+        taken
     }
 
     /// A check-in answered `reply` for `p`: what of its decisions, what it
@@ -1670,30 +1765,30 @@ impl CrewHub {
         let store = self.desk.store();
         let now = Utc::now();
         let cutoff = p.cutoff.unwrap_or(now);
+        let boss = service.agent_id.as_str();
+        // What a wake-up said by its line since `p` was written is told too.
+        let mut told = p.told.clone();
+        let lined = self.fold_lined(boss, &mut told).await;
         // A catch-up ends the absence it covered, once; it, or a roundup,
         // says all that happened up to it, so the next roundup starts there.
         if let Some(a) = &p.away {
-            store
-                .update_back(service.agent_id.as_str(), a.since)
-                .await?;
+            store.update_back(boss, a.since).await?;
         }
         if p.away.is_some() || p.update.roundup.is_some() {
-            store
-                .update_rounded(service.agent_id.as_str(), cutoff)
-                .await?;
+            store.update_rounded(boss, cutoff).await?;
         }
         for (item, park) in &p.restated {
             if let Err(e) = store.item_said(*item, now, *park).await {
                 tracing::warn!(error = %e, "counting a restated item failed");
             }
         }
-        if let Some(made) = self.quiet_made.lock().get_mut(service.agent_id.as_str()) {
+        if let Some(made) = self.quiet_made.lock().get_mut(boss) {
             made.retain(|(at, _)| *at > cutoff);
         }
-        self.closing_told(service.agent_id.as_str(), cutoff);
+        self.closing_told(boss, cutoff);
         // Goal notes are said only in a roundup: kept until one goes.
         if p.update.roundup.is_some() {
-            self.goal_notes_told(service.agent_id.as_str(), cutoff);
+            self.goal_notes_told(boss, cutoff);
         }
         let read = service
             .sessions
@@ -1703,9 +1798,10 @@ impl CrewHub {
             .map(|r| r.at);
         // The last one unread as this one goes: one more in a row.
         let unread = update::streak(state.unread, state.last_update_at, read) + 1;
-        store
-            .update_sent(service.agent_id.as_str(), cutoff, &p.told, unread)
-            .await
+        store.update_sent(boss, cutoff, &told, unread).await?;
+        self.last_told_is(boss, p);
+        self.lined_told(boss, &lined);
+        Ok(())
     }
 }
 
@@ -1790,28 +1886,49 @@ fn marker(p: &Pending) -> String {
     format!("update {}", p.id)
 }
 
-/// A boss's update being looked at, by one look at a time; let go when
-/// dropped.
-pub(super) struct Updating<'a>(
-    &'a parking_lot::Mutex<std::collections::HashSet<String>>,
-    String,
-);
+/// A boss's key in one of the crew's sets (its update being looked at, its
+/// update's check-in queued), held by one at a time; let go when dropped,
+/// waking whatever waits for it ([`CrewHub::updating_for`]). Held in
+/// memory: one `[desk]` hub per desk store.
+pub(super) struct Hold<'a> {
+    set: &'a parking_lot::Mutex<std::collections::HashSet<String>>,
+    freed: &'a tokio::sync::Notify,
+    boss: String,
+}
 
-impl<'a> Updating<'a> {
+impl<'a> Hold<'a> {
     fn begin(
         set: &'a parking_lot::Mutex<std::collections::HashSet<String>>,
+        freed: &'a tokio::sync::Notify,
         boss: &str,
     ) -> Option<Self> {
-        set.lock()
-            .insert(boss.to_string())
-            .then(|| Self(set, boss.to_string()))
+        set.lock().insert(boss.to_string()).then(|| Self {
+            set,
+            freed,
+            boss: boss.to_string(),
+        })
     }
 }
 
-impl Drop for Updating<'_> {
+impl Drop for Hold<'_> {
     fn drop(&mut self) {
-        self.0.lock().remove(&self.1);
+        self.set.lock().remove(&self.boss);
+        self.freed.notify_waiters();
     }
+}
+
+/// The boss's update as a wake-up's check-in has it
+/// ([`CrewHub::update_for_wake`]): what the person was told, and the update
+/// it carries as its one post, held until that is told.
+pub(super) struct ForWake<'a> {
+    pub state: UpdateState,
+    pub carried: Option<(Pending, String, Hold<'a>)>,
+}
+
+/// An update handed to a check-in of its own, once its look lets go.
+struct Handed {
+    owner: String,
+    p: Pending,
 }
 
 /// Looks at the bosses' updates every minute: an update gathers for

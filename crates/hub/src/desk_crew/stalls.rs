@@ -642,14 +642,14 @@ impl CrewHub {
             // Desk's own look at what still waits: never past the
             // person's Stop.
             routine: true,
+            news: None,
+            reminder: false,
         };
         let crew = self.me();
-        let boss = boss.to_string();
         // As any turn of the boss's: holding its mind, so nothing that
         // waits for it to be free raises meanwhile.
         tokio::spawn(async move {
-            crew.with_mind(&boss, what, crew.wake(service, o, vec![t]))
-                .await;
+            crew.wake_settled(service, o, vec![t], what).await;
         });
     }
 

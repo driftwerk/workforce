@@ -485,6 +485,8 @@ impl CrewHub {
                 group: b.group.clone(),
                 handed: None,
                 routine: false,
+                news: None,
+                reminder: false,
             }));
         }
         out
