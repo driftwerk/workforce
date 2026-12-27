@@ -7,7 +7,6 @@
 //! family is none of theirs. How far the person has read one is its
 //! thread's read point, moved as any Desk conversation's is.
 
-use std::borrow::Cow;
 use std::collections::HashSet;
 
 use axum::extract::{Path, Query, State};
@@ -26,8 +25,8 @@ use workforce_nats::chat::TurnControl;
 use super::{asker, boss_of, failed, refusal, theirs, Asked, Routes, S};
 use crate::boss::channels::{self, ARCHIVE_AFTER};
 use crate::boss::resume::Resumed;
-use crate::boss::store::{Child, Conversation, Holder, PauseWhy, WorkItem};
-use crate::boss::{slack, work, Bosses};
+use crate::boss::store::{Charge, Child, Conversation, Holder, PauseWhy, WorkItem};
+use crate::boss::{board, slack, work, Bosses};
 use crate::serve::AgentService;
 
 /// A session at work on a channel's work, as its list shows it.
@@ -57,8 +56,8 @@ struct ShownChannel {
     ticket: Option<String>,
     /// Its ticket's title, where this hub's Desk has the ticket.
     ticket_title: Option<String>,
-    /// The pull request of its work: a helper's ask's, else the first of
-    /// the work it is at.
+    /// The pull request of its work: a helper's ask's, else the first under
+    /// the ask, else the first of the open work it holds.
     pr: Option<String>,
     opened_at: DateTime<Utc>,
     /// When a done one is archived.
@@ -74,8 +73,8 @@ struct ShownChannel {
     running: bool,
     /// Its notices wait for one of its family's slots.
     queued: bool,
-    /// The sessions at its work, each once: a helper's are those holding
-    /// its ask, what is under it or what it holds.
+    /// The sessions at its work, each once: a helper's are those it started
+    /// and those holding the open work of its ask or that it holds.
     sessions: Vec<ShownSession>,
     replies: usize,
     last_at: Option<DateTime<Utc>>,
@@ -190,7 +189,7 @@ pub(super) async fn list(
     let read = async {
         let mut mains = Vec::with_capacity(found.mains.len());
         for main in &found.mains {
-            let items = found.bosses.store.items(main.id, true).await?;
+            let items = found.bosses.store.items(main.id, false).await?;
             let mut shown = Vec::new();
             for c in found
                 .bosses
@@ -216,8 +215,8 @@ pub(super) async fn list(
     }
 }
 
-/// `c`, a child of a main whose work is `items`, as Desk lists it, read
-/// from `floor` on, when the person's reads are kept.
+/// `c`, a child of a main whose work, open and closed, is `items`, as Desk
+/// lists it, read from `floor` on, when the person's reads are kept.
 async fn shown_channel(
     r: &Routes,
     found: &Reached,
@@ -230,20 +229,20 @@ async fn shown_channel(
     let item = child
         .item
         .filter(|_| !child.helper)
+        .and_then(|id| items.iter().find(|i| i.id == id && i.state.is_open()));
+    let ask = child
+        .helps()
         .and_then(|id| items.iter().find(|i| i.id == id));
-    let ask = match child.helps() {
-        Some(id) => match items.iter().find(|i| i.id == id) {
-            Some(open) => Some(Cow::Borrowed(open)),
-            None => store.item(id).await?.map(Cow::Owned),
-        },
-        None => None,
-    };
-    let doing: Vec<&WorkItem> = match (item, child.helps()) {
+    let doing: Vec<&WorkItem> = match (item, ask) {
         (Some(top), _) => std::iter::once(top)
             .chain(work::under(items, top.id))
             .collect(),
-        (None, Some(id)) => helper_work(items, c.id, id),
+        (None, Some(ask)) => helper_work(items, c.id, ask),
         (None, None) => Vec::new(),
+    };
+    let charged = match ask {
+        Some(_) => store.charges_of(c.id).await?,
+        None => Vec::new(),
     };
     let tally = store.tally(c.id).await?;
     let (read, unread) = floor.map_or((None, None), |floor| {
@@ -282,13 +281,10 @@ async fn shown_channel(
             (None, true) => channels::WATCH_TITLE.into(),
             (None, false) => String::new(),
         },
-        name: ask.as_deref().map(work::name_of),
+        name: ask.map(work::name_of),
         ticket: item.and_then(|i| i.ticket.clone()),
         ticket_title: ticket_title(r, item.and_then(|i| i.ticket.as_deref())).await,
-        pr: ask
-            .as_deref()
-            .and_then(|a| a.pr.clone())
-            .or_else(|| doing.iter().find_map(|i| i.pr.clone())),
+        pr: doing.iter().find_map(|i| i.pr.clone()),
         opened_at: c.created_at,
         archives_at: c.archives_at(item, ARCHIVE_AFTER),
         slack: slack::permalink(&found.service, store, c)
@@ -307,7 +303,7 @@ async fn shown_channel(
         resumable: c.pause.as_ref().is_some_and(|p| p.why.resumable()),
         running: tally.given > 0,
         queued: tally.given == 0 && tally.pending > 0 && c.pause.is_none(),
-        sessions: sessions_at(r, &doing),
+        sessions: sessions_at(r, &doing, &charged),
         replies: said.len(),
         last_at: said.last().map(|m| m.timestamp),
         needs: store.open_asks(c.id, NEEDS_COUNTED).await?.len(),
@@ -319,25 +315,32 @@ async fn shown_channel(
     })
 }
 
-/// The open work of `items` helper `helper` is at for its ask `ask`: the
-/// ask, what is under it, and what the helper holds, in the list's order.
-fn helper_work(items: &[WorkItem], helper: Uuid, ask: Uuid) -> Vec<&WorkItem> {
-    let under: HashSet<Uuid> = work::under(items, ask).iter().map(|i| i.id).collect();
-    items
-        .iter()
-        .filter(|i| i.id == ask || i.held_by == Some(helper) || under.contains(&i.id))
+/// The work of `items` helper `helper` is at for its ask `ask`: the ask,
+/// everything under it, then the open work the helper holds, so what it
+/// closed for an earlier ask is left out.
+fn helper_work<'a>(items: &'a [WorkItem], helper: Uuid, ask: &'a WorkItem) -> Vec<&'a WorkItem> {
+    std::iter::once(ask)
+        .chain(work::under(items, ask.id))
+        .chain(
+            items
+                .iter()
+                .filter(|i| i.held_by == Some(helper) && i.state.is_open()),
+        )
         .collect()
 }
 
-/// The sessions holding `doing`, each once, in its order.
-fn sessions_at(r: &Routes, doing: &[&WorkItem]) -> Vec<ShownSession> {
+/// The sessions holding the open work of `doing`, then those `charged`,
+/// each once.
+fn sessions_at(r: &Routes, doing: &[&WorkItem], charged: &[Charge]) -> Vec<ShownSession> {
     let mut seen = HashSet::new();
     doing
         .iter()
+        .filter(|i| i.state.is_open())
         .filter_map(|i| match i.holder {
             Holder::Session(id) => Some(id),
             _ => None,
         })
+        .chain(charged.iter().filter_map(|c| board::session_of(&c.session)))
         .filter(|id| seen.insert(*id))
         .map(|id| shown_session(r, id))
         .collect()
