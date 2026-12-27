@@ -1068,7 +1068,8 @@ async fn what_a_helper_says_of_what_was_asked_in_its_thread_answers_no_message_o
         let dir = tempfile::tempdir().unwrap();
         let b = Boss::stopped(dir.path(), pool, store, &conversing("act", "")).await;
         let (_, phone) = phone_of(&b.crew, &b.d, false).await;
-        let phones = b.d.store();
+        let d = b.d.clone();
+        let phones = d.store();
         let id = Uuid::new_v4();
         phones.phone_message_said(phone, "desk", id).await.unwrap();
         let mark = theirs_mark(Some(phone), &id.to_string());
@@ -1109,6 +1110,7 @@ async fn what_a_helper_says_of_what_was_asked_in_its_thread_answers_no_message_o
             .await
             .unwrap();
         let asked = asks::ask_id(helper.id, &there);
+        let to = [asked];
 
         let (_, o) = b.crew.overseer_named("desk").unwrap();
         let bound = b.crew.conversing_bound("desk", &o.scope).unwrap();
@@ -1119,10 +1121,7 @@ async fn what_a_helper_says_of_what_was_asked_in_its_thread_answers_no_message_o
             kind: None,
             done: false,
             asks: &[],
-            answer: Some(Answer {
-                id: &row,
-                to: &[asked],
-            }),
+            answer: Some(Answer { id: &row, to: &to }),
         };
         b.crew.tell_person(&bound, &helper, reply).await.unwrap();
         assert_eq!(rows_of(&b, "It takes an hour."), [row]);

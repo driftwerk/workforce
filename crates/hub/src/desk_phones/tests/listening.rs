@@ -2124,7 +2124,7 @@ async fn the_words_a_boss_ends_a_turn_on_are_heard_once_as_the_answer_to_each_me
         let (_, read) = ask(&app, "GET", "/api/desk/conversations/scout", Value::Null).await;
         let shown = read["messages"].as_array().unwrap().iter();
         let shown: Vec<&Value> = shown
-            .filter(|m| m["text"] == "Shipped." && m["note"] != true)
+            .filter(|m| m["text"] == "Shipped." && m["mark"]["note"] != true)
             .map(|m| &m["id"])
             .collect();
         assert_eq!(shown, [&reply["id"]], "{read}");
