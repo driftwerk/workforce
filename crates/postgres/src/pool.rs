@@ -520,6 +520,8 @@ mod budget_pg_tests {
                 pool.ping().await.unwrap();
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
+            // A slow machine may have let even the last one be closed.
+            pool.ping().await.unwrap();
             assert_eq!(pool.inner.status().size, 1);
             closing.abort();
         })

@@ -11,9 +11,13 @@ fn a_hub_started_with_256_open_files_raises_its_limit() {
     // A config it can't read ends the hub right after its first step.
     let config = dir.path().join("workforce.toml");
     std::fs::write(&config, "not a config").unwrap();
+    // CI runs the tests from an archive on another machine than built them:
+    // nextest says where it put the program there.
+    let workforce = std::env::var_os("NEXTEST_BIN_EXE_workforce")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_workforce").into());
     let out = Command::new("sh")
         .args(["-c", "ulimit -Sn 256; exec \"$0\" serve -c \"$1\""])
-        .arg(env!("CARGO_BIN_EXE_workforce"))
+        .arg(workforce)
         .arg(&config)
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
