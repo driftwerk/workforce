@@ -20,7 +20,8 @@ The desk crew (`CrewHub::start` in `desk_driver::mount`) starts only on a hub wi
 `[desk] enabled`, the person's Desk hub. A boss hub without Desk returns before the crew
 starts, so a desk store has one crew in one process. The holds are in memory, so the fix
 rests on one `[desk]` hub per desk store: two replicas of a Desk hub on one store could
-still post twice, as they could before this change. `desk_crew::runs_for` says whether a
+still post twice, as they could before this change. A rolling deploy that briefly runs
+two `[desk]` processes on one store is such a case. `desk_crew::runs_for` says whether a
 crew runs for a hub, and the test that a hub without Desk serves no line routes asserts
 that it starts none.
 
@@ -68,16 +69,20 @@ holding the update. With no reply, the update stays handed for the next look.
 
 `posted_unmarked` is the one check for a handed update that went out but was never
 marked told:
-- **In the DM by its request id** (`in_dm`, which `send` uses too): a send whose mark
+- **In the DM by its request id** (`away::posted_for`, which `send` uses too): a send whose mark
   failed. `send` then keeps the message it finds and tells the update.
 - **Answered by the check-in that carried it:** the store's `answered_check_in` finds the
   latest answered check-in since the update was written (its `cutoff`) whose prompt
   carries the update's marker, whatever check-ins of
-  other kinds (a heartbeat) answered since. `answered` then tells the update.
+  other kinds (a heartbeat) answered since. Before the row keeps its answer (a stop
+  between the check-in's post and its row), the DM still has it: the check-in's prompt
+  carrying the marker, with the boss's answer after it (`away::answered_after`).
+  `answered` then tells the update. A store that can't be read is an error, not "still to
+  post".
 
 `resume`, `in_check_in` and `update_for_wake` all use it before they hand or carry a
 handed update. So a wake-up that comes first after a restart doesn't carry an answered
-update again, and an update in the DM is never posted a second time.
+update again, and an update in the DM, or answered there, is not posted a second time.
 
 ### 3. A wake-up waits for a look's gather
 
@@ -94,9 +99,10 @@ mind:
 - a look's gather never needs the mind;
 - the look's posting phase takes the mind first and the hold second.
 
-Every wake-up runs under the mind. The one wake-up that didn't, in `assignments.rs`
-(`wake_about`), now does, as `stalls.rs` and the wake loop already did; it still yields to
-the person's own turn first. A wait for a gather that runs out is logged.
+Every wake-up runs under the mind. News of Desk's own, an assignment's (`wake_about`) or a
+stall's, a due promise's or a close's (`wake_on`), is woken through one function,
+`CrewHub::wake_on_its_own` in `watcher.rs` (6), as the wake loop's check-ins are. A wait
+for a gather that runs out is logged.
 
 ### 5. A gather is bounded within the wait
 
@@ -112,6 +118,28 @@ still pended and handed, so the look lets go well within the wait, and the waiti
 wake-up carries it as the one post. A wake-up whose own writer runs out of time carries
 it written plainly too. Nothing is dropped: neither a roundup the person asked for nor a
 catch-up.
+
+### 6. News of Desk's own outlasts the person's turn
+
+No look finds an assignment's, a stall's, a due promise's or a close's news again, so it
+must not be lost when the person's own turn starts while its wake-up waits for the update.
+`wake_on_its_own(boss, what, trigger)` wakes the boss with it:
+- at Act fully the trigger is a notice in the boss's running conversation, queued at once,
+  with no wait for the person's turn or the mind;
+- otherwise it yields to the person's turn and runs under the mind, as `woken`.
+
+`woken` is `wake` that says why its turn gave no answer (`Unanswered`): the person
+stopped it, it never ran because another turn held the DM (`session_turn_claim::held`), it
+never ran for another reason, or it began and failed (`deliver::failed`). Only the held
+case goes on: the trigger goes to the wake loop through `wake_back`, marked `routine`, and
+the loop tells it once the person's turn is over and never past their Stop. A turn the
+person stopped is not tried again, and neither is one that failed, since what it did
+stands.
+
+An assignment's news is about the assignment (`assignment:{id}`), so two assignments in one
+session don't stand for each other. A close of a machine's sessions whose answer can't be
+read is about those sessions (`closes_about`), and goes to the boss's own group, as a
+machine has no session of its own.
 
 ## Edge cases
 
@@ -135,6 +163,11 @@ catch-up.
 - **A send whose mark failed:** with the check-ins spent, the update went out on its own,
   but `send` failed to keep it sent. The next look or wake-up finds it in the DM by its
   request id and tells it, rather than handing it to a check-in again.
+- **A stop between a check-in's post and its row:** the DM has the check-in's prompt and
+  the boss's answer, and the next look or wake-up tells the update from it. A stop after
+  the prompt but before any answer leaves nothing in the DM, and the update is posted, once.
+- **The person's turn holds the DM:** news of Desk's own goes to the wake loop and is told
+  after their turn. The update the held check-in carried stays handed for the next look.
 - **A writer slower than its bound:** the update is written plainly and pended within
   `GATHER_WAIT`. A waiting wake-up carries it, or else the look's own check-in does. One
   post.
@@ -177,11 +210,22 @@ a writer that holds its first write until the test lets it go:
   as the one post.
 - **A wake-up's own gather past its bound:** with no look running, the wake-up carries the
   update written plainly, and a look after adds nothing.
-- **A wake-up about an assignment** waits for the boss's busy mind before its check-in
-  begins.
+- **An update answered in the DM but never kept:** the check-in's prompt and answer are in
+  the DM, its row has no reply. The next look tells it, and the DM has it once.
+- **An assignment's news** waits for the person's turn and then for the boss's busy mind
+  before its check-in begins.
+- **A wake-up under the boss's mind** takes the update a look handed to a check-in of its
+  own; the look's check-in then has nothing to say. One post.
+- **An assignment's or a stall's news outlasts the person's turn:** the person's turn
+  starts while the news waits for the update. Its check-in finds the DM busy and runs
+  nothing; once their turn is over the news is told, and told once.
+- **News whose turn the person stopped** is not told again.
 - **Looks behind a busy mind:** one look's check-in waits for the mind, a second look queues
   nothing more, and once the mind is free there is one post.
-- `at_suggest_the_check_in_is_the_one_post` is unchanged.
+- `at_suggest_the_check_in_is_the_one_post` turns the quiet wake-up off
+  (`wake = { quiet_minutes = 0 }`): its session never moves, so on a slow machine the boss
+  was woken for it going quiet within the test's wait, which read as the update told twice.
+  It no longer checks that a quiet wake-up and an update make one post.
 - `a_hub_without_desk_serves_no_line_routes` asserts that no crew starts.
 
 No TODOs or partial paths. Comments only where a reader needs the why.

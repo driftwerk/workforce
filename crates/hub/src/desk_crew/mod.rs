@@ -498,7 +498,9 @@ pub struct CrewHub {
     /// What each watch's last read said as it ended, for its notice.
     watch_reads: Mutex<HashMap<uuid::Uuid, Option<serde_json::Value>>>,
     /// Notices handed back to the wake loop when their boss no longer runs
-    /// on them, and its end of that, taken once it starts.
+    /// on them, or news the person's own turn kept back
+    /// ([`CrewHub::wake_on_its_own`]), and its end of that, taken once it
+    /// starts.
     #[allow(clippy::type_complexity)]
     wake_back: (
         tokio::sync::mpsc::UnboundedSender<(String, Vec<watcher::Trigger>)>,
@@ -518,7 +520,7 @@ pub struct CrewHub {
 static CREWS: Mutex<Vec<Weak<CrewHub>>> = Mutex::new(Vec::new());
 
 /// Whether a crew runs for the hub `state` serves: only a `[desk]` hub starts one.
-#[doc(hidden)]
+#[cfg(feature = "test-support")]
 pub fn runs_for(state: &Arc<GatewayState>) -> bool {
     for_state(state).is_some()
 }

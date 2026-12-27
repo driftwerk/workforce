@@ -1504,8 +1504,8 @@ impl CrewHub {
                 .check_in_on(service, &owner, "wake", &prompt, 0, None, false)
                 .await
             {
-                Some(reply) => self.answered(service, &owner, &state, &p, &reply).await,
-                None => Ok(()),
+                Ok(reply) => self.answered(service, &owner, &state, &p, &reply).await,
+                Err(_) => Ok(()),
             }
         })
         .await
@@ -1513,8 +1513,9 @@ impl CrewHub {
 
     /// Tells handed `p` once it was posted but never marked told: in the DM
     /// by its request id (a send whose mark failed), or answered by the
-    /// check-in that carried it (a restart between, a failed mark). None
-    /// while it is still to post.
+    /// check-in that carried it (a restart between, a failed mark), as its
+    /// row keeps it or, before the row has its reply, as the DM does. None
+    /// while it is still to post; an error when that can't be read.
     async fn posted_unmarked(
         &self,
         service: &Arc<AgentService>,
@@ -1525,7 +1526,7 @@ impl CrewHub {
         if super::away::posted_for(service, owner, &p.id.to_string()).is_some() {
             return Some(self.send(service, owner, state, p.clone()).await);
         }
-        let reply = self
+        let kept = self
             .desk
             .store()
             .answered_check_in(
@@ -1533,10 +1534,13 @@ impl CrewHub {
                 &marker(p),
                 p.cutoff.unwrap_or_default(),
             )
-            .await
-            .ok()
-            .flatten()
-            .and_then(|c| c.reply)?;
+            .await;
+        let reply = match kept {
+            Ok(kept) => kept
+                .and_then(|c| c.reply)
+                .or_else(|| super::away::answered_after(service, owner, &marker(p)))?,
+            Err(e) => return Some(Err(e)),
+        };
         Some(self.answered(service, owner, state, p, &reply).await)
     }
 
@@ -1632,7 +1636,7 @@ impl CrewHub {
         let found = p
             .sent
             .clone()
-            .or_else(|| super::away::posted_for(service, owner, &p.id.to_string()));
+            .or_else(|| super::away::posted_for(service, owner, &id));
         let mut extras = Extras {
             update: Some(p.update.clone()),
             away: p.away.clone(),
