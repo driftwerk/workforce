@@ -741,3 +741,33 @@ async fn a_reply_in_the_dm_is_posted_once_and_a_different_answer_apart() {
     })
     .await;
 }
+
+/// A turn lost after its reply was posted, before it settled the person's
+/// ask, is given their words again: its reply, however reworded, is the one
+/// they have.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reply_posted_by_a_turn_lost_before_it_settled_is_not_posted_again() {
+    use crate::boss::closing::tests::result;
+    use crate::boss::reply::{deliver, Teller};
+    with_stores(|pool, store| async move {
+        let main = Main::readied(pool, &store).await;
+        let c = &main.c;
+        let given = heard(&store, c, "dm:m1", ASKED).await;
+        let teller = Teller::Crew(Arc::downgrade(&main.crew));
+        let ask = crate::boss::work::asks::ask_id(c.id, "dm:m1");
+        let unsettled = store.item(ask).await.unwrap().unwrap();
+        let first = BossTurn::new(format!("{}:0", c.latest_turn()), &given);
+        let replied = deliver(&teller, store.as_ref(), c, &first, &result(TABLE, &[])).await;
+        assert!(replied.is_some());
+        store.save_item(&unsettled).await.unwrap();
+        store.unreplied(&[ask]).await.unwrap();
+        let again = BossTurn::new(format!("{}:1", c.latest_turn()), &given);
+        let reworded = "| Ticket | State |\n|:--|--:|\n| Billing | Done |";
+        let rerun = deliver(&teller, store.as_ref(), c, &again, &result(reworded, &[])).await;
+        assert!(rerun.is_some_and(|id| Some(id) != replied));
+        assert_eq!(told(&main.rows(c)), [TABLE], "posted once");
+        let settled = store.item(ask).await.unwrap().unwrap();
+        assert_eq!(settled.state, ItemState::Done, "settled by the rerun");
+    })
+    .await;
+}

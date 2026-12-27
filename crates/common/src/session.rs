@@ -6498,17 +6498,20 @@ impl SessionStore for JsonlSessionStore {
     }
 
     fn scrub_archive(&self, session_id: &str, dry_run: bool) -> eyre::Result<usize> {
-        let path = self.archive_path(session_id);
-        if !path.exists() {
-            return Ok(0);
-        }
-        let content = std::fs::read_to_string(&path)
-            .map_err(|e| eyre::eyre!("Failed to read archive {}: {e}", path.display()))?;
-        let (out, redacted) = scrub_jsonl(&content);
-        if redacted > 0 && !dry_run {
-            atomic_write(&path, out.as_bytes())?;
-        }
-        Ok(redacted)
+        // Under the session's lock, as every write of the archive is.
+        self.exclusively(session_id, || {
+            let path = self.archive_path(session_id);
+            if !path.exists() {
+                return Ok(0);
+            }
+            let content = std::fs::read_to_string(&path)
+                .map_err(|e| eyre::eyre!("Failed to read archive {}: {e}", path.display()))?;
+            let (out, redacted) = scrub_jsonl(&content);
+            if redacted > 0 && !dry_run {
+                atomic_write(&path, out.as_bytes())?;
+            }
+            Ok(redacted)
+        })
     }
 
     fn read_archive_page(
@@ -9975,14 +9978,29 @@ mod tests {
                 .expect("archive");
             writeln!(file, "{{not a message").expect("write");
         }
+        // Both start together and alternate one step at a time, so every
+        // remark's read and write of the archive meets appends in flight.
+        let start = std::sync::Arc::new(std::sync::Barrier::new(2));
         let appending = std::thread::spawn({
-            let (store, sid) = (std::sync::Arc::clone(&store), session.id.clone());
-            move || archive_msgs(&store, &sid, "b", 50)
+            let (store, sid, start) = (
+                std::sync::Arc::clone(&store),
+                session.id.clone(),
+                std::sync::Arc::clone(&start),
+            );
+            move || {
+                start.wait();
+                for i in 0..50 {
+                    archive_msgs(&store, &sid, &format!("b{i}-"), 1);
+                    std::thread::yield_now();
+                }
+            }
         });
+        start.wait();
         for _ in 0..50 {
             store
                 .remark_archived(&session.id, "a0", &|mark| mark.retold = true)
                 .expect("remark");
+            std::thread::yield_now();
         }
         appending.join().expect("appended");
 

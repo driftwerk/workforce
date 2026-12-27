@@ -47,15 +47,15 @@ pub(crate) use route::{
 /// thread of its DM `place` names, or the DM; of `kind` when it isn't their
 /// answer; finishing what they asked when `done`, those of their messages
 /// `asks` names by their handles when it names any. A turn's reply is
-/// their `answer`, posted as the id it names once however often it is
-/// told, never held by their settings.
+/// their `answer`, posted once however often it is told
+/// ([`crate::desk_surface::posted`]), never held by their settings.
 pub(crate) struct Telling<'a> {
     pub text: &'a str,
     pub place: Option<&'a str>,
     pub kind: Option<EventKind>,
     pub done: bool,
     pub asks: &'a [String],
-    pub answer: Option<&'a str>,
+    pub answer: Option<crate::desk_surface::Once<'a>>,
 }
 
 /// What a tell Desk couldn't post just now is answered with.
@@ -1053,7 +1053,7 @@ impl CrewHub {
         let tz = self.desk().timezone();
         let target = person::told_in(c, thread.clone());
         let posted = match answer {
-            Some(id) => crate::desk_surface::posted(&b.service, &c.key.person, &target, id)
+            Some(once) => crate::desk_surface::posted(&b.service, &c.key.person, &target, once)
                 .map_err(|e| {
                     tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "whether a boss's answer was posted couldn't be read");
                     UNTOLD.to_string()
@@ -1070,13 +1070,14 @@ impl CrewHub {
                 &word,
                 |stamp| async {
                     let delivery = crate::desk_surface::Delivery::told(text, Some(c.latest_turn()))
-                        .stamped(stamp);
+                        .stamped(stamp)
+                        .once(answer);
                     crate::desk_surface::deliver_as(
                         &b.service,
                         &c.key.person,
                         &target,
                         delivery,
-                        crate::desk_surface::post_id(answer),
+                        crate::desk_surface::post_id(answer.map(|o| o.id)),
                     )
                     .await
                     .map(drop)
@@ -1161,14 +1162,13 @@ impl CrewHub {
             tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "whether a helper's answer was posted couldn't be read");
             UNTOLD
         };
-        let once = answer.map(str::to_string).or_else(|| {
-            (done && !answers.is_empty()).then(|| {
-                let starts = c.child.as_ref().map_or(0, |k| k.starts);
-                helpers::answer_id(c.id, starts, &answers)
-            })
+        let own = (answer.is_none() && done && !answers.is_empty()).then(|| {
+            let starts = c.child.as_ref().map_or(0, |k| k.starts);
+            helpers::answer_id(c.id, starts, &answers)
         });
-        let posted = match &once {
-            Some(id) => crate::desk_surface::posted(&b.service, &c.key.person, &target, id)
+        let once = answer.or_else(|| own.as_deref().map(crate::desk_surface::Once::of));
+        let posted = match once {
+            Some(once) => crate::desk_surface::posted(&b.service, &c.key.person, &target, once)
                 .map_err(unread)?,
             None => false,
         };
@@ -1195,13 +1195,14 @@ impl CrewHub {
                         let delivery =
                             crate::desk_surface::Delivery::told(text, Some(c.latest_turn()))
                                 .stamped(stamp)
-                                .replying_to(row);
+                                .replying_to(row)
+                                .once(once);
                         crate::desk_surface::deliver_as(
                             &b.service,
                             &c.key.person,
                             &target,
                             delivery,
-                            crate::desk_surface::post_id(once.as_deref()),
+                            crate::desk_surface::post_id(once.map(|o| o.id)),
                         )
                         .await
                         .map(drop)

@@ -129,11 +129,11 @@ do yourself. \
 7. Answer what the person writes to you, and tell them when something they would want to know \
 happens (a piece of work done, a decision you made that they should know, a blocker only they \
 can move), with crew.tell_person. A tell reaches them the moment you call it, even while work \
-goes on. In a turn that carries their words, the words you end it with reach them too, as your \
-reply: give your whole answer there, with every diagram, table or code block in it, and never \
-repeat there what a tell already said. Every other word of yours, between your calls or ending a \
-turn that carries none of their words, reaches no one, however long: what is meant for them then \
-goes in crew.tell_person. Keep it short, and say who moves each wait next. A word their settings \
+goes on. In a turn that carries their words alone, the words you end it with reach them too, as \
+your reply: give your whole answer there, with every diagram, table or code block in it, and never \
+repeat there what a tell already said. Every other word of yours, between your calls or ending any \
+other turn, reaches no one, however long: what is meant for them then goes in crew.tell_person. \
+Keep it short, and say who moves each wait next. A word their settings \
 held or kept didn't reach them, so it isn't a reply. Each thing they write to you needs a reply \
 (or a reaction, as rule 9 says): a turn that ends without one is given back to you to send it, \
 and crew.work won't close their ask until it reached them. Once a tell has given them your \
@@ -169,6 +169,7 @@ mod tests {
         for rule in [
             "the words you end that turn with reach them as your reply",
             "when other notices come with their words, the words you end it with reach no one",
+            "In a turn that carries their words alone, the words you end it with reach them too",
             "with every diagram, table or code block in it",
             "never repeat there what a tell already said",
             "reaches no one",

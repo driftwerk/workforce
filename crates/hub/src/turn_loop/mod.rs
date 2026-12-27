@@ -4473,8 +4473,9 @@ pub(crate) async fn process_admitted(
         // budget + drop-notice semantics preserved by joining the OUTPUT.
         let segments = footer_segments(labelled);
         if !segments.is_empty() {
-            result.response.push_str("\n\n");
-            result.response.push_str(&segments.join("\n\n"));
+            let footer = format!("\n\n{}", segments.join("\n\n"));
+            result.response.push_str(&footer);
+            result.footer.push_str(&footer);
         }
     } else {
         tracing::info!(target: "claim_grounding", agent = %service.agent_id, "skipped: spoken turn — review footers are never spoken");
@@ -6385,6 +6386,7 @@ pub(crate) async fn stream_admitted(
                     if interactive_turn && !citations_for_answer.is_empty() {
                         let line = crate::code_context::grounding_line(&citations_for_answer);
                         result.response.push_str(&line);
+                        result.footer.push_str(&line);
                         let _ = grounding_progress.send(ProgressEvent::StreamStart).await;
                         let _ = grounding_progress
                             .send(ProgressEvent::StreamDelta { text: line.clone() })
@@ -6448,6 +6450,7 @@ pub(crate) async fn stream_admitted(
                         if !segments.is_empty() {
                             let segment = format!("\n\n{}", segments.join("\n\n"));
                             result.response.push_str(&segment);
+                            result.footer.push_str(&segment);
                             let _ =
                                 grounding_progress.send(ProgressEvent::StreamStart).await;
                             let _ = grounding_progress

@@ -1078,29 +1078,35 @@ async fn attempt(
     let _ = alive.await;
     let told = match &conducted.ending {
         Ending::Finished(Ok(result)) => {
-            turn.noted_told(result);
             super::reply::deliver(&seat.teller, turns.bosses.store.as_ref(), c, turn, result).await
         }
         _ => None,
     };
     let (ended, reply_id) = match &conducted.ending {
-        Ending::Finished(Ok(result)) => (
-            Ended::Kept {
-                took: result
-                    .injected_user_messages
-                    .iter()
-                    .filter_map(|m| m.external_id.clone())
-                    .collect(),
-                closing: turn.closing(turns.bosses.store.as_ref(), c, result).await,
-                out_of_rounds: result.hit_round_cap,
-            },
-            answered_by(
-                service.sessions.as_ref(),
-                &session_id,
-                turn,
-                told.as_deref(),
-            ),
-        ),
+        Ending::Finished(Ok(result)) => {
+            let store = turns.bosses.store.as_ref();
+            let closing = turn.closing(store, c, result).await;
+            if let super::closing::Closing::Unanswered(still) = &closing {
+                turn.noted_told(super::reply::stood(store, c, turn, result, still).await);
+            }
+            (
+                Ended::Kept {
+                    took: result
+                        .injected_user_messages
+                        .iter()
+                        .filter_map(|m| m.external_id.clone())
+                        .collect(),
+                    closing,
+                    out_of_rounds: result.hit_round_cap,
+                },
+                answered_by(
+                    service.sessions.as_ref(),
+                    &session_id,
+                    turn,
+                    told.as_deref(),
+                ),
+            )
+        }
         _ if crate::shutdown::in_progress() => (Ended::Cut, None),
         Ending::Finished(Err(e)) => (Ended::Failed(format!("{e:#}")), None),
         Ending::Stopped => (stopped(turn.stalled()), None),
