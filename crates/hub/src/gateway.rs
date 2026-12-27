@@ -1882,6 +1882,8 @@ pub(crate) fn desk_features(of_a_person: bool) -> Vec<String> {
         // alone: what Desks before helpers read these two as.
         .chain(deliveries.then_some(crate::boss::channels::FEATURE))
         .chain(deliveries.then_some(crate::boss::channels::RESUME_FEATURE))
+        // The channels it retired are listed, read-only, when asked.
+        .chain(deliveries.then_some(crate::boss::channels::RETIRED_FEATURE))
         // A boss's helpers are threads under the person's messages, and a
         // reply in one of its threads goes to the helper there.
         .chain(deliveries.then_some(crate::boss::helpers::FEATURE))
@@ -1952,6 +1954,7 @@ const DM_ALONE: &[&str] = &[
     DESK_DM_THREADS,
     crate::boss::channels::FEATURE,
     crate::boss::channels::RESUME_FEATURE,
+    crate::boss::channels::RETIRED_FEATURE,
     crate::boss::helpers::FEATURE,
     crate::boss::helpers::THREADS_FEATURE,
     DESK_THREAD_STARTS,

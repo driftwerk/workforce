@@ -310,7 +310,9 @@ async fn a_group_boss_keeps_no_channels() {
 /// open work, and the pull request under its ask, answered or not, but no
 /// piece of work of its own; opening, moving words to, marking, stopping or
 /// resuming a channel is gone, while a helper is still stopped and resumed;
-/// and another person's are none of theirs.
+/// another person's are none of theirs; and once retired, a channel is
+/// listed only when the retired are asked for, read-only, by its work's
+/// title and counted as a helper's thread is.
 #[tokio::test(flavor = "multi_thread")]
 async fn desk_lists_and_stops_only_the_callers_own_helpers_and_says_channels_are_gone() {
     use crate::remote_mcp::testing::fixture_with_devices;
@@ -632,14 +634,61 @@ async fn desk_lists_and_stops_only_the_callers_own_helpers_and_says_channels_are
             "its work is main's again"
         );
         the_helper_alone("once retired").await;
+
+        let retired_list = format!("{list}?retired=1");
+        let (status, read) = send("GET", retired_list.clone(), &ann_jwt, None).await;
+        assert_eq!(status, StatusCode::OK, "{read}");
+        assert_eq!(read["conversations"][0]["conversation"], json!(anns.id));
+        let shown = read["conversations"][0]["channels"].as_array().unwrap();
+        assert_eq!(
+            shown.len(),
+            1,
+            "the retired channel alone, never the plain thread or the helper: {read}"
+        );
+        let row = &shown[0];
+        assert_eq!(row["conversation"], json!(billing.id), "{row}");
+        assert_eq!(row["anchor"], "row-billing", "{row}");
+        assert_eq!(row["title"], "Billing export", "by its work's title: {row}");
+        assert_eq!(row["item"], Value::Null, "its work is main's: {row}");
+        assert!(row["retired_at"].is_string(), "{row}");
+        assert!(row.as_object().unwrap().contains_key("unread"), "{row}");
+        let (_, helpers_read) = send("GET", list.clone(), &ann_jwt, None).await;
+        assert_eq!(
+            row["unread"].is_null(),
+            helpers_read["conversations"][0]["channels"][0]["unread"].is_null(),
+            "counted as a helper's thread is: {row}"
+        );
+        assert!(
+            helpers_read["conversations"][0]["channels"][0]
+                .get("retired_at")
+                .is_none(),
+            "a listing not asking for the retired is as it was: {helpers_read}"
+        );
+
+        for (change, body) in &changes {
+            let path = format!("{list}/{}/{change}", billing.id);
+            let (status, read) = send("POST", path.clone(), &ann_jwt, body.clone()).await;
+            assert_eq!((status, &read), (StatusCode::GONE, &gone), "{path}");
+        }
         let (status, read) = send(
             "POST",
-            format!("{list}/{}/stop", billing.id),
+            retired_list.clone(),
             &ann_jwt,
-            None,
+            Some(json!({ "title": "Billing export" })),
         )
         .await;
-        assert_eq!((status, &read), (StatusCode::GONE, &gone));
+        assert_eq!((status, &read), (StatusCode::GONE, &gone), "nothing opened");
+        let kept = store.conversation(billing.id).await.unwrap().unwrap();
+        assert_eq!(kept.pause, None, "nothing stopped it");
+        assert!(
+            kept.child.as_ref().is_some_and(|c| c.is_retired()),
+            "{kept:?}"
+        );
+        assert_eq!(store.children(anns.id, true).await.unwrap().len(), 3);
+
+        let (status, read) = send("GET", retired_list, &bob_jwt, None).await;
+        assert_eq!(status, StatusCode::OK, "{read}");
+        assert_eq!(read["conversations"], json!([]), "Bob has none");
     })
     .await;
 }

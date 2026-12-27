@@ -30,6 +30,11 @@ pub(crate) const FEATURE: &str = "boss.work_channels";
 /// on its `/channels` route.
 pub(crate) const RESUME_FEATURE: &str = "boss.channel_resume";
 
+/// The feature a hub offers Desk whose `/channels?retired=1` lists the work
+/// channels it retired, read-only, so Desk keeps their threads named and
+/// counted (DW-1231 D4).
+pub(crate) const RETIRED_FEATURE: &str = "boss.retired_channels";
+
 /// What the DM of a person's main conversation keeps once their Desk said,
 /// on its link, that it shows work channels: until then their boss keeps
 /// no Watch beside it.

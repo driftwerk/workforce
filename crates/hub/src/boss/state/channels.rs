@@ -3,8 +3,11 @@
 //! Watch, listed, and stopped or resumed one at a time. Work channels are
 //! retired (DW-1231 §3.5): none is listed, and opening, moving words to,
 //! marking, stopping or resuming one is answered 410 Gone, so an older Desk
-//! shows none and says why. Each is the asker's own: a child of another's
-//! family is none of theirs. How far the person has read one is its
+//! shows none and says why. Asked with `retired=1`, which only a Desk
+//! knowing the retire sends, the listing is instead the retired channels,
+//! read-only, each by its work's title and with its unread, so their
+//! threads stay named and counted. Each is the asker's own: a child of
+//! another's family is none of theirs. How far the person has read one is its
 //! thread's read point, moved as any Desk conversation's is.
 
 use std::collections::HashSet;
@@ -62,6 +65,9 @@ struct ShownChannel {
     opened_at: DateTime<Utc>,
     /// When a done one is archived.
     archives_at: Option<DateTime<Utc>>,
+    /// When a work channel was retired: one listed only when asked for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retired_at: Option<DateTime<Utc>>,
     /// Its Slack thread, when it has one.
     slack: Option<String>,
     channel_state: &'static str,
@@ -101,6 +107,29 @@ pub(super) struct Listing {
     asked: Asked,
     /// `1` lists the archived ones too.
     archived: Option<String>,
+    /// `1` lists the retired work channels instead.
+    retired: Option<String>,
+}
+
+/// Whether a listing's flag `asked` is on.
+fn on(asked: Option<&str>) -> bool {
+    asked.is_some_and(|a| a == "1" || a == "true")
+}
+
+impl Listing {
+    /// Whether `child` is listed: the retired work channels when they are
+    /// asked for, else the helpers and the Watch.
+    fn lists(&self, child: &Child) -> bool {
+        match on(self.retired.as_deref()) {
+            true => child.is_retired() && child.retired_item.is_some(),
+            false => child.hears_the_person(),
+        }
+    }
+
+    /// Whether the archived children are read: retiring archives a channel.
+    fn archived(&self) -> bool {
+        on(self.archived.as_deref()) || on(self.retired.as_deref())
+    }
 }
 
 /// What a change to a work channel is answered with in words.
@@ -175,10 +204,7 @@ pub(super) async fn list(
         Ok(found) => found,
         Err(refused) => return refused,
     };
-    let archived = q
-        .archived
-        .as_deref()
-        .is_some_and(|a| a == "1" || a == "true");
+    let archived = q.archived();
     let floor = found
         .sessions()
         .desk_read_floor(&found.person)
@@ -197,7 +223,7 @@ pub(super) async fn list(
                 .children(main.id, archived)
                 .await?
                 .iter()
-                .filter(|c| c.child.as_ref().is_some_and(Child::hears_the_person))
+                .filter(|c| c.child.as_ref().is_some_and(|child| q.lists(child)))
             {
                 shown.push(shown_channel(&r, &found, &items, c, floor).await?);
             }
@@ -279,7 +305,11 @@ async fn shown_channel(
         title: match (item, child.watch) {
             (Some(i), _) => i.title.clone(),
             (None, true) => channels::WATCH_TITLE.into(),
-            (None, false) => String::new(),
+            (None, false) => child
+                .retired_item
+                .and_then(|id| items.iter().find(|i| i.id == id))
+                .map(|i| i.title.clone())
+                .unwrap_or_default(),
         },
         name: ask.map(work::name_of),
         ticket: item.and_then(|i| i.ticket.clone()),
@@ -287,6 +317,7 @@ async fn shown_channel(
         pr: doing.iter().find_map(|i| i.pr.clone()),
         opened_at: c.created_at,
         archives_at: c.archives_at(item, ARCHIVE_AFTER),
+        retired_at: child.retired_at,
         slack: slack::permalink(&found.service, store, c)
             .await
             .unwrap_or_else(|e| {
