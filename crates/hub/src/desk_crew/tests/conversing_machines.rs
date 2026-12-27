@@ -13,7 +13,7 @@ use super::conversing::{conversing, heard, with_stores, Boss};
 use super::*;
 use crate::boss::store::NoticeKind;
 use crate::desk_crew::relay::{RelayAnswer, RelayCall};
-use crate::desk_crew::relayed_decide::TAKE;
+use crate::desk_crew::relayed_decide::{HOLD, TAKE};
 use crate::desk_crew::relayed_work::{NOTICES, WORK_TAKE};
 use crate::desk_crew::served::ServedStatus;
 
@@ -319,49 +319,66 @@ async fn a_devbox_sessions_question_reaches_the_boss_as_a_notice_and_its_answer_
     .await;
 }
 
-/// How many takes the Mac sends devbox, holding them or not as `holds`
-/// says, over 5 s at Act fully once it asks devbox to hold one.
-async fn takes_at_act_fully(holds: bool) -> (usize, Vec<RelayCall>) {
-    let window = Duration::from_secs(5);
-    let counted = Arc::new(parking_lot::Mutex::new(None));
-    let kept = Arc::clone(&counted);
+/// The takes the Mac sends devbox at Act fully, holding them or not as
+/// `holds` says, from the first it asks it to hold, once the times between
+/// them are `enough`; and those times, by when the Mac sent each.
+async fn takes_at_act_fully(
+    holds: bool,
+    enough: fn(&[Duration]) -> bool,
+) -> (Vec<Duration>, Vec<RelayCall>) {
+    let taken = Arc::new(parking_lot::Mutex::new(None));
+    let kept = Arc::clone(&taken);
     with_stores(|pool, store| async move {
         let dir = tempfile::tempdir().unwrap();
         let (b, devbox) = acme_on(dir.path(), pool, store, "full", "", holds).await;
         b.crew.read_spent_today(&b.crew.overseers()).await;
-        eventually("a take asked to be held", async || {
-            devbox
+        let took = eventually("the takes", async || {
+            let takes: Vec<RelayCall> = devbox
                 .sent(TAKE)
+                .into_iter()
+                .skip_while(|c| c.input.get("holdMs").is_none())
+                .collect();
+            let sent: Vec<u64> = takes
                 .iter()
-                .any(|c| c.input.get("holdMs").is_some())
-                .then_some(())
+                .map(|c| c.input["sentAt"].as_u64().unwrap())
+                .collect();
+            let apart: Vec<Duration> = sent
+                .windows(2)
+                .map(|w| Duration::from_millis(w[1].saturating_sub(w[0])))
+                .collect();
+            enough(&apart).then_some((apart, takes))
         })
         .await;
-        let before = devbox.sent(TAKE).len();
-        tokio::time::sleep(window).await;
-        let takes = devbox.sent(TAKE);
-        *kept.lock() = Some((takes.len() - before, takes[before..].to_vec()));
+        *kept.lock() = Some(took);
     })
     .await;
-    let counted = counted.lock().take();
-    counted.expect("counted")
+    let taken = taken.lock().take();
+    taken.expect("taken")
 }
 
+/// Judged by the time between takes, never by how many come in a while: a
+/// busy machine makes a take late, never early. One that isn't held is due
+/// a second after the last, and a held one a `HOLD` after: `BETWEEN` is
+/// between the two.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_machine_that_holds_its_take_is_taken_from_about_every_hold_not_every_second() {
-    let (held, takes) = takes_at_act_fully(true).await;
-    assert!((1..=3).contains(&held), "{held} takes in 5 s");
+    const BETWEEN: Duration = Duration::from_secs(2);
+    const _: () = assert!(BETWEEN.as_millis() < HOLD.as_millis());
+    // Four together: a first take late to be sent shortens only the first.
+    let (apart, takes) = takes_at_act_fully(true, |apart| apart.len() >= 4).await;
+    let held: Duration = apart.iter().sum();
+    assert!(
+        held >= BETWEEN * apart.len() as u32,
+        "taken from at {apart:?}"
+    );
     assert!(
         takes
             .iter()
             .all(|c| c.input["inForce"] == true && c.input.get("holdMs").is_some()),
         "each still says Act fully is in force, and asks to be held"
     );
-    let (polled, _) = takes_at_act_fully(false).await;
-    assert!(
-        polled >= 4,
-        "{polled} takes in 5 s from a machine that doesn't hold"
-    );
+    // Taken from as rarely as one that holds, it would have no two so close.
+    takes_at_act_fully(false, |apart| apart.iter().any(|a| *a < BETWEEN)).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
