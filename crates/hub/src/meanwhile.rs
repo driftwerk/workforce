@@ -62,3 +62,57 @@ impl IdentityStore for Meanwhile {
         self.store.count_filtered(filter)
     }
 }
+
+/// Two hubs' stores of the same people.
+#[cfg(test)]
+pub(crate) type Stores = [Arc<dyn IdentityStore>; 2];
+
+#[cfg(test)]
+pub(crate) fn sqlite() -> Stores {
+    let store = Arc::new(workforce_identity::sqlite::SqliteIdentityStore::in_memory().unwrap());
+    [Arc::clone(&store) as Arc<dyn IdentityStore>, store]
+}
+
+/// `case` with two hubs' stores of one Postgres.
+#[cfg(all(test, feature = "postgres"))]
+pub(crate) async fn with_postgres(case: impl AsyncFnOnce(Stores)) {
+    use workforce_identity::postgres::PostgresIdentityStore;
+
+    workforce_postgres::test_support::with_test_database(|config| async move {
+        let store = PostgresIdentityStore::new(&config).await.unwrap();
+        let other = PostgresIdentityStore::new(&config).await.unwrap();
+        case([store, other]).await;
+    })
+    .await;
+}
+
+/// `sam`, once `save` was done to them while another hub paired one device to
+/// them, and moved another from them to someone else.
+#[cfg(test)]
+pub(crate) async fn saved_beside_devices(
+    [store, other]: &Stores,
+    sam: Identity,
+    save: impl AsyncFnOnce(Arc<dyn IdentityStore>, Identity),
+) -> Identity {
+    use crate::device_link::link_to_identity;
+    use workforce_identity::types::IdentityRole;
+
+    let sam = sam.with_linked_id("ios_device:old", "old");
+    let alex = Identity::new("Alex", IdentityRole::Member);
+    for who in [&sam, &alex] {
+        store.create(who).unwrap();
+    }
+    let (id, to, other) = (sam.id, alex.id, Arc::clone(other));
+    let meanwhile = Meanwhile::new(Arc::clone(store), move |_| {
+        link_to_identity(other.as_ref(), id, "new", "ios_device").unwrap();
+        link_to_identity(other.as_ref(), to, "old", "ios_device").unwrap();
+    });
+    save(Arc::new(meanwhile), sam).await;
+    let people = store.list(&IdentityFilter::default()).unwrap();
+    for (device, holder) in [("new", id), ("old", to)] {
+        let holds = |who: &&Identity| who.linked_ids.values().any(|id| id == device);
+        let holders: Vec<_> = people.iter().filter(holds).map(|who| who.id).collect();
+        assert_eq!(holders, [holder], "{device}");
+    }
+    store.get_by_id(id).unwrap().unwrap()
+}

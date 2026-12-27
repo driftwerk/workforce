@@ -26,6 +26,8 @@ struct Looks {
     held_at: Instant,
     /// When a look last ended, even one that read nothing.
     tried_at: Instant,
+    /// Whether that look could read it.
+    is_read: bool,
 }
 
 impl Looks {
@@ -34,6 +36,7 @@ impl Looks {
         Self {
             held_at: now,
             tried_at: now,
+            is_read: true,
         }
     }
 }
@@ -122,9 +125,9 @@ impl SignedInBy {
         is_recent || self.still_holds().await
     }
 
-    /// Whether it was found to hold a moment ago.
+    /// Whether the last look to end could read it, one still under way or not.
     pub(crate) fn is_read(&self) -> bool {
-        self.looks.lock().held_at.elapsed() < LATELY
+        self.looks.lock().is_read
     }
 
     /// What `read` finds, one at a time: whoever asks meanwhile is told what
@@ -150,7 +153,11 @@ impl SignedInBy {
             Ok(false) => false,
             Err(e) => {
                 tracing::warn!(error = %e, "An open WebSocket's device couldn't be read");
-                self.looks.lock().tried_at = Instant::now();
+                {
+                    let mut looks = self.looks.lock();
+                    looks.tried_at = Instant::now();
+                    looks.is_read = false;
+                }
                 self.may_be_unread()
             }
         };
@@ -347,14 +354,29 @@ mod tests {
             assert!(by.holds().is_err(), "{file}");
             tokio::time::advance(a_while).await;
             assert!(by.still_holds().await, "{file}");
+            assert!(!by.is_read(), "{file}");
             change(mended);
             assert!(by.still_holds().await, "{file}");
+            assert!(by.is_read(), "{file}");
             change(broken);
             tokio::time::advance(a_while).await;
             assert!(by.still_holds().await, "{file}");
             tokio::time::advance(Duration::from_secs(1)).await;
             assert!(!by.still_holds().await, "{file}");
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_look_beside_another() {
+        let stores = Stores {
+            devices: Arc::new(SqlitePairingStore::in_memory().unwrap()),
+            people: Arc::new(SqliteIdentityStore::in_memory().unwrap()),
+        };
+        stores.pair("mac", "t1");
+        let by = stores.signed_in("mac", "t1", None);
+        let _another = by.looking.lock().await;
+        tokio::time::advance(LATELY * 2).await;
+        assert!(by.still_used().await && by.is_read());
     }
 
     #[tokio::test(start_paused = true)]

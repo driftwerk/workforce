@@ -429,7 +429,7 @@ fn connectable(
     Ok(identity)
 }
 
-fn link_to_identity(
+pub(crate) fn link_to_identity(
     store: &dyn IdentityStore,
     identity_id: uuid::Uuid,
     device_id: &str,
@@ -703,6 +703,7 @@ mod desktop_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::meanwhile::{self, Meanwhile, Stores};
     use std::sync::Arc;
     use workforce_identity::sqlite::SqliteIdentityStore;
     use workforce_pairing::{PairingConfig, SqlitePairingStore};
@@ -750,7 +751,7 @@ mod tests {
         request(pairing, hint, kind, None).await
     }
 
-    fn person(store: &SqliteIdentityStore, email: &str) -> Identity {
+    fn person(store: &dyn IdentityStore, email: &str) -> Identity {
         let identity = Identity::new(email, IdentityRole::Member).with_email(email);
         store.create(&identity).unwrap();
         identity
@@ -845,26 +846,75 @@ mod tests {
         }
     }
 
-    #[test]
-    fn one_device_linked_to_many_people() {
-        let store = SqliteIdentityStore::in_memory().unwrap();
+    async fn linking_one_device_to_many(stores: Stores) {
+        let store = stores[0].as_ref();
         let people: Vec<_> = (0..8)
-            .map(|n| person(&store, &format!("p{n}@example.com")))
+            .map(|n| person(store, &format!("p{n}@example.com")))
             .collect();
         for _ in 0..8 {
-            std::thread::scope(|scope| {
-                for who in &people {
-                    let store = &store;
-                    scope
-                        .spawn(move || link_to_identity(store, who.id, "d", "ios_device").unwrap());
-                }
-            });
-            let holds = |who: &&Identity| holds(&store, who, "ios_device", "d");
+            let linking: Vec<_> = people
+                .iter()
+                .enumerate()
+                .map(|(n, who)| {
+                    let (store, id) = (Arc::clone(&stores[n % 2]), who.id);
+                    tokio::task::spawn_blocking(move || {
+                        link_to_identity(store.as_ref(), id, "d", "ios_device")
+                    })
+                })
+                .collect();
+            for linked in linking {
+                linked.await.unwrap().unwrap();
+            }
+            let holds = |who: &&Identity| holds(store, who, "ios_device", "d");
             assert_eq!(people.iter().filter(holds).count(), 1);
         }
         let refused =
-            |who: &&Identity| hold_device(&store, who.id, "ios_device", "d", true).is_err();
+            |who: &&Identity| hold_device(store, who.id, "ios_device", "d", true).is_err();
         assert_eq!(people.iter().filter(refused).count(), 7);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn one_device_linked_to_many_people() {
+        linking_one_device_to_many(meanwhile::sqlite()).await;
+    }
+
+    #[cfg(feature = "postgres")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn one_device_linked_to_many_people_in_postgres() {
+        meanwhile::with_postgres(linking_one_device_to_many).await;
+    }
+
+    /// Sam and Alex approve one device, Alex on another hub while Sam's
+    /// approval is being saved.
+    async fn approving_one_device_twice([store, other]: Stores) {
+        let [sam, alex] =
+            ["sam@example.com", "alex@example.com"].map(|email| person(store.as_ref(), email));
+        let pairing = Arc::new(pairing());
+        let sams = request(&pairing, None, None, Some("client-1")).await;
+        let alexs = request(&pairing, None, None, Some("client-1")).await;
+        let (theirs, alex_id) = (Arc::clone(&pairing), alex.id);
+        let store = Meanwhile::new(store, move |_| {
+            let choice = signed_in(alex_id);
+            let approving = approve_and_link(&theirs, Some(other.as_ref()), &alexs, "self", choice);
+            let hub = tokio::runtime::Handle::current();
+            tokio::task::block_in_place(|| hub.block_on(approving)).unwrap();
+        });
+        let approved = approve_and_link(&pairing, Some(&store), &sams, "self", signed_in(sam.id))
+            .await
+            .unwrap();
+        let holds = |who: &Identity| holds(&store, who, DEFAULT_DEVICE_KIND, &approved.device.id);
+        assert_eq!([holds(&sam), holds(&alex)], [true, false]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn one_device_approved_by_two_people() {
+        approving_one_device_twice(meanwhile::sqlite()).await;
+    }
+
+    #[cfg(feature = "postgres")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn one_device_approved_by_two_people_in_postgres() {
+        meanwhile::with_postgres(approving_one_device_twice).await;
     }
 
     fn signed_in(id: uuid::Uuid) -> LinkChoice {
@@ -874,7 +924,7 @@ mod tests {
         }
     }
 
-    fn holds(store: &SqliteIdentityStore, who: &Identity, kind: &str, device: &str) -> bool {
+    fn holds(store: &dyn IdentityStore, who: &Identity, kind: &str, device: &str) -> bool {
         store
             .get_by_id(who.id)
             .unwrap()

@@ -146,11 +146,9 @@ async fn the_sweep_clears_a_deactivated_account_s_email() {
     assert!(!ex.linked_ids.contains_key("slack_email"));
 }
 
-#[tokio::test]
-async fn an_email_renewed_beside_other_changes() {
-    use std::sync::Arc;
+/// A Slack that knows Sam.
+async fn slack() -> (wiremock::MockServer, SlackSurface) {
     use wiremock::{matchers::path, Mock, MockServer, ResponseTemplate};
-    use workforce_identity::store::IdentityStore;
     let server = MockServer::start().await;
     Mock::given(path("/users.info"))
         .respond_with(ResponseTemplate::new(200).set_body_json(answer(full_member())))
@@ -158,6 +156,34 @@ async fn an_email_renewed_beside_other_changes() {
         .await;
     let surface = SlackSurface::with_base_url("xoxb-test", server.uri());
     surface.set_home_team_id("T_HOME".into());
+    (server, surface)
+}
+
+async fn renewing_beside_devices(stores: crate::meanwhile::Stores) {
+    let (_server, surface) = slack().await;
+    let sam = Identity::new("Sam", IdentityRole::Member).with_linked_id("slack", "U-SAM");
+    let save = async |store: std::sync::Arc<dyn IdentityStore>, sam: Identity| {
+        assert!(refresh(store.as_ref(), &surface, sam.id).await);
+    };
+    let now = crate::meanwhile::saved_beside_devices(&stores, sam, save).await;
+    assert_eq!(now.linked_ids["slack_email"], "sam@example.com");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_email_renewed_beside_devices() {
+    renewing_beside_devices(crate::meanwhile::sqlite()).await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_email_renewed_beside_devices_in_postgres() {
+    crate::meanwhile::with_postgres(renewing_beside_devices).await;
+}
+
+#[tokio::test]
+async fn an_email_renewed_beside_other_changes() {
+    use std::sync::Arc;
+    let (_server, surface) = slack().await;
     let store: Arc<dyn IdentityStore> =
         Arc::new(workforce_identity::sqlite::SqliteIdentityStore::in_memory().unwrap());
     let sam = Identity::new("Sam", IdentityRole::Member).with_linked_id("slack", "U-SAM");

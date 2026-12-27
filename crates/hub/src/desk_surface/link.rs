@@ -232,7 +232,7 @@ pub(crate) async fn handler(
             .into_response();
     }
     let listener = Listener {
-        holds: holds(&state, &identity),
+        holds: holds_now(&state, &identity, false).await,
         identity,
     };
     let by = By::Token {
@@ -258,7 +258,7 @@ pub(crate) async fn phone_handler(
         Err(refused) => return refused.into_response(),
     };
     let listener = Listener {
-        holds: holds(&state, &person),
+        holds: holds_now(&state, &person, false).await,
         identity: person,
     };
     bounded(ws, LINK_MAX_MESSAGE)
@@ -305,15 +305,6 @@ impl By {
 /// The largest message a hub link takes: its client only pings.
 const LINK_MAX_MESSAGE: usize = 64 * 1024;
 
-/// Whether `identity` holds this hub now.
-fn holds(state: &GatewayState, identity: &str) -> bool {
-    crate::desk_floor::holds_the_hub(
-        state.identity_store.as_ref(),
-        crate::desk_driver::desk().is_some(),
-        Some(identity),
-    )
-}
-
 /// Whether what the link was admitted `by` still names `listener`'s person,
 /// read again on each ping so a revoked device, an expired token or a
 /// suspension ends their link; and, when it does, whether they hold the hub
@@ -327,24 +318,24 @@ async fn still_theirs(state: &GatewayState, by: &By, listener: &Listener) -> Opt
         return None;
     }
     Some(match by.device().is_none_or(SignedInBy::is_read) {
-        true => holds_now(state, listener).await,
+        true => holds_now(state, &listener.identity, listener.holds).await,
         false => listener.holds,
     })
 }
 
-/// Whether `listener` holds this hub now, or did when that could last be
+/// Whether `identity` holds this hub now, or did `before` when that can't be
 /// read.
-async fn holds_now(state: &GatewayState, listener: &Listener) -> bool {
+async fn holds_now(state: &GatewayState, identity: &str, before: bool) -> bool {
     if crate::desk_driver::desk().is_none() {
         return false;
     }
-    let (people, person) = (state.identity_store.clone(), listener.identity.clone());
+    let (people, person) = (state.identity_store.clone(), identity.to_owned());
     let read = tokio::task::spawn_blocking(move || {
         crate::desk_floor::holder_read(people.as_ref(), Some(&person))
     });
     match tokio::time::timeout(READ_WITHIN, read).await {
         Ok(Ok(Ok(holds))) => holds,
-        _ => listener.holds,
+        _ => before,
     }
 }
 

@@ -2126,6 +2126,26 @@ mod link_slack_tests {
         assert_eq!(now.linked_ids.len(), 2);
     }
 
+    async fn linking_beside_devices(stores: crate::meanwhile::Stores) {
+        let sam = Identity::new("Sam", IdentityRole::Member).with_email("sam@example.com");
+        let save = async |store: Arc<dyn IdentityStore>, sam: Identity| {
+            assert!(link_slack(store.as_ref(), sam, "U1").is_ok());
+        };
+        let now = crate::meanwhile::saved_beside_devices(&stores, sam, save).await;
+        assert_eq!(now.linked_ids["slack"], "U1");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn beside_devices() {
+        linking_beside_devices(crate::meanwhile::sqlite()).await;
+    }
+
+    #[cfg(feature = "postgres")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn beside_devices_in_postgres() {
+        crate::meanwhile::with_postgres(linking_beside_devices).await;
+    }
+
     #[test]
     fn beside_a_suspension() {
         let (answer, now) = linking(|who| who.status = IdentityStatus::Suspended);

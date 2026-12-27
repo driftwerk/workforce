@@ -13,15 +13,26 @@ use workforce_identity::types::{Identity, IdentityRole, IdentityStatus};
 
 use crate::support::{serve, token_for, GatewayParts};
 
-/// What an admin was answered who asked `route` with `body`, another hub doing
-/// `other` to Sam as it was asked, and Sam after.
+/// [`asked_of`] a SQLite store.
 async fn asked(
     method: reqwest::Method,
     route: &str,
     body: Value,
     other: fn(&mut Identity),
 ) -> (StatusCode, Identity) {
-    let store: Arc<dyn IdentityStore> = Arc::new(SqliteIdentityStore::in_memory().unwrap());
+    let store = Arc::new(SqliteIdentityStore::in_memory().unwrap());
+    asked_of(store, method, route, body, other).await
+}
+
+/// What an admin was answered who asked `route` with `body`, another hub doing
+/// `other` to Sam as it was asked, and Sam after.
+async fn asked_of(
+    store: Arc<dyn IdentityStore>,
+    method: reqwest::Method,
+    route: &str,
+    body: Value,
+    other: fn(&mut Identity),
+) -> (StatusCode, Identity) {
     let admin = Identity::new("Admin", IdentityRole::SystemAdmin);
     let sam = Identity::new("Sam", IdentityRole::Member)
         .with_linked_id("slack", "U1")
@@ -142,4 +153,33 @@ async fn an_account_given_beside_other_changes() {
     assert_eq!(sam.role, IdentityRole::Manager);
     assert_eq!(sam.display_name, "Samira");
     assert_relinked(&sam);
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread")]
+async fn changes_beside_others_in_postgres() {
+    use reqwest::Method;
+    use workforce_identity::postgres::PostgresIdentityStore;
+
+    for (method, route, body) in [
+        (Method::PUT, "", json!({ "display_name": "Samira" })),
+        (
+            Method::POST,
+            "/set-password",
+            json!({ "password": "a long password" }),
+        ),
+        (
+            Method::POST,
+            "/elevate",
+            json!({ "email": "sam@example.com", "role": "manager" }),
+        ),
+    ] {
+        workforce_postgres::test_support::with_test_database(|config| async move {
+            let store = PostgresIdentityStore::new(&config).await.unwrap();
+            let (status, sam) = asked_of(store, method, route, body, relink).await;
+            assert!(status.is_success(), "{route}: {status}");
+            assert_relinked(&sam);
+        })
+        .await;
+    }
 }
