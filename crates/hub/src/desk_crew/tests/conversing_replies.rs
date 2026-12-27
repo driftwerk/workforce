@@ -819,3 +819,87 @@ async fn a_whole_answer_after_a_lost_turn_s_unfinished_reply_is_posted() {
     })
     .await;
 }
+
+/// A turn lost after a reply that finished nothing: the turn given their
+/// words again marks their ask done with crew.work and answers them, and
+/// that answer is posted though it finishes nothing itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_answer_after_crew_work_done_following_a_lost_unfinished_reply_is_posted() {
+    use crate::boss::closing::tests::result;
+    use crate::boss::reply::{deliver, Teller};
+    const WHOLE: &str = "Billing and auth are both done.";
+    with_stores(|pool, store| async move {
+        let main = Main::readied(pool, &store).await;
+        let c = &main.c;
+        let given = heard(&store, c, "dm:m1", ASKED).await;
+        let teller = Teller::Crew(Arc::downgrade(&main.crew));
+        let ask = crate::boss::work::asks::ask_id(c.id, "dm:m1");
+        let cut = workforce_agent::runner::RunResult {
+            hit_round_cap: true,
+            ..result(TABLE, &[])
+        };
+        let first = BossTurn::new(format!("{}:0", c.latest_turn()), &given_before(&given, 0));
+        assert!(deliver(&teller, store.as_ref(), c, &first, &cut)
+            .await
+            .is_some());
+        let open = store.item(ask).await.unwrap().unwrap();
+        store
+            .save_item(&WorkItem {
+                state: ItemState::Done,
+                evidence: Some("PR 12 merged".into()),
+                done_at: Some(chrono::Utc::now()),
+                ..open
+            })
+            .await
+            .unwrap();
+        let again = BossTurn::new(format!("{}:1", c.latest_turn()), &given_before(&given, 1));
+        let whole = deliver(&teller, store.as_ref(), c, &again, &result(WHOLE, &[])).await;
+        assert!(whole.is_some());
+        assert_eq!(told(&main.rows(c)), [TABLE, WHOLE]);
+    })
+    .await;
+}
+
+/// A helper given the person's words while its work goes on replies where
+/// it stands: that reply finishes nothing, and still answers those words,
+/// so no turn after it is owed them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_helper_s_reply_while_its_work_goes_on_answers_the_words_it_was_given() {
+    use crate::boss::closing::tests::result;
+    use crate::boss::reply::{deliver, Teller};
+    const RUNNING: &str = "Still running: the release flow is half drawn.";
+    with_stores(|pool, store| async move {
+        let main = Main::readied(pool, &store).await;
+        let (helper, _) = main.helped(&store, "Draw me the release flow.").await;
+        let given = heard(&store, &helper, "dm:m2", "How far along is it?").await;
+        let teller = Teller::Crew(Arc::downgrade(&main.crew));
+        let sent = workforce_agent::runner::ToolInvocation {
+            tool_name: "crew.send".into(),
+            input: json!({ "session_id": "s-1", "message": "Finish the flow." }),
+            output: serde_json::Value::Null,
+            success: true,
+            policy_decision: "allow".into(),
+            duration_ms: 1,
+            denial_reason: None,
+            error: None,
+        };
+        let left = workforce_agent::runner::RunResult {
+            tool_invocations: vec![sent],
+            ..result(RUNNING, &[])
+        };
+        let turn = BossTurn::new(helper.latest_turn(), &given);
+        assert!(deliver(&teller, store.as_ref(), &helper, &turn, &left)
+            .await
+            .is_some());
+        assert_eq!(told(&main.rows(&main.c)), [RUNNING]);
+        let asked = crate::boss::work::asks::ask_id(helper.id, "dm:m2");
+        let asked = store.item(asked).await.unwrap().unwrap();
+        assert!(asked.replied_at.is_some(), "kept as its reply: {asked:?}");
+        assert!(asked.state.is_open(), "its work goes on: {asked:?}");
+        assert_eq!(
+            turn.closing(store.as_ref(), &helper, &left).await,
+            Closing::Answered
+        );
+    })
+    .await;
+}

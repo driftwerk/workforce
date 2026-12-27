@@ -73,9 +73,9 @@ pub(crate) struct Delivery {
     pub draft: Option<Uuid>,
     /// The message of the person's it answers ([`DeskMark::in_reply_to`]).
     pub in_reply_to: Option<Uuid>,
-    /// The asks of the person's words the turn that said it heard, as a
-    /// boss's reply ([`DeskMark::heard`]).
-    pub heard: Vec<Uuid>,
+    /// What the turn that said it heard, as a boss's reply
+    /// ([`DeskMark::heard`]).
+    pub heard: Option<String>,
     /// Whether it finished the ask it answers, as a boss's reply
     /// ([`DeskMark::finishes`]).
     pub finishes: bool,
@@ -119,7 +119,7 @@ impl Delivery {
             talk: None,
             draft: None,
             in_reply_to: None,
-            heard: Vec::new(),
+            heard: None,
             finishes: false,
         }
     }
@@ -202,7 +202,7 @@ impl Delivery {
     /// heard.
     pub(crate) fn once(self, once: Option<Once<'_>>) -> Self {
         Self {
-            heard: once.map(|o| o.heard.to_vec()).unwrap_or_default(),
+            heard: once.and_then(|o| o.heard).map(str::to_string),
             finishes: once.is_some_and(|o| o.finishes),
             ..self
         }
@@ -210,15 +210,16 @@ impl Delivery {
 }
 
 /// A message posted once however often it is made ([`posted`]): saved as
-/// `id`, and, a boss's reply, to the asks `heard` of the person's words its
-/// turn heard, finishing the one it answers when it `finishes`.
+/// `id`, and, a boss's reply, said by a turn that `heard` what the key
+/// names ([`DeskMark::heard`]), finishing what it answers when it
+/// `finishes`.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Once<'a> {
     pub id: &'a str,
-    pub heard: &'a [Uuid],
+    pub heard: Option<&'a str>,
     /// Whether those words were given to an earlier turn too, one lost
-    /// before it ended: a reply it posted to them is then this one, unless
-    /// this one finishes what that one left open.
+    /// before it ended: a reply it posted to them that finished what they
+    /// asked is then this one.
     pub regiven: bool,
     pub finishes: bool,
 }
@@ -228,27 +229,24 @@ impl<'a> Once<'a> {
     pub(crate) fn of(id: &'a str) -> Self {
         Self {
             id,
-            heard: &[],
+            heard: None,
             regiven: false,
             finishes: false,
         }
     }
 
     /// Whether `message` is it: saved as its id, or, its words given again,
-    /// the reply to the same words of the turn lost before, however worded,
-    /// that finished what it answers or that this one doesn't finish either.
+    /// the reply of the turn lost before, however worded, that heard the
+    /// same in the same start of the same conversation and finished what it
+    /// answers.
     fn is(&self, message: &SessionMessage) -> bool {
-        let asks = |of: &[Uuid]| {
-            of.iter()
-                .copied()
-                .collect::<std::collections::BTreeSet<Uuid>>()
-        };
         message.id == self.id
             || (self.regiven
-                && !self.heard.is_empty()
-                && message.desk.as_ref().is_some_and(|d| {
-                    asks(&d.heard) == asks(self.heard) && (d.finishes || !self.finishes)
-                }))
+                && self.heard.is_some()
+                && message
+                    .desk
+                    .as_ref()
+                    .is_some_and(|d| d.finishes && d.heard.as_deref() == self.heard))
     }
 }
 
@@ -670,53 +668,55 @@ mod tests {
     }
 
     /// A boss's reply to words given again after a lost turn is known by
-    /// the words its turn heard too: the lost turn's reply, however worded,
-    /// unless only the new one finishes what they asked; to words given for
-    /// the first time, only by its id.
+    /// what its turn heard too, once it finished what they asked: the lost
+    /// turn's reply, however worded. One that finished nothing, or words
+    /// given for the first time, or other words heard, are known only by
+    /// the id.
     #[tokio::test]
-    async fn a_reply_to_words_given_again_is_known_by_the_words_its_turn_heard() {
+    async fn a_reply_that_finished_words_given_again_is_known_by_what_its_turn_heard() {
         let store = workforce_common::session::InMemorySessionStore::new();
         let outbox = Outbox {
             agent_id: "scout",
             sessions: &store,
         };
         let dm = DeskTarget::of_turn(&DeskPlace::Dm { thread: None }, DESK_CHANNEL, None, false);
-        let (one, two) = (Uuid::new_v4(), Uuid::new_v4());
-        fn reply<'a>(id: &'a str, heard: &'a [Uuid], regiven: bool, finishes: bool) -> Once<'a> {
+        fn reply<'a>(id: &'a str, heard: &'a str, regiven: bool, finishes: bool) -> Once<'a> {
             Once {
                 id,
-                heard,
+                heard: Some(heard),
                 regiven,
                 finishes,
             }
         }
-        let first = reply("reply-1", &[one, two], true, false);
-        let told = Delivery::told("Checking both now.", None).once(Some(first));
-        deliver_as(outbox, "p1", &dm, told, post_id(Some(first.id)))
+        let posted = |once: Once<'_>| posted(outbox, "p1", &dm, once).unwrap();
+        let unfinished = reply("reply-1", "heard-1", true, false);
+        let told = Delivery::told("Checking it now.", None).once(Some(unfinished));
+        deliver_as(outbox, "p1", &dm, told, post_id(Some(unfinished.id)))
             .await
             .unwrap();
-        let posted = |once: Once<'_>| posted(outbox, "p1", &dm, once).unwrap();
-        assert!(posted(reply("reply-2", &[two, one], true, false)));
+        for finishes in [false, true] {
+            assert!(
+                !posted(reply("reply-2", "heard-1", true, finishes)),
+                "a reply that finished nothing stands for none"
+            );
+        }
+        let finished = reply("reply-3", "heard-2", true, true);
+        let told = Delivery::told("Billing is done.", None).once(Some(finished));
+        deliver_as(outbox, "p1", &dm, told, post_id(Some(finished.id)))
+            .await
+            .unwrap();
+        for finishes in [false, true] {
+            assert!(posted(reply("reply-4", "heard-2", true, finishes)));
+        }
         assert!(
-            !posted(reply("reply-2", &[two, one], true, true)),
-            "an answer finishing what the lost turn's left open"
-        );
-        assert!(
-            !posted(reply("reply-2", &[two, one], false, false)),
+            !posted(reply("reply-4", "heard-2", false, true)),
             "an answer to words given for the first time"
         );
         assert!(
-            !posted(reply("reply-2", &[one], true, false)),
-            "an answer to other words"
+            !posted(reply("reply-4", "heard-3", true, true)),
+            "the reply of what another turn heard"
         );
-        assert!(!posted(Once::of("reply-2")));
-        let done = reply("reply-3", &[two], true, true);
-        let told = Delivery::told("Billing is done.", None).once(Some(done));
-        deliver_as(outbox, "p1", &dm, told, post_id(Some(done.id)))
-            .await
-            .unwrap();
-        assert!(posted(reply("reply-4", &[two], true, true)));
-        assert!(posted(reply("reply-4", &[two], true, false)));
+        assert!(!posted(Once::of("reply-4")));
     }
 
     /// A delivery saved to a session a rollover sealed as it saved lands in
