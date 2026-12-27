@@ -18,6 +18,7 @@ use super::{
     Notice, NoticeKind, NoticeState, Opened, Outcome, Pause, PauseWhy, Pausing, RoundupSlot,
     RoundupState, SameEvent, SetBy, SlackDone, SlackLine, SlackThread, Tally, Transcript,
     TurnDigest, UpdateSettings, Watch, WatchKind, WorkItem, CLOSING_LINE, DIGEST_ATTEMPTS,
+    STOPPED_WAITS_ON,
 };
 use crate::boss::channels::MAX_OPEN;
 use crate::boss::BossKey;
@@ -294,12 +295,47 @@ async fn given_back_in(tx: &Transaction<'_>, id: Uuid, root: Uuid) -> Result<Vec
 }
 
 /// Which of a main `$1`'s children [`BossStore::retire`] retires: those
-/// neither a helper nor the Watch not retired, or opened, handed work or
-/// sent a notice since.
+/// neither a helper nor the Watch not retired, or opened, handed work, sent
+/// a notice or left a question open since ([`Notice::asked_open`], claims
+/// lapsed before `$2`).
 const RETIRING: &str = "c.parent = $1 AND c.role IS NULL AND (c.retired_at IS NULL \
      OR c.channel_state <> 'archived' \
-     OR EXISTS (SELECT 1 FROM inbox i WHERE i.conversation = c.id AND i.state IN ('pending', 'given')) \
+     OR EXISTS (SELECT 1 FROM inbox i WHERE i.conversation = c.id AND (i.state IN ('pending', 'given') \
+         OR (i.kind = 'asked' AND i.waited_at IS NULL \
+             AND (i.wait_claimed_at IS NULL OR i.wait_claimed_at < $2)))) \
      OR EXISTS (SELECT 1 FROM work_items w WHERE w.held_by = c.id AND w.conversation = c.parent))";
+
+/// Looks past each question its child `id` left ([`Notice::asked_left`],
+/// claims lapsed before `lapsed_before`) and asks `root` each but for those
+/// `settled` names, in one statement, so what is asked of `id` meanwhile
+/// stays for its close: as it was asked, from the phone it came from, once
+/// however often. Whether `root` was asked any.
+async fn asks_moved_in(
+    tx: &Transaction<'_>,
+    id: Uuid,
+    root: Uuid,
+    settled: &[i64],
+    lapsed_before: DateTime<Utc>,
+) -> Result<bool> {
+    let moved = tx
+        .execute(
+            "WITH asked AS (UPDATE inbox SET waited_at = now() \
+                 WHERE seq IN (SELECT seq FROM inbox WHERE conversation = $1 \
+                     AND kind = 'asked' \
+                     AND ((wait_claimed_at IS NULL AND (waited_at IS NULL OR state <> 'done')) \
+                         OR (waited_at IS NULL AND wait_claimed_at < $4)) \
+                     ORDER BY seq FOR NO KEY UPDATE) \
+                 RETURNING *) \
+             INSERT INTO inbox (conversation, kind, source, about, dedupe, text, at, phone, \
+                 digest) \
+             SELECT $2::uuid, kind, source, about, dedupe, text, at, phone, digest FROM asked \
+             WHERE NOT seq = ANY($3) \
+             ORDER BY seq ON CONFLICT (conversation, dedupe) DO NOTHING",
+            &[&id, &root, &settled, &lapsed_before],
+        )
+        .await?;
+    Ok(moved > 0)
+}
 
 /// Records `notice` in `tx` as [`record_in`] does, the watch it tells of
 /// having ended `well` when said.
@@ -1001,6 +1037,8 @@ impl BossStore for PostgresBossStore {
         id: Uuid,
         starts: i64,
         note: &str,
+        settled: &[i64],
+        lapsed_before: DateTime<Utc>,
         told: &(dyn for<'n> Fn(&'n Notice) -> Option<NewNotice> + Send + Sync),
     ) -> Result<Option<(Conversation, bool)>> {
         let mut client = self.pool.get().await?;
@@ -1019,11 +1057,12 @@ impl BossStore for PostgresBossStore {
         else {
             return Ok(None);
         };
+        let asked = asks_moved_in(&tx, id, ended.root(), settled, lapsed_before).await?;
         let said = left_in(&tx, id, note, told).await?;
         hands_locked(&tx, ended.root()).await?;
         given_back_in(&tx, id, ended.root()).await?;
         tx.commit().await?;
-        Ok(Some((ended, said)))
+        Ok(Some((ended, asked || said)))
     }
 
     async fn ensure_watch(
@@ -1091,25 +1130,45 @@ impl BossStore for PostgresBossStore {
         .await
     }
 
-    async fn retire_due(&self, main: Uuid) -> Result<bool> {
+    async fn retire_due(&self, main: Uuid, lapsed_before: DateTime<Utc>) -> Result<bool> {
         Ok(self
             .pool
             .get()
             .await?
             .query_one(
                 &format!("SELECT EXISTS (SELECT 1 FROM conversations c WHERE {RETIRING})"),
-                &[&main],
+                &[&main, &lapsed_before],
             )
             .await?
             .try_get(0)?)
+    }
+
+    async fn helpers_left(
+        &self,
+        main: Uuid,
+        lapsed_before: DateTime<Utc>,
+    ) -> Result<Vec<Conversation>> {
+        self.many(
+            "SELECT * FROM conversations h \
+             WHERE parent = $1 AND role = $2 AND channel_state = 'archived' \
+             AND EXISTS (SELECT 1 FROM inbox i WHERE i.conversation = h.id \
+                 AND i.kind = 'asked' AND i.waited_at IS NULL \
+                 AND (i.wait_claimed_at IS NULL OR i.wait_claimed_at < $3)) \
+             ORDER BY created_at, id",
+            &[&main, &HELPER_ROLE, &lapsed_before],
+            conversation_of,
+        )
+        .await
     }
 
     async fn retire(
         &self,
         main: Uuid,
         note: &str,
+        settled: &[i64],
+        lapsed_before: DateTime<Utc>,
         told: &(dyn for<'n> Fn(&'n Conversation, &'n Notice) -> Option<NewNotice> + Send + Sync),
-        back: &(dyn for<'w> Fn(&'w [WorkItem]) -> Option<NewNotice> + Send + Sync),
+        back: &(dyn for<'w> Fn(&'w [WorkItem], &'w [WorkItem]) -> Option<NewNotice> + Send + Sync),
     ) -> Result<Vec<Conversation>> {
         let mut client = self.pool.get().await?;
         let tx = client.transaction().await?;
@@ -1126,7 +1185,7 @@ impl BossStore for PostgresBossStore {
                          retired_item = COALESCE(c.retired_item, c.item), item = NULL \
                      FROM due WHERE c.id = due.id RETURNING c.*, due.closes"
                 ),
-                &[&main],
+                &[&main, &lapsed_before],
             )
             .await?;
         let mut retired = rows
@@ -1134,11 +1193,22 @@ impl BossStore for PostgresBossStore {
             .map(|row| Ok((conversation_of(row)?, row.try_get::<_, bool>("closes")?)))
             .collect::<Result<Vec<_>>>()?;
         retired.sort_by_key(|(c, _)| (c.created_at, c.id));
-        let mut back_items = Vec::new();
+        let (mut back_items, mut stopped) = (Vec::new(), Vec::new());
         for (child, _) in &retired {
+            asks_moved_in(&tx, child.id, main, settled, lapsed_before).await?;
             left_in(&tx, child.id, note, |n| told(child, n)).await?;
-            back_items.extend(given_back_in(&tx, child.id, main).await?);
+            let given = given_back_in(&tx, child.id, main).await?;
+            if child.stopped_by_person() {
+                stopped.extend(given.iter().copied());
+            }
+            back_items.extend(given);
         }
+        tx.execute(
+            "UPDATE work_items SET state = 'waiting', waits_on = $2, updated_at = now() \
+             WHERE id = ANY($1) AND state IN ('open', 'doing')",
+            &[&stopped, &STOPPED_WAITS_ON],
+        )
+        .await?;
         let ids: Vec<Uuid> = retired.iter().map(|(c, _)| c.id).collect();
         let closes: Vec<Uuid> = retired
             .iter()
@@ -1172,7 +1242,9 @@ impl BossStore for PostgresBossStore {
             .iter()
             .map(item_of)
             .collect::<Result<_>>()?;
-        if let Some(notice) = back(&open) {
+        let (held, carried): (Vec<WorkItem>, Vec<WorkItem>) =
+            open.into_iter().partition(|i| stopped.contains(&i.id));
+        if let Some(notice) = back(&carried, &held) {
             record_in(&*tx, &notice).await?;
         }
         tx.commit().await?;
@@ -1714,6 +1786,16 @@ impl BossStore for PostgresBossStore {
             "SELECT * FROM inbox WHERE conversation = $1 AND kind = 'asked' \
              AND waited_at IS NULL ORDER BY seq LIMIT $2",
             &[&conversation, &self::limit(limit)],
+            notice_of,
+        )
+        .await
+    }
+
+    async fn unfinished_asks(&self, conversation: Uuid) -> Result<Vec<Notice>> {
+        self.many(
+            "SELECT * FROM inbox WHERE conversation = $1 AND kind = 'asked' \
+             AND (waited_at IS NULL OR state <> 'done') ORDER BY seq",
+            &[&conversation],
             notice_of,
         )
         .await

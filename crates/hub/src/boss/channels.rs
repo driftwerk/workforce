@@ -17,7 +17,7 @@ use super::notices::quoted_own;
 use super::store::{
     BossStore, ChannelState, Child, Conversation, NewNotice, Notice, NoticeKind, PauseWhy, WorkItem,
 };
-use super::{dm, work, Bosses};
+use super::{dm, notices, work, Bosses};
 use crate::conversation_seed::{render, SeedLine, SeedScope};
 
 /// The feature Desks before helpers read as a boss's threads running turns
@@ -64,16 +64,26 @@ const RETIRED_NOTE: &str = "its channel was retired";
 
 /// Retires `main`'s channels and the plain threads of its DM
 /// ([`BossStore::retire`]): what they acted on main's again, what was left
-/// for them told to main, and main told once of the open work that came
-/// back. Any replica may call it, however often and however many at once:
-/// each child is retired by one call. The children retired now.
+/// for them told to main, what they were asked and left unanswered asked of
+/// main ([`settled`]), and main told once of the open work that came back,
+/// what the person stopped apart and left waiting on them.
+/// Any replica may call it, however often and however many at once: each
+/// child is retired by one call. The children retired now.
 pub(crate) async fn retire(bosses: &Bosses, main: Uuid) -> Result<Vec<Conversation>> {
     let store = bosses.store.as_ref();
-    if !store.retire_due(main).await? {
+    let at = store.now().await?;
+    let lapsed = claims_lapsed(bosses, at);
+    if !store.retire_due(main, lapsed).await? {
         return Ok(Vec::new());
     }
+    let beside: Vec<Conversation> = store
+        .children(main, true)
+        .await?
+        .into_iter()
+        .filter(|c| c.child.as_ref().is_some_and(|k| !k.helper && !k.watch))
+        .collect();
+    let settled = settled(bosses, &beside).await;
     let items = store.items(main, false).await?;
-    let at = store.now().await?;
     let told = |child: &Conversation, left: &Notice| {
         let item = child
             .child
@@ -82,8 +92,10 @@ pub(crate) async fn retire(bosses: &Bosses, main: Uuid) -> Result<Vec<Conversati
             .and_then(|id| items.iter().find(|i| i.id == id));
         left_told(child, &named_by(child, item), false, at, left)
     };
-    let back = |came: &[WorkItem]| came_back(main, came, at);
-    let retired = store.retire(main, RETIRED_NOTE, &told, &back).await?;
+    let back = |carried: &[WorkItem], stopped: &[WorkItem]| came_back(main, carried, stopped, at);
+    let retired = store
+        .retire(main, RETIRED_NOTE, &settled, lapsed, &told, &back)
+        .await?;
     if !retired.is_empty() {
         tracing::info!(%main, retired = retired.len(), "a main conversation's channels were retired");
         bosses.bus.kick(main).await;
@@ -91,12 +103,70 @@ pub(crate) async fn retire(bosses: &Bosses, main: Uuid) -> Result<Vec<Conversati
     Ok(retired)
 }
 
-/// What tells `main` of `came`, the open work its retired channels held,
-/// back with it now, at `at`: once for that work. `None` when none came.
-fn came_back(main: Uuid, came: &[WorkItem], at: DateTime<Utc>) -> Option<NewNotice> {
-    let mut ids: Vec<String> = came.iter().map(|i| i.id.to_string()).collect();
+/// Before when, at `now`, a replica's claim on a question of `bosses`' to
+/// give the person lapsed ([`notices::claims_lapsed`]).
+pub(crate) fn claims_lapsed(bosses: &Bosses, now: DateTime<Utc>) -> DateTime<Utc> {
+    notices::claims_lapsed(crate::desk_crew::for_bosses(&bosses.store).as_deref(), now)
+}
+
+/// The seqs of the questions `children` were asked that their boss's Desk
+/// here knows are answered ([`notices::settled_in`]): none where it can't
+/// say, so their main is asked those.
+pub(crate) async fn settled(bosses: &Bosses, children: &[Conversation]) -> Vec<i64> {
+    let Some(crew) = crate::desk_crew::for_bosses(&bosses.store) else {
+        return Vec::new();
+    };
+    let (crew, store) = (crew.as_ref(), bosses.store.as_ref());
+    futures::future::join_all(children.iter().map(|c| async move {
+        notices::settled_in(crew, store, &c.key.agent, c.id)
+            .await
+            .unwrap_or_else(|e| {
+                tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the questions of a conversation being closed couldn't be read: main is asked them all");
+                Vec::new()
+            })
+    }))
+    .await
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+/// What tells `main` of the open work its retired channels held, back with
+/// it now, at `at`: `carried`, to carry on, and `stopped`, which the person
+/// stopped in its channel and is left waiting on them, apart. Once for that
+/// work; `None` when none came.
+fn came_back(
+    main: Uuid,
+    carried: &[WorkItem],
+    stopped: &[WorkItem],
+    at: DateTime<Utc>,
+) -> Option<NewNotice> {
+    let mut ids: Vec<String> = carried
+        .iter()
+        .chain(stopped)
+        .map(|i| i.id.to_string())
+        .collect();
     ids.sort();
-    (!came.is_empty()).then(|| NewNotice {
+    let listed = |said: &str, items: &[WorkItem]| {
+        (!items.is_empty()).then(|| {
+            std::iter::once(said.to_string())
+                .chain(
+                    items
+                        .iter()
+                        .map(|i| format!("- {}: “{}”", work::handle(i.id), i.title)),
+                )
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+    };
+    let text: Vec<String> = [
+        listed(CAME_BACK_SAID, carried),
+        listed(STOPPED_SAID, stopped),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    (!text.is_empty()).then(|| NewNotice {
         conversation: main,
         kind: NoticeKind::Channel,
         source: "hub".into(),
@@ -105,13 +175,7 @@ fn came_back(main: Uuid, came: &[WorkItem], at: DateTime<Utc>) -> Option<NewNoti
             "{CAME_BACK}{}",
             Uuid::new_v5(&main, ids.join(",").as_bytes())
         ),
-        text: std::iter::once(CAME_BACK_SAID.to_string())
-            .chain(
-                came.iter()
-                    .map(|i| format!("- {}: “{}”", work::handle(i.id), i.title)),
-            )
-            .collect::<Vec<_>>()
-            .join("\n"),
+        text: text.join("\n\n"),
         at,
         digest: None,
     })
@@ -123,6 +187,10 @@ const CAME_BACK: &str = "channels-retired:";
 
 /// What [`came_back`]'s notice tells main, before the work.
 const CAME_BACK_SAID: &str = "Work channels are retired, so the work they held is yours again in main, with the sessions on it. Close what is done with crew.work, and carry on the rest:";
+
+/// What [`came_back`]'s notice tells main, before the work the person
+/// stopped in its channel.
+const STOPPED_SAID: &str = "The person stopped this work in its channel, so it is yours again in main but left waiting on them: don't carry it on until they say to go on.";
 
 /// How long a done child with no ticket closed stays in its family's list
 /// before it is archived (DW-927 §12).
@@ -397,7 +465,8 @@ impl Event {
             Self::Unheard => "ended before it acted on what you told it, which is yours again",
         };
         let shown = match self {
-            Self::Says | Self::Notes | Self::Wrote | Self::Unheard => work::clip(text, SAYS_SHOWN),
+            Self::Wrote => text.to_string(),
+            Self::Says | Self::Notes | Self::Unheard => work::clip(text, SAYS_SHOWN),
             _ => work::clip(text.lines().next().unwrap_or_default(), LINE_SHOWN),
         };
         let from = match self {
@@ -527,7 +596,8 @@ fn to_main(
 /// it once. It passes on nothing of its own running: its briefs, its
 /// carry-ons (main's own come for the work it takes back), its plan
 /// limit's, settings' and roundups' lines (main has its own), nor a
-/// question already looked past.
+/// question already looked past or that a replica claimed to give the
+/// person.
 pub(crate) async fn left_for_main(
     store: &dyn BossStore,
     child: &Conversation,
@@ -569,7 +639,7 @@ fn left_told(
         | NoticeKind::Limit
         | NoticeKind::Preference
         | NoticeKind::Roundup => None,
-        NoticeKind::Asked if left.waited_at.is_some() => None,
+        NoticeKind::Asked if left.waited_at.is_some() || left.wait_claimed_at.is_some() => None,
         NoticeKind::TurnEnd
         | NoticeKind::Asked
         | NoticeKind::Request

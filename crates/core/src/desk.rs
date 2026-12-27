@@ -1243,6 +1243,9 @@ pub enum DeskSignal {
     /// The theme the person's Desk is drawn in changed: their phones read it
     /// again.
     Appearance,
+    /// How the person's agents sound, or a voice key, changed: their phones
+    /// read it again.
+    Voices,
 }
 
 impl DeskSignal {
@@ -1260,6 +1263,7 @@ impl DeskSignal {
             Self::Talks => "talks_changed",
             Self::Drafts => "drafts_changed",
             Self::Appearance => "appearance_changed",
+            Self::Voices => "voices_changed",
         }
     }
 
@@ -1277,6 +1281,7 @@ impl DeskSignal {
             Self::Talks => "desk.talks",
             Self::Drafts => "desk.slack_drafts",
             Self::Appearance => "desk.appearance",
+            Self::Voices => "desk.phone_voices",
         }
     }
 
@@ -1315,6 +1320,7 @@ impl DeskSignal {
             Self::Talks,
             Self::Drafts,
             Self::Appearance,
+            Self::Voices,
         ]
         .into_iter()
         .find(|s| s.frame() == frame)

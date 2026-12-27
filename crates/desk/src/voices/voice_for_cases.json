@@ -1,0 +1,50 @@
+[
+  {
+    "name": "nobody set the agent: the default",
+    "own": null,
+    "default": { "provider": "fish_audio", "model": "s2.1-pro-free", "voice": "802e3bc2b27e49c2995d23ef70e6ac89" },
+    "speaks": { "provider": "fish_audio", "model": "s2.1-pro-free", "voice": "802e3bc2b27e49c2995d23ef70e6ac89" }
+  },
+  {
+    "name": "its own voice before the default",
+    "own": { "voice": { "provider": "elevenlabs", "model": "eleven_flash_v2_5", "voice": "EXAVITQu4vr4xnSDxMaL" }, "speed": 1 },
+    "default": { "provider": "fish_audio", "voice": "802e3bc2b27e49c2995d23ef70e6ac89" },
+    "speaks": { "provider": "elevenlabs", "model": "eleven_flash_v2_5", "voice": "EXAVITQu4vr4xnSDxMaL" }
+  },
+  {
+    "name": "an id nobody added to the custom voices is spoken with as it is set",
+    "own": { "voice": { "provider": "fish_audio", "model": "s2.1-pro", "voice": "0123456789abcdef0123456789abcdef" }, "speed": 1 },
+    "default": { "provider": "kokoro", "voice": "af_heart" },
+    "speaks": { "provider": "fish_audio", "model": "s2.1-pro", "voice": "0123456789abcdef0123456789abcdef" }
+  },
+  {
+    "name": "the default at the agent's own speed",
+    "own": { "voice": null, "speed": 1.25 },
+    "default": { "provider": "openai", "model": "gpt-4o-mini-tts", "voice": "nova" },
+    "speaks": { "provider": "openai", "model": "gpt-4o-mini-tts", "voice": "nova", "speed": 1.25 }
+  },
+  {
+    "name": "Kokoro, spoken where the words are heard",
+    "own": { "voice": { "provider": "kokoro", "voice": "bf_emma" }, "speed": 0.75 },
+    "default": { "provider": "fish_audio", "voice": "802e3bc2b27e49c2995d23ef70e6ac89" },
+    "speaks": { "provider": "kokoro", "voice": "bf_emma", "speed": 0.75 }
+  },
+  {
+    "name": "a live engine's voice is heard only in its own calls: the default, at the agent's speed",
+    "own": { "voice": { "provider": "gpt-live", "voice": "marin" }, "speed": 0.8 },
+    "default": { "provider": "fish_audio", "voice": "802e3bc2b27e49c2995d23ef70e6ac89" },
+    "speaks": { "provider": "fish_audio", "voice": "802e3bc2b27e49c2995d23ef70e6ac89", "speed": 0.8 }
+  },
+  {
+    "name": "a speed off the grid is put on it",
+    "own": { "voice": null, "speed": 1.13 },
+    "default": { "provider": "fish_audio" },
+    "speaks": { "provider": "fish_audio", "speed": 1.15 }
+  },
+  {
+    "name": "a speed out of range is the nearest in it",
+    "own": { "voice": null, "speed": 9 },
+    "default": { "provider": "fish_audio" },
+    "speaks": { "provider": "fish_audio", "speed": 1.5 }
+  }
+]

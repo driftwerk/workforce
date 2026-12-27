@@ -10,7 +10,7 @@ use serde_json::json;
 use workforce_common::secret::{scrub, KeySlot};
 use workforce_common::settings::LlmSpeechConfig;
 
-use super::{Markup, SpeechOutput, SpeechProvider, SpeechRequest};
+use super::{Markup, SpeechOutput, SpeechProvider, SpeechRequest, Unspoken};
 
 const DEFAULT_BASE_URL: &str = "https://api.fish.audio";
 /// The model Fish Audio serves at no charge ($0.00 per million bytes on its
@@ -74,12 +74,14 @@ impl FishAudioSpeech {
 
     /// The `/v1/tts` request for `req`. Fish's `prosody.speed` takes
     /// 0.5–2.0, so a speed outside it is clamped and one that isn't above
-    /// zero is left to Fish.
+    /// zero is left to Fish. By Fish's reference the free model refuses any
+    /// speed but its own, so in a conversation, whose voice would then be
+    /// lost, it is asked for none.
     fn body(&self, req: &SpeechRequest<'_>) -> serde_json::Value {
         let mut body = json!({
             "text": req.text,
             "format": self.format,
-            "latency": "normal",
+            "latency": if req.live { "balanced" } else { "normal" },
         });
         if self.format == "mp3" {
             body["mp3_bitrate"] = json!(128);
@@ -87,7 +89,11 @@ impl FishAudioSpeech {
         if let Some(reference_id) = req.voice.as_deref().or(self.reference_id.as_deref()) {
             body["reference_id"] = json!(reference_id);
         }
-        if let Some(speed) = req.speed.or(self.speed).filter(|s| *s > 0.0) {
+        if let Some(speed) = req
+            .speed
+            .or(self.speed)
+            .filter(|s| *s > 0.0 && !(req.live && self.model == FREE_MODEL))
+        {
             body["prosody"] = json!({ "speed": speed.clamp(0.5, 2.0) });
         }
         body
@@ -114,7 +120,11 @@ impl SpeechProvider for FishAudioSpeech {
         if !response.status().is_success() {
             let status = response.status();
             let body = response.text().await.unwrap_or_default();
-            return Err(eyre!("{}", refusal(status, &self.model, &body, &api_key)));
+            return Err(Unspoken {
+                status: status.as_u16(),
+                said: refusal(status, &self.model, &body, &api_key),
+            }
+            .into());
         }
 
         let bytes = response
@@ -280,6 +290,66 @@ mod tests {
         let p = fish(Some(1.25), None);
         assert_eq!(p.body(&said(Some(0.75)))["prosody"]["speed"], json!(0.75));
         assert_eq!(p.body(&said(None))["prosody"]["speed"], json!(1.25));
+    }
+
+    #[test]
+    fn the_free_model_is_asked_for_no_speed_in_a_conversation() {
+        let on = |model: &str| {
+            let cfg = LlmSpeechConfig {
+                provider: "fish_audio".into(),
+                model: Some(model.into()),
+                speed: Some(1.25),
+                ..Default::default()
+            };
+            FishAudioSpeech::from_config(&cfg, KeySlot::fixed("k"))
+        };
+        for asked in [None, Some(0.75)] {
+            let live = SpeechRequest {
+                live: true,
+                ..said(asked)
+            };
+            assert!(
+                on(FREE_MODEL).body(&live).get("prosody").is_none(),
+                "{asked:?}"
+            );
+            assert!(on("s2.1-pro").body(&live).get("prosody").is_some());
+            assert!(on(FREE_MODEL).body(&said(asked)).get("prosody").is_some());
+        }
+    }
+
+    #[test]
+    fn only_a_conversation_is_asked_for_sooner() {
+        let p = fish(None, None);
+        assert_eq!(p.body(&said(None))["latency"], "normal");
+        let live = SpeechRequest {
+            live: true,
+            ..said(None)
+        };
+        assert_eq!(p.body(&live)["latency"], "balanced");
+    }
+
+    #[tokio::test]
+    async fn a_refusal_says_its_status_and_not_the_key() {
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(ResponseTemplate::new(402).set_body_string("no credit for key-123"))
+            .mount(&server)
+            .await;
+        let cfg = LlmSpeechConfig {
+            provider: "fish_audio".into(),
+            model: Some("s2.1-pro".into()),
+            url: Some(server.uri()),
+            ..Default::default()
+        };
+        let refused = FishAudioSpeech::from_config(&cfg, KeySlot::fixed("key-123"))
+            .synthesize(&said(None))
+            .await
+            .unwrap_err();
+        let unspoken = refused.downcast_ref::<Unspoken>().unwrap();
+        assert_eq!(unspoken.status, 402);
+        assert!(unspoken.said.contains("wants payment"), "{unspoken}");
+        assert!(!unspoken.said.contains("key-123"), "{unspoken}");
     }
 
     #[tokio::test]

@@ -1457,6 +1457,69 @@ async fn a_boss_conversation_holds_the_files_of_its_dm_s_threads() {
     assert_eq!(files.read(&dm.id, in_thread).await.unwrap(), b"in a thread");
 }
 
+/// A helper, a boss's conversation on a thread of its DM, holds the files
+/// of the DM's other threads, where main may have handed it the ask a
+/// reply was written under; another person's threads, or another agent's
+/// DM's, stay closed to it, listed or read by name.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_helper_holds_the_files_of_its_dm_s_threads_and_no_other_s() {
+    use workforce_common::session::BOSS_KEY;
+    use workforce_skills::adapters::image_view::{ConversationFile, ConversationFiles as _};
+    let dir = tempfile::tempdir().unwrap();
+    let (scout, _llm) = agent(dir.path(), "scout", "ok", Duration::ZERO).await;
+    let thread = |owner: &str, agent: &str, text: &str, file: &str| {
+        let parent = uuid::Uuid::new_v4().to_string();
+        let mut session = scout
+            .sessions
+            .get_or_create(
+                &workforce_core::desk::dm_thread_channel(&parent),
+                owner,
+                agent,
+            )
+            .unwrap();
+        let attached = SessionAttachment::from_bytes(file, "text/plain", text.as_bytes());
+        session.add_user_message_with_attachments(text, None, Some(vec![attached]));
+        scout.sessions.save(&session).unwrap();
+        session
+    };
+    let mut helper = thread("alice", "scout", "the first ask", "first.txt");
+    helper.metadata = json!({ (BOSS_KEY): { "runtime": "conversation" } });
+    scout.sessions.save(&helper).unwrap();
+    let replied = thread("alice", "scout", "use the staging data", "staging.txt");
+    let others = thread("bob", "scout", "bob's words", "bob.txt");
+    let elsewhere = thread("alice", "atlas", "another agent's", "atlas.txt");
+    let files = SessionFiles::new("scout", Arc::clone(&scout.sessions));
+
+    let listed = files.files(&helper.id).await.unwrap();
+    let mut names: Vec<&str> = listed.iter().map(|f| f.name.as_str()).collect();
+    names.sort();
+    assert_eq!(
+        names,
+        ["first.txt", "staging.txt"],
+        "its own and its DM's thread's"
+    );
+    let staging = listed.iter().find(|f| f.name == "staging.txt").unwrap();
+    assert_eq!(
+        files.read(&helper.id, staging).await.unwrap(),
+        b"use the staging data"
+    );
+    assert!(staging.id.contains(&replied.id));
+    for (closed, name) in [(&others, "bob.txt"), (&elsewhere, "atlas.txt")] {
+        let named = ConversationFile {
+            id: staging
+                .id
+                .replace(&replied.id, &closed.id)
+                .replace(&replied.messages[0].id, &closed.messages[0].id),
+            name: name.into(),
+            ..staging.clone()
+        };
+        assert!(
+            files.read(&helper.id, &named).await.is_err(),
+            "{name} stays closed"
+        );
+    }
+}
+
 /// A conversation's files for `view_attachment` are those its people
 /// attached: a message that names another person's upload, or some other
 /// tool's artifact, lists neither.

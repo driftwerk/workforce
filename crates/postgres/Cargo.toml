@@ -24,6 +24,7 @@ eyre = { workspace = true }
 tracing = { workspace = true }
 
 tokio-postgres = { workspace = true, optional = true }
+deadpool = { workspace = true, optional = true }
 deadpool-postgres = { workspace = true, optional = true }
 refinery = { workspace = true, optional = true }
 # TLS for `sslmode = "require"` (e.g. an RDS Proxy endpoint). Pure-Rust via
@@ -43,7 +44,7 @@ libc = { version = "0.2", optional = true }
 
 [features]
 default = []
-postgres = ["dep:tokio-postgres", "dep:deadpool-postgres", "dep:refinery", "dep:tokio-postgres-rustls", "dep:rustls", "dep:tokio"]
+postgres = ["dep:tokio-postgres", "dep:deadpool", "dep:deadpool-postgres", "dep:refinery", "dep:tokio-postgres-rustls", "dep:rustls", "dep:tokio"]
 # Shared parity-test harness used by every store crate's tests. Spins
 # up an embedded Postgres (via `postgresql_embedded`) the first time a
 # test asks for it, or honours `WORKFORCE_TEST_POSTGRES_URL` for an
