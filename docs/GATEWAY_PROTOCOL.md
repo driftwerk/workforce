@@ -180,7 +180,9 @@ talk, draft, channel or report), and those of these that apply:
 
 Text is as the conversation shows it on a phone, its secrets hidden, so a
 word is told once it is whole. An agent that runs as one conversation
-streams notes to itself (`speakable` is false) and answers in `message`s.
+streams notes to itself (`speakable` is false) and answers in `message`s: the
+words it ends a turn on are a note as they stream, and when they answer the
+person they come whole in a `message`, to be said and shown from that alone.
 
 Where each message the phone sent the agent stands is an object with its `id`,
 `state`, `kept` (whether the conversation holds it), `by` (`person` or `hub`),

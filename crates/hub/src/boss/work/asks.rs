@@ -5,8 +5,10 @@
 //! most [`CARRIES_MAX`] times and further apart each time; past that it
 //! waits on the person, who is told the boss stalled on it. Only the boss
 //! closes an ask, never the hub on its behalf: with `crew.work`, by saying
-//! `done` as it tells the person, or by a reaction that is the whole answer;
-//! and only once it replied to them where they asked it ([`replied`]).
+//! `done` as it tells the person, by a reaction that is the whole answer,
+//! or by ending a turn with its reply to them while it waits on nothing for
+//! it ([`closed_by_reply`]); and only once it replied to them where they
+//! asked it ([`replied`]).
 
 use std::collections::HashSet;
 
@@ -90,11 +92,22 @@ pub fn ask_handle(n: &Notice) -> Option<String> {
         .then(|| handle(ask_id(n.notice.conversation, &n.notice.dedupe)))
 }
 
-/// The ask of `n`, when it is the person's words, made at `now`: open, the
-/// boss's, titled by their first line with all of them in its detail.
+/// The ask of `n`, when it is the person's words, made at `now`, held by
+/// `c` ([`asked`]).
 fn ask_of(c: &Conversation, n: &Notice, now: DateTime<Utc>) -> Option<WorkItem> {
-    let words = (n.notice.kind == NoticeKind::Person).then(|| words_of(&n.notice.text))?;
-    let dedupe = &n.notice.dedupe;
+    asked(c.id, c.root(), &n.notice, now).map(|ask| WorkItem {
+        held_by: c.holds(),
+        ..ask
+    })
+}
+
+/// The ask of `notice`, when it is the person's words given the
+/// conversation `to` of the family whose main is `root`, made at `now`:
+/// open, main's and the boss's, titled by their first line with all of them
+/// in its detail.
+pub fn asked(to: Uuid, root: Uuid, notice: &NewNotice, now: DateTime<Utc>) -> Option<WorkItem> {
+    let words = (notice.kind == NoticeKind::Person).then(|| words_of(&notice.text))?;
+    let dedupe = &notice.dedupe;
     Some(WorkItem {
         kind: ItemKind::Ask,
         title: first_line(&words),
@@ -102,8 +115,7 @@ fn ask_of(c: &Conversation, n: &Notice, now: DateTime<Utc>) -> Option<WorkItem> 
             .map(|w| clip(&w, TEXT_MAX))
             .unwrap_or_default(),
         source: Some(format!("{SOURCE}{dedupe}")),
-        held_by: c.holds(),
-        ..blank(ask_id(c.id, dedupe), c.root(), n.notice.at, now)
+        ..blank(ask_id(to, dedupe), root, notice.at, now)
     })
 }
 
@@ -229,8 +241,9 @@ pub async fn answered(
 
 /// What the boss is told when it closes an ask it never replied to.
 pub const UNREPLIED: &str = "Not closed: you haven't replied to the person since they asked \
-     this, and only crew.tell_person reaches them: your other words are working notes. Send them \
-     your answer with crew.tell_person first (done: true closes it as you tell them).";
+     this. Tell them your answer with crew.tell_person (done: true closes it as you tell them). \
+     Only in a turn given their words does ending it with your answer reach them, closing it \
+     unless it waits on something.";
 
 /// Whether the person still waits on a reply to `ask`, one of theirs: it is
 /// open, and nothing the boss said since reached them where they asked it.
@@ -355,6 +368,55 @@ pub(crate) async fn given_open(
     Ok(open)
 }
 
+/// What a session start is refused with when the person's request it is
+/// for has no name yet and the start gives it none.
+pub const UNNAMED: &str = "Not started: name this piece of work in a few words (name).";
+
+/// The person's request a session `c` starts is for: the ask `c` answers,
+/// when it is a helper, else the one open ask of theirs given its running
+/// turn, if just one is.
+async fn started_for(store: &dyn BossStore, c: &Conversation) -> Result<Option<WorkItem>> {
+    let ask = match c.child.as_ref().and_then(|k| k.helps()) {
+        Some(own) => store.item(own).await?,
+        None => match given_open(store, c, None).await?.as_slice() {
+            [one] => Some(one.clone()),
+            _ => None,
+        },
+    };
+    Ok(ask.filter(is_ask))
+}
+
+/// Names the person's request a session `c` starts is for
+/// ([`started_for`]) `named`, when it has no name yet; why not, said to the
+/// boss, when it has none and `named` gives it none it can take. Its title,
+/// their own words, stays as it is.
+pub(crate) async fn named_for_start(
+    store: &dyn BossStore,
+    c: &Conversation,
+    named: Option<&str>,
+) -> std::result::Result<(), String> {
+    let unread = |e: eyre::Report| {
+        tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the request a session is started for couldn't be read");
+        "Not started: Desk couldn't read the request it is for; try again in a moment.".to_string()
+    };
+    let Some(ask) = started_for(store, c)
+        .await
+        .map_err(unread)?
+        .filter(|a| a.name.is_none())
+    else {
+        return Ok(());
+    };
+    let name = match named.map(str::trim).filter(|n| !n.is_empty()) {
+        Some(said) => super::work_name(said).map_err(|why| format!("Not started: {why}"))?,
+        None => return Err(UNNAMED.into()),
+    };
+    store
+        .name_item(ask.id, ask.conversation, &name)
+        .await
+        .map_err(unread)?;
+    Ok(())
+}
+
 /// Closes as answered the asks `named` that `c` holds open, or those
 /// [`given_open`] gives when it names none, now `c`'s boss has told the
 /// person it is done with them; their handles.
@@ -432,6 +494,12 @@ pub async fn told_naming(
     }
 }
 
+/// Whether the boss's reply to the person, ending its turn, closes `ask`,
+/// one of theirs to `c`: `c` holds it open itself, with nothing it waits on.
+pub(crate) fn closed_by_reply(c: &Conversation, ask: &WorkItem) -> bool {
+    holds(c, ask) && stalled(ask)
+}
+
 /// Whether `item` is an ask the boss holds open with nothing it waits on:
 /// no session or person holds it, and no watch, due time or wait is said.
 fn stalled(item: &WorkItem) -> bool {
@@ -458,7 +526,8 @@ fn carry_notice(item: &WorkItem, at: DateTime<Utc>) -> NewNotice {
              mark it done with crew.work once it is; if it waits on something, update it to \
              waiting with what it waits on, and a watch or a due time. If you told the person the \
              whole answer with crew.tell_person already, mark it done with crew.work and tell them \
-             nothing more. Time {time} of \
+             nothing more. The words you end this turn with reach no one: tell them what you found \
+             with crew.tell_person (done: true closes it). Time {time} of \
              {CARRIES_MAX} it comes back: after that the person is told you stalled on it.\n{}",
             fenced(
                 &std::iter::once(line(item))

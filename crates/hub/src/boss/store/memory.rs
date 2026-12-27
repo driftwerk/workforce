@@ -13,7 +13,7 @@ use super::{
     HeldKind, Holder, LineWaits, NewDigest, NewNotice, NewSlackLine, Notice, NoticeKind,
     NoticeState, Opened, Pause, PauseWhy, Pausing, RoundupSlot, RoundupState, SameEvent, SetBy,
     SlackLine, SlackThread, Tally, Transcript, TurnDigest, UpdateSettings, Watch, WorkItem,
-    DIGEST_ATTEMPTS,
+    CLOSING_LINE, DIGEST_ATTEMPTS,
 };
 use crate::boss::channels::MAX_OPEN;
 use crate::boss::newer_word::given_to_turn;
@@ -96,6 +96,78 @@ impl Rows {
             }
         }
         true
+    }
+}
+
+impl Rows {
+    /// Leaves every notice of `id`'s not done done with `note` at `now`,
+    /// recording first, oldest first, each one `told` words for its main,
+    /// from the phone it came from: whether any was.
+    fn left(
+        &mut self,
+        id: Uuid,
+        note: &str,
+        now: DateTime<Utc>,
+        told: impl Fn(&Notice) -> Option<NewNotice>,
+    ) -> Result<bool> {
+        let left: Vec<(NewNotice, Option<bool>, Option<Uuid>)> = self
+            .inbox
+            .values()
+            .filter(|n| n.notice.conversation == id && n.state != NoticeState::Done)
+            .filter_map(|n| told(n).map(|notice| (notice, n.ended_well, n.phone)))
+            .collect();
+        let mut said = false;
+        for (notice, well, phone) in &left {
+            let seq = self.record_ended(notice, *well)?;
+            if let Some(told) = seq.and_then(|seq| self.inbox.get_mut(&seq)) {
+                told.phone = *phone;
+            }
+            said |= seq.is_some();
+        }
+        for n in self.notices(id).filter(|n| n.state != NoticeState::Done) {
+            n.state = NoticeState::Done;
+            n.done_at = Some(now);
+            n.note = Some(note.into());
+        }
+        Ok(said)
+    }
+
+    /// Hands what the child `id` acts on back to its main `root`, with the
+    /// sessions on it: every item it acted on.
+    fn given_back(&mut self, id: Uuid, root: Uuid) -> Vec<Uuid> {
+        let held: Vec<(Uuid, Option<Uuid>)> = self
+            .items
+            .values()
+            .filter(|i| i.held_by == Some(id) && i.conversation == root)
+            .map(|i| (i.id, i.parent))
+            .collect();
+        let ids: Vec<Uuid> = held.iter().map(|(item, _)| *item).collect();
+        for (item, _) in held
+            .iter()
+            .filter(|(_, parent)| parent.is_none_or(|p| !ids.contains(&p)))
+        {
+            self.handed(*item, Some(Some(id)), root);
+        }
+        ids
+    }
+
+    /// Whether [`BossStore::retire`] retires `c`, a child of `main`.
+    fn retiring(&self, main: Uuid, c: &Conversation) -> bool {
+        c.child.as_ref().is_some_and(|k| {
+            k.parent == main
+                && !k.helper
+                && !k.watch
+                && (k.retired_at.is_none()
+                    || k.state != ChannelState::Archived
+                    || self
+                        .inbox
+                        .values()
+                        .any(|n| n.notice.conversation == c.id && n.state != NoticeState::Done)
+                    || self
+                        .items
+                        .values()
+                        .any(|i| i.held_by == Some(c.id) && i.conversation == k.parent))
+        })
     }
 }
 
@@ -419,6 +491,7 @@ impl BossStore for MemoryBossStore {
         Ok(rows.conversation(id)?.clone())
     }
 
+    #[cfg(test)]
     async fn ensure_child(
         &self,
         id: Uuid,
@@ -482,16 +555,36 @@ impl BossStore for MemoryBossStore {
                 false => Err(eyre!("ask {ask} has a channel of its own, {}", there.id)),
             };
         }
+        if let Some(helper) = rows.conversations.get(&id).filter(|c| {
+            c.child
+                .as_ref()
+                .is_some_and(|k| k.parent == parent.id && k.helper)
+        }) {
+            return Ok(helper.clone());
+        }
         let key = parent.key.helper(ask);
-        if let Some(there) = rows.conversations.get_mut(&id) {
-            let thread = there.child.as_mut().filter(|c| {
-                c.parent == parent.id && c.is_thread() && c.state == ChannelState::Open
+        if let Some(there) = rows.conversations.get(&id) {
+            let adopted = there.child.as_ref().is_some_and(|thread| {
+                thread.parent == parent.id
+                    && thread.is_thread()
+                    && (thread.state == ChannelState::Open
+                        || (thread.is_retired() && rows.room_for(parent.id).is_ok()))
             });
-            let Some(thread) = thread else {
+            if !adopted {
                 return Err(eyre!("boss conversation {id} is another's"));
-            };
-            thread.item = Some(ask);
-            thread.helper = true;
+            }
+            let there = rows.conversation(id)?;
+            if let Some(thread) = there.child.as_mut() {
+                *thread = Child {
+                    item: Some(ask),
+                    helper: true,
+                    state: ChannelState::Open,
+                    done_at: None,
+                    archived_at: None,
+                    retired_at: None,
+                    ..thread.clone()
+                };
+            }
             there.key = key;
             return Ok(there.clone());
         }
@@ -511,7 +604,7 @@ impl BossStore for MemoryBossStore {
         id: Uuid,
         starts: i64,
         ask: Uuid,
-        brief: &NewNotice,
+        given: &[NewNotice],
     ) -> Result<Option<Conversation>> {
         let mut rows = self.rows.lock();
         let Some((parent, state)) = rows
@@ -534,21 +627,26 @@ impl BossStore for MemoryBossStore {
         if held.is_none_or(|(root, _)| root != parent) {
             return Err(eyre!("ask {ask} can't be handed to the helper {id}"));
         }
-        if let Some(child) = rows
-            .conversations
-            .get_mut(&id)
-            .and_then(|c| c.child.as_mut())
-        {
-            *child = Child {
-                state: ChannelState::Open,
-                done_at: None,
-                archived_at: None,
-                starts: starts + 1,
-                ..child.clone()
-            };
+        if let Some(there) = rows.conversations.get_mut(&id) {
+            let reopened = state != ChannelState::Open;
+            if reopened {
+                there.key = there.key.helper_for(ask);
+            }
+            if let Some(child) = there.child.as_mut() {
+                *child = Child {
+                    state: ChannelState::Open,
+                    done_at: None,
+                    archived_at: None,
+                    starts: starts + 1,
+                    item: if reopened { Some(ask) } else { child.item },
+                    ..child.clone()
+                };
+            }
         }
         rows.handed(ask, None, id);
-        rows.record(brief)?;
+        for notice in given {
+            rows.record(notice)?;
+        }
         rows.resumed(id, &PauseWhy::STARTED)?;
         Ok(Some(rows.conversation(id)?.clone()))
     }
@@ -577,30 +675,8 @@ impl BossStore for MemoryBossStore {
             archived_at: child.archived_at.or(Some(now)),
             ..child.clone()
         };
-        let left: Vec<(NewNotice, Option<bool>)> = rows
-            .inbox
-            .values()
-            .filter(|n| n.notice.conversation == id && n.state != NoticeState::Done)
-            .filter_map(|n| told(n).map(|notice| (notice, n.ended_well)))
-            .collect();
-        let mut said = false;
-        for (notice, well) in &left {
-            said |= rows.record_ended(notice, *well)?.is_some();
-        }
-        let held: Vec<Uuid> = rows
-            .items
-            .values()
-            .filter(|i| i.held_by == Some(id))
-            .map(|i| i.id)
-            .collect();
-        for item in held {
-            rows.handed(item, Some(Some(id)), root);
-        }
-        for n in rows.notices(id).filter(|n| n.state != NoticeState::Done) {
-            n.state = NoticeState::Done;
-            n.done_at = Some(now);
-            n.note = Some(note.into());
-        }
+        let said = rows.left(id, note, now, told)?;
+        rows.given_back(id, root);
         Ok(Some((rows.conversation(id)?.clone(), said)))
     }
 
@@ -616,11 +692,18 @@ impl BossStore for MemoryBossStore {
         let key = parent.key.child(None, anchor);
         let mut rows = self.rows.lock();
         rows.conversation(parent.id)?;
-        if let Some(there) = rows.conversations.values().find(|c| {
+        if let Some(there) = rows.conversations.values_mut().find(|c| {
             c.child
                 .as_ref()
                 .is_some_and(|c| c.parent == parent.id && c.watch)
         }) {
+            if let Some(watch) = there.child.as_mut() {
+                if watch.state != ChannelState::Open {
+                    watch.state = ChannelState::Open;
+                    watch.done_at = None;
+                    watch.archived_at = None;
+                }
+            }
             return Ok(there.clone());
         }
         if rows.conversations.contains_key(&id) || rows.of(&key).is_some() {
@@ -643,34 +726,74 @@ impl BossStore for MemoryBossStore {
         }))
     }
 
-    async fn promote(&self, thread: Uuid, item: Uuid) -> Result<Option<Conversation>> {
+    async fn retire_due(&self, main: Uuid) -> Result<bool> {
+        let rows = self.rows.lock();
+        Ok(rows.conversations.values().any(|c| rows.retiring(main, c)))
+    }
+
+    async fn retire(
+        &self,
+        main: Uuid,
+        note: &str,
+        told: &(dyn for<'n> Fn(&'n Conversation, &'n Notice) -> Option<NewNotice> + Send + Sync),
+        back: &(dyn for<'w> Fn(&'w [WorkItem]) -> Option<NewNotice> + Send + Sync),
+    ) -> Result<Vec<Conversation>> {
+        let now = Utc::now();
         let mut rows = self.rows.lock();
-        let Some(parent) = rows
-            .conversations
-            .get(&thread)
-            .and_then(|c| c.child.as_ref())
-            .filter(|c| c.is_thread() && c.state == ChannelState::Open)
-            .map(|c| c.parent)
-        else {
-            return Ok(None);
+        let due: Vec<Uuid> = rows
+            .sorted(|c| rows.retiring(main, c))
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        let mut retired = Vec::with_capacity(due.len());
+        let mut came_back = Vec::new();
+        for id in due {
+            let c = rows.conversation(id)?;
+            let Some(child) = c.child.as_mut() else {
+                continue;
+            };
+            let closes = child.retired_at.is_none() && child.state != ChannelState::Archived;
+            *child = Child {
+                state: ChannelState::Archived,
+                done_at: child.done_at.or(Some(now)),
+                archived_at: child.archived_at.or(Some(now)),
+                retired_at: child.retired_at.or(Some(now)),
+                retired_item: child.retired_item.or(child.item),
+                item: None,
+                ..child.clone()
+            };
+            let c = c.clone();
+            rows.left(id, note, now, |n| told(&c, n))?;
+            came_back.extend(rows.given_back(id, main));
+            for charge in rows
+                .charges
+                .values_mut()
+                .filter(|charge| charge.conversation == id && charge.root == main)
+            {
+                charge.conversation = main;
+                charge.since = now;
+            }
+            if closes && rows.slack_threads.get(&id).is_some_and(|t| t.ts.is_some()) {
+                rows.owed.insert((id, CLOSING_LINE.to_string()));
+            }
+            retired.push(c);
+        }
+        let open_back = |id: &Uuid| {
+            rows.items
+                .get(id)
+                .filter(|i| i.state.is_open() && came_back.contains(id))
         };
-        let top = rows
-            .items
-            .get(&item)
-            .is_some_and(|i| i.conversation == parent && i.parent.is_none() && i.state.is_open());
-        let taken = rows.conversations.values().any(|c| {
-            c.child
-                .as_ref()
-                .is_some_and(|c| c.parent == parent && c.item == Some(item))
-        });
-        if !top || taken {
-            return Ok(None);
+        let mut open: Vec<WorkItem> = came_back
+            .iter()
+            .filter_map(open_back)
+            .filter(|i| i.parent.as_ref().and_then(open_back).is_none())
+            .cloned()
+            .collect();
+        open.sort_by_key(|i| (i.created_at, i.id));
+        if let Some(notice) = back(&open) {
+            rows.record(&notice)?;
         }
-        let c = rows.conversation(thread)?;
-        if let Some(child) = c.child.as_mut() {
-            child.item = Some(item);
-        }
-        Ok(Some(c.clone()))
+        Ok(retired)
     }
 
     async fn set_channel_state(
@@ -682,7 +805,7 @@ impl BossStore for MemoryBossStore {
         let Some(c) = rows.conversations.get_mut(&id) else {
             return Ok(None);
         };
-        let Some(child) = c.child.as_mut() else {
+        let Some(child) = c.child.as_mut().filter(|k| !k.is_retired()) else {
             return Ok(None);
         };
         let now = Utc::now();
@@ -731,20 +854,6 @@ impl BossStore for MemoryBossStore {
             }
         }
         Ok(archived)
-    }
-
-    async fn done_again(&self, id: Uuid) -> Result<()> {
-        if let Some(child) = self
-            .rows
-            .lock()
-            .conversations
-            .get_mut(&id)
-            .and_then(|c| c.child.as_mut())
-            .filter(|c| c.state == ChannelState::Done)
-        {
-            child.done_at = Some(Utc::now());
-        }
-        Ok(())
     }
 
     async fn hand(&self, item: Uuid, to: Uuid) -> Result<bool> {
@@ -1736,6 +1845,38 @@ impl BossStore for MemoryBossStore {
         Ok(Some(kept.clone()))
     }
 
+    async fn name_item(
+        &self,
+        id: Uuid,
+        conversation: Uuid,
+        name: &str,
+    ) -> Result<Option<WorkItem>> {
+        let mut rows = self.rows.lock();
+        Ok(rows
+            .items
+            .get_mut(&id)
+            .filter(|i| i.conversation == conversation)
+            .map(|kept| {
+                kept.name = Some(name.to_string());
+                kept.updated_at = Utc::now();
+                kept.clone()
+            }))
+    }
+
+    async fn forget_unheld(&self, id: Uuid) -> Result<bool> {
+        let mut rows = self.rows.lock();
+        let loose = rows.items.get(&id).is_some_and(|i| i.held_by.is_none())
+            && !rows.items.values().any(|i| i.parent == Some(id))
+            && !rows
+                .conversations
+                .values()
+                .any(|c| c.child.as_ref().is_some_and(|k| k.item == Some(id)));
+        if loose {
+            rows.items.remove(&id);
+        }
+        Ok(loose)
+    }
+
     async fn items(&self, conversation: Uuid, open_only: bool) -> Result<Vec<WorkItem>> {
         let mut items: Vec<WorkItem> = self
             .rows
@@ -1962,6 +2103,22 @@ impl BossStore for MemoryBossStore {
             rows.record(notice)?;
         }
         Ok(paid)
+    }
+
+    async fn claim_owed(&self, conversation: Uuid, what: &str) -> Result<bool> {
+        Ok(self
+            .rows
+            .lock()
+            .owed
+            .remove(&(conversation, what.to_string())))
+    }
+
+    async fn owe_again(&self, conversation: Uuid, what: &str) -> Result<()> {
+        self.rows
+            .lock()
+            .owed
+            .insert((conversation, what.to_string()));
+        Ok(())
     }
 
     async fn hold(&self, held: &Held) -> Result<bool> {
@@ -2490,6 +2647,8 @@ fn opened(parent: Uuid, anchor: &str) -> Child {
         watch: false,
         helper: false,
         starts: 0,
+        retired_at: None,
+        retired_item: None,
     }
 }
 

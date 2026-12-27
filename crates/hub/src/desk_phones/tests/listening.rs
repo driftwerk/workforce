@@ -15,9 +15,13 @@ use workforce_desk::phone_message_store::{Begun, MessageState};
 use workforce_postgres::test_support::with_test_database;
 
 use super::*;
+use crate::boss::closing::{BossTurn, Closing};
+use crate::boss::hands::HubHands;
 use crate::boss::helpers;
 use crate::boss::inbox::given_as;
+use crate::boss::limit::Round;
 use crate::boss::person::SPOKEN;
+use crate::boss::runner::{Ended, Hands as _};
 use crate::boss::store::NewNotice;
 use crate::boss::work::asks::{self, TAKEN_BACK};
 use crate::desk_crew::conversing::cards::put_card;
@@ -1898,7 +1902,7 @@ async fn what_a_helper_says_is_of_what_it_was_asked_whatever_its_boss_is_on() {
         for (mark, id) in marks.into_iter().zip([from_computer, from_phone]) {
             let (main, asked) = begins(mark).await;
             let sessions = scout.sessions.as_ref();
-            let started = helpers::start(bosses, sessions, &main, &asked, "", chrono_tz::UTC);
+            let started = helpers::start(bosses, sessions, &main, &asked, "", None, chrono_tz::UTC);
             let (helper, _) = started.await.unwrap();
             store
                 .settle(conversation, &main.latest_turn())
@@ -1984,7 +1988,7 @@ async fn what_a_helper_answers_is_heard_as_the_answer_and_a_stop_leaves_it_be() 
         let scout = hub.scout();
         let bosses = hub.phones.state.boss.as_ref().unwrap();
         let sessions = scout.sessions.as_ref();
-        let (helper, _) = helpers::start(bosses, sessions, &main, &asked, "", chrono_tz::UTC)
+        let (helper, _) = helpers::start(bosses, sessions, &main, &asked, "", None, chrono_tz::UTC)
             .await
             .unwrap();
         store.settle(conversation, &turn).await.unwrap();
@@ -2024,12 +2028,36 @@ async fn what_a_helper_answers_is_heard_as_the_answer_and_a_stop_leaves_it_be() 
         let beside =
             BroadcastMessage::new(helper.id.to_string(), "message", "Reading its queries.");
         hub.broadcasts(beside);
+        // Asked in its thread on the computer, it says something of that too.
+        let helper = store.conversation(helper.id).await.unwrap().unwrap();
+        let row = helper.anchor().unwrap();
+        let there = NewNotice {
+            conversation: helper.id,
+            dedupe: format!("thread:{row}:m1"),
+            text: "How far is it?".into(),
+            ..given[0].notice.clone()
+        };
+        let seq = store.record(&there).await.unwrap().unwrap();
+        let mut words = store.pending(helper.id, 10).await.unwrap();
+        words.retain(|n| n.seq == seq);
+        let turn = helper.latest_turn();
+        store.give(helper.id, &[seq], &turn).await.unwrap();
+        asks::track(store.as_ref(), &helper, &words).await.unwrap();
+        let tells = async |tell: Value| {
+            let tool = scout.tools.get("crew.tell_person").unwrap();
+            let tell = tool.execute(tell);
+            let told = CURRENT_SESSION_ID.scope(helper.id.to_string(), tell).await;
+            let told = told.unwrap();
+            assert!(told.success, "{:?}", told.error);
+        };
+        tells(json!({ "text": "Half way." })).await;
+        let heard = next(&mut ws).await;
+        assert_eq!(
+            (&heard["content"], &heard["answers"]),
+            (&json!("Half way."), &json!([row]))
+        );
         let answer = "It scans every row.";
-        let tell = scout.tools.get("crew.tell_person").unwrap();
-        let tell = tell.execute(json!({ "text": answer, "done": true }));
-        let told = CURRENT_SESSION_ID.scope(helper.id.to_string(), tell).await;
-        let told = told.unwrap();
-        assert!(told.success, "{:?}", told.error);
+        tells(json!({ "text": answer, "done": true, "ask": asked.id })).await;
         let heard = next(&mut ws).await;
         assert_eq!(
             (&heard["content"], &heard["answer"], &heard["answers"]),
@@ -2038,6 +2066,74 @@ async fn what_a_helper_answers_is_heard_as_the_answer_and_a_stop_leaves_it_be() 
         let (answered, _) = stands(&mut ws, id, "answered").await;
         assert_eq!(answered["replies"], json!([heard["id"]]));
         assert_eq!(answered["why"], Value::Null);
+    })
+    .await;
+}
+
+/// The words a boss ends a turn on what the person said with reach the phone
+/// as one message, said aloud, that answers each of theirs; as they were
+/// written they were a note to itself, and the conversation shows them once.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_words_a_boss_ends_a_turn_on_are_heard_once_as_the_answer_to_each_message() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub_conversing(pool, dir.path()).await;
+        hub.gated().await;
+        let shows = hub.phones.state.broadcast_tx.clone();
+        session_push::install(SessionPush::new(None, shows));
+        let (conversation, store) = hub.conversation().await;
+        let phone = hub.paired(false).await;
+        let app = hub.app(phone).await;
+        let ids = [(); 2].map(|()| Uuid::new_v4());
+        for id in ids {
+            let body = json!({ "id": id, "text": "Is it out?", "spoken": true });
+            assert_eq!(ask(&app, "POST", SAY, body).await.0, StatusCode::OK);
+        }
+        store.begin_turn(conversation).await.unwrap();
+        let main = store.conversation(conversation).await.unwrap().unwrap();
+        let turn = main.latest_turn();
+        let given = store.pending(conversation, 10).await.unwrap();
+        let seqs: Vec<i64> = given.iter().map(|n| n.seq).collect();
+        store.give(conversation, &seqs, &turn).await.unwrap();
+        asks::track(store.as_ref(), &main, &given).await.unwrap();
+        let mut ws = hub.listening(phone).await;
+
+        let crew = crate::desk_crew::for_state(&hub.phones.state).unwrap();
+        let hands = HubHands::new(&crew, Bosses::local(Arc::clone(&store)));
+        let Round::Run(work) = hands.before_round(&main).await.unwrap() else {
+            panic!("nothing holds it");
+        };
+        let round = format!("{} Is it out?", crate::desk_surface::CHECK_IN);
+        let turn = BossTurn::new(turn, &given);
+        let ended = hands.run(&main, &round, &turn, work).await;
+        let Ended::Kept { closing, .. } = ended else {
+            panic!("{ended:?}");
+        };
+        assert_eq!(closing, Closing::Answered);
+
+        let frames = until(&mut ws, "turn_end").await;
+        let spoken: Vec<&Value> = frames.iter().filter(|f| f["speakable"] == true).collect();
+        let [reply] = spoken.as_slice() else {
+            panic!("said once: {frames:?}");
+        };
+        assert_eq!(
+            (&reply["type"], &reply["content"], &reply["answer"]),
+            (&json!("message"), &json!("Shipped."), &json!(true))
+        );
+        assert_eq!(reply["answers"], json!(ids));
+        let (_, read) = ask(&app, "GET", "/api/desk/conversations/scout", Value::Null).await;
+        let shown = read["messages"].as_array().unwrap().iter();
+        let shown: Vec<&Value> = shown
+            .filter(|m| m["text"] == "Shipped." && m["note"] != true)
+            .map(|m| &m["id"])
+            .collect();
+        assert_eq!(shown, [&reply["id"]], "{read}");
+        let kept = hub.other.store();
+        let kept = kept.phone_messages(phone, "scout", &ids).await.unwrap();
+        assert_eq!(kept.len(), 2);
+        for message in kept {
+            assert_eq!(json!(message.replies), json!([reply["id"]]));
+        }
     })
     .await;
 }

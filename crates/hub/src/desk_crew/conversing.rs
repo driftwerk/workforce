@@ -35,7 +35,7 @@ use crate::boss::channels::{Event, Said};
 use crate::boss::deliver::{self, Word};
 use crate::boss::roundup::Asked;
 use crate::boss::runner::Hands;
-use crate::boss::store::{BossStore, Conversation, PauseWhy, SetBy};
+use crate::boss::store::{BossStore, Conversation, PauseWhy, SetBy, WorkItem};
 use crate::boss::tools::allowed::{allowed, Acting, Allowed, Control, Recipient, Ticket};
 use crate::boss::{newer_word, person, slack};
 
@@ -46,13 +46,33 @@ pub(crate) use route::{
 /// What the boss tells the person with `crew.tell_person`: `text`, in the
 /// thread of its DM `place` names, or the DM; of `kind` when it isn't their
 /// answer; finishing what they asked when `done`, those of their messages
-/// `asks` names by their handles when it names any.
+/// `asks` names by their handles when it names any. A turn's reply is
+/// their `answer`, never held by their settings.
 pub(crate) struct Telling<'a> {
     pub text: &'a str,
     pub place: Option<&'a str>,
     pub kind: Option<EventKind>,
     pub done: bool,
     pub asks: &'a [String],
+    pub answer: Option<Answer<'a>>,
+}
+
+/// What a turn's reply to the person is posted as.
+#[derive(Clone, Copy)]
+pub(crate) struct Answer<'a> {
+    /// The id it is posted under, once however often it is told.
+    pub id: &'a str,
+    /// The asks it answers, those it doesn't finish among them.
+    pub to: &'a [Uuid],
+}
+
+/// The person's asks `ids`, those that are there still.
+async fn asked(store: &dyn BossStore, ids: &[Uuid]) -> Result<Vec<WorkItem>, String> {
+    let mut asks = Vec::new();
+    for id in ids {
+        asks.extend(store.item(*id).await.map_err(|_| UNTOLD)?);
+    }
+    Ok(asks)
 }
 
 /// What a tell Desk couldn't post just now is answered with.
@@ -1011,12 +1031,15 @@ impl CrewHub {
             kind,
             done,
             asks,
+            answer,
         } = told;
         let bosses = self.bosses().ok_or("Not told: Desk is not running.")?;
         let store = bosses.store.as_ref();
         let named = crate::boss::helpers::asks_named(store, c, asks).await?;
         if crate::boss::helpers::is_helper(c) {
-            return self.helper_tells(b, c, text, kind, done, &named).await;
+            return self
+                .helper_tells(b, c, text, (kind, answer), done, &named)
+                .await;
         }
         let given = crate::boss::dm::last_given(store, c.id, place)
             .await
@@ -1040,46 +1063,63 @@ impl CrewHub {
         let word = Word {
             text: text.to_string(),
             thread: thread.clone(),
-            saying: deliver::telling(answers, kind),
+            saying: match answer {
+                Some(_) => Saying::Answer,
+                None => deliver::telling(answers, kind),
+            },
             event: c.latest_turn(),
         };
         let in_dm = thread.is_none() && c.child.is_none();
-        let mut asks = Vec::new();
-        if in_dm {
-            for id in &named {
-                asks.extend(store.item(*id).await.map_err(|_| UNTOLD)?);
-            }
-        }
+        let asks = match in_dm {
+            true => asked(store, answer.map_or(named.as_slice(), |to| to.to)).await?,
+            false => Vec::new(),
+        };
         let target = person::told_in(c, thread.clone());
         let tz = self.desk().timezone();
         let row = std::sync::OnceLock::new();
-        let delivered = deliver::deliver(
-            store,
-            c,
-            &b.oversight.updates.cadence,
-            tz,
-            &word,
-            |stamp| async {
-                let delivery =
-                    crate::desk_surface::Delivery::told(text, Some(c.latest_turn())).stamped(stamp);
-                let id = Uuid::new_v4().to_string();
-                let post = crate::desk_surface::deliver_as(
-                    &b.service,
-                    &c.key.person,
-                    &target,
-                    delivery,
-                    id.clone(),
-                );
-                self.posted_to_phones(&b.service, c, &asks, &id, post)
-                    .await
-                    .map(|told| drop(row.set(told.message_id)))
-            },
-        )
-        .await
-        .map_err(|e| {
-            tracing::warn!(error = %format!("{e:#}"), "a boss's post to the person failed");
-            UNTOLD.to_string()
-        })?;
+        let posted = answer.filter(|to| {
+            let sessions = b.service.sessions.as_ref();
+            sessions
+                .find(&target.channel, &c.key.person)
+                .ok()
+                .flatten()
+                .and_then(|head| sessions.get(&head.id).ok().flatten())
+                .is_some_and(|s| s.messages.iter().any(|m| m.id == to.id))
+        });
+        let delivered = match posted {
+            Some(to) => {
+                self.phone_told(c, &asks, to.id).await;
+                let _ = row.set(to.id.to_string());
+                deliver::Delivered::Now
+            }
+            None => deliver::deliver(
+                store,
+                c,
+                &b.oversight.updates.cadence,
+                tz,
+                &word,
+                |stamp| async {
+                    let delivery = crate::desk_surface::Delivery::told(text, Some(c.latest_turn()))
+                        .stamped(stamp);
+                    let id = answer.map_or_else(|| Uuid::new_v4().to_string(), |to| to.id.into());
+                    let post = crate::desk_surface::deliver_as(
+                        &b.service,
+                        &c.key.person,
+                        &target,
+                        delivery,
+                        id.clone(),
+                    );
+                    self.posted_to_phones(&b.service, c, &asks, &id, post)
+                        .await
+                        .map(|told| drop(row.set(told.message_id)))
+                },
+            )
+            .await
+            .map_err(|e| {
+                tracing::warn!(error = %format!("{e:#}"), "a boss's post to the person failed");
+                UNTOLD.to_string()
+            })?,
+        };
         if let Some(row) = row.get().filter(|_| in_dm) {
             self.phone_replied(store, c, row).await;
         }
@@ -1106,8 +1146,10 @@ impl CrewHub {
             };
             self.told_main(c, &said).await;
         }
-        let slack = slack::post(self, c, slack::Post::Text(text)).await;
-        let said = slack::said_with(told, slack);
+        let said = match posted {
+            Some(_) => "Told the person already.".to_string(),
+            None => slack::said_with(told, slack::post(self, c, slack::Post::Text(text)).await),
+        };
         Ok(json!(
             crate::boss::work::asks::told_naming(store, c, said, done, Some(&answered), &named)
                 .await
@@ -1128,7 +1170,7 @@ impl CrewHub {
         b: &Bound,
         c: &Conversation,
         text: &str,
-        kind: Option<EventKind>,
+        (kind, answer): (Option<EventKind>, Option<Answer<'_>>),
         done: bool,
         named: &[Uuid],
     ) -> Result<Value, String> {
@@ -1150,10 +1192,22 @@ impl CrewHub {
             tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "whether a helper's answer was posted couldn't be read");
             UNTOLD
         };
-        let once = (done && !answers.is_empty()).then(|| {
-            let starts = c.child.as_ref().map_or(0, |k| k.starts);
-            helpers::answer_id(c.id, starts, &answers)
+        let once = answer.map(|to| to.id.to_string()).or_else(|| {
+            (done && !answers.is_empty()).then(|| {
+                let starts = c.child.as_ref().map_or(0, |k| k.starts);
+                helpers::answer_id(c.id, starts, &answers)
+            })
         });
+        let phones = match answer {
+            Some(to) => asked(store, to.to).await?,
+            None if named.is_empty() => {
+                let on_thread = helpers::is_on_its_thread(store, &c).await.map_err(unread)?;
+                let finishes = |a: &&WorkItem| done && a.state.is_open();
+                let answered = answers.iter().filter(|a| !on_thread || finishes(a));
+                answered.cloned().collect()
+            }
+            None => answers.clone(),
+        };
         let posted = match &once {
             Some(id) => sessions
                 .get_or_create(&target.channel, &c.key.person, &c.key.agent)
@@ -1166,7 +1220,7 @@ impl CrewHub {
         let said = match posted {
             true => {
                 if let Some(id) = &once {
-                    self.phone_told(&c, &answers, id).await;
+                    self.phone_told(&c, &phones, id).await;
                 }
                 "Told the person already, under their message.".to_string()
             }
@@ -1174,7 +1228,10 @@ impl CrewHub {
                 let word = Word {
                     text: text.to_string(),
                     thread: None,
-                    saying: deliver::telling(done || kind.is_none(), kind),
+                    saying: match answer {
+                        Some(_) => Saying::Answer,
+                        None => deliver::telling(done || kind.is_none(), kind),
+                    },
                     event: c.latest_turn(),
                 };
                 let tz = self.desk().timezone();
@@ -1197,7 +1254,7 @@ impl CrewHub {
                             delivery,
                             id.clone(),
                         );
-                        self.posted_to_phones(&b.service, &c, &answers, &id, post)
+                        self.posted_to_phones(&b.service, &c, &phones, &id, post)
                             .await
                             .map(drop)
                     },

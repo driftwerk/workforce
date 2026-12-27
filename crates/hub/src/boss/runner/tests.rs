@@ -76,7 +76,9 @@ struct Fake {
     fleet: Fleet,
     mid_run: bool,
     script: Mutex<VecDeque<Turn>>,
-    inputs: Mutex<Vec<String>>,
+    /// Each turn's input, with the conversation it was given to: a sweep
+    /// on a store the tests share wakes any conversation waiting there.
+    inputs: Mutex<Vec<(Uuid, String)>>,
     follow_ups: Mutex<Vec<String>>,
     followed: Mutex<Vec<String>>,
     said: Mutex<Vec<String>>,
@@ -112,6 +114,8 @@ struct Fake {
     rounds: Mutex<Option<(u32, u32)>>,
     /// The phones whose words each turn began on.
     phones: Mutex<Vec<HashSet<Uuid>>>,
+    /// The retired children whose turns it stopped.
+    stopped: Mutex<Vec<Uuid>>,
 }
 
 impl Fake {
@@ -143,6 +147,7 @@ impl Fake {
             limited_phones: Mutex::default(),
             rounds: Mutex::default(),
             phones: Mutex::default(),
+            stopped: Mutex::default(),
         })
     }
 
@@ -168,7 +173,17 @@ impl Fake {
     }
 
     fn inputs(&self) -> Vec<String> {
-        self.inputs.lock().clone()
+        self.inputs.lock().iter().map(|(_, i)| i.clone()).collect()
+    }
+
+    /// The inputs given to `c`'s turns alone, oldest first.
+    fn inputs_of(&self, c: Uuid) -> Vec<String> {
+        self.inputs
+            .lock()
+            .iter()
+            .filter(|(of, _)| *of == c)
+            .map(|(_, input)| input.clone())
+            .collect()
     }
 }
 
@@ -246,7 +261,7 @@ impl Hands for Fake {
         }
         self.works.lock().push(work);
         self.phones.lock().push(turn.phones());
-        self.inputs.lock().push(input.to_string());
+        self.inputs.lock().push((c.id, input.to_string()));
         let gate = self.gate.notified();
         self.began.notify_waiters();
         if *self.held.lock() {
@@ -310,8 +325,6 @@ impl Hands for Fake {
         self.said_in.lock().push(word.thread);
     }
 
-    async fn spread(&self, _: &Conversation) {}
-
     async fn compact(&self, _: &Conversation) {
         let gate = self.compaction_gate.notified();
         *self.compactions.lock() += 1;
@@ -356,6 +369,12 @@ impl Hands for Fake {
 
     async fn still_needs(&self, _: &Conversation, _: &str) -> bool {
         true
+    }
+
+    async fn keep_up(&self, _: &Conversation) {}
+
+    async fn stop_retired(&self, retired: &[Conversation]) {
+        self.stopped.lock().extend(retired.iter().map(|c| c.id));
     }
 
     fn timezone(&self) -> Tz {
@@ -811,12 +830,13 @@ pub(super) async fn a_turn_lost_with_its_replica_is_given_again_said_so(store: A
     );
 
     runner(&store, &next).swept(Duration::ZERO).await.unwrap();
-    let (kept, ran, id) = (&store, &next, c.id);
-    until(
-        || async move { kept.pending(id, 10).await.unwrap().is_empty() && ran.inputs().len() == 1 },
-    )
+    // The sweep wakes whatever waits in the store, which the Postgres run
+    // shares with the tests before this one: only `c`'s turns are counted.
+    until(|| async {
+        store.pending(c.id, 10).await.unwrap().is_empty() && next.inputs_of(c.id).len() == 1
+    })
     .await;
-    let inputs = next.inputs();
+    let inputs = next.inputs_of(c.id);
     assert!(
         inputs[0].contains("(again: you may have seen this"),
         "the sweep found it, no new notice needed: {}",
@@ -2063,10 +2083,65 @@ pub(super) async fn a_turn_stopped_for_a_message_a_helper_is_on_leaves_it_to_the
     }
 }
 
+/// A child retired while its turn runs: the turn, stopped, ends there,
+/// what it was given reaches main, and it takes no turn again.
+pub(super) async fn a_child_retired_mid_turn_takes_no_more_and_what_it_was_given_reaches_main(
+    store: Arc<dyn BossStore>,
+) {
+    let fake = Fake::new(&Fleet::default(), true, [Turn::Stopped, Turn::Kept]);
+    let r = runner(&store, &fake);
+    let main = conversation(store.as_ref()).await;
+    let child = store
+        .ensure_child(Uuid::new_v4(), &main, None, "row-1")
+        .await
+        .unwrap();
+    person(
+        store.as_ref(),
+        &child,
+        "thread:row-1:m1",
+        "Is the deploy out?",
+    )
+    .await;
+    fake.hold();
+    let task = begun(&r, &fake, &child).await;
+    let retired = crate::boss::channels::retire(&r.bosses, main.id)
+        .await
+        .unwrap();
+    assert_eq!(retired.iter().map(|c| c.id).collect::<Vec<_>>(), [child.id]);
+    fake.open();
+    task.await.unwrap();
+
+    person(store.as_ref(), &child, "thread:row-1:m2", "And the docs?").await;
+    r.woken(child.id).await.unwrap();
+    assert_eq!(fake.inputs().len(), 1, "no turn after it was retired");
+    assert_eq!(
+        *fake.stopped.lock(),
+        [child.id],
+        "retired again for what reached it, its turn stopped"
+    );
+    let now = store.conversation(child.id).await.unwrap().unwrap();
+    assert!(now.pause.is_none(), "its stop pauses nothing");
+    assert_eq!(store.tally(child.id).await.unwrap().pending, 0);
+    let told: Vec<String> = store
+        .pending(main.id, 10)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|n| n.notice.text)
+        .collect();
+    for words in ["Is the deploy out?", "And the docs?"] {
+        assert!(
+            told.iter().any(|t| t.contains(words)),
+            "{words} reaches main: {told:?}"
+        );
+    }
+}
+
 contract!(
     a_turn_stopped_for_a_message_and_as_a_whole_stays_paused,
     a_turn_stopped_for_a_message_a_helper_is_on_leaves_it_to_the_helper,
     a_turn_stopped_for_a_message_goes_on_to_what_was_said_since,
+    a_child_retired_mid_turn_takes_no_more_and_what_it_was_given_reaches_main,
     a_turn_that_replied_to_the_person_is_given_no_more,
     a_turn_answering_for_another_is_the_persons_as_that_one_was,
     a_turn_that_left_the_person_unanswered_is_given_one_more_to_answer_them,

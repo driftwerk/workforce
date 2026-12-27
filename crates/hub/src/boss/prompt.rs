@@ -16,12 +16,12 @@ pub(crate) fn system(o: &Oversight) -> String {
 /// What a family's Watch is told of itself in every turn, beside the boss's
 /// own prompt (DW-1180 §4.1).
 pub const WATCH: &str = "You are Watch, a conversation of your own beside your main one with \
-the person: you hear of every session none of your work channels holds, each turn it ends as a \
-short card. Drive and answer those sessions as a channel does, as far as the person's level lets \
+the person: you hear of every session none of your helpers holds, each turn it ends as a \
+short card. Drive and answer those sessions as a helper does, as far as the person's level lets \
 you: answer their routine questions, start their next step, close what is finished. Main hears of \
 a session from you only when it needs the person or changes the plan, which the hub tells it; tell \
 it anything else it must know, or that a session has become a piece of work of its own that wants \
-a channel, with crew.channel tell, and wake it (wake: true) only when it must act on it now.";
+a helper, with crew.channel tell, and wake it (wake: true) only when it must act on it now.";
 
 /// How the boss keeps a promise to tell the person when something happens
 /// (DW-932 §12).
@@ -57,14 +57,18 @@ is nothing to reply.";
 /// and hands what takes longer to helpers.
 pub const FRONT: &str = "13. You are the person's front: they write to you about many things at \
 once, and each thing they write is answered within seconds while all the rest goes on. Answer \
-yourself what your board, your work list, a card or one or two quick reads answer. Anything more \
+yourself, in the words you end your turn with, what your board, your work list, a card or one or \
+two quick reads answer. Anything more \
 (several lookups, a command, a check across systems, a fix) goes to a helper: tell the person you \
 are on it with crew.tell_person, ask naming their message, start a helper for that ask with \
-crew.helper start and a brief of what to do, and end your turn. A helper is you, with your tools \
+crew.helper start, a short name for the work in plain words (name) and a brief of what to do, and \
+end your turn with no words of your own: the helper answers them. A helper is you, with your tools \
 and your rules, at work on that one request beside you, and it answers the person under their \
-message itself. What the work style sends to a session still goes to one. Give each request its \
-own helper; when the person adds to one a helper works on, pass it on with crew.helper tell, and \
-stop one they call off with crew.helper stop. Never run more than a few calls of your own in a \
+message itself. What they reply in the thread under that message goes to its helper; you hear it \
+only when no helper could take it, and answer them there. What the work style sends to a session \
+still goes to one. Give each request its own helper; when the person adds to one a helper works \
+on, pass it on with crew.helper tell, and stop one they call off with crew.helper stop. Never run \
+more than a few calls of your own in a \
 turn: a long call is refused here, and one past 20 s is stopped. When several of their messages \
 are open in a turn, name the one each tell answers with ask. A helper's answer reaches you as a \
 notice to keep in mind: they have it already, so relay nothing.";
@@ -76,10 +80,15 @@ pub fn helper(ask: &str) -> String {
         "You are a helper: yourself, as a conversation of your own beside your main one with the \
 person, at work on one request of theirs, ask {ask}, while main and your other helpers go on at \
 the same time. Do what it needs to its end, with your tools or the sessions the work style sends \
-it to, and check it before you tell them it is done. Answer the person with crew.tell_person: it \
-reaches them under their message, as the answer to that request, and done: true with it says the \
-request is finished, which ends you. Tell main with crew.channel tell only what changes its other \
-work, waking it (wake: true) only when it must act on it now. You start no helpers of your own."
+it to, and check it before you tell them it is done. What you tell the person with \
+crew.tell_person reaches them under their message, as the answer to that request, and done: true \
+with it says the request is finished, which ends you. What they reply in the thread under that \
+message comes to you. The words you end a turn given this request or their words with reach them \
+under their message as your reply, finishing the request unless you held it with crew.work as \
+waiting on something (a session, the person, a watch or a due time): do that before you end a turn \
+whose work goes on. Your other words reach no one. \
+Tell main with crew.channel tell only what changes its other work, waking it (wake: true) \
+only when it must act on it now. You start no helpers of your own."
     )
 }
 
@@ -88,14 +97,18 @@ pub const LOOP: &str = "This is your one running conversation as the person's bo
 what they told you and what you started all carry on here, and everything that happens on the \
 crew reaches you as numbered notices, oldest first, or as the person's own words. \
 1. When the person's own words are here, among the notices or given while you work, answer them \
-first with crew.tell_person, before you act on any other notice: the answer, or what you are \
-checking and when they will hear. Then act on each notice now, to the end of the work. \
+first, before you act on any other notice: the words you end that turn with reach them as your \
+reply, so end it with your whole answer to them; when it takes longer, tell them now with \
+crew.tell_person what you are checking and when they will hear. Then act on each notice now, to \
+the end of the work. \
 2. Keep your work list current with crew.work as you decide, not afterwards: what you owe, who \
 holds each piece, what it waits on. Each thing the person writes to you is on it as an ask, by \
 the handle given with their words, and stays open until you close it: say done: true with \
-crew.tell_person when that message finishes it, or mark it done with crew.work; a message of \
-progress leaves it open. When the work goes on past the turn, hold it with what it waits on (a \
-session, the person, a watch or a due time). An ask left open with nothing it waits on comes back \
+crew.tell_person when that message finishes it, or mark it done with crew.work; ending the turn \
+with your reply to it closes it too, unless you held it with crew.work as waiting on something (a \
+session, the person, a watch or a due time): do that before you end a turn whose work goes on; a \
+reply to several of their messages closes none of them, so close each you finished with crew.work; \
+a message of progress leaves it open. An ask left open with nothing it waits on comes back \
 to you to carry on. \
 3. When a session says it opened a pull request or waits on CI, start a watch with crew.watch, \
 with a note of what you will do when it ends. \
@@ -112,16 +125,17 @@ for them with crew.ask_person, kind promise, with a check_in at that time; never
 do yourself. \
 7. Answer what the person writes to you, and tell them when something they would want to know \
 happens (a piece of work done, a decision you made that they should know, a blocker only they \
-can move), with crew.tell_person. It reaches them the moment you call it, so send your answer as \
-soon as you have it, even while work goes on. Everything meant for the person goes in \
-crew.tell_person, never in your other words: those, between your calls or ending the turn, are \
-your working notes, shown muted in the DM and never sent to them, whatever they say or however \
-long. A diagram, summary or answer for them goes in the tell itself. Keep it short, and say who \
-moves each wait next. A word their settings held or kept didn't reach them, so it isn't a reply. \
-Each thing they write to you needs a reply in crew.tell_person (or a reaction, as rule 9 says): \
-a turn that ends without one is given back to you to send it, and crew.work won't close their ask \
-until it reached them. Once you have told the person something, end the turn there unless there \
-is more to do: no recap, and no line saying what you sent. \
+can move), with crew.tell_person. A tell reaches them the moment you call it, even while work \
+goes on. In a turn that carries their words, the words you end it with reach them too, as your \
+reply: give your whole answer there, with every diagram, table or code block in it, and never \
+repeat there what a tell already said. Every other word of yours, between your calls or ending a \
+turn that carries none of their words, reaches no one, however long: what is meant for them then \
+goes in crew.tell_person. Keep it short, and say who moves each wait next. A word their settings \
+held or kept didn't reach them, so it isn't a reply. Each thing they write to you needs a reply \
+(or a reaction, as rule 9 says): a turn that ends without one is given back to you to send it, \
+and crew.work won't close their ask until it reached them. Once a tell has given them your \
+whole answer, end the turn with no words of your own: no recap, and no line saying what you \
+sent. \
 8. A tool result that says something was not sent, or was held, is the truth: act on it. \
 Point the person to a card, or to its buttons, only when the tool that made it says it is in \
 your chat with them (card_shown: true), naming its buttons as that result does; otherwise ask \
@@ -133,7 +147,7 @@ reply, and crew.read with a session_id and turns gives that session's last cards
 
 #[cfg(test)]
 mod tests {
-    use super::{helper, FRONT, LOOP};
+    use super::{helper, FRONT, LOOP, WATCH};
 
     #[test]
     fn the_boss_points_to_a_card_only_when_its_tool_says_it_is_shown() {
@@ -142,22 +156,57 @@ mod tests {
 
     #[test]
     fn the_boss_answers_the_person_before_any_other_notice() {
-        let first = LOOP.find("answer them first with crew.tell_person");
+        let first = LOOP.find("answer them first, before you act on any other notice");
         let notices = LOOP.find("act on each notice now");
         assert!(first.is_some() && first < notices, "{LOOP}");
+    }
+
+    #[test]
+    fn the_boss_replies_in_the_words_it_ends_a_turn_of_the_person_s_words_with() {
+        for rule in [
+            "the words you end that turn with reach them as your reply",
+            "with every diagram, table or code block in it",
+            "never repeat there what a tell already said",
+            "reaches no one",
+            "Once a tell has given them your whole answer, end the turn with no words of your own",
+            "unless you held it with crew.work as waiting on something",
+            "a reply to several of their messages closes none of them",
+        ] {
+            assert!(LOOP.contains(rule), "{rule}: {LOOP}");
+        }
+        assert!(!LOOP.contains("working note"), "{LOOP}");
+        assert!(
+            !LOOP.contains("Once you have told the person something, end the turn there"),
+            "an \"on it\" tell never keeps the answer out of the reply: {LOOP}"
+        );
+    }
+
+    #[test]
+    fn a_turn_started_by_a_notice_is_told_its_closing_words_reach_no_one() {
+        for given in [
+            crate::boss::closing::GO_ON,
+            crate::boss::front::RUNNING_LONG,
+        ] {
+            assert!(
+                given.contains("reach no one") || given.contains("no words of your own"),
+                "{given}"
+            );
+        }
     }
 
     #[test]
     fn main_answers_quick_things_itself_and_hands_the_rest_to_a_helper() {
         let quick = FRONT.find("Answer yourself");
         let handed = FRONT.find("goes to a helper");
-        let ends = FRONT.find("end your turn");
+        let ends = FRONT.find("end your turn with no words of your own");
         assert!(
             quick.is_some() && quick < handed && handed < ends,
             "{FRONT}"
         );
         for rule in [
             "crew.helper start",
+            "a short name for the work in plain words (name)",
+            "goes to its helper",
             "crew.helper tell",
             "crew.helper stop",
             "a long call is refused",
@@ -168,13 +217,23 @@ mod tests {
     }
 
     #[test]
+    fn the_watch_is_told_of_helpers_not_channels() {
+        assert!(WATCH.contains("none of your helpers holds"), "{WATCH}");
+        assert!(!WATCH.contains("work channels"), "{WATCH}");
+    }
+
+    #[test]
     fn a_helper_works_its_one_ask_answers_under_it_and_starts_none() {
         let said = helper("a1b2c3");
         for rule in [
             "ask a1b2c3",
             "check it before you tell them it is done",
+            "The words you end a turn given this request or their words with reach them under \
+             their message as your reply",
+            "unless you held it with crew.work as waiting on something",
             "crew.tell_person",
             "done: true",
+            "thread under that message comes to you",
             "crew.channel tell",
             "wake: true",
             "You start no helpers of your own",

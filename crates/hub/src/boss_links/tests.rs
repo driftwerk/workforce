@@ -4257,6 +4257,100 @@ mod uplink_tests {
         assert!(pending.iter().any(|p| p.notice.kind == NoticeKind::Person));
     }
 
+    /// A group's boss replies to the person with the words a turn given
+    /// theirs ends on, as its tell is: posted once however often their words
+    /// are given, finishing the ask it answers and none that waits on
+    /// something.
+    #[cfg(feature = "postgres")]
+    #[tokio::test]
+    async fn a_remote_boss_replies_once_with_its_closing_words_and_finishes_only_what_waits_on_nothing(
+    ) {
+        use crate::boss::closing::tests::{result, said_in};
+        use crate::boss::closing::BossTurn;
+        use crate::boss::reply::{deliver, Teller};
+        use crate::boss::work::asks;
+        use crate::boss_links::conversation::open;
+
+        const DIAGRAM: &str = "The release flow:\n\n```mermaid\nflowchart LR\n  A --> B\n```";
+        let store = Arc::new(crate::boss::store::MemoryBossStore::default());
+        let hub = bossing_on(store, "conversation").await;
+        let (sam, device, bearer_token) = hub.sam();
+        let acme = links::mint(
+            hub.state(),
+            sam.id,
+            &device.id,
+            &request(&key(), "acme", "devbox"),
+        )
+        .unwrap();
+        let Json(opened) = open(
+            State(Arc::clone(&hub.fx.state)),
+            bearer(&bearer_token),
+            Path(acme.record.id.to_string()),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(opened["runtime"], "conversation");
+        let bosses = hub.fx.state.boss.clone().unwrap();
+        let store = bosses.store.as_ref();
+        let c = store
+            .find(&crate::boss::remote::key_of(
+                sam.id,
+                "allan",
+                &acme.link.group_key,
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+        let given = [said_in("dm:m1"), said_in("dm:m2")];
+        asks::track(store, &c, &given).await.unwrap();
+        let waiting = store
+            .item(asks::ask_id(c.id, "dm:m2"))
+            .await
+            .unwrap()
+            .unwrap();
+        store
+            .save_item(&crate::boss::store::WorkItem {
+                waits_on: Some("the release window".into()),
+                ..waiting
+            })
+            .await
+            .unwrap();
+        let turn = BossTurn::new(c.latest_turn(), &given);
+        let left = result(DIAGRAM, &[]);
+        let teller = Teller::Remote(Arc::downgrade(&hub.fx.state));
+
+        assert!(deliver(&teller, store, &c, &turn, &left).await);
+        let lost = BossTurn::new(format!("{}:again", c.latest_turn()), &given);
+        assert!(
+            deliver(&teller, store, &c, &lost, &left).await,
+            "their words given again after a lost turn"
+        );
+
+        let channel = crate::boss_links::conversation::boss_channel(&acme.link.group_key);
+        let allan = hub.fx.state.registry.get("allan").unwrap();
+        let sessions = &allan.sessions;
+        let head = sessions
+            .find(&channel, &sam.id.to_string())
+            .unwrap()
+            .unwrap();
+        let rows = sessions.get(&head.id).unwrap().unwrap().messages;
+        let told: Vec<&str> = rows
+            .iter()
+            .filter(|m| m.desk.as_ref().is_some_and(|mark| mark.told))
+            .map(|m| m.content.as_str())
+            .collect();
+        assert_eq!(told, [DIAGRAM], "posted once");
+        for (key, stays_open) in [("dm:m1", false), ("dm:m2", true)] {
+            let ask = store.item(asks::ask_id(c.id, key)).await.unwrap().unwrap();
+            assert_eq!(
+                ask.state.is_open(),
+                stays_open,
+                "only what waits on nothing is finished: {ask:?}"
+            );
+        }
+    }
+
     /// A group's conversation keeps what waits for it through a config
     /// caught half-written, its socket left open; only its config saying
     /// classic hands it back, its thread paused with it, and both go on
@@ -4318,6 +4412,11 @@ mod uplink_tests {
         ready().await;
         assert_eq!(paused(main.id).await, None);
         assert_eq!(paused(thread.id).await, None, "its thread goes on too");
+        let thread = bosses.store.conversation(thread.id).await.unwrap().unwrap();
+        assert!(
+            thread.child.is_some_and(|k| k.is_retired()),
+            "an earlier build's thread of a group's DM is retired, its pause lifted first"
+        );
     }
 
     /// A boss switched to classic since its engine connected closes the

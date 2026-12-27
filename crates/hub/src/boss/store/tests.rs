@@ -85,6 +85,7 @@ fn item(conversation: Uuid, title: &str, position: i32) -> WorkItem {
         position,
         kind: ItemKind::Task,
         title: title.into(),
+        name: None,
         detail: String::new(),
         state: ItemState::Open,
         holder: Holder::Boss,
@@ -2564,6 +2565,8 @@ pub(super) async fn children(store: &dyn BossStore) {
             watch: false,
             helper: false,
             starts: 0,
+            retired_at: None,
+            retired_item: None,
         })
     );
     assert_eq!(
@@ -2676,8 +2679,41 @@ pub(super) async fn children(store: &dyn BossStore) {
     assert_eq!(store.conversation(theirs.id).await.unwrap(), None);
 }
 
-pub(super) async fn promotions(store: &dyn BossStore) {
-    let main = conversation(store, &unique("kingsley"), "main").await;
+/// What [`BossStore::retire`] tells main of a retired child's notice left
+/// undone: the person's words, under a key of their own.
+fn retire_told_main(child: &Conversation, left: &Notice) -> Option<NewNotice> {
+    (left.notice.kind == NoticeKind::Person).then(|| NewNotice {
+        conversation: child.root(),
+        dedupe: format!("told:{}", left.notice.dedupe),
+        ..left.notice.clone()
+    })
+}
+
+/// What [`BossStore::retire`] tells `main` of the work that `came` back.
+fn came_back(main: Uuid) -> impl Fn(&[WorkItem]) -> Option<NewNotice> + Send + Sync {
+    move |came: &[WorkItem]| {
+        (!came.is_empty()).then(|| NewNotice {
+            text: came
+                .iter()
+                .map(|i| i.title.as_str())
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>()
+                .join(", "),
+            ..notice(main, NoticeKind::Channel, "came-back")
+        })
+    }
+}
+
+pub(super) async fn retirements(store: &dyn BossStore) {
+    let main = store
+        .ensure(
+            Uuid::new_v4(),
+            &BossKey::main(unique("unserved"), unique("person")),
+        )
+        .await
+        .unwrap();
+    let session = Uuid::new_v4();
     let goal = store
         .add_item(&item(main.id, "Billing export", 0))
         .await
@@ -2685,49 +2721,283 @@ pub(super) async fn promotions(store: &dyn BossStore) {
     let task = store
         .add_item(&WorkItem {
             parent: Some(goal.id),
+            holder: Holder::Session(session),
             ..item(main.id, "CSV writer", 0)
         })
         .await
         .unwrap();
+    let extra = store
+        .add_item(&item(main.id, "Invoice mail", 1))
+        .await
+        .unwrap();
+    let old = store
+        .add_item(&WorkItem {
+            state: ItemState::Done,
+            ..item(main.id, "Old fix", 2)
+        })
+        .await
+        .unwrap();
+    let shipped = store
+        .add_item(&WorkItem {
+            state: ItemState::Done,
+            ..item(main.id, "Release 4.2", 3)
+        })
+        .await
+        .unwrap();
+    let follow_up = store
+        .add_item(&WorkItem {
+            parent: Some(shipped.id),
+            ..item(main.id, "Release notes", 0)
+        })
+        .await
+        .unwrap();
+    let watch = store
+        .ensure_watch(Uuid::new_v4(), &main, "watch-row")
+        .await
+        .unwrap();
+    let ask = Uuid::new_v4();
+    let helper = store
+        .ensure_helper(Uuid::new_v4(), &main, ask, "row-ask")
+        .await
+        .unwrap();
+    let channel = store
+        .ensure_child(Uuid::new_v4(), &main, Some(goal.id), "row-goal")
+        .await
+        .unwrap();
+    assert!(store.hand(goal.id, channel.id).await.unwrap());
+    assert!(store.hand(extra.id, channel.id).await.unwrap());
+    assert!(store.hand(shipped.id, channel.id).await.unwrap());
+    store
+        .charge("ask:asked", channel.id, main.id)
+        .await
+        .unwrap();
     let thread = store
-        .ensure_child(Uuid::new_v4(), &main, None, "row-1")
+        .ensure_child(Uuid::new_v4(), &main, None, "row-thread")
         .await
         .unwrap();
-    let other = store
-        .ensure_child(Uuid::new_v4(), &main, None, "row-2")
+    let finished = store
+        .ensure_child(Uuid::new_v4(), &main, Some(old.id), "row-old")
         .await
         .unwrap();
+    store
+        .set_channel_state(finished.id, ChannelState::Archived)
+        .await
+        .unwrap();
+    let phone = Uuid::new_v4();
+    workforce_desk::phone::speaking(
+        Some(phone),
+        store.record(&notice(channel.id, NoticeKind::Person, "dm:m1")),
+    )
+    .await
+    .unwrap();
+    store
+        .record(&notice(channel.id, NoticeKind::TurnEnd, "turn:1"))
+        .await
+        .unwrap();
+    let lapsed_before = store.now().await.unwrap() - minutes(1);
+    for (c, ts) in [(&channel, "1.1"), (&finished, "1.2")] {
+        let claimed = store
+            .claim_slack_thread(c.id, "T1", &unique("D0PERSON"), lapsed_before)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(store.open_slack_thread(c.id, claimed, ts).await.unwrap());
+    }
 
-    assert_eq!(
-        store.promote(thread.id, task.id).await.unwrap(),
-        None,
-        "only work at the top of the list"
+    assert!(store.retire_due(main.id).await.unwrap());
+    let retired = store
+        .retire(main.id, "retired", &retire_told_main, &came_back(main.id))
+        .await
+        .unwrap();
+    assert!(
+        !store.retire_due(main.id).await.unwrap(),
+        "none left to retire"
     );
+    let ids: HashSet<Uuid> = retired.iter().map(|c| c.id).collect();
     assert_eq!(
-        store.promote(main.id, goal.id).await.unwrap(),
-        None,
-        "only a thread"
+        ids,
+        HashSet::from([channel.id, thread.id, finished.id]),
+        "every channel and plain thread, closed ones too; never the Watch or a helper"
     );
-    let channel = store.promote(thread.id, goal.id).await.unwrap().unwrap();
-    assert_eq!(channel.child.as_ref().and_then(|c| c.item), Some(goal.id));
-    assert_eq!(channel.key, thread.key, "it keeps its place");
+    for (c, was) in [
+        (&channel, Some(goal.id)),
+        (&thread, None),
+        (&finished, Some(old.id)),
+    ] {
+        let now = store.conversation(c.id).await.unwrap().unwrap();
+        assert_eq!(retired.iter().find(|r| r.id == c.id), Some(&now));
+        let k = now.child.unwrap();
+        assert_eq!(k.state, ChannelState::Archived);
+        assert!(k.is_retired() && k.archived_at.is_some());
+        assert_eq!((k.item, k.retired_item), (None, was), "its work let go");
+    }
+    for c in [&watch, &helper] {
+        assert_eq!(
+            store.conversation(c.id).await.unwrap().unwrap(),
+            *c,
+            "left as it was"
+        );
+    }
+    for i in [goal.id, task.id, extra.id, shipped.id, follow_up.id] {
+        assert_eq!(
+            store.item(i).await.unwrap().unwrap().held_by,
+            None,
+            "main's again"
+        );
+    }
+    for charged in [session.to_string(), "ask:asked".to_string()] {
+        assert_eq!(
+            store
+                .charged_to(&charged)
+                .await
+                .unwrap()
+                .map(|c| c.conversation),
+            Some(main.id),
+            "{charged} is main's"
+        );
+    }
+    let tally = store.tally(channel.id).await.unwrap();
     assert_eq!(
-        store.promote(other.id, goal.id).await.unwrap(),
-        None,
-        "one channel per piece of work"
+        (tally.pending, tally.given),
+        (0, 0),
+        "nothing left waiting on it"
     );
+    let told = store.noticed(main.id, "told:dm:m1").await.unwrap().unwrap();
     assert_eq!(
-        store.promote(thread.id, goal.id).await.unwrap(),
-        None,
-        "a channel already"
+        (told.notice.text.as_str(), told.phone),
+        ("notice dm:m1", Some(phone)),
+        "the person's words reach main, from the phone they came from"
     );
     assert_eq!(
         store
-            .ensure_child(Uuid::new_v4(), &main, Some(goal.id), "row-3")
+            .noticed(main.id, "came-back")
             .await
             .unwrap()
-            .id,
-        thread.id
+            .unwrap()
+            .notice
+            .text,
+        "Billing export, Invoice mail, Release notes",
+        "one notice of the open work that came back, what is under other open work in it"
+    );
+    for (c, closes) in [(&channel, true), (&thread, false), (&finished, false)] {
+        assert_eq!(
+            store.claim_owed(c.id, CLOSING_LINE).await.unwrap(),
+            closes,
+            "a last line owed where an open child has a Slack thread"
+        );
+    }
+    store.owe_again(channel.id, CLOSING_LINE).await.unwrap();
+    assert!(store.claim_owed(channel.id, CLOSING_LINE).await.unwrap());
+    assert!(
+        !store.claim_owed(channel.id, CLOSING_LINE).await.unwrap(),
+        "claimed once"
+    );
+    store.owe_again(channel.id, CLOSING_LINE).await.unwrap();
+    assert!(
+        store.claim_owed(channel.id, CLOSING_LINE).await.unwrap(),
+        "owed again"
+    );
+
+    assert!(
+        store
+            .retire(main.id, "retired", &retire_told_main, &came_back(main.id))
+            .await
+            .unwrap()
+            .is_empty(),
+        "retired once"
+    );
+    assert_eq!(
+        store
+            .set_channel_state(channel.id, ChannelState::Open)
+            .await
+            .unwrap(),
+        None,
+        "never opened again as a channel"
+    );
+    store
+        .record(&notice(
+            thread.id,
+            NoticeKind::Person,
+            "thread:row-thread:m2",
+        ))
+        .await
+        .unwrap();
+    assert!(
+        store.retire_due(main.id).await.unwrap(),
+        "what reached it after is due"
+    );
+    let drained = store
+        .retire(main.id, "retired", &retire_told_main, &came_back(main.id))
+        .await
+        .unwrap();
+    assert_eq!(
+        drained.iter().map(|c| c.id).collect::<Vec<_>>(),
+        vec![thread.id],
+        "what reached it after is drained to main"
+    );
+    assert!(store
+        .noticed(main.id, "told:thread:row-thread:m2")
+        .await
+        .unwrap()
+        .is_some());
+    for c in [&channel, &thread] {
+        assert!(
+            !store.claim_owed(c.id, CLOSING_LINE).await.unwrap(),
+            "its last line owed once"
+        );
+    }
+
+    let freed = store
+        .ensure_helper(Uuid::new_v4(), &main, goal.id, "row-again")
+        .await
+        .unwrap();
+    assert_eq!(
+        freed.child.as_ref().and_then(|k| k.helps()),
+        Some(goal.id),
+        "its work free for a helper"
+    );
+    let other = Uuid::new_v4();
+    let adopted = store
+        .ensure_helper(thread.id, &main, other, "row-thread")
+        .await
+        .unwrap();
+    let k = adopted.child.unwrap();
+    assert_eq!(adopted.id, thread.id, "a retired thread is adopted");
+    assert_eq!(
+        (k.helps(), k.state, k.retired_at, k.archived_at),
+        (Some(other), ChannelState::Open, None, None)
+    );
+    assert!(
+        store
+            .ensure_helper(main.id, &main, Uuid::new_v4(), "row-main")
+            .await
+            .is_err(),
+        "a main conversation is never adopted"
+    );
+    let still = store.conversation(main.id).await.unwrap().unwrap();
+    assert_eq!((still.key, still.child), (main.key.clone(), None));
+    assert!(
+        store
+            .retire(main.id, "retired", &retire_told_main, &came_back(main.id))
+            .await
+            .unwrap()
+            .is_empty(),
+        "a helper is never retired"
+    );
+
+    store
+        .set_channel_state(watch.id, ChannelState::Done)
+        .await
+        .unwrap();
+    let watching = store
+        .ensure_watch(Uuid::new_v4(), &main, "watch-row")
+        .await
+        .unwrap();
+    assert_eq!(watching.id, watch.id);
+    assert_eq!(
+        watching.child.map(|k| (k.state, k.done_at)),
+        Some((ChannelState::Open, None)),
+        "a closed Watch is opened again"
     );
 }
 
@@ -2897,26 +3167,6 @@ pub(super) async fn archiving(store: &dyn BossStore) {
         state(refunds.id).await.state,
         ChannelState::Done,
         "a child paused while channels are off keeps its place"
-    );
-
-    let was = state(refunds.id).await.done_at.unwrap();
-    store.done_again(refunds.id).await.unwrap();
-    store.done_again(invoices.id).await.unwrap();
-    assert!(state(refunds.id).await.done_at.unwrap() >= was);
-    assert_eq!(
-        state(invoices.id).await.state,
-        ChannelState::Archived,
-        "an archived child stays so"
-    );
-    store
-        .resume(refunds.id, &[PauseWhy::Channels])
-        .await
-        .unwrap();
-    store.archive_due(week_ago).await.unwrap();
-    assert_eq!(
-        state(refunds.id).await.state,
-        ChannelState::Done,
-        "its clock starts again"
     );
 }
 
@@ -3384,6 +3634,108 @@ async fn watch_children(store: &dyn BossStore) {
         .contains(&watch));
 }
 
+async fn work_names(store: &dyn BossStore) {
+    let main = conversation(store, &unique("ann"), "main").await;
+    let added = store
+        .add_item(&item(main.id, "Why is the export slow?", 0))
+        .await
+        .unwrap();
+    assert_eq!(added.name, None, "none until it is named");
+    let named = store
+        .name_item(added.id, main.id, "Slow export")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (named.name.as_deref(), named.title.as_str()),
+        (Some("Slow export"), "Why is the export slow?"),
+        "named, its title as it was"
+    );
+    assert_eq!(store.item(added.id).await.unwrap().unwrap(), named);
+    assert_eq!(
+        store
+            .name_item(added.id, Uuid::new_v4(), "Not theirs")
+            .await
+            .unwrap(),
+        None,
+        "another conversation's item is none of its to name"
+    );
+    let renamed = store
+        .save_item(&WorkItem {
+            name: Some("Export speed".into()),
+            ..named.clone()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(renamed.name.as_deref(), Some("Export speed"));
+    let unnamed = store
+        .save_item(&WorkItem {
+            name: None,
+            ..renamed
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(store.item(added.id).await.unwrap().unwrap(), unnamed);
+    assert_eq!(unnamed.name, None);
+    let given = store
+        .add_item(&WorkItem {
+            name: Some("Docs".into()),
+            ..item(main.id, "Write the docs", 1)
+        })
+        .await
+        .unwrap();
+    assert_eq!(given.name.as_deref(), Some("Docs"));
+}
+
+async fn unheld_items_forgotten(store: &dyn BossStore) {
+    let main = conversation(store, &unique("ann"), "main").await;
+    let loose = store.add_item(&item(main.id, "Loose", 0)).await.unwrap();
+    assert!(store.forget_unheld(loose.id).await.unwrap());
+    assert_eq!(store.item(loose.id).await.unwrap(), None, "forgotten");
+    assert!(!store.forget_unheld(loose.id).await.unwrap(), "once");
+
+    let goal = store.add_item(&item(main.id, "Goal", 1)).await.unwrap();
+    store
+        .add_item(&WorkItem {
+            parent: Some(goal.id),
+            ..item(main.id, "Task", 0)
+        })
+        .await
+        .unwrap();
+    let helper = store
+        .ensure_helper(Uuid::new_v4(), &main, Uuid::new_v4(), "row-1")
+        .await
+        .unwrap();
+    let held = store.add_item(&item(main.id, "Held", 2)).await.unwrap();
+    assert!(store.hand(held.id, helper.id).await.unwrap());
+    let helped = store.add_item(&item(main.id, "Helped", 3)).await.unwrap();
+    store
+        .ensure_helper(Uuid::new_v4(), &main, helped.id, "row-2")
+        .await
+        .unwrap();
+    for kept in [goal.id, held.id, helped.id] {
+        assert!(!store.forget_unheld(kept).await.unwrap());
+        assert!(store.item(kept).await.unwrap().is_some());
+    }
+}
+
+async fn helper_threads(store: &dyn BossStore) {
+    let main = conversation(store, &unique("ann"), "main").await;
+    let (ask, another) = (Uuid::new_v4(), Uuid::new_v4());
+    let id = Uuid::new_v4();
+    let helper = store.ensure_helper(id, &main, ask, "row-1").await.unwrap();
+    assert_eq!(
+        store
+            .ensure_helper(id, &main, another, "row-1")
+            .await
+            .unwrap(),
+        helper,
+        "the helper on a thread is its helper for another ask there too"
+    );
+}
+
 async fn helper_children(store: &dyn BossStore) {
     let main = conversation(store, &unique("kingsley"), "main").await;
     let (ask, other) = (Uuid::new_v4(), Uuid::new_v4());
@@ -3519,7 +3871,7 @@ async fn helper_starts_and_ends(store: &dyn BossStore) {
     assert_eq!(starts(&helper), 0);
     store.pause(id, PauseWhy::Stop, None).await.unwrap();
     let started = store
-        .start_helper(id, 0, ask_id, &brief("1"))
+        .start_helper(id, 0, ask_id, &[brief("1")])
         .await
         .unwrap()
         .unwrap();
@@ -3533,7 +3885,7 @@ async fn helper_starts_and_ends(store: &dyn BossStore) {
     ] {
         assert!(
             store
-                .start_helper(id, seen, ask_id, &brief("again"))
+                .start_helper(id, seen, ask_id, &[brief("again")])
                 .await
                 .unwrap()
                 .is_none(),
@@ -3619,7 +3971,7 @@ async fn helper_starts_and_ends(store: &dyn BossStore) {
         now
     };
     store
-        .start_helper(id, 1, ask_id, &brief("2"))
+        .start_helper(id, 1, ask_id, &[brief("2")])
         .await
         .unwrap()
         .unwrap();
@@ -3634,7 +3986,7 @@ async fn helper_starts_and_ends(store: &dyn BossStore) {
     let open = left_be("started again after an end read while it had ended").await;
     store.hand_back(id, "answered").await.unwrap();
     store
-        .start_helper(id, starts(&open), ask_id, &brief("3"))
+        .start_helper(id, starts(&open), ask_id, &[brief("3")])
         .await
         .unwrap()
         .unwrap();
@@ -3649,7 +4001,7 @@ async fn helper_starts_and_ends(store: &dyn BossStore) {
     let now = left_be("started again after an end read while it was open").await;
     assert!(
         store
-            .start_helper(id, starts(&now), Uuid::new_v4(), &brief("4"))
+            .start_helper(id, starts(&now), Uuid::new_v4(), &[brief("4")])
             .await
             .is_err(),
         "no request to hand it"
@@ -3665,7 +4017,7 @@ async fn helper_starts_and_ends(store: &dyn BossStore) {
         .await
         .unwrap();
     assert!(store
-        .start_helper(channel.id, 0, ask_id, &brief("5"))
+        .start_helper(channel.id, 0, ask_id, &[brief("5")])
         .await
         .unwrap()
         .is_none());
@@ -3719,7 +4071,9 @@ async fn stops_a_helper_as_started(store: &dyn BossStore) {
     let id = helper.id;
     let starts = async |seen: i64| {
         let brief = notice(id, NoticeKind::Handed, &format!("brief:{seen}"));
-        let started = store.start_helper(id, seen, ask.id, &brief).await;
+        let started = store
+            .start_helper(id, seen, ask.id, std::slice::from_ref(&brief))
+            .await;
         assert!(started.unwrap().is_some());
     };
     let paused = async || {
@@ -3759,8 +4113,8 @@ async fn helper_starts_and_ends_racing(store: &dyn BossStore) {
     let id = helper.id;
     let brief = notice(id, NoticeKind::Handed, "brief:1");
     let (one, two) = tokio::join!(
-        store.start_helper(id, 0, ask.id, &brief),
-        store.start_helper(id, 0, ask.id, &brief)
+        store.start_helper(id, 0, ask.id, std::slice::from_ref(&brief)),
+        store.start_helper(id, 0, ask.id, std::slice::from_ref(&brief))
     );
     let started = [one.unwrap(), two.unwrap()];
     assert_eq!(started.iter().flatten().count(), 1, "started once");
@@ -3826,16 +4180,19 @@ mod memory {
         owing_roundups,
         children,
         families,
-        promotions,
+        retirements,
         open_cap,
         archiving,
         charges,
         digests,
         watch_children,
         helper_children,
+        helper_threads,
+        unheld_items_forgotten,
         helper_starts_and_ends,
         stops_a_helper_as_started,
-        helper_starts_and_ends_racing
+        helper_starts_and_ends_racing,
+        work_names
     );
 
     #[tokio::test]
@@ -3922,6 +4279,103 @@ mod postgres {
         )+};
     }
 
+    /// Two replicas taking the person's replies in a new thread at once,
+    /// the same reply or two first ones, start one helper there, holding
+    /// every ask made of them (DW-1231 §3.1).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn replicas_racing_replies_in_a_thread_start_one_helper() {
+        use workforce_common::channels::desk::dm_thread_channel;
+        use workforce_common::session::{InMemorySessionStore, SessionMessage, SessionStore};
+
+        use crate::boss::{helpers, Bosses};
+
+        on_postgres(|a, b, _, _| async move {
+            let sessions = InMemorySessionStore::new();
+            let main = conversation(&*a, &unique("person"), "main").await;
+            let replicas = [
+                Bosses::local(a.clone() as Arc<dyn BossStore>),
+                Bosses::local(b.clone() as Arc<dyn BossStore>),
+            ];
+            let rounds = 6;
+            for round in 0..rounds {
+                let parent = format!("row-{round}");
+                let thread: Uuid = sessions
+                    .get_or_create(
+                        &dm_thread_channel(&parent),
+                        &main.key.person,
+                        &main.key.agent,
+                    )
+                    .unwrap()
+                    .id
+                    .parse()
+                    .unwrap();
+                let said = |id: &str| {
+                    let text = format!("Reply {id} on {parent}");
+                    (
+                        NewNotice {
+                            conversation: thread,
+                            kind: NoticeKind::Person,
+                            source: "desk".into(),
+                            about: None,
+                            dedupe: format!("thread:{parent}:{id}"),
+                            text: text.clone(),
+                            at: Utc::now(),
+                            digest: None,
+                        },
+                        SessionMessage::user(&text, Some(id), None, None),
+                    )
+                };
+                let (x, y) = match round % 2 {
+                    0 => (said("m1"), said("m1")),
+                    _ => (said("m1"), said("m2")),
+                };
+                let (one, two) = tokio::join!(
+                    helpers::on_row(
+                        &replicas[0],
+                        &sessions,
+                        &main,
+                        (thread, &parent),
+                        (&x.0, &x.1),
+                        chrono_tz::UTC,
+                    ),
+                    helpers::on_row(
+                        &replicas[1],
+                        &sessions,
+                        &main,
+                        (thread, &parent),
+                        (&y.0, &y.1),
+                        chrono_tz::UTC,
+                    ),
+                );
+                let (one, two) = (one.unwrap().unwrap(), two.unwrap().unwrap());
+                assert_eq!((one.0.id, two.0.id), (thread, thread), "{parent}");
+                assert!(one.1 || two.1, "{parent}: one of them started it");
+                assert!(
+                    a.noticed(thread, &x.0.dedupe).await.unwrap().is_some()
+                        || a.noticed(thread, &y.0.dedupe).await.unwrap().is_some(),
+                    "{parent}: the helper was given a reply as it started"
+                );
+            }
+            let started: Vec<Conversation> = a
+                .children(main.id, true)
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(helpers::is_helper)
+                .collect();
+            assert_eq!(started.len(), rounds, "one a thread: {started:?}");
+            let loose: Vec<WorkItem> = a
+                .items(main.id, true)
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|i| i.held_by.is_none())
+                .collect();
+            assert!(loose.is_empty(), "every ask made is held: {loose:?}");
+        })
+        .await;
+    }
+
     contract!(
         conversations,
         inbox,
@@ -3948,16 +4402,19 @@ mod postgres {
         owing_roundups,
         children,
         families,
-        promotions,
+        retirements,
         open_cap,
         archiving,
         charges,
         digests,
         watch_children,
         helper_children,
+        helper_threads,
+        unheld_items_forgotten,
         helper_starts_and_ends,
         stops_a_helper_as_started,
-        helper_starts_and_ends_racing
+        helper_starts_and_ends_racing,
+        work_names
     );
 
     #[tokio::test(flavor = "multi_thread")]
@@ -3997,6 +4454,51 @@ mod postgres {
                 b.ensure_helper(Uuid::new_v4(), &main, ask, "row-1"),
             );
             assert_eq!(x.unwrap(), y.unwrap(), "one helper an ask");
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_replicas_retire_a_family_once_and_tell_main_once() {
+        on_postgres(|a, b, _, _| async move {
+            let main = conversation(&*a, &unique("person"), "main").await;
+            let mut held = Vec::new();
+            for n in 0..4 {
+                let work = a
+                    .add_item(&item(main.id, &format!("Work {n}"), n))
+                    .await
+                    .unwrap();
+                let channel = a
+                    .ensure_child(Uuid::new_v4(), &main, Some(work.id), &format!("row-{n}"))
+                    .await
+                    .unwrap();
+                assert!(a.hand(work.id, channel.id).await.unwrap());
+                held.push(channel.id);
+            }
+            let back = came_back(main.id);
+            let (x, y) = tokio::join!(
+                a.retire(main.id, "retired", &retire_told_main, &back),
+                b.retire(main.id, "retired", &retire_told_main, &back),
+            );
+            let mut ids: Vec<Uuid> = x
+                .unwrap()
+                .into_iter()
+                .chain(y.unwrap())
+                .map(|c| c.id)
+                .collect();
+            ids.sort();
+            held.sort();
+            assert_eq!(ids, held, "each retired by one replica, once");
+            assert_eq!(
+                a.noticed(main.id, "came-back")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .notice
+                    .text,
+                "Work 0, Work 1, Work 2, Work 3",
+                "main told once of all that came back"
+            );
         })
         .await;
     }
@@ -4061,7 +4563,7 @@ mod postgres {
             let told = told_main(main.id);
             for n in 0..40 {
                 let brief = notice(helper.id, NoticeKind::Handed, &format!("brief:{n}"));
-                a.start_helper(helper.id, n, ask.id, &brief)
+                a.start_helper(helper.id, n, ask.id, std::slice::from_ref(&brief))
                     .await
                     .unwrap()
                     .unwrap();
@@ -4102,7 +4604,7 @@ mod postgres {
             let told = told_main(main.id);
             for n in 0..40 {
                 let brief = notice(helper.id, NoticeKind::Handed, &format!("brief:{n}"));
-                a.start_helper(helper.id, n, ask.id, &brief)
+                a.start_helper(helper.id, n, ask.id, std::slice::from_ref(&brief))
                     .await
                     .unwrap()
                     .unwrap();
@@ -4193,7 +4695,7 @@ mod postgres {
             for n in 0..ROUNDS {
                 let brief = notice(id, NoticeKind::Handed, &format!("brief:{n}"));
                 let starts = i64::try_from(n).unwrap();
-                a.start_helper(id, starts, ask.id, &brief)
+                a.start_helper(id, starts, ask.id, std::slice::from_ref(&brief))
                     .await
                     .unwrap()
                     .unwrap();

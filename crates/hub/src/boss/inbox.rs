@@ -21,9 +21,20 @@ pub const ROUND_CHARS: usize = 48_000;
 const HEAD: &str = "[Notices since your last look, oldest first]";
 /// What is said beside the person's words said aloud, and of no others: how a
 /// turn that starts on them answers is said to it apart
-/// ([`crate::turn_loop::voice_mode_directive`]).
+/// ([`crate::turn_loop::voice_mode_directive`]). Their phone says of a code
+/// block, a table or a diagram only that it is in the chat.
 const ALOUD: &str = "\n(They hear your answer to this: what you tell them with \
-     crew.tell_person is read to them.)";
+     crew.tell_person and the words you end this turn with are read to them, once each, so say \
+     nothing in both. A code block, a table or a diagram isn't read out, only said to be in the \
+     chat: write each whole all the same, and say in a sentence what matters in it.)";
+/// What a round carrying the person's own words tells the boss first.
+pub const REPLYING: &str = "[The person wrote to you] The words you end this turn with reach them \
+as your reply to what they wrote: give your whole answer there, with every diagram, table, code \
+block or image in it. Words between your calls reach no one. Use the other notices to answer them, \
+but say nothing about those notices there: tell the person what else of them matters with \
+crew.tell_person.";
+/// What the key of the notice briefing a helper on its ask starts with.
+pub const BRIEF: &str = "helper:brief:";
 /// What a round's parts, and its entries, are set apart by.
 const APART: &str = "\n\n";
 pub(crate) const AGAIN: &str = "(again: you may have seen this before the last turn ended)";
@@ -81,9 +92,16 @@ pub fn alike(notices: &[Notice], phones: &HashSet<Uuid>, limited: &HashSet<Uuid>
         .collect()
 }
 
+/// Whether `n` briefs a helper on the person's ask it helps with.
+pub fn briefs(n: &Notice) -> bool {
+    n.notice.kind == NoticeKind::Handed && n.notice.dedupe.starts_with(BRIEF)
+}
+
 /// A round's input: Desk's mark that it isn't the person's own message,
-/// what is owed whole first (`regiven`), then `batch` numbered in order;
-/// and where each of the person's words in it sits.
+/// what is owed whole first (`regiven`), that its closing words are its
+/// reply when `batch` carries the person's words ([`REPLYING`]), then
+/// `batch` numbered in order; and where each of the person's words in it
+/// sits.
 pub fn laid_out(regiven: Option<&str>, batch: &[Notice], tz: Tz) -> (String, Vec<WordsAt>) {
     let entries: Vec<(String, Option<usize>)> = batch
         .iter()
@@ -106,8 +124,13 @@ pub fn laid_out(regiven: Option<&str>, batch: &[Notice], tz: Tz) -> (String, Vec
         let lines: Vec<String> = entries.into_iter().map(|(line, _)| line).collect();
         format!("{HEAD}\n\n{}", lines.join(APART))
     });
+    let replying = batch
+        .iter()
+        .any(|n| n.notice.kind == NoticeKind::Person || briefs(n))
+        .then(|| REPLYING.to_string());
     let text = std::iter::once(CHECK_IN.to_string())
         .chain(regiven.map(str::to_string))
+        .chain(replying)
         .chain(notices)
         .collect::<Vec<_>>()
         .join(APART);
@@ -220,6 +243,7 @@ mod tests {
             "{said}"
         );
         assert_eq!(said.matches(ALOUD).count(), 1);
+        assert!(said.contains("the words you end this turn with are read to them"));
         let placed: Vec<&str> = words
             .iter()
             .map(|w| &said[w.within(&said).unwrap()])
@@ -289,5 +313,48 @@ mod tests {
             "the person's alone: {said}"
         );
         assert!(laid_out(None, &[], chrono_tz::UTC).1.is_empty());
+    }
+
+    #[test]
+    fn a_round_of_the_person_s_words_says_its_closing_words_are_its_reply_and_no_other_does() {
+        let theirs = [notice(1, NoticeKind::Person, "Draw the release flow.", 0)];
+        let (said, words) = laid_out(Some("[Your work list]"), &theirs, chrono_tz::UTC);
+        let (list, replying, notices) = (
+            said.find("[Your work list]").unwrap(),
+            said.find(REPLYING).unwrap(),
+            said.find(HEAD).unwrap(),
+        );
+        assert!(list < replying && replying < notices, "{said}");
+        assert_eq!(
+            &said[words[0].within(&said).unwrap()],
+            "Draw the release flow."
+        );
+        let others = [notice(1, NoticeKind::TurnEnd, "Ticket 3 finished.", 0)];
+        assert!(!laid_out(None, &others, chrono_tz::UTC).0.contains(REPLYING));
+        let mixed = [
+            notice(1, NoticeKind::TurnEnd, "Ticket 3 finished.", 0),
+            notice(2, NoticeKind::Person, "Draw the release flow.", 0),
+        ];
+        let (said, words) = laid_out(None, &mixed, chrono_tz::UTC);
+        assert!(
+            said.contains(REPLYING) && said.contains("Ticket 3 finished."),
+            "a round mixing their words with notices replies to their words: {said}"
+        );
+        assert_eq!(
+            &said[words[0].within(&said).unwrap()],
+            "Draw the release flow."
+        );
+        let mut brief = notice(1, NoticeKind::Handed, "You are at work on ask ab12cd34.", 0);
+        brief.notice.dedupe = format!("{BRIEF}1");
+        assert!(
+            laid_out(None, std::slice::from_ref(&brief), chrono_tz::UTC)
+                .0
+                .contains(REPLYING),
+            "a helper briefed on their ask replies to them"
+        );
+        brief.notice.dedupe = "handed:7".into();
+        assert!(!laid_out(None, &[brief], chrono_tz::UTC)
+            .0
+            .contains(REPLYING));
     }
 }

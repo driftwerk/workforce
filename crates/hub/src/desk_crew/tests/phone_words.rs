@@ -23,6 +23,7 @@ use crate::boss::helpers;
 use crate::boss::inbox::given_as;
 use crate::boss::store::{NewNotice, NoticeKind};
 use crate::boss::work::asks;
+use crate::desk_crew::conversing::{Answer, Telling};
 use crate::desk_crew::deliver::{sent_on_mark, theirs_mark, Phoned};
 use crate::desk_crew::phone_said::Said;
 use crate::desk_crew::phone_words::{phone_asked, picked_up};
@@ -913,6 +914,7 @@ async fn what_a_helper_answers_is_kept_as_the_answer_to_that_message_alone() {
             &main,
             &own,
             "",
+            None,
             chrono_tz::UTC,
         )
         .await
@@ -990,6 +992,160 @@ async fn what_a_boss_tells_naming_an_earlier_message_is_kept_as_its_answer() {
             (first.state, first.replies.len()),
             (MessageState::Answered, 1)
         );
+    })
+    .await;
+}
+
+/// The rows of the person's DM that say `text`.
+fn rows_of(b: &Boss, text: &str) -> Vec<String> {
+    let sessions = b.overseer.sessions.as_ref();
+    let dm = sessions.find(DESK_CHANNEL, PERSON).unwrap().unwrap();
+    let dm = sessions.get(&dm.id).unwrap().unwrap();
+    let rows = dm.messages.into_iter().filter(|m| m.content == text);
+    rows.map(|m| m.id).collect()
+}
+
+/// The words a turn ends on are kept as the answer to each message from
+/// their phone they answer, one of an earlier turn's among them; and so when
+/// they are posted already, by a turn lost before that was kept.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turns_reply_is_kept_as_the_answer_to_each_message_posted_already_or_not() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Boss::stopped(dir.path(), pool, store, &conversing("act", "")).await;
+        let (_, phone) = phone_of(&b.crew, &b.d, false).await;
+        let phones = b.d.store();
+        let ids = [(); 2].map(|()| Uuid::new_v4());
+        let mut to = Vec::new();
+        for id in ids {
+            phones.phone_message_said(phone, "desk", id).await.unwrap();
+            let dedupe = format!("dm:{}", theirs_mark(Some(phone), &id.to_string()));
+            let said = NewNotice {
+                kind: NoticeKind::Person,
+                ..notice(b.conversation, &dedupe)
+            };
+            let seq = b.store.record(&said).await.unwrap().unwrap();
+            let c = b.store.conversation(b.conversation).await.unwrap().unwrap();
+            let given = b.store.pending(c.id, 10).await.unwrap();
+            b.store.give(c.id, &[seq], &c.latest_turn()).await.unwrap();
+            asks::track(b.store.as_ref(), &c, &given).await.unwrap();
+            to.push(asks::ask_id(c.id, &dedupe));
+            b.store.begin_turn(c.id).await.unwrap();
+        }
+        let c = b.store.conversation(b.conversation).await.unwrap().unwrap();
+        let (_, o) = b.crew.overseer_named("desk").unwrap();
+        let bound = b.crew.conversing_bound("desk", &o.scope).unwrap();
+
+        let (row, text) = (Uuid::new_v4().to_string(), "Both are out.");
+        for case in ["posted now", "posted already"] {
+            let reply = Telling {
+                text,
+                place: Some(crate::boss::person::DM),
+                kind: None,
+                done: false,
+                asks: &[],
+                answer: Some(Answer { id: &row, to: &to }),
+            };
+            b.crew.tell_person(&bound, &c, reply).await.unwrap();
+            assert_eq!(rows_of(&b, text), [row.clone()], "{case}");
+            let read = phones.phone_messages(phone, "desk", &ids).await.unwrap();
+            assert_eq!(read.len(), 2);
+            for message in read {
+                assert_eq!(message.replies, [row.clone()], "{case}");
+            }
+            phones.phone_reply_unsaid("desk", &row).await.unwrap();
+        }
+    })
+    .await;
+}
+
+/// What a helper tells the person on what they asked it in its thread on
+/// their computer answers no message from their phone, though it is on one
+/// still; what finishes that one does.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_helper_says_of_what_was_asked_in_its_thread_answers_no_message_of_their_phones() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Boss::stopped(dir.path(), pool, store, &conversing("act", "")).await;
+        let (_, phone) = phone_of(&b.crew, &b.d, false).await;
+        let phones = b.d.store();
+        let id = Uuid::new_v4();
+        phones.phone_message_said(phone, "desk", id).await.unwrap();
+        let mark = theirs_mark(Some(phone), &id.to_string());
+        let said = |conversation, dedupe: &str| NewNotice {
+            kind: NoticeKind::Person,
+            ..notice(conversation, dedupe)
+        };
+        let words = said(b.conversation, &format!("dm:{mark}"));
+        b.store.record(&words).await.unwrap().unwrap();
+        let main = b.store.conversation(b.conversation).await.unwrap().unwrap();
+        let given = b.store.pending(main.id, 10).await.unwrap();
+        let turn = main.latest_turn();
+        b.store.give(main.id, &[given[0].seq], &turn).await.unwrap();
+        asks::track(b.store.as_ref(), &main, &given).await.unwrap();
+        let own = asks::ask_id(main.id, &given[0].notice.dedupe);
+        let own = b.store.item(own).await.unwrap().unwrap();
+        let (helper, _) = helpers::start(
+            b.crew.bosses().unwrap(),
+            b.overseer.sessions.as_ref(),
+            &main,
+            &own,
+            "",
+            None,
+            chrono_tz::UTC,
+        )
+        .await
+        .unwrap();
+        b.store.begin_turn(helper.id).await.unwrap();
+        let helper = b.store.conversation(helper.id).await.unwrap().unwrap();
+        let there = format!("thread:{}:m1", helper.anchor().unwrap());
+        let words = said(helper.id, &there);
+        let seq = b.store.record(&words).await.unwrap().unwrap();
+        let mut given = b.store.pending(helper.id, 10).await.unwrap();
+        given.retain(|n| n.seq == seq);
+        let turn = helper.latest_turn();
+        b.store.give(helper.id, &[seq], &turn).await.unwrap();
+        asks::track(b.store.as_ref(), &helper, &given)
+            .await
+            .unwrap();
+        let asked = asks::ask_id(helper.id, &there);
+
+        let (_, o) = b.crew.overseer_named("desk").unwrap();
+        let bound = b.crew.conversing_bound("desk", &o.scope).unwrap();
+        let row = Uuid::new_v4().to_string();
+        let reply = Telling {
+            text: "It takes an hour.",
+            place: None,
+            kind: None,
+            done: false,
+            asks: &[],
+            answer: Some(Answer {
+                id: &row,
+                to: &[asked],
+            }),
+        };
+        b.crew.tell_person(&bound, &helper, reply).await.unwrap();
+        assert_eq!(rows_of(&b, "It takes an hour."), [row]);
+
+        let b = Boss {
+            conversation: helper.id,
+            ..b
+        };
+        let replies = async || {
+            let read = phones.phone_messages(phone, "desk", &[id]).await.unwrap();
+            read.into_iter().next().unwrap().replies
+        };
+        for tell in [
+            json!({ "text": "Half way." }),
+            json!({ "text": "By noon.", "done": true, "ask": asked }),
+        ] {
+            b.call("crew.tell_person", tell).await.unwrap();
+            assert_eq!(replies().await, Vec::<String>::new());
+        }
+        let done = json!({ "text": "Renamed it.", "done": true });
+        b.call("crew.tell_person", done).await.unwrap();
+        assert_eq!(replies().await, rows_of(&b, "Renamed it."));
+        assert_eq!(replies().await.len(), 1);
     })
     .await;
 }

@@ -501,10 +501,18 @@ pub(crate) fn search(
     Ok(Matches { matches, more })
 }
 
-/// `entry` as a match of `query`, when the conversation shows it. Where
-/// what it shows differs from what was kept (a secret redacted), the words
-/// must be in what it shows, so a search can't find what the page hides.
+/// `entry` as a match of `query`, when the conversation shows it: never a
+/// boss's working note. Where what it shows differs from what was kept (a
+/// secret redacted), the words must be in what it shows, so a search can't
+/// find what the page hides.
 fn matched(entry: &TranscriptEntry, agent: &Speaker, head: &Session, query: &str) -> Option<Match> {
+    if entry
+        .desk
+        .as_ref()
+        .is_some_and(workforce_common::channels::desk::DeskMark::is_working_note)
+    {
+        return None;
+    }
     let said = said(entry, agent, None)?;
     let text = match said.from {
         Author::Agent => crate::spoken_text::kept_text(head, &said.text).into_owned(),
@@ -2411,7 +2419,8 @@ mod tests {
         for n in 0..5 {
             exchange(store, n);
         }
-        let mut dm = store.find(DESK_CHANNEL, ME).unwrap().unwrap();
+        let head = store.find(DESK_CHANNEL, ME).unwrap().unwrap();
+        let mut dm = store.get(&head.id).unwrap().unwrap();
         dm.add_user_message("[System note: question 9 was compacted]", None);
         dm.messages.push(SessionMessage::tool(
             "notes",
@@ -2425,6 +2434,16 @@ mod tests {
         dm.add_assistant_message("Agent error: question 9 failed", 0);
         dm.messages.last_mut().unwrap().desk = Some(DeskMark {
             failed: true,
+            ..DeskMark::default()
+        });
+        dm.add_assistant_message("question 9 in a working note", 0);
+        dm.messages.last_mut().unwrap().desk = Some(DeskMark {
+            note: true,
+            ..DeskMark::default()
+        });
+        dm.add_assistant_message("reply 7, told to them", 0);
+        dm.messages.last_mut().unwrap().desk = Some(DeskMark {
+            told: true,
             ..DeskMark::default()
         });
         store.save(&dm).unwrap();
@@ -2470,6 +2489,11 @@ mod tests {
         let last = look("question", Some(&second.matches[1].id), 2);
         assert_eq!(found(&last), [("question 0", Author::User)]);
         assert!(!last.more);
+        assert_eq!(
+            found(&look("reply 7", None, 50)),
+            [("reply 7, told to them", Author::Agent)],
+            "a boss's words to them are found"
+        );
         let answers = look("ANSW", None, 50);
         assert_eq!(answers.matches.len(), 5, "part of a word, any case");
         assert!(answers.matches.iter().all(|m| m.from == Author::Agent));

@@ -968,6 +968,12 @@ impl DeskMark {
     pub fn is_shown_only(&self) -> bool {
         self.noticed || self.reacts_to.is_some()
     }
+
+    /// A boss's working note: its own workings, said to no one, never its
+    /// words to the person, a card or a question.
+    pub fn is_working_note(&self) -> bool {
+        self.note && !self.told && self.card.is_none() && self.request_id.is_none()
+    }
 }
 
 /// How far a person has read a place: through `at`, the item seen last
