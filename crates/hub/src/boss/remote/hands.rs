@@ -314,6 +314,10 @@ impl Hands for RemoteHands {
         true
     }
 
+    /// A group's conversation for a Desk elsewhere keeps no Watch or
+    /// helpers of its own here: nothing to keep up after its turns.
+    async fn keep_up(&self, _: &Conversation) {}
+
     async fn stop_retired(&self, retired: &[Conversation]) {
         let service = retired
             .first()
