@@ -1204,12 +1204,7 @@ async fn a_threads_turn_tells_the_person_in_the_thread_as_its_reply() {
             json!({ "text": ANSWER }),
         )
         .await;
-        says_once(
-            &llm,
-            &crate::boss::person::told_there(Some(&parent)),
-            "Told them.",
-        )
-        .await;
+        says_once(&llm, "Told the person, in their thread.", "Told them.").await;
         let crate::boss::limit::Round::Run(work) = hands.before_round(&c).await.unwrap() else {
             panic!("nothing holds it");
         };

@@ -76,6 +76,19 @@ impl Main {
         }
     }
 
+    /// The rows where main tells the person in `thread` of their DM, or in
+    /// the DM.
+    fn rows_in(&self, thread: Option<&str>) -> Vec<SessionMessage> {
+        let sessions = self.overseer.sessions.as_ref();
+        let target = crate::boss::person::told_in(&self.c, thread.map(str::to_string));
+        sessions
+            .find(&target.channel, PERSON)
+            .unwrap()
+            .and_then(|head| sessions.get(&head.id).unwrap())
+            .map(|s| s.messages)
+            .unwrap_or_default()
+    }
+
     /// The rows of `c`'s session.
     fn rows(&self, c: &Conversation) -> Vec<SessionMessage> {
         self.overseer
@@ -368,4 +381,72 @@ async fn a_helper_main_started_answers_the_person_with_its_closing_words() {
         assert_eq!(ask.state, ItemState::Done);
     })
     .await;
+}
+
+/// The person wrote in their DM and then in a thread of it, so a tell naming
+/// no thread reaches them in the thread, after an "On it" there when
+/// `on_it`: it answers the thread alone, and the turn's closing words reach
+/// the DM, each place answered once.
+async fn a_tell_naming_no_thread_answers_where_it_reached_them(on_it: bool) {
+    const SEED: &str = "Ticket 3 is merged.";
+    const ASKED: &str = "Is PR 12 merged?";
+    const ANSWER: &str = "PR 12 is merged.";
+    const CLOSING: &str = "The release is at five.";
+    with_stores(|pool, store| async move {
+        let main = Main::readied(pool, &store).await;
+        let c = &main.c;
+        let parent = Uuid::new_v4().to_string();
+        crate::desk_surface::deliver_as(
+            &main.overseer,
+            PERSON,
+            &crate::boss::person::told_in(c, None),
+            crate::desk_surface::Delivery::told(SEED, None),
+            parent.clone(),
+        )
+        .await
+        .unwrap();
+        heard(&store, c, "dm:m1", "When is the release?").await;
+        let in_thread = format!("thread:{parent}:m2");
+        let given = heard(&store, c, &in_thread, ASKED).await;
+        let answer = json!({ "text": ANSWER, "done": true });
+        match on_it {
+            true => {
+                let on_it = json!({ "text": "On it." });
+                calls_tool_once(&main.llm, ASKED, "crew_tell_person", on_it).await;
+                let marker = "Told the person, in their thread.";
+                calls_tool_once(&main.llm, marker, "crew_tell_person", answer).await;
+            }
+            false => calls_tool_once(&main.llm, ASKED, "crew_tell_person", answer).await,
+        }
+        says_once(&main.llm, "Closed as answered", CLOSING).await;
+
+        let closing = main.turn(c, &given, ASKED).await;
+
+        assert_eq!(closing, Closing::Answered);
+        let thread_told = match on_it {
+            true => vec!["On it.", ANSWER],
+            false => vec![ANSWER],
+        };
+        assert_eq!(told(&main.rows_in(Some(&parent))), thread_told);
+        assert_eq!(told(&main.rows_in(None)), [SEED, CLOSING]);
+        for key in ["dm:m1", in_thread.as_str()] {
+            let ask = store
+                .item(crate::boss::work::asks::ask_id(c.id, key))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(ask.state, ItemState::Done, "{key}");
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tell_naming_no_thread_after_words_in_the_dm_and_a_thread_answers_each_once() {
+    a_tell_naming_no_thread_answers_where_it_reached_them(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_on_it_and_a_tell_naming_no_thread_leave_the_dm_its_own_answer() {
+    a_tell_naming_no_thread_answers_where_it_reached_them(true).await;
 }

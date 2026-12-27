@@ -37,8 +37,8 @@ const POINTERS: [&str; 5] = ["above", "noted", "see", "sent", "told"];
 const ACKS: [&str; 3] = ["all", "done", "set"];
 /// The words a pointer back says where or to whom it pointed with: none
 /// says anything alone.
-const WHERE: [&str; 12] = [
-    "dm", "in", "it", "of", "person", "the", "their", "them", "thread", "to", "you", "your",
+const WHERE: [&str; 9] = [
+    "in", "it", "person", "the", "their", "them", "thread", "to", "you",
 ];
 /// What a call's output carries when a routed approval stopped the run:
 /// the work waits on the approver.
@@ -301,8 +301,8 @@ struct Said {
     finishes: bool,
     /// The handles of the asks it names: none for those it was given.
     names: Vec<String>,
-    /// The thread of their DM it reached them in, if any: the one it named,
-    /// or where they wrote last when it named none.
+    /// The thread of their DM it reached them in, if any, as its result
+    /// says ([`person::LANDED`]); else the one it named.
     thread: Option<String>,
     /// Whether it was the turn's last call.
     last: bool,
@@ -324,9 +324,10 @@ impl Said {
                     names: named(call.input.get("ask").unwrap_or(&Value::Null)),
                     thread: call
                         .output
-                        .as_str()
-                        .and_then(person::told_thread)
-                        .or_else(|| field("thread").map(str::trim))
+                        .get(person::LANDED)
+                        .and_then(Value::as_str)
+                        .or_else(|| field("thread"))
+                        .map(str::trim)
                         .filter(|t| !t.is_empty() && *t != person::DM)
                         .map(str::to_string),
                     last,
@@ -376,15 +377,10 @@ fn named(ask: &Value) -> Vec<String> {
 }
 
 /// Whether `closing` only points back to what was told ("Sent above.",
-/// "Told them.", or what the boss was told of a tell, its thread aside):
-/// each of its words one of [`POINTERS`], [`WHERE`] or [`ACKS`], with a
-/// pointer among them, or an acknowledgement ("Done.") when nothing ran
-/// after the tell (`last`).
+/// "Told them."): each of its words one of [`POINTERS`], [`WHERE`] or
+/// [`ACKS`], with a pointer among them, or an acknowledgement ("Done.") when
+/// nothing ran after the tell (`last`).
 fn points_back(closing: &str, last: bool) -> bool {
-    let closing = person::told_thread(closing).map_or_else(
-        || closing.to_string(),
-        |thread| closing.replacen(thread, "", 1),
-    );
     let words: Vec<String> = closing
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
@@ -746,7 +742,10 @@ mod tests {
     /// naming neither.
     fn told_in(text: &str, done: bool, thread: Option<&str>) -> ToolInvocation {
         ToolInvocation {
-            output: json!(person::told_there(thread)),
+            output: json!({
+                "told": "Told the person.",
+                (person::LANDED): thread.unwrap_or(person::DM),
+            }),
             ..tell(json!({ "text": text, "done": done }))
         }
     }
@@ -1142,8 +1141,6 @@ mod tests {
             "Done, see above.",
             "Told them.",
             "Told the person, in their thread.",
-            person::told_there(Some("6f1c-2b")).as_str(),
-            "See your DM.",
         ] {
             assert!(
                 points_back(back, true) && points_back(back, false),
@@ -1165,8 +1162,6 @@ mod tests {
         ] {
             assert!(!points_back(answer, true), "{answer}");
         }
-        let more = format!("{} The build is red.", person::told_there(Some("p-1")));
-        assert!(!points_back(&more, true), "{more}");
     }
 
     #[tokio::test]
