@@ -214,6 +214,23 @@ impl Rows {
     }
 }
 
+impl MemoryBossStore {
+    /// Fails a record while [`Self::fail_records`] has some to fail.
+    fn recordable(&self) -> Result<()> {
+        #[cfg(test)]
+        {
+            use std::sync::atomic::Ordering;
+            let failing = self
+                .failing
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+            if failing.is_ok() {
+                eyre::bail!("the store can't be written to");
+            }
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 impl MemoryBossStore {
     /// Owes `conversation` `what`, as a migration owes those made before
@@ -291,6 +308,30 @@ impl Rows {
 
     fn of(&self, key: &BossKey) -> Option<&Conversation> {
         self.conversations.values().find(|c| &c.key == key)
+    }
+
+    /// Whether the person's words among `given` were recorded for another
+    /// child of the family of `id`.
+    fn heard_beside(&self, id: Uuid, given: &[&NewNotice]) -> bool {
+        let family = |c: &Uuid| {
+            self.conversations
+                .get(c)
+                .and_then(|c| c.child.as_ref())
+                .map(|k| k.parent)
+        };
+        let Some(parent) = family(&id) else {
+            return false;
+        };
+        given
+            .iter()
+            .filter(|n| n.kind == NoticeKind::Person)
+            .any(|words| {
+                self.inbox.values().any(|n| {
+                    n.notice.dedupe == words.dedupe
+                        && n.notice.conversation != id
+                        && family(&n.notice.conversation) == Some(parent)
+                })
+            })
     }
 
     fn record(&mut self, notice: &NewNotice) -> Result<Option<i64>> {
@@ -636,6 +677,24 @@ impl BossStore for MemoryBossStore {
             .values()
             .any(|n| n.notice.conversation == id && n.state != NoticeState::Done);
         if state == ChannelState::Open && busy && held.is_some_and(|(_, by)| by == Some(id)) {
+            return Ok(None);
+        }
+        if rows.heard_beside(id, &given.iter().collect::<Vec<_>>()) {
+            let now = Utc::now();
+            if let Some(child) = rows
+                .conversations
+                .get_mut(&id)
+                .and_then(|c| c.child.as_mut())
+                .filter(|k| k.starts == 0 && k.state == ChannelState::Open)
+            {
+                *child = Child {
+                    state: ChannelState::Archived,
+                    item: None,
+                    done_at: child.done_at.or(Some(now)),
+                    archived_at: child.archived_at.or(Some(now)),
+                    ..child.clone()
+                };
+            }
             return Ok(None);
         }
         if held.is_none_or(|(root, _)| root != parent) {
@@ -1170,16 +1229,7 @@ impl BossStore for MemoryBossStore {
     }
 
     async fn record(&self, notice: &NewNotice) -> Result<Option<i64>> {
-        #[cfg(test)]
-        {
-            use std::sync::atomic::Ordering;
-            let failing = self
-                .failing
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
-            if failing.is_ok() {
-                eyre::bail!("the store can't be written to");
-            }
-        }
+        self.recordable()?;
         self.rows.lock().record(notice)
     }
 
@@ -1225,13 +1275,14 @@ impl BossStore for MemoryBossStore {
     }
 
     async fn record_open(&self, notice: &NewNotice) -> Result<Option<bool>> {
+        self.recordable()?;
         let mut rows = self.rows.lock();
         let open = rows
             .conversations
             .get(&notice.conversation)
             .and_then(|c| c.child.as_ref())
             .is_some_and(|k| k.helper && k.state == ChannelState::Open);
-        match open {
+        match open && !rows.heard_beside(notice.conversation, &[notice]) {
             true => Ok(Some(rows.record(notice)?.is_some())),
             false => Ok(None),
         }

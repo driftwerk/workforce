@@ -105,7 +105,8 @@ impl Owed {
 /// closing words, when it was not cut at its budget and of the words it
 /// heard, still `c`'s, one is unanswered ([`Owed::closed`],
 /// [`Said::answers`]), or any is and those words hold a block no tell
-/// carried, told with what the compile gate added to them. They finish
+/// carried, told with what the compile gate added to them; else that
+/// alone, when it added any to words told already. They finish
 /// the one ask they answer where they go, unless the turn ran out of
 /// rounds, waits on an approver or left work going on ([`goes_on`]).
 pub(crate) async fn reply(
@@ -146,7 +147,17 @@ pub(crate) async fn reply(
         .last()
         .copied()
         .or_else(|| owed.last().filter(|_| retold))
-        .filter(|_| !repeats)?;
+        .filter(|_| !repeats);
+    let gated = result
+        .gate_notice
+        .as_deref()
+        .map(str::trim)
+        .filter(|notice| !notice.is_empty());
+    let (last, text, answering) = match (last, gated) {
+        (Some(last), _) => (last, result.response.trim(), answering),
+        (None, Some(notice)) => (owed.last()?, notice, Vec::new()),
+        (None, None) => return None,
+    };
     let thread = last.thread();
     let finishes = !result.hit_round_cap
         && !calls
@@ -172,7 +183,7 @@ pub(crate) async fn reply(
         },
         id: reply_id(c, &heard),
         answers: answering.iter().map(|o| o.id(c)).collect(),
-        text: result.response.trim().to_string(),
+        text: text.to_string(),
         finished,
     })
 }
@@ -641,6 +652,23 @@ mod tests {
             replied(gated).await,
             Some(format!("Fixed the parser.\n\n{notice}"))
         );
+    }
+
+    #[tokio::test]
+    async fn a_build_failure_the_compile_gate_stated_is_told_after_words_told_already() {
+        let notice = "The build still fails: cargo check found 2 errors.";
+        let said = "Fixed the parser.";
+        for (told, why) in [
+            (json!({ "text": said, "done": true }), "answered"),
+            (json!({ "text": said }), "the same words"),
+        ] {
+            let gated = RunResult {
+                response: format!("{said}\n\n{notice}"),
+                gate_notice: Some(notice.into()),
+                ..closing(said, vec![tell(told)])
+            };
+            assert_eq!(replied(gated).await.as_deref(), Some(notice), "{why}");
+        }
     }
 
     #[tokio::test]
