@@ -3660,7 +3660,7 @@ async fn helper_children(store: &dyn BossStore) {
 
 /// What a helper's end tells main of what it left undone, in a test: all
 /// but its briefs.
-fn told_main(main: Uuid) -> impl Fn(&Notice) -> Option<NewNotice> + Send + Sync {
+fn helper_told_main(main: Uuid) -> impl Fn(&Notice) -> Option<NewNotice> + Send + Sync {
     move |n: &Notice| {
         (!n.notice.dedupe.starts_with("brief:")).then(|| NewNotice {
             conversation: main,
@@ -3697,7 +3697,7 @@ async fn helper_starts_and_ends(store: &dyn BossStore) {
     let starts = |c: &Conversation| c.child.as_ref().unwrap().starts;
     let state = |c: &Conversation| c.child.as_ref().unwrap().state;
     let brief = |n: &str| notice(id, NoticeKind::Handed, &format!("brief:{n}"));
-    let told = told_main(main.id);
+    let told = helper_told_main(main.id);
     assert_eq!(starts(&helper), 0);
     store.pause(id, PauseWhy::Stop, None).await.unwrap();
     let started = store
@@ -3906,7 +3906,7 @@ async fn helper_starts_and_ends_racing(store: &dyn BossStore) {
     let now = store.conversation(id).await.unwrap().unwrap();
     assert_eq!(now.child.as_ref().unwrap().starts, 1);
 
-    let told = told_main(main.id);
+    let told = helper_told_main(main.id);
     for n in 0..8 {
         let words = notice(id, NoticeKind::Person, &format!("dm:m{n}"));
         let (recorded, ended) = tokio::join!(
@@ -4236,7 +4236,7 @@ mod postgres {
                 .ensure_child(Uuid::new_v4(), &main, Some(Uuid::new_v4()), "row-2")
                 .await
                 .unwrap();
-            let told = told_main(main.id);
+            let told = helper_told_main(main.id);
             for n in 0..40 {
                 let brief = notice(helper.id, NoticeKind::Handed, &format!("brief:{n}"));
                 a.start_helper(helper.id, n, ask.id, &brief)
@@ -4277,7 +4277,7 @@ mod postgres {
                 .ensure_helper(Uuid::new_v4(), &main, ask.id, "row-1")
                 .await
                 .unwrap();
-            let told = told_main(main.id);
+            let told = helper_told_main(main.id);
             for n in 0..40 {
                 let brief = notice(helper.id, NoticeKind::Handed, &format!("brief:{n}"));
                 a.start_helper(helper.id, n, ask.id, &brief)
@@ -4367,7 +4367,7 @@ mod postgres {
                 .await
                 .unwrap();
             let id = helper.id;
-            let told = told_main(main.id);
+            let told = helper_told_main(main.id);
             for n in 0..ROUNDS {
                 let brief = notice(id, NoticeKind::Handed, &format!("brief:{n}"));
                 let starts = i64::try_from(n).unwrap();
