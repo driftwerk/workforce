@@ -52,6 +52,33 @@ pub(super) fn stopped(e: &eyre::Report) -> bool {
     e.chain().any(|c| c.is::<TurnStopped>())
 }
 
+/// What a crew turn that began and then failed fails with: why, in words.
+/// What it did before that stands.
+#[derive(Debug)]
+struct TurnFailed(String);
+
+impl std::fmt::Display for TurnFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for TurnFailed {}
+
+/// Whether `e` is a crew turn that began and then failed.
+pub(super) fn failed(e: &eyre::Report) -> bool {
+    e.chain().any(|c| c.is::<TurnFailed>())
+}
+
+/// Why the turn `live` ended before its run began: the person stopped it,
+/// though it wasn't under way yet, else `why`.
+pub(super) fn ended_early(live: &crate::live_turns::LiveTurn, why: eyre::Report) -> eyre::Report {
+    match live.is_cancelled() {
+        true => eyre::Report::new(TurnStopped),
+        false => why,
+    }
+}
+
 /// What a crew turn the plan guard held fails with: why, as it says.
 #[derive(Debug)]
 struct HeldByPlan(String);
@@ -338,7 +365,7 @@ impl CrewHub {
                 model: model.as_deref(),
             };
             if let Some(why) = Box::pin(self.held_by_plan(service, owner, work, on)).await {
-                return Err(eyre::Report::new(HeldByPlan(why)));
+                return Err(ended_early(&live, eyre::Report::new(HeldByPlan(why))));
             }
         }
         let progress = Box::pin(workforce_common::work_use::within_opt(
@@ -378,7 +405,7 @@ impl CrewHub {
             Ok(progress) => progress,
             Err(e) => {
                 self.tell_if_stopped(service, work.as_ref()).await;
-                return Err(e);
+                return Err(ended_early(&live, e));
             }
         };
         let session_id = progress.session_id.clone();
@@ -411,9 +438,9 @@ impl CrewHub {
         };
         let answer = match &conducted.ending {
             Ending::Finished(Ok(result)) => Ok(result.response.clone()),
-            Ending::Finished(Err(e)) => Err(eyre::eyre!("{e:#}")),
+            Ending::Finished(Err(e)) => Err(eyre::Report::new(TurnFailed(format!("{e:#}")))),
             Ending::Stopped => Err(eyre::Report::new(TurnStopped)),
-            Ending::Failed(e) => Err(eyre::eyre!("{e}")),
+            Ending::Failed(e) => Err(eyre::Report::new(TurnFailed(e.clone()))),
         };
         for message in conducted
             .closing(service)

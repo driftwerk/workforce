@@ -47,7 +47,7 @@ pub(crate) const NOTICES_KIND: &str = "notices";
 
 /// How many runs in a row may find a boss not overseeing (a config
 /// reloading) before its notices are let go, a crew minute apart.
-const MAX_MISSES: u32 = 5;
+pub(super) const MAX_MISSES: u32 = 5;
 
 /// How long after a failed turn its notices are tried again, in the crew's
 /// minutes: once soon, then after a while.

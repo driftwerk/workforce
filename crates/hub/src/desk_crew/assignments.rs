@@ -1371,6 +1371,7 @@ impl CrewHub {
             self.wake_for(
                 &boss,
                 session,
+                id,
                 format!(
                     "{} for {name} wasn't sent after its old holder stood down: {why}",
                     short(id)
@@ -1443,6 +1444,7 @@ impl CrewHub {
                 self.wake_for(
                     &a.boss,
                     a.session,
+                    id,
                     format!(
                         "{} for {} was held until its old holder stood down, and wasn't sent then: {why}",
                         short(id),
@@ -1452,9 +1454,9 @@ impl CrewHub {
             }
         }
     }
-    /// Wakes `boss` with `line` about `session`'s assignment.
-    fn wake_for(self: &Arc<Self>, boss: &str, session: Uuid, line: String) {
-        self.wake_about(boss, session, format!("assignment:{session}"), line);
+    /// Wakes `boss` with `line` about `session`'s assignment `id`.
+    fn wake_for(self: &Arc<Self>, boss: &str, session: Uuid, id: Uuid, line: String) {
+        self.wake_about(boss, session, format!("assignment:{id}"), line);
     }
 
     /// Wakes `boss` with `line` about `session`, raised as `about`.
@@ -1465,10 +1467,6 @@ impl CrewHub {
         about: String,
         line: String,
     ) {
-        if self.overseer_named(boss).is_none() {
-            tracing::info!(%boss, line, "an assignment's news has no boss here to wake");
-            return;
-        }
         let group = self
             .desk
             .view(session)
@@ -1876,7 +1874,7 @@ impl CrewHub {
         )
         .await;
         tracing::info!(assignment = %a.id, "a held assignment's stand-down went unanswered: it is the person's");
-        self.wake_for(&a.boss, a.session, line);
+        self.wake_for(&a.boss, a.session, a.id, line);
     }
 
     /// What `a`'s session's account (`account`, else read) says it did of

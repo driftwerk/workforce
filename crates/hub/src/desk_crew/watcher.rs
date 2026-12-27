@@ -68,21 +68,19 @@ const UNBOUND_SWEEP_MINUTES: u32 = 2;
 /// found, while it keeps work (open goals, running plans or sessions): the
 /// net under the deterministic looks, its hour counted from Desk's start.
 const UNBOUND_SWEEP_NET_MINUTES: u32 = 60;
-/// What a check-in tried again is marked with: tried again once only.
-const RETRIED: &str = "(again, as the last check-in didn't run) ";
-
-/// How long, in minutes, news of its own that didn't reach a boss waits
-/// before it is told again, and before each time after that: a few an hour
-/// at most, which leaves its other check-ins their share.
-const TOLD_AGAIN: (u32, u32) = (1, 30);
+/// What a check-in tried again is marked with: the wake loop's once only,
+/// news of its own ([`super::news`]) for as long as it is told again.
+pub(super) const RETRIED: &str = "(again, as the last check-in didn't run) ";
 
 /// Why a check-in has no answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Unanswered {
     /// The person stopped its turn.
     Stopped,
-    /// Its turn didn't run, or failed.
+    /// Its turn didn't run: it did nothing.
     NotRun,
+    /// Its turn began and then failed: what it did before that stands.
+    Failed,
 }
 
 /// Why an unbound overseer sweeps its scope now.
@@ -1264,60 +1262,6 @@ impl CrewHub {
         }
     }
 
-    /// Wakes `boss` with `t`, news no look finds again, as `what`: as any
-    /// check-in begun by itself, after the person's own turn and holding its
-    /// mind, so nothing that waits for that to be free raises meanwhile. One
-    /// whose turn didn't run (the person's began as it waited, its model
-    /// failed) is tried again until it does ([`TOLD_AGAIN`]), while `boss`
-    /// oversees here: never one the person stopped, and not while Desk's
-    /// breaker holds `boss` or its check-ins are spent.
-    pub(super) fn wake_until_told(&self, boss: &str, what: &'static str, t: Trigger) {
-        let (me, boss) = (self.me.clone(), boss.to_string());
-        let minute = self.timing.minute;
-        tokio::spawn(async move {
-            let mut t = t;
-            let mut again = false;
-            loop {
-                // Not kept alive by what it still waits to say.
-                let Some(crew) = me.upgrade() else {
-                    return;
-                };
-                crew.yield_to_person(&boss).await;
-                let Some((service, o)) = crew
-                    .overseer_named(&boss)
-                    .filter(|_| crew.orchestrates(&boss) || crew.runs_classic(&boss))
-                else {
-                    tracing::warn!(%boss, what, line = %t.line, "news for a boss that no longer takes check-ins here is let go");
-                    return;
-                };
-                if again
-                    && (crew.desk.agent_held(&boss).is_some()
-                        || !matches!(crew.budget(&boss, &o).await, Ok(Budget::Open)))
-                {
-                    drop(crew);
-                    tokio::time::sleep(minute).await;
-                    continue;
-                }
-                let wake = crew.woken(service, o, vec![t.clone()]);
-                match crew.with_mind(&boss, what, wake).await {
-                    Ok(()) => return,
-                    Err(Unanswered::Stopped | Unanswered::NotRun) => {}
-                }
-                drop(crew);
-                let wait = match again {
-                    false => TOLD_AGAIN.0,
-                    true => TOLD_AGAIN.1,
-                };
-                if !again {
-                    t.line = format!("{RETRIED}{}", t.line);
-                }
-                again = true;
-                tracing::warn!(%boss, what, minutes = wait, "news didn't reach the boss; it is told again");
-                tokio::time::sleep(minute * wait).await;
-            }
-        });
-    }
-
     /// Wakes the overseer `service` with `triggers`, as one check-in: each
     /// in its scope, as it was routed.
     /// Whether its turn ran.
@@ -1331,7 +1275,7 @@ impl CrewHub {
     }
 
     /// [`Self::wake`], and why its turn gave no answer.
-    async fn woken(
+    pub(super) async fn woken(
         &self,
         service: Arc<AgentService>,
         o: Oversight,
@@ -1537,6 +1481,7 @@ impl CrewHub {
                 tracing::warn!(error = %e, "the overseer's check-in did not run");
                 Err(match super::deliver::stopped(&e) {
                     true => Unanswered::Stopped,
+                    false if super::deliver::failed(&e) => Unanswered::Failed,
                     false => Unanswered::NotRun,
                 })
             }

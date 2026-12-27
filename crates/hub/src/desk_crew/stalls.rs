@@ -34,6 +34,7 @@
 use chrono::{DateTime, Duration, Utc};
 use uuid::Uuid;
 use workforce_common::oversight::{Oversight, Runtime};
+use workforce_desk::account::Account;
 use workforce_desk::decision::DecisionKind;
 use workforce_desk::model::SessionState;
 use workforce_desk::open_item::{ClosedBy, NewItem, OpenItem, OpenKind, OpenState};
@@ -118,6 +119,19 @@ fn words_of(c: Option<&Changed>) -> String {
         .map(str::to_string)
         .or_else(|| c.waiting_on.clone())
         .unwrap_or_default()
+}
+
+/// Whether the session of account `a` waits on something, or last said it
+/// is stuck.
+fn says_stuck(a: &Account) -> bool {
+    a.waiting_on
+        .as_deref()
+        .is_some_and(|w| !w.trim().is_empty())
+        || a.done.iter().max_by_key(|d| d.at).is_some_and(|d| {
+            write::says_stall(&d.text)
+                || write::says_missing(&d.text)
+                || write::asks_for_word(&d.text)
+        })
 }
 
 /// The exact question item `i` puts to the person, in full: never its
@@ -627,10 +641,6 @@ impl CrewHub {
         about: String,
         what: &'static str,
     ) {
-        if self.overseer_named(boss).is_none() {
-            tracing::info!(%boss, what, "no boss here to hand it to");
-            return;
-        }
         let group = self.desk.view(s).ok().and_then(|v| v.group.map(|g| g.id));
         let t = super::watcher::Trigger {
             line,
@@ -644,6 +654,17 @@ impl CrewHub {
             routine: true,
         };
         self.wake_until_told(boss, what, t);
+    }
+
+    /// Whether session `s` ended, or did something since `since` and isn't
+    /// stuck there: its stall is over. What a refresh only said again
+    /// ([`Done::restated`](workforce_desk::account::Done::restated)) is
+    /// nothing done.
+    pub(super) async fn stall_over(&self, s: Uuid, since: DateTime<Utc>) -> bool {
+        let moved =
+            |a: &Account| a.done.iter().any(|d| d.at > since && !d.restated) && !says_stuck(a);
+        self.session_ended(s)
+            || matches!(self.desk.session_accounts_of(&[s]).await, Ok(a) if a.iter().any(moved))
     }
 
     /// Keeps `boss`'s promise to look again at session `view`, which waits
@@ -744,16 +765,7 @@ impl CrewHub {
             let still = match self.desk.session_accounts_of(&[s]).await {
                 // After the person's answer: while it still waits or says
                 // it is stuck.
-                Ok(a) if settled => a.iter().any(|a| {
-                    a.waiting_on
-                        .as_deref()
-                        .is_some_and(|w| !w.trim().is_empty())
-                        || a.done.iter().max_by_key(|d| d.at).is_some_and(|d| {
-                            write::says_stall(&d.text)
-                                || write::says_missing(&d.text)
-                                || write::asks_for_word(&d.text)
-                        })
-                }),
+                Ok(a) if settled => a.iter().any(says_stuck),
                 Ok(a) => a.iter().any(|a| {
                     a.waiting_on.as_deref().map(str::trim).is_some_and(|w| {
                         !w.is_empty() && workforce_desk::crew::one_line(w, 200) == on

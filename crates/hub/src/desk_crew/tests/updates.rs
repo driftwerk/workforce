@@ -1087,6 +1087,120 @@ async fn news_waits_for_a_boss_gone_for_a_moment() {
     .await;
 }
 
+/// Closes on one machine that couldn't be read are each told: news of some
+/// sessions there never takes the place of news of others.
+#[tokio::test(flavor = "multi_thread")]
+async fn news_of_closes_on_one_machine_is_kept_by_its_sessions() {
+    use super::super::close_asked::closes_about;
+    const FIRST: &str = "whether the first closed couldn't be read";
+    const SECOND: &str = "whether the second closed couldn't be read";
+    let [a, b] = [uuid::Uuid::new_v4(), uuid::Uuid::new_v4()].map(|id| id.to_string());
+    assert_eq!(
+        closes_about("studio", &[a.clone(), b.clone()]),
+        closes_about("studio", &[b.clone(), a.clone(), b.clone()]),
+        "the same sessions, in any order"
+    );
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let boss = told_apart(dir.path(), &pool).await;
+        let person = boss.crew.person_turn_began("desk");
+        let both = [a, b];
+        for (ids, line) in [(&both[..1], FIRST), (&both[..], SECOND)] {
+            let about = closes_about("studio", ids);
+            let holds = boss.crew.still_holds(Some(&about), chrono::Utc::now());
+            assert!(holds.await, "{about}");
+            boss.crew.wake_on(
+                "desk",
+                uuid::Uuid::nil(),
+                line.into(),
+                about,
+                "a close the person asked for",
+            );
+        }
+        drop(person);
+        told_with(&pool, FIRST).await;
+        told_with(&pool, SECOND).await;
+    })
+    .await;
+}
+
+/// What news is about says whether it still holds when it is told;
+/// what can't be told does.
+#[tokio::test(flavor = "multi_thread")]
+async fn news_holds_until_what_it_is_about_moved_on() {
+    use workforce_desk::assignment::{Assignment, AssignmentState};
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let boss = told_apart(dir.path(), &pool).await;
+        let (crew, d, s) = (&boss.crew, &boss.d, boss.s);
+        let at = chrono::Utc::now();
+        let holds = async |about: String| crew.still_holds(Some(&about), at).await;
+
+        for kept in ["stall", "recheck", "close-asked", "assignment", "owed"] {
+            assert!(holds(format!("{kept}:{s}")).await, "{kept}");
+        }
+        assert!(holds(format!("close-asked:studio/{s}")).await);
+        assert!(holds(format!("unreceived:{}", uuid::Uuid::new_v4())).await);
+        assert!(crew.still_holds(None, at).await);
+
+        for (state, still) in [
+            (AssignmentState::Failed, true),
+            (AssignmentState::Done, false),
+        ] {
+            let a = Assignment::new("desk", s, "Release 1.2");
+            d.store().assignment_reserve(&a, None).await.unwrap();
+            assert!(holds(format!("assignment:{}", a.id)).await, "not sent yet");
+            let closed = d.store().assignment_close(a.id, state, "desk", "a test");
+            assert!(closed.await.unwrap().is_some());
+            assert_eq!(holds(format!("assignment:{}", a.id)).await, still);
+        }
+
+        account(d, s, &["Blocked on the release key"], "", "").await;
+        assert!(holds(format!("stall:{s}")).await, "it still says so");
+        let mut again = d.session_accounts_of(&[s]).await.unwrap().remove(0);
+        again.done.push(Done {
+            text: "Set up the release checklist".into(),
+            refs: vec![],
+            at: chrono::Utc::now(),
+            restated: true,
+        });
+        d.store().session_account_put(&again).await.unwrap();
+        assert!(holds(format!("stall:{s}")).await, "only said again");
+        assert!(holds(format!("recheck:{s}")).await, "only said again");
+        account(d, s, &["Published the release"], "", "").await;
+        assert!(!holds(format!("stall:{s}")).await, "it moved on");
+        assert!(!holds(format!("recheck:{s}")).await, "it moved on");
+        assert!(holds(format!("close-asked:{s}")).await, "it is open");
+    })
+    .await;
+}
+
+/// A Stop that lands while a turn is still being set up is the person's
+/// Stop, whatever the setup then failed with.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_stopped_before_it_ran_was_stopped() {
+    use super::super::deliver::{ended_early, stopped};
+    use crate::hub_core::live_turns::Control;
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let boss = told_apart(dir.path(), &pool).await;
+        let (turn, _inbox) = dm_held(&boss).await;
+        assert!(!stopped(&ended_early(&turn, eyre::eyre!("no login"))));
+        let dm = boss.overseer.sessions.find(DESK_CHANNEL, PERSON).unwrap();
+        let (overseer, dm) = (Arc::clone(&boss.overseer), dm.unwrap().id);
+        let stop =
+            tokio::spawn(async move { overseer.live_turns.apply(&dm, Control::Cancel).await });
+        eventually("the Stop landed", async || {
+            turn.is_cancelled().then_some(())
+        })
+        .await;
+        assert!(stopped(&ended_early(&turn, eyre::eyre!("no login"))));
+        drop(turn);
+        stop.await.unwrap();
+    })
+    .await;
+}
+
 /// A wake-up waits only so long for an update that is still being written:
 /// it goes out without it, and the update is told once it is written.
 #[tokio::test(flavor = "multi_thread")]
