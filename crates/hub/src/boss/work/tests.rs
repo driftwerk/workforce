@@ -2162,7 +2162,7 @@ fn an_ask_is_answered_whole_only_by_a_finishing_tell_its_helper_s_or_a_reaction(
     };
     for evidence in [
         asks::ANSWERED.to_string(),
-        crate::boss::helpers::ANSWERED.to_string(),
+        asks::HELPER_ANSWERED.to_string(),
         asks::reacted("👍"),
     ] {
         assert!(asks::answered_whole(&closed(&evidence)), "{evidence}");

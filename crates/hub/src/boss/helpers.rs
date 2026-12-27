@@ -728,7 +728,7 @@ pub(crate) async fn answered(
         .iter()
         .filter(|a| a.state.is_open() && asks::the_boss_holds(a))
     {
-        if asks::close(store, ask.clone(), ANSWERED, now).await? {
+        if asks::close(store, ask.clone(), asks::HELPER_ANSWERED, now).await? {
             channels::tell_main(bosses, helper, Event::Answered, &ask.id.to_string(), text).await?;
             closed.push(work::handle(ask.id));
         }
@@ -786,9 +786,6 @@ pub(crate) async fn one_answer(
         )),
     }
 }
-
-/// What shows an ask done that a helper answered.
-pub(crate) const ANSWERED: &str = "Your helper told the person it was done.";
 
 #[cfg(test)]
 mod tests;

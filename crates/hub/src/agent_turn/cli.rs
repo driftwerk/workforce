@@ -253,6 +253,7 @@ impl CliServed {
             model_switches: Vec::new(),
             budget_capped: self.capped,
             hit_round_cap: self.cut_short,
+            refused: false,
             injected_user_messages: self.injected,
             gate_notice: None,
             // The turn's guard, as its round's calls armed it.

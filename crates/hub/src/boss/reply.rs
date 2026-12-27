@@ -106,8 +106,8 @@ impl Owed {
 
 /// What the turn of `c` that left `result` replies to the person with, when
 /// it was not cut at its budget and of the words it heard, still `c`'s, any
-/// is owed one: only the hub's notice, finishing nothing, when the turn ran
-/// no words of its own (it wasn't admitted, or no route served it); else
+/// is owed one: only the hub's notice, finishing nothing, when the hub
+/// refused the turn ([`RunResult::refused`]); else
 /// its closing words, when one is unanswered ([`Owed::closed`],
 /// [`Said::answers`]), or any is and those words hold a block no tell
 /// carried, told with what the compile gate added to them; else that
@@ -148,7 +148,7 @@ pub(crate) async fn reply(
         text: text.to_string(),
         finished,
     };
-    if text.is_empty() {
+    if result.refused {
         return Some(posted(owed.last()?, gated?, &[], None));
     }
     let said = said_of(result);
@@ -169,7 +169,7 @@ pub(crate) async fn reply(
         .last()
         .copied()
         .or_else(|| owed.last().filter(|_| retold))
-        .filter(|_| !repeats && !turn.mixed(result));
+        .filter(|_| !repeats && !text.is_empty() && !turn.mixed(result));
     let (last, text, answering) = match (last, gated.filter(|_| all_answered)) {
         (Some(last), _) => (last, result.response.trim(), answering),
         (None, Some(notice)) => return Some(posted(owed.last()?, notice, &[], None)),
@@ -178,7 +178,7 @@ pub(crate) async fn reply(
     let thread = last.thread();
     let calls = &result.tool_invocations;
     let finishes = !result.hit_round_cap
-        && turn.answering().count() == 1
+        && !turn.answers_for_another()
         && !calls
             .iter()
             .any(|t| t.output.get(ROUTED).is_some() || goes_on(t));
@@ -200,22 +200,33 @@ pub(crate) async fn reply(
 /// The keys of the person's words the turn of `c` that left `result` heard,
 /// still `c`'s, that no tell answered ([`Said::answers`]) in a round given
 /// other notices beside them ([`BossTurn::mixed`]), whose closing words
-/// reach no one: those the turn given them alone after it answers. None
-/// when the hub refused the turn, its notice told them already.
+/// reach no one: those the turn given them alone after it answers. A tell
+/// that reached them is answer enough while their ask goes on ([`goes_on`],
+/// or [`asks::closed_by_reply`] not) and so is no further to say yet; once
+/// closed some other way, they are still owed what it found. None when the
+/// hub refused the turn, its notice told them already.
 pub(crate) async fn untold(
     store: &dyn BossStore,
     c: &Conversation,
     turn: &BossTurn,
     result: &RunResult,
 ) -> Vec<String> {
-    let text = result.agent_response();
-    let refused = result.gate_notice.is_some() && text.trim().is_empty();
-    if refused || !turn.mixed(result) {
+    if result.refused || !turn.mixed(result) {
         return Vec::new();
     }
     let owed = owed(store, c, turn, result).await;
-    unanswered(&owed, &said_of(result), text.trim(), c.holds().is_none())
+    let said = said_of(result);
+    let main = c.holds().is_none();
+    let items: Vec<WorkItem> = owed.iter().filter_map(|o| o.ask.clone()).collect();
+    let working = result.tool_invocations.iter().any(goes_on);
+    let going_on = |o: &Owed| {
+        o.ask
+            .as_ref()
+            .is_some_and(|ask| ask.state.is_open() && (working || !asks::closed_by_reply(c, ask)))
+    };
+    unanswered(&owed, &said, result.agent_response().trim(), main)
         .into_iter()
+        .filter(|o| !(going_on(o) && said.iter().any(|s| s.reached(o, &items, main))))
         .map(|o| o.key.clone())
         .collect()
 }
@@ -438,12 +449,11 @@ impl Said {
         said == words || (!blocks(closing).is_empty() && said.contains(&words))
     }
 
-    /// Whether it answered `owed`, one of `asks`, so `closing`, the turn's
-    /// closing words, is no reply to it: it names that ask, or names none,
-    /// the turn was given those words before its calls and, in `main`, it
-    /// reached them where they were said; and it says it finishes what they
-    /// asked, or `closing` only points back to it ([`points_back`]).
-    fn answers(&self, owed: &Owed, closing: &str, asks: &[WorkItem], main: bool) -> bool {
+    /// Whether it told the person of `owed`, one of `asks`: it may answer
+    /// them, and it names that ask, or names none, the turn was given those
+    /// words before its calls and, in `main`, it reached them where they
+    /// were said.
+    fn reached(&self, owed: &Owed, asks: &[WorkItem], main: bool) -> bool {
         let of_it = match self.names.as_slice() {
             [] => owed.opened_on && (!main || owed.thread() == self.thread),
             names => owed.ask.as_ref().is_some_and(|ask| {
@@ -452,7 +462,15 @@ impl Said {
                     .any(|n| work::resolved(asks, n).is_ok_and(|id| id == ask.id))
             }),
         };
-        self.answering && of_it && (self.finishes || points_back(closing, self.last))
+        self.answering && of_it
+    }
+
+    /// Whether it answered `owed`, one of `asks`, so `closing`, the turn's
+    /// closing words, is no reply to it: it [`reached`](Self::reached) them,
+    /// and it says it finishes what they asked, or `closing` only points
+    /// back to it ([`points_back`]).
+    fn answers(&self, owed: &Owed, closing: &str, asks: &[WorkItem], main: bool) -> bool {
+        self.reached(owed, asks, main) && (self.finishes || points_back(closing, self.last))
     }
 }
 
@@ -684,6 +702,27 @@ mod tests {
 
     fn ask_of(c: &Conversation, key: &str) -> Uuid {
         asks::ask_id(c.id, key)
+    }
+
+    /// The notice that a session of the crew finished its turn.
+    fn turn_ended() -> Notice {
+        Notice {
+            notice: NewNotice {
+                kind: NoticeKind::TurnEnd,
+                dedupe: "turn_end:s-9:1".into(),
+                ..said_in("unused").notice
+            },
+            ..said_in("unused")
+        }
+    }
+
+    /// A turn given the person's words in their DM beside a session's turn
+    /// end, its store keeping their ask, replied to as a tell does.
+    async fn mixed() -> (Arc<dyn BossStore>, Conversation, Arc<BossTurn>) {
+        let given = [said_in("dm:m1"), turn_ended()];
+        let (store, c) = asked(&given).await;
+        asks::replied(store.as_ref(), &c, None).await.unwrap();
+        (store, c, BossTurn::new("t:1".into(), &given))
     }
 
     #[tokio::test]
@@ -1025,15 +1064,7 @@ mod tests {
         let ask = store.item(ask_of(&c, "dm:m1")).await.unwrap().unwrap();
         assert!(ask.state.is_open(), "the ask is still to do");
         asks::replied(store.as_ref(), &c, None).await.unwrap();
-        let beside = Notice {
-            notice: NewNotice {
-                kind: NoticeKind::TurnEnd,
-                dedupe: "turn_end:s-9:1".into(),
-                ..said_in("unused").notice
-            },
-            ..said_in("unused")
-        };
-        let mixed = BossTurn::new("t:2".into(), &[said_in("dm:m1"), beside]);
+        let mixed = BossTurn::new("t:2".into(), &[said_in("dm:m1"), turn_ended()]);
         assert_eq!(
             mixed.closing(store.as_ref(), &c, &left).await,
             crate::boss::closing::Closing::Answered,
@@ -1045,6 +1076,113 @@ mod tests {
             reply(store.as_ref(), &c, &none, &left).await,
             None,
             "a turn that heard no one tells no one"
+        );
+    }
+
+    /// A compile gate's notice alone, the agent's words empty, answers no one:
+    /// their words are left to the turn after it, unless tells answered them.
+    #[tokio::test]
+    async fn a_build_failure_alone_is_no_reply_to_words_no_tell_answered() {
+        let notice = "The build still fails: cargo check found 2 errors.";
+        let gated = |calls| RunResult {
+            response: notice.into(),
+            gate_notice: Some(notice.into()),
+            ..closing("", calls)
+        };
+        let (store, c, turn) = heard(&["dm:m1"]).await;
+        assert_eq!(
+            reply(store.as_ref(), &c, &turn, &gated(Vec::new())).await,
+            None
+        );
+        assert_eq!(
+            turn.closing(store.as_ref(), &c, &gated(Vec::new())).await,
+            crate::boss::closing::Closing::Unanswered(vec!["dm:m1".into()])
+        );
+        let answered = gated(vec![tell(
+            json!({ "text": "Fixed the parser.", "done": true }),
+        )]);
+        let told = reply(store.as_ref(), &c, &turn, &answered).await.unwrap();
+        assert_eq!(told.text, notice, "told after the words that answered them");
+        assert!(
+            told.answers.is_empty() && told.finished.is_none(),
+            "{told:?}"
+        );
+    }
+
+    /// In a round beside other notices, a tell that reached the person is
+    /// answer enough while their ask goes on: a session started on it, or it
+    /// waits on something.
+    #[tokio::test]
+    async fn a_mixed_round_s_progress_tell_answers_the_person_while_their_ask_goes_on() {
+        let on_it = || tell(json!({ "text": "On it." }));
+        let (store, c, turn) = mixed().await;
+        let started = closing(
+            "Session s-9 is idle; the export session is under way.",
+            vec![
+                on_it(),
+                tool_call(
+                    super::super::tools::START,
+                    json!({ "goal": "Fix the export" }),
+                    true,
+                ),
+            ],
+        );
+        assert_eq!(
+            turn.closing(store.as_ref(), &c, &started).await,
+            crate::boss::closing::Closing::Answered
+        );
+        let (store, c, turn) = mixed().await;
+        let ask = store.item(ask_of(&c, "dm:m1")).await.unwrap().unwrap();
+        store
+            .save_item(&WorkItem {
+                waits_on: Some("the deploy".into()),
+                ..ask
+            })
+            .await
+            .unwrap();
+        let waiting = closing("Session s-9 is idle.", vec![on_it()]);
+        assert_eq!(
+            turn.closing(store.as_ref(), &c, &waiting).await,
+            crate::boss::closing::Closing::Answered
+        );
+        let (store, c, turn) = mixed().await;
+        assert_eq!(
+            turn.closing(store.as_ref(), &c, &waiting).await,
+            crate::boss::closing::Closing::Unanswered(vec!["dm:m1".into()]),
+            "nothing goes on, so it is still owed what it found"
+        );
+    }
+
+    /// "On it.", then the ask marked done with crew.work in a round beside
+    /// other notices: nothing goes on, so the person is still owed what it
+    /// found, which the turn after it says.
+    #[tokio::test]
+    async fn a_mixed_round_s_on_it_then_crew_work_done_still_owes_the_answer() {
+        let (store, c, turn) = mixed().await;
+        let ask = store.item(ask_of(&c, "dm:m1")).await.unwrap().unwrap();
+        store
+            .save_item(&WorkItem {
+                state: crate::boss::store::ItemState::Done,
+                evidence: Some("PR 12 merged".into()),
+                done_at: Some(chrono::Utc::now()),
+                ..ask
+            })
+            .await
+            .unwrap();
+        let left = closing(
+            "Session s-9 is idle.",
+            vec![
+                tell(json!({ "text": "On it." })),
+                tool_call(
+                    work::NAME,
+                    json!({ "action": "done", "id": "x", "evidence": "PR 12 merged" }),
+                    true,
+                ),
+            ],
+        );
+        assert_eq!(
+            turn.closing(store.as_ref(), &c, &left).await,
+            crate::boss::closing::Closing::Unanswered(vec!["dm:m1".into()])
         );
     }
 

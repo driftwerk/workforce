@@ -3632,6 +3632,60 @@ pub(crate) mod tests {
         .await;
     }
 
+    /// An archived message's Desk mark changes in place: its files and steps
+    /// stay, and a message the archive lacks changes nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_archived_message_s_mark_is_changed_in_place() {
+        use crate::channels::desk::{DeskMark, DeskStep, Weight};
+        with_store(|store| async move {
+            let s: Arc<dyn SessionStore> = store;
+            let sess = s.get_or_create("desk", "u", "agent-a").unwrap();
+            let steps = vec![DeskStep::of("linear.issue_list", true, 5)];
+            let note = SessionMessage {
+                desk: Some(DeskMark {
+                    note: true,
+                    steps: steps.clone(),
+                    ..DeskMark::default()
+                }),
+                ..user_msg("Billing and auth.")
+            };
+            let plain = user_msg("plain");
+            s.append_to_archive(&sess.id, &plain).unwrap();
+            s.append_to_archive(&sess.id, &note).unwrap();
+
+            s.remark_archived(&sess.id, &note.id, &|mark| {
+                mark.retold = true;
+                mark.weight = Some(Weight::Routine);
+            })
+            .unwrap();
+            s.remark_archived(&sess.id, &plain.id, &|mark| mark.retold = true)
+                .unwrap();
+            s.remark_archived(&sess.id, "never-archived", &|mark| mark.retold = true)
+                .unwrap();
+
+            let page = s.read_archive_page(&sess.id, None, 10).unwrap();
+            let marks: Vec<_> = page.messages.iter().map(|m| m.desk.clone()).collect();
+            assert_eq!(
+                marks,
+                vec![
+                    Some(DeskMark {
+                        retold: true,
+                        ..DeskMark::default()
+                    }),
+                    Some(DeskMark {
+                        note: true,
+                        steps,
+                        retold: true,
+                        weight: Some(Weight::Routine),
+                        ..DeskMark::default()
+                    }),
+                ]
+            );
+            assert_eq!(page.messages[1].content, "Billing and auth.");
+        })
+        .await;
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn thread_paging_walks_prev_session() {
         with_store(|store| async move {

@@ -3267,6 +3267,7 @@ pub fn reply_only(response: String) -> RunResult {
         model_switches: Vec::new(),
         budget_capped: false,
         hit_round_cap: false,
+        refused: false,
         injected_user_messages: Vec::new(),
         gate_notice: None,
         guard: None,
@@ -3279,6 +3280,7 @@ pub fn reply_only(response: String) -> RunResult {
 pub fn notice_only(notice: String) -> RunResult {
     RunResult {
         gate_notice: Some(notice.clone()),
+        refused: true,
         ..reply_only(notice)
     }
 }
@@ -3842,6 +3844,7 @@ pub mod tests {
             model_switches: Vec::new(),
             budget_capped,
             hit_round_cap: budget_capped,
+            refused: false,
             injected_user_messages: Vec::new(),
             gate_notice: None,
             guard: None,

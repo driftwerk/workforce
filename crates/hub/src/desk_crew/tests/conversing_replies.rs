@@ -80,17 +80,16 @@ impl Main {
 
     /// Runs a turn of `c` given `given`, on a round carrying `words`.
     async fn turn(&self, c: &Conversation, given: &[Notice], words: &str) -> Closing {
-        self.turned(c, given, words).await.1
+        let round = format!("{} {words}", crate::desk_surface::CHECK_IN);
+        self.ran(c, &round, &BossTurn::new(c.latest_turn(), given))
+            .await
     }
 
-    /// [`Main::turn`], and the turn it ran.
-    async fn turned(
-        &self,
-        c: &Conversation,
-        given: &[Notice],
-        words: &str,
-    ) -> (Arc<BossTurn>, Closing) {
-        let round = format!("{} {words}", crate::desk_surface::CHECK_IN);
+    /// Runs a turn of `c` given `given`, on the round the runner lays out
+    /// for them, and the turn it ran.
+    async fn laid(&self, c: &Conversation, given: &[Notice]) -> (Arc<BossTurn>, Closing) {
+        let (round, _) = crate::boss::inbox::laid_out(None, given, chrono_tz::UTC);
+        assert!(round.contains(crate::boss::inbox::TELLING), "{round}");
         let turn = BossTurn::new(c.latest_turn(), given);
         let closing = self.ran(c, &round, &turn).await;
         (turn, closing)
@@ -664,7 +663,7 @@ async fn a_mixed_round_that_told_nothing_is_answered_by_the_turn_after_it() {
         says_once(&main.llm, ASKED, REMARK).await;
         says_once(&main.llm, "[Unanswered]", TABLE).await;
 
-        let (turn, closing) = main.turned(c, &given, ASKED).await;
+        let (turn, closing) = main.laid(c, &given).await;
 
         assert_eq!(closing, Closing::Unanswered(vec!["dm:m1".into()]));
         assert!(told(&main.rows(c)).is_empty(), "{:?}", told(&main.rows(c)));
@@ -695,7 +694,7 @@ async fn a_mixed_round_s_tell_is_its_answer_and_its_closing_words_stay_its_own()
         .await;
         says_once(&main.llm, "Told the person.", REMARK).await;
 
-        let closing = main.turn(c, &given, ASKED).await;
+        let (_, closing) = main.laid(c, &given).await;
 
         assert_eq!(closing, Closing::Answered);
         let rows = main.rows(c);

@@ -1522,6 +1522,10 @@ pub struct RunResult {
     /// request, so users got a reply ending "say continue" with nothing to
     /// click, on the turns most likely to be unfinished.
     pub hit_round_cap: bool,
+    /// Whether the hub refused the turn (it wasn't admitted, or no route
+    /// could serve it): `response` is its notice alone, as `gate_notice`
+    /// says, and the agent said nothing.
+    pub refused: bool,
     /// Follow-up user messages absorbed mid-run via injection, in arrival
     /// order. The hub persists these into the session transcript — they exist
     /// nowhere else once the run ends.
@@ -4576,6 +4580,7 @@ impl AgentRunner {
                             model_switches,
                             budget_capped: true,
                             hit_round_cap: true,
+                            refused: false,
                             injected_user_messages: Vec::new(),
                             gate_notice: notice,
                             guard: content_guard.armed_scope(),
@@ -4614,6 +4619,7 @@ impl AgentRunner {
                             model_switches,
                             budget_capped: true,
                             hit_round_cap: true,
+                            refused: false,
                             injected_user_messages: Vec::new(),
                             gate_notice: notice,
                             guard: content_guard.armed_scope(),
@@ -4897,6 +4903,7 @@ impl AgentRunner {
                     // Natural completion — but if the wind-down landed, the agent
                     // wrapped up because it ran out of rounds, not because it finished.
                     hit_round_cap: rounds >= self.config.max_rounds,
+                    refused: false,
                     injected_user_messages: Vec::new(),
                     gate_notice,
                     guard: content_guard.armed_scope(),
@@ -4931,6 +4938,7 @@ impl AgentRunner {
                     model_switches,
                     budget_capped: false,
                     hit_round_cap: false,
+                    refused: false,
                     injected_user_messages: Vec::new(),
                     gate_notice: None,
                     guard: content_guard.armed_scope(),
@@ -5774,6 +5782,7 @@ impl AgentRunner {
                     model_switches,
                     budget_capped: true,
                     hit_round_cap: true,
+                    refused: false,
                     injected_user_messages: std::mem::take(&mut absorbed_followups),
                     gate_notice: notice,
                     guard: content_guard.armed_scope(),
@@ -6277,6 +6286,7 @@ impl AgentRunner {
                     // Natural completion — but if the wind-down landed, the agent
                     // wrapped up because it ran out of rounds, not because it finished.
                     hit_round_cap: rounds >= self.config.max_rounds,
+                    refused: false,
                     injected_user_messages: std::mem::take(&mut absorbed_followups),
                     gate_notice,
                     guard: content_guard.armed_scope(),
@@ -6323,6 +6333,7 @@ impl AgentRunner {
                     model_switches,
                     budget_capped: false,
                     hit_round_cap: false,
+                    refused: false,
                     injected_user_messages: std::mem::take(&mut absorbed_followups),
                     gate_notice: None,
                     guard: content_guard.armed_scope(),

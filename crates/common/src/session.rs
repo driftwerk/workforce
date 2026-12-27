@@ -6406,27 +6406,34 @@ impl SessionStore for JsonlSessionStore {
         message_id: &str,
         remark: &dyn Fn(&mut crate::channels::desk::DeskMark),
     ) -> eyre::Result<()> {
-        self.hydrate_in_cache(session_id)?;
-        self.rewrite_existing(session_id, |_| {
+        self.exclusively(session_id, || {
             let path = self.archive_path(session_id);
             if !path.exists() {
-                return Ok(((), false));
+                return Ok(());
             }
-            let mut rows = self.read_archive_messages(session_id)?;
-            let Some(row) = rows.iter_mut().find(|m| m.id == message_id) else {
-                return Ok(((), false));
-            };
-            remark(row.desk.get_or_insert_with(Default::default));
+            let content = std::fs::read_to_string(&path)
+                .map_err(|e| eyre::eyre!("Failed to read archive {}: {e}", path.display()))?;
+            let mut changed = false;
             let mut kept = String::new();
-            for row in &rows {
-                kept.push_str(
-                    &serde_json::to_string(row)
-                        .map_err(|e| eyre::eyre!("Failed to serialize archive message: {e}"))?,
-                );
+            // Every line as it was, but the message's: one that doesn't read
+            // as a message is kept whole, as `scrub_archive` keeps it.
+            for line in content.lines().filter(|line| !line.trim().is_empty()) {
+                match serde_json::from_str::<SessionMessage>(line.trim()) {
+                    Ok(mut message) if message.id == message_id => {
+                        remark(message.desk.get_or_insert_with(Default::default));
+                        kept.push_str(&serde_json::to_string(&message).map_err(|e| {
+                            eyre::eyre!("Failed to serialize archive message: {e}")
+                        })?);
+                        changed = true;
+                    }
+                    _ => kept.push_str(line),
+                }
                 kept.push('\n');
             }
-            atomic_write(&path, kept.as_bytes())?;
-            Ok(((), false))
+            if changed {
+                atomic_write(&path, kept.as_bytes())?;
+            }
+            Ok(())
         })
     }
 
@@ -6473,17 +6480,21 @@ impl SessionStore for JsonlSessionStore {
     }
 
     fn append_to_archive(&self, session_id: &str, message: &SessionMessage) -> eyre::Result<()> {
-        let path = self.archive_path(session_id);
-        let mut file = crate::private_fs::private_file_options()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .map_err(|e| eyre::eyre!("Failed to open archive {}: {e}", path.display()))?;
         let line = serde_json::to_string(message)
             .map_err(|e| eyre::eyre!("Failed to serialize archive message: {e}"))?;
-        writeln!(file, "{line}")
-            .map_err(|e| eyre::eyre!("Failed to write to archive {}: {e}", path.display()))?;
-        Ok(())
+        // Under the session's lock, so no rewrite of the archive
+        // (`remark_archived`) replaces the file with this line lost.
+        self.exclusively(session_id, || {
+            let path = self.archive_path(session_id);
+            let mut file = crate::private_fs::private_file_options()
+                .create(true)
+                .append(true)
+                .open(&path)
+                .map_err(|e| eyre::eyre!("Failed to open archive {}: {e}", path.display()))?;
+            writeln!(file, "{line}")
+                .map_err(|e| eyre::eyre!("Failed to write to archive {}: {e}", path.display()))?;
+            Ok(())
+        })
     }
 
     fn scrub_archive(&self, session_id: &str, dry_run: bool) -> eyre::Result<usize> {
@@ -9945,6 +9956,52 @@ mod tests {
             };
             store.append_to_archive(sid, &m).expect("archive");
         }
+    }
+
+    /// An archived message's mark changes in place, every other line kept
+    /// as it was, one that doesn't read as a message too, and no message
+    /// archived meanwhile lost.
+    #[test]
+    fn an_archived_mark_changes_in_place_keeping_every_other_line() {
+        use crate::channels::desk::DeskMark;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = std::sync::Arc::new(JsonlSessionStore::new(dir.path()).expect("store"));
+        let session = chain_member(&store, 0, None);
+        archive_msgs(&store, &session.id, "a", 2);
+        {
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(store.archive_path(&session.id))
+                .expect("archive");
+            writeln!(file, "{{not a message").expect("write");
+        }
+        let appending = std::thread::spawn({
+            let (store, sid) = (std::sync::Arc::clone(&store), session.id.clone());
+            move || archive_msgs(&store, &sid, "b", 50)
+        });
+        for _ in 0..50 {
+            store
+                .remark_archived(&session.id, "a0", &|mark| mark.retold = true)
+                .expect("remark");
+        }
+        appending.join().expect("appended");
+
+        let content = std::fs::read_to_string(store.archive_path(&session.id)).expect("read");
+        assert!(
+            content.lines().any(|line| line == "{not a message"),
+            "{content}"
+        );
+        let rows = store.read_archive_messages(&session.id).expect("rows");
+        assert_eq!(rows.len(), 52, "none archived meanwhile lost");
+        assert_eq!(
+            rows[0].desk,
+            Some(DeskMark {
+                retold: true,
+                ..DeskMark::default()
+            })
+        );
+        assert_eq!(rows[0].content, "a msg 0");
+        assert_eq!(rows[1].desk, None);
     }
 
     #[test]

@@ -163,16 +163,17 @@ pub(crate) fn reacted(emoji: &str) -> String {
 /// nothing.
 pub(crate) fn answered_whole(ask: &WorkItem) -> bool {
     ask.state == ItemState::Done
-        && ask.evidence.as_deref().is_some_and(|e| {
-            e == ANSWERED || e == super::super::helpers::ANSWERED || e.starts_with(REACTED)
-        })
+        && ask
+            .evidence
+            .as_deref()
+            .is_some_and(|e| e == ANSWERED || e == HELPER_ANSWERED || e.starts_with(REACTED))
 }
 
 /// What the boss is told when it closes an ask it never replied to.
 pub const UNREPLIED: &str = "Not closed: you haven't replied to the person since they asked \
      this. Tell them your answer with crew.tell_person (done: true closes it as you tell them). \
-     Only in a turn given their words does ending it with your answer reach them, closing it \
-     unless it waits on something.";
+     Only in a turn given their words alone does ending it with your answer reach them, closing \
+     it unless it waits on something.";
 
 /// Whether the person still waits on a reply to `ask`, one of theirs: it is
 /// open, and nothing the boss said since reached them where they asked it.
@@ -236,6 +237,8 @@ pub(crate) async fn close(
 pub const GIVEN_WITHIN: chrono::Duration = chrono::Duration::days(1);
 /// What shows an ask done that the boss answered in its turn.
 pub(crate) const ANSWERED: &str = "You told the person it was done, in the turn you were given it.";
+/// What shows an ask done that a helper answered.
+pub(crate) const HELPER_ANSWERED: &str = "Your helper told the person it was done.";
 
 /// The turns whose given words `c`'s running turn answers: those the turn
 /// in scope answers ([`crate::boss::closing::BossTurn::answering`]), else
@@ -455,8 +458,8 @@ fn carry_notice(item: &WorkItem, at: DateTime<Utc>) -> NewNotice {
              mark it done with crew.work once it is; if it waits on something, update it to \
              waiting with what it waits on, and a watch or a due time. If you told the person the \
              whole answer with crew.tell_person already, mark it done with crew.work and tell them \
-             nothing more. The words you end this turn with reach no one unless the person wrote \
-             to you in it: tell them what you found with crew.tell_person (done: true closes it). \
+             nothing more. The words you end this turn with reach no one: tell them what you \
+             found with crew.tell_person (done: true closes it). \
              Time {time} of \
              {CARRIES_MAX} it comes back: after that the person is told you stalled on it.\n{}",
             fenced(
