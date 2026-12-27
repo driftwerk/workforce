@@ -81,34 +81,43 @@ trigger: `about` (its question key) and `group`.
 
 ### 2. Desk says when a turn end's account has caught up
 
-The turn end is recorded first, and the harvest runs after it on the ledger worker:
-`spend_read_ending` → `read_spend_held` → `account_turn_ended` → `account_refresh(TurnEnd)`.
+The turn end is recorded, and the harvest then runs on the ledger worker:
+`spend_read_ending` → `read_spend_held` → `account_turn_ended`, which marks the account
+behind (`ended`) → `account_refresh(TurnEnd)` → `account_caught_up`.
+
 A refresh that finds nothing new writes nothing, so the stored account can't say that it
-caught up. Desk keeps that in memory, on the turn-end path only (a read's catch-up may start
-before the turn is harvested):
+caught up. Desk keeps that in memory instead:
+- **What it keeps.** `turn_caught: Mutex<HashMap<Uuid, VecDeque<DateTime<Utc>>>>`: per
+  session, when each turn-end refresh came through, the newest last, at most `TURNS_CAUGHT`
+  (8). It is recorded only on the turn-end path's success; a read's refresh may start before
+  the turn is harvested.
+- **How waiters hear of it.** `turn_settled: Notify` is notified when each turn-end refresh
+  ends, whether it came through or not.
 
-- `turn_caught: Mutex<HashMap<Uuid, DateTime<Utc>>>`: per session, the newest turn end
-  (its `crew::now()` at the harvest, after the event) whose refresh succeeded. It is set in
-  `account_turn_ended`'s task on `Ok`. A failure sets nothing.
-- `settled: tokio::sync::Notify`: notified when each turn-end refresh ends, whether it
-  succeeded or failed.
-
-There are two new public methods:
+Two new public methods:
 
 ```rust
-/// Whether session `id`'s account has caught up with a turn that ended
-/// at `at`.
-pub fn account_caught_up_with(&self, id: Uuid, at: DateTime<Utc>) -> bool
-/// The same, waited for at most `within`: false past it, and at once for
-/// a session that keeps no account.
-pub async fn account_settled(&self, id: Uuid, at: DateTime<Utc>, within: Duration) -> bool
+/// When session `id`'s account caught up with a turn that ended at `at`:
+/// the first of its turn ends' refreshes to come through since.
+pub fn account_caught_up_with(&self, id: Uuid, at: DateTime<Utc>) -> Option<DateTime<Utc>>
+/// The same, waited for at most `within` while a turn end's refresh is
+/// under way: none past it, nor at once with no account or none coming.
+pub async fn account_settled(&self, id: Uuid, at: DateTime<Utc>, within: Duration) -> Option<DateTime<Utc>>
 ```
 
-`account_settled` makes its `notified()` before each check, so it misses no notification.
+A turn's account has caught up once a turn-end refresh comes through at or after the turn
+ended. Comparing the refresh's completion, not the harvest's start, holds whichever came
+first: the turn-end event, or the harvest (Codex queues its harvest before the event).
 
-A session that emits `Finished` but never reaches `account_turn_ended` either keeps no
-account (`account_kept_for` is false: no wait), or has no records (`read_spend_held`'s early
-returns), and then the bound applies.
+`account_settled` returns at once in two cases:
+- **No account:** the session keeps none (`account_kept_for`).
+- **Nothing coming:** no turn end is waiting on a refresh (`ended`). This covers an engine
+  whose turn ends aren't harvested, and a turn end the harvest hasn't reached yet. The wake
+  loop gathers triggers for `coalesce` first, which in production leaves a harvest time to
+  start.
+
+A line said without waiting is still never repeated (section 6). `account_settled` makes its
+`notified()` before each check, so it misses no notification.
 
 ### 3. A turn-end wake-up settles its accounts first, outside the mind
 
@@ -133,19 +142,20 @@ assignments.rs have no `News`, so they call `wake` under the mind with an empty 
 
 ### 4. Under the hold, a wake-up drops what the update tells
 
-Where updates apply, `update_for_wake` runs first, under the update's hold. It returns the
-carried pending update and the state it read. A trigger is dropped from the lines when
-`told(t, settled, carried, &state)` holds:
+Where updates apply, `update_for_wake` takes the update's hold and reads the update state
+there, with section 6's fold applied. It returns a `ForWake`:
+- `state`: what the person was told;
+- `carried`: the update it carries as its one post (handed already, or written now from what
+  changed). The hold is kept with it until the update is told.
 
-- **Turn end** (`news: Some(n)`): `settled` contains `n.session`, and either:
-  - the carried update names it (`p.update.sessions`);
-  - or nothing is carried, and `state.last_update_at >= n.at` (an update went out after this
-    turn end, with its account caught up).
-- **Question** (`about: Some(key)`): an ask the update put to the person covers it, unless
-  the trigger is a reminder (section 5).
-
-`UpdateState::told` is not used as evidence: routing and regathering advance it without a
-post.
+The wake-up drops a trigger when `Telling::tells` holds, on evidence of what was told:
+- **Turn end** (`news: Some(n)`): the session settled, and the update says what its account
+  says now (`Told::of(account)`):
+  - with an update carried, `p.told[S]` matches;
+  - with none, `state.told[S]` matches and `state.last_update_at >= n.at` (it was told by an
+    update after the turn ended, not only routed).
+- **Question** (`about: Some(key)`): an ask still put to the person covers it, and the
+  trigger is no reminder (section 5).
 
 What is left:
 - **Lines left, or an update carried:** the check-in runs as today, over the lines left.
@@ -153,57 +163,52 @@ What is left:
 - **No lines and no update:** no check-in runs, and `wake` returns true, so nothing is
   retried. The dropped triggers carry no approvals:
   - a `Finished` trigger has none;
-  - a raised question's request is already on the person's card.
+  - a question that still waits is already on the person's card.
 - **No lines but an update carried:** the check-in carries the update alone. The prompt says
-  "Nothing else happened on the crew since you last looked." in place of the empty list.
+  "Nothing beyond your update, below." in place of the list.
 
 ### 5. An update that lists a question raises it
 
-When an update is told, its `waiting` and `needs_you` items are recorded as the boss's told
-asks, by their items' keys: `told_asks`, kept until the next update. This happens in
-`told`, the one place all three ways an update goes pass through (a look's check-in, a
-wake-up's, one sent on its own).
+When an update is told, the ids of its `waiting` and `needs_you` items are kept as the boss's
+told asks, until the next update. This happens in `told`, the one place all three ways an
+update goes pass through.
 
-A wake-up drops a question trigger (`about`) that one of those asks covers, or that the
-update it carries covers:
-- **A request:** the same key (`approval:{session}:{request}` on both).
-- **A session's question:** an item keyed `waiting:{session}:…`, for a trigger keyed
-  `asked:`, `needs:` or `waiting:` about the same session. Those keys differ by
-  construction: the item's names when it began waiting, and the trigger's names what was
-  asked. A session waits on one question at a time.
+At wake time, the asks still open (the told ones and the carried update's, read with
+`open_items_of`, closed ones left out) give their keys. A question trigger is dropped when
+one covers it:
+- **The same key:** a request's `approval:{session}:{request}`.
+- **A session's question:** an item keyed `waiting:{session}:…` covers an `asked:` or
+  `waiting:` trigger about the same session. Those keys differ by construction (the item
+  names when it began waiting, the trigger what was asked), and a session waits on one
+  question at a time.
 
-A reminder (`REMINDER`, said once `remind_minutes` passed) still goes.
+A `needs:` event (a request) is matched only by its own key, so it is always said. A
+reminder (`Trigger::reminder`, set by `fresh`) still goes, retried or not. An answered ask
+no longer covers a new question of its session.
 
-The wake loop's own `raised` marks are left as they are: the loop already marks a question
-raised as its wake-up fires, so the drop above settles it.
+### 6. A turn end said by its line is never told again
 
-### 6. When the account doesn't settle in time: the line goes, and is never repeated
+Every turn-end line a wake-up says, settled or not, is kept: `lined`, by boss and session,
+holding when the turn ended. It is kept only for sessions that keep accounts. A newer line
+replaces it, and it is dropped after a day (`LINED_FOR`).
 
-The wake-up goes on after `timing.gather` and posts its line once. Losing information is
-worse than a second post, so the late account is still told, but only what it adds beyond
-the line:
+`fold_lined(boss, told)` folds into a `told` map each entry whose account caught up with
+its turn (`account_caught_up_with(session, at)` gives when):
+- `done_at` becomes at least the newest done line written by then, so that turn's done lines
+  count as told, and a later turn's don't;
+- `next` and `waiting_on` stay as the map has them (what the person last heard), defaulting
+  to nothing for a session never told.
 
-- **Keep what was lined.** The crew keeps `lined: Mutex<HashMap<(String, Uuid), Lined>>`,
-  per boss and session, with `Lined { at: n.at, told: Option<Told> }`. `told` is the session's
-  `Told` in the update state when the line went. An entry is set for every turn-end line
-  whose session hadn't settled and that the wake-up posted (its check-in answered). A newer
-  line about the same session replaces it.
-- **Fold it in before a batch.** Before `batch` (in `update_of` and `update_for_wake`, one
-  helper `fold_lined`), each entry of the boss's whose account has caught up
-  (`account_caught_up_with(session, lined.at)`) is folded into the update state's `told`:
-  - `done_at` becomes the newest done line of the account now, so the line stands for what
-    the turn did;
-  - `next` and `waiting_on` stay as `lined.told` had them.
+It is applied:
+- **Before every batch** (`update_of`, `update_for_wake`): on the state, which is then kept
+  (`update_told`). Entries stay, because the fold is idempotent.
+- **As an update is told** (`told`): on a copy of its `told`, so that an update written before
+  the account came doesn't put it back. The entries it folded go once `update_sent` keeps
+  it.
 
-  This is written with a new `update_told(boss, told)` store call. The entry is then
-  removed.
-- **What the batch then tells.** `changed` sees only what the account adds: a new next step,
-  or a new wait (`Change::Small`). If it adds nothing beyond the line, it is `Change::None`:
-  marked told silently.
-- **Entries that never settle.** They are replaced by the session's next line, and dropped
-  after a day (`LINED_FOR`).
-- **A restart** loses the entries. The late account is then told in full once, which is the
-  pre-change behaviour and loses nothing.
+What the batch then tells of the session is only what the account adds beyond the line: a
+new next step, or a new wait. If it adds nothing, nothing is said. A restart loses the
+entries, and the late account is then told in full once, as before this change.
 
 ### Ordering, case by case
 
@@ -212,8 +217,8 @@ the line:
 - **Update lists S's question, then a wake-up about it:** the ask covers it, so its line
   drops. One post.
 - **Turn-end wake-up first, account not yet written:** `settle` waits outside the mind until
-  the account catches up. The carried update names S, so S's line drops and the update says
-  it. One post.
+  the account catches up. The carried update tells S's account, so S's line drops and the
+  update says it. One post.
 - **Account late:** the line posts once. The next update tells only a new next step or wait,
   or nothing.
 - **News newer than the last update:** the line stays, and posts once.
@@ -222,52 +227,46 @@ the line:
 ## Tests
 
 Hub tests, `desk_crew::tests::updates`, at Suggest, with the crew's loops stopped as in
-#894. The desk is built with a fake `Accountant` that holds each answer until the test
-releases it, so the turn-end refresh is real.
+#894. The desk keeps accounts (`NoModel`, an accountant never reached), and its boss tells
+finished work and progress at once, with no quiet hours, so nothing depends on the hour.
 
-The test says when an account caught up, with a `test-support` hook:
-```rust
-#[cfg(feature = "test-support")]
-pub fn account_turn_caught_now(&self, id: Uuid)
-```
-It records what a turn end's refresh that came through records (`account_turn_caught`, the
-one helper both use) and wakes the waiters. Hub dev-dependencies already enable
-`test-support`, and the real refresh path is the desk tests' to prove. The desk is built
-with an accountant (`NoModel`, never reached) so that its sessions keep accounts. Each test
-calls `wake_settled`.
+`test-support` hooks stand in for the harvest and the refresh:
+- `account_turn_harvested_now`: a turn end is harvested, its refresh to come;
+- `account_turn_caught_now`: that refresh came through.
 
-- `a_turn_end_wake_up_after_the_update_told_it_posts_nothing`: one post in all, one
-  check-in, and `true`.
-- `a_wake_up_about_told_news_and_more_posts_only_the_more`: two check-ins, and the second
-  prompt holds the other line but not S's.
-- `a_turn_end_wake_up_waits_for_its_account_then_posts_once`: while S's refresh is held, the
-  mind stays free. Once it is released, one post carries the update naming S, without S's
-  line.
-- `a_late_account_adds_only_its_next_step_after_the_line`:
-  1. S is told by an earlier update.
-  2. The refresh is held past `gather`, and the wake-up posts S's line.
-  3. The refresh lands with new done lines and a new next step.
+The real path is the desk tests' to prove. Each test calls `wake_settled`. Times come from
+`crew::now()`, which keeps microseconds, as events do.
 
-  Expected: the next look's update tells S's next step and none of the done lines.
-- `a_late_account_adding_nothing_beyond_the_line_is_told_silently`: as above, but the
-  account's next step and wait are unchanged. Expected: the next look posts nothing about S.
-- `a_wake_up_about_a_question_the_update_listed_posts_nothing`: an update listing S's
-  waiting item is told (`asks_told`), then a wake-up about S's question runs. Expected: no
-  post and no check-in.
-- `an_act_level_wake_up_never_waits_for_an_account`: at Act fully, with the refresh held,
-  the notice is given at once.
+- `a_turn_end_wake_up_after_the_update_told_it_posts_nothing`
+- `a_wake_up_about_told_news_and_more_posts_only_the_more`
+- `a_turn_end_wake_up_waits_for_its_account_then_posts_once`: the mind stays free while it
+  waits.
+- `a_late_account_adds_only_its_next_step_after_the_line`
+- `a_late_account_adding_nothing_beyond_the_line_is_told_silently`
+- `a_caught_up_turn_end_said_beside_a_busy_update_is_not_told_again`: the update's hold is
+  taken, so the line goes beside it; the update after tells only the next step.
+- `an_update_sent_after_a_lines_account_came_keeps_it_told`: an update written while the
+  mind is busy, before the line's account came, is sent after it, and nothing is told again.
+- `a_wake_up_about_a_question_the_update_listed_posts_nothing`
+- `a_question_after_the_one_the_update_listed_was_settled_is_said`
+- `an_act_level_wake_up_never_waits_for_an_account`: at Act, with a refresh pending and a
+  30-second bound.
+
+`FAST.gather` is 30 seconds, so the tests that wait for a gather don't race a loaded CI.
 
 Desk tests, `service::session_account_tests`:
-- `account_settled` is false while the turn end's refresh runs, and true once it comes
-  through.
-- It is not settled by a read's refresh after that.
-- It is false at once for a session that keeps no account.
+- `account_settled` waits while the turn end's refresh runs and gives when it came through;
+- a read's refresh after that doesn't count as a turn end's;
+- it returns at once with nothing coming, or with no account kept.
 
-Unit tests, `told_news::tests`, cover `told` and `covers`:
-- a turn end is told only once settled and with an update after it;
-- a question matches by its key, or by its session's waiting item;
-- a reminder still goes;
-- another session's question, or a request, isn't matched.
+Unit tests, `told_news::tests`:
+- `Telling::tells` with the update carried and with it gone;
+- an older account told;
+- an update told before the turn ended;
+- an account late;
+- a question matched by key or by session;
+- a reminder, retried or not;
+- another session's question, and a request.
 
 `at_suggest_the_check_in_is_the_one_post` and #894's tests stay unchanged.
 
@@ -277,8 +276,8 @@ Unit tests, `told_news::tests`, cover `told` and `covers`:
   desk store that #894 rests on.
 - Comments only where a reader needs the why.
 - No duplicated logic:
-  - `told` is the single test of "already told";
   - `settle` is the single wait;
   - `wake_settled` is the single way in for a wake-up with news;
   - `fold_lined` is the single way a line enters `told`;
+  - `Telling::tells` is the single test of whether a trigger is told;
   - `Timing::gather` is the single bound.

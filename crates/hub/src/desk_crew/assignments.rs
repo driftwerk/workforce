@@ -1477,6 +1477,7 @@ impl CrewHub {
             handed: None,
             routine: false,
             news: None,
+            reminder: false,
         };
         let crew = Arc::clone(self);
         let boss = service.agent_id.to_string();

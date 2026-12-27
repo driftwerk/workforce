@@ -171,6 +171,9 @@ pub(super) struct Trigger {
     /// The session's turn end it says, which the boss's update tells by
     /// its account.
     pub news: Option<News>,
+    /// A question raised before, raised again once the person was given
+    /// time to answer it.
+    pub reminder: bool,
 }
 
 /// A session's turn end, which its account tells.
@@ -192,6 +195,7 @@ impl Trigger {
             handed: None,
             routine: false,
             news: None,
+            reminder: false,
         }
     }
 }
@@ -273,7 +277,7 @@ pub(super) fn budget(
 }
 
 /// What a question raised before starts with, when it is raised again.
-pub(super) const REMINDER: &str = "Reminder, still open: ";
+const REMINDER: &str = "Reminder, still open: ";
 
 /// Whether `t` is worth a check-in given the questions `raised` and when:
 /// anything not about one is, as is one never raised; one raised before
@@ -289,6 +293,7 @@ pub(super) fn fresh(
     };
     if remind.is_some_and(|r| now - *at >= r) {
         t.line = format!("{REMINDER}{}", t.line);
+        t.reminder = true;
         return true;
     }
     false
@@ -772,6 +777,7 @@ impl CrewHub {
             handed: None,
             routine: false,
             news,
+            reminder: false,
         })
     }
 
@@ -966,6 +972,7 @@ impl CrewHub {
                             handed: None,
                             routine: false,
                             news: None,
+                            reminder: false,
                         },
                     )
                 }
@@ -983,6 +990,7 @@ impl CrewHub {
                             handed: None,
                             routine: false,
                             news: None,
+                            reminder: false,
                         },
                     )
                 }
@@ -1017,6 +1025,7 @@ impl CrewHub {
                             handed: None,
                             routine: false,
                             news: None,
+                            reminder: false,
                         },
                     )
                 }
@@ -1109,6 +1118,7 @@ impl CrewHub {
                 handed: None,
                 routine: false,
                 news: None,
+                reminder: false,
             },
             behind_person,
         })
@@ -1325,20 +1335,23 @@ impl CrewHub {
         };
         // At Watch and Suggest its message is also the boss's update: one
         // post, not two.
-        let tells = !level.acts() && o.updates.enabled;
+        let boss = service.agent_id.as_str();
+        let tells = self.tells_updates(boss, &o);
         let update = match tells {
             true => self.update_for_wake(&service, &o).await,
             false => None,
         };
+        let carried = update.as_ref().and_then(|u| u.carried.as_ref());
         // What its update tells, carried now or gone already, isn't said
         // again ([`super::told_news`]).
         let told = match tells {
             true => {
                 self.already_told(
-                    service.agent_id.as_str(),
+                    boss,
                     &triggers,
                     settled,
-                    update.as_ref().map(|(p, _, _)| p),
+                    update.as_ref().map(|u| &u.state),
+                    carried.map(|(p, _, _)| p),
                 )
                 .await
             }
@@ -1350,14 +1363,10 @@ impl CrewHub {
             .filter(|(_, told)| !**told)
             .map(|(t, _)| t)
             .collect();
-        if said.is_empty() && update.is_none() {
+        if said.is_empty() && carried.is_none() {
             return true;
         }
-        let unsettled: Vec<News> = said
-            .iter()
-            .filter_map(|t| t.news)
-            .filter(|n| !settled.contains(&n.session))
-            .collect();
+        let lined: Vec<News> = said.iter().filter_map(|t| t.news).collect();
         let lines: Vec<String> = said.iter().map(|t| format!("- {}", t.line)).collect();
         let happened = match lines.is_empty() {
             true => NOTHING_ELSE.to_string(),
@@ -1370,8 +1379,7 @@ impl CrewHub {
             happened,
             hint,
             why.map(|w| format!(" {w} Tell the person once if it matters.")).unwrap_or_default(),
-            update
-                .as_ref()
+            carried
                 .map(|(_, handing, _)| format!("\n\n{handing}"))
                 .unwrap_or_default(),
         );
@@ -1393,11 +1401,11 @@ impl CrewHub {
                 quiet,
             )
             .await;
-        if let (Some(reply), Some((p, _, _))) = (&reply, &update) {
+        if let (Some(reply), Some((p, _, _))) = (&reply, carried) {
             self.update_answered(&service, p, reply).await;
         }
         if tells && reply.is_some() {
-            self.lined(service.agent_id.as_str(), &unsettled).await;
+            self.lined(boss, &lined);
         }
         // What it suggested where no message carries it goes with its
         // next update.
@@ -1830,6 +1838,7 @@ pub(super) fn wake_loop(
                                 handed: None,
                                 routine: true,
                                 news: None,
+                                reminder: false,
                             }));
                         }
                     }
@@ -2110,6 +2119,7 @@ mod budget_tests {
             handed: None,
             routine: false,
             news: None,
+            reminder: false,
         }
     }
 

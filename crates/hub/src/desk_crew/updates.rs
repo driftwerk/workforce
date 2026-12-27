@@ -974,7 +974,7 @@ impl CrewHub {
         // nothing of this goes out: the next look sends it.
         let held = self.update_held(boss, dm.session.as_deref());
         let mut state = state;
-        self.fold_lined(boss, &mut state).await;
+        self.fold_lined_into(boss, &mut state).await;
         if let Some(p) = state.pending.clone() {
             // An update that didn't go before the person went away (a
             // failed send, a restart): the catch-up covers it, rather than
@@ -1387,38 +1387,57 @@ impl CrewHub {
         )
     }
 
-    /// What a wake-up's check-in at Watch or Suggest also carries: the
-    /// boss's update, as its one post, once a look gathering it is done:
-    /// the one handed to a check-in, or one written now from what changed.
-    /// None when nothing changed.
+    /// The boss's update as a wake-up's check-in at Watch or Suggest has
+    /// it, once a look gathering it is done: what the person was told, and
+    /// what it carries as its one post.
     pub(super) async fn update_for_wake(
         &self,
         service: &AgentService,
         o: &Oversight,
-    ) -> Option<(Pending, String, Hold<'_>)> {
+    ) -> Option<ForWake<'_>> {
         let boss = service.agent_id.as_str();
         let one = self.updating_for(boss).await?;
         let owner = self.person(Some(service))?;
         let now = Utc::now();
         let mut state = self.desk.store().update_state(boss, now).await.ok()?;
-        self.fold_lined(boss, &mut state).await;
-        // Away, it gathers for their catch-up instead.
+        self.fold_lined_into(boss, &mut state).await;
+        let carried = self
+            .carried_by_wake(service, o, &owner, &state, now)
+            .await
+            .map(|p| {
+                let handing = Self::handing(&p);
+                (p, handing, one)
+            });
+        Some(ForWake { state, carried })
+    }
+
+    /// What a wake-up's check-in carries of `state`: the update handed to
+    /// a check-in, or one written now from what changed. None away (it
+    /// gathers for their catch-up), or when nothing changed.
+    async fn carried_by_wake(
+        &self,
+        service: &AgentService,
+        o: &Oversight,
+        owner: &str,
+        state: &UpdateState,
+        now: DateTime<Utc>,
+    ) -> Option<Pending> {
         if state.away_since.is_some() {
             return None;
         }
-        let p = match state.pending.clone() {
-            Some(p) if p.handed && p.sent.is_none() => p,
-            Some(_) => return None,
+        match state.pending.clone() {
+            Some(p) if p.handed && p.sent.is_none() => Some(p),
+            Some(_) => None,
             None => {
-                let b = self.batch(service, o, &state, now, None).await;
+                let b = self.batch(service, o, state, now, None).await;
                 if b.change == Change::None {
                     return None;
                 }
-                self.pend(boss, &owner, o, &b, now, true).await.ok()?
+                self.pend(service.agent_id.as_str(), owner, o, &b, now, true)
+                    .await
+                    .ok()
             }
-        };
-        let handing = Self::handing(&p);
-        Some((p, handing, one))
+        }
     }
 
     /// A wake-up's check-in carried `p` and answered `reply`: told.
@@ -1746,31 +1765,31 @@ impl CrewHub {
         let store = self.desk.store();
         let now = Utc::now();
         let cutoff = p.cutoff.unwrap_or(now);
-        self.asks_told(service.agent_id.as_str(), p).await;
+        let boss = service.agent_id.as_str();
+        self.asks_told(boss, p);
+        // What a wake-up said by its line since `p` was written is told too.
+        let mut told = p.told.clone();
+        let lined = self.fold_lined(boss, &mut told).await;
         // A catch-up ends the absence it covered, once; it, or a roundup,
         // says all that happened up to it, so the next roundup starts there.
         if let Some(a) = &p.away {
-            store
-                .update_back(service.agent_id.as_str(), a.since)
-                .await?;
+            store.update_back(boss, a.since).await?;
         }
         if p.away.is_some() || p.update.roundup.is_some() {
-            store
-                .update_rounded(service.agent_id.as_str(), cutoff)
-                .await?;
+            store.update_rounded(boss, cutoff).await?;
         }
         for (item, park) in &p.restated {
             if let Err(e) = store.item_said(*item, now, *park).await {
                 tracing::warn!(error = %e, "counting a restated item failed");
             }
         }
-        if let Some(made) = self.quiet_made.lock().get_mut(service.agent_id.as_str()) {
+        if let Some(made) = self.quiet_made.lock().get_mut(boss) {
             made.retain(|(at, _)| *at > cutoff);
         }
-        self.closing_told(service.agent_id.as_str(), cutoff);
+        self.closing_told(boss, cutoff);
         // Goal notes are said only in a roundup: kept until one goes.
         if p.update.roundup.is_some() {
-            self.goal_notes_told(service.agent_id.as_str(), cutoff);
+            self.goal_notes_told(boss, cutoff);
         }
         let read = service
             .sessions
@@ -1780,9 +1799,9 @@ impl CrewHub {
             .map(|r| r.at);
         // The last one unread as this one goes: one more in a row.
         let unread = update::streak(state.unread, state.last_update_at, read) + 1;
-        store
-            .update_sent(service.agent_id.as_str(), cutoff, &p.told, unread)
-            .await
+        store.update_sent(boss, cutoff, &told, unread).await?;
+        self.lined_told(boss, &lined);
+        Ok(())
     }
 }
 
@@ -1896,6 +1915,14 @@ impl Drop for Hold<'_> {
         self.set.lock().remove(&self.boss);
         self.freed.notify_waiters();
     }
+}
+
+/// The boss's update as a wake-up's check-in has it
+/// ([`CrewHub::update_for_wake`]): what the person was told, and the update
+/// it carries as its one post, held until that is told.
+pub(super) struct ForWake<'a> {
+    pub state: UpdateState,
+    pub carried: Option<(Pending, String, Hold<'a>)>,
 }
 
 /// An update handed to a check-in of its own, once its look lets go.

@@ -48,6 +48,10 @@ pub enum Moment {
 /// What a refresh gives its callers.
 type Shared = Option<Result<Option<Account>, String>>;
 
+/// How many of a session's turn ends' refreshes are remembered as having
+/// come through.
+const TURNS_CAUGHT: usize = 8;
+
 /// One session's refresh under way: who waits on it, and whether a turn
 /// that ended meanwhile wants one more.
 struct Flight {
@@ -73,8 +77,9 @@ pub(super) struct AccountRun {
     looked: Mutex<HashMap<Uuid, Instant>>,
     /// When each session's turn last ended.
     pub(super) ended: Mutex<HashMap<Uuid, DateTime<Utc>>>,
-    /// The newest turn end of each session whose refresh came through.
-    turn_caught: Mutex<HashMap<Uuid, DateTime<Utc>>>,
+    /// When each session's turn ends' refreshes came through, the newest
+    /// last: at most [`TURNS_CAUGHT`].
+    turn_caught: Mutex<HashMap<Uuid, std::collections::VecDeque<DateTime<Utc>>>>,
     /// Woken as each turn end's refresh ends, through or not.
     turn_settled: tokio::sync::Notify,
     /// The sessions whose account was last written plainly, not by a
@@ -438,7 +443,7 @@ impl Desk {
             match desk.account_refresh(id, Moment::TurnEnd).await {
                 Ok(_) => {
                     desk.account_caught_up(id, at);
-                    desk.account_turn_caught(id, at);
+                    desk.account_turn_caught(id, crate::crew::now());
                 }
                 Err(e) => {
                     tracing::info!(session = %id, error = %e, "couldn't refresh a session's account")
@@ -458,47 +463,75 @@ impl Desk {
         }
     }
 
-    /// Whether session `id`'s account caught up with a turn of it that
-    /// ended at `at`: a turn end's own refresh came through since.
-    pub fn account_caught_up_with(&self, id: Uuid, at: DateTime<Utc>) -> bool {
+    /// When session `id`'s account caught up with a turn of it that ended
+    /// at `at`: the first of its turn ends' refreshes to come through
+    /// since, which read that turn's exchanges.
+    pub fn account_caught_up_with(&self, id: Uuid, at: DateTime<Utc>) -> Option<DateTime<Utc>> {
         self.0
             .accounts
             .turn_caught
             .lock()
             .get(&id)
-            .is_some_and(|c| *c >= at)
+            .and_then(|caught| caught.iter().find(|c| **c >= at).copied())
     }
 
-    /// [`Self::account_caught_up_with`], waited for at most `within`: false
-    /// past it, and at once for a session that keeps no account.
-    pub async fn account_settled(&self, id: Uuid, at: DateTime<Utc>, within: Duration) -> bool {
+    /// Whether session `id`'s account is behind a turn end it is being
+    /// refreshed for.
+    fn account_turn_pending(&self, id: Uuid) -> bool {
+        self.0.accounts.ended.lock().contains_key(&id)
+    }
+
+    /// [`Self::account_caught_up_with`], waited for at most `within` while
+    /// a turn end's refresh is under way: none past it, nor at once for a
+    /// session that keeps no account or has no refresh coming.
+    pub async fn account_settled(
+        &self,
+        id: Uuid,
+        at: DateTime<Utc>,
+        within: Duration,
+    ) -> Option<DateTime<Utc>> {
         if !self.account_kept_for(id) {
-            return false;
+            return None;
         }
         let caught = async {
             loop {
                 let settled = self.0.accounts.turn_settled.notified();
-                if self.account_caught_up_with(id, at) {
-                    return;
+                if let Some(c) = self.account_caught_up_with(id, at) {
+                    return Some(c);
+                }
+                if !self.account_turn_pending(id) {
+                    return None;
                 }
                 settled.await;
             }
         };
-        tokio::time::timeout(within, caught).await.is_ok()
+        tokio::time::timeout(within, caught).await.ok().flatten()
     }
 
-    /// Session `id`'s account caught up with its turn that ended `at`.
+    /// A refresh for a turn end of session `id` came through `at`.
     fn account_turn_caught(&self, id: Uuid, at: DateTime<Utc>) {
         let mut caught = self.0.accounts.turn_caught.lock();
-        let newest = caught.entry(id).or_insert(at);
-        *newest = (*newest).max(at);
+        let kept = caught.entry(id).or_default();
+        kept.push_back(at);
+        while kept.len() > TURNS_CAUGHT {
+            kept.pop_front();
+        }
     }
 
-    /// Session `id`'s account caught up with its turn that ended now, as
-    /// its turn end's refresh says it: for tests beyond this crate.
+    /// A turn of session `id` ended now and was harvested, its account's
+    /// refresh to come: for tests beyond this crate.
+    #[cfg(feature = "test-support")]
+    pub fn account_turn_harvested_now(&self, id: Uuid) {
+        self.0.accounts.ended.lock().insert(id, crate::crew::now());
+    }
+
+    /// Session `id`'s turn end's refresh came through now: for tests beyond
+    /// this crate.
     #[cfg(feature = "test-support")]
     pub fn account_turn_caught_now(&self, id: Uuid) {
-        self.account_turn_caught(id, crate::crew::now());
+        let now = crate::crew::now();
+        self.account_caught_up(id, now);
+        self.account_turn_caught(id, now);
         self.0.accounts.turn_settled.notify_waiters();
     }
 

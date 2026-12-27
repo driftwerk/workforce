@@ -486,6 +486,7 @@ impl CrewHub {
                 handed: None,
                 routine: false,
                 news: None,
+                reminder: false,
             }));
         }
         out

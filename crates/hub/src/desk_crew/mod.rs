@@ -362,12 +362,13 @@ pub struct CrewHub {
     stalls_handed: Mutex<HashMap<(String, uuid::Uuid), DateTime<Utc>>>,
     /// The bosses whose update is being looked at now.
     updating: Mutex<std::collections::HashSet<String>>,
-    /// What each boss's last update put to the person, by its items' keys
+    /// What each boss's last update put to the person, by its items' ids
     /// ([`told_news`]).
-    told_asks: Mutex<HashMap<String, Vec<String>>>,
-    /// The turn ends each boss's wake-ups said by their lines before their
-    /// accounts came, by session ([`told_news`]).
-    lined: Mutex<HashMap<(String, uuid::Uuid), told_news::Lined>>,
+    told_asks: Mutex<HashMap<String, Vec<uuid::Uuid>>>,
+    /// When the turn ends each boss's wake-ups said by their lines ended,
+    /// by session, until what their accounts say of them is told
+    /// ([`told_news`]).
+    lined: Mutex<HashMap<(String, uuid::Uuid), chrono::DateTime<chrono::Utc>>>,
     /// The bosses whose update waits for a check-in of its own.
     handing: Mutex<std::collections::HashSet<String>>,
     /// Woken as a boss's update, or its check-in, is let go

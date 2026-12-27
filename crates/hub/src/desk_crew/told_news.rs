@@ -1,9 +1,10 @@
 //! What a wake-up leaves to the boss's update (DW-1231): at Watch and
 //! Suggest a wake-up's check-in and the update are one kind of post, so a
 //! session's turn end the update tells by its account, or a question it
-//! lists, isn't said again by a wake-up's line. A turn end waits, bounded,
-//! for its account first; one whose account comes too late is said by its
-//! line, and its update then tells only what the account adds.
+//! put to the person, isn't said again by a wake-up's line. A turn end
+//! waits, bounded, for its account first; one said by its line is folded
+//! into what the person was told, so the update tells only what its
+//! account adds.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -11,29 +12,22 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 use workforce_common::oversight::Oversight;
-use workforce_desk::open_item::WAITING_KEY;
+use workforce_desk::account::Account;
+use workforce_desk::open_item::{OpenState, WAITING_KEY};
 use workforce_desk::update::{Pending, Told, UpdateState};
 
 use super::watcher::{News, Trigger};
 use super::CrewHub;
 use crate::serve::AgentService;
 
-/// How long a line said of a turn end waits for its account to be folded
-/// into what the person was told.
+/// How long a turn end said by a wake-up's line is kept to be folded into
+/// what the person was told.
 const LINED_FOR: chrono::TimeDelta = chrono::TimeDelta::days(1);
-
-/// A turn end a wake-up said by its line before its account came: when it
-/// ended, and what the person had been told of its session then.
-#[derive(Debug, Clone)]
-pub(super) struct Lined {
-    at: DateTime<Utc>,
-    told: Option<Told>,
-}
 
 impl CrewHub {
     /// Wakes `service`'s boss with `triggers` under its mind (held for
-    /// `what`), where its update tells them once the turn ends they say
-    /// have their accounts, waited for outside the mind ([`Self::settle`]).
+    /// `what`), once the turn ends they say have their accounts where its
+    /// update tells them, waited for outside the mind.
     pub(super) async fn wake_settled(
         &self,
         service: Arc<AgentService>,
@@ -65,7 +59,7 @@ impl CrewHub {
             self.desk
                 .account_settled(n.session, n.at, within)
                 .await
-                .then_some(n.session)
+                .map(|_| n.session)
         }))
         .await
         .into_iter()
@@ -74,49 +68,60 @@ impl CrewHub {
     }
 
     /// Which of `triggers` the boss's update tells: the one `carried` with
-    /// the wake-up's check-in, or the last to go.
+    /// the wake-up's check-in, or what the person was told as of `state`.
     pub(super) async fn already_told(
         &self,
         boss: &str,
         triggers: &[Trigger],
         settled: &HashSet<Uuid>,
+        state: Option<&UpdateState>,
         carried: Option<&Pending>,
     ) -> Vec<bool> {
-        let last = match triggers.iter().any(|t| t.news.is_some()) {
-            true => self
-                .desk
-                .store()
-                .update_state(boss, Utc::now())
-                .await
-                .ok()
-                .and_then(|s| s.last_update_at),
-            false => None,
-        };
-        let mut asks = self.told_asks.lock().get(boss).cloned().unwrap_or_default();
-        if let Some(p) = carried {
-            asks.extend(self.asks_of(p).await);
-        }
-        triggers
+        let sessions: Vec<Uuid> = triggers
             .iter()
-            .map(|t| told(t, settled, carried, last, &asks))
-            .collect()
+            .filter_map(|t| t.news)
+            .map(|n| n.session)
+            .filter(|s| settled.contains(s))
+            .collect();
+        let accounts: HashMap<Uuid, Account> = match sessions.is_empty() {
+            true => HashMap::new(),
+            false => self
+                .desk
+                .session_accounts_of(&sessions)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|a| (a.session, a))
+                .collect(),
+        };
+        let asks = match triggers.iter().any(|t| t.about.is_some()) {
+            true => self.asks_open(boss, carried).await,
+            false => Vec::new(),
+        };
+        let told_by = Telling {
+            settled,
+            accounts: &accounts,
+            state,
+            carried,
+            asks: &asks,
+        };
+        triggers.iter().map(|t| told_by.tells(t)).collect()
     }
 
-    /// The keys of the items `p` puts to the person.
-    async fn asks_of(&self, p: &Pending) -> Vec<String> {
-        let ids: Vec<Uuid> = p
-            .update
-            .waiting
-            .iter()
-            .map(|w| w.item_id.as_str())
-            .chain(p.update.needs_you.iter().map(|n| n.item_id.as_str()))
-            .filter_map(|id| id.parse().ok())
-            .collect();
+    /// The keys of what `boss`'s last update, and the one `carried`, put to
+    /// the person and still waits on them.
+    async fn asks_open(&self, boss: &str, carried: Option<&Pending>) -> Vec<String> {
+        let mut ids = self.told_asks.lock().get(boss).cloned().unwrap_or_default();
+        ids.extend(carried.map(asks_of).unwrap_or_default());
         if ids.is_empty() {
             return Vec::new();
         }
         match self.desk.store().open_items_of(&ids).await {
-            Ok(items) => items.into_iter().map(|i| i.dedupe_key).collect(),
+            Ok(items) => items
+                .into_iter()
+                .filter(|i| i.state != OpenState::Closed)
+                .map(|i| i.dedupe_key)
+                .collect(),
             Err(e) => {
                 tracing::warn!(error = %format!("{e:#}"), "reading what an update asks failed");
                 Vec::new()
@@ -126,110 +131,143 @@ impl CrewHub {
 
     /// `boss`'s person was told `p`: what it asks stays told until the next
     /// update, for its wake-ups to leave be.
-    pub(super) async fn asks_told(&self, boss: &str, p: &Pending) {
-        let asks = self.asks_of(p).await;
-        self.told_asks.lock().insert(boss.to_string(), asks);
+    pub(super) fn asks_told(&self, boss: &str, p: &Pending) {
+        self.told_asks.lock().insert(boss.to_string(), asks_of(p));
     }
 
-    /// `boss`'s wake-up said `news` by its lines before their accounts came:
-    /// kept, so its update tells only what each account adds.
-    pub(super) async fn lined(&self, boss: &str, news: &[News]) {
-        if news.is_empty() {
-            return;
-        }
-        let told = match self.desk.store().update_state(boss, Utc::now()).await {
-            Ok(s) => s.told,
-            Err(e) => {
-                tracing::warn!(error = %format!("{e:#}"), "reading what the person was told failed");
-                return;
-            }
-        };
+    /// `boss`'s wake-up said `news` by its lines: kept, so what each
+    /// account says of that turn is folded into what the person was told.
+    pub(super) fn lined(&self, boss: &str, news: &[News]) {
         let mut lined = self.lined.lock();
-        for n in news {
-            lined.insert(
-                (boss.to_string(), n.session),
-                Lined {
-                    at: n.at,
-                    told: told.get(&n.session).cloned(),
-                },
-            );
+        for n in news
+            .iter()
+            .filter(|n| self.desk.account_kept_for(n.session))
+        {
+            lined.insert((boss.to_string(), n.session), n.at);
         }
     }
 
-    /// Folds into `state` what `boss`'s wake-ups said by their lines of
-    /// turn ends whose accounts came since: each account's done lines told,
-    /// what it does next and waits on as the person knew it, so the update
-    /// tells only what the account adds. Kept with the state.
-    pub(super) async fn fold_lined(&self, boss: &str, state: &mut UpdateState) {
-        let caught: HashMap<Uuid, Lined> = {
+    /// Folds into `told` what `boss`'s wake-ups said by their lines of turn
+    /// ends whose accounts caught up: the done lines of each such turn
+    /// told, what it does next and waits on as `told` has them, so the
+    /// update tells only what the account adds. The sessions it folded.
+    pub(super) async fn fold_lined(&self, boss: &str, told: &mut HashMap<Uuid, Told>) -> Vec<Uuid> {
+        let caught: HashMap<Uuid, DateTime<Utc>> = {
             let mut lined = self.lined.lock();
             let now = Utc::now();
-            lined.retain(|_, l| now - l.at < LINED_FOR);
-            let keys: Vec<(String, Uuid)> = lined
+            lined.retain(|_, at| now - *at < LINED_FOR);
+            lined
                 .iter()
-                .filter(|((b, s), l)| b == boss && self.desk.account_caught_up_with(*s, l.at))
-                .map(|(k, _)| k.clone())
-                .collect();
-            keys.into_iter()
-                .filter_map(|k| lined.remove(&k).map(|l| (k.1, l)))
+                .filter(|((b, _), _)| b == boss)
+                .filter_map(|((_, s), at)| {
+                    self.desk.account_caught_up_with(*s, *at).map(|c| (*s, c))
+                })
                 .collect()
         };
         if caught.is_empty() {
-            return;
+            return Vec::new();
         }
         let ids: Vec<Uuid> = caught.keys().copied().collect();
         let accounts = match self.desk.session_accounts_of(&ids).await {
             Ok(a) => a,
             Err(e) => {
                 tracing::warn!(error = %e, "reading the accounts a wake-up said failed");
-                return;
+                return Vec::new();
             }
         };
-        for a in accounts {
-            let Some(l) = caught.get(&a.session) else {
-                continue;
-            };
-            let told = Told {
-                done_at: Told::of(&a).done_at,
-                ..l.told.clone().unwrap_or_default()
-            };
-            state.told.insert(a.session, told);
+        accounts
+            .iter()
+            .filter_map(|a| caught.get(&a.session).map(|c| (a, *c)))
+            .map(|(a, caught)| {
+                let said = a
+                    .done
+                    .iter()
+                    .filter(|d| !d.restated && d.at <= caught)
+                    .map(|d| d.at)
+                    .max();
+                let was = told.entry(a.session).or_default();
+                was.done_at = was.done_at.max(said);
+                a.session
+            })
+            .collect()
+    }
+
+    /// [`Self::fold_lined`] into `state`, kept with it when it folded
+    /// anything.
+    pub(super) async fn fold_lined_into(&self, boss: &str, state: &mut UpdateState) {
+        if self.fold_lined(boss, &mut state.told).await.is_empty() {
+            return;
         }
         if let Err(e) = self.desk.store().update_told(boss, &state.told).await {
             tracing::warn!(error = %format!("{e:#}"), "keeping what a wake-up said failed");
         }
     }
+
+    /// What `boss`'s wake-ups said of `sessions` is told for good now.
+    pub(super) fn lined_told(&self, boss: &str, sessions: &[Uuid]) {
+        let mut lined = self.lined.lock();
+        for s in sessions {
+            lined.remove(&(boss.to_string(), *s));
+        }
+    }
 }
 
-/// Whether the boss's update tells what `t` says:
-/// - a turn end whose account caught up (`settled`), when the update
-///   `carried` names its session, or the last went (`last`) after it;
-/// - a question it puts to the person (`asks`), unless `t` reminds of it.
-fn told(
-    t: &Trigger,
-    settled: &HashSet<Uuid>,
-    carried: Option<&Pending>,
-    last: Option<DateTime<Utc>>,
-    asks: &[String],
-) -> bool {
-    let news = t.news.is_some_and(|n| {
-        settled.contains(&n.session)
-            && (carried.is_some_and(|p| {
-                p.update
-                    .sessions
-                    .iter()
-                    .any(|s| s.session_id == n.session.to_string())
-            }) || last.is_some_and(|l| l >= n.at))
-    });
-    let asked = !t.line.starts_with(super::watcher::REMINDER)
-        && t.about
-            .as_deref()
-            .is_some_and(|about| asks.iter().any(|k| covers(k, about)));
-    news || asked
+/// The ids of the items `p` puts to the person.
+fn asks_of(p: &Pending) -> Vec<Uuid> {
+    p.update
+        .waiting
+        .iter()
+        .map(|w| w.item_id.as_str())
+        .chain(p.update.needs_you.iter().map(|n| n.item_id.as_str()))
+        .filter_map(|id| id.parse().ok())
+        .collect()
+}
+
+/// What a wake-up's triggers are checked against: the update it carries,
+/// what the person was told, and what still waits on them.
+struct Telling<'a> {
+    settled: &'a HashSet<Uuid>,
+    accounts: &'a HashMap<Uuid, Account>,
+    state: Option<&'a UpdateState>,
+    carried: Option<&'a Pending>,
+    asks: &'a [String],
+}
+
+impl Telling<'_> {
+    /// Whether the boss's update tells what `t` says:
+    /// - a turn end whose account caught up, as the update `carried` tells
+    ///   it, or with none, as the person was told it by an update that
+    ///   went after that turn ended;
+    /// - a question still put to the person, unless `t` reminds of it.
+    fn tells(&self, t: &Trigger) -> bool {
+        let news = t.news.is_some_and(|n| {
+            let Some(now) = self
+                .accounts
+                .get(&n.session)
+                .filter(|_| self.settled.contains(&n.session))
+                .map(Told::of)
+            else {
+                return false;
+            };
+            match self.carried {
+                Some(p) => p.told.get(&n.session) == Some(&now),
+                None => self.state.is_some_and(|s| {
+                    s.last_update_at.is_some_and(|l| l >= n.at)
+                        && s.told.get(&n.session) == Some(&now)
+                }),
+            }
+        });
+        let asked = !t.reminder
+            && t.about
+                .as_deref()
+                .is_some_and(|about| self.asks.iter().any(|k| covers(k, about)));
+        news || asked
+    }
 }
 
 /// Whether the item keyed `key` is the question a wake-up keys `about`:
-/// the same key, or what the same session waits on the person for.
+/// the same key, or what the same session waits on the person for. A
+/// request's event is said as its own.
 fn covers(key: &str, about: &str) -> bool {
     if key == about {
         return true;
@@ -238,7 +276,7 @@ fn covers(key: &str, about: &str) -> bool {
     let (Some(kind), Some(session)) = (parts.next(), parts.next()) else {
         return false;
     };
-    matches!(kind, "asked" | "needs" | "waiting")
+    matches!(kind, "asked" | "waiting")
         && key
             .strip_prefix(WAITING_KEY)
             .and_then(|rest| rest.split(':').next())
@@ -249,70 +287,127 @@ fn covers(key: &str, about: &str) -> bool {
 mod tests {
     use super::*;
 
-    fn trigger(news: Option<News>, about: Option<&str>, line: &str) -> Trigger {
+    fn trigger(news: Option<News>, about: Option<&str>) -> Trigger {
         Trigger {
             news,
             about: about.map(str::to_string),
-            ..Trigger::line(line.into())
+            ..Trigger::line("said".into())
+        }
+    }
+
+    fn account(s: Uuid, next: &str) -> Account {
+        let mut a = Account::new(s, "", Utc::now());
+        a.next = next.into();
+        a
+    }
+
+    fn pending(told: HashMap<Uuid, Told>) -> Pending {
+        Pending {
+            id: Uuid::new_v4(),
+            text: String::new(),
+            update: Default::default(),
+            told,
+            restated: vec![],
+            cutoff: None,
+            handed: false,
+            sent: None,
+            away: None,
+        }
+    }
+
+    fn state(told: HashMap<Uuid, Told>, last: Option<DateTime<Utc>>) -> UpdateState {
+        UpdateState {
+            boss: "desk".into(),
+            since: Utc::now(),
+            gather_since: None,
+            result: false,
+            last_update_at: last,
+            unread: 0,
+            told,
+            pending: None,
+            away_since: None,
+            routed_at: None,
+            roundup_at: None,
         }
     }
 
     #[test]
-    fn a_turn_end_is_told_only_once_its_account_caught_up_and_an_update_says_it() {
+    fn a_turn_end_is_told_only_by_an_update_that_says_its_caught_up_account() {
         let s = Uuid::new_v4();
         let at = Utc::now();
-        let t = trigger(Some(News { session: s, at }), None, "acme-web finished");
+        let t = trigger(Some(News { session: s, at }), None);
+        let a = account(s, "Merge it");
+        let accounts = HashMap::from([(s, a.clone())]);
         let settled = HashSet::from([s]);
+        let said = HashMap::from([(s, Told::of(&a))]);
+        let older = HashMap::from([(s, Told::of(&account(s, "Open a PR")))]);
         let after = Some(at + chrono::TimeDelta::seconds(5));
         let before = Some(at - chrono::TimeDelta::seconds(5));
-        assert!(told(&t, &settled, None, after, &[]));
+        let tells = |settled: &HashSet<Uuid>, s: Option<&UpdateState>, p: Option<&Pending>| {
+            Telling {
+                settled,
+                accounts: &accounts,
+                state: s,
+                carried: p,
+                asks: &[],
+            }
+            .tells(&t)
+        };
+        assert!(tells(&settled, Some(&state(said.clone(), after)), None));
         assert!(
-            !told(&t, &settled, None, before, &[]),
-            "an update before it"
+            !tells(&settled, Some(&state(said.clone(), before)), None),
+            "told before it ended"
         );
         assert!(
-            !told(&t, &HashSet::new(), None, after, &[]),
+            !tells(&settled, Some(&state(older.clone(), after)), None),
+            "told an older account"
+        );
+        assert!(
+            !tells(&HashSet::new(), Some(&state(said.clone(), after)), None),
             "its account late"
         );
-        assert!(!told(
-            &Trigger::line("x".into()),
-            &settled,
-            None,
-            after,
-            &[]
-        ));
+        assert!(tells(&settled, None, Some(&pending(said))), "carried");
+        assert!(
+            !tells(
+                &settled,
+                Some(&state(older.clone(), after)),
+                Some(&pending(older))
+            ),
+            "carried, telling an older account"
+        );
     }
 
     #[test]
-    fn a_question_is_told_by_its_key_or_its_sessions_wait_on_the_person_but_reminded_of_again() {
+    fn a_question_still_put_to_the_person_is_told_unless_reminded_of() {
         let s = Uuid::new_v4();
         let asks = vec![format!("{WAITING_KEY}{s}:1700000000000000")];
+        let tells = |t: &Trigger| {
+            Telling {
+                settled: &HashSet::new(),
+                accounts: &HashMap::new(),
+                state: None,
+                carried: None,
+                asks: &asks,
+            }
+            .tells(t)
+        };
         let asked = format!("asked:{s}:Which port?");
-        assert!(told(
-            &trigger(None, Some(&asked), "asks"),
-            &HashSet::new(),
-            None,
-            None,
-            &asks
-        ));
-        let reminder = format!("{}asks", super::super::watcher::REMINDER);
-        assert!(!told(
-            &trigger(None, Some(&asked), &reminder),
-            &HashSet::new(),
-            None,
-            None,
-            &asks
-        ));
+        assert!(tells(&trigger(None, Some(&asked))));
+        let reminder = Trigger {
+            reminder: true,
+            line: "(again, as the last check-in didn't run) Reminder, still open: said".into(),
+            ..trigger(None, Some(&asked))
+        };
+        assert!(!tells(&reminder), "a reminder, retried or not, still goes");
         let other = format!("asked:{}:Which port?", Uuid::new_v4());
-        assert!(!told(
-            &trigger(None, Some(&other), "asks"),
-            &HashSet::new(),
-            None,
-            None,
-            &asks
-        ));
+        assert!(!tells(&trigger(None, Some(&other))));
+        let request = format!("needs:{s}:wants to run a command");
+        assert!(
+            !tells(&trigger(None, Some(&request))),
+            "a request is its own"
+        );
         let approval = format!("approval:{s}:{}", Uuid::new_v4());
-        assert!(!covers(&asks[0], &approval), "a request is its own key");
         assert!(covers(&approval, &approval));
+        assert!(!covers(&asks[0], &approval));
     }
 }

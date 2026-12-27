@@ -33,7 +33,7 @@ pub(crate) const FAST: Timing = Timing {
     free_within: Duration::from_secs(2),
     turn: Duration::from_secs(60),
     front_soft: crate::boss::front::FRONT_SOFT,
-    gather: Duration::from_secs(2),
+    gather: Duration::from_secs(30),
 };
 
 pub(crate) const PERSON: &str = "person-1";

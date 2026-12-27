@@ -643,6 +643,7 @@ impl CrewHub {
             // person's Stop.
             routine: true,
             news: None,
+            reminder: false,
         };
         let crew = self.me();
         // As any turn of the boss's: holding its mind, so nothing that

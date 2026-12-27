@@ -1673,17 +1673,23 @@ async fn a_turn_end_is_settled_once_its_own_refresh_comes_through() {
             &[exchange("x1", 10, &"I found the bug. ".repeat(40), 3)],
         )
         .await;
-        let ended = Utc::now();
+        let ended = crate::crew::now();
         *fake.slow.lock() = Duration::from_millis(400);
         d.account_turn_ended(id);
         assert!(
-            !d.account_settled(id, ended, Duration::from_millis(50))
-                .await,
+            d.account_settled(id, ended, Duration::from_millis(50))
+                .await
+                .is_none(),
             "not while its refresh runs"
         );
-        assert!(d.account_settled(id, ended, Duration::from_secs(10)).await);
+        let caught = d
+            .account_settled(id, ended, Duration::from_secs(10))
+            .await
+            .expect("caught up");
+        assert!(caught >= ended);
+        assert_eq!(d.account_caught_up_with(id, ended), Some(caught));
         *fake.slow.lock() = Duration::ZERO;
-        let later = Utc::now();
+        let later = crate::crew::now();
         harvested(
             &store,
             id,
@@ -1691,8 +1697,9 @@ async fn a_turn_end_is_settled_once_its_own_refresh_comes_through() {
         )
         .await;
         d.account_read(id).await.unwrap();
-        assert!(
-            !d.account_caught_up_with(id, later),
+        assert_eq!(
+            d.account_caught_up_with(id, later),
+            None,
             "a read's refresh is no turn end's"
         );
     })
@@ -1700,16 +1707,23 @@ async fn a_turn_end_is_settled_once_its_own_refresh_comes_through() {
 }
 
 #[tokio::test]
-async fn a_session_that_keeps_no_account_is_never_waited_for() {
+async fn a_session_with_no_turn_ends_refresh_coming_is_never_waited_for() {
     with_test_pool(build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
         let fake = Fake::answering(&[ANSWER]);
         let (d, id, _cancel) = start(&pool, dir.path(), &fake).await;
-        d.set_bosses(vec![]);
         let started = std::time::Instant::now();
+        assert!(d
+            .account_settled(id, crate::crew::now(), Duration::from_secs(30))
+            .await
+            .is_none());
+        d.set_bosses(vec![]);
+        d.0.accounts.ended.lock().insert(id, crate::crew::now());
         assert!(
-            !d.account_settled(id, Utc::now(), Duration::from_secs(30))
+            d.account_settled(id, crate::crew::now(), Duration::from_secs(30))
                 .await
+                .is_none(),
+            "nor one that keeps no account"
         );
         assert!(started.elapsed() < Duration::from_secs(5), "at once");
     })
