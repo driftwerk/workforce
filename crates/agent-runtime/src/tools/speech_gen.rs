@@ -219,6 +219,7 @@ impl Tool for SpeechGenerationTool {
                 text: spoken,
                 speed,
                 voice,
+                live: false,
             })
             .await
         {

@@ -860,34 +860,31 @@ async fn the_persons_go_on_in_slack_lifts_a_limits_pause_as_in_the_dm() {
     .await;
 }
 
-/// A channel has a Slack thread of its own, opened naming its work, where
-/// what it tells the person goes and what they write there reaches it.
+/// A channel an earlier build opened with a Slack thread of its own says
+/// its last line there once it is retired, once however often it is
+/// swept, and what the person writes there after reaches main, never the
+/// retired channel.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_channel_tells_the_person_in_a_slack_thread_of_its_own() {
+async fn a_retired_channel_closes_its_slack_thread_once_and_what_is_written_there_reaches_main() {
     with_stores(|pool, store| async move {
         let dir = tempfile::tempdir().unwrap();
-        let s = Slacked::new(
-            dir.path(),
-            pool,
-            store,
-            &oversight("\"conversation\"", "\"slack\""),
-        )
-        .await;
-        s.tell("Ticket 3 is merged.").await;
-        let main_thread = s.thread().await;
+        let (s, main_thread) = Slacked::quiet(dir.path(), pool, store).await;
         s.call(
             "crew.work",
-            json!({ "action": "add", "kind": "goal", "title": "Billing export", "ticket": "DW-1" }),
+            json!({ "action": "add", "kind": "goal", "title": "Billing export" }),
         )
         .await
         .unwrap();
         let goal = s.store.items(s.c.id, false).await.unwrap()[0].clone();
         let bosses = s.crew.bosses().unwrap();
-        let channel =
-            crate::boss::channels::open(bosses, s.overseer.sessions.as_ref(), &s.c, &goal)
-                .await
-                .unwrap();
-
+        let channel = crate::boss::channels::legacy(
+            bosses,
+            s.overseer.sessions.as_ref(),
+            &s.c,
+            Some(&goal),
+            "row-billing",
+        )
+        .await;
         assert_eq!(
             slack::post(&s.crew, &channel, Post::Text("The export is half done.")).await,
             Some(Ok(()))
@@ -900,82 +897,39 @@ async fn a_channel_tells_the_person_in_a_slack_thread_of_its_own() {
             .and_then(|t| t.ts)
             .expect("its own thread");
         assert_ne!(ts, main_thread);
-        let sent = s.slack.sent();
-        let first = &sent[sent.len() - 2];
-        assert_eq!(first.1, None, "a thread of its own: {sent:?}");
-        assert!(
-            first.2.starts_with("*Billing export · Desk* · DW-1"),
-            "{}",
-            first.2
-        );
-        assert_eq!(sent[sent.len() - 1].1.as_deref(), Some(ts.as_str()));
+
+        crate::boss::channels::retire(bosses, s.c.id).await.unwrap();
+        for _ in 0..2 {
+            slack::close_retired(&s.crew, bosses).await;
+        }
+        let closing: Vec<_> = s
+            .slack
+            .sent()
+            .into_iter()
+            .filter(|(_, thread, text)| {
+                thread.as_deref() == Some(ts.as_str()) && text.contains(slack::CLOSING)
+            })
+            .collect();
+        assert_eq!(closing.len(), 1, "said once: {closing:?}");
 
         let before = s.store.now().await.unwrap();
         let wrote = Change::Wrote {
             text: "Semicolons for DE.",
             files: &[],
         };
-        let heard = slack::heard(
-            &s.overseer,
-            Heard {
-                at: At {
-                    workspace: WORKSPACE,
-                    channel: DM,
-                    thread: &ts,
-                    user: SLACK_USER,
-                },
-                ts: "9.2",
-                change: wrote,
-            },
-        )
-        .await;
-        assert_eq!(heard, Some(Ok(())));
-        let given = s.store.person_words(channel.id, before).await.unwrap();
+        assert_eq!(s.heard(&ts, "9.2", SLACK_USER, wrote).await, Some(Ok(())));
+        let said = s.persons().await;
         assert!(
-            given
-                .iter()
-                .any(|n| n.notice.text.contains("Semicolons for DE.")),
-            "{given:?}"
+            said.iter().any(|n| n.contains("Semicolons for DE.")),
+            "main hears it: {said:?}"
         );
-        // Their words wake the channel: its round takes them before the
-        // turn both lines are told in begins, so no round begins between.
-        eventually("the channel took their words", async || {
+        assert!(
             s.store
-                .pending(channel.id, 1)
+                .person_words(channel.id, before)
                 .await
                 .unwrap()
-                .is_empty()
-                .then_some(())
-        })
-        .await;
-
-        s.store.begin_turn(channel.id).await.unwrap();
-        let tell = s.overseer.tools.get("crew.tell_person").unwrap();
-        let input = json!({ "text": "The export is stuck.", "kind": "problem" });
-        for _ in 0..2 {
-            let r = workforce_agent::runner::CURRENT_SESSION_ID
-                .scope(channel.id.to_string(), tell.execute(input.clone()))
-                .await
-                .unwrap();
-            assert!(r.success, "{:?}", r.error);
-        }
-        let in_main: Vec<_> = s
-            .slack
-            .sent()
-            .into_iter()
-            .filter(|(_, thread, text)| {
-                thread.as_deref() == Some(main_thread.as_str())
-                    && text.contains("The export is stuck.")
-            })
-            .collect();
-        assert_eq!(
-            in_main.len(),
-            1,
-            "main's thread has its line once: {in_main:?}"
-        );
-        assert!(
-            in_main[0].2.starts_with("#Billing export · "),
-            "{in_main:?}"
+                .is_empty(),
+            "the retired channel hears nothing"
         );
     })
     .await;

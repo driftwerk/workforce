@@ -31,8 +31,6 @@ pub const KEEP_PLAN: &str = "Keep the plan as it is";
 pub const ALLOW: &str = "Allow";
 pub const NO: &str = "No";
 pub const ALLOW_EVERYONE: &str = "Allow for everyone";
-pub const ALLOW_ONCE: &str = "Allow once";
-pub const ALLOW_PAIR: &str = "Allow for this pair";
 pub const SEND: &str = "Send";
 pub const DONT_SEND: &str = "Don't send";
 
@@ -99,20 +97,17 @@ const CHANGE_OFFERS: &[Offer] = &[
     },
 ];
 
-const TALK_OFFERS: &[Offer] = &[
-    Offer {
-        label: ALLOW_ONCE,
-        then: "They talk this once.",
-    },
-    Offer {
-        label: ALLOW_PAIR,
-        then: "These two may talk from now on, without asking.",
-    },
-    Offer {
-        label: NO,
-        then: "They don't talk, and the agent doesn't ask again today.",
-    },
-];
+/// A request to talk is allowed only on its own card, which says what the
+/// other agent may do: here it is only turned down.
+const TALK_OFFERS: &[Offer] = &[Offer {
+    label: NO,
+    then: "They don't talk, and the agent doesn't ask again today.",
+}];
+
+/// What a person is told who would allow a request to talk anywhere but on
+/// its own card.
+pub const TALK_ON_ITS_CARD: &str =
+    "Open the request in Desk to allow it: its card says what the other agent may do. Here you can only say no.";
 
 const DRAFT_OFFERS: &[Offer] = &[
     Offer {
@@ -168,15 +163,14 @@ pub struct DraftRef {
 
 /// What the person's answer to an item decided only by its own decisions
 /// says: its requests or plan approved or turned down, a skill's grant
-/// allowed, for everyone too, or not, a request to talk allowed once, for
-/// its pair, or not, or a Slack draft sent or not.
+/// allowed, for everyone too, or not, a request to talk turned down, or a
+/// Slack draft sent or not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
     Approve,
     Deny,
     Allow,
     ForEveryone,
-    ForThePair,
     No,
 }
 
@@ -264,8 +258,6 @@ impl Decided {
             Self::Card(_) if said(ALLOW_EVERYONE) => Some(Verdict::ForEveryone),
             Self::Plan(_) if said(APPROVE_PLAN) || said(APPROVE_CHANGE) => Some(Verdict::Approve),
             Self::Plan(_) if said(KEEP_PLAN) => Some(Verdict::Deny),
-            Self::Talk(_) if said(ALLOW_ONCE) => Some(Verdict::Allow),
-            Self::Talk(_) if said(ALLOW_PAIR) => Some(Verdict::ForThePair),
             Self::Talk(_) if said(NO) => Some(Verdict::No),
             Self::Draft(_) if said(SEND) => Some(Verdict::Approve),
             Self::Draft(_) if said(DONT_SEND) => Some(Verdict::No),
@@ -278,7 +270,7 @@ impl Decided {
         match self {
             Self::Card(_) => "Approve all or deny all here, or pick some on the card.",
             Self::Plan(_) => "Approve it here, or open the plan to change it.",
-            Self::Talk(_) => "Allow it once, for this pair, or say no.",
+            Self::Talk(_) => TALK_ON_ITS_CARD,
             Self::Draft(_) => "Send it or don't here, or edit it on its card.",
         }
     }
@@ -655,7 +647,7 @@ mod tests {
     }
 
     #[test]
-    fn a_request_to_talk_is_allowed_once_for_its_pair_or_not() {
+    fn a_request_to_talk_is_only_turned_down_away_from_its_card() {
         let at = TalkRef { id: Uuid::new_v4() };
         assert_eq!(Decided::of(&at.key()), Some(Decided::Talk(at)));
         assert_eq!(Decided::of("agent-talk:_nope"), None);
@@ -666,16 +658,15 @@ mod tests {
         );
         assert_eq!(NeedsFrom::of(&at.key()), NeedsFrom::Agents);
         let t = Decided::Talk(at);
-        assert_eq!(t.verdict(" allow once"), Some(Verdict::Allow));
-        assert_eq!(t.verdict(ALLOW_PAIR), Some(Verdict::ForThePair));
         assert_eq!(t.verdict("no"), Some(Verdict::No));
-        assert_eq!(t.verdict(ALLOW), None);
-        assert_eq!(t.verdict(APPROVE_ALL), None);
-        assert_eq!(Decided::Card(card()).verdict(ALLOW_PAIR), None);
+        for allows in [" allow once", "Allow for this pair", ALLOW, APPROVE_ALL] {
+            assert_eq!(t.verdict(allows), None, "{allows}");
+        }
+        assert!(t.refusal().contains("Open the request in Desk"));
 
         let new = talk_item("desk", at, &asked());
         assert_eq!(NeedsKind::of(&new), Some(NeedsKind::Approval));
-        assert_eq!(new.options, [ALLOW_ONCE, ALLOW_PAIR, NO]);
+        assert_eq!(new.options, [NO]);
         assert!(new.cant_decide.is_some(), "only the person decides it");
         let mut i = crate::needs_you::test_item(Some(NeedsKind::Approval));
         i.dedupe_key = new.dedupe_key.clone();

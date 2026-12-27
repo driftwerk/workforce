@@ -601,7 +601,7 @@ async fn a_phone_approves_only_what_is_known_to_be_undoable() {
     use crate::approvals::trust::testing::Books;
     use workforce_agent::tools::view::Undo;
     use workforce_desk::needs_you::approvals::{
-        PlanRef, TalkRef, ALLOW_ONCE, ALLOW_PAIR, DENY_ALL, KEEP_PLAN,
+        PlanRef, TalkRef, DENY_ALL, KEEP_PLAN, TALK_ON_ITS_CARD,
     };
     use workforce_desk::open_item::{approval_key, NewItem, OpenKind};
     use workforce_desk::phone::PhoneRefused;
@@ -689,9 +689,16 @@ async fn a_phone_approves_only_what_is_known_to_be_undoable() {
         let talk = TalkRef {
             id: uuid::Uuid::new_v4(),
         };
-        let talk = opened(talk.key(), &[ALLOW_ONCE, ALLOW_PAIR, NO]).await;
-        for allows in [ALLOW_ONCE, ALLOW_PAIR] {
-            assert_eq!(says(talk, allows).await, needs_face_id, "{allows}");
+        let talk = opened(talk.key(), &["Allow once", "Allow for this pair", NO]).await;
+        for allows in ["Allow once", "Allow for this pair"] {
+            // Whatever the phone could sign: only its card allows it.
+            let act = NeedsAct::Answer(allows.into());
+            let refused = crew.needs_act(talk, act, None).await;
+            assert_eq!(
+                refused,
+                Err(ItemRefused::Cant(TALK_ON_ITS_CARD.into())),
+                "{allows}"
+            );
         }
         assert_eq!(says(talk, NO).await, Ok(()));
 
