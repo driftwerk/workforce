@@ -106,7 +106,8 @@ impl Owed {
 /// heard, still `c`'s, one is unanswered ([`Owed::closed`],
 /// [`Said::answers`]), or any is and those words hold a block no tell
 /// carried, told with what the compile gate added to them; else that
-/// alone, when it added any to words told already. They finish
+/// alone, when it added any to words that told every one of them already,
+/// left to the turn given those still unanswered otherwise. They finish
 /// the one ask they answer where they go, unless the turn ran out of
 /// rounds, waits on an approver or left work going on ([`goes_on`]).
 pub(crate) async fn reply(
@@ -138,7 +139,8 @@ pub(crate) async fn reply(
         .iter()
         .filter(|o| !o.closed() && !said.iter().any(|s| s.answers(o, &text, &items, main)))
         .collect();
-    let retold = unanswered.is_empty() && unsaid_block;
+    let all_answered = unanswered.is_empty();
+    let retold = all_answered && unsaid_block;
     let answering: Vec<&Owed> = match retold {
         true => owed.iter().filter(|o| !o.closed()).collect(),
         false => unanswered,
@@ -152,7 +154,7 @@ pub(crate) async fn reply(
         .gate_notice
         .as_deref()
         .map(str::trim)
-        .filter(|notice| !notice.is_empty());
+        .filter(|notice| all_answered && !notice.is_empty());
     let (last, text, answering) = match (last, gated) {
         (Some(last), _) => (last, result.response.trim(), answering),
         (None, Some(notice)) => (owed.last()?, notice, Vec::new()),
@@ -669,6 +671,23 @@ mod tests {
             };
             assert_eq!(replied(gated).await.as_deref(), Some(notice), "{why}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_build_failure_after_words_told_waits_for_the_words_still_unanswered() {
+        let (store, c, turn) = heard(&["dm:m1", "thread:p-1:m2"]).await;
+        let notice = "The build still fails: cargo check found 2 errors.";
+        let said = "Fixed the parser.";
+        let gated = RunResult {
+            response: format!("{said}\n\n{notice}"),
+            gate_notice: Some(notice.into()),
+            ..closing(said, vec![tell(json!({ "text": said, "done": true }))])
+        };
+        assert_eq!(
+            reply(store.as_ref(), &c, &turn, &gated).await,
+            None,
+            "the turn given their thread's words tells it"
+        );
     }
 
     #[tokio::test]
