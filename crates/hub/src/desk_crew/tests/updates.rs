@@ -2492,3 +2492,29 @@ async fn news_holds_until_what_it_is_about_moved_on() {
     })
     .await;
 }
+
+/// News of no session (a machine's) that came while the boss of one group
+/// was gone is still that boss's: the DM's turn hands it back, and it is
+/// told.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machines_news_for_a_group_s_boss_gone_for_a_moment_is_told() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let boss = told_apart_at(dir.path(), &pool, A_SECOND).await;
+        boss.writer.open.notify_one();
+        boss.d
+            .change_layout(|l| l.create("acme", "Acme", &[], None))
+            .await
+            .unwrap();
+        gone(&boss).await;
+        boss.crew
+            .wake_about("desk", uuid::Uuid::nil(), assignment(), NEWS.into());
+        let turn = dm_held(&boss).await;
+        let of_acme = APART.replacen("enabled = true\n", "enabled = true\ngroup = \"acme\"\n", 1);
+        super::directives::set_level(&boss.overseer, &of_acme);
+        begun_with(&boss, &pool, NEWS, 1).await;
+        drop(turn);
+        told_with(&pool, NEWS).await;
+    })
+    .await;
+}

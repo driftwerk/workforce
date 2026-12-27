@@ -324,6 +324,12 @@ impl CrewHub {
                 .map(|n| std::mem::take(&mut n.waiting))
                 .unwrap_or_default()
         };
+        // News of no session that came while its boss was gone is the boss's
+        // own group's (`CrewHub::news_about`), or the wake loop, handed it,
+        // would take it for another boss's.
+        for t in due.iter_mut().filter(|t| t.group.is_none()) {
+            t.group = self.boss_group(service, &o);
+        }
         // What waited of a group that has since become another's boundary is
         // not its any more.
         due.retain(|t| t.group.is_none() || seen.sees(t.group.as_deref()));
