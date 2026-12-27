@@ -1091,7 +1091,7 @@ impl BossStore for PostgresBossStore {
         main: Uuid,
         note: &str,
         told: &(dyn for<'n> Fn(&'n Conversation, &'n Notice) -> Option<NewNotice> + Send + Sync),
-        back: &(dyn Fn(&[WorkItem]) -> Option<NewNotice> + Send + Sync),
+        back: &(dyn for<'w> Fn(&'w [WorkItem]) -> Option<NewNotice> + Send + Sync),
     ) -> Result<Vec<Conversation>> {
         let mut client = self.pool.get().await?;
         let tx = client.transaction().await?;
