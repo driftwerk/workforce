@@ -702,13 +702,14 @@ impl Hands for HubHands {
         let (crew, service, o) = self
             .boss(c)
             .ok_or_else(|| eyre!("the boss {} is gone", c.key.agent))?;
+        let to = super::person::told_in(c, word.thread.clone()).channel;
         super::deliver::deliver_once(
             self.bosses.store.as_ref(),
             c,
             &o.updates.cadence,
             crew.desk().timezone(),
             word,
-            |row| has_row(service.sessions.as_ref(), DESK_CHANNEL, &c.key.person, row),
+            |row| has_row(service.sessions.as_ref(), &to, &c.key.person, row),
             |stamp, row| super::deliver::notice_as(&service, c, word, stamp, row),
         )
         .await

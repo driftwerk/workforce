@@ -1389,3 +1389,42 @@ async fn each_notice_row_and_working_note_reaches_desk_weighed() {
     })
     .await;
 }
+
+/// VEL-150: a word said once is one row where it is said, the boss's DM or
+/// a thread of it, however often the hub tries it: tried again when their
+/// settings would hold it, it isn't kept for a roundup too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_word_said_once_is_one_row_where_it_is_said() {
+    on_postgres(|pool, kept| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let quiet = all_day(Cadence::preset("very_quiet").unwrap());
+        let hub = Hub::start(dir.path(), pool, &kept, &written(&quiet)).await;
+        let c = hub.conversation().await;
+        let said = "I've stopped, and it waits on you.";
+        let parent = Uuid::new_v4().to_string();
+        let in_thread = workforce_core::desk::dm_thread_channel(&parent);
+        for (event, thread, channel) in [
+            ("stuck:1", None, DESK_CHANNEL),
+            ("stuck:2", Some(parent), in_thread.as_str()),
+        ] {
+            for saying in [Saying::Answer, Saying::Report(EventKind::Routine)] {
+                let word = Word {
+                    text: said.into(),
+                    thread: thread.clone(),
+                    saying,
+                    event: event.into(),
+                };
+                let hands = HubHands::new(&hub.crew, hub.bosses.clone());
+                hands.say_once(&c, &word).await.unwrap();
+            }
+            let session = hub.overseer.sessions.find(channel, PERSON).unwrap();
+            let there = session.map_or(0, |s| {
+                s.messages.iter().filter(|m| m.content == said).count()
+            });
+            assert_eq!(there, 1, "{event}");
+            let held = kept.store.held(c.id).await.unwrap();
+            assert!(held.is_empty(), "{event}: {held:?}");
+        }
+    })
+    .await;
+}

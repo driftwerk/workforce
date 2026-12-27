@@ -6,11 +6,9 @@ use serde_json::json;
 
 use super::*;
 use crate::boss::conversation::stop_all;
-use crate::boss::deliver::Word;
 use crate::boss::limit::Round;
 use crate::boss::runner::Ended;
 use crate::boss::store::PauseWhy;
-use workforce_desk::update_cadence::Saying;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stop_of_all_cuts_the_turn_running_and_going_on_again_gives_what_waited() {
@@ -236,35 +234,6 @@ async fn a_turn_running_while_its_conversation_is_held_for_the_plan_is_cut_too()
             (now.pause.map(|p| p.why), now.beneath.map(|p| p.why)),
             (Some(PauseWhy::GlobalStop), Some(PauseWhy::Plan))
         );
-    })
-    .await;
-}
-
-/// VEL-150: a word said once is one row of the boss's DM, or of its
-/// thread, however often the hub tries it.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_word_said_once_is_one_row_of_the_dm() {
-    on_postgres(|pool, kept| async move {
-        let dir = tempfile::tempdir().unwrap();
-        let hub = Hub::start(dir.path(), pool, &kept, &conversing("")).await;
-        let c = hub.conversation().await;
-        let said = "I've stopped, and it waits on you.";
-        for (event, thread, rows) in [
-            ("stuck:1", None, 1),
-            ("stuck:2", Some("p-1".to_string()), 2),
-        ] {
-            let word = Word {
-                text: said.into(),
-                thread,
-                saying: Saying::Answer,
-                event: event.into(),
-            };
-            for _ in 0..2 {
-                let hands = HubHands::new(&hub.crew, hub.bosses.clone());
-                hands.say_once(&c, &word).await.unwrap();
-            }
-            assert_eq!(hub.posted(said), rows, "{event}");
-        }
     })
     .await;
 }
