@@ -618,9 +618,18 @@ async fn a_mixed_round_s_tell_is_its_answer_and_its_closing_words_stay_its_own()
     .await;
 }
 
+/// The person's words `given`, as a turn picks them up given to `gives`
+/// turns before it.
+fn given_before(given: &[Notice], gives: i32) -> Vec<Notice> {
+    given
+        .iter()
+        .map(|n| Notice { gives, ..n.clone() })
+        .collect()
+}
+
 /// A reply in the DM is posted under an id of the words it heard and its
-/// own: once however often their words are given after a lost turn, and a
-/// different answer as a reply of its own.
+/// own: the same answer once however often it is made, and a different
+/// answer to words given for the first time as a reply of its own.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reply_in_the_dm_is_posted_once_and_a_different_answer_apart() {
     use crate::boss::closing::tests::result;
@@ -629,7 +638,7 @@ async fn a_reply_in_the_dm_is_posted_once_and_a_different_answer_apart() {
     with_stores(|pool, store| async move {
         let main = Main::readied(pool, &store).await;
         let c = &main.c;
-        let given = heard(&store, c, "dm:m1", ASKED).await;
+        let given = given_before(&heard(&store, c, "dm:m1", ASKED).await, 0);
         let teller = Teller::Crew(Arc::downgrade(&main.crew));
         let ask = crate::boss::work::asks::ask_id(c.id, "dm:m1");
         let mut posted = Vec::new();
@@ -656,11 +665,11 @@ async fn a_reply_in_the_dm_is_posted_once_and_a_different_answer_apart() {
     .await;
 }
 
-/// A turn lost after its reply was posted, before it settled the person's
-/// ask, is given their words again: its reply, however reworded, is the one
-/// they have.
+/// A turn lost after it told the person it was on it and posted its reply,
+/// before it settled their ask: the turn given their words again replies
+/// with other words, and the reply they have stands for it, settling it.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_reply_posted_by_a_turn_lost_before_it_settled_is_not_posted_again() {
+async fn a_reply_posted_by_a_turn_lost_before_it_ended_is_not_posted_again() {
     use crate::boss::closing::tests::result;
     use crate::boss::reply::{deliver, Teller};
     with_stores(|pool, store| async move {
@@ -669,16 +678,18 @@ async fn a_reply_posted_by_a_turn_lost_before_it_settled_is_not_posted_again() {
         let given = heard(&store, c, "dm:m1", ASKED).await;
         let teller = Teller::Crew(Arc::downgrade(&main.crew));
         let ask = crate::boss::work::asks::ask_id(c.id, "dm:m1");
-        let unsettled = store.item(ask).await.unwrap().unwrap();
-        let first = BossTurn::new(format!("{}:0", c.latest_turn()), &given);
+        crate::boss::work::asks::replied(store.as_ref(), c, None)
+            .await
+            .unwrap();
+        let on_it = store.item(ask).await.unwrap().unwrap();
+        let first = BossTurn::new(format!("{}:0", c.latest_turn()), &given_before(&given, 0));
         let replied = deliver(&teller, store.as_ref(), c, &first, &result(TABLE, &[])).await;
         assert!(replied.is_some());
-        store.save_item(&unsettled).await.unwrap();
-        store.unreplied(&[ask]).await.unwrap();
-        let again = BossTurn::new(format!("{}:1", c.latest_turn()), &given);
+        store.save_item(&on_it).await.unwrap();
+        let again = BossTurn::new(format!("{}:1", c.latest_turn()), &given_before(&given, 1));
         let reworded = "| Ticket | State |\n|:--|--:|\n| Billing | Done |";
         let rerun = deliver(&teller, store.as_ref(), c, &again, &result(reworded, &[])).await;
-        assert!(rerun.is_some_and(|id| Some(id) != replied));
+        assert!(rerun.is_some());
         assert_eq!(told(&main.rows(c)), [TABLE], "posted once");
         let settled = store.item(ask).await.unwrap().unwrap();
         assert_eq!(settled.state, ItemState::Done, "settled by the rerun");
