@@ -10,7 +10,6 @@
 //!   gets a single-use relay ticket; the hub dials the fixed OpenAI endpoint
 //!   with the key read at that moment and passes frames through unchanged.
 
-use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -25,6 +24,8 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use uuid::Uuid;
+
+use crate::phone::{Room, Rooms};
 
 /// Whose key a session needs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,8 +122,7 @@ pub struct Realtime {
     endpoints: Endpoints,
     http: reqwest::Client,
     tickets: Mutex<HashMap<String, Ticket>>,
-    /// How many calls each phone has open.
-    calls: Mutex<HashMap<Uuid, usize>>,
+    calls: Rooms,
 }
 
 struct Ticket {
@@ -134,23 +134,6 @@ struct Ticket {
 /// The most calls one phone has open at once: one, and the one that takes
 /// its place as it reconnects.
 const CALLS_MAX: usize = 2;
-
-/// A phone's open call, counted until it is dropped.
-pub struct Call {
-    realtime: Arc<Realtime>,
-    phone: Uuid,
-}
-
-impl Drop for Call {
-    fn drop(&mut self) {
-        if let Entry::Occupied(mut open) = self.realtime.calls.lock().entry(self.phone) {
-            *open.get_mut() -= 1;
-            if *open.get() == 0 {
-                open.remove();
-            }
-        }
-    }
-}
 
 #[derive(Deserialize)]
 struct AuthToken {
@@ -168,7 +151,7 @@ impl Realtime {
             endpoints,
             http: reqwest::Client::new(),
             tickets: Mutex::default(),
-            calls: Mutex::default(),
+            calls: Rooms::default(),
         }
     }
 
@@ -249,17 +232,10 @@ impl Realtime {
             .is_some_and(|t| t.until > Utc::now() && t.phone == phone)
     }
 
-    /// Opens a call for `phone`; None when it has [`CALLS_MAX`] already.
-    pub fn call(self: &Arc<Self>, phone: Uuid) -> Option<Call> {
-        let mut calls = self.calls.lock();
-        let open = calls.entry(phone).or_default();
-        (*open < CALLS_MAX).then(|| {
-            *open += 1;
-            Call {
-                realtime: Arc::clone(self),
-                phone,
-            }
-        })
+    /// Opens a call for `phone`, counted until what this gives is dropped;
+    /// None when it has [`CALLS_MAX`] already.
+    pub fn call(&self, phone: Uuid) -> Option<Room> {
+        self.calls.take(phone, CALLS_MAX)
     }
 
     /// Joins the app's socket to a GPT-Live session dialled with the vault
@@ -498,7 +474,7 @@ mod tests {
         let ticket = realtime.ticket("hub", Some(one)).token;
         assert!(realtime.redeem(&ticket, Some(one)));
 
-        let mut open: Vec<Call> = (0..CALLS_MAX)
+        let mut open: Vec<Room> = (0..CALLS_MAX)
             .map(|_| realtime.call(one).expect("room for it"))
             .collect();
         assert!(realtime.call(one).is_none());
@@ -506,7 +482,7 @@ mod tests {
         open.pop();
         assert!(realtime.call(one).is_some(), "an ended call leaves room");
         drop(open);
-        assert!(realtime.calls.lock().is_empty());
+        assert!(realtime.calls.is_empty());
     }
 
     #[tokio::test]

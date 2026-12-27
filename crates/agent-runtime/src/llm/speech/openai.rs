@@ -8,7 +8,7 @@ use serde_json::json;
 use workforce_common::secret::{scrub, KeySlot};
 use workforce_common::settings::LlmSpeechConfig;
 
-use super::{SpeechOutput, SpeechProvider, SpeechRequest};
+use super::{SpeechOutput, SpeechProvider, SpeechRequest, Unspoken};
 
 const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 const DEFAULT_MODEL: &str = "gpt-4o-mini-tts";
@@ -79,10 +79,14 @@ impl SpeechProvider for OpenAiSpeech {
         if !response.status().is_success() {
             let status = response.status();
             let body = response.text().await.unwrap_or_default();
-            return Err(eyre!(
-                "openai speech returned {status}: {}",
-                scrub(&body, Some(&api_key))
-            ));
+            return Err(Unspoken {
+                status: status.as_u16(),
+                said: format!(
+                    "openai speech returned {status}: {}",
+                    scrub(&body, Some(&api_key))
+                ),
+            }
+            .into());
         }
 
         let bytes = response

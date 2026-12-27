@@ -58,6 +58,7 @@ enum LinkFrame<'a> {
     TalksChanged,
     DraftsChanged,
     AppearanceChanged,
+    VoicesChanged,
     Pong,
 }
 
@@ -74,6 +75,7 @@ impl<'a> LinkFrame<'a> {
             | Self::NoticesChanged
             | Self::ChannelsChanged { .. }
             | Self::AppearanceChanged
+            | Self::VoicesChanged
             | Self::Pong => true,
             Self::UsageChanged
             | Self::LibraryChanged
@@ -104,6 +106,7 @@ impl<'a> LinkFrame<'a> {
             DeskSignal::Talks => Self::TalksChanged,
             DeskSignal::Drafts => Self::DraftsChanged,
             DeskSignal::Appearance => Self::AppearanceChanged,
+            DeskSignal::Voices => Self::VoicesChanged,
         }
     }
 }
@@ -473,13 +476,18 @@ mod tests {
     }
 
     #[test]
-    fn only_the_holders_links_hear_that_desks_theme_changed() {
-        let themed = BroadcastMessage::desk_signal(DeskSignal::Appearance, None);
-        assert_eq!(
-            heard(&themed, &listener("person-1", true)),
-            Some(serde_json::json!({ "type": "appearance_changed" }))
-        );
-        assert_eq!(heard(&themed, &listener("person-2", false)), None);
+    fn only_the_holders_links_hear_that_desks_theme_or_voices_changed() {
+        for (signal, frame) in [
+            (DeskSignal::Appearance, "appearance_changed"),
+            (DeskSignal::Voices, "voices_changed"),
+        ] {
+            let changed = BroadcastMessage::desk_signal(signal, None);
+            assert_eq!(
+                heard(&changed, &listener("person-1", true)),
+                Some(serde_json::json!({ "type": frame }))
+            );
+            assert_eq!(heard(&changed, &listener("person-2", false)), None);
+        }
     }
 
     #[test]
