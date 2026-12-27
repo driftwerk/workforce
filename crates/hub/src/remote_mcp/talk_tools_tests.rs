@@ -513,20 +513,23 @@ impl Replica {
     }
 
     /// [`Replica::send`], and sent again while its turn runs or is still
-    /// being set up.
+    /// being set up, for two minutes at most.
     async fn answered(&self, who: &str, message: &Value) -> Value {
-        for _ in 0..600 {
-            let sent = self.send(who, message.clone()).await;
-            if sent.error.as_deref() == Some(BUSY) {
-                continue;
+        let mut last = None;
+        let answer = async {
+            loop {
+                let sent = self.send(who, message.clone()).await;
+                if sent.output["status"] == "done" {
+                    return sent.output;
+                }
+                let taken = sent.success || sent.error.as_deref() == Some(BUSY);
+                assert!(taken, "{:?}", sent.error);
+                last = sent.error.or(last.take());
+                tokio::time::sleep(Duration::from_millis(100)).await;
             }
-            assert!(sent.success, "{:?}", sent.error);
-            if sent.output["status"] == "done" {
-                return sent.output;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        panic!("never answered");
+        };
+        let answer = tokio::time::timeout(Duration::from_secs(120), answer).await;
+        answer.unwrap_or_else(|_| panic!("never answered: {last:?}"))
     }
 }
 
