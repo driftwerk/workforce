@@ -1442,10 +1442,12 @@ async fn left_by(store: &Arc<dyn BossStore>, r: &Arc<Runner>, fake: &Fake, actin
     let turns = fake.inputs_of(acting).len();
     comes_due(store.as_ref(), id).await;
     r.swept(Duration::ZERO).await.unwrap();
+    // Owed back before its turn is over: its claim let go says it is.
     until(|| async {
         let ask = store.item(id).await.unwrap().unwrap();
         fake.inputs_of(acting).len() == turns + 1
             && (ask.carry_at.is_some() || ask.holder != Holder::Boss)
+            && !fake.fleet.lock().contains(&acting)
     })
     .await;
 }
@@ -1644,9 +1646,10 @@ pub(super) async fn an_ask_left_by_a_turn_its_hub_stopped_after_still_comes_back
         let id = work::asks::ask_id(c.id, "dm:m1");
         let acting = match helped {
             true => {
-                let helper = helper_on(store.as_ref(), &c, id).await;
                 runner(&store, &fake).woken(c.id).await.unwrap();
-                helper.id
+                let owed = store.item(id).await.unwrap().unwrap().carry_at;
+                store.fire_carry(id, owed.unwrap(), None).await.unwrap();
+                helper_on(store.as_ref(), &c, id).await.id
             }
             false => c.id,
         };
