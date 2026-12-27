@@ -7,7 +7,7 @@
 //! asked it left them unanswered, which its runner sees to; a turn cut off
 //! keeps what it said between its calls as its notes, for the turn given
 //! its notices again to see.
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -18,7 +18,7 @@ use uuid::Uuid;
 use workforce_agent::runner::{ProgressEvent, RunResult, StreamDiscardReason, ToolInvocation};
 use workforce_agent::security::monitor::keeps_its_own;
 use workforce_common::channels::desk::{DeskMark, Weight};
-use workforce_common::session::{estimate_tokens, MessageRole, Session, SessionMessage};
+use workforce_common::session::{estimate_tokens, MessageRole, Session, SessionMessage, WordsAt};
 
 use super::liveness::Liveness;
 use super::store::{BossStore, Conversation, NewNotice, Notice, NoticeKind};
@@ -68,8 +68,16 @@ pub(crate) struct BossTurn {
     set_up: OnceLock<DateTime<Utc>>,
     /// When its engine first called its model.
     first_call: OnceLock<DateTime<Utc>>,
+    /// Each step its setting up reached, and when, until its first call.
+    reached: Mutex<Vec<(&'static str, DateTime<Utc>)>>,
     /// How long, in bytes, the situation board its input carries is.
     board: Mutex<Option<usize>>,
+    /// Where the person's words sit in its input at its start (`None`) and
+    /// in each follow-up's, by its id.
+    laid: Mutex<HashMap<Option<String>, Vec<WordsAt>>>,
+    /// The person's words its input gives whole again, by their key, each
+    /// with the time it is given under.
+    regiven: Mutex<BTreeMap<String, String>>,
     /// The round it is in, from its progress.
     round: AtomicU32,
     /// The most rounds it runs, once its run is set up.
@@ -197,7 +205,10 @@ impl BossTurn {
             quick: Mutex::default(),
             set_up: OnceLock::new(),
             first_call: OnceLock::new(),
+            reached: Mutex::default(),
             board: Mutex::default(),
+            laid: Mutex::default(),
+            regiven: Mutex::default(),
             round: AtomicU32::default(),
             most_rounds: OnceLock::new(),
             out_of_rounds: AtomicU32::default(),
@@ -250,6 +261,31 @@ impl BossTurn {
         let _ = self.set_up.set(at);
     }
 
+    /// Notes that its setting up reached `step`, until its engine first
+    /// calls its model.
+    pub(crate) fn reached(&self, step: &'static str) {
+        if self.first_call.get().is_none() {
+            self.reached.lock().push((step, Utc::now()));
+        }
+    }
+
+    /// How long each step it reached took, as `step=ms` in the order
+    /// reached: those up to its run being set up, from `begun`, and those
+    /// after it, until its first call.
+    pub(crate) fn steps_taken(&self, begun: DateTime<Utc>) -> [String; 2] {
+        let set_up = self.set_up.get().copied();
+        let (before, after): (Vec<_>, Vec<_>) = self
+            .reached
+            .lock()
+            .iter()
+            .copied()
+            .partition(|(_, at)| set_up.is_none_or(|set_up| *at <= set_up));
+        [
+            taken(begun, &before),
+            taken(set_up.unwrap_or(begun), &after),
+        ]
+    }
+
     /// When its run was set up, and when its engine first called its model.
     pub(crate) fn under_way(&self) -> (Option<DateTime<Utc>>, Option<DateTime<Utc>>) {
         (self.set_up.get().copied(), self.first_call.get().copied())
@@ -258,6 +294,25 @@ impl BossTurn {
     /// Notes that its input carries a situation board of `len` bytes.
     pub(crate) fn carries_board(&self, len: usize) {
         *self.board.lock() = Some(len);
+    }
+
+    /// Notes where the person's words sit in its input at its start, or in
+    /// the follow-up known as `follow_up`.
+    pub(crate) fn lays_out(&self, follow_up: Option<&str>, words: Vec<WordsAt>) {
+        self.laid
+            .lock()
+            .insert(follow_up.map(str::to_string), words);
+    }
+
+    /// Notes that its input gives the person's `words` whole again.
+    pub(crate) fn regives(&self, words: BTreeMap<String, String>) {
+        *self.regiven.lock() = words;
+    }
+
+    /// The person's words its input gives whole again, by their key, each
+    /// with the time it is given under.
+    pub(crate) fn regiven(&self) -> BTreeMap<String, String> {
+        self.regiven.lock().clone()
     }
 
     /// Notes that it runs `most` rounds at most.
@@ -572,8 +627,9 @@ impl BossTurn {
     }
 
     /// How the turn of `c` that left `result` closed toward the person, as
-    /// `store` keeps their asks: unanswered when an ask of words it heard
-    /// waits on a reply. Asks that can't be read are left to come back as
+    /// `store` keeps their asks: unanswered when an ask of words it heard,
+    /// still its own, waits on a reply; one it handed to a helper is the
+    /// helper's to answer. Asks that can't be read are left to come back as
     /// any open ask does ([`asks::after_turn`]).
     pub(crate) async fn closing(
         &self,
@@ -584,7 +640,9 @@ impl BossTurn {
         let mut owed = Vec::new();
         for dedupe in self.heard(result) {
             match store.item(asks::ask_id(c.id, &dedupe)).await {
-                Ok(Some(ask)) if asks::unreplied(&ask) => owed.push(dedupe),
+                Ok(Some(ask)) if asks::unreplied(&ask) && ask.held_by == c.holds() => {
+                    owed.push(dedupe)
+                }
                 Ok(_) => {}
                 Err(e) => {
                     tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "whether a boss replied to the person couldn't be read");
@@ -693,14 +751,21 @@ pub(crate) const UNFINISHED: &str = "I didn't finish answering you: I worked on 
 /// Marks `session`'s row `id`, which carries the input of the boss turn in
 /// scope at its start (`follow_up` is `None`) or the follow-up known as
 /// `follow_up`: as holding the person's words when it was given them there,
-/// which no cut to fit a prompt ever shortens; and at its start, as
-/// carrying its situation board, which a later one supersedes.
+/// which no cut to fit a prompt ever shortens, with where they sit; and at
+/// its start, as carrying its situation board, which a later one
+/// supersedes.
 pub(crate) fn mark_round(session: &mut Session, id: &str, follow_up: Option<&str>) {
     let Some(turn) = super::hands::boss_turn() else {
         return;
     };
     if turn.given_words(follow_up) {
-        session.hold_person_words(id);
+        let laid = turn
+            .laid
+            .lock()
+            .get(&follow_up.map(str::to_string))
+            .cloned()
+            .unwrap_or_default();
+        session.hold_person_words(id, laid);
     }
     if let Some(len) = follow_up.is_none().then(|| *turn.board.lock()).flatten() {
         session.hold_board(id, len);
@@ -746,6 +811,21 @@ fn acts(tool: &str, input: &serde_json::Value) -> bool {
     }
 }
 
+/// How long each of `marks` took, each from the one before it and the
+/// first from `from`, as `step=ms`.
+fn taken(from: DateTime<Utc>, marks: &[(&str, DateTime<Utc>)]) -> String {
+    marks
+        .iter()
+        .scan(from, |last, (step, at)| {
+            let ms = (*at - std::mem::replace(last, *at))
+                .num_milliseconds()
+                .max(0);
+            Some(format!("{step}={ms}"))
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use std::slice::from_ref;
@@ -784,6 +864,44 @@ pub(crate) mod tests {
             ended_well: None,
             phone: None,
         }
+    }
+
+    #[test]
+    fn each_step_set_up_is_timed_from_the_one_before_it() {
+        let at = |ms| DateTime::UNIX_EPOCH + chrono::Duration::milliseconds(ms);
+        assert_eq!(
+            taken(
+                at(0),
+                &[("live", at(120)), ("prompt", at(920)), ("tools", at(900))]
+            ),
+            "live=120,prompt=800,tools=0"
+        );
+        assert_eq!(taken(at(0), &[]), "");
+    }
+
+    #[test]
+    fn a_turn_s_steps_are_parted_at_its_set_up_and_end_at_its_first_call() {
+        let pause = || std::thread::sleep(std::time::Duration::from_millis(2));
+        let turn = BossTurn::new("t".into(), &[]);
+        let begun = Utc::now();
+        turn.reached("live");
+        pause();
+        turn.reached("prompt");
+        pause();
+        turn.ran_from(Utc::now());
+        pause();
+        turn.reached("spawned");
+        turn.hear(&ProgressEvent::LlmCall { round: 1 });
+        turn.reached("after");
+        let names = |steps: &str| -> Vec<String> {
+            steps
+                .split(',')
+                .map(|step| step.split_once('=').unwrap().0.to_string())
+                .collect()
+        };
+        let [before, after] = turn.steps_taken(begun);
+        assert_eq!(names(&before), ["live", "prompt"], "{before}");
+        assert_eq!(names(&after), ["spawned"], "{after}");
     }
 
     #[test]

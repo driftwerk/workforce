@@ -20,14 +20,16 @@ use workforce_desk::open_item_store::Opened;
 use super::{
     about, listed, named, open, room, said, tell_main, Event, FULL, KEEP, MOVE, OFF, UNSHOWN,
 };
-use crate::boss::store::{BossStore, ChannelState, Child, Conversation, NewNotice, NoticeKind};
+use crate::boss::store::{
+    BossStore, ChannelState, Child, Conversation, ItemKind, NewNotice, NoticeKind,
+};
 use crate::boss::{work, BossKey, Bosses};
 use crate::conversation_seed::SeedScope;
 use crate::desk_crew::CrewHub;
 
 pub const NAME: &str = "crew.channel";
 
-const DESCRIPTION: &str = "Your channels: conversations of your own beside your main one with the person, each a channel for one piece of work or a thread of your DM, every one running at the same time as you. From main: list them (all: the archived too), open one for a piece of work at the top of your work list (item), hand an item to a channel (item, channel) or take it back into main (item), tell a channel something it should act on (channel, text), read what was said there lately (channel, since), close one whose work is closed (channel), make a thread the channel for a piece of work (channel, item), or move the person's words in main that are about one channel's work there with your answer to them (message: their message's id, channel), as their settings say: offered on a card, moved, or kept in main. From a channel: tell main what spans other work (text), or read main (since); a thread reads main but tells it nothing. A channel is named by the channel id the Channels block gives, an item by its handle or id.";
+const DESCRIPTION: &str = "Your channels: conversations of your own beside your main one with the person, each a channel for one piece of work or a thread of your DM, every one running at the same time as you. From main: list them (all: the archived too), open one for a piece of work at the top of your work list (item), hand an item to a channel (item, channel) or take it back into main (item), tell a channel something it should act on (channel, text), read what was said there lately (channel, since), close one whose work is closed (channel), make a thread the channel for a piece of work (channel, item), or move the person's words in main that are about one channel's work there with your answer to them (message: their message's id, channel), as their settings say: offered on a card, moved, or kept in main. From a channel: tell main what spans other work (text; wake: true only when main must act on it now, else it reaches main with its next turn), or read main (since); a thread reads main but tells it nothing. A channel is named by the channel id the Channels block gives, an item by its handle or id.";
 
 text_enum!(Act {
     List => "list",
@@ -90,7 +92,8 @@ impl ChannelTool {
         let bosses = crew.bosses().ok_or(NOT_RUNNING)?;
         let service = crew.service(&self.agent).ok_or(NOT_RUNNING)?;
         let c = self.conversation().await?;
-        if c.key.family() != BossKey::MAIN {
+        let helps = c.child.as_ref().is_some_and(|k| k.helper);
+        if c.key.family() != BossKey::MAIN && !helps {
             return Err(
                 "Channels are kept beside your main conversation with the person, not a group's."
                     .into(),
@@ -134,7 +137,7 @@ impl ChannelTool {
             (Act::List, _) => list(&r, input).await,
             (Act::Tell, true) => tell_main_of(&r, input).await,
             (Act::Read, true) => read(&r, r.main.id, SeedScope::Main, input),
-            (_, true) => Err("Only your main conversation does that: tell it what you need with crew.channel tell.".into()),
+            (_, true) => Err("Only your main conversation does that: tell it what you need with crew.channel tell and wake: true.".into()),
             (Act::Open, false) => opened(&r, input).await,
             (Act::Hand, false) => handed(&r, input).await,
             (Act::Take, false) => taken(&r, input).await,
@@ -171,6 +174,13 @@ async fn opened(r: &Reached<'_>, input: &Value) -> Result<String, String> {
         return Err(format!(
             "Not opened: “{}” isn't open work at the top of your list; a channel is for one.",
             item.title
+        ));
+    }
+    if item.kind == ItemKind::Ask {
+        return Err(format!(
+            "Not opened: “{}” is the person's request, which a helper works on: start one with {}.",
+            item.title,
+            crate::boss::helpers::NAME
         ));
     }
     let open_already = store
@@ -257,7 +267,11 @@ async fn tell_main_of(r: &Reached<'_>, input: &Value) -> Result<String, String> 
     }
     let text = words(input)?;
     let key = format!("{}:{}", r.c.latest_turn(), said_once(&r.c, text));
-    tell_main(r.bosses, &r.c, Event::Says, &key, text)
+    let event = match input.get("wake").and_then(Value::as_bool) {
+        Some(true) => Event::Says,
+        _ => Event::Notes,
+    };
+    tell_main(r.bosses, &r.c, event, &key, text)
         .await
         .map_err(unkept)?;
     Ok("Told main.".into())
@@ -449,7 +463,11 @@ async fn channel(r: &Reached<'_>, input: &Value) -> Result<Conversation, String>
         .conversation(id)
         .await
         .map_err(unread)?
-        .filter(|c| c.child.as_ref().is_some_and(|c| c.parent == r.main.id))
+        .filter(|c| {
+            c.child
+                .as_ref()
+                .is_some_and(|c| c.parent == r.main.id && !c.helper)
+        })
         .ok_or_else(|| SAY.into())
 }
 
@@ -502,6 +520,7 @@ impl Tool for ChannelTool {
                 "channel": { "type": "string", "description": "hand, tell, read, close, promote, move: the channel, by its channel id" },
                 "message": { "type": "string", "description": "move: the id of the person's message in your DM" },
                 "text": { "type": "string", "description": "tell: what to tell" },
+                "wake": { "type": "boolean", "description": "tell, from a channel: true when main must act on it now; otherwise it reaches main with its next turn" },
                 "since": { "type": "string", "description": "read: only what was said after this time (RFC 3339)" },
                 "all": { "type": "boolean", "description": "list: the archived channels too" }
             },

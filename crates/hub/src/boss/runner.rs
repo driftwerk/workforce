@@ -17,13 +17,13 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
-use workforce_common::oversight::{Cadence, CHANNELS_PARALLEL};
+use workforce_common::oversight::Cadence;
 use workforce_common::session::BOARD_HEAD;
 use workforce_desk::update::MentionedUpdate;
 use workforce_desk::update_cadence::Saying;
 use workforce_desk::update_write::SessionLink;
 
-use super::inbox::{given_as, next_batch, round, ROUND_NOTICES};
+use super::inbox::{given_as, laid_out, next_batch, ROUND_NOTICES};
 use workforce_common::work_use::Work;
 
 use super::channels::Event;
@@ -32,6 +32,7 @@ use super::deliver::{self, Carded, Word};
 use super::limit::{Round, PAUSES};
 use super::store::{BossStore, Conversation, Notice, NoticeKind, PauseWhy};
 use super::{roundup, work, Bosses};
+use crate::agent_turn::kept::OwedAgain;
 use crate::notices::promises::open_lines;
 use crate::notices::NoticeStore;
 
@@ -52,6 +53,9 @@ const OWN_AGAIN_FOR: chrono::Duration = chrono::Duration::days(1);
 const OWN_AGAIN: usize = 12_000;
 /// The most characters of any one of them given again.
 const OWN_AGAIN_EACH: usize = 4_000;
+/// The most characters of open watches a round is given again, the newest
+/// first; the rest are counted, and read with crew.watch.
+const WATCHES_AGAIN: usize = 2_000;
 /// What the person's own words given again are headed with.
 pub(crate) const OWN_AGAIN_HEAD: &str = "[What the person said to you in the last day, in \
      their own words, oldest first: what they said before, not new asks; your work list says \
@@ -62,8 +66,8 @@ const OWN_AGAIN_FROM: &str = "the person, earlier in your conversation";
 /// between tries.
 pub(crate) const SAY_FAILING_AT: i32 = 3;
 const MOST_BACKOFF: Duration = Duration::from_secs(15 * 60);
-/// How much of each open watch's note is given again; crew.watches reads
-/// it whole.
+/// How much of each open watch's note is given again; crew.watch's list
+/// reads it whole.
 const NOTE_SHOWN: usize = 300;
 /// What a stalled turn is logged and counted as failing with.
 const STALLED: &str = "it went silent too long, so it was cut";
@@ -486,11 +490,12 @@ impl Runner {
         Ok(())
     }
 
-    /// What `id`, unpaused, is owed of its notices pending.
+    /// What `id`, unpaused and no helper that ended, is owed of its notices
+    /// pending.
     async fn owed(&self, id: Uuid) -> Result<Owed> {
         let store = self.bosses.store.as_ref();
         match store.conversation(id).await? {
-            Some(c) if c.pause.is_none() => {
+            Some(c) if c.pause.is_none() && !super::helpers::is_ended(&c) => {
                 let pending = store.pending(id, ROUND_NOTICES).await?;
                 self.due(&c, &pending).await
             }
@@ -498,21 +503,31 @@ impl Runner {
         }
     }
 
-    /// When a fresh round of `c` is owed on `pending`, oldest first: at once,
-    /// unless every one of them only settles and a round would not be full,
-    /// when the oldest has waited [`Hands::settle`], as the store's clock
-    /// reads, so a burst of them is one round on any replica; and not before
-    /// the cards on their way of the turns it tells of have come, or waited
-    /// long enough ([`super::digest::awaiting`]).
+    /// When a fresh round of `c` is owed on `pending`, oldest first: never
+    /// for its children's routine words alone ([`super::channels::wakes`]),
+    /// which wait for the next, but at once when they fill a round, as what
+    /// wakes it may wait behind them; else at once, unless every one that
+    /// wakes it only settles and a round would not be full, when the oldest
+    /// of those has waited [`Hands::settle`], as the store's clock reads, so
+    /// a burst of them is one round on any replica; and not before the cards
+    /// on their way of the turns it tells of have come, or waited long
+    /// enough ([`super::digest::awaiting`]).
     async fn due(&self, c: &Conversation, pending: &[Notice]) -> Result<Owed> {
-        let Some(oldest) = pending.first() else {
-            return Ok(Owed::Nothing);
+        let waking: Vec<&Notice> = pending
+            .iter()
+            .filter(|n| super::channels::wakes(&n.notice))
+            .collect();
+        let Some(oldest) = waking.first() else {
+            return Ok(match pending.len() < ROUND_NOTICES {
+                true => Owed::Nothing,
+                false => Owed::Now,
+            });
         };
         let store = self.bosses.store.as_ref();
         let settle = self.hands.settle(c);
         let settles = !settle.is_zero()
             && pending.len() < ROUND_NOTICES
-            && pending.iter().all(|n| super::notices::settles(&n.notice));
+            && waking.iter().all(|n| super::notices::settles(&n.notice));
         let settled = match settles {
             false => None,
             true => {
@@ -545,11 +560,13 @@ impl Runner {
         if !self.hands.conversing(&c) {
             return Ok(false);
         }
-        let slots = match c.child {
+        let slots = match &c.child {
             None => 0,
-            Some(_) => super::updates::settings(store, self.hands.as_ref(), &c)
+            Some(child) => super::updates::settings(store, self.hands.as_ref(), &c)
                 .await
-                .map_or(CHANNELS_PARALLEL, |(cadence, _)| cadence.max_parallel),
+                .map(|(cadence, _)| cadence)
+                .unwrap_or_default()
+                .slots(child.helper),
         };
         let Some(claim) = self.hands.claim(&c, slots)? else {
             return Ok(false);
@@ -575,6 +592,12 @@ impl Runner {
             let Some(c) = store.conversation(id).await? else {
                 return Ok(true);
             };
+            if super::helpers::is_ended(&c) {
+                match super::helpers::ended(&self.bosses, &c).await? {
+                    true => return Ok(true),
+                    false => continue,
+                }
+            }
             if c.pause.is_some() {
                 return Ok(true);
             }
@@ -631,7 +654,11 @@ impl Runner {
             false => None,
         };
         let turn = super::newer_word::turn_id(c.id, store.begin_turn(c.id).await?);
-        let oldest = super::inbox::phones(&pending[..pending.len().min(1)]);
+        let first = pending
+            .iter()
+            .find(|n| super::channels::wakes(&n.notice))
+            .or(pending.first());
+        let oldest = super::inbox::phones(first.map(std::slice::from_ref).unwrap_or_default());
         let pending = self.alike(pending, oldest).await;
         let batch = self.give(c, &pending, &turn).await?;
         if batch.is_empty() {
@@ -684,10 +711,17 @@ impl Runner {
             .iter()
             .find(|block| block.starts_with(BOARD_HEAD))
             .map(String::len);
-        let regiven = owed_whole.into_iter().chain(changed).collect::<Vec<_>>();
+        let regiven = owed_whole
+            .as_ref()
+            .map(|o| o.text.clone())
+            .into_iter()
+            .chain(changed)
+            .collect::<Vec<_>>();
         let regiven = (!regiven.is_empty()).then(|| regiven.join("\n\n"));
-        let input = round(regiven.as_deref(), &batch, self.hands.timezone());
+        let (input, words) = laid_out(regiven.as_deref(), &batch, self.hands.timezone());
         let turn = BossTurn::new(turn, &batch);
+        turn.lays_out(None, words);
+        turn.regives(owed_whole.map(|o| o.words).unwrap_or_default());
         if let Some(len) = boarded {
             turn.carries_board(len);
         }
@@ -724,8 +758,8 @@ impl Runner {
                 true
             }
             Ended::Stopped => {
-                store.pause(c.id, PauseWhy::Stop, None).await?;
-                false
+                self.stopped(c).await?;
+                super::helpers::is_helper(c)
             }
             Ended::Cut | Ended::Unrun => false,
             Ended::Stalled => self.stalled(c, &turn).await?,
@@ -736,7 +770,7 @@ impl Runner {
             }
             Ended::Failed(error) => {
                 self.failed(c, error).await?;
-                false
+                super::helpers::is_helper(c)
             }
         })
     }
@@ -862,7 +896,7 @@ impl Runner {
             Ended::Kept { .. } | Ended::Cut | Ended::Unrun => {}
             Ended::Stalled => self.unfinished(c, &again).await,
             Ended::Stopped => {
-                store.pause(c.id, PauseWhy::Stop, None).await?;
+                self.stopped(c).await?;
                 return Ok(true);
             }
             Ended::Failed(error) => {
@@ -932,9 +966,32 @@ impl Runner {
         tokio::spawn(async move { compacting.0.hands.compact(&c).await });
     }
 
+    /// `c`'s turn stopped: paused until it is resumed, unless it is a
+    /// helper main stopped, which has ended, or one started again since.
+    /// Paused first, as a start lifts the pause in its own step, so a start
+    /// between the two is never left paused.
+    async fn stopped(&self, c: &Conversation) -> Result<()> {
+        let store = self.bosses.store.as_ref();
+        store.pause(c.id, PauseWhy::Stop, None).await?;
+        let starts = |c: &Conversation| c.child.as_ref().map(|k| k.starts);
+        let gone_on = super::helpers::is_helper(c)
+            && store
+                .conversation(c.id)
+                .await?
+                .is_some_and(|now| super::helpers::is_ended(&now) || starts(&now) != starts(c));
+        if gone_on {
+            store.resume(c.id, &[PauseWhy::Stop]).await?;
+        }
+        Ok(())
+    }
+
     /// `c`'s turn failed with `error`: it waits longer each time, and the
     /// person is told once it keeps failing.
     async fn failed(&self, c: &Conversation, error: &str) -> Result<()> {
+        if super::helpers::is_helper(c) {
+            tracing::warn!(conversation = %c.id, error, "a helper's turn failed");
+            return super::helpers::failed(&self.bosses, c, error).await;
+        }
         let failures = self.bosses.store.failed(c.id, error).await?;
         self.back_off(c, error, failures, backoff(failures))
             .await
@@ -995,13 +1052,18 @@ impl Runner {
         super::inbox::alike(pending, &phones, &limited)
     }
 
-    /// Gives as many of `pending` as one round holds to `give`, the
-    /// person's words among them on the work list as asks first; those it
-    /// gave, oldest first, each turn they tell of shown by its card.
+    /// Gives as many of `pending` as one round holds to `give`, what wakes
+    /// it before what rides along ([`super::channels::wakes`]), the person's
+    /// words among them on the work list as asks first; those it gave,
+    /// oldest first, each turn they tell of shown by its card.
     async fn give(&self, c: &Conversation, pending: &[Notice], give: &str) -> Result<Vec<Notice>> {
         let id = c.id;
         let store = self.bosses.store.as_ref();
-        let batch = &pending[..next_batch(pending)];
+        let (waking, riding): (Vec<&Notice>, Vec<&Notice>) = pending
+            .iter()
+            .partition(|n| super::channels::wakes(&n.notice));
+        let ordered: Vec<Notice> = waking.into_iter().chain(riding).cloned().collect();
+        let batch = &ordered[..next_batch(&ordered)];
         work::asks::track(store, c, batch).await?;
         let seqs: Vec<i64> = batch.iter().map(|n| n.seq).collect();
         let given: HashSet<i64> = store.give(id, &seqs, give).await?.into_iter().collect();
@@ -1059,8 +1121,17 @@ impl Runner {
             return Ok(());
         }
         self.shown(&c, &batch, &give).await?;
+        tracing::info!(
+            target: super::TIMING,
+            conversation = %c.id,
+            main = c.child.is_none(),
+            notices = batch.len(),
+            kinds = %kinds(&batch),
+            "a boss turn was followed up"
+        );
+        let (text, words) = laid_out(held.then_some(HELD), &batch, self.hands.timezone());
         turn.followed_up(&given_as(&give), &batch);
-        let text = round(held.then_some(HELD), &batch, self.hands.timezone());
+        turn.lays_out(Some(&given_as(&give)), words);
         match self.hands.follow_up(&c, text, given_as(&give)).await {
             true => gives.follow_ups.push(give),
             false => {
@@ -1074,7 +1145,8 @@ impl Runner {
 /// Logs, under [`super::TIMING`], how long the turn of `c` given `batch`,
 /// its round built from `building` and begun at `begun`, took to end as
 /// `ended`: how long the person's words in it waited for it, for its run to
-/// be set up, for its model's first reply and for the first words sent them.
+/// be set up, step by step, for its model's first reply and for the first
+/// words sent them.
 fn timed(
     c: &Conversation,
     batch: &[Notice],
@@ -1089,6 +1161,7 @@ fn timed(
             .map(|(from, to)| (to - from).num_milliseconds().max(0))
     };
     let (set_up, first_call) = turn.under_way();
+    let [set_up_steps, first_call_steps] = turn.steps_taken(begun);
     let how = match ended {
         Ended::Kept { .. } => "kept",
         Ended::Stopped => "stopped",
@@ -1101,12 +1174,16 @@ fn timed(
         target: super::TIMING,
         conversation = %c.id,
         main = c.child.is_none(),
+        role = role_of(c),
         notices = batch.len(),
+        kinds = %kinds(batch),
         person = person.count(),
         waited_ms = since(heard, Some(begun)),
         built_ms = since(Some(building), Some(begun)),
         set_up_ms = since(Some(begun), set_up),
+        set_up_steps = %set_up_steps,
         first_call_ms = since(Some(begun), first_call),
+        first_call_steps = %first_call_steps,
         first_words_ms = since(heard, turn.first_words()),
         took_ms = (Utc::now() - begun).num_milliseconds(),
         ended = how,
@@ -1114,16 +1191,49 @@ fn timed(
     );
 }
 
+/// What `c` is to its family, as its turns' timings say.
+fn role_of(c: &Conversation) -> &'static str {
+    match &c.child {
+        None => "main",
+        Some(child) if child.helper => "helper",
+        Some(child) if child.watch => "watch",
+        Some(child) if child.is_thread() => "thread",
+        Some(_) => "channel",
+    }
+}
+
+/// How many of `batch` are of each kind, a channel's by the event it tells
+/// of, as `channel.needs=2,person=1`.
+fn kinds(batch: &[Notice]) -> String {
+    batch
+        .iter()
+        .map(|n| match super::channels::event_of(&n.notice.dedupe) {
+            Some(event) if n.notice.kind == NoticeKind::Channel => {
+                format!("{}.{}", n.notice.kind.as_str(), event.as_str())
+            }
+            _ => n.notice.kind.as_str().to_string(),
+        })
+        .fold(BTreeMap::<String, usize>::new(), |mut counts, kind| {
+            *counts.entry(kind).or_default() += 1;
+            counts
+        })
+        .into_iter()
+        .map(|(kind, n)| format!("{kind}={n}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 /// What is owed again to a round of `c` when its context
 /// started over: the index of its family's work list, its open watches and
 /// the person's own words of the last day but those of the turn `carried`
-/// whose input holds them already, their times read in `tz`.
+/// whose input holds them already, their times read in `tz`; and which of
+/// those words it gives whole.
 pub(crate) async fn owed_again(
     store: &dyn BossStore,
     c: &Conversation,
     carried: Option<&str>,
     tz: Tz,
-) -> Result<String> {
+) -> Result<OwedAgain> {
     let items = store.items(c.root(), false).await?;
     let watches = store.watches(c.id).await?;
     let words = store
@@ -1131,40 +1241,59 @@ pub(crate) async fn owed_again(
         .await?;
     let open = match watches.is_empty() {
         true => "No watch is open.".to_string(),
-        false => watches
-            .iter()
-            .map(|w| {
-                format!(
-                    "- {} (watch_id {}, until {}): {}",
-                    super::watch::what(w),
-                    w.id,
-                    w.expires_at.with_timezone(&tz).format("%Y-%m-%d %H:%M"),
-                    work::clip(&w.note, NOTE_SHOWN)
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n"),
+        false => within(
+            watches
+                .iter()
+                .rev()
+                .map(|w| {
+                    format!(
+                        "- {} (watch_id {}, until {}): {}",
+                        super::watch::what(w),
+                        w.id,
+                        w.expires_at.with_timezone(&tz).format("%Y-%m-%d %H:%M"),
+                        work::clip(&w.note, NOTE_SHOWN)
+                    )
+                })
+                .collect(),
+            "more open: crew.watch with action list lists them all",
+        ),
     };
-    Ok([
-        Some(format!(
-            "{}\n\n[Your open watches, as crew.watches gives them]\n{open}",
-            work::regiven(&items)
-        )),
-        own_again(&words, carried, tz),
-    ]
-    .into_iter()
-    .flatten()
-    .collect::<Vec<_>>()
-    .join("\n\n"))
+    let listed = format!(
+        "{}\n\n[Your open watches, newest first, as crew.watch with action list gives \
+         them]\n{open}",
+        work::regiven(&items)
+    );
+    Ok(match own_again(&words, carried, tz) {
+        Some(own) => OwedAgain {
+            text: format!("{listed}\n\n{}", own.text),
+            ..own
+        },
+        None => OwedAgain {
+            text: listed,
+            ..OwedAgain::default()
+        },
+    })
+}
+
+/// `lines` within [`WATCHES_AGAIN`] characters, each with its newline, in
+/// their order, then how many more there are and, as `rest` says, where
+/// they are read.
+fn within(lines: Vec<String>, rest: &str) -> String {
+    let (shown, left) = work::cut(lines, usize::MAX, WATCHES_AGAIN);
+    shown
+        .into_iter()
+        .chain((left > 0).then(|| format!("{left} {rest}.")))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// The person's own words of `words` a turn was given, said to the boss
 /// before its context started over, but those of the turn `carried`, as
 /// given again: oldest first, the newest within [`OWN_AGAIN`] characters,
 /// each within [`OWN_AGAIN_EACH`] and fenced as theirs, their times read in
-/// `tz`; how many earlier ones there are, and where they are read. None
-/// when there are none.
-fn own_again(words: &[Notice], carried: Option<&str>, tz: Tz) -> Option<String> {
+/// `tz`; how many earlier ones there are, and where they are read; and
+/// which are given whole. None when there are none.
+fn own_again(words: &[Notice], carried: Option<&str>, tz: Tz) -> Option<OwedAgain> {
     let mut given: Vec<&Notice> = words
         .iter()
         .filter(|n| {
@@ -1172,22 +1301,27 @@ fn own_again(words: &[Notice], carried: Option<&str>, tz: Tz) -> Option<String> 
         })
         .collect();
     given.sort_by_key(|n| n.notice.at);
-    let lines: Vec<String> = given
+    let lines: Vec<(&Notice, String, Option<String>)> = given
         .iter()
         .map(|n| {
-            format!(
-                "- {}:\n{}",
-                n.notice.at.with_timezone(&tz).format("%a %H:%M"),
-                super::notices::refenced(n.notice.text.trim(), OWN_AGAIN_EACH, OWN_AGAIN_FROM)
-            )
+            let said = n
+                .notice
+                .at
+                .with_timezone(&tz)
+                .format("%a %H:%M")
+                .to_string();
+            let text = n.notice.text.trim();
+            let shown = super::notices::refenced(text, OWN_AGAIN_EACH, OWN_AGAIN_FROM);
+            let line = format!("- {said}:\n{shown}");
+            (*n, line, (shown == text).then_some(said))
         })
         .collect();
-    let mut kept: Vec<&str> = lines
+    let mut kept: Vec<&(&Notice, String, Option<String>)> = lines
         .iter()
         .rev()
         .scan(0, |chars, line| {
-            *chars += line.chars().count() + 1;
-            (*chars <= OWN_AGAIN).then_some(line.as_str())
+            *chars += line.1.chars().count() + 1;
+            (*chars <= OWN_AGAIN).then_some(line)
         })
         .collect();
     kept.reverse();
@@ -1200,17 +1334,22 @@ fn own_again(words: &[Notice], carried: Option<&str>, tz: Tz) -> Option<String> 
             work::NAME
         )),
     };
-    (!lines.is_empty()).then(|| {
-        std::iter::once(OWN_AGAIN_HEAD.to_string())
+    (!lines.is_empty()).then(|| OwedAgain {
+        text: std::iter::once(OWN_AGAIN_HEAD.to_string())
             .chain(earlier)
-            .chain(kept.into_iter().map(str::to_string))
+            .chain(kept.iter().map(|(_, line, _)| line.clone()))
             .collect::<Vec<_>>()
-            .join("\n")
+            .join("\n"),
+        words: kept
+            .iter()
+            .filter_map(|(n, _, whole)| Some((n.notice.dedupe.clone(), whole.clone()?)))
+            .collect(),
     })
 }
 
 /// What `c`'s boss waits to tell its person: the promises `c` made, or its
-/// whole family's when it is main, their times read in `tz`; `Some(None)`
+/// whole family's when it is main or a helper (main itself at work on one
+/// request), their times read in `tz`; `Some(None)`
 /// when none waits, and `None` when the hub keeps no notifications or they
 /// couldn't be read, which leaves them as the boss was last given them,
 /// never the round undone: they wait in `store` all the same.
@@ -1221,6 +1360,7 @@ pub(crate) async fn promised(
 ) -> Option<Option<String>> {
     let made_in = c
         .anchor()
+        .filter(|_| !super::helpers::is_helper(c))
         .map(|thread| super::person::told_target(Some(thread.to_string())).place);
     let lines = open_lines(store?, &c.key.agent, &c.key.person, made_in.as_ref(), tz)
         .await

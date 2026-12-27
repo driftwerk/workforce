@@ -579,6 +579,49 @@ async fn a_thread_never_tells_or_wakes_main() {
 }
 
 #[tokio::test]
+async fn a_channel_wakes_main_only_for_what_needs_it() {
+    let bosses = Bosses::local(Arc::new(MemoryBossStore::default()));
+    let sessions = InMemorySessionStore::new();
+    let main = main_of(&bosses, &sessions).await;
+    let store = bosses.store.as_ref();
+    let now = Utc::now();
+    let goal = store
+        .add_item(&WorkItem {
+            title: "Billing export".into(),
+            holder: Holder::Session(Uuid::new_v4()),
+            ..work::blank(Uuid::new_v4(), main.id, now, now)
+        })
+        .await
+        .unwrap();
+    let channel = open(&bosses, &sessions, &main, &goal).await.unwrap();
+    let mut kicks = bosses.bus.kicks().await.unwrap();
+    let woken =
+        |kicks: &mut _| futures::FutureExt::now_or_never(futures::StreamExt::next(kicks)).is_some();
+
+    for (n, event) in [Event::Told, Event::Notes].into_iter().enumerate() {
+        tell_main(
+            &bosses,
+            &channel,
+            event,
+            &n.to_string(),
+            "The export shipped.",
+        )
+        .await
+        .unwrap();
+        assert!(!woken(&mut kicks), "{event:?} rides along");
+    }
+    tell_main(&bosses, &channel, Event::Needs, "q", "Which region?")
+        .await
+        .unwrap();
+    assert!(woken(&mut kicks), "a question for the person wakes main");
+    assert_eq!(
+        store.pending(main.id, 10).await.unwrap().len(),
+        4,
+        "its opening, both lines and its question wait in main"
+    );
+}
+
+#[tokio::test]
 async fn a_closed_channel_hands_its_work_back_and_its_notices_go_to_main() {
     let bosses = Bosses::local(Arc::new(MemoryBossStore::default()));
     let sessions = InMemorySessionStore::new();
@@ -1468,4 +1511,50 @@ async fn watch_tells_main_what_it_must_and_a_thread_never_does() {
     let [said] = said.try_into().unwrap();
     assert!(said.contains("Watch"), "{said}");
     assert!(said.contains("CI is down"), "{said}");
+}
+
+#[tokio::test]
+async fn an_ended_helper_passes_main_a_question_unless_it_was_looked_past() {
+    let bosses = Bosses::local(Arc::new(MemoryBossStore::default()));
+    let sessions = InMemorySessionStore::new();
+    let main = main_of(&bosses, &sessions).await;
+    let store = bosses.store.as_ref();
+    let helper = store
+        .ensure_helper(Uuid::new_v4(), &main, Uuid::new_v4(), "row-1")
+        .await
+        .unwrap();
+    let session = Uuid::new_v4();
+    let asked = |dedupe: &str| NewNotice {
+        conversation: helper.id,
+        kind: NoticeKind::Asked,
+        source: "desk".into(),
+        about: Some(format!("session:{session}")),
+        dedupe: dedupe.into(),
+        text: "Which table first?".into(),
+        at: Utc::now(),
+        digest: None,
+    };
+    let (past, open) = (
+        asked(&format!("asked:{session}:0")),
+        asked(&format!("asked:{session}:1")),
+    );
+    let looked = store.record(&past).await.unwrap().unwrap();
+    store.record(&open).await.unwrap().unwrap();
+    assert!(store.mark_waited(helper.id, looked).await.unwrap());
+
+    let told = left_for_main(store, &helper, false).await.unwrap();
+    let left = |n: Option<Notice>| told(&n.unwrap());
+    assert_eq!(
+        left(store.noticed(helper.id, &past.dedupe).await.unwrap()),
+        None,
+        "a question already looked past is held back"
+    );
+    assert_eq!(
+        left(store.noticed(helper.id, &open.dedupe).await.unwrap()),
+        Some(NewNotice {
+            conversation: main.id,
+            ..open.clone()
+        }),
+        "an open one reaches main as it came, under its own key"
+    );
 }

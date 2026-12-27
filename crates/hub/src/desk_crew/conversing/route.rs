@@ -13,7 +13,7 @@ use crate::boss::roundup::{Line, Written};
 
 use super::super::{
     board, closing, digests, directives, find, github, inside, items, machines, notifications,
-    plan, plan_conversing, preferences, tickets, tools, watches,
+    plan, plan_conversing, preferences, rich, tickets, tools, watches,
 };
 
 /// What a tool's call is, as the crew does it.
@@ -38,6 +38,9 @@ pub(crate) enum Call {
         /// What kind of report it is, when it isn't their answer.
         kind: Option<EventKind>,
         done: bool,
+        /// The asks it answers, by their handles: none named, those of the
+        /// turn.
+        asks: Vec<String>,
     },
     /// The boss's roundup, as it wrote it.
     Roundup(Written),
@@ -163,6 +166,7 @@ fn crew_calls(tool: &str) -> Vec<&'static str> {
             digests::NAME,
             inside::NAME,
             notifications::NAME,
+            rich::NAME,
         ],
         "crew.start" => vec![
             "crew.start_session",
@@ -241,13 +245,15 @@ pub(crate) fn route(tool: &str, input: &Value) -> Result<Call, String> {
             logins: input["logins"].as_bool().unwrap_or(false),
         },
         "crew.read" => match (
+            input["rich_output"].as_bool(),
             input["notifications"].as_bool(),
             text(input, "facet"),
             text(input, "digest_id").is_some() || !input["turns"].is_null(),
         ) {
-            (Some(true), _, _) => Call::Read(notifications::NAME, input.clone()),
-            (_, Some(_), _) => Call::Read(inside::NAME, input.clone()),
-            (_, _, true) => Call::Read(digests::NAME, input.clone()),
+            (Some(true), _, _, _) => Call::Read(rich::NAME, input.clone()),
+            (_, Some(true), _, _) => Call::Read(notifications::NAME, input.clone()),
+            (_, _, Some(_), _) => Call::Read(inside::NAME, input.clone()),
+            (_, _, _, true) => Call::Read(digests::NAME, input.clone()),
             _ => Call::Read("crew.history", input.clone()),
         },
         "crew.start" => match (
@@ -294,6 +300,7 @@ pub(crate) fn route(tool: &str, input: &Value) -> Result<Call, String> {
                 thread: text(input, "thread").map(str::to_string),
                 kind: kind.map(report_kind).transpose()?,
                 done: input["done"].as_bool().unwrap_or(false),
+                asks: named_asks(&input["ask"])?,
             },
         },
         "crew.react" => Call::React {
@@ -306,6 +313,24 @@ pub(crate) fn route(tool: &str, input: &Value) -> Result<Call, String> {
         "crew.preferences" => preference_call(input)?,
         _ => return Err(format!("{tool} isn't one of your tools.")),
     })
+}
+
+/// The handles `ask` names: one, or a list of them.
+fn named_asks(ask: &Value) -> Result<Vec<String>, String> {
+    const SAY: &str =
+        "Say ask as the handle of the person's message it answers, or a list of them.";
+    let handle = |v: &Value| {
+        v.as_str()
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| SAY.to_string())
+    };
+    match ask {
+        Value::Null => Ok(Vec::new()),
+        Value::Array(all) => all.iter().map(handle).collect(),
+        one => handle(one).map(|h| vec![h]),
+    }
 }
 
 /// The kinds of report a boss's word may be.
@@ -564,10 +589,16 @@ fn own_fields(tool: &str) -> Vec<(&'static str, Value)> {
             "action",
             json!({ "type": "string", "enum": ["ask", "open", "settle"], "description": "ask (default) puts a question to the person; open lists what you asked that is still open, with item ids; settle closes one (item_id) once they answered it anywhere (answer, in their words) or it no longer applies (why)" }),
         )],
-        "crew.read" => vec![(
-            "notifications",
-            json!({ "type": "boolean", "description": "Read the person's notifications and reminders instead, newest first: agent_id gives one agent's, older_than reads on" }),
-        )],
+        "crew.read" => vec![
+            (
+                "notifications",
+                json!({ "type": "boolean", "description": "Read the person's notifications and reminders instead, newest first: agent_id gives one agent's, older_than reads on" }),
+            ),
+            (
+                "rich_output",
+                json!({ "type": "boolean", "description": "Read instead the exact syntax and examples of the rich blocks this chat draws, before you write one" }),
+            ),
+        ],
         "crew.sessions" => vec![(
             "logins",
             json!({ "type": "boolean", "description": "Also the person's logins (engine accounts), each with what runs on it" }),
@@ -630,7 +661,11 @@ fn own_fields(tool: &str) -> Vec<(&'static str, Value)> {
             ),
             (
                 "done",
-                json!({ "type": "boolean", "description": "true when this finishes what they asked you in this turn, where it is told: their asks given in it there close as answered. Leave it out while the work goes on" }),
+                json!({ "type": "boolean", "description": "true when this finishes what they asked you in this turn, where it is told: their asks given in it there close as answered, those named in ask alone when it names any. Leave it out while the work goes on" }),
+            ),
+            (
+                "ask",
+                json!({ "description": "The handle of the person's message this answers, or a list of them: needed with done when several of theirs are open in this turn. A helper's tell answers its own request unless it names others; with done it names them when it holds several", "oneOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }] }),
             ),
         ],
         "crew.react" => vec![

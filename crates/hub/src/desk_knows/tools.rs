@@ -33,7 +33,7 @@ const TRANSCRIPT_MOST: i64 = 10;
 /// The most accounts, needs and decisions the overview and a session read.
 const READ_MOST: i64 = 200;
 /// About 1 500 tokens.
-const DIGEST_CHARS: usize = 6_000;
+pub(crate) const DIGEST_CHARS: usize = 6_000;
 /// The longest a turn waits on what Desk shared before going without it.
 pub const READ_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 const FLAGGED: &str =
@@ -720,7 +720,7 @@ impl Work {
 
 /// The digest's text as the prompt carries it: the label outside the
 /// fence, so the model knows what the block is.
-fn block(text: &str) -> String {
+pub(crate) fn block(text: &str) -> String {
     let mut record = Record::default();
     record.said(text);
     format!("[DESK WORK]\n{}", record.wrapped())

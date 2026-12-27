@@ -32,6 +32,7 @@ pub(crate) const FAST: Timing = Timing {
     minute: Duration::from_millis(100),
     free_within: Duration::from_secs(2),
     turn: Duration::from_secs(60),
+    front_soft: crate::boss::front::FRONT_SOFT,
 };
 
 pub(crate) const PERSON: &str = "person-1";
@@ -1211,7 +1212,7 @@ async fn overseeing_until(
 }
 
 /// [`overseeing`], its boss's conversations kept in `store`: one that
-/// runs as one conversation acts with the boss's eighteen tools; and its
+/// runs as one conversation acts with the boss's nineteen tools; and its
 /// model.
 pub(crate) async fn overseeing_conversing(
     dir: &Path,
@@ -2508,6 +2509,7 @@ mod conversing;
 mod conversing_channels;
 mod conversing_machines;
 mod conversing_plans;
+mod conversing_reads;
 mod conversing_slack;
 
 mod decisions;
@@ -2529,6 +2531,7 @@ mod preferences;
 mod promises;
 mod quiet_turns;
 mod repeats;
+mod rich_output;
 mod silent_waits;
 mod slow_bosses;
 mod stalls;
