@@ -578,12 +578,15 @@ impl Dm {
         let answers = match (theirs, mark.turn.as_deref()) {
             (true, _) => Vec::new(),
             (false, Some(turn)) => {
-                let mut answers = self.given(turn).await;
+                let mut given = self.given(turn).await;
                 if mark.told {
-                    let named = self.answered_by(&said.id).await;
-                    answers.extend(named);
-                    let mut seen = HashSet::new();
-                    answers.retain(|id| seen.insert(id.clone()));
+                    // What it answers of theirs from phones is kept, those
+                    // of its turn it doesn't among them left out.
+                    given.retain(|mark| sent_from(mark).is_none());
+                }
+                let mut answers: Vec<String> = given.iter().map(|mark| said_under(mark)).collect();
+                if mark.told {
+                    answers.extend(self.answered_by(&said.id).await);
                 }
                 match mark.in_reply_to.filter(|_| helps && answers.is_empty()) {
                     Some(row) => self.answered_beside(turn, row).await,
@@ -640,6 +643,7 @@ impl Dm {
             Some(turn) => self.given(turn).await,
             None => Vec::new(),
         };
+        let answers = answers.iter().map(|mark| said_under(mark)).collect();
         Frame { answers, ..frame }
     }
 
@@ -783,18 +787,17 @@ impl Dm {
     }
 
     /// The person's messages in the DM that `turn` of the boss's
-    /// conversation answers.
+    /// conversation answers, by the marks the DM keeps them under.
     async fn given(&self, turn: &str) -> Vec<String> {
         let (Ok(conversation), Some(bosses)) = (self.on.sid.parse(), self.crew.bosses()) else {
             return Vec::new();
         };
         let marks = messages_of(bosses.store.as_ref(), conversation, turn).await;
-        let marks = marks
+        marks
             .inspect_err(|e| {
                 tracing::warn!(%turn, error = %format!("{e:#}"), "which messages a boss's turn answers couldn't be read for a phone");
             })
-            .unwrap_or_default();
-        marks.iter().map(|mark| said_under(mark)).collect()
+            .unwrap_or_default()
     }
 }
 

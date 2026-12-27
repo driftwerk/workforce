@@ -612,33 +612,20 @@ impl CrewHub {
         noted(agent, has).await;
     }
 
-    /// Keeps that `row`, which the boss of `c` told the person in their DM,
-    /// answers the messages from phones its turn is on.
-    pub(super) async fn phone_replied(&self, store: &dyn BossStore, c: &Conversation, row: &str) {
-        let agent = c.key.agent.as_str();
-        let kept = async {
-            let marks = messages_of(store, c.id, &c.latest_turn()).await?;
-            let of: Vec<Named> = marks.iter().filter_map(|mark| sent_from(mark)).collect();
-            let phones = self.desk.store();
-            phones.phone_messages_replied(agent, &of, row).await
-        };
-        noted(agent, kept).await;
-    }
-
     /// Posts `row` with `post`, what `c` tells the person in their DM, kept
-    /// before it is announced as the answer to `asks`, so a phone that
+    /// before it is announced as the answer to `messages`, so a phone that
     /// listens hears it as that; and no longer when it was never posted.
     pub(super) async fn posted_to_phones<T>(
         &self,
         service: &AgentService,
         c: &Conversation,
-        asks: &[WorkItem],
+        messages: &[Named],
         row: &str,
         post: impl Future<Output = Result<T>>,
     ) -> Result<T> {
-        self.phone_told(c, asks, row).await;
+        self.phone_told(c, messages, row).await;
         let posted = post.await;
-        if posted.is_err() && !asks.is_empty() {
+        if posted.is_err() && !messages.is_empty() {
             let agent = c.key.agent.as_str();
             let unsaid = async {
                 // A post may fail once its row is there.
@@ -658,13 +645,11 @@ impl CrewHub {
     }
 
     /// Keeps that `row`, which `c` tells the person in their DM, answers the
-    /// messages from phones that `asks` were asked in.
-    pub(super) async fn phone_told(&self, c: &Conversation, asks: &[WorkItem], row: &str) {
+    /// `messages` from phones.
+    pub(super) async fn phone_told(&self, c: &Conversation, messages: &[Named], row: &str) {
         let agent = c.key.agent.as_str();
-        let marks = asks.iter().filter_map(message_of);
-        let of: Vec<Named> = marks.filter_map(sent_from).collect();
         let phones = self.desk.store();
-        noted(agent, phones.phone_messages_replied(agent, &of, row)).await;
+        noted(agent, phones.phone_messages_replied(agent, messages, row)).await;
     }
 
     /// Has the turn running in `owner`'s DM with the agent of `service` say
@@ -675,6 +660,22 @@ impl CrewHub {
             steer(nats.as_ref(), service, &dm.id, TurnControl::Snapshot).await;
         }
     }
+}
+
+/// The messages from phones that `asks` were asked in.
+pub(super) fn from_phones(asks: &[WorkItem]) -> Vec<Named> {
+    let marks = asks.iter().filter_map(message_of);
+    marks.filter_map(sent_from).collect()
+}
+
+/// The messages from phones that the turn `c` runs is on.
+pub(super) async fn from_phones_given(store: &dyn BossStore, c: &Conversation) -> Vec<Named> {
+    let marks = messages_of(store, c.id, &c.latest_turn()).await;
+    let marks = marks.inspect_err(|e| {
+        tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "which messages from phones a boss's turn is on couldn't be read");
+    });
+    let marks = marks.unwrap_or_default();
+    marks.iter().filter_map(|mark| sent_from(mark)).collect()
 }
 
 #[cfg(test)]

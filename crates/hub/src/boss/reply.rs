@@ -67,6 +67,9 @@ pub(crate) struct Reply {
     pub finished: Vec<Uuid>,
     /// The asks it answers, wherever they were said.
     pub answers: Vec<Uuid>,
+    /// Those of them no tell answered, said in another place of their DM
+    /// than it goes to: who asked there doesn't hear it.
+    pub elsewhere: Vec<Uuid>,
     /// The id it is posted as: that of the person's words the turn heard,
     /// so words given again after a lost turn are replied to once.
     pub id: String,
@@ -124,7 +127,7 @@ pub(crate) async fn reply(
     let said: Vec<Said> = calls
         .iter()
         .enumerate()
-        .filter_map(|(at, call)| Said::of(call, at + 1 == calls.len()))
+        .filter_map(|(at, call)| Said::of(call, at + 1 == calls.len(), turn.thread()))
         .collect();
     let told_blocks: BTreeSet<String> = said.iter().flat_map(|s| blocks(&s.text)).collect();
     let unsaid_block = blocks(&text).iter().any(|b| !told_blocks.contains(b));
@@ -136,6 +139,8 @@ pub(crate) async fn reply(
         .iter()
         .filter(|o| !o.closed() && !said.iter().any(|s| s.answers(o, &text, &items, main)))
         .collect();
+    let left: Vec<(Option<String>, Uuid)> =
+        unanswered.iter().map(|o| (o.thread(), o.id(c))).collect();
     let answering = match unanswered.is_empty() && unsaid_block {
         true => owed.iter().collect(),
         false => unanswered,
@@ -150,6 +155,11 @@ pub(crate) async fn reply(
         .filter(|ask| finishes && asks::closed_by_reply(c, ask))
         .map(|ask| ask.id)
         .collect();
+    let elsewhere = left
+        .into_iter()
+        .filter(|(there, _)| main && *there != thread)
+        .map(|(_, id)| id)
+        .collect();
     let heard: Vec<Uuid> = owed.iter().map(|o| o.id(c)).collect();
     Some(Reply {
         place: match main {
@@ -158,6 +168,7 @@ pub(crate) async fn reply(
         },
         id: reply_id(c, &heard),
         answers: answering.iter().map(|o| o.id(c)).collect(),
+        elsewhere,
         text,
         finished: match finished.as_slice() {
             [_] => finished,
@@ -224,7 +235,10 @@ pub(crate) async fn deliver(
     let mut wait = RETRY;
     for tried in 1..=TRIES {
         match told(teller, store, c, &reply).await {
-            Ok(()) => return true,
+            Ok(()) => {
+                unheard(teller, store, c, &reply).await;
+                return true;
+            }
             Err(why) if tried < TRIES => {
                 tracing::info!(conversation = %c.id, turn = turn.id(), %why, tried, "a boss turn's reply wasn't delivered yet: trying again");
                 tokio::time::sleep(wait).await;
@@ -239,6 +253,19 @@ pub(crate) async fn deliver(
         tracing::error!(conversation = %c.id, turn = turn.id(), error = %format!("{e:#}"), "a boss turn's reply was never delivered and its asks couldn't be left unreplied: the person may never hear it");
     }
     false
+}
+
+/// Leaves unreplied what `reply`, told, answers but was asked in another
+/// place of the person's DM, even once told there that it is on it: the turn
+/// then closes with that unanswered, and one given it at once answers it
+/// there. On a Desk elsewhere everything they are told is in one place.
+async fn unheard(teller: &Teller, store: &dyn BossStore, c: &Conversation, reply: &Reply) {
+    if reply.elsewhere.is_empty() || matches!(teller, Teller::Remote(_)) {
+        return;
+    }
+    if let Err(e) = store.unreplied(&reply.elsewhere).await {
+        tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "what a boss turn's reply answers elsewhere couldn't be left unreplied: it comes back later");
+    }
 }
 
 /// Tells `c`'s person `reply` as `teller` does, as their answer: never held
@@ -304,16 +331,17 @@ struct Said {
     finishes: bool,
     /// The handles of the asks it names: none for those it was given.
     names: Vec<String>,
-    /// The thread of their DM it named, if any.
+    /// The thread of their DM it went to, if any.
     thread: Option<String>,
     /// Whether it was the turn's last call.
     last: bool,
 }
 
 impl Said {
-    /// What `call`, the turn's last when `last`, told the person: none when
-    /// it failed, or their settings held it.
-    fn of(call: &ToolInvocation, last: bool) -> Option<Self> {
+    /// What `call`, the turn's last when `last`, told the person, in the
+    /// thread `wrote_in` they wrote in last when it names no place: none
+    /// when it failed, or their settings held it.
+    fn of(call: &ToolInvocation, last: bool, wrote_in: Option<String>) -> Option<Self> {
         let field = |key: &str| call.input.get(key).and_then(Value::as_str);
         match call.tool_name.as_str() {
             _ if !call.success || call.output.get("unsent").is_some() => None,
@@ -324,10 +352,10 @@ impl Said {
                     answering: field("kind").is_none() || finishes,
                     finishes,
                     names: named(call.input.get("ask").unwrap_or(&Value::Null)),
-                    thread: field("thread")
-                        .map(str::trim)
-                        .filter(|t| !t.is_empty() && *t != person::DM)
-                        .map(str::to_string),
+                    thread: match field("thread").map(str::trim).filter(|t| !t.is_empty()) {
+                        Some(named) => Some(named.to_string()).filter(|t| t != person::DM),
+                        None => wrote_in,
+                    },
                     last,
                 })
             }
@@ -708,6 +736,42 @@ mod tests {
             replied.answers,
             [ask_of(&c, "dm:m1"), ask_of(&c, "thread:p-1:m2")]
         );
+        assert_eq!(
+            replied.elsewhere,
+            [ask_of(&c, "dm:m1")],
+            "never heard there, so it is answered at once in a turn of its own"
+        );
+    }
+
+    /// A tell naming no place goes where they wrote last: it answers what
+    /// they wrote there, and nothing they wrote elsewhere.
+    #[tokio::test]
+    async fn a_tell_naming_no_place_answers_only_what_they_wrote_where_they_wrote_last() {
+        for (keys, left, place) in [
+            (["dm:m1", "thread:p-1:m2"], "dm:m1", person::DM),
+            (["thread:p-1:m1", "dm:m2"], "thread:p-1:m1", "p-1"),
+        ] {
+            let (store, c, turn) = heard(&keys).await;
+            let there = tell(json!({ "text": "Yes, merged.", "done": true }));
+            let left_over = closing("And the release is at five.", vec![there]);
+            let replied = reply(store.as_ref(), &c, &turn, &left_over).await.unwrap();
+            assert_eq!(replied.place.as_deref(), Some(place));
+            assert_eq!(replied.answers, [ask_of(&c, left)]);
+            assert!(replied.elsewhere.is_empty(), "{replied:?}");
+        }
+    }
+
+    /// A block no tell carried answers again what tells answered: what was
+    /// answered elsewhere is no more owed for it.
+    #[tokio::test]
+    async fn what_a_tell_answered_elsewhere_isnt_owed_again_for_a_block() {
+        let (store, c, turn) = heard(&["dm:m1", "thread:p-1:m2"]).await;
+        let told = ["dm", "p-1"]
+            .map(|thread| tell(json!({ "text": "Drawn.", "thread": thread, "done": true })));
+        let left = closing(DIAGRAM, told.to_vec());
+        let replied = reply(store.as_ref(), &c, &turn, &left).await.unwrap();
+        assert_eq!(replied.answers.len(), 2);
+        assert!(replied.elsewhere.is_empty(), "{replied:?}");
     }
 
     #[tokio::test]

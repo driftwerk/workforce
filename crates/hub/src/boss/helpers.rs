@@ -681,6 +681,36 @@ pub(crate) async fn asks_named(
         .collect()
 }
 
+/// Where in the person's DM they asked the asks `named`: a thread of it by
+/// its id, or [`person::DM`]; none when it names none. Why a tell of them is
+/// refused, said to the boss, when they were asked in different places: it
+/// goes to one, so the others would never hear their answer.
+pub(crate) async fn asked_in(
+    store: &dyn BossStore,
+    named: &[Uuid],
+) -> std::result::Result<Option<String>, String> {
+    let mut places = Vec::with_capacity(named.len());
+    for id in named {
+        let ask = store.item(*id).await.map_err(|_| {
+            "Not told: their messages couldn't be read just now; try again.".to_string()
+        })?;
+        let thread = ask.as_ref().and_then(asks::thread);
+        places.push(thread.unwrap_or_else(|| person::DM.to_string()));
+    }
+    if places.windows(2).all(|two| two[0] == two[1]) {
+        return Ok(places.pop());
+    }
+    let each: Vec<String> = named
+        .iter()
+        .zip(&places)
+        .map(|(id, place)| format!("ask {} in {place}", work::handle(*id)))
+        .collect();
+    Err(format!(
+        "Not told: they asked those in different places ({}), and this goes to one: tell them once for each place, naming what they asked there.",
+        each.join(", ")
+    ))
+}
+
 /// Nothing when a tell of `c`'s said done in `place` closes at most one of
 /// the person's messages; else why it is refused, naming each, so one
 /// answer never closes another.

@@ -31,6 +31,8 @@ enum Turn {
     /// Kept, having heard the person's words in their DM and replied to
     /// none of them.
     Unsaid,
+    /// [`Turn::Unsaid`], of the words keyed so.
+    UnsaidOf(&'static [&'static str]),
     /// Kept, the engine having compacted its context on the way.
     Compacted,
     /// Kept, having run out of rounds.
@@ -276,6 +278,9 @@ impl Hands for Fake {
         match ends.unwrap_or(Turn::Kept) {
             Turn::Kept => kept(Closing::Answered),
             Turn::Unsaid => kept(Closing::Unanswered(vec![UNSAID.into()])),
+            Turn::UnsaidOf(keys) => kept(Closing::Unanswered(
+                keys.iter().map(|k| k.to_string()).collect(),
+            )),
             Turn::Compacted => {
                 self.context.lock()["compactions"] = json!(1);
                 kept(Closing::Answered)
@@ -1936,24 +1941,28 @@ pub(super) async fn a_person_left_unanswered_twice_is_told_plainly_it_didn_t_fin
     }
 }
 
-/// Words the person wrote in a thread of the DM are answered there: that
-/// the turns given them didn't finish is said in that thread.
+/// That the turns given the person's words didn't finish is said in each
+/// place they wrote what is left, wherever they wrote last.
 pub(super) async fn what_answers_words_written_in_a_thread_goes_to_that_thread(
     store: Arc<dyn BossStore>,
 ) {
+    const IN_DM: &str = "dm:m0";
+    const IN_THREAD: &str = "thread:p-1:m1";
+    let both = || Turn::UnsaidOf(&[IN_DM, IN_THREAD]);
+    let there = || Some("p-1".to_string());
     for (script, said) in [
-        (vec![Turn::Unsaid, Turn::Kept], vec![]),
-        (
-            vec![Turn::Unsaid, Turn::Unsaid],
-            vec![Some("p-1".to_string())],
-        ),
+        (vec![both(), Turn::Kept], vec![]),
+        (vec![both(), Turn::UnsaidOf(&[IN_THREAD])], vec![there()]),
+        (vec![both(), Turn::UnsaidOf(&[IN_DM])], vec![None]),
+        (vec![both(), both()], vec![None, there()]),
+        (vec![Turn::UnsaidOf(&[IN_DM]), Turn::Failed], vec![None]),
     ] {
         let fleet = Fleet::default();
         let fake = Fake::new(&fleet, true, script);
         let r = runner(&store, &fake);
         let c = conversation(store.as_ref()).await;
-        person(store.as_ref(), &c, "dm:m0", "Categorise the todo tickets.").await;
-        person(store.as_ref(), &c, "thread:p-1:m1", "Only the open ones.").await;
+        person(store.as_ref(), &c, IN_DM, "Categorise the todo tickets.").await;
+        person(store.as_ref(), &c, IN_THREAD, "Only the open ones.").await;
         r.woken(c.id).await.unwrap();
 
         assert_eq!(*fake.said_in.lock(), said);

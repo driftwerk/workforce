@@ -992,6 +992,8 @@ async fn what_a_boss_tells_naming_an_earlier_message_is_kept_as_its_answer() {
             (first.state, first.replies.len()),
             (MessageState::Answered, 1)
         );
+        let second = read.iter().find(|m| m.id == ids[1]).unwrap();
+        assert!(second.replies.is_empty(), "it answers the one it names");
     })
     .await;
 }
@@ -1003,6 +1005,66 @@ fn rows_of(b: &Boss, text: &str) -> Vec<String> {
     let dm = sessions.get(&dm.id).unwrap().unwrap();
     let rows = dm.messages.into_iter().filter(|m| m.content == text);
     rows.map(|m| m.id).collect()
+}
+
+/// The ask of the person's words keyed `dedupe`, given to the latest turn of
+/// `b`'s conversation.
+async fn asked_in(b: &Boss, dedupe: &str) -> Uuid {
+    let words = NewNotice {
+        kind: NoticeKind::Person,
+        ..notice(b.conversation, dedupe)
+    };
+    let seq = b.store.record(&words).await.unwrap().unwrap();
+    let c = b.store.conversation(b.conversation).await.unwrap().unwrap();
+    let mut given = b.store.pending(c.id, 10).await.unwrap();
+    given.retain(|n| n.seq == seq);
+    b.store.give(c.id, &[seq], &c.latest_turn()).await.unwrap();
+    asks::track(b.store.as_ref(), &c, &given).await.unwrap();
+    asks::ask_id(c.id, dedupe)
+}
+
+/// What a boss tells naming an ask and no place goes where that was asked,
+/// not where they wrote last: a phone hears the answer to its own message.
+/// Asks from different places aren't answered by one word.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_boss_tells_naming_an_ask_goes_where_that_was_asked() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Boss::stopped(dir.path(), pool, store, &conversing("act", "")).await;
+        let (_, phone) = phone_of(&b.crew, &b.d, false).await;
+        let phones = b.d.store();
+        let id = Uuid::new_v4();
+        phones.phone_message_said(phone, "desk", id).await.unwrap();
+        let mark = theirs_mark(Some(phone), &id.to_string());
+        let by_phone = asked_in(&b, &format!("dm:{mark}")).await;
+        let parent = Uuid::new_v4();
+        let there = asked_in(&b, &format!("thread:{parent}:m2")).await;
+        let is_open = async |ask: Uuid| b.store.item(ask).await.unwrap().unwrap().state.is_open();
+
+        let both = json!({ "text": "Both are out.", "done": true, "ask": [by_phone, there] });
+        let refused = b.call("crew.tell_person", both).await.unwrap_err();
+        assert!(refused.contains("in different places"), "{refused}");
+        assert!(refused.contains(&parent.to_string()), "{refused}");
+        assert!(is_open(by_phone).await && is_open(there).await);
+
+        let looking = json!({ "text": "Looking." });
+        b.call("crew.tell_person", looking).await.unwrap();
+        assert!(rows_of(&b, "Looking.").is_empty(), "where they wrote last");
+
+        let answer = json!({ "text": "It is out.", "done": true, "ask": by_phone });
+        b.call("crew.tell_person", answer).await.unwrap();
+        let rows = rows_of(&b, "It is out.");
+        assert_eq!(rows.len(), 1);
+        let read = phones.phone_messages(phone, "desk", &[id]).await.unwrap();
+        assert_eq!(read[0].replies, rows);
+        assert!(!is_open(by_phone).await && is_open(there).await);
+
+        let answer = json!({ "text": "So are the docs.", "done": true, "ask": there });
+        b.call("crew.tell_person", answer).await.unwrap();
+        assert!(rows_of(&b, "So are the docs.").is_empty());
+        assert!(!is_open(there).await);
+    })
+    .await;
 }
 
 /// The words a turn ends on are kept as the answer to each message from
@@ -1019,22 +1081,32 @@ async fn a_turns_reply_is_kept_as_the_answer_to_each_message_posted_already_or_n
         let mut to = Vec::new();
         for id in ids {
             phones.phone_message_said(phone, "desk", id).await.unwrap();
-            let dedupe = format!("dm:{}", theirs_mark(Some(phone), &id.to_string()));
-            let said = NewNotice {
-                kind: NoticeKind::Person,
-                ..notice(b.conversation, &dedupe)
-            };
-            let seq = b.store.record(&said).await.unwrap().unwrap();
-            let c = b.store.conversation(b.conversation).await.unwrap().unwrap();
-            let given = b.store.pending(c.id, 10).await.unwrap();
-            b.store.give(c.id, &[seq], &c.latest_turn()).await.unwrap();
-            asks::track(b.store.as_ref(), &c, &given).await.unwrap();
-            to.push(asks::ask_id(c.id, &dedupe));
-            b.store.begin_turn(c.id).await.unwrap();
+            b.store.begin_turn(b.conversation).await.unwrap();
+            let mark = theirs_mark(Some(phone), &id.to_string());
+            to.push(asked_in(&b, &format!("dm:{mark}")).await);
         }
         let c = b.store.conversation(b.conversation).await.unwrap().unwrap();
         let (_, o) = b.crew.overseer_named("desk").unwrap();
         let bound = b.crew.conversing_bound("desk", &o.scope).unwrap();
+
+        let first = Uuid::new_v4().to_string();
+        let reply = Telling {
+            text: "The first is out.",
+            place: Some(crate::boss::person::DM),
+            kind: None,
+            done: false,
+            asks: &[],
+            answer: Some(Answer {
+                id: &first,
+                to: &to[..1],
+            }),
+        };
+        b.crew.tell_person(&bound, &c, reply).await.unwrap();
+        let read = phones.phone_messages(phone, "desk", &ids).await.unwrap();
+        let replies = |id| &read.iter().find(|m| m.id == id).unwrap().replies;
+        assert_eq!(*replies(ids[0]), [first.clone()]);
+        assert!(replies(ids[1]).is_empty(), "though its turn is on that one");
+        phones.phone_reply_unsaid("desk", &first).await.unwrap();
 
         let (row, text) = (Uuid::new_v4().to_string(), "Both are out.");
         for case in ["posted now", "posted already"] {

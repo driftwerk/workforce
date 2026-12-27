@@ -564,7 +564,7 @@ fn its_name(call: &str) -> Option<String> {
 fn answered_in() -> (&'static str, Value) {
     (
         "thread",
-        json!({ "type": "string", "description": "Where to answer: a thread their words this turn came from, by the id their words name, or dm. By default, where they wrote last" }),
+        json!({ "type": "string", "description": "Where to answer: a thread their words this turn came from, by the id their words name, or dm. By default, where they asked what ask names, else where they wrote last" }),
     )
 }
 

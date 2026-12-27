@@ -27,6 +27,7 @@ use workforce_desk::update_write::EventKind;
 use self::cards::MadeIn;
 use super::actions::{Action, Gate, Handout, Target};
 use super::assignments::Order;
+use super::phone_said::{from_phones, from_phones_given};
 use super::read_only::read_only_in;
 use super::refusal::{Refusal, Refused};
 use super::tools::{Bound, CrewTool, Prepared};
@@ -1012,13 +1013,14 @@ impl CrewHub {
     /// conversation, in its own words, as their update settings let it: its
     /// answer to them always, a report of its kind (progress unsaid) right
     /// away, held for the roundup or kept for when they ask. In its Desk DM,
-    /// or the thread of it `told` names, by default the one the person's
-    /// words this turn answers were said in last; then in its Slack thread
-    /// when they have it there. The asks given this turn where it is told,
-    /// those it names alone when it names any, are closed as answered when
-    /// it says it finishes them; with several open and none named, nothing
-    /// is told, so one answer never closes another. A helper's words are its
-    /// answer, under the person's message ([`Self::helper_tells`]).
+    /// or the thread of it `told` names, by default where the asks it names
+    /// were asked, else where the person's words this turn answers were said
+    /// last; then in its Slack thread when they have it there. The asks given
+    /// this turn where it is told, those it names alone when it names any,
+    /// are closed as answered when it says it finishes them; with several
+    /// open and none named, nothing is told, so one answer never closes
+    /// another. A helper's words are its answer, under the person's message
+    /// ([`Self::helper_tells`]).
     pub(crate) async fn tell_person(
         &self,
         b: &Bound,
@@ -1050,9 +1052,16 @@ impl CrewHub {
         if let (None, Some(named)) = (&given, place.filter(|p| *p != person::DM)) {
             return Err(format!("Not told: {}", person::unwritten(named)));
         }
-        let thread = given
-            .as_ref()
-            .and_then(|n| person::thread_of(&n.notice.dedupe));
+        let asked_in = match place {
+            None if c.child.is_none() => crate::boss::helpers::asked_in(store, &named).await?,
+            _ => None,
+        };
+        let thread = match asked_in {
+            Some(asked_in) => Some(asked_in).filter(|place| place != person::DM),
+            None => given
+                .as_ref()
+                .and_then(|n| person::thread_of(&n.notice.dedupe)),
+        };
         let answered = thread.clone().unwrap_or_else(|| person::DM.to_string());
         if done && named.is_empty() {
             crate::boss::helpers::one_answer(store, c, &answered).await?;
@@ -1070,13 +1079,13 @@ impl CrewHub {
             event: c.latest_turn(),
         };
         let in_dm = thread.is_none() && c.child.is_none();
-        let asks = match in_dm {
-            true => asked(store, answer.map_or(named.as_slice(), |to| to.to)).await?,
-            false => Vec::new(),
+        let phones = match answer.map_or(named.as_slice(), |to| to.to) {
+            _ if !in_dm => Vec::new(),
+            [] => from_phones_given(store, c).await,
+            asks => from_phones(&asked(store, asks).await?),
         };
         let target = person::told_in(c, thread.clone());
         let tz = self.desk().timezone();
-        let row = std::sync::OnceLock::new();
         let posted = answer.filter(|to| {
             let sessions = b.service.sessions.as_ref();
             sessions
@@ -1088,8 +1097,7 @@ impl CrewHub {
         });
         let delivered = match posted {
             Some(to) => {
-                self.phone_told(c, &asks, to.id).await;
-                let _ = row.set(to.id.to_string());
+                self.phone_told(c, &phones, to.id).await;
                 deliver::Delivered::Now
             }
             None => deliver::deliver(
@@ -1109,9 +1117,9 @@ impl CrewHub {
                         delivery,
                         id.clone(),
                     );
-                    self.posted_to_phones(&b.service, c, &asks, &id, post)
+                    self.posted_to_phones(&b.service, c, &phones, &id, post)
                         .await
-                        .map(|told| drop(row.set(told.message_id)))
+                        .map(drop)
                 },
             )
             .await
@@ -1120,9 +1128,6 @@ impl CrewHub {
                 UNTOLD.to_string()
             })?,
         };
-        if let Some(row) = row.get().filter(|_| in_dm) {
-            self.phone_replied(store, c, row).await;
-        }
         if let Some(unsent) = delivered.unsent(tz) {
             return Ok(deliver::unsent_answer(unsent));
         }
@@ -1208,6 +1213,7 @@ impl CrewHub {
             }
             None => answers.clone(),
         };
+        let phones = from_phones(&phones);
         let posted = match &once {
             Some(id) => sessions
                 .get_or_create(&target.channel, &c.key.person, &c.key.agent)

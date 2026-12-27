@@ -2,7 +2,7 @@
 //! one at a time fleet-wide, woken by a kick or the sweep, given its
 //! pending notices oldest first, and given what arrives while it runs.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -962,14 +962,14 @@ impl Runner {
         store.settle(c.id, &answering).await?;
         match ended? {
             Ended::Kept {
-                closing: Closing::Unanswered(_),
+                closing: Closing::Unanswered(left),
                 ..
-            } => self.unfinished(c, &again).await,
+            } => self.unfinished(c, &again, &left).await,
             Ended::Kept { .. } | Ended::Cut | Ended::Unrun => {}
-            Ended::Stalled => self.unfinished(c, &again).await,
+            Ended::Stalled => self.unfinished(c, &again, owed).await,
             Ended::Stopped => return Ok(true),
             Ended::Failed(error) => {
-                self.unfinished(c, &again).await;
+                self.unfinished(c, &again, owed).await;
                 if !matches!(self.hands.before_round(c).await, Ok(Round::Held)) {
                     self.failed(c, &error).await?;
                 }
@@ -978,21 +978,33 @@ impl Runner {
         Ok(false)
     }
 
-    /// Tells `c`'s person plainly, where `turn` answers them, that it left
-    /// their words unanswered.
-    async fn unfinished(&self, c: &Conversation, turn: &BossTurn) {
+    /// Tells `c`'s person plainly, in each place of their DM they wrote the
+    /// words keyed `owed`, that `turn` left those unanswered; for a child,
+    /// where it answers them.
+    async fn unfinished(&self, c: &Conversation, turn: &BossTurn, owed: &[String]) {
         tracing::warn!(conversation = %c.id, "a boss turn left the person's words unanswered");
-        self.hands
-            .say(
-                c,
-                Word {
-                    text: super::closing::UNFINISHED.into(),
-                    thread: turn.thread(),
-                    saying: deliver::answering(turn.heard_at(), Utc::now()),
-                    event: format!("unfinished:{}", turn.id()),
-                },
-            )
-            .await;
+        let threads: BTreeSet<Option<String>> = match c.child {
+            Some(_) => BTreeSet::from([turn.thread()]),
+            None => owed
+                .iter()
+                .map(|key| super::person::thread_of(key))
+                .collect(),
+        };
+        for thread in threads {
+            let place = thread.as_deref().unwrap_or(super::person::DM);
+            let event = format!("unfinished:{}:{place}", turn.id());
+            self.hands
+                .say(
+                    c,
+                    Word {
+                        text: super::closing::UNFINISHED.into(),
+                        thread,
+                        saying: deliver::answering(turn.heard_at(), Utc::now()),
+                        event,
+                    },
+                )
+                .await;
+        }
     }
 
     /// Leaves `c`'s work list owing what its kept turn left undone

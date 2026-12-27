@@ -21,12 +21,13 @@ pub const ROUND_CHARS: usize = 48_000;
 const HEAD: &str = "[Notices since your last look, oldest first]";
 /// What is said beside the person's words said aloud, and of no others: how a
 /// turn that starts on them answers is said to it apart
-/// ([`crate::turn_loop::voice_mode_directive`]). Their phone says of a code
-/// block, a table or a diagram only that it is in the chat.
+/// ([`crate::turn_loop::voice_mode_directive`]). Their phone says of a fenced
+/// block or a table only that it is in the chat, and nothing of an image.
 const ALOUD: &str = "\n(They hear your answer to this: what you tell them with \
      crew.tell_person and the words you end this turn with are read to them, once each, so say \
-     nothing in both. A code block, a table or a diagram isn't read out, only said to be in the \
-     chat: write each whole all the same, and say in a sentence what matters in it.)";
+     nothing in both; once a tell said done, your closing words aren't sent. A code block, a \
+     table, a diagram or an image isn't read out, at most that it is in the chat: write each \
+     whole all the same, and say in a sentence what matters in it.)";
 /// What a round carrying the person's own words tells the boss first.
 pub const REPLYING: &str = "[The person wrote to you] The words you end this turn with reach them \
 as your reply to what they wrote: give your whole answer there, with every diagram, table, code \
@@ -243,7 +244,13 @@ mod tests {
             "{said}"
         );
         assert_eq!(said.matches(ALOUD).count(), 1);
-        assert!(said.contains("the words you end this turn with are read to them"));
+        for told in [
+            "the words you end this turn with are read to them, once each",
+            "once a tell said done, your closing words aren't sent",
+            "an image isn't read out, at most that it is in the chat",
+        ] {
+            assert!(said.contains(told), "{told}");
+        }
         let placed: Vec<&str> = words
             .iter()
             .map(|w| &said[w.within(&said).unwrap()])
