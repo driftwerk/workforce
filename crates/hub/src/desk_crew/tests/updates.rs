@@ -1378,6 +1378,56 @@ async fn news_handed_back_whose_turn_the_person_stopped_is_not_told_again() {
     .await;
 }
 
+/// A re-check after the person's answer still finds a session stuck when a
+/// refresh said an older line of its again since: that is nothing done.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_line_only_said_again_hides_no_stuck_session_from_its_re_check() {
+    const STILL: &str = "It still says it waits or is stuck";
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let boss = told_apart(dir.path(), &pool).await;
+        let (d, s) = (&boss.d, boss.s);
+        boss.writer.open.notify_one();
+        let re_check = async || {
+            let mut due = NewItem::ask(
+                "desk",
+                OpenKind::Promise,
+                Some(s),
+                "Check again on acme-web.",
+            );
+            let at = chrono::Utc::now() - chrono::Duration::seconds(1);
+            due.dedupe_key = format!("recheck:{s}:{}", at.to_rfc3339());
+            due.said = false;
+            due.sessions = vec![s];
+            due.holding_up = Some("the release key".into());
+            due.done_when = Some("after the person's answer".into());
+            d.store().item_open(&due).await.unwrap();
+        };
+        // Its own newest line says so.
+        account(d, s, &["Blocked on the release key"], "", "").await;
+        re_check().await;
+        eventually("the boss told it is stuck", async || {
+            (check_ins_with(&pool, STILL, true).await == 1).then_some(())
+        })
+        .await;
+        // Its newest is an older one, only said again.
+        let mut again = d.session_accounts_of(&[s]).await.unwrap().remove(0);
+        again.done.push(Done {
+            text: "Set up the release checklist".into(),
+            refs: vec![],
+            at: chrono::Utc::now(),
+            restated: true,
+        });
+        d.store().session_account_put(&again).await.unwrap();
+        re_check().await;
+        eventually("the boss told it is still stuck", async || {
+            (check_ins_with(&pool, STILL, true).await == 2).then_some(())
+        })
+        .await;
+    })
+    .await;
+}
+
 /// Looks while the boss's mind is busy queue one check-in of its own for
 /// the update between them, which posts it once the mind is free.
 #[tokio::test(flavor = "multi_thread")]
