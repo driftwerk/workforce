@@ -215,6 +215,7 @@ pub(crate) async fn on_row(
             break;
         }
         if let Some(c) = heard_in(store, (main.id, thread), &heard.dedupe).await? {
+            heard_by(store, (main.id, thread), made, &c).await?;
             return Ok(Some((c, tried)));
         }
         let there = store.conversation(thread).await?;
@@ -229,10 +230,20 @@ pub(crate) async fn on_row(
             _ => {}
         }
         if let Some(c) = row_holder(store, main.id, thread, parent).await? {
-            if let Some(ask) = made {
-                store.hand(ask, c.id).await?;
+            super::dm::keep_once_where(sessions, main, Via::Thread(parent), shown)?;
+            let given = NewNotice {
+                conversation: c.id,
+                ..heard.clone()
+            };
+            if let Some(new) = store.record_open(&given).await? {
+                heard_by(store, (main.id, thread), made, &c).await?;
+                return Ok(Some((c, new || tried)));
             }
-            return Ok(Some((c, false)));
+            continue;
+        }
+        if let Some(c) = heard_in(store, (main.id, thread), &heard.dedupe).await? {
+            heard_by(store, (main.id, thread), made, &c).await?;
+            return Ok(Some((c, tried)));
         }
         if !channels::room(store, main).await? {
             break;
@@ -288,6 +299,27 @@ async fn heard_in(
     match heard {
         Some(heard) => store.conversation(heard).await,
         None => Ok(None),
+    }
+}
+
+/// `made`, the ask this call put on `main`'s list of the person's words in
+/// `thread`, once `c` heard them: handed to `c` when it is that thread's
+/// helper at work, left be when that helper ended, as it may be main's
+/// again, and forgotten while nothing holds it when `c` is another
+/// thread's, which keeps an ask of its own of them.
+async fn heard_by(
+    store: &dyn BossStore,
+    (main, thread): (Uuid, Uuid),
+    made: Option<Uuid>,
+    c: &Conversation,
+) -> Result<()> {
+    let Some(ask) = made else {
+        return Ok(());
+    };
+    match (c.id == thread, row_of(Some(c), main)) {
+        (true, Row::Heard) => store.hand(ask, c.id).await.map(drop),
+        (true, _) => Ok(()),
+        (false, _) => store.forget_unheld(ask).await.map(drop),
     }
 }
 
