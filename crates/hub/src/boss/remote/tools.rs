@@ -492,15 +492,8 @@ pub(crate) async fn tell(
         return Ok(deliver::unsent_answer(unsent));
     }
     Ok(json!(
-        crate::boss::work::asks::told_naming(
-            store,
-            c,
-            "Told the person.".into(),
-            done,
-            None,
-            named
-        )
-        .await
+        crate::boss::work::asks::told_naming(store, c, "Told them.".into(), done, None, named)
+            .await
     ))
 }
 

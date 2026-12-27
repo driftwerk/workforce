@@ -25,9 +25,9 @@ const HEAD: &str = "[Notices since your last look, oldest first]";
 /// block or a table only that it is in the chat, and nothing of an image.
 const ALOUD: &str = "\n(They hear your answer to this: what you tell them with \
      crew.tell_person and the words you end this turn with are read to them, once each, so say \
-     nothing in both; once a tell said done, your closing words aren't sent. A code block, a \
-     table, a diagram or an image isn't read out, at most that it is in the chat: write each \
-     whole all the same, and say in a sentence what matters in it.)";
+     nothing in both; once tells said done to all they wrote, your closing words aren't sent. A \
+     code block, a table, a diagram or an image isn't read out, at most that it is in the chat: \
+     write each whole all the same, and say in a sentence what matters in it.)";
 /// What a round carrying the person's own words tells the boss first.
 pub const REPLYING: &str = "[The person wrote to you] The words you end this turn with reach them \
 as your reply to what they wrote: give your whole answer there, with every diagram, table, code \
@@ -246,7 +246,7 @@ mod tests {
         assert_eq!(said.matches(ALOUD).count(), 1);
         for told in [
             "the words you end this turn with are read to them, once each",
-            "once a tell said done, your closing words aren't sent",
+            "once tells said done to all they wrote, your closing words aren't sent",
             "an image isn't read out, at most that it is in the chat",
         ] {
             assert!(said.contains(told), "{told}");

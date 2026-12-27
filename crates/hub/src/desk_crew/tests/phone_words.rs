@@ -1051,16 +1051,28 @@ async fn what_a_boss_tells_naming_an_ask_goes_where_that_was_asked() {
         b.call("crew.tell_person", looking).await.unwrap();
         assert!(rows_of(&b, "Looking.").is_empty(), "where they wrote last");
 
+        let astray =
+            json!({ "text": "It is out.", "done": true, "ask": by_phone, "thread": parent });
+        let refused = b.call("crew.tell_person", astray).await.unwrap_err();
+        assert!(refused.contains("they asked that elsewhere"), "{refused}");
+        assert!(is_open(by_phone).await);
+
         let answer = json!({ "text": "It is out.", "done": true, "ask": by_phone });
-        b.call("crew.tell_person", answer).await.unwrap();
+        let went = async |tell: Value| {
+            let told = b.call("crew.tell_person", tell).await.unwrap();
+            let place = crate::boss::person::place_told(told.as_str().unwrap());
+            place.map(str::to_string)
+        };
+        assert_eq!(went(answer).await.as_deref(), Some("dm"));
         let rows = rows_of(&b, "It is out.");
         assert_eq!(rows.len(), 1);
         let read = phones.phone_messages(phone, "desk", &[id]).await.unwrap();
         assert_eq!(read[0].replies, rows);
         assert!(!is_open(by_phone).await && is_open(there).await);
 
-        let answer = json!({ "text": "So are the docs.", "done": true, "ask": there });
-        b.call("crew.tell_person", answer).await.unwrap();
+        let answer =
+            json!({ "text": "So are the docs.", "done": true, "ask": there, "thread": parent });
+        assert_eq!(went(answer).await, Some(parent.to_string()));
         assert!(rows_of(&b, "So are the docs.").is_empty());
         assert!(!is_open(there).await);
     })

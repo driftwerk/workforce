@@ -851,10 +851,10 @@ pub(crate) fn unanswered(c: &Conversation, owed: &[String]) -> String {
 
 [Unanswered] Your last turn ended without a reply to what the person wrote (ask {}). Reply \
          to them now: the words you end this turn with reach them as your reply where they wrote \
-         last; anything else needs crew.tell_person to reach them where they wrote this, naming its \
-         thread; for the DM, thread is dm. Give them your answer whole, every diagram, table, code \
-         block or image in it, never a pointer to your earlier words, which they never saw; and \
-         what is still to do.",
+         the last of these; anything else needs crew.tell_person to reach them where they wrote \
+         this, naming its thread; for the DM, thread is dm. Give them your answer whole, every \
+         diagram, table, code block or image in it, never a pointer to your earlier words, which \
+         they never saw; and what is still to do.",
         crate::desk_surface::CHECK_IN,
         handles.join(", ")
     )
@@ -1285,8 +1285,8 @@ pub(crate) mod tests {
         }
         assert!(
             said.contains(
-                "crew.tell_person to reach them where they wrote this, naming its thread; for the \
-                 DM, thread is dm"
+                "where they wrote the last of these; anything else needs crew.tell_person to reach \
+                 them where they wrote this, naming its thread; for the DM, thread is dm"
             ),
             "{said}"
         );

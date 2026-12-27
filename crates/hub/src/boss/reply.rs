@@ -67,8 +67,8 @@ pub(crate) struct Reply {
     pub finished: Vec<Uuid>,
     /// The asks it answers, wherever they were said.
     pub answers: Vec<Uuid>,
-    /// Those of them no tell answered, said in another place of their DM
-    /// than it goes to: who asked there doesn't hear it.
+    /// Those of them no tell answered, waiting on nothing, said in another
+    /// place of their DM than it goes to: who asked there doesn't hear it.
     pub elsewhere: Vec<Uuid>,
     /// The id it is posted as: that of the person's words the turn heard,
     /// so words given again after a lost turn are replied to once.
@@ -139,8 +139,12 @@ pub(crate) async fn reply(
         .iter()
         .filter(|o| !o.closed() && !said.iter().any(|s| s.answers(o, &text, &items, main)))
         .collect();
-    let left: Vec<(Option<String>, Uuid)> =
-        unanswered.iter().map(|o| (o.thread(), o.id(c))).collect();
+    let left: Vec<(Option<String>, Uuid)> = unanswered
+        .iter()
+        .filter_map(|o| o.ask.as_ref().map(|ask| (o.thread(), ask)))
+        .filter(|(_, ask)| asks::closed_by_reply(c, ask))
+        .map(|(thread, ask)| (thread, ask.id))
+        .collect();
     let answering = match unanswered.is_empty() && unsaid_block {
         true => owed.iter().collect(),
         false => unanswered,
@@ -338,22 +342,23 @@ struct Said {
 }
 
 impl Said {
-    /// What `call`, the turn's last when `last`, told the person, in the
-    /// thread `wrote_in` they wrote in last when it names no place: none
-    /// when it failed, or their settings held it.
+    /// What `call`, the turn's last when `last`, told the person: none when
+    /// it failed, or their settings held it. It went where its result says,
+    /// else where it names, else to the thread `wrote_in` they wrote in last.
     fn of(call: &ToolInvocation, last: bool, wrote_in: Option<String>) -> Option<Self> {
         let field = |key: &str| call.input.get(key).and_then(Value::as_str);
         match call.tool_name.as_str() {
             _ if !call.success || call.output.get("unsent").is_some() => None,
             TELL => {
                 let finishes = call.input.get("done").and_then(Value::as_bool) == Some(true);
+                let named = field("thread").map(str::trim).filter(|t| !t.is_empty());
                 Some(Self {
                     text: field("text").unwrap_or_default().to_string(),
                     answering: field("kind").is_none() || finishes,
                     finishes,
                     names: named(call.input.get("ask").unwrap_or(&Value::Null)),
-                    thread: match field("thread").map(str::trim).filter(|t| !t.is_empty()) {
-                        Some(named) => Some(named.to_string()).filter(|t| t != person::DM),
+                    thread: match call.output.as_str().and_then(person::place_told).or(named) {
+                        Some(place) => Some(place.to_string()).filter(|p| p != person::DM),
                         None => wrote_in,
                     },
                     last,
@@ -759,6 +764,40 @@ mod tests {
             assert_eq!(replied.answers, [ask_of(&c, left)]);
             assert!(replied.elsewhere.is_empty(), "{replied:?}");
         }
+    }
+
+    /// A tell went where its result says, though they have written elsewhere
+    /// since.
+    #[tokio::test]
+    async fn a_tell_answers_where_it_went_whatever_they_wrote_after_it() {
+        for (thread, answered) in [(None, true), (Some("p-1"), false)] {
+            let (store, c, turn) = heard(&["dm:m1"]).await;
+            let told = ToolInvocation {
+                output: json!(person::told_there(thread)),
+                ..tell(json!({ "text": "It is out." }))
+            };
+            turn.followed_up("later", &[said_in("thread:p-1:m2")]);
+            let left = closing("Sent above.", vec![told]);
+            let replied = reply(store.as_ref(), &c, &turn, &left).await;
+            assert_eq!(replied.is_none(), answered, "{replied:?}");
+        }
+    }
+
+    /// What waits on something, a session it was handed to, is owed no turn
+    /// at once: its answer comes with that.
+    #[tokio::test]
+    async fn what_waits_on_something_elsewhere_is_left_as_replied_to() {
+        let (store, c, turn) = heard(&["dm:m1", "thread:p-1:m2"]).await;
+        let ask = store.item(ask_of(&c, "dm:m1")).await.unwrap().unwrap();
+        let waits = WorkItem {
+            waits_on: Some("the session".into()),
+            ..ask
+        };
+        store.save_item(&waits).await.unwrap();
+        let left = closing("The docs are out.", Vec::new());
+        let replied = reply(store.as_ref(), &c, &turn, &left).await.unwrap();
+        assert_eq!(replied.answers.len(), 2);
+        assert!(replied.elsewhere.is_empty(), "{replied:?}");
     }
 
     /// A block no tell carried answers again what tells answered: what was

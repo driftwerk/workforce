@@ -682,12 +682,14 @@ pub(crate) async fn asks_named(
 }
 
 /// Where in the person's DM they asked the asks `named`: a thread of it by
-/// its id, or [`person::DM`]; none when it names none. Why a tell of them is
-/// refused, said to the boss, when they were asked in different places: it
-/// goes to one, so the others would never hear their answer.
+/// its id, or [`person::DM`]; none when it names none. Why a tell of them to
+/// `place` is refused, said to the boss, when they were asked in different
+/// places, or in another than that: it goes to one, so who asked elsewhere
+/// would never hear their answer.
 pub(crate) async fn asked_in(
     store: &dyn BossStore,
     named: &[Uuid],
+    place: Option<&str>,
 ) -> std::result::Result<Option<String>, String> {
     let mut places = Vec::with_capacity(named.len());
     for id in named {
@@ -697,7 +699,9 @@ pub(crate) async fn asked_in(
         let thread = ask.as_ref().and_then(asks::thread);
         places.push(thread.unwrap_or_else(|| person::DM.to_string()));
     }
-    if places.windows(2).all(|two| two[0] == two[1]) {
+    let is_one = places.windows(2).all(|two| two[0] == two[1]);
+    let elsewhere = place.filter(|place| places.first().is_some_and(|asked| asked != place));
+    if is_one && elsewhere.is_none() {
         return Ok(places.pop());
     }
     let each: Vec<String> = named
@@ -705,10 +709,15 @@ pub(crate) async fn asked_in(
         .zip(&places)
         .map(|(id, place)| format!("ask {} in {place}", work::handle(*id)))
         .collect();
-    Err(format!(
-        "Not told: they asked those in different places ({}), and this goes to one: tell them once for each place, naming what they asked there.",
-        each.join(", ")
-    ))
+    let each = each.join(", ");
+    Err(match elsewhere.filter(|_| is_one) {
+        Some(place) => format!(
+            "Not told: they asked that elsewhere ({each}), and this goes to {place}: tell them where they asked it, leaving thread out."
+        ),
+        None => format!(
+            "Not told: they asked those in different places ({each}), and this goes to one: tell them once for each place, naming what they asked there."
+        ),
+    })
 }
 
 /// Nothing when a tell of `c`'s said done in `place` closes at most one of

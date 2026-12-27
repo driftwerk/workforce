@@ -1043,6 +1043,11 @@ impl CrewHub {
                 .helper_tells(b, c, text, (kind, answer), done, &named)
                 .await;
         }
+        let asked_in = match c.child {
+            None => crate::boss::helpers::asked_in(store, &named, place).await?,
+            Some(_) => None,
+        };
+        let place = place.filter(|_| asked_in.is_none());
         let given = crate::boss::dm::last_given(store, c.id, place)
             .await
             .map_err(|e| {
@@ -1052,10 +1057,6 @@ impl CrewHub {
         if let (None, Some(named)) = (&given, place.filter(|p| *p != person::DM)) {
             return Err(format!("Not told: {}", person::unwritten(named)));
         }
-        let asked_in = match place {
-            None if c.child.is_none() => crate::boss::helpers::asked_in(store, &named).await?,
-            _ => None,
-        };
         let thread = match asked_in {
             Some(asked_in) => Some(asked_in).filter(|place| place != person::DM),
             None => given
@@ -1131,10 +1132,7 @@ impl CrewHub {
         if let Some(unsent) = delivered.unsent(tz) {
             return Ok(deliver::unsent_answer(unsent));
         }
-        let told = match thread {
-            Some(_) => "Told the person, in their thread.",
-            None => "Told the person.",
-        };
+        let told = person::told_there(thread.as_deref());
         let weighty = match kind {
             Some(EventKind::Problem) => Some("problem"),
             Some(EventKind::Finished) => Some("finished"),
@@ -1153,7 +1151,7 @@ impl CrewHub {
         }
         let said = match posted {
             Some(_) => "Told the person already.".to_string(),
-            None => slack::said_with(told, slack::post(self, c, slack::Post::Text(text)).await),
+            None => slack::said_with(&told, slack::post(self, c, slack::Post::Text(text)).await),
         };
         Ok(json!(
             crate::boss::work::asks::told_naming(store, c, said, done, Some(&answered), &named)

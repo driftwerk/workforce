@@ -135,6 +135,26 @@ pub(crate) fn told_in(c: &Conversation, thread: Option<String>) -> DeskTarget {
 /// What a boss names its DM by where it may name one of its threads.
 pub(crate) const DM: &str = "dm";
 
+/// What a tell that went to the person's DM is answered with, and to a
+/// thread of it, before that thread's id.
+const TOLD: &str = "Told the person.";
+const TOLD_IN: &str = "Told the person, in their thread. That is thread ";
+
+/// What a boss's tell that reached the person in `thread` of their DM, or in
+/// the DM, is answered with first.
+pub(crate) fn told_there(thread: Option<&str>) -> String {
+    thread.map_or_else(|| TOLD.to_string(), |thread| format!("{TOLD_IN}{thread}."))
+}
+
+/// Where `said`, what a tell was answered with, says it went: a thread of the
+/// DM by its id, or [`DM`]; none when it says neither.
+pub(crate) fn place_told(said: &str) -> Option<&str> {
+    match said.strip_prefix(TOLD_IN) {
+        Some(rest) => rest.split_once('.').map(|(thread, _)| thread),
+        None => said.starts_with(TOLD).then_some(DM),
+    }
+}
+
 /// What a boss is told when `place`, where it would answer the person, is
 /// no thread their words this turn came from.
 pub(crate) fn unwritten(place: &str) -> String {
