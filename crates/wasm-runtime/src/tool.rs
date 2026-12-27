@@ -119,6 +119,10 @@ impl Tool for WasmSkillTool {
         self.definition.input_schema.clone()
     }
 
+    fn made_elsewhere(&self) -> bool {
+        true
+    }
+
     fn approval_requirement(&self) -> Option<String> {
         self.requires_approval
             .then(|| SKILL_APPROVAL_REASON.to_string())

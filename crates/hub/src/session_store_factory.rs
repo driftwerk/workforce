@@ -34,6 +34,13 @@ use {
 #[cfg(feature = "postgres")]
 static SESSIONS_POOL: OnceCell<PostgresPool> = OnceCell::const_new();
 
+// The store the services composed in scope keep their sessions in, for a test
+// of two hubs on one database.
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static KEPT_IN: Arc<dyn SessionStore>;
+}
+
 /// Build the session store for one agent. Fail-closed: a `"postgres"`
 /// deployment never silently degrades to local JSONL — `build_postgres_session_store`
 /// (and the pool builder it calls) returns an error when Postgres is
@@ -43,6 +50,10 @@ pub async fn build_session_store(
     workspace: &Path,
     agent_id: &str,
 ) -> eyre::Result<Arc<dyn SessionStore>> {
+    #[cfg(test)]
+    if let Ok(store) = KEPT_IN.try_with(Arc::clone) {
+        return Ok(store);
+    }
     match config.sessions.backend.as_str() {
         "jsonl" | "" => Ok(Arc::new(JsonlSessionStore::new(workspace)?)),
         "postgres" => build_postgres_session_store(config, agent_id).await,

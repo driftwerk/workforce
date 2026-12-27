@@ -277,6 +277,10 @@ impl Tool for NodeTool {
         self.offered.spec.input_schema.clone()
     }
 
+    fn made_elsewhere(&self) -> bool {
+        true
+    }
+
     async fn execute(&self, input: serde_json::Value) -> Result<ToolResult> {
         let start = Instant::now();
         let elapsed = || start.elapsed().as_millis() as u64;
