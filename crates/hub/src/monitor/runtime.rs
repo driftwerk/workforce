@@ -540,6 +540,9 @@ impl MonitorRuntime {
         visibility: Visibility,
         edit: EditContext<'_>,
     ) -> eyre::Result<()> {
+        if let Some(why) = workforce_agent::talk::lasting_refusal() {
+            return Err(eyre::eyre!(why));
+        }
         let def = MonitorDefinition::from_toml(toml_content).wrap_err("Invalid monitor TOML")?;
         if def.monitor.id != id {
             return Err(eyre::eyre!(

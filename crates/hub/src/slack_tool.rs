@@ -358,6 +358,13 @@ impl Tool for SlackStatusTool {
         "slack.status"
     }
 
+    fn surface_effect(
+        &self,
+        _input: &serde_json::Value,
+    ) -> Option<workforce_agent::tools::SurfaceEffect> {
+        Some(workforce_agent::tools::SurfaceEffect::Reads)
+    }
+
     fn description(&self) -> &str {
         "Show this agent's Slack workspaces: whether each is connected, as which bot, \
          and why not when it isn't."
