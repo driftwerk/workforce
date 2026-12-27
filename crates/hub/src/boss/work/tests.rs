@@ -628,6 +628,13 @@ pub(super) async fn an_ask_left_open_comes_back_until_the_person_is_told(
             (NoticeKind::CarryOn, Some(format!("item:{}", ask.id)))
         );
         assert!(
+            back.notice
+                .text
+                .contains("The words you end this turn with reach no one"),
+            "a turn a notice starts is told its closing words reach no one: {}",
+            back.notice.text
+        );
+        assert!(
             back.notice.text.contains("ok cancel ACM-464")
                 && back.notice.text.contains("close duplicates")
                 && back.notice.text.contains(&format!("Time {times_back} of")),

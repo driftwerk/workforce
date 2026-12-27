@@ -15,6 +15,7 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 use uuid::Uuid;
 use workforce_agent::tools::{Reach, Tool, ToolResult};
+use workforce_desk::update_cadence::Saying;
 
 use crate::boss::deliver::{self, Word};
 use crate::boss::remote::hands::RemoteHands;
@@ -220,7 +221,14 @@ impl RemoteTool {
                 text, kind, done, ..
             } => {
                 let c = self.conversation().await?;
-                tell(state, self.store.as_ref(), &c, text, kind, done).await
+                let told = Telling {
+                    text,
+                    kind,
+                    done,
+                    named: &[],
+                    answer: None,
+                };
+                tell(state, self.store.as_ref(), &c, told).await
             }
             Call::Roundup(written) => {
                 let c = self.conversation().await?;
@@ -409,22 +417,35 @@ impl RemoteTool {
     }
 }
 
-/// Refuses a wait `tool` would start on anything but a time: GitHub is read
-/// for a wait as the person on this hub, where a classic boss of a Desk
-/// elsewhere never reads it.
-/// Tells `c`'s person `text` where their Desk elsewhere shows `c`, of
-/// `kind` when it isn't their answer, finishing what they asked this turn
-/// when `done`: what the boss's tell, and its turn's reply, are answered
-/// with.
+/// What a boss of a Desk elsewhere tells its person: `text`, of `kind`
+/// when it isn't their answer, finishing what they asked this turn when
+/// `done`, those of their asks `named` when it names any. A turn's reply is
+/// their `answer`, posted as the id it names once however often it is
+/// told, never held by their settings.
+pub(crate) struct Telling<'a> {
+    pub text: String,
+    pub kind: Option<workforce_desk::update_write::EventKind>,
+    pub done: bool,
+    pub named: &'a [Uuid],
+    pub answer: Option<&'a str>,
+}
+
+/// Tells `c`'s person `told` where their Desk elsewhere shows `c`: what the
+/// boss's tell, and its turn's reply, are answered with.
 pub(crate) async fn tell(
     state: &GatewayState,
     store: &dyn BossStore,
     c: &Conversation,
-    text: String,
-    kind: Option<workforce_desk::update_write::EventKind>,
-    done: bool,
+    told: Telling<'_>,
 ) -> Result<Value, String> {
     const UNTOLD: &str = "Not told: it couldn't be posted just now; try again in a moment.";
+    let Telling {
+        text,
+        kind,
+        done,
+        named,
+        answer,
+    } = told;
     let service = state
         .registry
         .get(&c.key.agent)
@@ -433,29 +454,54 @@ pub(crate) async fn tell(
         tracing::warn!(error = %format!("{e:#}"), "a boss's post to the person failed");
         UNTOLD.to_string()
     };
-    let given = crate::boss::dm::last_given(store, c.id, None)
-        .await
-        .map_err(unposted)?;
-    let answers = given
-        .as_ref()
-        .is_some_and(|n| crate::boss::work::asks::given_this_turn(c, n));
+    let saying = match answer {
+        Some(_) => Saying::Answer,
+        None => {
+            let given = crate::boss::dm::last_given(store, c.id, None)
+                .await
+                .map_err(unposted)?;
+            let answers = given
+                .as_ref()
+                .is_some_and(|n| crate::boss::work::asks::given_this_turn(c, n));
+            deliver::telling(answers, kind)
+        }
+    };
     let word = Word {
         text,
         thread: None,
-        saying: deliver::telling(answers, kind),
+        saying,
         event: c.latest_turn(),
     };
-    let delivered = super::told(state, store, &service, c, &word, Some(c.latest_turn()))
-        .await
-        .map_err(unposted)?;
+    let delivered = super::told(
+        state,
+        store,
+        &service,
+        c,
+        &word,
+        Some(c.latest_turn()),
+        answer,
+    )
+    .await
+    .map_err(unposted)?;
     if let Some(unsent) = delivered.unsent(service.config.user_timezone()) {
         return Ok(deliver::unsent_answer(unsent));
     }
     Ok(json!(
-        crate::boss::work::asks::told_with(store, c, "Told the person.".into(), done, None).await
+        crate::boss::work::asks::told_naming(
+            store,
+            c,
+            "Told the person.".into(),
+            done,
+            None,
+            named
+        )
+        .await
     ))
 }
 
+/// Refuses a wait `tool` would start on anything but a time: GitHub is read
+/// for a wait as the person on this hub, where a classic boss of a Desk
+/// elsewhere never reads it.
 fn time_only(tool: &str, input: &Value) -> Result<(), String> {
     use crate::boss::{store::WatchKind, watch};
     match tool == watch::WATCH && watch::asked(input).is_ok_and(|a| a.kind != WatchKind::Time) {

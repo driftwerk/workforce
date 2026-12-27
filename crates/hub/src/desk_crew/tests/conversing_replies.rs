@@ -4,6 +4,7 @@
 //! already told never delivered twice.
 
 use uuid::Uuid;
+use workforce_common::channels::desk::{DeskMark, Weight};
 use workforce_common::session::SessionMessage;
 
 use super::conversing::{conversing, heard, with_stores};
@@ -97,8 +98,16 @@ fn told(rows: &[SessionMessage]) -> Vec<&str> {
 /// The text of the working notes among `rows`.
 fn notes(rows: &[SessionMessage]) -> Vec<&str> {
     rows.iter()
-        .filter(|m| m.desk.as_ref().is_some_and(|mark| mark.note && !mark.told))
+        .filter(|m| m.desk.as_ref().is_some_and(DeskMark::is_working_note))
         .map(|m| m.content.as_str())
+        .collect()
+}
+
+/// How the working notes among `rows` are weighed.
+fn weights(rows: &[SessionMessage]) -> Vec<Option<Weight>> {
+    rows.iter()
+        .filter_map(|m| m.desk.as_ref().filter(|mark| mark.is_working_note()))
+        .map(|mark| mark.weight)
         .collect()
 }
 
@@ -132,6 +141,11 @@ async fn a_diagram_left_only_in_the_closing_words_reaches_the_person_and_finishe
             .unwrap();
         assert!(ask.replied_at.is_some(), "kept as its reply");
         assert_eq!(ask.state, ItemState::Done, "it waited on nothing more");
+        assert_eq!(
+            weights(&rows),
+            [Some(Weight::Routine)],
+            "its closing note is never shown beside the reply"
+        );
     })
     .await;
 }
@@ -189,7 +203,7 @@ async fn an_answer_told_whole_is_never_delivered_again_nor_a_leftover_after_it()
             &main.llm,
             "Draw me the release flow.",
             "crew_tell_person",
-            json!({ "text": DIAGRAM }),
+            json!({ "text": DIAGRAM, "done": true }),
         )
         .await;
         says_once(&main.llm, "Told the person.", "Done.").await;
@@ -229,6 +243,55 @@ async fn a_thread_s_turn_replies_in_the_thread_alone() {
         assert_eq!(closing, Closing::Answered);
         assert_eq!(told(&main.rows(&c)), [TABLE], "told in the thread");
         assert!(told(&main.rows(&main.c)).is_empty(), "never in the DM");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_helper_main_started_answers_the_person_with_its_closing_words() {
+    with_stores(|pool, store| async move {
+        let main = Main::readied(pool, &store).await;
+        let asked = "Draw me the release flow.";
+        heard(&store, &main.c, "dm:m1", asked).await;
+        let ask = store
+            .item(crate::boss::work::asks::ask_id(main.c.id, "dm:m1"))
+            .await
+            .unwrap()
+            .unwrap();
+        let bosses = crate::boss::Bosses::local(Arc::clone(&store));
+        let (helper, briefed) = crate::boss::helpers::start(
+            &bosses,
+            main.overseer.sessions.as_ref(),
+            &main.c,
+            &ask,
+            "Draw it.",
+            chrono_tz::UTC,
+        )
+        .await
+        .unwrap();
+        assert!(briefed);
+        let brief = store
+            .noticed(helper.id, &format!("{}1", crate::boss::inbox::BRIEF))
+            .await
+            .unwrap()
+            .expect("its brief");
+        store
+            .give(helper.id, &[brief.seq], &helper.latest_turn())
+            .await
+            .unwrap();
+        says_once(&main.llm, "You are at work on ask", DIAGRAM).await;
+
+        let closing = main.turn(&helper, &[brief], "You are at work on ask").await;
+
+        assert_eq!(closing, Closing::Answered);
+        assert_eq!(
+            told(&main.rows(&main.c)),
+            [DIAGRAM],
+            "under their message in the DM"
+        );
+        let ask = store.item(ask.id).await.unwrap().unwrap();
+        assert!(ask.replied_at.is_some(), "kept as its reply");
+        assert_eq!(ask.state, ItemState::Done);
     })
     .await;
 }

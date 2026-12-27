@@ -23,7 +23,7 @@ pub(crate) const FRONT_CALL: Duration = Duration::from_secs(20);
 pub(crate) const FRONT_SOFT: Duration = Duration::from_secs(45);
 
 /// What main is told, once, when its turn runs past [`FRONT_SOFT`].
-pub(crate) const RUNNING_LONG: &str = "You have been on this turn 45 s. Hand what is left to a helper with crew.helper start and end the turn.";
+pub(crate) const RUNNING_LONG: &str = "You have been on this turn 45 s. Hand what is left to a helper with crew.helper start and end the turn: the helper answers the person, so end it with no words of your own.";
 
 /// What a call of main's is answered with when it is refused or stopped as
 /// too long for the front.

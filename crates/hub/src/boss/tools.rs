@@ -134,6 +134,7 @@ impl BossTool {
                     kind,
                     done,
                     asks: &asks,
+                    answer: None,
                 };
                 crew.tell_person(&b, &c, told).await
             }

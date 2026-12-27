@@ -233,8 +233,16 @@ impl Hands for RemoteHands {
         let Some((state, service, _)) = self.boss(c) else {
             return;
         };
-        if let Err(e) =
-            super::told(&state, self.bosses.store.as_ref(), &service, c, &word, None).await
+        if let Err(e) = super::told(
+            &state,
+            self.bosses.store.as_ref(),
+            &service,
+            c,
+            &word,
+            None,
+            None,
+        )
+        .await
         {
             tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the boss's word to the person couldn't be posted");
         }

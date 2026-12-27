@@ -375,7 +375,8 @@ fn carry_notice(item: &WorkItem, at: DateTime<Utc>) -> NewNotice {
              mark it done with crew.work once it is; if it waits on something, update it to \
              waiting with what it waits on, and a watch or a due time. If you told the person the \
              whole answer with crew.tell_person already, mark it done with crew.work and tell them \
-             nothing more. Time {time} of \
+             nothing more. The words you end this turn with reach no one: tell them what you found \
+             with crew.tell_person (done: true closes it). Time {time} of \
              {CARRIES_MAX} it comes back: after that the person is told you stalled on it.\n{}",
             fenced(
                 &std::iter::once(line(item))

@@ -112,7 +112,7 @@ pub(crate) async fn start(
     ];
     let brief = channels::briefing(
         &there,
-        &format!("helper:brief:{}", starts + 1),
+        &format!("{}{}", super::inbox::BRIEF, starts + 1),
         brief,
         store.now().await?,
     )
