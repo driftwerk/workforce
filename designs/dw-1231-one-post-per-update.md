@@ -153,7 +153,8 @@ queue (`news.rs`), wherever it was told: it is told again a minute later, then e
 hour, all that waits in one check-in, marked `routine`. It waits on while the person types
 to the boss, Desk's breaker holds it or its check-ins are spent, and is let go once its
 group is another boss's. A turn that never ran counts for nothing. One that began and
-failed may have acted, so news is told in three of those at most. A boss gone for a moment
+failed may have acted, so news is told in three of those at most, and each time after the first it says that an earlier check-in on it didn't finish and
+to check what that did. A boss gone for a moment
 (its config reloading) is looked for five times, a minute apart, then its news is let go.
 A hub restart loses what waits.
 

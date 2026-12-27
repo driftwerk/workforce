@@ -70,7 +70,29 @@ const UNBOUND_SWEEP_MINUTES: u32 = 2;
 const UNBOUND_SWEEP_NET_MINUTES: u32 = 60;
 /// What a check-in tried again is marked with: the wake loop's once only,
 /// news of Desk's own ([`super::news`]) for as long as it is told again.
-pub(super) const RETRIED: &str = "(again, as the last check-in didn't run) ";
+const RETRIED: &str = "(again, as the last check-in didn't run) ";
+/// The same once a check-in on it began and failed: that one may have acted.
+pub(super) const UNFINISHED: &str =
+    "(again, as an earlier check-in on this didn't finish: check first what it did) ";
+
+/// `line` without the mark of one tried again, and whether it had one.
+pub(super) fn unmarked(line: &str) -> (&str, bool) {
+    match [RETRIED, UNFINISHED]
+        .iter()
+        .find_map(|mark| line.strip_prefix(mark))
+    {
+        Some(plain) => (plain, true),
+        None => (line, false),
+    }
+}
+
+/// `line` marked as tried again after a check-in that gave no answer
+/// (`why`). Once one of them began, it stays said.
+pub(super) fn marked(line: &str, why: Unanswered) -> String {
+    let began = why == Unanswered::Failed || line.starts_with(UNFINISHED);
+    let mark = if began { UNFINISHED } else { RETRIED };
+    format!("{mark}{}", unmarked(line).0)
+}
 
 /// Why a check-in has no answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2016,15 +2038,6 @@ pub(super) fn wake_loop(
                 }
                 let crew = Arc::clone(&crew);
                 let retry = retry.clone();
-                let again: Vec<Trigger> = triggers
-                    .iter()
-                    .filter(|t| !t.line.starts_with(RETRIED) && !crew.is_news(&id, t))
-                    .map(|t| Trigger {
-                        line: format!("{RETRIED}{}", t.line),
-                        routine: true,
-                        ..t.clone()
-                    })
-                    .collect();
                 let handed: Vec<uuid::Uuid> = triggers.iter().filter_map(|t| t.handed).collect();
                 w.firing = Some(tokio::spawn(async move {
                     // Its prompt is written once it holds its mind.
@@ -2047,6 +2060,15 @@ pub(super) fn wake_loop(
                         Err(Unanswered::Stopped) => {}
                         Err(Unanswered::Held) => crew.after_the_dms_turn(&service, triggers).await,
                         Err(why) => {
+                            let again: Vec<Trigger> = triggers
+                                .iter()
+                                .filter(|t| !unmarked(&t.line).1 && !crew.is_news(&id, t))
+                                .map(|t| Trigger {
+                                    line: marked(&t.line, why),
+                                    routine: true,
+                                    ..t.clone()
+                                })
+                                .collect();
                             crew.news_failed(&id, triggers, why);
                             if !again.is_empty() {
                                 let _ = retry.send((id, again));
@@ -2056,6 +2078,24 @@ pub(super) fn wake_loop(
                 }));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod marks_tests {
+    use super::*;
+
+    #[test]
+    fn a_line_tried_again_says_whether_a_check_in_on_it_began() {
+        let not_run = marked("a promise is due", Unanswered::NotRun);
+        assert_eq!(not_run, format!("{RETRIED}a promise is due"));
+        let failed = marked(&not_run, Unanswered::Failed);
+        assert_eq!(failed, format!("{UNFINISHED}a promise is due"));
+        // One began before: still so when the next didn't run.
+        assert_eq!(marked(&failed, Unanswered::NotRun), failed);
+        assert_eq!(unmarked(&not_run), ("a promise is due", true));
+        assert_eq!(unmarked(&failed), ("a promise is due", true));
+        assert_eq!(unmarked("a promise is due"), ("a promise is due", false));
     }
 }
 

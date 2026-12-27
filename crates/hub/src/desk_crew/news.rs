@@ -33,7 +33,7 @@ use workforce_desk::assignment::AssignmentState;
 use workforce_desk::open_item::OpenState;
 
 use super::orchestrator::MAX_MISSES;
-use super::watcher::{Budget, Trigger, Unanswered, RETRIED};
+use super::watcher::{marked, unmarked, Budget, Trigger, Unanswered};
 use super::CrewHub;
 use crate::serve::AgentService;
 
@@ -127,7 +127,7 @@ impl News {
 
 /// What `t` says, without the mark of one told again.
 fn first_told(t: &Trigger) -> &str {
-    t.line.strip_prefix(RETRIED).unwrap_or(&t.line)
+    unmarked(&t.line).0
 }
 
 impl CrewHub {
@@ -238,11 +238,10 @@ impl CrewHub {
                     tracing::warn!(%boss, line = %t.line, failed = latest.failed, "news is let go: each turn it was told in failed");
                     continue;
                 }
-                if t.line.starts_with(RETRIED) {
+                if unmarked(&t.line).1 {
                     minutes = TOLD_AGAIN.1;
-                } else {
-                    t.line = format!("{RETRIED}{}", t.line);
                 }
+                t.line = marked(&t.line, why);
                 // Desk's own look by now: never past the person's Stop.
                 t.routine = true;
                 again.push(t);
@@ -439,8 +438,10 @@ mod tests {
         assert!(news.replaced(&older));
         assert!(news.of(&older).is_none(), "its failure isn't the newer's");
         assert!(news.waiting.is_empty(), "nor does it wait on");
-        let again = about("unreceived:1", &format!("{RETRIED}lost"));
-        assert!(news.replaced(&again), "marked as told again");
+        for why in [Unanswered::NotRun, Unanswered::Failed] {
+            let again = about("unreceived:1", &marked("lost", why));
+            assert!(news.replaced(&again), "marked as told again");
+        }
         assert!(!news.replaced(&newer));
         assert!(!news.replaced(&about("unreceived:1", "a look's own line")));
         assert!(!news.replaced(&about("unreceived:2", "lost")));

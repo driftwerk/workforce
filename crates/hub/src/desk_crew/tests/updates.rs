@@ -2163,6 +2163,12 @@ async fn news_whose_turns_fail_is_let_go_after_the_third() {
             3,
             "told in a fourth"
         );
+        let unfinished = super::super::watcher::UNFINISHED;
+        assert_eq!(
+            check_ins_with(&pool, unfinished, false).await,
+            2,
+            "said to check what the last one did"
+        );
     })
     .await;
 }
