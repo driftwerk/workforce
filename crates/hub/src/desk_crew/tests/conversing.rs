@@ -1758,6 +1758,124 @@ async fn words_in_a_retired_channels_thread_make_it_their_helper() {
     .await;
 }
 
+/// A retired channel's thread is left out of the DM's threads until the
+/// person writes in it again, main taking their words with no helper to
+/// start.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retired_channels_thread_is_listed_once_the_person_writes_in_it() {
+    use workforce_common::channels::desk::{DeskTurn, DeskTurnContext};
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (overseer, crew, _d, _llm) = overseeing_conversing_unswept(
+            dir.path(),
+            pool,
+            &conversing("act", ""),
+            Arc::clone(&store),
+        )
+        .await;
+        let dm = overseer
+            .sessions
+            .get_or_create(DESK_CHANNEL, PERSON, "desk")
+            .unwrap();
+        overseer.sessions.save(&dm).unwrap();
+        let bosses = crew.bosses().unwrap().clone();
+        let main = store
+            .ensure(dm.id.parse().unwrap(), &BossKey::main("desk", PERSON))
+            .await
+            .unwrap();
+        let now = Utc::now();
+        let goal = store
+            .add_item(&crate::boss::store::WorkItem {
+                title: "Release 4.2".into(),
+                ..crate::boss::work::blank(Uuid::new_v4(), main.id, now, now)
+            })
+            .await
+            .unwrap();
+        let parent = Uuid::new_v4().to_string();
+        let channel = crate::boss::channels::legacy(
+            &bosses,
+            overseer.sessions.as_ref(),
+            &main,
+            Some(&goal),
+            &parent,
+        )
+        .await;
+        let thread = workforce_common::channels::desk::dm_thread_channel(&parent);
+        let mut head = overseer.sessions.find(&thread, PERSON).unwrap().unwrap();
+        head.add_assistant_message("Shipping it now.", 1);
+        overseer.sessions.save(&head).unwrap();
+        overseer
+            .sessions
+            .append_to_archive(&head.id, head.messages.last().unwrap())
+            .unwrap();
+        crate::boss::channels::retire(&bosses, main.id)
+            .await
+            .unwrap();
+        let conversations =
+            crate::desk_conversations::HubConversations::new(Arc::clone(&crew.state));
+        let listed = async || {
+            conversations
+                .listed(PERSON, "desk")
+                .await
+                .unwrap()
+                .threads
+                .iter()
+                .any(|t| t.parent == parent)
+        };
+        assert!(!listed().await, "retired");
+
+        for _ in 0..crate::boss::channels::MAX_OPEN {
+            store
+                .ensure_helper(
+                    Uuid::new_v4(),
+                    &main,
+                    Uuid::new_v4(),
+                    &Uuid::new_v4().to_string(),
+                )
+                .await
+                .unwrap();
+        }
+        assert!(
+            !crate::boss::channels::room(store.as_ref(), &main)
+                .await
+                .unwrap(),
+            "no helper can start"
+        );
+
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        let message = Uuid::new_v4();
+        let turn = DeskTurn {
+            message: Some(message),
+            ..DeskTurn::legacy(&thread).unwrap()
+        };
+        let context = DeskTurnContext::new(turn, &thread, None, false, None, "r-1".into());
+        let asked = "Is the release out?";
+        let words = crate::boss::person::Words {
+            id: message.to_string(),
+            text: asked,
+            shown: asked,
+            mark: context.turn.mark(),
+            trust: None,
+            via: crate::boss::person::Via::desk(&context.turn.place),
+            files: &[],
+            unseen: None,
+            spoken: false,
+        };
+        let given = crate::boss::person::given(
+            &crew.state,
+            &overseer,
+            &channel.id.to_string(),
+            PERSON,
+            &context,
+            words,
+        )
+        .await;
+        assert_eq!(given, Some(Ok(())), "main's to take");
+        assert!(listed().await, "the person wrote in it");
+    })
+    .await;
+}
+
 /// The item id in what `crew.ask_person` said.
 pub(super) fn item_of(said: &Value) -> Uuid {
     let said = said["said"].as_str().unwrap();
