@@ -22,7 +22,7 @@ use crate::mcp_turn::testing::Probe;
 use crate::remote_mcp::agent_tools::AgentToolsContext;
 use crate::remote_mcp::fleet::{serve, testing::Replicas, Fleet};
 use crate::remote_mcp::talk_said::{standing, Said, Standing};
-use crate::remote_mcp::talk_tools::{talk_tools, POLL, SEND};
+use crate::remote_mcp::talk_tools::{talk_tools, BUSY, POLL, SEND};
 use crate::remote_mcp::testing::{fixture, fixture_with_devices};
 use crate::serve::testing::service_on_mock_llm_with;
 use crate::serve::AgentService;
@@ -513,17 +513,24 @@ impl Replica {
             .unwrap()
     }
 
-    /// [`Replica::send`], and sent again while its turn runs.
+    /// [`Replica::send`], and sent again while its turn runs or is still
+    /// being set up, for two minutes at most.
     async fn answered(&self, who: &str, message: &Value) -> Value {
-        for _ in 0..100 {
-            let sent = self.send(who, message.clone()).await;
-            assert!(sent.success, "{:?}", sent.error);
-            if sent.output["status"] == "done" {
-                return sent.output;
+        let mut last = None;
+        let answer = async {
+            loop {
+                let sent = self.send(who, message.clone()).await;
+                if sent.output["status"] == "done" {
+                    return sent.output;
+                }
+                let taken = sent.success || sent.error.as_deref() == Some(BUSY);
+                assert!(taken, "{:?}", sent.error);
+                last = sent.error.or(last.take());
+                tokio::time::sleep(Duration::from_millis(100)).await;
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        panic!("never answered");
+        };
+        let answer = tokio::time::timeout(Duration::from_secs(120), answer).await;
+        answer.unwrap_or_else(|_| panic!("never answered: {last:?}"))
     }
 }
 
@@ -673,6 +680,23 @@ async fn a_message_sent_to_two_replicas_at_once_starts_one_turn() {
                 let ran: usize = hubs.iter().map(|hub| hub.1.load(Ordering::SeqCst)).sum();
                 assert_eq!(ran as i32, number);
             }
+
+            // Taken by the other hub once this one saw no turn of it.
+            let (talk, there) = (Uuid::new_v4(), &hubs[1].0.service.sessions);
+            let channel = workforce_agent::talk::channel(&sam, talk);
+            let mut kept = there.get_or_create(&channel, &sam, "default").unwrap();
+            kept.add_user_message("Hello", Some(&format!("{talk}:1")));
+            there.save(&kept).unwrap();
+            let asked = AtomicUsize::new(0);
+            let here = || {
+                if asked.fetch_add(1, Ordering::SeqCst) == 1 {
+                    assert!(there.try_claim_turn(&kept.id, "claim", 60).unwrap());
+                }
+                false
+            };
+            let sessions = hubs[0].0.service.sessions.as_ref();
+            let stands = standing(sessions, &channel, &sam, &format!("{talk}:1"), here);
+            assert_eq!(stands.unwrap(), (kept.id.clone(), Standing::Running));
         },
     )
     .await;

@@ -148,12 +148,56 @@ On the endpoint of the agent they reach (`/mcp/agents/{id}`), acting only on tha
   - Sent again, it is answered for: its turn, wherever that runs, under a turn id worked out the same way; else its own reply, from the live transcript or the archive. A hub that died before keeping it left nothing, so it runs; one that died after leaves it, so it doesn't run again. A turn picked up after a restart that then fails leaves no apology in a talk, so its message reads as cut short, never as answered.
   - No migration: a session's messages carry the id already, and `talk.send` is new here, so no older hub sends one without.
 - A command (`cmd:`) in a message isn't run.
-- `GET /mcp/agents` says `talks: true` or `false` of each agent, and with `false` why, as `no_talks`: `off_here` (the hub's admin has them off, or offers no `agent.chat`) or `not_for_person` (`agent.chat` to it would be refused, or ask first, for this caller with this token, by a rule about them or about everyone). An agent with no `talks` at all is on a hub from before this change.
+- `GET /mcp/agents` says `talks: true` or `false` of each agent, and with `false` why, as `no_talks`: `off_here` (the hub's admin has them off, or offers no `agent.chat`) or `not_for_person` (`agent.chat` to it would be refused, or ask first, for this caller with this token, by a rule about them or about everyone, or it is no longer here). An agent with no `talks` at all is on a hub from before this change.
 - A person's talks have eight turns at once of their own, so they never crowd out the person's.
 - More than one replica: a turn is polled wherever it runs, by an ask of its own (`poll_talk`). A replica from before this change asks only for `agent.chat` turns, and is told a talk's is unknown.
 
 ## The sending side
 
-`HubPeers` calls `talk.*`, and never `agent.chat`, even where the key allows it: that turn would have all the person's powers. So the receiving and sending changes ship together. A hub not yet updated gives the same refusal as today, in clearer words, until it is. A talk already begun there outlasts a rolling update: whatever mix of "takes no talks", "unknown turn" and no answer its hub gives, it is tried again for some eight minutes before it is given up. A remote turn that ran and failed ends the talk at once, as nothing tells what it did. A message whose answer was lost is sent again under the id it had.
+`HubPeers` calls `talk.*`, and never `agent.chat`, even where the key allows it: that turn would have all the person's powers. So the receiving and sending changes ship together. A hub not yet updated gives the same refusal as today, in clearer words, until it is. A talk outlasts a rolling update there, begun or only just allowed: whatever mix of "takes no talks", "unknown turn" and no answer its hub gives, it is tried again for some eight minutes before it is given up. A remote turn that ran and failed ends the talk at once, as nothing tells what it did. A message whose answer was lost is sent again under the id it had.
 
-Next: the sending hub says before asking the person whether an agent takes talks, and why not; then Desk shows that reason.
+### Said before the person is asked
+
+The sending hub reads `talks` from the other hub's `GET /mcp/agents` (`agent_talks::offers`):
+
+- `peers` asks every linked hub at once, and tells the agent which agents take talks, why the others don't, or why a hub can't list them.
+- `start` checks the person's own limits here first (a no in the last day, three waiting, twenty an hour), then the other hub. It refuses an agent that takes none, so the person is never asked about a talk that can't happen. A hub not linked yet can't be asked: the person is, and their card links it. A pair already allowed is checked too: with its hub down, `start` says so at once and the agent can try again, rather than keep a talk that may never begin.
+- What a hub answered is kept ten seconds for `peers` and `start`, on each replica, so an agent that asks over and over doesn't call it each time. Allowing never uses it.
+- A link that can't be read here is an error, never "not linked": the person isn't asked unchecked, and a talk that runs is tried again. A key that is kept but can't be read is told from none: it has to be replaced, so Desk is told `key_refused`, and `peers` still lists the person's other hubs.
+- Allowing checks again. If the answer has changed, or the hub was linked only then, it is `409 talks_not_offered` with the `reason` and, as `said`, the words for the person, and the request still asks: the person can allow it later, or say no, which needs no check.
+
+| `reason` | When |
+|---|---|
+| `no_agent` | the hub lists no such agent for the person |
+| `needs_updating` | the hub says nothing of talks, or has no list of agents: it is from before this change |
+| `switched_off` | it says `off_here`: its admin has talks off, or offers no `agent.chat`; or it takes no links from other hubs at all (`[remote_mcp]` off) |
+| `not_for_person` | it says `not_for_person`: `agent.chat` there would be refused, or ask first, for this person with this key, or it is no longer there |
+| `takes_no_talks` | it says no, for a reason this hub doesn't know |
+| `key_refused` | the hub no longer takes the key kept for it, or it isn't one for Desk, or this hub can't read the one it keeps |
+| `hub_refused` | the hub turned the person away (an inactive account, say) |
+| `busy` | the hub is asked too often |
+| `unusable` | it answered, but with a redirect, an error of the asker's, or a list too long to read |
+| `unreachable` | no answer in time, or it is failing |
+
+A hub too old to have that route may answer it with its dashboard's page: whatever isn't a list of agents counts as `needs_updating`.
+
+The other hub's words are logged, never shown. As every talk is checked before it opens, a "takes no talks" on its first message is likely a replica not updated yet.
+
+The sending hub also declares a feature of its own, `desk.talks_held`. A hub from before this change declares only `desk.talks`, and with a key the person pasted its talks may run there with all their powers. So Desk says what a talk is held to, and lets the person allow one, only on a hub that declares both.
+
+A replica from before this change may still run beside one that declares it, during an update of this hub, and all of them are such after a rollback. They share the talks' table, and an older one would send by `agent.chat`. So the database keeps talks from it. A claim says in the row that it holds the talk to the limits (`held_lease`, set with `lease_until` and to the same time), and a trigger skips any claim that doesn't (`migrations_talks/V003`):
+
+- An older replica's claim finds nothing due, so it sends nothing, and never sends again a message whose `talk.send` answer was lost. The mark is in the row, not a setting of the connection, which a pooler may lose.
+- A request is allowed only on its own card, by the talk's decide route. Its Needs you item, which also shows in chats, roundups, Slack and on a phone, says nothing of what the other agent may do, so it only takes No.
+- The mark is cleared when its lease ends, by the same trigger, so an older replica that ends a lease clears it too, and an old mark never lets a later claim through.
+- `desk.talks_held` is declared only once V003 has run, so no talk allowed on a card that promises the limits is ever sent without them. A step that an older replica had claimed before V003 ran finishes as it began.
+- Allowing, stopping, stepping in and ending a lease work from any replica: a talk an older one opened is taken on by a newer one.
+- After a rollback the talks wait. They don't run without the limits; they stop when their time runs out, or go on once a hub with this change is back.
+
+### What the agent may send
+
+The hub takes the secrets it recognises out of every message, and refuses to send for an agent that has read the person's bank (`agent_talks::outbound`, `PERSONAL_SENDS_NOTHING`). Nothing holds the rest, so the agent is told it (`agent_talks::tool::SHARING`): send only what the talk's `shares` name; anything else from the person's other chats, files, memory or workspaces needs a new `start` that names it; never keys, passwords or sign-ins, even if `shares` name them.
+
+It is in the tool's description and in its `message` field, which a hub's own agents, Claude Code and Codex are all given, and again, with the talk's `shares`, in every answer of the tool and every notice that wakes a boss.
+
+Next: Desk shows on the card why an agent takes no talk.

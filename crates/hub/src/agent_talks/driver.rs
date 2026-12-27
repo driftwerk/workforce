@@ -87,7 +87,6 @@ pub async fn step(
         origin,
         peer: &talk.peer,
     };
-    let session = talk.remote_session.as_deref();
     let (sent, heard) = match talk.remote_turn.as_deref() {
         Some(turn) => (None, polled(store, peers, &at, talk, turn).await?),
         None => match store.queued(talk.id).await? {
@@ -112,9 +111,7 @@ pub async fn step(
         Ok(polled) => polled,
         Err(e) => {
             return Ok(ended(
-                store
-                    .failed(talk, &e.to_string(), e.most(session.is_some()), now)
-                    .await?,
+                store.failed(talk, &e.to_string(), e.most(), now).await?,
             ))
         }
     };

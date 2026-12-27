@@ -150,14 +150,16 @@ impl RemoteMcpState {
 /// The tool a talk stands in for: who may not use it isn't given talks.
 const CHAT: &str = "agent.chat";
 
-/// Why an agent takes no talks, as `GET /mcp/agents` says it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+/// Why an agent takes no talks, as `GET /mcp/agents` says it and a hub that
+/// links this one reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum NoTalks {
+pub enum NoTalks {
     /// The hub's admin has them off, or offers no `agent.chat`.
     OffHere,
     /// `agent.chat` to it would be refused, or ask first, for this caller with
-    /// this token, by a rule about them or about everyone.
+    /// this token, by a rule about them or about everyone, or it is no longer
+    /// here.
     NotForPerson,
 }
 
@@ -261,6 +263,10 @@ fn load_offered_adapters(service: &AgentService, identity_id: &str, patterns: &[
 /// are.
 pub const DEFAULT_NOT_ADMITTED: &str = "this hub's default agent does not admit you; connect to /mcp/agents/{agent_id} for an agent you can use";
 
+/// A hub that serves none of this answers with it, and one that links it
+/// reads it: links from other hubs are off, not the hub too old for them.
+pub const NOT_ENABLED: &str = "remote MCP is not enabled on this install";
+
 pub fn router(remote: Arc<RemoteMcpState>) -> Router {
     let routes = Router::new()
         .route(
@@ -289,11 +295,7 @@ pub fn router(remote: Arc<RemoteMcpState>) -> Router {
 async fn list_agents(State(remote): State<Arc<RemoteMcpState>>, headers: HeaderMap) -> Response {
     let gateway = &remote.gateway;
     if !gateway.remote_mcp.enabled {
-        return (
-            StatusCode::NOT_FOUND,
-            "remote MCP is not enabled on this install",
-        )
-            .into_response();
+        return (StatusCode::NOT_FOUND, NOT_ENABLED).into_response();
     }
     let caller = match authenticate(gateway, &headers) {
         Ok(caller) => caller,
@@ -389,11 +391,7 @@ async fn serve(
 ) -> Response {
     let gateway = &remote.gateway;
     if !gateway.remote_mcp.enabled {
-        return (
-            StatusCode::NOT_FOUND,
-            "remote MCP is not enabled on this install",
-        )
-            .into_response();
+        return (StatusCode::NOT_FOUND, NOT_ENABLED).into_response();
     }
     let caller = match authenticate(gateway, headers) {
         Ok(caller) => caller,

@@ -46,6 +46,8 @@ pub enum TalkError {
     Settled(TalkState),
     #[error("the hub isn't linked to this one")]
     Unlinked,
+    #[error("{}", .0.words())]
+    NotOffered(super::NotOffered),
     #[error(transparent)]
     Pg(#[from] tokio_postgres::Error),
     #[error(transparent)]
@@ -328,6 +330,40 @@ async fn covering(
         .find(|g| g.covers(None, now)))
 }
 
+/// How a new talk its person's limits allow starts: `opens` at once, or
+/// asking them.
+struct Startable {
+    settings: Settings,
+    grant: Option<Grant>,
+    opens: bool,
+}
+
+/// How `new` starts at `now`, its person's talks held for this transaction;
+/// refused past their limits.
+async fn startable(
+    tx: &Transaction<'_>,
+    new: &NewTalk,
+    origin: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<Startable> {
+    lock(tx, &new.person).await?;
+    lapse(tx, &new.person, now).await?;
+    let settings = settings_in(tx, &new.person).await?;
+    let grant = match origin {
+        Some(origin) => covering(tx, new, origin, now).await?,
+        None => None,
+    };
+    let opens = origin.is_some() && (grant.is_some() || settings.frees(&new.hub));
+    match refusal(counts_in(tx, new, now).await?, !opens) {
+        Some(why) => Err(TalkError::Refused(why)),
+        None => Ok(Startable {
+            settings,
+            grant,
+            opens,
+        }),
+    }
+}
+
 /// Whether `talk` may run at `now`: its grant lets it, or it needs none
 /// (an own hub the person frees).
 async fn allowed(
@@ -434,6 +470,20 @@ impl PgTalks {
         Ok(Self { pool })
     }
 
+    /// Whether [`Self::start`] would refuse `new` at `now` for its person's
+    /// limits, without starting it.
+    pub async fn may_start(
+        &self,
+        new: &NewTalk,
+        origin: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        let mut client = self.pool.get().await?;
+        let tx = client.transaction().await?;
+        startable(&tx, new, origin, now).await?;
+        Ok(tx.commit().await?)
+    }
+
     /// Starts `new` at `now`, with its hub's `origin` when it is linked: open
     /// when a grant lets its pair talk (or the person frees their own hub),
     /// else asking the person. Its message waits to be sent either way.
@@ -446,17 +496,11 @@ impl PgTalks {
         let new = new.checked().map_err(TalkError::Refused)?;
         let mut client = self.pool.get().await?;
         let tx = client.transaction().await?;
-        lock(&tx, &new.person).await?;
-        lapse(&tx, &new.person, now).await?;
-        let settings = settings_in(&tx, &new.person).await?;
-        let grant = match origin {
-            Some(origin) => covering(&tx, &new, origin, now).await?,
-            None => None,
-        };
-        let opens = origin.is_some() && (grant.is_some() || settings.frees(&new.hub));
-        if let Some(why) = refusal(counts_in(&tx, &new, now).await?, !opens) {
-            return Err(TalkError::Refused(why));
-        }
+        let Startable {
+            settings,
+            grant,
+            opens,
+        } = startable(&tx, &new, origin, now).await?;
         let id = Uuid::new_v4();
         let state = match opens {
             true => TalkState::Open,
@@ -908,7 +952,9 @@ impl PgTalks {
     }
 
     /// Claims up to `limit` open talks due by `now` for this replica until
-    /// `lease`: no other replica takes them before.
+    /// `lease`: no other replica takes them before. The claim is marked as one
+    /// held to the other hub's limits (`held_lease`): the database skips any
+    /// other, a replica's from before the limits.
     pub async fn due(
         &self,
         now: DateTime<Utc>,
@@ -918,7 +964,7 @@ impl PgTalks {
         let client = self.pool.get().await?;
         let ids: Vec<Uuid> = client
             .query(
-                "UPDATE talks SET lease_until = $2 WHERE id IN (SELECT id FROM talks \
+                "UPDATE talks SET lease_until = $2, held_lease = $2 WHERE id IN (SELECT id FROM talks \
                      WHERE state = 'open' AND next_at <= $1 \
                      AND (lease_until IS NULL OR lease_until <= $1) \
                      ORDER BY next_at LIMIT $3 FOR UPDATE SKIP LOCKED) RETURNING id",
