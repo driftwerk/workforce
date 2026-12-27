@@ -1712,6 +1712,83 @@ async fn a_phone_reads_the_theme_its_persons_desk_handed_over_and_sets_none() {
     .await;
 }
 
+/// Whoever changes how an agent sounds, and however a voice key changes, the
+/// person's phones are told to read it again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_is_told_when_voices_or_their_keys_change() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(pool, dir.path()).await;
+        let id = hub.paired(false).await;
+        let app = hub.phones.router(&hub.phones.connect(id).await.unwrap());
+        let mut pushed = crate::session_push::subscribe_for_tests();
+        let vault = hub.phones.state.vault.clone().unwrap();
+        let stop = CancellationToken::new();
+        let telling = tokio::spawn(crate::desk_voices::tell(
+            hub.phones.desk.events(),
+            crate::desk_driver::VaultKeys::new(Some(Arc::clone(&vault))),
+            stop.clone(),
+        ));
+        // Each change is told once, and nothing told before it counts for it.
+        let mut told = async || {
+            let next = async { while pushed.recv().await.unwrap().msg_type != "voices_changed" {} };
+            tokio::time::timeout(Duration::from_secs(10), next)
+                .await
+                .expect("told in time");
+            while pushed.try_recv().is_ok() {}
+        };
+
+        let desks = hub.phones.desk_routes(Arc::new(Person(hub.person.clone())));
+        let voice = json!({ "provider": "fish_audio", "model": "s2.1-pro", "voice": "abc" });
+        for (key, value) in [("default", voice), ("moved", json!(true))] {
+            let path = format!("/api/desk/state/voice.{key}");
+            let (status, said) = ask(&desks, "PUT", &path, json!({ "value": value })).await;
+            assert_eq!(status, StatusCode::OK, "{said}");
+            told().await;
+        }
+
+        let chosen = json!({ "place": "computer", "agent": "scout", "voice": null, "speed": 0.8 });
+        let (status, said) = ask(&app, "PUT", "/api/desk/voices/agent", chosen).await;
+        assert_eq!(status, StatusCode::OK, "{said}");
+        told().await;
+
+        let fish = async || {
+            let (_, shown) = ask(&app, "GET", "/api/desk/voices", Value::Null).await;
+            shown["providers"][0].clone()
+        };
+        let has_key = async || fish().await["hasKey"].clone();
+        let models = fish().await["models"].as_array().unwrap().clone();
+        let own_speed_only: Vec<&Value> = models
+            .iter()
+            .filter(|m| m["ownSpeedOnly"] == true)
+            .map(|m| &m["id"])
+            .collect();
+        assert_eq!(
+            own_speed_only,
+            [workforce_agent::llm::speech::fish::FREE_MODEL]
+        );
+        assert_eq!(has_key().await, false);
+        vault.set("speech/fish_audio/api_key", "one").unwrap();
+        told().await;
+        assert_eq!(has_key().await, true);
+        vault.set("speech/fish_audio/api_key", "two").unwrap();
+        told().await;
+        vault.delete("speech/fish_audio/api_key").unwrap();
+        told().await;
+        assert_eq!(has_key().await, false);
+
+        let say = json!({ "place": "computer", "agent": "scout", "text": "Hi." });
+        let (status, said) = ask(&app, "POST", "/api/desk/voices/say", say).await;
+        assert_eq!(
+            (status, &said["code"]),
+            (StatusCode::CONFLICT, &json!("no_key"))
+        );
+        stop.cancel();
+        telling.await.unwrap();
+    })
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_phones_floor_says_beforehand_which_needs_wait_for_face_id() {
     use crate::floor::postgres::PgFloorStore;
