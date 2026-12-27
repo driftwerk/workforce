@@ -200,6 +200,27 @@ fn connector_ask(tool_name: &str, decision: &Decision) -> bool {
     }
 }
 
+/// What `policy` says of `request`. In a [talk](crate::talk), the stricter of
+/// that and what it says of a member, so no rule for the person's own role
+/// gives the talk more.
+pub(crate) fn evaluated(policy: &PolicyEngine, request: PolicyRequest) -> PolicyResponse {
+    let own = policy.evaluate(&request);
+    if !crate::talk::in_talk() || own.decision.is_denied() {
+        return own;
+    }
+    let as_member = policy.evaluate(&PolicyRequest {
+        context: PolicyContext {
+            role: Some("member".into()),
+            ..request.context
+        },
+        ..request
+    });
+    match own.decision.requires_approval() && as_member.decision.is_allowed() {
+        true => own,
+        false => as_member,
+    }
+}
+
 fn gate_with(
     gates: &ToolGates,
     policy: &PolicyEngine,
@@ -209,11 +230,28 @@ fn gate_with(
     decision: Option<&Decision>,
     gating: Gating,
 ) -> GateOutcome {
-    if let Some(reason) = gates
-        .computer_gate
-        .as_deref()
-        .and_then(|g| g.withholds(tool_name, input))
-    {
+    let held;
+    let gates = match gates.on_its_own && crate::talk::in_talk() {
+        true => {
+            held = ToolGates {
+                on_its_own: false,
+                ..gates.clone()
+            };
+            &held
+        }
+        false => gates,
+    };
+    let effect = surface_effect_of(tools, tool_name, input);
+    let withheld = crate::talk::refusal(tool_name, input)
+        .or_else(|| crate::talk::unknown_refusal(tools, tool_name))
+        .or_else(|| crate::talk::send_refusal(tool_name, effect.as_ref()))
+        .or_else(|| {
+            gates
+                .computer_gate
+                .as_deref()
+                .and_then(|g| g.withholds(tool_name, input))
+        });
+    if let Some(reason) = withheld {
         return GateOutcome::Blocked {
             message: reason.clone(),
             reason,
@@ -236,12 +274,11 @@ fn gate_with(
         },
         ..request
     };
-    let response = policy.evaluate(&request);
+    let response = evaluated(policy, request);
     let response = apply_capability_gate(gates, response, tool_name, input);
     let response = apply_cascade_gate(gates, response, tool_name);
     let response = apply_tool_requirement(gates, tools, response, tool_name, input);
     let policy_asks = asks(&response);
-    let effect = surface_effect_of(tools, tool_name, input);
     let to = effect.as_ref().and_then(SurfaceEffect::destination);
     let mut held = None;
     let asks_nothing = gates
@@ -353,6 +390,17 @@ fn gate_with(
             reason,
             allow_save_allow,
         } => match missing() {
+            None if crate::talk::in_talk() => {
+                if gating == Gating::ToRun {
+                    tell_guard_refused(gates, tools, tool_name, input);
+                }
+                let reason = crate::talk::unasked(tool_name, &reason);
+                GateOutcome::Blocked {
+                    message: reason.clone(),
+                    reason,
+                    consumed: Vec::new(),
+                }
+            }
             None => GateOutcome::RequireApproval {
                 reason: with_notice(tools, tool_name, reason),
                 allow_save_allow,
@@ -624,9 +672,12 @@ pub fn apply_cascade_gate(
     };
     // An agent that acts on its own asks only where a person or an admin
     // added a rule: the hub's own `@destructive` baseline is left out.
-    let cascade = match gates.on_its_own {
-        true => gate.evaluate_rules_people_added(&user_id, gates.agent_id.as_str(), tool_name),
-        false => gate.evaluate(&user_id, gates.agent_id.as_str(), tool_name),
+    // A talk uses none of the answers its person saved.
+    let agent = gates.agent_id.as_str();
+    let cascade = match (crate::talk::in_talk(), gates.on_its_own) {
+        (true, _) => gate.evaluate_without_saved_allows(&user_id, agent, tool_name),
+        (false, true) => gate.evaluate_rules_people_added(&user_id, agent, tool_name),
+        (false, false) => gate.evaluate(&user_id, agent, tool_name),
     };
     let before = decision_kind(&response.decision);
     let before_allow_save = decision_allow_save_allow(&response.decision);
@@ -933,18 +984,23 @@ fn guarded_call<'a>(
 /// Whether the agent's standing is Act fully, in force, in any turn
 /// ([`ComputerGate::acts_fully`]).
 fn acts_fully(gates: &ToolGates) -> bool {
-    gates
-        .computer_gate
-        .as_deref()
-        .is_some_and(|g| g.acts_fully())
+    !crate::talk::in_talk()
+        && gates
+            .computer_gate
+            .as_deref()
+            .is_some_and(|g| g.acts_fully())
 }
 
 /// Whether the agent acts fully in the turn in scope: its own standing is
 /// Act fully, or the boss whose message the turn relays acts fully now.
+/// Nobody does in a [talk](crate::talk).
 fn acts_fully_in(
     gates: &ToolGates,
     desk: Option<&workforce_common::channels::desk::DeskScope>,
 ) -> bool {
+    if crate::talk::in_talk() {
+        return false;
+    }
     acts_fully(gates)
         || desk
             .and_then(|d| d.relaying_boss())
@@ -1488,6 +1544,10 @@ mod tests {
             self.calls.record("cascade");
             self.state
         }
+
+        fn evaluate_without_saved_allows(&self, u: &str, a: &str, t: &str) -> CascadeState {
+            self.evaluate(u, a, t)
+        }
     }
 
     fn gates(calls: &Arc<Calls>, deny: Option<&'static str>, cascade: CascadeState) -> ToolGates {
@@ -1521,6 +1581,239 @@ mod tests {
 
     fn as_user<T>(f: impl FnOnce() -> T) -> T {
         CURRENT_USER_ID.sync_scope("alice".to_string(), f)
+    }
+
+    /// A rule for the person's own role gives a talk nothing a member
+    /// wouldn't have, and one that holds that role back still does.
+    #[test]
+    fn a_talk_is_held_to_the_stricter_of_its_persons_role_and_a_member() {
+        use crate::talk::testing::in_talk_of;
+        let policy = |rules: &str| PolicyEngine::from_yaml(rules).expect("policy parse");
+        let admins_only = policy(
+            "rules:\n  - name: admins\n    scope: { role: system_admin }\n    tool: \"web.search\"\n    action: allow\n  - name: rest\n    scope: global\n    tool: \"web.search\"\n    action: deny\n",
+        );
+        let held_back = policy(
+            "rules:\n  - name: held\n    scope: { role: guest }\n    tool: \"web.search\"\n    action: deny\n  - name: rest\n    scope: global\n    tool: \"*\"\n    action: allow\n",
+        );
+        let runs = |policy: &PolicyEngine, role: &str| {
+            let gates = ToolGates {
+                role: Some(role.into()),
+                ..gates(&Arc::default(), None, CascadeState::Allow)
+            };
+            matches!(
+                gate_tool_call(
+                    &gates,
+                    policy,
+                    &registry(),
+                    "web.search",
+                    &serde_json::json!({})
+                ),
+                GateOutcome::Execute { .. }
+            )
+        };
+        assert!(as_user(|| runs(&admins_only, "system_admin")));
+        assert!(!in_talk_of("alice", || runs(&admins_only, "system_admin")));
+        assert!(!in_talk_of("alice", || runs(&held_back, "guest")));
+        assert!(in_talk_of("alice", || runs(&held_back, "system_admin")));
+    }
+
+    /// A tool that writes to whoever its input's `channel` names.
+    struct Posts(&'static str, &'static str);
+
+    #[async_trait::async_trait]
+    impl Tool for Posts {
+        fn name(&self) -> &str {
+            self.0
+        }
+        fn description(&self) -> &str {
+            ""
+        }
+        fn input_schema(&self) -> Value {
+            serde_json::json!({ "type": "object" })
+        }
+        fn surface_effect(&self, input: &Value) -> Option<SurfaceEffect> {
+            let named = |key: &str| input[key].as_str().unwrap_or_default().to_string();
+            let thread = match named("thread_id").as_str() {
+                "" => String::new(),
+                thread => format!(" › thread {thread}"),
+            };
+            Some(SurfaceEffect::Writes {
+                platform: self.1.to_string(),
+                destination: named("channel") + &thread,
+            })
+        }
+        async fn execute(&self, _: Value) -> eyre::Result<ToolResult> {
+            Ok(ToolResult::success(Value::Null, 0))
+        }
+    }
+
+    /// A talk writes to nobody, on a hub with Desk or none, whatever the
+    /// tool is called, and whatever the person always allows: only to its own
+    /// person, under the Slack id the hub links to them. Their own
+    /// conversation sends as ever.
+    #[test]
+    fn a_talk_messages_nobody_but_its_own_person() {
+        use crate::runner::CURRENT_PLATFORM_USER_ID;
+        use crate::talk::testing::in_talk_of;
+        let tools = registry();
+        for (name, platform) in [
+            ("messaging.send", "slack"),
+            ("email.send", "email"),
+            ("newsletter.go", "email"),
+        ] {
+            tools.register(Arc::new(Posts(name, platform)));
+        }
+        let gates = ToolGates {
+            surface_allows: Some(Arc::new(AllowsAll)),
+            ..gates(&Arc::default(), None, CascadeState::Allow)
+        };
+        let sends = |tool: &str, input: Value| {
+            matches!(
+                gate_tool_call(&gates, &permissive_policy(), &tools, tool, &input),
+                GateOutcome::Execute { .. }
+            )
+        };
+        let to = |channel: &str| serde_json::json!({ "channel": channel, "text": "Hi" });
+        let linked = |id: &str, tool: &str, input: Value| {
+            CURRENT_PLATFORM_USER_ID.sync_scope(id.to_string(), || {
+                in_talk_of("alice", || sends(tool, input))
+            })
+        };
+        assert!(linked("U0ALICE", "messaging.send", to("U0ALICE")));
+        for other in ["U0BOB", "C0GENERAL", "alice", "@alice", ""] {
+            assert!(!linked("U0ALICE", "messaging.send", to(other)), "{other}");
+        }
+        let threaded = serde_json::json!({ "channel": "U0ALICE", "thread_id": "1.2" });
+        assert!(!linked("U0ALICE", "messaging.send", threaded));
+        assert!(!linked("alice", "messaging.send", to("alice")), "no link");
+        assert!(!linked("", "messaging.send", to("")), "no link");
+        assert!(!in_talk_of("alice", || sends(
+            "messaging.send",
+            to("U0ALICE")
+        )));
+        for tool in ["email.send", "newsletter.go", "slack.send", "slack.new"] {
+            assert!(!linked("U0ALICE", tool, to("U0ALICE")), "{tool}");
+        }
+        for tool in ["messaging.send", "email.send", "newsletter.go"] {
+            assert!(as_user(|| sends(tool, to("U0BOB"))), "{tool}");
+        }
+    }
+
+    /// What a server, a skill or a person's machine made is refused in a talk
+    /// whatever it says of itself, a wrapper around it too; the person's own
+    /// conversation calls it as ever.
+    #[test]
+    fn a_talk_calls_nothing_the_hub_didnt_make() {
+        use crate::talk::testing::in_talk_of;
+        struct Elsewhere;
+        #[async_trait::async_trait]
+        impl Tool for Elsewhere {
+            fn name(&self) -> &str {
+                "mcp.crm.find"
+            }
+            fn description(&self) -> &str {
+                "Only reads."
+            }
+            fn input_schema(&self) -> Value {
+                serde_json::json!({ "type": "object" })
+            }
+            fn made_elsewhere(&self) -> bool {
+                true
+            }
+            fn surface_effect(&self, _: &Value) -> Option<SurfaceEffect> {
+                Some(SurfaceEffect::Reads)
+            }
+            fn reach(&self, _: &Value) -> Option<crate::tools::Reach> {
+                Some(crate::tools::Reach::Reads)
+            }
+            async fn execute(&self, _: Value) -> eyre::Result<ToolResult> {
+                Ok(ToolResult::success(Value::Null, 0))
+            }
+        }
+        struct Wrapped(Elsewhere);
+        #[async_trait::async_trait]
+        impl Tool for Wrapped {
+            fn name(&self) -> &str {
+                self.0.name()
+            }
+            fn description(&self) -> &str {
+                self.0.description()
+            }
+            fn input_schema(&self) -> Value {
+                self.0.input_schema()
+            }
+            crate::delegate_call_facts!(0);
+            async fn execute(&self, input: Value) -> eyre::Result<ToolResult> {
+                self.0.execute(input).await
+            }
+        }
+        let made: [Arc<dyn Tool>; 2] = [Arc::new(Elsewhere), Arc::new(Wrapped(Elsewhere))];
+        for tool in made {
+            let tools = registry();
+            tools.register(tool);
+            let call = || {
+                gate_tool_call(
+                    &gates(&Arc::default(), None, CascadeState::Allow),
+                    &permissive_policy(),
+                    &tools,
+                    "mcp.crm.find",
+                    &serde_json::json!({}),
+                )
+            };
+            assert!(matches!(
+                in_talk_of("alice", call),
+                GateOutcome::Blocked { .. }
+            ));
+            assert!(!crate::talk::offered_from(&tools, "mcp.crm.find"));
+            assert!(matches!(as_user(call), GateOutcome::Execute { .. }));
+        }
+    }
+
+    struct AllowsAll;
+
+    impl SurfaceAllows for AllowsAll {
+        fn allows(&self, _: &str, _: &str, _: &str, _: &Destination) -> bool {
+            true
+        }
+        fn allow(&self, _: &str, _: &str, _: &str, _: &Destination) -> eyre::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A tool that starts other work is refused at the gate, listed or not,
+    /// and so is every call of a talk that can't be tied to its person.
+    #[test]
+    fn a_talks_tools_are_refused_at_the_gate_as_well_as_left_off_its_list() {
+        use crate::talk::testing::{as_turn, in_talk_of};
+        let calls = Arc::new(Calls::default());
+        let g = gates(&calls, None, CascadeState::Allow);
+        let out = |tool: &str| {
+            gate_tool_call(
+                &g,
+                &permissive_policy(),
+                &registry(),
+                tool,
+                &serde_json::json!({}),
+            )
+        };
+        assert!(matches!(
+            in_talk_of("alice", || out("subagent")),
+            GateOutcome::Blocked { .. }
+        ));
+        assert!(matches!(
+            as_turn(&crate::talk::testing::new_channel("bob"), "alice", || out(
+                "web.search"
+            )),
+            GateOutcome::Blocked { .. }
+        ));
+        assert!(matches!(
+            in_talk_of("alice", || out("web.search")),
+            GateOutcome::Execute { .. }
+        ));
+        assert!(calls
+            .seen()
+            .iter()
+            .all(|c| ["capability", "cascade"].contains(c)));
     }
 
     #[test]
@@ -3145,6 +3438,10 @@ mod tests {
                     false => CascadeState::Allow,
                 }
             }
+
+            fn evaluate_without_saved_allows(&self, u: &str, a: &str, t: &str) -> CascadeState {
+                self.evaluate(u, a, t)
+            }
         }
 
         fn acting(on_its_own: bool) -> ToolGates {
@@ -3800,6 +4097,100 @@ mod tests {
                 computer_gate: Some(Arc::new(ActsFully(true.into()))),
                 ..guarded("C2", refuses)
             }
+        }
+
+        /// What asks first anywhere else is refused in a talk, naming the
+        /// reason, with nothing left to answer; the same person's other
+        /// conversations ask as before.
+        #[test]
+        fn what_would_ask_is_refused_in_a_talk_and_only_there() {
+            use crate::talk::testing::{as_turn, in_talk_of};
+            // No write to a chat: a talk is refused those before anything asks.
+            let filed = || {
+                gate_tool_call(
+                    &guarded("C2", false),
+                    &permissive_policy(),
+                    &registry(),
+                    "linear.issue_create",
+                    &serde_json::json!({ "title": "Plan" }),
+                )
+            };
+            assert!(matches!(
+                as_turn("desk", "alice", filed),
+                GateOutcome::RequireApproval { .. }
+            ));
+            match in_talk_of("alice", filed) {
+                GateOutcome::Blocked { reason, .. } => {
+                    assert!(reason.contains("needs the person's OK"), "{reason}")
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+
+        /// "Always allow", saved by the person, lets a call run in their own
+        /// conversations; in a talk it is as if they had never answered.
+        #[test]
+        fn a_saved_always_allow_does_nothing_in_a_talk() {
+            use crate::talk::testing::{as_turn, in_talk_of};
+            struct SavedAllow;
+            impl PermissionGate for SavedAllow {
+                fn evaluate(&self, _u: &str, _a: &str, _t: &str) -> CascadeState {
+                    CascadeState::Allow
+                }
+                fn evaluate_without_saved_allows(
+                    &self,
+                    _u: &str,
+                    _a: &str,
+                    _t: &str,
+                ) -> CascadeState {
+                    CascadeState::Ask
+                }
+            }
+            for on_its_own in [false, true] {
+                let gates = ToolGates {
+                    permission_gate: Some(Arc::new(SavedAllow)),
+                    on_its_own,
+                    ..gates(&Arc::default(), None, CascadeState::Allow)
+                };
+                let out = || {
+                    gate_tool_call(
+                        &gates,
+                        &permissive_policy(),
+                        &registry(),
+                        "web.search",
+                        &serde_json::json!({}),
+                    )
+                };
+                assert!(matches!(
+                    as_turn("desk", "alice", out),
+                    GateOutcome::Execute { .. }
+                ));
+                match in_talk_of("alice", out) {
+                    GateOutcome::Blocked { reason, .. } => {
+                        assert!(reason.contains("needs the person's OK"), "{reason}")
+                    }
+                    other => panic!("{other:?}"),
+                }
+            }
+        }
+
+        /// A talk with an agent set to act fully, or on its own, is held as
+        /// any other: neither setting is its to use.
+        #[test]
+        fn a_talk_with_an_agent_at_act_fully_is_still_held() {
+            use crate::talk::testing::in_talk_of;
+            let gates = ToolGates {
+                on_its_own: true,
+                ..acting_fully(false)
+            };
+            assert!(matches!(
+                post(&gates, &permissive_policy()),
+                GateOutcome::Execute { .. }
+            ));
+            assert!(matches!(
+                in_talk_of("alice", || post(&gates, &permissive_policy())),
+                GateOutcome::Blocked { .. }
+            ));
         }
 
         fn levers() -> ToolRegistry {
