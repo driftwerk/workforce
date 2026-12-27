@@ -13,7 +13,9 @@ use crate::boss::store::{ChannelState, Conversation, PauseWhy};
 use crate::boss::Bosses;
 
 /// Keeps up `main`'s Watch, made or opened again while its Desk shows
-/// children (`shown`), and its helpers an earlier build left as channels.
+/// children (`shown`), its helpers an earlier build left as channels, and
+/// its ended helpers that hold a question still open, ended again so it is
+/// asked of main ([`crate::boss::BossStore::helpers_left`]).
 pub(crate) async fn kept_up(
     bosses: &Bosses,
     sessions: &dyn SessionStore,
@@ -30,6 +32,10 @@ pub(crate) async fn kept_up(
             Some(c) if c.helper => helper_back(bosses, child).await?,
             _ => {}
         }
+    }
+    let lapsed = super::claims_lapsed(bosses, bosses.store.now().await?);
+    for helper in bosses.store.helpers_left(main.id, lapsed).await? {
+        crate::boss::helpers::ended(bosses, &helper).await?;
     }
     let watching = children.iter().any(|c| {
         c.child

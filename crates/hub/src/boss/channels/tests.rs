@@ -917,6 +917,108 @@ async fn retired_ids(bosses: &Bosses, main: Uuid) -> Vec<Uuid> {
         .collect()
 }
 
+/// A helper an earlier build ended that still holds a question a turn took
+/// and left unanswered is ended again as its family is kept up: main is
+/// asked it.
+#[tokio::test]
+async fn a_question_an_ended_helper_held_is_asked_of_main_as_its_family_is_kept_up() {
+    let bosses = Bosses::local(Arc::new(MemoryBossStore::default()));
+    let sessions = InMemorySessionStore::new();
+    let main = main_of(&bosses, &sessions).await;
+    let store = bosses.store.as_ref();
+    let now = Utc::now();
+    let ask = store
+        .add_item(&work::blank(Uuid::new_v4(), main.id, now, now))
+        .await
+        .unwrap();
+    let helper = store
+        .ensure_helper(Uuid::new_v4(), &main, ask.id, "row-h")
+        .await
+        .unwrap();
+    let dedupe = format!("asked:{}", Uuid::new_v4());
+    let asked = store
+        .record(&NewNotice {
+            conversation: helper.id,
+            kind: NoticeKind::Asked,
+            source: "desk".into(),
+            about: None,
+            dedupe: dedupe.clone(),
+            text: "Which branch?".into(),
+            at: now,
+            digest: None,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    store.give(helper.id, &[asked], "turn-1").await.unwrap();
+    store.settle(helper.id, "turn-1").await.unwrap();
+    store
+        .set_channel_state(helper.id, ChannelState::Archived)
+        .await
+        .unwrap()
+        .unwrap();
+
+    kept_up(&bosses, &sessions, &main, false).await.unwrap();
+    let moved: Vec<String> = store
+        .open_asks(main.id, 10)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|n| n.notice.dedupe)
+        .collect();
+    assert_eq!(moved, [dedupe], "main is asked it");
+    assert_eq!(store.open_asks(helper.id, 10).await.unwrap(), Vec::new());
+    assert_eq!(
+        store.helpers_left(main.id, now).await.unwrap(),
+        Vec::new(),
+        "and it is ended once"
+    );
+}
+
+/// A question a replica claimed to give the person as the channel it was
+/// asked in is retired is left to it, never asked of main as well, and
+/// the channel is not due again while that claim holds.
+#[tokio::test]
+async fn a_question_a_replica_gives_the_person_is_left_to_it_as_its_channel_retires() {
+    let bosses = Bosses::local(Arc::new(MemoryBossStore::default()));
+    let sessions = InMemorySessionStore::new();
+    let main = main_of(&bosses, &sessions).await;
+    let store = bosses.store.as_ref();
+    let channel = legacy(&bosses, &sessions, &main, None, "row-1").await;
+    let asked = store
+        .record(&NewNotice {
+            conversation: channel.id,
+            kind: NoticeKind::Asked,
+            source: "desk".into(),
+            about: None,
+            dedupe: format!("asked:{}", Uuid::new_v4()),
+            text: "Which branch?".into(),
+            at: Utc::now(),
+            digest: None,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(store
+        .claim_ask(channel.id, asked, Utc::now())
+        .await
+        .unwrap());
+
+    assert_eq!(retired_ids(&bosses, main.id).await, [channel.id]);
+    assert_eq!(
+        store.open_asks(main.id, 10).await.unwrap(),
+        Vec::new(),
+        "main isn't asked it"
+    );
+    let left = store.open_asks(channel.id, 10).await.unwrap();
+    assert_eq!(
+        left.iter().map(|n| n.seq).collect::<Vec<_>>(),
+        [asked],
+        "never looked past"
+    );
+    assert_eq!(retired_ids(&bosses, main.id).await, Vec::<Uuid>::new());
+}
+
 /// A stopped channel and a running one retired together: the work the
 /// person stopped comes back apart, waiting on them, and main is asked to
 /// carry on only the rest.

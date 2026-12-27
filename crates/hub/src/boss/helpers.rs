@@ -284,8 +284,9 @@ async fn end(bosses: &Bosses, helper: &Conversation, by_main: bool) -> Result<bo
     };
     let told = channels::left_for_main(store, helper, by_main).await?;
     let settled = channels::settled(bosses, std::slice::from_ref(helper)).await;
+    let lapsed = channels::claims_lapsed(bosses, store.now().await?);
     let Some((_, said)) = store
-        .end_helper(helper.id, starts, ENDED, &settled, &told)
+        .end_helper(helper.id, starts, ENDED, &settled, lapsed, &told)
         .await?
     else {
         return Ok(false);

@@ -69,18 +69,19 @@ const RETIRED_NOTE: &str = "its channel was retired";
 /// child is retired by one call. The children retired now.
 pub(crate) async fn retire(bosses: &Bosses, main: Uuid) -> Result<Vec<Conversation>> {
     let store = bosses.store.as_ref();
-    if !store.retire_due(main).await? {
+    let at = store.now().await?;
+    let lapsed = claims_lapsed(bosses, at);
+    if !store.retire_due(main, lapsed).await? {
         return Ok(Vec::new());
     }
-    let retiring: Vec<Conversation> = store
+    let beside: Vec<Conversation> = store
         .children(main, true)
         .await?
         .into_iter()
         .filter(|c| c.child.as_ref().is_some_and(|k| !k.helper && !k.watch))
         .collect();
-    let settled = settled(bosses, &retiring).await;
+    let settled = settled(bosses, &beside).await;
     let items = store.items(main, false).await?;
-    let at = store.now().await?;
     let told = |child: &Conversation, left: &Notice| {
         let item = child
             .child
@@ -91,13 +92,19 @@ pub(crate) async fn retire(bosses: &Bosses, main: Uuid) -> Result<Vec<Conversati
     };
     let back = |carried: &[WorkItem], stopped: &[WorkItem]| came_back(main, carried, stopped, at);
     let retired = store
-        .retire(main, RETIRED_NOTE, &settled, &told, &back)
+        .retire(main, RETIRED_NOTE, &settled, lapsed, &told, &back)
         .await?;
     if !retired.is_empty() {
         tracing::info!(%main, retired = retired.len(), "a main conversation's channels were retired");
         bosses.bus.kick(main).await;
     }
     Ok(retired)
+}
+
+/// Before when, at `now`, a replica's claim on a question of `bosses`' to
+/// give the person lapsed ([`notices::claims_lapsed`]).
+pub(crate) fn claims_lapsed(bosses: &Bosses, now: DateTime<Utc>) -> DateTime<Utc> {
+    notices::claims_lapsed(crate::desk_crew::for_bosses(&bosses.store).as_deref(), now)
 }
 
 /// The seqs of the questions `children` were asked that their boss's Desk
@@ -587,7 +594,8 @@ fn to_main(
 /// it once. It passes on nothing of its own running: its briefs, its
 /// carry-ons (main's own come for the work it takes back), its plan
 /// limit's, settings' and roundups' lines (main has its own), nor a
-/// question already looked past.
+/// question already looked past or that a replica claimed to give the
+/// person.
 pub(crate) async fn left_for_main(
     store: &dyn BossStore,
     child: &Conversation,
@@ -629,7 +637,7 @@ fn left_told(
         | NoticeKind::Limit
         | NoticeKind::Preference
         | NoticeKind::Roundup => None,
-        NoticeKind::Asked if left.waited_at.is_some() => None,
+        NoticeKind::Asked if left.waited_at.is_some() || left.wait_claimed_at.is_some() => None,
         NoticeKind::TurnEnd
         | NoticeKind::Asked
         | NoticeKind::Request

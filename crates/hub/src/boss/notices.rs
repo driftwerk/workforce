@@ -1015,4 +1015,4 @@ pub(crate) mod remote;
 mod tests;
 mod unanswered;
 
-pub(crate) use unanswered::settled_in;
+pub(crate) use unanswered::{claims_lapsed, settled_in};
