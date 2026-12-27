@@ -162,7 +162,8 @@ five times, a minute apart, then its news is let go. A hub restart loses what wa
 
 At Act fully this queue holds only what couldn't be queued as a notice (its boss gone, or
 no Desk conversation yet). A notice whose turn failed stays in the boss's running
-conversation, which tries it again with no limit (`run_notices`).
+conversation, which tries it again with no limit (`run_notices`), and says as above whether
+an earlier turn on it began.
 
 Newer news about the same thing (its `about`) replaces the older. `woken` asks it with the
 boss's mind held, and so does a notices turn at Act fully before it writes its prompt

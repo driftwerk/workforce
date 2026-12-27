@@ -33,7 +33,9 @@ use workforce_desk::CheckIn;
 
 use workforce_desk::crew::MentionedApproval;
 
-use super::watcher::{check_in_channel, reported, Budget, Trigger, SWEEP};
+use super::watcher::{
+    check_in_channel, marked, reported, unmarked, Budget, Trigger, Unanswered, SWEEP,
+};
 use super::{name_of, CrewHub, CHECK_IN};
 use crate::serve::AgentService;
 
@@ -98,8 +100,9 @@ pub(super) struct Notice {
     pub text: String,
     /// The watch whose end it tells: noted as told once a turn has it.
     pub watch: Option<Uuid>,
-    /// Told once already in a turn that didn't run.
-    pub again: bool,
+    /// Why the last turn it was in gave no answer: it is told again. Once
+    /// one of them began and failed, that one.
+    pub again: Option<Unanswered>,
     /// How many hand-offs it came by: the turn it is in is one more, so a
     /// chain between the boss and an agent ends at `MAX_HOPS`.
     pub hop: i16,
@@ -120,7 +123,7 @@ impl Notice {
             at: Utc::now(),
             text: text.into(),
             watch: None,
-            again: false,
+            again: None,
             hop: 0,
             approvals: Vec::new(),
             routine: false,
@@ -141,6 +144,25 @@ impl Notice {
         }
     }
 
+    /// The turn it was in gave no answer (`why`).
+    fn unanswered(&mut self, why: Unanswered) {
+        if self.again != Some(Unanswered::Failed) {
+            self.again = Some(why);
+        }
+    }
+
+    /// What it says in a turn: told again, whether an earlier one began and
+    /// may have acted, in the wake loop's words ([`marked`]).
+    fn said(&self) -> String {
+        match self.again {
+            Some(Unanswered::Failed) => marked(&self.text, Unanswered::Failed),
+            Some(_) if !unmarked(&self.text).1 => {
+                format!("(again, as the last turn didn't run) {}", self.text)
+            }
+            _ => self.text.clone(),
+        }
+    }
+
     /// As the wake loop takes it, when it runs the old way.
     fn into_trigger(self) -> Trigger {
         Trigger {
@@ -149,7 +171,10 @@ impl Notice {
             routine: self.routine,
             about: self.about,
             group: self.group,
-            ..Trigger::line(self.text)
+            ..Trigger::line(match self.again {
+                Some(Unanswered::Failed) => marked(&self.text, Unanswered::Failed),
+                _ => self.text,
+            })
         }
     }
 }
@@ -454,7 +479,7 @@ impl CrewHub {
                 Err(Ran::Stopped) if stopped => {
                     let why = "it ran past its time and was stopped".to_string();
                     self.turn_went(boss, Some(&why));
-                    Err(Ran::Failed(why))
+                    Err(Ran::Failed(why, Unanswered::Failed))
                 }
                 ran => ran,
             };
@@ -496,18 +521,18 @@ impl CrewHub {
                     self.hold_back(&key, batch, Some(Hold::Stopped));
                     return;
                 }
-                Err(Ran::Failed(e)) => {
+                Err(Ran::Failed(e, why)) => {
                     let failures = {
                         let mut all = self.notices.0.lock();
                         let q = all.entry(key.clone()).or_default();
                         q.failures += 1;
                         q.failures
                     };
-                    tracing::warn!(%boss, error = %e, failures, "the boss's notices turn didn't run; tried again");
+                    tracing::warn!(%boss, error = %e, failures, "the boss's notices turn gave no answer; tried again");
                     let again = batch
                         .into_iter()
                         .map(|mut n| {
-                            n.again = true;
+                            n.unanswered(why);
                             n
                         })
                         .collect();
@@ -599,7 +624,13 @@ impl CrewHub {
                 Ok(Some(began))
             }
             Err(e) if super::deliver::stopped(&e) => Err(Ran::Stopped),
-            Err(e) => Err(Ran::Failed(format!("{e:#}"))),
+            Err(e) => {
+                let why = match super::deliver::failed(&e) {
+                    true => Unanswered::Failed,
+                    false => Unanswered::NotRun,
+                };
+                Err(Ran::Failed(format!("{e:#}"), why))
+            }
         }
     }
 
@@ -624,14 +655,9 @@ impl CrewHub {
         }
         for n in batch {
             lines.push(format!(
-                "- {}{} {}",
+                "- {} {}",
                 n.at.with_timezone(&tz).format("%H:%M"),
-                if n.again {
-                    " (again, as the last turn didn't run)"
-                } else {
-                    ""
-                },
-                n.text
+                n.said()
             ));
         }
         let mut out = format!("{CHECK_IN} {HEAD}\n{}", lines.join("\n"));
@@ -733,7 +759,8 @@ fn claim(q: &mut Queue) -> bool {
 enum Ran {
     /// The person stopped it.
     Stopped,
-    Failed(String),
+    /// It gave no answer: why, and whether it began.
+    Failed(String, Unanswered),
 }
 
 /// One conversation of `service`'s DM with a person, the DM itself or a
@@ -1026,6 +1053,30 @@ mod tests {
         let mut reminder = Trigger::line("web has waited on you".into());
         reminder.routine = true;
         assert!(Notice::of(reminder).into_trigger().routine);
+    }
+
+    #[test]
+    fn a_notice_told_again_says_whether_an_earlier_turn_began() {
+        const RAN_NOT: &str = "(again, as the last turn didn't run) web is done";
+        let mut n = Notice::new("web is done");
+        assert_eq!(n.said(), "web is done");
+        n.unanswered(Unanswered::NotRun);
+        assert_eq!(n.said(), RAN_NOT);
+        assert_eq!(n.clone().into_trigger().line, "web is done");
+
+        let began = marked("web is done", Unanswered::Failed);
+        n.unanswered(Unanswered::Failed);
+        assert_eq!(n.said(), began);
+        n.unanswered(Unanswered::NotRun);
+        assert_eq!(n.said(), began, "it stays said");
+        assert_eq!(n.into_trigger().line, began, "handed back too");
+
+        // One that came marked bears one mark.
+        let mut n = Notice::of(Trigger::line(began.clone()));
+        n.unanswered(Unanswered::NotRun);
+        assert_eq!(n.said(), began);
+        n.unanswered(Unanswered::Failed);
+        assert_eq!(n.said(), began);
     }
 
     #[test]

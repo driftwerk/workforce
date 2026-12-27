@@ -552,7 +552,7 @@ async fn a_notices_turn_that_runs_too_long_is_cut_off_and_its_notices_given_agai
             notices_turns(&llm)
                 .await
                 .into_iter()
-                .find(|t| t.contains("(again, as the last turn didn't run)"))
+                .find(|t| t.contains(super::super::watcher::UNFINISHED))
         })
         .await;
         let given = again.rsplit(NOTICES).next().unwrap_or("");
@@ -666,6 +666,56 @@ async fn a_promise_closed_while_its_notice_waits_is_not_told() {
         let some = format!("{HEAD}\n- ");
         let row = client.query_one(sql, &[&HEAD, &some]).await.unwrap();
         assert_eq!(row.get::<_, i64>(0), 0, "a turn on nothing");
+    })
+    .await;
+}
+
+/// Notices given again say whether the turn they were in began: one that
+/// found the conversation busy didn't run, one the model failed may have
+/// acted.
+#[tokio::test(flavor = "multi_thread")]
+async fn notices_given_again_say_whether_their_turn_began() {
+    use super::super::watcher::UNFINISHED;
+    use super::updates::check_ins_with;
+    use wiremock::matchers::{body_string_contains, method, path};
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let gh = github(0).await;
+        let (overseer, crew, _d, llm) = hub_on(dir.path(), pool.clone(), &gh, FAST).await;
+        let own = overseer
+            .sessions
+            .get_or_create(&check_in_channel("desk"), PERSON, "desk")
+            .unwrap();
+        overseer.sessions.save(&own).unwrap();
+        let busy = hold_session(&overseer, &own.id).await;
+        crew.notify("desk", PERSON, Notice::new("HELD-NOTICE"));
+        eventually("the held one given again", async || {
+            let again = "(again, as the last turn didn't run) HELD-NOTICE";
+            (check_ins_with(&pool, again, false).await > 0).then_some(())
+        })
+        .await;
+        drop(busy);
+        eventually("the held one told", async || {
+            (check_ins_with(&pool, "HELD-NOTICE", true).await > 0).then_some(())
+        })
+        .await;
+
+        let _refuses = wiremock::Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(body_string_contains("FAILED-NOTICE"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(400)
+                    .set_body_json(json!({"error": {"message": "the request failed"}})),
+            )
+            .with_priority(1)
+            .mount_as_scoped(&llm)
+            .await;
+        crew.notify("desk", PERSON, Notice::new("FAILED-NOTICE"));
+        eventually("the failed one given again", async || {
+            let again = format!("{UNFINISHED}FAILED-NOTICE");
+            (check_ins_with(&pool, &again, false).await > 0).then_some(())
+        })
+        .await;
     })
     .await;
 }
