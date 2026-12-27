@@ -630,7 +630,10 @@ mod tests {
             }
         };
         let routine = Saying::Report(EventKind::Routine);
-        let so_far = async || (rows.lock().len(), store.held(c.id).await.unwrap().len());
+        let so_far = async || {
+            let held = store.held(c.id).await.unwrap().len();
+            (rows.lock().len(), held)
+        };
         say("stuck:1", Saying::Answer).await;
         say("stuck:1", routine).await;
         assert_eq!(so_far().await, (1, 0), "posted, never held too");

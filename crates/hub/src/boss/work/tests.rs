@@ -589,7 +589,7 @@ pub(super) async fn an_ask_left_open_comes_back_until_the_person_is_told(
         let stuck = asks::after_turn(store.as_ref(), &c).await.unwrap();
         let ask = store.item(ask.id).await.unwrap().unwrap();
         if times_back == asks::CARRIES_MAX {
-            assert_eq!(stuck, [ask.clone()]);
+            assert_eq!(stuck, std::slice::from_ref(&ask));
             assert_eq!(
                 (ask.state, &ask.holder),
                 (ItemState::Open, &Holder::Boss),
