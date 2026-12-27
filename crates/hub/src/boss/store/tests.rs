@@ -4773,6 +4773,73 @@ mod postgres {
         .await;
     }
 
+    /// Waits until `n` statements wait on a lock of the database `on` is
+    /// on, or `done` says there is nothing more to wait for.
+    async fn waits_on_a_lock(on: &PostgresPool, n: i64, done: impl Fn() -> bool) {
+        let watching = on.get().await.unwrap();
+        for _ in 0..1000 {
+            let waiting: i64 = watching
+                .query_one(
+                    "SELECT count(*) FROM pg_stat_activity \
+                     WHERE datname = current_database() AND wait_event_type = 'Lock'",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            if waiting >= n || done() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("{n} never waited on a lock");
+    }
+
+    /// Replies on several requests lock them by id, however they lie in the
+    /// table: one that waits for the first holds none after it, so another
+    /// can't wait on it in turn.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn replies_on_several_requests_lock_them_in_one_order() {
+        on_postgres(|a, _, pool, _| async move {
+            let main = conversation(&*a, &unique("person"), "main").await;
+            for unreplied in [false, true] {
+                // The later one by id lies first in the table.
+                let mut ids = Vec::new();
+                for first in [0xff, 0] {
+                    let ask = WorkItem {
+                        id: sorted(first),
+                        ..item(main.id, "Audit the migrations", 0)
+                    };
+                    ids.push(a.add_item(&ask).await.unwrap().id);
+                }
+                let [later, earlier] = ids[..] else {
+                    panic!("two requests")
+                };
+                let mut client = pool.get().await.unwrap();
+                let tx = client.transaction().await.unwrap();
+                let lock = "SELECT 1 FROM boss.work_items WHERE id = $1 FOR UPDATE";
+                tx.execute(lock, &[&earlier]).await.unwrap();
+                let (store, both) = (Arc::clone(&a), [later, earlier]);
+                let replying = tokio::spawn(async move {
+                    match unreplied {
+                        false => store.replied(&both, Utc::now()).await,
+                        true => store.unreplied(&both).await,
+                    }
+                });
+                waits_on_a_lock(&pool, 1, || false).await;
+                let free = tx.execute(&format!("{lock} NOWAIT"), &[&later]).await;
+                assert!(free.is_ok(), "the later one is locked first: {free:?}");
+                tx.commit().await.unwrap();
+                replying.await.unwrap().unwrap();
+                for id in [later, earlier] {
+                    let kept = a.item(id).await.unwrap().unwrap();
+                    assert_eq!(kept.replied_at.is_none(), unreplied);
+                }
+            }
+        })
+        .await;
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn hands_of_nested_work_at_once_never_deadlock() {
         on_postgres(|a, b, _, _| async move {

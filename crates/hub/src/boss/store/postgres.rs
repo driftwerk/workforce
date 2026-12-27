@@ -47,6 +47,11 @@ const PRUNE_BATCH: i64 = 5_000;
 
 const OPEN_ITEM: &str = "state NOT IN ('done', 'dropped')";
 
+/// The items `$1`, locked by id: replies on several of the same requests at
+/// once take them in one order, so none waits on another that waits on it.
+const ITEMS_LOCKED: &str =
+    "SELECT id FROM work_items WHERE id = ANY($1) ORDER BY id FOR NO KEY UPDATE";
+
 /// What a conversation's `role` says of its family's Watch.
 const WATCH_ROLE: &str = "watch";
 /// What a conversation's `role` says of a helper.
@@ -2331,7 +2336,10 @@ impl BossStore for PostgresBossStore {
 
     async fn replied(&self, ids: &[Uuid], at: DateTime<Utc>) -> Result<()> {
         self.changed(
-            "UPDATE work_items SET replied_at = GREATEST(replied_at, $2) WHERE id = ANY($1)",
+            &format!(
+                "UPDATE work_items SET replied_at = GREATEST(replied_at, $2) \
+                 WHERE id IN ({ITEMS_LOCKED})"
+            ),
             &[&ids, &at],
         )
         .await
@@ -2340,7 +2348,7 @@ impl BossStore for PostgresBossStore {
 
     async fn unreplied(&self, ids: &[Uuid]) -> Result<()> {
         self.changed(
-            "UPDATE work_items SET replied_at = NULL WHERE id = ANY($1)",
+            &format!("UPDATE work_items SET replied_at = NULL WHERE id IN ({ITEMS_LOCKED})"),
             &[&ids],
         )
         .await
