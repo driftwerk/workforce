@@ -9,7 +9,9 @@ use workforce_common::channels::desk::dm_thread_channel;
 
 use super::conversing::{conversing, with_stores};
 use super::*;
-use crate::boss::store::{ChannelState, Conversation, Notice, NoticeKind, PauseWhy};
+use crate::boss::store::{
+    ChannelState, Conversation, Holder, Notice, NoticeKind, PauseWhy, WorkItem,
+};
 use crate::boss::{BossKey, BossStore};
 
 /// The main conversation of `person` with `boss`, on their Desk DM.
@@ -304,9 +306,11 @@ async fn a_group_boss_keeps_no_channels() {
 
 /// Desk's channel routes, asked with real tokens: a person lists their own
 /// helpers alone, never a channel or a plain thread, retired or not, the
-/// archived asked for too; opening, moving words to, marking, stopping or
-/// resuming a channel is gone, while a helper is still stopped and resumed;
-/// and another person's are none of theirs.
+/// archived asked for too, each with the sessions at its work and its ask's
+/// pull request, answered or not, but no piece of work of its own; opening,
+/// moving words to, marking, stopping or resuming a channel is gone, while a
+/// helper is still stopped and resumed; and another person's are none of
+/// theirs.
 #[tokio::test(flavor = "multi_thread")]
 async fn desk_lists_and_stops_only_the_callers_own_helpers_and_says_channels_are_gone() {
     use crate::remote_mcp::testing::fixture_with_devices;
@@ -383,6 +387,7 @@ async fn desk_lists_and_stops_only_the_callers_own_helpers_and_says_channels_are
                 kind: crate::boss::store::ItemKind::Ask,
                 title: "Can you import last month's invoices?".into(),
                 name: Some("Invoice import".into()),
+                pr: Some("https://github.com/example/app/pull/7".into()),
                 ..crate::boss::work::blank(Uuid::new_v4(), anns.id, now, now)
             })
             .await
@@ -392,6 +397,33 @@ async fn desk_lists_and_stops_only_the_callers_own_helpers_and_says_channels_are
             .ensure_helper(Uuid::new_v4(), &anns, ask, "row-help")
             .await
             .unwrap();
+        let (reading, importing, elsewhere) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        for (title, parent, holder, held_by, pr) in [
+            (
+                "Read the invoices",
+                Some(ask),
+                reading,
+                None,
+                Some("https://github.com/example/app/pull/8"),
+            ),
+            ("Check the totals", Some(ask), reading, None, None),
+            ("Import them", None, importing, Some(helper.id), None),
+            ("Billing export run", None, elsewhere, None, None),
+        ] {
+            store
+                .add_item(&WorkItem {
+                    title: title.into(),
+                    parent,
+                    holder: Holder::Session(holder),
+                    held_by,
+                    pr: pr.map(Into::into),
+                    ..crate::boss::work::blank(Uuid::new_v4(), anns.id, now, now)
+                })
+                .await
+                .unwrap();
+        }
+        let mut at_work = vec![reading.to_string(), importing.to_string()];
+        at_work.sort();
 
         let the_helper_alone = async |when: &str| {
             for archived in ["", "?archived=1"] {
@@ -404,6 +436,19 @@ async fn desk_lists_and_stops_only_the_callers_own_helpers_and_says_channels_are
                 assert_eq!(shown[0]["conversation"], json!(helper.id), "{read}");
                 assert_eq!(shown[0]["helps"], json!(ask), "{read}");
                 assert_eq!(shown[0]["name"], "Invoice import", "{read}");
+                assert_eq!(shown[0]["item"], Value::Null, "no piece of work: {read}");
+                assert_eq!(
+                    shown[0]["pr"], "https://github.com/example/app/pull/7",
+                    "{when}{archived}: {read}"
+                );
+                let mut sessions: Vec<String> = shown[0]["sessions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|s| s["id"].as_str().unwrap().to_string())
+                    .collect();
+                sessions.sort();
+                assert_eq!(sessions, at_work, "{when}{archived}: {read}");
             }
         };
         the_helper_alone("an earlier build's channels").await;

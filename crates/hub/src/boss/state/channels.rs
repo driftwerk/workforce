@@ -7,6 +7,9 @@
 //! family is none of theirs. How far the person has read one is its
 //! thread's read point, moved as any Desk conversation's is.
 
+use std::borrow::Cow;
+use std::collections::HashSet;
+
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -54,6 +57,8 @@ struct ShownChannel {
     ticket: Option<String>,
     /// Its ticket's title, where this hub's Desk has the ticket.
     ticket_title: Option<String>,
+    /// The pull request of its work: a helper's ask's, else the first of
+    /// the work it is at.
     pr: Option<String>,
     opened_at: DateTime<Utc>,
     /// When a done one is archived.
@@ -69,6 +74,8 @@ struct ShownChannel {
     running: bool,
     /// Its notices wait for one of its family's slots.
     queued: bool,
+    /// The sessions at its work, each once: a helper's are those holding
+    /// its ask, what is under it or what it holds.
     sessions: Vec<ShownSession>,
     replies: usize,
     last_at: Option<DateTime<Utc>>,
@@ -224,11 +231,21 @@ async fn shown_channel(
         .item
         .filter(|_| !child.helper)
         .and_then(|id| items.iter().find(|i| i.id == id));
-    let tally = store.tally(c.id).await?;
-    let name = match child.helps() {
-        Some(ask) => store.item(ask).await?.as_ref().map(work::name_of),
+    let ask = match child.helps() {
+        Some(id) => match items.iter().find(|i| i.id == id) {
+            Some(open) => Some(Cow::Borrowed(open)),
+            None => store.item(id).await?.map(Cow::Owned),
+        },
         None => None,
     };
+    let doing: Vec<&WorkItem> = match (item, child.helps()) {
+        (Some(top), _) => std::iter::once(top)
+            .chain(work::under(items, top.id))
+            .collect(),
+        (None, Some(id)) => helper_work(items, c.id, id),
+        (None, None) => Vec::new(),
+    };
+    let tally = store.tally(c.id).await?;
     let (read, unread) = floor.map_or((None, None), |floor| {
         crate::desk_reads::unread_on(
             found.sessions(),
@@ -254,17 +271,6 @@ async fn shown_channel(
         .filter(|m| matches!(m.role, MessageRole::User | MessageRole::Assistant))
         .filter(|m| m.desk.as_ref().is_none_or(|d| !d.is_aside()))
         .collect();
-    let sessions = item
-        .map(|top| {
-            std::iter::once(top)
-                .chain(work::under(items, top.id))
-                .filter_map(|i| match i.holder {
-                    Holder::Session(id) => Some(shown_session(r, id)),
-                    _ => None,
-                })
-                .collect()
-        })
-        .unwrap_or_default();
     Ok(ShownChannel {
         conversation: c.id,
         item: item.map(|i| i.id),
@@ -276,10 +282,13 @@ async fn shown_channel(
             (None, true) => channels::WATCH_TITLE.into(),
             (None, false) => String::new(),
         },
-        name,
+        name: ask.as_deref().map(work::name_of),
         ticket: item.and_then(|i| i.ticket.clone()),
         ticket_title: ticket_title(r, item.and_then(|i| i.ticket.as_deref())).await,
-        pr: item.and_then(|i| i.pr.clone()),
+        pr: ask
+            .as_deref()
+            .and_then(|a| a.pr.clone())
+            .or_else(|| doing.iter().find_map(|i| i.pr.clone())),
         opened_at: c.created_at,
         archives_at: c.archives_at(item, ARCHIVE_AFTER),
         slack: slack::permalink(&found.service, store, c)
@@ -298,7 +307,7 @@ async fn shown_channel(
         resumable: c.pause.as_ref().is_some_and(|p| p.why.resumable()),
         running: tally.given > 0,
         queued: tally.given == 0 && tally.pending > 0 && c.pause.is_none(),
-        sessions,
+        sessions: sessions_at(r, &doing),
         replies: said.len(),
         last_at: said.last().map(|m| m.timestamp),
         needs: store.open_asks(c.id, NEEDS_COUNTED).await?.len(),
@@ -308,6 +317,30 @@ async fn shown_channel(
         read,
         unread,
     })
+}
+
+/// The open work of `items` helper `helper` is at for its ask `ask`: the
+/// ask, what is under it, and what the helper holds, in the list's order.
+fn helper_work(items: &[WorkItem], helper: Uuid, ask: Uuid) -> Vec<&WorkItem> {
+    let under: HashSet<Uuid> = work::under(items, ask).iter().map(|i| i.id).collect();
+    items
+        .iter()
+        .filter(|i| i.id == ask || i.held_by == Some(helper) || under.contains(&i.id))
+        .collect()
+}
+
+/// The sessions holding `doing`, each once, in its order.
+fn sessions_at(r: &Routes, doing: &[&WorkItem]) -> Vec<ShownSession> {
+    let mut seen = HashSet::new();
+    doing
+        .iter()
+        .filter_map(|i| match i.holder {
+            Holder::Session(id) => Some(id),
+            _ => None,
+        })
+        .filter(|id| seen.insert(*id))
+        .map(|id| shown_session(r, id))
+        .collect()
 }
 
 /// The person's timezone, as this hub's Desk keeps it.
