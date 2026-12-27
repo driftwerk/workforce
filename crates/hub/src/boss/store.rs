@@ -1001,9 +1001,9 @@ pub trait BossStore: Send + Sync {
     /// it; each notice of its not done that `told` words for its main
     /// recorded there, oldest first, each watch's end as well as it ended,
     /// what it holds handed back to main with the sessions on it, and every
-    /// notice of its not done left done with `note`. The helper as it is now and whether main was told
-    /// or asked anything, or `None` when it was started again since or is
-    /// no helper.
+    /// notice of its not done left done with `note`. The helper as it is now
+    /// and whether main was told or asked anything, or `None` when it was
+    /// started again since or is no helper.
     async fn end_helper(
         &self,
         id: Uuid,

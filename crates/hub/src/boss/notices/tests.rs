@@ -2027,23 +2027,25 @@ async fn unseen_waits_its_patience(dedupe: String) {
     .await;
 }
 
-/// What no Desk here shows, claimed by a replica that stopped as its
-/// channel retired, is asked of main once the claim lapses, however long
-/// past its patience: never looked past unasked.
+/// What no Desk here shows, a turn of its channel's finished and a replica
+/// claimed as the channel retired, is left to that claim, then asked of
+/// main once the claim lapses, however long past its patience it waited:
+/// never looked past unasked.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_question_whose_claim_lapsed_as_its_channel_retired_is_asked_of_main() {
     with_stores(|pool, store| async move {
         let dir = tempfile::tempdir().unwrap();
-        let (_crew, _d, conversation, _llm) = bossed_on(
+        let (_, _crew, _d, _llm) = crate::desk_crew::tests::overseeing_conversing_unswept(
             dir.path(),
-            pool,
-            &store,
+            pool.clone(),
             FOLLOWING,
-            Arc::new(LocalBus::default()),
-            BRISK,
+            Arc::clone(&store),
         )
         .await;
-        let main = store.conversation(conversation).await.unwrap().unwrap();
+        let main = store
+            .ensure(Uuid::new_v4(), &BossKey::main(BOSS, PERSON))
+            .await
+            .unwrap();
         let child = store
             .ensure_child(Uuid::new_v4(), &main, None, "row-1")
             .await
@@ -2060,31 +2062,56 @@ async fn a_question_whose_claim_lapsed_as_its_channel_retired_is_asked_of_main()
             digest: None,
         };
         let seq = store.record(&asked).await.unwrap().unwrap();
-        assert!(store.claim_ask(child.id, seq, Utc::now()).await.unwrap());
+        let set = async |sql: &str| {
+            pool.get()
+                .await
+                .unwrap()
+                .execute(sql, &[&seq])
+                .await
+                .unwrap();
+        };
+        set(
+            "UPDATE boss.inbox SET recorded_at = now() - interval '1 hour', \
+             wait_claimed_at = now() + interval '1 hour' WHERE seq = $1",
+        )
+        .await;
+        let asked_of_main = async || -> Vec<String> {
+            store
+                .open_asks(main.id, 10)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|n| n.notice.dedupe)
+                .collect()
+        };
         let bosses = Bosses::local(Arc::clone(&store));
         let retired = crate::boss::channels::retire(&bosses, main.id)
             .await
             .unwrap();
         assert_eq!(retired.iter().map(|c| c.id).collect::<Vec<_>>(), [child.id]);
         assert_eq!(
-            store.open_asks(main.id, 10).await.unwrap(),
-            Vec::new(),
+            asked_of_main().await,
+            Vec::<String>::new(),
             "left to the replica giving it"
         );
+        assert_eq!(
+            store
+                .noticed(child.id, &dedupe)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            crate::boss::store::NoticeState::Done,
+            "left done in its channel, as a turn finishing it leaves it"
+        );
 
-        tokio::time::sleep(PAST_PATIENCE).await;
+        set("UPDATE boss.inbox SET wait_claimed_at = now() - interval '1 hour' WHERE seq = $1")
+            .await;
         let again = crate::boss::channels::retire(&bosses, main.id)
             .await
             .unwrap();
         assert_eq!(again.iter().map(|c| c.id).collect::<Vec<_>>(), [child.id]);
-        let moved: Vec<String> = store
-            .open_asks(main.id, 10)
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|n| n.notice.dedupe)
-            .collect();
-        assert_eq!(moved, [dedupe], "main is asked it");
+        assert_eq!(asked_of_main().await, [dedupe], "main is asked it");
     })
     .await;
 }
