@@ -3892,6 +3892,21 @@ rules:
             use tokio::sync::broadcast;
             use workforce_common::settings::WorkforceConfig;
 
+            // Before anything of the hub's opens files of its own: a Mac app
+            // starts with room for 256.
+            #[cfg(unix)]
+            match workforce_common::open_files::raise(workforce_common::open_files::SERVER) {
+                Ok(limit) => tracing::info!(
+                    from = limit.from,
+                    to = limit.to,
+                    "the hub's open files limit"
+                ),
+                Err(error) => tracing::warn!(
+                    %error,
+                    "the hub's open files limit could not be raised; it may run out of open files"
+                ),
+            }
+
             let config_path = config.clone();
             let mut wf_config = if config.exists() {
                 WorkforceConfig::load(&config)?
@@ -5688,11 +5703,10 @@ rules:
                     // missing (the harbor failure mode), instead of the
                     // opaque os-error-2 every spawn would produce.
                     cc_service.spawn_cli_health_probe().await;
-                    // Hourly refresh of every project's base clones so the
-                    // first /cc of the day doesn't pay the wallclock cost
-                    // of fetching weeks of drift. Belt-and-braces with the
-                    // on-/cc auto-refresh from PR1.
-                    cc_service.spawn_periodic_project_refresh(std::time::Duration::from_secs(3600));
+                    cc_service.spawn_periodic_project_refresh(
+                        std::time::Duration::from_secs(3600),
+                        Arc::clone(&default_service.leader_gate),
+                    );
                     // Sweep idle per-session turn locks every 5 minutes so the
                     // `turn_locks` map doesn't grow unbounded with distinct
                     // session keys over the process lifetime.

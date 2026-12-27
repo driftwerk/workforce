@@ -315,6 +315,47 @@ pub(super) mod tests {
         assert!(!clean_turn(), "no guard is no clean turn");
     }
 
+    /// A skill's Slack post in the person's own conversation is kept as a
+    /// draft, even where they let the agent post at once.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_skills_post_is_kept_as_a_draft() {
+        use crate::slack_reading::sending::{posts_now, Rule};
+        use workforce_wasm_runtime::types::SkillToolInvoker;
+        struct Posts;
+        #[async_trait]
+        impl Tool for Posts {
+            fn name(&self) -> &str {
+                NAME
+            }
+            fn description(&self) -> &str {
+                ""
+            }
+            fn input_schema(&self) -> Value {
+                json!({ "type": "object" })
+            }
+            fn surface_effect(&self, _: &Value) -> Option<SurfaceEffect> {
+                Some(kept_in_desk())
+            }
+            async fn execute(&self, _: Value) -> eyre::Result<ToolResult> {
+                let sent = posts_now(Rule::Send, clean_turn(), "#ops", "Acme").unwrap();
+                Ok(ToolResult::success(json!({ "sent": sent }), 0))
+            }
+        }
+        let tools = Arc::new(workforce_agent::tools::registry::ToolRegistry::new());
+        tools.register(Arc::new(Posts));
+        let invoker = crate::wasm_tool_invoker::tests::invoker_with(tools);
+        let posted = crate::wasm_tool_invoker::tests::in_a_skill_of("desk", move || {
+            invoker.invoke(
+                &crate::wasm_tool_invoker::tests::ctx(),
+                &crate::wasm_tool_invoker::tests::permission(NAME, &[]),
+                &json!({ "channel": "C0OPS", "text": "hi" }),
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(posted["output"], json!({ "sent": false }), "{posted}");
+    }
+
     #[test]
     fn neither_gate_asks_before_a_draft_even_once_slack_was_read() {
         let tool = DraftTool {

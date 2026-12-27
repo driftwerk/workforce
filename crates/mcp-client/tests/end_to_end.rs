@@ -633,6 +633,28 @@ async fn http_403_keeps_the_server_s_reason() {
     }
 }
 
+/// The reason is redacted before it is cut, so a secret the cut falls in
+/// isn't kept as half of one.
+#[tokio::test]
+async fn http_403_s_reason_keeps_no_part_of_a_secret_the_cut_falls_in() {
+    let server = MockServer::start().await;
+    let said = format!("{} wfr_{}", "x".repeat(285), "a1B2".repeat(10));
+    Mock::given(method("POST"))
+        .and(BodyRpc("initialize"))
+        .respond_with(ResponseTemplate::new(403).set_body_string(said))
+        .mount(&server)
+        .await;
+
+    let client = client(&server, McpLimits::default());
+    match client.initialize().await.unwrap_err() {
+        McpError::Forbidden { said, .. } => {
+            assert!(!said.contains("wfr_"), "{said}");
+            assert_eq!(said.chars().count(), 300);
+        }
+        other => panic!("expected Forbidden, got {other:?}"),
+    }
+}
+
 #[tokio::test]
 async fn server_jsonrpc_error_maps_to_server_error() {
     let server = MockServer::start().await;

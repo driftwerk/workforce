@@ -1237,6 +1237,9 @@ pub enum DeskSignal {
     /// The theme the person's Desk is drawn in changed: their phones read it
     /// again.
     Appearance,
+    /// How the person's agents sound, or a voice key, changed: their phones
+    /// read it again.
+    Voices,
 }
 
 impl DeskSignal {
@@ -1254,6 +1257,7 @@ impl DeskSignal {
             Self::Talks => "talks_changed",
             Self::Drafts => "drafts_changed",
             Self::Appearance => "appearance_changed",
+            Self::Voices => "voices_changed",
         }
     }
 
@@ -1271,6 +1275,7 @@ impl DeskSignal {
             Self::Talks => "desk.talks",
             Self::Drafts => "desk.slack_drafts",
             Self::Appearance => "desk.appearance",
+            Self::Voices => "desk.phone_voices",
         }
     }
 
@@ -1309,6 +1314,7 @@ impl DeskSignal {
             Self::Talks,
             Self::Drafts,
             Self::Appearance,
+            Self::Voices,
         ]
         .into_iter()
         .find(|s| s.frame() == frame)
@@ -1382,6 +1388,12 @@ pub struct TurnSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progress: Option<TurnProgress>,
 }
+
+/// The feature a hub declares whose agents' talks with agents on other hubs
+/// go through `talk.send` alone, so the other hub holds them to its limits. A
+/// hub with only [`DeskSignal::Talks`]' feature sends them as `agent.chat`,
+/// with all the powers of the key it was given: no limit can be promised.
+pub const TALKS_HELD_FEATURE: &str = "desk.talks_held";
 
 /// The feature a hub that sends a live Desk turn's [`TurnProgress`] declares.
 pub const PROGRESS_FEATURE: &str = "desk.progress";

@@ -1,7 +1,10 @@
 //! A conversation beside the person's main one with their boss (DW-927): a
-//! channel for one piece of work, or a thread of main's DM. Each is a child
+//! helper, the Watch, or, until they were retired (DW-1231 §3.5), a channel
+//! for one piece of work or a thread of main's DM. Each is a child
 //! conversation with its own turns, inbox and transcript, so none of them
 //! waits on another; its Desk view is the thread on a row of main's DM.
+
+use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use eyre::{eyre, Result};
@@ -14,10 +17,9 @@ use workforce_desk::crew::Turn;
 
 use super::notices::quoted_own;
 use super::store::{
-    BossStore, ChannelState, Child, Conversation, Holder, ItemKind, NewNotice, Notice, NoticeKind,
-    PauseWhy, WorkItem,
+    BossStore, ChannelState, Child, Conversation, NewNotice, Notice, NoticeKind, PauseWhy, WorkItem,
 };
-use super::{dm, work, Bosses};
+use super::{dm, notices, work, Bosses};
 use crate::conversation_seed::{render, SeedLine, SeedScope};
 
 /// The feature a hub that keeps work channels offers Desk: whether a
@@ -29,9 +31,8 @@ pub(crate) const FEATURE: &str = "boss.work_channels";
 pub(crate) const RESUME_FEATURE: &str = "boss.channel_resume";
 
 /// What the DM of a person's main conversation keeps once their Desk said,
-/// on its link, that it shows work channels: until then their boss opens
-/// none, whatever their `channels` setting says, and they keep the threads
-/// of their DM alone.
+/// on its link, that it shows work channels: until then their boss keeps
+/// no Watch beside it.
 const SHOWN: &str = "desk_shows_channels";
 
 /// Keeps, in the person's DM session `dm`, that their Desk shows channels.
@@ -43,10 +44,10 @@ pub(crate) fn shows(sessions: &dyn SessionStore, dm: &str) -> Result<()> {
     )
 }
 
-/// Whether `c`'s family keeps work channels: its person's setting is `on`,
-/// it is their own main family, and their Desk shows them.
-pub(crate) fn kept(sessions: &dyn SessionStore, c: &Conversation, on: bool) -> Result<bool> {
-    if !on || c.key.family() != super::BossKey::MAIN {
+/// Whether `c`'s family keeps a Watch: it is its person's own main family,
+/// and their Desk shows its children. Their `channels` setting has no say.
+pub(crate) fn kept(sessions: &dyn SessionStore, c: &Conversation) -> Result<bool> {
+    if c.key.family() != super::BossKey::MAIN {
         return Ok(false);
     }
     Ok(sessions
@@ -54,10 +55,142 @@ pub(crate) fn kept(sessions: &dyn SessionStore, c: &Conversation, on: bool) -> R
         .is_some_and(|dm| dm.metadata.get(SHOWN) == Some(&serde_json::Value::Bool(true))))
 }
 
-/// Why no channel is opened or given work while the person's Desk doesn't
-/// show channels yet, their setting on.
-pub(crate) const UNSHOWN: &str =
-    "The person's Desk doesn't show work channels yet: this work stays with you in main.";
+/// What a channel or thread of main's DM is answered with, retired
+/// (DW-1231 §3.5): its words reach main, and longer work gets a helper.
+pub(crate) const RETIRED: &str = "channels are retired; start a helper with crew.helper";
+
+/// What the notices a retired child left undone are left as.
+const RETIRED_NOTE: &str = "its channel was retired";
+
+/// Retires `main`'s channels and the plain threads of its DM
+/// ([`BossStore::retire`]): what they acted on main's again, what was left
+/// for them told to main, what they were asked and left unanswered asked of
+/// main ([`settled`]), and main told once of the open work that came back,
+/// what the person stopped apart and left waiting on them.
+/// Any replica may call it, however often and however many at once: each
+/// child is retired by one call. The children retired now.
+pub(crate) async fn retire(bosses: &Bosses, main: Uuid) -> Result<Vec<Conversation>> {
+    let store = bosses.store.as_ref();
+    let at = store.now().await?;
+    let lapsed = claims_lapsed(bosses, at);
+    if !store.retire_due(main, lapsed).await? {
+        return Ok(Vec::new());
+    }
+    let beside: Vec<Conversation> = store
+        .children(main, true)
+        .await?
+        .into_iter()
+        .filter(|c| c.child.as_ref().is_some_and(|k| !k.helper && !k.watch))
+        .collect();
+    let settled = settled(bosses, &beside).await;
+    let items = store.items(main, false).await?;
+    let told = |child: &Conversation, left: &Notice| {
+        let item = child
+            .child
+            .as_ref()
+            .and_then(|k| k.item.or(k.retired_item))
+            .and_then(|id| items.iter().find(|i| i.id == id));
+        left_told(child, &named_by(child, item), false, at, left)
+    };
+    let back = |carried: &[WorkItem], stopped: &[WorkItem]| came_back(main, carried, stopped, at);
+    let retired = store
+        .retire(main, RETIRED_NOTE, &settled, lapsed, &told, &back)
+        .await?;
+    if !retired.is_empty() {
+        tracing::info!(%main, retired = retired.len(), "a main conversation's channels were retired");
+        bosses.bus.kick(main).await;
+    }
+    Ok(retired)
+}
+
+/// Before when, at `now`, a replica's claim on a question of `bosses`' to
+/// give the person lapsed ([`notices::claims_lapsed`]).
+pub(crate) fn claims_lapsed(bosses: &Bosses, now: DateTime<Utc>) -> DateTime<Utc> {
+    notices::claims_lapsed(crate::desk_crew::for_bosses(&bosses.store).as_deref(), now)
+}
+
+/// The seqs of the questions `children` were asked that their boss's Desk
+/// here knows are answered ([`notices::settled_in`]): none where it can't
+/// say, so their main is asked those.
+pub(crate) async fn settled(bosses: &Bosses, children: &[Conversation]) -> Vec<i64> {
+    let Some(crew) = crate::desk_crew::for_bosses(&bosses.store) else {
+        return Vec::new();
+    };
+    let (crew, store) = (crew.as_ref(), bosses.store.as_ref());
+    futures::future::join_all(children.iter().map(|c| async move {
+        notices::settled_in(crew, store, &c.key.agent, c.id)
+            .await
+            .unwrap_or_else(|e| {
+                tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the questions of a conversation being closed couldn't be read: main is asked them all");
+                Vec::new()
+            })
+    }))
+    .await
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+/// What tells `main` of the open work its retired channels held, back with
+/// it now, at `at`: `carried`, to carry on, and `stopped`, which the person
+/// stopped in its channel and is left waiting on them, apart. Once for that
+/// work; `None` when none came.
+fn came_back(
+    main: Uuid,
+    carried: &[WorkItem],
+    stopped: &[WorkItem],
+    at: DateTime<Utc>,
+) -> Option<NewNotice> {
+    let mut ids: Vec<String> = carried
+        .iter()
+        .chain(stopped)
+        .map(|i| i.id.to_string())
+        .collect();
+    ids.sort();
+    let listed = |said: &str, items: &[WorkItem]| {
+        (!items.is_empty()).then(|| {
+            std::iter::once(said.to_string())
+                .chain(
+                    items
+                        .iter()
+                        .map(|i| format!("- {}: “{}”", work::handle(i.id), i.title)),
+                )
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+    };
+    let text: Vec<String> = [
+        listed(CAME_BACK_SAID, carried),
+        listed(STOPPED_SAID, stopped),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    (!text.is_empty()).then(|| NewNotice {
+        conversation: main,
+        kind: NoticeKind::Channel,
+        source: "hub".into(),
+        about: None,
+        dedupe: format!(
+            "{CAME_BACK}{}",
+            Uuid::new_v5(&main, ids.join(",").as_bytes())
+        ),
+        text: text.join("\n\n"),
+        at,
+        digest: None,
+    })
+}
+
+/// What [`came_back`]'s notice is kept by begins with: no [`Event`]'s, so
+/// it wakes main.
+const CAME_BACK: &str = "channels-retired:";
+
+/// What [`came_back`]'s notice tells main, before the work.
+const CAME_BACK_SAID: &str = "Work channels are retired, so the work they held is yours again in main, with the sessions on it. Close what is done with crew.work, and carry on the rest:";
+
+/// What [`came_back`]'s notice tells main, before the work the person
+/// stopped in its channel.
+const STOPPED_SAID: &str = "The person stopped this work in its channel, so it is yours again in main but left waiting on them: don't carry it on until they say to go on.";
 
 /// How long a done child with no ticket closed stays in its family's list
 /// before it is archived (DW-927 §12).
@@ -67,6 +200,45 @@ pub(crate) const ARCHIVE_AFTER: chrono::Duration = chrono::Duration::days(7);
 /// sweep finds them: how many.
 pub(crate) async fn archive(store: &dyn BossStore) -> Result<u64> {
     store.archive_due(store.now().await? - ARCHIVE_AFTER).await
+}
+
+/// The rows of `person`'s DM with the boss `agent` whose threads are work
+/// channels retired with no helper on them since, each with when it was
+/// retired: kept, but left out of the DM's threads. A row another child
+/// stands on is that child's, and one whose channel asks the person
+/// something still is the channel's.
+pub(crate) async fn retired_rows(
+    store: &dyn BossStore,
+    person: &str,
+    agent: &str,
+) -> Result<HashMap<String, DateTime<Utc>>> {
+    let mut children = Vec::new();
+    for main in store
+        .of_person(person)
+        .await?
+        .iter()
+        .filter(|c| c.key.agent == agent)
+    {
+        children.extend(store.children(main.id, true).await?);
+    }
+    let (retired, standing): (Vec<Conversation>, Vec<Conversation>) = children
+        .into_iter()
+        .partition(|c| c.child.as_ref().is_some_and(Child::is_retired_channel));
+    let standing: HashSet<&str> = standing.iter().filter_map(Conversation::anchor).collect();
+    let mut rows = HashMap::new();
+    for (c, row, at) in retired
+        .iter()
+        .filter_map(|c| {
+            let k = c.child.as_ref()?;
+            Some((c, k.anchor.as_str(), k.retired_at?))
+        })
+        .filter(|(_, row, _)| !standing.contains(row))
+    {
+        if store.open_asks(c.id, 1).await?.is_empty() {
+            rows.insert(row.to_string(), at);
+        }
+    }
+    Ok(rows)
 }
 
 /// How many children a family keeps open at once.
@@ -88,24 +260,6 @@ pub(crate) async fn room(store: &dyn BossStore, main: &Conversation) -> Result<b
         })
         .count();
     Ok(open < MAX_OPEN)
-}
-
-/// Tells `main`, once, that `item` stays with it, its family being full.
-async fn kept_in_main(store: &dyn BossStore, main: &Conversation, item: &WorkItem) -> Result<()> {
-    let notice = NewNotice {
-        conversation: main.id,
-        kind: NoticeKind::Channel,
-        source: "hub".into(),
-        about: Some(format!("item:{}", item.id)),
-        dedupe: format!("channels-full:{}", item.id),
-        text: format!(
-            "“{}” stays with you, not in a channel of its own: {FULL}",
-            item.title
-        ),
-        at: store.now().await?,
-        digest: None,
-    };
-    store.record(&notice).await.map(|_| ())
 }
 
 /// The claim on the `n`th of the slots the child `c`'s family runs its
@@ -261,169 +415,6 @@ pub(crate) async fn keep_watch(
     Ok(watch)
 }
 
-/// The id of the row of main's DM the channel for `item` hangs on.
-fn anchor_of(main: Uuid, item: Uuid) -> String {
-    Uuid::new_v5(&main, format!("channel:{item}").as_bytes()).to_string()
-}
-
-/// The channel of `main`, a main conversation, for its top-level work
-/// `item`, opened when it has none and reopened when it was closed: the
-/// thread on a row of main's DM naming it, the item and its sessions
-/// handed to it, its brief its first notice and main told it opened. Each
-/// step is idempotent, so a replica that stops half way is finished by the
-/// next caller.
-pub(crate) async fn open(
-    bosses: &Bosses,
-    sessions: &dyn SessionStore,
-    main: &Conversation,
-    item: &WorkItem,
-) -> Result<Conversation> {
-    if item.conversation != main.id || item.parent.is_some() {
-        return Err(eyre!(
-            "a channel is for a piece of work at the top of its main conversation's list"
-        ));
-    }
-    let anchor = anchor_of(main.id, item.id);
-    let mut child = child_on(bosses, sessions, main, Some(item.id), &anchor).await?;
-    if child
-        .child
-        .as_ref()
-        .is_some_and(|c| c.state != ChannelState::Open)
-    {
-        child = bosses
-            .store
-            .set_channel_state(child.id, ChannelState::Open)
-            .await?
-            .ok_or_else(|| eyre!("the channel {} is gone", child.id))?;
-    }
-    dm::keep_once(
-        sessions,
-        main.id,
-        &anchor_row(&anchor, &child, &format!("#{}", item.title)),
-    )?;
-    bosses.store.hand(item.id, child.id).await?;
-    let items = bosses.store.items(main.id, false).await?;
-    let brief = [
-        Some(work::read_whole(&items, item)),
-        said(sessions, main.id, None, SeedScope::Main)?,
-    ];
-    begun(bosses, &child, BRIEF, brief).await?;
-    tell_main(bosses, &child, Event::Opened, &item.id.to_string(), "").await?;
-    Ok(child)
-}
-
-/// Opens a channel beside `main` for each open goal or task at the top of
-/// its list that main acts on, that a session holds, or holds a part of,
-/// and that never had a channel: the work a boss starts a session for gets
-/// a channel of its own while the family has room, and work main took back
-/// stays with it. The person's asks are a helper's, never a channel's.
-pub(crate) async fn spread(
-    bosses: &Bosses,
-    sessions: &dyn SessionStore,
-    main: &Conversation,
-) -> Result<()> {
-    let items = bosses.store.items(main.id, true).await?;
-    let had: Vec<Uuid> = bosses
-        .store
-        .children(main.id, true)
-        .await?
-        .iter()
-        .filter_map(|c| c.child.as_ref().and_then(|c| c.item))
-        .collect();
-    let taken_up = |top: &WorkItem| {
-        std::iter::once(top)
-            .chain(work::under(&items, top.id))
-            .any(|i| matches!(i.holder, Holder::Session(_)))
-    };
-    for top in items
-        .iter()
-        .filter(|i| i.parent.is_none() && i.held_by.is_none() && !had.contains(&i.id))
-        .filter(|i| i.kind != ItemKind::Ask && taken_up(i))
-    {
-        match room(bosses.store.as_ref(), main).await? {
-            true => open(bosses, sessions, main, top).await.map(drop)?,
-            false => kept_in_main(bosses.store.as_ref(), main, top).await?,
-        }
-    }
-    Ok(())
-}
-
-/// The thread of `main`'s DM on its row `anchor`, kept in the session
-/// `session`, as a conversation of its own: made and briefed the first
-/// time.
-pub(crate) async fn thread(
-    bosses: &Bosses,
-    sessions: &dyn SessionStore,
-    main: &Conversation,
-    session: Uuid,
-    anchor: &str,
-) -> Result<Conversation> {
-    let child = ensured(bosses, sessions, session, main, None, anchor).await?;
-    let brief = [
-        on_row(sessions, main.id, anchor)?,
-        said(sessions, main.id, None, SeedScope::Main)?,
-    ];
-    begun(bosses, &child, BRIEF, brief).await?;
-    Ok(child)
-}
-
-/// What the row `anchor` of `main`'s DM says, which a thread on it is
-/// about: a question to the person is settled with what they answer there.
-fn on_row(sessions: &dyn SessionStore, main: Uuid, anchor: &str) -> Result<Option<String>> {
-    Ok(sessions.get(&main.to_string())?.and_then(|dm| {
-        dm.messages
-            .iter()
-            .find(|m| m.id == anchor)
-            .map(|m| {
-                format!(
-                    "This thread is on this row of your DM with the person: “{}”. When it asks them something and they answer here, carry their answer out and settle it with crew.ask_person action settle.",
-                    m.content.trim()
-                )
-            })
-    }))
-}
-
-/// The child of `main` for `item`, or the thread on `anchor`, in the
-/// thread session of main's DM on `anchor`.
-pub(crate) async fn child_on(
-    bosses: &Bosses,
-    sessions: &dyn SessionStore,
-    main: &Conversation,
-    item: Option<Uuid>,
-    anchor: &str,
-) -> Result<Conversation> {
-    let session = sessions.get_or_create(
-        &dm_thread_channel(anchor),
-        &main.key.person,
-        &main.key.agent,
-    )?;
-    let id = session.id.parse().map_err(|_| {
-        eyre!(
-            "the thread session {} has no id a conversation can take",
-            session.id
-        )
-    })?;
-    ensured(bosses, sessions, id, main, item, anchor).await
-}
-
-/// The child of `main` in `session`, for `item` or the thread on `anchor`,
-/// with its session marked as its own boss conversation.
-async fn ensured(
-    bosses: &Bosses,
-    sessions: &dyn SessionStore,
-    session: Uuid,
-    main: &Conversation,
-    item: Option<Uuid>,
-    anchor: &str,
-) -> Result<Conversation> {
-    let child = bosses
-        .store
-        .ensure_child(session, main, item, anchor)
-        .await?;
-    super::conversation::mark(sessions, &session.to_string(), &child.key)?;
-    Ok(child)
-}
-
 /// Tells the person's Desks, on every replica, that `c`, a child, begins a
 /// turn on `batch` they didn't start there: none of it is their words.
 pub(crate) async fn turning(c: &Conversation, batch: &[Notice]) {
@@ -441,24 +432,6 @@ pub(crate) async fn changed(c: &Conversation) {
     };
     push.channel_turning(&c.key.person, &c.key.agent, &dm_thread_channel(anchor))
         .await;
-}
-
-/// What a channel's or a thread's brief is kept once as.
-const BRIEF: &str = "channel:brief";
-
-/// Gives `child` its brief, once for `dedupe`, and wakes it.
-pub(crate) async fn begun(
-    bosses: &Bosses,
-    child: &Conversation,
-    dedupe: &str,
-    brief: impl IntoIterator<Item = Option<String>>,
-) -> Result<()> {
-    let store = bosses.store.as_ref();
-    if let Some(notice) = briefing(child, dedupe, brief, store.now().await?) {
-        store.record(&notice).await?;
-    }
-    bosses.bus.kick(child.id).await;
-    Ok(())
 }
 
 /// `child`'s brief, kept once for `dedupe`, of the parts of `brief` there
@@ -529,7 +502,7 @@ impl Event {
             Self::Notes => "notes for you",
             Self::Off => "paused with channels off",
             Self::Wrote => {
-                "was written to by the person where it can't answer them now (channels off, or a helper that ended); answer them here in main"
+                "was written to by the person where it can't answer them now (a retired channel, or a helper that ended); answer them here in main"
             }
             Self::Blocked => "has a session blocked",
             Self::Followed => "has news the person asked to hear",
@@ -537,7 +510,8 @@ impl Event {
             Self::Unheard => "ended before it acted on what you told it, which is yours again",
         };
         let shown = match self {
-            Self::Says | Self::Notes | Self::Wrote | Self::Unheard => work::clip(text, SAYS_SHOWN),
+            Self::Wrote => text.to_string(),
+            Self::Says | Self::Notes | Self::Unheard => work::clip(text, SAYS_SHOWN),
             _ => work::clip(text.lines().next().unwrap_or_default(), LINE_SHOWN),
         };
         let from = match self {
@@ -667,7 +641,8 @@ fn to_main(
 /// it once. It passes on nothing of its own running: its briefs, its
 /// carry-ons (main's own come for the work it takes back), its plan
 /// limit's, settings' and roundups' lines (main has its own), nor a
-/// question already looked past.
+/// question already looked past or that a replica claimed to give the
+/// person.
 pub(crate) async fn left_for_main(
     store: &dyn BossStore,
     child: &Conversation,
@@ -678,39 +653,54 @@ pub(crate) async fn left_for_main(
         store.now().await?,
         child.clone(),
     );
-    Ok(move |left: &Notice| {
-        let told = |event: Event| {
-            let text = event.told(&name, &left.notice.text);
-            to_main(&child, event, &left.notice.dedupe, text, at)
-        };
-        match left.notice.kind {
-            NoticeKind::Person | NoticeKind::PersonElsewhere => Some(told(Event::Wrote)),
-            NoticeKind::Handed if super::helpers::from_main(&left.notice) => {
-                (!by_main).then(|| told(Event::Unheard))
-            }
-            NoticeKind::Handed
-            | NoticeKind::CarryOn
-            | NoticeKind::Limit
-            | NoticeKind::Preference
-            | NoticeKind::Roundup => None,
-            NoticeKind::Asked if left.waited_at.is_some() => None,
-            NoticeKind::TurnEnd
-            | NoticeKind::Asked
-            | NoticeKind::Request
-            | NoticeKind::Failed
-            | NoticeKind::Delivery
-            | NoticeKind::WatchEnd
-            | NoticeKind::Due
-            | NoticeKind::Quiet
-            | NoticeKind::Plan
-            | NoticeKind::Channel
-            | NoticeKind::Talk
-            | NoticeKind::Draft => Some(NewNotice {
-                conversation: child.root(),
-                ..left.notice.clone()
-            }),
+    Ok(move |left: &Notice| left_told(&child, &name, by_main, at, left))
+}
+
+/// What the person's words in main an earlier build moved to a channel were
+/// kept there by, before the row they were moved from.
+const MOVED: &str = "moved:";
+
+/// What [`left_for_main`] tells `child`'s main of `left`, `child` named
+/// `name`, at `at`: the person's words, moved to it from main too, as theirs.
+fn left_told(
+    child: &Conversation,
+    name: &str,
+    by_main: bool,
+    at: DateTime<Utc>,
+    left: &Notice,
+) -> Option<NewNotice> {
+    let told = |event: Event| {
+        let text = event.told(name, &left.notice.text);
+        to_main(child, event, &left.notice.dedupe, text, at)
+    };
+    match left.notice.kind {
+        NoticeKind::Person | NoticeKind::PersonElsewhere => Some(told(Event::Wrote)),
+        NoticeKind::Handed if left.notice.dedupe.starts_with(MOVED) => Some(told(Event::Wrote)),
+        NoticeKind::Handed if super::helpers::from_main(&left.notice) => {
+            (!by_main).then(|| told(Event::Unheard))
         }
-    })
+        NoticeKind::Handed
+        | NoticeKind::CarryOn
+        | NoticeKind::Limit
+        | NoticeKind::Preference
+        | NoticeKind::Roundup => None,
+        NoticeKind::Asked if left.waited_at.is_some() || left.wait_claimed_at.is_some() => None,
+        NoticeKind::TurnEnd
+        | NoticeKind::Asked
+        | NoticeKind::Request
+        | NoticeKind::Failed
+        | NoticeKind::Delivery
+        | NoticeKind::WatchEnd
+        | NoticeKind::Due
+        | NoticeKind::Quiet
+        | NoticeKind::Plan
+        | NoticeKind::Channel
+        | NoticeKind::Talk
+        | NoticeKind::Draft => Some(NewNotice {
+            conversation: child.root(),
+            ..left.notice.clone()
+        }),
+    }
 }
 
 /// Marks done each open channel of `c`'s whose work is closed, its work
@@ -848,21 +838,27 @@ pub(crate) async fn name_of(store: &dyn BossStore, id: Uuid) -> Result<String> {
 
 /// [`name_of`] the conversation `c`.
 pub(super) async fn named(store: &dyn BossStore, c: &Conversation) -> Result<String> {
-    let Some(child) = &c.child else {
-        return Ok("main".into());
+    let item = match c.child.as_ref().and_then(|k| k.item.or(k.retired_item)) {
+        Some(item) => store.item(item).await?,
+        None => None,
     };
-    Ok(match child.item {
-        Some(item) if child.helper => store
-            .item(item)
-            .await?
-            .map_or_else(|| "a helper".into(), |i| super::helpers::name(&i)),
-        Some(item) => store
-            .item(item)
-            .await?
-            .map_or_else(|| "a channel".into(), |i| format!("#{}", i.title)),
-        None if child.watch => WATCH_NAME.into(),
-        None => "a thread of your DM".into(),
-    })
+    Ok(named_by(c, item.as_ref()))
+}
+
+/// How a boss names `c`, its work, or the work it was for before it was
+/// retired, being `item` when it has one.
+fn named_by(c: &Conversation, item: Option<&WorkItem>) -> String {
+    let Some(child) = &c.child else {
+        return "main".into();
+    };
+    match (item, child.item.or(child.retired_item)) {
+        (Some(item), _) if child.helper => super::helpers::name(item),
+        (Some(item), _) => format!("#{}", item.title),
+        (None, Some(_)) if child.helper => "a helper".into(),
+        (None, Some(_)) => "a channel".into(),
+        (None, None) if child.watch => WATCH_NAME.into(),
+        (None, None) => "a thread of your DM".into(),
+    }
 }
 
 /// How a boss names its family's Watch.
@@ -1051,6 +1047,43 @@ fn told(title: Option<&str>) -> String {
     format!("You are {place}; your main conversation and the person's other channels go on at the same time. What spans other work belongs to main: tell it with crew.channel tell, waking it (wake: true) only when it must act on it now.")
 }
 
+/// A channel of `main`'s for `item`, as builds before channels were
+/// retired opened one: the thread on its own row of main's DM, the item
+/// and its sessions handed to it.
+#[cfg(test)]
+pub(crate) async fn legacy(
+    bosses: &Bosses,
+    sessions: &dyn SessionStore,
+    main: &Conversation,
+    item: Option<&WorkItem>,
+    anchor: &str,
+) -> Conversation {
+    let session = sessions
+        .get_or_create(
+            &dm_thread_channel(anchor),
+            &main.key.person,
+            &main.key.agent,
+        )
+        .unwrap();
+    let child = bosses
+        .store
+        .ensure_child(
+            session.id.parse().unwrap(),
+            main,
+            item.map(|i| i.id),
+            anchor,
+        )
+        .await
+        .unwrap();
+    super::conversation::mark(sessions, &session.id, &child.key).unwrap();
+    let text = item.map_or_else(String::new, |i| format!("#{}", i.title));
+    dm::keep_once(sessions, main.id, &anchor_row(anchor, &child, &text)).unwrap();
+    if let Some(item) = item {
+        assert!(bosses.store.hand(item.id, child.id).await.unwrap());
+    }
+    child
+}
+
 mod moving;
 mod pointer;
 mod switch;
@@ -1058,8 +1091,7 @@ mod switch;
 mod tests;
 mod tool;
 
-pub(crate) use moving::{moved, KEEP, MOVE};
 pub(crate) use pointer::{point, pointed, roundup_lines, Said};
-pub(crate) use switch::{switched, OFF};
+pub(crate) use switch::kept_up;
 pub(crate) use tool::{ChannelTool, NAME};
-pub(crate) use workforce_desk::open_item::{move_card_key, move_card_of};
+pub(crate) use workforce_desk::open_item::move_card_of;

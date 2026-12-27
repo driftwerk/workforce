@@ -402,6 +402,7 @@ mod tests {
             DeskSignal::Calendars,
             DeskSignal::Pipelines,
             DeskSignal::Appearance,
+            DeskSignal::Voices,
         ] {
             for owner in [Some("person-1".to_string()), None] {
                 let relayed = Relayed::Signal {
