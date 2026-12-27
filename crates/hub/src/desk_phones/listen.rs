@@ -50,7 +50,7 @@ use super::messages::{Message as Sent, Sent as Messages};
 use super::reach::{Reach, Unreached};
 use crate::boss::helpers::is_helper;
 use crate::boss::store::NoticeState;
-use crate::boss::work::asks::{is_ask, message_of, messages_of};
+use crate::boss::work::asks::{is_ask, message_of, messages_in, messages_of};
 use crate::boss::work::held;
 use crate::broadcast::{BroadcastMessage, RESYNC, TURN_END, USER_MESSAGE};
 use crate::desk_crew::conversing::cards::{made_in, MadeIn};
@@ -751,28 +751,35 @@ impl Dm {
     /// it was given.
     async fn given_now(&self) -> Vec<String> {
         if let Some(turn) = &self.turn {
-            if self.runs_still(turn).await {
-                return self.given(turn).await;
+            if let Some(named) = self.given_still(turn).await {
+                return named;
             }
         }
         match self.latest().await {
-            Some(turn) if self.runs_still(&turn).await => self.given(&turn).await,
-            _ => Vec::new(),
+            Some(turn) => self.given_still(&turn).await.unwrap_or_default(),
+            None => Vec::new(),
         }
     }
 
-    /// Whether `turn` of the boss's conversation has still to settle some of
-    /// what it was given.
-    async fn runs_still(&self, turn: &str) -> bool {
-        let (Ok(conversation), Some(bosses)) = (self.on.sid.parse(), self.crew.bosses()) else {
-            return false;
+    /// The person's messages in the DM that `turn` of the boss's
+    /// conversation answers, while it has still to settle some of what it was
+    /// given.
+    async fn given_still(&self, turn: &str) -> Option<Vec<String>> {
+        let conversation = self.on.sid.parse().ok()?;
+        let bosses = self.crew.bosses()?;
+        let store = bosses.store.as_ref();
+        let read = async {
+            let given = store.given(conversation, turn).await?;
+            if !given.iter().any(|n| n.state == NoticeState::Given) {
+                return eyre::Ok(None);
+            }
+            messages_in(store, conversation, given).await.map(Some)
         };
-        let given = bosses.store.given(conversation, turn).await;
-        given
-            .inspect_err(|e| {
-                tracing::warn!(%turn, error = %format!("{e:#}"), "whether a boss's turn runs couldn't be read for a phone");
-            })
-            .is_ok_and(|given| given.iter().any(|n| n.state == NoticeState::Given))
+        let marks = read.await.inspect_err(|e| {
+            tracing::warn!(%turn, error = %format!("{e:#}"), "whether a boss's turn runs couldn't be read for a phone");
+        });
+        let marks = marks.ok()??;
+        Some(marks.iter().map(|mark| said_under(mark)).collect())
     }
 
     /// The person's messages in the DM that `turn` of the boss's
@@ -792,15 +799,10 @@ impl Dm {
 }
 
 /// Whether the message `mark` is of was posted quietly, as Desk has it: a
-/// notice unless it notifies, and what the person's update settings keep from
-/// notifying. What waits for their answer never is: a card is stamped so where
-/// their Needs you list alerts them of it.
+/// notice unless it notifies. A boss's own words to them never are, whatever
+/// their settings say of pop-ups.
 fn is_quiet(mark: &DeskMark) -> bool {
-    match mark.delivery {
-        Some(DeliveryKind::Approval | DeliveryKind::Plan | DeliveryKind::Question) => false,
-        Some(DeliveryKind::Notice) => mark.notify != Some(true),
-        _ => mark.notify == Some(false),
-    }
+    mark.delivery == Some(DeliveryKind::Notice) && !mark.told && mark.notify != Some(true)
 }
 
 /// Whether `text`, from the phone, asks if the hub is still there.

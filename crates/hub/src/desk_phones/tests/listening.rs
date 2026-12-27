@@ -1748,7 +1748,6 @@ async fn a_conversing_boss_is_heard_by_what_it_tells_and_which_message_that_answ
             ("m9", of_kind(DeliveryKind::Reminder, None), true),
             ("m10", of_kind(DeliveryKind::Notice, None), false),
             ("m11", of_kind(DeliveryKind::Notice, Some(true)), true),
-            ("m12", of_kind(DeliveryKind::Update, Some(false)), false),
             ("m13", of_kind(DeliveryKind::Approval, Some(false)), true),
             ("m14", of_kind(DeliveryKind::Plan, Some(false)), true),
             ("m15", of_kind(DeliveryKind::Question, Some(false)), true),
@@ -1760,6 +1759,25 @@ async fn a_conversing_boss_is_heard_by_what_it_tells_and_which_message_that_answ
                 (&json!(id), &json!(is_spoken), None)
             );
         }
+
+        // What a later turn comes back with, the person's pop-ups off.
+        let phones = hub.other.store();
+        phones
+            .phone_messages_replied("scout", &[(phone, typed)], "m12")
+            .await
+            .unwrap();
+        let later = DeskMark {
+            told: true,
+            said: Some("finished".into()),
+            turn: Some(format!("{conversation}:99")),
+            ..of_kind(DeliveryKind::Update, Some(false))
+        };
+        posts("m12", later).await;
+        let back = until(&mut ws, "message").await.pop().unwrap();
+        assert_eq!(
+            (&back["id"], &back["speakable"], &back["answers"]),
+            (&json!("m12"), &json!(true), &json!([typed]))
+        );
     })
     .await;
 }

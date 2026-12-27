@@ -126,11 +126,20 @@ pub(crate) async fn messages_of(
     conversation: Uuid,
     turn: &str,
 ) -> Result<Vec<String>> {
+    let given = store.given(conversation, turn).await?;
+    messages_in(store, conversation, given).await
+}
+
+/// [`messages_of`] the turn that was given `given`.
+pub(crate) async fn messages_in(
+    store: &dyn BossStore,
+    conversation: Uuid,
+    mut given: Vec<Notice>,
+) -> Result<Vec<String>> {
     let mut found: Vec<String> = Vec::new();
-    let mut before = Some(turn.to_string());
     for _ in 0..=OUT_OF_ROUNDS_MOST {
-        let Some(turn) = before.take() else { break };
-        for n in store.given(conversation, &turn).await? {
+        let mut before = None;
+        for n in given {
             let dedupe = match n.notice.kind {
                 NoticeKind::Person => Some(n.notice.dedupe.clone()),
                 NoticeKind::CarryOn => {
@@ -146,6 +155,8 @@ pub(crate) async fn messages_of(
                 _ => {}
             }
         }
+        let Some(turn) = before else { break };
+        given = store.given(conversation, &turn).await?;
     }
     Ok(found)
 }
