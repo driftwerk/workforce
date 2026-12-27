@@ -1007,11 +1007,10 @@ pub trait BossStore: Send + Sync {
     /// ([`Notice::asked_left`], a claim to give it the person lapsed before
     /// `lapsed_before`), but for those `settled` names, asked of its main
     /// and looked past, while one a replica gives the person now is left to
-    /// it; each notice of its not
-    /// done that `told` words for its main recorded there, oldest first,
-    /// each watch's end as well as it ended, what it holds handed back to
-    /// main with the sessions on it, and every notice of its not done left
-    /// done with `note`. The helper as it is now and whether main was told
+    /// it; each notice of its not done that `told` words for its main
+    /// recorded there, oldest first, each watch's end as well as it ended,
+    /// what it holds handed back to main with the sessions on it, and every
+    /// notice of its not done left done with `note`. The helper as it is now and whether main was told
     /// or asked anything, or `None` when it was started again since or is
     /// no helper.
     async fn end_helper(
@@ -1058,17 +1057,16 @@ pub trait BossStore: Send + Sync {
     /// `lapsed_before`), but for those `settled` names, asked of main and
     /// looked past, while one a replica gives the person now is left to it,
     /// and the child retired again once that claim lapses; each notice of
-    /// its not
-    /// done that `told` words for main recorded there, oldest first, from
-    /// the phone it came from, and left done with `note`; and, retired for
-    /// the first time, not archived already, with a Slack thread, owed
-    /// [`CLOSING_LINE`]. What came back open from a child the person
-    /// stopped ([`Conversation::stopped_by_person`]) is left waiting on
-    /// [`STOPPED_WAITS_ON`] when open or under way. Then the notice `back`
-    /// words of the open work that came back, but for what is under other
-    /// open work that came back, to carry on and stopped by the person
-    /// apart, when it words one, recorded in main. The children it retired,
-    /// as they are now: none when there were none to retire.
+    /// its not done that `told` words for main recorded there, oldest
+    /// first, from the phone it came from, and left done with `note`; and,
+    /// retired for the first time, not archived already, with a Slack
+    /// thread, owed [`CLOSING_LINE`]. What came back open from a child the
+    /// person stopped ([`Conversation::stopped_by_person`]) is left waiting
+    /// on [`STOPPED_WAITS_ON`] when open or under way. Then the notice
+    /// `back` words of the open work that came back, but for what is under
+    /// other open work that came back, to carry on and stopped by the
+    /// person apart, when it words one, recorded in main. The children it
+    /// retired, as they are now: none when there were none to retire.
     async fn retire(
         &self,
         main: Uuid,

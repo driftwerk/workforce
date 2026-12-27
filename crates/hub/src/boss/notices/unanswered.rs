@@ -145,9 +145,8 @@ pub(crate) fn claims_lapsed(crew: Option<&CrewHub>, now: DateTime<Utc>) -> DateT
 
 /// The seqs of the questions sessions asked the boss `agent` in
 /// `conversation`, of all a close may ask of its main
-/// ([`BossStore::unfinished_asks`]), that are known to be answered: as
-/// well, one a turn finished that no Desk here has shown past its
-/// patience, as [`outwaited`] takes it in a sweep. One that can't be
+/// ([`BossStore::unfinished_asks`]), that are known to be answered: never
+/// one no Desk here shows, however long it waited. One that can't be
 /// looked up isn't: whoever is asked it again looks past it once it is.
 pub(crate) async fn settled_in(
     crew: &CrewHub,
@@ -156,19 +155,9 @@ pub(crate) async fn settled_in(
     conversation: Uuid,
 ) -> Result<Vec<i64>> {
     let asks = store.unfinished_asks(conversation).await?;
-    let now = store.now().await?;
-    let bound = crew
-        .service(agent)
-        .map(|s| crew.waiting_bound(agent, &crew.oversight_of(&s)))
-        .unwrap_or_default();
-    let patience = bound + crew.minutes(NOT_YET_MINUTES);
     let mut settled = superseded(&asks);
     for n in &asks {
-        let standing = waiting(crew, agent, n).await.map(|standing| match n.state {
-            NoticeState::Done => outwaited(standing, now - n.recorded_at, patience),
-            NoticeState::Pending | NoticeState::Given => standing,
-        });
-        match standing {
+        match waiting(crew, agent, n).await {
             Ok(Unanswered::Settled) => {
                 settled.insert(n.seq);
             }
@@ -211,7 +200,7 @@ async fn look_at(
             return Ok(());
         }
     };
-    let lapsed = now - crew.minutes(CLAIM_MINUTES);
+    let lapsed = claims_lapsed(Some(crew), now);
     if waited < bound
         || n.state == NoticeState::Given
         || !store.claim_ask(l.conversation, n.seq, lapsed).await?

@@ -2027,6 +2027,68 @@ async fn unseen_waits_its_patience(dedupe: String) {
     .await;
 }
 
+/// What no Desk here shows, claimed by a replica that stopped as its
+/// channel retired, is asked of main once the claim lapses, however long
+/// past its patience: never looked past unasked.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_whose_claim_lapsed_as_its_channel_retired_is_asked_of_main() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (_crew, _d, conversation, _llm) = bossed_on(
+            dir.path(),
+            pool,
+            &store,
+            FOLLOWING,
+            Arc::new(LocalBus::default()),
+            BRISK,
+        )
+        .await;
+        let main = store.conversation(conversation).await.unwrap().unwrap();
+        let child = store
+            .ensure_child(Uuid::new_v4(), &main, None, "row-1")
+            .await
+            .unwrap();
+        let dedupe = format!("asked:studio-mini/{}:7", Uuid::new_v4());
+        let asked = NewNotice {
+            conversation: child.id,
+            kind: NoticeKind::Asked,
+            source: "elsewhere".into(),
+            about: None,
+            dedupe: dedupe.clone(),
+            text: "Which branch?".into(),
+            at: Utc::now(),
+            digest: None,
+        };
+        let seq = store.record(&asked).await.unwrap().unwrap();
+        assert!(store.claim_ask(child.id, seq, Utc::now()).await.unwrap());
+        let bosses = Bosses::local(Arc::clone(&store));
+        let retired = crate::boss::channels::retire(&bosses, main.id)
+            .await
+            .unwrap();
+        assert_eq!(retired.iter().map(|c| c.id).collect::<Vec<_>>(), [child.id]);
+        assert_eq!(
+            store.open_asks(main.id, 10).await.unwrap(),
+            Vec::new(),
+            "left to the replica giving it"
+        );
+
+        tokio::time::sleep(PAST_PATIENCE).await;
+        let again = crate::boss::channels::retire(&bosses, main.id)
+            .await
+            .unwrap();
+        assert_eq!(again.iter().map(|c| c.id).collect::<Vec<_>>(), [child.id]);
+        let moved: Vec<String> = store
+            .open_asks(main.id, 10)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|n| n.notice.dedupe)
+            .collect();
+        assert_eq!(moved, [dedupe], "main is asked it");
+    })
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_question_of_a_session_on_another_machine_is_not_taken_as_answered() {
     unseen_waits_its_patience(format!("asked:studio-mini/{}:7", Uuid::new_v4())).await;
