@@ -191,6 +191,15 @@ impl Conversation {
         self.child.as_ref().map_or(self.id, |c| c.parent)
     }
 
+    /// Whether the person stopped it themselves ([`PauseWhy::Stop`]), under
+    /// their stop of everything too.
+    pub fn stopped_by_person(&self) -> bool {
+        [&self.pause, &self.beneath]
+            .into_iter()
+            .flatten()
+            .any(|p| p.why == PauseWhy::Stop)
+    }
+
     /// The row of its main conversation's DM it is the thread of, when it
     /// is a child: where Desk shows it.
     pub fn anchor(&self) -> Option<&str> {
@@ -903,6 +912,12 @@ fn owned_by<T>(row: T, conversation: Uuid, of: impl Fn(&T) -> Uuid) -> Result<T>
 /// saying its work moved to main ([`BossStore::retire`]).
 pub const CLOSING_LINE: &str = "retired:slack";
 
+/// What the open work a channel the person stopped held waits on once
+/// [`BossStore::retire`] hands it back to main: never carried on until
+/// they say.
+pub const STOPPED_WAITS_ON: &str =
+    "the person: they stopped the channel it was in, so carry it on only once they say so";
+
 /// Whether a notice kept under a `dedupe`, given that, tells of the same
 /// event as one to be recorded ([`BossStore::record_unless`]).
 pub type SameEvent<'a> = dyn Fn(&str) -> bool + Send + Sync + 'a;
@@ -967,8 +982,9 @@ pub trait BossStore: Send + Sync {
     ) -> Result<Option<Conversation>>;
     /// Ends the helper `id`, as it stood when it had been started `starts`
     /// times, in one step: archived, each question it was asked and left
-    /// unanswered, whatever its state, but for those `settled` names, asked
-    /// of its main, and all it was asked looked past; each notice of its not
+    /// unanswered, whatever its state, or looked past unfinished and never
+    /// given the person, but for those `settled` names, asked of its main,
+    /// and all it was asked looked past; each notice of its not
     /// done that `told` words for its main recorded there, oldest first,
     /// each watch's end as well as it ended, what it holds handed back to
     /// main with the sessions on it, and every notice of its not done left
@@ -1006,22 +1022,26 @@ pub trait BossStore: Send + Sync {
     /// its work kept as [`Child::retired_item`] and let go of so a helper
     /// may take it up; what it acts on handed back to main with the sessions
     /// on it, and its charges main's; each question it was asked and left
-    /// unanswered, whatever its state, but for those `settled` names, asked
-    /// of main, and all it was asked looked past; each notice of its not
+    /// unanswered, whatever its state, or looked past unfinished and never
+    /// given the person, but for those `settled` names, asked of main, and
+    /// all it was asked looked past; each notice of its not
     /// done that `told` words for main recorded there, oldest first, from
     /// the phone it came from, and left done with `note`; and, retired for
     /// the first time, not archived already, with a Slack thread, owed
-    /// [`CLOSING_LINE`]. Then the notice `back` words of the open work that
-    /// came back, but for what is under other open work that came back,
-    /// when it words one, recorded in main. The children it retired, as
-    /// they are now: none when there were none to retire.
+    /// [`CLOSING_LINE`]. What came back open from a child the person
+    /// stopped ([`Conversation::stopped_by_person`]) is left waiting on
+    /// [`STOPPED_WAITS_ON`] when open or under way. Then the notice `back`
+    /// words of the open work that came back, but for what is under other
+    /// open work that came back, to carry on and stopped by the person
+    /// apart, when it words one, recorded in main. The children it retired,
+    /// as they are now: none when there were none to retire.
     async fn retire(
         &self,
         main: Uuid,
         note: &str,
         settled: &[i64],
         told: &(dyn for<'n> Fn(&'n Conversation, &'n Notice) -> Option<NewNotice> + Send + Sync),
-        back: &(dyn for<'w> Fn(&'w [WorkItem]) -> Option<NewNotice> + Send + Sync),
+        back: &(dyn for<'w> Fn(&'w [WorkItem], &'w [WorkItem]) -> Option<NewNotice> + Send + Sync),
     ) -> Result<Vec<Conversation>>;
     /// Moves the child `id` to `state`, from when it is done or archived
     /// first: the child as it is now, or `None` when there is no such child

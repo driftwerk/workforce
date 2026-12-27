@@ -18,6 +18,7 @@ use super::{
     Notice, NoticeKind, NoticeState, Opened, Outcome, Pause, PauseWhy, Pausing, RoundupSlot,
     RoundupState, SameEvent, SetBy, SlackDone, SlackLine, SlackThread, Tally, Transcript,
     TurnDigest, UpdateSettings, Watch, WatchKind, WorkItem, CLOSING_LINE, DIGEST_ATTEMPTS,
+    STOPPED_WAITS_ON,
 };
 use crate::boss::channels::MAX_OPEN;
 use crate::boss::BossKey;
@@ -303,7 +304,8 @@ const RETIRING: &str = "c.parent = $1 AND c.role IS NULL AND (c.retired_at IS NU
      OR EXISTS (SELECT 1 FROM work_items w WHERE w.held_by = c.id AND w.conversation = c.parent))";
 
 /// Looks past all its child `id` was asked and left unanswered, whatever
-/// its state, and asks `root` each but for those `settled` names, in one
+/// its state, or looked past while no turn finished it and none gave it the
+/// person, and asks `root` each but for those `settled` names, in one
 /// statement, so what is asked of `id` meanwhile stays for its close: as it
 /// was asked, from the phone it came from, once however often. Whether
 /// `root` was asked any.
@@ -316,7 +318,10 @@ async fn asks_moved_in(
     let moved = tx
         .execute(
             "WITH asked AS (UPDATE inbox SET waited_at = now() \
-                 WHERE conversation = $1 AND kind = 'asked' AND waited_at IS NULL \
+                 WHERE seq IN (SELECT seq FROM inbox WHERE conversation = $1 \
+                     AND kind = 'asked' \
+                     AND (waited_at IS NULL OR (state <> 'done' AND wait_claimed_at IS NULL)) \
+                     ORDER BY seq FOR NO KEY UPDATE) \
                  RETURNING *) \
              INSERT INTO inbox (conversation, kind, source, about, dedupe, text, at, phone, \
                  digest) \
@@ -1140,7 +1145,7 @@ impl BossStore for PostgresBossStore {
         note: &str,
         settled: &[i64],
         told: &(dyn for<'n> Fn(&'n Conversation, &'n Notice) -> Option<NewNotice> + Send + Sync),
-        back: &(dyn for<'w> Fn(&'w [WorkItem]) -> Option<NewNotice> + Send + Sync),
+        back: &(dyn for<'w> Fn(&'w [WorkItem], &'w [WorkItem]) -> Option<NewNotice> + Send + Sync),
     ) -> Result<Vec<Conversation>> {
         let mut client = self.pool.get().await?;
         let tx = client.transaction().await?;
@@ -1165,12 +1170,22 @@ impl BossStore for PostgresBossStore {
             .map(|row| Ok((conversation_of(row)?, row.try_get::<_, bool>("closes")?)))
             .collect::<Result<Vec<_>>>()?;
         retired.sort_by_key(|(c, _)| (c.created_at, c.id));
-        let mut back_items = Vec::new();
+        let (mut back_items, mut stopped) = (Vec::new(), Vec::new());
         for (child, _) in &retired {
             asks_moved_in(&tx, child.id, main, settled).await?;
             left_in(&tx, child.id, note, |n| told(child, n)).await?;
-            back_items.extend(given_back_in(&tx, child.id, main).await?);
+            let given = given_back_in(&tx, child.id, main).await?;
+            if child.stopped_by_person() {
+                stopped.extend(given.iter().copied());
+            }
+            back_items.extend(given);
         }
+        tx.execute(
+            "UPDATE work_items SET state = 'waiting', waits_on = $2, updated_at = now() \
+             WHERE id = ANY($1) AND state IN ('open', 'doing')",
+            &[&stopped, &STOPPED_WAITS_ON],
+        )
+        .await?;
         let ids: Vec<Uuid> = retired.iter().map(|(c, _)| c.id).collect();
         let closes: Vec<Uuid> = retired
             .iter()
@@ -1204,7 +1219,9 @@ impl BossStore for PostgresBossStore {
             .iter()
             .map(item_of)
             .collect::<Result<_>>()?;
-        if let Some(notice) = back(&open) {
+        let (held, carried): (Vec<WorkItem>, Vec<WorkItem>) =
+            open.into_iter().partition(|i| stopped.contains(&i.id));
+        if let Some(notice) = back(&carried, &held) {
             record_in(&*tx, &notice).await?;
         }
         tx.commit().await?;
