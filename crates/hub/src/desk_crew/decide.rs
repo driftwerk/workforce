@@ -673,13 +673,12 @@ impl CrewHub {
                 return Outcome::Soon;
             }
             if asked.contains(&p.id) {
-                // Desk held it for its time: a boss relayed from its home,
+                // Desk held it for its time, or let it go: a boss relayed from home,
                 // told before how to decide it, is told once what does now,
                 // and so is the person, who answers it there meanwhile.
                 if super::relayed_decide::relayed_party(&boss) {
                     let why =
-                        "Desk held it as long as it holds one, and only its session's terminal \
-                               asks it now";
+                        "Desk no longer holds it, and only its session's terminal asks it now";
                     let _ = tx.send(Said {
                         session: view.id,
                         approval: p.id,
