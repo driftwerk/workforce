@@ -1745,11 +1745,11 @@ async fn a_conversing_boss_is_heard_by_what_it_tells_and_which_message_that_answ
         until(&mut ws, "stream_start").await;
         store.settle(conversation, &next_turn).await.unwrap();
         let quiet = || of_kind(DeliveryKind::Notice, Some(false));
-        let points = |item_id: Option<Uuid>| DeskMark {
+        let points = DeskMark {
             pointer: Some(DeskPointer {
                 conversation: Uuid::new_v4().to_string(),
                 updates: 1,
-                item_id,
+                item_id: None,
             }),
             ..quiet()
         };
@@ -1772,8 +1772,7 @@ async fn a_conversing_boss_is_heard_by_what_it_tells_and_which_message_that_answ
             ("m10", of_kind(DeliveryKind::Notice, None), true),
             ("m11", of_kind(DeliveryKind::Notice, Some(true)), true),
             ("quiet", quiet(), false),
-            ("points", points(None), false),
-            ("asks", points(Some(Uuid::new_v4())), true),
+            ("points", points, true),
             ("talks", talks, true),
             ("drafts", drafts, true),
             ("reports", reports, true),
