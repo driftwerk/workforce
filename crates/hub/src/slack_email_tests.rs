@@ -159,19 +159,19 @@ async fn slack() -> (wiremock::MockServer, SlackSurface) {
     (server, surface)
 }
 
-async fn renewing_beside_devices(stores: crate::meanwhile::Stores) {
+async fn renewing_beside_devices(hubs: crate::meanwhile::Hubs) {
     let (_server, surface) = slack().await;
     let sam = Identity::new("Sam", IdentityRole::Member).with_linked_id("slack", "U-SAM");
     let save = async |store: std::sync::Arc<dyn IdentityStore>, sam: Identity| {
         assert!(refresh(store.as_ref(), &surface, sam.id).await);
     };
-    let now = crate::meanwhile::saved_beside_devices(&stores, sam, save).await;
+    let now = crate::meanwhile::saved_beside_devices(&hubs, sam, save).await;
     assert_eq!(now.linked_ids["slack_email"], "sam@example.com");
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_email_renewed_beside_devices() {
-    renewing_beside_devices(crate::meanwhile::sqlite()).await;
+    crate::meanwhile::with_sqlite(renewing_beside_devices).await;
 }
 
 #[cfg(feature = "postgres")]

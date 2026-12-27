@@ -156,30 +156,35 @@ async fn an_account_given_beside_other_changes() {
 }
 
 #[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn changes_beside_others_in_postgres() {
-    use reqwest::Method;
+async fn changed_in_postgres(method: reqwest::Method, route: &str, body: Value) {
     use workforce_identity::postgres::PostgresIdentityStore;
 
-    for (method, route, body) in [
-        (Method::PUT, "", json!({ "display_name": "Samira" })),
-        (
-            Method::POST,
-            "/set-password",
-            json!({ "password": "a long password" }),
-        ),
-        (
-            Method::POST,
-            "/elevate",
-            json!({ "email": "sam@example.com", "role": "manager" }),
-        ),
-    ] {
-        workforce_postgres::test_support::with_test_database(|config| async move {
-            let store = PostgresIdentityStore::new(&config).await.unwrap();
-            let (status, sam) = asked_of(store, method, route, body, relink).await;
-            assert!(status.is_success(), "{route}: {status}");
-            assert_relinked(&sam);
-        })
-        .await;
-    }
+    workforce_postgres::test_support::with_test_database(|config| async move {
+        let store = PostgresIdentityStore::new(&config).await.unwrap();
+        let (status, sam) = asked_of(store, method, route, body, relink).await;
+        assert!(status.is_success(), "{status}");
+        assert_relinked(&sam);
+    })
+    .await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_name_changed_beside_links_in_postgres() {
+    let body = json!({ "display_name": "Samira" });
+    changed_in_postgres(reqwest::Method::PUT, "", body).await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_password_set_beside_links_in_postgres() {
+    let body = json!({ "password": "a long password" });
+    changed_in_postgres(reqwest::Method::POST, "/set-password", body).await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_account_given_beside_links_in_postgres() {
+    let body = json!({ "email": "sam@example.com", "role": "manager" });
+    changed_in_postgres(reqwest::Method::POST, "/elevate", body).await;
 }

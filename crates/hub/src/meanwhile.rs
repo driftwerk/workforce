@@ -1,4 +1,5 @@
-//! An identity store another hub writes to just before this one does.
+//! An identity store with something done just before it writes, or while it
+//! does.
 
 use std::sync::{Arc, Mutex};
 
@@ -6,12 +7,16 @@ use eyre::Result;
 use uuid::Uuid;
 use workforce_identity::store::{IdentityFilter, IdentityStore, PeopleChange, Whom};
 use workforce_identity::types::Identity;
+#[cfg(test)]
+use workforce_pairing::PairingStore;
 
 type Other = Box<dyn FnOnce(&dyn IdentityStore) + Send>;
+type During = Box<dyn FnOnce() -> Result<()> + Send>;
 
 pub struct Meanwhile {
     store: Arc<dyn IdentityStore>,
     other: Mutex<Option<Other>>,
+    during: Mutex<Option<During>>,
 }
 
 impl Meanwhile {
@@ -24,6 +29,21 @@ impl Meanwhile {
         Self {
             store,
             other: Mutex::new(Some(Box::new(other))),
+            during: Mutex::default(),
+        }
+    }
+
+    /// `store`, with `during` done while this one's next change to people is
+    /// made and not yet saved: it isn't, when that fails.
+    #[cfg(test)]
+    pub(crate) fn during(
+        store: Arc<dyn IdentityStore>,
+        during: impl FnOnce() -> Result<()> + Send + 'static,
+    ) -> Self {
+        Self {
+            store,
+            other: Mutex::default(),
+            during: Mutex::new(Some(Box::new(during))),
         }
     }
 
@@ -50,7 +70,12 @@ impl IdentityStore for Meanwhile {
         self.store.get_by_linked_id(platform, platform_id)
     }
     fn change_people(&self, whom: Whom<'_>, change: PeopleChange<'_>) -> Result<Vec<Identity>> {
-        self.written().change_people(whom, change)
+        self.written().change_people(whom, &mut |people| {
+            let is_changed = change(people)?;
+            let during = self.during.lock().unwrap().take();
+            during.map_or(Ok(()), |during| during())?;
+            Ok(is_changed)
+        })
     }
     fn delete(&self, id: Uuid) -> Result<()> {
         self.store.delete(id)
@@ -63,25 +88,43 @@ impl IdentityStore for Meanwhile {
     }
 }
 
-/// Two hubs' stores of the same people.
+/// A hub's own connections to its people and devices.
 #[cfg(test)]
-pub(crate) type Stores = [Arc<dyn IdentityStore>; 2];
-
-#[cfg(test)]
-pub(crate) fn sqlite() -> Stores {
-    let store = Arc::new(workforce_identity::sqlite::SqliteIdentityStore::in_memory().unwrap());
-    [Arc::clone(&store) as Arc<dyn IdentityStore>, store]
+pub(crate) struct Hub {
+    pub people: Arc<dyn IdentityStore>,
+    pub devices: Arc<dyn PairingStore>,
 }
 
-/// `case` with two hubs' stores of one Postgres.
+/// Two hubs, of the same people and devices.
+#[cfg(test)]
+pub(crate) type Hubs = [Hub; 2];
+
+/// `case` with two hubs on the same SQLite files.
+#[cfg(test)]
+pub(crate) async fn with_sqlite(case: impl AsyncFnOnce(Hubs)) {
+    use workforce_identity::sqlite::SqliteIdentityStore;
+    use workforce_pairing::SqlitePairingStore;
+
+    let data = tempfile::tempdir().unwrap();
+    let hub = || Hub {
+        people: Arc::new(SqliteIdentityStore::new(data.path().join("people.db")).unwrap()),
+        devices: Arc::new(SqlitePairingStore::open(&data.path().join("devices.db")).unwrap()),
+    };
+    case([hub(), hub()]).await;
+}
+
+/// `case` with two hubs on one Postgres.
 #[cfg(all(test, feature = "postgres"))]
-pub(crate) async fn with_postgres(case: impl AsyncFnOnce(Stores)) {
+pub(crate) async fn with_postgres(case: impl AsyncFnOnce(Hubs)) {
     use workforce_identity::postgres::PostgresIdentityStore;
+    use workforce_pairing::postgres::PostgresPairingStore;
 
     workforce_postgres::test_support::with_test_database(|config| async move {
-        let store = PostgresIdentityStore::new(&config).await.unwrap();
-        let other = PostgresIdentityStore::new(&config).await.unwrap();
-        case([store, other]).await;
+        let hub = async || Hub {
+            people: PostgresIdentityStore::new(&config).await.unwrap(),
+            devices: PostgresPairingStore::new(&config).await.unwrap(),
+        };
+        case([hub().await, hub().await]).await;
     })
     .await;
 }
@@ -90,19 +133,20 @@ pub(crate) async fn with_postgres(case: impl AsyncFnOnce(Stores)) {
 /// them, and moved another from them to someone else.
 #[cfg(test)]
 pub(crate) async fn saved_beside_devices(
-    [store, other]: &Stores,
+    [here, there]: &Hubs,
     sam: Identity,
     save: impl AsyncFnOnce(Arc<dyn IdentityStore>, Identity),
 ) -> Identity {
     use crate::device_link::link_to_identity;
     use workforce_identity::types::IdentityRole;
 
+    let store = &here.people;
     let sam = sam.with_linked_id("ios_device:old", "old");
     let alex = Identity::new("Alex", IdentityRole::Member);
     for who in [&sam, &alex] {
         store.create(who).unwrap();
     }
-    let (id, to, other) = (sam.id, alex.id, Arc::clone(other));
+    let (id, to, other) = (sam.id, alex.id, Arc::clone(&there.people));
     let meanwhile = Meanwhile::new(Arc::clone(store), move |_| {
         link_to_identity(other.as_ref(), id, "new", "ios_device").unwrap();
         link_to_identity(other.as_ref(), to, "old", "ios_device").unwrap();

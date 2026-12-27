@@ -658,31 +658,40 @@ mod tests {
         );
     }
 
-    async fn signing_in_beside_devices(stores: crate::meanwhile::Stores) {
-        for (email, is_linked) in [("a@example.com", true), ("b@example.com", false)] {
-            let claims = claims(email, true);
-            let sub = claims.sub.clone();
-            let mut sam = Identity::new("Sam", IdentityRole::Member).with_email(email);
-            if is_linked {
-                sam.link_id(OIDC_LINKED_ID_KEY, sub.clone());
-            }
-            let save = async |store: Arc<dyn IdentityStore>, _: Identity| {
-                resolve_identity(&test_config(vec![], true), store.as_ref(), &claims).unwrap();
-            };
-            let now = crate::meanwhile::saved_beside_devices(&stores, sam, save).await;
-            assert_eq!(now.linked_ids[OIDC_LINKED_ID_KEY], sub);
+    async fn signing_in_beside_devices(hubs: crate::meanwhile::Hubs, is_linked: bool) {
+        let claims = claims("a@example.com", true);
+        let sub = claims.sub.clone();
+        let mut sam = Identity::new("Sam", IdentityRole::Member).with_email("a@example.com");
+        if is_linked {
+            sam.link_id(OIDC_LINKED_ID_KEY, sub.clone());
         }
+        let save = async |store: Arc<dyn IdentityStore>, _: Identity| {
+            resolve_identity(&test_config(vec![], true), store.as_ref(), &claims).unwrap();
+        };
+        let now = crate::meanwhile::saved_beside_devices(&hubs, sam, save).await;
+        assert_eq!(now.linked_ids[OIDC_LINKED_ID_KEY], sub);
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_sign_in_beside_devices() {
-        signing_in_beside_devices(crate::meanwhile::sqlite()).await;
+        crate::meanwhile::with_sqlite(|hubs| signing_in_beside_devices(hubs, true)).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_sign_in_by_email_beside_devices() {
+        crate::meanwhile::with_sqlite(|hubs| signing_in_beside_devices(hubs, false)).await;
     }
 
     #[cfg(feature = "postgres")]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_sign_in_beside_devices_in_postgres() {
-        crate::meanwhile::with_postgres(signing_in_beside_devices).await;
+        crate::meanwhile::with_postgres(|hubs| signing_in_beside_devices(hubs, true)).await;
+    }
+
+    #[cfg(feature = "postgres")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_sign_in_by_email_beside_devices_in_postgres() {
+        crate::meanwhile::with_postgres(|hubs| signing_in_beside_devices(hubs, false)).await;
     }
 
     #[test]

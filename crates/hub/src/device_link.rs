@@ -15,12 +15,12 @@
 //! [`link_existing_device`] connects a device approved without one.
 
 use tracing::{info, warn};
-use workforce_identity::store::{IdentityStore, Whom};
+use workforce_identity::store::{IdentityStore, PeopleChange, Whom};
 use workforce_identity::types::{Identity, IdentityRole, IdentityStatus, ProvisioningSource};
 use workforce_pairing::types::{
     ApprovedDevice, DevicePairingRequest, PairingStatus, DEFAULT_DEVICE_KIND, DEVICE_KINDS,
 };
-use workforce_pairing::DevicePairingService;
+use workforce_pairing::{DevicePairingService, Registered};
 
 /// Whom an approval connects the new device to.
 #[derive(Debug, Clone, Copy)]
@@ -193,44 +193,80 @@ pub(crate) fn device_owner(store: &dyn IdentityStore, device_id: &str) -> Option
     holder_of(store, device_id)
 }
 
-/// Record `device_id` on `identity` under its own key, as `kind` and nothing
-/// else, and take it off everyone else, at once: a re-pair reuses a device's
-/// id, and whoever held it before must not go on owning the new token. Where
-/// it `is_new` to people, it is refused instead of taken from anyone.
-fn hold_device(
+/// Make `change` to `person` and to everyone `device_id` is linked to, held
+/// meanwhile.
+fn change_holders(
     store: &dyn IdentityStore,
-    identity: uuid::Uuid,
-    kind: &str,
     device_id: &str,
-    is_new: bool,
+    person: uuid::Uuid,
+    change: PeopleChange<'_>,
 ) -> eyre::Result<()> {
     let keys: Vec<_> = lookup_keys(device_id).collect();
     let whom = Whom::Linked {
         linked: device_id,
         keys: &keys,
-        and: identity,
+        and: person,
     };
-    let holders = store.change_people(whom, &mut |people| {
+    store.change_people(whom, change)?;
+    Ok(())
+}
+
+/// Whether one of `people` other than `person` holds `device_id`.
+fn is_anothers(people: &[Identity], person: uuid::Uuid, device_id: &str) -> bool {
+    people
+        .iter()
+        .any(|who| who.id != person && who.linked_ids.values().any(|id| id == device_id))
+}
+
+/// Record `device_id` on `person`, one of `people`, under its own key, as
+/// `kind` and nothing else, and take it off the others: a device has one
+/// holder.
+fn give(people: &mut [Identity], person: uuid::Uuid, kind: &str, device_id: &str) {
+    for who in people {
+        let links = who.linked_ids.len();
+        who.linked_ids.retain(|_, id| id != device_id);
+        if who.id == person {
+            who.link_id(device_link_key(kind, device_id), device_id);
+        } else if who.linked_ids.len() < links {
+            info!(identity_id = %who.id, device_id, "Releasing a device from its earlier holder");
+        }
+    }
+}
+
+/// Link `device_id` to `person`, whom it is refused if it is someone else's.
+fn link_new(
+    store: &dyn IdentityStore,
+    person: uuid::Uuid,
+    kind: &str,
+    device_id: &str,
+) -> eyre::Result<()> {
+    change_holders(store, device_id, person, &mut |people| {
         eyre::ensure!(
-            people.iter().any(|who| who.id == identity),
-            "identity {identity} not found"
+            people.iter().any(|who| who.id == person),
+            "identity {person} not found"
         );
         eyre::ensure!(
-            !is_new || people.len() == 1,
+            !is_anothers(people, person, device_id),
             "device {device_id} is linked to someone else"
         );
-        for who in people {
-            who.linked_ids.retain(|_, id| id != device_id);
-            if who.id == identity {
-                who.link_id(device_link_key(kind, device_id), device_id);
-            }
-        }
+        give(people, person, kind, device_id);
         Ok(true)
-    })?;
-    for earlier in holders.iter().filter(|who| who.id != identity) {
-        info!(identity_id = %earlier.id, device_id = device_id, "Released a device from its earlier holder");
-    }
-    Ok(())
+    })
+}
+
+/// Link `device_id` to `person`, whoever holds it.
+#[cfg(test)]
+pub(crate) fn link_to_identity(
+    store: &dyn IdentityStore,
+    person: uuid::Uuid,
+    device_id: &str,
+    kind: &str,
+) -> eyre::Result<()> {
+    change_holders(store, device_id, person, &mut |people| {
+        eyre::ensure!(people.iter().any(|who| who.id == person), "not found");
+        give(people, person, kind, device_id);
+        Ok(true)
+    })
 }
 
 /// A code as a person typed or pasted it: spaces and dashes dropped,
@@ -248,9 +284,14 @@ pub(crate) async fn pending_request(
     pairing: &DevicePairingService,
     code: &str,
 ) -> Result<DevicePairingRequest, ApproveError> {
-    let req = pairing
-        .check_status_async(code.to_string())
-        .await
+    usable(pairing.check_status_async(code.to_string()).await)
+}
+
+/// `found`, the request behind a code, while it can be approved.
+fn usable(
+    found: eyre::Result<Option<DevicePairingRequest>>,
+) -> Result<DevicePairingRequest, ApproveError> {
+    let req = found
         .map_err(|e| ApproveError::Failed(format!("Reading the pairing code failed: {e}")))?
         .ok_or(ApproveError::NotFound)?;
     match req.status {
@@ -277,17 +318,49 @@ pub(crate) struct DeviceApproval {
     pub link: Option<(String, &'static str)>,
 }
 
+/// Whom an approval gives its device to.
+struct Recipient {
+    person: uuid::Uuid,
+    /// How they were established: see [`DeviceApproval::link`].
+    how: &'static str,
+    /// Whether they may be given someone else's device.
+    may_take: bool,
+}
+
+impl Recipient {
+    /// Whether they, one of `people`, can be given `device_id`, which others
+    /// of `people` may hold.
+    fn can_take(&self, people: &[Identity], device_id: &str) -> Result<(), ApproveError> {
+        let who = people
+            .iter()
+            .find(|who| who.id == self.person)
+            .ok_or_else(|| ApproveError::Identity(format!("No account has id {}.", self.person)))?;
+        if who.status == IdentityStatus::Suspended {
+            return Err(ApproveError::Identity(
+                "This account is suspended, so no device can be connected to it.".to_string(),
+            ));
+        }
+        if !self.may_take && is_anothers(people, self.person, device_id) {
+            return Err(ApproveError::Identity(
+                "This device is already connected to another account. Ask an admin to move it."
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Approve the pending device request `code` and connect the device as
 /// `choice` says.
 ///
 /// The request is read first, so its kind (and hint) are known whatever
 /// approval does with the row, and an unknown, expired or used code is
-/// refused before anything changes. Approval itself is one conditional write,
-/// so a code is approved once however many approvers race.
+/// refused before anything changes. The device is registered while the people
+/// it concerns are held ([`register_for`]), and its token is given out once
+/// they are saved.
 ///
 /// A hint that matches nothing leaves the device paired and anonymous, as it
-/// always has. A device approved into a named identity is never left
-/// anonymous: if that link can't be saved the device is revoked again and the
+/// always has. A device whose person can't be saved is revoked again and the
 /// approval fails, rather than the person being told it is theirs.
 pub(crate) async fn approve_and_link(
     pairing: &DevicePairingService,
@@ -297,156 +370,173 @@ pub(crate) async fn approve_and_link(
     choice: LinkChoice,
 ) -> Result<DeviceApproval, ApproveError> {
     let pending = pending_request(pairing, code).await?;
-    let identity_hint = pending.identity_hint.clone();
     let device_kind = pending
         .device_kind
         .clone()
         .unwrap_or_else(|| DEFAULT_DEVICE_KIND.to_string());
+    let to = match choice {
+        LinkChoice::FromHint => pending
+            .identity_hint
+            .as_deref()
+            .and_then(|hint| hinted(identity_store, hint)),
+        LinkChoice::Identity { id, by_admin } => Some(Recipient {
+            person: id,
+            how: "identity",
+            may_take: by_admin,
+        }),
+    };
 
-    if let LinkChoice::Identity { id, by_admin } = choice {
-        let store = identity_store.ok_or_else(|| {
-            ApproveError::Failed("No identity store is configured on this hub.".to_string())
-        })?;
-        connectable(store, id)?;
-        if !by_admin {
-            refuse_taking_anothers_device(pairing, store, &pending, id).await?;
+    let registered = match identity_store {
+        Some(store) => register_for(
+            pairing,
+            store,
+            &pending,
+            approved_by,
+            &device_kind,
+            to.as_ref(),
+        )?,
+        None if to.is_some() => {
+            return Err(ApproveError::Failed(
+                "No identity store is configured on this hub.".to_string(),
+            ))
         }
+        None => {
+            let device_id = device_to_register(pairing, &pending)?;
+            register(pairing, &pending, &device_id, approved_by)?
+        }
+    };
+    if let Err(e) = pairing.hand_over(&registered) {
+        return Err(withdrawn(pairing, &registered, &e));
     }
 
-    let (device, token) = match pairing
-        .approve_async(code.to_string(), approved_by.to_string())
-        .await
-    {
-        Ok(approved) => approved,
-        // Lost a race, or expired between the read and the write.
-        Err(e) => {
-            return Err(match pending_request(pairing, code).await {
-                Err(why) => why,
-                Ok(_) => ApproveError::Failed(format!("Approving the pairing code failed: {e}")),
-            })
-        }
-    };
-
-    let link = match choice {
-        LinkChoice::FromHint => {
-            let link = identity_hint.as_deref().and_then(|hint| {
-                let store = identity_store?;
-                match auto_link_device_to_identity(store, hint, &device.id, &device_kind) {
-                    Ok(linked) => linked,
-                    Err(e) => {
-                        warn!(
-                            device_id = %device.id,
-                            hint = %hint,
-                            error = %e,
-                            "Auto-link failed during device pairing approval"
-                        );
-                        None
-                    }
-                }
-            });
-            if let (None, Some(hint)) = (&link, identity_hint.as_deref()) {
-                warn!(
-                    device_id = %device.id,
-                    hint = %hint,
-                    "Pairing approved but identity hint did not match any identity — device is unlinked"
-                );
-            }
-            link
-        }
-        LinkChoice::Identity {
-            id: identity_id, ..
-        } => {
-            // Checked above, so a store is present.
-            let store = identity_store.expect("identity store checked before approval");
-            if let Err(e) = link_to_identity(store, identity_id, &device.id, &device_kind) {
-                warn!(
-                    device_id = %device.id,
-                    identity_id = %identity_id,
-                    error = %e,
-                    "Connecting an approved device to its person failed — revoking it"
-                );
-                if let Err(revoke) = pairing.revoke_async(device.id.clone()).await {
-                    warn!(device_id = %device.id, error = %revoke, "Revoking the unconnected device failed");
-                }
-                return Err(ApproveError::Failed(format!(
-                    "The device couldn't be connected to the account: {e}"
-                )));
-            }
-            Some((identity_id.to_string(), "identity"))
-        }
-    };
-
+    let Registered { device, token, .. } = registered;
+    if let Some(to) = &to {
+        info!(
+            identity_id = %to.person,
+            device_id = %device.id,
+            device_kind = %device_kind,
+            how = to.how,
+            "Connected an approved device to its person"
+        );
+    }
     Ok(DeviceApproval {
         device,
         token,
         device_kind,
-        link,
+        link: to.map(|to| (to.person.to_string(), to.how)),
     })
 }
 
-/// A request carrying the `client_id` of a device already approved re-pairs
-/// that device: approval revokes it and reissues its id. When the device
-/// belongs to someone other than `approver`, only an admin may do that.
-async fn refuse_taking_anothers_device(
+/// Register the device `pending` asks for, and make it `to`'s as `kind`,
+/// while they and whoever holds it are held. Approvals of one device are made
+/// one after the other, so each finds the one before it whole: its device
+/// registered, and its person holding it. A refusal leaves the code pending.
+fn register_for(
     pairing: &DevicePairingService,
     store: &dyn IdentityStore,
     pending: &DevicePairingRequest,
-    approver: uuid::Uuid,
-) -> Result<(), ApproveError> {
-    if pending.client_id.is_none() {
-        return Ok(());
-    }
-    let earlier = pairing
-        .device_for_request_async(pending)
-        .await
-        .map_err(|e| ApproveError::Failed(format!("Looking up the device failed: {e}")))?;
-    let Some(earlier) = earlier.filter(|d| !d.revoked) else {
-        return Ok(());
-    };
-    match identity_for_device(store, &earlier.id) {
-        Some(owner) if owner != approver.to_string() => Err(ApproveError::Identity(
-            "This device is already connected to another account. Ask an admin to move it."
-                .to_string(),
-        )),
-        _ => Ok(()),
+    approved_by: &str,
+    kind: &str,
+    to: Option<&Recipient>,
+) -> Result<Registered, ApproveError> {
+    let person = to.map_or(uuid::Uuid::nil(), |to| to.person);
+    loop {
+        let device_id = device_to_register(pairing, pending)?;
+        let mut done = None;
+        let saved = change_holders(store, &device_id, person, &mut |people| {
+            // Another approval may have registered it as another device since.
+            if pairing.device_to_register(pending)? != device_id {
+                return Ok(false);
+            }
+            let registered = usable(pairing.check_status(&pending.code))
+                .and_then(|_| to.map_or(Ok(()), |to| to.can_take(people, &device_id)))
+                .and_then(|()| register(pairing, pending, &device_id, approved_by));
+            let is_given = registered.is_ok() && to.is_some();
+            if is_given {
+                give(people, person, kind, &device_id);
+            }
+            done = Some(registered);
+            Ok(is_given)
+        });
+        match (done, saved) {
+            (Some(Ok(registered)), Err(e)) => return Err(withdrawn(pairing, &registered, &e)),
+            (Some(registered), _) => return registered,
+            (None, Err(e)) => {
+                return Err(ApproveError::Failed(format!(
+                    "Looking up the account failed: {e}"
+                )))
+            }
+            (None, Ok(())) => {}
+        }
     }
 }
 
-/// Refuse an identity a device can't be connected to.
-fn connectable(
-    store: &dyn IdentityStore,
-    identity_id: uuid::Uuid,
-) -> Result<Identity, ApproveError> {
-    let identity = store
-        .get_by_id(identity_id)
-        .map_err(|e| ApproveError::Failed(format!("Looking up the account failed: {e}")))?
-        .ok_or_else(|| ApproveError::Identity(format!("No account has id {identity_id}.")))?;
-    if identity.status == IdentityStatus::Suspended {
-        return Err(ApproveError::Identity(
-            "This account is suspended, so no device can be connected to it.".to_string(),
-        ));
-    }
-    Ok(identity)
+fn device_to_register(
+    pairing: &DevicePairingService,
+    pending: &DevicePairingRequest,
+) -> Result<String, ApproveError> {
+    pairing
+        .device_to_register(pending)
+        .map_err(|e| ApproveError::Failed(format!("Looking up the device failed: {e}")))
 }
 
-pub(crate) fn link_to_identity(
-    store: &dyn IdentityStore,
-    identity_id: uuid::Uuid,
+fn register(
+    pairing: &DevicePairingService,
+    pending: &DevicePairingRequest,
     device_id: &str,
-    device_kind: &str,
-) -> eyre::Result<()> {
-    hold_device(store, identity_id, device_kind, device_id, false)?;
-    info!(
-        identity_id = %identity_id,
-        device_id = device_id,
-        device_kind = device_kind,
-        "Connected an approved device to its person"
-    );
-    Ok(())
+    approved_by: &str,
+) -> Result<Registered, ApproveError> {
+    pairing
+        .register(pending, device_id, approved_by)
+        .map_err(|e| {
+            // Lost a race, or expired between the read and the write.
+            usable(pairing.check_status(&pending.code))
+                .err()
+                .unwrap_or_else(|| {
+                    ApproveError::Failed(format!("Approving the pairing code failed: {e}"))
+                })
+        })
 }
 
-/// Resolve `hint` to an identity and link `device_id` to it under
-/// `device_kind`. Mirrors the auto-match flow already used by Slack
+/// Take back `registered`, an approval that `why` ended.
+fn withdrawn(
+    pairing: &DevicePairingService,
+    registered: &Registered,
+    why: &eyre::Report,
+) -> ApproveError {
+    let device_id = &registered.device.id;
+    warn!(%device_id, error = %why, "Connecting an approved device failed; revoking it");
+    if let Err(e) = pairing.withdraw(registered) {
+        warn!(%device_id, error = %e, "Revoking the unconnected device failed");
+    }
+    ApproveError::Failed(format!(
+        "The device couldn't be connected to the account: {why}"
+    ))
+}
+
+/// Whom `hint` gives a device to: no one when it names nobody, or they
+/// couldn't be looked up.
+fn hinted(store: Option<&dyn IdentityStore>, hint: &str) -> Option<Recipient> {
+    let (person, how) = match hinted_person(store?, hint) {
+        Ok(Some(found)) => found,
+        Ok(None) => {
+            warn!(%hint, "Pairing hint did not match any identity; the device stays unlinked");
+            return None;
+        }
+        Err(e) => {
+            warn!(%hint, error = %e, "Looking up a pairing hint failed; the device stays unlinked");
+            return None;
+        }
+    };
+    Some(Recipient {
+        person,
+        how,
+        may_take: true,
+    })
+}
+
+/// Resolve `hint` to the identity a device is linked to. Mirrors the
+/// auto-match flow already used by Slack
 /// ([`crate::slack_manager::resolve_slack_identity`]) and Keycloak
 /// ([`crate::oidc`]).
 ///
@@ -460,67 +550,36 @@ pub(crate) fn link_to_identity(
 /// Returns `Ok(Some((identity_id, kind)))` on success where `kind` is
 /// `"id"` / `"email"` / `"auto_provisioned"`. `Ok(None)` means the hint
 /// did not resolve and no identity was created (e.g. a malformed hint).
-pub(crate) fn auto_link_device_to_identity(
+pub(crate) fn hinted_person(
     store: &dyn IdentityStore,
     hint: &str,
-    device_id: &str,
-    device_kind: &str,
-) -> eyre::Result<Option<(String, &'static str)>> {
+) -> eyre::Result<Option<(uuid::Uuid, &'static str)>> {
+    let not_suspended = |who: &Identity| who.status != IdentityStatus::Suspended;
     if let Ok(uuid) = uuid::Uuid::parse_str(hint) {
-        let Some(identity) = store.get_by_id(uuid)? else {
-            return Ok(None);
-        };
-        if identity.status == IdentityStatus::Suspended {
-            return Ok(None);
-        }
-        hold_device(store, identity.id, device_kind, device_id, false)?;
-        info!(
-            identity_id = %identity.id,
-            device_id = device_id,
-            "Linked device to identity by UUID"
-        );
-        return Ok(Some((identity.id.to_string(), "id")));
+        let found = store.get_by_id(uuid)?.filter(not_suspended);
+        return Ok(found.map(|who| (who.id, "id")));
     }
-
     if !hint.contains('@') {
         return Ok(None);
     }
-
     if let Some(existing) = store.get_by_email(hint)? {
-        if existing.status == IdentityStatus::Suspended {
-            return Ok(None);
-        }
-        hold_device(store, existing.id, device_kind, device_id, false)?;
-        info!(
-            identity_id = %existing.id,
-            email = hint,
-            device_id = device_id,
-            "Linked device to existing identity by email"
-        );
-        return Ok(Some((existing.id.to_string(), "email")));
+        return Ok(not_suspended(&existing).then_some((existing.id, "email")));
     }
 
     let identity = Identity::new(hint, IdentityRole::Member)
         .with_email(hint)
         .with_status(IdentityStatus::AutoProvisioned)
         .with_provisioning_source(ProvisioningSource::IosAuto);
-    let id_str = identity.id.to_string();
     if let Err(e) = store.create(&identity) {
         // Another device's approval may have made the account meanwhile: an
         // email is one account's, so this one goes on it.
         if store.get_by_email(hint)?.is_none() {
             return Err(e);
         }
-        return auto_link_device_to_identity(store, hint, device_id, device_kind);
+        return hinted_person(store, hint);
     }
-    hold_device(store, identity.id, device_kind, device_id, false)?;
-    info!(
-        identity_id = %id_str,
-        email = hint,
-        device_id = device_id,
-        "Auto-provisioned identity for device pairing by email"
-    );
-    Ok(Some((id_str, "auto_provisioned")))
+    info!(identity_id = %identity.id, email = hint, "Auto-provisioned identity for device pairing by email");
+    Ok(Some((identity.id, "auto_provisioned")))
 }
 
 /// Resolve an identity an admin named (a UUID or an email) to an existing,
@@ -659,7 +718,7 @@ pub(crate) async fn link_existing_device(
         }
     }
 
-    hold_device(store, target.id, &kind, device_id, true)
+    link_new(store, target.id, &kind, device_id)
         .map_err(|e| format!("saving the link failed: {e}"))?;
     info!(
         identity_id = %target_id,
@@ -703,14 +762,22 @@ mod desktop_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::meanwhile::{self, Meanwhile, Stores};
+    use crate::meanwhile::{self, Hub, Hubs, Meanwhile};
     use std::sync::Arc;
+    use std::time::Duration;
     use workforce_identity::sqlite::SqliteIdentityStore;
-    use workforce_pairing::{PairingConfig, SqlitePairingStore};
+    use workforce_pairing::{PairingConfig, PairingStore, SqlitePairingStore};
 
     fn pairing_with_ttl(code_ttl_secs: u64) -> DevicePairingService {
-        DevicePairingService::new(
+        pairing_in(
             Arc::new(SqlitePairingStore::in_memory().unwrap()),
+            code_ttl_secs,
+        )
+    }
+
+    fn pairing_in(devices: Arc<dyn PairingStore>, code_ttl_secs: u64) -> DevicePairingService {
+        DevicePairingService::new(
+            devices,
             PairingConfig {
                 device_pairing_enabled: true,
                 code_ttl_secs,
@@ -774,7 +841,8 @@ mod tests {
         fn get_by_email(&self, email: &str) -> eyre::Result<Option<Identity>> {
             let found = self.inner.get_by_email(email)?;
             if !self.looked.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                auto_link_device_to_identity(&self.inner, email, "first", "desktop_device")?;
+                let (person, _) = hinted_person(&self.inner, email)?.expect("made");
+                link_to_identity(&self.inner, person, "first", "desktop_device")?;
             }
             Ok(found)
         }
@@ -811,12 +879,12 @@ mod tests {
             inner: SqliteIdentityStore::in_memory().unwrap(),
             looked: Default::default(),
         };
-        let (id, _) =
-            auto_link_device_to_identity(&store, "sam@example.com", "second", "ios_device")
-                .unwrap()
-                .expect("linked");
+        let (id, _) = hinted_person(&store, "sam@example.com")
+            .unwrap()
+            .expect("found");
+        link_to_identity(&store, id, "second", "ios_device").unwrap();
 
-        let sam = store.inner.get_by_id(id.parse().unwrap()).unwrap().unwrap();
+        let sam = store.inner.get_by_id(id).unwrap().unwrap();
         for (kind, device) in [("desktop_device", "first"), ("ios_device", "second")] {
             let key = device_link_key(kind, device);
             assert_eq!(
@@ -846,8 +914,8 @@ mod tests {
         }
     }
 
-    async fn linking_one_device_to_many(stores: Stores) {
-        let store = stores[0].as_ref();
+    async fn linking_one_device_to_many(hubs: Hubs) {
+        let store = hubs[0].people.as_ref();
         let people: Vec<_> = (0..8)
             .map(|n| person(store, &format!("p{n}@example.com")))
             .collect();
@@ -856,7 +924,7 @@ mod tests {
                 .iter()
                 .enumerate()
                 .map(|(n, who)| {
-                    let (store, id) = (Arc::clone(&stores[n % 2]), who.id);
+                    let (store, id) = (Arc::clone(&hubs[n % 2].people), who.id);
                     tokio::task::spawn_blocking(move || {
                         link_to_identity(store.as_ref(), id, "d", "ios_device")
                     })
@@ -868,53 +936,206 @@ mod tests {
             let holds = |who: &&Identity| holds(store, who, "ios_device", "d");
             assert_eq!(people.iter().filter(holds).count(), 1);
         }
-        let refused =
-            |who: &&Identity| hold_device(store, who.id, "ios_device", "d", true).is_err();
+        let refused = |who: &&Identity| link_new(store, who.id, "ios_device", "d").is_err();
         assert_eq!(people.iter().filter(refused).count(), 7);
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn one_device_linked_to_many_people() {
-        linking_one_device_to_many(meanwhile::sqlite()).await;
-    }
-
-    #[cfg(feature = "postgres")]
-    #[tokio::test(flavor = "multi_thread")]
-    async fn one_device_linked_to_many_people_in_postgres() {
-        meanwhile::with_postgres(linking_one_device_to_many).await;
-    }
-
-    /// Sam and Alex approve one device, Alex on another hub while Sam's
-    /// approval is being saved.
-    async fn approving_one_device_twice([store, other]: Stores) {
-        let [sam, alex] =
-            ["sam@example.com", "alex@example.com"].map(|email| person(store.as_ref(), email));
-        let pairing = Arc::new(pairing());
-        let sams = request(&pairing, None, None, Some("client-1")).await;
-        let alexs = request(&pairing, None, None, Some("client-1")).await;
-        let (theirs, alex_id) = (Arc::clone(&pairing), alex.id);
-        let store = Meanwhile::new(store, move |_| {
-            let choice = signed_in(alex_id);
-            let approving = approve_and_link(&theirs, Some(other.as_ref()), &alexs, "self", choice);
-            let hub = tokio::runtime::Handle::current();
-            tokio::task::block_in_place(|| hub.block_on(approving)).unwrap();
+    /// Another hub links the device to Alex just before this one links it to
+    /// Sam.
+    async fn linking_one_device_after_another([here, there]: Hubs) {
+        let [sam, alex] = ["sam@example.com", "alex@example.com"]
+            .map(|email| person(here.people.as_ref(), email));
+        let store = Meanwhile::new(Arc::clone(&here.people), move |_| {
+            link_to_identity(there.people.as_ref(), alex.id, "d", "ios_device").unwrap();
         });
-        let approved = approve_and_link(&pairing, Some(&store), &sams, "self", signed_in(sam.id))
-            .await
-            .unwrap();
-        let holds = |who: &Identity| holds(&store, who, DEFAULT_DEVICE_KIND, &approved.device.id);
+        link_to_identity(&store, sam.id, "d", "ios_device").unwrap();
+        let holds = |who| holds(&store, who, "ios_device", "d");
         assert_eq!([holds(&sam), holds(&alex)], [true, false]);
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn one_device_approved_by_two_people() {
-        approving_one_device_twice(meanwhile::sqlite()).await;
+    /// Whom the token a device collects with `code` signs in: none when it
+    /// gets none, or one that signs in nothing.
+    async fn collected(
+        pairing: &DevicePairingService,
+        people: &dyn IdentityStore,
+        code: &str,
+    ) -> Option<String> {
+        let asked = pairing.check_status_async(code.to_string()).await;
+        let id = asked.unwrap().unwrap().id;
+        let token = pairing.take_pending_token_async(id).await.unwrap()?;
+        let device = pairing.validate_token_async(token).await.unwrap()?;
+        Some(identity_for_device(people, &device.id).unwrap_or_default())
     }
 
-    #[cfg(feature = "postgres")]
-    #[tokio::test(flavor = "multi_thread")]
-    async fn one_device_approved_by_two_people_in_postgres() {
-        meanwhile::with_postgres(approving_one_device_twice).await;
+    /// When Alex's code is approved: before Sam's is, or while it is.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Alexs {
+        First,
+        During,
+    }
+
+    /// Two codes of one device: Sam approves one on one hub, and Alex, who
+    /// may be an admin, the other on the other. The device `is_known` when it
+    /// was paired before, to nobody.
+    async fn approving_two_codes(
+        [here, there]: Hubs,
+        is_known: bool,
+        alexs: Alexs,
+        is_admin: bool,
+    ) {
+        let store = here.people;
+        let pairing = pairing_in(here.devices, 900);
+        let [sam, alex] =
+            ["sam@example.com", "alex@example.com"].map(|email| person(store.as_ref(), email));
+        let code = async || request(&pairing, None, None, Some("client-1")).await;
+        if is_known {
+            let known = code().await;
+            let hint = LinkChoice::FromHint;
+            approve_and_link(&pairing, Some(store.as_ref()), &known, "admin", hint)
+                .await
+                .unwrap();
+        }
+        let codes = [code().await, code().await];
+
+        let (hub, alexs_code) = (tokio::runtime::Handle::current(), codes[1].clone());
+        let choice = LinkChoice::Identity {
+            id: alex.id,
+            by_admin: is_admin,
+        };
+        let Hub { people, devices } = there;
+        let approving = move || {
+            let pairing = pairing_in(devices, 900);
+            let people = Some(people.as_ref());
+            hub.block_on(approve_and_link(
+                &pairing,
+                people,
+                &alexs_code,
+                "alex",
+                choice,
+            ))
+            .err()
+        };
+        let (started, alexs_approval) = std::sync::mpsc::channel();
+        // Alex's goes on beside Sam's when it isn't done within `most`.
+        let begin = move |most: Duration| {
+            let approval = std::thread::spawn(approving);
+            let since = std::time::Instant::now();
+            tokio::task::block_in_place(|| {
+                while !approval.is_finished() && since.elapsed() < most {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            });
+            started.send(approval).unwrap();
+        };
+        let meanwhile = match alexs {
+            Alexs::First => Meanwhile::new(Arc::clone(&store), move |_| {
+                begin(Duration::from_secs(60));
+            }),
+            Alexs::During => Meanwhile::during(Arc::clone(&store), move || {
+                begin(Duration::from_secs(2));
+                Ok(())
+            }),
+        };
+
+        let choice = signed_in(sam.id);
+        let sams = approve_and_link(&pairing, Some(&meanwhile), &codes[0], "sam", choice)
+            .await
+            .err();
+        let alexs_approval = alexs_approval.recv().unwrap();
+        let theirs = tokio::task::spawn_blocking(|| alexs_approval.join().unwrap());
+        let refused = [sams, theirs.await.unwrap()];
+
+        let is_alexs = is_admin || alexs == Alexs::First;
+        let expected = [alexs == Alexs::First, alexs == Alexs::During && !is_admin];
+        for (code, (refused, is_expected)) in codes.iter().zip(refused.iter().zip(expected)) {
+            let is_refused = matches!(refused, Some(ApproveError::Identity(_)));
+            assert_eq!(is_refused, is_expected, "refused: {refused:?}");
+            assert_eq!(pending_request(&pairing, code).await.is_ok(), is_expected);
+        }
+        let signed_in = [
+            collected(&pairing, store.as_ref(), &codes[0]).await,
+            collected(&pairing, store.as_ref(), &codes[1]).await,
+        ];
+        let expected = match is_alexs {
+            true => [None, Some(alex.id.to_string())],
+            false => [Some(sam.id.to_string()), None],
+        };
+        assert_eq!(signed_in, expected, "signed in");
+        let holders = [&sam, &alex].map(|who| store.get_by_id(who.id).unwrap().unwrap());
+        assert_eq!(
+            holders.map(|who| who.linked_ids.len()),
+            [usize::from(!is_alexs), usize::from(is_alexs)]
+        );
+    }
+
+    /// A device of Sam's an admin moves to Alex, who can't be saved.
+    async fn approving_unsaved([here, _]: Hubs) {
+        let store = here.people;
+        let pairing = pairing_in(here.devices, 900);
+        let [sam, alex] =
+            ["sam@example.com", "alex@example.com"].map(|email| person(store.as_ref(), email));
+        let code = async || request(&pairing, None, None, Some("client-1")).await;
+        let first = code().await;
+        approve_and_link(
+            &pairing,
+            Some(store.as_ref()),
+            &first,
+            "sam",
+            signed_in(sam.id),
+        )
+        .await
+        .unwrap();
+
+        let again = code().await;
+        let unsaved = Meanwhile::during(Arc::clone(&store), || eyre::bail!("no"));
+        let to_alex = LinkChoice::Identity {
+            id: alex.id,
+            by_admin: true,
+        };
+        let failed = approve_and_link(&pairing, Some(&unsaved), &again, "admin", to_alex)
+            .await
+            .err();
+        assert!(matches!(failed, Some(ApproveError::Failed(_))));
+        for code in [&first, &again] {
+            assert_eq!(collected(&pairing, store.as_ref(), code).await, None);
+        }
+        assert!(pairing.list_devices().unwrap().iter().all(|d| d.revoked));
+        let alex = store.get_by_id(alex.id).unwrap().unwrap();
+        assert!(alex.linked_ids.is_empty());
+    }
+
+    /// Each case with two hubs on one store of either kind.
+    macro_rules! on_two_hubs {
+        ($($name:ident, $in_postgres:ident: $case:expr;)*) => {$(
+            #[tokio::test(flavor = "multi_thread")]
+            async fn $name() {
+                meanwhile::with_sqlite($case).await;
+            }
+
+            #[cfg(feature = "postgres")]
+            #[tokio::test(flavor = "multi_thread")]
+            async fn $in_postgres() {
+                meanwhile::with_postgres($case).await;
+            }
+        )*};
+    }
+
+    on_two_hubs! {
+        one_device_linked_to_many_people, one_device_linked_to_many_people_in_postgres:
+            linking_one_device_to_many;
+        one_device_linked_after_another, one_device_linked_after_another_in_postgres:
+            linking_one_device_after_another;
+        two_codes_of_a_new_device, two_codes_of_a_new_device_in_postgres:
+            |hubs| approving_two_codes(hubs, false, Alexs::First, false);
+        two_codes_of_a_new_device_at_once, two_codes_of_a_new_device_at_once_in_postgres:
+            |hubs| approving_two_codes(hubs, false, Alexs::During, false);
+        two_codes_of_a_known_device, two_codes_of_a_known_device_in_postgres:
+            |hubs| approving_two_codes(hubs, true, Alexs::First, false);
+        two_codes_of_a_known_device_at_once, two_codes_of_a_known_device_at_once_in_postgres:
+            |hubs| approving_two_codes(hubs, true, Alexs::During, false);
+        two_codes_one_by_an_admin, two_codes_one_by_an_admin_in_postgres:
+            |hubs| approving_two_codes(hubs, true, Alexs::During, true);
+        a_person_who_is_not_saved, a_person_who_is_not_saved_in_postgres: approving_unsaved;
     }
 
     fn signed_in(id: uuid::Uuid) -> LinkChoice {

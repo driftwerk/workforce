@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, Utc};
 use eyre::Result;
 use tracing::info;
 use uuid::Uuid;
@@ -8,6 +8,14 @@ use uuid::Uuid;
 use crate::code::generate_pairing_code;
 use crate::store::PairingStore;
 use crate::types::*;
+
+/// A device [`DevicePairingService::register`] registered for a request.
+pub struct Registered {
+    pub device: ApprovedDevice,
+    /// Its bearer token.
+    pub token: String,
+    request_id: String,
+}
 
 /// Service for managing device/API pairing.
 pub struct DevicePairingService {
@@ -53,7 +61,101 @@ impl DevicePairingService {
 
     /// Approve a device pairing request. Returns the approved device and a bearer token.
     pub fn approve(&self, code: &str, approved_by: &str) -> Result<(ApprovedDevice, String)> {
-        approve_in(self.store.as_ref(), &self.config, code, approved_by)
+        let req = self
+            .store
+            .get_device_request_by_code(code)?
+            .ok_or_else(|| eyre::eyre!("Unknown pairing code"))?;
+        if req.status != PairingStatus::Pending {
+            return Err(eyre::eyre!(
+                "Device pairing request is already {}",
+                req.status.as_str()
+            ));
+        }
+        let device_id = self.device_to_register(&req)?;
+        let registered = self.register(&req, &device_id, approved_by)?;
+        self.hand_over(&registered)?;
+        Ok((registered.device, registered.token))
+    }
+
+    /// The id approving `req` registers a device under now: that of the
+    /// device it pairs again, going by its `client_id`, else its own.
+    pub fn device_to_register(&self, req: &DevicePairingRequest) -> Result<String> {
+        let earlier = match &req.client_id {
+            Some(client_id) => self.store.find_device_by_client_id(client_id)?,
+            None => None,
+        };
+        Ok(earlier.map_or_else(|| req.id.clone(), |device| device.id))
+    }
+
+    /// Approve the pending request `req`: claim it (once, however many
+    /// approvers race), then register its device as `device_id`, which
+    /// [`Self::device_to_register`] gave. The device can't collect its token
+    /// until [`Self::hand_over`].
+    pub fn register(
+        &self,
+        req: &DevicePairingRequest,
+        device_id: &str,
+        approved_by: &str,
+    ) -> Result<Registered> {
+        let now = Utc::now();
+        if req.expires_at < now {
+            self.store
+                .update_device_request_status(&req.id, PairingStatus::Expired, None)?;
+            return Err(eyre::eyre!("Pairing code has expired"));
+        }
+        // An approval is when tokens nobody collected in time are cleared.
+        if let Err(e) = self.store.expire_stale_requests(now) {
+            tracing::warn!(error = %e, "clearing stale pairing requests failed");
+        }
+        if !self.store.claim_device_request(&req.id, approved_by)? {
+            return Err(eyre::eyre!("Device pairing request is no longer pending"));
+        }
+        let (token, token_hash) = new_token();
+        let device = ApprovedDevice {
+            id: device_id.to_string(),
+            device_name: req.device_name.clone(),
+            client_id: req.client_id.clone(),
+            scopes: req.scopes.clone(),
+            token_hash,
+            created_at: now,
+            last_used: None,
+            revoked: false,
+            expires_at: token_expiry(&self.config, now),
+        };
+        self.store.register_device(&device)?;
+        Ok(Registered {
+            request_id: req.id.clone(),
+            device,
+            token,
+        })
+    }
+
+    /// Keep `registered`'s token for its device to collect, once.
+    pub fn hand_over(&self, registered: &Registered) -> Result<()> {
+        self.store
+            .set_device_pending_token(&registered.request_id, &registered.token)?;
+        info!(
+            device_name = registered.device.device_name,
+            device_id = registered.device.id,
+            "Approved device pairing"
+        );
+        Ok(())
+    }
+
+    /// Revoke what `registered` registered. The same device paired again
+    /// since stays.
+    pub fn withdraw(&self, registered: &Registered) -> Result<()> {
+        let Registered {
+            request_id, device, ..
+        } = registered;
+        let revoked = self
+            .store
+            .revoke_device_with_token(&device.id, &device.token_hash);
+        let cleared = self.store.clear_device_pending_token(request_id);
+        if revoked? {
+            info!(device_id = device.id, "Revoked device");
+        }
+        cleared
     }
 
     /// This workspace's pairing settings.
@@ -103,7 +205,7 @@ impl DevicePairingService {
         &self,
         token: &str,
     ) -> Result<Option<(ApprovedDevice, TokenMatch)>> {
-        let token_hash = blake3::hash(token.as_bytes()).to_hex().to_string();
+        let token_hash = hash_of(token);
         match self.store.validate_device_token_hash(&token_hash)? {
             Some((device, kind)) if !device.revoked => {
                 if let Some(exp) = device.expires_at {
@@ -173,15 +275,12 @@ impl DevicePairingService {
 
     /// Rotate a device's bearer token. Returns the new token.
     pub fn rotate_token(&self, device_id: &str) -> Result<String> {
-        let token = format!("wfp_{}", Uuid::new_v4().as_simple());
-        let token_hash = blake3::hash(token.as_bytes()).to_hex().to_string();
-        let new_expires_at = if self.config.device_token_ttl_secs == 0 {
-            None
-        } else {
-            Some(Utc::now() + Duration::seconds(self.config.device_token_ttl_secs as i64))
-        };
-        self.store
-            .rotate_device_token(device_id, &token_hash, new_expires_at)?;
+        let (token, token_hash) = new_token();
+        self.store.rotate_device_token(
+            device_id,
+            &token_hash,
+            token_expiry(&self.config, Utc::now()),
+        )?;
         info!(device_id, "Rotated device token");
         Ok(token)
     }
@@ -196,21 +295,6 @@ impl DevicePairingService {
         tokio::task::spawn_blocking(move || initiate_in(store.as_ref(), &config, ask))
             .await
             .map_err(|e| eyre::eyre!("spawn_blocking join error: {e}"))?
-    }
-
-    /// Async-safe version of [`approve`].
-    pub async fn approve_async(
-        &self,
-        code: String,
-        approved_by: String,
-    ) -> Result<(ApprovedDevice, String)> {
-        let store = Arc::clone(&self.store);
-        let config = self.config.clone();
-        tokio::task::spawn_blocking(move || {
-            approve_in(store.as_ref(), &config, &code, &approved_by)
-        })
-        .await
-        .map_err(|e| eyre::eyre!("spawn_blocking join error: {e}"))?
     }
 
     /// The device an approved request registered: the request's own id, or
@@ -252,7 +336,7 @@ impl DevicePairingService {
     ) -> Result<Option<(ApprovedDevice, TokenMatch)>> {
         let store = Arc::clone(&self.store);
         tokio::task::spawn_blocking(move || {
-            let token_hash = blake3::hash(token.as_bytes()).to_hex().to_string();
+            let token_hash = hash_of(&token);
             match store.validate_device_token_hash(&token_hash)? {
                 Some((device, kind)) if !device.revoked => {
                     if let Some(exp) = device.expires_at {
@@ -369,16 +453,35 @@ impl DevicePairingService {
         let store = Arc::clone(&self.store);
         let config = self.config.clone();
         tokio::task::spawn_blocking(move || {
-            let token = format!("wfp_{}", Uuid::new_v4().as_simple());
-            let token_hash = blake3::hash(token.as_bytes()).to_hex().to_string();
-            let new_expires_at = if config.device_token_ttl_secs == 0 {
-                None
-            } else {
-                Some(Utc::now() + Duration::seconds(config.device_token_ttl_secs as i64))
-            };
-            store.rotate_device_token(&device_id, &token_hash, new_expires_at)?;
+            let (token, token_hash) = new_token();
+            let expires_at = token_expiry(&config, Utc::now());
+            store.rotate_device_token(&device_id, &token_hash, expires_at)?;
             info!(device_id, "Rotated device token");
             Ok(token)
+        })
+        .await
+        .map_err(|e| eyre::eyre!("spawn_blocking join error: {e}"))?
+    }
+
+    /// [`Self::rotate_token_async`] for who holds `token`: `None` when it is
+    /// no longer the device's current one, and nothing changes.
+    pub async fn renew_token_async(
+        &self,
+        device_id: String,
+        token: &str,
+    ) -> Result<Option<String>> {
+        let store = Arc::clone(&self.store);
+        let config = self.config.clone();
+        let current = hash_of(token);
+        tokio::task::spawn_blocking(move || {
+            let (token, token_hash) = new_token();
+            let expires_at = token_expiry(&config, Utc::now());
+            let is_renewed =
+                store.renew_device_token(&device_id, &current, &token_hash, expires_at)?;
+            if is_renewed {
+                info!(device_id, "Rotated device token");
+            }
+            Ok(is_renewed.then_some(token))
         })
         .await
         .map_err(|e| eyre::eyre!("spawn_blocking join error: {e}"))?
@@ -421,84 +524,21 @@ fn initiate_in(
     Ok(req)
 }
 
-/// Approve the pending request `code`: claim it (once, however many approvers
-/// race), then register the device and park its one-time token for the
-/// device to collect.
-fn approve_in(
-    store: &dyn PairingStore,
-    config: &PairingConfig,
-    code: &str,
-    approved_by: &str,
-) -> Result<(ApprovedDevice, String)> {
-    let req = store
-        .get_device_request_by_code(code)?
-        .ok_or_else(|| eyre::eyre!("Unknown pairing code"))?;
+fn hash_of(token: &str) -> String {
+    blake3::hash(token.as_bytes()).to_hex().to_string()
+}
 
-    if req.status != PairingStatus::Pending {
-        return Err(eyre::eyre!(
-            "Device pairing request is already {}",
-            req.status.as_str()
-        ));
-    }
-
-    if req.expires_at < Utc::now() {
-        store.update_device_request_status(&req.id, PairingStatus::Expired, None)?;
-        return Err(eyre::eyre!("Pairing code has expired"));
-    }
-
-    if !store.claim_device_request(&req.id, approved_by)? {
-        return Err(eyre::eyre!("Device pairing request is no longer pending"));
-    }
-
-    // An approval is when tokens nobody collected in time are cleared.
-    if let Err(e) = store.expire_stale_requests(Utc::now()) {
-        tracing::warn!(error = %e, "clearing stale pairing requests failed");
-    }
-
-    // Generate a bearer token for the device
+/// A new bearer token for a device, and its hash.
+fn new_token() -> (String, String) {
     let token = format!("wfp_{}", Uuid::new_v4().as_simple());
-    let token_hash = blake3::hash(token.as_bytes()).to_hex().to_string();
+    let token_hash = hash_of(&token);
+    (token, token_hash)
+}
 
-    let now = Utc::now();
-    let expires_at = if config.device_token_ttl_secs == 0 {
-        None
-    } else {
-        Some(now + Duration::seconds(config.device_token_ttl_secs as i64))
-    };
-
-    // If client_id matches an existing device, reuse its id for stable identity
-    let device_id = if let Some(ref cid) = req.client_id {
-        if let Ok(Some(existing)) = store.find_device_by_client_id(cid) {
-            // Remove the old device record so we can re-register with the same id
-            store.revoke_device(&existing.id)?;
-            existing.id
-        } else {
-            req.id.clone()
-        }
-    } else {
-        req.id.clone()
-    };
-
-    let device = ApprovedDevice {
-        id: device_id.clone(),
-        device_name: req.device_name.clone(),
-        client_id: req.client_id.clone(),
-        scopes: req.scopes.clone(),
-        token_hash,
-        created_at: now,
-        last_used: None,
-        revoked: false,
-        expires_at,
-    };
-    store.register_device(&device)?;
-    store.set_device_pending_token(&req.id, &token)?;
-
-    info!(
-        device_name = req.device_name,
-        device_id = device_id,
-        "Approved device pairing"
-    );
-    Ok((device, token))
+/// Until when a token given out at `now` is good, if it ever ends.
+fn token_expiry(config: &PairingConfig, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    let secs = config.device_token_ttl_secs;
+    (secs != 0).then(|| now + Duration::seconds(secs as i64))
 }
 
 /// The log line for a new device pairing request: never its code, which,
@@ -568,6 +608,36 @@ mod tests {
         // Revoke
         svc.revoke(&device.id).unwrap();
         assert!(svc.validate_token(&token).unwrap().is_none());
+    }
+
+    #[test]
+    fn an_approval_taken_back() {
+        let store = Arc::new(SqlitePairingStore::in_memory().unwrap());
+        let svc = DevicePairingService::new(store, device_config());
+        let register = || {
+            let client_id = Some("client-1".to_string());
+            let req = svc
+                .initiate("phone", vec!["chat".into()], None, client_id, None, None)
+                .unwrap();
+            let device_id = svc.device_to_register(&req).unwrap();
+            let registered = svc.register(&req, &device_id, "admin").unwrap();
+            let kept = svc.check_status(&req.code).unwrap().unwrap().pending_token;
+            assert_eq!(kept, None, "not given out yet");
+            (req, registered)
+        };
+        let signs_in = |r: &Registered| svc.validate_token(&r.token).unwrap().is_some();
+
+        let (_, first) = register();
+        let (req, again) = register();
+        assert_eq!(first.device.id, again.device.id);
+        svc.withdraw(&first).unwrap();
+        assert!(!signs_in(&first) && signs_in(&again));
+
+        svc.hand_over(&again).unwrap();
+        svc.withdraw(&again).unwrap();
+        assert!(!signs_in(&again));
+        let kept = svc.check_status(&req.code).unwrap().unwrap().pending_token;
+        assert_eq!(kept, None);
     }
 
     /// The rotation endpoint must be able to refuse rotation when the

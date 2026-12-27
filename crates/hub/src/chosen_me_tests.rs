@@ -260,7 +260,7 @@ async fn another_person_s_choice_is_untouchable() {
     assert!(adding.is_empty());
 }
 
-async fn choosing_beside_devices(stores: crate::meanwhile::Stores) {
+async fn choosing_beside_devices(hubs: crate::meanwhile::Hubs) {
     let h = hub();
     let kay = Identity::new("Kay", IdentityRole::Member);
     let save = async |store: Arc<dyn IdentityStore>, kay: Identity| {
@@ -269,13 +269,13 @@ async fn choosing_beside_devices(stores: crate::meanwhile::Stores) {
         let chose = as_who(&kay, &choose, json!({ "id": KAY, "name": "Kay" })).await;
         assert!(chose.success, "{:?}", chose.error);
     };
-    let now = crate::meanwhile::saved_beside_devices(&stores, kay, save).await;
+    let now = crate::meanwhile::saved_beside_devices(&hubs, kay, save).await;
     assert_eq!(now.linked_ids.len(), 2);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_choice_beside_devices() {
-    choosing_beside_devices(crate::meanwhile::sqlite()).await;
+    crate::meanwhile::with_sqlite(choosing_beside_devices).await;
 }
 
 #[cfg(feature = "postgres")]

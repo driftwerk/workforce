@@ -70,6 +70,9 @@ pub trait PairingStore: Send + Sync {
         token_hash: &str,
     ) -> Result<Option<(ApprovedDevice, TokenMatch)>>;
     fn revoke_device(&self, id: &str) -> Result<()>;
+    /// Revoke device `id` while the token hashed to `token_hash` signs it in.
+    /// `Ok(false)` means it doesn't, and changes nothing.
+    fn revoke_device_with_token(&self, id: &str, token_hash: &str) -> Result<bool>;
     fn list_devices(&self) -> Result<Vec<ApprovedDevice>>;
     fn update_device_last_used(&self, id: &str) -> Result<()>;
     fn rotate_device_token(
@@ -78,6 +81,15 @@ pub trait PairingStore: Send + Sync {
         new_token_hash: &str,
         new_expires_at: Option<DateTime<Utc>>,
     ) -> Result<()>;
+    /// [`Self::rotate_device_token`] while `token_hash` is device `id`'s
+    /// current one. `Ok(false)` means it isn't, and changes nothing.
+    fn renew_device_token(
+        &self,
+        id: &str,
+        token_hash: &str,
+        new_token_hash: &str,
+        new_expires_at: Option<DateTime<Utc>>,
+    ) -> Result<bool>;
     fn set_device_pending_token(&self, id: &str, token: &str) -> Result<()>;
     fn clear_device_pending_token(&self, id: &str) -> Result<()>;
     /// Request `id`'s pending token, cleared in the same statement that
@@ -1056,6 +1068,16 @@ impl PairingStore for SqlitePairingStore {
         Ok(())
     }
 
+    fn revoke_device_with_token(&self, id: &str, token_hash: &str) -> Result<bool> {
+        let conn = self.lock()?;
+        let changed = conn.execute(
+            "UPDATE approved_devices SET revoked = 1
+             WHERE id = ?1 AND (token_hash = ?2 OR prev_token_hash = ?2) AND revoked = 0",
+            params![id, token_hash],
+        )?;
+        Ok(changed == 1)
+    }
+
     fn normalize_device_scopes(&self, canonical: &[String]) -> Result<usize> {
         let json = serde_json::to_string(canonical)?;
         let conn = self.lock()?;
@@ -1124,6 +1146,27 @@ impl PairingStore for SqlitePairingStore {
             return Err(eyre::eyre!("Device not found or already revoked: {id}"));
         }
         Ok(())
+    }
+
+    fn renew_device_token(
+        &self,
+        id: &str,
+        token_hash: &str,
+        new_token_hash: &str,
+        new_expires_at: Option<DateTime<Utc>>,
+    ) -> Result<bool> {
+        let conn = self.lock()?;
+        let changed = conn.execute(
+            "UPDATE approved_devices SET prev_token_hash = token_hash, token_hash = ?1, expires_at = ?2
+             WHERE id = ?3 AND token_hash = ?4 AND revoked = 0",
+            params![
+                new_token_hash,
+                new_expires_at.map(|dt| dt.to_rfc3339()),
+                id,
+                token_hash
+            ],
+        )?;
+        Ok(changed == 1)
     }
 
     fn set_device_pending_token(&self, id: &str, token: &str) -> Result<()> {
@@ -1339,6 +1382,46 @@ impl PairingStore for SqlitePairingStore {
             return Ok(Some(PairingRequestKind::Node(r)));
         }
         Ok(None)
+    }
+}
+
+/// What every [`PairingStore`] does alike.
+#[cfg(test)]
+pub(crate) mod contract {
+    use super::*;
+
+    pub(crate) fn changes_to_a_device_by_its_token(store: &dyn PairingStore) {
+        let registered = |token: &str| {
+            let device = ApprovedDevice {
+                id: "phone".to_string(),
+                device_name: "phone".to_string(),
+                client_id: None,
+                scopes: vec!["chat".to_string()],
+                token_hash: token.to_string(),
+                created_at: Utc::now(),
+                last_used: None,
+                revoked: false,
+                expires_at: None,
+            };
+            store.register_device(&device).unwrap();
+        };
+        let signs_in = |token| store.validate_device_token_hash(token).unwrap().is_some();
+        let renew = |from, to| store.renew_device_token("phone", from, to, None).unwrap();
+        let revoke = |token| store.revoke_device_with_token("phone", token).unwrap();
+
+        registered("a");
+        assert!(renew("a", "b"));
+        assert!(!renew("a", "c"), "only from the current token");
+        assert!(signs_in("a") && signs_in("b") && !signs_in("c"));
+
+        registered("d");
+        assert!(!renew("b", "e") && !revoke("a") && !revoke("b"));
+        assert!(signs_in("d") && !signs_in("e"));
+
+        assert!(renew("d", "e"));
+        assert!(revoke("d"), "the previous token signs it in too");
+        assert!(!signs_in("d") && !signs_in("e"));
+        assert!(!renew("e", "f") && !revoke("e"));
     }
 }
 
@@ -1597,6 +1680,13 @@ mod tests {
             "pre-rotation token_hash must not validate after re-pair"
         );
         assert!(store.validate_device_token_hash("tok_c").unwrap().is_some());
+    }
+
+    #[test]
+    fn changes_to_a_device_by_its_token() {
+        super::contract::changes_to_a_device_by_its_token(
+            &SqlitePairingStore::in_memory().unwrap(),
+        );
     }
 
     #[test]

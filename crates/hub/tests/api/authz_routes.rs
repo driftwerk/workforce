@@ -1099,9 +1099,11 @@ impl workforce_pairing::PairingStore for FailingPairingStore {
         fn stated_device_kind(&self, id: &str) -> eyre::Result<Option<String>>;
         fn validate_device_token_hash(&self, token_hash: &str) -> eyre::Result<Option<(workforce_pairing::ApprovedDevice, workforce_pairing::TokenMatch)>>;
         fn revoke_device(&self, id: &str) -> eyre::Result<()>;
+        fn revoke_device_with_token(&self, id: &str, token_hash: &str) -> eyre::Result<bool>;
         fn list_devices(&self) -> eyre::Result<Vec<workforce_pairing::ApprovedDevice>>;
         fn update_device_last_used(&self, id: &str) -> eyre::Result<()>;
         fn rotate_device_token(&self, id: &str, new_token_hash: &str, new_expires_at: Option<chrono::DateTime<chrono::Utc>>) -> eyre::Result<()>;
+        fn renew_device_token(&self, id: &str, token_hash: &str, new_token_hash: &str, new_expires_at: Option<chrono::DateTime<chrono::Utc>>) -> eyre::Result<bool>;
         fn set_device_pending_token(&self, id: &str, token: &str) -> eyre::Result<()>;
         fn clear_device_pending_token(&self, id: &str) -> eyre::Result<()>;
         fn take_device_pending_token(&self, id: &str) -> eyre::Result<Option<String>>;

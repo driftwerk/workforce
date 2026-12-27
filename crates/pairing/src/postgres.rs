@@ -659,6 +659,22 @@ impl PairingStore for PostgresPairingStore {
         })
     }
 
+    fn revoke_device_with_token(&self, id: &str, token_hash: &str) -> Result<bool> {
+        let (id, token_hash) = (id.to_string(), token_hash.to_string());
+        self.block_on(async move {
+            let conn = self.pool.get().await?;
+            let changed = conn
+                .execute(
+                    "UPDATE approved_devices SET revoked = TRUE
+                     WHERE id = $1 AND (token_hash = $2 OR prev_token_hash = $2)
+                       AND revoked = FALSE",
+                    &[&id, &token_hash],
+                )
+                .await?;
+            Ok(changed == 1)
+        })
+    }
+
     fn normalize_device_scopes(&self, canonical: &[String]) -> Result<usize> {
         let canonical = canonical.to_vec();
         self.block_on(async move {
@@ -738,6 +754,28 @@ impl PairingStore for PostgresPairingStore {
                 return Err(eyre::eyre!("Device not found or already revoked: {id}"));
             }
             Ok(())
+        })
+    }
+
+    fn renew_device_token(
+        &self,
+        id: &str,
+        token_hash: &str,
+        new_token_hash: &str,
+        new_expires_at: Option<DateTime<Utc>>,
+    ) -> Result<bool> {
+        let [id, token_hash, new_token_hash] = [id, token_hash, new_token_hash].map(str::to_string);
+        self.block_on(async move {
+            let conn = self.pool.get().await?;
+            let changed = conn
+                .execute(
+                    "UPDATE approved_devices
+                     SET prev_token_hash = token_hash, token_hash = $1, expires_at = $2
+                     WHERE id = $3 AND token_hash = $4 AND revoked = FALSE",
+                    &[&new_token_hash, &new_expires_at, &id, &token_hash],
+                )
+                .await?;
+            Ok(changed == 1)
         })
     }
 
@@ -1321,6 +1359,14 @@ mod tests {
                 "pre-rotation token_hash must not validate after re-pair"
             );
             assert!(s.validate_device_token_hash("tok_c").unwrap().is_some());
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn changes_to_a_device_by_its_token() {
+        with_embedded_pg(|store| async move {
+            crate::store::contract::changes_to_a_device_by_its_token(store.as_ref());
         })
         .await;
     }

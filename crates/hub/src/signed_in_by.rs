@@ -17,7 +17,7 @@ const LOOKED_AT: Duration = Duration::from_secs(10);
 /// How recent a look will do for traffic that may come fast.
 const LATELY: Duration = Duration::from_secs(1);
 /// How long a socket stays open while its device can't be read.
-const UNREAD_FOR: Duration = Duration::from_secs(5 * 60);
+pub(crate) const UNREAD_FOR: Duration = Duration::from_secs(5 * 60);
 /// How long one look may take.
 pub(crate) const READ_WITHIN: Duration = Duration::from_secs(5);
 

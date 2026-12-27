@@ -1109,6 +1109,83 @@ mod tests {
         .await;
     }
 
+    /// Moves the link to `to`, with `held` done while it does.
+    fn move_link(store: &PostgresIdentityStore, to: Uuid, held: &mut dyn FnMut()) {
+        let whom = Whom::Linked {
+            linked: "d",
+            keys: &["ios_device:d".to_string()],
+            and: to,
+        };
+        let moved = store.change_people(whom, &mut |people| {
+            for who in people {
+                who.linked_ids.clear();
+                if who.id == to {
+                    who.link_id("ios_device:d", "d");
+                }
+            }
+            held();
+            Ok(true)
+        });
+        moved.unwrap();
+    }
+
+    /// One hub moves a link to Alex; another moves it to Robin, and waits for
+    /// the first.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_link_moved_twice_at_once() {
+        with_test_pool(PostgresIdentityStore::build_pool, |pool| async move {
+            let hub = async || {
+                PostgresIdentityStore::with_pool(pool.clone())
+                    .await
+                    .unwrap()
+            };
+            let (first, second) = (hub().await, hub().await);
+            let sam =
+                Identity::new("Sam", IdentityRole::Member).with_linked_id("ios_device:d", "d");
+            let [alex, robin] =
+                ["Alex", "Robin"].map(|name| Identity::new(name, IdentityRole::Member));
+            for who in [&sam, &alex, &robin] {
+                first.create(who).unwrap();
+            }
+            let hub = tokio::runtime::Handle::current();
+            let waiting = || {
+                tokio::task::block_in_place(|| {
+                    hub.block_on(async {
+                        let conn = pool.get().await.unwrap();
+                        let waits = conn.query_one(
+                            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                             WHERE datname = current_database() AND wait_event_type = 'Lock')",
+                            &[],
+                        );
+                        waits.await.unwrap().get::<_, bool>(0)
+                    })
+                })
+            };
+            let moving = || {
+                let _on = hub.enter();
+                move_link(&second, robin.id, &mut || {});
+            };
+            std::thread::scope(|scope| {
+                move_link(&first, alex.id, &mut || {
+                    scope.spawn(&moving);
+                    let since = std::time::Instant::now();
+                    while !waiting() {
+                        assert!(since.elapsed().as_secs() < 30, "the second never waited");
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                });
+            });
+            let people = first.list(&IdentityFilter::default()).unwrap();
+            let holders: Vec<_> = people
+                .iter()
+                .filter(|who| !who.linked_ids.is_empty())
+                .map(|who| who.id)
+                .collect();
+            assert_eq!(holders, [robin.id]);
+        })
+        .await;
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn two_people_together() {
         with_embedded_pg(|store| async move {
