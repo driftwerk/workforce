@@ -1278,7 +1278,7 @@ impl CrewHub {
 
     /// Whether session `s` ended: gone or closed. A view that failed says
     /// nothing.
-    fn session_ended(&self, s: Uuid) -> bool {
+    pub(super) fn session_ended(&self, s: Uuid) -> bool {
         match self.desk.view(s) {
             Ok(v) => v.state == SessionState::Closed,
             Err(workforce_desk::DeskError::NotFound) => true,

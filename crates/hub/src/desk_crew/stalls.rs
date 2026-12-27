@@ -635,6 +635,16 @@ impl CrewHub {
         Handed::Now
     }
 
+    /// Whether session `s` ended, or did something since `since` and isn't
+    /// stuck there: its stall is over. What a refresh only said again
+    /// ([`Done::restated`]) is nothing done.
+    pub(super) async fn stall_over(&self, s: Uuid, since: DateTime<Utc>) -> bool {
+        let moved =
+            |a: &Account| a.done.iter().any(|d| d.at > since && !d.restated) && !says_stuck(a);
+        self.session_ended(s)
+            || matches!(self.desk.session_accounts_of(&[s]).await, Ok(a) if a.iter().any(moved))
+    }
+
     /// Wakes `boss`'s full turn with `line` about session `s`.
     pub(super) fn wake_on(
         &self,

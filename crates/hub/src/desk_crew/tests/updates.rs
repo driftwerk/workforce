@@ -2321,3 +2321,160 @@ async fn older_news_handed_back_never_follows_newer() {
     })
     .await;
 }
+
+/// The boss's DM, held by another turn: no check-in runs meanwhile.
+async fn dm_held(boss: &Apart) -> (crate::live_turns::LiveTurn, crate::serve::TurnInbox) {
+    let dm = boss.overseer.sessions.find(DESK_CHANNEL, PERSON).unwrap();
+    hold_session(&boss.overseer, &dm.unwrap().id).await
+}
+
+/// News that no longer holds isn't told again: a promise closed while its
+/// news waited for the DM's turn to end isn't said to be due.
+#[tokio::test(flavor = "multi_thread")]
+async fn news_that_no_longer_holds_is_not_told_again() {
+    use workforce_desk::open_item::ClosedBy;
+    use workforce_desk::open_item_store::Opened;
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let boss = told_apart(dir.path(), &pool).await;
+        // An update that says the promise waits for no writer.
+        boss.writer.open.notify_one();
+        let store = boss.d.store();
+        let promise = NewItem::ask(
+            "desk",
+            OpenKind::Promise,
+            Some(boss.s),
+            "Report the release",
+        );
+        let Opened::New(promise) = store.item_open(&promise).await.unwrap() else {
+            panic!("a new promise");
+        };
+        let turn = dm_held(&boss).await;
+        let about = format!("owed:{}", promise.id);
+        boss.crew
+            .wake_on("desk", boss.s, NEWS.into(), about, "a promise due");
+        begun_with(&boss, &pool, NEWS, 1).await;
+        let closed = store.item_close(promise.id, ClosedBy::Boss, "brought in the DM");
+        assert!(closed.await.unwrap().is_some());
+        drop(turn);
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(
+            check_ins_with(&pool, NEWS, true).await,
+            0,
+            "told all the same"
+        );
+    })
+    .await;
+}
+
+/// Nor is news told that stopped holding before its first check-in: a
+/// promise closed while that waited for the person's own turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn news_that_stopped_holding_while_it_first_waited_is_not_told() {
+    use workforce_desk::open_item::ClosedBy;
+    use workforce_desk::open_item_store::Opened;
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let boss = told_apart(dir.path(), &pool).await;
+        // An update that says the promise waits for no writer.
+        boss.writer.open.notify_one();
+        let store = boss.d.store();
+        let promise = NewItem::ask(
+            "desk",
+            OpenKind::Promise,
+            Some(boss.s),
+            "Report the release",
+        );
+        let Opened::New(promise) = store.item_open(&promise).await.unwrap() else {
+            panic!("a new promise");
+        };
+        let person = boss.crew.person_turn_began("desk");
+        let about = format!("owed:{}", promise.id);
+        boss.crew
+            .wake_on("desk", boss.s, NEWS.into(), about, "a promise due");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(check_ins_with(&pool, NEWS, false).await, 0, "it waits");
+        let closed = store.item_close(promise.id, ClosedBy::Boss, "brought in the DM");
+        assert!(closed.await.unwrap().is_some());
+        drop(person);
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(check_ins_with(&pool, NEWS, false).await, 0, "told as due");
+    })
+    .await;
+}
+
+/// What news is about says whether it still holds when it is told;
+/// what can't be told does.
+#[tokio::test(flavor = "multi_thread")]
+async fn news_holds_until_what_it_is_about_moved_on() {
+    use workforce_desk::assignment::{Assignment, AssignmentState};
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let boss = told_apart(dir.path(), &pool).await;
+        let (crew, d, s) = (&boss.crew, &boss.d, boss.s);
+        let at = chrono::Utc::now();
+        let holds = async |about: String| crew.still_holds(Some(&about), at).await;
+
+        for kept in ["stall", "recheck", "close-asked", "assignment", "owed"] {
+            assert!(holds(format!("{kept}:{s}")).await, "{kept}");
+        }
+        assert!(holds(format!("close-asked:studio/{s}")).await);
+        assert!(holds(format!("unreceived:{}", uuid::Uuid::new_v4())).await);
+        assert!(crew.still_holds(None, at).await);
+
+        for (state, still) in [
+            (AssignmentState::Failed, true),
+            (AssignmentState::Done, false),
+        ] {
+            let a = Assignment::new("desk", s, "Release 1.2");
+            d.store().assignment_reserve(&a, None).await.unwrap();
+            assert!(holds(format!("assignment:{}", a.id)).await, "not sent yet");
+            let closed = d.store().assignment_close(a.id, state, "desk", "a test");
+            assert!(closed.await.unwrap().is_some());
+            assert_eq!(holds(format!("assignment:{}", a.id)).await, still);
+        }
+
+        account(d, s, &["Blocked on the release key"], "", "").await;
+        assert!(holds(format!("stall:{s}")).await, "it still says so");
+        let mut again = d.session_accounts_of(&[s]).await.unwrap().remove(0);
+        again.done.push(Done {
+            text: "Set up the release checklist".into(),
+            refs: vec![],
+            at: chrono::Utc::now(),
+            restated: true,
+        });
+        d.store().session_account_put(&again).await.unwrap();
+        assert!(holds(format!("stall:{s}")).await, "only said again");
+        assert!(holds(format!("recheck:{s}")).await, "only said again");
+        account(d, s, &["Published the release"], "", "").await;
+        assert!(!holds(format!("stall:{s}")).await, "it moved on");
+        assert!(!holds(format!("recheck:{s}")).await, "it moved on");
+        assert!(holds(format!("close-asked:{s}")).await, "it is open");
+
+        // Of a later stall, its last new line saying nothing of it.
+        let later = chrono::Utc::now();
+        let stalled = async || {
+            let about = format!("stall:{s}");
+            crew.still_holds(Some(&about), later).await
+        };
+        let said_again = async |text: &str| {
+            let mut again = d.session_accounts_of(&[s]).await.unwrap().remove(0);
+            again.done.push(Done {
+                text: text.into(),
+                refs: vec![],
+                at: chrono::Utc::now(),
+                restated: true,
+            });
+            d.store().session_account_put(&again).await.unwrap();
+        };
+        said_again("Put the release out").await;
+        assert!(stalled().await, "nothing but a line said again since");
+        account(d, s, &["Tagged the release"], "", "").await;
+        assert!(!stalled().await, "it did something since");
+        said_again("Stuck on the release key").await;
+        assert!(stalled().await, "it says it is stuck, if only again");
+        account(d, s, &["Closed the milestone"], "", "").await;
+        assert!(!stalled().await, "it moved on");
+    })
+    .await;
+}

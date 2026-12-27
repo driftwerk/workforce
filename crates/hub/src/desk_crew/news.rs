@@ -17,6 +17,8 @@
 //! - **The newest word stands.** News that newer news about the same thing
 //!   replaced isn't told, wherever it waited (here, for the DM's turn, in
 //!   the wake loop, or for its boss's mind).
+//! - **Only what still holds is told**, the first time too: a promise may
+//!   close while its news waits.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Weak};
@@ -25,7 +27,10 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
+use uuid::Uuid;
 use workforce_common::oversight::Oversight;
+use workforce_desk::assignment::AssignmentState;
+use workforce_desk::open_item::OpenState;
 
 use super::orchestrator::MAX_MISSES;
 use super::watcher::{Budget, Trigger, Unanswered, RETRIED};
@@ -47,6 +52,8 @@ const KEPT_FOR: chrono::Duration = chrono::Duration::days(1);
 struct Latest {
     /// What it says, as it was first told.
     line: String,
+    /// When it was news.
+    at: DateTime<Utc>,
     /// What it said before: said no more.
     replaced: HashSet<String>,
     /// The turns it was told in that began and then failed.
@@ -109,6 +116,7 @@ impl News {
             about,
             Latest {
                 line,
+                at: now,
                 replaced,
                 failed: 0,
                 used: now,
@@ -144,6 +152,57 @@ impl CrewHub {
             }
             !replaced
         });
+    }
+
+    /// Takes out of `triggers` for `boss` the news that newer news replaced,
+    /// or that no longer holds.
+    pub(super) async fn drop_stale(&self, boss: &str, triggers: &mut Vec<Trigger>) {
+        self.drop_replaced(boss, triggers);
+        for t in std::mem::take(triggers) {
+            let at = {
+                let mut all = self.news.lock();
+                all.get_mut(boss)
+                    .and_then(|n| n.of(&t))
+                    .filter(|l| l.line == first_told(&t))
+                    .map(|l| l.at)
+            };
+            let holds = match at {
+                Some(at) => self.still_holds(t.about.as_deref(), at).await,
+                None => true,
+            };
+            if holds {
+                triggers.push(t);
+            } else {
+                tracing::info!(%boss, line = %t.line, "news that no longer holds isn't told");
+            }
+        }
+    }
+
+    /// Whether news of `at` still holds, by what it is `about`: what can't
+    /// be told, or read, does.
+    pub(super) async fn still_holds(&self, about: Option<&str>, at: DateTime<Utc>) -> bool {
+        use AssignmentState::{Cancelled, Done, Lapsed, Open, Superseded};
+        let Some((of, id)) = about.and_then(|a| a.split_once(':')) else {
+            return true;
+        };
+        let Ok(id) = id.parse::<Uuid>() else {
+            return true;
+        };
+        let store = self.desk.store();
+        match of {
+            "owed" => {
+                !matches!(store.open_item(id).await, Ok(Some(i)) if i.state == OpenState::Closed)
+            }
+            "stall" | "recheck" => !self.stall_over(id, at).await,
+            "close-asked" => !self.session_ended(id),
+            // Held still, or not sent: once it went out or was closed, its
+            // boss has nothing left to do for it.
+            "assignment" => !matches!(
+                store.assignment(id).await,
+                Ok(Some(a)) if matches!(a.state, Open | Done | Cancelled | Superseded | Lapsed)
+            ),
+            _ => true,
+        }
     }
 
     /// Whether `t` is news for `boss`, told again from here when its turn

@@ -1284,9 +1284,10 @@ impl CrewHub {
         mut triggers: Vec<Trigger>,
     ) -> Result<(), Unanswered> {
         // Asked here, with the boss's mind held: news that waited for it may
-        // have been overtaken meanwhile.
+        // have been overtaken meanwhile, or hold no more.
         if !triggers.is_empty() {
-            self.drop_replaced(service.agent_id.as_str(), &mut triggers);
+            self.drop_stale(service.agent_id.as_str(), &mut triggers)
+                .await;
             if triggers.is_empty() {
                 return Ok(());
             }
