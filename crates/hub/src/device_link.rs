@@ -387,14 +387,33 @@ pub(crate) async fn approve_and_link(
         }
         approved
     };
-    tokio::task::spawn_blocking(approving)
-        .await
-        .unwrap_or_else(|e| {
+    heard(tokio::task::spawn_blocking(approving), APPROVER_WAITS).await
+}
+
+/// How long whoever approves a device waits to be told: longer than one that
+/// succeeds within its own limits takes.
+const APPROVER_WAITS: Duration = Duration::from_secs(20);
+
+/// What `approving` comes to, waited for `within` so long. It goes on after.
+async fn heard(
+    approving: tokio::task::JoinHandle<Result<DeviceApproval, ApproveError>>,
+    within: Duration,
+) -> Result<DeviceApproval, ApproveError> {
+    match tokio::time::timeout(within, approving).await {
+        Ok(Ok(approved)) => approved,
+        Ok(Err(e)) => {
             warn!(error = %e, "Approving a device ended early");
             Err(ApproveError::Failed(
                 "Approving the device failed.".to_string(),
             ))
-        })
+        }
+        Err(_) => {
+            warn!("Approving a device goes on without its approver");
+            Err(ApproveError::Failed(format!(
+                "Approving the device is taking too long. {ASK_AGAIN}"
+            )))
+        }
+    }
 }
 
 /// Approve the pending device request `code` and connect the device as
@@ -460,7 +479,7 @@ fn approve_for(
         }
         None => {
             let slot = slot_for(pairing, pending)?;
-            register(pairing, pending, &slot, approved_by, answers_by())?
+            register(pairing, pending, &slot, approved_by, answers_by(), false)?
         }
     };
     if let Err(e) = pairing.hand_over(&registered) {
@@ -553,7 +572,7 @@ fn register_for(
                     }
                     None => Ok(()),
                 })
-                .and_then(|()| register(pairing, pending, &slot, approved_by, until));
+                .and_then(|()| register(pairing, pending, &slot, approved_by, until, true));
             let is_given = registered.is_ok() && to.is_some();
             if is_given {
                 give(people, person, kind, &device_id);
@@ -593,19 +612,28 @@ fn slot_for(
         .map_err(|e| ApproveError::Failed(format!("Looking up the device failed: {e}")))
 }
 
-/// Register the device `pending` asks for in `slot`, by `until`. One that is
-/// registered later is taken back.
+/// Register the device `pending` asks for in `slot`, by `until`, whether or
+/// not the caller `holds` off its other approvals. One that is registered
+/// later is taken back.
 fn register(
     pairing: &DevicePairingService,
     pending: &DevicePairingRequest,
     slot: &Slot,
     approved_by: &str,
     until: Instant,
+    holds: bool,
 ) -> Result<Registered, ApproveError> {
     let (service, asked, slot) = (pairing.clone(), pending.clone(), slot.clone());
     let approved_by = approved_by.to_string();
-    let registering =
-        move || service.register(&asked, &slot, &approved_by, || Instant::now() < until);
+    let registering = move || {
+        service.register(
+            &asked,
+            &slot,
+            &approved_by,
+            || Instant::now() < until,
+            holds,
+        )
+    };
     let service = pairing.clone();
     let late = move |registered: Option<Registered>| {
         if let Some(registered) = registered {
@@ -1524,15 +1552,59 @@ mod tests {
         approving.abort();
         assert!(approving.await.unwrap_err().is_cancelled());
         drop(go);
+        let signed_in = collected_once_kept(&pairing, store.as_ref(), &code).await;
+        assert_eq!(signed_in, Some(sam.id.to_string()));
+    }
+
+    /// [`collected`], once there is a token to collect.
+    async fn collected_once_kept(
+        pairing: &DevicePairingService,
+        people: &dyn IdentityStore,
+        code: &str,
+    ) -> Option<String> {
         let since = Instant::now();
-        let signed_in = loop {
-            let asked = pairing.check_status(&code).unwrap().unwrap();
+        loop {
+            let asked = pairing.check_status(code).unwrap().unwrap();
             if asked.collectable_token(chrono::Utc::now()).is_some() {
-                break collected(&pairing, store.as_ref(), &code).await;
+                return collected(pairing, people, code).await;
             }
             assert!(since.elapsed().as_secs() < 20, "it wasn't done");
             tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// The store of devices takes no writes for a while, once Sam has his: his
+    /// approver is told so, and it is done after all.
+    async fn approving_slowly([here, _]: Hubs) {
+        let store = here.people;
+        let pairing = pairing_in(here.devices, 900);
+        let sam = person(store.as_ref(), "sam@example.com");
+        let code = request(&pairing, None, None, None).await;
+        let (begin, begun) = tokio::sync::oneshot::channel();
+        let (go, gone) = std::sync::mpsc::channel::<()>();
+        let people = Meanwhile::during(Arc::clone(&store), move || {
+            begin.send(()).unwrap();
+            let _ = gone.recv();
+            Ok(())
+        });
+        let approving = {
+            let (pairing, code) = (pairing.clone(), code.clone());
+            let choice = signed_in(sam.id);
+            tokio::task::spawn_blocking(move || {
+                approve(&pairing, Some(&people), &code, "sam", choice)
+            })
         };
+        begun.await.unwrap();
+        here.raw.hold_requests();
+        drop(go);
+        let told = heard(approving, Duration::from_millis(200));
+        let told = tokio::time::timeout(Duration::from_secs(20), told).await;
+        here.raw.let_go();
+        let Some(ApproveError::Failed(why)) = told.expect("it still waits").err() else {
+            panic!("it was approved");
+        };
+        assert!(why.contains("taking too long"), "{why}");
+        let signed_in = collected_once_kept(&pairing, store.as_ref(), &code).await;
         assert_eq!(signed_in, Some(sam.id.to_string()));
     }
 
@@ -1594,6 +1666,7 @@ mod tests {
         a_person_who_is_not_saved, a_person_who_is_not_saved_in_postgres: approving_unsaved;
         devices_that_do_not_answer, devices_that_do_not_answer_in_postgres: approving_unanswered;
         devices_that_cannot_be_read, devices_that_cannot_be_read_in_postgres: approving_unread;
+        devices_that_answer_slowly, devices_that_answer_slowly_in_postgres: approving_slowly;
         a_person_whose_saving_is_unheard, a_person_whose_saving_is_unheard_in_postgres:
             approving_unheard;
         a_token_that_is_not_kept, a_token_that_is_not_kept_in_postgres: approving_without_a_token;

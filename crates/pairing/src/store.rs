@@ -99,9 +99,12 @@ pub trait PairingStore: Send + Sync {
         new_expires_at: Option<DateTime<Utc>>,
     ) -> Result<bool>;
     fn set_device_pending_token(&self, id: &str, token: &str) -> Result<()>;
+    /// Clear request `id`'s pending token and its time of approval: none is to
+    /// come, and one set later can't be collected.
     fn clear_device_pending_token(&self, id: &str) -> Result<()>;
     /// Request `id`'s pending token, cleared in the same statement that
-    /// reads it: of callers racing, one alone gets it.
+    /// reads it, as by [`Self::clear_device_pending_token`]: of callers
+    /// racing, one alone gets it.
     fn take_device_pending_token(&self, id: &str) -> Result<Option<String>>;
     fn find_device_by_client_id(&self, client_id: &str) -> Result<Option<ApprovedDevice>>;
     /// The kind device `id` said it was when it last paired, as it said it.
@@ -1220,7 +1223,7 @@ impl PairingStore for SqlitePairingStore {
     fn clear_device_pending_token(&self, id: &str) -> Result<()> {
         let conn = self.lock()?;
         conn.execute(
-            "UPDATE device_pairing_requests SET pending_token = NULL WHERE id = ?1",
+            "UPDATE device_pairing_requests SET pending_token = NULL, approved_at = NULL WHERE id = ?1",
             params![id],
         )?;
         Ok(())
@@ -1244,7 +1247,7 @@ impl PairingStore for SqlitePairingStore {
         // Cleared only if still there: one taker alone sees a row change,
         // even were another connection to share the file.
         let cleared = conn.execute(
-            "UPDATE device_pairing_requests SET pending_token = NULL
+            "UPDATE device_pairing_requests SET pending_token = NULL, approved_at = NULL
              WHERE id = ?1 AND pending_token IS NOT NULL",
             params![id],
         )?;
@@ -1428,6 +1431,8 @@ impl PairingStore for SqlitePairingStore {
 #[cfg(test)]
 pub(crate) mod contract {
     use super::*;
+    use crate::DevicePairingService;
+    use std::sync::Arc;
 
     pub(crate) fn changes_to_a_device_by_its_token(store: &dyn PairingStore) {
         let registered = |token: &str| {
@@ -1463,20 +1468,63 @@ pub(crate) mod contract {
         assert!(!renew("e", "f") && !revoke("e"));
     }
 
-    /// A device's token changes between its slot being read and it being
-    /// registered there.
-    pub(crate) fn a_device_whose_token_changed(store: std::sync::Arc<dyn PairingStore>) {
+    fn pairing_in(store: Arc<dyn PairingStore>) -> DevicePairingService {
         let config = crate::PairingConfig {
             device_pairing_enabled: true,
             ..crate::PairingConfig::default()
         };
-        let pairing = crate::DevicePairingService::new(store, config);
-        let ask = || {
-            let client_id = Some("client-1".to_string());
-            pairing
-                .initiate("phone", vec!["chat".into()], None, client_id, None, None)
-                .unwrap()
-        };
+        DevicePairingService::new(store, config)
+    }
+
+    /// One device's request for a code.
+    fn ask(pairing: &DevicePairingService) -> DevicePairingRequest {
+        let client_id = Some("client-1".to_string());
+        pairing
+            .initiate("phone", vec!["chat".into()], None, client_id, None, None)
+            .unwrap()
+    }
+
+    /// `store` gives a known device `another` token whenever a code is
+    /// claimed.
+    pub(crate) fn a_code_approved_as_the_token_changes(store: Arc<dyn PairingStore>) {
+        let pairing = pairing_in(store);
+        let (device, _) = pairing.approve(&ask(&pairing).code, "cli").unwrap();
+        assert!(pairing.approve(&ask(&pairing).code, "cli").is_err());
+        let now = pairing.device(&device.id).unwrap().unwrap();
+        assert!(!now.revoked);
+        assert_eq!(now.token_hash, "another");
+    }
+
+    /// No token is to come once one was collected, or cleared.
+    pub(crate) fn a_token_not_to_come(store: Arc<dyn PairingStore>) {
+        let pairing = pairing_in(Arc::clone(&store));
+        for is_collected in [true, false] {
+            let DevicePairingRequest { id, code, .. } = ask(&pairing);
+            let request = || store.get_device_request_by_code(&code).unwrap().unwrap();
+            store.claim_device_request(&id, "admin").unwrap();
+            assert!(request().awaits_token(Utc::now()));
+            store.set_device_pending_token(&id, "a").unwrap();
+            assert_eq!(request().collectable_token(Utc::now()), Some("a"));
+            if is_collected {
+                let token = store.take_device_pending_token(&id).unwrap();
+                assert_eq!(token.as_deref(), Some("a"));
+            } else {
+                store.clear_device_pending_token(&id).unwrap();
+            }
+            assert!(!request().awaits_token(Utc::now()));
+
+            store.set_device_pending_token(&id, "late").unwrap();
+            assert_eq!(request().collectable_token(Utc::now()), None);
+            store.expire_stale_requests(Utc::now()).unwrap();
+            assert_eq!(request().pending_token, None);
+        }
+    }
+
+    /// A device's token changes between its slot being read and it being
+    /// registered there.
+    pub(crate) fn a_device_whose_token_changed(store: Arc<dyn PairingStore>) {
+        let pairing = pairing_in(store);
+        let ask = || ask(&pairing);
         let signs_in = |token: &str| pairing.validate_token(token).unwrap().is_some();
         let (device, _) = pairing.approve(&ask().code, "admin").unwrap();
 
@@ -1485,11 +1533,15 @@ pub(crate) mod contract {
         let renewed = pairing.rotate_token(&device.id).unwrap();
         let looks = std::cell::Cell::new(0);
         let is_wanted = || looks.replace(looks.get() + 1) < 2;
-        assert!(pairing.register(&req, &slot, "admin", is_wanted).is_err());
+        assert!(pairing
+            .register(&req, &slot, "admin", is_wanted, true)
+            .is_err());
         assert!(signs_in(&renewed), "given up before it was tried again");
 
         let req = ask();
-        let registered = pairing.register(&req, &slot, "admin", || true).unwrap();
+        let registered = pairing
+            .register(&req, &slot, "admin", || true, true)
+            .unwrap();
         let registered = registered.unwrap();
         assert_eq!(registered.device.id, device.id);
         assert!(signs_in(&registered.token) && !signs_in(&renewed));
@@ -1497,7 +1549,9 @@ pub(crate) mod contract {
         let req = ask();
         let slot = pairing.slot_for(&req).unwrap();
         pairing.revoke(&device.id).unwrap();
-        assert!(pairing.register(&req, &slot, "admin", || true).is_err());
+        assert!(pairing
+            .register(&req, &slot, "admin", || true, true)
+            .is_err());
         assert!(!signs_in(&registered.token), "it is another device by now");
         assert_eq!(pairing.list_devices().unwrap().len(), 1);
     }
@@ -1541,6 +1595,7 @@ pub(crate) mod contract {
 mod tests {
     use super::*;
     use chrono::Duration;
+    use std::sync::Arc;
 
     #[test]
     fn device_requests_keep_their_identity_hint_and_kind() {
@@ -1797,7 +1852,21 @@ mod tests {
     #[test]
     fn a_device_whose_token_changed() {
         let store = SqlitePairingStore::in_memory().unwrap();
-        contract::a_device_whose_token_changed(std::sync::Arc::new(store));
+        contract::a_device_whose_token_changed(Arc::new(store));
+    }
+
+    #[test]
+    fn a_code_approved_as_the_token_changes() {
+        let store = SqlitePairingStore::in_memory().unwrap();
+        let sql = "CREATE TRIGGER another AFTER UPDATE OF status ON device_pairing_requests
+                   BEGIN UPDATE approved_devices SET token_hash = 'another'; END";
+        store.lock().unwrap().execute_batch(sql).unwrap();
+        contract::a_code_approved_as_the_token_changes(Arc::new(store));
+    }
+
+    #[test]
+    fn a_token_not_to_come() {
+        contract::a_token_not_to_come(Arc::new(SqlitePairingStore::in_memory().unwrap()));
     }
 
     #[test]

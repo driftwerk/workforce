@@ -856,7 +856,8 @@ impl PairingStore for PostgresPairingStore {
         self.block_on(async move {
             let conn = self.pool.get().await?;
             conn.execute(
-                "UPDATE device_pairing_requests SET pending_token = NULL WHERE id = $1",
+                "UPDATE device_pairing_requests SET pending_token = NULL, approved_at = NULL
+                 WHERE id = $1",
                 &[&id],
             )
             .await?;
@@ -871,7 +872,7 @@ impl PairingStore for PostgresPairingStore {
             // The old value, from the row as this statement locked it.
             let row = conn
                 .query_opt(
-                    "UPDATE device_pairing_requests AS r SET pending_token = NULL
+                    "UPDATE device_pairing_requests AS r SET pending_token = NULL, approved_at = NULL
                      FROM (SELECT id, pending_token FROM device_pairing_requests
                            WHERE id = $1 AND pending_token IS NOT NULL FOR UPDATE) AS old
                      WHERE r.id = old.id AND r.pending_token IS NOT NULL
@@ -1417,6 +1418,29 @@ mod tests {
                 "pre-rotation token_hash must not validate after re-pair"
             );
             assert!(s.validate_device_token_hash("tok_c").unwrap().is_some());
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_code_approved_as_the_token_changes() {
+        with_embedded_pg(|store| async move {
+            let sql = "CREATE FUNCTION another() RETURNS trigger LANGUAGE plpgsql AS
+                       $$ BEGIN UPDATE approved_devices SET token_hash = 'another'; RETURN NEW; END $$;
+                       CREATE TRIGGER another AFTER UPDATE OF status ON device_pairing_requests
+                       FOR EACH ROW EXECUTE FUNCTION another()";
+            let conn = store.pool.get().await.unwrap();
+            conn.batch_execute(sql).await.unwrap();
+            drop(conn);
+            crate::store::contract::a_code_approved_as_the_token_changes(store.clone());
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_token_not_to_come() {
+        with_embedded_pg(|store| async move {
+            crate::store::contract::a_token_not_to_come(store);
         })
         .await;
     }

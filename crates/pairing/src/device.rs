@@ -9,6 +9,8 @@ use crate::code::generate_pairing_code;
 use crate::store::PairingStore;
 use crate::types::*;
 
+const CHANGED: &str = "the device was changed meanwhile";
+
 /// A device [`DevicePairingService::register`] registered for a request.
 pub struct Registered {
     pub device: ApprovedDevice,
@@ -82,7 +84,7 @@ impl DevicePairingService {
         }
         let slot = self.slot_for(&req)?;
         let registered = self
-            .register(&req, &slot, approved_by, || true)?
+            .register(&req, &slot, approved_by, || true, false)?
             .ok_or_else(|| eyre::eyre!("Device pairing request is no longer pending"))?;
         self.hand_over(&registered)?;
         Ok((registered.device, registered.token))
@@ -110,15 +112,17 @@ impl DevicePairingService {
     /// Approve the pending request `req`: claim it (once, however many
     /// approvers race), then register its device in `slot`, which
     /// [`Self::slot_for`] gave: read again, once, when the device's token has
-    /// changed since. The device can't collect its token until
-    /// [`Self::hand_over`]. `None` means it isn't pending any more, or has
-    /// expired. Nothing more is written once `is_wanted` says it isn't.
+    /// changed since and the caller `holds` off its other approvals. The
+    /// device can't collect its token until [`Self::hand_over`]. `None` means
+    /// it isn't pending any more, or has expired. Nothing more is written once
+    /// `is_wanted` says it isn't.
     pub fn register(
         &self,
         req: &DevicePairingRequest,
         slot: &Slot,
         approved_by: &str,
         is_wanted: impl Fn() -> bool,
+        holds: bool,
     ) -> Result<Option<Registered>> {
         let now = Utc::now();
         if req.expires_at < now {
@@ -138,7 +142,6 @@ impl DevicePairingService {
         if !self.store.claim_device_request(&req.id, approved_by)? {
             return Ok(None);
         }
-        ensure_wanted()?;
         let (token, token_hash) = new_token();
         let device = ApprovedDevice {
             id: slot.device_id.clone(),
@@ -162,13 +165,15 @@ impl DevicePairingService {
                 .register_device_after(&registered.device, earlier)
         };
         let put_in_slot = || -> Result<()> {
+            ensure_wanted()?;
             if put(slot)? {
                 return Ok(());
             }
+            eyre::ensure!(holds, CHANGED);
             let now = self.slot_for(req)?;
             ensure_wanted()?;
             let is_put = now.device_id == slot.device_id && put(&now)?;
-            eyre::ensure!(is_put, "the device was changed meanwhile");
+            eyre::ensure!(is_put, CHANGED);
             Ok(())
         };
         if let Err(why) = put_in_slot() {
@@ -677,7 +682,7 @@ mod tests {
                 .initiate("phone", vec!["chat".into()], None, client_id, None, None)
                 .unwrap();
             let slot = svc.slot_for(&req).unwrap();
-            let registered = svc.register(&req, &slot, "admin", || true).unwrap();
+            let registered = svc.register(&req, &slot, "admin", || true, true).unwrap();
             assert!(awaits(&req), "not given out yet");
             (req, registered.unwrap())
         };
@@ -694,6 +699,7 @@ mod tests {
         assert!(!signs_in(&again));
         let now = svc.check_status(&req.code).unwrap().unwrap();
         assert!(now.collectable_token(Utc::now()).is_none());
+        assert!(!now.awaits_token(Utc::now()));
     }
 
     #[test]
@@ -713,15 +719,16 @@ mod tests {
             let slot = svc.slot_for(&req).unwrap();
             let looked = std::cell::Cell::new(0);
             let is_wanted = || looked.replace(looked.get() + 1) < looks;
-            assert!(svc.register(&req, &slot, "admin", is_wanted).is_err());
+            assert!(svc.register(&req, &slot, "admin", is_wanted, true).is_err());
             assert_eq!(status(&req).status, left);
+            assert!(!status(&req).awaits_token(Utc::now()));
             assert!(svc.validate_token(&token).unwrap().is_some());
         }
 
         let req = ask();
         let slot = svc.slot_for(&req).unwrap();
         svc.approve(&req.code, "admin").unwrap();
-        let again = svc.register(&req, &slot, "admin", || true).unwrap();
+        let again = svc.register(&req, &slot, "admin", || true, true).unwrap();
         assert!(again.is_none(), "it isn't pending any more");
     }
 

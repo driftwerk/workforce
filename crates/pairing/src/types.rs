@@ -150,7 +150,8 @@ impl DevicePairingRequest {
     }
 
     /// Whether its device's token may still be to come: it was approved
-    /// moments ago and holds none. One collected as soon looks the same.
+    /// moments ago and holds none. One that is collected or cleared leaves no
+    /// time of approval.
     pub fn awaits_token(&self, now: DateTime<Utc>) -> bool {
         let awaits = chrono::Duration::seconds(TOKEN_KEPT_WITHIN_SECS);
         self.status == PairingStatus::Approved
