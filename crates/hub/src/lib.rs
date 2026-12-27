@@ -291,6 +291,8 @@ pub mod scheduler_tool;
 pub mod sealed;
 pub use workforce_hub_core::scope_gate;
 #[cfg(test)]
+mod role_reads_tests;
+#[cfg(test)]
 mod secondary_model_specs;
 pub mod secret_cache;
 pub mod secret_nudge;
@@ -304,6 +306,8 @@ pub mod session_push;
 pub(crate) mod signed_in_by;
 pub mod slack_blocks;
 pub mod slack_dispatch;
+#[cfg(test)]
+mod source_scan;
 pub mod stop_broadcast;
 pub mod store;
 pub mod store_api;
@@ -311,6 +315,8 @@ pub mod store_bridge;
 pub mod store_tool;
 #[cfg(feature = "postgres")]
 pub mod surface_allows;
+#[cfg(test)]
+mod talk_tools_sorted_tests;
 
 /// Re-export parse_relative_time for CLI use.
 pub use scheduler_tool::parse_relative_time as scheduler_tool_parse_relative_time;

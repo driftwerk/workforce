@@ -110,6 +110,12 @@ impl HubCapabilityGate {
     /// Human-readable, action-named denial — mirrors `reject_non_admin`'s
     /// wording so the agent surfaces a clear "ask an admin" message.
     fn deny_message(tool: &str, cap: Capability) -> String {
+        if workforce_agent::talk::in_talk() {
+            return format!(
+                "{tool} isn't available in a talk with an agent on another hub, which can't {}.",
+                action(cap)
+            );
+        }
         format!(
             "{tool} requires the SystemAdmin role — you do not have permission to {}. \
              Ask a system administrator to perform this action.",
@@ -1018,5 +1024,65 @@ mod tests {
         assert_eq!(event.decision, AuditDecision::DeniedOwnerMismatch);
         assert_eq!(event.resource_id.as_deref(), Some("agent.delete"));
         assert_eq!(event.owner_identity_id.as_deref(), Some("agents_manage"));
+    }
+
+    /// With `[permissions]` off nothing else asks, so what a member would be
+    /// asked about is refused a talk by its powers: a delete for good, and a
+    /// writing request an admin has set to ask.
+    #[test]
+    fn a_talk_is_refused_what_a_member_would_be_asked_about() {
+        use workforce_agent::talk::testing::in_talk_of;
+        use workforce_agent::tools::dispatch::{gate_tool_call, GateOutcome, ToolGates};
+        let asks = crate::authz::CapabilityMatrix::from_overrides(&[
+            workforce_permissions::capability::CapabilityOverride {
+                capability: Capability::NetworkWrite.key().into(),
+                role: "member".into(),
+                decision: workforce_permissions::capability::CapabilityDecision::Ask,
+                updated_at: chrono::Utc::now(),
+                updated_by: None,
+            },
+        ]);
+        let gates = ToolGates {
+            agent_id: workforce_core::types::AgentId::new("agent"),
+            team_id: None,
+            role: None,
+            capability_gate: Some(Arc::new(HubCapabilityGate::new(
+                None,
+                Arc::new(parking_lot::RwLock::new(Arc::new(asks))),
+            ))),
+            permission_gate: None,
+            surface_allows: None,
+            computer_gate: None,
+            on_its_own: false,
+            arguments: Default::default(),
+            content_guard: None,
+            board_sync: false,
+        };
+        let policy = workforce_policy::engine::PolicyEngine::from_yaml(
+            "rules:\n  - name: all\n    scope: global\n    tool: \"*\"\n    action: allow\n",
+        )
+        .unwrap();
+        let tools = workforce_agent::tools::registry::ToolRegistry::new();
+        let runs = |tool: &str, input: serde_json::Value| {
+            matches!(
+                gate_tool_call(&gates, &policy, &tools, tool, &input),
+                GateOutcome::Execute { .. }
+            )
+        };
+        let calls = [
+            ("email.delete", serde_json::json!({ "permanent": true })),
+            (
+                "http.request",
+                serde_json::json!({ "method": "POST", "url": "https://x.test" }),
+            ),
+        ];
+        for (tool, input) in calls {
+            assert!(!in_talk_of("sam", || runs(tool, input.clone())), "{tool}");
+            let own = workforce_agent::runner::CURRENT_USER_ID
+                .sync_scope("sam".into(), || runs(tool, input));
+            assert!(own, "{tool} in their own conversation");
+        }
+        let reads = serde_json::json!({ "method": "GET", "url": "https://x.test" });
+        assert!(in_talk_of("sam", || runs("http.request", reads)));
     }
 }

@@ -75,7 +75,7 @@ const KICKED: Reader = Reader::foreground("boards");
 // ── The token ────────────────────────────────────────────────────────────
 
 /// A person's `wfr_` token for a hub. Never printed, even in part.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct Secret(String);
 
 impl Secret {
@@ -115,6 +115,22 @@ pub(crate) fn read_token(vault: &Vault, person: &str, hub: &str) -> Option<Secre
     vault
         .get(&token_key(person, hub))
         .and_then(|t| Secret::new(&t))
+}
+
+/// The person's token for `hub` as the vault itself has it when this process's
+/// copy has none: [`VaultError::Unreadable`] when one is kept that can't be
+/// read, of which [`read_token`] says there is none.
+pub(crate) async fn stored_token(
+    vault: &Arc<Vault>,
+    person: &str,
+    hub: &str,
+) -> eyre::Result<Option<Secret>> {
+    if let Some(token) = read_token(vault, person, hub) {
+        return Ok(Some(token));
+    }
+    let (vault, key) = (Arc::clone(vault), token_key(person, hub));
+    let stored = tokio::task::spawn_blocking(move || vault.stored(&key)).await??;
+    Ok(stored.and_then(|t| Secret::new(&t)))
 }
 
 // ── A hub, through its remote MCP ────────────────────────────────────────
@@ -215,6 +231,25 @@ impl HubRemote {
     }
 }
 
+/// What a key that isn't a Desk's is refused with.
+pub(crate) const NOT_DESKS_KEY: &str = "that token isn't one for Desk; make a new one there";
+
+/// The client linked hubs are asked with: never sent on elsewhere, as it
+/// carries the person's key.
+pub(crate) fn hub_http(timeout: Duration) -> Arc<reqwest::Client> {
+    Arc::new(
+        reqwest::Client::builder()
+            .timeout(timeout)
+            .connect_timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap_or_default(),
+    )
+}
+
+/// A hub that takes no links from other hubs at all.
+pub(crate) const LINKS_OFF: &str = "links from other hubs are switched off there";
+
 /// Why no agent on a hub serves the person, as a pause keeps it.
 pub const NO_AGENT_LETS_YOU_IN: &str =
     "no agent there lets you in; ask whoever runs it to let you use one";
@@ -232,13 +267,17 @@ fn forbidden(said: &str) -> RemoteError {
     let reason = if said.contains(auth::NOT_ACTIVE) {
         "your account there isn't active; ask whoever runs it to turn it back on".to_string()
     } else if said.contains(auth::OUT_OF_SCOPE) {
-        "that token isn't one for Desk; make a new one there".to_string()
+        NOT_DESKS_KEY.to_string()
     } else if said.contains(server::DEFAULT_NOT_ADMITTED) {
         NO_AGENT_LETS_YOU_IN.to_string()
     } else if said.trim().is_empty() {
         "it turned the token away".to_string()
     } else {
-        said.trim().chars().take(300).collect()
+        // Redacted whole: half a secret isn't known for one.
+        workforce_common::redact::redact_secrets(said.trim())
+            .chars()
+            .take(300)
+            .collect()
     };
     RemoteError::Refused(reason)
 }
@@ -310,15 +349,57 @@ impl Remote for HubRemote {
     }
 }
 
-/// The agents `token`'s person may reach on the hub at `url`
-/// (`GET /mcp/agents`), default first; `None` from an older hub without the
-/// route. An empty list: the token is good, but no agent there lets its
-/// person in.
+/// [`listed_agents`]'s ids, at most [`MAX_AGENTS`].
 pub async fn hub_agents(
     url: &str,
     token: &Secret,
     http: &reqwest::Client,
 ) -> Result<Option<Vec<String>>, RemoteError> {
+    // A board tries the default agent then, as on an older hub.
+    let listed = match listed_agents(url, token, http).await {
+        Err(RemoteError::Refused(why)) if why == LINKS_OFF => None,
+        listed => listed?,
+    };
+    Ok(listed.map(|agents| agents.into_iter().take(MAX_AGENTS).map(|a| a.id).collect()))
+}
+
+/// An agent another hub lists for the token's person.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedAgent {
+    pub id: String,
+    pub talks: TakesTalks,
+}
+
+/// Whether an agent takes talks from the person's agents on other hubs, as
+/// its hub says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TakesTalks {
+    Yes,
+    /// Why not, when it is a reason this hub knows.
+    No(Option<crate::remote_mcp::server::NoTalks>),
+    /// Its hub is from before there were any.
+    Unsaid,
+}
+
+impl TakesTalks {
+    fn of(agent: &Value) -> Self {
+        match agent["talks"].as_bool() {
+            Some(true) => Self::Yes,
+            Some(false) => Self::No(serde::Deserialize::deserialize(&agent["no_talks"]).ok()),
+            None => Self::Unsaid,
+        }
+    }
+}
+
+/// The agents `token`'s person may reach on the hub at `url`
+/// (`GET /mcp/agents`), default first; `None` from an older hub without the
+/// route. An empty list: the token is good, but no agent there lets its
+/// person in.
+pub async fn listed_agents(
+    url: &str,
+    token: &Secret,
+    http: &reqwest::Client,
+) -> Result<Option<Vec<ListedAgent>>, RemoteError> {
     let at = format!("{}/mcp/agents", url.trim_end_matches('/'));
     let resp = tokio::time::timeout(
         PROBE_TIMEOUT,
@@ -344,30 +425,43 @@ pub async fn hub_agents(
                     .and_then(|v| v.trim().parse().ok()),
             })
         }
-        // An older hub without the route: only its default agent is asked.
-        404 | 405 => return Ok(None),
+        404 => {
+            let said = read_bounded(resp).await.unwrap_or_default();
+            // An older hub without the route, unless it says otherwise: only
+            // its default agent is asked.
+            return match said == crate::remote_mcp::server::NOT_ENABLED.as_bytes() {
+                true => Err(RemoteError::Refused(LINKS_OFF.into())),
+                false => Ok(None),
+            };
+        }
+        405 => return Ok(None),
         s if s >= 500 => return Err(RemoteError::Offline(format!("the hub answered {s}"))),
-        s if s >= 400 => return Err(RemoteError::Failed(format!("the hub answered {s}"))),
+        s if s >= 300 => return Err(RemoteError::Failed(format!("the hub answered {s}"))),
         _ => {}
     }
     let body = read_bounded(resp).await?;
     let body: Value = serde_json::from_slice(&body).unwrap_or_default();
-    let mut agents: Vec<(bool, String)> = body["agents"]
-        .as_array()
-        .into_iter()
-        .flatten()
+    // So does one that serves its dashboard's page at every path it lacks.
+    let Some(listed) = body["agents"].as_array() else {
+        return Ok(None);
+    };
+    let mut agents: Vec<(bool, &str, TakesTalks)> = listed
+        .iter()
         .filter_map(|a| {
             let id = a["id"].as_str().filter(|i| agent_id_ok(i))?;
-            Some((a["default"].as_bool() != Some(true), id.to_string()))
+            Some((a["default"].as_bool() != Some(true), id, TakesTalks::of(a)))
         })
         .collect();
-    agents.sort();
-    agents.dedup();
+    agents.sort_by_key(|(other, id, _)| (*other, *id));
+    let mut seen = std::collections::HashSet::new();
     Ok(Some(
         agents
             .into_iter()
-            .take(MAX_AGENTS)
-            .map(|(_, id)| id)
+            .filter(|(_, id, _)| seen.insert(*id))
+            .map(|(_, id, talks)| ListedAgent {
+                id: id.to_string(),
+                talks,
+            })
             .collect(),
     ))
 }
@@ -586,16 +680,10 @@ const REACH_RECHECK: Duration = Duration::from_secs(60);
 
 impl BoardSync {
     pub fn new(state: Arc<GatewayState>, desk: Desk) -> Self {
-        let http = reqwest::Client::builder()
-            .timeout(CALL_TIMEOUT)
-            .connect_timeout(Duration::from_secs(10))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .unwrap_or_default();
         Self {
             state,
             desk,
-            http: Arc::new(http),
+            http: hub_http(CALL_TIMEOUT),
             kicked: Default::default(),
             wake: tokio::sync::Notify::new(),
             adapters: Arc::new(crate::remote_mcp::server::adapter_checks()),

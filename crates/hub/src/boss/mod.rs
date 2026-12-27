@@ -15,8 +15,11 @@ pub(crate) mod deliver;
 pub(crate) mod digest;
 #[cfg(feature = "postgres")]
 pub(crate) mod dm;
+pub(crate) mod front;
 #[cfg(feature = "postgres")]
 pub(crate) mod hands;
+#[cfg(feature = "postgres")]
+pub(crate) mod helpers;
 pub mod inbox;
 #[cfg(feature = "postgres")]
 pub mod limit;
@@ -60,6 +63,11 @@ use std::sync::Arc;
 /// The log target of how long a boss's turns and their parts take, and how
 /// big the context its engine reads is, kept at info by the default filter.
 pub(crate) const TIMING: &str = "workforce_hub::boss::timing";
+
+/// The log target of Desk's helpers (DW-1231): each started, answered,
+/// stopped or failed, and each call main's front refused or stopped, its
+/// metadata alone, kept at info by the default filter.
+pub(crate) const HELPERS: &str = "workforce_hub::boss::helpers";
 
 pub use bus::BossBus;
 pub use store::BossStore;
@@ -141,9 +149,19 @@ impl BossKey {
         }
     }
 
+    /// The key of this main conversation's helper for the ask `ask`: marked
+    /// apart from a channel's, so a hub of a build before helpers finds it of
+    /// no family it runs and never takes its turns.
+    pub fn helper(&self, ask: Uuid) -> Self {
+        Self {
+            scope: format!("{}{}{ask}", self.scope, Self::HELPER),
+            ..self.clone()
+        }
+    }
+
     /// The scope of its family's main conversation: its own, for a main one.
     pub fn family(&self) -> &str {
-        [Self::WORK, Self::THREAD]
+        [Self::WORK, Self::THREAD, Self::HELPER]
             .iter()
             .filter_map(|mark| self.scope.find(mark))
             .min()
@@ -152,4 +170,5 @@ impl BossKey {
 
     const WORK: &'static str = "/w:";
     const THREAD: &'static str = "/t:";
+    const HELPER: &'static str = "/h:";
 }

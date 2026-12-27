@@ -321,6 +321,14 @@ pub trait Tool: Send + Sync {
         false
     }
 
+    /// Whether something the hub didn't write made this tool: a connected
+    /// server, an installed skill, a person's own machine. What it does is
+    /// then known only by its maker's word, and a talk goes without it
+    /// ([`crate::talk`]). `false`, the default.
+    fn made_elsewhere(&self) -> bool {
+        false
+    }
+
     /// Whether this tool's own [`ToolResult::empty`] means it brought
     /// nothing in: true only for a tool whose empty result is its own
     /// words, never what it read. `false`, the default: an empty-looking
@@ -408,8 +416,8 @@ pub enum Requirement {
 }
 
 /// The methods a tool wrapping another answers as the tool it wraps,
-/// saying what a call does: where it writes, whether what it returns is
-/// outside content, whether the person's standing choice decides it, where
+/// saying what a call does: where it writes, whether something other than
+/// the hub made it, whether what it returns is outside content, whether the person's standing choice decides it, where
 /// it reaches, what it does to this computer and how its card shows it. Every wrapper says them
 /// through this, so one added here is never silently dropped by a wrapper
 /// that forgot it.
@@ -452,6 +460,10 @@ macro_rules! delegate_call_facts_but_surface {
     ($($inner:tt)+) => {
         fn reads_outside_content(&self) -> bool {
             self.$($inner)+.reads_outside_content()
+        }
+
+        fn made_elsewhere(&self) -> bool {
+            self.$($inner)+.made_elsewhere()
         }
 
         fn says_when_it_found_nothing(&self) -> bool {

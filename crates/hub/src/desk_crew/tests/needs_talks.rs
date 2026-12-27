@@ -1,12 +1,13 @@
 //! Requests to talk in the person's Needs you list (DW-1020): each talk an
-//! agent asks is one item, decided only by the person's Allow once, Allow
-//! for this pair or No, given as theirs; allowing needs its hub linked; a
-//! request decided anywhere else settles it.
+//! agent asks is one item, which the person only turns down there; allowing
+//! it is for its own card, which settles its item.
 
 use super::*;
 use crate::agent_talks::{Choice, NewTalk, PgTalks, TalkState};
 use workforce_desk::crew::{ItemRefused, NeedsAct};
-use workforce_desk::needs_you::approvals::{TalkRef, Verdict, APPROVE_ALL, TALK_KEY};
+use workforce_desk::needs_you::approvals::{
+    TalkRef, Verdict, APPROVE_ALL, NO, TALK_KEY, TALK_ON_ITS_CARD,
+};
 use workforce_desk::needs_you::{NeedsKind, NeedsState};
 
 /// Robin asking `person` to talk to `peer`.
@@ -115,14 +116,29 @@ async fn a_request_to_talk_is_one_item_the_person_alone_decides() {
                     "only its own decisions settle it"
                 );
             }
+            assert!(n.what.contains(TALK_ON_ITS_CARD), "{}", n.what);
             let at = TalkRef { id: asking.id };
-            assert!(
-                matches!(
-                    crew.decide_talk_in(&talks, at, Verdict::Allow).await,
-                    Err(ItemRefused::Cant(_))
-                ),
-                "allowing needs its hub linked"
-            );
+            let still_asks = async |by: &str| {
+                let (talk, _) = talks
+                    .talk(&person, asking.id, 0, chrono::Utc::now())
+                    .await
+                    .unwrap();
+                assert_eq!(talk.state, TalkState::Asking, "{by}");
+            };
+            let on_its_card = || Err(ItemRefused::Cant(TALK_ON_ITS_CARD.into()));
+            for allows in ["Allow once", "Allow for this pair", " allow ONCE "] {
+                let act = NeedsAct::Answer(allows.into());
+                let listed = crew.needs_act(item.id, act, None).await;
+                assert_eq!(listed.map(drop), on_its_card(), "the list: {allows}");
+                let chat = crew.answer_item(item.id, allows).await;
+                assert_eq!(chat.map(drop), on_its_card(), "the chat: {allows}");
+                still_asks(allows).await;
+            }
+            for verdict in [Verdict::Allow, Verdict::Approve, Verdict::ForEveryone] {
+                let decided = crew.decide_talk_in(&talks, at, verdict).await;
+                assert_eq!(decided, on_its_card(), "{verdict:?}");
+                still_asks("a verdict").await;
+            }
             crew.decide_talk_in(&talks, at, Verdict::No).await.unwrap();
             let (talk, _) = talks
                 .talk(&person, asking.id, 0, chrono::Utc::now())
@@ -138,6 +154,140 @@ async fn a_request_to_talk_is_one_item_the_person_alone_decides() {
                 crew.decide_talk_in(&talks, at, Verdict::No).await,
                 Err(ItemRefused::Closed)
             ));
+        })
+        .await;
+    })
+    .await;
+}
+
+/// However much it would share, its item says where to allow it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_request_still_says_where_to_allow_it() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        with_test_pool(PgTalks::build_pool, |talks| async move {
+            let talks = PgTalks::with_pool(talks).await.unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let base = std::fs::canonicalize(dir.path()).unwrap();
+            let person = uuid::Uuid::new_v4().to_string();
+            let (crew, d) = talks_hub(&base, pool, &person).await;
+            crate::notices::install(&Default::default()).await.unwrap();
+            let long = NewTalk {
+                shares: vec!["the changelog and its notes ".repeat(7); 5],
+                ..asks(&person, "lattice")
+            };
+            let now = chrono::Utc::now();
+            talks.start(long, None, now).await.unwrap();
+            assert_eq!(synced(&crew, &talks, &d, &person).await, (1, 0));
+            let listed = crew.needs_listed().await.unwrap();
+            let item = listed.iter().find(|n| n.talk.is_some()).unwrap();
+            assert!(item.what.contains(TALK_ON_ITS_CARD), "{}", item.what);
+        })
+        .await;
+    })
+    .await;
+}
+
+/// One an older hub opened, or an older replica opens still, offers all
+/// three: wherever it is read, only No is left of them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_opened_with_its_yeses_offers_only_no() {
+    use workforce_desk::open_item::{NewItem, OpenKind};
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let (_crew, d) = talks_hub(&base, pool, "p").await;
+        let three = ["Allow once", "Allow for this pair", NO].map(str::to_string);
+        let asked = |key: String| NewItem {
+            dedupe_key: key,
+            options: three.to_vec(),
+            cant_decide: Some("Only you decide".into()),
+            ..NewItem::ask("desk", OpenKind::Ask, None, "May they talk?")
+        };
+        let talk = TalkRef {
+            id: uuid::Uuid::new_v4(),
+        };
+        for (key, left) in [
+            (talk.key(), vec![NO.to_string()]),
+            ("asked:q1".into(), three.to_vec()),
+        ] {
+            d.store().item_open(&asked(key.clone())).await.unwrap();
+            let kept = d.store().items_keyed_from(&key).await.unwrap();
+            for full in [true, false] {
+                assert_eq!(kept[0].mention_at(full).options, left, "{key}");
+            }
+        }
+    })
+    .await;
+}
+
+/// The card's own route allows it, once its hub is linked and its agent
+/// takes talks, and that closes its item.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_cards_own_route_allows_a_request_and_closes_its_item() {
+    use crate::desk_board_sync::tests::local_hub;
+    use axum::http::StatusCode;
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        with_test_pool(PgTalks::build_pool, |talks| async move {
+            let talks = Arc::new(PgTalks::with_pool(talks).await.unwrap());
+            let dir = tempfile::tempdir().unwrap();
+            let base = std::fs::canonicalize(dir.path()).unwrap();
+            let (overseer, crew, d, _llm) =
+                overseeing(&base, pool, "ok", "[oversight]\nenabled = true\n", &[]).await;
+            crate::notices::install(&Default::default()).await.unwrap();
+            let mut local = local_hub(d.clone(), &base.join("local"));
+            let person = local.person.id.to_string();
+            let dm = overseer
+                .sessions
+                .get_or_create(DESK_CHANNEL, &person, "desk")
+                .unwrap();
+            overseer.sessions.save(&dm).unwrap();
+
+            let listing = axum::Router::new().route(
+                "/mcp/agents",
+                axum::routing::get(|| async {
+                    axum::Json(json!({ "agents": [{ "id": "lattice", "talks": true }] }))
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, listing).await });
+            let link = json!({ "name": "Harbor", "url": url,
+                "token": "wfr_abcdefghijklmnopqrstuvwxyz0123" });
+            let linked = local
+                .send("PUT", "/api/desk/sync-hubs/harbor-example", link)
+                .await;
+            assert_eq!(linked.0, StatusCode::OK, "{}", linked.1);
+
+            let asking = NewTalk {
+                agent: "desk".into(),
+                hub: "harbor-example".into(),
+                ..asks(&person, "lattice")
+            };
+            let long_ago = chrono::Utc::now() - chrono::TimeDelta::minutes(5);
+            let asking = talks.start(asking, None, long_ago).await.unwrap();
+            assert_eq!(synced(&crew, &talks, &d, &person).await, (1, 0));
+            let item = d.store().items_keyed_from(TALK_KEY).await.unwrap()[0].id;
+
+            local.app = crate::agent_talks::router(
+                Arc::clone(&local.fx.state),
+                d.clone(),
+                Some(Arc::clone(&talks)),
+            );
+            let decide = format!("/api/desk/agent-talks/{}/decide", asking.id);
+            let allowed = local
+                .send("POST", &decide, json!({ "choice": "once" }))
+                .await;
+            assert_eq!(allowed.0, StatusCode::OK, "{}", allowed.1);
+            let (talk, _) = talks
+                .talk(&person, asking.id, 0, chrono::Utc::now())
+                .await
+                .unwrap();
+            assert_eq!(talk.state, TalkState::Open);
+            assert_eq!(synced(&crew, &talks, &d, &person).await, (0, 1));
+            assert_eq!(
+                result_of(&crew, item).await.as_deref(),
+                Some("You allowed it once.")
+            );
         })
         .await;
     })

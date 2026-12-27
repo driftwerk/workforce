@@ -6,31 +6,37 @@
 
 use workforce_common::channels::desk::{DeliveryKind, DeskPlace, DeskTarget, DESK_CHANNEL};
 
+use super::tool::SHARING;
 use super::{fenced, Message, Speaker, Talk, TalkState};
 use crate::boss::store::{NewNotice, NoticeKind};
 use crate::desk_surface::{deliver, Delivery, Stamp};
 use crate::gateway::GatewayState;
 
-/// What a boss's inbox says of `message`, kept in `talk`: none for the
-/// agent's own words.
+/// What a boss's inbox says of `message`, kept in `talk`, with what it may
+/// send back: none for the agent's own words.
 pub fn notice_text(talk: &Talk, message: &Message) -> Option<String> {
     let about = format!(
         "your talk {} with {} on {} about \"{}\"",
         talk.id, talk.peer, talk.hub, talk.purpose
     );
-    match message.speaker {
-        Speaker::Peer => Some(format!(
+    let shares = match talk.shares.as_slice() {
+        [] => "nothing".to_string(),
+        shares => format!("\"{}\"", shares.join("\", \"")),
+    };
+    let said = match message.speaker {
+        Speaker::Peer => format!(
             "{} replied in {about}:\n{}\nAnswer with agents.talk say, or end it with agents.talk end.",
             talk.peer,
             fenced(&talk.peer, &talk.hub, &message.text)
-        )),
-        Speaker::Person => Some(format!(
+        ),
+        Speaker::Person => format!(
             "The person stepped into {about}:\n{}",
             crate::desk_crew::own(&message.text, "the person")
-        )),
-        Speaker::Hub => Some(format!("In {about}: {}", message.text)),
-        Speaker::Agent => None,
-    }
+        ),
+        Speaker::Hub => format!("In {about}: {}", message.text),
+        Speaker::Agent => return None,
+    };
+    Some(format!("{said}\nIts shares name: {shares}. {SHARING}"))
 }
 
 /// The line in an agent's Desk DM for `message`, kept in `talk`.

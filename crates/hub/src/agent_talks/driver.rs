@@ -5,7 +5,8 @@
 //! write checks the talk is still open and its lease still the one it
 //! claimed, so a Stop or a revoke that lands while a call is out wins (the
 //! late reply is not kept), and a step that outlived its lease writes
-//! nothing. A message whose step died after sending it is sent again.
+//! nothing. A message whose step died after sending it is sent again, under
+//! the id it had ([`Said`]), so the remote hub never starts it twice.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,8 +16,9 @@ use tokio_util::sync::CancellationToken;
 use workforce_desk::Desk;
 
 use super::peers::{HubPeers, PeerError, Peers, Reach, Turn};
-use super::{outbound, tell, Heard, Message, PgTalks, Talk, TalkError};
+use super::{outbound, tell, Heard, Message, PgTalks, Talk, TalkError, FAILURES_UPDATING};
 use crate::gateway::GatewayState;
+use crate::remote_mcp::talk_said::Said;
 
 /// How often a replica looks for talks due.
 const PASS: Duration = Duration::from_secs(2);
@@ -75,7 +77,7 @@ pub async fn step(
     let Some(origin) = talk.origin.as_deref() else {
         return Ok(ended(
             store
-                .failed(talk, "the hub is no longer linked", true, now)
+                .failed(talk, "the hub is no longer linked", 1, now)
                 .await?,
         ));
     };
@@ -85,7 +87,6 @@ pub async fn step(
         origin,
         peer: &talk.peer,
     };
-    let session = talk.remote_session.as_deref();
     let (sent, heard) = match talk.remote_turn.as_deref() {
         Some(turn) => (None, polled(store, peers, &at, talk, turn).await?),
         None => match store.queued(talk.id).await? {
@@ -96,7 +97,11 @@ pub async fn step(
             Some(m) => (
                 Some(m.seq),
                 peers
-                    .chat(&at, &outbound(&m.text, m.speaker, name), session)
+                    .chat(
+                        &at,
+                        &Said::new(talk.id, m.seq).to_string(),
+                        &outbound(&m.text, m.speaker, name),
+                    )
                     .await
                     .map(Polled::Turn),
             ),
@@ -106,7 +111,7 @@ pub async fn step(
         Ok(polled) => polled,
         Err(e) => {
             return Ok(ended(
-                store.failed(talk, &e.to_string(), e.fatal(), now).await?,
+                store.failed(talk, &e.to_string(), e.most(), now).await?,
             ))
         }
     };
@@ -154,7 +159,8 @@ enum Polled {
 }
 
 /// Where `talk`'s running remote turn `turn` stands: read from its session
-/// when the remote hub forgot it.
+/// when the remote hub forgot it, and lost only once it stays unanswered, as
+/// a hub that restarted picks its turns up again.
 async fn polled(
     store: &PgTalks,
     peers: &dyn Peers,
@@ -169,6 +175,9 @@ async fn polled(
                 let kept = store.kept_reply(talk.id).await?;
                 Ok(match last.filter(|reply| Some(reply) != kept.as_ref()) {
                     Some(reply) => Polled::Turn(Turn::Done { session, reply }),
+                    None if talk.failures + 1 < FAILURES_UPDATING => {
+                        return Ok(Err(PeerError::Unknown))
+                    }
                     None => Polled::Lost { session },
                 })
             }

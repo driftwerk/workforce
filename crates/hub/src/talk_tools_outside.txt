@@ -1,0 +1,145 @@
+# The tools of outside services a talk may call, as the person's own connection
+# lets them: `<service> reads|writes: <tools>`. A tool added to one of these
+# services is sorted here, by name, or in `talk::NEVER`, where those that
+# message people are. `fields` are parts of an answer, not tools.
+aws reads: cloudwatch.get_metric_data deploy.status ecr.describe_images
+aws reads: ecr.list_repositories ecs.describe_container_instances ecs.describe_services
+aws reads: ecs.describe_task_definition ecs.describe_tasks ecs.list_clusters
+aws reads: ecs.list_services ecs.list_tasks elbv2.describe_target_health
+aws reads: logs.describe_log_groups logs.filter_events rds.describe_db_clusters
+aws reads: rds.describe_events s3.collect s3.get s3.head s3.list sts.get_caller_identity
+cloudflare reads: accounts_list analytics_query security_events token_verify zones_list
+datadog reads: dashboards_get dashboards_list downtimes_list events_list hosts_list
+datadog reads: incidents_get incidents_list logs_aggregate logs_export logs_search
+datadog reads: metrics_list metrics_metadata metrics_query metrics_scalar monitors_get
+datadog reads: monitors_list monitors_search slos_get slos_list synthetics_list
+datadog writes: dashboards_create downtimes_cancel hosts_mute hosts_unmute
+datadog writes: monitors_delete monitors_mute monitors_unmute
+freeagent reads: accounting_transactions_list attachment_get balance_sheet_get
+freeagent reads: bank_account_get bank_accounts_list
+freeagent reads: bank_transaction_explanation_attachments_list
+freeagent reads: bank_transaction_explanation_get bank_transaction_explanations_list
+freeagent reads: bank_transaction_get bank_transactions_list bill_get bills_list
+freeagent reads: capital_asset_get capital_assets_list cashflow_get categories_list
+freeagent reads: category_get company contact_get contacts_list credit_note_get
+freeagent reads: credit_note_pdf_get credit_notes_list estimate_get estimate_pdf_get
+freeagent reads: estimates_list expense_get expenses_list invoice_get invoice_pdf_get
+freeagent reads: invoice_timeline_get invoices_list journal_opening_balances_get
+freeagent reads: journal_set_get journal_sets_list profit_and_loss_summary project_get
+freeagent reads: projects_list recurring_invoice_get recurring_invoices_list task_get
+freeagent reads: tasks_list tax_timeline_get timeslip_get timeslips_list
+freeagent reads: trial_balance_get user_get users_list vat_return_get vat_returns_list
+freeagent reads: workspaces
+freeagent writes: attachment_delete bank_statement_upload bank_transaction_delete
+freeagent writes: bank_transaction_explanation_attach bank_transaction_explanation_create
+freeagent writes: bank_transaction_explanation_delete bank_transaction_explanation_update
+freeagent writes: bill_create bill_delete bill_update contact_create contact_delete
+freeagent writes: contact_update credit_note_create credit_note_delete
+freeagent writes: credit_note_update estimate_create
+freeagent writes: estimate_delete estimate_duplicate estimate_item_create
+freeagent writes: estimate_item_delete estimate_item_update
+freeagent writes: estimate_update expense_create expense_delete expense_update
+freeagent writes: invoice_create invoice_delete invoice_duplicate invoice_update
+freeagent writes: journal_set_create journal_set_delete journal_set_update project_create
+freeagent writes: project_delete project_update task_create task_delete task_update
+freeagent writes: timeslip_create timeslip_delete timeslip_timer_stop timeslip_update
+freeagent writes: vat_return_mark
+github reads: branch_list branch_protection ci_status compare dir_list get_file get_issue
+github reads: get_pull get_repo issues_changed list_issues list_pulls list_repos pr_diff
+github reads: project_get project_item_status project_items projects_list repo_labels
+github reads: repos search_code search_commits viewer workflow_run_failed_logs
+github reads: workflow_run_logs workflow_runs workspaces
+github writes: branch_create branch_delete create_issue issue_comment issue_labels
+github writes: issue_update pr_comment pr_create pr_merge pr_review pr_update
+github writes: project_item_add project_item_move
+google reads: calendar.calendars calendar.colors calendar.event_get calendar.events
+google reads: calendar.freebusy calendar.search chat.messages_list chat.reactions_list
+google reads: chat.spaces_find chat.spaces_list chat.threads_list
+google reads: contacts.directory_search contacts.get contacts.list contacts.other_list
+google reads: contacts.search docs.cat docs.info drive.comments_list drive.download
+google reads: drive.drives drive.get drive.ls drive.permissions drive.search
+google reads: gmail.attachment gmail.draft_get gmail.drafts_list gmail.filters_list
+google reads: gmail.forwarding_list gmail.get gmail.history gmail.label_get
+google reads: gmail.labels_list gmail.search gmail.sendas_list gmail.thread_get
+google reads: gmail.vacation_get people.get people.me people.search sheets.get
+google reads: sheets.metadata slides.export slides.info slides.list_slides
+google reads: slides.read_slide tasks.get tasks.list tasks.lists workspaces
+google writes: contacts.create contacts.delete contacts.update docs.append
+google writes: docs.batch_update docs.copy docs.create docs.find_replace docs.insert
+google writes: drive.copy drive.delete drive.mkdir drive.move drive.rename drive.upload
+google writes: gmail.archive gmail.batch_modify gmail.draft_create gmail.draft_delete
+google writes: gmail.filter_delete gmail.label_create gmail.label_delete
+google writes: gmail.label_update gmail.mark_read gmail.mark_unread gmail.modify
+google writes: gmail.thread_modify gmail.trash gmail.untrash sheets.add_tab sheets.append
+google writes: sheets.batch_update sheets.clear sheets.create sheets.delete_tab
+google writes: sheets.rename_tab sheets.update slides.add_slide slides.batch_update
+google writes: slides.copy slides.create slides.delete_slide slides.replace_text
+google writes: slides.update_notes tasks.add tasks.clear tasks.delete tasks.done
+google writes: tasks.lists_create tasks.undo tasks.update
+grafana reads: alert_rules_list alerts_list annotations_list dashboard_get
+grafana reads: dashboards_search datasources_list log_patterns loki_export
+grafana reads: loki_labels_list loki_query prometheus_labels_list prometheus_query
+grafana reads: prometheus_series_list tempo_search tempo_trace_get
+http reads: endpoints
+http writes: request
+hubspot reads: association_list company_get company_list company_search contact_get
+hubspot reads: contact_list contact_search crm_search deal_get deal_list deal_search
+hubspot reads: note_get note_list object_batch_read object_get object_list owner_get
+hubspot reads: owner_list pipeline_list property_get property_list ticket_get ticket_list
+hubspot writes: association_create association_delete company_create company_update
+hubspot writes: contact_create contact_update deal_create deal_update note_create
+hubspot writes: note_delete note_update object_create object_delete object_update
+hubspot writes: ticket_create ticket_update
+jira reads: attachment_read board_order dev_status get_attachment get_issue get_project
+jira reads: list_boards list_comments list_fields list_projects list_remote_links
+jira reads: list_sprints list_transitions myself search search_users workspaces
+jira writes: add_attachment add_comment add_worklog assign_issue create_issue
+jira writes: delete_issue transition_issue update_issue
+linear reads: comment_list cycles_list document_get document_list document_search
+linear reads: initiative_get initiatives_list issue_children issue_get issue_history
+linear reads: issue_list issue_search labels_list members_list project_get project_list
+linear reads: project_statuses_list project_updates_list states_list teams_list
+linear reads: upload_read view_ordering viewer workspaces
+linear writes: attachment_delete attachment_link comment_add comment_delete
+linear writes: comment_resolve comment_unresolve comment_update document_create
+linear writes: document_delete document_unarchive document_update initiative_archive
+linear writes: initiative_create initiative_delete initiative_projects_update
+linear writes: initiative_unarchive initiative_update issue_archive issue_bulk_update
+linear writes: issue_cancel issue_create issue_delete issue_labels_bulk_update
+linear writes: issue_labels_update issue_link issue_relation_delete issue_unarchive
+linear writes: issue_unsubscribe issue_update label_create label_delete label_restore
+linear writes: label_retire label_update project_archive project_create project_delete
+linear writes: project_milestone_create project_milestone_delete project_milestone_update
+linear writes: project_relation_create project_relation_delete project_unarchive
+linear writes: project_update project_update_archive project_update_create
+linear writes: project_update_edit project_update_unarchive
+metabase reads: card_get card_list card_query collection_get collection_items
+metabase reads: collection_list dashboard_get dashboard_list dashboard_query
+metabase reads: database_list database_tables search table_fields
+metabase writes: card_archive card_create card_update collection_create collection_update
+metabase writes: dashboard_add_cards dashboard_archive dashboard_create
+metabase writes: dashboard_remove_card dashboard_update dataset_query_native
+notion reads: block_children block_get comment_list database_get database_query page_get
+notion reads: search user_get user_list
+notion writes: block_append block_delete block_update comment_create database_create
+notion writes: page_archive page_create page_update
+obscura reads: console_messages network_requests snapshot wait
+obscura writes: navigate
+postmark reads: bounce_get bounces_list delivery_stats domain_get domains_list
+postmark reads: message_inbound_get message_outbound_dump message_outbound_get
+postmark reads: message_streams_list messages_inbound_search messages_outbound_clicks
+postmark reads: messages_outbound_opens messages_outbound_search servers_list
+postmark reads: stats_bounces stats_clicks stats_opens stats_outbound suppressions_dump
+postmark reads: template_get templates_list
+sendgrid fields: message_get.event template_get.version
+sendgrid reads: domains_list message_get messages_search senders_list stats_categories
+sendgrid reads: stats_global suppression_get suppressions_list template_get
+sendgrid reads: templates_list unsubscribe_groups_list
+spotify reads: devices now_playing
+spotify writes: pause play skip volume
+web reads: fetch search
+xero reads: accounts_list aged_receivables balance_sheet bank_summary
+xero reads: bank_transactions_list budgets_list contacts_list export invoices_list
+xero reads: manual_journals_list organisation profit_and_loss trial_balance
+xero writes: bill_approve contact_create contact_update invoice_create
+xero writes: manual_journal_create payment_create

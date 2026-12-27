@@ -1250,6 +1250,22 @@ mod tests {
         assert!(["allan", "Sam"].contains(&config.agent_bindings["shared"].as_str()));
     }
 
+    /// It says it only reads, so a talk may ask it how Slack stands.
+    #[tokio::test]
+    async fn slack_status_only_reads() {
+        let hub = Hub::new(&["Minny"]).await;
+        let status = hub.agent("Minny").tools.get("slack.status").unwrap();
+        let effect = status.surface_effect(&serde_json::json!({}));
+        assert!(
+            matches!(effect, Some(workforce_agent::tools::SurfaceEffect::Reads)),
+            "{effect:?}"
+        );
+        let refused = workforce_agent::talk::testing::in_talk_of("sam", || {
+            workforce_agent::talk::send_refusal("slack.status", effect.as_ref())
+        });
+        assert_eq!(refused, None);
+    }
+
     #[tokio::test]
     async fn the_old_tool_name_connects_and_explains_a_call_in_its_old_shape() {
         let hub = Hub::new(&["Minny"]).await;
