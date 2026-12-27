@@ -467,6 +467,53 @@ async fn a_reply_on_the_row_of_an_open_ask_starts_the_helper_for_that_ask() {
 }
 
 #[tokio::test]
+async fn a_reply_under_an_ask_main_handed_another_helper_reaches_that_helper() {
+    let f = family().await;
+    let store = f.bosses.store.as_ref();
+    let first = store
+        .add_item(&ask(f.main.id, "dm:m1", "Why is the export slow?", ""))
+        .await
+        .unwrap();
+    let second = store
+        .add_item(&ask(f.main.id, "dm:m2", "And the import?", ""))
+        .await
+        .unwrap();
+    let (helper, _) = start(
+        &f.bosses,
+        &f.sessions,
+        &f.main,
+        &first,
+        "",
+        None,
+        chrono_tz::UTC,
+    )
+    .await
+    .unwrap();
+    assert!(
+        tell(&f.bosses, &f.main, &helper, "Take this too.", Some(&second))
+            .await
+            .unwrap()
+    );
+
+    let parent = person::row_id(f.main.id, "m2");
+    let (heard, given) = f
+        .given(&parent, "m3", "Use the staging data.")
+        .await
+        .unwrap();
+    assert_eq!(
+        (heard.id, given),
+        (helper.id, false),
+        "the helper holding the ask under it hears it"
+    );
+    assert_eq!(f.helpers().await.len(), 1, "no helper is started for it");
+    assert_eq!(store.item(f.ask_of(&parent, "m3")).await.unwrap(), None);
+    assert_eq!(
+        store.item(second.id).await.unwrap().unwrap().held_by,
+        Some(helper.id)
+    );
+}
+
+#[tokio::test]
 async fn a_reply_in_a_retired_thread_makes_it_a_helper() {
     let f = family().await;
     let retired = channels::legacy(&f.bosses, &f.sessions, &f.main, None, "row-1").await;
