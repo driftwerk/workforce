@@ -351,13 +351,13 @@ impl Said {
             _ if !call.success || call.output.get("unsent").is_some() => None,
             TELL => {
                 let finishes = call.input.get("done").and_then(Value::as_bool) == Some(true);
-                let named = field("thread").map(str::trim).filter(|t| !t.is_empty());
+                let place = field("thread").map(str::trim).filter(|t| !t.is_empty());
                 Some(Self {
                     text: field("text").unwrap_or_default().to_string(),
                     answering: field("kind").is_none() || finishes,
                     finishes,
                     names: named(call.input.get("ask").unwrap_or(&Value::Null)),
-                    thread: match call.output.as_str().and_then(person::place_told).or(named) {
+                    thread: match call.output.as_str().and_then(person::place_told).or(place) {
                         Some(place) => Some(place.to_string()).filter(|p| p != person::DM),
                         None => wrote_in,
                     },
