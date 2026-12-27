@@ -232,18 +232,41 @@ fn given_or_changed(given: Option<TicketView>) -> Result<TicketView, DeskError> 
     given.ok_or_else(|| stale(TicketWrite::Stale))
 }
 
+/// [`given_or_changed`] of ticket `key` to `session`, which was started for
+/// it and runs whether or not it was given it.
+fn given_or_running(
+    given: Result<Option<TicketView>, DeskError>,
+    session: &str,
+    key: &str,
+) -> Result<TicketView, DeskError> {
+    given.and_then(given_or_changed).map_err(|e| {
+        DeskError::Conflict(format!(
+            "The session {session} did start for {key}, but the ticket couldn't be given to it ({e}). It is running: don't start another."
+        ))
+    })
+}
+
+fn is_settled(t: &Ticket) -> bool {
+    matches!(t.state, TicketState::Done | TicketState::Dropped)
+}
+
 /// Whether a ticket read in `was` may still be given to someone as it is
 /// now: not once it was settled meanwhile.
 fn unsettled_since(was: TicketState) -> impl Fn(&Ticket) -> bool {
-    move |t| t.state == was || !matches!(t.state, TicketState::Done | TicketState::Dropped)
+    move |t| t.state == was || !is_settled(t)
+}
+
+/// Whether a boss may hand `t` out: in To do, with no one on it.
+fn waits_for_someone(t: &Ticket) -> bool {
+    t.state == TicketState::Todo && t.assignee.is_none()
 }
 
 /// What a session is told of ticket `key`, `t` as it is now, once it isn't
 /// that session's.
 fn no_longer_yours(key: &str, t: &Ticket) -> String {
     let now = match &t.assignee {
-        Some(a) => format!("given to {}", a.name),
-        None => format!("moved to {}", t.state.title()),
+        Some(a) if !is_settled(t) => format!("given to {}", a.name),
+        _ => format!("moved to {}", t.state.title()),
     };
     format!(
         "{key} was {now}; it is no longer yours. Stop working on it unless you are asked again."
@@ -1265,27 +1288,48 @@ impl Desk {
         to: Option<AssignTo>,
         by: &By,
     ) -> Result<TicketView, DeskError> {
-        self.assign_ticket_for(id, to, by, None).await
+        let t = self.ticket_of(id).await?;
+        let still = unsettled_since(t.state);
+        self.assign_while(t, to, by, None, still).await
     }
 
-    /// `assign_ticket`, where a new session is one a boss runs from the
-    /// start: in its charge, and in its group, before it runs.
-    pub async fn assign_ticket_for(
+    /// `assign_ticket` as a boss hands a ticket out: only while it waits in
+    /// To do with no one on it, whatever the boss read of it before. A new
+    /// session is one the boss runs from the start: in its charge, and in
+    /// its group, before it runs (`charged`).
+    pub async fn hand_out_ticket(
         &self,
         id: Uuid,
-        to: Option<AssignTo>,
+        to: AssignTo,
         by: &By,
         charged: Option<&ChargedTo>,
     ) -> Result<TicketView, DeskError> {
         let t = self.ticket_of(id).await?;
+        self.assign_while(t, Some(to), by, charged, waits_for_someone)
+            .await
+    }
+
+    /// Assigns `t` while it is one that `still` takes ([`Self::give_ticket`]).
+    async fn assign_while(
+        &self,
+        t: Ticket,
+        to: Option<AssignTo>,
+        by: &By,
+        charged: Option<&ChargedTo>,
+        still: impl Fn(&Ticket) -> bool,
+    ) -> Result<TicketView, DeskError> {
+        let id = t.id;
         let b = self.board_of(t.board).await?;
         let key = t.key(&b).unwrap_or_else(|| "a ticket".into());
         match to {
             None => self.unassign(t, &key, by).await,
             Some(AssignTo::Session(session)) => {
                 let view = self.view(session)?;
-                self.assign_session(t, &key, view, by, true).await
+                self.assign_session_while(t, &key, view, by, true, still)
+                    .await
+                    .and_then(given_or_changed)
             }
+            Some(AssignTo::NewSession(_)) if !still(&t) => Err(stale(TicketWrite::Stale)),
             Some(AssignTo::NewSession(new)) => {
                 let needs = self.need_keys(&t).await?;
                 let prompt = board::handed_text(&key, &t, &needs);
@@ -1328,9 +1372,8 @@ impl Desk {
                 // Its prompt is the ticket: no message on its line too. The
                 // ticket is read again: it may have changed while the
                 // session started, and is never started for twice.
-                let name = view.label().to_string();
                 let started = view.id;
-                let still = unsettled_since(t.state);
+                let session = format!("{} ({started})", view.label());
                 let given = match self.ticket_of(id).await {
                     Ok(t) => {
                         self.assign_session_while(t, &key, view, by, false, still)
@@ -1341,14 +1384,9 @@ impl Desk {
                 if let Ok(None) = given {
                     self.tell_not_given(started, id, by).await;
                 }
-                let given = given.and_then(given_or_changed);
-                given.map_err(|e| {
-                    DeskError::Conflict(format!(
-                        "The session {name} ({started}) did start for {key}, but the ticket couldn't be given to it ({e}). It is running: don't start another."
-                    ))
-                })
+                given_or_running(given, &session, &key)
             }
-            Some(AssignTo::Agent(agent)) => self.assign_agent(t, &key, &agent, by).await,
+            Some(AssignTo::Agent(agent)) => self.assign_agent(t, &key, &agent, by, still).await,
             Some(AssignTo::MachineSession(m)) => {
                 if !machine_name_ok(&m.machine)
                     || m.name.trim().is_empty()
@@ -1361,14 +1399,15 @@ impl Desk {
                 }
                 let started = super::plans::Started {
                     id: m.id,
-                    machine: Some(m.machine),
+                    machine: Some(m.machine.clone()),
                     name: m.name,
                     note: None,
                 };
-                let still = unsettled_since(t.state);
-                self.assign_machine_session(t, &key, &started, by, still)
-                    .await
-                    .and_then(given_or_changed)
+                let given = self
+                    .assign_machine_session(t, &key, &started, by, still)
+                    .await;
+                let session = format!("{} on {} ({})", started.name, m.machine, started.id);
+                given_or_running(given, &session, &key)
             }
         }
     }
@@ -1685,6 +1724,7 @@ impl Desk {
         key: &str,
         agent: &str,
         by: &By,
+        still: impl Fn(&Ticket) -> bool,
     ) -> Result<TicketView, DeskError> {
         let crew = self
             .board_crew()
@@ -1697,7 +1737,6 @@ impl Desk {
             .ok_or_else(|| DeskError::Invalid(format!("There's no agent called {agent} here.")))?;
         let party = Party::agent(agent, &name);
         let was = (t.assignee.clone(), t.state, t.rank, t.state_at);
-        let still = unsettled_since(t.state);
         let given = self.give_ticket(t, &party, still).await?;
         let t = given.ok_or_else(|| stale(TicketWrite::Stale))?;
         // Saved first: the agent is handed only what the board says is its.

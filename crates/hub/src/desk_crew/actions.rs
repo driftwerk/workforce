@@ -3324,12 +3324,12 @@ impl CrewHub {
                 if d.view(*s).is_err() {
                     return Err("That session isn’t there any more.".into());
                 }
-                d.assign_ticket(id, Some(AssignTo::Session(*s)), &by)
+                d.hand_out_ticket(id, AssignTo::Session(*s), &by, None)
                     .await
                     .map_err(board_plain)?
             }
             Handout::Agent(a) => d
-                .assign_ticket(id, Some(AssignTo::Agent(a.clone())), &by)
+                .hand_out_ticket(id, AssignTo::Agent(a.clone()), &by, None)
                 .await
                 .map_err(board_plain)?,
             Handout::NewSession {
@@ -3367,7 +3367,7 @@ impl CrewHub {
                     engine,
                     model,
                 });
-                d.assign_ticket_for(id, Some(new), &by, Some(&charged))
+                d.hand_out_ticket(id, new, &by, Some(&charged))
                     .await
                     .map_err(board_plain)?
             }

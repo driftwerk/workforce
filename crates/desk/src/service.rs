@@ -10399,37 +10399,7 @@ mod tests {
         let mut client = pool.get().await.unwrap();
         let tx = client.transaction().await.unwrap();
         assert!(tx.execute(sql, &[&about]).await.unwrap() > 0);
-        once_waited_on(tx, doing).await
-    }
-
-    /// What `doing` comes to when `tx` is held open until `doing` waits on
-    /// it, and is committed then.
-    pub(super) async fn once_waited_on<T: std::marker::Send + 'static>(
-        tx: deadpool_postgres::Transaction<'_>,
-        doing: impl std::future::Future<Output = T> + std::marker::Send + 'static,
-    ) -> T {
-        let doing = tokio::spawn(doing);
-        tokio::time::timeout(std::time::Duration::from_secs(30), async {
-            loop {
-                let waits: bool = tx
-                    .query_one(
-                        "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted \
-                         AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
-                        &[],
-                    )
-                    .await
-                    .unwrap()
-                    .get(0);
-                if waits {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("it waits on the write");
-        tx.commit().await.unwrap();
-        doing.await.unwrap()
+        workforce_postgres::test_support::once_waited_on(tx, doing).await
     }
 
     /// A desk keeping `options`.

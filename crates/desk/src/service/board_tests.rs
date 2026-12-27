@@ -8,9 +8,9 @@ use std::time::Duration;
 use chrono::Utc;
 use serde_json::json;
 use uuid::Uuid;
-use workforce_postgres::test_support::with_test_pool;
+use workforce_postgres::test_support::{once_waited_on, with_test_pool};
 
-use super::super::tests::{as_written, desk, moved_to, once_waited_on, PINNED};
+use super::super::tests::{as_written, desk, moved_to, PINNED};
 use super::*;
 use crate::board::{Pr, PrState, TicketState};
 use crate::crew::{By, Crew, CrewAgent, Kind, Overseer, Party, Suggestion};
@@ -1609,6 +1609,40 @@ async fn a_ticket_settled_as_a_machines_session_is_given_it_stays_settled() {
     stays_settled_as_given_to(1).await;
 }
 
+/// Whoever started a machine's session for a ticket it isn't given is told
+/// that the session runs.
+#[tokio::test]
+async fn a_machines_session_not_given_its_ticket_is_said_to_run() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk(pool.clone(), dir.path()).await;
+        let b = board(&d, "Acme").await;
+        let id = ticket(&d, b.id, "Fix the login", TicketState::Todo)
+            .await
+            .ticket
+            .id;
+        let session = Uuid::new_v4();
+        let machine = MachineSessionFor {
+            machine: "devbox".into(),
+            id: session,
+            name: "ACM-1".into(),
+        };
+        let done = moved_to(TicketState::Done);
+        let given =
+            given_as_written(&d, &pool, (id, &done), AssignTo::MachineSession(machine)).await;
+        let Err(DeskError::Conflict(why)) = given else {
+            panic!("{given:?}");
+        };
+        assert!(
+            why.starts_with(&format!(
+                "The session ACM-1 on devbox ({session}) did start for ACM-1,"
+            )) && why.ends_with("It is running: don't start another."),
+            "{why}"
+        );
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn a_ticket_settled_as_an_agent_is_given_it_stays_settled() {
     stays_settled_as_given_to(2).await;
@@ -1649,9 +1683,17 @@ async fn a_ticket_settled_as_its_new_session_starts_stays_settled() {
         let dir = tempfile::tempdir().unwrap();
         let d = desk(pool.clone(), dir.path()).await;
         let b = board(&d, "Acme").await;
-        let states = [TicketState::Done, TicketState::Dropped];
+        let done_by_scout = format!(
+            "UPDATE tickets SET state = 'done', assignee = '{}', version = version + 1 WHERE id = $1",
+            serde_json::to_string(&Party::agent("scout", "Scout")).unwrap()
+        );
+        let settled = [
+            (TicketState::Done, moved_to(TicketState::Done), None),
+            (TicketState::Dropped, moved_to(TicketState::Dropped), None),
+            (TicketState::Done, done_by_scout, Some("Scout")),
+        ];
         let mut now = Vec::new();
-        for state in states {
+        for (state, sql, _) in &settled {
             let id = ticket(&d, b.id, "Fix the login", TicketState::Todo)
                 .await
                 .ticket
@@ -1672,7 +1714,7 @@ async fn a_ticket_settled_as_its_new_session_starts_stays_settled() {
             // settled after it was read for it and before it is read again.
             let mut client = pool.get().await.unwrap();
             let tx = client.transaction().await.unwrap();
-            tx.execute(&moved_to(state), &[&id]).await.unwrap();
+            tx.execute(sql, &[&id]).await.unwrap();
             tx.batch_execute("LOCK TABLE session_starts IN EXCLUSIVE MODE")
                 .await
                 .unwrap();
@@ -1703,7 +1745,10 @@ async fn a_ticket_settled_as_its_new_session_starts_stays_settled() {
                 refused,
             ));
         }
-        assert_eq!(now, states.map(|state| (state, None, true, true)));
+        assert_eq!(
+            now,
+            settled.map(|(state, _, with)| (state, with.map(String::from), true, true))
+        );
     })
     .await;
 }

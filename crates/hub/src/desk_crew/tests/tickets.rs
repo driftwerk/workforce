@@ -3,9 +3,11 @@
 //! makes new ones, through the calls the person's board makes; a delete is
 //! always the person's yes.
 
+use super::super::actions::{Action, Handout};
 use super::*;
 use workforce_desk::board::TicketState;
 use workforce_desk::{NewBoard, NewTicket, TicketView};
+use workforce_postgres::test_support::once_waited_on;
 
 const ACT: &str = "[oversight]\nenabled = true\nlevel = \"act\"\n";
 const SUGGEST: &str = "[oversight]\nenabled = true\nlevel = \"suggest\"\n";
@@ -505,4 +507,126 @@ async fn a_synced_boards_tickets_change_through_its_own_tools() {
         assert_eq!(now(&d, "VEL-1").await.ticket.title, "Design the recall cache");
     })
     .await;
+}
+
+/// How a ticket a boss is handing out changes under it.
+const CHANGES: [&str; 4] = [
+    "state = 'done'",
+    "state = 'dropped'",
+    "state = 'review'",
+    r#"assignee = '{"kind":"agent","id":"mia","name":"Mia"}'"#,
+];
+
+/// Hands a ticket out to a session, an agent and a new session, each time as
+/// each of [`CHANGES`] is made to it: with `read`, once the hub has read it
+/// and before the desk does; else before the desk's own write. Each is
+/// refused by the desk and leaves the ticket as it was changed, and with
+/// `read` starts nothing.
+async fn refused_as_it_changes(read: bool) {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (scout, _scout_llm) = agent(dir.path(), "scout", "ok").await;
+        let d = desk_running(
+            pool.clone(),
+            dir.path(),
+            Default::default(),
+            installed_cli(dir.path()),
+            not_installed(dir.path()),
+        )
+        .await;
+        let acts = format!("{ACT}[oversight.work]\nparallel = 12\n");
+        let (overseer, _llm) = agent(dir.path(), "desk", "ok").await;
+        write_config(&overseer, &acts);
+        // Its loops read the board too: stopped, only a hand-out waits on
+        // the write held against it.
+        let stopped = CancellationToken::new();
+        stopped.cancel();
+        let crew = CrewHub::start(hub(&[overseer, scout]), d.clone(), FAST, stopped);
+        eventually("its loops to end", async || {
+            (Arc::strong_count(&crew) == 1).then_some(())
+        })
+        .await;
+        eventually("Desk to read its engines", async || {
+            d.engines()
+                .iter()
+                .any(|v| v.engine == Engine::Claude && v.installed == Some(true))
+                .then_some(())
+        })
+        .await;
+        let b = board(&d, "Vellev").await;
+        let session = new_session(&d, dir.path(), "vellev-web").await;
+        let to = [
+            Handout::Session(session.id),
+            Handout::Agent("scout".into()),
+            Handout::NewSession {
+                folder: dir.path().to_string_lossy().into_owned(),
+                engine: Some(Engine::Claude),
+                model: None,
+            },
+        ];
+        let mut kept = Vec::new();
+        for change in CHANGES {
+            for to in &to {
+                let t = ticket(&d, b, "Build the recall cache", "").await;
+                let id = t.ticket.id;
+                let action = Action::AssignTicket {
+                    ticket: t.key.unwrap(),
+                    id: Some(id),
+                    text: String::new(),
+                    to: to.clone(),
+                    planned: false,
+                };
+                let sessions = d.list().len();
+                let mut client = pool.get().await.unwrap();
+                let tx = client.transaction().await.unwrap();
+                let sql = format!("UPDATE tickets SET {change}, version = version + 1 WHERE id = $1");
+                tx.execute(&sql, &[&id]).await.unwrap();
+                if read {
+                    // The last thing the hub reads of a ticket, which the
+                    // desk's own read of it leaves out.
+                    tx.batch_execute("LOCK TABLE ticket_files IN ACCESS EXCLUSIVE MODE")
+                        .await
+                        .unwrap();
+                }
+                let handing = {
+                    let crew = Arc::clone(&crew);
+                    async move {
+                        crew.perform(&action, By::manager("desk", "Desk", "Start the next."))
+                            .await
+                    }
+                };
+                let handed = once_waited_on(tx, handing).await;
+                let still: bool = client
+                    .query_one(
+                        &format!("SELECT ({change}) IS TRUE AND (assignee IS NULL OR state = 'todo') FROM tickets WHERE id = $1"),
+                        &[&id],
+                    )
+                    .await
+                    .unwrap()
+                    .get(0);
+                let started = d.list().len() > sessions;
+                let starts = !read && matches!(to, Handout::NewSession { .. });
+                let changed = "That ticket changed while this was being done; look at it again.";
+                let refused = handed.as_ref().is_err_and(|why| match starts {
+                    true => why.contains("did start for") && why.contains(changed),
+                    false => why == changed,
+                });
+                kept.push((refused && still && started == starts, change, handed));
+            }
+        }
+        let wrong: Vec<_> = kept.iter().filter(|(right, ..)| !right).collect();
+        assert_eq!(kept.len(), 12);
+        assert!(wrong.is_empty(), "{} of 12: {wrong:#?}", wrong.len());
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_ticket_that_changes_once_its_boss_has_read_it_isnt_handed_out() {
+    refused_as_it_changes(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_ticket_that_changes_as_its_boss_hands_it_out_isnt_handed_out() {
+    refused_as_it_changes(false).await;
 }
