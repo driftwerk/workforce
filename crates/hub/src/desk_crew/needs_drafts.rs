@@ -213,7 +213,7 @@ impl CrewHub {
                 always: false,
             },
             Verdict::No => Answer::Discard,
-            Verdict::Deny | Verdict::Allow | Verdict::ForEveryone | Verdict::ForThePair => {
+            Verdict::Deny | Verdict::Allow | Verdict::ForEveryone => {
                 return Err(ItemRefused::Cant(Decided::Draft(at).refusal().into()))
             }
         };

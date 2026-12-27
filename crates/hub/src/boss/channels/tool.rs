@@ -1,6 +1,7 @@
-//! `crew.channel` (DW-927 §4.3): main opens a channel for a piece of work,
-//! hands work to one or takes it back, tells and reads one, closes one, and
-//! makes a thread a channel; a child tells main and reads it.
+//! `crew.channel` (DW-927 §4.3): main lists its children, takes work back,
+//! tells and reads one, and closes one; a child tells main and reads it.
+//! Channels are retired (DW-1231 §3.5), so none is opened, handed work,
+//! made of a thread or moved to again.
 
 use std::sync::{Arc, Weak};
 use std::time::Instant;
@@ -11,18 +12,11 @@ use eyre::Result;
 use serde_json::{json, Value};
 use uuid::Uuid;
 use workforce_agent::tools::{Reach, Tool, ToolResult};
-use workforce_common::oversight::{Cadence, Moves};
 use workforce_common::session::SessionStore;
 use workforce_core::text_enum;
-use workforce_desk::open_item::{NewItem, OpenKind};
-use workforce_desk::open_item_store::Opened;
 
-use super::{
-    about, listed, named, open, room, said, tell_main, Event, FULL, KEEP, MOVE, OFF, UNSHOWN,
-};
-use crate::boss::store::{
-    BossStore, ChannelState, Child, Conversation, ItemKind, NewNotice, NoticeKind,
-};
+use super::{about, listed, named, said, tell_main, Event, RETIRED};
+use crate::boss::store::{BossStore, ChannelState, Child, Conversation, NewNotice, NoticeKind};
 use crate::boss::{work, BossKey, Bosses};
 use crate::conversation_seed::SeedScope;
 use crate::desk_crew::CrewHub;
@@ -53,16 +47,13 @@ pub struct ChannelTool {
 }
 
 /// What a call reaches: the crew, the family's store and bus, and the
-/// boss's service and sessions.
+/// boss's sessions.
 struct Reached<'a> {
     crew: &'a Arc<CrewHub>,
-    service: &'a Arc<crate::serve::AgentService>,
     bosses: &'a Bosses,
     sessions: &'a dyn SessionStore,
     c: Conversation,
     main: Conversation,
-    /// The person's update settings, their family's.
-    cadence: Cadence,
 }
 
 impl ChannelTool {
@@ -108,38 +99,19 @@ impl ChannelTool {
                 .map_err(unread)?
                 .ok_or("Your main conversation is gone.")?,
         };
-        let base = crew
-            .overseer_named(&self.agent)
-            .map(|(_, o)| o.updates.cadence)
-            .unwrap_or_default();
-        let cadence = crate::boss::updates::of(self.store.as_ref(), &main, base).await;
-        let off = match super::kept(service.sessions.as_ref(), &main, cadence.channels) {
-            Ok(true) => None,
-            Ok(false) if cadence.channels => Some(UNSHOWN),
-            Ok(false) => Some(OFF),
-            Err(e) => return Err(unread(e)),
-        };
-        if let (Some(why), Act::Open | Act::Hand | Act::Promote | Act::Move, None) =
-            (off, act, &c.child)
-        {
-            return Err(format!("Not done: {why}"));
-        }
         let r = Reached {
             crew: &crew,
-            service: &service,
             bosses,
             sessions: service.sessions.as_ref(),
             c,
             main,
-            cadence,
         };
         match (act, r.c.child.is_some()) {
             (Act::List, _) => list(&r, input).await,
             (Act::Tell, true) => tell_main_of(&r, input).await,
             (Act::Read, true) => read(&r, r.main.id, SeedScope::Main, input),
             (_, true) => Err("Only your main conversation does that: tell it what you need with crew.channel tell and wake: true.".into()),
-            (Act::Open, false) => opened(&r, input).await,
-            (Act::Hand, false) => handed(&r, input).await,
+            (Act::Open | Act::Hand | Act::Promote | Act::Move, false) => Err(RETIRED.into()),
             (Act::Take, false) => taken(&r, input).await,
             (Act::Tell, false) => told(&r, input).await,
             (Act::Read, false) => {
@@ -151,8 +123,6 @@ impl ChannelTool {
                     .map(|lines| format!("{name}:\n{lines}"))
             }
             (Act::Close, false) => closed(&r, input).await,
-            (Act::Promote, false) => promoted(&r, input).await,
-            (Act::Move, false) => moved(&r, input).await,
         }
     }
 }
@@ -164,59 +134,6 @@ async fn list(r: &Reached<'_>, input: &Value) -> Result<String, String> {
         .await
         .map_err(unread)?
         .unwrap_or_else(|| "You have no channels.".into()))
-}
-
-/// A channel opened, or the one open already, for the item named.
-async fn opened(r: &Reached<'_>, input: &Value) -> Result<String, String> {
-    let store = r.bosses.store.as_ref();
-    let item = item(r, input).await?;
-    if !item.state.is_open() || item.parent.is_some() {
-        return Err(format!(
-            "Not opened: “{}” isn't open work at the top of your list; a channel is for one.",
-            item.title
-        ));
-    }
-    if item.kind == ItemKind::Ask {
-        return Err(format!(
-            "Not opened: “{}” is the person's request, which a helper works on: start one with {}.",
-            item.title,
-            crate::boss::helpers::NAME
-        ));
-    }
-    let open_already = store
-        .children(r.main.id, false)
-        .await
-        .map_err(unread)?
-        .iter()
-        .filter_map(|c| c.child.as_ref())
-        .any(|c| c.item == Some(item.id) && c.state == ChannelState::Open);
-    if !open_already && !room(store, &r.main).await.map_err(unread)? {
-        return Err(format!("Not opened: {FULL}"));
-    }
-    let channel = open(r.bosses, r.sessions, &r.main, &item)
-        .await
-        .map_err(unkept)?;
-    let name = named(store, &channel).await.map_err(unread)?;
-    Ok(format!(
-        "{name} (channel {}) runs beside you now: its work and the sessions on it are its own.",
-        channel.id
-    ))
-}
-
-async fn handed(r: &Reached<'_>, input: &Value) -> Result<String, String> {
-    let item = item(r, input).await?;
-    let channel = channel(r, input).await?;
-    let store = r.bosses.store.as_ref();
-    let name = named(store, &channel).await.map_err(unread)?;
-    match store.hand(item.id, channel.id).await.map_err(unkept)? {
-        true => Ok(format!(
-            "Handed “{}”, and its sessions, to {name}.",
-            item.title
-        )),
-        false => Err(format!(
-            "Not handed: {name} is closed; open a channel for it instead."
-        )),
-    }
 }
 
 async fn taken(r: &Reached<'_>, input: &Value) -> Result<String, String> {
@@ -240,7 +157,7 @@ async fn told(r: &Reached<'_>, input: &Value) -> Result<String, String> {
     let name = named(store, &channel).await.map_err(unread)?;
     if is_closed(&channel) {
         return Err(format!(
-            "Not told: {name} is closed; open a channel for its work again, or carry it on here."
+            "Not told: {name} is closed; carry its work on here."
         ));
     }
     let notice = NewNotice {
@@ -303,7 +220,7 @@ async fn closed(r: &Reached<'_>, input: &Value) -> Result<String, String> {
     }
     if channel.child.as_ref().is_some_and(|c| c.watch) {
         return Err(format!(
-            "Not closed: {name} stands while channels are on, hearing of the sessions no channel holds."
+            "Not closed: {name} stands beside you, hearing of the sessions no channel holds."
         ));
     }
     let items = store.items(r.main.id, false).await.map_err(unread)?;
@@ -334,104 +251,6 @@ async fn closed(r: &Reached<'_>, input: &Value) -> Result<String, String> {
     Ok(format!(
         "Closed {name}; what it still held is yours again in main."
     ))
-}
-
-/// A thread made the channel for a piece of work, the work handed to it:
-/// a call again after a promotion that stopped before the hand finishes it.
-async fn promoted(r: &Reached<'_>, input: &Value) -> Result<String, String> {
-    let thread = channel(r, input).await?;
-    let item = item(r, input).await?;
-    let store = r.bosses.store.as_ref();
-    if thread.child.as_ref().and_then(|c| c.item) != Some(item.id) {
-        store
-            .promote(thread.id, item.id)
-            .await
-            .map_err(unkept)?
-            .ok_or_else(|| {
-                format!(
-                    "Not made a channel: it must be an open thread, and “{}” open work at the top of your list with no channel yet.",
-                    item.title
-                )
-            })?;
-    }
-    store.hand(item.id, thread.id).await.map_err(unkept)?;
-    Ok(format!(
-        "The thread is now the channel for “{}” (channel {}).",
-        item.title, thread.id
-    ))
-}
-
-/// The person's words in main `input` names, moved to the channel it names
-/// as their settings say: offered on a card under them, moved, or kept.
-async fn moved(r: &Reached<'_>, input: &Value) -> Result<String, String> {
-    let channel = channel(r, input).await?;
-    let message = text(input, "message").ok_or("Say which of their messages: its id.")?;
-    let store = r.bosses.store.as_ref();
-    let name = named(store, &channel).await.map_err(unread)?;
-    match r.cadence.moves {
-        Moves::Never => Err(format!(
-            "Not moved: the person keeps their words in main; answer them here, and tell {name} what it needs with crew.channel tell."
-        )),
-        Moves::Auto => {
-            crate::boss::channels::moved(r.bosses, r.sessions, &channel, message)
-                .await
-                .map_err(unkept)?;
-            Ok(format!("Moved their words and your answer to {name}: say so in one line."))
-        }
-        Moves::Propose => offered(r, &channel, &name, message).await,
-    }
-}
-
-/// The card under the person's words `message` offering to move them to
-/// `channel`, named `name`: put once, nothing waiting on its answer.
-async fn offered(
-    r: &Reached<'_>,
-    channel: &Conversation,
-    name: &str,
-    message: &str,
-) -> Result<String, String> {
-    let dm = r
-        .sessions
-        .get(&r.main.id.to_string())
-        .map_err(unread)?
-        .ok_or_else(|| "Your DM with the person is gone.".to_string())?;
-    if !dm
-        .messages
-        .iter()
-        .any(|m| m.id == message && m.role == workforce_common::session::MessageRole::User)
-    {
-        return Err(format!(
-            "No message {message} of the person's is in your DM."
-        ));
-    }
-    let agent = r.service.agent_id.as_str();
-    let mut new = NewItem::ask(
-        agent,
-        OpenKind::Ask,
-        None,
-        &format!("This is about {name}."),
-    );
-    new.dedupe_key = crate::boss::channels::move_card_key(channel.id, message);
-    new.options = vec![MOVE.to_string(), KEEP.to_string()];
-    new.cant_decide = Some("Only you say where your words go.".into());
-    match r
-        .crew
-        .desk()
-        .store()
-        .item_open(&new)
-        .await
-        .map_err(unkept)?
-    {
-        Opened::New(i) => {
-            r.crew.post_item(agent, &i, i.headline(), Vec::new()).await;
-            Ok(format!(
-                "Offered to move it to {name}: nothing waits on their answer, so answer them here meanwhile."
-            ))
-        }
-        _ => Ok(format!(
-            "Offered already: it moves to {name} when they say so."
-        )),
-    }
 }
 
 /// The item of the family's list `input` names.

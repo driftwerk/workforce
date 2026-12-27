@@ -108,7 +108,7 @@ pub(crate) async fn start(
         (!brief.trim().is_empty())
             .then(|| format!("What main asks of you:\n{}", quoted_own(brief, "main"))),
         channels::said(sessions, main.id, None, SeedScope::Main)?,
-        Some(super::runner::owed_again(store, main, None, tz).await?),
+        Some(super::runner::owed_again(store, main, None, tz).await?.text),
     ];
     let brief = channels::briefing(
         &there,
@@ -266,8 +266,9 @@ const ENDED: &str = "the helper ended";
 /// Ends `helper` as it stood when read, in one step, so it takes no turn
 /// again until [`start`] opens it and what comes for it meanwhile goes to
 /// main: archived, what it left undone that is news to main told to it
-/// ([`channels::left_for_main`]), what it held handed back to main, open,
-/// and its inbox left done. One woken after it ended is ended again, so
+/// ([`channels::left_for_main`]), what it was asked and left unanswered
+/// asked of main ([`channels::settled`]), what it held handed back to main,
+/// open, and its inbox left done. One woken after it ended is ended again, so
 /// nothing is left waiting on it. Whether it ended: not when it was started
 /// again since it was read, which that start goes on with.
 pub(crate) async fn ended(bosses: &Bosses, helper: &Conversation) -> Result<bool> {
@@ -282,7 +283,12 @@ async fn end(bosses: &Bosses, helper: &Conversation, by_main: bool) -> Result<bo
         return Ok(false);
     };
     let told = channels::left_for_main(store, helper, by_main).await?;
-    let Some((_, said)) = store.end_helper(helper.id, starts, ENDED, &told).await? else {
+    let settled = channels::settled(bosses, std::slice::from_ref(helper)).await;
+    let lapsed = channels::claims_lapsed(bosses, store.now().await?);
+    let Some((_, said)) = store
+        .end_helper(helper.id, starts, ENDED, &settled, lapsed, &told)
+        .await?
+    else {
         return Ok(false);
     };
     if said {
