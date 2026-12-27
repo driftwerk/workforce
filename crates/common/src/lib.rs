@@ -30,6 +30,7 @@ pub mod logging;
 pub mod metabase_schema;
 #[cfg(feature = "postgres")]
 pub mod metabase_schema_postgres;
+pub mod open_files;
 pub mod pagination;
 pub mod permissions;
 pub mod persistence;

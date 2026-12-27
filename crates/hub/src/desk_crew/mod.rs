@@ -598,6 +598,16 @@ pub(crate) fn for_state(state: &Arc<GatewayState>) -> Option<Arc<CrewHub>> {
         .find(|c| Arc::ptr_eq(&c.state, state))
 }
 
+/// The crew whose bosses keep their conversations in `store`, if the desk
+/// is on for its hub.
+pub(crate) fn for_bosses(store: &Arc<dyn crate::boss::BossStore>) -> Option<Arc<CrewHub>> {
+    CREWS
+        .lock()
+        .iter()
+        .filter_map(Weak::upgrade)
+        .find(|c| c.bosses().is_some_and(|b| Arc::ptr_eq(&b.store, store)))
+}
+
 /// The crew of the hub `state` is, by reference.
 pub(crate) fn for_state_ref(state: &GatewayState) -> Option<Arc<CrewHub>> {
     CREWS

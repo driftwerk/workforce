@@ -156,6 +156,7 @@ pub mod update_routine;
 pub mod update_store;
 pub mod update_write;
 pub mod usage;
+pub mod voices;
 mod vt;
 pub mod worktree;
 
@@ -207,7 +208,7 @@ pub use service::{
     ProcessRow, ProcessTree, Processes, RecordInfo, Sample, SightOptions, Transcript,
     TranscriptAsk, Unshown,
 };
-pub use speech::{Audio, Speak, SpeakError, Speech, SpeechProvider, VoiceKey};
+pub use speech::{Audio, Lookup, Speak, SpeakError, Speech, SpeechProvider, Unspoken, VoiceKey};
 pub use store::DeskStore;
 pub use token_pipe::private_run_dir;
 /// The project a folder belongs to, by git (an update names a session's

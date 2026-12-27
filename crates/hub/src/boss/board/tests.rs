@@ -161,9 +161,7 @@ async fn the_board_shows_each_channel_each_session_watch_heard_and_work_main_hol
         })
         .await
         .unwrap();
-    let channel = channels::open(&bosses, &sessions, &main, &goal)
-        .await
-        .unwrap();
+    let channel = channels::legacy(&bosses, &sessions, &main, Some(&goal), "row-goal").await;
     let own = store
         .add_item(&WorkItem {
             title: "Renew the domain".into(),
@@ -235,9 +233,7 @@ async fn the_board_shows_each_channel_each_session_watch_heard_and_work_main_hol
         "paused with channels off, its sessions are main's"
     );
 
-    let thread = channels::thread(&bosses, &sessions, &main, Uuid::new_v4(), "row-1")
-        .await
-        .unwrap();
+    let thread = channels::legacy(&bosses, &sessions, &main, None, "row-1").await;
     assert_eq!(
         of(store, &thread, |_| async { true }, Utc::now(), Tz::UTC)
             .await
