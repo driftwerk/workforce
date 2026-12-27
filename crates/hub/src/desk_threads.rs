@@ -23,7 +23,6 @@ use workforce_desk::{
 };
 
 use crate::boss::store::{ChannelState, Child, Conversation, Holder, Tally, WorkItem};
-use crate::desk_crew::CrewHub;
 use crate::gateway::GatewayState;
 
 /// Whose threads a listing reads, and where: the person's, with the agent
@@ -245,14 +244,15 @@ impl Family {
             .min_by_key(|c| c.child.as_ref().is_some_and(Child::is_retired))
     }
 
-    /// `threads`, every one on a row of `owner`'s main with the boss
-    /// `agent`, with what stands on each: where it lives, the name of its
-    /// work, and what it waits on, a Needs you card's own thread too.
+    /// `threads`, every one on a row of `owner`'s main, with what stands on
+    /// each: where it lives, the name of its work, and what it waits on, a
+    /// Needs you card's own thread too, from its boss's `needs`
+    /// ([`needs_of`]) where that list is `owner`'s.
     pub(crate) async fn shown(
         &self,
         state: &GatewayState,
         owner: &str,
-        agent: &str,
+        needs: &[NeedsItem],
         threads: &mut [Thread],
     ) -> eyre::Result<()> {
         threads
@@ -262,13 +262,15 @@ impl Family {
             return Ok(());
         };
         let crew = crate::desk_crew::for_state_ref(state);
-        let needs = match &crew {
-            Some(crew) => needs_of(crew, state, owner, agent).await,
-            None => Vec::new(),
-        };
+        let theirs = crate::desk_floor::holds_the_hub(
+            state.identity_store.as_ref(),
+            crate::desk_driver::desk().is_some(),
+            Some(owner),
+        );
+        let needs = if theirs { needs } else { &[] };
         for t in threads {
             let Some(child) = self.child(&t.parent) else {
-                t.mark = waits_on_person(&needs, &t.parent, &[]).then_some(ThreadMark::Needs);
+                t.mark = waits_on_person(needs, &t.parent, &[]).then_some(ThreadMark::Needs);
                 continue;
             };
             let item = child
@@ -297,38 +299,42 @@ impl Family {
                 item,
                 &bosses.store.tally(child.id).await?,
                 &states,
-                waits_on_person(&needs, &t.parent, &sessions),
+                waits_on_person(needs, &t.parent, &sessions),
             );
         }
         Ok(())
     }
 }
 
-/// What waits on `owner` from the boss `agent` in their Needs you list, as
-/// `/api/desk/needs-you` lists it, where this hub keeps that list and it is
-/// theirs.
-async fn needs_of(
-    crew: &CrewHub,
-    state: &GatewayState,
-    owner: &str,
-    agent: &str,
-) -> Vec<NeedsItem> {
-    let theirs = crate::desk_floor::holds_the_hub(
-        state.identity_store.as_ref(),
-        crate::desk_driver::desk().is_some(),
-        Some(owner),
-    );
-    if !theirs {
-        return Vec::new();
-    }
-    crew.needs_listed()
-        .await
-        .inspect_err(
-            |e| tracing::warn!(error = %e, "reading the Needs you list for a thread's mark failed"),
-        )
-        .unwrap_or_default()
+/// What waits on the person from the boss `agent` in the Needs you list,
+/// as `/api/desk/needs-you` lists it, where this hub keeps that list.
+pub(crate) async fn needs_of(state: &GatewayState, agent: &str) -> Result<Vec<NeedsItem>, String> {
+    let Some(crew) = crate::desk_crew::for_state_ref(state) else {
+        return Ok(Vec::new());
+    };
+    Ok(crew
+        .needs_listed()
+        .await?
         .into_iter()
         .filter(|n| n.boss == agent)
+        .collect())
+}
+
+/// Of the `retired` rows ([`crate::boss::channels::retired_rows`]), those
+/// whose threads are left out: all but the ones a card of `needs` stands
+/// on while it waits on the person.
+pub(crate) fn left_out(
+    retired: HashMap<String, DateTime<Utc>>,
+    needs: &[NeedsItem],
+) -> HashMap<String, DateTime<Utc>> {
+    retired
+        .into_iter()
+        .filter(|(row, _)| {
+            !needs.iter().any(|n| {
+                matches!(n.state, NeedsState::Open | NeedsState::Snoozed)
+                    && n.anchor.as_deref() == Some(row.as_str())
+            })
+        })
         .collect()
 }
 

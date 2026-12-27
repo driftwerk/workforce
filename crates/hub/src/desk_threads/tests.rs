@@ -569,3 +569,24 @@ fn the_needs_you_list_marks_the_threads_it_is_about_and_no_other() {
     assert!(!waits_on_person(&list, "row-4", &[]));
     assert!(!waits_on_person(&[], "row-1", &[s1]));
 }
+
+/// A retired row is left out but while a card of its boss's on it waits on
+/// the person, snoozed too; one settled, on another row or about a session
+/// alone keeps none.
+#[test]
+fn a_retired_row_stays_listed_while_its_card_waits_on_the_person() {
+    let retired: HashMap<String, DateTime<Utc>> = ["row-1", "row-2", "row-3", "row-4"]
+        .into_iter()
+        .map(|row| (row.to_string(), t0()))
+        .collect();
+    let list = [
+        needs(NeedsState::Open, Some("row-1"), None),
+        needs(NeedsState::Snoozed, Some("row-2"), None),
+        needs(NeedsState::Resolved, Some("row-3"), None),
+        needs(NeedsState::Open, None, Some(Uuid::from_u128(11))),
+    ];
+    let mut left: Vec<String> = left_out(retired.clone(), &list).into_keys().collect();
+    left.sort();
+    assert_eq!(left, ["row-3", "row-4"]);
+    assert_eq!(left_out(retired.clone(), &[]), retired);
+}

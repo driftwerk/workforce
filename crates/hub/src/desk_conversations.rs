@@ -663,49 +663,6 @@ pub(crate) fn parent_in_dm(
     Ok(found)
 }
 
-/// The rows of `owner`'s DM with the boss `agent` whose threads are left
-/// out ([`crate::boss::channels::retired_rows`]), but for those an open
-/// Needs you card of the boss's stands on: none when either can't be read.
-async fn retired_of(
-    state: &Arc<GatewayState>,
-    owner: &str,
-    agent: &str,
-) -> HashMap<String, DateTime<Utc>> {
-    let Some(bosses) = state.boss.as_ref() else {
-        return HashMap::new();
-    };
-    let read = async {
-        let rows = crate::boss::channels::retired_rows(bosses.store.as_ref(), owner, agent).await?;
-        let asking: HashSet<String> = match crate::desk_crew::for_state(state) {
-            Some(crew) if !rows.is_empty() => crew
-                .needs_listed()
-                .await
-                .map_err(|e| eyre::eyre!(e))?
-                .into_iter()
-                .filter(|n| {
-                    n.boss == agent
-                        && matches!(
-                            n.state,
-                            workforce_desk::needs_you::NeedsState::Open
-                                | workforce_desk::needs_you::NeedsState::Snoozed
-                        )
-                })
-                .filter_map(|n| n.anchor)
-                .collect(),
-            _ => HashSet::new(),
-        };
-        eyre::Ok(
-            rows.into_iter()
-                .filter(|(row, _)| !asking.contains(row))
-                .collect(),
-        )
-    };
-    read.await.unwrap_or_else(|e| {
-        tracing::warn!(agent, error = %format!("{e:#}"), "reading a boss's retired threads failed");
-        HashMap::new()
-    })
-}
-
 /// Whether the thread on `channel`, last changed `updated_at`, is on one of
 /// the `retired` rows and the person hasn't written in it since, another
 /// agent's hand-off being none of theirs: kept, but no thread to list.
@@ -954,25 +911,82 @@ impl HubConversations {
         )
     }
 
-    /// The threads of `owner`'s DM with `agent`, but for the retired ones
-    /// ([`left_retired`]).
+    /// The page `page` of the threads of `owner`'s DM with `agent`, but for
+    /// the retired ones ([`left_retired`]). A boss's say what each waits on,
+    /// read from its family as it stands in the store every replica shares;
+    /// what can't be read leaves them listed as any DM's are, none left out.
     pub(crate) async fn listed(
         &self,
         owner: &str,
         agent: &str,
+        page: ThreadsPage,
     ) -> Result<Threads, ConversationError> {
         let service = self.agent(agent)?;
         let speaker = Speaker::agent(
             agent,
             &service.display_name().unwrap_or_else(|| agent.to_string()),
         );
-        threads_of(
-            service.sessions.as_ref(),
-            &speaker,
+        let warned = |what: &str, e: &dyn std::fmt::Display| {
+            tracing::warn!(agent, error = %e, "reading {what} failed");
+        };
+        let family = crate::desk_threads::Family::of(&self.0, owner, agent)
+            .await
+            .unwrap_or_else(|e| {
+                warned("a boss's family for its threads", &format!("{e:#}"));
+                None
+            });
+        let retired = match &self.0.boss {
+            Some(bosses) => {
+                crate::boss::channels::retired_rows(bosses.store.as_ref(), owner, agent)
+                    .await
+                    .unwrap_or_else(|e| {
+                        warned("a boss's retired threads", &format!("{e:#}"));
+                        HashMap::new()
+                    })
+            }
+            None => HashMap::new(),
+        };
+        let needs = match family.is_some() || !retired.is_empty() {
+            true => crate::desk_threads::needs_of(&self.0, agent)
+                .await
+                .inspect_err(|e| warned("the Needs you list for a boss's threads", e))
+                .ok(),
+            false => Some(Vec::new()),
+        };
+        let store = service.sessions.as_ref();
+        let floor = store.desk_read_floor(owner).unwrap_or_else(|e| {
+            warned("where a person's reads begin", &e);
+            None
+        });
+        let reading = crate::desk_threads::Reading {
+            store,
+            speaker: &speaker,
             owner,
-            &retired_of(&self.0, owner, agent).await,
+            floor,
+            retired: needs.as_deref().map_or_else(HashMap::new, |needs| {
+                crate::desk_threads::left_out(retired, needs)
+            }),
+        };
+        let mut listed = crate::desk_threads::listed(
+            &reading,
+            &page,
+            |parent| family.as_ref().is_some_and(|f| f.child(parent).is_some()),
             |session| service.live_turns.running(session),
-        )
+        )?;
+        if let Some(family) = &family {
+            if let Err(e) = family
+                .shown(
+                    &self.0,
+                    owner,
+                    needs.as_deref().unwrap_or_default(),
+                    &mut listed.threads,
+                )
+                .await
+            {
+                warned("what a boss's threads wait on", &format!("{e:#}"));
+            }
+        }
+        Ok(listed)
     }
 
     pub(crate) fn agent(
@@ -1111,10 +1125,7 @@ impl Conversations for HubConversations {
         )
     }
 
-    /// A boss's threads say what each waits on, read from its family as it
-    /// stands in the store every replica shares, and leave out its retired
-    /// work channels; when that can't be read they are listed as any DM's
-    /// are.
+    /// The caller's own threads ([`HubConversations::listed`]).
     async fn threads(
         &self,
         headers: &HeaderMap,
@@ -1123,55 +1134,7 @@ impl Conversations for HubConversations {
         page: ThreadsPage,
     ) -> Result<Threads, ConversationError> {
         let owner = self.person(headers, token).await?;
-        let service = self.agent(agent)?;
-        let speaker = Speaker::agent(
-            agent,
-            &service.display_name().unwrap_or_else(|| agent.to_string()),
-        );
-        let family = crate::desk_threads::Family::of(&self.0, &owner, agent)
-            .await
-            .unwrap_or_else(|e| {
-                tracing::warn!(agent, error = %format!("{e:#}"), "reading a boss's family for its threads failed");
-                None
-            });
-        let retired = match &self.0.boss {
-            Some(bosses) => {
-                crate::boss::channels::retired_rows(bosses.store.as_ref(), &owner, agent)
-                    .await
-                    .unwrap_or_else(|e| {
-                        tracing::warn!(agent, error = %format!("{e:#}"), "reading a boss's retired threads failed");
-                        HashMap::new()
-                    })
-            }
-            None => HashMap::new(),
-        };
-        let store = service.sessions.as_ref();
-        let floor = store.desk_read_floor(&owner).unwrap_or_else(|e| {
-            tracing::warn!(agent, error = %e, "reading where a person's reads begin failed");
-            None
-        });
-        let reading = crate::desk_threads::Reading {
-            store,
-            speaker: &speaker,
-            owner: &owner,
-            floor,
-            retired,
-        };
-        let mut listed = crate::desk_threads::listed(
-            &reading,
-            &page,
-            |parent| family.as_ref().is_some_and(|f| f.child(parent).is_some()),
-            |session| service.live_turns.running(session),
-        )?;
-        if let Some(family) = &family {
-            if let Err(e) = family
-                .shown(&self.0, &owner, agent, &mut listed.threads)
-                .await
-            {
-                tracing::warn!(agent, error = %format!("{e:#}"), "reading what a boss's threads wait on failed");
-            }
-        }
-        Ok(listed)
+        self.listed(&owner, agent, page).await
     }
 
     async fn copy_to_chat(
@@ -1595,13 +1558,13 @@ mod tests {
     }
 
     /// The listing Desk reads leaves out, on every page and with every page
-    /// full, the work channels the person's boss retired: the newest thread,
-    /// one with nothing said in it and one of a main set aside. It lists one
-    /// a helper took up beside its retired channel as the helper's, one
-    /// asking the person something, one the person wrote in since, a retired
-    /// plain thread and a thread with no child at all.
+    /// full, the work channels the person's boss retired: the newest and the
+    /// oldest thread, one with nothing said in it and one of a main set
+    /// aside. It lists one a helper took up beside its retired channel as
+    /// the helper's, one the person wrote in since, a retired plain thread
+    /// and a thread with no child at all.
     async fn retired_channels_are_on_no_page(store: Arc<dyn crate::boss::store::BossStore>) {
-        use crate::boss::store::{NewNotice, NoticeKind, WorkItem};
+        use crate::boss::store::WorkItem;
         use crate::boss::BossKey;
         let dir = tempfile::tempdir().unwrap();
         let (scout, _llm) = crate::desk_attachments::tests::agent(
@@ -1679,7 +1642,7 @@ mod tests {
                 .await
                 .unwrap()
         };
-        for row in [&rows[1], &rows[2], &rows[6], &rows[7], &empty] {
+        for row in [&rows[0], &rows[2], &rows[5], &rows[6], &rows[7], &empty] {
             channel(&main, row.as_str()).await;
         }
         channel(&aside, rows[4].as_str()).await;
@@ -1687,22 +1650,6 @@ mod tests {
             .ensure_child(uuid::Uuid::new_v4(), &main, None, &rows[3])
             .await
             .unwrap();
-        let asking = channel(&main, rows[5].as_str()).await.id;
-        let seq = store
-            .record(&NewNotice {
-                conversation: asking,
-                kind: NoticeKind::Asked,
-                source: "desk".into(),
-                about: None,
-                dedupe: "asked:retiring".into(),
-                text: "Is the release out?".into(),
-                at: now,
-                digest: None,
-            })
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(store.claim_ask(asking, seq, Utc::now()).await.unwrap());
         for of in [main.id, aside.id] {
             assert!(!crate::boss::channels::retire(&bosses, of)
                 .await
@@ -1727,7 +1674,7 @@ mod tests {
                 .iter()
                 .map(|t| t.parent.clone())
                 .collect::<HashSet<_>>(),
-            HashSet::from([0, 2, 3, 5, 6].map(|i| rows[i].clone()))
+            HashSet::from([1, 2, 3, 6].map(|i| rows[i].clone()))
         );
         assert!(
             listed.windows(2).all(|w| w[0].key() > w[1].key()),
@@ -1736,7 +1683,8 @@ mod tests {
         assert_eq!(listed[0].parent, rows[2], "written in since");
         assert_eq!(
             pages.iter().map(|p| p.threads.len()).collect::<Vec<_>>(),
-            [2, 2, 1]
+            [2, 2],
+            "none past the last listed counted"
         );
         assert_eq!(
             pages.last().map(|p| (p.more, p.next.clone())),

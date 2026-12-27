@@ -1801,7 +1801,7 @@ async fn a_retired_channels_thread_is_listed_while_it_asks_or_once_written_in() 
             crate::desk_conversations::HubConversations::new(Arc::clone(&crew.state));
         let listed = async || {
             conversations
-                .listed(PERSON, "desk")
+                .listed(PERSON, "desk", workforce_desk::ThreadsPage::default())
                 .await
                 .unwrap()
                 .threads
