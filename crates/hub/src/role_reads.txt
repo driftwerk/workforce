@@ -283,6 +283,9 @@ hub/src/desk_phones/mod.rs (a route)
 hub/src/desk_pool.rs (whose login the hub's own calls run on)
   holder: .filter(|i| crate::authz::is_effective_admin(i.role, i.status))
 
+hub/src/desk_surface/link.rs (a route)
+  holds_now: crate::desk_floor::holder_read(people.as_ref(), Some(&person))
+
 hub/src/gateway.rs (routes)
   authenticate_ws: identity_role: claims.role.as_str().to_string(),
   caller_is_admin: crate::authz::is_effective_admin(principal.role, principal.status)
