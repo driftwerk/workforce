@@ -1165,6 +1165,10 @@ pub trait BossStore: Send + Sync {
     /// The notice recorded for `conversation` known by `dedupe`, whatever
     /// became of it since, until it is pruned.
     async fn noticed(&self, conversation: Uuid, dedupe: &str) -> Result<Option<Notice>>;
+    /// The child of `main`'s, ended and archived ones too, that a notice
+    /// known by `dedupe` was recorded for, the first when more were; until
+    /// it is pruned.
+    async fn noticed_beside(&self, main: Uuid, dedupe: &str) -> Result<Option<Uuid>>;
     /// The oldest `limit` pending notices.
     async fn pending(&self, conversation: Uuid, limit: usize) -> Result<Vec<Notice>> {
         self.pending_of(conversation, None, limit).await
