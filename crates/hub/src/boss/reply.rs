@@ -201,9 +201,11 @@ pub(crate) async fn reply(
 /// still `c`'s, that no tell answered ([`Said::answers`]) in a round given
 /// other notices beside them ([`BossTurn::mixed`]), whose closing words
 /// reach no one: those the turn given them alone after it answers. A tell
-/// that reached them is answer enough while their ask goes on ([`goes_on`],
-/// or [`asks::closed_by_reply`] not) and so is no further to say yet; once
-/// closed some other way, they are still owed what it found. None when the
+/// that reached them is answer enough while their ask itself says it goes
+/// on (held elsewhere, waiting, watched or due: [`asks::closed_by_reply`]
+/// not), there being no further to say yet; a call of the turn may be for
+/// another of its notices, so it says nothing of theirs. Once closed some
+/// other way, they are still owed what it found. None when the
 /// hub refused the turn, its notice told them already.
 pub(crate) async fn untold(
     store: &dyn BossStore,
@@ -218,11 +220,10 @@ pub(crate) async fn untold(
     let said = said_of(result);
     let main = c.holds().is_none();
     let items: Vec<WorkItem> = owed.iter().filter_map(|o| o.ask.clone()).collect();
-    let working = result.tool_invocations.iter().any(goes_on);
     let going_on = |o: &Owed| {
         o.ask
             .as_ref()
-            .is_some_and(|ask| ask.state.is_open() && (working || !asks::closed_by_reply(c, ask)))
+            .is_some_and(|ask| ask.state.is_open() && !asks::closed_by_reply(c, ask))
     };
     unanswered(&owed, &said, result.agent_response().trim(), main)
         .into_iter()
@@ -1110,27 +1111,10 @@ mod tests {
     }
 
     /// In a round beside other notices, a tell that reached the person is
-    /// answer enough while their ask goes on: a session started on it, or it
-    /// waits on something.
+    /// answer enough while their ask says it goes on: it waits on something.
     #[tokio::test]
     async fn a_mixed_round_s_progress_tell_answers_the_person_while_their_ask_goes_on() {
         let on_it = || tell(json!({ "text": "On it." }));
-        let (store, c, turn) = mixed().await;
-        let started = closing(
-            "Session s-9 is idle; the export session is under way.",
-            vec![
-                on_it(),
-                tool_call(
-                    super::super::tools::START,
-                    json!({ "goal": "Fix the export" }),
-                    true,
-                ),
-            ],
-        );
-        assert_eq!(
-            turn.closing(store.as_ref(), &c, &started).await,
-            crate::boss::closing::Closing::Answered
-        );
         let (store, c, turn) = mixed().await;
         let ask = store.item(ask_of(&c, "dm:m1")).await.unwrap().unwrap();
         store
@@ -1150,6 +1134,29 @@ mod tests {
             turn.closing(store.as_ref(), &c, &waiting).await,
             crate::boss::closing::Closing::Unanswered(vec!["dm:m1".into()]),
             "nothing goes on, so it is still owed what it found"
+        );
+    }
+
+    /// "On it.", then work sent to the session of the other notice, the
+    /// answer left in the closing words: that work says nothing of their
+    /// ask, which is still owed the answer.
+    #[tokio::test]
+    async fn a_mixed_round_s_work_for_another_notice_leaves_the_person_owed() {
+        let (store, c, turn) = mixed().await;
+        let left = closing(
+            "PR 12 is merged. Told s-9 to rerun its suite.",
+            vec![
+                tell(json!({ "text": "On it." })),
+                tool_call(
+                    SEND,
+                    json!({ "session_id": "s-9", "message": "Rerun the suite." }),
+                    true,
+                ),
+            ],
+        );
+        assert_eq!(
+            turn.closing(store.as_ref(), &c, &left).await,
+            crate::boss::closing::Closing::Unanswered(vec!["dm:m1".into()])
         );
     }
 

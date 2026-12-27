@@ -28,8 +28,10 @@ block or image in it. Words between your calls reach no one.";
 /// one.
 pub const TELLING: &str = "[The person wrote to you, among other notices] Answer them with \
 crew.tell_person, your whole answer with every diagram, table, code block or image in it, and \
-done: true when it finishes what they asked. This turn carries other notices too, so the words \
-you end it with reach no one, nor do words between your calls.";
+done: true when it finishes what they asked. When their request goes on past this turn (a session \
+works on it, it waits on something), hold it with crew.work as waiting on that, and a short tell \
+of where it stands answers them for now. This turn carries other notices too, so the words you \
+end it with reach no one, nor do words between your calls.";
 /// What the key of the notice briefing a helper on its ask starts with.
 pub const BRIEF: &str = "helper:brief:";
 /// What a round's parts, and its entries, are set apart by.
