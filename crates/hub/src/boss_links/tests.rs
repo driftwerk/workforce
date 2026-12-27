@@ -4318,6 +4318,11 @@ mod uplink_tests {
         ready().await;
         assert_eq!(paused(main.id).await, None);
         assert_eq!(paused(thread.id).await, None, "its thread goes on too");
+        let thread = bosses.store.conversation(thread.id).await.unwrap().unwrap();
+        assert!(
+            thread.child.is_some_and(|k| k.is_retired()),
+            "an earlier build's thread of a group's DM is retired, its pause lifted first"
+        );
     }
 
     /// A boss switched to classic since its engine connected closes the

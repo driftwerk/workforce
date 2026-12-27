@@ -280,6 +280,7 @@ where
             Ok(())
         });
     }
+    workforce_common::open_files::restore_in(cmd.as_std_mut());
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
