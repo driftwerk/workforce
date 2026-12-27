@@ -861,6 +861,10 @@ pub(super) async fn an_ask_closes_only_once_a_reply_reached_the_person(store: Ar
     let done = |ask: &WorkItem| json!({ "action": "done", "id": handle(ask.id) });
     let (ok, said) = call(&store, &c, done(&ask)).await;
     assert!(!ok && said == asks::UNREPLIED, "{said}");
+    assert!(
+        said.contains("with crew.tell_person") && said.contains("Only in a turn given their words"),
+        "a turn without their words is never told its closing words reach them: {said}"
+    );
     assert!(store.item(ask.id).await.unwrap().unwrap().state.is_open());
 
     asks::replied(store.as_ref(), &c, Some("p-1"))
