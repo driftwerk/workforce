@@ -1639,6 +1639,35 @@ impl BossStore for PostgresBossStore {
         .await
     }
 
+    async fn noticed_beside(&self, main: Uuid, dedupe: &str) -> Result<Option<Uuid>> {
+        self.first(
+            "SELECT conversation FROM inbox \
+             WHERE conversation IN (SELECT id FROM conversations WHERE parent = $1) \
+             AND dedupe = $2 ORDER BY seq LIMIT 1",
+            &[&main, &dedupe],
+            |row| Ok(row.try_get(0)?),
+        )
+        .await
+    }
+
+    async fn record_open(&self, notice: &NewNotice) -> Result<Option<bool>> {
+        let mut client = self.pool.get().await?;
+        let tx = client.transaction().await?;
+        let open = tx
+            .query_opt(
+                "SELECT 1 FROM conversations \
+                 WHERE id = $1 AND role = $2 AND channel_state = 'open' FOR SHARE",
+                &[&notice.conversation, &HELPER_ROLE],
+            )
+            .await?;
+        if open.is_none() {
+            return Ok(None);
+        }
+        let seq = record_in(&*tx, notice).await?;
+        tx.commit().await?;
+        Ok(Some(seq.is_some()))
+    }
+
     async fn pending_of(
         &self,
         conversation: Uuid,

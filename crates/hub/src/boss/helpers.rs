@@ -197,7 +197,8 @@ fn row_of(there: Option<&Conversation>, main: Uuid) -> Row {
 /// there is no room for another helper beside main, or none could be
 /// started, the ask made of them for one forgotten again. However many
 /// replicas take words in that thread at once, it has one helper, and words
-/// heard already are given where they were heard again, never started on.
+/// heard already, in that thread or by the helper they were given to, are
+/// given where they were heard again, never started on.
 pub(crate) async fn on_row(
     bosses: &Bosses,
     sessions: &dyn SessionStore,
@@ -213,7 +214,8 @@ pub(crate) async fn on_row(
         if mains {
             break;
         }
-        if let Some(c) = heard_in(store, thread, &heard.dedupe).await? {
+        if let Some(c) = heard_in(store, (main.id, thread), &heard.dedupe).await? {
+            heard_by(store, (main.id, thread), made, &c).await?;
             return Ok(Some((c, tried)));
         }
         let there = store.conversation(thread).await?;
@@ -228,10 +230,20 @@ pub(crate) async fn on_row(
             _ => {}
         }
         if let Some(c) = row_holder(store, main.id, thread, parent).await? {
-            if let Some(ask) = made {
-                store.hand(ask, c.id).await?;
+            super::dm::keep_once_where(sessions, main, Via::Thread(parent), shown)?;
+            let given = NewNotice {
+                conversation: c.id,
+                ..heard.clone()
+            };
+            if let Some(new) = store.record_open(&given).await? {
+                heard_by(store, (main.id, thread), made, &c).await?;
+                return Ok(Some((c, new || tried)));
             }
-            return Ok(Some((c, false)));
+            continue;
+        }
+        if let Some(c) = heard_in(store, (main.id, thread), &heard.dedupe).await? {
+            heard_by(store, (main.id, thread), made, &c).await?;
+            return Ok(Some((c, tried)));
         }
         if !channels::room(store, main).await? {
             break;
@@ -266,21 +278,48 @@ pub(crate) async fn on_row(
     if mains {
         return Ok(None);
     }
-    Ok(heard_in(store, thread, &heard.dedupe)
+    Ok(heard_in(store, (main.id, thread), &heard.dedupe)
         .await?
         .map(|c| (c, tried)))
 }
 
-/// The conversation `thread` is, when it heard the person's words keyed
-/// `dedupe` already.
+/// The conversation that heard the person's words keyed `dedupe` already,
+/// whatever became of it since: `thread`, the thread of `main`'s DM they
+/// were written in, or else the helper beside `main` on another thread
+/// that they were given to.
 async fn heard_in(
     store: &dyn BossStore,
-    thread: Uuid,
+    (main, thread): (Uuid, Uuid),
     dedupe: &str,
 ) -> Result<Option<Conversation>> {
-    match store.noticed(thread, dedupe).await? {
-        Some(_) => store.conversation(thread).await,
+    let heard = match store.noticed(thread, dedupe).await? {
+        Some(_) => Some(thread),
+        None => store.noticed_beside(main, dedupe).await?,
+    };
+    match heard {
+        Some(heard) => store.conversation(heard).await,
         None => Ok(None),
+    }
+}
+
+/// `made`, the ask this call put on `main`'s list of the person's words in
+/// `thread`, once `c` heard them: handed to `c` when it is that thread's
+/// helper at work, left be when that helper ended, as it may be main's
+/// again, and forgotten while nothing holds it when `c` is another
+/// thread's, which keeps an ask of its own of them.
+async fn heard_by(
+    store: &dyn BossStore,
+    (main, thread): (Uuid, Uuid),
+    made: Option<Uuid>,
+    c: &Conversation,
+) -> Result<()> {
+    let Some(ask) = made else {
+        return Ok(());
+    };
+    match (c.id == thread, row_of(Some(c), main)) {
+        (true, Row::Heard) => store.hand(ask, c.id).await.map(drop),
+        (true, _) => Ok(()),
+        (false, _) => store.forget_unheld(ask).await.map(drop),
     }
 }
 

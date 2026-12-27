@@ -1209,6 +1209,34 @@ impl BossStore for MemoryBossStore {
             .cloned())
     }
 
+    async fn noticed_beside(&self, main: Uuid, dedupe: &str) -> Result<Option<Uuid>> {
+        let rows = self.rows.lock();
+        Ok(rows
+            .inbox
+            .values()
+            .filter(|n| n.notice.dedupe == dedupe)
+            .map(|n| n.notice.conversation)
+            .find(|c| {
+                rows.conversations
+                    .get(c)
+                    .and_then(|c| c.child.as_ref())
+                    .is_some_and(|k| k.parent == main)
+            }))
+    }
+
+    async fn record_open(&self, notice: &NewNotice) -> Result<Option<bool>> {
+        let mut rows = self.rows.lock();
+        let open = rows
+            .conversations
+            .get(&notice.conversation)
+            .and_then(|c| c.child.as_ref())
+            .is_some_and(|k| k.helper && k.state == ChannelState::Open);
+        match open {
+            true => Ok(Some(rows.record(notice)?.is_some())),
+            false => Ok(None),
+        }
+    }
+
     async fn pending_of(
         &self,
         conversation: Uuid,

@@ -483,8 +483,19 @@ async fn a_reply_on_the_row_of_an_open_ask_starts_the_helper_for_that_ask() {
     assert_eq!(store.item(f.ask_of(&parent, "m2")).await.unwrap(), None);
 }
 
-#[tokio::test]
-async fn a_reply_under_an_ask_main_handed_another_helper_reaches_that_helper() {
+/// What a helper is at the end of a reply main handed it the ask of.
+#[derive(Debug, Clone, Copy)]
+enum Then {
+    /// It answered the reply and ended.
+    Answered,
+    /// It ended before it acted on the reply.
+    Ended,
+}
+
+/// A reply under an ask main handed the helper on another thread reaches
+/// that helper; sent again once that helper answered it or ended without
+/// acting on it (`then`), it starts no helper of its own.
+async fn a_reply_under_an_ask_main_handed_another_helper_reaches_that_helper_once(then: Then) {
     let f = family().await;
     let store = f.bosses.store.as_ref();
     let first = store
@@ -513,20 +524,120 @@ async fn a_reply_under_an_ask_main_handed_another_helper_reaches_that_helper() {
     );
 
     let parent = person::row_id(f.main.id, "m2");
-    let (heard, given) = f
-        .given(&parent, "m3", "Use the staging data.")
-        .await
-        .unwrap();
+    let words = "Use the staging data.";
+    let (heard, given) = f.given(&parent, "m3", words).await.unwrap();
     assert_eq!(
         (heard.id, given),
-        (helper.id, false),
-        "the helper holding the ask under it hears it"
+        (helper.id, true),
+        "the helper holding the ask under it is given it"
     );
     assert_eq!(f.helpers().await.len(), 1, "no helper is started for it");
     assert_eq!(store.item(f.ask_of(&parent, "m3")).await.unwrap(), None);
     assert_eq!(
         store.item(second.id).await.unwrap().unwrap().held_by,
         Some(helper.id)
+    );
+
+    let dedupe = f.heard(&parent, "m3", words).dedupe;
+    let reply = store
+        .noticed(helper.id, &dedupe)
+        .await
+        .unwrap()
+        .unwrap()
+        .seq;
+    if let Then::Answered = then {
+        store.give(helper.id, &[reply], "turn-1").await.unwrap();
+        store.settle(helper.id, "turn-1").await.unwrap();
+        for done in [&first, &second] {
+            let now = store.item(done.id).await.unwrap().unwrap();
+            store
+                .save_item(&WorkItem {
+                    state: ItemState::Done,
+                    ..now
+                })
+                .await
+                .unwrap()
+                .unwrap();
+        }
+    }
+    assert!(ended(&f.bosses, &helper).await.unwrap());
+
+    let (again, _) = f.given(&parent, "m3", words).await.unwrap();
+    assert_eq!(again.id, helper.id, "sent again, it is where it was heard");
+    assert_eq!(
+        f.helpers().await.len(),
+        1,
+        "{then:?}: no helper is started for it"
+    );
+    assert_eq!(store.item(f.ask_of(&parent, "m3")).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn a_reply_a_helper_answered_starts_no_helper_sent_again() {
+    a_reply_under_an_ask_main_handed_another_helper_reaches_that_helper_once(Then::Answered).await;
+}
+
+#[tokio::test]
+async fn a_reply_a_helper_ended_on_starts_no_helper_sent_again() {
+    a_reply_under_an_ask_main_handed_another_helper_reaches_that_helper_once(Then::Ended).await;
+}
+
+#[tokio::test]
+async fn the_ask_a_reply_made_is_kept_only_by_its_own_thread_s_helper_at_work() {
+    let f = family().await;
+    let store = f.bosses.store.as_ref();
+    let theirs = store
+        .add_item(&ask(f.main.id, "dm:m1", "Why is the export slow?", ""))
+        .await
+        .unwrap();
+    let (helper, _) = start(
+        &f.bosses,
+        &f.sessions,
+        &f.main,
+        &theirs,
+        "",
+        None,
+        chrono_tz::UTC,
+    )
+    .await
+    .unwrap();
+    let made = |n: &str| {
+        ask(
+            f.main.id,
+            &format!("thread:row-9:{n}"),
+            "Use the staging data.",
+            "",
+        )
+    };
+    let elsewhere = (f.main.id, Uuid::new_v4());
+    let own = (f.main.id, helper.id);
+
+    let other = store.add_item(&made("m1")).await.unwrap();
+    heard_by(store, elsewhere, Some(other.id), &helper)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.item(other.id).await.unwrap(),
+        None,
+        "another thread's helper keeps an ask of its own of them"
+    );
+
+    let kept = store.add_item(&made("m2")).await.unwrap();
+    heard_by(store, own, Some(kept.id), &helper).await.unwrap();
+    assert_eq!(
+        store.item(kept.id).await.unwrap().unwrap().held_by,
+        Some(helper.id),
+        "its own thread's helper at work takes it"
+    );
+
+    let left = store.add_item(&made("m3")).await.unwrap();
+    assert!(ended(&f.bosses, &helper).await.unwrap());
+    let gone = store.conversation(helper.id).await.unwrap().unwrap();
+    heard_by(store, own, Some(left.id), &gone).await.unwrap();
+    assert_eq!(
+        store.item(left.id).await.unwrap().map(|a| a.held_by),
+        Some(None),
+        "an ended helper's may be main's again"
     );
 }
 
