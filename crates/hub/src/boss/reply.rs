@@ -71,13 +71,16 @@ pub(crate) struct Reply {
     pub finished: Option<Uuid>,
     /// The asks it answers, wherever they were said.
     pub answers: Vec<Uuid>,
+    /// The asks of all the person's words the turn heard.
+    pub heard: Vec<Uuid>,
     /// The id it is posted as: of the person's words the turn heard and its
     /// own, so the same answer to words given again after a lost turn is
     /// posted once ([`reply_id`]).
     pub id: String,
-    /// Whether an earlier turn was given the person's words too, one lost
-    /// before it ended ([`BossTurn::heard_again`]): a reply it posted to the
-    /// same asks is then this one, however worded
+    /// Whether an earlier turn was given the person's words or the brief on
+    /// them too, one lost before it ended ([`BossTurn::given_again`]): a
+    /// reply it posted to the same words is then this one, however worded,
+    /// unless only this one finishes what they asked
     /// ([`crate::desk_surface::Once`]).
     pub regiven: bool,
 }
@@ -154,7 +157,8 @@ pub(crate) async fn reply(
         },
         id: reply_id(c, &heard, text),
         answers: answering.iter().map(|o| o.id(c)).collect(),
-        regiven: turn.heard_again(),
+        heard: heard.clone(),
+        regiven: turn.given_again(),
         text: text.to_string(),
         finished,
     };
@@ -277,8 +281,8 @@ fn still_owed<'o>(
 }
 
 /// What the run of `turn` of `c` that left `result` last told the person
-/// of their words keyed `still`, which it left unanswered, without saying
-/// it finished them: where it stood, as far as it said.
+/// of every one of their words keyed `still`, which it left unanswered,
+/// without saying it finished them: where it stood, as far as it said.
 pub(crate) async fn stood(
     store: &dyn BossStore,
     c: &Conversation,
@@ -292,7 +296,8 @@ pub(crate) async fn stood(
     let open: Vec<&Owed> = owed.iter().filter(|o| still.contains(&o.key)).collect();
     said_of(result)
         .into_iter()
-        .rfind(|s| !s.finishes && open.iter().any(|o| s.reached(o, &items, main)))
+        .filter(|_| !open.is_empty())
+        .rfind(|s| !s.finishes && open.iter().all(|o| s.reached(o, &items, main)))
         .map(|s| s.text)
 }
 
@@ -408,15 +413,37 @@ pub(crate) async fn deliver(
                 wait *= 2;
             }
             Err(why) => {
-                tracing::warn!(conversation = %c.id, turn = turn.id(), %why, "a boss turn's reply couldn't be delivered to the person: its asks are left unreplied");
+                tracing::warn!(conversation = %c.id, turn = turn.id(), %why, "a boss turn's reply couldn't be delivered to the person: its asks are left unanswered");
             }
         }
     }
-    turn.undelivered(&reply.answers);
-    if let Err(e) = store.unreplied(&reply.answers).await {
-        tracing::error!(conversation = %c.id, turn = turn.id(), error = %format!("{e:#}"), "a boss turn's reply was never delivered and its asks couldn't be left unreplied: the person may never hear it");
+    if let Err(e) = left_owed(store, &reply.answers).await {
+        tracing::error!(conversation = %c.id, turn = turn.id(), error = %format!("{e:#}"), "a boss turn's reply was never delivered and its asks couldn't be left unanswered: the person may never hear it");
     }
     None
+}
+
+/// Leaves the asks `ids` owed a reply: unreplied, and open again where the
+/// turn closed them, so they are still the person's to be answered however
+/// its end goes.
+async fn left_owed(store: &dyn BossStore, ids: &[Uuid]) -> eyre::Result<()> {
+    for id in ids {
+        let closed = store
+            .item(*id)
+            .await?
+            .filter(|ask| ask.state == super::store::ItemState::Done);
+        if let Some(ask) = closed {
+            store
+                .save_item(&WorkItem {
+                    state: super::store::ItemState::Open,
+                    evidence: None,
+                    done_at: None,
+                    ..ask
+                })
+                .await?;
+        }
+    }
+    store.unreplied(ids).await
 }
 
 impl Reply {
@@ -424,8 +451,9 @@ impl Reply {
     fn once(&self) -> crate::desk_surface::Once<'_> {
         crate::desk_surface::Once {
             id: &self.id,
-            answers: &self.answers,
+            heard: &self.heard,
             regiven: self.regiven,
+            finishes: self.finished.is_some(),
         }
     }
 }
@@ -1252,7 +1280,7 @@ mod tests {
             "text": "Still checking PR 12.",
             "ask": work::handle(ask_of(&c, "dm:m2")),
         }));
-        let left = closing("Session s-9 is idle.", vec![second]);
+        let left = closing("Session s-9 is idle.", vec![second.clone()]);
         assert_eq!(
             stood(store.as_ref(), &c, &turn, &left, &still).await,
             None,
@@ -1269,6 +1297,30 @@ mod tests {
                 .as_deref(),
             Some("Looking into the export.")
         );
+        let both = ["dm:m1".to_string(), "dm:m2".to_string()];
+        let left = closing("Session s-9 is idle.", vec![second.clone()]);
+        assert_eq!(
+            stood(store.as_ref(), &c, &turn, &left, &both).await,
+            None,
+            "a word of one of the words still owed is no word of both"
+        );
+        for ask in [
+            json!([
+                work::handle(ask_of(&c, "dm:m1")),
+                work::handle(ask_of(&c, "dm:m2"))
+            ]),
+            Value::Null,
+        ] {
+            let of_both = tell(json!({ "text": "Checking both now.", "ask": ask.clone() }));
+            let left = closing("Session s-9 is idle.", vec![second.clone(), of_both]);
+            assert_eq!(
+                stood(store.as_ref(), &c, &turn, &left, &both)
+                    .await
+                    .as_deref(),
+                Some("Checking both now."),
+                "{ask}"
+            );
+        }
     }
 
     /// A build failure the compile gate stated reaches the person once
@@ -1535,6 +1587,16 @@ mod tests {
     async fn a_reply_that_couldn_t_be_delivered_leaves_only_its_asks_unreplied() {
         let (store, c, turn) = heard(&["dm:m1", "thread:p-1:m2"]).await;
         asks::replied(store.as_ref(), &c, None).await.unwrap();
+        let worked = store.item(ask_of(&c, "dm:m1")).await.unwrap().unwrap();
+        store
+            .save_item(&WorkItem {
+                state: crate::boss::store::ItemState::Done,
+                evidence: Some("PR 12 merged".into()),
+                done_at: Some(chrono::Utc::now()),
+                ..worked
+            })
+            .await
+            .unwrap();
         let there = tell(json!({ "text": "Yes, merged.", "thread": "p-1", "done": true }));
         let left = closing("Both PRs are green.", vec![there]);
         assert!(
@@ -1547,23 +1609,18 @@ mod tests {
             async move { store.item(id).await.unwrap().unwrap() }
         };
         let dm = ask("dm:m1").await;
-        assert!(asks::unreplied(&dm), "the turn closes unanswered: {dm:?}");
+        assert!(
+            asks::unreplied(&dm),
+            "never told, it is open and owed though crew.work closed it: {dm:?}"
+        );
         let thread = ask("thread:p-1:m2").await;
         assert!(
             !asks::unreplied(&thread),
             "what a tell answered isn't answered again: {thread:?}"
         );
-        store
-            .save_item(&WorkItem {
-                state: crate::boss::store::ItemState::Done,
-                ..dm
-            })
-            .await
-            .unwrap();
         assert_eq!(
             turn.closing(store.as_ref(), &c, &left).await,
-            crate::boss::closing::Closing::Unanswered(vec!["dm:m1".into()]),
-            "an answer never delivered is owed however its ask was closed"
+            crate::boss::closing::Closing::Unanswered(vec!["dm:m1".into()])
         );
     }
 

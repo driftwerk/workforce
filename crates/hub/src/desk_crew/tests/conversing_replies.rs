@@ -782,3 +782,40 @@ async fn a_reply_posted_by_a_turn_lost_before_it_ended_is_not_posted_again() {
     })
     .await;
 }
+
+/// A turn lost after a reply that finished nothing (it ran out of rounds),
+/// before it ended: the turn given their words again answers them whole,
+/// and that answer is posted, finishing their ask.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_whole_answer_after_a_lost_turn_s_unfinished_reply_is_posted() {
+    use crate::boss::closing::tests::result;
+    use crate::boss::reply::{deliver, Teller};
+    const WHOLE: &str = "Billing and auth are both done.";
+    with_stores(|pool, store| async move {
+        let main = Main::readied(pool, &store).await;
+        let c = &main.c;
+        let given = heard(&store, c, "dm:m1", ASKED).await;
+        let teller = Teller::Crew(Arc::downgrade(&main.crew));
+        let ask = crate::boss::work::asks::ask_id(c.id, "dm:m1");
+        let cut = workforce_agent::runner::RunResult {
+            hit_round_cap: true,
+            ..result(TABLE, &[])
+        };
+        let first = BossTurn::new(format!("{}:0", c.latest_turn()), &given_before(&given, 0));
+        assert!(deliver(&teller, store.as_ref(), c, &first, &cut)
+            .await
+            .is_some());
+        let open = store.item(ask).await.unwrap().unwrap();
+        assert!(
+            open.state.is_open(),
+            "the cut reply finished nothing: {open:?}"
+        );
+        let again = BossTurn::new(format!("{}:1", c.latest_turn()), &given_before(&given, 1));
+        let whole = deliver(&teller, store.as_ref(), c, &again, &result(WHOLE, &[])).await;
+        assert!(whole.is_some());
+        assert_eq!(told(&main.rows(c)), [TABLE, WHOLE]);
+        let done = store.item(ask).await.unwrap().unwrap();
+        assert_eq!(done.state, ItemState::Done, "finished by the whole answer");
+    })
+    .await;
+}
