@@ -327,15 +327,20 @@ async fn row_holder(
 
 /// The ask of `heard`, the person's words in the thread `thread` of
 /// `main`'s DM, on main's list: the one a turn of the helper there would
-/// make of them. Made for a helper that then wasn't started, it is
-/// forgotten again, so main, hearing them, makes its own.
+/// make of them, from their words as the inbox keeps them. Made for a
+/// helper that then wasn't started, it is forgotten again, so main, hearing
+/// them, makes its own.
 async fn reply_ask(
     store: &dyn BossStore,
     thread: Uuid,
     main: Uuid,
     heard: &NewNotice,
 ) -> Result<WorkItem> {
-    let ask = asks::asked(thread, main, heard, store.now().await?)
+    let kept = NewNotice {
+        text: workforce_common::financial::masked_text(&heard.text),
+        ..heard.clone()
+    };
+    let ask = asks::asked(thread, main, &kept, store.now().await?)
         .ok_or_else(|| eyre!("the words in thread {thread} are no person's"))?;
     store.add_item(&ask).await
 }

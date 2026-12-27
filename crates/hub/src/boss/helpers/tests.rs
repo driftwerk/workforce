@@ -414,6 +414,28 @@ async fn a_reply_to_an_ended_helper_starts_it_again_on_the_same_thread() {
 }
 
 #[tokio::test]
+async fn a_thread_reply_s_ask_is_kept_as_main_keeps_the_person_s_words() {
+    let f = family().await;
+    let words = "Pay GB82WEST12345698765432 today.\nUse the usual reference.";
+    let helper = f.reply("row-1", "m1", words).await.unwrap();
+    let kept = f
+        .bosses
+        .store
+        .item(f.ask_of("row-1", "m1"))
+        .await
+        .unwrap()
+        .unwrap();
+    let masked = workforce_common::financial::masked_text(words);
+    assert_ne!(masked, words);
+    assert_eq!(kept.held_by, Some(helper.id));
+    assert_eq!(
+        (kept.title.as_str(), kept.detail.as_str()),
+        (masked.lines().next().unwrap(), masked.as_str()),
+        "as the inbox keeps their words"
+    );
+}
+
+#[tokio::test]
 async fn a_reply_after_its_helper_answered_starts_it_again_on_the_reply_s_own_ask() {
     let f = family().await;
     let store = f.bosses.store.as_ref();
