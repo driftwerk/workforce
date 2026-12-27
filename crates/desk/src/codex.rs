@@ -467,7 +467,10 @@ impl AppServer {
     ) -> Result<Self> {
         prepare_socket(&socket).await?;
         let spec = app_server(program, &socket, env, line, shell);
-        let child = Command::new(&spec.program)
+        let mut command = Command::new(&spec.program);
+        // It runs the session's own commands.
+        workforce_common::open_files::restore_in(command.as_std_mut());
+        let child = command
             .args(&spec.args)
             .env_clear()
             .envs(&spec.env)
