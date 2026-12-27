@@ -12044,11 +12044,13 @@ pub fn delivery_for(session: &workforce_common::session::Session) -> Option<Resu
 }
 
 /// A person's own conversation, whose answer they read in the session: the
-/// web and app chats, the terminal and an MCP client. Scheduled, monitoring
-/// and other automated sessions deliver elsewhere, as someone else.
+/// web and app chats, the terminal, an MCP client, and a talk, whose asker
+/// reads it back. Scheduled, monitoring and other automated sessions deliver
+/// elsewhere, as someone else.
 fn answered_in_session(channel: &str) -> bool {
     workforce_common::channels::is_conversational(channel)
         || channel.starts_with(crate::remote_mcp::server::MCP_CHANNEL_PREFIX)
+        || workforce_agent::talk::is_channel(channel)
 }
 
 /// Re-run a turn in `session` as `principal`, with `prompt` as its message,
@@ -12591,7 +12593,11 @@ pub async fn resume_interrupted_tasks(
                             // re-run — repeating the work we just gave up on.
                             // Losing only the apology is the cheaper crash.
                             crate::serve::end_turn_record(&svc.sessions, session_id, &turn.token);
-                            if delivery == ResumeDelivery::Session {
+                            // A talk's asker would take it for the agent's
+                            // answer; left out, the message reads cut short.
+                            if delivery == ResumeDelivery::Session
+                                && !workforce_agent::talk::is_channel(&session.channel)
+                            {
                                 save_answer(&svc.sessions, session_id, RESUME_APOLOGY);
                             }
                             deliver_resumed(
@@ -13261,7 +13267,7 @@ mod resume_tests {
             session.channel = channel.to_string();
             resume_verdict(&session, &turn_for(&session, 0))
         };
-        for own in ["ios", "web", "terminal", "mcp:u1"] {
+        for own in ["ios", "web", "terminal", "mcp:u1", "talk:u1:1"] {
             assert_eq!(
                 on(own),
                 ResumeVerdict::Run(ResumeDelivery::Session),

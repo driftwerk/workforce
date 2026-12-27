@@ -1890,7 +1890,10 @@ async fn a_hub_lists_only_the_agents_its_person_may_reach() {
     assert_eq!(status, 200);
     assert_eq!(
         body["agents"],
-        json!([{ "default": true, "id": "default" }, { "default": false, "id": "lattice" }])
+        json!([
+            { "default": true, "id": "default", "talks": false, "no_talks": "off_here" },
+            { "default": false, "id": "lattice", "talks": false, "no_talks": "off_here" }
+        ])
     );
     assert_eq!(list(open.url.clone(), None).await.0, 401);
     let token = Secret::new(&open.token).unwrap();
@@ -1904,7 +1907,7 @@ async fn a_hub_lists_only_the_agents_its_person_may_reach() {
     assert_eq!(status, 200);
     assert_eq!(
         body["agents"],
-        json!([{ "default": true, "id": "default" }])
+        json!([{ "default": true, "id": "default", "talks": false, "no_talks": "off_here" }])
     );
 }
 
