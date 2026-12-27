@@ -4245,10 +4245,10 @@ pub(crate) mod tests {
                 store.save(&session).unwrap();
                 session.id
             };
-            let scouts = thread(&*scout, "scout", "desk:thread:p1");
+            let scouts = thread(&scout, "scout", "desk:thread:p1");
             let leads = [
-                thread(&*lead, "lead", "desk:thread:p1"),
-                thread(&*lead, "lead", "desk:thread:p2"),
+                thread(&lead, "lead", "desk:thread:p1"),
+                thread(&lead, "lead", "desk:thread:p2"),
             ];
             let listed = |store: &PostgresSessionStore| -> Vec<String> {
                 let mut ids: Vec<String> = store
@@ -4260,10 +4260,10 @@ pub(crate) mod tests {
                 ids.sort();
                 ids
             };
-            assert_eq!(listed(&*scout), [scouts]);
+            assert_eq!(listed(&scout), [scouts]);
             let mut leads = leads.to_vec();
             leads.sort();
-            assert_eq!(listed(&*lead), leads);
+            assert_eq!(listed(&lead), leads);
         })
         .await;
     }
