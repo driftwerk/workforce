@@ -291,7 +291,8 @@ pub(crate) fn left(machine: &str, id: Uuid, left: &Left, now: DateTime<Utc>) -> 
                 "It waits, and no decision call is deciding it now: it was left to the person. If \
                  the person's directives let you allow it, do so with crew.decide (request {}): \
                  its checks, a hold and the jobs your sessions hold are looked at again, and you \
-                 are told if one of them refuses it.",
+                 are told if one of them refuses it. Desk holds it for an hour unless set \
+                 otherwise; then only its session's terminal can answer it.",
                 of.approval
             ),
         ),

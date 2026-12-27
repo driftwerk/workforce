@@ -978,7 +978,10 @@ impl CrewHub {
     ) -> Option<String> {
         if !p.answerable {
             return Some(
-                "it asks in its terminal's own dialog, where no answer from Desk reaches it".into(),
+                "it asks in its terminal's own dialog now (Desk holds a request for a time, an hour \
+                 unless set otherwise), where no answer from Desk reaches it: interrupt its \
+                 session, which clears that dialog, then tell it to run the call again"
+                    .into(),
             );
         }
         if !p.choices.is_empty() && !seen_whole(p) {

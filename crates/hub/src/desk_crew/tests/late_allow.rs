@@ -12,10 +12,12 @@
 //!   holds, Act fully not in force.
 //! - She is told of each request no call is deciding, and why.
 
+use workforce_desk::grant::BossRef;
 use workforce_desk::hold_store::{Hold, Until};
 use workforce_desk::model::Decision;
 
 use super::super::relayed_decide::{DECIDED, TAKE};
+use super::super::served::{ServedCall, ServedStatus};
 use super::decides_at_once::behavior;
 use super::relayed_decide::{ask, counted, grant, pending, post, relayed, waits_on_person, SARAH};
 use super::served::native;
@@ -62,23 +64,32 @@ impl Devbox {
         d.change_layout(|l| l.create("acme", "Acme", std::slice::from_ref(&item), None))
             .await
             .unwrap();
-        let (code, out) = native(&d, "PUT", "/api/desk/grants/acme", grant(1, "full", &web)).await;
+        let (code, out) = native(&d, "PUT", "/api/desk/grants/acme", grant(1, "act", &web)).await;
         assert_eq!(code, StatusCode::OK, "{out}");
         let app = super::super::relay::routes(Arc::clone(&crew.state), Arc::clone(&crew));
         let token = crew.state.auth_token.clone();
-        let out = post(
-            &app,
-            &token,
-            relayed(
-                "crew.start_session",
-                json!({"folder": web.to_string_lossy(), "goal": "Ship #7",
-                       "engine": "claude", "reason": "Next up."}),
-                "local:sarah",
-                "full",
-            ),
-        )
-        .await;
-        assert_eq!(out["status"], "ok", "{out}");
+        // Sarah starts it at Act, then holds the grant at Act fully.
+        let r = crew
+            .serve_crew(
+                ServedCall {
+                    tool: "crew.start_session".into(),
+                    input: json!({"folder": web.to_string_lossy(), "goal": "Ship the fix",
+                                  "engine": "claude", "reason": "Next up."}),
+                    boss: BossRef::Local {
+                        agent: "sarah".into(),
+                    },
+                    link_id: Some("home-relay".into()),
+                    call_id: Some(uuid::Uuid::new_v4().to_string()),
+                    ceiling: None,
+                    outside: None,
+                },
+                "acme",
+            )
+            .await;
+        assert_eq!(r.status, ServedStatus::Ok, "{:?}", r.body);
+        let (code, out) = native(&d, "PUT", "/api/desk/grants/acme", grant(2, "full", &web)).await;
+        assert_eq!(code, StatusCode::OK, "{out}");
+        crew.read_spent_today(&crew.overseers()).await;
         let session = eventually("Sarah's session", async || {
             d.charges()
                 .into_iter()
@@ -109,13 +120,11 @@ impl Devbox {
         format!("gh pr merge 7 --squash --match-head-commit {}", self.head)
     }
 
+    /// Sarah's call, with her switches as her home sends them.
     async fn post(&self, tool: &str, input: Value) -> Value {
-        post(
-            &self.app,
-            &self.token,
-            relayed(tool, input, "local:sarah", "full"),
-        )
-        .await
+        let mut call = relayed(tool, input, "local:sarah", "full");
+        call["act"] = grant(2, "full", &self.base)["act"].clone();
+        post(&self.app, &self.token, call).await
     }
 
     /// One take of Sarah's home: what it hands back.
@@ -358,6 +367,34 @@ async fn a_request_no_call_waits_on_is_hers_to_allow_and_held_to_the_same_checks
     .await;
 }
 
+/// Held in Desk too long, its request goes to its terminal's own dialog,
+/// where her allow can't reach it (#413, 27 Dec): she is told what clears
+/// it, and that does.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_that_went_to_its_terminal_is_refused_with_what_clears_it() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Devbox::start(dir.path(), pool).await;
+        let (_asked, a) = b.left_asking().await;
+        assert!(b.d.release_dialog(b.session, a));
+        let out = b.allow(a, json!([])).await;
+        assert_ne!(out["status"], "ok", "{out}");
+        assert!(out.to_string().contains("interrupt its session"), "{out}");
+        assert!(b.still_waits(a));
+        eventually("cleared by her interrupt", async || {
+            b.take(true).await;
+            b.post(
+                "crew.interrupt",
+                json!({"session_id": b.session, "reason": "To ask again."}),
+            )
+            .await;
+            (!b.still_waits(a)).then_some(())
+        })
+        .await;
+    })
+    .await;
+}
+
 /// Her home's model failing on it: she is told it failed, and how, while it
 /// still waits, and can allow it herself before it is decided again.
 #[tokio::test(flavor = "multi_thread")]
@@ -371,7 +408,7 @@ async fn she_is_told_her_decision_call_failed_and_why_while_the_request_waits() 
             let given = b.handed().await;
             b.post(
                 DECIDED,
-                json!({"decideId": given["decideId"], "error": "529 Overloaded",
+                json!({"decideId": given["decideId"], "error": "its model failed",
                        "code": "model_failed", "heldJobs": []}),
             )
             .await;
@@ -382,7 +419,7 @@ async fn she_is_told_her_decision_call_failed_and_why_while_the_request_waits() 
             left["of"]["failed"]
                 .as_str()
                 .unwrap()
-                .contains("529 Overloaded"),
+                .contains("its model failed"),
             "{left}"
         );
         assert!(b.still_waits(a));
