@@ -1,161 +1,118 @@
-# A boss's update is posted once, whichever of a wake and a look reaches it first (DW-1231)
+# A boss's update is posted once, whichever of a wake-up and a look reaches it first (DW-1231)
 
 ## What goes wrong
 
-At Watch and Suggest, a crew wake check-in is also the boss's update, sent as one post
-(`watcher.rs` `wake`, via `update_for_wake`). The update look
-(`look_at_update` → `update_of` → `resume` → `in_check_in`) sends an update as a check-in
-of its own when no wake carries it. The two are kept apart by `CrewHub::updating`, an
-in-memory set taken with `Updating::begin`.
+At Watch and Suggest, a crew wake-up's check-in is also the boss's update, sent as one
+post (`watcher.rs` `wake`, via `update_for_wake`). The update look (`look_at_update` →
+`update_of` → `resume` → `in_check_in`) sends the update as a check-in of its own when no
+wake-up carries it. The two are kept apart by `CrewHub::updating`, an in-memory hold on
+each boss's update.
 
-The look keeps `updating` from its gather all the way through its own check-in. That
-check-in waits for the boss's mind. A wake that begins meanwhile holds the mind, finds
-`updating` taken, and `update_for_wake` returns None. The wake then posts its crew lines
-without the update, and the look, once the wake frees the mind, posts the update as a
-second check-in. The person gets two posts about the same news.
-
-`desk_crew::tests::updates::at_suggest_the_check_in_is_the_one_post` fails this way in
-CI, with either post first. Examples are runs 51897254761, 51942920687 and the run on
-PR #892.
+The look kept that hold from its gather all the way through its own check-in, and that
+check-in waits for the boss's mind. A wake-up that begins meanwhile holds the mind, finds
+the update held, and `update_for_wake` returns None. The wake-up then posts its crew lines
+without the update. Once the wake-up frees the mind, the look posts the update as a second
+check-in, and the person gets two posts about the same news.
 
 ## Where it runs
 
-The desk crew loop (`CrewHub::start` in `desk_driver::mount`) runs only on a hub with
-`[desk] enabled`: the person's Desk hub, which also holds their sessions' terminals. A
-boss hub without Desk returns before the crew starts, so one crew loop works on a given
-desk store. Even so, who posts is decided in Postgres, on the pending row itself. That
-makes the answer the same whether one process or several reach it, and it still holds
-past the mind's `WAIT_MAX` bound, when two stretches may run at once.
+The desk crew (`CrewHub::start` in `desk_driver::mount`) starts only on a hub with
+`[desk] enabled`, the person's Desk hub. A boss hub without Desk returns before the crew
+starts, so a desk store has one crew in one process. `desk_crew::runs_for` says whether a
+crew runs, and the test that a hub without Desk serves no line routes asserts that it
+starts none. That makes the single-process assumption hard to break silently.
 
 ## The rule
 
-A pending update is posted exactly once. A wake in flight either carries it or leaves it
-to the look, never both and never neither. The post belongs to whoever claims the pending
-update in Postgres.
+A pending update is posted exactly once. Whoever holds the boss's update under its mind,
+and finds the pending row in Postgres still this update and not yet sent, posts it. It
+marks the update sent (`answered`) before it lets go.
 
 ## Design
 
-### 1. A claim on the pending update (desk store)
+### 1. The look lets go before its check-in waits for the mind
 
-Migration `V121__boss_update_claim.sql` (additive):
+`update_of` and `resume` return `eyre::Result<Option<Handed>>`, where `Handed { owner, p }`
+is an update handed to a check-in of its own. `resume` returns `Some(Handed)` where it used
+to run `in_check_in`. Every other branch returns `None`, after the same work it does today.
 
-```sql
-ALTER TABLE boss_update_state ADD COLUMN IF NOT EXISTS pending_claim UUID;
-ALTER TABLE boss_update_state ADD COLUMN IF NOT EXISTS pending_claimed_until TIMESTAMPTZ;
-```
+`look_at_update` gathers under the hold as today, drops it, and only then runs
+`in_check_in`. At most one handed check-in per boss is queued: `CrewHub::handing` is held
+from the hand-off until `in_check_in` returns, and a look that finds it held leaves the
+update for the queued check-in, exactly as the old hold made later looks skip.
 
-This mirrors `boss_held_cards.claimed_until` and `card_take`.
-
-New calls in `update_store.rs`:
-
-- `update_claim(boss, pending, claim, until) -> bool`. It sets the claim only while
-  `pending_id = pending`, the update is not yet sent (`pending->>'sent' IS NULL`), and
-  nobody holds a live claim (`pending_claimed_until IS NULL OR pending_claimed_until <
-  now()`). It returns whether this claim took it.
-- `update_unclaim(boss, pending, claim)`. It lets go of this claim alone, when what took
-  it couldn't post.
-
-`update_pend` keeps the claim when it saves the same update again, as `answered` does
-when it marks the update sent. Any other update it puts in place starts unclaimed. A
-claim can only ever take the current pending id, so a claim left beside a cleared row
-(after `update_sent` or `update_unpend`) holds nothing, and those calls stay as they are.
-
-A claim runs until `now + timing.turn`, the longest a check-in turn runs.
-This way a process that stopped mid-turn never strands an update. A restart's `resume`
-already finds an answered check-in by its marker.
-
-### 2. The look lets go of `updating` before its check-in waits for the mind
-
-`update_of` and `resume` return `eyre::Result<Option<Handed>>`, where `Handed { owner,
-state, p }` is an update handed to a check-in of its own. `resume` returns
-`Some(Handed)` where it now calls `in_check_in`. Every other branch returns `None`, after
-the same work it does today.
-
-`look_at_update` runs the gather under `updating` as today, drops the guard, and only
-then runs `in_check_in(handed)`. `updating` therefore never spans a wait for the mind, so
-a wake that holds the mind can wait for `updating` without deadlock.
+### 2. The look's check-in takes the hold again, under the mind, and reads afresh
 
 `in_check_in` yields to the person's own turn as `check_in_on` does, then runs under the
-boss's mind (`with_mind`, which is reentrant). Under the mind it takes `updating` again
-(`updating_for`) and claims `p`:
-- Holding `updating` again keeps its check-in and `answered` serialised with any other
-  look's `resume`, exactly as before. A second look can therefore never answer, send or
-  mark the same update told beside it.
-- If the claim fails, a wake carried the update, or is carrying it, and the look posts
-  nothing.
+boss's mind (`with_mind`, which is reentrant). There it takes the hold again
+(`updating_for`) and re-reads the update state:
+- If the pending update is no longer `p`, or `p` is already sent, a wake-up carried it,
+  and the look posts nothing.
+- If the hour's check-ins are spent by now, it leaves `p`, and the next look's `resume`
+  sends it on its own.
 
-Otherwise it runs its check-in. On a reply it calls `answered` as today. If there is no
-reply, it lets go of the claim so the next look resumes the update.
+Otherwise it runs its check-in. On a reply it calls `answered` with the fresh state, still
+holding the update. With no reply, `p` stays handed for the next look.
 
-`updating` is awaited only under the mind, and no holder of `updating` waits for the
-mind. The posting phase holds both, but it takes the mind first, so the wait can't
-deadlock.
+### 3. A wake-up waits for a look's gather
 
-### 3. A wake waits for a look's gather, then claims
+`update_for_wake` takes the hold with `updating_for` instead of returning None when it is
+held. `Hold` notifies a `tokio::sync::Notify` when it is dropped. The waiter makes its
+`notified()` future before it tries `begin`, so it never misses a release. The wait is
+bounded by `GATHER_WAIT` (2 minutes); past that, the wake-up carries nothing, as it does
+today.
 
-`update_for_wake` takes `updating` with a wait (`CrewHub::updating_for`) instead of
-returning None when it is held. `Updating` notifies a `tokio::sync::Notify` on drop, and
-the waiter registers with `notified()` before trying `begin`, so no release is missed. The
-wait covers only a look's gather, which never needs the mind (step 2). It is bounded by
-`timing.turn`; past that, the wake carries nothing, as it does today.
+### 4. No deadlock
 
-With `updating` held, the wake picks its update as today:
-- a pending update handed and not sent;
-- or, when none is pending, one gathered and pended now.
+The hold is waited for only under the boss's mind, and nothing holding it waits for the
+mind:
+- a look's gather never needs the mind;
+- the look's posting phase takes the mind first and the hold second.
 
-It then claims the update. If the claim fails, a look's check-in holds it, and the wake
-carries nothing. The wake returns `(p, handing, guard, claim)`. After its check-in, the
-wake does one of two things:
-- on a reply, it calls `update_answered` as today;
-- if there is no reply, it lets go of the claim.
-
-### Why not only the mind
-
-The mind serialises check-ins. However, `answered` and `told` run after the mind is free,
-and the mind goes on without the lock past `WAIT_MAX`. The claim covers both gaps,
-without extra locking.
+Every wake-up runs under the mind. The one wake-up that didn't, in `assignments.rs`
+(`wake_about`), now does, as `stalls.rs` and the wake loop already did.
 
 ## Edge cases
 
-- **Look first:** the look pends `p`, drops `updating` and waits for the mind. The wake,
-  which holds the mind, gets `updating`, claims `p` and carries it. The look's claim then
-  fails, so there is one post.
-- **Wake first:** the wake holds `updating` and the mind, gathers `p`, claims it and
-  carries it. A look meanwhile finds `updating` held and skips, as today. Its next look
-  finds nothing new. One post.
-- **Two looks:** after the first drops `updating`, a second may resume the same handed
-  `p`. Both wait for the mind; each takes `updating` again before posting, and only the
-  one whose claim succeeds posts. With check-ins spent, the second sends `p` under
-  `updating`, and the first's claim then fails on the sent update.
-- **The claimant's turn fails:** the claim is let go, and the next look resumes `p`. It is
-  never lost.
-- **A restart mid-turn:** the claim goes stale after `timing.turn`. `resume` then finds an
-  answered check-in by its marker, or hands `p` again.
-- **Check-ins spent (`Budget` not open):** `resume` sends `p` on its own as today. No
-  check-in runs, so no claim is taken.
-- **Away, or held while the person types:** unchanged. Those branches return before
-  anything is handed.
+- **Look first:** the look pends `p`, lets go of the hold and waits for the mind. The
+  wake-up, which holds the mind, takes the hold, finds `p` handed and unsent, and carries
+  it; `answered` marks it sent. The look then takes the mind and the hold, finds `p` gone
+  or sent, and posts nothing. One post.
+- **Wake-up first:** the wake-up holds the update and the mind, gathers `p` and carries it.
+  A look meanwhile finds the update held and skips. Its next look finds nothing new. One
+  post.
+- **Looks every minute behind a busy mind:** only the first queues a check-in, and the
+  rest leave the update to it.
+- **No reply:** `p` stays handed and unsent, and the next look resumes it. It is never
+  lost.
+- **A restart:** nothing in memory survives, and nothing in Postgres is left held.
+  `resume` finds an answered check-in by its marker, or hands `p` again.
+- **A gather longer than `GATHER_WAIT`:** the wake-up goes on without the update, as
+  before this change.
+
+## Not covered here
+
+A wake-up about a session's turn end can still go out as a post of its own beside the
+update about the same session:
+- when it fires before the session's account (the update's news) is written;
+- when the update's own check-in has already finished before the wake-up starts.
+
+Fixing that means linking a wake-up's triggers to the sessions and accounts the update
+tells (`Trigger` carries neither), and deciding when a turn-end wake-up should wait for the
+account. That is a design change of its own.
 
 ## Tests
 
-- `update_store` (desk crate, Postgres):
-  - a claim is taken once, and a second claim fails;
-  - letting go of one claim lets another take it, and letting go of another's claim
-    changes nothing;
-  - a stale claim is taken over;
-  - a sent update can't be claimed;
-  - pending a different update clears the claim, and saving the same update again keeps
-    it;
-- `desk_crew::tests::updates`, at Suggest, with a writer that holds its first write until
-  the test lets it go:
-  - **A look caught mid-gather while a wake runs:** the look gathers and waits in the
-    writer while holding `updating`. A wake then begins under the mind. Once the writer is
-    let go, the person has exactly one post, one check-in carries the update's marker, and
-    it is the wake's.
-  - **The reverse:** the wake gathers and waits in the writer. A look meanwhile finds
-    `updating` held. Once the writer is let go, the person has exactly one post, carrying
-    the update, and the look adds none.
-  - `at_suggest_the_check_in_is_the_one_post` passes unchanged.
+`desk_crew::tests::updates`, at Suggest, drives a crew whose loops stop as they start, with
+a writer that holds its first write until the test lets it go:
+- **A look caught mid-gather while a wake-up runs:** the look gathers and waits in the
+  writer, holding the update. A wake-up then begins under the mind. Once the writer is let
+  go, the person has exactly one post, the only check-in is the wake-up's, it carries the
+  update, and the update is told.
+- **The reverse:** the wake-up gathers and waits in the writer, and a look meanwhile finds
+  the update held. Once the writer is let go, the person has exactly one post, carrying the
+  update, and the look adds none.
+- `at_suggest_the_check_in_is_the_one_post` is unchanged.
+- `a_hub_without_desk_serves_no_line_routes` asserts that no crew starts.
 
-No TODOs or partial paths. Comments only where a reader needs the why. The pend, claim
-and unclaim paths share the store calls above rather than repeating SQL.
+No TODOs or partial paths. Comments only where a reader needs the why.

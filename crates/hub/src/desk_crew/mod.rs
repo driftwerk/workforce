@@ -357,7 +357,10 @@ pub struct CrewHub {
     stalls_handed: Mutex<HashMap<(String, uuid::Uuid), DateTime<Utc>>>,
     /// The bosses whose update is being looked at now.
     updating: Mutex<std::collections::HashSet<String>>,
-    /// Woken as a boss's update is let go ([`updates::Updating`]).
+    /// The bosses whose update waits for a check-in of its own.
+    handing: Mutex<std::collections::HashSet<String>>,
+    /// Woken as a boss's update, or its check-in, is let go
+    /// (`updates::Hold`).
     updated: tokio::sync::Notify,
     /// The suggestions each boss's quiet check-ins made, and when, for its
     /// next update to show.
@@ -510,6 +513,17 @@ pub struct CrewHub {
 }
 
 static CREWS: Mutex<Vec<Weak<CrewHub>>> = Mutex::new(Vec::new());
+
+/// Whether a crew runs for the hub `state` serves: only a hub with
+/// `[desk]` starts one, so a desk store has one crew, whose updates' one
+/// owner is the hold on them (`updates::Hold`).
+pub fn runs_for(state: &Arc<GatewayState>) -> bool {
+    CREWS
+        .lock()
+        .iter()
+        .filter_map(Weak::upgrade)
+        .any(|c| Arc::ptr_eq(&c.state, state))
+}
 
 /// `make`'s future, made and boxed in a frame of its own: a debug build
 /// gives every future built inline a stack slot of its own size in its
@@ -1135,6 +1149,7 @@ impl CrewHub {
             roundup_asked: Mutex::default(),
             stalls_handed: Mutex::default(),
             updating: Mutex::default(),
+            handing: Mutex::default(),
             updated: tokio::sync::Notify::new(),
             quiet_made: Mutex::default(),
             closing: Mutex::default(),
