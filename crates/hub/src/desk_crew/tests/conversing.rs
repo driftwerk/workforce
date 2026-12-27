@@ -1742,17 +1742,15 @@ async fn words_in_a_retired_channels_thread_are_mains() {
     .await;
 }
 
-/// A retired channel's thread is left out of the DM's threads, but listed
-/// while a Needs you card on its row waits on the person, and again once
-/// they write in it.
+/// A retired channel's thread is left out of the DM's threads until the
+/// person writes in it again, main taking their words with no helper to
+/// start.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_retired_channels_thread_is_listed_while_it_asks_or_once_written_in() {
+async fn a_retired_channels_thread_is_listed_once_the_person_writes_in_it() {
     use workforce_common::channels::desk::{DeskTurn, DeskTurnContext};
-    use workforce_desk::needs_you::NeedsKind;
-    use workforce_desk::open_item::{ClosedBy, NewItem, OpenKind};
     with_stores(|pool, store| async move {
         let dir = tempfile::tempdir().unwrap();
-        let (overseer, crew, d, _llm) = overseeing_conversing_unswept(
+        let (overseer, crew, _d, _llm) = overseeing_conversing_unswept(
             dir.path(),
             pool,
             &conversing("act", ""),
@@ -1810,23 +1808,23 @@ async fn a_retired_channels_thread_is_listed_while_it_asks_or_once_written_in() 
         };
         assert!(!listed().await, "retired");
 
-        let card = d
-            .store()
-            .item_open(&NewItem {
-                needs: Some(NeedsKind::Decision),
-                ..NewItem::ask("desk", OpenKind::Ask, None, "Ship the release?")
-            })
-            .await
-            .unwrap()
-            .item()
-            .clone();
-        d.store().item_anchor(card.id, &parent).await.unwrap();
-        assert!(listed().await, "its card waits on the person");
-        d.store()
-            .item_close(card.id, ClosedBy::Person, "You answered: Ship it")
-            .await
-            .unwrap();
-        assert!(!listed().await, "its card answered");
+        for _ in 0..crate::boss::channels::MAX_OPEN {
+            store
+                .ensure_helper(
+                    Uuid::new_v4(),
+                    &main,
+                    Uuid::new_v4(),
+                    &Uuid::new_v4().to_string(),
+                )
+                .await
+                .unwrap();
+        }
+        assert!(
+            !crate::boss::channels::room(store.as_ref(), &main)
+                .await
+                .unwrap(),
+            "no helper can start"
+        );
 
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         let message = Uuid::new_v4();

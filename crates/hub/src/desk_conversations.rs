@@ -667,85 +667,55 @@ pub(crate) fn parent_in_dm(
 }
 
 /// The rows of `owner`'s DM with the boss `agent` whose threads are left
-/// out ([`crate::boss::channels::retired_rows`]), but for those an open
-/// Needs you card of the boss's stands on: none when either can't be read.
+/// out ([`crate::boss::channels::retired_rows`]): none when they can't be
+/// read.
 async fn retired_of(
-    state: &Arc<GatewayState>,
+    state: &GatewayState,
     owner: &str,
     agent: &str,
 ) -> HashMap<String, DateTime<Utc>> {
     let Some(bosses) = state.boss.as_ref() else {
         return HashMap::new();
     };
-    let read = async {
-        let rows = crate::boss::channels::retired_rows(bosses.store.as_ref(), owner, agent).await?;
-        let asking: HashSet<String> = match crate::desk_crew::for_state(state) {
-            Some(crew) if !rows.is_empty() => crew
-                .needs_listed()
-                .await
-                .map_err(|e| eyre::eyre!(e))?
-                .into_iter()
-                .filter(|n| {
-                    n.boss == agent
-                        && matches!(
-                            n.state,
-                            workforce_desk::needs_you::NeedsState::Open
-                                | workforce_desk::needs_you::NeedsState::Snoozed
-                        )
-                })
-                .filter_map(|n| n.anchor)
-                .collect(),
-            _ => HashSet::new(),
-        };
-        eyre::Ok(
-            rows.into_iter()
-                .filter(|(row, _)| !asking.contains(row))
-                .collect(),
-        )
-    };
-    read.await.unwrap_or_else(|e| {
-        tracing::warn!(agent, error = %format!("{e:#}"), "reading a boss's retired threads failed");
-        HashMap::new()
-    })
+    crate::boss::channels::retired_rows(bosses.store.as_ref(), owner, agent)
+        .await
+        .unwrap_or_else(|e| {
+            tracing::warn!(agent, error = %format!("{e:#}"), "reading a boss's retired threads failed");
+            HashMap::new()
+        })
 }
 
-/// Whether the thread on `channel`, last changed `updated_at`, is on one of
-/// the `retired` rows and the person hasn't written in it since, another
-/// agent's hand-off being none of theirs: kept, but no thread to list.
+/// How far the boss store's clock, which stamps a retirement, may be from
+/// the hub's, which stamps a message.
+const CLOCKS_APART: chrono::TimeDelta = chrono::TimeDelta::seconds(2);
+
+/// Whether the thread on `channel`, its newest session `session` last
+/// changed `updated_at`, is on one of the `retired` rows and the person
+/// hasn't written in it since ([`persons`](crate::desk_surface::persons)):
+/// kept, but no thread to list.
 pub(crate) fn left_retired(
     store: &dyn SessionStore,
-    speaker: &Speaker,
-    owner: &str,
     retired: &HashMap<String, DateTime<Utc>>,
     channel: &str,
+    session: &str,
     updated_at: DateTime<Utc>,
 ) -> Result<bool, ConversationError> {
-    let Some(since) =
-        workforce_core::desk::dm_thread_parent(channel).and_then(|row| retired.get(row))
+    let Some(since) = workforce_core::desk::dm_thread_parent(channel)
+        .and_then(|row| retired.get(row))
+        .map(|at| *at - CLOCKS_APART)
     else {
         return Ok(false);
     };
-    if updated_at <= *since {
+    if updated_at <= since {
         return Ok(true);
     }
-    let (page, _, _) = read_shown(
-        store,
-        speaker,
-        owner,
-        channel,
-        Cursor::Newest,
-        workforce_desk::conversations::PAGE_MAX,
-    )?;
-    Ok(!page.messages.iter().any(|m| {
-        m.from == Author::User
-            && m.at > *since
-            && m.mark.as_ref().is_none_or(|d| {
-                !matches!(
-                    d.speaker,
-                    Some(workforce_core::desk::DeskSpeaker::Agent { .. })
-                )
-            })
-    }))
+    let page = store
+        .read_thread_page(session, None, None, workforce_desk::conversations::PAGE_MAX)
+        .map_err(|e| ConversationError::Internal(format!("{e:#}")))?;
+    Ok(!page
+        .messages
+        .iter()
+        .any(|e| e.timestamp > since && crate::desk_surface::persons(e)))
 }
 
 /// The threads on messages of `owner`'s DM with `service`'s agent, but for
@@ -770,14 +740,7 @@ fn threads_of(
     let dm = store.find(DESK_CHANNEL, owner).map_err(internal)?;
     let mut held = Vec::new();
     for head in heads {
-        if left_retired(
-            store,
-            speaker,
-            owner,
-            retired,
-            &head.channel,
-            head.updated_at,
-        )? {
+        if left_retired(store, retired, &head.channel, &head.id, head.updated_at)? {
             continue;
         }
         let parent = workforce_core::desk::dm_thread_parent(&head.channel).unwrap_or_default();
@@ -1546,12 +1509,13 @@ mod tests {
     #[test]
     fn threads_on_retired_rows_are_left_out_until_the_person_writes_in_them() {
         let store = InMemorySessionStore::new();
-        let rows = threaded(&store, ME, 3);
+        let rows = threaded(&store, ME, 4);
         let all = threads_of(&store, &scout(), ME, &HashMap::new(), |_| false).unwrap();
         assert_eq!(parents(&all), rows.iter().cloned().collect());
 
         let since = Utc::now();
-        let retired = HashMap::from([(rows[1].clone(), since), (rows[2].clone(), since)]);
+        let retired: HashMap<String, DateTime<Utc>> =
+            rows[1..].iter().map(|row| (row.clone(), since)).collect();
         let listed = threads_of(&store, &scout(), ME, &retired, |_| false).unwrap();
         assert_eq!(parents(&listed), HashSet::from([rows[0].clone()]));
         assert_eq!(
@@ -1585,22 +1549,32 @@ mod tests {
         store
             .append_to_archive(&thread.id, thread.messages.last().unwrap())
             .unwrap();
+        let channel = workforce_core::desk::dm_thread_channel(&rows[3]);
+        let mut thread = store.find(&channel, ME).unwrap().unwrap();
+        thread
+            .messages
+            .push(SessionMessage::user("", None, None, None));
+        store.save(&thread).unwrap();
+        store
+            .append_to_archive(&thread.id, thread.messages.last().unwrap())
+            .unwrap();
         written(&store, ME, &rows[1], "is the release out?", true);
         written(&store, ME, &rows[1], "it is", false);
         let listed = threads_of(&store, &scout(), ME, &retired, |_| false).unwrap();
         assert_eq!(
             parents(&listed),
-            HashSet::from([rows[0].clone(), rows[1].clone()]),
-            "written in since by the person, not by another agent or a stopped turn"
+            HashSet::from([rows[0].clone(), rows[1].clone(), rows[3].clone()]),
+            "written in since by the person, a reply whose files were dropped too, never by another agent or a stopped turn"
         );
-        assert_eq!(listed.threads.len(), 2, "counted once each");
+        assert_eq!(listed.threads.len(), 3, "counted once each");
         let answered = listed.threads.iter().find(|t| t.parent == rows[1]).unwrap();
         assert_eq!(answered.replies, 3);
     }
 
     /// The listing Desk reads leaves out the work channels of the person's
     /// boss family it retired, and lists one a helper took up, a retired
-    /// plain thread and a thread with no child at all.
+    /// plain thread and a thread with no child at all; every one when the
+    /// boss store can't be read.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_bosss_retired_channels_are_left_out_of_its_listing() {
         use crate::boss::store::MemoryBossStore;
@@ -1613,7 +1587,8 @@ mod tests {
         )
         .await;
         let (state, [(alice, token), _]) = crate::desk_attachments::tests::gateway(&scout);
-        let bosses = crate::boss::Bosses::local(Arc::new(MemoryBossStore::default()));
+        let memory = Arc::new(MemoryBossStore::default());
+        let bosses = crate::boss::Bosses::local(memory.clone());
         let state = Arc::new(GatewayState {
             boss: Some(bosses.clone()),
             ..Arc::try_unwrap(state)
@@ -1668,6 +1643,17 @@ mod tests {
             .unwrap();
         assert_eq!(parents(&listed), rows[1..].iter().cloned().collect());
         assert_eq!(listed.threads.len(), 3);
+
+        memory.fail_people_reads();
+        let unread = HubConversations::new(Arc::clone(&state))
+            .threads(&headers, None, "scout")
+            .await
+            .unwrap();
+        assert_eq!(
+            parents(&unread),
+            rows.iter().cloned().collect(),
+            "none left out when the boss store can't be read"
+        );
     }
 
     /// A boss reads the person's reply in a thread from the thread, so the
