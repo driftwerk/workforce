@@ -1458,9 +1458,9 @@ async fn a_boss_conversation_holds_the_files_of_its_dm_s_threads() {
 }
 
 /// A helper, a boss's conversation on a thread of its DM, holds the files
-/// of the DM's other threads, where main may have handed it the ask a
-/// reply was written under; another person's threads, or another agent's
-/// DM's, stay closed to it, listed or read by name.
+/// of the DM and its other threads, where main may have handed it the ask
+/// a reply was written under; another person's DM and threads, or another
+/// agent's, stay closed to it, listed or read by name.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_helper_holds_the_files_of_its_dm_s_threads_and_no_other_s() {
     use workforce_common::session::BOSS_KEY;
@@ -1488,6 +1488,19 @@ async fn a_helper_holds_the_files_of_its_dm_s_threads_and_no_other_s() {
     let replied = thread("alice", "scout", "use the staging data", "staging.txt");
     let others = thread("bob", "scout", "bob's words", "bob.txt");
     let elsewhere = thread("alice", "atlas", "another agent's", "atlas.txt");
+    let dm = |owner: &str, agent: &str, text: &str, file: &str| {
+        let mut session = scout
+            .sessions
+            .get_or_create(DESK_CHANNEL, owner, agent)
+            .unwrap();
+        let attached = SessionAttachment::from_bytes(file, "text/plain", text.as_bytes());
+        session.add_user_message_with_attachments(text, None, Some(vec![attached]));
+        scout.sessions.save(&session).unwrap();
+        session
+    };
+    let handed = dm("alice", "scout", "draw the flow", "flow.txt");
+    let others_dm = dm("bob", "scout", "bob's DM", "bob-dm.txt");
+    let elsewhere_dm = dm("alice", "atlas", "another agent's DM", "atlas-dm.txt");
     let files = SessionFiles::new("scout", Arc::clone(&scout.sessions));
 
     let listed = files.files(&helper.id).await.unwrap();
@@ -1495,16 +1508,27 @@ async fn a_helper_holds_the_files_of_its_dm_s_threads_and_no_other_s() {
     names.sort();
     assert_eq!(
         names,
-        ["first.txt", "staging.txt"],
-        "its own and its DM's thread's"
+        ["first.txt", "flow.txt", "staging.txt"],
+        "its own, its DM's and its DM's thread's"
     );
+    let flow = listed.iter().find(|f| f.name == "flow.txt").unwrap();
+    assert_eq!(
+        files.read(&helper.id, flow).await.unwrap(),
+        b"draw the flow"
+    );
+    assert!(flow.id.contains(&handed.id));
     let staging = listed.iter().find(|f| f.name == "staging.txt").unwrap();
     assert_eq!(
         files.read(&helper.id, staging).await.unwrap(),
         b"use the staging data"
     );
     assert!(staging.id.contains(&replied.id));
-    for (closed, name) in [(&others, "bob.txt"), (&elsewhere, "atlas.txt")] {
+    for (closed, name) in [
+        (&others, "bob.txt"),
+        (&elsewhere, "atlas.txt"),
+        (&others_dm, "bob-dm.txt"),
+        (&elsewhere_dm, "atlas-dm.txt"),
+    ] {
         let named = ConversationFile {
             id: staging
                 .id

@@ -1729,9 +1729,27 @@ impl SessionFiles {
     /// The sessions whose files the conversation `session_id` is part of
     /// holds, newest first: its own, and for a boss's conversation on its
     /// DM or a thread of it ([`on_dm`]) the DM's other threads, whose words
-    /// main takes in and hands its helpers.
+    /// main takes in and hands its helpers, and for one on a thread the DM
+    /// itself, whose message main may have handed it.
     fn held(&self, session_id: &str) -> eyre::Result<Vec<Session>> {
         let chain = self.chain(session_id)?;
+        let dm = match chain
+            .first()
+            .filter(|own| on_dm(own) && own.channel != DESK_CHANNEL)
+        {
+            Some(own) => self
+                .sessions
+                .find(DESK_CHANNEL, &own.owner)
+                .and_then(|head| match head.filter(|h| h.agent_id == self.agent_id) {
+                    Some(head) => self.chain(&head.id),
+                    None => Ok(Vec::new()),
+                })
+                .unwrap_or_else(|e| {
+                    warn!(error = %format!("{e:#}"), "a helper's DM couldn't be read for its files");
+                    Vec::new()
+                }),
+            None => Vec::new(),
+        };
         let threads = match chain.first().filter(|dm| on_dm(dm)) {
             Some(dm) => {
                 let kept_since = chrono::TimeDelta::from_std(limits().retention)
@@ -1757,7 +1775,7 @@ impl SessionFiles {
             }
             None => Vec::new(),
         };
-        Ok(chain.into_iter().chain(threads).collect())
+        Ok(chain.into_iter().chain(dm).chain(threads).collect())
     }
 
     /// The session `held` of those the conversation `session_id` holds
@@ -1773,7 +1791,8 @@ impl SessionFiles {
         Ok(self.sessions.get(held)?.filter(|s| {
             s.owner == dm.owner
                 && s.agent_id == self.agent_id
-                && workforce_core::desk::dm_thread_parent(&s.channel).is_some()
+                && (s.channel == DESK_CHANNEL
+                    || workforce_core::desk::dm_thread_parent(&s.channel).is_some())
         }))
     }
 

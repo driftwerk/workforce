@@ -105,9 +105,9 @@ impl Owed {
 /// closing words, when it was not cut at its budget and of the words it
 /// heard, still `c`'s, one is unanswered ([`Owed::closed`],
 /// [`Said::answers`]), or any is and those words hold a block no tell
-/// carried. They finish the one ask they answer where they go, unless the
-/// turn ran out of rounds, waits on an approver or left work going on
-/// ([`goes_on`]).
+/// carried, told with what the compile gate added to them. They finish
+/// the one ask they answer where they go, unless the turn ran out of
+/// rounds, waits on an approver or left work going on ([`goes_on`]).
 pub(crate) async fn reply(
     store: &dyn BossStore,
     c: &Conversation,
@@ -172,7 +172,7 @@ pub(crate) async fn reply(
         },
         id: reply_id(c, &heard),
         answers: answering.iter().map(|o| o.id(c)).collect(),
-        text,
+        text: result.response.trim().to_string(),
         finished,
     })
 }
@@ -627,6 +627,20 @@ mod tests {
         assert_eq!(replied.place.as_deref(), Some(person::DM));
         assert_eq!(replied.finished, Some(ask_of(&c, "dm:m1")));
         assert_eq!(replied.answers, [ask_of(&c, "dm:m1")]);
+    }
+
+    #[tokio::test]
+    async fn a_build_failure_the_compile_gate_stated_is_told_with_the_reply() {
+        let notice = "The build still fails: cargo check found 2 errors.";
+        let gated = RunResult {
+            response: format!("Fixed the parser.\n\n{notice}"),
+            gate_notice: Some(notice.into()),
+            ..closing("Fixed the parser.", Vec::new())
+        };
+        assert_eq!(
+            replied(gated).await,
+            Some(format!("Fixed the parser.\n\n{notice}"))
+        );
     }
 
     #[tokio::test]
