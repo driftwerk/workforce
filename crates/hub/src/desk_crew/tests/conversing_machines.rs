@@ -456,7 +456,7 @@ async fn what_was_left_of_a_request_waits_for_the_bosss_first_conversation() {
     with_stores(|pool, store| async move {
         let dir = tempfile::tempdir().unwrap();
         // Its conversation is the main one: Acme's isn't begun.
-        let main = crate::boss::store::BossKey::MAIN;
+        let main = crate::boss::BossKey::MAIN;
         let b = Boss::in_scope(
             dir.path(),
             pool,
@@ -484,9 +484,9 @@ async fn what_was_left_of_a_request_waits_for_the_bosss_first_conversation() {
         };
         takes(3).await;
         assert_eq!(devbox.notes.lock().len(), 1, "not said to be taken");
-        let key = crate::boss::store::BossKey {
+        let key = crate::boss::BossKey {
             scope: "acme".into(),
-            ..crate::boss::store::BossKey::main("desk", PERSON)
+            ..crate::boss::BossKey::main("desk", PERSON)
         };
         let c = store.ensure(Uuid::new_v4(), &key).await.unwrap();
         eventually("taken", async || {
