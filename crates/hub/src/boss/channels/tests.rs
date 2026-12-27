@@ -716,8 +716,12 @@ async fn a_childs_turn_ending_is_pushed_to_its_person() {
         })
         .await
         .unwrap();
-    let channel = open(&bosses, &sessions, &main, &goal).await.unwrap();
-    let thread = dm_thread_channel(&channel.child.as_ref().unwrap().anchor);
+    let channel = bosses
+        .store
+        .ensure_child(Uuid::new_v4(), &main, Some(goal.id), "row-1")
+        .await
+        .unwrap();
+    let thread = dm_thread_channel("row-1");
     changed(&main).await;
     changed(&channel).await;
     let message = loop {
