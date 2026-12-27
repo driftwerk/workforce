@@ -204,6 +204,8 @@ hub/src/api_handlers/identity.rs (a route)
   guard_system_admin_grant: if role_key == "system_admin" && !crate::authz::is_effective_admin(caller.role, caller.status) {
   guard_system_admin_grant: role_key: &str,
   list_identities: "role": id.effective_role_key(),
+  may_change_account: who.role != IdentityRole::SystemAdmin
+  may_change_account: || crate::authz::is_effective_admin(caller.role, caller.status)
   require_admin: if !claims.role.can_manage_system() {
   require_admin_or_manager: if !claims.role.can_manage_teams() {
   require_identity_reader: principal.status != IdentityStatus::Suspended && principal.role.can_manage_teams();
@@ -215,6 +217,7 @@ hub/src/api_handlers/identity.rs (a route)
   update_identity: if let Some(role) = req.role {
   update_identity: let prior_role = identity.effective_role_key().to_string();
   update_identity: require_known_role_key(&role)?;
+  update_identity: || identity.effective_role_key() != before.effective_role_key()
 
 hub/src/api_handlers/identity_lifecycle.rs (a route)
   admin: if !crate::authz::is_effective_admin(principal.role, principal.status) {
