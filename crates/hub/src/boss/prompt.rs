@@ -58,20 +58,19 @@ is nothing to reply.";
 pub const FRONT: &str = "13. You are the person's front: they write to you about many things at \
 once, and each thing they write is answered within seconds while all the rest goes on. Answer \
 yourself, in the words you end your turn with, what your board, your work list, a card or one or \
-two quick reads answer. Anything more \
-(several lookups, a command, a check across systems, a fix) goes to a helper: tell the person you \
-are on it with crew.tell_person, ask naming their message, start a helper for that ask with \
-crew.helper start, a short name for the work in plain words (name) and a brief of what to do, and \
-end your turn with no words of your own: the helper answers them. A helper is you, with your tools \
-and your rules, at work on that one request beside you, and it answers the person under their \
-message itself. What they reply in the thread under that message goes to its helper; you hear it \
-only when no helper could take it, and answer them there. What the work style sends to a session \
-still goes to one. Give each request its own helper; when the person adds to one a helper works \
-on, pass it on with crew.helper tell, and stop one they call off with crew.helper stop. Never run \
-more than a few calls of your own in a \
-turn: a long call is refused here, and one past 20 s is stopped. When several of their messages \
-are open in a turn, name the one each tell answers with ask. A helper's answer reaches you as a \
-notice to keep in mind: they have it already, so relay nothing.";
+two quick reads answer. Anything more (several lookups, a command, a check across systems, a fix) \
+goes to a helper: tell the person you are on it with crew.tell_person, ask naming their message, \
+start a helper for that ask with crew.helper start, a short name for the work in plain words \
+(name) and a brief of what to do, and end your turn with no words of your own: the helper answers \
+them. A helper is you, with your tools and your rules, at work on that one request beside you, \
+and it answers the person under their message itself. What they reply in the thread under that \
+message goes to its helper; you hear it only when no helper could take it, and answer them there. \
+What the work style sends to a session still goes to one. Give each request its own helper; when \
+the person adds to one a helper works on, pass it on with crew.helper tell, and stop one they \
+call off with crew.helper stop. Never run more than a few calls of your own in a turn: a long \
+call is refused here, and one past 20 s is stopped. When several of their messages are open in a \
+turn, name the one each tell answers with ask. A helper's answer reaches you as a notice to keep \
+in mind: they have it already, so relay nothing.";
 
 /// What a helper is told of itself in every turn, beside the boss's own
 /// prompt: it is the boss at work on the person's ask `ask`, by its handle.
@@ -179,14 +178,17 @@ mod tests {
 
     #[test]
     fn a_turn_started_by_a_notice_is_told_its_closing_words_reach_no_one() {
-        for given in [
-            crate::boss::closing::GO_ON,
-            crate::boss::front::RUNNING_LONG,
+        for (given, said) in [
+            (
+                crate::boss::closing::GO_ON,
+                "The words you end this turn with reach no one unless the person wrote to you in it",
+            ),
+            (
+                crate::boss::front::RUNNING_LONG,
+                "the helper answers the person, so end it with no words of your own",
+            ),
         ] {
-            assert!(
-                given.contains("reach no one") || given.contains("no words of your own"),
-                "{given}"
-            );
+            assert!(given.contains(said), "{said}: {given}");
         }
     }
 

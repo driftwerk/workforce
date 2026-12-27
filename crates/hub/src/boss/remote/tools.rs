@@ -491,17 +491,16 @@ pub(crate) async fn tell(
     if let Some(unsent) = delivered.unsent(service.config.user_timezone()) {
         return Ok(deliver::unsent_answer(unsent));
     }
-    Ok(json!(
-        crate::boss::work::asks::told_naming(
-            store,
-            c,
-            "Told the person.".into(),
-            done,
-            None,
-            named
-        )
-        .await
-    ))
+    let said = crate::boss::work::asks::told_naming(
+        store,
+        c,
+        "Told the person.".into(),
+        done,
+        None,
+        named,
+    )
+    .await;
+    Ok(json!({ "told": said, (crate::boss::person::LANDED): crate::boss::person::DM }))
 }
 
 /// Refuses a wait `tool` would start on anything but a time: GitHub is read

@@ -1798,3 +1798,73 @@ async fn what_is_done_while_its_person_cant_be_read_is_said_not_to_be_kept() {
     })
     .await;
 }
+
+/// A turn given the person's words from Slack replies with its closing
+/// words in their Slack thread too, once however often their words are
+/// given after a lost turn: one row in their DM, one post in Slack, and
+/// their ask closed by the reply.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reply_to_their_slack_words_is_posted_in_slack_once_after_a_lost_turn() {
+    use crate::boss::closing::tests::result;
+    use crate::boss::closing::BossTurn;
+    use crate::boss::reply::{deliver, Teller};
+    const ANSWER: &str = "Billing is done; auth is still open.";
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Slacked::new(
+            dir.path(),
+            pool,
+            store,
+            &oversight("\"conversation\"", "\"slack\""),
+        )
+        .await;
+        let key = "slack:1700000000.000100";
+        let given = super::conversing::heard(&s.store, &s.c, key, "Which tickets are open?").await;
+        let teller = Teller::Crew(Arc::downgrade(&s.crew));
+        let left = result(ANSWER, &[]);
+
+        let turn = BossTurn::new(s.c.latest_turn(), &given);
+        let once = deliver(&teller, s.store.as_ref(), &s.c, &turn, &left).await;
+        assert!(once.is_some(), "replied");
+        let ask = crate::boss::work::asks::ask_id(s.c.id, key);
+        let open = s.store.item(ask).await.unwrap().unwrap();
+        s.store
+            .save_item(&crate::boss::store::WorkItem {
+                state: crate::boss::store::ItemState::Open,
+                ..open.clone()
+            })
+            .await
+            .unwrap();
+        let lost = BossTurn::new(format!("{}:again", s.c.latest_turn()), &given);
+        assert_eq!(
+            deliver(&teller, s.store.as_ref(), &s.c, &lost, &left).await,
+            once,
+            "their words given again after a lost turn"
+        );
+
+        let in_slack: Vec<_> = s
+            .slack
+            .sent()
+            .into_iter()
+            .filter(|(_, _, text)| text.contains("auth is still open"))
+            .collect();
+        assert_eq!(in_slack.len(), 1, "posted in Slack once: {in_slack:?}");
+        assert_eq!(in_slack[0].1.as_deref(), Some(s.thread().await.as_str()));
+        let dm = s
+            .overseer
+            .sessions
+            .get(&s.c.id.to_string())
+            .unwrap()
+            .unwrap();
+        let told: Vec<&str> = dm
+            .messages
+            .iter()
+            .filter(|m| m.desk.as_ref().is_some_and(|mark| mark.told))
+            .map(|m| m.content.as_str())
+            .collect();
+        assert_eq!(told, [ANSWER], "one row in their DM");
+        assert!(open.replied_at.is_some(), "kept as its reply");
+        assert_eq!(open.state, crate::boss::store::ItemState::Done);
+    })
+    .await;
+}

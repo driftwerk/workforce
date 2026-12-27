@@ -43,6 +43,13 @@ const WHERE: [&str; 9] = [
 /// What a call's output carries when a routed approval stopped the run:
 /// the work waits on the approver.
 const ROUTED: &str = "approval_request_id";
+/// The calls whose work goes on past the turn: a card the person is to
+/// answer, a session started, a wait.
+const GOES_ON: [&str; 3] = [
+    crate::desk_crew::ASK,
+    super::tools::START,
+    super::watch::WATCH,
+];
 
 /// Where a boss conversation's turns tell the person.
 #[derive(Clone)]
@@ -61,10 +68,10 @@ pub(crate) struct Reply {
     /// Where it goes: the thread of their DM the last words it answers were
     /// said in, else their DM, or for a helper its own thread.
     pub place: Option<String>,
-    /// The ask it finishes: the one it answers, said where it goes, that
-    /// waits on nothing, unless the turn didn't finish its work; none when
-    /// it answers several, so one answer never closes another.
-    pub finished: Vec<Uuid>,
+    /// The ask it finishes: the one ask it answers where it goes, when that
+    /// waits on nothing and the turn left no work going on; none when it
+    /// answers several there, so one answer never closes another.
+    pub finished: Option<Uuid>,
     /// The asks it answers, wherever they were said.
     pub answers: Vec<Uuid>,
     /// The id it is posted as: that of the person's words the turn heard,
@@ -106,7 +113,8 @@ impl Owed {
 /// heard, still `c`'s, one is unanswered ([`Owed::closed`],
 /// [`Said::answers`]), or any is and those words hold a block no tell
 /// carried. They finish the one ask they answer where they go, unless the
-/// turn ran out of rounds or waits on an approver.
+/// turn ran out of rounds, waits on an approver or left work going on
+/// ([`GOES_ON`]).
 pub(crate) async fn reply(
     store: &dyn BossStore,
     c: &Conversation,
@@ -136,20 +144,33 @@ pub(crate) async fn reply(
         .iter()
         .filter(|o| !o.closed() && !said.iter().any(|s| s.answers(o, &text, &items, main)))
         .collect();
-    let answering = match unanswered.is_empty() && unsaid_block {
-        true => owed.iter().collect(),
+    let retold = unanswered.is_empty() && unsaid_block;
+    let answering: Vec<&Owed> = match retold {
+        true => owed.iter().filter(|o| !o.closed()).collect(),
         false => unanswered,
     };
-    let last = answering.last().filter(|_| !repeats)?;
+    let last = answering
+        .last()
+        .copied()
+        .or_else(|| owed.last().filter(|_| retold))
+        .filter(|_| !repeats)?;
     let thread = last.thread();
-    let finishes = !result.hit_round_cap && !calls.iter().any(|t| t.output.get(ROUTED).is_some());
-    let finished: Vec<Uuid> = answering
+    let finishes = !result.hit_round_cap
+        && !calls.iter().any(|t| {
+            t.output.get(ROUTED).is_some() || (t.success && GOES_ON.contains(&t.tool_name.as_str()))
+        });
+    let here: Vec<&&Owed> = answering
         .iter()
         .filter(|o| !main || o.thread() == thread)
-        .filter_map(|o| o.ask.as_ref())
-        .filter(|ask| finishes && asks::closed_by_reply(c, ask))
-        .map(|ask| ask.id)
         .collect();
+    let finished = match here.as_slice() {
+        [one] => one
+            .ask
+            .as_ref()
+            .filter(|ask| finishes && asks::closed_by_reply(c, ask))
+            .map(|ask| ask.id),
+        _ => None,
+    };
     let heard: Vec<Uuid> = owed.iter().map(|o| o.id(c)).collect();
     Some(Reply {
         place: match main {
@@ -159,10 +180,7 @@ pub(crate) async fn reply(
         id: reply_id(c, &heard),
         answers: answering.iter().map(|o| o.id(c)).collect(),
         text,
-        finished: match finished.as_slice() {
-            [_] => finished,
-            _ => Vec::new(),
-        },
+        finished,
     })
 }
 
@@ -207,7 +225,8 @@ async fn owed(
 
 /// Delivers the reply of `turn` of `c`, which left `result`, to the person
 /// ([`reply`]) as `teller` tells them: kept as its reply on their asks,
-/// closing those it finished. Whether it was. Tried [`TRIES`] times; past
+/// closing the one it finished. The id it was told as, when it was. Tried
+/// [`TRIES`] times; past
 /// them the asks it answers are left unreplied, so the turn closes
 /// unanswered and the person is told, as the runner sees to for any turn
 /// that does.
@@ -217,14 +236,12 @@ pub(crate) async fn deliver(
     c: &Conversation,
     turn: &BossTurn,
     result: &RunResult,
-) -> bool {
-    let Some(reply) = reply(store, c, turn, result).await else {
-        return false;
-    };
+) -> Option<String> {
+    let reply = reply(store, c, turn, result).await?;
     let mut wait = RETRY;
     for tried in 1..=TRIES {
         match told(teller, store, c, &reply).await {
-            Ok(()) => return true,
+            Ok(()) => return Some(reply.id),
             Err(why) if tried < TRIES => {
                 tracing::info!(conversation = %c.id, turn = turn.id(), %why, tried, "a boss turn's reply wasn't delivered yet: trying again");
                 tokio::time::sleep(wait).await;
@@ -238,7 +255,7 @@ pub(crate) async fn deliver(
     if let Err(e) = store.unreplied(&reply.answers).await {
         tracing::error!(conversation = %c.id, turn = turn.id(), error = %format!("{e:#}"), "a boss turn's reply was never delivered and its asks couldn't be left unreplied: the person may never hear it");
     }
-    false
+    None
 }
 
 /// Tells `c`'s person `reply` as `teller` does, as their answer: never held
@@ -254,7 +271,7 @@ async fn told(
         .await
         .map_err(|e| format!("{e:#}"))?
         .ok_or("its conversation is gone")?;
-    let done = !reply.finished.is_empty();
+    let done = reply.finished.is_some();
     let answered = match teller {
         Teller::Crew(crew) => {
             let crew = crew.upgrade().ok_or("Desk is not running")?;
@@ -279,7 +296,7 @@ async fn told(
                 text: reply.text.clone(),
                 kind: None,
                 done,
-                named: &reply.finished,
+                named: reply.finished.as_slice(),
                 answer: Some(&reply.id),
             };
             super::remote::tools::tell(&state, store, &c, telling).await?
@@ -600,7 +617,7 @@ mod tests {
             .unwrap();
         assert_eq!(replied.text, DIAGRAM);
         assert_eq!(replied.place.as_deref(), Some(person::DM));
-        assert_eq!(replied.finished, [ask_of(&c, "dm:m1")]);
+        assert_eq!(replied.finished, Some(ask_of(&c, "dm:m1")));
         assert_eq!(replied.answers, [ask_of(&c, "dm:m1")]);
     }
 
@@ -684,7 +701,7 @@ mod tests {
             .unwrap();
         let left = closing("The first: both PRs are green.", Vec::new());
         let replied = reply(store.as_ref(), &c, &turn, &left).await.unwrap();
-        assert_eq!(replied.finished, [ask_of(&c, "dm:m1")]);
+        assert_eq!(replied.finished, Some(ask_of(&c, "dm:m1")));
         asks::answered(store.as_ref(), &c, "dm:m1", reacted)
             .await
             .unwrap();
@@ -703,7 +720,7 @@ mod tests {
         assert_eq!(replied.place.as_deref(), Some("p-1"));
         assert_eq!(
             replied.finished,
-            [ask_of(&c, "thread:p-1:m2")],
+            Some(ask_of(&c, "thread:p-1:m2")),
             "their DM's words stay open, so the turn closes unanswered"
         );
         assert_eq!(
@@ -722,9 +739,86 @@ mod tests {
         let replied = reply(store.as_ref(), &c, &turn, &left).await.unwrap();
         assert_eq!(replied.answers, [ask_of(&c, "dm:m1"), ask_of(&c, "dm:m2")]);
         assert!(
-            replied.finished.is_empty(),
+            replied.finished.is_none(),
             "one answer never closes another: {replied:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_reply_to_several_of_their_messages_finishes_none_though_the_others_wait() {
+        let (store, c, turn) = heard(&["dm:m1", "dm:m2"]).await;
+        let waiting = store.item(ask_of(&c, "dm:m2")).await.unwrap().unwrap();
+        store
+            .save_item(&WorkItem {
+                waits_on: Some("the deploy".into()),
+                ..waiting
+            })
+            .await
+            .unwrap();
+        let left = closing(
+            "Renamed; its timeout goes up once the deploy is out.",
+            Vec::new(),
+        );
+        let replied = reply(store.as_ref(), &c, &turn, &left).await.unwrap();
+        assert_eq!(replied.answers, [ask_of(&c, "dm:m1"), ask_of(&c, "dm:m2")]);
+        assert!(
+            replied.finished.is_none(),
+            "it can't tell which it answered: {replied:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_turn_that_left_work_going_on_finishes_nothing() {
+        for (tool, input) in [
+            (crate::desk_crew::ASK, json!({ "question": "Which env?" })),
+            (
+                super::super::tools::START,
+                json!({ "goal": "Fix the flaky login test" }),
+            ),
+            (super::super::watch::WATCH, json!({ "minutes": 30 })),
+        ] {
+            let (store, c, turn) = heard(&["dm:m1"]).await;
+            let left = closing("On it.", vec![tool_call(tool, input.clone(), true)]);
+            let replied = reply(store.as_ref(), &c, &turn, &left).await.unwrap();
+            assert_eq!(replied.text, "On it.");
+            assert!(replied.finished.is_none(), "{tool}: {replied:?}");
+            let refused = closing("On it.", vec![tool_call(tool, input, false)]);
+            let replied = reply(store.as_ref(), &c, &turn, &refused).await.unwrap();
+            assert_eq!(
+                replied.finished,
+                Some(ask_of(&c, "dm:m1")),
+                "{tool} that failed leaves nothing going on"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_block_told_again_answers_only_the_words_still_open() {
+        let (store, c, turn) = heard(&["dm:m1", "thread:p-1:m2"]).await;
+        let reacted = "Reacted 👍: it needed no answer.";
+        asks::answered(store.as_ref(), &c, "thread:p-1:m2", reacted)
+            .await
+            .unwrap();
+        let shown = tell(json!({ "text": "Drawn.", "done": true, "thread": "dm" }));
+        let left = closing(DIAGRAM, vec![shown.clone()]);
+        let replied = reply(store.as_ref(), &c, &turn, &left).await.unwrap();
+        assert_eq!(replied.place.as_deref(), Some(person::DM));
+        assert_eq!(replied.answers, [ask_of(&c, "dm:m1")]);
+        asks::answered(store.as_ref(), &c, "dm:m1", reacted)
+            .await
+            .unwrap();
+        let replied = reply(store.as_ref(), &c, &turn, &left).await.unwrap();
+        assert_eq!(replied.text, DIAGRAM, "the block no tell carried");
+        assert_eq!(
+            replied.place.as_deref(),
+            Some("p-1"),
+            "where they wrote last"
+        );
+        assert!(
+            replied.answers.is_empty(),
+            "a reply never lost leaves what was answered alone: {replied:?}"
+        );
+        assert!(replied.finished.is_none());
     }
 
     #[tokio::test]
@@ -735,7 +829,7 @@ mod tests {
         let replied = reply(store.as_ref(), &c, &turn, &left).await.unwrap();
         assert_eq!(replied.place.as_deref(), Some(person::DM));
         assert_eq!(replied.answers, [ask_of(&c, "dm:m1")]);
-        assert_eq!(replied.finished, [ask_of(&c, "dm:m1")]);
+        assert_eq!(replied.finished, Some(ask_of(&c, "dm:m1")));
     }
 
     /// A tell that reached the person in `thread` of their DM, or the DM,
@@ -760,7 +854,7 @@ mod tests {
             let replied = reply(store.as_ref(), &c, &turn, &left).await.unwrap();
             assert_eq!(replied.place.as_deref(), Some(person::DM));
             assert_eq!(replied.answers, [ask_of(&c, "dm:m1")]);
-            assert_eq!(replied.finished, [ask_of(&c, "dm:m1")]);
+            assert_eq!(replied.finished, Some(ask_of(&c, "dm:m1")));
         }
         let (store, c, turn) = heard(&["thread:p-1:m1", "dm:m2"]).await;
         let in_dm = told_in("Yes, merged.", true, None);
@@ -789,7 +883,7 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(replied.text, later);
-            assert!(replied.finished.is_empty(), "{later}");
+            assert!(replied.finished.is_none(), "{later}");
         }
         let (store, c, turn) = heard(&["dm:m1"]).await;
         let offer = "Done. If you want, I'll also draw the auth flow.";
@@ -798,7 +892,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             replied.finished,
-            [ask_of(&c, "dm:m1")],
+            Some(ask_of(&c, "dm:m1")),
             "nothing held: the reply closes it"
         );
     }
@@ -813,7 +907,7 @@ mod tests {
         let left = closing("Asked Sam to approve the merge.", vec![routed]);
         let replied = reply(store.as_ref(), &c, &turn, &left).await.unwrap();
         assert_eq!(replied.text, "Asked Sam to approve the merge.");
-        assert!(replied.finished.is_empty(), "it waits on the approver");
+        assert!(replied.finished.is_none(), "it waits on the approver");
     }
 
     #[tokio::test(start_paused = true)]
@@ -939,7 +1033,7 @@ mod tests {
         };
         let replied = reply(store.as_ref(), &c, &turn, &wrapped).await.unwrap();
         assert_eq!(replied.text, half);
-        assert!(replied.finished.is_empty(), "it goes on: {replied:?}");
+        assert!(replied.finished.is_none(), "it goes on: {replied:?}");
     }
 
     #[tokio::test]
@@ -973,7 +1067,7 @@ mod tests {
         };
         let replied = reply(store.as_ref(), &c, &turn, &left).await.unwrap();
         assert_eq!(replied.text, "And the epics: two open.");
-        assert_eq!(replied.finished, [ask_of(&c, "dm:m2")]);
+        assert_eq!(replied.finished, Some(ask_of(&c, "dm:m2")));
     }
 
     #[tokio::test]
@@ -995,7 +1089,7 @@ mod tests {
         let left = closing("The other one: both PRs are green.", vec![on_it.clone()]);
         let replied = reply(store.as_ref(), &c, &turn, &left).await.unwrap();
         assert_eq!(replied.place.as_deref(), Some("p-1"));
-        assert_eq!(replied.finished, [ask_of(&c, "thread:p-1:m2")]);
+        assert_eq!(replied.finished, Some(ask_of(&c, "thread:p-1:m2")));
         let other = ask_of(&c, "thread:p-1:m2");
         assert!(store.hand(other, helper("row-2").await).await.unwrap());
         let handed = closing("Handed both to helpers.", vec![on_it]);
@@ -1013,7 +1107,7 @@ mod tests {
         let left = closing("And the release goes out at five.", vec![first]);
         let replied = reply(store.as_ref(), &c, &turn, &left).await.unwrap();
         assert_eq!(replied.text, "And the release goes out at five.");
-        assert_eq!(replied.finished, [ask_of(&c, "dm:m2")]);
+        assert_eq!(replied.finished, Some(ask_of(&c, "dm:m2")));
     }
 
     #[tokio::test]

@@ -4259,12 +4259,11 @@ mod uplink_tests {
 
     /// A group's boss replies to the person with the words a turn given
     /// theirs ends on, as its tell is: posted once however often their words
-    /// are given, finishing the ask it answers and none that waits on
-    /// something.
+    /// are given, and finishing none of the several messages it answers,
+    /// though one of them waits on something.
     #[cfg(feature = "postgres")]
     #[tokio::test]
-    async fn a_remote_boss_replies_once_with_its_closing_words_and_finishes_only_what_waits_on_nothing(
-    ) {
+    async fn a_remote_boss_replies_once_with_its_closing_words_and_finishes_none_of_several() {
         use crate::boss::closing::tests::{result, said_in};
         use crate::boss::closing::BossTurn;
         use crate::boss::reply::{deliver, Teller};
@@ -4320,10 +4319,12 @@ mod uplink_tests {
         let left = result(DIAGRAM, &[]);
         let teller = Teller::Remote(Arc::downgrade(&hub.fx.state));
 
-        assert!(deliver(&teller, store, &c, &turn, &left).await);
+        let once = deliver(&teller, store, &c, &turn, &left).await;
+        assert!(once.is_some());
         let lost = BossTurn::new(format!("{}:again", c.latest_turn()), &given);
-        assert!(
+        assert_eq!(
             deliver(&teller, store, &c, &lost, &left).await,
+            once,
             "their words given again after a lost turn"
         );
 
@@ -4341,12 +4342,11 @@ mod uplink_tests {
             .map(|m| m.content.as_str())
             .collect();
         assert_eq!(told, [DIAGRAM], "posted once");
-        for (key, stays_open) in [("dm:m1", false), ("dm:m2", true)] {
+        for key in ["dm:m1", "dm:m2"] {
             let ask = store.item(asks::ask_id(c.id, key)).await.unwrap().unwrap();
-            assert_eq!(
+            assert!(
                 ask.state.is_open(),
-                stays_open,
-                "only what waits on nothing is finished: {ask:?}"
+                "one reply to several messages closes none: {ask:?}"
             );
         }
     }

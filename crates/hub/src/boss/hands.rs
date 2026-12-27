@@ -1076,11 +1076,11 @@ async fn attempt(
     drop(watching);
     alive.abort();
     let _ = alive.await;
-    let replied = match &conducted.ending {
+    let told = match &conducted.ending {
         Ending::Finished(Ok(result)) => {
             super::reply::deliver(&seat.teller, turns.bosses.store.as_ref(), c, turn, result).await
         }
-        _ => false,
+        _ => None,
     };
     let (ended, reply_id) = match &conducted.ending {
         Ending::Finished(Ok(result)) => (
@@ -1093,23 +1093,12 @@ async fn attempt(
                 closing: turn.closing(turns.bosses.store.as_ref(), c, result).await,
                 out_of_rounds: result.hit_round_cap,
             },
-            service
-                .sessions
-                .get(&session_id)
-                .ok()
-                .flatten()
-                .and_then(|session| super::closing::closing_row(&session, turn))
-                .and_then(|row| match replied {
-                    true if super::closing::quieted(
-                        service.sessions.as_ref(),
-                        &session_id,
-                        &row,
-                    ) =>
-                    {
-                        None
-                    }
-                    _ => Some(row),
-                }),
+            answered_by(
+                service.sessions.as_ref(),
+                &session_id,
+                turn,
+                told.as_deref(),
+            ),
         ),
         _ if crate::shutdown::in_progress() => (Ended::Cut, None),
         Ending::Finished(Err(e)) => (Ended::Failed(format!("{e:#}")), None),
@@ -1122,6 +1111,32 @@ async fn attempt(
         .await;
     drop(live);
     Ok(ended)
+}
+
+/// The row of session `session_id` that answers `turn`: once its reply was
+/// `told`, that reply when it is in the session, its closing note taken
+/// out; else its closing note.
+fn answered_by(
+    sessions: &dyn SessionStore,
+    session_id: &str,
+    turn: &BossTurn,
+    told: Option<&str>,
+) -> Option<String> {
+    let session = sessions.get(session_id).ok().flatten()?;
+    let row = super::closing::closing_row(&session, turn);
+    match told {
+        Some(id) => {
+            if let Some(row) = row {
+                super::closing::unshown(sessions, session_id, &row);
+            }
+            session
+                .messages
+                .iter()
+                .any(|m| m.id == id)
+                .then(|| id.to_string())
+        }
+        None => row,
+    }
 }
 
 /// How often a live turn is looked at for going silent.

@@ -774,38 +774,13 @@ pub(crate) fn closing_row(session: &Session, turn: &BossTurn) -> Option<String> 
         .map(|m| m.id.clone())
 }
 
-/// How often the closing note of a turn whose reply was told is weighed
-/// again before it is left as it was.
-const QUIETING: usize = 3;
-
-/// Weighs the closing note `row` of session `session_id` routine, its words
-/// told the person as the turn's reply, so the note isn't shown beside
-/// them: whether it was, against the session as it is stored. One that
-/// couldn't be is logged and left.
-pub(crate) fn quieted(sessions: &dyn SessionStore, session_id: &str, row: &str) -> bool {
-    let quiet = || -> eyre::Result<Option<bool>> {
-        let Some(mut session) = sessions.get(session_id)? else {
-            return Ok(Some(false));
-        };
-        let Some(mark) = session
-            .messages
-            .iter_mut()
-            .find(|m| m.id == row)
-            .and_then(|m| m.desk.as_mut())
-        else {
-            return Ok(Some(false));
-        };
-        mark.weight = Some(Weight::Routine);
-        Ok(sessions.save_if_current(&session, &[])?.then_some(true))
-    };
-    (0..QUIETING)
-        .find_map(|_| {
-            quiet().unwrap_or_else(|e| {
-                tracing::warn!(session = session_id, error = %format!("{e:#}"), "a told reply's closing note couldn't be weighed routine");
-                Some(false)
-            })
-        })
-        .unwrap_or(false)
+/// Takes the closing note `row` out of session `session_id`, its words
+/// told the person as the turn's reply on a row of their own, so no setting
+/// ever shows them twice. One that couldn't be is logged and left.
+pub(crate) fn unshown(sessions: &dyn SessionStore, session_id: &str, row: &str) {
+    if let Err(e) = sessions.delete_message(session_id, row) {
+        tracing::warn!(session = session_id, error = %format!("{e:#}"), "a told reply's closing note couldn't be taken out");
+    }
 }
 
 /// What a turn of `c` is given when the one before it heard the person and
@@ -823,17 +798,23 @@ pub(crate) fn unanswered(c: &Conversation, owed: &[String]) -> String {
             super::work::handle(id)
         })
         .collect();
+    let reaching = match super::helpers::is_helper(c) {
+        true => "under their message as your reply".to_string(),
+        false => format!(
+            "as your reply where they wrote last; answer what they wrote anywhere else with \
+             crew.tell_person, naming its thread, or {} for the DM",
+            super::person::DM
+        ),
+    };
     format!(
         "{}
 
 [Unanswered] Your last turn ended without a reply to what the person wrote (ask {}). Reply \
-         to them now: the words you end this turn with reach them as your reply where they wrote \
-         last; answer what they wrote anywhere else with crew.tell_person, naming its thread, or \
-         {dm} for the DM. Give them your answer whole, every diagram, table, code block or image in \
-         it, never a pointer to your earlier words, which they never saw; and what is still to do.",
+         to them now: the words you end this turn with reach them {reaching}. Give them your \
+         answer whole, every diagram, table, code block or image in it, never a pointer to your \
+         earlier words, which they never saw; and what is still to do.",
         crate::desk_surface::CHECK_IN,
         handles.join(", "),
-        dm = super::person::DM,
     )
 }
 
@@ -847,8 +828,8 @@ pub(crate) const GO_ON: &str =
     "An earlier turn of yours used up its rounds or its time, so what it \
      called at the very end may not have run. Check what was done before you repeat any of it, \
      then do what is left of what that turn was given; when nothing is, there is nothing to do. \
-     The words you end this turn with reach no one: tell the person what they would want to know \
-     with crew.tell_person (done: true closes what it finishes).";
+     The words you end this turn with reach no one unless the person wrote to you in it: tell them \
+     what they would want to know with crew.tell_person (done: true closes what it finishes).";
 
 /// How many turns in a row had run out of rounds when `notice` was kept, if
 /// it says one did.
@@ -1254,6 +1235,27 @@ pub(crate) mod tests {
             assert!(said.contains(&handle), "{said}");
         }
         assert!(said.contains("crew.tell_person"), "{said}");
+        assert!(
+            said.contains("naming its thread, or dm for the DM"),
+            "{said}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_helper_given_its_unanswered_words_is_told_its_reply_goes_under_their_message() {
+        let (store, main) = asked(&[said_in("dm:m1")]).await;
+        let ask = asks::ask_id(main.id, "dm:m1");
+        let helper = store
+            .ensure_helper(Uuid::new_v4(), &main, ask, "row-1")
+            .await
+            .unwrap();
+        let said = unanswered(&helper, &["dm:m1".into()]);
+        assert!(
+            said.contains("reach them under their message as your reply"),
+            "{said}"
+        );
+        assert!(!said.contains("naming its thread"), "{said}");
+        assert!(said.contains(&super::super::work::handle(ask)), "{said}");
     }
 
     /// The person's words a turn took in wait for a quick reply until it
