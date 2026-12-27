@@ -421,6 +421,7 @@ async fn late_allow_reads_the_checks_again(status: &str, conclusion: &str) {
             format!("cd {} && gh pr merge 7 --squash", web.display()),
             "gh pr merge 7 --squash | tail -3".to_string(),
             "GH_TOKEN=x gh pr merge 7 --squash".to_string(),
+            "cd ~/web && gh pr merge 7 --squash".to_string(),
             // From a detached HEAD.
             format!(
                 "cd {} && gh pr merge 7 --squash",
@@ -473,6 +474,112 @@ async fn a_late_allow_of_a_compound_merge_is_refused_once_a_check_failed() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_late_allow_of_a_compound_merge_is_refused_while_a_check_runs() {
     late_allow_reads_the_checks_again("in_progress", "null").await;
+}
+
+/// A merge Desk can't tell the pull request of isn't hers to allow late,
+/// whatever its checks say: it waits, and she is told how it is to be asked.
+/// One it can tell, whose checks GitHub can't say, is, as anywhere else.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_allow_of_a_merge_desk_cant_tell_is_refused() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Devbox::start(dir.path(), pool).await;
+        super::decides_at_once::directed(&b.d).await;
+        let left = async |command: &str| {
+            let asked = ask(&b.url, command);
+            let a = eventually(command, async || {
+                b.d.view(b.session).unwrap().pending.map(|p| p.id)
+            })
+            .await;
+            let given = b.handed().await;
+            b.decided(&given["decideId"], "ASK: may it merge #7?", Some(json!([])))
+                .await;
+            b.left(a).await;
+            (asked, a)
+        };
+        checks_say(&b.base, &b.head, "completed", r#""failure""#);
+        let mut allowed = Vec::new();
+        for command in [
+            "N=7; gh pr merge $N --squash",
+            "gh pr merge 7 --squash --body \"$(date)\"",
+            "(gh pr merge 7 --squash)",
+            "gh pr merge 7 --squash &",
+            "gh pr merge 7 --squash --body-file - <<E\nok\nE",
+            "if true; then gh pr merge 7 --squash; fi",
+            "GH_REPO=o/other gh pr merge 7 --squash",
+        ] {
+            let (asked, a) = left(command).await;
+            let out = b.allow(a, json!([])).await;
+            if out["status"] == "ok" {
+                allowed.push(command);
+                answered(asked).await;
+                continue;
+            }
+            assert!(
+                out.to_string().contains("which pull request it merges"),
+                "{command}: {out}"
+            );
+            assert!(b.still_waits(a) && !asked.is_finished(), "{command}");
+            b.d.decide(b.session, a, Decision::Deny, None).unwrap();
+            answered(asked).await;
+        }
+        assert_eq!(allowed, Vec::<&str>::new());
+
+        // Told, and GitHub doesn't say its head: no reason to refuse it.
+        let (asked, a) = left("gh pr merge 7 --squash | tail -3").await;
+        let out = b.allow(a, json!([])).await;
+        assert_eq!(out["status"], "ok", "{out}");
+        assert_eq!(behavior(&answered(asked).await), "allow");
+    })
+    .await;
+}
+
+/// Her allow, by her decision call or in a turn of hers while it waits, is
+/// done only while the merge's checks still pass: read again as it is done.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answered_call_reads_a_merges_checks_again_before_it_is_done() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Devbox::start(dir.path(), pool).await;
+        super::decides_at_once::directed(&b.d).await;
+        let mut allowed = Vec::new();
+        for command in [b.merge(), format!("{} | tail -3", b.merge())] {
+            for in_turn in [false, true] {
+                for (status, conclusion) in [("completed", r#""failure""#), ("in_progress", "null")]
+                {
+                    checks_say(&b.base, &b.head, "completed", r#""success""#);
+                    let asked = ask(&b.url, &command);
+                    let a = eventually(&command, async || {
+                        b.d.view(b.session).unwrap().pending.map(|p| p.id)
+                    })
+                    .await;
+                    let given = b.handed().await;
+                    checks_say(&b.base, &b.head, status, conclusion);
+                    if in_turn {
+                        let out = b.allow(a, json!([])).await;
+                        assert_eq!(out["status"], "ok", "{out}");
+                    } else {
+                        let id = &given["decideId"];
+                        b.decided(id, "ALLOW: its checks passed", Some(json!([])))
+                            .await;
+                    }
+                    let out = answered(asked).await;
+                    if behavior(&out) == "allow" {
+                        allowed.push(format!("{command} ({status}, in turn {in_turn})"));
+                        continue;
+                    }
+                    assert_eq!(behavior(&out), "deny", "{command}: {out}");
+                    assert!(
+                        out.to_string()
+                            .contains(workforce_desk::plan::MERGE_INSTEAD),
+                        "{command}: {out}"
+                    );
+                }
+            }
+        }
+        assert_eq!(allowed, Vec::<String>::new());
+    })
+    .await;
 }
 
 /// Held in Desk too long, its request goes to its terminal's own dialog,

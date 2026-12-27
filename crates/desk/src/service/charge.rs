@@ -1178,6 +1178,123 @@ impl Desk {
         self.gate_targets(&id.to_string(), targets).await
     }
 
+    /// Why `id`'s request `pending` doesn't run on a boss's word given after
+    /// it was asked, and what its session does instead: a check failed or
+    /// still running at the head of a pull request it merges, as
+    /// [`Self::merge_refused`] reads it now, or it seems to merge one Desk
+    /// can't tell ([`crate::computer::boss::merges_to_check`]). Checks
+    /// GitHub can't say are no reason to refuse it, as there.
+    pub async fn merge_held(
+        &self,
+        id: Uuid,
+        pending: &crate::model::PendingApproval,
+    ) -> Option<(String, &'static str)> {
+        let (desk, p) = (self.clone(), pending.clone());
+        let unclear = || {
+            Some((
+                crate::plan::MERGE_UNCLEAR.to_string(),
+                crate::plan::MERGE_PLAINLY,
+            ))
+        };
+        let Ok(Some(targets)) = tokio::task::spawn_blocking(move || desk.merges_told(id, &p)).await
+        else {
+            return unclear();
+        };
+        self.gate_targets(&id.to_string(), targets.into_iter().map(Ok).collect())
+            .await
+            .map(|why| (why, crate::plan::MERGE_INSTEAD))
+    }
+
+    /// Each pull request `id`'s request `pending` merges, none when one it
+    /// seems to merge can't be told.
+    fn merges_told(
+        &self,
+        id: Uuid,
+        pending: &crate::model::PendingApproval,
+    ) -> Option<Vec<crate::plan::MergeTarget>> {
+        use crate::plan::{repo_on_github, Pull};
+        let Some(r) = &pending.request else {
+            let seems = crate::computer::boss::looks_like_merges(&pending.detail) > 0;
+            return (!seems).then(Vec::new);
+        };
+        if r.tool != "Bash" {
+            // A connector's own merge of one (`merge_pull_request`).
+            let tool = r.tool.to_lowercase();
+            let seems = [
+                "merge_pull",
+                "merge_pr",
+                "mergepull",
+                "pull_merge",
+                "pulls_merge",
+            ]
+            .iter()
+            .any(|m| tool.contains(m));
+            return (!seems).then(Vec::new);
+        }
+        if r.clipped() {
+            return None;
+        }
+        let command = r.input["command"].as_str().unwrap_or(&pending.detail);
+        let merges = crate::computer::boss::merges_to_check(command)?;
+        if merges.is_empty() {
+            return Some(Vec::new());
+        }
+        let (_, cwd) = self.command_where(id, pending)?;
+        merges
+            .into_iter()
+            .map(|m| {
+                if m.repo
+                    .as_deref()
+                    .is_some_and(|r| repo_on_github(r).is_none())
+                {
+                    return None;
+                }
+                let dir = match m.dir.as_deref() {
+                    None => cwd.clone(),
+                    Some(d) => match d.strip_prefix("~") {
+                        Ok(rest) => self.commands_home().join(rest),
+                        // Another user's home (`~sam`).
+                        Err(_) if d.to_string_lossy().starts_with('~') => return None,
+                        Err(_) => cwd.join(d),
+                    },
+                };
+                let target = crate::plan::merge_target(
+                    &m,
+                    || git_line(&dir, &["remote", "get-url", "origin"]),
+                    || {
+                        git_line(&dir, &["rev-parse", "--abbrev-ref", "HEAD"])
+                            .filter(|b| b != "HEAD")
+                    },
+                )
+                .ok()?;
+                // GitHub answers, and has none open from its branch here (a
+                // fork's, say).
+                if let Pull::Branch(b) = &target.pull {
+                    let (owner, repo) = (&target.owner, &target.repo);
+                    let open = self.github_read(
+                        &format!(
+                            "repos/{owner}/{repo}/pulls?state=open&per_page=1&head={owner}:{}",
+                            branch_query(b)
+                        ),
+                        std::time::Instant::now() + GITHUB_WITHIN,
+                    );
+                    if open.is_some_and(|o| o.get(0).is_none()) {
+                        return None;
+                    }
+                }
+                Some(target)
+            })
+            .collect()
+    }
+
+    /// The home folder a session's commands run with.
+    fn commands_home(&self) -> std::path::PathBuf {
+        self.judging_bounds()
+            .map(|b| b.home)
+            .or_else(|| self.home_folder())
+            .unwrap_or_default()
+    }
+
     /// [`Self::merge_refused`] for a merge that isn't a session's: `command`
     /// run in `cwd` (by the overseer agent, or a boss's check on a machine).
     pub async fn command_merge_refused(
@@ -1368,11 +1485,7 @@ impl Desk {
         pending: &crate::model::PendingApproval,
     ) -> Option<(String, std::path::PathBuf)> {
         let view = self.view(id).ok()?;
-        let home = self
-            .judging_bounds()
-            .map(|b| b.home)
-            .or_else(|| self.home_folder())
-            .unwrap_or_default();
+        let home = self.commands_home();
         let moved = self.moved(id);
         let facts = charge::facts_of(view.engine, pending, &view, &home, moved);
         let charge::What::Command(command) = facts.what else {
