@@ -10,10 +10,10 @@ use workforce_common::session::{reassigned_channel, SessionAttachment};
 
 use super::{
     owned_by, BossStore, ChannelState, Charge, Child, Conversation, Digest, DigestState, Held,
-    HeldKind, Holder, LineWaits, NewDigest, NewNotice, NewSlackLine, Notice, NoticeKind,
+    HeldKind, Holder, ItemState, LineWaits, NewDigest, NewNotice, NewSlackLine, Notice, NoticeKind,
     NoticeState, Opened, Pause, PauseWhy, Pausing, RoundupSlot, RoundupState, SameEvent, SetBy,
     SlackLine, SlackThread, Tally, Transcript, TurnDigest, UpdateSettings, Watch, WorkItem,
-    CLOSING_LINE, DIGEST_ATTEMPTS,
+    CLOSING_LINE, DIGEST_ATTEMPTS, STOPPED_WAITS_ON,
 };
 use crate::boss::channels::MAX_OPEN;
 use crate::boss::BossKey;
@@ -132,7 +132,7 @@ impl Rows {
     }
 
     /// Asks `root` each question its child `id` was asked and left
-    /// unanswered, whatever its state, but for those `settled` names: as it
+    /// unanswered ([`unanswered`]), but for those `settled` names: as it
     /// was asked, from the phone it came from, once however often. Then
     /// looks past all `id` was asked, at `now`. Whether `root` was asked any.
     fn asks_moved(
@@ -208,9 +208,11 @@ impl Rows {
 }
 
 /// Whether `n` is a question its conversation's boss was asked and never
-/// looked past.
+/// looked past, or looked past while no turn finished it and none gave it
+/// the person.
 fn unanswered(n: &Notice) -> bool {
-    n.notice.kind == NoticeKind::Asked && n.waited_at.is_none()
+    n.notice.kind == NoticeKind::Asked
+        && (n.waited_at.is_none() || (n.state != NoticeState::Done && n.wait_claimed_at.is_none()))
 }
 
 #[cfg(test)]
@@ -739,7 +741,7 @@ impl BossStore for MemoryBossStore {
         note: &str,
         settled: &[i64],
         told: &(dyn for<'n> Fn(&'n Conversation, &'n Notice) -> Option<NewNotice> + Send + Sync),
-        back: &(dyn for<'w> Fn(&'w [WorkItem]) -> Option<NewNotice> + Send + Sync),
+        back: &(dyn for<'w> Fn(&'w [WorkItem], &'w [WorkItem]) -> Option<NewNotice> + Send + Sync),
     ) -> Result<Vec<Conversation>> {
         let now = Utc::now();
         let mut rows = self.rows.lock();
@@ -749,7 +751,7 @@ impl BossStore for MemoryBossStore {
             .map(|c| c.id)
             .collect();
         let mut retired = Vec::with_capacity(due.len());
-        let mut came_back = Vec::new();
+        let (mut came_back, mut stopped) = (Vec::new(), Vec::new());
         for id in due {
             let c = rows.conversation(id)?;
             let Some(child) = c.child.as_mut() else {
@@ -768,7 +770,22 @@ impl BossStore for MemoryBossStore {
             let c = c.clone();
             rows.asks_moved(id, main, settled, now)?;
             rows.left(id, note, now, |n| told(&c, n))?;
-            came_back.extend(rows.given_back(id, main));
+            let given = rows.given_back(id, main);
+            if c.stopped_by_person() {
+                for held in &given {
+                    if let Some(item) = rows
+                        .items
+                        .get_mut(held)
+                        .filter(|i| matches!(i.state, ItemState::Open | ItemState::Doing))
+                    {
+                        item.state = ItemState::Waiting;
+                        item.waits_on = Some(STOPPED_WAITS_ON.into());
+                        item.updated_at = now;
+                    }
+                }
+                stopped.extend(given.iter().copied());
+            }
+            came_back.extend(given);
             for charge in rows
                 .charges
                 .values_mut()
@@ -794,7 +811,9 @@ impl BossStore for MemoryBossStore {
             .cloned()
             .collect();
         open.sort_by_key(|i| (i.created_at, i.id));
-        if let Some(notice) = back(&open) {
+        let (held, carried): (Vec<WorkItem>, Vec<WorkItem>) =
+            open.into_iter().partition(|i| stopped.contains(&i.id));
+        if let Some(notice) = back(&carried, &held) {
             rows.record(&notice)?;
         }
         Ok(retired)

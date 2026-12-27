@@ -63,7 +63,8 @@ const RETIRED_NOTE: &str = "its channel was retired";
 /// Retires `main`'s channels and the plain threads of its DM
 /// ([`BossStore::retire`]): what they acted on main's again, what was left
 /// for them told to main, what they were asked and left unanswered asked of
-/// main ([`settled`]), and main told once of the open work that came back.
+/// main ([`settled`]), and main told once of the open work that came back,
+/// what the person stopped apart and left waiting on them.
 /// Any replica may call it, however often and however many at once: each
 /// child is retired by one call. The children retired now.
 pub(crate) async fn retire(bosses: &Bosses, main: Uuid) -> Result<Vec<Conversation>> {
@@ -88,7 +89,7 @@ pub(crate) async fn retire(bosses: &Bosses, main: Uuid) -> Result<Vec<Conversati
             .and_then(|id| items.iter().find(|i| i.id == id));
         left_told(child, &named_by(child, item), false, at, left)
     };
-    let back = |came: &[WorkItem]| came_back(main, came, at);
+    let back = |carried: &[WorkItem], stopped: &[WorkItem]| came_back(main, carried, stopped, at);
     let retired = store
         .retire(main, RETIRED_NOTE, &settled, &told, &back)
         .await?;
@@ -121,12 +122,42 @@ pub(crate) async fn settled(bosses: &Bosses, children: &[Conversation]) -> Vec<i
     .collect()
 }
 
-/// What tells `main` of `came`, the open work its retired channels held,
-/// back with it now, at `at`: once for that work. `None` when none came.
-fn came_back(main: Uuid, came: &[WorkItem], at: DateTime<Utc>) -> Option<NewNotice> {
-    let mut ids: Vec<String> = came.iter().map(|i| i.id.to_string()).collect();
+/// What tells `main` of the open work its retired channels held, back with
+/// it now, at `at`: `carried`, to carry on, and `stopped`, which the person
+/// stopped in its channel and is left waiting on them, apart. Once for that
+/// work; `None` when none came.
+fn came_back(
+    main: Uuid,
+    carried: &[WorkItem],
+    stopped: &[WorkItem],
+    at: DateTime<Utc>,
+) -> Option<NewNotice> {
+    let mut ids: Vec<String> = carried
+        .iter()
+        .chain(stopped)
+        .map(|i| i.id.to_string())
+        .collect();
     ids.sort();
-    (!came.is_empty()).then(|| NewNotice {
+    let listed = |said: &str, items: &[WorkItem]| {
+        (!items.is_empty()).then(|| {
+            std::iter::once(said.to_string())
+                .chain(
+                    items
+                        .iter()
+                        .map(|i| format!("- {}: “{}”", work::handle(i.id), i.title)),
+                )
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+    };
+    let text: Vec<String> = [
+        listed(CAME_BACK_SAID, carried),
+        listed(STOPPED_SAID, stopped),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    (!text.is_empty()).then(|| NewNotice {
         conversation: main,
         kind: NoticeKind::Channel,
         source: "hub".into(),
@@ -135,13 +166,7 @@ fn came_back(main: Uuid, came: &[WorkItem], at: DateTime<Utc>) -> Option<NewNoti
             "{CAME_BACK}{}",
             Uuid::new_v5(&main, ids.join(",").as_bytes())
         ),
-        text: std::iter::once(CAME_BACK_SAID.to_string())
-            .chain(
-                came.iter()
-                    .map(|i| format!("- {}: “{}”", work::handle(i.id), i.title)),
-            )
-            .collect::<Vec<_>>()
-            .join("\n"),
+        text: text.join("\n\n"),
         at,
         digest: None,
     })
@@ -153,6 +178,10 @@ const CAME_BACK: &str = "channels-retired:";
 
 /// What [`came_back`]'s notice tells main, before the work.
 const CAME_BACK_SAID: &str = "Work channels are retired, so the work they held is yours again in main, with the sessions on it. Close what is done with crew.work, and carry on the rest:";
+
+/// What [`came_back`]'s notice tells main, before the work the person
+/// stopped in its channel.
+const STOPPED_SAID: &str = "The person stopped this work in its channel, so it is yours again in main but left waiting on them: don't carry it on until they say to go on.";
 
 /// How long a done child with no ticket closed stays in its family's list
 /// before it is archived (DW-927 §12).
@@ -427,7 +456,8 @@ impl Event {
             Self::Unheard => "ended before it acted on what you told it, which is yours again",
         };
         let shown = match self {
-            Self::Says | Self::Notes | Self::Wrote | Self::Unheard => work::clip(text, SAYS_SHOWN),
+            Self::Wrote => text.to_string(),
+            Self::Says | Self::Notes | Self::Unheard => work::clip(text, SAYS_SHOWN),
             _ => work::clip(text.lines().next().unwrap_or_default(), LINE_SHOWN),
         };
         let from = match self {

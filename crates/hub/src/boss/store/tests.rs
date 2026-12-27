@@ -2621,20 +2621,83 @@ fn retire_told_main(child: &Conversation, left: &Notice) -> Option<NewNotice> {
     })
 }
 
-/// What [`BossStore::retire`] tells `main` of the work that `came` back.
-fn came_back(main: Uuid) -> impl Fn(&[WorkItem]) -> Option<NewNotice> + Send + Sync {
-    move |came: &[WorkItem]| {
-        (!came.is_empty()).then(|| NewNotice {
-            text: came
+/// What [`BossStore::retire`] tells `main` of the work that came back: to
+/// carry on, then what the person stopped.
+fn came_back(main: Uuid) -> impl Fn(&[WorkItem], &[WorkItem]) -> Option<NewNotice> + Send + Sync {
+    move |carried: &[WorkItem], stopped: &[WorkItem]| {
+        let titles = |items: &[WorkItem]| {
+            items
                 .iter()
                 .map(|i| i.title.as_str())
                 .collect::<std::collections::BTreeSet<_>>()
                 .into_iter()
                 .collect::<Vec<_>>()
-                .join(", "),
+                .join(", ")
+        };
+        (!carried.is_empty() || !stopped.is_empty()).then(|| NewNotice {
+            text: match stopped.is_empty() {
+                true => titles(carried),
+                false => format!("{} | stopped: {}", titles(carried), titles(stopped)),
+            },
             ..notice(main, NoticeKind::Channel, "came-back")
         })
     }
+}
+
+async fn stopped_channels_work_waits_on_the_person(store: &dyn BossStore) {
+    let main = conversation(store, &unique("person"), "main").await;
+    let running = store
+        .add_item(&item(main.id, "Billing export", 0))
+        .await
+        .unwrap();
+    let stopped = store
+        .add_item(&WorkItem {
+            state: ItemState::Doing,
+            ..item(main.id, "Invoice mail", 1)
+        })
+        .await
+        .unwrap();
+    for (work, row) in [(&running, "row-run"), (&stopped, "row-stop")] {
+        let channel = store
+            .ensure_child(Uuid::new_v4(), &main, Some(work.id), row)
+            .await
+            .unwrap();
+        assert!(store.hand(work.id, channel.id).await.unwrap());
+        if work.id == stopped.id {
+            store.pause(channel.id, PauseWhy::Stop, None).await.unwrap();
+        }
+    }
+
+    let retired = store
+        .retire(
+            main.id,
+            "retired",
+            &[],
+            &retire_told_main,
+            &came_back(main.id),
+        )
+        .await
+        .unwrap();
+    assert_eq!(retired.len(), 2);
+    let now = store.item(stopped.id).await.unwrap().unwrap();
+    assert_eq!(
+        (now.state, now.waits_on.as_deref(), now.held_by),
+        (ItemState::Waiting, Some(STOPPED_WAITS_ON), None),
+        "what the person stopped is main's, waiting on them"
+    );
+    let now = store.item(running.id).await.unwrap().unwrap();
+    assert_eq!((now.state, now.held_by), (ItemState::Open, None));
+    assert_eq!(
+        store
+            .noticed(main.id, "came-back")
+            .await
+            .unwrap()
+            .unwrap()
+            .notice
+            .text,
+        "Billing export | stopped: Invoice mail",
+        "main told to carry on only what the person didn't stop"
+    );
 }
 
 pub(super) async fn retirements(store: &dyn BossStore) {
@@ -3726,6 +3789,22 @@ async fn unanswered_questions_go_to_main(store: &dyn BossStore) {
     let answered = taken_unanswered(store, channel.id, "asked:answered", None).await;
     let looked = taken_unanswered(store, channel.id, "asked:looked", None).await;
     assert!(store.mark_waited(channel.id, looked).await.unwrap());
+    let unfinished = store
+        .record(&notice(channel.id, NoticeKind::Asked, "asked:unfinished"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(store.mark_waited(channel.id, unfinished).await.unwrap());
+    let given = store
+        .record(&notice(channel.id, NoticeKind::Asked, "asked:given"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(store
+        .claim_ask(channel.id, given, Utc::now())
+        .await
+        .unwrap());
+    assert!(store.mark_waited(channel.id, given).await.unwrap());
     store
         .record(&notice(channel.id, NoticeKind::Asked, "asked:pending"))
         .await
@@ -3773,8 +3852,12 @@ async fn unanswered_questions_go_to_main(store: &dyn BossStore) {
     );
     assert_eq!(
         open_asked(store, main.id).await,
-        HashSet::from(["asked:taken".to_string(), "asked:pending".to_string()]),
-        "never one answered or looked past"
+        HashSet::from([
+            "asked:taken".to_string(),
+            "asked:pending".to_string(),
+            "asked:unfinished".to_string(),
+        ]),
+        "one looked past that no turn finished too; never one answered, finished or given the person"
     );
     assert!(
         !store.retire_due(main.id).await.unwrap(),
@@ -4140,6 +4223,7 @@ mod memory {
         families,
         retirements,
         unanswered_questions_go_to_main,
+        stopped_channels_work_waits_on_the_person,
         open_cap,
         archiving,
         charges,
@@ -4260,6 +4344,7 @@ mod postgres {
         families,
         retirements,
         unanswered_questions_go_to_main,
+        stopped_channels_work_waits_on_the_person,
         open_cap,
         archiving,
         charges,

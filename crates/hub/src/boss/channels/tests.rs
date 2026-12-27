@@ -6,7 +6,7 @@ use workforce_common::session::{InMemorySessionStore, SessionMessage};
 
 use super::*;
 use crate::boss::store::{
-    Holder, ItemKind, ItemState, MemoryBossStore, Notice, NoticeState, PauseWhy,
+    Holder, ItemKind, ItemState, MemoryBossStore, Notice, NoticeState, PauseWhy, STOPPED_WAITS_ON,
 };
 use crate::boss::BossKey;
 use crate::broadcast::BroadcastMessage;
@@ -917,6 +917,44 @@ async fn retired_ids(bosses: &Bosses, main: Uuid) -> Vec<Uuid> {
         .collect()
 }
 
+/// A stopped channel and a running one retired together: the work the
+/// person stopped comes back apart, waiting on them, and main is asked to
+/// carry on only the rest.
+#[tokio::test]
+async fn work_a_stopped_channel_held_comes_back_waiting_on_the_person() {
+    let bosses = Bosses::local(Arc::new(MemoryBossStore::default()));
+    let sessions = InMemorySessionStore::new();
+    let main = main_of(&bosses, &sessions).await;
+    let store = bosses.store.as_ref();
+    let now = Utc::now();
+    let work_of = |title: &str| WorkItem {
+        title: title.into(),
+        ..work::blank(Uuid::new_v4(), main.id, now, now)
+    };
+    let running = store.add_item(&work_of("Billing export")).await.unwrap();
+    let stopped = store.add_item(&work_of("Invoice mail")).await.unwrap();
+    legacy(&bosses, &sessions, &main, Some(&running), "row-1").await;
+    let held = legacy(&bosses, &sessions, &main, Some(&stopped), "row-2").await;
+    store.pause(held.id, PauseWhy::Stop, None).await.unwrap();
+
+    assert_eq!(retired_ids(&bosses, main.id).await.len(), 2);
+    let [told] = back_in_main(store, main.id).await.try_into().unwrap();
+    let (carry, left) = told.notice.text.split_once(STOPPED_SAID).unwrap();
+    assert!(carry.contains("Billing export"), "{carry}");
+    assert!(!carry.contains("Invoice mail"), "never carried on: {carry}");
+    assert!(left.contains("Invoice mail"), "{left}");
+    let now_stopped = store.item(stopped.id).await.unwrap().unwrap();
+    assert_eq!(
+        (now_stopped.state, now_stopped.waits_on.as_deref()),
+        (ItemState::Waiting, Some(STOPPED_WAITS_ON)),
+        "left waiting on the person"
+    );
+    assert_eq!(
+        store.item(running.id).await.unwrap().unwrap().state,
+        ItemState::Open
+    );
+}
+
 #[tokio::test]
 async fn retiring_twice_retires_each_child_once_and_wakes_main_once_with_the_work_that_came_back() {
     let bosses = Bosses::local(Arc::new(MemoryBossStore::default()));
@@ -1090,8 +1128,13 @@ async fn the_persons_words_left_for_a_retired_channel_reach_main_and_so_do_those
             .map(|n| n.notice.text)
             .collect::<Vec<String>>()
     };
+    let long = format!(
+        "Ship it tonight. {}",
+        "Check every region first. ".repeat(100)
+    );
+    let attached = "They attached, for view_attachment to open with its id as `reference`, or its name where none is given: \"plan.pdf\" (application/pdf, id \"a1\").";
     store
-        .record(&words("p1", "Ship it tonight."))
+        .record(&words("p1", &format!("{long}\n{attached}")))
         .await
         .unwrap()
         .unwrap();
@@ -1099,7 +1142,14 @@ async fn the_persons_words_left_for_a_retired_channel_reach_main_and_so_do_those
     retire(&bosses, main.id).await.unwrap();
     let [told] = wrote().await.try_into().unwrap();
     assert!(told.contains("a retired channel"), "{told}");
-    assert!(told.contains("Ship it tonight."), "{told}");
+    assert!(
+        told.contains(long.trim_end()),
+        "whole, past 2,000 characters: {told}"
+    );
+    assert!(
+        told.contains("\"plan.pdf\""),
+        "with what they attached: {told}"
+    );
     let left = store.noticed(channel.id, "p1").await.unwrap().unwrap();
     assert_eq!(left.state, NoticeState::Done, "left done in the channel");
 
