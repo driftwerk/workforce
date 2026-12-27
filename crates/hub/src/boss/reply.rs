@@ -71,16 +71,17 @@ pub(crate) struct Reply {
     pub finished: Option<Uuid>,
     /// The asks it answers, wherever they were said.
     pub answers: Vec<Uuid>,
-    /// The asks of all the person's words the turn heard.
-    pub heard: Vec<Uuid>,
+    /// The key of what the turn heard: its conversation, that one's start
+    /// and the asks of all the person's words it was given ([`heard_of`]).
+    pub heard: String,
     /// The id it is posted as: of the person's words the turn heard and its
     /// own, so the same answer to words given again after a lost turn is
     /// posted once ([`reply_id`]).
     pub id: String,
     /// Whether an earlier turn was given the person's words or the brief on
     /// them too, one lost before it ended ([`BossTurn::given_again`]): a
-    /// reply it posted to the same words is then this one, however worded,
-    /// unless only this one finishes what they asked
+    /// reply it posted having heard the same, which finished what they
+    /// asked, is then this one, however worded
     /// ([`crate::desk_surface::Once`]).
     pub regiven: bool,
 }
@@ -157,7 +158,7 @@ pub(crate) async fn reply(
         },
         id: reply_id(c, &heard, text),
         answers: answering.iter().map(|o| o.id(c)).collect(),
-        heard: heard.clone(),
+        heard: Uuid::new_v5(&c.id, heard_of(c, &heard).as_bytes()).to_string(),
         regiven: turn.given_again(),
         text: text.to_string(),
         finished,
@@ -352,14 +353,20 @@ fn goes_on(call: &ToolInvocation) -> bool {
 /// replies with the same words, so they are posted once however often they
 /// are given, and a different answer is posted as a reply of its own.
 fn reply_id(c: &Conversation, heard: &[Uuid], text: &str) -> String {
+    Uuid::new_v5(
+        &c.id,
+        format!("{}:{}", heard_of(c, heard), squeezed(text)).as_bytes(),
+    )
+    .to_string()
+}
+
+/// What a turn of `c` heard, given the asks `heard`: the start of `c` it is
+/// of, and those asks in order.
+fn heard_of(c: &Conversation, heard: &[Uuid]) -> String {
     let starts = c.child.as_ref().map_or(0, |k| k.starts);
     let ids: BTreeSet<String> = heard.iter().map(Uuid::to_string).collect();
     let ids: Vec<String> = ids.into_iter().collect();
-    Uuid::new_v5(
-        &c.id,
-        format!("reply:{starts}:{}:{}", ids.join(","), squeezed(text)).as_bytes(),
-    )
-    .to_string()
+    format!("reply:{starts}:{}", ids.join(","))
 }
 
 /// The person's words the turn of `c` that left `result` heard, and the
@@ -417,22 +424,28 @@ pub(crate) async fn deliver(
             }
         }
     }
-    if let Err(e) = left_owed(store, &reply.answers).await {
+    if let Err(e) = left_owed(store, c, &reply.answers).await {
         tracing::error!(conversation = %c.id, turn = turn.id(), error = %format!("{e:#}"), "a boss turn's reply was never delivered and its asks couldn't be left unanswered: the person may never hear it");
     }
     None
 }
 
-/// Leaves the asks `ids` owed a reply: unreplied, and open again where the
-/// turn closed them, so they are still the person's to be answered however
-/// its end goes.
-async fn left_owed(store: &dyn BossStore, ids: &[Uuid]) -> eyre::Result<()> {
+/// Leaves the asks `ids` owed a reply where `c` still holds them and
+/// nothing answered them whole meanwhile ([`asks::answered_whole`]):
+/// unreplied, and open again where the turn closed them, so they are still
+/// the person's to be answered however its end goes.
+async fn left_owed(store: &dyn BossStore, c: &Conversation, ids: &[Uuid]) -> eyre::Result<()> {
+    let mut owed = Vec::new();
     for id in ids {
-        let closed = store
+        let Some(ask) = store
             .item(*id)
             .await?
-            .filter(|ask| ask.state == super::store::ItemState::Done);
-        if let Some(ask) = closed {
+            .filter(|ask| ask.held_by == c.holds() && !asks::answered_whole(ask))
+        else {
+            continue;
+        };
+        owed.push(ask.id);
+        if ask.state == super::store::ItemState::Done {
             store
                 .save_item(&WorkItem {
                     state: super::store::ItemState::Open,
@@ -443,15 +456,24 @@ async fn left_owed(store: &dyn BossStore, ids: &[Uuid]) -> eyre::Result<()> {
                 .await?;
         }
     }
-    store.unreplied(ids).await
+    store.unreplied(&owed).await
 }
 
 impl Reply {
+    /// The asks it names as it is told: the one it finishes, else all it
+    /// answers, so each is kept as replied to.
+    fn named(&self) -> &[Uuid] {
+        match &self.finished {
+            Some(one) => std::slice::from_ref(one),
+            None => &self.answers,
+        }
+    }
+
     /// How it is posted once however often it is told.
     fn once(&self) -> crate::desk_surface::Once<'_> {
         crate::desk_surface::Once {
             id: &self.id,
-            heard: &self.heard,
+            heard: Some(&self.heard),
             regiven: self.regiven,
             finishes: self.finished.is_some(),
         }
@@ -479,13 +501,13 @@ async fn told(
                 .overseer_named(&c.key.agent)
                 .ok_or("its boss no longer oversees")?;
             let b = crew.conversing_bound(&c.key.agent, &o.scope)?;
-            let finished: Vec<String> = reply.finished.iter().map(|id| work::handle(*id)).collect();
+            let named: Vec<String> = reply.named().iter().map(|id| work::handle(*id)).collect();
             let telling = Telling {
                 text: &reply.text,
                 place: reply.place.as_deref(),
                 kind: None,
                 done,
-                asks: &finished,
+                asks: &named,
                 answer: Some(reply.once()),
             };
             crew.tell_person(&b, &c, telling).await?
@@ -496,7 +518,7 @@ async fn told(
                 text: reply.text.clone(),
                 kind: None,
                 done,
-                named: reply.finished.as_slice(),
+                named: reply.named(),
                 answer: Some(reply.once()),
             };
             super::remote::tools::tell(&state, store, &c, telling).await?
@@ -1622,6 +1644,34 @@ mod tests {
             turn.closing(store.as_ref(), &c, &left).await,
             crate::boss::closing::Closing::Unanswered(vec!["dm:m1".into()])
         );
+    }
+
+    /// An undelivered reply leaves owed what crew.work closed, never what a
+    /// reaction answered whole meanwhile.
+    #[tokio::test]
+    async fn an_undelivered_reply_reopens_only_what_nothing_answered_whole() {
+        let (store, c, _) = heard(&["dm:m1", "dm:m2"]).await;
+        asks::replied(store.as_ref(), &c, None).await.unwrap();
+        let worked = store.item(ask_of(&c, "dm:m1")).await.unwrap().unwrap();
+        store
+            .save_item(&WorkItem {
+                state: crate::boss::store::ItemState::Done,
+                evidence: Some("PR 12 merged".into()),
+                done_at: Some(chrono::Utc::now()),
+                ..worked
+            })
+            .await
+            .unwrap();
+        asks::answered(store.as_ref(), &c, "dm:m2", &asks::reacted("👍"))
+            .await
+            .unwrap();
+        let both = [ask_of(&c, "dm:m1"), ask_of(&c, "dm:m2")];
+        left_owed(store.as_ref(), &c, &both).await.unwrap();
+        let worked = store.item(both[0]).await.unwrap().unwrap();
+        assert!(asks::unreplied(&worked), "{worked:?}");
+        let reacted = store.item(both[1]).await.unwrap().unwrap();
+        assert_eq!(reacted.state, crate::boss::store::ItemState::Done);
+        assert!(reacted.replied_at.is_some(), "{reacted:?}");
     }
 
     #[tokio::test]
