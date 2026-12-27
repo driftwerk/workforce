@@ -18,8 +18,7 @@
 //!   one that doesn't fit is the row's). The text's decision lines, what
 //!   it kept and what still waits are the rows' own words. Off, failed or
 //!   past the day's ceiling, all of it is written plainly from the rows.
-//!   Past its bound ([`WRITE_WITHIN`]) nothing is written that time: the
-//!   next look writes it.
+//!   So is all of it past the writer's bound ([`WRITE_WITHIN`]).
 //! - **Where.** At Act and Act fully the update is its own message
 //!   (`DeliveryKind::Update`). At Watch and Suggest it is handed to a
 //!   check-in, whose message (with its suggestions) is the one post; with
@@ -493,20 +492,20 @@ impl CrewHub {
     /// The session paragraphs and decision lines of `b`: the cheap
     /// model's in the boss's voice when it is on and may be asked, else
     /// plainly from the rows; any it leaves out (or writes out of bounds)
-    /// plainly too. An error when the model outlasts its bound
-    /// ([`WRITE_WITHIN`]): nothing is written this time.
+    /// plainly too, as is all of it past the model's bound
+    /// ([`WRITE_WITHIN`]).
     pub(super) async fn composed(
         &self,
         boss: &str,
         owner: &str,
         o: &Oversight,
         b: &Batch,
-    ) -> eyre::Result<(
+    ) -> (
         Vec<UpdateSession>,
         Vec<DecisionLine>,
         Option<String>,
         HashMap<Uuid, write::Written>,
-    )> {
+    ) {
         let mut written = update::Composed::default();
         let writer = self.update_writer.lock().clone();
         // Only what it did is worth the model's words, the newest first: the
@@ -548,7 +547,7 @@ impl CrewHub {
                 user.push_str(&update::composer_decisions(&acted));
                 let made = self
                     .write_by(&*writer, billing, by, (boss, owner, &user))
-                    .await?;
+                    .await;
                 match made {
                     Ok(answer) => match update::parse_composed(&answer) {
                         Some(got) => written = got,
@@ -572,7 +571,7 @@ impl CrewHub {
                     user.push_str(&update::reask_for(&long, &broken));
                     let made = self
                         .write_by(&*writer, billing, by, (boss, owner, &user))
-                        .await?;
+                        .await;
                     match made.map(|a| update::parse_composed(&a)) {
                         Ok(Some(again)) => {
                             written = update::merge_composed(std::mem::take(&mut written), again)
@@ -608,19 +607,19 @@ impl CrewHub {
             .collect();
         let decisions = update::decision_lines(&b.decisions, &written.decisions);
         let headline = written.headline.as_deref().and_then(update::headline_line);
-        Ok((sessions, decisions, headline, written.said))
+        (sessions, decisions, headline, written.said)
     }
 
-    /// `writer`'s answer to `user` for `boss`'s update, by `by`, its call
-    /// paid as taken under `billing`, or given back when it failed or ran
-    /// out of time; an error past `by`.
+    /// `writer`'s answer to `user` for `boss`'s update, failed past `by`:
+    /// its call paid as taken under `billing`, or given back when it
+    /// failed.
     async fn write_by(
         &self,
         writer: &dyn UpdateWriter,
         billing: workforce_desk::account::Billing,
         by: tokio::time::Instant,
         (boss, owner, user): (&str, &str, &str),
-    ) -> eyre::Result<eyre::Result<String>> {
+    ) -> eyre::Result<String> {
         let made = tokio::time::timeout_at(
             by,
             writer.write_billed(boss, owner, update::COMPOSER_SYSTEM, user),
@@ -631,8 +630,8 @@ impl CrewHub {
             _ => Err(()),
         };
         self.desk.update_paid(billing, paid).await;
-        made.map(|m| m.map(|(answer, _)| answer))
-            .map_err(|_| eyre::eyre!("the update's writer ran past its bound"))
+        made.map_err(|_| eyre::eyre!("the update's writer ran past its bound"))?
+            .map(|(answer, _)| answer)
     }
 
     /// What of `c`'s items for `b`'s sessions breaks the writing contract
@@ -735,8 +734,7 @@ impl CrewHub {
         }
     }
 
-    /// `b` written as an update for `owner`: its extras and its text; an
-    /// error when its writer ran past its bound ([`Self::composed`]).
+    /// `b` written as an update for `owner`: its extras and its text.
     pub(super) async fn written(
         &self,
         boss: &str,
@@ -744,8 +742,8 @@ impl CrewHub {
         o: &Oversight,
         b: &Batch,
         now: DateTime<Utc>,
-    ) -> eyre::Result<(MentionedUpdate, String, bool)> {
-        let (sessions, decisions, headline, wrote) = self.composed(boss, owner, o, b).await?;
+    ) -> (MentionedUpdate, String, bool) {
+        let (sessions, decisions, headline, wrote) = self.composed(boss, owner, o, b).await;
         let tz = self.desk.timezone();
         let composed_headline = headline.is_some();
         let full = self.level_now(boss, o).0 == workforce_common::oversight::Level::Full;
@@ -902,7 +900,7 @@ impl CrewHub {
             .map(BossDecision::said)
             .collect();
         let text = update::render(&u, &decided);
-        Ok((u, text, composed_headline))
+        (u, text, composed_headline)
     }
 
     /// Looks at every boss's update once: sends one written but not yet
@@ -1140,7 +1138,7 @@ impl CrewHub {
             .await
             .unwrap_or_default();
         let b = self.batch(service, o, state, now, Some(since)).await;
-        let (mut u, _, composed) = self.written(boss, owner, o, &b, now).await?;
+        let (mut u, _, composed) = self.written(boss, owner, o, &b, now).await;
         let mut lines: Vec<(SectionKey, Said)> = Vec::new();
         // What the person can answer or lift, each with its session.
         for n in &u.needs_you {
@@ -1340,7 +1338,7 @@ impl CrewHub {
         now: DateTime<Utc>,
         handed: bool,
     ) -> eyre::Result<Pending> {
-        let (u, text, _) = self.written(boss, owner, o, b, now).await?;
+        let (u, text, _) = self.written(boss, owner, o, b, now).await;
         let p = Pending {
             id: Uuid::new_v4(),
             text,
@@ -1910,9 +1908,10 @@ fn marker(p: &Pending) -> String {
 const GATHER_WAIT: std::time::Duration = std::time::Duration::from_secs(2 * 60);
 
 /// The longest an update's writer takes over one update, its re-ask
-/// included. A gather writes at most twice (a roundup with nothing to
-/// say, then the update), so it is done within [`GATHER_WAIT`]: a wake-up
-/// never stops waiting for a look that may still post.
+/// included, before the update is written plainly. A gather writes at
+/// most twice (a roundup with nothing to say, then the update), so it is
+/// done within [`GATHER_WAIT`]: a wake-up never stops waiting for a look
+/// that may still post.
 pub(super) const WRITE_WITHIN: std::time::Duration = std::time::Duration::from_secs(45);
 
 const _: () = assert!(2 * WRITE_WITHIN.as_secs() < GATHER_WAIT.as_secs());

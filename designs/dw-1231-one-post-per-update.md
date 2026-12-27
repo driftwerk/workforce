@@ -98,10 +98,12 @@ re-ask included: `WRITE_WITHIN` (45 seconds), through `write_by`. Each call is p
 it was taken, or given back when it fails or runs out of time.
 
 A gather writes at most twice: a roundup with nothing to say, then the update. A constant
-assertion keeps `2 * WRITE_WITHIN` below `GATHER_WAIT`. Past the deadline, `composed`,
-`written`, `pend`, `roundup` and `catch_up` return an error, and nothing is pended this
-round. The look logs it and lets go, and the waiting wake-up gathers the update itself and
-carries it as the one post. Otherwise the next look writes it.
+assertion keeps `2 * WRITE_WITHIN` below `GATHER_WAIT`. Past the deadline the writer has
+failed, and the update is written plainly from the rows, as for any failed writer. It is
+still pended and handed, so the look lets go well within the wait, and the waiting
+wake-up carries it as the one post. A wake-up whose own writer runs out of time carries
+it written plainly too. Nothing is dropped: neither a roundup the person asked for nor a
+catch-up.
 
 ## Edge cases
 
@@ -122,8 +124,9 @@ carries it as the one post. Otherwise the next look writes it.
 - **A failed mark:** a wake-up's check-in answered but `answered` failed to keep it told.
   A look queued behind the mind finds the answer by its marker, marks it told, and posts
   nothing.
-- **A writer slower than its bound:** the look writes nothing this round and lets go well
-  within `GATHER_WAIT`. A waiting wake-up gathers and carries the update. One post.
+- **A writer slower than its bound:** the update is written plainly and pended within
+  `GATHER_WAIT`. A waiting wake-up carries it, or else the look's own check-in does. One
+  post.
 
 ## Not covered here
 
@@ -155,8 +158,12 @@ a writer that holds its first write until the test lets it go:
   when an answered check-in for its update is kept unmarked. Once the mind is free, the
   look marks the update told and adds no check-in.
 - **A gather past its bound:** the look's writer outlasts a shortened bound while a
-  wake-up waits. The look writes nothing, and the wake-up carries the update as the one
-  post.
+  wake-up waits. The look writes the update plainly and lets go, and the wake-up carries it
+  as the one post.
+- **A wake-up's own gather past its bound:** with no look running, the wake-up carries the
+  update written plainly, and a look after adds nothing.
+- **A wake-up about an assignment** waits for the boss's busy mind before its check-in
+  begins.
 - **Looks behind a busy mind:** one look's check-in waits for the mind, a second look queues
   nothing more, and once the mind is free there is one post.
 - `at_suggest_the_check_in_is_the_one_post` is unchanged.

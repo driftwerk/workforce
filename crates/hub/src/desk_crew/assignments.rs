@@ -1458,7 +1458,13 @@ impl CrewHub {
     }
 
     /// Wakes `boss` with `line` about `session`, raised as `about`.
-    fn wake_about(self: &Arc<Self>, boss: &str, session: Uuid, about: String, line: String) {
+    pub(super) fn wake_about(
+        self: &Arc<Self>,
+        boss: &str,
+        session: Uuid,
+        about: String,
+        line: String,
+    ) {
         let Some((service, o)) = self.overseer_named(boss) else {
             tracing::info!(%boss, line, "an assignment's news has no boss here to wake");
             return;

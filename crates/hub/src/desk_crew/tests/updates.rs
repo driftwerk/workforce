@@ -866,16 +866,16 @@ async fn a_queued_look_after_a_failed_mark_posts_nothing_more() {
     .await;
 }
 
-/// A look whose writer outlasts its bound writes nothing: the wake-up
-/// waiting for it gathers the update itself and carries it as the one
-/// post.
+/// A look whose writer outlasts its bound writes the update plainly and
+/// lets go in time for the wake-up waiting for it, which carries it as
+/// the one post.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_gather_past_its_bound_leaves_the_wake_up_the_one_post() {
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
         let since = chrono::Utc::now();
         let (overseer, crew, d, writer, _llm) = suggesting_by_hand(dir.path(), pool).await;
-        crew.set_update_write_within(Duration::from_secs(1));
+        crew.set_update_write_within(Duration::from_secs(2));
         let looking = {
             let (crew, writer) = (Arc::clone(&crew), Arc::clone(&writer));
             tokio::spawn(async move {
@@ -889,10 +889,70 @@ async fn a_gather_past_its_bound_leaves_the_wake_up_the_one_post() {
             writer.entered().then_some(())
         })
         .await;
-        assert!(woken(&crew).await.unwrap(), "the wake-up ran");
+        let wake = woken(&crew);
+        eventually("the wake-up holding the mind", async || {
+            (!crew.mind_free("desk")).then_some(())
+        })
+        .await;
+        assert!(!looking.is_finished(), "the look still gathering");
+        assert!(wake.await.unwrap(), "the wake-up ran");
         looking.await.unwrap();
         crew.look_at_updates().await;
         told_once(&overseer, &d, since, 1, true).await;
+    })
+    .await;
+}
+
+/// A wake-up whose own writer outlasts its bound carries the update
+/// written plainly, as its one post.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wake_ups_gather_past_its_bound_still_carries_its_update() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let since = chrono::Utc::now();
+        let (overseer, crew, d, _writer, _llm) = suggesting_by_hand(dir.path(), pool).await;
+        crew.set_update_write_within(Duration::from_millis(300));
+        assert!(woken(&crew).await.unwrap(), "the wake-up ran");
+        crew.look_at_updates().await;
+        told_once(&overseer, &d, since, 1, true).await;
+    })
+    .await;
+}
+
+/// A wake-up about an assignment waits for the boss's busy mind before
+/// its check-in begins.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wake_up_about_an_assignment_waits_for_the_busy_mind() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let since = chrono::Utc::now();
+        let (_overseer, crew, d, writer, _llm) = suggesting_by_hand(dir.path(), pool).await;
+        writer.open.notify_one();
+        let free = Arc::new(tokio::sync::Notify::new());
+        let busy = {
+            let (crew, free) = (Arc::clone(&crew), Arc::clone(&free));
+            tokio::spawn(async move { crew.with_mind("desk", "a test", free.notified()).await })
+        };
+        eventually("the mind busy", async || {
+            (!crew.mind_free("desk")).then_some(())
+        })
+        .await;
+        let s = uuid::Uuid::new_v4();
+        crew.wake_about(
+            "desk",
+            s,
+            format!("assignment:{s}"),
+            "acme-web finished its assignment.".into(),
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let wake_ups = async || d.store().wake_ups_since("desk", since).await.unwrap();
+        assert_eq!(wake_ups().await, 0, "begun beside the busy mind");
+        free.notify_one();
+        busy.await.unwrap();
+        eventually("the wake-up's check-in", async || {
+            (wake_ups().await == 1).then_some(())
+        })
+        .await;
     })
     .await;
 }
