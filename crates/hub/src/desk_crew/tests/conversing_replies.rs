@@ -4,7 +4,7 @@
 //! already told never delivered twice.
 
 use uuid::Uuid;
-use workforce_common::channels::desk::DeskMark;
+use workforce_common::channels::desk::{DeskMark, Weight};
 use workforce_common::session::SessionMessage;
 
 use super::conversing::{conversing, heard, with_stores};
@@ -19,7 +19,9 @@ const DIAGRAM: &str = "The release flow:\n\n```mermaid\nflowchart LR\n  A[Build]
 const TABLE: &str =
     "Grouped by state:\n\n| Ticket | State |\n|---|---|\n| Billing | Done |\n| Auth | Open |";
 
-/// A conversing boss's main conversation, readied, with what runs it.
+/// A conversing boss's main conversation, readied, with what runs it: its
+/// crew's loops stopped, so no sweep retires a child and no round runs but
+/// as the test runs it.
 struct Main {
     overseer: Arc<AgentService>,
     crew: Arc<CrewHub>,
@@ -33,7 +35,7 @@ struct Main {
 impl Main {
     async fn readied(pool: workforce_postgres::PostgresPool, store: &Arc<dyn BossStore>) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let (overseer, crew, desk, llm) = overseeing_conversing(
+        let (overseer, crew, desk, llm) = overseeing_conversing_unswept(
             dir.path(),
             pool,
             &conversing("act", "nudge = true"),
@@ -106,6 +108,18 @@ fn told(rows: &[SessionMessage]) -> Vec<&str> {
         .filter(|m| m.desk.as_ref().is_some_and(|mark| mark.told))
         .map(|m| m.content.as_str())
         .collect()
+}
+
+/// Whether `rows` keep `text` as a working note the model reads, weighed
+/// routine.
+fn kept_quiet(rows: &[SessionMessage], text: &str) -> bool {
+    rows.iter().any(|m| {
+        m.content == text
+            && m.is_replayed()
+            && m.desk
+                .as_ref()
+                .is_some_and(|mark| mark.is_working_note() && mark.weight == Some(Weight::Routine))
+    })
 }
 
 /// The text of the working notes among `rows`.
@@ -308,9 +322,44 @@ async fn a_helper_main_started_answers_the_person_with_its_closing_words() {
             [DIAGRAM],
             "under their message in the DM"
         );
+        assert!(
+            kept_quiet(&main.rows(&helper), DIAGRAM),
+            "the helper still reads what it answered"
+        );
         let ask = store.item(ask.id).await.unwrap().unwrap();
         assert!(ask.replied_at.is_some(), "kept as its reply");
         assert_eq!(ask.state, ItemState::Done);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn main_s_reply_in_a_thread_stays_in_main_s_history() {
+    const SEED: &str = "Ticket 3 is merged.";
+    const ASKED: &str = "Which tickets are open?";
+    with_stores(|pool, store| async move {
+        let main = Main::readied(pool, &store).await;
+        let c = &main.c;
+        let parent = Uuid::new_v4().to_string();
+        crate::desk_surface::deliver_as(
+            &main.overseer,
+            PERSON,
+            &crate::boss::person::told_in(c, None),
+            crate::desk_surface::Delivery::told(SEED, None),
+            parent.clone(),
+        )
+        .await
+        .unwrap();
+        let given = heard(&store, c, &format!("thread:{parent}:m1"), ASKED).await;
+        says_once(&main.llm, ASKED, TABLE).await;
+
+        let closing = main.turn(c, &given, ASKED).await;
+
+        assert_eq!(closing, Closing::Answered);
+        assert_eq!(told(&main.rows_in(Some(&parent))), [TABLE], "in the thread");
+        let own = main.rows(c);
+        assert_eq!(told(&own), [SEED], "never told in the DM");
+        assert!(kept_quiet(&own, TABLE), "main still reads what it answered");
     })
     .await;
 }

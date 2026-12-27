@@ -1114,8 +1114,9 @@ async fn attempt(
 }
 
 /// The row of session `session_id` that answers `turn`: once its reply was
-/// `told`, that reply when it is in the session, its closing note taken
-/// out; else its closing note.
+/// `told` in that session, the reply, its closing note taken out; once told
+/// elsewhere, none, its closing note kept for the model and weighed
+/// routine; else its closing note.
 fn answered_by(
     sessions: &dyn SessionStore,
     session_id: &str,
@@ -1124,18 +1125,21 @@ fn answered_by(
 ) -> Option<String> {
     let session = sessions.get(session_id).ok().flatten()?;
     let row = super::closing::closing_row(&session, turn);
-    match told {
-        Some(id) => {
+    let here = |id: &str| session.messages.iter().any(|m| m.id == id);
+    match (told, row) {
+        (Some(id), row) if here(id) => {
             if let Some(row) = row {
                 super::closing::unshown(sessions, session_id, &row);
             }
-            session
-                .messages
-                .iter()
-                .any(|m| m.id == id)
-                .then(|| id.to_string())
+            Some(id.to_string())
         }
-        None => row,
+        (Some(_), row) => {
+            if let Some(row) = row {
+                super::closing::quieted(sessions, session_id, &row);
+            }
+            None
+        }
+        (None, row) => row,
     }
 }
 

@@ -774,9 +774,47 @@ pub(crate) fn closing_row(session: &Session, turn: &BossTurn) -> Option<String> 
         .map(|m| m.id.clone())
 }
 
+/// How often the closing note of a turn whose reply was told is weighed
+/// again before it is left as it was.
+const QUIETING: usize = 3;
+
+/// Weighs the closing note `row` of session `session_id` routine, its words
+/// told the person as the turn's reply in another session, where the model
+/// that said them never reads them: kept for it, never shown as news.
+/// Against the session as it is stored; one that couldn't be is logged and
+/// left.
+pub(crate) fn quieted(sessions: &dyn SessionStore, session_id: &str, row: &str) {
+    let quiet = || -> eyre::Result<bool> {
+        let Some(mut session) = sessions.get(session_id)? else {
+            return Ok(true);
+        };
+        let Some(mark) = session
+            .messages
+            .iter_mut()
+            .find(|m| m.id == row)
+            .and_then(|m| m.desk.as_mut())
+        else {
+            return Ok(true);
+        };
+        mark.weight = Some(Weight::Routine);
+        sessions.save_if_current(&session, &[])
+    };
+    for _ in 0..QUIETING {
+        match quiet() {
+            Ok(false) => continue,
+            Ok(true) => return,
+            Err(e) => {
+                tracing::warn!(session = session_id, error = %format!("{e:#}"), "a told reply's closing note couldn't be weighed routine");
+                return;
+            }
+        }
+    }
+}
+
 /// Takes the closing note `row` out of session `session_id`, its words
-/// told the person as the turn's reply on a row of their own, so no setting
-/// ever shows them twice. One that couldn't be is logged and left.
+/// told the person as the turn's reply on a row of their own in the same
+/// session, which the model reads instead, so no setting ever shows them
+/// twice. One that couldn't be is logged and left.
 pub(crate) fn unshown(sessions: &dyn SessionStore, session_id: &str, row: &str) {
     if let Err(e) = sessions.delete_message(session_id, row) {
         tracing::warn!(session = session_id, error = %format!("{e:#}"), "a told reply's closing note couldn't be taken out");

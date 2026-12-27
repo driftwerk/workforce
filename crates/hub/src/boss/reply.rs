@@ -43,13 +43,6 @@ const WHERE: [&str; 9] = [
 /// What a call's output carries when a routed approval stopped the run:
 /// the work waits on the approver.
 const ROUTED: &str = "approval_request_id";
-/// The calls whose work goes on past the turn: a card the person is to
-/// answer, a session started, a wait.
-const GOES_ON: [&str; 3] = [
-    crate::desk_crew::ASK,
-    super::tools::START,
-    super::watch::WATCH,
-];
 
 /// Where a boss conversation's turns tell the person.
 #[derive(Clone)]
@@ -114,7 +107,7 @@ impl Owed {
 /// [`Said::answers`]), or any is and those words hold a block no tell
 /// carried. They finish the one ask they answer where they go, unless the
 /// turn ran out of rounds, waits on an approver or left work going on
-/// ([`GOES_ON`]).
+/// ([`goes_on`]).
 pub(crate) async fn reply(
     store: &dyn BossStore,
     c: &Conversation,
@@ -156,9 +149,9 @@ pub(crate) async fn reply(
         .filter(|_| !repeats)?;
     let thread = last.thread();
     let finishes = !result.hit_round_cap
-        && !calls.iter().any(|t| {
-            t.output.get(ROUTED).is_some() || (t.success && GOES_ON.contains(&t.tool_name.as_str()))
-        });
+        && !calls
+            .iter()
+            .any(|t| t.output.get(ROUTED).is_some() || goes_on(t));
     let here: Vec<&&Owed> = answering
         .iter()
         .filter(|o| !main || o.thread() == thread)
@@ -182,6 +175,21 @@ pub(crate) async fn reply(
         text,
         finished,
     })
+}
+
+/// Whether `call` left work going on past its turn: a card put to the
+/// person, a session started, a wait set.
+fn goes_on(call: &ToolInvocation) -> bool {
+    call.success
+        && match call.tool_name.as_str() {
+            crate::desk_crew::ASK => call
+                .input
+                .get("action")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .is_none_or(|action| action.is_empty() || action == "ask"),
+            name => name == super::tools::START || name == super::watch::WATCH,
+        }
 }
 
 /// The id `c` posts the reply of a turn that heard the asks `heard` as:
@@ -789,6 +797,20 @@ mod tests {
                 Some(ask_of(&c, "dm:m1")),
                 "{tool} that failed leaves nothing going on"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_card_settled_or_listed_leaves_nothing_going_on() {
+        for action in ["settle", "open"] {
+            let (store, c, turn) = heard(&["dm:m1"]).await;
+            let card = json!({ "action": action, "id": "i-1" });
+            let left = closing(
+                "Settled.",
+                vec![tool_call(crate::desk_crew::ASK, card, true)],
+            );
+            let replied = reply(store.as_ref(), &c, &turn, &left).await.unwrap();
+            assert_eq!(replied.finished, Some(ask_of(&c, "dm:m1")), "{action}");
         }
     }
 
