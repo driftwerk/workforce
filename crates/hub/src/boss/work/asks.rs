@@ -5,8 +5,10 @@
 //! most [`CARRIES_MAX`] times and further apart each time; past that it
 //! waits on the person, who is told the boss stalled on it. Only the boss
 //! closes an ask, never the hub on its behalf: with `crew.work`, by saying
-//! `done` as it tells the person, or by a reaction that is the whole answer;
-//! and only once it replied to them where they asked it ([`replied`]).
+//! `done` as it tells the person, by a reaction that is the whole answer,
+//! or by ending a turn with its reply to them while it waits on nothing for
+//! it ([`closed_by_reply`]); and only once it replied to them where they
+//! asked it ([`replied`]).
 
 use std::collections::HashSet;
 
@@ -147,8 +149,8 @@ pub async fn answered(
 
 /// What the boss is told when it closes an ask it never replied to.
 pub const UNREPLIED: &str = "Not closed: you haven't replied to the person since they asked \
-     this, and only crew.tell_person reaches them: your other words are working notes. Send them \
-     your answer with crew.tell_person first (done: true closes it as you tell them).";
+     this. End this turn with your answer to them, which closes it unless it waits on something, \
+     or send it with crew.tell_person (done: true closes it as you tell them).";
 
 /// Whether the person still waits on a reply to `ask`, one of theirs: it is
 /// open, and nothing the boss said since reached them where they asked it.
@@ -397,6 +399,12 @@ pub async fn told_naming(
             said
         }
     }
+}
+
+/// Whether the boss's reply to the person, ending its turn, closes `ask`,
+/// one of theirs to `c`: `c` holds it open itself, with nothing it waits on.
+pub(crate) fn closed_by_reply(c: &Conversation, ask: &WorkItem) -> bool {
+    holds(c, ask) && stalled(ask)
 }
 
 /// Whether `item` is an ask the boss holds open with nothing it waits on:

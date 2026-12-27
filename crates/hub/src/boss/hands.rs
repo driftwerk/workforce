@@ -1067,6 +1067,12 @@ async fn attempt(
     drop(watching);
     alive.abort();
     let _ = alive.await;
+    if let (Ending::Finished(Ok(result)), Some(crew)) = (
+        &conducted.ending,
+        seat.crew.as_ref().and_then(Weak::upgrade),
+    ) {
+        super::reply::deliver(&crew, turns.bosses.store.as_ref(), c, turn, result).await;
+    }
     let (ended, reply_id) = match &conducted.ending {
         Ending::Finished(Ok(result)) => (
             Ended::Kept {
