@@ -4,6 +4,8 @@
 //! conversation with its own turns, inbox and transcript, so none of them
 //! waits on another; its Desk view is the thread on a row of main's DM.
 
+use std::collections::HashSet;
+
 use chrono::{DateTime, Utc};
 use eyre::{eyre, Result};
 use uuid::Uuid;
@@ -198,6 +200,39 @@ pub(crate) const ARCHIVE_AFTER: chrono::Duration = chrono::Duration::days(7);
 /// sweep finds them: how many.
 pub(crate) async fn archive(store: &dyn BossStore) -> Result<u64> {
     store.archive_due(store.now().await? - ARCHIVE_AFTER).await
+}
+
+/// The rows of `person`'s DM with the boss `agent` whose threads are
+/// retired children no helper took up, and on which no other child stands:
+/// kept, but left out of the DM's threads.
+pub(crate) async fn retired_rows(
+    store: &dyn BossStore,
+    person: &str,
+    agent: &str,
+) -> Result<HashSet<String>> {
+    let mut children = Vec::new();
+    for main in store
+        .of_person(person)
+        .await?
+        .iter()
+        .filter(|c| c.key.agent == agent)
+    {
+        children.extend(
+            store
+                .children(main.id, true)
+                .await?
+                .into_iter()
+                .filter_map(|c| c.child),
+        );
+    }
+    let (retired, standing): (Vec<Child>, Vec<Child>) = children
+        .into_iter()
+        .partition(|k| k.is_retired() && k.helps().is_none());
+    Ok(retired
+        .into_iter()
+        .map(|k| k.anchor)
+        .filter(|row| standing.iter().all(|k| &k.anchor != row))
+        .collect())
 }
 
 /// How many children a family keeps open at once.

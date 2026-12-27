@@ -2847,6 +2847,19 @@ pub(super) async fn retirements(store: &dyn BossStore) {
             "left as it was"
         );
     }
+    let retired_rows =
+        || crate::boss::channels::retired_rows(store, &main.key.person, &main.key.agent);
+    assert_eq!(
+        retired_rows().await.unwrap(),
+        HashSet::from(["row-goal", "row-thread", "row-old"].map(String::from)),
+        "the retired ones' rows, never the Watch's or a helper's"
+    );
+    assert!(
+        crate::boss::channels::retired_rows(store, &main.key.person, "another-boss")
+            .await
+            .unwrap()
+            .is_empty()
+    );
     for i in [goal.id, task.id, extra.id, shipped.id, follow_up.id] {
         assert_eq!(
             store.item(i).await.unwrap().unwrap().held_by,
@@ -2986,6 +2999,15 @@ pub(super) async fn retirements(store: &dyn BossStore) {
         .unwrap();
     let k = adopted.child.unwrap();
     assert_eq!(adopted.id, thread.id, "a retired thread is adopted");
+    store
+        .ensure_helper(Uuid::new_v4(), &main, Uuid::new_v4(), "row-old")
+        .await
+        .unwrap();
+    assert_eq!(
+        retired_rows().await.unwrap(),
+        HashSet::from(["row-goal".to_string()]),
+        "a row a helper stands on is the helper's"
+    );
     assert_eq!(
         (k.helps(), k.state, k.retired_at, k.archived_at),
         (Some(other), ChannelState::Open, None, None)
