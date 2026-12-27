@@ -917,23 +917,28 @@ impl CrewHub {
 
     /// What `view`'s own merge of a pull request in request `p` is at Act
     /// fully under `boss`: refused while a check failed or still runs at
-    /// its head, or none ran ([`workforce_desk::Desk::merge_refused`]); else
-    /// allowed at once, or, while the person has standing directives, none:
-    /// the boss decides it by them.
+    /// its head, or none ran though one applies to its changes
+    /// ([`workforce_desk::Desk::merge_check`]); else allowed at once, or,
+    /// while the person has standing directives, none: the boss decides it
+    /// by them.
     async fn own_merge(
         &self,
         view: &SessionView,
         p: &PendingApproval,
         boss: &str,
     ) -> Option<Verdict> {
-        match self.desk.merge_refused(view.id, p).await {
-            Some(why) => Some(Verdict::Deny {
-                why,
-                instead: workforce_desk::plan::MERGE_INSTEAD.into(),
-            }),
-            None => (!self.desk.directed(boss).await)
-                .then(|| Verdict::Allow(workforce_desk::plan::MERGE_CHECKED.into())),
-        }
+        use workforce_desk::plan::{MergeCheck, MERGE_CHECKED, MERGE_INSTEAD};
+        let why = match self.desk.merge_check(view.id, p).await {
+            MergeCheck::Refused(why) => {
+                return Some(Verdict::Deny {
+                    why,
+                    instead: MERGE_INSTEAD.into(),
+                });
+            }
+            MergeCheck::NoneApply(why) => why,
+            MergeCheck::Passed => MERGE_CHECKED.into(),
+        };
+        (!self.desk.directed(boss).await).then(|| Verdict::Allow(why))
     }
 
     /// What `view`'s push straight to its default branch is at Act fully

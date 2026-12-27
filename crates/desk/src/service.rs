@@ -7626,7 +7626,7 @@ impl Desk {
                     .await
                 {
                     Some(charge::ServedCheck::Deny(why)) => Some(why),
-                    Some(charge::ServedCheck::Ask(_)) | None => None,
+                    Some(charge::ServedCheck::Ask(_) | charge::ServedCheck::Say(_)) | None => None,
                 },
             ),
             false => None,
@@ -7745,10 +7745,11 @@ impl Desk {
             },
             _ => None,
         };
-        let (held, asked) = match shipped {
-            Some(charge::ServedCheck::Deny(why)) => (Some(why), None),
-            Some(charge::ServedCheck::Ask(why)) => (None, Some(why)),
-            None => (None, None),
+        let (held, asked, beside) = match shipped {
+            Some(charge::ServedCheck::Deny(why)) => (Some(why), None, None),
+            Some(charge::ServedCheck::Ask(why)) => (None, Some(why), None),
+            Some(charge::ServedCheck::Say(words)) => (None, None, Some(words)),
+            None => (None, None, None),
         };
         // A session a boss served from a grant runs: every call Desk doesn't
         // judge safe for that boss is refused before it runs (asked, while
@@ -7768,7 +7769,13 @@ impl Desk {
             (None, None, true, _) => claude::allow_call(),
             (None, None, false, Some(charge::ServedCheck::Deny(why))) => claude::deny_call(&why),
             (None, None, false, Some(charge::ServedCheck::Ask(why))) => claude::ask_call(&why),
-            (None, None, false, None) => empty(),
+            // No decision, so it is asked or runs as it would.
+            (None, None, false, Some(charge::ServedCheck::Say(words))) => {
+                claude::context("PreToolUse", &words)
+            }
+            (None, None, false, None) => {
+                beside.map_or_else(empty, |words| claude::context("PreToolUse", &words))
+            }
         };
         // A tool hook heard: what is said beside a call's result reaches it.
         if matches!(hook, Hook::ToolStart { .. } | Hook::ToolEnd { .. }) {

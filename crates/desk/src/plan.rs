@@ -1902,6 +1902,61 @@ pub fn review_worktree(pr: &PrRef, head: &str) -> String {
 /// it.
 pub const MERGE_CHECKED: &str = "every check passed at the head it merges";
 
+/// What Desk makes of the checks of what a merge merges.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MergeCheck {
+    /// It goes ahead: every check passed, as far as GitHub said.
+    Passed,
+    /// It goes ahead with no check at the head of a pull request, as none
+    /// applies to its changes: that, in words.
+    NoneApply(String),
+    /// It doesn't: why.
+    Refused(String),
+}
+
+/// Whether the merge of `pr` at `pin`, where GitHub has no check, goes
+/// ahead: only when none `applies` to its changes. One that does hasn't
+/// started yet, and what Desk can't tell is no pass.
+pub fn merge_unchecked(
+    pr: &PrRef,
+    pin: &str,
+    base: &str,
+    applies: crate::applies::Applies,
+) -> MergeCheck {
+    use crate::applies::Applies;
+    match applies {
+        Applies::None => MergeCheck::NoneApply(format!(
+            "no check applies to what {pr} changes: none of the repository's workflows runs \
+             for it, and {base} requires none"
+        )),
+        Applies::These(checks) => MergeCheck::Refused(format!(
+            "No checks have reported on {pr} at {pin} yet, and these apply to its changes: {}.",
+            checks.join(", ")
+        )),
+        Applies::CantTell(why) => cant_tell(pr, pin, &why),
+    }
+}
+
+/// [`merge_unchecked`] when Desk can't tell whether a check applies, for
+/// `why`.
+pub fn cant_tell(pr: &PrRef, pin: &str, why: &str) -> MergeCheck {
+    MergeCheck::Refused(format!(
+        "No checks have reported on {pr} at {pin}, and Desk can't tell whether any applies to \
+         its changes: {}. If that stays so, say it to whoever runs you rather than merge it \
+         another way.",
+        why.trim_end_matches('.')
+    ))
+}
+
+/// [`MERGE_DIRECTED`], for a merge with no check that applies (`why`).
+pub fn merge_directed_unchecked(why: &str) -> String {
+    let said = why.strip_prefix("no ").map(|w| format!("No {w}"));
+    format!(
+        "{}. The person has standing directives, so Desk's boss decides this merge by them.",
+        said.unwrap_or_else(|| why.to_string())
+    )
+}
+
 /// Why a session's merge whose checks passed is asked of its boss while it
 /// acts fully and the person has standing directives.
 pub const MERGE_DIRECTED: &str = "Its checks passed; the person has standing directives, so \
@@ -2021,7 +2076,7 @@ fn pull_url(said: &str) -> Option<(String, i64)> {
 /// the check runs GitHub has at that head and `status` its commit statuses
 /// combined: only once some reported, none failed and none still runs;
 /// why not, else. No check at all is no pass: right after a push GitHub
-/// has none yet.
+/// has none yet. Whether none is all there will be is [`merge_unchecked`]'s.
 pub fn merge_gate(
     pr: &PrRef,
     pin: &str,

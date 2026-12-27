@@ -757,7 +757,7 @@ pub fn ask_call(reason: &str) -> Value {
 
 /// Words Claude reads beside a tool call's result, in its running turn
 /// (hooks reference, "Add context for Claude": `additionalContext` on
-/// PostToolUse and PostToolUseFailure).
+/// PreToolUse, deciding nothing, PostToolUse and PostToolUseFailure).
 pub fn context(event: &str, text: &str) -> Value {
     json!({ "hookSpecificOutput": { "hookEventName": event, "additionalContext": text } })
 }

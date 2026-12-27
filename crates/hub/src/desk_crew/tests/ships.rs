@@ -1109,7 +1109,11 @@ async fn a_sessions_own_merge_is_decided_at_once_by_the_checks_at_its_pinned_hea
         .unwrap();
         let none = decided("gh pr merge 7 --squash".into()).await;
         assert_eq!(behavior(&none), "deny", "no check ran: {none}");
-        assert!(message(&none).contains("No checks have reported"), "{none}");
+        assert!(
+            message(&none).contains("No checks have reported")
+                && message(&none).contains("Desk can't tell whether any applies"),
+            "GitHub says neither what it changes nor its workflows: {none}"
+        );
         checks_say(&base, &head, "in_progress", "null");
         for form in [
             "gh pr merge 7 --rebase --admin",
