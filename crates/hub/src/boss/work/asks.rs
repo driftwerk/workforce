@@ -158,14 +158,14 @@ pub(crate) fn reacted(emoji: &str) -> String {
 }
 
 /// Whether `ask` was closed by what answered the person: a reaction to
-/// their words, or a tell that said it finished it; not by marking it done
-/// with `crew.work`, which tells them nothing.
+/// their words, or a tell that said it finished it, the boss's or its
+/// helper's; not by marking it done with `crew.work`, which tells them
+/// nothing.
 pub(crate) fn answered_whole(ask: &WorkItem) -> bool {
     ask.state == ItemState::Done
-        && ask
-            .evidence
-            .as_deref()
-            .is_some_and(|e| e == ANSWERED || e.starts_with(REACTED))
+        && ask.evidence.as_deref().is_some_and(|e| {
+            e == ANSWERED || e == super::super::helpers::ANSWERED || e.starts_with(REACTED)
+        })
 }
 
 /// What the boss is told when it closes an ask it never replied to.
@@ -235,7 +235,7 @@ pub(crate) async fn close(
 /// How far back the person's words a running turn was given are looked for.
 pub const GIVEN_WITHIN: chrono::Duration = chrono::Duration::days(1);
 /// What shows an ask done that the boss answered in its turn.
-const ANSWERED: &str = "You told the person it was done, in the turn you were given it.";
+pub(crate) const ANSWERED: &str = "You told the person it was done, in the turn you were given it.";
 
 /// The turns whose given words `c`'s running turn answers: those the turn
 /// in scope answers ([`crate::boss::closing::BossTurn::answering`]), else

@@ -788,7 +788,7 @@ pub(crate) async fn one_answer(
 }
 
 /// What shows an ask done that a helper answered.
-const ANSWERED: &str = "Your helper told the person it was done.";
+pub(crate) const ANSWERED: &str = "Your helper told the person it was done.";
 
 #[cfg(test)]
 mod tests;
