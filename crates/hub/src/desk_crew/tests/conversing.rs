@@ -1043,7 +1043,7 @@ pub(super) async fn heard(
 /// The 19 Dec shape: the person asks for a diagram and the turn goes on
 /// after it has it. Its tell reaches them the moment it is called, while
 /// its turn goes on, and is kept as its reply to their ask; what it closes
-/// on is a working note.
+/// on, saying more than the tell did, reaches them too.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reply_told_while_its_turn_goes_on_reaches_the_person_at_once() {
     use crate::boss::closing::{BossTurn, Closing};
@@ -1074,6 +1074,7 @@ async fn a_reply_told_while_its_turn_goes_on_reaches_the_person_at_once() {
             .await
             .unwrap()
             .expect("made when readied");
+        const MORE: &str = "Working note: PR #12 merged; its ticket is Done.";
         let given = heard(&store, &c, "dm:m1", "Draw me the work by status.").await;
         calls_tool_once(
             &llm,
@@ -1087,11 +1088,8 @@ async fn a_reply_told_while_its_turn_goes_on_reaches_the_person_at_once() {
             .and(wiremock::matchers::path("/v1/chat/completions"))
             .and(wiremock::matchers::body_string_contains("Told the person."))
             .respond_with(
-                streamed_message(
-                    json!({ "role": "assistant", "content": "Working note: PR #12 merged; its ticket is Done." }),
-                    "stop",
-                )
-                .set_delay(working),
+                streamed_message(json!({ "role": "assistant", "content": MORE }), "stop")
+                    .set_delay(working),
             )
             .up_to_n_times(1)
             .with_priority(1)
@@ -1124,7 +1122,21 @@ async fn a_reply_told_while_its_turn_goes_on_reaches_the_person_at_once() {
             .find(|m| m.content == DIAGRAM)
             .expect("told in its DM");
         assert!(told.desk.as_ref().is_some_and(|mark| mark.told));
-        let note = messages.last().unwrap();
+        let toldall: Vec<&str> = messages
+            .iter()
+            .filter(|m| m.desk.as_ref().is_some_and(|mark| mark.told))
+            .map(|m| m.content.as_str())
+            .collect();
+        assert_eq!(
+            toldall,
+            [DIAGRAM, MORE],
+            "closing words the tell didn't say are its reply too"
+        );
+        let note = messages
+            .iter()
+            .rev()
+            .find(|m| m.content == MORE && m.desk.as_ref().is_some_and(|mark| !mark.told))
+            .expect("its closing words kept as its note");
         let mark = note.desk.clone().unwrap();
         assert!(mark.note && !mark.told, "{mark:?}");
         assert!(

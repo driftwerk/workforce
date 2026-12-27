@@ -2419,7 +2419,8 @@ mod tests {
         for n in 0..5 {
             exchange(store, n);
         }
-        let mut dm = store.find(DESK_CHANNEL, ME).unwrap().unwrap();
+        let head = store.find(DESK_CHANNEL, ME).unwrap().unwrap();
+        let mut dm = store.get(&head.id).unwrap().unwrap();
         dm.add_user_message("[System note: question 9 was compacted]", None);
         dm.messages.push(SessionMessage::tool(
             "notes",

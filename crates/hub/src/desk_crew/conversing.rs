@@ -1055,11 +1055,12 @@ impl CrewHub {
         let tz = self.desk().timezone();
         let target = person::told_in(c, thread.clone());
         let posted = answer.is_some_and(|id| {
-            b.service
-                .sessions
+            let sessions = b.service.sessions.as_ref();
+            sessions
                 .find(&target.channel, &c.key.person)
                 .ok()
                 .flatten()
+                .and_then(|head| sessions.get(&head.id).ok().flatten())
                 .is_some_and(|s| s.messages.iter().any(|m| m.id == id))
         });
         let delivered = match posted {

@@ -141,11 +141,12 @@ pub(crate) async fn told(
     once: Option<&str>,
 ) -> Result<Delivered> {
     let posted = once.is_some_and(|id| {
-        service
-            .sessions
+        let sessions = service.sessions.as_ref();
+        sessions
             .find(&target(c).channel, &c.key.person)
             .ok()
             .flatten()
+            .and_then(|head| sessions.get(&head.id).ok().flatten())
             .is_some_and(|s| s.messages.iter().any(|m| m.id == id))
     });
     if posted {
