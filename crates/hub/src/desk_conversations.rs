@@ -663,43 +663,37 @@ pub(crate) fn parent_in_dm(
     Ok(found)
 }
 
-/// Whether the thread on `channel`, last changed `updated_at`, is on one of
-/// the `retired` rows and the person hasn't written in it since, another
-/// agent's hand-off being none of theirs: kept, but no thread to list.
+/// How far the boss store's clock, which stamps a retirement, may be from
+/// the hub's, which stamps a message.
+const CLOCKS_APART: chrono::TimeDelta = chrono::TimeDelta::seconds(2);
+
+/// Whether the thread on `channel`, its newest session `session` last
+/// changed `updated_at`, is on one of the `retired` rows and the person
+/// hasn't written in it since ([`persons`](crate::desk_surface::persons)):
+/// kept, but no thread to list.
 pub(crate) fn left_retired(
     store: &dyn SessionStore,
-    speaker: &Speaker,
-    owner: &str,
     retired: &HashMap<String, DateTime<Utc>>,
     channel: &str,
+    session: &str,
     updated_at: DateTime<Utc>,
 ) -> Result<bool, ConversationError> {
-    let Some(since) =
-        workforce_core::desk::dm_thread_parent(channel).and_then(|row| retired.get(row))
+    let Some(since) = workforce_core::desk::dm_thread_parent(channel)
+        .and_then(|row| retired.get(row))
+        .map(|at| *at - CLOCKS_APART)
     else {
         return Ok(false);
     };
-    if updated_at <= *since {
+    if updated_at <= since {
         return Ok(true);
     }
-    let (page, _, _) = read_shown(
-        store,
-        speaker,
-        owner,
-        channel,
-        Cursor::Newest,
-        workforce_desk::conversations::PAGE_MAX,
-    )?;
-    Ok(!page.messages.iter().any(|m| {
-        m.from == Author::User
-            && m.at > *since
-            && m.mark.as_ref().is_none_or(|d| {
-                !matches!(
-                    d.speaker,
-                    Some(workforce_core::desk::DeskSpeaker::Agent { .. })
-                )
-            })
-    }))
+    let page = store
+        .read_thread_page(session, None, None, workforce_desk::conversations::PAGE_MAX)
+        .map_err(|e| ConversationError::Internal(format!("{e:#}")))?;
+    Ok(!page
+        .messages
+        .iter()
+        .any(|e| e.timestamp > since && crate::desk_surface::persons(e)))
 }
 
 /// Appends the person's reply in a thread to their DM, in its transcript and
@@ -1479,12 +1473,13 @@ mod tests {
     #[test]
     fn threads_on_retired_rows_are_left_out_until_the_person_writes_in_them() {
         let store = InMemorySessionStore::new();
-        let rows = threaded(&store, ME, 3);
+        let rows = threaded(&store, ME, 4);
         let all = threads_of(&store, &scout(), ME, &HashMap::new(), |_| false).unwrap();
         assert_eq!(parents(&all), rows.iter().cloned().collect());
 
         let since = Utc::now();
-        let retired = HashMap::from([(rows[1].clone(), since), (rows[2].clone(), since)]);
+        let retired: HashMap<String, DateTime<Utc>> =
+            rows[1..].iter().map(|row| (row.clone(), since)).collect();
         let listed = threads_of(&store, &scout(), ME, &retired, |_| false).unwrap();
         assert_eq!(parents(&listed), HashSet::from([rows[0].clone()]));
         assert_eq!(
@@ -1518,15 +1513,24 @@ mod tests {
         store
             .append_to_archive(&thread.id, thread.messages.last().unwrap())
             .unwrap();
+        let channel = workforce_core::desk::dm_thread_channel(&rows[3]);
+        let mut thread = store.find(&channel, ME).unwrap().unwrap();
+        thread
+            .messages
+            .push(SessionMessage::user("", None, None, None));
+        store.save(&thread).unwrap();
+        store
+            .append_to_archive(&thread.id, thread.messages.last().unwrap())
+            .unwrap();
         written(&store, ME, &rows[1], "is the release out?", true);
         written(&store, ME, &rows[1], "it is", false);
         let listed = threads_of(&store, &scout(), ME, &retired, |_| false).unwrap();
         assert_eq!(
             parents(&listed),
-            HashSet::from([rows[0].clone(), rows[1].clone()]),
-            "written in since by the person, not by another agent or a stopped turn"
+            HashSet::from([rows[0].clone(), rows[1].clone(), rows[3].clone()]),
+            "written in since by the person, a reply whose files were dropped too, never by another agent or a stopped turn"
         );
-        assert_eq!(listed.threads.len(), 2, "counted once each");
+        assert_eq!(listed.threads.len(), 3, "counted once each");
         let answered = listed.threads.iter().find(|t| t.parent == rows[1]).unwrap();
         assert_eq!(answered.replies, 3);
     }

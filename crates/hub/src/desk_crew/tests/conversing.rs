@@ -1743,15 +1743,16 @@ async fn words_in_a_retired_channels_thread_are_mains() {
 }
 
 /// A retired channel's thread is left out of the DM's threads, on every
-/// page of one, but listed while a Needs you card on its row waits on the
-/// person, and again once they write in it.
-async fn a_retired_channels_thread_is_listed_while_it_asks_or_once_written_in(
+/// page of one, while a Needs you card on its row waits on the person too,
+/// until they write in it again, main taking their words with no helper to
+/// start.
+async fn a_retired_channels_thread_is_listed_once_the_person_writes_in_it(
     pool: PostgresPool,
     store: Arc<dyn BossStore>,
 ) {
     use workforce_common::channels::desk::{dm_thread_channel, DeskTurn, DeskTurnContext};
     use workforce_desk::needs_you::NeedsKind;
-    use workforce_desk::open_item::{ClosedBy, NewItem, OpenKind};
+    use workforce_desk::open_item::{NewItem, OpenKind};
     let dir = tempfile::tempdir().unwrap();
     let (overseer, crew, d, _llm) =
         overseeing_conversing_unswept(dir.path(), pool, &conversing("act", ""), Arc::clone(&store))
@@ -1846,12 +1847,27 @@ async fn a_retired_channels_thread_is_listed_while_it_asks_or_once_written_in(
         .item()
         .clone();
     d.store().item_anchor(card.id, &parent).await.unwrap();
-    assert!(listed().await, "its card waits on the person");
-    d.store()
-        .item_close(card.id, ClosedBy::Person, "You answered: Ship it")
-        .await
-        .unwrap();
-    assert!(!listed().await, "its card answered");
+    assert!(
+        !listed().await,
+        "its card waits on the person, its answer reaching main"
+    );
+    for _ in 0..crate::boss::channels::MAX_OPEN {
+        store
+            .ensure_helper(
+                Uuid::new_v4(),
+                &main,
+                Uuid::new_v4(),
+                &Uuid::new_v4().to_string(),
+            )
+            .await
+            .unwrap();
+    }
+    assert!(
+        !crate::boss::channels::room(store.as_ref(), &main)
+            .await
+            .unwrap(),
+        "no helper can start"
+    );
 
     tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     let message = Uuid::new_v4();
@@ -1886,14 +1902,14 @@ async fn a_retired_channels_thread_is_listed_while_it_asks_or_once_written_in(
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_retired_channels_thread_is_listed_while_it_asks_or_once_written_in_postgres() {
-    with_stores(a_retired_channels_thread_is_listed_while_it_asks_or_once_written_in).await;
+async fn a_retired_channels_thread_is_listed_once_the_person_writes_in_it_postgres() {
+    with_stores(a_retired_channels_thread_is_listed_once_the_person_writes_in_it).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_retired_channels_thread_is_listed_while_it_asks_or_once_written_in_memory() {
+async fn a_retired_channels_thread_is_listed_once_the_person_writes_in_it_memory() {
     with_test_pool(workforce_desk::store::build_pool, |pool| {
-        a_retired_channels_thread_is_listed_while_it_asks_or_once_written_in(
+        a_retired_channels_thread_is_listed_once_the_person_writes_in_it(
             pool,
             Arc::new(crate::boss::store::MemoryBossStore::default()),
         )
