@@ -110,7 +110,7 @@ impl Main {
     /// person's words keyed `owed` unanswered, as the runner does.
     async fn answering(&self, c: &Conversation, turn: &BossTurn, owed: Vec<String>) -> Closing {
         let again = BossTurn::answering_for(format!("{}:again", turn.id()), turn, owed.clone());
-        let round = crate::boss::closing::unanswered(c, &owed);
+        let round = crate::boss::closing::unanswered(c, &owed, turn.told_them().as_deref());
         self.ran(c, &round, &again).await
     }
 

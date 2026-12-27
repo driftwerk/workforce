@@ -1078,6 +1078,7 @@ async fn attempt(
     let _ = alive.await;
     let told = match &conducted.ending {
         Ending::Finished(Ok(result)) => {
+            turn.noted_told(result);
             super::reply::deliver(&seat.teller, turns.bosses.store.as_ref(), c, turn, result).await
         }
         _ => None,
