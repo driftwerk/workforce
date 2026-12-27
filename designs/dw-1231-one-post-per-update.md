@@ -158,7 +158,8 @@ failed may have acted, so news is told in three of those at most. A boss gone fo
 A hub restart loses what waits.
 
 Newer news about the same thing (its `about`) replaces the older. `woken` asks it with the
-boss's mind held, so older news isn't told after it wherever it waited, and the wake loop
+boss's mind held, and at Act fully each batch of notices is asked it again just before its
+prompt is written (`still_news`; a batch left empty starts no turn), so older news isn't told after it wherever it waited, and the wake loop
 asks it of what is handed back, which so never takes a newer one's place there. News that no longer holds (`still_holds`:
 a promise closed, a session that ended or moved on, an assignment that went out or was
 closed) isn't told either, the first time too; what can't be read counts as holding.
@@ -260,8 +261,8 @@ a writer that holds its first write until the test lets it go:
   isn't told.
 - **Older news** that waited, or is handed back late, is never told after newer news about
   the same thing.
-- **A promise closed** while its news waited, for the person's turn or for the DM's, isn't
-  said to be due.
+- **A promise closed** while its news waited, for the person's turn, for the DM's or as a
+  notice, isn't said to be due.
 - **A DM held past the wake loop's tries:** a turn holds the DM, without the person's
   mark, through the wake loop's try and its retry. The news's check-in is tried once while
   it runs, and the news is told once after.

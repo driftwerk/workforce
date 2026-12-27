@@ -600,3 +600,72 @@ async fn news_that_waited_is_a_notice_at_act_fully() {
     })
     .await;
 }
+
+/// A promise closed while the notice that it is due waits for the boss, busy
+/// with another turn, isn't said to be due, and with nothing else to say no
+/// turn starts.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_promise_closed_while_its_notice_waits_is_not_told() {
+    use super::super::orchestrator::HEAD;
+    use super::updates::check_ins_with;
+    use workforce_desk::open_item::{ClosedBy, NewItem, OpenKind};
+    use workforce_desk::open_item_store::Opened;
+    const DUE: &str = "a promise is due and not kept";
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let gh = github(0).await;
+        let (overseer, crew, d, _llm) = hub_on(dir.path(), pool.clone(), &gh, FAST).await;
+        // Its own first words there wait for its mind too.
+        eventually("the boss's first words in its DM", async || {
+            (super::decides_at_once::said(&overseer, &["Before I run on my own"]) > 0).then_some(())
+        })
+        .await;
+        let store = d.store();
+        let promise = NewItem::ask("desk", OpenKind::Promise, None, "Report the release");
+        let Opened::New(promise) = store.item_open(&promise).await.unwrap() else {
+            panic!("a new promise");
+        };
+        // The boss is busy, and the notice waits for its mind.
+        let (free, busy) = tokio::sync::oneshot::channel::<()>();
+        let mind = {
+            let crew = Arc::clone(&crew);
+            tokio::spawn(async move { crew.with_mind("desk", "a test", busy).await })
+        };
+        eventually("its mind busy", async || {
+            crew.mind_holder("desk")
+                .is_some_and(|h| h.what == "a test")
+                .then_some(())
+        })
+        .await;
+        let about = format!("owed:{}", promise.id);
+        crew.wake_on(
+            "desk",
+            uuid::Uuid::nil(),
+            DUE.into(),
+            about,
+            "a promise due",
+        );
+        eventually("its notice waiting", async || {
+            crew.mind_waited_for("desk").then_some(())
+        })
+        .await;
+        let closed = store.item_close(promise.id, ClosedBy::Boss, "brought in the DM");
+        assert!(closed.await.unwrap().is_some());
+        free.send(()).unwrap();
+        mind.await.unwrap().unwrap();
+        // The queue goes on after it.
+        crew.notify("desk", PERSON, Notice::new("NEXT-NOTICE"));
+        eventually("the next told", async || {
+            (check_ins_with(&pool, "NEXT-NOTICE", true).await > 0).then_some(())
+        })
+        .await;
+        assert_eq!(check_ins_with(&pool, DUE, false).await, 0, "told as due");
+        let client = pool.get().await.unwrap();
+        let sql = "SELECT count(*) FROM check_ins \
+                   WHERE strpos(prompt, $1) > 0 AND strpos(prompt, $2) = 0";
+        let some = format!("{HEAD}\n- ");
+        let row = client.query_one(sql, &[&HEAD, &some]).await.unwrap();
+        assert_eq!(row.get::<_, i64>(0), 0, "a turn on nothing");
+    })
+    .await;
+}

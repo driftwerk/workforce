@@ -66,7 +66,7 @@ const DM_FIRST_LOOK_HOURS: i64 = 12;
 pub(super) const SWEEP_AFTER_QUIET_MINUTES: u32 = 10;
 
 /// What a notices turn starts with, after [`CHECK_IN`].
-const HEAD: &str = "Notices for you, at Act fully, since your last turn (oldest first):";
+pub(super) const HEAD: &str = "Notices for you, at Act fully, since your last turn (oldest first):";
 
 /// What the boss is told to do with them, after its standing instructions.
 pub(super) const LOOP: &str = concat!("This is your own running conversation as the person's boss: \
@@ -108,6 +108,10 @@ pub(super) struct Notice {
     /// Desk's own look (a reminder, the sweep, a check-in tried again), not
     /// something that happened: it never lifts a turn the person stopped.
     pub routine: bool,
+    /// What it is about, and that one's group, as its trigger said
+    /// ([`Trigger`]): news is told only while it is the newest and holds.
+    pub about: Option<String>,
+    pub group: Option<String>,
 }
 
 impl Notice {
@@ -120,6 +124,8 @@ impl Notice {
             hop: 0,
             approvals: Vec::new(),
             routine: false,
+            about: None,
+            group: None,
         }
     }
 
@@ -129,6 +135,8 @@ impl Notice {
             routine: t.routine || t.line == SWEEP,
             hop: t.hop,
             approvals: t.approvals,
+            about: t.about,
+            group: t.group,
             ..Self::new(t.line)
         }
     }
@@ -139,6 +147,8 @@ impl Notice {
             hop: self.hop,
             approvals: self.approvals,
             routine: self.routine,
+            about: self.about,
+            group: self.group,
             ..Trigger::line(self.text)
         }
     }
@@ -310,6 +320,20 @@ impl CrewHub {
         }
     }
 
+    /// `batch` for `boss` without the news that newer news replaced, or that
+    /// no longer holds, since it was queued ([`Self::drop_stale`]).
+    async fn still_news(&self, boss: &str, batch: Vec<Notice>) -> Vec<Notice> {
+        let mut kept = Vec::new();
+        for n in batch {
+            let mut news = vec![n.clone().into_trigger()];
+            self.drop_stale(boss, &mut news).await;
+            if !news.is_empty() {
+                kept.push(n);
+            }
+        }
+        kept
+    }
+
     /// The runner of `key`'s conversation: a turn on what waits, again while
     /// more came meanwhile.
     async fn run_notices(self: Arc<Self>, key: (String, String)) {
@@ -404,14 +428,7 @@ impl CrewHub {
                     return;
                 }
             }
-            let began = Utc::now();
-            let prompt = self
-                .notices_prompt(&service, &o, person, &batch, folded, since)
-                .await;
-            let hop = batch.iter().map(|n| n.hop).max().unwrap_or(0);
-            let approvals: Vec<MentionedApproval> =
-                batch.iter().flat_map(|n| n.approvals.clone()).collect();
-            let turn = self.notices_turn(&service, person, &prompt, hop, approvals);
+            let turn = self.notices_turn(&service, &o, person, batch.clone(), folded, since);
             tokio::pin!(turn);
             // Past its time it is stopped as the person's Stop stops it and
             // waited for to its end, never left running beside the next.
@@ -442,7 +459,13 @@ impl CrewHub {
                 ran => ran,
             };
             match ran {
-                Ok(()) => {
+                // Nothing of it was news any more: no turn ran.
+                Ok(None) => {
+                    self.delivered(&batch).await;
+                    let mut all = self.notices.0.lock();
+                    all.entry(key.clone()).or_default().folded += folded;
+                }
+                Ok(Some(began)) => {
                     self.delivered(&batch).await;
                     let mut all = self.notices.0.lock();
                     let q = all.entry(key.clone()).or_default();
@@ -503,32 +526,46 @@ impl CrewHub {
         }
     }
 
-    /// Runs `prompt` in `service`'s oversight conversation with `person`,
-    /// at `hop` hand-offs with `approvals` beside it, kept as a check-in of
-    /// its own kind (the ceiling counts it), under its mind.
+    /// Tells `service`'s oversight conversation with `person` of `batch`,
+    /// kept as a check-in of its own kind (the ceiling counts it), under its
+    /// mind: when that turn began. None when nothing of `batch` was news any
+    /// more, and no turn ran. Asked, and its prompt written, once it holds
+    /// the mind: what it waited for may have settled what it was to tell.
     async fn notices_turn(
         &self,
         service: &Arc<AgentService>,
+        o: &workforce_common::oversight::Oversight,
         person: &str,
-        prompt: &str,
-        hop: i16,
-        approvals: Vec<MentionedApproval>,
-    ) -> Result<(), Ran> {
+        batch: Vec<Notice>,
+        folded: usize,
+        since: Option<DateTime<Utc>>,
+    ) -> Result<Option<DateTime<Utc>>, Ran> {
         let id = service.agent_id.as_str().to_string();
-        let mut record = CheckIn {
-            id: crew::new_id(),
-            at: crew::now(),
-            agent_id: id.clone(),
-            kind: NOTICES_KIND.into(),
-            prompt: prompt.to_string(),
-            reply: None,
-        };
-        if let Err(e) = self.desk.store().put_check_in(&record).await {
-            tracing::warn!(error = %e, "recording the boss's notices turn failed");
-        }
         self.yield_to_person(&id).await;
-        let ran = self
+        let told = self
             .with_mind(&id, "its notices", async {
+                let batch = self.still_news(&id, batch).await;
+                if batch.is_empty() {
+                    return None;
+                }
+                let began = Utc::now();
+                let prompt = self
+                    .notices_prompt(service, o, person, &batch, folded, since)
+                    .await;
+                let hop = batch.iter().map(|n| n.hop).max().unwrap_or(0);
+                let approvals: Vec<MentionedApproval> =
+                    batch.into_iter().flat_map(|n| n.approvals).collect();
+                let record = CheckIn {
+                    id: crew::new_id(),
+                    at: crew::now(),
+                    agent_id: id.clone(),
+                    kind: NOTICES_KIND.into(),
+                    prompt: prompt.clone(),
+                    reply: None,
+                };
+                if let Err(e) = self.desk.store().put_check_in(&record).await {
+                    tracing::warn!(error = %e, "recording the boss's notices turn failed");
+                }
                 // Its crew calls are one hand-off on from what woke it.
                 self.wake_hop.lock().insert(id.clone(), hop);
                 // Its notices are plan turns: judged at no less than the floor.
@@ -538,7 +575,7 @@ impl CrewHub {
                         service,
                         person,
                         &check_in_channel(&id),
-                        prompt,
+                        &prompt,
                         hop,
                         Some(approvals),
                         None,
@@ -546,9 +583,12 @@ impl CrewHub {
                 )
                 .await;
                 self.wake_hop.lock().remove(&id);
-                ran
+                Some((began, record, ran))
             })
             .await;
+        let Some((began, mut record, ran)) = told else {
+            return Ok(None);
+        };
         self.turn_ran(&id, &ran);
         match ran {
             Ok((_, reply)) => {
@@ -556,7 +596,7 @@ impl CrewHub {
                 if let Err(e) = self.desk.store().put_check_in(&record).await {
                     tracing::warn!(error = %e, "recording the boss's notices turn's answer failed");
                 }
-                Ok(())
+                Ok(Some(began))
             }
             Err(e) if super::deliver::stopped(&e) => Err(Ran::Stopped),
             Err(e) => Err(Ran::Failed(format!("{e:#}"))),
@@ -967,6 +1007,8 @@ mod tests {
     fn a_trigger_keeps_its_hops_and_requests_as_a_notice_and_back() {
         let mut t = Trigger::line("an agent answered".into());
         t.hop = 3;
+        t.about = Some("owed:1".into());
+        t.group = Some("acme".into());
         t.approvals = vec![MentionedApproval {
             session_id: "s".into(),
             approval_id: "a".into(),
@@ -978,6 +1020,8 @@ mod tests {
         assert!(!n.routine);
         let back = n.into_trigger();
         assert_eq!((back.hop, back.approvals.len()), (3, 1));
+        assert_eq!(back.about.as_deref(), Some("owed:1"));
+        assert_eq!(back.group.as_deref(), Some("acme"));
         assert!(Notice::of(Trigger::line(SWEEP.into())).routine);
         let mut reminder = Trigger::line("web has waited on you".into());
         reminder.routine = true;
