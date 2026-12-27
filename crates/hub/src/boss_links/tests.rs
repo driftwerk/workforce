@@ -4258,8 +4258,8 @@ mod uplink_tests {
     }
 
     /// A group's boss replies to the person with the words a turn given
-    /// theirs ends on, as its tell is: posted once however often it is
-    /// delivered, finishing the ask it answers and none that waits on
+    /// theirs ends on, as its tell is: posted once however often their words
+    /// are given, finishing the ask it answers and none that waits on
     /// something.
     #[cfg(feature = "postgres")]
     #[tokio::test]
@@ -4320,9 +4320,10 @@ mod uplink_tests {
         let teller = Teller::Remote(Arc::downgrade(&hub.fx.state));
 
         assert!(deliver(&teller, store, &c, &turn, &left).await);
+        let lost = BossTurn::new(format!("{}:again", c.latest_turn()), &given);
         assert!(
-            deliver(&teller, store, &c, &turn, &left).await,
-            "a turn given again"
+            deliver(&teller, store, &c, &lost, &left).await,
+            "their words given again after a lost turn"
         );
 
         let channel = crate::boss_links::conversation::boss_channel(&acme.link.group_key);

@@ -203,7 +203,7 @@ async fn an_answer_told_whole_is_never_delivered_again_nor_a_leftover_after_it()
             &main.llm,
             "Draw me the release flow.",
             "crew_tell_person",
-            json!({ "text": DIAGRAM, "done": true }),
+            json!({ "text": DIAGRAM }),
         )
         .await;
         says_once(&main.llm, "Told the person.", "Done.").await;

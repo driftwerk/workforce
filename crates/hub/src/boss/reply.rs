@@ -32,6 +32,9 @@ const TRIES: u32 = 3;
 const RETRY: std::time::Duration = std::time::Duration::from_millis(250);
 /// The words of closing words that only point back to what a tell said.
 const POINTERS: [&str; 5] = ["above", "noted", "see", "sent", "told"];
+/// The words of closing words that only acknowledge: a pointer back when
+/// nothing ran after the tell, an answer when work did.
+const ACKS: [&str; 3] = ["all", "done", "set"];
 /// What a call's output carries when a routed approval stopped the run:
 /// the work waits on the approver.
 const ROUTED: &str = "approval_request_id";
@@ -58,8 +61,8 @@ pub(crate) struct Reply {
     pub finished: Vec<Uuid>,
     /// The asks it answers, wherever they were said.
     pub answers: Vec<Uuid>,
-    /// The id it is posted as: the turn's, so a turn given again posts it
-    /// once.
+    /// The id it is posted as: that of the person's words the turn heard,
+    /// so words given again after a lost turn are replied to once.
     pub id: String,
 }
 
@@ -83,6 +86,13 @@ impl Owed {
     fn thread(&self) -> Option<String> {
         person::thread_of(&self.key)
     }
+
+    /// The id of its ask, in `c`.
+    fn id(&self, c: &Conversation) -> Uuid {
+        self.ask
+            .as_ref()
+            .map_or_else(|| asks::ask_id(c.id, &self.key), |a| a.id)
+    }
 }
 
 /// What the turn of `c` that left `result` replies to the person with: its
@@ -104,10 +114,11 @@ pub(crate) async fn reply(
     let owed = owed(store, c, turn, result).await;
     let items: Vec<WorkItem> = owed.iter().filter_map(|o| o.ask.clone()).collect();
     let main = c.holds().is_none();
-    let said: Vec<Said> = result
-        .tool_invocations
+    let calls = &result.tool_invocations;
+    let said: Vec<Said> = calls
         .iter()
-        .filter_map(Said::of)
+        .enumerate()
+        .filter_map(|(at, call)| Said::of(call, at + 1 == calls.len()))
         .collect();
     let told_blocks: BTreeSet<String> = said.iter().flat_map(|s| blocks(&s.text)).collect();
     let unsaid_block = blocks(&text).iter().any(|b| !told_blocks.contains(b));
@@ -125,11 +136,7 @@ pub(crate) async fn reply(
     };
     let last = answering.last().filter(|_| !repeats)?;
     let thread = last.thread();
-    let finishes = !result.hit_round_cap
-        && !result
-            .tool_invocations
-            .iter()
-            .any(|t| t.output.get(ROUTED).is_some());
+    let finishes = !result.hit_round_cap && !calls.iter().any(|t| t.output.get(ROUTED).is_some());
     let finished = answering
         .iter()
         .filter(|o| !main || o.thread() == thread)
@@ -137,23 +144,30 @@ pub(crate) async fn reply(
         .filter(|ask| finishes && asks::closed_by_reply(c, ask))
         .map(|ask| ask.id)
         .collect();
+    let heard: Vec<Uuid> = owed.iter().map(|o| o.id(c)).collect();
     Some(Reply {
         place: match main {
             true => Some(thread.unwrap_or_else(|| person::DM.to_string())),
             false => None,
         },
-        answers: answering
-            .iter()
-            .map(|o| {
-                o.ask
-                    .as_ref()
-                    .map_or_else(|| asks::ask_id(c.id, &o.key), |a| a.id)
-            })
-            .collect(),
-        id: Uuid::new_v5(&c.id, format!("reply:{}", turn.id()).as_bytes()).to_string(),
+        id: reply_id(c, &heard),
+        answers: answering.iter().map(|o| o.id(c)).collect(),
         text,
         finished,
     })
+}
+
+/// The id `c` posts the reply of a turn that heard the asks `heard` as:
+/// the same for any turn of the same start of `c` given them.
+fn reply_id(c: &Conversation, heard: &[Uuid]) -> String {
+    let starts = c.child.as_ref().map_or(0, |k| k.starts);
+    let ids: BTreeSet<String> = heard.iter().map(Uuid::to_string).collect();
+    let ids: Vec<String> = ids.into_iter().collect();
+    Uuid::new_v5(
+        &c.id,
+        format!("reply:{starts}:{}", ids.join(",")).as_bytes(),
+    )
+    .to_string()
 }
 
 /// The person's words the turn of `c` that left `result` heard, and the
@@ -280,12 +294,14 @@ struct Said {
     names: Vec<String>,
     /// The thread of their DM it named, if any.
     thread: Option<String>,
+    /// Whether it was the turn's last call.
+    last: bool,
 }
 
 impl Said {
-    /// What `call` told the person: none when it failed, or their settings
-    /// held it.
-    fn of(call: &ToolInvocation) -> Option<Self> {
+    /// What `call`, the turn's last when `last`, told the person: none when
+    /// it failed, or their settings held it.
+    fn of(call: &ToolInvocation, last: bool) -> Option<Self> {
         let field = |key: &str| call.input.get(key).and_then(Value::as_str);
         match call.tool_name.as_str() {
             _ if !call.success || call.output.get("unsent").is_some() => None,
@@ -300,6 +316,7 @@ impl Said {
                         .map(str::trim)
                         .filter(|t| !t.is_empty() && *t != person::DM)
                         .map(str::to_string),
+                    last,
                 })
             }
             _ => None,
@@ -327,7 +344,7 @@ impl Said {
                     .any(|n| work::resolved(asks, n).is_ok_and(|id| id == ask.id))
             }),
         };
-        self.answering && of_it && (self.finishes || points_back(closing))
+        self.answering && of_it && (self.finishes || points_back(closing, self.last))
     }
 }
 
@@ -346,14 +363,19 @@ fn named(ask: &Value) -> Vec<String> {
 }
 
 /// Whether `closing` only points back to what was told ("Sent above.",
-/// "See above."): each of its words one of [`POINTERS`].
-fn points_back(closing: &str) -> bool {
+/// "See above."): each of its words one of [`POINTERS`], or of [`ACKS`]
+/// ("Done.") when nothing ran after the tell (`last`).
+fn points_back(closing: &str, last: bool) -> bool {
     let words: Vec<String> = closing
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
         .map(str::to_lowercase)
         .collect();
-    !words.is_empty() && words.iter().all(|w| POINTERS.contains(&w.as_str()))
+    let pointer = |w: &String| POINTERS.contains(&w.as_str());
+    let ack = |w: &String| ACKS.contains(&w.as_str());
+    !words.is_empty()
+        && words.iter().all(|w| pointer(w) || ack(w))
+        && (last || words.iter().any(pointer))
 }
 
 /// `text` with every run of whitespace one space.
@@ -505,7 +527,7 @@ mod tests {
 
     use super::*;
     use crate::boss::closing::tests::{asked, result, said_in};
-    use crate::boss::store::ItemState;
+    use crate::boss::store::{NewNotice, Notice, NoticeKind};
 
     const DIAGRAM: &str =
         "Here is the release flow:\n\n```mermaid\nflowchart LR\n  A[Build] --> B[Ship]\n```";
@@ -933,15 +955,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_turn_s_reply_is_posted_under_one_id_however_often_it_is_given() {
-        let (store, c, turn) = heard(&["dm:m1"]).await;
+    async fn a_reply_is_posted_under_the_id_of_the_words_heard_whichever_turn_gives_them() {
+        let (store, c, turn) = heard(&["dm:m1", "dm:m2"]).await;
         let left = closing(DIAGRAM, Vec::new());
         let once = reply(store.as_ref(), &c, &turn, &left).await.unwrap();
-        let again = reply(store.as_ref(), &c, &turn, &left).await.unwrap();
-        assert_eq!(once.id, again.id);
-        let other = BossTurn::new("t:2".into(), &[said_in("dm:m1")]);
+        let other = BossTurn::new("t:3".into(), &[said_in("dm:m1")]);
         let next = reply(store.as_ref(), &c, &other, &left).await.unwrap();
-        assert_ne!(once.id, next.id, "another turn posts its own");
+        assert_ne!(once.id, next.id, "a reply to other words posts its own");
+        let lost = BossTurn::new("t:2".into(), &[said_in("dm:m2"), said_in("dm:m1")]);
+        let again = reply(store.as_ref(), &c, &lost, &left).await.unwrap();
+        assert_eq!(
+            once.id, again.id,
+            "their words given again after a lost turn"
+        );
+        asks::answered(store.as_ref(), &c, "dm:m1", "Reacted 👍.")
+            .await
+            .unwrap();
+        let later = reply(store.as_ref(), &c, &lost, &left).await.unwrap();
+        assert_eq!(later.answers, [ask_of(&c, "dm:m2")]);
+        assert_eq!(once.id, later.id, "however much of them was answered since");
     }
 
     #[tokio::test]
@@ -955,8 +987,8 @@ mod tests {
         assert!(store.hand(ask, helper.id).await.unwrap());
         let helper = store.conversation(helper.id).await.unwrap().unwrap();
         let brief = Notice {
-            notice: crate::boss::store::NewNotice {
-                kind: crate::boss::store::NoticeKind::Handed,
+            notice: NewNotice {
+                kind: NoticeKind::Handed,
                 dedupe: format!("{}1", crate::boss::inbox::BRIEF),
                 ..said_in("unused").notice
             },
@@ -991,7 +1023,7 @@ mod tests {
             "a turn given no brief heard none of their words"
         );
         let item = store.item(ask).await.unwrap().unwrap();
-        assert_eq!(item.state, ItemState::Open);
+        assert!(item.state.is_open(), "a reply alone closes nothing");
     }
 
     #[test]
@@ -1039,11 +1071,43 @@ mod tests {
 
     #[test]
     fn closing_words_point_back_only_with_words_of_pointing() {
-        for back in ["Sent above.", "See above.", "Noted.", "Told."] {
-            assert!(points_back(back), "{back}");
+        for back in [
+            "Sent above.",
+            "See above.",
+            "Noted.",
+            "Told.",
+            "Done, see above.",
+        ] {
+            assert!(
+                points_back(back, true) && points_back(back, false),
+                "{back}"
+            );
+        }
+        for ack in ["Done.", "All set."] {
+            assert!(points_back(ack, true), "nothing ran after the tell: {ack}");
+            assert!(!points_back(ack, false), "work ran after the tell: {ack}");
         }
         for answer in ["No.", "Done: merged.", "It has.", "", "Merged."] {
-            assert!(!points_back(answer), "{answer}");
+            assert!(!points_back(answer, true), "{answer}");
         }
+    }
+
+    #[tokio::test]
+    async fn done_after_saying_it_is_on_it_and_working_is_the_answer() {
+        let on_it = || tell(json!({ "text": "On it." }));
+        let work = tool_call("data.query", json!({ "sql": "select 1" }), true);
+        assert_eq!(
+            replied(closing("Done.", vec![on_it(), work]))
+                .await
+                .as_deref(),
+            Some("Done."),
+            "the work it said it was on ran after the tell"
+        );
+        let told = tell(json!({ "text": DIAGRAM }));
+        assert_eq!(
+            replied(closing("Done.", vec![told])).await,
+            None,
+            "a leftover after the tell that ended its work"
+        );
     }
 }
