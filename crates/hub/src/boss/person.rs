@@ -168,8 +168,8 @@ pub(crate) struct Words<'a> {
 }
 
 /// Gives the person's DM message to the conversation `session_id` is: the
-/// boss's main one, or for a thread of its DM the thread's own beside it
-/// ([`super::channels`]), when the boss of `service` runs that DM as one
+/// boss's main one, or for a thread of its DM the helper or Watch it is
+/// ([`beside`]), when the boss of `service` runs that DM as one
 /// now and `owner` is its person: the DM
 /// of a boss of this hub's Desk, or the boss conversation of their Desk
 /// group elsewhere that a boss here runs. `None` when it isn't such a DM,
@@ -250,7 +250,7 @@ pub(crate) async fn given(
                 Ok(Ok(c)) => c,
                 Ok(Err(refused)) => return Some(Err(refused.into())),
                 Err(e) => {
-                    tracing::warn!(session = session_id, error = %format!("{e:#}"), "the person's thread couldn't be given its own conversation");
+                    tracing::warn!(session = session_id, error = %format!("{e:#}"), "who hears the person's thread couldn't be read");
                     return Some(Err(UNKEPT.into()));
                 }
             }
@@ -287,11 +287,11 @@ pub(crate) async fn given(
     Some(spoke(here, &bosses, service.sessions.as_ref(), &c, words).await)
 }
 
-/// The conversation of the thread of `main`'s DM `dm` on its row `parent`,
-/// kept in the session `session`: the one it has, or one made for it when
-/// the thread was just `started` or is on a row the DM holds, while main has
-/// room beside it. Else why not: it is on no row of the DM, or main is
-/// full.
+/// The conversation that hears the person in the thread of `main`'s DM
+/// `dm` on its row `parent`, kept in the session `session`: its helper's or
+/// the Watch's when it is one's, else main itself, which answers there; a
+/// retired channel or thread is read-only (DW-1231 §3.5). Else why not: it
+/// is another's, or on no row of the DM and not just `started`.
 async fn beside(
     bosses: &Bosses,
     service: &AgentService,
@@ -304,25 +304,25 @@ async fn beside(
     let Ok(id) = session.parse::<Uuid>() else {
         return Ok(Err(NO_PARENT));
     };
-    let sessions = service.sessions.as_ref();
     if let Some(c) = bosses.store.conversation(id).await? {
-        let ours = c
+        let hears = c
             .child
             .as_ref()
-            .is_some_and(|child| child.parent == main.id);
-        return Ok(if ours { Ok(c) } else { Err(NO_PARENT) });
+            .filter(|k| k.parent == main.id)
+            .map(|k| k.hears_the_person());
+        return Ok(match hears {
+            Some(true) => Ok(c),
+            Some(false) => Ok(main.clone()),
+            None => Err(NO_PARENT),
+        });
     }
+    let sessions = service.sessions.as_ref();
     let on_a_row =
         started || crate::desk_conversations::parent_in_dm(sessions, dm, &main.key.person, parent)?;
-    if !on_a_row {
-        return Ok(Err(NO_PARENT));
-    }
-    if !super::channels::room(bosses.store.as_ref(), main).await? {
-        return Ok(Err(super::channels::FULL));
-    }
-    super::channels::thread(bosses, sessions, main, id, parent)
-        .await
-        .map(Ok)
+    Ok(match on_a_row {
+        true => Ok(main.clone()),
+        false => Err(NO_PARENT),
+    })
 }
 
 /// Of `files` the person sent `c`, those its boss can open, in order and

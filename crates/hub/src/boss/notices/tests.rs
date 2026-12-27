@@ -20,8 +20,9 @@ use crate::desk_crew::tests::decides_at_once::{
     asked as requested, behavior, calls_about, decides, THEIRS,
 };
 use crate::desk_crew::tests::{
-    eventually, hook, hook_url, new_session, overseeing, ticket_doing, PERSON,
+    eventually, hook, hook_url, new_session, overseeing, overseeing_at, ticket_doing, FAST, PERSON,
 };
+use crate::desk_crew::Timing;
 
 const BOSS: &str = "desk";
 
@@ -733,23 +734,33 @@ async fn bossed(
     Uuid,
     wiremock::MockServer,
 ) {
-    bossed_on(dir, pool, store, oversight, Arc::new(LocalBus::default())).await
+    bossed_on(
+        dir,
+        pool,
+        store,
+        oversight,
+        Arc::new(LocalBus::default()),
+        FAST,
+    )
+    .await
 }
 
-/// [`bossed`], its notices' conversations woken on `bus`.
+/// [`bossed`], its notices' conversations woken on `bus`, its crew keeping
+/// `timing`.
 async fn bossed_on(
     dir: &std::path::Path,
     pool: PostgresPool,
     store: &Arc<dyn BossStore>,
     oversight: &str,
     bus: Arc<dyn crate::boss::BossBus>,
+    timing: Timing,
 ) -> (
     Arc<CrewHub>,
     workforce_desk::Desk,
     Uuid,
     wiremock::MockServer,
 ) {
-    let (_overseer, crew, d, llm) = overseeing(dir, pool, "ok", oversight, &[]).await;
+    let (_overseer, crew, d, llm) = overseeing_at(dir, pool, "ok", oversight, &[], timing).await;
     install(
         &crew,
         &Bosses {
@@ -911,8 +922,15 @@ async fn a_notice_kicks_its_conversation_once_written() {
         let dir = tempfile::tempdir().unwrap();
         let bus = Arc::new(LocalBus::default());
         let mut kicks = bus.kicks().await.unwrap();
-        let (_crew, d, conversation, _llm) =
-            bossed_on(dir.path(), pool, &store, CONVERSING, Arc::clone(&bus) as _).await;
+        let (_crew, d, conversation, _llm) = bossed_on(
+            dir.path(),
+            pool,
+            &store,
+            CONVERSING,
+            Arc::clone(&bus) as _,
+            FAST,
+        )
+        .await;
         let s = new_session(&d, dir.path(), "acme-web").await;
         let url = hook_url(dir.path(), s.id).await;
         hook(
@@ -1413,7 +1431,7 @@ fn an_asked_notices_key_says_what_it_was_asked_on() {
     };
     let c = change(vec![Happened::Asked(q)], None);
     let [turn] = drafted(&c, &overseen()).try_into().unwrap();
-    assert_eq!(Asking::of(&turn.dedupe), Some(Asking::Turn(c.session.id)));
+    assert_eq!(Asking::of(&turn.dedupe), Asking::Turn(c.session.id));
     let ask = LineMessage::new(
         session_party(),
         Party::manager(BOSS, "Desk"),
@@ -1422,9 +1440,15 @@ fn an_asked_notices_key_says_what_it_was_asked_on() {
         0,
     );
     let line = line_draft(&ask, BOSS, &seen()).unwrap();
-    assert_eq!(Asking::of(&line.dedupe), Some(Asking::Line(ask.id)));
-    assert_eq!(Asking::of(&format!("turn_end:{}:1", c.session.id)), None);
-    assert_eq!(Asking::of("asked:nonsense"), None);
+    assert_eq!(Asking::of(&line.dedupe), Asking::Line(ask.id));
+    for elsewhere in [
+        format!("asked:studio-mini/{}:7", c.session.id),
+        format!("link:{}:9", Uuid::new_v4()),
+        format!("turn_end:{}:1", c.session.id),
+        "asked:nonsense".into(),
+    ] {
+        assert_eq!(Asking::of(&elsewhere), Asking::Elsewhere, "{elsewhere}");
+    }
 }
 
 /// A conversing boss at Act whose quiet time and waiting bound are short:
@@ -1715,6 +1739,391 @@ async fn a_question_a_child_leaves_unanswered_goes_to_the_person() {
         assert_eq!(store.open_asks(child.id, 10).await.unwrap(), Vec::new());
     })
     .await;
+}
+
+/// How a conversation beside main closes over what it was asked.
+#[derive(Clone, Copy)]
+enum Closes {
+    /// A channel, retired ([`crate::boss::channels::retire`]).
+    Retired,
+    /// A helper, ended ([`crate::boss::helpers::ended`]).
+    Ended,
+}
+
+/// A session's question that a turn of the conversation beside main took
+/// and left unanswered is main's once that conversation `closes`: past the
+/// bound it goes to the person, and their answer reaches the session.
+async fn a_question_left_beside_main_reaches_the_person_once_it_closes(closes: Closes) {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (crew, d, conversation, _llm) = bossed(dir.path(), pool, &store, FOLLOWING).await;
+        let s = new_session(&d, dir.path(), "acme-web").await;
+        let main = store.conversation(conversation).await.unwrap().unwrap();
+        let child = match closes {
+            Closes::Retired => {
+                store
+                    .ensure_child(Uuid::new_v4(), &main, None, "row-1")
+                    .await
+            }
+            Closes::Ended => {
+                let ask = crate::boss::work::blank(Uuid::new_v4(), main.id, Utc::now(), Utc::now());
+                let ask = store.add_item(&ask).await.unwrap();
+                store
+                    .ensure_helper(Uuid::new_v4(), &main, ask.id, "row-1")
+                    .await
+            }
+        }
+        .unwrap();
+        store
+            .charge(&s.id.to_string(), child.id, main.id)
+            .await
+            .unwrap();
+        let question = "Which branch do I rebase on?";
+        let asked = d
+            .line_call(
+                s.id,
+                "ask",
+                &json!({"to": BOSS, "text": question, "wait_seconds": 60}),
+                Some(std::time::Duration::from_millis(10)),
+            )
+            .await
+            .unwrap();
+        let ask: Uuid = serde_json::from_value(asked["id"].clone()).unwrap();
+        let taken = eventually("the ask told to the child", async || {
+            store
+                .pending(child.id, 100)
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|n| n.notice.kind == NoticeKind::Asked)
+        })
+        .await;
+        store.give(child.id, &[taken.seq], "turn-1").await.unwrap();
+        store.settle(child.id, "turn-1").await.unwrap();
+
+        let bosses = Bosses::local(Arc::clone(&store));
+        match closes {
+            Closes::Retired => {
+                let retired = crate::boss::channels::retire(&bosses, main.id)
+                    .await
+                    .unwrap();
+                assert_eq!(retired.iter().map(|c| c.id).collect::<Vec<_>>(), [child.id]);
+            }
+            Closes::Ended => assert!(crate::boss::helpers::ended(&bosses, &child).await.unwrap()),
+        }
+        assert_eq!(store.open_asks(child.id, 10).await.unwrap(), Vec::new());
+        let moved: Vec<String> = store
+            .open_asks(main.id, 10)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|n| n.notice.dedupe)
+            .collect();
+        assert_eq!(moved, [taken.notice.dedupe], "main is asked it");
+
+        let replica = Arc::clone(crew.conversation_notices().unwrap());
+        tokio::time::sleep(PAST_THE_BOUND).await;
+        replica.sweep().await;
+        assert_eq!(
+            d.store().line_message(ask).await.unwrap().unwrap().asked,
+            Some(Asked::Escalated),
+            "given to the person"
+        );
+        assert_eq!(store.open_asks(main.id, 10).await.unwrap(), Vec::new());
+        let answer = "Rebase on main.";
+        d.line_answer(ask, workforce_desk::LineSender::Person, answer.into())
+            .await
+            .unwrap();
+        assert_eq!(
+            d.store().line_message(ask).await.unwrap().unwrap().asked,
+            Some(Asked::Answered)
+        );
+        let thread = d.line_thread(s.id, None, None).await.unwrap();
+        assert!(
+            thread
+                .iter()
+                .any(|m| m.text == answer && m.to_session() == Some(s.id)),
+            "the person's answer reaches the session: {thread:?}"
+        );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_left_in_a_retired_channel_reaches_the_person() {
+    a_question_left_beside_main_reaches_the_person_once_it_closes(Closes::Retired).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_left_by_an_ended_helper_reaches_the_person() {
+    a_question_left_beside_main_reaches_the_person_once_it_closes(Closes::Ended).await;
+}
+
+/// As a channel is retired, what no Desk here can show was asked of it is
+/// not taken as answered: a session on another machine's question, or an
+/// ask on a line this hub doesn't have, is asked of main, looked past or
+/// not. What the person answered already is not, looked past or not.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_no_desk_here_shows_is_asked_of_main_as_its_channel_retires() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, _crew, d, _llm) = crate::desk_crew::tests::overseeing_conversing_unswept(
+            dir.path(),
+            pool,
+            FOLLOWING,
+            Arc::clone(&store),
+        )
+        .await;
+        let main = store
+            .ensure(Uuid::new_v4(), &BossKey::main(BOSS, PERSON))
+            .await
+            .unwrap();
+        let channel = store
+            .ensure_child(Uuid::new_v4(), &main, None, "row-1")
+            .await
+            .unwrap();
+        let s = new_session(&d, dir.path(), "acme-web").await;
+        let asked = d
+            .line_call(
+                s.id,
+                "ask",
+                &json!({"to": BOSS, "text": "Which branch?", "wait_seconds": 60}),
+                Some(std::time::Duration::from_millis(10)),
+            )
+            .await
+            .unwrap();
+        let answered: Uuid = serde_json::from_value(asked["id"].clone()).unwrap();
+        d.line_answer(answered, workforce_desk::LineSender::Person, "main".into())
+            .await
+            .unwrap();
+        let asked_again = d
+            .line_call(
+                s.id,
+                "ask",
+                &json!({"to": BOSS, "text": "And the tag?", "wait_seconds": 60}),
+                Some(std::time::Duration::from_millis(10)),
+            )
+            .await
+            .unwrap();
+        let looked: Uuid = serde_json::from_value(asked_again["id"].clone()).unwrap();
+        d.line_answer(looked, workforce_desk::LineSender::Person, "v2".into())
+            .await
+            .unwrap();
+        let elsewhere = format!("asked:studio-mini/{}:7", Uuid::new_v4());
+        let unknown = format!("asked:{}", Uuid::new_v4());
+        let settled = format!("asked:{answered}");
+        let settled_looked = format!("asked:{looked}");
+        let unseen_looked = format!("asked:studio-mini/{}:8", Uuid::new_v4());
+        for dedupe in [
+            &elsewhere,
+            &unknown,
+            &settled,
+            &settled_looked,
+            &unseen_looked,
+        ] {
+            let asked = NewNotice {
+                conversation: channel.id,
+                kind: NoticeKind::Asked,
+                source: "desk".into(),
+                about: None,
+                dedupe: dedupe.clone(),
+                text: "Which branch?".into(),
+                at: Utc::now(),
+                digest: None,
+            };
+            let seq = store.record(&asked).await.unwrap().unwrap();
+            if [&settled_looked, &unseen_looked].contains(&dedupe) {
+                assert!(store.mark_waited(channel.id, seq).await.unwrap());
+            }
+        }
+
+        let bosses = Bosses::local(Arc::clone(&store));
+        let retired = crate::boss::channels::retire(&bosses, main.id)
+            .await
+            .unwrap();
+        assert_eq!(
+            retired.iter().map(|c| c.id).collect::<Vec<_>>(),
+            [channel.id]
+        );
+        let moved: std::collections::HashSet<String> = store
+            .open_asks(main.id, 10)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|n| n.notice.dedupe)
+            .collect();
+        assert_eq!(
+            moved,
+            [elsewhere, unknown, unseen_looked].into(),
+            "nor what a sweep looked past as answered, while no turn took it"
+        );
+        assert_eq!(store.open_asks(channel.id, 10).await.unwrap(), Vec::new());
+    })
+    .await;
+}
+
+/// A crew whose minute is 20 ms: [`FOLLOWING`]'s fair chance to answer is
+/// 200 ms, and its patience with what no Desk here shows 1.4 s.
+const BRISK: Timing = Timing {
+    minute: std::time::Duration::from_millis(20),
+    ..FAST
+};
+
+/// Past [`BRISK`]'s fair chance to answer.
+const PAST_THE_BRISK_BOUND: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// Long enough past [`BRISK`]'s bound that what no Desk here shows is
+/// looked past.
+const PAST_PATIENCE: std::time::Duration = std::time::Duration::from_millis(1_600);
+
+/// What a session no Desk here shows asked, its notice keyed `dedupe`, is
+/// not taken as answered past the bound: it waits on its boss, and is
+/// looked past only once its patience is up.
+async fn unseen_waits_its_patience(dedupe: String) {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (crew, _d, conversation, _llm) = bossed_on(
+            dir.path(),
+            pool,
+            &store,
+            FOLLOWING,
+            Arc::new(LocalBus::default()),
+            BRISK,
+        )
+        .await;
+        let main = store.conversation(conversation).await.unwrap().unwrap();
+        let child = store
+            .ensure_child(Uuid::new_v4(), &main, None, "row-1")
+            .await
+            .unwrap();
+        let asked = NewNotice {
+            conversation: child.id,
+            kind: NoticeKind::Asked,
+            source: "elsewhere".into(),
+            about: None,
+            dedupe,
+            text: "Which branch?".into(),
+            at: Utc::now(),
+            digest: None,
+        };
+        store.record(&asked).await.unwrap().unwrap();
+        let replica = Arc::clone(crew.conversation_notices().unwrap());
+
+        tokio::time::sleep(PAST_THE_BRISK_BOUND).await;
+        replica.sweep().await;
+        assert_eq!(
+            store.open_asks(child.id, 10).await.unwrap().len(),
+            1,
+            "not taken as answered past the bound"
+        );
+        tokio::time::sleep(PAST_PATIENCE).await;
+        replica.sweep().await;
+        assert_eq!(
+            store.open_asks(child.id, 10).await.unwrap(),
+            Vec::new(),
+            "looked past once its patience is up"
+        );
+    })
+    .await;
+}
+
+/// What no Desk here shows, a turn of its channel's finished and a replica
+/// claimed as the channel retired, is left to that claim, then asked of
+/// main once the claim lapses, however long past its patience it waited:
+/// never looked past unasked.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_whose_claim_lapsed_as_its_channel_retired_is_asked_of_main() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, _crew, _d, _llm) = crate::desk_crew::tests::overseeing_conversing_unswept(
+            dir.path(),
+            pool.clone(),
+            FOLLOWING,
+            Arc::clone(&store),
+        )
+        .await;
+        let main = store
+            .ensure(Uuid::new_v4(), &BossKey::main(BOSS, PERSON))
+            .await
+            .unwrap();
+        let child = store
+            .ensure_child(Uuid::new_v4(), &main, None, "row-1")
+            .await
+            .unwrap();
+        let dedupe = format!("asked:studio-mini/{}:7", Uuid::new_v4());
+        let asked = NewNotice {
+            conversation: child.id,
+            kind: NoticeKind::Asked,
+            source: "elsewhere".into(),
+            about: None,
+            dedupe: dedupe.clone(),
+            text: "Which branch?".into(),
+            at: Utc::now(),
+            digest: None,
+        };
+        let seq = store.record(&asked).await.unwrap().unwrap();
+        let set = async |sql: &str| {
+            pool.get()
+                .await
+                .unwrap()
+                .execute(sql, &[&seq])
+                .await
+                .unwrap();
+        };
+        set(
+            "UPDATE boss.inbox SET recorded_at = now() - interval '1 hour', \
+             wait_claimed_at = now() + interval '1 hour' WHERE seq = $1",
+        )
+        .await;
+        let asked_of_main = async || -> Vec<String> {
+            store
+                .open_asks(main.id, 10)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|n| n.notice.dedupe)
+                .collect()
+        };
+        let bosses = Bosses::local(Arc::clone(&store));
+        let retired = crate::boss::channels::retire(&bosses, main.id)
+            .await
+            .unwrap();
+        assert_eq!(retired.iter().map(|c| c.id).collect::<Vec<_>>(), [child.id]);
+        assert_eq!(
+            asked_of_main().await,
+            Vec::<String>::new(),
+            "left to the replica giving it"
+        );
+        assert_eq!(
+            store
+                .noticed(child.id, &dedupe)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            crate::boss::store::NoticeState::Done,
+            "left done in its channel, as a turn finishing it leaves it"
+        );
+
+        set("UPDATE boss.inbox SET wait_claimed_at = now() - interval '1 hour' WHERE seq = $1")
+            .await;
+        let again = crate::boss::channels::retire(&bosses, main.id)
+            .await
+            .unwrap();
+        assert_eq!(again.iter().map(|c| c.id).collect::<Vec<_>>(), [child.id]);
+        assert_eq!(asked_of_main().await, [dedupe], "main is asked it");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_of_a_session_on_another_machine_is_not_taken_as_answered() {
+    unseen_waits_its_patience(format!("asked:studio-mini/{}:7", Uuid::new_v4())).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_on_a_line_this_hub_does_not_have_is_not_taken_as_answered() {
+    unseen_waits_its_patience(format!("asked:{}", Uuid::new_v4())).await;
 }
 
 /// What its boss answered before the bound never goes to the person: an

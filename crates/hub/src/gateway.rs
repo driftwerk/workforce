@@ -1914,6 +1914,7 @@ fn features_with(of_a_person: bool, talks_kept: bool) -> Vec<String> {
                     workforce_desk::needs_you::SOURCES_FEATURE,
                     workforce_desk::sight::transcript::FEATURE,
                     workforce_common::channels::desk::DeskSignal::Appearance.feature(),
+                    workforce_common::channels::desk::DeskSignal::Voices.feature(),
                 ]
                 .into_iter(),
             )
