@@ -1,6 +1,7 @@
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
+use deadpool::managed::QueueMode;
 use deadpool_postgres::{
     ClientWrapper, Hook, HookError, Manager, ManagerConfig, Pool, RecyclingMethod, WeakPool,
 };
@@ -118,7 +119,13 @@ impl PostgresPool {
             SslMode::Disable => Manager::from_config(pg_config, NoTls, mgr_config),
             SslMode::Require => Manager::from_config(pg_config, require_tls(), mgr_config),
         };
-        let mut builder = Pool::builder(manager).max_size(config.pool_size);
+        let mut builder = Pool::builder(manager)
+            .max_size(config.pool_size)
+            // The connection last given back is the next one borrowed, so
+            // those a pool no longer needs go unused and [`close_idle`]
+            // closes them. In turn, light steady use kept every one of them
+            // fresh.
+            .queue_mode(QueueMode::Lifo);
         if !session_init.is_empty() {
             // Concatenate all init statements into a single
             // `simple_query` call so the hook only does one round-trip
@@ -477,6 +484,44 @@ mod budget_pg_tests {
                 .await
                 .expect("the sweep ends once its pool is dropped")
                 .unwrap();
+        })
+        .await;
+    }
+
+    /// One query at a time, however steady, keeps one connection: the rest
+    /// of what a busy moment opened goes unused and is closed.
+    #[tokio::test]
+    async fn steady_use_of_one_connection_does_not_keep_the_others_open() {
+        let config = std::sync::Arc::new(Mutex::new(None::<PostgresConfig>));
+        let kept = std::sync::Arc::clone(&config);
+        let build = move |cfg: &PostgresConfig| {
+            *kept.lock().unwrap() = Some(cfg.clone());
+            PostgresPool::from_config(cfg)
+        };
+        with_test_pool(build, |_pool| async move {
+            let cfg = config.lock().unwrap().clone().unwrap();
+            let pool = PostgresPool::from_config(&PostgresConfig {
+                pool_size: 4,
+                ..cfg
+            })
+            .unwrap();
+            let mut busy = Vec::new();
+            for _ in 0..4 {
+                busy.push(pool.get().await.unwrap());
+            }
+            drop(busy);
+            assert_eq!(pool.inner.status().size, 4);
+            let closing = tokio::spawn(close_idle(
+                pool.inner.weak(),
+                Duration::from_millis(50),
+                Duration::from_millis(500),
+            ));
+            for _ in 0..100 {
+                pool.ping().await.unwrap();
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert_eq!(pool.inner.status().size, 1);
+            closing.abort();
         })
         .await;
     }
