@@ -6322,41 +6322,9 @@ async fn a_desk_message_that_starts_a_thread_is_kept_in_the_dm_and_answered_in_t
         Some("ref-1".into()),
         "reply-1".into(),
     );
-    let MessageProgress {
-        mut progress_rx,
-        handle,
-        ..
-    } = service
-        .process_message_with_progress(
-            &channel,
-            "owner-1",
-            None,
-            "what shall we ship?",
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            Some(&desk),
-        )
+    run_desk_turn(&service, &channel, "what shall we ship?", &desk)
         .await
         .unwrap();
-    while progress_rx.recv().await.is_some() {}
-    handle.await.unwrap().unwrap();
 
     // In the DM, under the id it was sent with, marked as starting a thread.
     let dm = service
@@ -6438,48 +6406,16 @@ async fn an_ordinary_agents_dm_thread_turn_is_told_its_thread_and_answered_there
         starts_thread: false,
     };
     let desk = DeskTurnContext::new(
-        turn.clone().validated(&channel).unwrap(),
+        turn.validated(&channel).unwrap(),
         &channel,
         None,
         false,
         Some("ref-2".into()),
         "reply-2".into(),
     );
-    let MessageProgress {
-        mut progress_rx,
-        handle,
-        ..
-    } = service
-        .process_message_with_progress(
-            &channel,
-            "owner-1",
-            None,
-            "was it the cache?",
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            Some(&desk),
-        )
+    run_desk_turn(&service, &channel, "was it the cache?", &desk)
         .await
         .unwrap();
-    while progress_rx.recv().await.is_some() {}
-    handle.await.unwrap().unwrap();
 
     let bodies: Vec<String> = server
         .received_requests()
@@ -6588,13 +6524,23 @@ async fn desk_dm_ask(
         Some("ref-1".into()),
         format!("reply-{asked}"),
     );
+    run_desk_turn(service, DESK_CHANNEL, text, &desk).await
+}
+
+/// Runs owner-1's Desk turn `desk`, saying `text` on `channel`, to its end.
+async fn run_desk_turn(
+    service: &Arc<AgentService>,
+    channel: &str,
+    text: &str,
+    desk: &workforce_common::channels::desk::DeskTurnContext,
+) -> Result<()> {
     let MessageProgress {
         mut progress_rx,
         handle,
         ..
     } = service
         .process_message_with_progress(
-            DESK_CHANNEL,
+            channel,
             "owner-1",
             None,
             text,
@@ -6617,7 +6563,7 @@ async fn desk_dm_ask(
             None,
             None,
             None,
-            Some(&desk),
+            Some(desk),
         )
         .await?;
     while progress_rx.recv().await.is_some() {}
@@ -6786,41 +6732,9 @@ async fn a_desk_room_turn_is_told_where_it_is_and_keeps_its_place() {
         Some("ref-1".into()),
         "reply-1".into(),
     );
-    let MessageProgress {
-        mut progress_rx,
-        handle,
-        ..
-    } = service
-        .process_message_with_progress(
-            &channel,
-            "owner-1",
-            None,
-            "and the release?",
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            Some(&desk),
-        )
+    run_desk_turn(&service, &channel, "and the release?", &desk)
         .await
         .unwrap();
-    while progress_rx.recv().await.is_some() {}
-    handle.await.unwrap().unwrap();
 
     let requests = server.received_requests().await.unwrap();
     let body = String::from_utf8_lossy(&requests.last().unwrap().body).into_owned();

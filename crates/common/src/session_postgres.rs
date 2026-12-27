@@ -4246,10 +4246,11 @@ pub(crate) mod tests {
                 session.id
             };
             let scouts = thread(&scout, "scout", "desk:thread:p1");
-            let leads = [
+            let mut leads = [
                 thread(&lead, "lead", "desk:thread:p1"),
                 thread(&lead, "lead", "desk:thread:p2"),
             ];
+            leads.sort();
             let listed = |store: &PostgresSessionStore| -> Vec<String> {
                 let mut ids: Vec<String> = store
                     .list_for_owner_on("u", "desk:thread", 10)
@@ -4261,8 +4262,6 @@ pub(crate) mod tests {
                 ids
             };
             assert_eq!(listed(&scout), [scouts]);
-            let mut leads = leads.to_vec();
-            leads.sort();
             assert_eq!(listed(&lead), leads);
         })
         .await;
