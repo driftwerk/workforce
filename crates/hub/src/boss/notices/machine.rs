@@ -105,8 +105,8 @@ impl Heard {
 
 /// What `t`, a take from `machine` made at `now`, tells the boss of the
 /// sessions it runs there: what they did, what they ask and tell it on
-/// Desk's line, the requests it may answer (while no decision call of its
-/// does), what of its own never went in, and which have gone quiet.
+/// Desk's line, the requests it may answer (but one its decision call left,
+/// told as [`left`] with why), what of its own never went in, and which have gone quiet.
 pub(crate) fn taken(machine: &str, t: &Taken, now: DateTime<Utc>) -> Vec<Heard> {
     let run = |s: Uuid| t.sessions.iter().find(|r| r.id == s);
     let events = t.events.iter().filter_map(|e| {
@@ -157,6 +157,9 @@ pub(crate) fn taken(machine: &str, t: &Taken, now: DateTime<Utc>) -> Vec<Heard> 
     });
     // The same row as [`asking`]'s, whichever is heard first.
     let requests = t.requests.iter().filter_map(|q| {
+        if q.kind.as_deref() == Some(crate::desk_crew::relayed_work::LEFT) {
+            return None;
+        }
         let r = run(q.subject)?;
         let name = word(&r.name);
         Some(Heard::new(

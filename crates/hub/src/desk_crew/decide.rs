@@ -674,7 +674,8 @@ impl CrewHub {
             }
             if asked.contains(&p.id) {
                 // Desk held it for its time: a boss relayed from its home,
-                // told then how to decide it, is told once what does now.
+                // told before how to decide it, is told once what does now,
+                // and so is the person, who answers it there meanwhile.
                 if super::relayed_decide::relayed_party(&boss) {
                     let why =
                         "Desk held it as long as it holds one, and only its session's terminal \
@@ -684,15 +685,12 @@ impl CrewHub {
                         approval: p.id,
                         boss: boss.clone(),
                         why: why.into(),
-                        left: Some(
-                            Left::Waits {
-                                session: view.label().to_string(),
-                                ask: quoted(&shown(&p)),
-                                why: why.into(),
-                                of: Some(of_request(&view, &p, None)),
-                            }
-                            .told_already(),
-                        ),
+                        left: Some(Left::Waits {
+                            session: view.label().to_string(),
+                            ask: quoted(&shown(&p)),
+                            why: why.into(),
+                            of: Some(of_request(&view, &p, None)),
+                        }),
                         again: None,
                         answerable: false,
                         retry: false,

@@ -130,6 +130,11 @@ impl From<&LineMessage> for Line {
     }
 }
 
+/// The [`Frame::kind`] of a request its boss's decision call no longer
+/// decides, at Act fully: a boss that runs as one conversation was told of
+/// it, and why, by what that call left ([`super::left`]).
+pub(crate) const LEFT: &str = "left";
+
 /// Something a session did or waits on, as its take says: `id` is the
 /// event's, or the request's.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -139,8 +144,8 @@ pub(crate) struct Frame {
     pub line: String,
     #[serde(default)]
     pub hop: i16,
-    /// What happened ([`Kind`]), for an event: none from an older machine,
-    /// and for a request.
+    /// What happened ([`Kind`]), for an event: none from an older machine.
+    /// For a request, [`LEFT`] when its boss's decision call left it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
 }
@@ -659,7 +664,7 @@ impl CrewHub {
                         subject: c.session,
                         line: super::served::request_line(g, v, p),
                         hop: 0,
-                        kind: None,
+                        kind: unbound.then(|| LEFT.to_string()),
                     });
                 let ends = events.iter().any(|e| e.subject == c.session) || request.is_some();
                 let reply = |most| {

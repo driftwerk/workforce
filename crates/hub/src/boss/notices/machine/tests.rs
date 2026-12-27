@@ -201,6 +201,12 @@ fn a_request_no_call_decides_there_is_the_same_notice_as_one_that_does() {
         .find(|n| n.kind == NoticeKind::Request)
         .expect("its notice");
     assert_eq!(n.dedupe, format!("request:{id}"));
+    // One its decision call left is told once, by what that call left.
+    let mut told = t.clone();
+    told.requests[0].kind = Some(crate::desk_crew::relayed_work::LEFT.into());
+    assert!(!taken("devbox", &told, at(5))
+        .iter()
+        .any(|h| h.dedupe().starts_with("request:")));
     assert!(n.text.contains("gh pr merge 7"), "{}", n.text);
     assert!(
         n.text.ends_with(&format!("crew.decide (request {id}).")),

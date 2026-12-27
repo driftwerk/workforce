@@ -421,7 +421,7 @@ async fn one_that_went_to_its_terminal_is_refused_with_what_clears_it() {
         })
         .await;
         assert_eq!(now["of"]["approval"], json!(a));
-        assert_eq!(now["of"]["told"], true, "the person was told it waits");
+        assert_eq!(now["of"]["told"], false, "the person is told so too");
         // Expired while her allow was being done: past every check of it.
         let by = By::manager(SARAH, "Sarah", "Its checks passed.");
         let approve = super::super::actions::Action::Approve {
@@ -589,17 +589,56 @@ impl Link {
     }
 }
 
-/// From `crew.decide` in the boss's own conversation at home, through the
-/// relay, to its session's merge on devbox, with a decision call waiting on
-/// it and with none. What the allow carries is what the home itself sends.
-#[tokio::test(flavor = "multi_thread")]
-async fn crew_decide_at_home_allows_a_devbox_sessions_merge_with_a_call_waiting_and_without() {
+/// A boss's own conversation at home, a session it runs on devbox, and what
+/// carries its calls between them.
+struct Ends {
+    boss: super::conversing::Boss,
+    b: Devbox,
+    link: Link,
+    _dirs: (tempfile::TempDir, tempfile::TempDir),
+}
+
+impl Ends {
+    /// The boss's own `crew.decide`, allowing request `approval`.
+    async fn allow(&self, approval: uuid::Uuid) -> Result<Value, String> {
+        self.boss
+            .call(
+                "crew.decide",
+                json!({"session_id": format!("devbox/{}", self.b.session),
+                       "approval_id": approval.to_string(),
+                       "decision": "allow", "reason": "Its checks passed."}),
+            )
+            .await
+    }
+
+    /// The session asking to merge, its decision call waiting on its home:
+    /// what it is answered, the request, and that call's id.
+    async fn waiting(&self) -> (tokio::task::JoinHandle<Value>, uuid::Uuid, Value) {
+        let asked = ask(&self.b.url, &self.b.merge());
+        let a = pending(&self.b.d, self.b.session, &self.b.merge()).await;
+        let d = self.link.decision(a).await;
+        (asked, a, d["decideId"].clone())
+    }
+
+    /// [`Self::waiting`], its decision call having left it to the person.
+    async fn left(&self) -> (tokio::task::JoinHandle<Value>, uuid::Uuid) {
+        let (asked, a, call) = self.waiting().await;
+        self.b
+            .decided(&call, "ASK: may it merge #7?", Some(json!([])))
+            .await;
+        waits_on_person(&self.b.d, self.b.session).await;
+        (asked, a)
+    }
+}
+
+/// `test` with [`Ends`], Act fully in force by the home's own takes.
+async fn at_both_ends<F: std::future::Future<Output = ()>>(test: impl FnOnce(Ends) -> F) {
     super::conversing::with_stores(|home_pool, store| async move {
         with_test_pool(workforce_desk::store::build_pool, |pool| async move {
-            let (home_dir, dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-            let b = Devbox::of("desk", dir.path(), pool).await;
+            let dirs = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let b = Devbox::of("desk", dirs.1.path(), pool).await;
             let (boss, _) = super::conversing_machines::acme_boss_running(
-                home_dir.path(),
+                dirs.0.path(),
                 home_pool,
                 store,
                 ("full", ""),
@@ -614,82 +653,89 @@ async fn crew_decide_at_home_allows_a_devbox_sessions_merge_with_a_call_waiting_
                     .then_some(())
             })
             .await;
-            let session = format!("devbox/{}", b.session);
-            let allow = async |approval: uuid::Uuid| {
-                boss.call(
-                    "crew.decide",
-                    json!({"session_id": session, "approval_id": approval.to_string(),
-                           "decision": "allow", "reason": "Its checks passed."}),
-                )
-                .await
-            };
-
-            // Its decision call waits: the allow is that call's answer.
-            let asked = ask(&b.url, &b.merge());
-            let a = pending(&b.d, b.session, &b.merge()).await;
-            link.decision(a).await;
-            let out = allow(a).await;
-            assert!(out.is_ok(), "{out:?}");
-            assert_eq!(link.allows.lock()[0]["held_jobs"], json!([]));
-            assert_eq!(behavior(&answered(asked).await), "allow");
-
-            // Its call left it to the person: none waits, and it is allowed.
-            let left = async || {
-                let asked = ask(&b.url, &b.merge());
-                let a = pending(&b.d, b.session, &b.merge()).await;
-                let d = link.decision(a).await;
-                b.decided(&d["decideId"], "ASK: may it merge #7?", Some(json!([])))
-                    .await;
-                waits_on_person(&b.d, b.session).await;
-                (asked, a)
-            };
-            let (asked, a) = left().await;
-            let out = allow(a).await;
-            assert!(out.is_ok(), "{out:?}");
-            assert_eq!(behavior(&answered(asked).await), "allow");
-
-            // Beside a release another of its sessions holds at home, kept
-            // there as any order's is: refused, in words, and it waits.
-            let mut job = workforce_desk::assignment::Assignment::new(
-                "desk",
-                uuid::Uuid::new_v4(),
-                "Dispatch release 4 now.",
-            );
-            job.job_key = Some("acme/web/release/4".into());
-            job.irreversible = true;
-            job.claims = true;
-            boss.d.store().assignment_reserve(&job, None).await.unwrap();
-            let (asked, a) = left().await;
-            let why = allow(a).await.unwrap_err();
-            assert!(why.contains("run it twice"), "{why}");
-            assert!(b.still_waits(a) && !asked.is_finished());
-            b.d.decide(b.session, a, Decision::Deny, None).unwrap();
-            answered(asked).await;
-
-            // More jobs than the call carries: refused, never said to be
-            // taken, and its decision call still waits for its answer.
-            let more =
-                super::relayed_decide::holding(&boss.d, "desk", 500, "Dispatch release 6 now.", 12)
-                    .await;
-            assert!(super::relayed_decide::too_many(&more));
-            let asked = ask(&b.url, &b.merge());
-            let a = pending(&b.d, b.session, &b.merge()).await;
-            let d = link.decision(a).await;
-            let why = allow(a).await.unwrap_err();
-            assert!(why.contains("too many jobs"), "{why}");
-            assert!(link
-                .allows
-                .lock()
-                .last()
-                .unwrap()
-                .get("held_jobs")
-                .is_none());
-            assert!(b.still_waits(a) && !asked.is_finished());
-            b.decided(&d["decideId"], "ALLOW: its checks passed", Some(json!([])))
-                .await;
-            assert_eq!(behavior(&answered(asked).await), "allow");
+            test(Ends {
+                boss,
+                b,
+                link,
+                _dirs: dirs,
+            })
+            .await;
         })
         .await;
+    })
+    .await;
+}
+
+/// From `crew.decide` at home, through the relay, to its session's merge on
+/// devbox, its decision call still waiting: the allow is that call's answer.
+/// What it carries is what the home itself sends.
+#[tokio::test(flavor = "multi_thread")]
+async fn crew_decide_at_home_allows_a_devbox_merge_its_decision_call_waits_on() {
+    at_both_ends(|e| async move {
+        let (asked, a, _) = e.waiting().await;
+        let out = e.allow(a).await;
+        assert!(out.is_ok(), "{out:?}");
+        assert_eq!(behavior(&answered(asked).await), "allow");
+        assert_eq!(e.link.allows.lock()[0]["held_jobs"], json!([]));
+    })
+    .await;
+}
+
+/// The same once its call left it to the person: none waits on it.
+#[tokio::test(flavor = "multi_thread")]
+async fn crew_decide_at_home_allows_a_devbox_merge_no_decision_call_waits_on() {
+    at_both_ends(|e| async move {
+        let (asked, a) = e.left().await;
+        let out = e.allow(a).await;
+        assert!(out.is_ok(), "{out:?}");
+        assert_eq!(behavior(&answered(asked).await), "allow");
+        assert_eq!(e.link.allows.lock()[0]["held_jobs"], json!([]));
+    })
+    .await;
+}
+
+/// Beside a release another of the boss's sessions holds at home, in the
+/// same repository: refused in words, and the request waits.
+#[tokio::test(flavor = "multi_thread")]
+async fn crew_decide_at_home_is_refused_beside_a_release_held_there() {
+    at_both_ends(|e| async move {
+        let mut job = workforce_desk::assignment::Assignment::new(
+            "desk",
+            uuid::Uuid::new_v4(),
+            "Dispatch release 4 now.",
+        );
+        job.job_key = Some("acme/web/release/4".into());
+        job.irreversible = true;
+        job.claims = true;
+        let store = e.boss.d.store();
+        store.assignment_reserve(&job, None).await.unwrap();
+        let (asked, a) = e.left().await;
+        let why = e.allow(a).await.unwrap_err();
+        assert!(why.contains("run it twice"), "{why}");
+        assert!(e.b.still_waits(a) && !asked.is_finished());
+        e.b.d.decide(e.b.session, a, Decision::Deny, None).unwrap();
+        answered(asked).await;
+    })
+    .await;
+}
+
+/// More jobs held at home than the call carries: refused, never said to be
+/// taken, and its decision call still waits for its answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn crew_decide_at_home_with_too_many_jobs_uses_up_no_decision_call() {
+    at_both_ends(|e| async move {
+        let more =
+            super::relayed_decide::holding(&e.boss.d, "desk", 500, "Dispatch release 6 now.", 12)
+                .await;
+        assert!(super::relayed_decide::too_many(&more));
+        let (asked, a, call) = e.waiting().await;
+        let why = e.allow(a).await.unwrap_err();
+        assert!(why.contains("too many jobs"), "{why}");
+        assert!(e.link.allows.lock()[0].get("held_jobs").is_none());
+        assert!(e.b.still_waits(a) && !asked.is_finished());
+        e.b.decided(&call, "ALLOW: its checks passed", Some(json!([])))
+            .await;
+        assert_eq!(behavior(&answered(asked).await), "allow");
     })
     .await;
 }
