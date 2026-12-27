@@ -906,7 +906,13 @@ impl Runner {
         let answering = super::newer_word::answering(again.id());
         store.regive(c.id, turn.id(), &answering).await?;
         let ended = self
-            .ran(c, &super::closing::unanswered(c, owed), &again, gives, work)
+            .ran(
+                c,
+                &super::closing::unanswered(c, owed, turn.told_them().as_deref()),
+                &again,
+                gives,
+                work,
+            )
             .await;
         store.settle(c.id, &answering).await?;
         match ended? {

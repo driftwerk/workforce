@@ -232,6 +232,16 @@ pub(crate) async fn untold(
         .collect()
 }
 
+/// What the run that left `result` told the person last that may answer
+/// them, if anything.
+pub(crate) fn told_last(result: &RunResult) -> Option<String> {
+    said_of(result)
+        .into_iter()
+        .filter(|s| s.answering)
+        .last()
+        .map(|s| s.text)
+}
+
 /// What the calls of the run that left `result` told the person.
 fn said_of(result: &RunResult) -> Vec<Said> {
     let calls = &result.tool_invocations;

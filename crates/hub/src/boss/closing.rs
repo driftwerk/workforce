@@ -72,6 +72,9 @@ pub(crate) struct BossTurn {
     first_words: Mutex<Option<DateTime<Utc>>>,
     /// When it last told the person something ([`TELLS`]).
     told: Mutex<Option<DateTime<Utc>>>,
+    /// What its run's last tell that may answer the person said, once it
+    /// ended ([`Self::noted_told`]).
+    told_them: Mutex<Option<String>>,
     /// When the person was last sent a quick reply in its DM.
     quick: Mutex<Option<DateTime<Utc>>>,
     /// When its run was set up and handed to its engine.
@@ -214,6 +217,7 @@ impl BossTurn {
             steps: Mutex::default(),
             first_words: Mutex::default(),
             told: Mutex::default(),
+            told_them: Mutex::default(),
             quick: Mutex::default(),
             set_up: OnceLock::new(),
             first_call: OnceLock::new(),
@@ -251,6 +255,17 @@ impl BossTurn {
     pub(crate) fn replied_quickly(&self, at: DateTime<Utc>) {
         self.first_words.lock().get_or_insert(at);
         *self.quick.lock() = Some(at);
+    }
+
+    /// Notes what the run that left `result` told the person last, if it
+    /// told them anything that may answer them.
+    pub(crate) fn noted_told(&self, result: &RunResult) {
+        *self.told_them.lock() = super::reply::told_last(result);
+    }
+
+    /// What its run told the person last ([`Self::noted_told`]).
+    pub(crate) fn told_them(&self) -> Option<String> {
+        self.told_them.lock().clone()
     }
 
     /// Notes that it told the person something at `at`.
@@ -880,9 +895,14 @@ fn archived(
     }
 }
 
+/// How much of what the turn before told the person [`unanswered`] says
+/// again.
+const TOLD_SHOWN: usize = 300;
+
 /// What a turn of `c` is given when the one before it heard the person and
-/// left their words keyed `owed` without a reply.
-pub(crate) fn unanswered(c: &Conversation, owed: &[String]) -> String {
+/// left their words keyed `owed` without a reply, having told them `told`
+/// last, if anything.
+pub(crate) fn unanswered(c: &Conversation, owed: &[String], told: Option<&str>) -> String {
     let helped = c.child.as_ref().and_then(|k| k.helps());
     let handles: Vec<String> = owed
         .iter()
@@ -903,17 +923,30 @@ pub(crate) fn unanswered(c: &Conversation, owed: &[String]) -> String {
             super::person::DM
         ),
     };
-    format!(
-        "{}
-
-[Unanswered] Your last turn ended without a reply to what the person wrote (ask {}). Reply \
-         to them now: the words you end this turn with reach them {reaching}. Give them your \
-         answer whole, every diagram, table, code block or image in it, never a pointer to your \
-         earlier words, which they never saw; and what is still to do. These words close nothing: \
-         if nothing is left to do, answer them with crew.tell_person, done: true, instead.",
-        crate::desk_surface::CHECK_IN,
-        handles.join(", "),
-    )
+    let answer = format!(
+        "the words you end this turn with reach them {reaching}. Give them your answer whole, \
+         every diagram, table, code block or image in it, never a pointer to your earlier words, \
+         which they never saw; and what is still to do. These words close nothing: if nothing is \
+         left to do, answer them with crew.tell_person, done: true, instead."
+    );
+    let asks = handles.join(", ");
+    let said = match told.map(str::trim).filter(|t| !t.is_empty()) {
+        Some(told) => {
+            let shown: String = told.chars().take(TOLD_SHOWN).collect();
+            let cut = if shown.len() < told.len() { "…" } else { "" };
+            format!(
+                "[Unanswered] Your last turn told the person where it stood on what they wrote \
+                 (ask {asks}), and no more. You told them: {shown}{cut} If that is where it \
+                 stands, hold it with crew.work as waiting on what it waits for and end with no \
+                 words; otherwise answer them: {answer}"
+            )
+        }
+        None => format!(
+            "[Unanswered] Your last turn ended without a reply to what the person wrote (ask \
+             {asks}). Reply to them now: {answer}"
+        ),
+    };
+    format!("{}\n\n{said}", crate::desk_surface::CHECK_IN)
 }
 
 /// The external ids of the follow-ups the run that left `result` took in.
@@ -1481,6 +1514,44 @@ pub(crate) mod tests {
                 .waiting_words("kingsley", &[], Utc::now())
                 .is_empty(),
             "an earlier turn's quick reply answered them"
+        );
+    }
+
+    /// The turn after one that left the person's words unanswered is told
+    /// what that one told them last, so a word of where it stands is never
+    /// called no reply; and is told it ended without one when it told
+    /// nothing.
+    #[tokio::test]
+    async fn the_turn_answering_for_another_is_told_what_that_one_told_them() {
+        let (_, c) = asked(&[said_in("dm:m1")]).await;
+        let owed = ["dm:m1".to_string()];
+        let turn = BossTurn::new("c:1".into(), &[said_in("dm:m1")]);
+        turn.noted_told(&result("Session s-9 is idle.", &[]));
+        let bare = unanswered(&c, &owed, turn.told_them().as_deref());
+        assert!(
+            bare.contains("ended without a reply") && !bare.contains("You told them"),
+            "{bare}"
+        );
+        let told = |text: &str| RunResult {
+            tool_invocations: vec![ToolInvocation {
+                success: true,
+                ..call("crew.tell_person", serde_json::json!({ "text": text }))
+            }],
+            ..result("", &[])
+        };
+        turn.noted_told(&told("On it."));
+        let on_it = unanswered(&c, &owed, turn.told_them().as_deref());
+        assert!(
+            on_it.contains("You told them: On it. If that is where it stands, hold it with crew.work as waiting")
+                && on_it.contains("otherwise answer them")
+                && !on_it.contains("ended without a reply"),
+            "{on_it}"
+        );
+        turn.noted_told(&told(&"x".repeat(TOLD_SHOWN + 50)));
+        let long = unanswered(&c, &owed, turn.told_them().as_deref());
+        assert!(
+            long.contains(&format!("{}… If", "x".repeat(TOLD_SHOWN))),
+            "{long}"
         );
     }
 
