@@ -1919,57 +1919,60 @@ pub(super) async fn an_answer_the_person_stopped_or_the_hub_cut_says_nothing_mor
     }
 }
 
-/// A child retired while its turn runs: the turn, stopped, ends there,
-/// what it was given reaches main, and it takes no turn again.
+/// A child retired while its turn runs, or waits to: the turn, stopped or
+/// never run, ends there, what it was given reaches main, and it takes no
+/// turn again.
 pub(super) async fn a_child_retired_mid_turn_takes_no_more_and_what_it_was_given_reaches_main(
     store: Arc<dyn BossStore>,
 ) {
-    let fake = Fake::new(&Fleet::default(), true, [Turn::Stopped, Turn::Kept]);
-    let r = runner(&store, &fake);
-    let main = conversation(store.as_ref()).await;
-    let child = store
-        .ensure_child(Uuid::new_v4(), &main, None, "row-1")
-        .await
-        .unwrap();
-    person(
-        store.as_ref(),
-        &child,
-        "thread:row-1:m1",
-        "Is the deploy out?",
-    )
-    .await;
-    fake.hold();
-    let task = begun(&r, &fake, &child).await;
-    let retired = crate::boss::channels::retire(&r.bosses, main.id)
-        .await
-        .unwrap();
-    assert_eq!(retired.iter().map(|c| c.id).collect::<Vec<_>>(), [child.id]);
-    fake.open();
-    task.await.unwrap();
+    for ended in [Turn::Stopped, Turn::Unrun] {
+        let fake = Fake::new(&Fleet::default(), true, [ended, Turn::Kept]);
+        let r = runner(&store, &fake);
+        let main = conversation(store.as_ref()).await;
+        let child = store
+            .ensure_child(Uuid::new_v4(), &main, None, "row-1")
+            .await
+            .unwrap();
+        person(
+            store.as_ref(),
+            &child,
+            "thread:row-1:m1",
+            "Is the deploy out?",
+        )
+        .await;
+        fake.hold();
+        let task = begun(&r, &fake, &child).await;
+        let retired = crate::boss::channels::retire(&r.bosses, main.id)
+            .await
+            .unwrap();
+        assert_eq!(retired.iter().map(|c| c.id).collect::<Vec<_>>(), [child.id]);
+        fake.open();
+        task.await.unwrap();
 
-    person(store.as_ref(), &child, "thread:row-1:m2", "And the docs?").await;
-    r.woken(child.id).await.unwrap();
-    assert_eq!(fake.inputs().len(), 1, "no turn after it was retired");
-    assert_eq!(
-        *fake.stopped.lock(),
-        [child.id],
-        "retired again for what reached it, its turn stopped"
-    );
-    let now = store.conversation(child.id).await.unwrap().unwrap();
-    assert!(now.pause.is_none(), "its stop pauses nothing");
-    assert_eq!(store.tally(child.id).await.unwrap().pending, 0);
-    let told: Vec<String> = store
-        .pending(main.id, 10)
-        .await
-        .unwrap()
-        .into_iter()
-        .map(|n| n.notice.text)
-        .collect();
-    for words in ["Is the deploy out?", "And the docs?"] {
-        assert!(
-            told.iter().any(|t| t.contains(words)),
-            "{words} reaches main: {told:?}"
+        person(store.as_ref(), &child, "thread:row-1:m2", "And the docs?").await;
+        r.woken(child.id).await.unwrap();
+        assert_eq!(fake.inputs().len(), 1, "no turn after it was retired");
+        assert_eq!(
+            *fake.stopped.lock(),
+            [child.id],
+            "retired again for what reached it, its turn stopped"
         );
+        let now = store.conversation(child.id).await.unwrap().unwrap();
+        assert!(now.pause.is_none(), "its stop pauses nothing");
+        assert_eq!(store.tally(child.id).await.unwrap().pending, 0);
+        let told: Vec<String> = store
+            .pending(main.id, 10)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|n| n.notice.text)
+            .collect();
+        for words in ["Is the deploy out?", "And the docs?"] {
+            assert!(
+                told.iter().any(|t| t.contains(words)),
+                "{words} reaches main: {told:?}"
+            );
+        }
     }
 }
 

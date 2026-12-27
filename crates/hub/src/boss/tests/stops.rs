@@ -5,10 +5,13 @@
 use serde_json::json;
 
 use super::*;
+use crate::boss::channels;
+use crate::boss::closing::BossTurn;
 use crate::boss::conversation::stop_all;
 use crate::boss::limit::Round;
 use crate::boss::runner::Ended;
 use crate::boss::store::PauseWhy;
+use crate::desk_crew::tests::hold_session;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stop_of_all_cuts_the_turn_running_and_going_on_again_gives_what_waited() {
@@ -108,12 +111,60 @@ async fn a_turn_its_runner_began_before_the_stop_never_goes_live_after_it() {
             .run(
                 &c,
                 "Deploy the export.",
-                &crate::boss::closing::BossTurn::new(c.latest_turn(), &[]),
+                &BossTurn::new(c.latest_turn(), &[]),
                 work,
             )
             .await;
 
         assert_eq!(ended, Ended::Unrun, "what it was given waits");
+        assert!(
+            !hub.sent()
+                .await
+                .iter()
+                .any(|b| b.contains("Deploy the export.")),
+            "the model was never asked"
+        );
+    })
+    .await;
+}
+
+/// The stop a thread's retiring sends finds no turn to cut while that turn
+/// still waits for the session another holds (VEL-153).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_whose_thread_is_retired_while_it_waits_for_its_session_never_goes_live() {
+    on_postgres(|pool, kept| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let timing = Timing {
+            free_within: std::time::Duration::from_secs(60),
+            ..FAST
+        };
+        let hub = Hub::timed(dir.path(), pool, &kept, &conversing(""), timing).await;
+        let main = hub.conversation().await;
+        let sessions = hub.overseer.sessions.as_ref();
+        let thread = channels::legacy(&hub.bosses, sessions, &main, None, "row-1").await;
+        let hands = HubHands::new(&hub.crew, hub.bosses.clone());
+        let Round::Run(work) = hands.before_round(&thread).await.unwrap() else {
+            panic!("nothing holds it");
+        };
+        let (busy, _inbox) = hold_session(&hub.overseer, &thread.id.to_string()).await;
+
+        let begun = Utc::now();
+        let turn = BossTurn::new(thread.latest_turn(), &[]);
+        let retired = async {
+            channels::retire(&hub.bosses, main.id).await.unwrap();
+            let now = kept.store.conversation(thread.id).await.unwrap().unwrap();
+            assert!(now.child.is_some_and(|k| k.is_retired()));
+            assert_eq!(now.pause, None, "retired, never paused");
+            drop(busy);
+        };
+        let (ended, ()) = tokio::join!(
+            hands.run(&thread, "Deploy the export.", &turn, work),
+            retired
+        );
+
+        assert_eq!(ended, Ended::Unrun);
+        let steps = turn.steps_taken(begun).concat();
+        assert!(steps.contains("live="), "it had its session: {steps}");
         assert!(
             !hub.sent()
                 .await
