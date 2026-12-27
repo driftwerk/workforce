@@ -1047,7 +1047,11 @@ async fn a_merge_beside_an_order_for_more_than_another_merge_stays_the_persons()
 
         let whole = format!("Merge #8. {watch}");
         let alone = ordered(other, eight, &whole);
-        assert_eq!(b.conflict(&request, &merge, &[alone.clone()]).await, None);
+        assert_eq!(
+            b.conflict(&request, &merge, std::slice::from_ref(&alone))
+                .await,
+            None
+        );
 
         // As a boss keys one it calls r4, or v4: a merge keyed 4.
         let four = |key: &str| {

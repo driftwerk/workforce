@@ -932,7 +932,8 @@ pub fn irreversible(text: &str) -> bool {
 }
 
 /// Parts of words that speak of something else than a merge that ships, or
-/// can't be taken back.
+/// can't be taken back, compared with a word's hyphens left out
+/// (`roll-back`).
 const MORE_THAN_A_MERGE: &[&str] = &[
     "releas",
     "deploy",
@@ -965,6 +966,8 @@ const MORE_THAN_A_MERGE: &[&str] = &[
     "script",
     "email",
     "announc",
+    "cutover",
+    "golive",
 ];
 
 /// The same, as whole words.
@@ -977,7 +980,6 @@ const MORE_THAN_A_MERGE_WORDS: &[&str] = &[
     "cuts",
     "run",
     "rerun",
-    "re-run",
     "start",
     "starts",
     "restart",
@@ -1053,8 +1055,12 @@ pub fn merges_only(text: &str) -> Option<i64> {
         if t == "--delete-branch" {
             continue;
         }
-        if MORE_THAN_A_MERGE.iter().any(|m| t.contains(*m))
-            || MORE_THAN_A_MERGE_WORDS.contains(&t)
+        let bare = t.replace('-', "");
+        // R4, v4: a release, whatever is said of it.
+        let numbered_release = bare.strip_prefix(['r', 'v']).is_some_and(digits);
+        if numbered_release
+            || MORE_THAN_A_MERGE.iter().any(|m| bare.contains(*m))
+            || MORE_THAN_A_MERGE_WORDS.contains(&bare.as_str())
             || [".sh", ".py", ".js", ".ts", ".rb"]
                 .iter()
                 .any(|e| t.ends_with(*e))
@@ -1496,6 +1502,14 @@ mod tests {
             "Merge #8, then ./go",
             "Merge #8 and push main.",
             "Merge #8, then roll out to everyone.",
+            "Merge #8, then do R4.",
+            "Merge #8, then do v4.",
+            "Merge #8, then do r-4.",
+            "Merge #8, then roll-back the API.",
+            "Merge #8, then go-live.",
+            "Merge #8, then golive.",
+            "Merge #8, then do the cutover.",
+            "Merge #8, then do the cut-over.",
             "Merge #8 into production.",
             "Merge #8, then start promote.yml.",
             "Don't wait: merge #8 and don't stop until it's deployed.",
