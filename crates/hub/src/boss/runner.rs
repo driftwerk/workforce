@@ -149,7 +149,7 @@ pub(crate) trait Hands: Send + Sync {
     /// turn is over, as a sweep does ([`super::channels::kept_up`]): a
     /// helper an earlier build paused as a channel goes on at once, not a
     /// sweep later.
-    async fn keep_up(&self, _c: &Conversation) {}
+    async fn keep_up(&self, c: &Conversation);
     /// Compacts `c`'s context ahead of its next round, between its rounds
     /// or while it is idle, when it has grown enough to: apart from its
     /// turns, which run meanwhile as ever.
