@@ -54,6 +54,8 @@ pub(crate) struct BossTurn {
     /// Whether it was given a helper's brief on the person's ask it helps
     /// with ([`super::inbox::briefs`]): their words are its to answer.
     briefed: AtomicBool,
+    /// Whether an earlier turn was given that brief too.
+    briefed_again: AtomicBool,
     /// Where it was given other notices beside the person's words: `None`
     /// for its start, else the external id of the follow-up that carried
     /// them ([`Self::mixed`]).
@@ -75,8 +77,6 @@ pub(crate) struct BossTurn {
     /// What its run last told the person of their words it left
     /// unanswered, without finishing them ([`Self::noted_told`]).
     told_them: Mutex<Option<String>>,
-    /// The asks its reply answered that it couldn't deliver.
-    undelivered: Mutex<Vec<Uuid>>,
     /// When the person was last sent a quick reply in its DM.
     quick: Mutex<Option<DateTime<Utc>>>,
     /// When its run was set up and handed to its engine.
@@ -211,6 +211,7 @@ impl BossTurn {
             phones: Mutex::default(),
             given_important: AtomicBool::default(),
             briefed: AtomicBool::default(),
+            briefed_again: AtomicBool::default(),
             beside: Mutex::default(),
             saying: Mutex::default(),
             said: Mutex::default(),
@@ -220,7 +221,6 @@ impl BossTurn {
             first_words: Mutex::default(),
             told: Mutex::default(),
             told_them: Mutex::default(),
-            undelivered: Mutex::default(),
             quick: Mutex::default(),
             set_up: OnceLock::new(),
             first_call: OnceLock::new(),
@@ -266,12 +266,6 @@ impl BossTurn {
         *self.told_them.lock() = told;
     }
 
-    /// Notes that its reply answering `asks` never reached the person, so
-    /// they are owed it however the asks stand ([`Self::closing`]).
-    pub(crate) fn undelivered(&self, asks: &[Uuid]) {
-        self.undelivered.lock().extend_from_slice(asks);
-    }
-
     /// What its run last told the person of their words it left unanswered
     /// ([`Self::noted_told`]).
     pub(crate) fn told_them(&self) -> Option<String> {
@@ -293,6 +287,12 @@ impl BossTurn {
     /// Whether an earlier turn was given any of the person's words it was.
     pub(crate) fn heard_again(&self) -> bool {
         self.heard.lock().iter().any(|h| h.again)
+    }
+
+    /// Whether an earlier turn was given any of the person's words it was,
+    /// or the brief on them it was given as a helper.
+    pub(crate) fn given_again(&self) -> bool {
+        self.heard_again() || self.briefed_again.load(Ordering::Relaxed)
     }
 
     /// When the person was first sent words of it.
@@ -622,6 +622,9 @@ impl BossTurn {
         if given.iter().any(super::inbox::briefs) {
             self.briefed.store(true, Ordering::Relaxed);
         }
+        if given.iter().any(|n| super::inbox::briefs(n) && n.gives > 0) {
+            self.briefed_again.store(true, Ordering::Relaxed);
+        }
         if given.iter().any(super::inbox::beside) {
             self.beside.lock().push(follow_up.map(str::to_string));
         }
@@ -713,17 +716,13 @@ impl BossTurn {
         result: &RunResult,
     ) -> Closing {
         let untold = super::reply::untold(store, c, self, result).await;
-        let undelivered = self.undelivered.lock().clone();
         let owed: Vec<String> = self
             .asks(store, c, result)
             .await
             .into_iter()
             .filter(|(key, ask)| {
                 ask.as_ref().is_some_and(|ask| {
-                    ask.held_by == c.holds()
-                        && (asks::unreplied(ask)
-                            || untold.contains(key)
-                            || undelivered.contains(&ask.id))
+                    ask.held_by == c.holds() && (asks::unreplied(ask) || untold.contains(key))
                 })
             })
             .map(|(key, _)| key)
@@ -1564,6 +1563,19 @@ pub(crate) mod tests {
             long.contains(&format!("{}… If", "x".repeat(TOLD_SHOWN))),
             "{long}"
         );
+    }
+
+    /// A helper's turn given its brief again after a lost turn was given the
+    /// person's words again, though it heard none of their own.
+    #[test]
+    fn a_brief_given_again_is_their_words_given_again() {
+        let mut brief = notice(NoticeKind::Handed);
+        brief.notice.dedupe = format!("{}1", super::super::inbox::BRIEF);
+        let first = BossTurn::new("c:1".into(), std::slice::from_ref(&brief));
+        assert!(!first.given_again());
+        brief.gives = 1;
+        let again = BossTurn::new("c:2".into(), &[brief]);
+        assert!(again.given_again() && !again.heard_again());
     }
 
     /// What a turn was given so far, for laying out a follow-up: a helper

@@ -763,11 +763,14 @@ pub struct DeskMark {
     /// and the note keeps the turn's files and steps.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub retold: bool,
-    /// The asks of the person's words a boss's reply answers: what tells a
-    /// turn given them again, after one lost before it settled them, that
-    /// they were replied to already.
+    /// The asks of the person's words the turn that said a boss's reply
+    /// heard: what tells a turn given them again, after one lost before it
+    /// ended, that they were replied to already.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub answers: Vec<Uuid>,
+    pub heard: Vec<Uuid>,
+    /// Whether a boss's reply finished the ask it answers.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub finishes: bool,
     /// A notice a boss's conversation was given, by its kind (`turn_end`,
     /// `watch_end`, …): one row of the DM, with the notice's whole text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
