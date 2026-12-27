@@ -115,6 +115,7 @@ mod spend;
 mod stalls;
 mod standing;
 mod tickets;
+mod told_news;
 mod tools;
 mod updates;
 mod urgent;
@@ -163,6 +164,9 @@ pub struct Timing {
     /// How long main's turn runs before it is told, once, to hand what is
     /// left to a helper.
     pub front_soft: Duration,
+    /// The longest a wake-up waits for what its update is gathered from:
+    /// a look's gather, a turn end's account.
+    pub gather: Duration,
 }
 
 impl Default for Timing {
@@ -174,6 +178,7 @@ impl Default for Timing {
             free_within: Duration::from_secs(10 * 60),
             turn: Duration::from_secs(30 * 60),
             front_soft: crate::boss::front::FRONT_SOFT,
+            gather: Duration::from_secs(2 * 60),
         }
     }
 }
@@ -357,6 +362,12 @@ pub struct CrewHub {
     stalls_handed: Mutex<HashMap<(String, uuid::Uuid), DateTime<Utc>>>,
     /// The bosses whose update is being looked at now.
     updating: Mutex<std::collections::HashSet<String>>,
+    /// What each boss's last update put to the person, by its items' keys
+    /// ([`told_news`]).
+    told_asks: Mutex<HashMap<String, Vec<String>>>,
+    /// The turn ends each boss's wake-ups said by their lines before their
+    /// accounts came, by session ([`told_news`]).
+    lined: Mutex<HashMap<(String, uuid::Uuid), told_news::Lined>>,
     /// The bosses whose update waits for a check-in of its own.
     handing: Mutex<std::collections::HashSet<String>>,
     /// Woken as a boss's update, or its check-in, is let go
@@ -1150,6 +1161,8 @@ impl CrewHub {
             roundup_asked: Mutex::default(),
             stalls_handed: Mutex::default(),
             updating: Mutex::default(),
+            told_asks: Mutex::default(),
+            lined: Mutex::default(),
             handing: Mutex::default(),
             updated: tokio::sync::Notify::new(),
             quiet_made: Mutex::default(),

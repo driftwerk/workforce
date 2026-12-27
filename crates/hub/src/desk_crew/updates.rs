@@ -974,6 +974,7 @@ impl CrewHub {
         // nothing of this goes out: the next look sends it.
         let held = self.update_held(boss, dm.session.as_deref());
         let mut state = state;
+        self.fold_lined(boss, &mut state).await;
         if let Some(p) = state.pending.clone() {
             // An update that didn't go before the person went away (a
             // failed send, a restart): the catch-up covers it, rather than
@@ -1399,7 +1400,8 @@ impl CrewHub {
         let one = self.updating_for(boss).await?;
         let owner = self.person(Some(service))?;
         let now = Utc::now();
-        let state = self.desk.store().update_state(boss, now).await.ok()?;
+        let mut state = self.desk.store().update_state(boss, now).await.ok()?;
+        self.fold_lined(boss, &mut state).await;
         // Away, it gathers for their catch-up instead.
         if state.away_since.is_some() {
             return None;
@@ -1490,7 +1492,7 @@ impl CrewHub {
 
     /// `boss`'s update, taken once the look holding it lets go: only ever
     /// waited for under the boss's mind, which a look never waits on while
-    /// it holds the update. None past [`GATHER_WAIT`].
+    /// it holds the update. None past [`super::Timing::gather`].
     async fn updating_for(&self, boss: &str) -> Option<Hold<'_>> {
         let taken = async {
             loop {
@@ -1501,7 +1503,7 @@ impl CrewHub {
                 freed.await;
             }
         };
-        let taken = tokio::time::timeout(GATHER_WAIT, taken).await.ok();
+        let taken = tokio::time::timeout(self.timing.gather, taken).await.ok();
         if taken.is_none() {
             tracing::info!(%boss, "a look's gather outlasted the wait for it: going on without the update");
         }
@@ -1744,6 +1746,7 @@ impl CrewHub {
         let store = self.desk.store();
         let now = Utc::now();
         let cutoff = p.cutoff.unwrap_or(now);
+        self.asks_told(service.agent_id.as_str(), p).await;
         // A catch-up ends the absence it covered, once; it, or a roundup,
         // says all that happened up to it, so the next roundup starts there.
         if let Some(a) = &p.away {
@@ -1863,10 +1866,6 @@ fn background_plan_use(
 fn marker(p: &Pending) -> String {
     format!("update {}", p.id)
 }
-
-/// The longest a wake-up waits for a look's gather before it goes on
-/// without the update.
-const GATHER_WAIT: std::time::Duration = std::time::Duration::from_secs(2 * 60);
 
 /// A boss's key in one of the crew's sets (its update being looked at, its
 /// update's check-in queued), held by one at a time; let go when dropped,

@@ -61,7 +61,7 @@ holding the update. With no reply, `p` stays handed for the next look.
 `update_for_wake` takes the hold with `updating_for` instead of returning None when it is
 held. `Hold` notifies a `tokio::sync::Notify` when it is dropped. The waiter makes its
 `notified()` future before it tries `begin`, so it never misses a release. The wait is
-bounded by `GATHER_WAIT` (2 minutes); past that, the wake-up carries nothing, as it does
+bounded by `Timing::gather` (2 minutes); past that, the wake-up carries nothing, as it does
 today.
 
 ### 4. No deadlock
@@ -90,7 +90,7 @@ the person's own turn first. A wait for a gather that runs out is logged.
   lost.
 - **A restart:** nothing in memory survives, and nothing in Postgres is left held.
   `resume` finds an answered check-in by its marker, or hands `p` again.
-- **A gather longer than `GATHER_WAIT`:** the wake-up goes on without the update, as
+- **A gather longer than `Timing::gather`:** the wake-up goes on without the update, as
   before this change.
 
 ## Not covered here

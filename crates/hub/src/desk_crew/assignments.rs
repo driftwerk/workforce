@@ -1476,6 +1476,7 @@ impl CrewHub {
             group,
             handed: None,
             routine: false,
+            news: None,
         };
         let crew = Arc::clone(self);
         let boss = service.agent_id.to_string();
@@ -1483,8 +1484,7 @@ impl CrewHub {
         // mind.
         tokio::spawn(async move {
             crew.yield_to_person(&boss).await;
-            crew.with_mind(&boss, "a check-in", crew.wake(service, o, vec![t]))
-                .await;
+            crew.wake_settled(service, o, vec![t], "a check-in").await;
         });
     }
 

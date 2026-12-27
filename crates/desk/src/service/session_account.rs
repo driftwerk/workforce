@@ -73,6 +73,10 @@ pub(super) struct AccountRun {
     looked: Mutex<HashMap<Uuid, Instant>>,
     /// When each session's turn last ended.
     pub(super) ended: Mutex<HashMap<Uuid, DateTime<Utc>>>,
+    /// The newest turn end of each session whose refresh came through.
+    turn_caught: Mutex<HashMap<Uuid, DateTime<Utc>>>,
+    /// Woken as each turn end's refresh ends, through or not.
+    turn_settled: tokio::sync::Notify,
     /// The sessions whose account was last written plainly, not by a
     /// model: `by_model` stays true once a model wrote it (its words
     /// aren't gone), so this says what the newest write was. Lost on a
@@ -98,6 +102,8 @@ impl AccountRun {
             mid_turn: Mutex::default(),
             looked: Mutex::default(),
             ended: Mutex::default(),
+            turn_caught: Mutex::default(),
+            turn_settled: tokio::sync::Notify::new(),
             plain: Mutex::default(),
             read_refreshed: Mutex::default(),
             calls: std::sync::atomic::AtomicUsize::new(0),
@@ -430,11 +436,15 @@ impl Desk {
         let desk = self.clone();
         tokio::spawn(async move {
             match desk.account_refresh(id, Moment::TurnEnd).await {
-                Ok(_) => desk.account_caught_up(id, at),
+                Ok(_) => {
+                    desk.account_caught_up(id, at);
+                    desk.account_turn_caught(id, at);
+                }
                 Err(e) => {
                     tracing::info!(session = %id, error = %e, "couldn't refresh a session's account")
                 }
             }
+            desk.0.accounts.turn_settled.notify_waiters();
         });
     }
 
@@ -446,6 +456,50 @@ impl Desk {
         if ended.get(&id).is_some_and(|e| *e <= since) {
             ended.remove(&id);
         }
+    }
+
+    /// Whether session `id`'s account caught up with a turn of it that
+    /// ended at `at`: a turn end's own refresh came through since.
+    pub fn account_caught_up_with(&self, id: Uuid, at: DateTime<Utc>) -> bool {
+        self.0
+            .accounts
+            .turn_caught
+            .lock()
+            .get(&id)
+            .is_some_and(|c| *c >= at)
+    }
+
+    /// [`Self::account_caught_up_with`], waited for at most `within`: false
+    /// past it, and at once for a session that keeps no account.
+    pub async fn account_settled(&self, id: Uuid, at: DateTime<Utc>, within: Duration) -> bool {
+        if !self.account_kept_for(id) {
+            return false;
+        }
+        let caught = async {
+            loop {
+                let settled = self.0.accounts.turn_settled.notified();
+                if self.account_caught_up_with(id, at) {
+                    return;
+                }
+                settled.await;
+            }
+        };
+        tokio::time::timeout(within, caught).await.is_ok()
+    }
+
+    /// Session `id`'s account caught up with its turn that ended `at`.
+    fn account_turn_caught(&self, id: Uuid, at: DateTime<Utc>) {
+        let mut caught = self.0.accounts.turn_caught.lock();
+        let newest = caught.entry(id).or_insert(at);
+        *newest = (*newest).max(at);
+    }
+
+    /// Session `id`'s account caught up with its turn that ended now, as
+    /// its turn end's refresh says it: for tests beyond this crate.
+    #[cfg(feature = "test-support")]
+    pub fn account_turn_caught_now(&self, id: Uuid) {
+        self.account_turn_caught(id, crate::crew::now());
+        self.0.accounts.turn_settled.notify_waiters();
     }
 
     /// Refreshes session `id`'s account for `moment`, once at a time: a

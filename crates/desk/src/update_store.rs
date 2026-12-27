@@ -127,6 +127,20 @@ impl DeskStore {
         Ok(())
     }
 
+    /// `boss`'s person was told what each session's account said as
+    /// `told` says, with no update going: what a wake-up said of it.
+    pub async fn update_told(&self, boss: &str, told: &HashMap<Uuid, Told>) -> Result<()> {
+        let client = self.pool().get().await?;
+        let told = serde_json::to_value(told)?;
+        client
+            .execute(
+                "UPDATE boss_update_state SET told = $2 WHERE boss = $1",
+                &[&boss, &told],
+            )
+            .await?;
+        Ok(())
+    }
+
     /// `boss`'s roundup of what happened up to `at` went, or was skipped
     /// as empty: the next says what happens after.
     pub async fn update_rounded(&self, boss: &str, at: DateTime<Utc>) -> Result<()> {
