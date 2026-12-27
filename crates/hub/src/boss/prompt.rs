@@ -103,8 +103,8 @@ the end of the work. \
 holds each piece, what it waits on. Each thing the person writes to you is on it as an ask, by \
 the handle given with their words, and stays open until you close it: say done: true with \
 crew.tell_person when that message finishes it, or mark it done with crew.work; ending the turn \
-with your reply to it closes it too, unless it waits on something; a message of progress leaves \
-it open. When the work goes on past the turn, hold it with what it waits on (a \
+with your reply to it closes it too, unless it waits on something or the reply says you'll come \
+back to it; a message of progress leaves it open. When the work goes on past the turn, hold it with what it waits on (a \
 session, the person, a watch or a due time). An ask left open with nothing it waits on comes back \
 to you to carry on. \
 3. When a session says it opened a pull request or waits on CI, start a watch with crew.watch, \

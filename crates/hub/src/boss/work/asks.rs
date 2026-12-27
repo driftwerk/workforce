@@ -149,8 +149,9 @@ pub async fn answered(
 
 /// What the boss is told when it closes an ask it never replied to.
 pub const UNREPLIED: &str = "Not closed: you haven't replied to the person since they asked \
-     this. End this turn with your answer to them, which closes it unless it waits on something, \
-     or send it with crew.tell_person (done: true closes it as you tell them).";
+     this. Tell them your answer with crew.tell_person (done: true closes it as you tell them). \
+     Only in a turn given their words does ending it with your answer reach them, closing it \
+     unless it waits on something.";
 
 /// Whether the person still waits on a reply to `ask`, one of theirs: it is
 /// open, and nothing the boss said since reached them where they asked it.

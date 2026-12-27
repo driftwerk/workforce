@@ -3,8 +3,9 @@
 //! message where they wrote, as its tell is. Its words between its calls,
 //! and the closing words of a turn that heard none of theirs, reach no one.
 //! Nothing more is delivered once each of their words it still holds was
-//! answered by a tell or a reaction, unless its closing words hold a block
-//! (a diagram, a table, code, an image) of a kind none of its tells carried.
+//! answered, by a reaction or a tell that closed its ask or by a tell its
+//! closing words add nothing to, unless those words hold a block (a
+//! diagram, a table, code, an image) of a kind none of its tells carried.
 
 use std::collections::BTreeSet;
 use std::sync::Weak;
@@ -22,8 +23,37 @@ use crate::desk_crew::CrewHub;
 use crate::gateway::GatewayState;
 
 const TELL: &str = "crew.tell_person";
-const REACT: &str = "crew.react";
 const FENCES: [char; 2] = ['`', '~'];
+/// How often a reply is tried before its asks are left unreplied, and how
+/// long the first retry waits, each doubling it.
+const TRIES: u32 = 3;
+const RETRY: std::time::Duration = std::time::Duration::from_millis(250);
+/// Words a closing adds nothing with: acknowledgements and pointers back
+/// to what was told.
+const FILLER: [&str; 24] = [
+    "done", "sent", "above", "here", "there", "see", "all", "set", "that", "this", "the", "and",
+    "for", "you", "your", "its", "now", "noted", "told", "just", "with", "have", "has", "was",
+];
+/// What says the closing words put the person off to work still to come,
+/// so they finish nothing.
+const DEFERS: [&str; 16] = [
+    "i'll ",
+    "i will ",
+    "get back to you",
+    "come back to you",
+    "let you know",
+    "report back",
+    "follow up",
+    "keep you posted",
+    "once it",
+    "once the",
+    "when it finishes",
+    "when it's done",
+    "shortly",
+    "in a moment",
+    "checking now",
+    "looking into",
+];
 
 /// Where a boss conversation's turns tell the person.
 #[derive(Clone)]
@@ -56,10 +86,20 @@ struct Owed {
     opened_on: bool,
 }
 
+impl Owed {
+    /// Whether its ask was closed: by a reaction to its words, or a tell
+    /// that finished it.
+    fn closed(&self) -> bool {
+        self.ask.as_ref().is_some_and(|ask| !ask.state.is_open())
+    }
+}
+
 /// What the turn of `c` that left `result` replies to the person with: its
 /// closing words, when it was not cut at its budget and of the words it
-/// heard, still `c`'s, one has no tell or reaction answering it, or any
-/// has and those words hold a block no tell carried.
+/// heard, still `c`'s, one is unanswered ([`Owed::closed`],
+/// [`Said::answers`]), or any is and those words hold a block no tell
+/// carried. They finish the asks they answer unless the turn ran out of
+/// rounds or they put the person off ([`defers`]).
 pub(crate) async fn reply(
     store: &dyn BossStore,
     c: &Conversation,
@@ -83,17 +123,18 @@ pub(crate) async fn reply(
         .any(|s| squeezed(&s.text).contains(&squeezed(&text)));
     let unanswered: Vec<&Owed> = owed
         .iter()
-        .filter(|o| !said.iter().any(|s| s.answers(o, &text)))
+        .filter(|o| !o.closed() && !said.iter().any(|s| s.answers(o, &text)))
         .collect();
     let answering = match unanswered.is_empty() && unsaid_block {
         true => owed.iter().collect(),
         false => unanswered,
     };
     let last = answering.last().filter(|_| !repeats)?;
+    let finishes = !result.hit_round_cap && !defers(&text);
     let finished = answering
         .iter()
         .filter_map(|o| o.ask.as_ref())
-        .filter(|ask| !result.hit_round_cap && asks::closed_by_reply(c, ask))
+        .filter(|ask| finishes && asks::closed_by_reply(c, ask))
         .map(|ask| handle(ask.id))
         .collect();
     Some(Reply {
@@ -136,7 +177,9 @@ async fn owed(
 
 /// Delivers the reply of `turn` of `c`, which left `result`, to the person
 /// ([`reply`]) as `teller` tells them: kept as its reply on their asks,
-/// closing those it finished.
+/// closing those it finished. Tried [`TRIES`] times; past them the asks of
+/// the words it heard are left unreplied, so the turn closes unanswered and
+/// the person is told, as the runner sees to for any turn that does.
 pub(crate) async fn deliver(
     teller: &Teller,
     store: &dyn BossStore,
@@ -147,45 +190,71 @@ pub(crate) async fn deliver(
     let Some(reply) = reply(store, c, turn, result).await else {
         return;
     };
-    let told = async {
-        let c = store
-            .conversation(c.id)
-            .await
-            .map_err(|e| format!("{e:#}"))?
-            .ok_or("its conversation is gone")?;
-        let done = !reply.finished.is_empty();
-        match teller {
-            Teller::Crew(crew) => {
-                let crew = crew.upgrade().ok_or("Desk is not running")?;
-                let (_, o) = crew
-                    .overseer_named(&c.key.agent)
-                    .ok_or("its boss no longer oversees")?;
-                let b = crew.conversing_bound(&c.key.agent, &o.scope)?;
-                let telling = Telling {
-                    text: &reply.text,
-                    place: reply.place.as_deref(),
-                    kind: None,
-                    done,
-                    asks: &reply.finished,
-                };
-                crew.tell_person(&b, &c, telling).await
+    let mut wait = RETRY;
+    for tried in 1..=TRIES {
+        match told(teller, store, c, &reply).await {
+            Ok(_) => return,
+            Err(why) if tried < TRIES => {
+                tracing::info!(conversation = %c.id, turn = turn.id(), %why, tried, "a boss turn's reply wasn't delivered yet: trying again");
+                tokio::time::sleep(wait).await;
+                wait *= 2;
             }
-            Teller::Remote(state) => {
-                let state = state.upgrade().ok_or("this hub is stopping")?;
-                super::remote::tools::tell(&state, store, &c, reply.text.clone(), None, done).await
+            Err(why) => {
+                tracing::warn!(conversation = %c.id, turn = turn.id(), %why, "a boss turn's reply couldn't be delivered to the person: its asks are left unreplied");
             }
         }
-    };
-    if let Err(why) = told.await {
-        tracing::warn!(conversation = %c.id, turn = turn.id(), %why, "a boss turn's reply couldn't be delivered to the person");
+    }
+    let asks: Vec<Uuid> = turn
+        .heard(result)
+        .iter()
+        .map(|key| asks::ask_id(c.id, key))
+        .collect();
+    if let Err(e) = store.unreplied(&asks).await {
+        tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the asks of an undelivered reply weren't left unreplied");
     }
 }
 
-/// What a turn said to the person with one of its calls that reached them.
+/// Tells `c`'s person `reply` as `teller` does.
+async fn told(
+    teller: &Teller,
+    store: &dyn BossStore,
+    c: &Conversation,
+    reply: &Reply,
+) -> Result<Value, String> {
+    let c = store
+        .conversation(c.id)
+        .await
+        .map_err(|e| format!("{e:#}"))?
+        .ok_or("its conversation is gone")?;
+    let done = !reply.finished.is_empty();
+    match teller {
+        Teller::Crew(crew) => {
+            let crew = crew.upgrade().ok_or("Desk is not running")?;
+            let (_, o) = crew
+                .overseer_named(&c.key.agent)
+                .ok_or("its boss no longer oversees")?;
+            let b = crew.conversing_bound(&c.key.agent, &o.scope)?;
+            let telling = Telling {
+                text: &reply.text,
+                place: reply.place.as_deref(),
+                kind: None,
+                done,
+                asks: &reply.finished,
+            };
+            crew.tell_person(&b, &c, telling).await
+        }
+        Teller::Remote(state) => {
+            let state = state.upgrade().ok_or("this hub is stopping")?;
+            super::remote::tools::tell(&state, store, &c, reply.text.clone(), None, done).await
+        }
+    }
+}
+
+/// What a turn told the person with a call that reached them.
 struct Said {
     text: String,
-    /// Whether it may answer them: a reaction, or a tell that is no report
-    /// of other work unless it says it finishes what they asked.
+    /// Whether it may answer them: no report of other work unless it says
+    /// it finishes what they asked.
     answering: bool,
     /// Whether it says it finishes what they asked.
     finishes: bool,
@@ -198,12 +267,6 @@ impl Said {
         let field = |key: &str| call.input.get(key).and_then(Value::as_str);
         match call.tool_name.as_str() {
             _ if !call.success => None,
-            REACT => Some(Self {
-                text: String::new(),
-                answering: true,
-                finishes: true,
-                names: Vec::new(),
-            }),
             TELL => {
                 let finishes = call.input.get("done").and_then(Value::as_bool) == Some(true);
                 Some(Self {
@@ -218,9 +281,10 @@ impl Said {
     }
 
     /// Whether it answered `owed`, so `closing`, the turn's closing words,
-    /// adds nothing to it: it names that ask, or names none and the turn was
+    /// is no reply to it: it names that ask, or names none and the turn was
     /// given those words before its calls; and it says it finishes what they
-    /// asked, or says at least as much as `closing` does.
+    /// asked, carries a block, which no word of work under way does, or
+    /// `closing` adds nothing to it ([`adds_nothing`]).
     fn answers(&self, owed: &Owed, closing: &str) -> bool {
         let of_it = match self.names.as_slice() {
             [] => owed.opened_on,
@@ -231,7 +295,9 @@ impl Said {
         };
         self.answering
             && of_it
-            && (self.finishes || self.text.trim().chars().count() >= closing.chars().count())
+            && (self.finishes
+                || !blocks(&self.text).is_empty()
+                || adds_nothing(closing, &self.text))
     }
 }
 
@@ -251,6 +317,30 @@ fn named(ask: &Value) -> Vec<String> {
 /// Whether `named`, a handle a tell gave, names the ask `id`.
 fn names_ask(named: &str, id: Uuid) -> bool {
     id.to_string().starts_with(named)
+}
+
+/// Whether `closing` adds nothing to `told`: each of its words that says
+/// anything, beside [`FILLER`], is one `told` said.
+fn adds_nothing(closing: &str, told: &str) -> bool {
+    let told = words(told);
+    words(closing)
+        .iter()
+        .all(|w| FILLER.contains(&w.as_str()) || told.contains(w))
+}
+
+/// The words of `text` that may say anything: three letters or more, in
+/// lower case.
+fn words(text: &str) -> BTreeSet<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.chars().count() >= 3)
+        .map(str::to_lowercase)
+        .collect()
+}
+
+/// Whether `closing` puts the person off to work still to come ([`DEFERS`]).
+fn defers(closing: &str) -> bool {
+    let said = closing.to_lowercase().replace('\u{2019}', "'");
+    DEFERS.iter().any(|d| said.contains(d))
 }
 
 /// `text` with every run of whitespace one space.
@@ -410,8 +500,82 @@ mod tests {
         let finished = told(TELL, json!({ "text": "It's merged.", "done": true }), true);
         let recap = "Recap: I merged PR 12 after its checks went green.";
         assert_eq!(replied(closing(recap, vec![finished])).await, None);
-        let reacted = told(REACT, json!({ "emoji": "👍" }), true);
-        assert_eq!(replied(closing("Noted.", vec![reacted])).await, None);
+    }
+
+    #[tokio::test]
+    async fn a_reaction_answers_only_the_words_it_reacted_to() {
+        let (store, c, turn) = heard(&["dm:m1", "dm:m2"]).await;
+        asks::answered(
+            store.as_ref(),
+            &c,
+            "dm:m2",
+            "Reacted 👍: it needed no answer.",
+        )
+        .await
+        .unwrap();
+        let left = closing("The first: both PRs are green.", Vec::new());
+        let replied = reply(store.as_ref(), &c, &turn, &left).await.unwrap();
+        assert_eq!(replied.finished, [ask_of(&c, "dm:m1")]);
+        asks::answered(
+            store.as_ref(),
+            &c,
+            "dm:m1",
+            "Reacted 👍: it needed no answer.",
+        )
+        .await
+        .unwrap();
+        let noted = closing("Noted.", Vec::new());
+        assert_eq!(reply(store.as_ref(), &c, &turn, &noted).await, None);
+    }
+
+    #[tokio::test]
+    async fn a_long_word_of_work_under_way_leaves_a_short_answer_to_the_reply() {
+        let checking = told(
+            TELL,
+            json!({ "text": "I'm checking the CI of every repo you named now and will go through each run's logs." }),
+            true,
+        );
+        assert_eq!(
+            replied(closing("All green.", vec![checking.clone()]))
+                .await
+                .as_deref(),
+            Some("All green.")
+        );
+        assert_eq!(
+            replied(closing("Sent above: the CI of every repo.", vec![checking])).await,
+            None,
+            "it adds nothing to what was told"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reply_that_puts_the_person_off_finishes_nothing() {
+        let (store, c, turn) = heard(&["dm:m1"]).await;
+        for later in [
+            "I’ll check the release and come back to you.",
+            "Looking into it: the deploy log is long.",
+        ] {
+            let replied = reply(store.as_ref(), &c, &turn, &closing(later, Vec::new()))
+                .await
+                .unwrap();
+            assert_eq!(replied.text, later);
+            assert!(replied.finished.is_empty(), "{later}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reply_that_couldn_t_be_delivered_leaves_its_asks_unreplied() {
+        let (store, c, turn) = heard(&["dm:m1"]).await;
+        asks::replied(store.as_ref(), &c, None).await.unwrap();
+        let on_it = told(TELL, json!({ "text": "On it." }), true);
+        let left = closing("Both PRs are green.", vec![on_it]);
+        deliver(&Teller::Crew(Weak::new()), store.as_ref(), &c, &turn, &left).await;
+        let ask = store
+            .item(asks::ask_id(c.id, "dm:m1"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(asks::unreplied(&ask), "the turn closes unanswered: {ask:?}");
     }
 
     #[tokio::test]
