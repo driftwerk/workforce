@@ -30,15 +30,16 @@ use crate::desk_crew::cadence_tool::{changes, describe};
 use crate::desk_crew::CrewHub;
 use crate::serve::AgentService;
 
-/// What Desk may offer, this hub understanding it (§7.1): with `channels`,
-/// the switch for work channels (DW-927 §10); with `needs_you_roundup`,
-/// the time of the morning roundup of what needs the person (DW-972 §4.4).
-pub(crate) const OPTIONS: [&str; 6] = [
+/// What Desk may offer, this hub understanding it (§7.1): with
+/// `needs_you_roundup`, the time of the morning roundup of what needs the
+/// person (DW-972 §4.4). The switch for work channels is offered no more:
+/// they are retired, and the `channels` setting is still read and kept but
+/// changes nothing (DW-1231 §3.5).
+pub(crate) const OPTIONS: [&str; 5] = [
     "needs_you_off",
     "stopped",
     "working_notes",
     "very_quiet",
-    "channels",
     "needs_you_roundup",
 ];
 
@@ -270,7 +271,7 @@ pub(crate) struct Shown {
     pub settings: toml::Table,
     /// The preset they are, if one: any other is Custom.
     pub preset: Option<&'static str>,
-    pub options: [&'static str; 6],
+    pub options: [&'static str; 5],
     pub next_roundup: Option<DateTime<Utc>>,
     pub held: Waiting,
     pub quiet_now: bool,
