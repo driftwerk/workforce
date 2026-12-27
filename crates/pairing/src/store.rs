@@ -995,8 +995,7 @@ impl PairingStore for SqlitePairingStore {
         let conn = self.lock()?;
         let changed = conn.execute(
             "UPDATE device_pairing_requests
-             SET status = 'approved', approved_by = ?1, approved_at = ?2, requester = NULL,
-                 pending_token = ''
+             SET status = 'approved', approved_by = ?1, approved_at = ?2, requester = NULL
              WHERE id = ?3 AND status = 'pending'",
             params![approved_by, Utc::now().to_rfc3339(), id],
         )?;
@@ -1464,6 +1463,45 @@ pub(crate) mod contract {
         assert!(!renew("e", "f") && !revoke("e"));
     }
 
+    /// A device's token changes between its slot being read and it being
+    /// registered there.
+    pub(crate) fn a_device_whose_token_changed(store: std::sync::Arc<dyn PairingStore>) {
+        let config = crate::PairingConfig {
+            device_pairing_enabled: true,
+            ..crate::PairingConfig::default()
+        };
+        let pairing = crate::DevicePairingService::new(store, config);
+        let ask = || {
+            let client_id = Some("client-1".to_string());
+            pairing
+                .initiate("phone", vec!["chat".into()], None, client_id, None, None)
+                .unwrap()
+        };
+        let signs_in = |token: &str| pairing.validate_token(token).unwrap().is_some();
+        let (device, _) = pairing.approve(&ask().code, "admin").unwrap();
+
+        let req = ask();
+        let slot = pairing.slot_for(&req).unwrap();
+        let renewed = pairing.rotate_token(&device.id).unwrap();
+        let looks = std::cell::Cell::new(0);
+        let is_wanted = || looks.replace(looks.get() + 1) < 2;
+        assert!(pairing.register(&req, &slot, "admin", is_wanted).is_err());
+        assert!(signs_in(&renewed), "given up before it was tried again");
+
+        let req = ask();
+        let registered = pairing.register(&req, &slot, "admin", || true).unwrap();
+        let registered = registered.unwrap();
+        assert_eq!(registered.device.id, device.id);
+        assert!(signs_in(&registered.token) && !signs_in(&renewed));
+
+        let req = ask();
+        let slot = pairing.slot_for(&req).unwrap();
+        pairing.revoke(&device.id).unwrap();
+        assert!(pairing.register(&req, &slot, "admin", || true).is_err());
+        assert!(!signs_in(&registered.token), "it is another device by now");
+        assert_eq!(pairing.list_devices().unwrap().len(), 1);
+    }
+
     pub(crate) fn a_device_registered_after_another(store: &dyn PairingStore) {
         let device = |id: &str, token: &str| ApprovedDevice {
             id: id.to_string(),
@@ -1754,6 +1792,12 @@ mod tests {
             "pre-rotation token_hash must not validate after re-pair"
         );
         assert!(store.validate_device_token_hash("tok_c").unwrap().is_some());
+    }
+
+    #[test]
+    fn a_device_whose_token_changed() {
+        let store = SqlitePairingStore::in_memory().unwrap();
+        contract::a_device_whose_token_changed(std::sync::Arc::new(store));
     }
 
     #[test]

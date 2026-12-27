@@ -109,7 +109,8 @@ impl DevicePairingService {
 
     /// Approve the pending request `req`: claim it (once, however many
     /// approvers race), then register its device in `slot`, which
-    /// [`Self::slot_for`] gave. The device can't collect its token until
+    /// [`Self::slot_for`] gave: read again, once, when the device's token has
+    /// changed since. The device can't collect its token until
     /// [`Self::hand_over`]. `None` means it isn't pending any more, or has
     /// expired. Nothing more is written once `is_wanted` says it isn't.
     pub fn register(
@@ -125,7 +126,7 @@ impl DevicePairingService {
                 .update_device_request_status(&req.id, PairingStatus::Expired, None)?;
             return Ok(None);
         }
-        let ensure_wanted = || {
+        let ensure_wanted = || -> Result<()> {
             eyre::ensure!(is_wanted(), "the approval was given up");
             Ok(())
         };
@@ -155,16 +156,27 @@ impl DevicePairingService {
             device,
             token,
         };
-        let earlier = slot.earlier.as_deref();
-        let is_registered = self
-            .store
-            .register_device_after(&registered.device, earlier);
-        if !matches!(is_registered, Ok(true)) {
+        let put = |slot: &Slot| {
+            let earlier = slot.earlier.as_deref();
+            self.store
+                .register_device_after(&registered.device, earlier)
+        };
+        let put_in_slot = || -> Result<()> {
+            if put(slot)? {
+                return Ok(());
+            }
+            let now = self.slot_for(req)?;
+            ensure_wanted()?;
+            let is_put = now.device_id == slot.device_id && put(&now)?;
+            eyre::ensure!(is_put, "the device was changed meanwhile");
+            Ok(())
+        };
+        if let Err(why) = put_in_slot() {
             if let Err(e) = self.withdraw(&registered) {
                 tracing::warn!(error = %e, "taking back an unregistered device failed");
             }
+            return Err(why);
         }
-        eyre::ensure!(is_registered?, "the device was changed meanwhile");
         Ok(Some(registered))
     }
 
@@ -680,7 +692,8 @@ mod tests {
         svc.hand_over(&again).unwrap();
         svc.withdraw(&again).unwrap();
         assert!(!signs_in(&again));
-        assert!(!awaits(&req));
+        let now = svc.check_status(&req.code).unwrap().unwrap();
+        assert!(now.collectable_token(Utc::now()).is_none());
     }
 
     #[test]
@@ -705,11 +718,9 @@ mod tests {
             assert!(svc.validate_token(&token).unwrap().is_some());
         }
 
-        let (req, other) = (ask(), ask());
+        let req = ask();
         let slot = svc.slot_for(&req).unwrap();
-        let (_, others) = svc.approve(&other.code, "admin").unwrap();
-        assert!(svc.register(&req, &slot, "admin", || true).is_err());
-        assert!(svc.validate_token(&others).unwrap().is_some());
+        svc.approve(&req.code, "admin").unwrap();
         let again = svc.register(&req, &slot, "admin", || true).unwrap();
         assert!(again.is_none(), "it isn't pending any more");
     }

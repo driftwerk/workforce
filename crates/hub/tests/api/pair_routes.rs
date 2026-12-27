@@ -256,11 +256,11 @@ async fn the_signed_in_person_gets_the_device_whoever_it_claims_to_be() {
         json!({ "display_name": "kings@example.com", "email": "kings@example.com" })
     );
     let (_, again) = hub.status(code).await;
-    assert!(
-        again.get("token").is_none(),
+    assert_eq!(
+        again,
+        json!({ "status": "pending" }),
         "the token is handed over once"
     );
-    assert_eq!(again["identity"]["email"], "kings@example.com");
 
     // The device acts as Kings.
     let (status, me) = hub
@@ -272,7 +272,7 @@ async fn the_signed_in_person_gets_the_device_whoever_it_claims_to_be() {
 }
 
 /// A device's status polls racing just after approval (Desk and its page,
-/// a retry): one alone is handed the token, the rest see it approved.
+/// a retry): one alone is handed the token.
 #[tokio::test]
 async fn racing_status_polls_hand_the_token_out_once() {
     let hub = hub().await;
@@ -287,8 +287,8 @@ async fn racing_status_polls_hand_the_token_out_once() {
     let mut tokens = Vec::new();
     for (status, body) in &answers {
         assert_eq!(*status, StatusCode::OK, "{body}");
-        assert_eq!(body["status"], "approved", "{body}");
         if let Some(token) = body["token"].as_str() {
+            assert_eq!(body["status"], "approved");
             tokens.push(token.to_string());
         }
     }
@@ -561,11 +561,8 @@ async fn an_approval_is_pending_until_its_token_can_be_collected() {
             false => hub.pairing.withdraw(&registered).unwrap(),
         }
         let (_, polled) = hub.status(&code).await;
-        assert_eq!(polled["status"], "approved");
         assert_eq!(polled["token"].is_string(), is_finished, "{polled}");
-        let (_, again) = hub.status(&code).await;
-        assert_eq!(again["status"], "approved");
-        assert!(again.get("token").is_none(), "{again}");
+        assert_eq!(polled["status"] == "approved", is_finished, "{polled}");
     }
 }
 

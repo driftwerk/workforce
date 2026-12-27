@@ -9591,14 +9591,13 @@ async fn pair_approve(
     Err(StatusCode::NOT_FOUND.into_response())
 }
 
-/// The answer to an admin whose approval `refused`: 404 for a code that is no
-/// use, 503 when the hub couldn't tell or save.
+/// The answer to an admin whose approval `refused`: a used code is as unknown
+/// here as an expired one.
 fn hint_approval_refused(refused: &crate::device_link::ApproveError) -> axum::response::Response {
     use crate::device_link::ApproveError;
     let status = match refused {
-        ApproveError::NotFound | ApproveError::AlreadyUsed => StatusCode::NOT_FOUND,
-        ApproveError::Identity(_) => StatusCode::UNPROCESSABLE_ENTITY,
-        ApproveError::Failed(_) => StatusCode::SERVICE_UNAVAILABLE,
+        ApproveError::AlreadyUsed => StatusCode::NOT_FOUND,
+        other => other.status(),
     };
     (
         status,
@@ -10050,8 +10049,8 @@ async fn device_status(
             let collectable = req.collectable_token(now).is_some();
             // Taken, not read then cleared: of polls racing, one alone is
             // handed the token.
-            let taken = match req.pending_token.as_deref() {
-                Some(token) if !token.is_empty() => pairing
+            let taken = match req.pending_token {
+                Some(_) => pairing
                     .take_pending_token_async(req.id.clone())
                     .await
                     .map_err(|e| {
@@ -10059,7 +10058,7 @@ async fn device_status(
                         tracing::warn!(error = %e, "Couldn't take an approved device's token");
                         StatusCode::INTERNAL_SERVER_ERROR
                     })?,
-                _ => None,
+                None => None,
             };
             if taken.is_some() && !collectable {
                 // Not collected in time: the copy goes, and the code is as

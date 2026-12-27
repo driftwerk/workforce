@@ -75,7 +75,7 @@ impl ApproveError {
             Self::NotFound => StatusCode::NOT_FOUND,
             Self::AlreadyUsed => StatusCode::CONFLICT,
             Self::Identity(_) => StatusCode::UNPROCESSABLE_ENTITY,
-            Self::Failed(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            Self::Failed(_) => StatusCode::SERVICE_UNAVAILABLE,
         }
     }
 }
@@ -380,7 +380,10 @@ pub(crate) async fn approve_and_link(
             Err(ApproveError::Failed(why)) => {
                 warn!(via = approver.via, %why, "Approving a device failed");
             }
-            Err(_) => {}
+            Err(ApproveError::Identity(why)) => {
+                info!(via = approver.via, %why, "Approving a device was refused");
+            }
+            Err(ApproveError::NotFound | ApproveError::AlreadyUsed) => {}
         }
         approved
     };
@@ -414,7 +417,9 @@ fn approve(
     approved_by: &str,
     choice: LinkChoice,
 ) -> Result<DeviceApproval, ApproveError> {
-    let pending = usable(pairing.check_status(code))?;
+    let (service, asked) = (pairing.clone(), code.to_string());
+    let read = move || service.check_status(&asked);
+    let pending = usable(answered(answers_by(), read, drop))?;
     let to = match (choice, &pending.identity_hint, identity_store) {
         (LinkChoice::Identity { id, by_admin }, _, _) => Some(Recipient {
             person: id,
@@ -459,11 +464,7 @@ fn approve_for(
         }
     };
     if let Err(e) = pairing.hand_over(&registered) {
-        let failed = withdrawn(pairing, &registered, &e);
-        if let (Some(store), Some(to)) = (identity_store, to) {
-            unlink_revoked(pairing, store, to.person, &registered.device.id);
-        }
-        return Err(failed);
+        return Err(taken_back(pairing, identity_store, to, &registered, &e));
     }
 
     let Registered { device, token, .. } = registered;
@@ -561,7 +562,10 @@ fn register_for(
             Ok(is_given)
         });
         match (done, saved) {
-            (Some(Ok(registered)), Err(e)) => return Err(withdrawn(pairing, &registered, &e)),
+            // It may be saved all the same, when only the answer is lost.
+            (Some(Ok(registered)), Err(e)) => {
+                return Err(taken_back(pairing, Some(store), to, &registered, &e))
+            }
             (Some(registered), _) => return registered,
             (None, Err(e)) => {
                 return Err(ApproveError::Failed(format!(
@@ -573,6 +577,9 @@ fn register_for(
     }
 }
 
+/// Ends what a failed approval says: its code may be spent.
+const ASK_AGAIN: &str = "If it doesn't connect, ask the device for a new code.";
+
 /// Refuses an approval that names nobody for a device someone has.
 const NAME_ITS_PERSON: &str = "This device is already connected to an account. \
                                Use “Approve into…” to choose whose it is.";
@@ -581,8 +588,8 @@ fn slot_for(
     pairing: &DevicePairingService,
     pending: &DevicePairingRequest,
 ) -> Result<Slot, ApproveError> {
-    pairing
-        .slot_for(pending)
+    let (service, asked) = (pairing.clone(), pending.clone());
+    answered(answers_by(), move || service.slot_for(&asked), drop)
         .map_err(|e| ApproveError::Failed(format!("Looking up the device failed: {e}")))
 }
 
@@ -610,7 +617,7 @@ fn register(
         Ok(None) if pending.expires_at < chrono::Utc::now() => Err(ApproveError::NotFound),
         Ok(None) => Err(ApproveError::AlreadyUsed),
         Err(e) => Err(ApproveError::Failed(format!(
-            "Approving the pairing code failed: {e}"
+            "Approving the pairing code failed: {e}. {ASK_AGAIN}"
         ))),
     }
 }
@@ -627,12 +634,27 @@ fn withdrawn(
         warn!(%device_id, error = %e, "Revoking the unconnected device failed");
     }
     ApproveError::Failed(format!(
-        "The device couldn't be connected to the account: {why}"
+        "The device couldn't be connected to the account: {why}. {ASK_AGAIN}"
     ))
 }
 
-/// Take `device_id` off its holders, `person` among them, while it is
-/// revoked: by now it may be paired again.
+/// [`withdrawn`], and off `to`, who may have it by now.
+fn taken_back(
+    pairing: &DevicePairingService,
+    store: Option<&dyn IdentityStore>,
+    to: Option<&Recipient>,
+    registered: &Registered,
+    why: &eyre::Report,
+) -> ApproveError {
+    let failed = withdrawn(pairing, registered, why);
+    if let (Some(store), Some(to)) = (store, to) {
+        unlink_revoked(pairing, store, to.person, &registered.device.id);
+    }
+    failed
+}
+
+/// Take `device_id` off `person` if it is revoked: by now it may be paired
+/// again.
 fn unlink_revoked(
     pairing: &DevicePairingService,
     store: &dyn IdentityStore,
@@ -645,7 +667,7 @@ fn unlink_revoked(
         if device.is_none_or(|device| !device.revoked) {
             return Ok(false);
         }
-        for who in people {
+        for who in people.iter_mut().filter(|who| who.id == person) {
             who.linked_ids.retain(|_, id| id != device_id);
         }
         Ok(true)
@@ -1305,15 +1327,68 @@ mod tests {
         here.raw.let_go();
         let failed = unanswered.await.unwrap();
         assert!(another.is_ok(), "another change: {another:?}");
-        assert!(
-            matches!(failed, Some(ApproveError::Failed(_))),
-            "{failed:?}"
-        );
+        let Some(ApproveError::Failed(why)) = failed else {
+            panic!("{failed:?}");
+        };
+        assert!(why.ends_with(ASK_AGAIN), "{why}");
         assert_eq!(devices(&pairing), before);
 
         assert_eq!(approving(&again).await.unwrap(), None);
         let signed_in = collected(&pairing, store.as_ref(), &again).await;
         assert_eq!(signed_in, Some(alex.id.to_string()));
+    }
+
+    /// The store of devices can't even be read for a while.
+    async fn approving_unread([here, _]: Hubs) {
+        let store = here.people;
+        let pairing = pairing_in(here.devices, 900);
+        let sam = person(store.as_ref(), "sam@example.com");
+        let code = request(&pairing, None, None, None).await;
+        let approving = || {
+            let (pairing, people, code) = (pairing.clone(), Arc::clone(&store), code.clone());
+            tokio::task::spawn_blocking(move || {
+                approve(
+                    &pairing,
+                    Some(people.as_ref()),
+                    &code,
+                    "sam",
+                    signed_in(sam.id),
+                )
+                .err()
+            })
+        };
+        here.raw.hold_all();
+        let failed = tokio::time::timeout(Duration::from_secs(20), approving()).await;
+        here.raw.let_go();
+        let failed = failed.expect("it still waits").unwrap();
+        let Some(ApproveError::Failed(why)) = failed else {
+            panic!("{failed:?}");
+        };
+        assert!(why.contains("didn't answer in time"), "{why}");
+        assert_eq!(approving().await.unwrap(), None);
+    }
+
+    /// Whom a device is given to is saved, and the answer that they are lost.
+    async fn approving_unheard([here, _]: Hubs) {
+        let store = here.people;
+        let pairing = pairing_in(here.devices, 900);
+        let sam = person(store.as_ref(), "sam@example.com");
+        for (hint, choice) in [
+            (None, signed_in(sam.id)),
+            (Some("new@example.com"), LinkChoice::FromHint),
+        ] {
+            let code = request(&pairing, hint, None, None).await;
+            let unheard = Meanwhile::unheard(Arc::clone(&store));
+            let failed = approve_and_link(&pairing, Some(&unheard), &code, "a", choice).await;
+            assert!(matches!(failed.err(), Some(ApproveError::Failed(_))));
+        }
+        let devices = devices(&pairing);
+        assert_eq!(devices.len(), 2);
+        assert!(devices.iter().all(|(_, _, is_revoked)| *is_revoked));
+        let sam = store.get_by_id(sam.id).unwrap().unwrap();
+        assert!(sam.linked_ids.is_empty(), "linked to a revoked device");
+        let made = store.get_by_email("new@example.com").unwrap();
+        assert!(made.is_none(), "an account for nothing");
     }
 
     /// The store of devices keeps no token to collect.
@@ -1518,6 +1593,9 @@ mod tests {
             |hubs| approving_two_codes(hubs, true, Alexs::During, true);
         a_person_who_is_not_saved, a_person_who_is_not_saved_in_postgres: approving_unsaved;
         devices_that_do_not_answer, devices_that_do_not_answer_in_postgres: approving_unanswered;
+        devices_that_cannot_be_read, devices_that_cannot_be_read_in_postgres: approving_unread;
+        a_person_whose_saving_is_unheard, a_person_whose_saving_is_unheard_in_postgres:
+            approving_unheard;
         a_token_that_is_not_kept, a_token_that_is_not_kept_in_postgres: approving_without_a_token;
         a_device_of_someones_for_nobody, a_device_of_someones_for_nobody_in_postgres:
             approving_for_nobody;

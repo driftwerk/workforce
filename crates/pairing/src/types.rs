@@ -144,17 +144,17 @@ impl DevicePairingRequest {
     /// `None` when none was kept, or when it is past
     /// [`PENDING_TOKEN_TTL_SECS`] since approval (or of no known approval).
     pub fn collectable_token(&self, now: DateTime<Utc>) -> Option<&str> {
-        let token = self.pending_token.as_deref().filter(|t| !t.is_empty())?;
+        let token = self.pending_token.as_deref()?;
         let approved_at = self.approved_at?;
         (now < approved_at + chrono::Duration::seconds(PENDING_TOKEN_TTL_SECS)).then_some(token)
     }
 
-    /// Whether it was approved moments ago, and its device's token isn't kept
-    /// yet: an empty one is, from its approval until then.
+    /// Whether its device's token may still be to come: it was approved
+    /// moments ago and holds none. One collected as soon looks the same.
     pub fn awaits_token(&self, now: DateTime<Utc>) -> bool {
         let awaits = chrono::Duration::seconds(TOKEN_KEPT_WITHIN_SECS);
         self.status == PairingStatus::Approved
-            && self.pending_token.as_deref() == Some("")
+            && self.pending_token.is_none()
             && self.approved_at.is_some_and(|at| now < at + awaits)
     }
 }

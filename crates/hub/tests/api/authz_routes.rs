@@ -1178,27 +1178,39 @@ async fn agents_route_pairing_store_failure_gets_503_not_empty_roster() {
     );
 }
 
-/// An admin approves a code that can't be looked up.
+/// A code is approved, each way there is, while it can't be looked up.
 #[tokio::test]
 async fn approving_a_code_with_no_pairing_store_gets_503() {
-    let (state, _fx) = state_with_parts(
-        false,
-        Some(pairing_service(Arc::new(FailingPairingStore))),
-        None,
-        None,
-        shared_skills_dir(),
-    );
-    let req = Request::builder()
-        .method("POST")
-        .uri("/api/pair/approve/ABCDEFGH")
-        .header("authorization", format!("Bearer {GATEWAY_TOKEN}"))
-        .body(Body::empty())
-        .unwrap();
-    let answer = router(state).oneshot(req).await.unwrap();
-    assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE);
-    let body = axum::body::to_bytes(answer.into_body(), 4096).await;
-    let body = String::from_utf8(body.unwrap().to_vec()).unwrap();
-    assert!(body.contains("Reading the pairing code failed"), "{body}");
+    for path in [
+        "/api/pair/approve/ABCDEFGH",
+        "/api/pair/device/approve-self",
+        "/api/pair/device/approve",
+    ] {
+        let (state, fx) = state_with_parts(
+            false,
+            Some(pairing_service(Arc::new(FailingPairingStore))),
+            None,
+            None,
+            shared_skills_dir(),
+        );
+        let body = serde_json::json!({
+            "code": "ABCDEFGH",
+            "identity_id": fx.member.id.to_string(),
+        });
+        let req = Request::builder()
+            .method("POST")
+            .uri(path)
+            .header("authorization", format!("Bearer {}", fx.token(&fx.admin)))
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let answer = router(state).oneshot(req).await.unwrap();
+        let status = answer.status();
+        let body = axum::body::to_bytes(answer.into_body(), 4096).await;
+        let body = String::from_utf8(body.unwrap().to_vec()).unwrap();
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}: {body}");
+        assert!(body.contains("Reading the pairing code failed"), "{body}");
+    }
 }
 
 // ── /ws/agent: only the gateway token or a live paired device connects ──────

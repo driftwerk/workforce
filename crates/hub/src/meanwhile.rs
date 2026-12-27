@@ -17,6 +17,7 @@ pub struct Meanwhile {
     store: Arc<dyn IdentityStore>,
     other: Mutex<Option<Other>>,
     during: Mutex<Option<During>>,
+    is_unheard: Mutex<bool>,
 }
 
 impl Meanwhile {
@@ -30,6 +31,7 @@ impl Meanwhile {
             store,
             other: Mutex::new(Some(Box::new(other))),
             during: Mutex::default(),
+            is_unheard: Mutex::default(),
         }
     }
 
@@ -44,6 +46,18 @@ impl Meanwhile {
             store,
             other: Mutex::default(),
             during: Mutex::new(Some(Box::new(during))),
+            is_unheard: Mutex::default(),
+        }
+    }
+
+    /// `store`, whose next change to people is saved and said to have failed.
+    #[cfg(test)]
+    pub(crate) fn unheard(store: Arc<dyn IdentityStore>) -> Self {
+        Self {
+            store,
+            other: Mutex::default(),
+            during: Mutex::default(),
+            is_unheard: Mutex::new(true),
         }
     }
 
@@ -70,12 +84,15 @@ impl IdentityStore for Meanwhile {
         self.store.get_by_linked_id(platform, platform_id)
     }
     fn change_people(&self, whom: Whom<'_>, change: PeopleChange<'_>) -> Result<Vec<Identity>> {
-        self.written().change_people(whom, &mut |people| {
+        let changed = self.written().change_people(whom, &mut |people| {
             let is_changed = change(people)?;
             let during = self.during.lock().unwrap().take();
             during.map_or(Ok(()), |during| during())?;
             Ok(is_changed)
-        })
+        })?;
+        let is_unheard = std::mem::take(&mut *self.is_unheard.lock().unwrap());
+        eyre::ensure!(!is_unheard, "no answer");
+        Ok(changed)
     }
     fn delete(&self, id: Uuid) -> Result<()> {
         self.store.delete(id)
@@ -116,6 +133,18 @@ impl RawDevices {
         });
     }
 
+    /// No one else reads or writes requests or devices until
+    /// [`Self::let_go`].
+    pub(crate) fn hold_all(&self) {
+        (self.run)(match self.is_postgres {
+            true => {
+                "BEGIN;
+                 LOCK TABLE device_pairing_requests, approved_devices IN ACCESS EXCLUSIVE MODE"
+            }
+            false => "BEGIN EXCLUSIVE",
+        });
+    }
+
     /// No one else writes devices until [`Self::let_go`], though they may
     /// write requests. SQLite can't hold the one without the other.
     #[cfg(feature = "postgres")]
@@ -130,10 +159,10 @@ impl RawDevices {
     /// Keeping a token for a device to collect fails from now on.
     pub(crate) fn keep_no_token(&self) {
         (self.run)(match self.is_postgres {
-            true => "ALTER TABLE device_pairing_requests ADD CHECK (pending_token = '')",
+            true => "ALTER TABLE device_pairing_requests ADD CHECK (pending_token IS NULL)",
             false => {
                 "CREATE TRIGGER no_token BEFORE UPDATE OF pending_token
-                 ON device_pairing_requests WHEN NEW.pending_token <> ''
+                 ON device_pairing_requests WHEN NEW.pending_token IS NOT NULL
                  BEGIN SELECT RAISE(ABORT, 'no'); END"
             }
         });

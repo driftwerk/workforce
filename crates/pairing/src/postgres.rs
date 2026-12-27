@@ -558,7 +558,7 @@ impl PairingStore for PostgresPairingStore {
                 .execute(
                     "UPDATE device_pairing_requests
                      SET status = 'approved', approved_by = $1, approved_at = $2,
-                         requester = NULL, pending_token = ''
+                         requester = NULL
                      WHERE id = $3 AND status = 'pending'",
                     &[&approved_by, &Utc::now(), &id],
                 )
@@ -1417,6 +1417,14 @@ mod tests {
                 "pre-rotation token_hash must not validate after re-pair"
             );
             assert!(s.validate_device_token_hash("tok_c").unwrap().is_some());
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_device_whose_token_changed() {
+        with_embedded_pg(|store| async move {
+            crate::store::contract::a_device_whose_token_changed(store);
         })
         .await;
     }

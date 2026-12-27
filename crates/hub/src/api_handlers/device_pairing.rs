@@ -115,7 +115,7 @@ async fn signed_in_person(
         .get_by_id(id)
         .map_err(|e| {
             err(
-                StatusCode::INTERNAL_SERVER_ERROR,
+                StatusCode::SERVICE_UNAVAILABLE,
                 format!("Looking up your account failed: {e}"),
             )
         })?
