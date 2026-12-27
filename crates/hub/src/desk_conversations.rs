@@ -920,13 +920,10 @@ impl HubConversations {
             agent,
             &service.display_name().unwrap_or_else(|| agent.to_string()),
         );
-        let warned = |what: &str, e: &dyn std::fmt::Display| {
-            tracing::warn!(agent, error = %e, "reading {what} failed");
-        };
         let family = crate::desk_threads::Family::of(&self.0, owner, agent)
             .await
             .unwrap_or_else(|e| {
-                warned("a boss's family for its threads", &format!("{e:#}"));
+                tracing::warn!(agent, error = %format!("{e:#}"), "reading a boss's family for its threads failed");
                 None
             });
         let retired = match &self.0.boss {
@@ -934,22 +931,15 @@ impl HubConversations {
                 crate::boss::channels::retired_rows(bosses.store.as_ref(), owner, agent)
                     .await
                     .unwrap_or_else(|e| {
-                        warned("a boss's retired threads", &format!("{e:#}"));
+                        tracing::warn!(agent, error = %format!("{e:#}"), "reading a boss's retired threads failed");
                         HashMap::new()
                     })
             }
             None => HashMap::new(),
         };
-        let needs = match family.is_some() || !retired.is_empty() {
-            true => crate::desk_threads::needs_of(&self.0, agent)
-                .await
-                .inspect_err(|e| warned("the Needs you list for a boss's threads", e))
-                .ok(),
-            false => Some(Vec::new()),
-        };
         let store = service.sessions.as_ref();
         let floor = store.desk_read_floor(owner).unwrap_or_else(|e| {
-            warned("where a person's reads begin", &e);
+            tracing::warn!(agent, error = %e, "reading where a person's reads begin failed");
             None
         });
         let reading = crate::desk_threads::Reading {
@@ -957,9 +947,7 @@ impl HubConversations {
             speaker: &speaker,
             owner,
             floor,
-            retired: needs.as_deref().map_or_else(HashMap::new, |needs| {
-                crate::desk_threads::left_out(retired, needs)
-            }),
+            retired,
         };
         let mut listed = crate::desk_threads::listed(
             &reading,
@@ -969,15 +957,10 @@ impl HubConversations {
         )?;
         if let Some(family) = &family {
             if let Err(e) = family
-                .shown(
-                    &self.0,
-                    owner,
-                    needs.as_deref().unwrap_or_default(),
-                    &mut listed.threads,
-                )
+                .shown(&self.0, owner, agent, &mut listed.threads)
                 .await
             {
-                warned("what a boss's threads wait on", &format!("{e:#}"));
+                tracing::warn!(agent, error = %format!("{e:#}"), "reading what a boss's threads wait on failed");
             }
         }
         Ok(listed)
@@ -1566,8 +1549,10 @@ mod tests {
     /// oldest thread, one with nothing said in it and one of a main set
     /// aside. It lists one a helper took up beside its retired channel as
     /// the helper's, one the person wrote in since, a retired plain thread
-    /// and a thread with no child at all.
-    async fn retired_channels_are_on_no_page(store: Arc<dyn crate::boss::store::BossStore>) {
+    /// and a thread with no child at all. What it read with, and the rows.
+    async fn retired_channels_are_on_no_page(
+        store: Arc<dyn crate::boss::store::BossStore>,
+    ) -> (HubConversations, HeaderMap, Vec<String>) {
         use crate::boss::store::WorkItem;
         use crate::boss::BossKey;
         let dir = tempfile::tempdir().unwrap();
@@ -1711,12 +1696,30 @@ mod tests {
             whole[0].threads,
             listed.into_iter().cloned().collect::<Vec<_>>()
         );
+        (conversations, headers, rows)
     }
 
+    /// [`retired_channels_are_on_no_page`] on a memory store, and every
+    /// thread with something said in it listed, a page full at a time, once
+    /// the store can't be read.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_bosss_retired_channels_are_on_no_page_of_its_listing() {
-        retired_channels_are_on_no_page(Arc::new(crate::boss::store::MemoryBossStore::default()))
-            .await;
+        let memory = Arc::new(crate::boss::store::MemoryBossStore::default());
+        let (conversations, headers, rows) = retired_channels_are_on_no_page(memory.clone()).await;
+        memory.fail_people_reads();
+        let pages = paged(&conversations, &headers, 3).await;
+        assert_eq!(
+            pages.iter().map(|p| p.threads.len()).collect::<Vec<_>>(),
+            [3, 3, 2]
+        );
+        assert_eq!(
+            pages
+                .iter()
+                .flat_map(|p| p.threads.iter().map(|t| t.parent.clone()))
+                .collect::<HashSet<_>>(),
+            rows.into_iter().collect(),
+            "none left out when the boss store can't be read"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
