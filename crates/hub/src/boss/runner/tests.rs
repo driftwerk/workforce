@@ -55,7 +55,9 @@ struct Fake {
     fleet: Fleet,
     mid_run: bool,
     script: Mutex<VecDeque<Turn>>,
-    inputs: Mutex<Vec<String>>,
+    /// Each turn's input, with the conversation it was given to: a sweep
+    /// on a store the tests share wakes any conversation waiting there.
+    inputs: Mutex<Vec<(Uuid, String)>>,
     follow_ups: Mutex<Vec<String>>,
     followed: Mutex<Vec<String>>,
     said: Mutex<Vec<String>>,
@@ -150,7 +152,17 @@ impl Fake {
     }
 
     fn inputs(&self) -> Vec<String> {
-        self.inputs.lock().clone()
+        self.inputs.lock().iter().map(|(_, i)| i.clone()).collect()
+    }
+
+    /// The inputs given to `c`'s turns alone, oldest first.
+    fn inputs_of(&self, c: Uuid) -> Vec<String> {
+        self.inputs
+            .lock()
+            .iter()
+            .filter(|(of, _)| *of == c)
+            .map(|(_, input)| input.clone())
+            .collect()
     }
 }
 
@@ -221,14 +233,14 @@ impl Hands for Fake {
         Ok(())
     }
 
-    async fn run(&self, _: &Conversation, input: &str, turn: &Arc<BossTurn>, work: Work) -> Ended {
+    async fn run(&self, c: &Conversation, input: &str, turn: &Arc<BossTurn>, work: Work) -> Ended {
         if let Some((round, most)) = *self.rounds.lock() {
             turn.capped(most);
             turn.hear(&ProgressEvent::LlmCall { round });
         }
         self.works.lock().push(work);
         self.phones.lock().push(turn.phones());
-        self.inputs.lock().push(input.to_string());
+        self.inputs.lock().push((c.id, input.to_string()));
         let gate = self.gate.notified();
         self.began.notify_waiters();
         if *self.held.lock() {
@@ -328,6 +340,8 @@ impl Hands for Fake {
     async fn still_needs(&self, _: &Conversation, _: &str) -> bool {
         true
     }
+
+    async fn keep_up(&self, _: &Conversation) {}
 
     async fn stop_retired(&self, retired: &[Conversation]) {
         self.stopped.lock().extend(retired.iter().map(|c| c.id));
@@ -742,12 +756,13 @@ pub(super) async fn a_turn_lost_with_its_replica_is_given_again_said_so(store: A
     );
 
     runner(&store, &next).swept(Duration::ZERO).await.unwrap();
-    let (kept, ran, id) = (&store, &next, c.id);
-    until(
-        || async move { kept.pending(id, 10).await.unwrap().is_empty() && ran.inputs().len() == 1 },
-    )
+    // The sweep wakes whatever waits in the store, which the Postgres run
+    // shares with the tests before this one: only `c`'s turns are counted.
+    until(|| async {
+        store.pending(c.id, 10).await.unwrap().is_empty() && next.inputs_of(c.id).len() == 1
+    })
     .await;
-    let inputs = next.inputs();
+    let inputs = next.inputs_of(c.id);
     assert!(
         inputs[0].contains("(again: you may have seen this"),
         "the sweep found it, no new notice needed: {}",

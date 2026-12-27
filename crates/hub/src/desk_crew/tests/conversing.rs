@@ -2240,17 +2240,7 @@ async fn the_banner_and_the_floor_read_only_the_callers_own_conversations() {
         assert_eq!(status, StatusCode::OK, "{read}");
         assert_eq!(read["store"], "config");
         assert_eq!(read["settings"]["needs_you"], "right_away");
-        assert_eq!(
-            read["options"],
-            json!([
-                "needs_you_off",
-                "stopped",
-                "working_notes",
-                "very_quiet",
-                "channels",
-                "needs_you_roundup"
-            ])
-        );
+        assert_eq!(read["options"], json!(crate::boss::updates::OPTIONS));
         for key in ["preset", "nextRoundup", "held", "quietNow"] {
             assert!(read.get(key).is_some(), "{key} in {read}");
         }

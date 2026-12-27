@@ -740,6 +740,21 @@ async fn a_ticket_whose_silent_ssh_build_moves_nothing_is_only_looked_at() {
             Shape::Silent.stall()
         );
         looked_until_woken(&d, &llm, &look).await;
+        let plans_line = "DES-1's session ";
+        let woken = async || -> (Vec<String>, Vec<String>) {
+            woken_by(&llm, &look)
+                .await
+                .into_iter()
+                .partition(|l| l.contains(plans_line))
+        };
+        // The first wake may be its plan's turn alone: the watcher's own
+        // line is waited for too before anything is counted.
+        eventually("its turn told and the watcher's line", async || {
+            d.sight_pass().await;
+            let (plan, watcher) = woken().await;
+            (!plan.is_empty() && !watcher.is_empty()).then_some(())
+        })
+        .await;
         for _ in 0..15 {
             d.sight_pass().await;
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -755,10 +770,7 @@ async fn a_ticket_whose_silent_ssh_build_moves_nothing_is_only_looked_at() {
             .map(|m| m.content)
             .collect();
         assert!(told.is_empty(), "never the person's: {told:?}");
-        let (plan, watcher): (Vec<String>, Vec<String>) = woken_by(&llm, &look)
-            .await
-            .into_iter()
-            .partition(|l| l.contains("DES-1's session "));
+        let (plan, watcher) = woken().await;
         assert_eq!(plan.len(), 1, "its turn told once: {plan:?}");
         assert_eq!(watcher.len(), 1, "the watcher's line once: {watcher:?}");
         let moved = woken_by(&llm, "free what it waits on").await;

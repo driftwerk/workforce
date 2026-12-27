@@ -96,14 +96,15 @@ impl Transport {
             // differently from a refused credential.
             let said = read_capped(resp, FORBIDDEN_BODY_MAX)
                 .await
-                .map(|b| String::from_utf8_lossy(&b).chars().take(300).collect())
+                // Redacted whole: half a secret isn't known for one.
+                .map(|b| scrub(String::from_utf8_lossy(&b).into_owned()))
                 .unwrap_or_default();
             return Err(McpError::Forbidden {
                 message: format!(
                     "server returned HTTP 403 on {POST} {}",
                     self.redacted_endpoint
                 ),
-                said: scrub(said),
+                said: said.chars().take(300).collect(),
             });
         }
         if status == StatusCode::NOT_FOUND {

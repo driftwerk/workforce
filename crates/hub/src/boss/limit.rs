@@ -40,6 +40,14 @@ pub const GO_ON: &str = "Go on";
 /// Where these notices come from ([`NewNotice::source`]).
 const SOURCE: &str = "hub";
 
+/// How near two resets of one window must be to be the same one: as the
+/// plan guard tells a window that reset. A plan that says only how long is
+/// left dates its reset anew with each reading.
+const SAME_RESET: chrono::Duration = chrono::Duration::seconds(120);
+
+/// How the key of a crossing ends whose window's reset the plan didn't say.
+const UNSAID: &str = ":unsaid";
+
 /// How a go-on card's key begins, before its conversation.
 const CARD_PREFIX: &str = "boss-limit:";
 
@@ -321,16 +329,49 @@ fn refusal_words(held: &Held, now: DateTime<Utc>, tz: Tz) -> String {
     )
 }
 
+/// How the key of every crossing of `held`'s plan and window begins.
+fn crossings_of(held: &Held) -> String {
+    format!(
+        "limit:{}:{}:",
+        held.standing.plan.as_str(),
+        held.standing.window_minutes
+    )
+}
+
+/// Whether the crossing keyed `told`, one of [`crossings_of`] `held`, is of
+/// the limit period `held` is in at `now`. Two resets the plan said are
+/// compared. With one not said, all that is known is when a period live as
+/// it was read must be over by, so the one told lasts until then: a period
+/// begun anew before it is told once that has passed.
+fn same_period(told: &str, held: &Held, now: DateTime<Utc>) -> bool {
+    let Some(key) = told.strip_prefix(&crossings_of(held)) else {
+        return false;
+    };
+    let (until, said) = match key.strip_suffix(UNSAID) {
+        Some(until) => (until, false),
+        None => (key, true),
+    };
+    let until = until.parse().ok();
+    let Some(until) = until.and_then(|at| DateTime::from_timestamp(at, 0)) else {
+        return false;
+    };
+    match held.standing.resets_at {
+        Some(reset) if said => (reset - until).abs() < SAME_RESET,
+        Some(reset) => reset < until + SAME_RESET,
+        None => until > now,
+    }
+}
+
 /// The `limit` notice of the plan crossing the person's limit: one per
-/// window that crosses it.
+/// limit period that crosses it ([`same_period`]).
 fn crossing(conversation: Uuid, held: &Held, now: DateTime<Utc>, tz: Tz) -> NewNotice {
     notice(
         conversation,
         format!(
-            "limit:{}:{}:{}",
-            held.standing.plan.as_str(),
-            held.standing.window_minutes,
-            held.until.timestamp()
+            "{}{}{}",
+            crossings_of(held),
+            held.until.timestamp(),
+            held.standing.resets_at.map_or(UNSAID, |_| "")
         ),
         format!(
             "{}, past the person's {} limit. Keep coordinating what runs: answer, watch, merge, close. Don't start new sessions: crew.start refuses them until {}, unless the person says go on. They've been told.",
@@ -525,7 +566,12 @@ impl Limits {
         }
         if let Some(held) = r.held.as_ref().filter(|_| !r.work.allowed.past_limit(now)) {
             let crossed = crossing(main.id, held, now, tz);
-            if self.store.record(&crossed).await?.is_some() {
+            let told = |key: &str| same_period(key, held, now);
+            let recorded = self
+                .store
+                .record_unless(&crossed, &crossings_of(held), &told)
+                .await?;
+            if recorded.is_some() {
                 let watches = self.store.watches(main.id).await?.len();
                 let items = super::work::held(self.store.as_ref(), &main).await?;
                 let text = crossed_words(held, r.running, watches, next_up(&items), now, tz);

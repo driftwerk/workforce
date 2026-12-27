@@ -1383,6 +1383,12 @@ pub struct TurnSnapshot {
     pub progress: Option<TurnProgress>,
 }
 
+/// The feature a hub declares whose agents' talks with agents on other hubs
+/// go through `talk.send` alone, so the other hub holds them to its limits. A
+/// hub with only [`DeskSignal::Talks`]' feature sends them as `agent.chat`,
+/// with all the powers of the key it was given: no limit can be promised.
+pub const TALKS_HELD_FEATURE: &str = "desk.talks_held";
+
 /// The feature a hub that sends a live Desk turn's [`TurnProgress`] declares.
 pub const PROGRESS_FEATURE: &str = "desk.progress";
 
