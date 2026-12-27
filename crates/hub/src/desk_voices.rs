@@ -133,10 +133,9 @@ fn voice_in(provider: SpeechProvider, body: &str) -> Option<(String, Option<Stri
 /// `{"detail": "…"}` or `{"message"}`.
 fn words_in(body: &str) -> Option<String> {
     let said: Value = serde_json::from_str(body).ok()?;
-    let detail = &said["detail"];
-    [&detail["message"], detail, &said["message"]]
+    ["/detail/message", "/detail", "/message"]
         .into_iter()
-        .find_map(|words| given(words.as_str().map(str::to_owned)))
+        .find_map(|at| given(said.pointer(at)?.as_str().map(str::to_owned)))
 }
 
 /// What an answer means. ElevenLabs may say 400 or 422 for a voice that
