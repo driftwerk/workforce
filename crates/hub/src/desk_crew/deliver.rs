@@ -70,6 +70,15 @@ pub(super) fn failed(e: &eyre::Report) -> bool {
     e.chain().any(|c| c.is::<TurnFailed>())
 }
 
+/// Why the turn `live` ended before its run began: the person stopped it,
+/// though it wasn't under way yet, else `why`.
+fn ended_early(live: &crate::live_turns::LiveTurn, why: eyre::Report) -> eyre::Report {
+    match live.is_cancelled() {
+        true => eyre::Report::new(TurnStopped),
+        false => why,
+    }
+}
+
 /// What a crew turn the plan guard held fails with: why, as it says.
 #[derive(Debug)]
 struct HeldByPlan(String);
@@ -356,7 +365,7 @@ impl CrewHub {
                 model: model.as_deref(),
             };
             if let Some(why) = Box::pin(self.held_by_plan(service, owner, work, on)).await {
-                return Err(eyre::Report::new(HeldByPlan(why)));
+                return Err(ended_early(&live, eyre::Report::new(HeldByPlan(why))));
             }
         }
         let progress = Box::pin(workforce_common::work_use::within_opt(
@@ -396,7 +405,7 @@ impl CrewHub {
             Ok(progress) => progress,
             Err(e) => {
                 self.tell_if_stopped(service, work.as_ref()).await;
-                return Err(e);
+                return Err(ended_early(&live, e));
             }
         };
         let session_id = progress.session_id.clone();
