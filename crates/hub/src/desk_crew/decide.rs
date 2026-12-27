@@ -1025,9 +1025,9 @@ impl CrewHub {
             }
         };
         // Whatever its class: a line that does more than merge is classed by
-        // the rest of it, and each merge in it is found where it runs.
-        if let Some(why) = self.desk.merge_refused(view.id, p).await {
-            return Some(workforce_desk::plan::merge_refused(&why));
+        // the rest of it.
+        if let Some((why, instead)) = self.desk.merge_held(view.id, p).await {
+            return Some(format!("{why} {instead}"));
         }
         if !(only_reads && risky.is_none()) {
             match self.hold_on(view.id).await {
@@ -1298,6 +1298,28 @@ impl CrewHub {
         if prompt.is_some() && !stuck {
             self.decides_again(boss).await;
         }
+        // A merge's checks, read again now: they passed as it was asked, not
+        // necessarily since. By the word of a boss relayed from its home,
+        // given by its call or in its turn, only one Desk can tell runs. A
+        // plain merge no call decided was read just now ([`Self::own_merge`]).
+        let verdict = match verdict {
+            Verdict::Allow(why) if called.is_some() || class != Class::GhPrMerge => {
+                let held = if called.is_some() && super::relayed_decide::relayed_party(boss) {
+                    self.desk.merge_held(view.id, p).await
+                } else {
+                    let refused = self.desk.merge_refused(view.id, p).await;
+                    refused.map(|why| (why, workforce_desk::plan::MERGE_INSTEAD))
+                };
+                match held {
+                    Some((why, instead)) => Verdict::Deny {
+                        why,
+                        instead: instead.into(),
+                    },
+                    None => Verdict::Allow(why),
+                }
+            }
+            v => v,
+        };
         let (action, why) = match &verdict {
             Verdict::Allow(why) => (
                 Action::Approve {

@@ -976,7 +976,7 @@ impl CrewHub {
         Some(match fresh {
             true => (
                 ServedStatus::Ok,
-                json!({"said": "Taken as your decision: Desk here checks it and does it as it does your decision call's, and the person hears if it holds it."}),
+                json!({"said": "Taken as your decision: Desk here checks it and does it as it does your decision call's. If it merges a pull request whose checks have failed, are unfinished or can't be read by then, or that Desk can't tell, it is denied and only its session is told why: neither you nor the person is. The person hears if Desk holds it for them."}),
             ),
             false => refused(
                 "Act fully isn't in force for you here just now, so the request is the person's.",
@@ -1505,6 +1505,7 @@ async fn take(
             }
             _ => None,
         };
+        let mut dropped = false;
         let kept = match heard {
             None => true,
             Some(h) => match crate::boss::notices::machine::record(&crew, &service, &o, &[h]).await
@@ -1519,6 +1520,7 @@ async fn take(
                         });
                     let given_up = told.lock().gives_up(note.id, Instant::now());
                     tracing::warn!(%machine, note = %note.id, why, given_up, "what a machine left of a request wasn't kept for its boss");
+                    dropped = given_up;
                     given_up
                 }
             },
@@ -1531,8 +1533,9 @@ async fn take(
                 .notes_taken
                 .push(note.id);
         };
-        // The person was told the same of another request: not again.
-        if note.left.of().is_some_and(|of| of.told) {
+        // The person was told the same of another request: not again, unless
+        // its boss never heard of this one.
+        if !dropped && note.left.of().is_some_and(|of| of.told) {
             if kept {
                 taken();
             }
