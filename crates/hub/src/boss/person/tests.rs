@@ -824,3 +824,15 @@ async fn words_written_in_a_thread_are_an_ask_answered_where_they_were_said() {
     asks::told_with(store, &c, "Told the person.".into(), true, Some(DM)).await;
     assert_eq!(ask(&bosses, &c, "dm:m-2").await.state, ItemState::Done);
 }
+
+#[test]
+fn where_a_tell_reached_the_person_is_read_back_from_what_the_boss_was_told() {
+    let in_thread = told_there(Some("p-1"));
+    assert_eq!(told_thread(&in_thread), Some("p-1"));
+    let with_slack = crate::boss::slack::said_with(&in_thread, Some(Ok(())));
+    assert_eq!(told_thread(&with_slack), Some("p-1"));
+    let closed = format!("{in_thread} Closed as answered: ask a1.");
+    assert_eq!(told_thread(&closed), Some("p-1"));
+    assert_eq!(told_thread(&told_there(None)), None);
+    assert_eq!(told_thread("Told the person already."), None);
+}
