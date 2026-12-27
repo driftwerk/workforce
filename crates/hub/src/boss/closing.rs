@@ -254,11 +254,6 @@ impl BossTurn {
         *self.told.lock() = Some(at);
     }
 
-    /// Whether it was given the person's words, or given to answer some.
-    pub(crate) fn hears_person(&self) -> bool {
-        self.answers_for.is_some() || !self.heard.lock().is_empty() || self.briefed()
-    }
-
     /// Whether it was given a helper's brief on the person's ask it helps
     /// with.
     pub(crate) fn briefed(&self) -> bool {

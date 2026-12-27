@@ -1020,7 +1020,7 @@ mod tests {
             ..said_in("unused")
         };
         let turn = BossTurn::new("t:1".into(), &[brief]);
-        assert!(turn.briefed() && turn.hears_person());
+        assert!(turn.briefed());
         let replied = reply(
             store.as_ref(),
             &helper,
