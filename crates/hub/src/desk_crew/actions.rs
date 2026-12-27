@@ -725,6 +725,7 @@ pub(super) fn charge_plain(e: workforce_desk::DeskError) -> String {
         workforce_desk::DeskError::Conflict(why)
         | workforce_desk::DeskError::Invalid(why)
         | workforce_desk::DeskError::NotHeld(why)
+        | workforce_desk::DeskError::Running { why, .. }
         | workforce_desk::DeskError::WorktreeTaken { why, .. } => why,
         e @ (workforce_desk::DeskError::AskedAnew
         | workforce_desk::DeskError::CrossesBoss
@@ -807,6 +808,7 @@ pub(super) fn board_plain(e: workforce_desk::DeskError) -> String {
         workforce_desk::DeskError::Conflict(why)
         | workforce_desk::DeskError::Invalid(why)
         | workforce_desk::DeskError::NotHeld(why)
+        | workforce_desk::DeskError::Running { why, .. }
         | workforce_desk::DeskError::WorktreeTaken { why, .. } => why,
         e @ (workforce_desk::DeskError::AskedAnew
         | workforce_desk::DeskError::CrossesBoss
@@ -2076,7 +2078,7 @@ impl CrewHub {
                 &who,
                 done.line.map(|(id, _)| id),
                 done.started,
-                performed.is_ok(),
+                performed.is_ok() || done.started.is_some(),
             ))
             .await;
         }
@@ -2142,7 +2144,10 @@ impl CrewHub {
                 if let Some(t) = told {
                     self.untell(t);
                 }
-                return Err(Refused::other(e));
+                return Err(Refused {
+                    started: done.started,
+                    ..Refused::other(e)
+                });
             }
         };
         self.after_action(action, &who, &done).await;
@@ -3369,7 +3374,12 @@ impl CrewHub {
                 });
                 d.hand_out_ticket(id, new, &by, Some(&charged))
                     .await
-                    .map_err(board_plain)?
+                    .map_err(|e| {
+                        if let workforce_desk::DeskError::Running { session, .. } = &e {
+                            done.started = Some(*session);
+                        }
+                        board_plain(e)
+                    })?
             }
         };
         let who = given.ticket.assignee;

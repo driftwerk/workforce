@@ -306,6 +306,10 @@ pub enum DeskError {
     /// trying it again.
     #[error("{why}")]
     WorktreeTaken { why: String, holder: Option<Uuid> },
+    /// `session`, started for a ticket, runs, though what was asked with it
+    /// wasn't all done.
+    #[error("{why}")]
+    Running { session: Uuid, why: String },
     /// A grant asked to last longer than this engine gives, `most` hours.
     /// Answered as a 400 with its own `code` and `mostHours`.
     #[error("{why}")]

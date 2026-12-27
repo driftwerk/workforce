@@ -3,9 +3,12 @@
 //! makes new ones, through the calls the person's board makes; a delete is
 //! always the person's yes.
 
-use super::super::actions::{Action, Handout};
+use super::super::actions::{Action, Handout, Target};
+use super::super::assignments::{Declared, Order};
 use super::*;
+use workforce_desk::assignment::{short, AssignmentState};
 use workforce_desk::board::TicketState;
+use workforce_desk::model::SessionState;
 use workforce_desk::{NewBoard, NewTicket, TicketView};
 use workforce_postgres::test_support::once_waited_on;
 
@@ -517,6 +520,64 @@ const CHANGES: [&str; 4] = [
     r#"assignee = '{"kind":"agent","id":"mia","name":"Mia"}'"#,
 ];
 
+/// A boss that may hand tickets out, to the agent Scout among others, its
+/// crew's loops ended: only what a test does reads or writes the board. The
+/// agents' models are kept while they are used.
+async fn handing_out(
+    dir: &Path,
+    pool: workforce_postgres::PostgresPool,
+) -> (Arc<CrewHub>, Desk, [wiremock::MockServer; 2]) {
+    let (scout, scout_llm) = agent(dir, "scout", "ok").await;
+    let d = desk_running(
+        pool,
+        dir,
+        Default::default(),
+        installed_cli(dir),
+        not_installed(dir),
+    )
+    .await;
+    let (overseer, llm) = agent(dir, "desk", "ok").await;
+    write_config(
+        &overseer,
+        &format!("{ACT}[oversight.work]\nparallel = 12\n"),
+    );
+    let stopped = CancellationToken::new();
+    stopped.cancel();
+    let crew = CrewHub::start(hub(&[overseer, scout]), d.clone(), FAST, stopped);
+    eventually("its loops to end", async || {
+        (Arc::strong_count(&crew) == 1).then_some(())
+    })
+    .await;
+    eventually("Desk to read its engines", async || {
+        d.engines()
+            .iter()
+            .any(|v| v.engine == Engine::Claude && v.installed == Some(true))
+            .then_some(())
+    })
+    .await;
+    (crew, d, [scout_llm, llm])
+}
+
+/// A new session in `dir`, for [`Action::AssignTicket`].
+fn started_in(dir: &Path) -> Handout {
+    Handout::NewSession {
+        folder: dir.to_string_lossy().into_owned(),
+        engine: Some(Engine::Claude),
+        model: None,
+    }
+}
+
+/// Handing the ticket `t` out to `to`.
+fn handing(t: &TicketView, to: Handout) -> Action {
+    Action::AssignTicket {
+        ticket: t.key.clone().unwrap(),
+        id: Some(t.ticket.id),
+        text: String::new(),
+        to,
+        planned: false,
+    }
+}
+
 /// Hands a ticket out to a session, an agent and a new session, each time as
 /// each of [`CHANGES`] is made to it: with `read`, once the hub has read it
 /// and before the desk does; else before the desk's own write. Each is
@@ -525,57 +586,20 @@ const CHANGES: [&str; 4] = [
 async fn refused_as_it_changes(read: bool) {
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
-        let (scout, _scout_llm) = agent(dir.path(), "scout", "ok").await;
-        let d = desk_running(
-            pool.clone(),
-            dir.path(),
-            Default::default(),
-            installed_cli(dir.path()),
-            not_installed(dir.path()),
-        )
-        .await;
-        let acts = format!("{ACT}[oversight.work]\nparallel = 12\n");
-        let (overseer, _llm) = agent(dir.path(), "desk", "ok").await;
-        write_config(&overseer, &acts);
-        // Its loops read the board too: stopped, only a hand-out waits on
-        // the write held against it.
-        let stopped = CancellationToken::new();
-        stopped.cancel();
-        let crew = CrewHub::start(hub(&[overseer, scout]), d.clone(), FAST, stopped);
-        eventually("its loops to end", async || {
-            (Arc::strong_count(&crew) == 1).then_some(())
-        })
-        .await;
-        eventually("Desk to read its engines", async || {
-            d.engines()
-                .iter()
-                .any(|v| v.engine == Engine::Claude && v.installed == Some(true))
-                .then_some(())
-        })
-        .await;
+        let (crew, d, _llms) = handing_out(dir.path(), pool.clone()).await;
         let b = board(&d, "Vellev").await;
         let session = new_session(&d, dir.path(), "vellev-web").await;
         let to = [
             Handout::Session(session.id),
             Handout::Agent("scout".into()),
-            Handout::NewSession {
-                folder: dir.path().to_string_lossy().into_owned(),
-                engine: Some(Engine::Claude),
-                model: None,
-            },
+            started_in(dir.path()),
         ];
         let mut kept = Vec::new();
         for change in CHANGES {
             for to in &to {
                 let t = ticket(&d, b, "Build the recall cache", "").await;
                 let id = t.ticket.id;
-                let action = Action::AssignTicket {
-                    ticket: t.key.unwrap(),
-                    id: Some(id),
-                    text: String::new(),
-                    to: to.clone(),
-                    planned: false,
-                };
+                let action = handing(&t, to.clone());
                 let sessions = d.list().len();
                 let mut client = pool.get().await.unwrap();
                 let tx = client.transaction().await.unwrap();
@@ -629,4 +653,93 @@ async fn a_ticket_that_changes_once_its_boss_has_read_it_isnt_handed_out() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_ticket_that_changes_as_its_boss_hands_it_out_isnt_handed_out() {
     refused_as_it_changes(false).await;
+}
+
+/// A session that starts for a ticket and is then refused it still has the
+/// job it was started for: no other session is given it while that one runs,
+/// and it moves at once when that one has ended.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_refused_its_ticket_keeps_the_job_it_was_started_for_until_it_ends() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (crew, d, _llms) = handing_out(dir.path(), pool.clone()).await;
+        d.picture_load().await;
+        let b = board(&d, "Vellev").await;
+        let other = new_session(&d, dir.path(), "vellev-web").await;
+        let t = ticket(&d, b, "Release 4", "").await;
+        let by = || By::manager("desk", "Desk", "Release 4 is next.");
+        let release = Order {
+            job: Declared::Job {
+                kind: "release".into(),
+                target: Some("harbor/monorepo".into()),
+                key: "4".into(),
+            },
+            ..Default::default()
+        };
+
+        let mut client = pool.get().await.unwrap();
+        let tx = client.transaction().await.unwrap();
+        tx.execute(
+            "UPDATE tickets SET state = 'done', version = version + 1 WHERE id = $1",
+            &[&t.ticket.id],
+        )
+        .await
+        .unwrap();
+        let handed = {
+            let (crew, by, release) = (Arc::clone(&crew), by(), release.clone());
+            let action = handing(&t, started_in(dir.path()));
+            once_waited_on(
+                tx,
+                async move { crew.perform_with(&action, by, &release).await },
+            )
+            .await
+        };
+
+        let started: Vec<_> = d.list().into_iter().filter(|s| s.id != other.id).collect();
+        assert_eq!(started.len(), 1);
+        let started = started[0].id;
+        let why = handed.unwrap_err();
+        assert!(why.contains(&format!("({started}) did start for")), "{why}");
+        let jobs = || async { d.store().assignments_of("desk", true).await.unwrap() };
+        let held = jobs().await;
+        assert_eq!(
+            held.iter()
+                .map(|a| (a.session, a.state, a.job_key.as_deref()))
+                .collect::<Vec<_>>(),
+            [(
+                started,
+                AssignmentState::Open,
+                Some("harbor/monorepo/release/4")
+            )]
+        );
+
+        let to_other = Action::Nudge {
+            to: Target::Session(other.id),
+            message: "Release 4 is yours: start it.".into(),
+            reply_to: None,
+        };
+        let refused = crew
+            .perform_with(&to_other, by(), &release)
+            .await
+            .unwrap_err();
+        assert!(refused.contains("holds this job"), "{refused}");
+
+        let _ = d.end(started, Some(By::you())).await;
+        eventually("the refused session to end", async || {
+            d.view(started)
+                .map_or(true, |v| v.state == SessionState::Closed)
+                .then_some(())
+        })
+        .await;
+        let moving = Order {
+            replaces: Some(short(held[0].id)),
+            ..Default::default()
+        };
+        crew.perform_with(&to_other, by(), &moving).await.unwrap();
+        assert_eq!(
+            jobs().await.iter().map(|a| a.session).collect::<Vec<_>>(),
+            [other.id]
+        );
+    })
+    .await;
 }

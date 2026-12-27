@@ -733,8 +733,9 @@ impl CrewHub {
                 prepared, order, ..
             } => {
                 let by = self.by_at_level(self.conversing_by(b, prepared), &b.oversight);
-                let done = Box::pin(self.perform_conversing(&prepared.action, by, order)).await?;
-                if let (Some(started), Some(bosses)) = (done.started, self.bosses()) {
+                let done = Box::pin(self.perform_conversing(&prepared.action, by, order)).await;
+                let started = done.as_ref().map_or_else(|r| r.started, |p| p.started);
+                if let (Some(started), Some(bosses)) = (started, self.bosses()) {
                     let charged = bosses
                         .store
                         .charge(&started.to_string(), c.id, c.root())
@@ -743,6 +744,7 @@ impl CrewHub {
                         tracing::warn!(conversation = %c.id, session = %started, error = %format!("{e:#}"), "the session a boss started wasn't charged to its conversation");
                     }
                 }
+                let done = done?;
                 Ok(match (&prepared.action, done.line) {
                     (
                         Action::Nudge {

@@ -260,8 +260,9 @@ pub async fn once_waited_on<T: Send + 'static>(
     tx: deadpool_postgres::Transaction<'_>,
     doing: impl std::future::Future<Output = T> + Send + 'static,
 ) -> T {
+    let limit = std::time::Duration::from_secs(30);
     let doing = tokio::spawn(doing);
-    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+    tokio::time::timeout(limit, async {
         loop {
             let waits: bool = tx
                 .query_one(
@@ -281,7 +282,10 @@ pub async fn once_waited_on<T: Send + 'static>(
     .await
     .expect("it waits on the write");
     tx.commit().await.unwrap();
-    doing.await.unwrap()
+    tokio::time::timeout(limit, doing)
+        .await
+        .expect("it ends once the write lands")
+        .unwrap()
 }
 
 /// [`with_test_pool`] for a test that builds its own pools, given how to
