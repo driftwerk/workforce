@@ -4328,17 +4328,13 @@ mod uplink_tests {
         );
 
         let channel = crate::boss_links::conversation::boss_channel(&acme.link.group_key);
-        let rows = hub
-            .fx
-            .state
-            .registry
-            .get("allan")
-            .unwrap()
-            .sessions
+        let allan = hub.fx.state.registry.get("allan").unwrap();
+        let sessions = &allan.sessions;
+        let head = sessions
             .find(&channel, &sam.id.to_string())
             .unwrap()
-            .unwrap()
-            .messages;
+            .unwrap();
+        let rows = sessions.get(&head.id).unwrap().unwrap().messages;
         let told: Vec<&str> = rows
             .iter()
             .filter(|m| m.desk.as_ref().is_some_and(|mark| mark.told))

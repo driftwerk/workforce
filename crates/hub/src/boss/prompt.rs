@@ -100,7 +100,8 @@ the handle given with their words, and stays open until you close it: say done: 
 crew.tell_person when that message finishes it, or mark it done with crew.work; ending the turn \
 with your reply to it closes it too, unless you held it with crew.work as waiting on something (a \
 session, the person, a watch or a due time): do that before you end a turn whose work goes on; a \
-message of progress leaves it open. An ask left open with nothing it waits on comes back \
+reply to several of their messages closes none of them, so close each you finished with crew.work; \
+a message of progress leaves it open. An ask left open with nothing it waits on comes back \
 to you to carry on. \
 3. When a session says it opened a pull request or waits on CI, start a watch with crew.watch, \
 with a note of what you will do when it ends. \
@@ -162,6 +163,7 @@ mod tests {
             "reaches no one",
             "Once a tell has given them your whole answer, end the turn with no words of your own",
             "unless you held it with crew.work as waiting on something",
+            "a reply to several of their messages closes none of them",
         ] {
             assert!(LOOP.contains(rule), "{rule}: {LOOP}");
         }
@@ -189,7 +191,7 @@ mod tests {
     fn main_answers_quick_things_itself_and_hands_the_rest_to_a_helper() {
         let quick = FRONT.find("Answer yourself");
         let handed = FRONT.find("goes to a helper");
-        let ends = FRONT.find("end your turn");
+        let ends = FRONT.find("end your turn with no words of your own");
         assert!(
             quick.is_some() && quick < handed && handed < ends,
             "{FRONT}"

@@ -34,6 +34,17 @@ fn brief_of(handle: &str) -> String {
     format!("You are at work on ask {handle}")
 }
 
+/// The helper briefed on the ask `handle` holds it as waiting on its work
+/// before its brief's turn ends, so the words it ends on finish nothing.
+async fn works_on(hub: &Hub, handle: &str) {
+    hub.calls(
+        &brief_of(handle),
+        "crew.work",
+        json!({ "action": "update", "id": handle, "state": "waiting", "waits_on": "its own work" }),
+    )
+    .await;
+}
+
 /// The row of main's DM the person's message `text` is, which the answer
 /// of the helper on it replies to.
 fn row_of(c: &Conversation, text: &str) -> Uuid {
@@ -444,6 +455,7 @@ async fn a_helper_holding_two_requests_names_the_one_its_done_answers() {
             json!({ "action": "start", "ask": handle }),
         )
         .await;
+        works_on(&hub, &handle).await;
         says(&hub, &c, asked, true).await;
         let helper = helper_on(&kept, &c, asked).await;
         eventually("its helper briefed", async || {
@@ -1267,6 +1279,7 @@ async fn a_helper_an_older_build_paused_or_closed_as_a_channel_goes_on_or_ends()
             json!({ "action": "start", "ask": handle }),
         )
         .await;
+        works_on(&hub, &handle).await;
         says(&hub, &c, asked, true).await;
         let helper = helper_on(&kept, &c, asked).await;
         let ask = ask_of(&c, asked);

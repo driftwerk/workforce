@@ -21,7 +21,9 @@ const HEAD: &str = "[Notices since your last look, oldest first]";
 /// What a round carrying the person's own words tells the boss first.
 pub const REPLYING: &str = "[The person wrote to you] The words you end this turn with reach them \
 as your reply to what they wrote: give your whole answer there, with every diagram, table, code \
-block or image in it. Words between your calls reach no one.";
+block or image in it. Words between your calls reach no one. Use the other notices to answer them, \
+but say nothing about those notices there: tell the person what else of them matters with \
+crew.tell_person.";
 /// What the key of the notice briefing a helper on its ask starts with.
 pub const BRIEF: &str = "helper:brief:";
 /// What a round's parts, and its entries, are set apart by.
@@ -73,17 +75,6 @@ pub fn alike(notices: &[Notice], phones: &HashSet<Uuid>, limited: &HashSet<Uuid>
         .filter(|n| n.phone.as_ref().filter(|p| limited.contains(p)) == held)
         .cloned()
         .collect()
-}
-
-/// What of `pending` a turn is given: the person's own words alone when
-/// any are among them or the turn already heard some (`hearing`), so the
-/// words it ends on answer only them; the rest wait for a turn of their own.
-pub fn apart(pending: Vec<Notice>, hearing: bool) -> Vec<Notice> {
-    let theirs = |n: &Notice| n.notice.kind == NoticeKind::Person;
-    match hearing || pending.iter().any(theirs) {
-        true => pending.into_iter().filter(theirs).collect(),
-        false => pending,
-    }
 }
 
 /// Whether `n` briefs a helper on the person's ask it helps with.
@@ -293,6 +284,19 @@ mod tests {
         );
         let others = [notice(1, NoticeKind::TurnEnd, "Ticket 3 finished.", 0)];
         assert!(!laid_out(None, &others, chrono_tz::UTC).0.contains(REPLYING));
+        let mixed = [
+            notice(1, NoticeKind::TurnEnd, "Ticket 3 finished.", 0),
+            notice(2, NoticeKind::Person, "Draw the release flow.", 0),
+        ];
+        let (said, words) = laid_out(None, &mixed, chrono_tz::UTC);
+        assert!(
+            said.contains(REPLYING) && said.contains("Ticket 3 finished."),
+            "a round mixing their words with notices replies to their words: {said}"
+        );
+        assert_eq!(
+            &said[words[0].within(&said).unwrap()],
+            "Draw the release flow."
+        );
         let mut brief = notice(1, NoticeKind::Handed, "You are at work on ask ab12cd34.", 0);
         brief.notice.dedupe = format!("{BRIEF}1");
         assert!(
@@ -305,32 +309,5 @@ mod tests {
         assert!(!laid_out(None, &[brief], chrono_tz::UTC)
             .0
             .contains(REPLYING));
-    }
-
-    #[test]
-    fn the_person_s_words_are_given_apart_from_every_other_notice() {
-        let seqs = |given: Vec<Notice>| given.iter().map(|n| n.seq).collect::<Vec<_>>();
-        let mixed = vec![
-            notice(1, NoticeKind::TurnEnd, "Ticket 3 finished.", 0),
-            notice(2, NoticeKind::Person, "Draw the release flow.", 0),
-            notice(3, NoticeKind::WatchEnd, "PR #618 is green.", 0),
-            notice(4, NoticeKind::Person, "And the epics.", 0),
-            notice(5, NoticeKind::Asked, "Which bucket?", 0),
-        ];
-        assert_eq!(seqs(apart(mixed.clone(), false)), [2, 4]);
-        assert_eq!(
-            seqs(apart(mixed, true)),
-            [2, 4],
-            "at a turn's start and in its follow-ups alike"
-        );
-        let others = vec![
-            notice(1, NoticeKind::TurnEnd, "Ticket 3 finished.", 0),
-            notice(3, NoticeKind::Asked, "Which bucket?", 0),
-        ];
-        assert_eq!(seqs(apart(others.clone(), false)), [1, 3]);
-        assert!(
-            apart(others, true).is_empty(),
-            "a turn that heard them takes no other notice"
-        );
     }
 }

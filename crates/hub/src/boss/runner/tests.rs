@@ -482,24 +482,21 @@ pub(super) async fn a_turn_past_half_its_rounds_takes_in_only_what_is_waited_on(
         r.woken(c.id).await.unwrap();
         let followed = fake.followed.lock().clone();
         let last = followed.last().unwrap();
-        assert!(last.contains("how is it going?"), "{followed:?}");
         assert!(
-            !last.contains("Which bucket?") && !last.contains("PR #618"),
-            "the person's words come alone: {followed:?}"
+            last.contains("how is it going?") && last.contains("Which bucket?"),
+            "{followed:?}"
         );
+        assert!(!last.contains("PR #618"), "{followed:?}");
         assert_eq!(last.contains(HELD), winds_down, "{followed:?}");
         fake.open();
         task.await.unwrap();
 
         let inputs = fake.inputs();
-        assert_eq!(inputs.len(), 2, "{inputs:?}");
-        assert!(inputs[1].contains("Which bucket?"), "{inputs:?}");
-        assert_eq!(
-            inputs[1].contains("PR #618 is green."),
-            winds_down,
-            "{inputs:?}"
-        );
-        assert!(!inputs[1].contains("(again"), "never given: {inputs:?}");
+        assert_eq!(inputs.len(), 1 + usize::from(winds_down), "{inputs:?}");
+        if winds_down {
+            assert!(inputs[1].contains("PR #618 is green."), "{inputs:?}");
+            assert!(!inputs[1].contains("(again"), "never given: {inputs:?}");
+        }
         assert!(store.pending(c.id, 10).await.unwrap().is_empty());
     }
 }

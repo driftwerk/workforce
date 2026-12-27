@@ -35,6 +35,11 @@ const POINTERS: [&str; 5] = ["above", "noted", "see", "sent", "told"];
 /// The words of closing words that only acknowledge: a pointer back when
 /// nothing ran after the tell, an answer when work did.
 const ACKS: [&str; 3] = ["all", "done", "set"];
+/// The words a pointer back says where or to whom it pointed with: none
+/// says anything alone.
+const WHERE: [&str; 9] = [
+    "in", "it", "person", "the", "their", "them", "thread", "to", "you",
+];
 /// What a call's output carries when a routed approval stopped the run:
 /// the work waits on the approver.
 const ROUTED: &str = "approval_request_id";
@@ -56,8 +61,9 @@ pub(crate) struct Reply {
     /// Where it goes: the thread of their DM the last words it answers were
     /// said in, else their DM, or for a helper its own thread.
     pub place: Option<String>,
-    /// The asks it finishes: those it answers, said where it goes, that
-    /// wait on nothing, unless the turn didn't finish its work.
+    /// The ask it finishes: the one it answers, said where it goes, that
+    /// waits on nothing, unless the turn didn't finish its work; none when
+    /// it answers several, so one answer never closes another.
     pub finished: Vec<Uuid>,
     /// The asks it answers, wherever they were said.
     pub answers: Vec<Uuid>,
@@ -99,7 +105,7 @@ impl Owed {
 /// closing words, when it was not cut at its budget and of the words it
 /// heard, still `c`'s, one is unanswered ([`Owed::closed`],
 /// [`Said::answers`]), or any is and those words hold a block no tell
-/// carried. They finish the asks they answer where they go, unless the
+/// carried. They finish the one ask they answer where they go, unless the
 /// turn ran out of rounds or waits on an approver.
 pub(crate) async fn reply(
     store: &dyn BossStore,
@@ -137,7 +143,7 @@ pub(crate) async fn reply(
     let last = answering.last().filter(|_| !repeats)?;
     let thread = last.thread();
     let finishes = !result.hit_round_cap && !calls.iter().any(|t| t.output.get(ROUTED).is_some());
-    let finished = answering
+    let finished: Vec<Uuid> = answering
         .iter()
         .filter(|o| !main || o.thread() == thread)
         .filter_map(|o| o.ask.as_ref())
@@ -153,7 +159,10 @@ pub(crate) async fn reply(
         id: reply_id(c, &heard),
         answers: answering.iter().map(|o| o.id(c)).collect(),
         text,
-        finished,
+        finished: match finished.as_slice() {
+            [_] => finished,
+            _ => Vec::new(),
+        },
     })
 }
 
@@ -363,8 +372,9 @@ fn named(ask: &Value) -> Vec<String> {
 }
 
 /// Whether `closing` only points back to what was told ("Sent above.",
-/// "See above."): each of its words one of [`POINTERS`], or of [`ACKS`]
-/// ("Done.") when nothing ran after the tell (`last`).
+/// "Told them."): each of its words one of [`POINTERS`], [`WHERE`] or
+/// [`ACKS`], with a pointer among them, or an acknowledgement ("Done.") when
+/// nothing ran after the tell (`last`).
 fn points_back(closing: &str, last: bool) -> bool {
     let words: Vec<String> = closing
         .split(|c: char| !c.is_alphanumeric())
@@ -373,9 +383,9 @@ fn points_back(closing: &str, last: bool) -> bool {
         .collect();
     let pointer = |w: &String| POINTERS.contains(&w.as_str());
     let ack = |w: &String| ACKS.contains(&w.as_str());
-    !words.is_empty()
-        && words.iter().all(|w| pointer(w) || ack(w))
-        && (last || words.iter().any(pointer))
+    let place = |w: &String| WHERE.contains(&w.as_str());
+    words.iter().all(|w| pointer(w) || ack(w) || place(w))
+        && (words.iter().any(pointer) || (last && words.iter().any(ack)))
 }
 
 /// `text` with every run of whitespace one space.
@@ -694,6 +704,21 @@ mod tests {
         assert_eq!(
             replied.answers,
             [ask_of(&c, "dm:m1"), ask_of(&c, "thread:p-1:m2")]
+        );
+    }
+
+    #[tokio::test]
+    async fn one_reply_to_several_of_their_messages_finishes_none_of_them() {
+        let (store, c, turn) = heard(&["dm:m1", "dm:m2"]).await;
+        let left = closing(
+            "Both are done: renamed, and its timeout bumped.",
+            Vec::new(),
+        );
+        let replied = reply(store.as_ref(), &c, &turn, &left).await.unwrap();
+        assert_eq!(replied.answers, [ask_of(&c, "dm:m1"), ask_of(&c, "dm:m2")]);
+        assert!(
+            replied.finished.is_empty(),
+            "one answer never closes another: {replied:?}"
         );
     }
 
@@ -1077,6 +1102,8 @@ mod tests {
             "Noted.",
             "Told.",
             "Done, see above.",
+            "Told them.",
+            "Told the person, in their thread.",
         ] {
             assert!(
                 points_back(back, true) && points_back(back, false),
@@ -1087,7 +1114,15 @@ mod tests {
             assert!(points_back(ack, true), "nothing ran after the tell: {ack}");
             assert!(!points_back(ack, false), "work ran after the tell: {ack}");
         }
-        for answer in ["No.", "Done: merged.", "It has.", "", "Merged."] {
+        for answer in [
+            "No.",
+            "Done: merged.",
+            "It has.",
+            "",
+            "Merged.",
+            "Them.",
+            "In the thread.",
+        ] {
             assert!(!points_back(answer, true), "{answer}");
         }
     }
