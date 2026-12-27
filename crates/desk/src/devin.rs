@@ -963,7 +963,8 @@ fn questions_of(input: &Map<String, Value>) -> Option<Value> {
 /// Desk's answer to a hook, made in Claude Code's terms, in Devin's: an
 /// allow approves, a deny blocks with its reason, and words for the model
 /// beside a result stay as they are (Devin reads `additionalContext`
-/// there). No answer is none: Devin goes on as it would without Desk. An
+/// there, and isn't said to beside a call that hasn't run: those are
+/// dropped). No answer is none: Devin goes on as it would without Desk. An
 /// ask (or a decision Desk doesn't make) is none too, its terminal asking,
 /// except with `closed` (a session whose boss is on another hub, where
 /// nobody is at its terminal, and Devin's own mode could run the call
@@ -997,6 +998,7 @@ pub fn answer(claude_said: Value, closed: bool) -> Value {
     }
     if let Some(words) = text("additionalContext") {
         let event = match text("hookEventName") {
+            Some("PreToolUse") => return none(),
             // Devin's failed call is its `PostToolUse` ([`normalize`]).
             Some("PostToolUseFailure") | None => "PostToolUse",
             Some(e) => e,
@@ -2009,6 +2011,7 @@ mod tests {
                 claude::context("PostToolUse", "ok"),
                 json!({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": "ok"}}),
             ),
+            (claude::context("PreToolUse", "It runs."), none.clone()),
             (json!({}), none.clone()),
             (json!({"anything": 1}), none.clone()),
         ] {

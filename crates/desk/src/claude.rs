@@ -99,6 +99,10 @@ pub fn answered_for(message: &str) -> Value {
         "permissionDecision": "deny", "permissionDecisionReason": message } })
 }
 
+/// How long a tool call's hook waits for Desk. Past it Claude Code goes on
+/// as if Desk had said nothing, so what Desk refuses is refused within it.
+pub(crate) const CALL_WAIT_SECS: u64 = 10;
+
 fn http_hook(url: &str, timeout_secs: u64) -> Value {
     json!({ "type": "http", "url": url, "timeout": timeout_secs })
 }
@@ -163,7 +167,7 @@ pub fn hook_settings_for(hook_url: &str, approval_timeout_secs: u64, fail_closed
         let timeout = if event == "PermissionRequest" {
             approval_timeout_secs
         } else {
-            10
+            CALL_WAIT_SECS
         };
         let hook = match (fail_closed, event) {
             (true, "PreToolUse") => json!({

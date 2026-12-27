@@ -1236,12 +1236,13 @@ impl Desk {
     ) -> MergeCheck {
         let (desk, who_owned) = (self.clone(), who.to_string());
         tokio::task::spawn_blocking(move || {
+            let until = std::time::Instant::now() + NONE_WITHIN;
             let (mut none, all) = (Vec::new(), targets.len());
             for target in targets {
                 match target.and_then(|t| desk.checks_at_head(&t)) {
                     Ok((pr, head, runs, status)) => {
                         let said = match no_checks(&runs, &status) {
-                            true => desk.none_applies(&pr, &head),
+                            true => desk.none_applies(&pr, &head, until),
                             false => crate::plan::merge_gate(&pr, &head, &runs, &status)
                                 .map_or_else(MergeCheck::Refused, |()| MergeCheck::Passed),
                         };
@@ -1278,10 +1279,14 @@ impl Desk {
 
     /// Whether `pr` merges at `head`, where GitHub has no check: only when
     /// none applies to its changes ([`crate::applies`]), read from GitHub
-    /// at once within [`GITHUB_WITHIN`]. Anything it couldn't read is no
-    /// pass.
-    fn none_applies(&self, pr: &crate::plan::PrRef, head: &str) -> MergeCheck {
-        match self.change_of(pr, head) {
+    /// before `until`. Anything it couldn't read by then is no pass.
+    fn none_applies(
+        &self,
+        pr: &crate::plan::PrRef,
+        head: &str,
+        until: std::time::Instant,
+    ) -> MergeCheck {
+        match self.change_of(pr, head, until) {
             Ok(c) => {
                 let applies = crate::applies::applies(&c);
                 crate::plan::merge_unchecked(pr, head, &c.base, applies)
@@ -1297,8 +1302,11 @@ impl Desk {
         &self,
         pr: &crate::plan::PrRef,
         head: &str,
+        until: std::time::Instant,
     ) -> Result<crate::applies::Change, String> {
-        let until = std::time::Instant::now() + GITHUB_WITHIN;
+        if std::time::Instant::now() >= until {
+            return Err("GitHub took too long to answer".into());
+        }
         let repo = format!("repos/{}/{}", pr.owner, pr.repo);
         let pull = format!("{repo}/pulls/{}", pr.number);
         let of = self
@@ -3216,6 +3224,12 @@ const LS_REMOTE_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// How long GitHub has to say how a branch is protected.
 const GITHUB_WITHIN: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How long after a merge is asked Desk may still read whether a check
+/// applies to it: the refusal of one it couldn't read has to reach the
+/// session's hook, which lets the call run once it stops waiting.
+const NONE_WITHIN: std::time::Duration = std::time::Duration::from_secs(8);
+const _: () = assert!(NONE_WITHIN.as_secs() < crate::claude::CALL_WAIT_SECS);
 
 /// How long what GitHub said of a branch's protection is kept.
 const PROTECTION_FOR: std::time::Duration = std::time::Duration::from_secs(10 * 60);

@@ -2432,6 +2432,15 @@ async fn a_merge_with_no_check_runs_only_when_none_applies_to_its_changes() {
             d.merge_check(s.id, &pending_merge(merge)).await,
             MergeCheck::NoneApply(none.into())
         );
+        // Out of time, it is refused, whatever GitHub would have said.
+        let late = tokio::task::spawn_blocking(move || {
+            let pr = crate::plan::PrRef::new("acme", "infra", 55);
+            d.none_applies(&pr, UNCHECKED, std::time::Instant::now())
+        });
+        let MergeCheck::Refused(late) = late.await.unwrap() else {
+            panic!("it wasn't refused");
+        };
+        assert!(late.contains("GitHub took too long to answer"), "{late}");
     })
     .await;
 }
