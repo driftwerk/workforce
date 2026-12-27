@@ -54,6 +54,10 @@ pub(crate) struct BossTurn {
     /// Whether it was given a helper's brief on the person's ask it helps
     /// with ([`super::inbox::briefs`]): their words are its to answer.
     briefed: AtomicBool,
+    /// Where it was given other notices beside the person's words: `None`
+    /// for its start, else the external id of the follow-up that carried
+    /// them ([`Self::mixed`]).
+    beside: Mutex<Vec<Option<String>>>,
     /// The words it is saying between its calls, as they stream.
     saying: Mutex<String>,
     /// The words it said between its calls, each run of them as it ended.
@@ -202,6 +206,7 @@ impl BossTurn {
             phones: Mutex::default(),
             given_important: AtomicBool::default(),
             briefed: AtomicBool::default(),
+            beside: Mutex::default(),
             saying: Mutex::default(),
             said: Mutex::default(),
             liveness: Mutex::new(Liveness::new(Utc::now())),
@@ -384,6 +389,21 @@ impl BossTurn {
     pub(crate) fn answering(&self) -> impl Iterator<Item = &str> {
         std::iter::once(self.id.as_str())
             .chain(self.answers_for.as_ref().map(|(id, _)| id.as_str()))
+    }
+
+    /// Whether the turn was given the person's words, or answers for a turn
+    /// that was, and other notices beside them, so far.
+    pub(crate) fn before(&self) -> super::inbox::Before {
+        super::inbox::Before {
+            words: self.answers_for.is_some() || !self.heard.lock().is_empty(),
+            beside: !self.beside.lock().is_empty(),
+        }
+    }
+
+    /// Whether the turn answers for one that left the person's words
+    /// unanswered, so it is given their words alone.
+    pub(crate) fn answers_for_another(&self) -> bool {
+        self.answers_for.is_some()
     }
 
     /// `given`, given to the turn as the follow-up known as `external_id`.
@@ -577,6 +597,9 @@ impl BossTurn {
         if given.iter().any(super::inbox::briefs) {
             self.briefed.store(true, Ordering::Relaxed);
         }
+        if given.iter().any(super::inbox::beside) {
+            self.beside.lock().push(follow_up.map(str::to_string));
+        }
     }
 
     /// Notes what the turn says between its calls from `event`, one of its
@@ -621,15 +644,22 @@ impl BossTurn {
         }
     }
 
+    /// Whether the turn that left `result` was given other notices beside
+    /// the person's words, at its start or in a follow-up it took: then its
+    /// closing words may be about those, and reach no one.
+    pub(crate) fn mixed(&self, result: &RunResult) -> bool {
+        let took = taken(result);
+        self.beside
+            .lock()
+            .iter()
+            .any(|at| at.as_deref().is_none_or(|id| took.contains(id)))
+    }
+
     /// The keys of the person's words the turn that left `result` heard:
     /// those it was given at its start, in the follow-ups it took, and
     /// those it was given to answer for.
     pub(super) fn heard(&self, result: &RunResult) -> Vec<String> {
-        let took: HashSet<&str> = result
-            .injected_user_messages
-            .iter()
-            .filter_map(|m| m.external_id.as_deref())
-            .collect();
+        let took = taken(result);
         self.heard
             .lock()
             .iter()
@@ -646,22 +676,26 @@ impl BossTurn {
     /// How the turn of `c` that left `result` closed toward the person, as
     /// `store` keeps their asks: unanswered when an ask of words it heard,
     /// or of the ask a helper's turn was briefed on, still its own, waits on
-    /// a reply; one it handed to a helper is the helper's to answer. Asks
-    /// that can't be read are left to come back as any open ask does
-    /// ([`asks::after_turn`]).
+    /// a reply, or was told no answer in a round that gave it other notices
+    /// beside them, whose closing words reach no one
+    /// ([`super::reply::untold`]); one it handed to a helper is the
+    /// helper's to answer. Asks that can't be read are left to come back as
+    /// any open ask does ([`asks::after_turn`]).
     pub(crate) async fn closing(
         &self,
         store: &dyn BossStore,
         c: &Conversation,
         result: &RunResult,
     ) -> Closing {
+        let untold = super::reply::untold(store, c, self, result).await;
         let owed: Vec<String> = self
             .asks(store, c, result)
             .await
             .into_iter()
-            .filter(|(_, ask)| {
-                ask.as_ref()
-                    .is_some_and(|ask| asks::unreplied(ask) && ask.held_by == c.holds())
+            .filter(|(key, ask)| {
+                ask.as_ref().is_some_and(|ask| {
+                    ask.held_by == c.holds() && (asks::unreplied(ask) || untold.contains(key))
+                })
             })
             .map(|(key, _)| key)
             .collect();
@@ -780,10 +814,14 @@ const QUIETING: usize = 3;
 
 /// Weighs the closing note `row` of session `session_id` routine, its words
 /// told the person as the turn's reply in another session, where the model
-/// that said them never reads them: kept for it, never shown as news.
-/// Against the session as it is stored; one that couldn't be is logged and
-/// left.
+/// that said them never reads them, or the reply saying other words: kept
+/// for it, never shown as news, live and in the archive the conversation
+/// is read from. Against the session as it is stored; one that couldn't be
+/// is logged and left.
 pub(crate) fn quieted(sessions: &dyn SessionStore, session_id: &str, row: &str) {
+    archived(sessions, session_id, row, &|mark| {
+        mark.weight = Some(Weight::Routine)
+    });
     let quiet = || -> eyre::Result<bool> {
         let Some(mut session) = sessions.get(session_id)? else {
             return Ok(true);
@@ -818,11 +856,27 @@ pub(crate) fn quieted(sessions: &dyn SessionStore, session_id: &str, row: &str) 
 
 /// Takes the closing note `row` out of session `session_id`, its words
 /// told the person as the turn's reply on a row of their own in the same
-/// session, which the model reads instead, so no setting ever shows them
-/// twice. One that couldn't be is logged and left.
+/// session, which the model reads instead; and marks it retold in the
+/// archive the conversation is read from, where it keeps the turn's files
+/// and steps, so no setting ever shows them twice. One that couldn't be is
+/// logged and left.
 pub(crate) fn unshown(sessions: &dyn SessionStore, session_id: &str, row: &str) {
+    archived(sessions, session_id, row, &|mark| mark.retold = true);
     if let Err(e) = sessions.delete_message(session_id, row) {
         tracing::warn!(session = session_id, error = %format!("{e:#}"), "a told reply's closing note couldn't be taken out");
+    }
+}
+
+/// Changes the Desk mark of the closing note `row` archived for session
+/// `session_id` as `remark` says. One that couldn't be is logged and left.
+fn archived(
+    sessions: &dyn SessionStore,
+    session_id: &str,
+    row: &str,
+    remark: &dyn Fn(&mut DeskMark),
+) {
+    if let Err(e) = sessions.remark_archived(session_id, row, remark) {
+        tracing::warn!(session = session_id, error = %format!("{e:#}"), "a told reply's archived closing note couldn't be marked");
     }
 }
 
@@ -855,10 +909,20 @@ pub(crate) fn unanswered(c: &Conversation, owed: &[String]) -> String {
 [Unanswered] Your last turn ended without a reply to what the person wrote (ask {}). Reply \
          to them now: the words you end this turn with reach them {reaching}. Give them your \
          answer whole, every diagram, table, code block or image in it, never a pointer to your \
-         earlier words, which they never saw; and what is still to do.",
+         earlier words, which they never saw; and what is still to do. This reply closes nothing: \
+         once nothing is left to do, close it with crew.work.",
         crate::desk_surface::CHECK_IN,
         handles.join(", "),
     )
+}
+
+/// The external ids of the follow-ups the run that left `result` took in.
+fn taken(result: &RunResult) -> HashSet<&str> {
+    result
+        .injected_user_messages
+        .iter()
+        .filter_map(|m| m.external_id.as_deref())
+        .collect()
 }
 
 /// How many turns in a row may run out of rounds and still be gone on from.
@@ -1180,7 +1244,23 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(
             turn.closing(store.as_ref(), &c, &drew).await,
-            Closing::Answered
+            Closing::Unanswered(vec!["dm:m1".into()]),
+            "beside other notices, its closing words answer no one"
+        );
+        let told = RunResult {
+            tool_invocations: vec![ToolInvocation {
+                success: true,
+                ..call(
+                    "crew.tell_person",
+                    serde_json::json!({ "text": DIAGRAM, "done": true }),
+                )
+            }],
+            ..drew
+        };
+        assert_eq!(
+            turn.closing(store.as_ref(), &c, &told).await,
+            Closing::Answered,
+            "a tell answers them"
         );
 
         let crew_only = [notice(NoticeKind::WatchEnd)];

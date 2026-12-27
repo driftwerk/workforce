@@ -108,6 +108,10 @@ fn said(
     if entry.tool_metadata.is_some() || crate::desk_surface::hub_note(trimmed) {
         return None;
     }
+    // A closing note its turn's reply told again keeps only what the reply
+    // doesn't carry: the turn's files and steps.
+    let retold = entry.desk.as_ref().is_some_and(|mark| mark.retold);
+    let trimmed = if retold { "" } else { trimmed };
     let mut mark = entry.desk.clone();
     let mut attachments: Vec<Attachment> = mark
         .as_mut()
@@ -134,7 +138,8 @@ fn said(
             .extend(others.iter().map(|file| file.artifact_id.clone()));
         attachments.extend(others);
     }
-    if trimmed.is_empty() && attachments.is_empty() {
+    let stepped = mark.as_ref().is_some_and(|mark| !mark.steps.is_empty());
+    if trimmed.is_empty() && attachments.is_empty() && !(retold && stepped) {
         return None;
     }
     let card = mark.as_mut().and_then(|mark| mark.card.take());
@@ -143,7 +148,11 @@ fn said(
         id: entry.id.clone(),
         from,
         author,
-        text: shown(&entry.content),
+        text: if retold {
+            String::new()
+        } else {
+            shown(&entry.content)
+        },
         at: entry.timestamp,
         desk,
         mark,
@@ -2269,6 +2278,60 @@ mod tests {
             [("question 1", Author::User), ("answer 1", Author::Agent)]
         );
         assert!(next.more);
+    }
+
+    /// A closing note marked retold in the archive, its words told again
+    /// as the reply, is read back without them: kept only for the steps
+    /// its turn ran, and not at all when it ran none.
+    #[test]
+    fn a_retold_closing_note_is_read_back_once_keeping_only_its_turn_s_steps() {
+        use workforce_common::channels::desk::{DeskMark, DeskStep};
+        let dir = tempfile::tempdir().unwrap();
+        let store = JsonlSessionStore::new(dir.path()).unwrap();
+        let mut dm = store.get_or_create(DESK_CHANNEL, ME, "scout").unwrap();
+        dm.add_user_message("which tickets are open?", None);
+        let note = |dm: &mut Session, steps: Vec<DeskStep>| {
+            let id = dm.add_assistant_message("Billing and auth.", 1);
+            dm.messages.last_mut().unwrap().desk = Some(DeskMark {
+                note: true,
+                steps,
+                ..DeskMark::default()
+            });
+            id
+        };
+        let stepped = note(&mut dm, vec![DeskStep::of("linear.issue_list", true, 5)]);
+        dm.add_assistant_message("Billing and auth.", 1);
+        dm.messages.last_mut().unwrap().desk = Some(DeskMark {
+            told: true,
+            ..DeskMark::default()
+        });
+        let bare = note(&mut dm, Vec::new());
+        store.save(&dm).unwrap();
+        for m in &dm.messages {
+            store.append_to_archive(&dm.id, m).unwrap();
+        }
+        for row in [&stepped, &bare] {
+            store
+                .remark_archived(&dm.id, row, &|mark| mark.retold = true)
+                .unwrap();
+        }
+
+        let read = page(&store, &scout(), ME, DESK_CHANNEL, Cursor::Newest, 50).unwrap();
+        let shown: Vec<(&str, &str)> = read
+            .messages
+            .iter()
+            .map(|m| (m.id.as_str(), m.text.as_str()))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                (dm.messages[0].id.as_str(), "which tickets are open?"),
+                (stepped.as_str(), ""),
+                (dm.messages[2].id.as_str(), "Billing and auth."),
+            ]
+        );
+        let kept = read.messages[1].mark.as_ref().unwrap();
+        assert_eq!(kept.steps, [DeskStep::of("linear.issue_list", true, 5)]);
     }
 
     #[test]

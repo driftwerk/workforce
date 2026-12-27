@@ -1526,8 +1526,10 @@ pub struct RunResult {
     /// order. The hub persists these into the session transcript — they exist
     /// nowhere else once the run ends.
     pub injected_user_messages: Vec<InjectedUserMessage>,
-    /// What the compile gate appended to `response` (a failing or unverified
-    /// build): the reader's to see, but not the agent's words.
+    /// What the hub, not the agent, said in `response`: the compile gate's
+    /// notice appended to it (a failing or unverified build), or the whole
+    /// of it when the turn wasn't admitted or no route could serve it. The
+    /// reader's to see, but not the agent's words.
     pub gate_notice: Option<String>,
     /// The turn's content guard as it ended, when outside content armed it:
     /// what guards a turn resumed from here (after an approval, a restart),

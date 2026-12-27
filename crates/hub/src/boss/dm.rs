@@ -237,13 +237,7 @@ pub(crate) async fn react(
     };
     let reaction = reaction(c.id, &on, emoji);
     let (session, new) = keep_once_where(sessions, c, via, &reaction)?;
-    super::work::asks::answered(
-        store,
-        c,
-        dedupe,
-        &format!("Reacted {emoji}: it needed no answer."),
-    )
-    .await?;
+    super::work::asks::answered(store, c, dedupe, &super::work::asks::reacted(emoji)).await?;
     Ok(Reacted::Kept {
         row: Box::new(reaction),
         new,

@@ -4020,6 +4020,20 @@ pub trait SessionStore: Send + Sync {
 
     // ── Archive layer (WhatsApp-style display history) ──────────────────────
 
+    /// Changes the Desk mark of session `session_id`'s archived message
+    /// `message_id` as `remark` says, the message kept whole otherwise (its
+    /// files and steps): what a change to its live copy is, for whoever
+    /// reads the archive. A store with no archive apart from its live
+    /// messages, or an archive without the message, changes nothing.
+    fn remark_archived(
+        &self,
+        _session_id: &str,
+        _message_id: &str,
+        _remark: &dyn Fn(&mut crate::channels::desk::DeskMark),
+    ) -> eyre::Result<()> {
+        Ok(())
+    }
+
     /// Append a message to the append-only archive. The archive preserves all
     /// messages for display even after the LLM context is compacted.
     fn append_to_archive(&self, session_id: &str, message: &SessionMessage) -> eyre::Result<()>;
@@ -6383,6 +6397,36 @@ impl SessionStore for JsonlSessionStore {
             deleted.archived = was_archived;
             let changed = deleted.live || !deleted.replies.is_empty();
             Ok((deleted, changed))
+        })
+    }
+
+    fn remark_archived(
+        &self,
+        session_id: &str,
+        message_id: &str,
+        remark: &dyn Fn(&mut crate::channels::desk::DeskMark),
+    ) -> eyre::Result<()> {
+        self.hydrate_in_cache(session_id)?;
+        self.rewrite_existing(session_id, |_| {
+            let path = self.archive_path(session_id);
+            if !path.exists() {
+                return Ok(((), false));
+            }
+            let mut rows = self.read_archive_messages(session_id)?;
+            let Some(row) = rows.iter_mut().find(|m| m.id == message_id) else {
+                return Ok(((), false));
+            };
+            remark(row.desk.get_or_insert_with(Default::default));
+            let mut kept = String::new();
+            for row in &rows {
+                kept.push_str(
+                    &serde_json::to_string(row)
+                        .map_err(|e| eyre::eyre!("Failed to serialize archive message: {e}"))?,
+                );
+                kept.push('\n');
+            }
+            atomic_write(&path, kept.as_bytes())?;
+            Ok(((), false))
         })
     }
 

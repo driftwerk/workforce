@@ -1796,6 +1796,52 @@ impl SessionStore for PostgresSessionStore {
         })
     }
 
+    fn remark_archived(
+        &self,
+        session_id: &str,
+        message_id: &str,
+        remark: &dyn Fn(&mut crate::channels::desk::DeskMark),
+    ) -> Result<()> {
+        let id = parse_uuid(session_id)?;
+        self.block_on(async move {
+            let mut conn = self.pool.get().await?;
+            let tx = conn.transaction().await?;
+            self.bind_tenant(&tx).await?;
+            let Some(row) = tx
+                .query_opt(
+                    "SELECT seq, desk FROM session_archive
+                     WHERE session_id = $1 AND tenant_id = $2 AND message_id = $3
+                     ORDER BY seq ASC LIMIT 1 FOR UPDATE",
+                    &[&id, &self.tenant_id(), &message_id],
+                )
+                .await?
+            else {
+                return Ok(());
+            };
+            let seq: i64 = row.get(0);
+            let mut mark: crate::channels::desk::DeskMark = row
+                .get::<_, Option<serde_json::Value>>(1)
+                .map(serde_json::from_value)
+                .transpose()
+                .context("decode an archived message's Desk mark")?
+                .unwrap_or_default();
+            remark(&mut mark);
+            tx.execute(
+                "UPDATE session_archive SET desk = $1
+                 WHERE session_id = $2 AND seq = $3 AND tenant_id = $4",
+                &[
+                    &serde_json::to_value(&mark).context("encode a Desk mark")?,
+                    &id,
+                    &seq,
+                    &self.tenant_id(),
+                ],
+            )
+            .await?;
+            tx.commit().await?;
+            Ok(())
+        })
+    }
+
     fn scrub_archive(&self, session_id: &str, dry_run: bool) -> Result<usize> {
         let id = parse_uuid(session_id)?;
         self.block_on(async move {

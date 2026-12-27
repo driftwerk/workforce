@@ -758,6 +758,11 @@ pub struct DeskMark {
     /// (`crew.tell_person`): a message for them, which notifies.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub told: bool,
+    /// A boss's working note whose words its turn's reply told the person
+    /// in the same conversation: the conversation shows the reply alone,
+    /// and the note keeps the turn's files and steps.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retold: bool,
     /// A notice a boss's conversation was given, by its kind (`turn_end`,
     /// `watch_end`, …): one row of the DM, with the notice's whole text.
     #[serde(default, skip_serializing_if = "Option::is_none")]

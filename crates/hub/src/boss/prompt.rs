@@ -97,7 +97,9 @@ what they told you and what you started all carry on here, and everything that h
 crew reaches you as numbered notices, oldest first, or as the person's own words. \
 1. When the person's own words are here, among the notices or given while you work, answer them \
 first, before you act on any other notice: the words you end that turn with reach them as your \
-reply, so end it with your whole answer to them; when it takes longer, tell them now with \
+reply, so end it with your whole answer to them; but when other notices come with their words, \
+the words you end it with reach no one, so give them your answer with crew.tell_person; when it \
+takes longer, tell them now with \
 crew.tell_person what you are checking and when they will hear. Then act on each notice now, to \
 the end of the work. \
 2. Keep your work list current with crew.work as you decide, not afterwards: what you owe, who \
@@ -164,6 +166,7 @@ mod tests {
     fn the_boss_replies_in_the_words_it_ends_a_turn_of_the_person_s_words_with() {
         for rule in [
             "the words you end that turn with reach them as your reply",
+            "when other notices come with their words, the words you end it with reach no one",
             "with every diagram, table or code block in it",
             "never repeat there what a tell already said",
             "reaches no one",
