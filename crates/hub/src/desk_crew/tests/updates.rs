@@ -762,18 +762,24 @@ async fn carried_unanswered(
         .expect("handed, not told")
 }
 
-/// A check-in that carried `p` and answered, its reply kept but `p` never
-/// marked told: as a restart, or a failed mark, leaves it.
-async fn answered_unmarked(d: &Desk, p: &workforce_desk::update::Pending) {
+/// A `kind` check-in of the boss's, prompted `prompt`, that answered.
+async fn answered(d: &Desk, kind: &str, prompt: String) {
     let c = workforce_desk::CheckIn {
         id: workforce_desk::crew::new_id(),
         at: chrono::Utc::now(),
         agent_id: "desk".into(),
-        kind: "wake".into(),
-        prompt: format!("Your update to the person is due (update {}).", p.id),
+        kind: kind.into(),
+        prompt,
         reply: Some("Here is where things are.".into()),
     };
     d.store().put_check_in(&c).await.unwrap();
+}
+
+/// A check-in that carried `p` and answered, its reply kept but `p` never
+/// marked told: as a restart, or a failed mark, leaves it.
+async fn answered_unmarked(d: &Desk, p: &workforce_desk::update::Pending) {
+    let prompt = format!("Your update to the person is due (update {}).", p.id);
+    answered(d, "wake", prompt).await;
 }
 
 /// The update is told, with `check_ins` check-ins since `since`.
@@ -808,24 +814,81 @@ async fn an_update_a_wake_up_carried_unanswered_goes_with_the_next_look() {
 }
 
 /// A wake-up first after a restart, its update's check-in answered but
-/// never marked told, marks it told and carries it no second time.
+/// never marked told (a heartbeat answered after it when `heartbeat`),
+/// marks it told and carries it no second time.
+async fn wakes_after_an_unmarked_answer(pool: workforce_postgres::PostgresPool, heartbeat: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let since = chrono::Utc::now();
+    let (_overseer, crew, d, writer, llm) = suggesting_by_hand(dir.path(), pool).await;
+    let p = carried_unanswered(&crew, &d, &writer, &llm).await;
+    answered_unmarked(&d, &p).await;
+    if heartbeat {
+        answered(
+            &d,
+            "heartbeat",
+            "Your own scheduled check-in found something.".into(),
+        )
+        .await;
+    }
+    assert!(woken(&crew).await.unwrap(), "the wake-up ran");
+    let c = d.store().latest_check_in("desk").await.unwrap().unwrap();
+    assert!(
+        !c.prompt.contains("Your update to the person is due"),
+        "carried again: {}",
+        c.prompt
+    );
+    crew.look_at_updates().await;
+    told_after(&d, since, 3).await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_wake_up_after_an_answered_unmarked_check_in_carries_its_update_no_second_time() {
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        wakes_after_an_unmarked_answer(pool, false).await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_heartbeat_answered_after_an_unmarked_check_in_does_not_hide_its_answer() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        wakes_after_an_unmarked_answer(pool, true).await;
+    })
+    .await;
+}
+
+/// An update sent on its own (the check-ins spent) that reached the DM
+/// but was never marked sent is told by the next look, not handed to a
+/// check-in and posted again.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_update_in_the_dm_but_never_marked_sent_is_not_posted_again() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
         let since = chrono::Utc::now();
-        let (_overseer, crew, d, writer, llm) = suggesting_by_hand(dir.path(), pool).await;
+        let (overseer, crew, d, writer, llm) = suggesting_by_hand(dir.path(), pool).await;
         let p = carried_unanswered(&crew, &d, &writer, &llm).await;
-        answered_unmarked(&d, &p).await;
-        assert!(woken(&crew).await.unwrap(), "the wake-up ran");
-        let c = d.store().latest_check_in("desk").await.unwrap().unwrap();
-        assert!(
-            !c.prompt.contains("Your update to the person is due"),
-            "carried again: {}",
-            c.prompt
-        );
+        let mut delivery =
+            crate::desk_surface::Delivery::text(DeliveryKind::Update, p.text.clone());
+        delivery.request_id = Some(p.id.to_string());
+        let target =
+            DeskTarget::of_turn(&DeskPlace::Dm { thread: None }, DESK_CHANNEL, None, false);
+        crate::desk_surface::deliver(&overseer, PERSON, &target, delivery)
+            .await
+            .unwrap();
         crew.look_at_updates().await;
-        told_after(&d, since, 3).await;
+        told_after(&d, since, 1).await;
+        let dm = overseer
+            .sessions
+            .find(DESK_CHANNEL, PERSON)
+            .unwrap()
+            .unwrap();
+        let id = p.id.to_string();
+        let posts = dm
+            .messages
+            .iter()
+            .filter(|m| m.desk.as_ref().and_then(|d| d.request_id.as_deref()) == Some(&id))
+            .count();
+        assert_eq!(posts, 1, "posted once");
     })
     .await;
 }
@@ -875,7 +938,7 @@ async fn a_gather_past_its_bound_leaves_the_wake_up_the_one_post() {
         let dir = tempfile::tempdir().unwrap();
         let since = chrono::Utc::now();
         let (overseer, crew, d, writer, _llm) = suggesting_by_hand(dir.path(), pool).await;
-        crew.set_update_write_within(Duration::from_secs(2));
+        crew.set_update_write_within(Duration::from_secs(5));
         let looking = {
             let (crew, writer) = (Arc::clone(&crew), Arc::clone(&writer));
             tokio::spawn(async move {
@@ -944,7 +1007,10 @@ async fn a_wake_up_about_an_assignment_waits_for_the_busy_mind() {
             format!("assignment:{s}"),
             "acme-web finished its assignment.".into(),
         );
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        eventually("the wake-up waiting for the mind", async || {
+            crew.mind_waited_for("desk").then_some(())
+        })
+        .await;
         let wake_ups = async || d.store().wake_ups_since("desk", since).await.unwrap();
         assert_eq!(wake_ups().await, 0, "begun beside the busy mind");
         free.notify_one();

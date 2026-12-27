@@ -34,8 +34,8 @@ A pending update is posted exactly once. Its one owner is whoever holds the boss
   wait for the mind.
 
 The owner posts only what it reads afresh from Postgres under the hold: a pending update
-that is not yet sent, and whose check-in did not already answer it (`answered_check_in`).
-It marks the update sent (`answered`, `send`) before it lets go.
+that is not yet sent, isn't in the DM already, and whose check-in did not already answer
+it (`posted_unmarked`). It marks the update sent (`answered`, `send`) before it lets go.
 
 ## Design
 
@@ -66,10 +66,17 @@ reads there, never on a copy from before the wait:
 Otherwise it runs its check-in. On a reply it calls `answered` with the fresh state, still
 holding the update. With no reply, the update stays handed for the next look.
 
-`answered_check_in` (the latest answered check-in whose prompt carries the update's
-marker) is the one check for an answer not yet marked. `resume`, `in_check_in` and
-`update_for_wake` all use it, so a wake-up that comes first after a restart doesn't carry
-an answered update again.
+`posted_unmarked` is the one check for a handed update that went out but was never
+marked told:
+- **In the DM by its request id** (`in_dm`, which `send` uses too): a send whose mark
+  failed. `send` then keeps the message it finds and tells the update.
+- **Answered by the check-in that carried it:** the store's `answered_check_in` finds the
+  latest answered check-in whose prompt carries the update's marker, whatever check-ins of
+  other kinds (a heartbeat) answered since. `answered` then tells the update.
+
+`resume`, `in_check_in` and `update_for_wake` all use it before they hand or carry a
+handed update. So a wake-up that comes first after a restart doesn't carry an answered
+update again, and an update in the DM is never posted a second time.
 
 ### 3. A wake-up waits for a look's gather
 
@@ -92,10 +99,10 @@ the person's own turn first. A wait for a gather that runs out is logged.
 
 ### 5. A gather is bounded within the wait
 
-All of a gather's time that isn't Postgres reads is the update writer (the cheap model),
-and that had no bound. `composed` now gives the writer one deadline for an update, its
-re-ask included: `WRITE_WITHIN` (45 seconds), through `write_by`. Each call is paid for as
-it was taken, or given back when it fails or runs out of time.
+Only the update writer (the cheap model) is bounded, because it is a gather's only
+unbounded part: the rest is Postgres reads and the DM. `composed` gives the writer one
+deadline for an update, its re-ask included: `WRITE_WITHIN` (45 seconds), through
+`write_by`. A call cut short counts as made, and only a failed call is given back.
 
 A gather writes at most twice: a roundup with nothing to say, then the update. A constant
 assertion keeps `2 * WRITE_WITHIN` below `GATHER_WAIT`. Past the deadline the writer has
@@ -124,6 +131,9 @@ catch-up.
 - **A failed mark:** a wake-up's check-in answered but `answered` failed to keep it told.
   A look queued behind the mind finds the answer by its marker, marks it told, and posts
   nothing.
+- **A send whose mark failed:** with the check-ins spent, the update went out on its own,
+  but `send` failed to keep it sent. The next look or wake-up finds it in the DM by its
+  request id and tells it, rather than handing it to a check-in again.
 - **A writer slower than its bound:** the update is written plainly and pended within
   `GATHER_WAIT`. A waiting wake-up carries it, or else the look's own check-in does. One
   post.
@@ -154,6 +164,10 @@ a writer that holds its first write until the test lets it go:
   the next look posts it once in a check-in of its own.
 - **A wake-up first after a restart:** a check-in answered the handed update, but it was
   never marked told. The next wake-up marks it told and doesn't carry it again.
+- **A heartbeat between:** as above, with a heartbeat answered after the unmarked
+  check-in. The marker is still found.
+- **An update in the DM but never marked sent:** the next look tells it, and the DM has it
+  once.
 - **A queued look after a failed mark:** a look's check-in is queued behind a busy mind
   when an answered check-in for its update is kept unmarked. Once the mind is free, the
   look marks the update told and adds no check-in.

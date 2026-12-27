@@ -703,6 +703,22 @@ impl DeskStore {
             .transpose()
     }
 
+    /// The latest check-in of `agent_id` with a reply whose prompt carries
+    /// `marker`.
+    pub async fn answered_check_in(&self, agent_id: &str, marker: &str) -> Result<Option<CheckIn>> {
+        let client = self.pool().get().await?;
+        client
+            .query_opt(
+                "SELECT * FROM check_ins WHERE agent_id = $1 AND reply IS NOT NULL \
+                 AND position($2 in prompt) > 0 ORDER BY at DESC, id DESC LIMIT 1",
+                &[&agent_id, &marker],
+            )
+            .await?
+            .as_ref()
+            .map(check_in)
+            .transpose()
+    }
+
     /// How many wake-ups (not summaries) the overseer `agent_id` has had
     /// since `since`: each overseer's are its own to spend.
     pub async fn wake_ups_since(&self, agent_id: &str, since: DateTime<Utc>) -> Result<i64> {
@@ -1001,6 +1017,14 @@ mod tests {
             assert_eq!(
                 store.latest_check_in("desk").await.unwrap(),
                 Some(c.clone())
+            );
+            assert_eq!(
+                store.answered_check_in("desk", "happened").await.unwrap(),
+                Some(c.clone())
+            );
+            assert_eq!(
+                store.answered_check_in("desk", "update 1").await.unwrap(),
+                None
             );
             let hour_ago = Utc::now() - chrono::Duration::hours(1);
             assert_eq!(store.wake_ups_since("desk", hour_ago).await.unwrap(), 1);

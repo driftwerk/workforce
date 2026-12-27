@@ -546,7 +546,7 @@ impl CrewHub {
                 user.push_str(&update::composer_held(&held));
                 user.push_str(&update::composer_decisions(&acted));
                 let made = self
-                    .write_by(&*writer, billing, by, (boss, owner, &user))
+                    .write_by(&*writer, billing, by, boss, owner, &user)
                     .await;
                 match made {
                     Ok(answer) => match update::parse_composed(&answer) {
@@ -570,7 +570,7 @@ impl CrewHub {
                 {
                     user.push_str(&update::reask_for(&long, &broken));
                     let made = self
-                        .write_by(&*writer, billing, by, (boss, owner, &user))
+                        .write_by(&*writer, billing, by, boss, owner, &user)
                         .await;
                     match made.map(|a| update::parse_composed(&a)) {
                         Ok(Some(again)) => {
@@ -611,14 +611,16 @@ impl CrewHub {
     }
 
     /// `writer`'s answer to `user` for `boss`'s update, failed past `by`:
-    /// its call paid as taken under `billing`, or given back when it
-    /// failed.
+    /// its call paid as taken under `billing` (one cut short was made),
+    /// given back only when it failed.
     async fn write_by(
         &self,
         writer: &dyn UpdateWriter,
         billing: workforce_desk::account::Billing,
         by: tokio::time::Instant,
-        (boss, owner, user): (&str, &str, &str),
+        boss: &str,
+        owner: &str,
+        user: &str,
     ) -> eyre::Result<String> {
         let made = tokio::time::timeout_at(
             by,
@@ -627,7 +629,8 @@ impl CrewHub {
         .await;
         let paid = match &made {
             Ok(Ok((_, served))) => Ok(*served),
-            _ => Err(()),
+            Ok(Err(_)) => Err(()),
+            Err(_) => Ok(None),
         };
         self.desk.update_paid(billing, paid).await;
         made.map_err(|_| eyre::eyre!("the update's writer ran past its bound"))?
@@ -950,7 +953,7 @@ impl CrewHub {
     }
 
     /// Looks at `service`'s update; false, with nothing done, while
-    /// another look holds it.
+    /// another look or a wake-up holds it.
     async fn look_at_update(&self, service: &Arc<AgentService>, o: &Oversight) -> bool {
         let boss = service.agent_id.to_string();
         // One look at a boss's update at a time: a wake-up's check-in may
@@ -1372,11 +1375,8 @@ impl CrewHub {
             return self.told(service, owner, state, &p).await.map(|()| false);
         }
         if p.handed {
-            if let Some(reply) = self.answered_check_in(boss, &p).await {
-                return self
-                    .answered(service, owner, state, &p, &reply)
-                    .await
-                    .map(|()| false);
+            if let Some(done) = self.posted_unmarked(service, owner, state, &p).await {
+                return done.map(|()| false);
             }
             if matches!(self.budget(boss, o).await, Ok(Budget::Open)) {
                 return Ok(true);
@@ -1409,7 +1409,7 @@ impl CrewHub {
         o: &Oversight,
     ) -> Option<(Pending, String, Hold<'_>)> {
         let boss = service.agent_id.as_str();
-        let one = self.updating_for(boss).await?;
+        let one = self.updating_for(boss, "a wake-up's check-in").await?;
         let owner = self.person(Some(service))?;
         let now = Utc::now();
         let state = self.desk.store().update_state(boss, now).await.ok()?;
@@ -1419,13 +1419,13 @@ impl CrewHub {
         }
         let p = match state.pending.clone() {
             Some(p) if p.handed && p.sent.is_none() => {
-                if let Some(reply) = self.answered_check_in(boss, &p).await {
-                    if let Err(e) = self.answered(service, &owner, &state, &p, &reply).await {
-                        tracing::warn!(error = %format!("{e:#}"), "marking a check-in's update told failed");
+                match self.posted_unmarked(service, &owner, &state, &p).await {
+                    Some(done) => {
+                        warn_unmarked(done);
+                        return None;
                     }
-                    return None;
+                    None => p,
                 }
-                p
             }
             Some(_) => return None,
             None => {
@@ -1451,16 +1451,13 @@ impl CrewHub {
         let Some(owner) = self.person(Some(service)) else {
             return;
         };
-        let state = match self.desk.store().update_state(boss, Utc::now()).await {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::warn!(error = %e, "a boss's update state couldn't be read");
-                return;
+        warn_unmarked(
+            async {
+                let state = self.desk.store().update_state(boss, Utc::now()).await?;
+                self.answered(service, &owner, &state, p, reply).await
             }
-        };
-        if let Err(e) = self.answered(service, &owner, &state, p, reply).await {
-            tracing::warn!(error = %format!("{e:#}"), "marking a check-in's update told failed");
-        }
+            .await,
+        );
     }
 
     /// Gives `service`'s handed update a check-in of its own at Watch or
@@ -1472,9 +1469,10 @@ impl CrewHub {
         let boss = service.agent_id.as_str();
         self.yield_to_person(boss).await;
         self.with_mind(boss, "a check-in", async {
-            let (Some(_one), Some(owner)) =
-                (self.updating_for(boss).await, self.person(Some(service)))
-            else {
+            let (Some(_one), Some(owner)) = (
+                self.updating_for(boss, "the update's own check-in").await,
+                self.person(Some(service)),
+            ) else {
                 return Ok(());
             };
             let state = self.desk.store().update_state(boss, Utc::now()).await?;
@@ -1485,8 +1483,8 @@ impl CrewHub {
             else {
                 return Ok(());
             };
-            if let Some(reply) = self.answered_check_in(boss, &p).await {
-                return self.answered(service, &owner, &state, &p, &reply).await;
+            if let Some(done) = self.posted_unmarked(service, &owner, &state, &p).await {
+                return done;
             }
             if !matches!(self.budget(boss, o).await, Ok(Budget::Open)) {
                 return Ok(());
@@ -1513,24 +1511,49 @@ impl CrewHub {
         .await
     }
 
-    /// The reply of the check-in that carried `p`, when it answered but `p`
-    /// was never marked told (a restart between, a failed mark): it was
-    /// `p`'s post.
-    async fn answered_check_in(&self, boss: &str, p: &Pending) -> Option<String> {
-        self.desk
+    /// Tells handed `p` once it was posted but never marked told: in the DM
+    /// by its request id (a send whose mark failed), or answered by the
+    /// check-in that carried it (a restart between, a failed mark). None
+    /// while it is still to post.
+    async fn posted_unmarked(
+        &self,
+        service: &Arc<AgentService>,
+        owner: &str,
+        state: &UpdateState,
+        p: &Pending,
+    ) -> Option<eyre::Result<()>> {
+        if Self::in_dm(service, owner, p).is_some() {
+            return Some(self.send(service, owner, state, p.clone()).await);
+        }
+        let reply = self
+            .desk
             .store()
-            .latest_check_in(boss)
+            .answered_check_in(service.agent_id.as_str(), &marker(p))
             .await
             .ok()
             .flatten()
-            .filter(|c| c.prompt.contains(&marker(p)))
-            .and_then(|c| c.reply)
+            .and_then(|c| c.reply)?;
+        Some(self.answered(service, owner, state, p, &reply).await)
+    }
+
+    /// The message in `owner`'s DM that `p` went out as, found by its
+    /// request id.
+    fn in_dm(service: &AgentService, owner: &str, p: &Pending) -> Option<String> {
+        let id = p.id.to_string();
+        super::conversing::cards::conversation_of(service.sessions.as_ref(), DESK_CHANNEL, owner)
+            .and_then(|s| {
+                s.messages
+                    .iter()
+                    .rev()
+                    .find(|m| m.desk.as_ref().and_then(|d| d.request_id.as_deref()) == Some(&id))
+                    .map(|m| m.id.clone())
+            })
     }
 
     /// `boss`'s update, taken once the look holding it lets go: only ever
     /// waited for under the boss's mind, which a look never waits on while
     /// it holds the update. None past [`GATHER_WAIT`].
-    async fn updating_for(&self, boss: &str) -> Option<Hold<'_>> {
+    async fn updating_for(&self, boss: &str, what: &str) -> Option<Hold<'_>> {
         let taken = async {
             loop {
                 let freed = self.updated.notified();
@@ -1542,7 +1565,12 @@ impl CrewHub {
         };
         let taken = tokio::time::timeout(GATHER_WAIT, taken).await.ok();
         if taken.is_none() {
-            tracing::info!(%boss, "a look's gather outlasted the wait for it: going on without the update");
+            tracing::warn!(
+                %boss,
+                %what,
+                waited_secs = GATHER_WAIT.as_secs(),
+                "a boss's update stayed held past the wait for it; this goes on without it"
+            );
         }
         taken
     }
@@ -1611,20 +1639,7 @@ impl CrewHub {
     ) -> eyre::Result<()> {
         let boss = service.agent_id.as_str();
         let id = p.id.to_string();
-        let found = p.sent.clone().or_else(|| {
-            super::conversing::cards::conversation_of(
-                service.sessions.as_ref(),
-                DESK_CHANNEL,
-                owner,
-            )
-            .and_then(|s| {
-                s.messages
-                    .iter()
-                    .rev()
-                    .find(|m| m.desk.as_ref().and_then(|d| d.request_id.as_deref()) == Some(&id))
-                    .map(|m| m.id.clone())
-            })
-        });
+        let found = p.sent.clone().or_else(|| Self::in_dm(service, owner, &p));
         let mut extras = Extras {
             update: Some(p.update.clone()),
             away: p.away.clone(),
@@ -1915,6 +1930,13 @@ const GATHER_WAIT: std::time::Duration = std::time::Duration::from_secs(2 * 60);
 pub(super) const WRITE_WITHIN: std::time::Duration = std::time::Duration::from_secs(45);
 
 const _: () = assert!(2 * WRITE_WITHIN.as_secs() < GATHER_WAIT.as_secs());
+
+/// A failed marking of a check-in's update as told, warned of.
+fn warn_unmarked(done: eyre::Result<()>) {
+    if let Err(e) = done {
+        tracing::warn!(error = %format!("{e:#}"), "marking a check-in's update told failed");
+    }
+}
 
 /// A boss's key in one of the crew's sets (its update being looked at, its
 /// update's check-in queued), held by one at a time; let go when dropped,

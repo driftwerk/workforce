@@ -517,9 +517,7 @@ pub struct CrewHub {
 
 static CREWS: Mutex<Vec<Weak<CrewHub>>> = Mutex::new(Vec::new());
 
-/// Whether a crew runs for the hub `state` serves: only a hub with
-/// `[desk]` starts one. Its updates' one owner is the hold on them
-/// (`updates::Hold`), in memory: one `[desk]` hub per desk store.
+/// Whether a crew runs for the hub `state` serves: only a `[desk]` hub starts one.
 #[doc(hidden)]
 pub fn runs_for(state: &Arc<GatewayState>) -> bool {
     for_state(state).is_some()
