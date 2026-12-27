@@ -6548,7 +6548,7 @@ async fn an_ordinary_agents_dm_thread_turn_is_told_its_thread_and_answered_there
             .into_iter()
             .map(|s| s.channel)
             .collect();
-    assert_eq!(listed, [channel.clone()]);
+    assert_eq!(listed, std::slice::from_ref(&channel));
     assert!(
         crate::desk_surface::dm_threads(service.sessions.as_ref(), "owner-2", 10)
             .unwrap()
