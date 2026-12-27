@@ -661,6 +661,22 @@ impl BossTurn {
         }
     }
 
+    /// The keys of the person's words it was given before any of its calls:
+    /// at its start, and those it was given to answer for.
+    pub(super) fn opened_on(&self) -> HashSet<String> {
+        self.heard
+            .lock()
+            .iter()
+            .filter(|h| h.follow_up.is_none())
+            .map(|h| h.dedupe.clone())
+            .chain(
+                self.answers_for
+                    .iter()
+                    .flat_map(|(_, owed)| owed.iter().cloned()),
+            )
+            .collect()
+    }
+
     /// What the turn said between its calls, the words it was saying when
     /// it was cut off last, as its working notes: what the turn given its
     /// notices again sees of it.
@@ -998,7 +1014,7 @@ pub(crate) mod tests {
     }
 
     /// A conversation in a store of its own, with the asks of `given`.
-    async fn asked(given: &[Notice]) -> (Arc<dyn BossStore>, Conversation) {
+    pub(crate) async fn asked(given: &[Notice]) -> (Arc<dyn BossStore>, Conversation) {
         let store: Arc<dyn BossStore> = Arc::new(MemoryBossStore::default());
         let c = store
             .ensure(Uuid::new_v4(), &BossKey::main("desk", "kingsley"))
