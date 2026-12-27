@@ -662,6 +662,27 @@ impl BossStore for MemoryBossStore {
         given: &[NewNotice],
     ) -> Result<Option<Conversation>> {
         let mut rows = self.rows.lock();
+        if !rows.conversations.contains_key(&id) {
+            return Ok(None);
+        }
+        if rows.heard_beside(id, &given.iter().collect::<Vec<_>>()) {
+            let now = Utc::now();
+            if let Some(child) = rows
+                .conversations
+                .get_mut(&id)
+                .and_then(|c| c.child.as_mut())
+                .filter(|k| k.helper && k.starts == 0 && k.state == ChannelState::Open)
+            {
+                *child = Child {
+                    state: ChannelState::Archived,
+                    item: None,
+                    done_at: child.done_at.or(Some(now)),
+                    archived_at: child.archived_at.or(Some(now)),
+                    ..child.clone()
+                };
+            }
+            return Ok(None);
+        }
         let Some((parent, state)) = rows
             .conversations
             .get(&id)
@@ -677,24 +698,6 @@ impl BossStore for MemoryBossStore {
             .values()
             .any(|n| n.notice.conversation == id && n.state != NoticeState::Done);
         if state == ChannelState::Open && busy && held.is_some_and(|(_, by)| by == Some(id)) {
-            return Ok(None);
-        }
-        if rows.heard_beside(id, &given.iter().collect::<Vec<_>>()) {
-            let now = Utc::now();
-            if let Some(child) = rows
-                .conversations
-                .get_mut(&id)
-                .and_then(|c| c.child.as_mut())
-                .filter(|k| k.starts == 0 && k.state == ChannelState::Open)
-            {
-                *child = Child {
-                    state: ChannelState::Archived,
-                    item: None,
-                    done_at: child.done_at.or(Some(now)),
-                    archived_at: child.archived_at.or(Some(now)),
-                    ..child.clone()
-                };
-            }
             return Ok(None);
         }
         if held.is_none_or(|(root, _)| root != parent) {
