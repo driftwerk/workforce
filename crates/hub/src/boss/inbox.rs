@@ -296,7 +296,7 @@ mod tests {
         let mut brief = notice(1, NoticeKind::Handed, "You are at work on ask ab12cd34.", 0);
         brief.notice.dedupe = format!("{BRIEF}1");
         assert!(
-            laid_out(None, &[brief.clone()], chrono_tz::UTC)
+            laid_out(None, std::slice::from_ref(&brief), chrono_tz::UTC)
                 .0
                 .contains(REPLYING),
             "a helper briefed on their ask replies to them"
