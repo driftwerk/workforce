@@ -4,7 +4,7 @@
 //! already told never delivered twice.
 
 use uuid::Uuid;
-use workforce_common::channels::desk::{DeskMark, Weight};
+use workforce_common::channels::desk::DeskMark;
 use workforce_common::session::SessionMessage;
 
 use super::conversing::{conversing, heard, with_stores};
@@ -116,14 +116,6 @@ fn notes(rows: &[SessionMessage]) -> Vec<&str> {
         .collect()
 }
 
-/// How the working notes among `rows` are weighed.
-fn weights(rows: &[SessionMessage]) -> Vec<Option<Weight>> {
-    rows.iter()
-        .filter_map(|m| m.desk.as_ref().filter(|mark| mark.is_working_note()))
-        .map(|mark| mark.weight)
-        .collect()
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn a_diagram_left_only_in_the_closing_words_reaches_the_person_and_finishes_their_ask() {
     with_stores(|pool, store| async move {
@@ -131,12 +123,24 @@ async fn a_diagram_left_only_in_the_closing_words_reaches_the_person_and_finishe
         let c = &main.c;
         let given = heard(&store, c, "dm:m1", "Draw me the release flow.").await;
         says_once(&main.llm, "Draw me the release flow.", DIAGRAM).await;
+        let mut frames = main.crew.broadcast_tx().subscribe();
 
         let closing = main.turn(c, &given, "Draw me the release flow.").await;
 
         assert_eq!(closing, Closing::Answered);
         let rows = main.rows(c);
         assert_eq!(told(&rows), [DIAGRAM], "told whole, once");
+        let sid = c.id.to_string();
+        let end = std::iter::from_fn(|| frames.try_recv().ok())
+            .filter(|f| f.session_id == sid)
+            .last()
+            .expect("its frames");
+        let replied = rows.iter().find(|m| m.content == DIAGRAM).unwrap();
+        assert_eq!(
+            (end.msg_type.as_str(), end.id.as_deref()),
+            ("turn_end", Some(replied.id.as_str())),
+            "the turn's end names the row that answers it"
+        );
         let reply = rows
             .iter()
             .find(|m| m.desk.as_ref().is_some_and(|mark| mark.told))
@@ -154,10 +158,11 @@ async fn a_diagram_left_only_in_the_closing_words_reaches_the_person_and_finishe
             .unwrap();
         assert!(ask.replied_at.is_some(), "kept as its reply");
         assert_eq!(ask.state, ItemState::Done, "it waited on nothing more");
+        assert!(notes(&rows).is_empty(), "its closing note is taken out");
         assert_eq!(
-            weights(&rows),
-            [Some(Weight::Routine)],
-            "its closing note is never shown beside the reply"
+            rows.iter().filter(|m| m.content == DIAGRAM).count(),
+            1,
+            "no setting shows it beside the reply"
         );
     })
     .await;

@@ -140,15 +140,10 @@ pub(crate) async fn told(
     turn: Option<String>,
     once: Option<&str>,
 ) -> Result<Delivered> {
-    let posted = once.is_some_and(|id| {
-        let sessions = service.sessions.as_ref();
-        sessions
-            .find(&target(c).channel, &c.key.person)
-            .ok()
-            .flatten()
-            .and_then(|head| sessions.get(&head.id).ok().flatten())
-            .is_some_and(|s| s.messages.iter().any(|m| m.id == id))
-    });
+    let posted = match once {
+        Some(id) => crate::desk_surface::posted(service, &c.key.person, &target(c), id)?,
+        None => false,
+    };
     if posted {
         return Ok(Delivered::Now);
     }
@@ -166,7 +161,7 @@ pub(crate) async fn told(
         word,
         |stamp| async move {
             let delivery = crate::desk_surface::Delivery::told(&word.text, turn).stamped(stamp);
-            let id = once.map_or_else(|| Uuid::new_v4().to_string(), str::to_string);
+            let id = crate::desk_surface::post_id(once);
             crate::desk_surface::deliver_as(service, &c.key.person, &target(c), delivery, id)
                 .await?;
             Ok(())

@@ -29,7 +29,7 @@ use crate::desk_crew::CrewHub;
 pub(crate) const CONVERSATION: &str = "conversation";
 
 /// The tool that starts a session.
-const START: &str = "crew.start";
+pub(crate) const START: &str = "crew.start";
 
 /// The nineteen tools' names.
 pub const NAMES: [&str; 19] = [

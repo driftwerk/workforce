@@ -21,8 +21,8 @@ use workforce_common::trust::TrustLevel;
 pub(crate) use close::{close, is_room, message_in_chain};
 pub(crate) use context::{desk_context, person_name};
 pub(crate) use deliver::{
-    deliver, deliver_as, deliver_file, resumed, save_on_head, signal, Delivered, Delivery, Outbox,
-    Stamp,
+    deliver, deliver_as, deliver_file, post_id, posted, resumed, save_on_head, signal, Delivered,
+    Delivery, Outbox, Stamp,
 };
 pub(crate) use notice::{in_conversation, notice};
 pub(crate) use retarget::retarget;

@@ -1043,7 +1043,8 @@ pub(super) async fn heard(
 /// The 19 Dec shape: the person asks for a diagram and the turn goes on
 /// after it has it. Its tell reaches them the moment it is called, while
 /// its turn goes on, and is kept as its reply to their ask; what it closes
-/// on, saying more than the tell did, reaches them too.
+/// on, saying more than the tell did, reaches them too, once: its closing
+/// note is taken out.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reply_told_while_its_turn_goes_on_reaches_the_person_at_once() {
     use crate::boss::closing::{BossTurn, Closing};
@@ -1074,7 +1075,7 @@ async fn a_reply_told_while_its_turn_goes_on_reaches_the_person_at_once() {
             .await
             .unwrap()
             .expect("made when readied");
-        const MORE: &str = "Working note: PR #12 merged; its ticket is Done.";
+        const MORE: &str = "PR #12 is merged too, and its ticket is Done.";
         let given = heard(&store, &c, "dm:m1", "Draw me the work by status.").await;
         calls_tool_once(
             &llm,
@@ -1132,18 +1133,20 @@ async fn a_reply_told_while_its_turn_goes_on_reaches_the_person_at_once() {
             [DIAGRAM, MORE],
             "closing words the tell didn't say are its reply too"
         );
-        let note = messages
+        assert_eq!(
+            messages.iter().filter(|m| m.content == MORE).count(),
+            1,
+            "its closing note is taken out once its words are told"
+        );
+        let reply = messages
             .iter()
-            .rev()
-            .find(|m| m.content == MORE && m.desk.as_ref().is_some_and(|mark| !mark.told))
-            .expect("its closing words kept as its note");
-        let mark = note.desk.clone().unwrap();
-        assert!(mark.note && !mark.told, "{mark:?}");
+            .find(|m| m.content == MORE)
+            .expect("its reply");
         assert!(
-            note.timestamp - told.timestamp >= chrono::Duration::from_std(working).unwrap(),
+            reply.timestamp - told.timestamp >= chrono::Duration::from_std(working).unwrap(),
             "told the moment it was called, while its turn went on: {} then {}",
             told.timestamp,
-            note.timestamp
+            reply.timestamp
         );
     })
     .await;

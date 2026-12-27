@@ -271,6 +271,29 @@ pub(crate) async fn deliver<'a>(
     deliver_as(outbox, owner, target, delivery, Uuid::new_v4().to_string()).await
 }
 
+/// The id a message is saved as: `once`, for one posted once however often
+/// it is made ([`posted`]), else a new one.
+pub(crate) fn post_id(once: Option<&str>) -> String {
+    once.map_or_else(|| Uuid::new_v4().to_string(), str::to_string)
+}
+
+/// Whether `owner`'s conversation with the agent of `outbox` at `target`
+/// holds the message `id` already: one posted once as it, made again.
+pub(crate) fn posted<'a>(
+    outbox: impl Into<Outbox<'a>>,
+    owner: &str,
+    target: &DeskTarget,
+    id: &str,
+) -> eyre::Result<bool> {
+    let sessions = outbox.into().sessions;
+    Ok(match sessions.find(&target.channel, owner)? {
+        Some(head) => sessions
+            .get(&head.id)?
+            .is_some_and(|s| s.messages.iter().any(|m| m.id == id)),
+        None => false,
+    })
+}
+
 /// [`deliver`], the message saved as `message_id`: what the caller keeps by
 /// the message (its extras) is kept before it, so whoever reads the message
 /// once it is announced reads it whole.
@@ -556,6 +579,29 @@ pub(crate) async fn resumed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_message_posted_once_is_known_by_its_id() {
+        let store = workforce_common::session::InMemorySessionStore::new();
+        let outbox = Outbox {
+            agent_id: "scout",
+            sessions: &store,
+        };
+        let dm = DeskTarget::of_turn(&DeskPlace::Dm { thread: None }, DESK_CHANNEL, None, false);
+        assert!(
+            !posted(outbox, "p1", &dm, "reply-1").unwrap(),
+            "no conversation yet"
+        );
+        let id = post_id(Some("reply-1"));
+        assert_eq!(id, "reply-1");
+        deliver_as(outbox, "p1", &dm, Delivery::told("Merged.", None), id)
+            .await
+            .unwrap();
+        assert!(posted(outbox, "p1", &dm, "reply-1").unwrap());
+        assert!(!posted(outbox, "p1", &dm, "reply-2").unwrap());
+        assert!(!posted(outbox, "p2", &dm, "reply-1").unwrap(), "another's");
+        assert_ne!(post_id(None), post_id(None));
+    }
 
     /// A delivery saved to a session a rollover sealed as it saved lands in
     /// the successor, where the conversation is read from.
