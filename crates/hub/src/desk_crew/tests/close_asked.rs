@@ -670,7 +670,10 @@ async fn a_cleanups_close_kept_again_keeps_when_the_person_asked() {
         let b = boss(&base, pool, store).await;
         let s = rested(&b, &base, "metrics").await;
         prompted(&b, &base, &s).await;
-        let asked_at = chrono::Utc::now() - chrono::Duration::minutes(30);
+        // Asked after its prompt: typing before the ask is no reason to
+        // keep it open.
+        let asked_at = chrono::Utc::now();
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         let kept = b
             .crew
             .perform_with(

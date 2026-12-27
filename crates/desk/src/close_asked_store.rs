@@ -37,15 +37,17 @@ impl CloseAsked {
 impl DeskStore {
     /// Keeps `asked`: that its boss closes its session once its tool call
     /// ends, or its whole turn: the newest ask replaces the one kept, but a
-    /// close kept for when a tool call ends never waits for the whole turn.
-    /// Its `asked_at` is the hub's clock, as the person's input is told by.
+    /// close kept for when a tool call ends never waits for the whole turn,
+    /// and its `asked_at` is the newest of the two asks'. Its `asked_at` is
+    /// the hub's clock, as the person's input is told by.
     pub async fn close_asked_put(&self, asked: &CloseAsked) -> Result<()> {
         let client = self.pool().get().await?;
         client
             .execute(
                 "INSERT INTO session_close_asked (session_id, boss, why, asked_at, whole_turn) \
                  VALUES ($1, $2, $3, $4, $5) ON CONFLICT (session_id) DO UPDATE \
-                 SET boss = EXCLUDED.boss, why = EXCLUDED.why, asked_at = EXCLUDED.asked_at, \
+                 SET boss = EXCLUDED.boss, why = EXCLUDED.why, \
+                 asked_at = GREATEST(session_close_asked.asked_at, EXCLUDED.asked_at), \
                  whole_turn = session_close_asked.whole_turn AND EXCLUDED.whole_turn",
                 &[
                     &asked.session,
@@ -129,6 +131,16 @@ mod tests {
             let all = store.close_asked_all().await.unwrap();
             assert_eq!(all[0].why, "clean up again");
             assert!(!all[0].whole_turn, "a named close never waits longer");
+            let newest = all[0].asked_at;
+            store
+                .close_asked_put(&CloseAsked {
+                    asked_at: newest - chrono::Duration::hours(1),
+                    ..asked("an older ask", true)
+                })
+                .await
+                .unwrap();
+            let all = store.close_asked_all().await.unwrap();
+            assert_eq!(all[0].asked_at, newest, "the newest ask is kept");
             let (a, b) = tokio::join!(store.close_asked_take(s), store.close_asked_take(s));
             assert_eq!(
                 [a.unwrap(), b.unwrap()].iter().flatten().count(),

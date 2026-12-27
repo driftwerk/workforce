@@ -254,6 +254,21 @@ impl CrewHub {
             asked_at: order.asked_at.unwrap_or_else(Utc::now),
             whole_turn,
         };
+        // The person's since they asked: theirs, never closed for them.
+        if self
+            .desk
+            .person_input_at(v.id)
+            .is_some_and(|at| at > asked.asked_at)
+        {
+            let what = match whole_turn {
+                true => "the cleanup",
+                false => "it closed",
+            };
+            return Err(format!(
+                "{} stays open: the person typed into it after asking for {what}, so it's theirs now.",
+                v.label()
+            ));
+        }
         self.desk
             .store()
             .close_asked_put(&asked)

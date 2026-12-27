@@ -319,7 +319,8 @@ pub(crate) fn at_rest(v: &SessionView, now: DateTime<Utc>, settle: chrono::Durat
     rested(v, now, settle) && !asking(v)
 }
 
-/// [`at_rest`], or asking the person something of its own.
+/// [`at_rest`], or asking the person something of its own; never while
+/// its reply is still being read for whether it asks.
 fn rested(v: &SessionView, now: DateTime<Utc>, settle: chrono::Duration) -> bool {
     matches!(
         v.state,
@@ -330,6 +331,7 @@ fn rested(v: &SessionView, now: DateTime<Utc>, settle: chrono::Duration) -> bool
             | SessionState::Asking
     ) && super::close_asked::kept_open(v).is_none()
         && v.pending.is_none()
+        && !v.reading
         && now - v.updated_at >= settle
 }
 
@@ -560,6 +562,9 @@ impl CrewHub {
                 .retain(|(id, what)| open.contains_key(id) || what.starts_with(ON_A_MACHINE));
         }
         let overseers = self.overseers();
+        // What waits on the person, read once, when a boss first has a
+        // session to weigh.
+        let mut waiting: Option<Vec<workforce_desk::open_item::OpenItem>> = None;
         for (service, o) in &overseers {
             let boss = service.agent_id.as_str().to_string();
             let level = self.level_now(&boss, o).0;
@@ -594,14 +599,18 @@ impl CrewHub {
             if mine.is_empty() {
                 continue;
             }
-            let items = match self.desk.store().items_not_closed(None).await {
-                Ok(items) => items,
-                // What waits on the person isn't known: nothing is closed.
-                Err(e) => {
-                    tracing::info!(%boss, error = %format!("{e:#}"), "the open items couldn't be read; no session is closed this time");
-                    continue;
+            if waiting.is_none() {
+                match self.desk.store().items_not_closed(None).await {
+                    Ok(read) => waiting = Some(read),
+                    // What waits on the person isn't known: nothing is
+                    // closed this time.
+                    Err(e) => {
+                        tracing::info!(error = %format!("{e:#}"), "the open items couldn't be read; no session is closed this time");
+                        return;
+                    }
                 }
-            };
+            }
+            let items = waiting.as_deref().unwrap_or_default();
             // What waits on the person about a session: its boss's own, or
             // another boss's, which keeps it open.
             let waits_on = |own: bool| -> HashSet<Uuid> {

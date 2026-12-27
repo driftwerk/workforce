@@ -227,7 +227,22 @@ enum Ending {
 /// Why a close that never cuts off a turn ([`Desk::end_finished`],
 /// [`Desk::end_in_cleanup`]) doesn't end a session that began one since it
 /// was looked at: in it, asking, or its reply still read for a question.
-pub const TURN_BEGUN: &str = "it began a turn since it was looked at, so it wasn't cut off";
+pub const TURN_BEGUN: &str =
+    "it began a turn since it was looked at, or its reply is still being read, so it wasn't cut off";
+
+/// Whether `id` is in a turn, asking, or its reply is still being read for
+/// whether it asks: what a close that never cuts off a turn leaves open.
+fn in_a_turn(st: &State, id: Uuid) -> bool {
+    st.records.get(&id).is_some_and(|r| {
+        matches!(
+            r.state,
+            SessionState::Starting
+                | SessionState::Working
+                | SessionState::Blocked
+                | SessionState::Asking
+        )
+    }) || st.live.get(&id).is_some_and(|l| l.reading.is_some())
+}
 
 /// Whether a session just closed may be removed now: still closed, and
 /// not started again.
@@ -902,20 +917,13 @@ impl Desk {
                     .into(),
             ));
         }
+        let never_cuts_off = matches!(ending, Ending::Finished | Ending::Cleanup);
         let running_here = {
             let mut guard = self.0.state.lock();
             let st = &mut *guard;
             // In a turn, asking, or its reply still read for whether it asks.
-            let busy = st.records.get(&id).is_some_and(|r| {
-                matches!(
-                    r.state,
-                    SessionState::Starting
-                        | SessionState::Working
-                        | SessionState::Blocked
-                        | SessionState::Asking
-                )
-            }) || st.live.get(&id).is_some_and(|l| l.reading.is_some());
-            if busy && matches!(ending, Ending::Finished | Ending::Cleanup) {
+            let in_turn = in_a_turn(st, id);
+            if in_turn && never_cuts_off {
                 return Err(DeskError::Conflict(TURN_BEGUN.into()));
             }
             match st.live.get_mut(&id) {
@@ -959,8 +967,15 @@ impl Desk {
                 ))
             }
             None if r.state != SessionState::Closed => {
-                self.0.state.lock().acted.insert(id);
-                self.change(id, |r, _| {
+                // Looked at again as it is closed: a resume since the look
+                // above is never cut off either.
+                let mut guard = self.0.state.lock();
+                let st = &mut *guard;
+                if never_cuts_off && in_a_turn(st, id) {
+                    return Err(DeskError::Conflict(TURN_BEGUN.into()));
+                }
+                st.acted.insert(id);
+                self.change_in(st, None, id, |r, _| {
                     r.state = super::finish::closed(super::finish::Finish::Ended)
                 });
             }

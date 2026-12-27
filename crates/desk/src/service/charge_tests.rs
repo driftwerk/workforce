@@ -1755,7 +1755,29 @@ async fn a_finished_session_is_any_bosss_to_end_but_one_another_runs() {
             );
         }
         assert_ne!(d.view(persons).unwrap().state, SessionState::Closed);
-        d.change(persons, |r, _| r.state = SessionState::Idle);
+        // At rest, but its reply still being read for whether it asks.
+        d.change(persons, |r, l| {
+            r.state = SessionState::Idle;
+            if let Some(l) = l {
+                l.reading = Some(1);
+            }
+        });
+        assert!(d.view(persons).unwrap().reading, "its reply is being read");
+        for ended in [
+            d.end_finished(persons, boss.clone()).await,
+            d.end_in_cleanup(persons, boss.clone()).await,
+        ] {
+            assert!(
+                matches!(ended, Err(DeskError::Conflict(ref why)) if why == crate::TURN_BEGUN),
+                "never cut off while its reply is read"
+            );
+        }
+        assert_ne!(d.view(persons).unwrap().state, SessionState::Closed);
+        d.change(persons, |_, l| {
+            if let Some(l) = l {
+                l.reading = None;
+            }
+        });
         d.end_finished(persons, boss.clone()).await.unwrap();
         assert_eq!(d.view(persons).unwrap().state, SessionState::Closed);
         assert!(matches!(
