@@ -12,12 +12,13 @@
 //!   always, or until a time. Revoking one stops its pair's open talks.
 //! - Everything is kept in Postgres (schema `talks`), so any replica serves
 //!   any step: the [`driver`] on every replica claims the talks due by a
-//!   lease, sends what waits through the linked hub's `agent.chat`
+//!   lease, sends what waits through the linked hub's `talk.send`
 //!   ([`peers`]), and keeps the replies.
 //! - An agent talks through [`tool`]'s `agents.talk`; a reply wakes the boss
 //!   that asked, or lands in the agent's Desk DM with the person ([`tell`]).
 
 mod driver;
+mod offers;
 mod peers;
 mod routes;
 mod store;
@@ -31,7 +32,12 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use workforce_core::text_enum;
 
+use crate::vault::VaultError;
+
 pub use driver::drive;
+pub use offers::NotOffered;
+#[cfg(test)]
+pub(crate) use routes::router;
 pub use routes::routes;
 pub use store::{install, installed, PgTalks, TalkError};
 pub use tool::register;
@@ -104,8 +110,10 @@ pub const UNTIL_MAX: TimeDelta = TimeDelta::days(366);
 pub const STOP_AFTER_MINUTES: i32 = 30;
 /// The most of their own hubs a person names.
 pub const OWN_HUBS_MAX: usize = 50;
-/// How many failed steps in a row fail a talk.
-pub const FAILURES_MAX: i32 = 5;
+/// How many failed steps in a row fail a talk, whatever mix of answers its
+/// hub gives as it restarts: some eight minutes, as long as a rolling update
+/// of it may take.
+pub const FAILURES_UPDATING: i32 = 9;
 /// The longest a failed step waits before it is tried again.
 pub const BACKOFF_MAX: TimeDelta = TimeDelta::minutes(5);
 
@@ -199,6 +207,9 @@ pub struct Talk {
     pub remote_session: Option<String>,
     #[serde(skip)]
     pub remote_turn: Option<String>,
+    /// Its failed steps in a row.
+    #[serde(skip)]
+    pub failures: i32,
     /// The lease of the replica stepping it: each of the step's writes
     /// holds only while it is still the one kept.
     #[serde(skip)]
@@ -481,36 +492,53 @@ pub(crate) struct Linked {
 }
 
 /// `person`'s linked hub `hub`, when this hub keeps it and their token for
-/// it.
+/// it. An error when that can't be read, never taken for not linked: a key
+/// that is kept but can't be read has to be made again
+/// ([`NotOffered::KeyUnreadable`]).
 pub(crate) async fn link(
     state: &crate::gateway::GatewayState,
     desk: &workforce_desk::Desk,
     person: &str,
     hub: &str,
-) -> Option<Linked> {
+) -> Result<Option<Linked>, TalkError> {
     let kept = desk
         .sync_hub(hub)
         .await
-        .ok()
-        .flatten()
-        .filter(|kept| kept.person == person)?;
-    let token = crate::desk_board_sync::read_token(state.vault.as_deref()?, person, hub)?;
-    Some(Linked {
-        origin: origin(&kept.url)?,
-        url: kept.url,
-        token,
-    })
+        .map_err(|e| TalkError::Internal(eyre::eyre!("{e}")))?
+        .filter(|kept| kept.person == person);
+    let (Some(kept), Some(vault)) = (kept, state.vault.as_ref()) else {
+        return Ok(None);
+    };
+    let token = crate::desk_board_sync::stored_token(vault, person, hub)
+        .await
+        .map_err(|e| match e.downcast_ref() {
+            Some(VaultError::Unreadable { .. }) => TalkError::NotOffered(NotOffered::KeyUnreadable),
+            _ => TalkError::Internal(e),
+        })?;
+    Ok(token.and_then(|token| {
+        Some(Linked {
+            origin: origin(&kept.url)?,
+            url: kept.url,
+            token,
+        })
+    }))
 }
 
 /// The origin of `person`'s linked hub `hub`, when it is linked: what a
-/// talk with an agent there needs.
-pub(crate) async fn linked(
+/// talk with its agent `peer` needs. Refused when that agent takes none, as
+/// its hub says now.
+pub(crate) async fn reach(
     state: &crate::gateway::GatewayState,
     desk: &workforce_desk::Desk,
     person: &str,
     hub: &str,
-) -> Option<String> {
-    link(state, desk, person, hub).await.map(|l| l.origin)
+    peer: &str,
+) -> Result<Option<String>, TalkError> {
+    let Some(linked) = link(state, desk, person, hub).await? else {
+        return Ok(None);
+    };
+    offers::check(offers::agents(&linked).await, peer)?;
+    Ok(Some(linked.origin))
 }
 
 /// Tells `person`'s Desks, on every replica, that their talks changed.
@@ -534,7 +562,8 @@ pub(crate) async fn decided(person: &str) {
 
 /// `person`'s answer `choice` to their request `id`, a pair's OK running
 /// `until` then: allowing needs the request's hub linked, its origin the
-/// pair's.
+/// pair's, and its agent to take talks. Until it does the request still
+/// asks.
 pub(crate) async fn decide(
     state: &crate::gateway::GatewayState,
     desk: &workforce_desk::Desk,
@@ -544,15 +573,19 @@ pub(crate) async fn decide(
     choice: Choice,
     until: Option<DateTime<Utc>>,
 ) -> Result<Talk, TalkError> {
-    let now = Utc::now();
+    let asked = Utc::now();
+    scope_of(choice, until, asked).map_err(TalkError::Refused)?;
     let origin = match choice {
         Choice::No => None,
         Choice::Once | Choice::Pair => {
-            let (talk, _) = store.talk(person, id, i32::MAX, now).await?;
-            linked(state, desk, person, &talk.hub).await
+            let (talk, _) = store.talk(person, id, i32::MAX, asked).await?;
+            match talk.state {
+                TalkState::Asking => reach(state, desk, person, &talk.hub, &talk.peer).await?,
+                _ => return Err(TalkError::Settled(talk.state)),
+            }
         }
     };
     store
-        .decide(person, id, choice, until, origin.as_deref(), now)
+        .decide(person, id, choice, until, origin.as_deref(), Utc::now())
         .await
 }

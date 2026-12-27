@@ -1,0 +1,455 @@
+# Every read of a `.role` or a role key outside tests, as `<function>: <line>`,
+# and why each file's are right in a talk. See role_reads_tests.rs.
+
+agent-runtime/src/chat.rs (the role an agent is scored under by policy: `member` over remote MCP, never read from a person)
+  send: self.config.role.clone(),
+
+agent-runtime/src/compaction.rs (a message's speaker)
+  format_messages_for_summary: let role_label = match msg.role {
+
+agent-runtime/src/follow_through.rs (a message's speaker)
+  new: .filter(|message| message.role == Role::User)
+
+agent-runtime/src/llm/anthropic.rs (a message's speaker)
+  create_message: role: m.role.clone(),
+
+agent-runtime/src/llm/bedrock_converse.rs (a message's speaker)
+  convert_message: let role = match m.role {
+
+agent-runtime/src/llm/bedrock_invoke.rs (a message's speaker)
+  sanitize_message: role: m.role.clone(),
+  wire_message: "role": m.role,
+
+agent-runtime/src/llm/cerebras.rs (a message's speaker)
+  convert_to_oai_message: let role = match msg.role {
+
+agent-runtime/src/llm/gemini.rs (a message's speaker)
+  convert_to_oai_message: let role = match msg.role {
+  convert_tool_result_message: assert_eq!(oai[0].role, "tool");
+  convert_tool_result_with_image_emits_trailing_user_message: assert_eq!(oai[0].role, "tool");
+  convert_tool_result_with_image_emits_trailing_user_message: assert_eq!(oai[1].role, "user");
+  convert_tool_use_message: assert_eq!(oai[0].role, "assistant");
+  convert_user_message: assert_eq!(oai[0].role, "user");
+
+agent-runtime/src/llm/grok.rs (a message's speaker)
+  convert_to_oai_message: let role = match msg.role {
+  select_tools_phase1: let role = match msg.role {
+
+agent-runtime/src/llm/oai_common.rs (a message's speaker)
+  apply_message_cache_breakpoint: if msg.role != "user" {
+  convert_to_oai_message: let role = match msg.role {
+
+agent-runtime/src/llm/ollama.rs (a message's speaker)
+  convert_to_oai_message: let role = match msg.role {
+
+agent-runtime/src/llm/prefix.rs (a message's speaker)
+  wire_bytes: let role = match m.role {
+
+agent-runtime/src/llm/responses.rs (a message's speaker)
+  input_items: match message.role {
+
+agent-runtime/src/llm/streaming.rs (a message's speaker)
+  create_message_stream: role: m.role.clone(),
+
+agent-runtime/src/llm/types.rs (a message's speaker)
+  strip_foreign_reasoning: role: m.role.clone(),
+
+agent-runtime/src/llm/vertex.rs (a message's speaker)
+  sanitize_message: role: m.role.clone(),
+
+agent-runtime/src/llm/vllm.rs (a message's speaker)
+  convert_to_oai_message: let role = match msg.role {
+  convert_to_oai_multimodal_message: let role = match msg.role {
+
+agent-runtime/src/llm/zai.rs (a message's speaker)
+  convert_to_oai_message: let role = match msg.role {
+
+agent-runtime/src/rollover.rs (a message's speaker)
+  dialogue_tail: let who = match m.role {
+  is_real_dialogue: matches!(message.role, MessageRole::User | MessageRole::Assistant)
+
+agent-runtime/src/runner.rs (the role an agent is scored under by policy: `member` over remote MCP, never read from a person)
+  append_viewed_images: target.role == Role::User
+  assert_retry_prompt_is_clean: prompt.iter().all(|m| m.role != Role::Assistant),
+  classify_overflow: .find(|m| m.role == Role::User)
+  collect_consumed_tool_use_ids: .filter(|m| m.role == Role::User)
+  denied_now: self.config.role.clone(),
+  guard_for_turn: if message.role == Role::User {
+  guard_for_turn: message.role == Role::User
+  nuclear_compact: m.role == Role::User
+  run_with_history_content_inner: .find(|m| m.role == Role::User)
+  run_with_progress_and_history_inner: .find(|m| m.role == Role::User)
+  strip_orphaned_tool_blocks: .filter(|w| w[0].role == Role::Assistant && w[1].role == Role::User)
+
+agent-runtime/src/security/secret_egress.rs (a message's speaker)
+  sanitize_messages: let role = &msg.role;
+
+agent-runtime/src/tools/approval.rs (a message's speaker)
+  next_calls: let Some(last) = messages.iter().rposition(|m| m.role == Role::Assistant) else {
+
+agent-runtime/src/tools/dispatch.rs (the role an agent is scored under by policy: `member` over remote MCP, never read from a person)
+  from: role: config.role.clone(),
+  gate_with: gates.role.clone(),
+
+agent-runtime/src/turn_event.rs (the role an agent is scored under by policy: `member` over remote MCP, never read from a person)
+  emit_line: role = self.role.as_deref().unwrap_or(""),
+  start: role: config.role.clone(),
+
+cli/src/docs/llm.rs (a message's speaker)
+  push_user_text: Some(last) if last.role == Role::User => last.content.push(ContentBlock::Text {
+
+cli/src/main.rs (a command typed on the host)
+  handle_matrix_command: o.role,
+  handle_matrix_command: role: o.role,
+  run: let identity = Identity::new(slack_id.as_str(), IdentityRole::SystemAdmin)
+  run: role: Some(IdentityRole::SystemAdmin),
+
+cli/src/tui/app.rs (a message's speaker)
+  load_transcript: match entry.role.as_str() {
+
+cli/src/tui/chat_view.rs (a message's speaker)
+  render: let (label, label_style) = match msg.role {
+  render: let border_style = match msg.role {
+  render_message_content: match msg.role {
+
+common/src/session.rs (a message's speaker)
+  attribute_messages_from: if matches!(msg.role, MessageRole::User | MessageRole::Tool) {
+  compute_stats: *messages_by_role.entry(role_key.clone()).or_insert(0) += 1;
+  compute_stats: *tokens_by_role.entry(role_key).or_insert(0) +=
+  compute_stats: let role_key = role_str.trim_matches('"').to_string();
+  compute_stats: let role_str = serde_json::to_string(&entry.role).unwrap_or_default();
+  conversational_message_count: .filter(|m| matches!(m.role, MessageRole::User | MessageRole::Assistant))
+  fit_within: && matches!(m.role, MessageRole::User | MessageRole::Assistant)
+  format_search_excerpt: format!("{:?}", m.role).to_lowercase(),
+  is_searched: matches!(entry.role, MessageRole::User | MessageRole::Assistant)
+  message_to_transcript_entry: role: msg.role.clone(),
+  search_sessions: role: msg.role.clone(),
+  search_sessions: role: msg.role.clone(),
+
+common/src/session_migrate.rs (a message's speaker)
+  insert_archive: let roles: Vec<&str> = batch.iter().map(|m| role_to_str(&m.role)).collect();
+  read_archive_messages: role: e.role,
+
+common/src/session_postgres.rs (a message's speaker)
+  append_to_archive: &role_to_str(&message.role),
+  build_excerpt: SELECT o.seq, o.role, o.content
+  read_archive_message: "SELECT a.seq, a.message_id, a.role, a.content, a.tool_data, a.ts, a.tokens, a.desk,
+  search_archive: "SELECT a.seq, a.message_id, a.role, a.content, a.tool_data, a.ts, a.tokens,
+  search_archive: AND a.role IN ('user', 'assistant') AND a.tool_data IS NULL
+  search_sessions: "SELECT a.session_id, a.seq, a.message_id, a.role, a.content, a.ts, s.label,
+  set_aside_from: &role_to_str(&replacement.role),
+
+desk/src/sight/transcript.rs (a message's speaker)
+  messages: role: saying.role,
+
+hub-core/src/authz.rs (the shared checks, held in a talk)
+  authorize: matrix.decision(&p.role_key, p.status, cap)
+  baseline_for: match role_key {
+  baseline_for: pub fn baseline_for(role_key: &str, cap: Capability) -> Decision {
+  capability_summary: decision: matrix.decision(role_key, status, cap),
+  capability_summary: role: role_key.to_string(),
+  capability_summary: role_key: &str,
+  decision: let own = self.row(role_key, status, cap);
+  decision: pub fn decision(&self, role_key: &str, status: IdentityStatus, cap: Capability) -> Decision {
+  from_overrides: .then(|| (cap, o.role.clone(), decision_from_stored(o.decision)))
+  is_admin: .map(|i| is_effective_admin(i.role, i.status))
+  is_effective_admin: pub fn is_effective_admin(role: IdentityRole, status: IdentityStatus) -> bool {
+  is_effective_admin: role.can_manage_system() && status == IdentityStatus::Active
+  is_effective_manager: pub role_key: String,
+  is_effective_manager: role.can_manage_teams() && status == IdentityStatus::Active
+  make_admin_policy: .map(|i| is_effective_admin(i.role, i.status))
+  role_in_talk: pub fn role_in_talk<'a>(&self, role_key: &'a str, status: IdentityStatus) -> &'a str {
+  role_in_talk: rank(self.row(role_key, status, cap)) < rank(self.row("member", status, cap))
+  role_in_talk: true => role_key,
+  row: fn row(&self, role_key: &str, status: IdentityStatus, cap: Capability) -> Decision {
+  row: role_key
+
+hub-core/src/cap_gate.rs (scored through `authorize`)
+  fallback_principal: role_key: "member".to_string(),
+  held_before: .any(|role_key| {
+  held_before: role_key,
+  resolve_principal: role: identity.role,
+  resolve_principal: role_key: identity.effective_role_key().to_string(),
+
+hub-core/src/serve.rs (a message's speaker)
+  build_prior_messages_reading: let llm_msg = match msg.role {
+  push_or_merge_text: if last.role == msg.role {
+
+hub/src/advisor.rs (a message's speaker)
+  build_payload: let role_label = match msg.role {
+
+hub/src/agent_tool.rs (a subagent's; refused in a talk)
+  execute: let (role_prompt, role_caps) = if let Some(ref role_id) = params.role {
+
+hub/src/agent_turn/conversation.rs (a message's speaker)
+  render_line: let speaker = match message.role {
+
+hub/src/api_handlers/device_pairing.rs (a route)
+  signed_in_person: let is_admin = crate::authz::is_effective_admin(principal.role, principal.status);
+
+hub/src/api_handlers/identity.rs (a route)
+  create_identity: "role": identity.effective_role_key(),
+  create_identity: .role
+  create_identity: identity.set_role_key(role_key);
+  create_identity: if let Some(role) = req.role.as_deref() {
+  create_identity: if let Some(role_key) = req.role.as_deref() {
+  create_identity: require_known_role_key(role)?;
+  elevate_identity: .role
+  elevate_identity: let prior_role = identity.role;
+  elevate_identity: let prior_role_key = identity.effective_role_key().to_string();
+  elevate_identity: record_role_change(actor, uuid, &prior_role_key, identity.effective_role_key());
+  elevate_identity: to_role = ?identity.role,
+  extract_claims: role: IdentityRole::SystemAdmin,
+  get_identity: "role": identity.effective_role_key(),
+  guard_system_admin_grant: if role_key == "system_admin" && !crate::authz::is_effective_admin(caller.role, caller.status) {
+  guard_system_admin_grant: role_key: &str,
+  list_identities: "role": id.effective_role_key(),
+  require_admin: if !claims.role.can_manage_system() {
+  require_admin_or_manager: if !claims.role.can_manage_teams() {
+  require_identity_reader: principal.status != IdentityStatus::Suspended && principal.role.can_manage_teams();
+  require_known_role_key: fn require_known_role_key(role: &str) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+  require_self_or_admin: if claims.role.can_manage_teams() {
+  require_team_rights: if claims.role.can_manage_teams() || caller == Some(creator.to_string().as_str()) {
+  update_identity: identity.effective_role_key(),
+  update_identity: identity.set_role_key(&role);
+  update_identity: if let Some(role) = req.role {
+  update_identity: let prior_role = identity.effective_role_key().to_string();
+  update_identity: require_known_role_key(&role)?;
+
+hub/src/api_handlers/identity_lifecycle.rs (a route)
+  admin: if !crate::authz::is_effective_admin(principal.role, principal.status) {
+
+hub/src/api_handlers/permissions.rs (a route)
+  arg_branches: .map(|c| decision_to_state(matrix.decision(role_key, status, c)).as_str())
+  arg_branches: role_key: &str,
+  capabilities_audit: "role": e.role,
+  create_custom_role: validate_custom_role_key(&key)?;
+  demote_holders: .filter(|i| i.effective_role_key() == role_key),
+  demote_holders: role_key: &str,
+  effective_permission: "branches": arg_branches(&query.tool_name, &role_key, status, &matrix),
+  effective_permission: "user_role": role_key,
+  effective_permission: .map(|c| decision_to_state(matrix.decision(&role_key, status, c)))
+  effective_permission: .map(|c| decision_to_state(matrix.decision(&role_key, status, c)).as_str())
+  effective_permission: let role_key = identity.effective_role_key().to_string();
+  known_role_keys: fn known_role_keys(
+  reassign_role_to_member: let demoted = demote_holders(store.as_ref(), role_key).map_err(|e| {
+  reassign_role_to_member: role_key: &str,
+  reassign_role_to_member: super::identity::record_role_change(actor, *id, role_key, "member");
+  save_capabilities_matrix: if !valid_roles.contains(&c.role) {
+  save_capabilities_matrix: let stored = (decision != crate::authz::baseline_for(&c.role, cap))
+  save_capabilities_matrix: let valid_roles = known_role_keys(store.as_ref())?;
+  save_capabilities_matrix: return Err(ApiError::bad_request(format!("unknown role '{}'", c.role)));
+  save_capabilities_matrix: role: c.role.clone(),
+  validate_custom_role_key: fn validate_custom_role_key(key: &str) -> Result<(), ApiError> {
+
+hub/src/api_handlers/stats.rs (a route)
+  lookup_identity_ref: role: Some(i.role.as_str().to_string()),
+
+hub/src/approvals/router.rs (which admins are asked, never what the turn may do)
+  admins: role: Some(IdentityRole::SystemAdmin),
+
+hub/src/boss/channels.rs (a message's speaker)
+  said: .filter(|m| matches!(m.role, MessageRole::User | MessageRole::Assistant))
+  said: who: match (&m.role, scope) {
+
+hub/src/boss/quick.rs (a message's speaker)
+  exchanged: match m.role {
+
+hub/src/boss/state/channels.rs (a message's speaker)
+  shown_channel: .filter(|m| matches!(m.role, MessageRole::User | MessageRole::Assistant))
+
+hub/src/boss/store/postgres.rs (a conversation's)
+  archive_due: AND c.role IS DISTINCT FROM 'helper' \
+  promote: AND c.role IS NULL AND c.channel_state = 'open' \
+  start_helper: WHERE c.id = $1 AND c.role = $2 AND c.starts = $3 \
+
+hub/src/desk_connections/mod.rs (who holds the hub, once an agent is removed)
+  agent_removed: .filter(|i| crate::authz::is_effective_admin(i.role, i.status));
+
+hub/src/desk_conversations.rs (a message's speaker)
+  said: let (from, author) = match entry.role {
+
+hub/src/desk_driver.rs (a route)
+  authorize_desk: let holds = crate::desk_floor::holder_read(people, person.as_deref())?;
+
+hub/src/desk_floor.rs (the holder, held in a talk)
+  holder_read: Ok(who.is_some_and(|i| crate::authz::is_effective_admin(i.role, i.status)))
+  holder_read: pub(crate) fn holder_read(
+  holds_the_hub: has_desk && holder_read(identities, identity).unwrap_or(false)
+
+hub/src/desk_phones/mod.rs (a route)
+  holds: Arc::new(move |person| crate::desk_floor::holder_read(identities.as_ref(), Some(person)))
+
+hub/src/desk_pool.rs (whose login the hub's own calls run on)
+  holder: .filter(|i| crate::authz::is_effective_admin(i.role, i.status))
+
+hub/src/gateway.rs (routes)
+  authenticate_ws: identity_role: claims.role.as_str().to_string(),
+  caller_is_admin: crate::authz::is_effective_admin(principal.role, principal.status)
+  check_owner_auth: return claims.role.can_manage_system();
+  from: is_admin: claims.role.can_manage_system(),
+  gateway_principal: role: IdentityRole::SystemAdmin,
+  gateway_principal: role: identity.role,
+  gateway_principal: role_key: "member".to_string(),
+  gateway_principal: role_key: "system_admin".to_string(),
+  gateway_principal: role_key: identity.effective_role_key().to_string(),
+  get_me: "role": identity.role.as_str(),
+  get_my_capabilities: "role": summary.role,
+  get_my_capabilities: identity.effective_role_key(),
+  oidc_callback: .append_pair("role", identity.role.as_str())
+  oidc_callback: identity.role,
+  rest_chat_trust: None => identity.role,
+  session_transcript: entry.role = workforce_common::session::MessageRole::System;
+
+hub/src/identity_lifecycle_tool.rs (refused in a talk)
+  admin: match crate::authz::is_effective_admin(identity.role, identity.status) {
+
+hub/src/identity_tool.rs (a member's in a talk)
+  execute: let own = identity.effective_role_key();
+
+hub/src/jwt.rs (signing a person in)
+  bootstrap_admin_with_credentials: workforce_identity::types::Identity::new(display_name, IdentityRole::SystemAdmin)
+  current_claims: _ => identity.role,
+  jwt_auth_middleware: role: IdentityRole::SystemAdmin,
+  jwt_auth_middleware: scopes: token_scopes(IdentityRole::SystemAdmin),
+  login_handler: identity.role,
+  login_handler: role: identity.role,
+  refresh_handler: claims = with_current_role(claims, identity.role);
+  scopes_for_role: IdentityRole::SystemAdmin => vec![SCOPE_WILDCARD.to_string()],
+  with_current_role: if claims.role == role {
+  with_current_role: let scopes = match claims.scopes == token_scopes(claims.role) {
+
+hub/src/memory_tool.rs (a message's speaker)
+  extract_excerpt: .map(|e| format!("{:?}: {}", e.role, e.content))
+
+hub/src/oidc.rs (signing a person in)
+  map_default_role: OidcDefaultRole::SystemAdmin => IdentityRole::SystemAdmin,
+
+hub/src/pipeline_api.rs (a route)
+  may_view_costs: effective(principal.role, principal.status)
+
+hub/src/quick_reply.rs (a message's speaker)
+  said: .filter_map(|m| match m.role {
+
+hub/src/remote_mcp/agent_tools.rs (how far a message is trusted: a talk's as a member's)
+  history_messages: "role": m.role,
+  trust_for: .map(|identity| identity.role.as_str()),
+
+hub/src/remote_mcp/auth.rs (a token's caller, before any turn)
+  authenticate: role: identity.role,
+  authenticate: role_key: identity.effective_role_key().to_string(),
+
+hub/src/remote_mcp/server.rs (the gates of a direct call: a member)
+  held_to_member: gates.role = Some("member".to_string());
+
+hub/src/remote_mcp/talk_said.rs (a message's speaker)
+  reply_in: .map(|m| (m.role, m.external_id, m.content))
+  reply_in: .map(|m| (m.role.clone(), m.external_id.clone(), m.content.clone()))
+
+hub/src/self_learning/experiential.rs (a message's speaker)
+  pair_turns: match entry.role {
+
+hub/src/sessions_tool.rs (a message's speaker)
+  handle_search: "role": r.role,
+  read_result: "role": entry.role,
+
+hub/src/slack_manager.rs (who a Slack message is from)
+  resolve_slack_identity: role: existing.role.as_str().to_string(),
+  resolve_slack_identity: role: identity.role.as_str().to_string(),
+  resolve_slack_identity_for_request: role: r.role,
+  turn_answered: |m: &workforce_common::session::SessionMessage| matches!(m.role, MessageRole::Assistant);
+
+hub/src/subscription/completion.rs (a message's speaker)
+  render: [only] if only.role == Role::User => pieces(route, &only.content),
+  render: let role = match message.role {
+  split: role: message.role.clone(),
+
+hub/src/turn_loop/extraction.rs (a message's speaker)
+  message_scopes: .filter(|m| matches!(m.role, workforce_common::session::MessageRole::Tool))
+
+hub/src/turn_loop/mod.rs (a message's speaker)
+  spawn_turn_extraction: .find(|m| matches!(m.role, workforce_common::session::MessageRole::User))
+  spoken: .filter(|m| !matches!(m.role, workforce_common::session::MessageRole::Tool))
+  write_voice_session_summary: let role = match msg.role {
+
+hub/src/turn_loop/recall.rs (a message's speaker)
+  fuse_recall_query: .filter(|m| matches!(m.role, MessageRole::User | MessageRole::Assistant))
+
+identity/src/postgres.rs (the type and its stores)
+  count_filtered: let role = filter.role.map(|r| r.as_str().to_string());
+  create: &identity.effective_role_key(),
+  list: let role = filter.role.map(|r| r.as_str().to_string());
+  row_to_identity: role_key: role_str,
+  update: &identity.effective_role_key(),
+
+identity/src/postgres_migrate.rs (the type and its stores)
+  write_identities: &r.role,
+
+identity/src/sqlite.rs (the type and its stores)
+  create: identity.effective_role_key(),
+  filter_clause: if let Some(role) = &filter.role {
+  parse_row: role_key: role_str,
+  update: identity.effective_role_key(),
+
+identity/src/types.rs (the type and its stores)
+  : pub role_key: String,
+  can_manage_system: pub fn can_manage_system(&self) -> bool {
+  can_manage_teams: pub fn can_manage_teams(&self) -> bool {
+  effective_role_key: &self.role_key
+  effective_role_key: if self.role_key.is_empty() {
+  effective_role_key: pub fn effective_role_key(&self) -> &str {
+  effective_role_key: self.role.as_str()
+  new: role_key: role.as_str().to_string(),
+  set_role: self.role = role;
+  set_role: self.role_key = role.as_str().to_string();
+  set_role_key: pub fn set_role_key(&mut self, key: impl Into<String>) {
+  set_role_key: self.role = IdentityRole::from_str_lossy(&self.role_key);
+  set_role_key: self.role_key = key.into();
+
+lessons/src/lessons.rs (a message's speaker)
+  run_post_turn: .filter(|m| !matches!(m.role, MessageRole::Tool))
+  run_post_turn: .filter(|m| !matches!(m.role, MessageRole::Tool))
+
+permissions/src/postgres.rs (the matrix's own rows)
+  apply_changes: &[&change.role, &change.capability, &decision.as_str(), &now, &actor],
+  apply_changes: &[&change.role, &change.capability],
+  apply_changes: &[&change.role, &change.capability],
+  apply_changes: &[&id, &now, &actor, &change.role, &change.capability, &old_str, &new_str],
+
+permissions/src/postgres_migrate.rs (the matrix's own rows)
+  write_audit: &r.role,
+  write_overrides: &r.role,
+
+permissions/src/sqlite.rs (the matrix's own rows)
+  apply_changes: change.role,
+  apply_changes: params![change.role, change.capability, decision.as_str(), now, actor_str],
+  apply_changes: params![change.role, change.capability],
+  apply_changes: params![change.role, change.capability],
+
+policy-engine/src/engine.rs (the role an agent is scored under by policy: `member` over remote MCP, never read from a person)
+  matches: PolicyScope::Role { role } => request.context.role.as_deref() == Some(role.as_str()),
+
+policy-engine/src/rules.rs (the role an agent is scored under by policy: `member` over remote MCP, never read from a person)
+  visit_map: } else if let Some(role) = scope_map.role {
+
+skills/src/adapters/email/mailbox.rs (a mailbox folder's)
+  get: true => f.role == Some(Role::Inbox),
+  role: .find(|f| f.role == Some(role) && f.selectable)
+  system: match folder.role {
+
+skills/src/adapters/email/manage.rs (a mailbox folder's)
+  label_of: match mailbox.get(from).and_then(|f| f.role) {
+  role_folder: .role(role)
+
+skills/src/adapters/email/tools.rs (a mailbox folder's)
+  execute: "role": folder.role,
+  execute: .role
+  role_folder_of: .role(role)
+
+skills/src/adapters/xero/report.rs (a report row's)
+  consolidate: let key = (row.section.clone(), row.label.clone(), row.role);
+  consolidate: role: row.role,
+  consolidate_mapped: for row in model.rows.iter().filter(|r| r.role == RowRole::Line) {
+  render_analytical: .filter(|row| row.role == RowRole::Line)
+  render_statement: after_total = matches!(row.role, RowRole::Subtotal | RowRole::GrandTotal);
+  statement_style: match row.role {
