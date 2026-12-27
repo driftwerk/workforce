@@ -1295,7 +1295,8 @@ pub trait BossStore: Send + Sync {
     /// Adds `item`; the one there already when its id or its `source` is in
     /// its conversation. An id another conversation's item has is an error.
     /// An item under another is acted on by whoever acts on its parent;
-    /// one under none by the child it says, or its conversation.
+    /// one under none by the child it says, or its conversation, which has
+    /// it too when that child is a helper that ended.
     async fn add_item(&self, item: &WorkItem) -> Result<WorkItem>;
     /// Saves `item`'s changes while the conversation acting on it is still
     /// the one it says; `None` when there is no such item, or another

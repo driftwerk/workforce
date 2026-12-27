@@ -16,6 +16,7 @@ use super::{
     CLOSING_LINE, DIGEST_ATTEMPTS, STOPPED_WAITS_ON,
 };
 use crate::boss::channels::MAX_OPEN;
+use crate::boss::helpers::is_ended;
 use crate::boss::BossKey;
 use crate::hub_core::subscriptions::CliKind;
 
@@ -1827,10 +1828,11 @@ impl BossStore for MemoryBossStore {
             return owned_by(there.clone(), item.conversation, |i| i.conversation);
         }
         rows.parent_kept(item)?;
+        let open = |by: &Uuid| !rows.conversations.get(by).is_some_and(is_ended);
         let added = WorkItem {
-            held_by: item
-                .parent
-                .map_or(item.held_by, |parent| rows.items[&parent].held_by),
+            held_by: item.parent.map_or(item.held_by.filter(open), |parent| {
+                rows.items[&parent].held_by
+            }),
             ..item.clone()
         };
         rows.items.insert(item.id, added.clone());

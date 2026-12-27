@@ -4067,6 +4067,53 @@ fn told_main(main: Uuid) -> impl Fn(&Notice) -> Option<NewNotice> + Send + Sync 
     }
 }
 
+/// A helper of `main`'s started on a request of its own.
+async fn started_helper(store: &dyn BossStore, main: &Conversation) -> (Conversation, WorkItem) {
+    let ask = item(main.id, "Audit the migrations", 0);
+    let ask = store.add_item(&ask).await.unwrap();
+    let helper = store
+        .ensure_helper(Uuid::new_v4(), main, ask.id, "row-1")
+        .await
+        .unwrap();
+    let brief = notice(helper.id, NoticeKind::Handed, "brief:1");
+    let started = store
+        .start_helper(helper.id, 0, ask.id, &brief)
+        .await
+        .unwrap()
+        .unwrap();
+    (started, ask)
+}
+
+/// A turn that runs on past the end of its helper leaves the work it adds
+/// to main: nothing hands back what a helper that ended is given later.
+async fn work_added_for_an_ended_helper_is_mains(store: &dyn BossStore) {
+    let main = conversation(store, &unique("person"), "main").await;
+    let (helper, ask) = started_helper(store, &main).await;
+    let its = |title: &str| WorkItem {
+        held_by: Some(helper.id),
+        ..item(main.id, title, 1)
+    };
+    let before = store.add_item(&its("Count the rows")).await.unwrap();
+    assert_eq!(before.held_by, Some(helper.id), "its own while it runs");
+
+    let told = told_main(main.id);
+    store
+        .end_helper(helper.id, 1, "ended", &[], claims_lapsed(), &told)
+        .await
+        .unwrap()
+        .unwrap();
+    let goal = store.add_item(&its("List the tables")).await.unwrap();
+    assert_eq!(goal.held_by, None, "main's once it ended");
+    let step = WorkItem {
+        parent: Some(goal.id),
+        ..its("List the indexes")
+    };
+    store.add_item(&step).await.unwrap();
+    for id in [ask.id, before.id, goal.id, step.id] {
+        assert_eq!(held_by(store, id).await, None);
+    }
+}
+
 async fn helper_starts_and_ends(store: &dyn BossStore) {
     let main = conversation(store, &unique("kingsley"), "main").await;
     let ask = store
@@ -4374,6 +4421,7 @@ mod memory {
         watch_children,
         helper_children,
         helper_starts_and_ends,
+        work_added_for_an_ended_helper_is_mains,
         helper_starts_and_ends_racing
     );
 
@@ -4496,6 +4544,7 @@ mod postgres {
         watch_children,
         helper_children,
         helper_starts_and_ends,
+        work_added_for_an_ended_helper_is_mains,
         helper_starts_and_ends_racing
     );
 
@@ -4719,6 +4768,44 @@ mod postgres {
                 for id in [ask.id, more.id] {
                     assert_eq!(held_by(&*a, id).await, None, "round {n}");
                 }
+            }
+        })
+        .await;
+    }
+
+    /// Work added to a helper once its end has read what it holds, and
+    /// before that end is kept, waits for it, and is main's.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn work_added_to_a_helper_as_it_ends_is_never_left_with_it() {
+        on_postgres(|a, b, pool, _| async move {
+            let main = conversation(&*a, &unique("person"), "main").await;
+            let (helper, ask) = started_helper(&*a, &main).await;
+            let step = WorkItem {
+                held_by: Some(helper.id),
+                ..item(main.id, "Count the rows", 1)
+            };
+
+            // Its end has read what it holds and waits to hand back the ask.
+            let mut client = pool.get().await.unwrap();
+            let tx = client.transaction().await.unwrap();
+            let lock = "SELECT 1 FROM boss.work_items WHERE id = $1 FOR UPDATE";
+            tx.execute(lock, &[&ask.id]).await.unwrap();
+            let (store, id, told) = (Arc::clone(&a), helper.id, told_main(main.id));
+            let ending = tokio::spawn(async move {
+                store
+                    .end_helper(id, 1, "ended", &[], claims_lapsed(), &told)
+                    .await
+            });
+            waits_on_a_lock(&pool, 1, || false).await;
+            let (store, its) = (Arc::clone(&b), step.clone());
+            let adding = tokio::spawn(async move { store.add_item(&its).await });
+            waits_on_a_lock(&pool, 2, || adding.is_finished()).await;
+            tx.commit().await.unwrap();
+
+            assert!(ending.await.unwrap().unwrap().is_some());
+            adding.await.unwrap().unwrap();
+            for id in [ask.id, step.id] {
+                assert_eq!(held_by(&*a, id).await, None);
             }
         })
         .await;

@@ -21,6 +21,7 @@ use super::{
     STOPPED_WAITS_ON,
 };
 use crate::boss::channels::MAX_OPEN;
+use crate::boss::helpers::is_ended;
 use crate::boss::BossKey;
 use crate::hub_core::subscriptions::CliKind;
 
@@ -168,6 +169,31 @@ async fn hands_locked(tx: &Transaction<'_>, family: Uuid) -> Result<()> {
     )
     .await?;
     Ok(())
+}
+
+/// `item` as it is added in `tx`: its conversation's own when the helper it
+/// is for has ended. What a child acts on is added under its family's
+/// [`hands_locked`], as the end of a helper hands back what it holds: added
+/// before that, it is handed back too; after it, the helper has ended.
+async fn added_as(tx: &Transaction<'_>, item: &WorkItem) -> Result<WorkItem> {
+    if item.parent.is_none() && item.held_by.is_none() {
+        return Ok(item.clone());
+    }
+    hands_locked(tx, item.conversation).await?;
+    let ended = match item.held_by {
+        Some(by) => tx
+            .query_opt("SELECT * FROM conversations WHERE id = $1", &[&by])
+            .await?
+            .as_ref()
+            .map(conversation_of)
+            .transpose()?
+            .is_some_and(|c| is_ended(&c)),
+        None => false,
+    };
+    Ok(WorkItem {
+        held_by: item.held_by.filter(|_| !ended),
+        ..item.clone()
+    })
 }
 
 /// [`PostgresBossStore::handed`], inside the caller's transaction `tx`,
@@ -2163,7 +2189,9 @@ impl BossStore for PostgresBossStore {
     }
 
     async fn add_item(&self, item: &WorkItem) -> Result<WorkItem> {
-        let client = self.pool.get().await?;
+        let mut pooled = self.pool.get().await?;
+        let client = pooled.transaction().await?;
+        let item = &added_as(&client, item).await?;
         let added = client
             .query_opt(
                 "INSERT INTO work_items (id, conversation, parent, position, kind, title, \
@@ -2216,6 +2244,7 @@ impl BossStore for PostgresBossStore {
                 }
             },
         };
+        client.commit().await?;
         owned_by(item_of(&row)?, item.conversation, |i| i.conversation)
     }
 
