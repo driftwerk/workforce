@@ -1,14 +1,17 @@
-//! Work channels are retired (DW-1231 §3.5): main's `crew.channel` opens,
-//! hands work to, promotes and moves words to none, while the channels an
-//! earlier build opened are still listed, told, read, taken back from and
-//! closed until a sweep retires them; Desk's routes list a person's helpers
-//! and Watch alone and answer a change to a channel that it is gone.
+//! Work channels are retired (DW-1231 §3.1, §3.5): `crew.channel` only
+//! tells main and reads, the channels an earlier build opened are retired
+//! by a sweep, and Desk's routes list a person's helpers and Watch alone,
+//! stop and resume a helper, and answer a change to a channel that it is
+//! gone.
 
 use uuid::Uuid;
+use workforce_common::channels::desk::dm_thread_channel;
 
 use super::conversing::{conversing, with_stores};
 use super::*;
-use crate::boss::store::{ChannelState, Conversation, Notice, NoticeKind, PauseWhy};
+use crate::boss::store::{
+    ChannelState, Conversation, Holder, ItemState, Notice, NoticeKind, PauseWhy, WorkItem,
+};
 use crate::boss::{BossKey, BossStore};
 
 /// The main conversation of `person` with `boss`, on their Desk DM.
@@ -93,14 +96,15 @@ async fn said_to(
     panic!("{text:?} was never told")
 }
 
-/// Main opens, hands work to, promotes and moves words to no channel, and
-/// nothing changes for asking; a channel an earlier build opened is still
-/// listed, told, read, taken back from and closed, and tells main back.
+/// Every action `crew.channel` had beyond tell and read is answered that
+/// channels are retired, from main or a helper, and nothing is written;
+/// main reads a helper and tells it nothing there, and a helper tells main
+/// and reads it.
 #[tokio::test(flavor = "multi_thread")]
-async fn main_opens_no_channel_and_still_tells_reads_takes_back_and_closes_an_earlier_one() {
+async fn crew_channel_only_tells_main_and_reads_and_answers_the_rest_that_channels_are_retired() {
     with_stores(|pool, store| async move {
         let dir = tempfile::tempdir().unwrap();
-        let (boss, crew, _d, _llm) = overseeing_conversing_unswept(
+        let (boss, _crew, _d, _llm) = overseeing_conversing_unswept(
             dir.path(),
             pool,
             &conversing("act", ""),
@@ -110,165 +114,89 @@ async fn main_opens_no_channel_and_still_tells_reads_takes_back_and_closes_an_ea
         let main = main_of(&boss, store.as_ref(), PERSON).await;
         store.begin_turn(main.id).await.unwrap();
         let channel = |input: Value| call(&boss, main.id, crate::boss::channels::NAME, input);
-        let goal = added(&boss, store.as_ref(), &main, "Billing export").await;
         let docs = added(&boss, store.as_ref(), &main, "Docs").await;
+        let session = boss
+            .sessions
+            .get_or_create(&dm_thread_channel("row-help"), PERSON, &main.key.agent)
+            .unwrap();
+        let helper = store
+            .ensure_helper(session.id.parse().unwrap(), &main, docs.id, "row-help")
+            .await
+            .unwrap();
+        let named = json!(helper.id.to_string());
 
-        assert_eq!(
-            channel(json!({ "action": "list" })).await.unwrap(),
-            "You have no channels."
-        );
-        assert_eq!(
-            channel(json!({ "action": "open", "item": goal.id.to_string() })).await,
-            Err(crate::boss::channels::RETIRED.to_string())
-        );
-        assert!(store.children(main.id, true).await.unwrap().is_empty());
-
-        let bosses = crew.bosses().unwrap();
-        let sessions = boss.sessions.as_ref();
-        let billing =
-            crate::boss::channels::legacy(bosses, sessions, &main, Some(&goal), "row-billing")
-                .await;
-        let thread = crate::boss::channels::legacy(bosses, sessions, &main, None, "row-1").await;
-        let named = json!(billing.id.to_string());
-        for refused in [
-            json!({ "action": "hand", "item": docs.id.to_string(), "channel": named }),
-            json!({ "action": "promote", "channel": thread.id.to_string(), "item": docs.id.to_string() }),
-            json!({ "action": "move", "channel": named, "message": "m-1" }),
+        for old in [
+            json!({ "action": "list" }),
             json!({ "action": "open", "item": docs.id.to_string() }),
+            json!({ "action": "hand", "item": docs.id.to_string(), "channel": named }),
+            json!({ "action": "take", "item": docs.id.to_string() }),
+            json!({ "action": "close", "channel": named }),
+            json!({ "action": "promote", "channel": named, "item": docs.id.to_string() }),
+            json!({ "action": "move", "channel": named, "message": "m-1" }),
         ] {
             assert_eq!(
-                channel(refused.clone()).await,
+                channel(old.clone()).await,
                 Err(crate::boss::channels::RETIRED.to_string()),
-                "{refused}"
+                "{old}"
             );
         }
-        assert_eq!(store.item(docs.id).await.unwrap().unwrap().held_by, None);
-        assert_eq!(
-            store
-                .conversation(thread.id)
-                .await
-                .unwrap()
-                .unwrap()
-                .child
-                .and_then(|c| c.item),
-            None,
-            "the thread is made no channel"
-        );
-        assert_eq!(store.children(main.id, true).await.unwrap().len(), 2);
-        assert!(channel(json!({ "action": "list" }))
-            .await
-            .unwrap()
-            .contains(&format!("#Billing export (channel {}", billing.id)));
-
         assert_eq!(
             channel(json!({ "action": "tell", "channel": named, "text": "Semicolons for DE." }))
                 .await
-                .unwrap(),
-            "Told #Billing export."
+                .unwrap_err(),
+            "Not told: from main, tell a helper with crew.helper tell, naming it by its id."
         );
-        let given = said_to(
-            store.as_ref(),
-            billing.id,
-            (main.id, billing.id),
-            "Semicolons for DE.",
-            |key| format!("main:{key}"),
-        )
-        .await;
+        assert_eq!(store.children(main.id, true).await.unwrap().len(), 1);
+        assert_eq!(store.item(docs.id).await.unwrap().unwrap(), docs);
         assert_eq!(
-            (given.notice.kind, given.notice.text.as_str()),
-            (NoticeKind::Handed, "Main: Semicolons for DE.")
+            store.conversation(helper.id).await.unwrap().unwrap(),
+            helper
+        );
+        assert!(
+            store.pending(helper.id, 100).await.unwrap().is_empty(),
+            "the helper was told nothing"
         );
 
-        let mut session = sessions.get(&billing.id.to_string()).unwrap().unwrap();
-        session.add_assistant_message("The CSV writer is done.", 6);
-        sessions.save(&session).unwrap();
+        let mut kept = session.clone();
+        kept.add_assistant_message("The guide's first page is done.", 6);
+        boss.sessions.save(&kept).unwrap();
         let read = channel(json!({ "action": "read", "channel": named }))
             .await
             .unwrap();
         assert!(
-            read.starts_with("#Billing export:")
-                && read.contains("the boss there: The CSV writer is done."),
+            read.starts_with(&format!("{}:", crate::boss::helpers::name(&docs)))
+                && read.contains("The guide's first page is done."),
             "{read}"
         );
 
-        store.begin_turn(billing.id).await.unwrap();
-        let beside = |input: Value| call(&boss, billing.id, crate::boss::channels::NAME, input);
-        assert!(
-            beside(json!({ "action": "open", "item": goal.id.to_string() }))
-                .await
-                .unwrap_err()
-                .starts_with("Only your main conversation does that")
+        store.begin_turn(helper.id).await.unwrap();
+        let beside = |input: Value| call(&boss, helper.id, crate::boss::channels::NAME, input);
+        assert_eq!(
+            beside(json!({ "action": "open", "item": docs.id.to_string() })).await,
+            Err("channels are retired; start a helper with crew.helper".to_string())
         );
-        beside(json!({ "action": "tell", "text": "This changes the release plan.", "wake": true }))
+        assert_eq!(
+            beside(
+                json!({ "action": "tell", "text": "This changes the release plan.", "wake": true })
+            )
             .await
-            .unwrap();
+            .unwrap(),
+            "Told main."
+        );
         let told = said_to(
             store.as_ref(),
             main.id,
-            (billing.id, billing.id),
+            (helper.id, helper.id),
             "This changes the release plan.",
-            |key| format!("channel:{}:tell_main:{key}", billing.id),
+            |key| format!("channel:{}:tell_main:{key}", helper.id),
         )
         .await;
         assert_eq!(told.notice.kind, NoticeKind::Channel);
         assert!(
-            told.notice.text.contains("tells you")
-                && told.notice.text.contains("This changes the release plan."),
+            told.notice.text.contains("This changes the release plan."),
             "{told:?}"
         );
-        store.begin_turn(thread.id).await.unwrap();
-        assert!(call(
-            &boss,
-            thread.id,
-            crate::boss::channels::NAME,
-            json!({ "action": "tell", "text": "The person wants this in the release." }),
-        )
-        .await
-        .unwrap_err()
-        .starts_with("Not told: a thread of your DM is the person's own place"));
-
-        assert!(channel(json!({ "action": "close", "channel": named }))
-            .await
-            .unwrap_err()
-            .contains("is still open"));
-        channel(json!({ "action": "take", "item": goal.id.to_string() }))
-            .await
-            .unwrap();
-        assert_eq!(store.item(goal.id).await.unwrap().unwrap().held_by, None);
-        call(
-            &boss,
-            main.id,
-            "crew.work",
-            json!({ "action": "drop", "id": goal.id.to_string(), "why": "Not needed." }),
-        )
-        .await
-        .unwrap();
-        channel(json!({ "action": "close", "channel": named }))
-            .await
-            .unwrap();
-        assert_eq!(
-            store
-                .conversation(billing.id)
-                .await
-                .unwrap()
-                .unwrap()
-                .child
-                .map(|c| c.state),
-            Some(ChannelState::Done)
-        );
-        assert!(
-            channel(json!({ "action": "tell", "channel": named, "text": "One more thing." }))
-                .await
-                .unwrap_err()
-                .starts_with("Not told: #Billing export is closed"),
-            "a closed channel isn't woken"
-        );
-        assert_eq!(
-            channel(json!({ "action": "close", "channel": named }))
-                .await
-                .unwrap(),
-            "#Billing export is closed already."
-        );
+        assert!(beside(json!({ "action": "read" })).await.is_ok());
     })
     .await;
 }
@@ -343,7 +271,7 @@ async fn a_sweep_retires_main_s_channels_and_tells_main_once_of_the_work_that_ca
         )
         .await
         .unwrap_err()
-        .starts_with("Not told: #Billing export is closed"));
+        .starts_with("Not told: from main, tell a helper"));
     })
     .await;
 }
@@ -362,20 +290,15 @@ async fn a_group_boss_keeps_no_channels() {
         let group = store.ensure(Uuid::new_v4(), &key).await.unwrap();
         store.begin_turn(group.id).await.unwrap();
 
-        for action in ["list", "open"] {
-            assert!(
-                call(
-                    &boss,
-                    group.id,
-                    crate::boss::channels::NAME,
-                    json!({ "action": action, "item": "abc" })
-                )
-                .await
-                .unwrap_err()
-                .starts_with("Channels are kept beside your main conversation"),
-                "{action}"
-            );
-        }
+        let channel = |input: Value| call(&boss, group.id, crate::boss::channels::NAME, input);
+        assert_eq!(
+            channel(json!({ "action": "open", "item": "abc" })).await,
+            Err(crate::boss::channels::RETIRED.to_string())
+        );
+        assert!(channel(json!({ "action": "read", "channel": "abc" }))
+            .await
+            .unwrap_err()
+            .starts_with("Helpers are kept beside your main conversation"));
         assert_eq!(store.children(group.id, true).await.unwrap(), Vec::new());
     })
     .await;
@@ -383,7 +306,9 @@ async fn a_group_boss_keeps_no_channels() {
 
 /// Desk's channel routes, asked with real tokens: a person lists their own
 /// helpers alone, never a channel or a plain thread, retired or not, the
-/// archived asked for too; opening, moving words to, marking, stopping or
+/// archived asked for too, each with the sessions it started or at its
+/// open work, and the pull request under its ask, answered or not, but no
+/// piece of work of its own; opening, moving words to, marking, stopping or
 /// resuming a channel is gone, while a helper is still stopped and resumed;
 /// and another person's are none of theirs.
 #[tokio::test(flavor = "multi_thread")]
@@ -456,11 +381,89 @@ async fn desk_lists_and_stops_only_the_callers_own_helpers_and_says_channels_are
             crate::boss::channels::legacy(bosses, sessions, &anns, Some(&goal), "row-billing")
                 .await;
         let thread = crate::boss::channels::legacy(bosses, sessions, &anns, None, "row-1").await;
-        let ask = Uuid::new_v4();
+        let now = chrono::Utc::now();
+        let invoices = store
+            .add_item(&crate::boss::store::WorkItem {
+                kind: crate::boss::store::ItemKind::Ask,
+                title: "Can you import last month's invoices?".into(),
+                name: Some("Invoice import".into()),
+                ..crate::boss::work::blank(Uuid::new_v4(), anns.id, now, now)
+            })
+            .await
+            .unwrap();
+        let ask = invoices.id;
         let helper = store
             .ensure_helper(Uuid::new_v4(), &anns, ask, "row-help")
             .await
             .unwrap();
+        let [finished, reading, importing, started, elsewhere, earlier] =
+            [(); 6].map(|_| Uuid::new_v4());
+        let pull = |n: u32| format!("https://github.com/example/app/pull/{n}");
+        for (title, parent, holder, held_by, pr, state) in [
+            (
+                "Read the invoices",
+                Some(ask),
+                finished,
+                None,
+                Some(pull(8)),
+                ItemState::Done,
+            ),
+            (
+                "Check the totals",
+                Some(ask),
+                reading,
+                None,
+                None,
+                ItemState::Open,
+            ),
+            (
+                "Import them",
+                None,
+                importing,
+                Some(helper.id),
+                Some(pull(9)),
+                ItemState::Open,
+            ),
+            (
+                "Export the receipts",
+                None,
+                earlier,
+                Some(helper.id),
+                Some(pull(7)),
+                ItemState::Done,
+            ),
+            (
+                "Billing export run",
+                None,
+                elsewhere,
+                None,
+                None,
+                ItemState::Open,
+            ),
+        ] {
+            store
+                .add_item(&WorkItem {
+                    title: title.into(),
+                    parent,
+                    holder: Holder::Session(holder),
+                    held_by,
+                    pr,
+                    state,
+                    ..crate::boss::work::blank(Uuid::new_v4(), anns.id, now, now)
+                })
+                .await
+                .unwrap();
+        }
+        for session in [importing, started] {
+            store
+                .charge(&session.to_string(), helper.id, anns.id)
+                .await
+                .unwrap();
+        }
+        let mut at_work = [reading, importing, started]
+            .map(|s| s.to_string())
+            .to_vec();
+        at_work.sort();
 
         let the_helper_alone = async |when: &str| {
             for archived in ["", "?archived=1"] {
@@ -472,6 +475,17 @@ async fn desk_lists_and_stops_only_the_callers_own_helpers_and_says_channels_are
                 assert_eq!(shown.len(), 1, "{when}{archived}: {read}");
                 assert_eq!(shown[0]["conversation"], json!(helper.id), "{read}");
                 assert_eq!(shown[0]["helps"], json!(ask), "{read}");
+                assert_eq!(shown[0]["name"], "Invoice import", "{read}");
+                assert_eq!(shown[0]["item"], Value::Null, "no piece of work: {read}");
+                assert_eq!(shown[0]["pr"], json!(pull(8)), "{when}{archived}: {read}");
+                let mut sessions: Vec<String> = shown[0]["sessions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|s| s["id"].as_str().unwrap().to_string())
+                    .collect();
+                sessions.sort();
+                assert_eq!(sessions, at_work, "{when}{archived}: {read}");
             }
         };
         the_helper_alone("an earlier build's channels").await;
@@ -549,6 +563,58 @@ async fn desk_lists_and_stops_only_the_callers_own_helpers_and_says_channels_are
         assert_eq!(read["resumed"], "stop");
         assert_eq!(paused().await, None, "its Stop is lifted");
         assert_eq!(resume(helper.id).await.1["resumed"], Value::Null);
+
+        let answered = store.item(ask).await.unwrap().unwrap();
+        store
+            .save_item(&crate::boss::store::WorkItem {
+                state: crate::boss::store::ItemState::Done,
+                ..answered
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        the_helper_alone("its request answered").await;
+
+        let helpers = "/api/desk/conversations/desk/helpers".to_string();
+        for of in [anns.id, billing.id, thread.id] {
+            for change in ["stop", "resume"] {
+                let path = format!("{helpers}/{of}/{change}");
+                let (status, read) = send("POST", path.clone(), &ann_jwt, None).await;
+                assert_eq!(status, StatusCode::NOT_FOUND, "no helper: {path}: {read}");
+            }
+        }
+        for change in ["stop", "resume"] {
+            let path = format!("{helpers}/{}/{change}", helper.id);
+            let (status, read) = send("POST", path.clone(), &bob_jwt, None).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "Bob's {path}: {read}");
+        }
+        assert_eq!(paused().await, None, "nothing stopped it");
+        let (status, read) = send(
+            "POST",
+            format!("{helpers}/{}/stop", helper.id),
+            &ann_jwt,
+            None,
+        )
+        .await;
+        assert_eq!(
+            (status, &read["conversation"], &read["stopped"]),
+            (StatusCode::OK, &json!(helper.id), &json!(true)),
+            "{read}"
+        );
+        assert_eq!(paused().await, Some(PauseWhy::Stop));
+        let (status, read) = send(
+            "POST",
+            format!("{helpers}/{}/resume", helper.id),
+            &ann_jwt,
+            None,
+        )
+        .await;
+        assert_eq!(
+            (status, &read["resumed"]),
+            (StatusCode::OK, &json!("stop")),
+            "{read}"
+        );
+        assert_eq!(paused().await, None, "the thread's Resume lifted its Stop");
 
         let mut retired: Vec<Uuid> = crate::boss::channels::retire(bosses, anns.id)
             .await
