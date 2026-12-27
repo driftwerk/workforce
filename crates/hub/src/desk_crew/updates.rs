@@ -899,6 +899,17 @@ impl CrewHub {
         }
     }
 
+    /// One look at every boss's update, as the loop makes it: whether each
+    /// had one of its own, rather than finding its update held.
+    #[cfg(test)]
+    pub(crate) async fn look_at_update_once(&self) -> bool {
+        let mut looked = true;
+        for (service, o) in self.overseers() {
+            looked &= self.look_at_update(&service, &o).await;
+        }
+        looked
+    }
+
     /// As [`Self::look_at_updates`], each boss's look in a task of its own:
     /// one whose check-in waits for its busy mind ([`super::mind`]) holds
     /// no other boss's update, nor the loop, back.
@@ -1490,7 +1501,11 @@ impl CrewHub {
                 freed.await;
             }
         };
-        tokio::time::timeout(GATHER_WAIT, taken).await.ok()
+        let taken = tokio::time::timeout(GATHER_WAIT, taken).await.ok();
+        if taken.is_none() {
+            tracing::info!(%boss, "a look's gather outlasted the wait for it: going on without the update");
+        }
+        taken
     }
 
     /// A check-in answered `reply` for `p`: what of its decisions, what it
@@ -1855,7 +1870,8 @@ const GATHER_WAIT: std::time::Duration = std::time::Duration::from_secs(2 * 60);
 
 /// A boss's key in one of the crew's sets (its update being looked at, its
 /// update's check-in queued), held by one at a time; let go when dropped,
-/// waking whatever waits for it ([`CrewHub::updating_for`]).
+/// waking whatever waits for it ([`CrewHub::updating_for`]). Held in
+/// memory: one `[desk]` hub per desk store.
 pub(super) struct Hold<'a> {
     set: &'a parking_lot::Mutex<std::collections::HashSet<String>>,
     freed: &'a tokio::sync::Notify,

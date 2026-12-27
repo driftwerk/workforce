@@ -18,9 +18,11 @@ check-in, and the person gets two posts about the same news.
 
 The desk crew (`CrewHub::start` in `desk_driver::mount`) starts only on a hub with
 `[desk] enabled`, the person's Desk hub. A boss hub without Desk returns before the crew
-starts, so a desk store has one crew in one process. `desk_crew::runs_for` says whether a
-crew runs, and the test that a hub without Desk serves no line routes asserts that it
-starts none. That makes the single-process assumption hard to break silently.
+starts, so a desk store has one crew in one process. The holds are in memory, so the fix
+rests on one `[desk]` hub per desk store: two replicas of a Desk hub on one store could
+still post twice, as they could before this change. `desk_crew::runs_for` says whether a
+crew runs for a hub, and the test that a hub without Desk serves no line routes asserts
+that it starts none.
 
 ## The rule
 
@@ -70,7 +72,8 @@ mind:
 - the look's posting phase takes the mind first and the hold second.
 
 Every wake-up runs under the mind. The one wake-up that didn't, in `assignments.rs`
-(`wake_about`), now does, as `stalls.rs` and the wake loop already did.
+(`wake_about`), now does, as `stalls.rs` and the wake loop already did; it still yields to
+the person's own turn first. A wait for a gather that runs out is logged.
 
 ## Edge cases
 
@@ -109,9 +112,13 @@ a writer that holds its first write until the test lets it go:
   writer, holding the update. A wake-up then begins under the mind. Once the writer is let
   go, the person has exactly one post, the only check-in is the wake-up's, it carries the
   update, and the update is told.
-- **The reverse:** the wake-up gathers and waits in the writer, and a look meanwhile finds
-  the update held. Once the writer is let go, the person has exactly one post, carrying the
-  update, and the look adds none.
+- **The reverse:** the wake-up gathers and waits in the writer, and a look meanwhile is
+  turned away, finding the update held. Once the writer is let go, the person has exactly
+  one post, carrying the update, and a look after adds none.
+- **A wake-up with no reply:** the model refuses its check-in, the update stays handed, and
+  the next look posts it once in a check-in of its own.
+- **Looks behind a busy mind:** one look's check-in waits for the mind, a second look queues
+  nothing more, and once the mind is free there is one post.
 - `at_suggest_the_check_in_is_the_one_post` is unchanged.
 - `a_hub_without_desk_serves_no_line_routes` asserts that no crew starts.
 

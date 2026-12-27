@@ -631,10 +631,16 @@ fn woken(crew: &Arc<CrewHub>) -> tokio::task::JoinHandle<bool> {
     })
 }
 
-/// The person was told once since `since`: one post, the wake-up's
-/// check-in carrying the update, no update of its own, and the update
-/// told.
-async fn told_once(overseer: &AgentService, d: &Desk, since: chrono::DateTime<chrono::Utc>) {
+/// The person was told once since `since`: one post, the last of
+/// `check_ins` check-ins carrying the update (a wake-up's when `by_wake`,
+/// else one of its own), no update of its own, and the update told.
+async fn told_once(
+    overseer: &AgentService,
+    d: &Desk,
+    since: chrono::DateTime<chrono::Utc>,
+    check_ins: i64,
+    by_wake: bool,
+) {
     let dm = overseer
         .sessions
         .find(DESK_CHANNEL, PERSON)
@@ -649,14 +655,14 @@ async fn told_once(overseer: &AgentService, d: &Desk, since: chrono::DateTime<ch
     assert!(updates(overseer).is_empty(), "no update of its own");
     assert_eq!(
         d.store().wake_ups_since("desk", since).await.unwrap(),
-        1,
-        "one check-in"
+        check_ins,
+        "check-ins"
     );
     let c = d.store().latest_check_in("desk").await.unwrap().unwrap();
     assert!(
-        c.prompt.contains("Here is what happened on the crew")
-            && c.prompt.contains("Your update to the person is due"),
-        "the wake-up's, carrying the update: {}",
+        c.prompt.contains("Your update to the person is due")
+            && c.prompt.contains("Here is what happened on the crew") == by_wake,
+        "carrying the update: {}",
         c.prompt
     );
     let state = d
@@ -669,8 +675,8 @@ async fn told_once(overseer: &AgentService, d: &Desk, since: chrono::DateTime<ch
 }
 
 /// A wake-up while a look is gathering the update waits for the gather,
-/// then carries the update: the look's own check-in finds it claimed and
-/// posts nothing.
+/// then carries the update: the look's own check-in finds it told when it
+/// reads it again under the boss's mind, and posts nothing.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_wake_up_beside_a_look_mid_gather_carries_its_update_as_the_one_post() {
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
@@ -698,7 +704,7 @@ async fn a_wake_up_beside_a_look_mid_gather_carries_its_update_as_the_one_post()
         writer.open.notify_one();
         assert!(wake.await.unwrap(), "the wake-up ran");
         looking.await.unwrap();
-        told_once(&overseer, &d, since).await;
+        told_once(&overseer, &d, since, 1, true).await;
     })
     .await;
 }
@@ -716,11 +722,85 @@ async fn a_look_beside_a_wake_up_mid_gather_adds_no_post_of_its_own() {
             writer.entered().then_some(())
         })
         .await;
-        // The look runs through while the wake-up holds the update.
-        crew.look_at_updates().await;
+        assert!(
+            !crew.look_at_update_once().await,
+            "the wake-up holds the update"
+        );
         writer.open.notify_one();
         assert!(wake.await.unwrap(), "the wake-up ran");
-        told_once(&overseer, &d, since).await;
+        crew.look_at_updates().await;
+        told_once(&overseer, &d, since, 1, true).await;
+    })
+    .await;
+}
+
+/// A wake-up whose check-in gets no reply leaves the update it carried
+/// for the next look, which posts it once in a check-in of its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_update_a_wake_up_carried_unanswered_goes_with_the_next_look() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let since = chrono::Utc::now();
+        let (overseer, crew, d, writer, llm) = suggesting_by_hand(dir.path(), pool).await;
+        let down = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let is_down = Arc::clone(&down);
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/v1/chat/completions"))
+            .and(move |_: &wiremock::Request| is_down.load(std::sync::atomic::Ordering::SeqCst))
+            .respond_with(
+                wiremock::ResponseTemplate::new(400)
+                    .set_body_json(json!({"error": {"message": "down"}})),
+            )
+            .with_priority(1)
+            .mount(&llm)
+            .await;
+        writer.open.notify_one();
+        assert!(!woken(&crew).await.unwrap(), "no reply");
+        down.store(false, std::sync::atomic::Ordering::SeqCst);
+        crew.look_at_updates().await;
+        told_once(&overseer, &d, since, 2, false).await;
+    })
+    .await;
+}
+
+/// Looks while the boss's mind is busy queue one check-in of its own for
+/// the update between them, which posts it once the mind is free.
+#[tokio::test(flavor = "multi_thread")]
+async fn looks_behind_a_busy_mind_queue_one_check_in_for_the_update() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let since = chrono::Utc::now();
+        let (overseer, crew, d, writer, _llm) = suggesting_by_hand(dir.path(), pool).await;
+        writer.open.notify_one();
+        let free = Arc::new(tokio::sync::Notify::new());
+        let busy = {
+            let (crew, free) = (Arc::clone(&crew), Arc::clone(&free));
+            tokio::spawn(async move { crew.with_mind("desk", "a test", free.notified()).await })
+        };
+        eventually("the mind busy", async || {
+            (!crew.mind_free("desk")).then_some(())
+        })
+        .await;
+        // Looks until one writes the update, which then waits for the mind.
+        let queued = {
+            let (crew, writer) = (Arc::clone(&crew), Arc::clone(&writer));
+            tokio::spawn(async move {
+                while !writer.entered() {
+                    crew.look_at_update_once().await;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+        };
+        eventually("a check-in queued", async || {
+            crew.handing.lock().contains("desk").then_some(())
+        })
+        .await;
+        assert!(crew.look_at_update_once().await, "a look of its own");
+        assert!(!queued.is_finished(), "the first still waits for the mind");
+        free.notify_one();
+        busy.await.unwrap();
+        queued.await.unwrap();
+        told_once(&overseer, &d, since, 1, false).await;
     })
     .await;
 }
