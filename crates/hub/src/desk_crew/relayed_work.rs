@@ -646,8 +646,13 @@ impl CrewHub {
                 let request = v
                     .pending
                     .as_ref()
+                    // At Act fully its decision call decides it: handed only
+                    // once that no longer does, as a boss's own here is.
                     .filter(|p| {
-                        p.answerable && p.request.is_some() && c.wheel == Wheel::Boss && !unbound
+                        p.answerable
+                            && p.request.is_some()
+                            && c.wheel == Wheel::Boss
+                            && !(unbound && self.still_deciding(p))
                     })
                     .map(|p| Frame {
                         id: p.id.to_string(),

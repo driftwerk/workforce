@@ -20,7 +20,16 @@ pub(crate) struct Of {
     /// the boss is told of this one.
     #[serde(default)]
     pub told: bool,
+    /// Only its session's terminal asks it now, where no answer from Desk
+    /// reaches it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub terminal: bool,
 }
+
+/// What brings a request only its session's terminal asks back to Desk, for
+/// a boss Desk doesn't clear that dialog for (one relayed from its home).
+pub(crate) const CLEARS_IT: &str = "interrupt its session, which clears that dialog, then tell it \
+    to run the call again: it asks in Desk again";
 
 impl Of {
     fn with_text(self, f: impl Fn(String) -> String) -> Self {
@@ -89,7 +98,11 @@ pub(crate) enum Left {
         of: Option<Of>,
     },
     /// Its request is the person's again: Act fully isn't in force for it.
-    YoursAgain { session: String },
+    YoursAgain {
+        session: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        of: Option<Of>,
+    },
     /// `more` of the oldest of these made room for newer ones before they
     /// were said.
     Crowded { more: usize },
@@ -99,15 +112,25 @@ impl Left {
     /// The request it is about, when it says.
     pub(crate) fn of(&self) -> Option<&Of> {
         match self {
-            Self::Waits { of, .. } | Self::Slow { of, .. } => of.as_ref(),
+            Self::Waits { of, .. } | Self::Slow { of, .. } | Self::YoursAgain { of, .. } => {
+                of.as_ref()
+            }
             _ => None,
         }
     }
 
     /// It, the person told the same already: only its boss is told.
-    pub(crate) fn told_already(mut self) -> Self {
-        if let Self::Waits { of: Some(o), .. } | Self::Slow { of: Some(o), .. } = &mut self {
-            o.told = true;
+    pub(crate) fn told_already(self) -> Self {
+        self.told(true)
+    }
+
+    /// It, the person `told` the same already or not.
+    pub(crate) fn told(mut self, told: bool) -> Self {
+        if let Self::Waits { of: Some(o), .. }
+        | Self::Slow { of: Some(o), .. }
+        | Self::YoursAgain { of: Some(o), .. } = &mut self
+        {
+            o.told = told;
         }
         self
     }
@@ -154,7 +177,7 @@ impl Left {
                 ),
                 false => format!("{session} asks for {ask}: {why}"),
             },
-            Self::YoursAgain { session } => format!(
+            Self::YoursAgain { session, .. } => format!(
                 "{session}'s request is yours again: Act fully isn't in force for it now, so I didn't do what I decided"
             ),
             Self::Crowded { more } => format!(
@@ -225,8 +248,9 @@ impl Left {
                 given_up,
                 of: of.map(|o| o.with_text(f)),
             },
-            Self::YoursAgain { session } => Self::YoursAgain {
+            Self::YoursAgain { session, of } => Self::YoursAgain {
                 session: f(session),
+                of: of.map(|o| o.with_text(f)),
             },
             Self::Crowded { more } => Self::Crowded { more },
         }

@@ -185,3 +185,68 @@ fn what_a_machine_names_is_one_capped_line_and_its_class_one_desk_knows() {
     assert!(first.chars().count() < 400, "{first}");
     assert!(first.contains("allow a other step (Bash)"), "{first}");
 }
+
+#[test]
+fn a_request_no_call_decides_there_is_the_same_notice_as_one_that_does() {
+    let (vel9, id) = (Uuid::new_v4(), Uuid::new_v4());
+    let mut t = take(vel9, Uuid::new_v4(), id, id, id);
+    t.requests = serde_json::from_value(json!([
+        {"id": id, "subject": vel9, "hop": 0,
+         "line": format!("VEL-9 ({vel9}) waits on a request: Bash: gh pr merge 7 (approval_id {id})")}
+    ]))
+    .unwrap();
+    let n = taken("devbox", &t, at(5))
+        .into_iter()
+        .map(|h| h.to(Uuid::nil()))
+        .find(|n| n.kind == NoticeKind::Request)
+        .expect("its notice");
+    assert_eq!(n.dedupe, format!("request:{id}"));
+    assert!(n.text.contains("gh pr merge 7"), "{}", n.text);
+    assert!(
+        n.text.ends_with(&format!("crew.decide (request {id}).")),
+        "{}",
+        n.text
+    );
+}
+
+#[test]
+fn what_is_left_of_a_request_says_what_its_boss_can_still_do() {
+    let (session, approval) = (Uuid::new_v4(), Uuid::new_v4());
+    let of = |terminal: bool| crate::desk_crew::left::Of {
+        session,
+        approval,
+        failed: None,
+        told: true,
+        terminal,
+    };
+    let waits = |terminal: bool| Left::Waits {
+        session: "VEL-9".into(),
+        ask: "`gh pr merge 7`".into(),
+        why: "its link went down".into(),
+        of: Some(of(terminal)),
+    };
+    let text = |l: &Left| {
+        left("devbox", Uuid::new_v4(), l, at(5))
+            .expect("its notice")
+            .to(Uuid::nil())
+            .text
+    };
+    let decide = format!("crew.decide (request {approval})");
+    assert!(text(&waits(false)).contains(&decide));
+    let terminal = text(&waits(true));
+    assert!(terminal.contains("interrupt its session") && !terminal.contains(&decide));
+    let again = Left::YoursAgain {
+        session: "VEL-9".into(),
+        of: Some(of(false)),
+    };
+    let again = text(&again);
+    assert!(
+        again.contains("lapsed") && again.contains(&decide),
+        "{again}"
+    );
+    let old = Left::YoursAgain {
+        session: "VEL-9".into(),
+        of: None,
+    };
+    assert!(left("devbox", Uuid::new_v4(), &old, at(5)).is_none());
+}

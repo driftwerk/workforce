@@ -411,6 +411,7 @@ pub(super) fn decide_loop(
                             &by.party.id,
                             Left::YoursAgain {
                                 session: view.label().to_string(),
+                                of: view.pending.as_ref().map(|p| of_request(view, p, None)),
                             },
                         )
                         .await;
@@ -556,6 +557,7 @@ fn of_request(view: &SessionView, p: &PendingApproval, failed: Option<String>) -
         approval: p.id,
         failed,
         told: false,
+        terminal: !p.answerable,
     }
 }
 
@@ -667,7 +669,35 @@ impl CrewHub {
             // session is theirs: nothing is said or done of it until they
             // are quiet. One the boss had and let go to the person was said
             // then.
-            if self.person_has_questions(&view, &boss) || asked.contains(&p.id) {
+            if self.person_has_questions(&view, &boss) {
+                return Outcome::Soon;
+            }
+            if asked.contains(&p.id) {
+                // Desk held it for its time: a boss relayed from its home,
+                // told then how to decide it, is told once what does now.
+                if super::relayed_decide::relayed_party(&boss) {
+                    let why =
+                        "Desk held it as long as it holds one, and only its session's terminal \
+                               asks it now";
+                    let _ = tx.send(Said {
+                        session: view.id,
+                        approval: p.id,
+                        boss: boss.clone(),
+                        why: why.into(),
+                        left: Some(
+                            Left::Waits {
+                                session: view.label().to_string(),
+                                ask: quoted(&shown(&p)),
+                                why: why.into(),
+                                of: Some(of_request(&view, &p, None)),
+                            }
+                            .told_already(),
+                        ),
+                        again: None,
+                        answerable: false,
+                        retry: false,
+                    });
+                }
                 return Outcome::Soon;
             }
             // A boss on another hub can't press keys here.
@@ -977,12 +1007,11 @@ impl CrewHub {
         boss: &str,
     ) -> Option<String> {
         if !p.answerable {
-            return Some(
+            return Some(format!(
                 "it asks in its terminal's own dialog now (Desk holds a request for a time, an hour \
-                 unless set otherwise), where no answer from Desk reaches it: interrupt its \
-                 session, which clears that dialog, then tell it to run the call again"
-                    .into(),
-            );
+                 unless set otherwise), where no answer from Desk reaches it: {}",
+                super::left::CLEARS_IT
+            ));
         }
         if !p.choices.is_empty() && !seen_whole(p) {
             return Some("Desk didn't see all of what it runs, so it's the person's".into());
@@ -1070,16 +1099,24 @@ impl CrewHub {
         // This hub's own boss, or one on another hub served from a grant
         // here, whose call is made on its own hub ([`super::remote_decide`]).
         let Some(decider) = self.decider_of(boss, view) else {
+            // One relayed from its home, whose grant no longer holds the
+            // session as this began: tried again, each wait longer, both its
+            // boss and the person told, then the person's.
+            if super::relayed_decide::relayed_party(boss) {
+                let failed = super::relayed_decide::not_in_force().said();
+                if self.failed_again(p.id) < RETRIES {
+                    tracing::warn!(session = %view.id, request = %p.id, %boss, "a request's boss lapsed as it was to be decided: tried again");
+                    return Outcome::Retry {
+                        why: slow("it's yours to answer"),
+                        failed,
+                    };
+                }
+                return self.left_not_in_force(boss, view, p, &failed).await;
+            }
             // A boss on another hub whose grant no longer holds the session
             // while its charge does: nobody decides it, so it's the person's.
             if workforce_desk::grant::is_served(boss) {
                 self.left_by_served(boss, view.id, p.id);
-            }
-            // One relayed from its home, whose word lapsed as this began: it
-            // is looked at again, and decided once its home holds it again.
-            if super::relayed_decide::relayed_party(boss) {
-                tracing::warn!(session = %view.id, request = %p.id, %boss, "a request's boss lapsed as it was to be decided: looked at again");
-                return Outcome::Handed;
             }
             return Outcome::NotOurs;
         };
@@ -1175,6 +1212,8 @@ impl CrewHub {
         let asking = super::relayed_decide::Asking::of(view, p, class);
         // What a call of its own that decided it spent, when one did.
         let mut called = None;
+        // The jobs its home said with the answer that decided it.
+        let mut jobs = None;
         // Asked at most twice.
         for prompt in std::iter::repeat_n(prompt.as_deref(), 2).flatten() {
             match tokio::time::timeout(WITHIN, self.decide_by(&decider, prompt, Some(&asking)))
@@ -1184,6 +1223,7 @@ impl CrewHub {
                     Some(v) => {
                         decided = Some(v);
                         called = Some(c.spent);
+                        jobs = c.jobs;
                         break;
                     }
                     None => {
@@ -1318,12 +1358,10 @@ impl CrewHub {
         // An irreversible request on a job another session holds, as
         // irreversible: never the boss's to allow (R5), the person's.
         if matches!(verdict, Verdict::Allow(_)) {
-            // A boss relayed from the home: its jobs come with each answer.
+            // A boss relayed from the home: its jobs come with each answer,
+            // which is judged by those alone, never by an earlier answer's.
             let home = match super::relayed_decide::relayed_party(boss) {
-                true => view
-                    .group
-                    .as_ref()
-                    .and_then(|g| self.relayed_held(boss, &g.id)),
+                true => jobs,
                 false => Some(Vec::new()),
             };
             // This hub's own boss at Act fully in force allows it all the
@@ -1791,6 +1829,7 @@ pub(crate) async fn decision_call(
             tokens_in: tokens.input + tokens.cache_creation + tokens.cache_read,
             tokens_out: tokens.output,
         }),
+        jobs: None,
     })
 }
 
@@ -1800,11 +1839,19 @@ pub(crate) async fn decision_call(
 pub(crate) struct Called {
     pub(crate) text: String,
     pub(crate) spent: Option<Spend>,
+    /// The irreversible jobs the home of a boss relayed from it says that
+    /// boss holds, said with this very answer: what it is judged by (R5).
+    /// None when it didn't say, and for every other boss.
+    pub(crate) jobs: Option<Vec<workforce_desk::assignment::Assignment>>,
 }
 
 impl From<String> for Called {
     fn from(text: String) -> Self {
-        Self { text, spent: None }
+        Self {
+            text,
+            spent: None,
+            jobs: None,
+        }
     }
 }
 
