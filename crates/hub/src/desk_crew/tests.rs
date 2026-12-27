@@ -1161,7 +1161,7 @@ pub(crate) async fn overseeing(
 }
 
 /// [`overseeing`], its crew keeping `timing`.
-async fn overseeing_at(
+pub(crate) async fn overseeing_at(
     dir: &Path,
     pool: workforce_postgres::PostgresPool,
     reply: &str,

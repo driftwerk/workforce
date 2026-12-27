@@ -134,19 +134,41 @@ fn superseded(asks: &[Notice]) -> HashSet<i64> {
         .collect()
 }
 
+/// Before when, at `now`, a replica's claim on a question to give the
+/// person lapsed: as `crew` times its sweep, or by the clock with none.
+pub(crate) fn claims_lapsed(crew: Option<&CrewHub>, now: DateTime<Utc>) -> DateTime<Utc> {
+    now - crew.map_or_else(
+        || chrono::Duration::minutes(CLAIM_MINUTES.into()),
+        |c| c.minutes(CLAIM_MINUTES),
+    )
+}
+
 /// The seqs of the questions sessions asked the boss `agent` in
-/// `conversation` that are known to be answered. One that can't be looked
-/// up isn't: whoever is asked it again looks past it once it is.
+/// `conversation`, of all a close may ask of its main
+/// ([`BossStore::unfinished_asks`]), that are known to be answered: as
+/// well, one a turn finished that no Desk here has shown past its
+/// patience, as [`outwaited`] takes it in a sweep. One that can't be
+/// looked up isn't: whoever is asked it again looks past it once it is.
 pub(crate) async fn settled_in(
     crew: &CrewHub,
     store: &dyn BossStore,
     agent: &str,
     conversation: Uuid,
 ) -> Result<Vec<i64>> {
-    let asks = store.open_asks(conversation, usize::MAX).await?;
+    let asks = store.unfinished_asks(conversation).await?;
+    let now = store.now().await?;
+    let bound = crew
+        .service(agent)
+        .map(|s| crew.waiting_bound(agent, &crew.oversight_of(&s)))
+        .unwrap_or_default();
+    let patience = bound + crew.minutes(NOT_YET_MINUTES);
     let mut settled = superseded(&asks);
     for n in &asks {
-        match waiting(crew, agent, n).await {
+        let standing = waiting(crew, agent, n).await.map(|standing| match n.state {
+            NoticeState::Done => outwaited(standing, now - n.recorded_at, patience),
+            NoticeState::Pending | NoticeState::Given => standing,
+        });
+        match standing {
             Ok(Unanswered::Settled) => {
                 settled.insert(n.seq);
             }

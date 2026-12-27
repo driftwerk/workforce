@@ -115,14 +115,7 @@ impl Rows {
             .filter(|n| n.notice.conversation == id && n.state != NoticeState::Done)
             .filter_map(|n| told(n).map(|notice| (notice, n.ended_well, n.phone)))
             .collect();
-        let mut said = false;
-        for (notice, well, phone) in &left {
-            let seq = self.record_ended(notice, *well)?;
-            if let Some(told) = seq.and_then(|seq| self.inbox.get_mut(&seq)) {
-                told.phone = *phone;
-            }
-            said |= seq.is_some();
-        }
+        let said = self.copied(&left)?;
         for n in self.notices(id).filter(|n| n.state != NoticeState::Done) {
             n.state = NoticeState::Done;
             n.done_at = Some(now);
@@ -131,38 +124,51 @@ impl Rows {
         Ok(said)
     }
 
-    /// Asks `root` each question its child `id` was asked and left
-    /// unanswered ([`unanswered`]), but for those `settled` names: as it
-    /// was asked, from the phone it came from, once however often. Then
-    /// looks past all `id` was asked, at `now`. Whether `root` was asked any.
+    /// Records each of `copies`, the watch it tells of having ended as
+    /// said, from the phone it came from: whether any was.
+    fn copied(&mut self, copies: &[(NewNotice, Option<bool>, Option<Uuid>)]) -> Result<bool> {
+        let mut recorded = false;
+        for (notice, well, phone) in copies {
+            let seq = self.record_ended(notice, *well)?;
+            if let Some(n) = seq.and_then(|seq| self.inbox.get_mut(&seq)) {
+                n.phone = *phone;
+            }
+            recorded |= seq.is_some();
+        }
+        Ok(recorded)
+    }
+
+    /// Asks `root` each question its child `id` left
+    /// ([`Notice::asked_left`], claims lapsed before `lapsed_before`), but
+    /// for those `settled` names, and looks past each at `now`: as it was
+    /// asked, from the phone it came from, once however often. Whether
+    /// `root` was asked any.
     fn asks_moved(
         &mut self,
         id: Uuid,
         root: Uuid,
         settled: &[i64],
+        lapsed_before: DateTime<Utc>,
         now: DateTime<Utc>,
     ) -> Result<bool> {
-        let moved: Vec<(NewNotice, Option<Uuid>)> = self
+        let moved: Vec<(NewNotice, Option<bool>, Option<Uuid>)> = self
             .inbox
             .values()
-            .filter(|n| n.notice.conversation == id && unanswered(n) && !settled.contains(&n.seq))
+            .filter(|n| {
+                n.notice.conversation == id
+                    && n.asked_left(lapsed_before)
+                    && !settled.contains(&n.seq)
+            })
             .map(|n| {
                 let notice = NewNotice {
                     conversation: root,
                     ..n.notice.clone()
                 };
-                (notice, n.phone)
+                (notice, None, n.phone)
             })
             .collect();
-        let mut asked = false;
-        for (notice, phone) in &moved {
-            let seq = self.record(notice)?;
-            if let Some(n) = seq.and_then(|seq| self.inbox.get_mut(&seq)) {
-                n.phone = *phone;
-            }
-            asked |= seq.is_some();
-        }
-        for n in self.notices(id).filter(|n| unanswered(n)) {
+        let asked = self.copied(&moved)?;
+        for n in self.notices(id).filter(|n| n.asked_left(lapsed_before)) {
             n.waited_at = Some(now);
         }
         Ok(asked)
@@ -187,8 +193,9 @@ impl Rows {
         ids
     }
 
-    /// Whether [`BossStore::retire`] retires `c`, a child of `main`.
-    fn retiring(&self, main: Uuid, c: &Conversation) -> bool {
+    /// Whether [`BossStore::retire`] retires `c`, a child of `main`, claims
+    /// lapsed before `lapsed_before`.
+    fn retiring(&self, main: Uuid, c: &Conversation, lapsed_before: DateTime<Utc>) -> bool {
         c.child.as_ref().is_some_and(|k| {
             k.parent == main
                 && !k.helper
@@ -197,7 +204,7 @@ impl Rows {
                     || k.state != ChannelState::Archived
                     || self.inbox.values().any(|n| {
                         n.notice.conversation == c.id
-                            && (n.state != NoticeState::Done || unanswered(n))
+                            && (n.state != NoticeState::Done || n.asked_open(lapsed_before))
                     })
                     || self
                         .items
@@ -205,14 +212,6 @@ impl Rows {
                         .any(|i| i.held_by == Some(c.id) && i.conversation == k.parent))
         })
     }
-}
-
-/// Whether `n` is a question its conversation's boss was asked and never
-/// looked past, or looked past while no turn finished it and none gave it
-/// the person.
-fn unanswered(n: &Notice) -> bool {
-    n.notice.kind == NoticeKind::Asked
-        && (n.waited_at.is_none() || (n.state != NoticeState::Done && n.wait_claimed_at.is_none()))
 }
 
 #[cfg(test)]
@@ -672,6 +671,7 @@ impl BossStore for MemoryBossStore {
         starts: i64,
         note: &str,
         settled: &[i64],
+        lapsed_before: DateTime<Utc>,
         told: &(dyn for<'n> Fn(&'n Notice) -> Option<NewNotice> + Send + Sync),
     ) -> Result<Option<(Conversation, bool)>> {
         let now = Utc::now();
@@ -691,7 +691,7 @@ impl BossStore for MemoryBossStore {
             archived_at: child.archived_at.or(Some(now)),
             ..child.clone()
         };
-        let asked = rows.asks_moved(id, root, settled, now)?;
+        let asked = rows.asks_moved(id, root, settled, lapsed_before, now)?;
         let said = rows.left(id, note, now, told)?;
         rows.given_back(id, root);
         Ok(Some((rows.conversation(id)?.clone(), asked || said)))
@@ -743,9 +743,29 @@ impl BossStore for MemoryBossStore {
         }))
     }
 
-    async fn retire_due(&self, main: Uuid) -> Result<bool> {
+    async fn retire_due(&self, main: Uuid, lapsed_before: DateTime<Utc>) -> Result<bool> {
         let rows = self.rows.lock();
-        Ok(rows.conversations.values().any(|c| rows.retiring(main, c)))
+        Ok(rows
+            .conversations
+            .values()
+            .any(|c| rows.retiring(main, c, lapsed_before)))
+    }
+
+    async fn helpers_left(
+        &self,
+        main: Uuid,
+        lapsed_before: DateTime<Utc>,
+    ) -> Result<Vec<Conversation>> {
+        let rows = self.rows.lock();
+        Ok(rows.sorted(|c| {
+            c.child
+                .as_ref()
+                .is_some_and(|k| k.parent == main && k.helper && k.state == ChannelState::Archived)
+                && rows
+                    .inbox
+                    .values()
+                    .any(|n| n.notice.conversation == c.id && n.asked_open(lapsed_before))
+        }))
     }
 
     async fn retire(
@@ -753,13 +773,14 @@ impl BossStore for MemoryBossStore {
         main: Uuid,
         note: &str,
         settled: &[i64],
+        lapsed_before: DateTime<Utc>,
         told: &(dyn for<'n> Fn(&'n Conversation, &'n Notice) -> Option<NewNotice> + Send + Sync),
         back: &(dyn for<'w> Fn(&'w [WorkItem], &'w [WorkItem]) -> Option<NewNotice> + Send + Sync),
     ) -> Result<Vec<Conversation>> {
         let now = Utc::now();
         let mut rows = self.rows.lock();
         let due: Vec<Uuid> = rows
-            .sorted(|c| rows.retiring(main, c))
+            .sorted(|c| rows.retiring(main, c, lapsed_before))
             .into_iter()
             .map(|c| c.id)
             .collect();
@@ -781,7 +802,7 @@ impl BossStore for MemoryBossStore {
                 ..child.clone()
             };
             let c = c.clone();
-            rows.asks_moved(id, main, settled, now)?;
+            rows.asks_moved(id, main, settled, lapsed_before, now)?;
             rows.left(id, note, now, |n| told(&c, n))?;
             let given = rows.given_back(id, main);
             if c.stopped_by_person() {
@@ -1389,6 +1410,19 @@ impl BossStore for MemoryBossStore {
             .notices(conversation)
             .filter(|n| n.notice.kind == NoticeKind::Asked && n.waited_at.is_none())
             .take(limit)
+            .map(|n| n.clone())
+            .collect())
+    }
+
+    async fn unfinished_asks(&self, conversation: Uuid) -> Result<Vec<Notice>> {
+        Ok(self
+            .rows
+            .lock()
+            .notices(conversation)
+            .filter(|n| {
+                n.notice.kind == NoticeKind::Asked
+                    && (n.waited_at.is_none() || n.state != NoticeState::Done)
+            })
             .map(|n| n.clone())
             .collect())
     }

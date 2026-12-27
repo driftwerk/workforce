@@ -20,8 +20,9 @@ use crate::desk_crew::tests::decides_at_once::{
     asked as requested, behavior, calls_about, decides, THEIRS,
 };
 use crate::desk_crew::tests::{
-    eventually, hook, hook_url, new_session, overseeing, ticket_doing, PERSON,
+    eventually, hook, hook_url, new_session, overseeing, overseeing_at, ticket_doing, FAST, PERSON,
 };
+use crate::desk_crew::Timing;
 
 const BOSS: &str = "desk";
 
@@ -733,23 +734,33 @@ async fn bossed(
     Uuid,
     wiremock::MockServer,
 ) {
-    bossed_on(dir, pool, store, oversight, Arc::new(LocalBus::default())).await
+    bossed_on(
+        dir,
+        pool,
+        store,
+        oversight,
+        Arc::new(LocalBus::default()),
+        FAST,
+    )
+    .await
 }
 
-/// [`bossed`], its notices' conversations woken on `bus`.
+/// [`bossed`], its notices' conversations woken on `bus`, its crew keeping
+/// `timing`.
 async fn bossed_on(
     dir: &std::path::Path,
     pool: PostgresPool,
     store: &Arc<dyn BossStore>,
     oversight: &str,
     bus: Arc<dyn crate::boss::BossBus>,
+    timing: Timing,
 ) -> (
     Arc<CrewHub>,
     workforce_desk::Desk,
     Uuid,
     wiremock::MockServer,
 ) {
-    let (_overseer, crew, d, llm) = overseeing(dir, pool, "ok", oversight, &[]).await;
+    let (_overseer, crew, d, llm) = overseeing_at(dir, pool, "ok", oversight, &[], timing).await;
     install(
         &crew,
         &Bosses {
@@ -911,8 +922,15 @@ async fn a_notice_kicks_its_conversation_once_written() {
         let dir = tempfile::tempdir().unwrap();
         let bus = Arc::new(LocalBus::default());
         let mut kicks = bus.kicks().await.unwrap();
-        let (_crew, d, conversation, _llm) =
-            bossed_on(dir.path(), pool, &store, CONVERSING, Arc::clone(&bus) as _).await;
+        let (_crew, d, conversation, _llm) = bossed_on(
+            dir.path(),
+            pool,
+            &store,
+            CONVERSING,
+            Arc::clone(&bus) as _,
+            FAST,
+        )
+        .await;
         let s = new_session(&d, dir.path(), "acme-web").await;
         let url = hook_url(dir.path(), s.id).await;
         hook(
@@ -1843,8 +1861,8 @@ async fn a_question_left_by_an_ended_helper_reaches_the_person() {
 
 /// As a channel is retired, what no Desk here can show was asked of it is
 /// not taken as answered: a session on another machine's question, or an
-/// ask on a line this hub doesn't have, is asked of main. What the person
-/// answered already is not.
+/// ask on a line this hub doesn't have, is asked of main, looked past or
+/// not. What the person answered already is not, looked past or not.
 #[tokio::test(flavor = "multi_thread")]
 async fn what_no_desk_here_shows_is_asked_of_main_as_its_channel_retires() {
     with_stores(|pool, store| async move {
@@ -1878,10 +1896,31 @@ async fn what_no_desk_here_shows_is_asked_of_main_as_its_channel_retires() {
         d.line_answer(answered, workforce_desk::LineSender::Person, "main".into())
             .await
             .unwrap();
+        let asked_again = d
+            .line_call(
+                s.id,
+                "ask",
+                &json!({"to": BOSS, "text": "And the tag?", "wait_seconds": 60}),
+                Some(std::time::Duration::from_millis(10)),
+            )
+            .await
+            .unwrap();
+        let looked: Uuid = serde_json::from_value(asked_again["id"].clone()).unwrap();
+        d.line_answer(looked, workforce_desk::LineSender::Person, "v2".into())
+            .await
+            .unwrap();
         let elsewhere = format!("asked:studio-mini/{}:7", Uuid::new_v4());
         let unknown = format!("asked:{}", Uuid::new_v4());
         let settled = format!("asked:{answered}");
-        for dedupe in [&elsewhere, &unknown, &settled] {
+        let settled_looked = format!("asked:{looked}");
+        let unseen_looked = format!("asked:studio-mini/{}:8", Uuid::new_v4());
+        for dedupe in [
+            &elsewhere,
+            &unknown,
+            &settled,
+            &settled_looked,
+            &unseen_looked,
+        ] {
             let asked = NewNotice {
                 conversation: channel.id,
                 kind: NoticeKind::Asked,
@@ -1892,7 +1931,10 @@ async fn what_no_desk_here_shows_is_asked_of_main_as_its_channel_retires() {
                 at: Utc::now(),
                 digest: None,
             };
-            store.record(&asked).await.unwrap().unwrap();
+            let seq = store.record(&asked).await.unwrap().unwrap();
+            if [&settled_looked, &unseen_looked].contains(&dedupe) {
+                assert!(store.mark_waited(channel.id, seq).await.unwrap());
+            }
         }
 
         let bosses = Bosses::local(Arc::clone(&store));
@@ -1910,14 +1952,29 @@ async fn what_no_desk_here_shows_is_asked_of_main_as_its_channel_retires() {
             .into_iter()
             .map(|n| n.notice.dedupe)
             .collect();
-        assert_eq!(moved, [elsewhere, unknown].into());
+        assert_eq!(
+            moved,
+            [elsewhere, unknown, unseen_looked].into(),
+            "nor what a sweep looked past as answered, while no turn took it"
+        );
         assert_eq!(store.open_asks(channel.id, 10).await.unwrap(), Vec::new());
     })
     .await;
 }
 
-/// Long enough past the bound that what no Desk here shows is looked past.
-const PAST_PATIENCE: std::time::Duration = std::time::Duration::from_millis(7_500);
+/// A crew whose minute is 20 ms: [`FOLLOWING`]'s fair chance to answer is
+/// 200 ms, and its patience with what no Desk here shows 1.4 s.
+const BRISK: Timing = Timing {
+    minute: std::time::Duration::from_millis(20),
+    ..FAST
+};
+
+/// Past [`BRISK`]'s fair chance to answer.
+const PAST_THE_BRISK_BOUND: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// Long enough past [`BRISK`]'s bound that what no Desk here shows is
+/// looked past.
+const PAST_PATIENCE: std::time::Duration = std::time::Duration::from_millis(1_600);
 
 /// What a session no Desk here shows asked, its notice keyed `dedupe`, is
 /// not taken as answered past the bound: it waits on its boss, and is
@@ -1925,7 +1982,15 @@ const PAST_PATIENCE: std::time::Duration = std::time::Duration::from_millis(7_50
 async fn unseen_waits_its_patience(dedupe: String) {
     with_stores(|pool, store| async move {
         let dir = tempfile::tempdir().unwrap();
-        let (crew, _d, conversation, _llm) = bossed(dir.path(), pool, &store, FOLLOWING).await;
+        let (crew, _d, conversation, _llm) = bossed_on(
+            dir.path(),
+            pool,
+            &store,
+            FOLLOWING,
+            Arc::new(LocalBus::default()),
+            BRISK,
+        )
+        .await;
         let main = store.conversation(conversation).await.unwrap().unwrap();
         let child = store
             .ensure_child(Uuid::new_v4(), &main, None, "row-1")
@@ -1944,7 +2009,7 @@ async fn unseen_waits_its_patience(dedupe: String) {
         store.record(&asked).await.unwrap().unwrap();
         let replica = Arc::clone(crew.conversation_notices().unwrap());
 
-        tokio::time::sleep(PAST_THE_BOUND).await;
+        tokio::time::sleep(PAST_THE_BRISK_BOUND).await;
         replica.sweep().await;
         assert_eq!(
             store.open_asks(child.id, 10).await.unwrap().len(),
