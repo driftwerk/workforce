@@ -61,21 +61,25 @@ pub(super) fn posted_for(service: &AgentService, owner: &str, request: &str) -> 
 }
 
 /// What `service` answered in `owner`'s DM to the check-in whose prompt
-/// carries `marker`: what it said after that prompt, before the next of
-/// theirs, when it said anything.
+/// carries `marker`: the settled answer its turn ended on, before any next
+/// words of theirs. A turn is kept only once it settles, so a stopped or
+/// failed one leaves none.
 pub(super) fn answered_after(service: &AgentService, owner: &str, marker: &str) -> Option<String> {
     let dm = conversation_of(service.sessions.as_ref(), DESK_CHANNEL, owner)?;
     let asked = dm
         .messages
         .iter()
         .rposition(|m| m.role == MessageRole::User && m.content.contains(marker))?;
-    let said: Vec<&str> = dm.messages[asked + 1..]
+    dm.messages[asked + 1..]
         .iter()
         .take_while(|m| m.role != MessageRole::User)
-        .filter(|m| m.role == MessageRole::Assistant && !m.content.trim().is_empty())
-        .map(|m| m.content.as_str())
-        .collect();
-    (!said.is_empty()).then(|| said.join("\n\n"))
+        .last()
+        .filter(|m| {
+            m.role == MessageRole::Assistant
+                && m.tool_data.is_none()
+                && !m.content.trim().is_empty()
+        })
+        .map(|m| m.content.clone())
 }
 
 impl CrewHub {

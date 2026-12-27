@@ -1362,14 +1362,41 @@ impl CrewHub {
         reply.map(drop)
     }
 
+    /// News of Desk's own for `boss` about `session`, raised as `about`: in
+    /// the session's group, else the boss's own (a machine's news, or a
+    /// session gone), so the boss it is handed back to still sees it.
+    pub(super) fn news_about(
+        &self,
+        boss: &str,
+        session: uuid::Uuid,
+        about: String,
+        line: String,
+    ) -> Trigger {
+        let group = match self.desk.view(session) {
+            Ok(v) => v.group.map(|g| g.id),
+            Err(_) => self
+                .overseer_named(boss)
+                .and_then(|(service, o)| self.boss_group(&service, &o)),
+        };
+        Trigger {
+            line,
+            approvals: Vec::new(),
+            hop: 0,
+            about: Some(about),
+            group,
+            handed: None,
+            routine: false,
+        }
+    }
+
     /// Wakes `boss` with `t`, news of Desk's own that no look finds again,
     /// doing `what`: as any turn of the boss's begun by itself, after the
     /// person's own turn and holding its mind; at Act fully a notice,
     /// queued at once. Why its turn gave no answer decides what becomes of
     /// `t`. Kept back by the person's own turn holding the DM, it goes to
-    /// the wake loop, told once they are done and never past their Stop.
-    /// Stopped, not run otherwise, or begun and failed (what it did
-    /// stands), it is let be.
+    /// the wake loop, told once they are done: tried once more there if
+    /// that doesn't run, never past their Stop. Stopped, not run
+    /// otherwise, or begun and failed (what it did stands), it is let be.
     pub(super) fn wake_on_its_own(&self, boss: &str, what: &'static str, t: Trigger) {
         let Some((service, o)) = self.overseer_named(boss) else {
             tracing::info!(%boss, what, line = %t.line, "no boss here to wake");
@@ -1957,16 +1984,22 @@ pub(super) fn wake_loop(
                 w.firing = Some(tokio::spawn(async move {
                     // Its prompt is written once it holds its mind.
                     let woke = crew
-                        .with_mind(&id, "a check-in", crew.wake(service, o, triggers))
+                        .with_mind(&id, "a check-in", crew.woken(service, o, triggers))
                         .await;
-                    if woke {
+                    match woke {
                         // A refused next step handed to it was its to take
                         // (`super::idle`).
-                        for s in handed {
-                            crew.full_turn_over(&id, s);
+                        Ok(()) => {
+                            for s in handed {
+                                crew.full_turn_over(&id, s);
+                            }
                         }
-                    } else if !again.is_empty() {
-                        let _ = retry.send((id, again));
+                        // Never past the person's Stop.
+                        Err(Unanswered::Stopped) => {}
+                        Err(_) if !again.is_empty() => {
+                            let _ = retry.send((id, again));
+                        }
+                        Err(_) => {}
                     }
                 }));
             }

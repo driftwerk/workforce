@@ -1461,20 +1461,7 @@ impl CrewHub {
 
     /// Wakes `boss` with `line` about `session`, raised as `about`.
     pub(super) fn wake_about(&self, boss: &str, session: Uuid, about: String, line: String) {
-        let group = self
-            .desk
-            .view(session)
-            .ok()
-            .and_then(|v| v.group.map(|g| g.id));
-        let t = super::watcher::Trigger {
-            line,
-            approvals: Vec::new(),
-            hop: 0,
-            about: Some(about),
-            group,
-            handed: None,
-            routine: false,
-        };
+        let t = self.news_about(boss, session, about, line);
         self.wake_on_its_own(boss, "a check-in", t);
     }
 

@@ -76,7 +76,9 @@ marked told:
   carries the update's marker, whatever check-ins of
   other kinds (a heartbeat) answered since. Before the row keeps its answer (a stop
   between the check-in's post and its row), the DM still has it: the check-in's prompt
-  carrying the marker, with the boss's answer after it (`away::answered_after`).
+  carrying the marker, its turn ending on a settled answer (`away::answered_after`). A turn
+  is kept in the session only once it settles, so a stopped or failed one leaves none, and
+  one whose last row is a tool call is not taken as answered.
   `answered` then tells the update. A store that can't be read is an error, not "still to
   post".
 
@@ -129,17 +131,19 @@ must not be lost when the person's own turn starts while its wake-up waits for t
 - otherwise it yields to the person's turn and runs under the mind, as `woken`.
 
 `woken` is `wake` that says why its turn gave no answer (`Unanswered`): the person
-stopped it, it never ran because another turn held the DM (`session_turn_claim::held`), it
-never ran for another reason, or it began and failed (`deliver::failed`). Only the held
-case goes on: the trigger goes to the wake loop through `wake_back`, marked `routine`, and
-the loop tells it once the person's turn is over and never past their Stop. A turn the
-person stopped is not tried again, and neither is one that failed, since what it did
-stands.
+stopped it, it never ran because another turn held the DM (`session_turn_claim::held`,
+whose claim-held error a crew turn now keeps by type), it never ran for another reason,
+or it began and failed (`deliver::failed`). Only the held case goes on: the trigger goes
+to the wake loop through `wake_back`, marked `routine`, and the loop tells it once the
+person's turn is over. A turn the person stopped is not tried again, and neither is one
+that failed, since what it did stands. The wake loop, which tries a check-in that didn't
+run once more, no longer does so for one the person stopped.
 
 An assignment's news is about the assignment (`assignment:{id}`), so two assignments in one
 session don't stand for each other. A close of a machine's sessions whose answer can't be
-read is about those sessions (`closes_about`), and goes to the boss's own group, as a
-machine has no session of its own.
+read is about those sessions (`closes_about`). News is in its session's group, else the
+boss's own (`news_about`): a machine has no session of its own, and news handed back must
+still be the boss's to see.
 
 ## Edge cases
 
@@ -219,7 +223,10 @@ a writer that holds its first write until the test lets it go:
 - **An assignment's or a stall's news outlasts the person's turn:** the person's turn
   starts while the news waits for the update. Its check-in finds the DM busy and runs
   nothing; once their turn is over the news is told, and told once.
-- **News whose turn the person stopped** is not told again.
+- **News whose turn the person stopped** is not told again, whether stopped as it is first
+  told or once the wake loop tells it.
+- **An update whose check-in never settled:** the DM ends on its tool call. The next look
+  posts the update, once.
 - **Looks behind a busy mind:** one look's check-in waits for the mind, a second look queues
   nothing more, and once the mind is free there is one post.
 - `at_suggest_the_check_in_is_the_one_post` turns the quiet wake-up off

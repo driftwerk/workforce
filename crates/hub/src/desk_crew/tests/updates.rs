@@ -888,12 +888,14 @@ async fn an_update_in_the_dm_but_never_marked_sent_is_not_posted_again() {
     .await;
 }
 
-/// A check-in that carried an update and answered in the DM, stopped
-/// before its row kept the answer, leaves the update told by the next look
-/// and posted no second time.
-#[tokio::test(flavor = "multi_thread")]
-async fn an_update_answered_in_the_dm_but_never_kept_is_not_posted_again() {
-    use workforce_common::session::{MessageRole, SessionMessage};
+/// After a check-in that carried an update, the DM has its prompt and
+/// then `after`, its row no reply. The next look tells the update without
+/// a post when `after` ends on a settled answer, and posts it once
+/// otherwise.
+async fn in_the_dm_after_its_check_in(
+    after: Vec<workforce_common::session::SessionMessage>,
+    settled: bool,
+) {
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
         let since = chrono::Utc::now();
@@ -905,16 +907,14 @@ async fn an_update_answered_in_the_dm_but_never_kept_is_not_posted_again() {
             .unwrap()
             .unwrap();
         let prompt = format!("Your update to the person is due (update {}).", p.id);
-        dm.messages.extend([
-            SessionMessage::user(&prompt, None, None, None),
-            SessionMessage {
-                role: MessageRole::Assistant,
-                ..SessionMessage::user("Here is where things are.", None, None, None)
-            },
-        ]);
+        dm.messages
+            .push(workforce_common::session::SessionMessage::user(
+                &prompt, None, None, None,
+            ));
+        dm.messages.extend(after);
         overseer.sessions.save(&dm).unwrap();
         crew.look_at_updates().await;
-        told_after(&d, since, 1).await;
+        told_after(&d, since, if settled { 1 } else { 2 }).await;
         let dm = overseer
             .sessions
             .find(DESK_CHANNEL, PERSON)
@@ -928,6 +928,36 @@ async fn an_update_answered_in_the_dm_but_never_kept_is_not_posted_again() {
         assert_eq!(posts, 1, "posted once");
     })
     .await;
+}
+
+/// The boss's `words`, as its turn keeps them.
+fn said(words: &str) -> workforce_common::session::SessionMessage {
+    workforce_common::session::SessionMessage {
+        role: workforce_common::session::MessageRole::Assistant,
+        ..workforce_common::session::SessionMessage::user(words, None, None, None)
+    }
+}
+
+/// A check-in that answered in the DM, stopped before its row kept the
+/// answer, leaves its update told and posted no second time.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_update_answered_in_the_dm_but_never_kept_is_not_posted_again() {
+    in_the_dm_after_its_check_in(vec![said("Here is where things are.")], true).await;
+}
+
+/// A check-in whose turn never settled on an answer, its tool call the
+/// last thing in the DM, leaves its update to be posted.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_update_whose_check_in_never_settled_is_still_posted() {
+    let call = workforce_common::session::SessionMessage::tool(
+        "crew.status",
+        &json!({}),
+        &json!({"ok": true}),
+        true,
+        1,
+        None,
+    );
+    in_the_dm_after_its_check_in(vec![said("Let me look first."), call], false).await;
 }
 
 /// A look queued behind a busy mind, whose update a wake-up's check-in
@@ -1203,15 +1233,15 @@ async fn a_stalls_news_outlasts_the_persons_turn_and_is_told_once() {
     .await;
 }
 
-/// News whose turn the person stopped isn't told again: Desk never goes
-/// past their Stop.
-#[tokio::test(flavor = "multi_thread")]
-async fn news_whose_turn_the_person_stopped_is_not_told_again() {
+/// News `tell` tells the boss, whose turn the person stopped, isn't told
+/// again: Desk never goes past their Stop.
+async fn news_stopped(tell: fn(&Arc<CrewHub>, uuid::Uuid)) {
     use wiremock::matchers::{body_string_contains, method, path};
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
         let boss = told_apart(dir.path(), &pool).await;
         let (overseer, crew, s) = (&boss.overseer, &boss.crew, boss.s);
+        boss.writer.open.notify_one();
         wiremock::Mock::given(method("POST"))
             .and(path("/v1/chat/completions"))
             .and(body_string_contains(NEWS))
@@ -1219,7 +1249,7 @@ async fn news_whose_turn_the_person_stopped_is_not_told_again() {
             .with_priority(1)
             .mount(&boss.llm)
             .await;
-        crew.wake_about("desk", s, format!("assignment:{s}"), NEWS.into());
+        tell(crew, s);
         eventually("its turn asks the model", async || {
             let asked = boss.llm.received_requests().await.unwrap_or_default();
             let mut asked = asked.iter().map(|r| String::from_utf8_lossy(&r.body));
@@ -1236,6 +1266,28 @@ async fn news_whose_turn_the_person_stopped_is_not_told_again() {
         // Past when the wake loop would have told it again.
         tokio::time::sleep(Duration::from_millis(1500)).await;
         assert_eq!(check_ins_with(&pool, NEWS, false).await, 1, "told again");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn news_whose_turn_the_person_stopped_is_not_told_again() {
+    news_stopped(|crew, s| {
+        crew.wake_about("desk", s, format!("assignment:{s}"), NEWS.into());
+    })
+    .await;
+}
+
+/// As above, for news the person's turn kept back, stopped once the wake
+/// loop tells it.
+#[tokio::test(flavor = "multi_thread")]
+async fn news_handed_back_whose_turn_the_person_stopped_is_not_told_again() {
+    news_stopped(|crew, s| {
+        let t = super::super::watcher::Trigger {
+            routine: true,
+            ..crew.news_about("desk", s, format!("assignment:{s}"), NEWS.into())
+        };
+        crew.wake_back.0.send(("desk".into(), vec![t])).unwrap();
     })
     .await;
 }

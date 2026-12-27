@@ -618,8 +618,7 @@ impl CrewHub {
         Handed::Now
     }
 
-    /// Wakes `boss`'s full turn with `line` about session `s`: in the
-    /// boss's own group when there is no such session (a machine's).
+    /// Wakes `boss`'s full turn with `line` about session `s`.
     pub(super) fn wake_on(
         &self,
         boss: &str,
@@ -628,22 +627,11 @@ impl CrewHub {
         about: String,
         what: &'static str,
     ) {
-        let group = match self.desk.view(s) {
-            Ok(v) => v.group.map(|g| g.id),
-            Err(_) => self
-                .overseer_named(boss)
-                .and_then(|(service, o)| self.boss_group(&service, &o)),
-        };
         let t = super::watcher::Trigger {
-            line,
-            approvals: Vec::new(),
-            hop: 0,
-            about: Some(about),
-            group,
-            handed: None,
             // Desk's own look at what still waits: never past the
             // person's Stop.
             routine: true,
+            ..self.news_about(boss, s, about, line)
         };
         self.wake_on_its_own(boss, what, t);
     }

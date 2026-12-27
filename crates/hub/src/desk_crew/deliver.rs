@@ -429,7 +429,15 @@ impl CrewHub {
         };
         let answer = match &conducted.ending {
             Ending::Finished(Ok(result)) => Ok(result.response.clone()),
-            Ending::Finished(Err(e)) => Err(eyre::Report::new(TurnFailed(format!("{e:#}")))),
+            Ending::Finished(Err(e)) => Err(
+                match e
+                    .chain()
+                    .find_map(|c| c.downcast_ref::<crate::session_turn_claim::TurnClaimHeld>())
+                {
+                    Some(held) => eyre::Report::new(held.clone()),
+                    None => eyre::Report::new(TurnFailed(format!("{e:#}"))),
+                },
+            ),
             Ending::Stopped => Err(eyre::Report::new(TurnStopped)),
             Ending::Failed(e) => Err(eyre::Report::new(TurnFailed(e.clone()))),
         };
