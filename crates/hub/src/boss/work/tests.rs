@@ -2152,3 +2152,28 @@ fn a_handle_names_the_one_item_whose_id_it_starts() {
         "{said}"
     );
 }
+
+#[test]
+fn an_ask_is_answered_whole_only_by_a_finishing_tell_its_helper_s_or_a_reaction() {
+    let closed = |evidence: &str| WorkItem {
+        state: ItemState::Done,
+        evidence: Some(evidence.into()),
+        ..item(Uuid::nil(), "Draw the release flow", None, 0)
+    };
+    for evidence in [
+        asks::ANSWERED.to_string(),
+        asks::HELPER_ANSWERED.to_string(),
+        asks::reacted("👍"),
+    ] {
+        assert!(asks::answered_whole(&closed(&evidence)), "{evidence}");
+    }
+    assert!(
+        !asks::answered_whole(&closed("PR 12 merged")),
+        "marked done with crew.work, it told them nothing"
+    );
+    let dropped = WorkItem {
+        state: ItemState::Dropped,
+        ..closed(asks::ANSWERED)
+    };
+    assert!(!asks::answered_whole(&dropped));
+}

@@ -395,7 +395,7 @@ impl BossTurn {
     /// that was, and other notices beside them, so far.
     pub(crate) fn before(&self) -> super::inbox::Before {
         super::inbox::Before {
-            words: self.answers_for.is_some() || !self.heard.lock().is_empty(),
+            words: self.answers_for.is_some() || self.briefed() || !self.heard.lock().is_empty(),
             beside: !self.beside.lock().is_empty(),
         }
     }
@@ -909,8 +909,8 @@ pub(crate) fn unanswered(c: &Conversation, owed: &[String]) -> String {
 [Unanswered] Your last turn ended without a reply to what the person wrote (ask {}). Reply \
          to them now: the words you end this turn with reach them {reaching}. Give them your \
          answer whole, every diagram, table, code block or image in it, never a pointer to your \
-         earlier words, which they never saw; and what is still to do. This reply closes nothing: \
-         once nothing is left to do, close it with crew.work.",
+         earlier words, which they never saw; and what is still to do. These words close nothing: \
+         if nothing is left to do, answer them with crew.tell_person, done: true, instead.",
         crate::desk_surface::CHECK_IN,
         handles.join(", "),
     )
@@ -935,8 +935,8 @@ pub(crate) const GO_ON: &str =
     "An earlier turn of yours used up its rounds or its time, so what it \
      called at the very end may not have run. Check what was done before you repeat any of it, \
      then do what is left of what that turn was given; when nothing is, there is nothing to do. \
-     The words you end this turn with reach no one unless the person wrote to you in it: tell them \
-     what they would want to know with crew.tell_person (done: true closes what it finishes).";
+     The words you end this turn with reach no one: tell the person what they would want to know \
+     with crew.tell_person (done: true closes what it finishes).";
 
 /// How many turns in a row had run out of rounds when `notice` was kept, if
 /// it says one did.
@@ -1179,6 +1179,7 @@ pub(crate) mod tests {
             model_switches: Vec::new(),
             budget_capped: false,
             hit_round_cap: false,
+            refused: false,
             injected_user_messages: took
                 .iter()
                 .map(|id| InjectedUserMessage {
@@ -1480,6 +1481,52 @@ pub(crate) mod tests {
                 .waiting_words("kingsley", &[], Utc::now())
                 .is_empty(),
             "an earlier turn's quick reply answered them"
+        );
+    }
+
+    /// What a turn was given so far, for laying out a follow-up: a helper
+    /// briefed on the person's ask holds their words as their own turn does.
+    #[test]
+    fn a_turn_says_it_holds_the_person_s_words_when_given_them_or_briefed_on_them() {
+        use super::super::inbox::{followed_up, Before, TELLING};
+        let mut brief = notice(NoticeKind::Handed);
+        brief.notice.dedupe = format!("{}1", super::super::inbox::BRIEF);
+        let helper = BossTurn::new("c:1".into(), &[brief]);
+        assert_eq!(
+            helper.before(),
+            Before {
+                words: true,
+                beside: false
+            }
+        );
+        let (said, _) = followed_up(
+            None,
+            &[notice(NoticeKind::TurnEnd)],
+            chrono_tz::UTC,
+            helper.before(),
+        );
+        assert!(said.contains(TELLING), "{said}");
+        helper.followed_up("c:1:1", &[notice(NoticeKind::TurnEnd)]);
+        assert_eq!(
+            helper.before(),
+            Before {
+                words: true,
+                beside: true
+            }
+        );
+        assert_eq!(
+            BossTurn::new("c:2".into(), &[notice(NoticeKind::TurnEnd)]).before(),
+            Before {
+                words: false,
+                beside: true
+            }
+        );
+        assert_eq!(
+            BossTurn::new("c:3".into(), &[said_in("dm:m1")]).before(),
+            Before {
+                words: true,
+                beside: false
+            }
         );
     }
 

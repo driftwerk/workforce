@@ -888,6 +888,7 @@ fn settled_proposing(
         model_switches: Vec::new(),
         budget_capped: false,
         hit_round_cap: false,
+        refused: false,
         injected_user_messages: Vec::new(),
         gate_notice: None,
         guard: None,

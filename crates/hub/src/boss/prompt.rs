@@ -184,7 +184,7 @@ mod tests {
         for (given, said) in [
             (
                 crate::boss::closing::GO_ON,
-                "The words you end this turn with reach no one unless the person wrote to you in it",
+                "The words you end this turn with reach no one: tell the person",
             ),
             (
                 crate::boss::front::RUNNING_LONG,
