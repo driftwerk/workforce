@@ -1095,7 +1095,10 @@ impl CrewHub {
         if let Some(unsent) = delivered.unsent(tz) {
             return Ok(deliver::unsent_answer(unsent));
         }
-        let told = person::told_there(thread.as_deref());
+        let told = match thread {
+            Some(_) => "Told the person, in their thread.",
+            None => "Told the person.",
+        };
         let weighty = match kind {
             Some(EventKind::Problem) => Some("problem"),
             Some(EventKind::Finished) => Some("finished"),
@@ -1114,12 +1117,12 @@ impl CrewHub {
         }
         let said = match posted {
             true => "Told the person already.".to_string(),
-            false => slack::said_with(&told, slack::post(self, c, slack::Post::Text(text)).await),
+            false => slack::said_with(told, slack::post(self, c, slack::Post::Text(text)).await),
         };
-        Ok(json!(
+        let said =
             crate::boss::work::asks::told_naming(store, c, said, done, Some(&answered), &named)
-                .await
-        ))
+                .await;
+        Ok(json!({ "told": said, (person::LANDED): answered }))
     }
 
     /// Posts `text`, the helper `c`'s answer unless it is a report of

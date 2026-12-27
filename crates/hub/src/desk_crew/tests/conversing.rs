@@ -1204,12 +1204,7 @@ async fn a_threads_turn_tells_the_person_in_the_thread_as_its_reply() {
             json!({ "text": ANSWER }),
         )
         .await;
-        says_once(
-            &llm,
-            &crate::boss::person::told_there(Some(&parent)),
-            "Told them.",
-        )
-        .await;
+        says_once(&llm, "Told the person, in their thread.", "Told them.").await;
         let crate::boss::limit::Round::Run(work) = hands.before_round(&c).await.unwrap() else {
             panic!("nothing holds it");
         };
@@ -1397,8 +1392,9 @@ async fn a_reply_in_a_thread_of_the_dm_wakes_a_turn_that_acts_and_answers_there(
                 .iter()
                 .map(|r| String::from_utf8_lossy(&r.body).into_owned())
                 .collect();
-            let there = crate::boss::person::told_there(Some(&parent.to_string()));
-            sent.iter().any(|b| b.contains(&there)).then_some(sent)
+            sent.iter()
+                .any(|b| b.contains("Told the person, in their thread."))
+                .then_some(sent)
         })
         .await;
         assert!(!sent

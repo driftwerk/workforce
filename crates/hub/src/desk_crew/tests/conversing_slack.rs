@@ -108,12 +108,16 @@ impl Slacked {
     }
 
     async fn tell(&self, text: &str) -> String {
-        self.call("crew.tell_person", json!({ "text": text }))
+        let told = self
+            .call("crew.tell_person", json!({ "text": text }))
             .await
-            .unwrap()
-            .as_str()
-            .unwrap()
-            .to_string()
+            .unwrap();
+        assert_eq!(
+            told[crate::boss::person::LANDED],
+            crate::boss::person::DM,
+            "reached them in the DM: {told}"
+        );
+        told["told"].as_str().unwrap().to_string()
     }
 
     /// The thread's ts, opened.
