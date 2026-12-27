@@ -483,6 +483,67 @@ async fn she_is_told_her_decision_call_failed_and_why_while_the_request_waits() 
     .await;
 }
 
+/// A question she leaves to the person, and a plan she approves, are no
+/// request she could bring back to Desk: nothing tells her to interrupt the
+/// session, which would close the dialog the person is about to answer, nor
+/// tells the person a plan she approved waits on them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_left_to_the_person_and_a_plan_she_approved_are_not_hers_to_clear() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Devbox::start(dir.path(), pool).await;
+        // A sweep tells Desk which sessions' dialogs their boss answers.
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        let raised = async |tool: &str, call: &str, input: Value, answer: &str| {
+            let url = b.url.clone();
+            let body = json!({"hook_event_name": "PreToolUse", "tool_name": tool,
+                              "tool_use_id": call, "tool_input": input});
+            let start = tokio::spawn(async move { hook(&url, body).await });
+            let d = b.handed().await;
+            b.decided(&d["decideId"], answer, Some(json!([]))).await;
+            assert_eq!(
+                answered(start).await,
+                json!({}),
+                "{tool}: its start goes on"
+            );
+            let p = b.d.view(b.session).unwrap().pending.expect("still shown");
+            assert!(!p.answerable, "{p:?}");
+            // A few sweeps look at it.
+            for _ in 0..12 {
+                b.take(true).await;
+                tokio::time::sleep(Duration::from_millis(400)).await;
+            }
+            let notes = b.notes.lock().clone();
+            assert!(
+                !notes.iter().any(|n| n["of"]["approval"] == json!(p.id)
+                    || n.to_string().contains("only its session's terminal")),
+                "{tool}: {notes:?}"
+            );
+            let done = json!({"hook_event_name": "PostToolUse", "tool_name": tool,
+                              "tool_use_id": call});
+            hook(&b.url, done).await;
+        };
+        raised(
+            "AskUserQuestion",
+            "toolu_q",
+            json!({"questions": [{"question": "Which customer first?", "header": "First",
+                "multiSelect": false,
+                "options": [{"label": "Acme", "description": "A."},
+                            {"label": "Globex", "description": "G."}]}]}),
+            "ASK: which customer gets the first invite?",
+        )
+        .await;
+        raised(
+            "ExitPlanMode",
+            "toolu_p",
+            json!({"plan": "# Plan: migrate on staging\n\n1. Write the migration."}),
+            "APPROVE: staging goes first",
+        )
+        .await;
+    })
+    .await;
+}
+
 /// Act fully no longer in force for her: her allow of a merge is no way
 /// round that, and the request stays as it was.
 #[tokio::test(flavor = "multi_thread")]

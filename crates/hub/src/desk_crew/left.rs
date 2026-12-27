@@ -26,6 +26,11 @@ pub(crate) struct Of {
     pub terminal: bool,
 }
 
+/// Why a request waits that Desk held for its boss, and let go: it waited as
+/// long as Desk holds one, or was left to the person where they answer.
+pub(crate) const GONE: &str =
+    "Desk no longer holds it, and only its session's terminal asks it now";
+
 /// What brings a request only its session's terminal asks back to Desk, for
 /// a boss Desk doesn't clear that dialog for (one relayed from its home).
 pub(crate) const CLEARS_IT: &str = "interrupt its session, which clears that dialog, then tell it \
@@ -120,19 +125,46 @@ impl Left {
     }
 
     /// It, the person told the same already: only its boss is told.
-    pub(crate) fn told_already(self) -> Self {
-        self.told(true)
-    }
-
-    /// It, the person `told` the same already or not.
-    pub(crate) fn told(mut self, told: bool) -> Self {
+    pub(crate) fn told_already(mut self) -> Self {
         if let Self::Waits { of: Some(o), .. }
         | Self::Slow { of: Some(o), .. }
         | Self::YoursAgain { of: Some(o), .. } = &mut self
         {
-            o.told = told;
+            o.told = true;
         }
         self
+    }
+
+    /// It and `older`, an earlier notice of the same request not handed yet,
+    /// as one: the newer, but why the request was left is never lost to
+    /// [`GONE`], whichever came first. The person hears it unless they were
+    /// told both already.
+    pub(crate) fn over(self, older: Self) -> Self {
+        let told = [&older, &self]
+            .iter()
+            .all(|l| l.of().is_some_and(|of| of.told));
+        let terminal = [&older, &self]
+            .iter()
+            .any(|l| l.of().is_some_and(|of| of.terminal));
+        let failed = self
+            .of()
+            .and_then(|of| of.failed.clone())
+            .or_else(|| older.of().and_then(|of| of.failed.clone()));
+        let gone = |l: &Self| matches!(l, Self::Waits { why, .. } if why == GONE);
+        // With one of them [`GONE`], why it was left is the other's; a try
+        // to come, or a decision to make, is over once its terminal asks.
+        let keeps_older = match gone(&self) {
+            true => matches!(older, Self::Waits { .. }),
+            false => gone(&older) && !matches!(self, Self::Waits { .. }),
+        };
+        let mut one = if keeps_older { older } else { self };
+        if let Self::Waits { of: Some(o), .. }
+        | Self::Slow { of: Some(o), .. }
+        | Self::YoursAgain { of: Some(o), .. } = &mut one
+        {
+            (o.told, o.terminal, o.failed) = (told, terminal, failed);
+        }
+        one
     }
 
     /// What the person reads.

@@ -320,7 +320,7 @@ impl Outbox {
     /// the oldest never handed makes room (or `left` itself, when each was
     /// handed and waits to be said taken), and is counted, never lost
     /// unsaid. A request has one notice waiting to be handed: a newer one
-    /// takes its place.
+    /// joins it ([`Left::over`]).
     fn leave(&mut self, party: &str, left: Left) {
         self.wake.notify_waiters();
         let same = left.of().map(|of| of.approval);
@@ -333,11 +333,7 @@ impl Outbox {
                     !handed && same.is_some() && n.left.of().map(|of| of.approval) == same
                 })
         {
-            // The person hears it unless they were told both already.
-            let told = [&older.left, &left]
-                .iter()
-                .all(|l| l.of().is_some_and(|of| of.told));
-            older.left = left.told(told);
+            older.left = left.over(older.left.clone());
             return;
         }
         let note = Note {
@@ -1915,32 +1911,67 @@ mod tests {
     }
 
     #[test]
-    fn a_request_has_one_notice_waiting_the_newest() {
-        let mut out = Outbox::default();
+    fn a_request_has_one_notice_waiting_that_keeps_why_it_was_left() {
+        use super::super::left::{Of, GONE};
         let approval = Uuid::new_v4();
-        let waits = |why: &str, told: bool| Left::Waits {
+        let of = |told: bool, terminal: bool, failed: Option<&str>| {
+            Some(Of {
+                session: Uuid::nil(),
+                approval,
+                failed: failed.map(str::to_string),
+                told,
+                terminal,
+            })
+        };
+        let waits = |why: &str, of: Option<Of>| Left::Waits {
             session: "VEL-9".into(),
             ask: "`gh pr merge 7`".into(),
             why: why.into(),
-            of: Some(super::super::left::Of {
-                session: Uuid::new_v4(),
-                approval,
-                failed: None,
-                told,
-                terminal: false,
-            }),
+            of,
         };
-        out.leave(SARAH, waits("first", false));
-        out.leave(SARAH, waits("second", true));
-        let notes = out.notes_of(SARAH, &HashSet::new());
-        let [note] = &notes[..] else {
-            panic!("{notes:?}")
+        let slow = || Left::Slow {
+            session: "VEL-9".into(),
+            ask: "`gh pr merge 7`".into(),
+            why: "my decision call failed".into(),
+            given_up: false,
+            of: of(true, false, Some("529 Overloaded")),
         };
-        assert!(note.left.words().contains("second"));
-        assert!(!note.left.of().unwrap().told, "the person heard neither");
+        let one = |lefts: Vec<Left>| {
+            let mut out = Outbox::default();
+            for l in lefts {
+                out.leave(SARAH, l);
+            }
+            let notes = out.notes_of(SARAH, &HashSet::new());
+            let [note] = &notes[..] else {
+                panic!("{notes:?}")
+            };
+            note.left.clone()
+        };
+        // The newest, the person having heard neither.
+        let left = one(vec![
+            waits("first", of(false, false, None)),
+            waits("second", of(true, false, None)),
+        ]);
+        assert_eq!(left, waits("second", of(false, false, None)));
+        // Why it was left stays, whichever came first, and that only its
+        // terminal asks it now.
+        let real = || waits("its home didn't say which jobs", of(false, false, None));
+        let gone = || waits(GONE, of(false, true, None));
+        let both = waits("its home didn't say which jobs", of(false, true, None));
+        assert_eq!(one(vec![real(), gone()]), both);
+        assert_eq!(one(vec![gone(), real()]), both);
+        // No try is to come once its terminal asks: why the last failed is
+        // still said.
+        let failed = waits(GONE, of(false, true, Some("529 Overloaded")));
+        assert_eq!(one(vec![slow(), gone()]), failed);
+        assert_eq!(one(vec![gone(), slow()]), failed);
         // One handed is left as it was handed.
-        out.leave(SARAH, waits("third", true));
-        assert_eq!(out.notes_of(SARAH, &HashSet::new()).len(), 2);
+        let mut out = Outbox::default();
+        out.leave(SARAH, real());
+        let handed = out.notes_of(SARAH, &HashSet::new());
+        out.leave(SARAH, gone());
+        let notes = out.notes_of(SARAH, &HashSet::new());
+        assert_eq!((notes.len(), &notes[0]), (2, &handed[0]));
     }
 
     #[test]

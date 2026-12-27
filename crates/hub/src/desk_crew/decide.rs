@@ -302,7 +302,7 @@ pub(crate) const ASK_AGAIN: &str = "Desk here, for the person: a permission prom
 
 /// What was said in the DMs of requests that wait: by request, its boss
 /// and why. Each reason is said once a boss while it holds anything.
-type Told = HashMap<Uuid, (String, String)>;
+type Told = HashMap<Uuid, (String, Vec<String>)>;
 
 pub(super) fn decide_loop(
     crew: Arc<CrewHub>,
@@ -601,6 +601,16 @@ impl CrewHub {
                 .is_some_and(|b| self.desk.boss_unbound(&b))
     }
 
+    /// Whether what `view` waits on, `p`, is Claude Code's own permission
+    /// prompt, which Esc clears and its session can raise again: not a
+    /// question or a plan, nor its CLI's own dialog.
+    fn asks_permission(&self, view: &SessionView, p: &PendingApproval) -> bool {
+        view.engine == workforce_desk::engine::Engine::Claude
+            && !self.desk.asks_in_dialog(view.id)
+            && !p.cli_dialog()
+            && (p.tool != "Input" || p.detail.contains("permission"))
+    }
+
     /// Looks at session `id`'s waiting request: hands it to its boss's
     /// decision call (once, `asked`), or says why it waits.
     fn look_at(
@@ -631,7 +641,10 @@ impl CrewHub {
                     session: view.label().to_string(),
                     ask: quoted(&shown(&p)),
                     why: why.clone(),
-                    of: Some(of_request(&view, &p, None)),
+                    // One its boss can't bring back to Desk (a question's
+                    // dialog, its CLI's own) is the person's alone.
+                    of: (p.answerable || self.asks_permission(&view, &p))
+                        .then(|| of_request(&view, &p, None)),
                 }),
                 again: None,
                 answerable: p.answerable,
@@ -676,24 +689,9 @@ impl CrewHub {
                 // Desk held it for its time, or let it go: a boss relayed from home,
                 // told before how to decide it, is told once what does now,
                 // and so is the person, who answers it there meanwhile.
-                if super::relayed_decide::relayed_party(&boss) {
-                    let why =
-                        "Desk no longer holds it, and only its session's terminal asks it now";
-                    let _ = tx.send(Said {
-                        session: view.id,
-                        approval: p.id,
-                        boss: boss.clone(),
-                        why: why.into(),
-                        left: Some(Left::Waits {
-                            session: view.label().to_string(),
-                            ask: quoted(&shown(&p)),
-                            why: why.into(),
-                            of: Some(of_request(&view, &p, None)),
-                        }),
-                        again: None,
-                        answerable: false,
-                        retry: false,
-                    });
+                // Not of a question, or a plan its boss approved.
+                if super::relayed_decide::relayed_party(&boss) && self.asks_permission(&view, &p) {
+                    waits(super::left::GONE.into());
                 }
                 return Outcome::Soon;
             }
@@ -707,11 +705,7 @@ impl CrewHub {
             // question, Codex's request, an MCP server's dialog, its own
             // dialog before it starts (trusting its folder) wait for the
             // person, said once.
-            let prompt = view.engine == workforce_desk::engine::Engine::Claude
-                && !self.desk.asks_in_dialog(view.id)
-                && !p.cli_dialog()
-                && (p.tool != "Input" || p.detail.contains("permission"));
-            if !prompt {
+            if !self.asks_permission(&view, &p) {
                 return waits(match view.engine {
                     _ if p.cli_dialog() => {
                         "it waits on its terminal's own dialog before it starts, which only you \
@@ -881,7 +875,14 @@ impl CrewHub {
     /// hears of each request itself, so none of its waits unsaid: the
     /// person is told a reason once all the same ([`Of::told`]).
     async fn say_waits(&self, s: Said, refused: bool, told: &mut Told) {
-        if told.get(&s.approval).is_some_and(|(_, w)| *w == s.why) {
+        // That only its terminal asks it is said once, whatever is said of
+        // it between.
+        let before = told
+            .get(&s.approval)
+            .map(|(_, w)| w.clone())
+            .unwrap_or_default();
+        if before.last() == Some(&s.why) || (s.why == super::left::GONE && before.contains(&s.why))
+        {
             return;
         }
         // A boss on another hub: the person hears it there, as an ask, once
@@ -890,14 +891,17 @@ impl CrewHub {
         if !refused && s.answerable && !s.retry {
             self.served_waits(&s.boss, s.approval);
         }
-        let said = told.values().any(|(b, w)| *b == s.boss && *w == s.why);
-        told.insert(s.approval, (s.boss.clone(), s.why.clone()));
+        let said = told
+            .values()
+            .any(|(b, w)| *b == s.boss && w.last() == Some(&s.why));
+        let reasons = before.into_iter().chain([s.why.clone()]).collect();
+        told.insert(s.approval, (s.boss.clone(), reasons));
         if !s.retry {
             tracing::warn!(session = %s.session, request = %s.approval, boss = %s.boss, why = %s.why, "a request waits, and no decision call is deciding it");
         }
         match s.left {
             Some(left) if !said => self.leave(&s.boss, left).await,
-            Some(left) if super::relayed_decide::relayed_party(&s.boss) => {
+            Some(left) if left.of().is_some() && super::relayed_decide::relayed_party(&s.boss) => {
                 self.leave(&s.boss, left.told_already()).await;
             }
             _ => {}
