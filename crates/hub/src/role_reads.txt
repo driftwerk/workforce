@@ -263,7 +263,7 @@ hub/src/boss/state/channels.rs (a message's speaker)
 
 hub/src/boss/store/postgres.rs (a conversation's)
   archive_due: AND c.role IS DISTINCT FROM 'helper' \
-  promote: AND c.role IS NULL AND c.channel_state = 'open' \
+  given_back_in: const RETIRING: &str = "c.parent = $1 AND c.role IS NULL AND (c.retired_at IS NULL \
   start_helper: WHERE c.id = $1 AND c.role = $2 AND c.starts = $3 \
 
 hub/src/desk_connections/mod.rs (who holds the hub, once an agent is removed)
@@ -285,6 +285,9 @@ hub/src/desk_phones/mod.rs (a route)
 
 hub/src/desk_pool.rs (whose login the hub's own calls run on)
   holder: .filter(|i| crate::authz::is_effective_admin(i.role, i.status))
+
+hub/src/desk_surface/link.rs (a route)
+  holds_now: crate::desk_floor::holder_read(people.as_ref(), Some(&person))
 
 hub/src/gateway.rs (routes)
   authenticate_ws: identity_role: claims.role.as_str().to_string(),

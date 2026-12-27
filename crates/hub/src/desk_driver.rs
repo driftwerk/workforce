@@ -29,8 +29,8 @@ use workforce_desk::local::{self, Server};
 use workforce_desk::providers::Group;
 use workforce_desk::{
     AccountError, Accounts, Audio, Authorize, Desk, DeskStore, Fields, HolderOptions, HubInternal,
-    KeySource, Options, Provider, Realtime, RestorePolicy, Serving, Signed, Speak, SpeakError,
-    Spec, Speech, SpeechProvider, Standing, VoiceKey,
+    KeySource, Lookup, Options, Provider, Realtime, RestorePolicy, Serving, Signed, Speak,
+    SpeakError, Spec, Speech, SpeechProvider, Standing, VoiceKey,
 };
 
 use crate::agent_llm::vault_provider_name;
@@ -283,7 +283,7 @@ fn bearer_is(headers: &HeaderMap, token: &str) -> bool {
 /// Voice keys from the vault alone: the provider's speech key at
 /// `speech/<provider>/api_key` (the person's own, then shared tiers), then
 /// the provider's LLM account. Never the environment.
-struct VaultKeys {
+pub(crate) struct VaultKeys {
     vault: Option<Arc<Vault>>,
     /// How a voice key is tried before it is kept.
     calls: Arc<dyn TestCall>,
@@ -294,7 +294,7 @@ fn speech_key_path(provider: &str) -> String {
 }
 
 impl VaultKeys {
-    fn new(vault: Option<Arc<Vault>>) -> Self {
+    pub(crate) fn new(vault: Option<Arc<Vault>>) -> Self {
         Self {
             vault,
             calls: Arc::new(Live),
@@ -303,7 +303,7 @@ impl VaultKeys {
 
     /// The key for `provider`: Desk's voice key, else the provider's
     /// `llm/accounts/*` key (the Gemini key agents think with also talks).
-    fn speech_key(&self, provider: &str) -> Option<String> {
+    pub(crate) fn speech_key(&self, provider: &str) -> Option<String> {
         Caller::new(None, None, self.vault.clone())
             .resolve(&speech_key_path(provider), CredScope::Either)
             .or_else(|| {
@@ -346,22 +346,35 @@ impl Speech for VaultKeys {
         let text = spoken(speaker.markup(), &request.text);
         let text = text.trim();
         if text.is_empty() {
-            return Err(SpeakError::Invalid(
-                "nothing speakable is left once formatting is stripped".into(),
-            ));
+            return Err(SpeakError::NothingToSay);
         }
         let spoken = speaker
             .synthesize(&SpeechRequest {
                 text,
                 speed: request.speed,
                 voice: None,
+                live: request.live,
             })
             .await
-            .map_err(|e| SpeakError::Upstream(e.to_string()))?;
+            .map_err(|e| SpeakError::Upstream {
+                why: crate::desk_voices::why_unspoken(&e),
+                said: e.to_string(),
+            })?;
         Ok(Audio {
             bytes: spoken.bytes,
             media_type: spoken.media_type.into(),
         })
+    }
+
+    fn has_key(&self, provider: SpeechProvider) -> bool {
+        self.speech_key(provider.name()).is_some()
+    }
+
+    async fn look_up(&self, provider: SpeechProvider, id: &str) -> Lookup {
+        match self.speech_key(provider.name()) {
+            Some(key) => crate::desk_voices::look_up(provider, id, &key).await,
+            None => Lookup::NoKey,
+        }
     }
 
     async fn save_key(&self, key: VoiceKey, value: &str) -> Result<(), SpeakError> {
@@ -1264,6 +1277,7 @@ pub async fn mount(
     let cancel_uplink = cancel.clone();
     let cancel_sync = cancel.clone();
     let cancel_phones = cancel.clone();
+    let cancel_voices = cancel.clone();
     let floor = workforce_desk::Floor {
         pricer: Some(Arc::new(crate::desk_ledger::HubPricer::new(Arc::clone(
             &state.registry,
@@ -1444,6 +1458,11 @@ pub async fn mount(
         });
     knows_sync.start(cancel_sync);
     let app = app.merge(crate::gateway::hardened(knows_routes));
+    tokio::spawn(crate::desk_voices::tell(
+        desk.events(),
+        VaultKeys::new(state.vault.clone()),
+        cancel_voices,
+    ));
     let native = Arc::clone(&crew.native);
     let phones = Arc::new(served_with(state, config, desk, crew, floor_sources));
     let admins = admins(state);
@@ -2117,6 +2136,7 @@ mod tests {
             voice: None,
             text: "hello".into(),
             speed: None,
+            live: false,
         }
     }
 

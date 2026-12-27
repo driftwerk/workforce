@@ -1,0 +1,16 @@
+[
+  { "address": "https://hub.example.com", "place": "https://hub.example.com" },
+  { "address": "https://Hub.Example.COM/", "place": "https://hub.example.com" },
+  { "address": "https://hub.example.com:443", "place": "https://hub.example.com" },
+  { "address": "https://hub.example.com:8443/", "place": "https://hub.example.com:8443" },
+  { "address": "https://hub.example.com/desk/?tab=1#top", "place": "https://hub.example.com" },
+  { "address": "https://sam@hub.example.com", "place": "https://hub.example.com" },
+  { "address": "http://127.0.0.1:8080/", "place": "http://127.0.0.1:8080" },
+  { "address": "http://localhost:80", "place": "http://localhost" },
+  { "address": "http://[::1]:8080", "place": "http://[::1]:8080" },
+  { "address": "https://bücher.example", "place": "https://xn--bcher-kva.example" },
+  { "address": "hub.example.com", "place": null },
+  { "address": "ftp://hub.example.com", "place": null },
+  { "address": "computer", "place": null },
+  { "address": "", "place": null }
+]

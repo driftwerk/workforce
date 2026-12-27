@@ -39,7 +39,7 @@ use workforce_postgres::{
 
 use crate::lifecycle::{LifecycleOp, LifecycleOpStore, OpStatus};
 use crate::remote_mcp_token::{RemoteMcpToken, RemoteMcpTokenStore};
-use crate::store::{IdentityAndTeamStore, IdentityFilter, IdentityStore};
+use crate::store::{IdentityAndTeamStore, IdentityFilter, IdentityStore, LinksChange};
 use crate::team::{JoinRequest, Team, TeamStore};
 use crate::types::{Identity, IdentityRole, IdentityStatus, ProvisioningSource};
 
@@ -315,6 +315,33 @@ impl IdentityStore for PostgresIdentityStore {
             .await
             .context("update identity")?;
             Ok(())
+        })
+    }
+
+    fn change_links(&self, id: Uuid, change: LinksChange<'_>) -> Result<bool> {
+        self.block_on(async move {
+            let mut conn = self.pool.get().await?;
+            let tx = conn.transaction().await?;
+            let held = tx
+                .query_opt(
+                    "SELECT linked_ids FROM identities WHERE id = $1 FOR UPDATE",
+                    &[&id],
+                )
+                .await
+                .context("read identity links")?;
+            let Some(held) = held else { return Ok(false) };
+            let mut links: HashMap<String, String> =
+                serde_json::from_value(held.try_get("linked_ids")?)
+                    .context("read identity links")?;
+            change(&mut links);
+            tx.execute(
+                "UPDATE identities SET linked_ids = $2, updated_at = $3 WHERE id = $1",
+                &[&id, &serde_json::to_value(&links)?, &Utc::now()],
+            )
+            .await
+            .context("change identity links")?;
+            tx.commit().await?;
+            Ok(true)
         })
     }
 
@@ -1003,6 +1030,11 @@ mod tests {
             );
         })
         .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn changing_links() {
+        with_embedded_pg(|store| crate::store::contract::changing_links(store)).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]

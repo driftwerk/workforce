@@ -34,6 +34,7 @@ pub(super) fn spawn_mcp(config: &ObscuraSkillConfig) -> Result<Spawned> {
         cmd.arg("--user-agent").arg(ua);
     }
 
+    workforce_common::open_files::restore_in(cmd.as_std_mut());
     let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

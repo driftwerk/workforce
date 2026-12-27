@@ -149,6 +149,7 @@ async fn run_phase(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
+    workforce_common::open_files::restore_in(cmd.as_std_mut());
 
     let mut child = cmd
         .spawn()

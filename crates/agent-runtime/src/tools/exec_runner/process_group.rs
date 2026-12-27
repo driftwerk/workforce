@@ -19,9 +19,11 @@ pub struct GroupChild {
 
 impl GroupChild {
     /// Spawn `cmd` as the leader of a new process group. Dropping the handle
-    /// before the leader is reaped kills the group.
+    /// before the leader is reaped kills the group. The child gets the open
+    /// files limit this process started with, not one it raised for itself.
     pub fn spawn(cmd: &mut Command) -> io::Result<Self> {
         cmd.process_group(0);
+        workforce_common::open_files::restore_in(cmd.as_std_mut());
         let child = cmd.spawn()?;
         let pgid = child
             .id()

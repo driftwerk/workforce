@@ -166,6 +166,15 @@ mod tests {
             }
             Ok(())
         }
+        fn change_links(
+            &self,
+            id: Uuid,
+            change: workforce_identity::store::LinksChange<'_>,
+        ) -> Result<bool> {
+            let mut all = self.identities.lock();
+            let found = all.iter_mut().find(|i| i.id == id);
+            Ok(found.map(|i| change(&mut i.linked_ids)).is_some())
+        }
         fn delete(&self, id: Uuid) -> Result<()> {
             self.identities.lock().retain(|i| i.id != id);
             Ok(())

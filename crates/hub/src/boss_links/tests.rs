@@ -60,6 +60,13 @@ impl IdentityStore for Flaky {
     fn update(&self, identity: &Identity) -> eyre::Result<()> {
         self.inner.update(identity)
     }
+    fn change_links(
+        &self,
+        id: Uuid,
+        change: workforce_identity::store::LinksChange<'_>,
+    ) -> eyre::Result<bool> {
+        self.inner.change_links(id, change)
+    }
     fn delete(&self, id: Uuid) -> eyre::Result<()> {
         self.inner.delete(id)
     }
@@ -4318,6 +4325,11 @@ mod uplink_tests {
         ready().await;
         assert_eq!(paused(main.id).await, None);
         assert_eq!(paused(thread.id).await, None, "its thread goes on too");
+        let thread = bosses.store.conversation(thread.id).await.unwrap().unwrap();
+        assert!(
+            thread.child.is_some_and(|k| k.is_retired()),
+            "an earlier build's thread of a group's DM is retired, its pause lifted first"
+        );
     }
 
     /// A boss switched to classic since its engine connected closes the

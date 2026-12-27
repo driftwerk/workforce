@@ -55,8 +55,8 @@ web UI.
   `chatgpt` providers; logins in the local layered vault.
 
 ### 2.2 Remote hubs — [exists] + [change]
-- Pair Desk as a device: `/api/pair/device/request` → approve → `/api/auth/link-device` (binds
-  identity) → `wfp_`. Chat panes use the same `/ws` protocol as the web UI (`stream_delta`,
+- Pair Desk as a device: `/api/pair/device/request` → approve (which links it to its person) →
+  `wfp_`. Chat panes use the same `/ws` protocol as the web UI (`stream_delta`,
   `tool_start/end`, `permission_prompt` → `permission_response`). **Not** `agent.chat`/`agent.poll`
   (poll returns "unknown turn" on 2-replica hubs).
 - `wfr_` token only for tool proxying (`wf.*`), reusing local-mcp's `hubs.rs`/`remote.rs` store, moved

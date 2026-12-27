@@ -107,7 +107,10 @@ fn holder_of(store: &dyn IdentityStore, device_id: &str) -> Option<Identity> {
 
 /// [`holder_of`], telling a store that couldn't answer apart from a device
 /// no one holds.
-fn try_holder_of(store: &dyn IdentityStore, device_id: &str) -> eyre::Result<Option<Identity>> {
+pub(crate) fn try_holder_of(
+    store: &dyn IdentityStore,
+    device_id: &str,
+) -> eyre::Result<Option<Identity>> {
     for key in lookup_kinds()
         .map(|kind| device_link_key(kind, device_id))
         .chain(lookup_kinds().map(str::to_string))
@@ -177,9 +180,18 @@ pub(crate) fn device_owner(store: &dyn IdentityStore, device_id: &str) -> Option
 
 /// Record `device_id` on `identity` under its own key, as `kind` and nothing
 /// else: any other entry for the same device goes.
-fn record_device(identity: &mut Identity, kind: &str, device_id: &str) {
-    identity.linked_ids.retain(|_, id| id != device_id);
-    identity.link_id(device_link_key(kind, device_id), device_id);
+fn record_device(
+    store: &dyn IdentityStore,
+    identity: uuid::Uuid,
+    kind: &str,
+    device_id: &str,
+) -> eyre::Result<()> {
+    let recorded = store.change_links(identity, &|links| {
+        links.retain(|_, id| id != device_id);
+        links.insert(device_link_key(kind, device_id), device_id.to_string());
+    })?;
+    eyre::ensure!(recorded, "identity {identity} not found");
+    Ok(())
 }
 
 /// Take `device_id` off every identity but `keep`, so it resolves to one
@@ -193,12 +205,10 @@ fn release_device(
     // `get_by_linked_id` answers one holder at a time; a device is held by
     // at most a handful, so this ends after a few rounds.
     for _ in 0..16 {
-        let Some(mut holder) = holder_of(store, device_id).filter(|h| h.id != keep) else {
+        let Some(holder) = holder_of(store, device_id).filter(|h| h.id != keep) else {
             return Ok(());
         };
-        holder.linked_ids.retain(|_, id| id != device_id);
-        holder.updated_at = chrono::Utc::now();
-        store.update(&holder)?;
+        store.change_links(holder.id, &|links| links.retain(|_, id| id != device_id))?;
         info!(identity_id = %holder.id, device_id = device_id, "Released a device from its earlier holder");
     }
     eyre::bail!("device {device_id} is still held after releasing it repeatedly")
@@ -407,13 +417,9 @@ fn link_to_identity(
     device_kind: &str,
 ) -> eyre::Result<()> {
     release_device(store, device_id, identity_id)?;
-    let mut identity = store
-        .get_by_id(identity_id)?
-        .ok_or_else(|| eyre::eyre!("identity {identity_id} not found"))?;
-    record_device(&mut identity, device_kind, device_id);
-    store.update(&identity)?;
+    record_device(store, identity_id, device_kind, device_id)?;
     info!(
-        identity_id = %identity.id,
+        identity_id = %identity_id,
         device_id = device_id,
         device_kind = device_kind,
         "Connected an approved device to its person"
@@ -450,9 +456,7 @@ pub(crate) fn auto_link_device_to_identity(
             return Ok(None);
         }
         release_device(store, device_id, identity.id)?;
-        let mut identity = store.get_by_id(identity.id)?.unwrap_or(identity);
-        record_device(&mut identity, device_kind, device_id);
-        store.update(&identity)?;
+        record_device(store, identity.id, device_kind, device_id)?;
         info!(
             identity_id = %identity.id,
             device_id = device_id,
@@ -470,9 +474,7 @@ pub(crate) fn auto_link_device_to_identity(
             return Ok(None);
         }
         release_device(store, device_id, existing.id)?;
-        let mut existing = store.get_by_id(existing.id)?.unwrap_or(existing);
-        record_device(&mut existing, device_kind, device_id);
-        store.update(&existing)?;
+        record_device(store, existing.id, device_kind, device_id)?;
         info!(
             identity_id = %existing.id,
             email = hint,
@@ -605,7 +607,7 @@ pub(crate) async fn link_existing_device(
         return Err(format!("device '{device_id}' is revoked"));
     }
 
-    let mut target = resolve_named_identity(store, identity)?;
+    let target = resolve_named_identity(store, identity)?;
     let target_id = target.id.to_string();
 
     if let Some(owner) = identity_for_device(store, device_id) {
@@ -635,9 +637,7 @@ pub(crate) async fn link_existing_device(
         }
     }
 
-    record_device(&mut target, &kind, device_id);
-    store
-        .update(&target)
+    record_device(store, target.id, &kind, device_id)
         .map_err(|e| format!("saving the link failed: {e}"))?;
     info!(
         identity_id = %target_id,
@@ -732,6 +732,24 @@ mod tests {
         let identity = Identity::new(email, IdentityRole::Member).with_email(email);
         store.create(&identity).unwrap();
         identity
+    }
+
+    #[test]
+    fn many_devices_of_one_person() {
+        let store = SqliteIdentityStore::in_memory().unwrap();
+        let sam = person(&store, "sam@example.com");
+        let devices: Vec<_> = (0..24).map(|n| format!("d{n}")).collect();
+        std::thread::scope(|scope| {
+            for device in &devices {
+                let store = &store;
+                scope.spawn(move || link_to_identity(store, sam.id, device, "ios_device").unwrap());
+            }
+        });
+        let linked = store.get_by_id(sam.id).unwrap().unwrap().linked_ids;
+        for device in &devices {
+            let key = device_link_key("ios_device", device);
+            assert_eq!(linked.get(&key), Some(device), "{linked:?}");
+        }
     }
 
     fn signed_in(id: uuid::Uuid) -> LinkChoice {

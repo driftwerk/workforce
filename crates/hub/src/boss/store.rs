@@ -191,6 +191,15 @@ impl Conversation {
         self.child.as_ref().map_or(self.id, |c| c.parent)
     }
 
+    /// Whether the person stopped it themselves ([`PauseWhy::Stop`]), under
+    /// their stop of everything too.
+    pub fn stopped_by_person(&self) -> bool {
+        [&self.pause, &self.beneath]
+            .into_iter()
+            .flatten()
+            .any(|p| p.why == PauseWhy::Stop)
+    }
+
     /// The row of its main conversation's DM it is the thread of, when it
     /// is a child: where Desk shows it.
     pub fn anchor(&self) -> Option<&str> {
@@ -257,6 +266,11 @@ pub struct Child {
     /// How many times it was started as a helper: an end decided on before
     /// the last start leaves it be.
     pub starts: i64,
+    /// When it was retired (DW-1231 §3.5): a channel or a plain thread
+    /// kept, read-only, as a thread of main's DM.
+    pub retired_at: Option<DateTime<Utc>>,
+    /// The work it was for before it was retired.
+    pub retired_item: Option<Uuid>,
 }
 
 impl Child {
@@ -274,6 +288,17 @@ impl Child {
     /// The ask it answers, when it is a helper.
     pub fn helps(&self) -> Option<Uuid> {
         self.item.filter(|_| self.helper)
+    }
+
+    /// Whether the person's words in its thread reach it: a helper's and
+    /// the Watch's do, a channel's or a plain thread's reach main.
+    pub fn hears_the_person(&self) -> bool {
+        self.helper || self.watch
+    }
+
+    /// Whether it was retired.
+    pub fn is_retired(&self) -> bool {
+        self.retired_at.is_some()
     }
 }
 
@@ -412,6 +437,28 @@ pub struct Notice {
     pub ended_well: Option<bool>,
     /// The person's phone it came from, if one.
     pub phone: Option<Uuid>,
+}
+
+impl Notice {
+    /// Whether it is a question its boss was asked that no replica looked
+    /// past, nor claimed to give the person since `lapsed_before`
+    /// ([`BossStore::claim_ask`]).
+    pub fn asked_open(&self, lapsed_before: DateTime<Utc>) -> bool {
+        self.notice.kind == NoticeKind::Asked
+            && self.waited_at.is_none()
+            && self.wait_claimed_at.is_none_or(|at| at < lapsed_before)
+    }
+
+    /// Whether it is a question a close of its conversation asks of its
+    /// main ([`BossStore::retire`], [`BossStore::end_helper`]): open
+    /// ([`asked_open`](Self::asked_open)), or looked past while no turn
+    /// finished it and no replica gave it the person.
+    pub fn asked_left(&self, lapsed_before: DateTime<Utc>) -> bool {
+        self.asked_open(lapsed_before)
+            || (self.notice.kind == NoticeKind::Asked
+                && self.state != NoticeState::Done
+                && self.wait_claimed_at.is_none())
+    }
 }
 
 text_enum!(Outcome {
@@ -880,6 +927,16 @@ fn owned_by<T>(row: T, conversation: Uuid, of: impl Fn(&T) -> Uuid) -> Result<T>
     }
 }
 
+/// What a retired child with a Slack thread is owed: one line there
+/// saying its work moved to main ([`BossStore::retire`]).
+pub const CLOSING_LINE: &str = "retired:slack";
+
+/// What the open work a channel the person stopped held waits on once
+/// [`BossStore::retire`] hands it back to main: never carried on until
+/// they say.
+pub const STOPPED_WAITS_ON: &str =
+    "the person: they stopped the channel it was in, so carry it on only once they say so";
+
 /// Whether a notice kept under a `dedupe`, given that, tells of the same
 /// event as one to be recorded ([`BossStore::record_unless`]).
 pub type SameEvent<'a> = dyn Fn(&str) -> bool + Send + Sync + 'a;
@@ -911,7 +968,8 @@ pub trait BossStore: Send + Sync {
     ) -> Result<Conversation>;
     /// The helper of `parent`, a main conversation, for its ask `ask`, its
     /// view the thread on `anchor`: made with `id` when there is none, or
-    /// the open thread `id` is, adopted. An error when `parent` is a child,
+    /// the open or retired thread `id` is, adopted (a retired one opened
+    /// again while there is room). An error when `parent` is a child,
     /// `ask` has a channel, `id` is another's, or [`MAX_OPEN`](crate::boss::channels::MAX_OPEN)
     /// are open beside it: one helper an ask however many replicas start it.
     async fn ensure_helper(
@@ -936,21 +994,28 @@ pub trait BossStore: Send + Sync {
         brief: &NewNotice,
     ) -> Result<Option<Conversation>>;
     /// Ends the helper `id`, as it stood when it had been started `starts`
-    /// times, in one step: archived, each notice of its not done that `told`
-    /// words for its main recorded there, oldest first, each watch's end as
-    /// well as it ended, what it holds handed back to main with the sessions
-    /// on it, and every notice of its not done left done with `note`. The
-    /// helper as it is now and whether main was told anything, or `None`
-    /// when it was started again since or is no helper.
+    /// times, in one step: archived, each question it left
+    /// ([`Notice::asked_left`], a claim to give it the person lapsed before
+    /// `lapsed_before`), but for those `settled` names, asked of its main
+    /// and looked past, while one a replica gives the person now is left to
+    /// it; each notice of its not done that `told` words for its main
+    /// recorded there, oldest first, each watch's end as well as it ended,
+    /// what it holds handed back to main with the sessions on it, and every
+    /// notice of its not done left done with `note`. The helper as it is now
+    /// and whether main was told or asked anything, or `None` when it was
+    /// started again since or is no helper.
     async fn end_helper(
         &self,
         id: Uuid,
         starts: i64,
         note: &str,
+        settled: &[i64],
+        lapsed_before: DateTime<Utc>,
         told: &(dyn for<'n> Fn(&'n Notice) -> Option<NewNotice> + Send + Sync),
     ) -> Result<Option<(Conversation, bool)>>;
     /// The Watch of `parent`, a main conversation, on `anchor`, made with
-    /// `id` when it has none: never counted among its open children.
+    /// `id` when it has none and opened again when it was done or archived:
+    /// never counted among its open children.
     async fn ensure_watch(
         &self,
         id: Uuid,
@@ -960,12 +1025,51 @@ pub trait BossStore: Send + Sync {
     /// `parent`'s children, oldest first: those archived too when
     /// `archived`.
     async fn children(&self, parent: Uuid, archived: bool) -> Result<Vec<Conversation>>;
-    /// Makes the open thread `thread` the channel for `item`, an open piece
-    /// of work at the top of its main's list that has no channel yet: the
-    /// thread as it is now, or `None` when it can't be.
-    async fn promote(&self, thread: Uuid, item: Uuid) -> Result<Option<Conversation>>;
+    /// Whether [`retire`](Self::retire) has a child of `main`'s to retire,
+    /// claims lapsed before `lapsed_before`, read without a lock.
+    async fn retire_due(&self, main: Uuid, lapsed_before: DateTime<Utc>) -> Result<bool>;
+    /// `main`'s ended helpers, oldest first, that hold a question
+    /// [`Notice::asked_open`] since `lapsed_before`: one an earlier build
+    /// ended, or whose replica stopped while it gave the person one.
+    async fn helpers_left(
+        &self,
+        main: Uuid,
+        lapsed_before: DateTime<Utc>,
+    ) -> Result<Vec<Conversation>>;
+    /// Retires `main`'s channels and plain threads (DW-1231 §3.5) in one
+    /// step, under its family's hand lock, so however many replicas retire
+    /// it at once each is retired once: each child neither a helper nor the
+    /// Watch that isn't retired, or was opened, handed work, sent a notice
+    /// or left a question unanswered since, archived and marked retired,
+    /// its work kept as [`Child::retired_item`] and let go of so a helper
+    /// may take it up; what it acts on handed back to main with the sessions
+    /// on it, and its charges main's; each question it left
+    /// ([`Notice::asked_left`], a claim to give it the person lapsed before
+    /// `lapsed_before`), but for those `settled` names, asked of main and
+    /// looked past, while one a replica gives the person now is left to it,
+    /// and the child retired again once that claim lapses; each notice of
+    /// its not done that `told` words for main recorded there, oldest
+    /// first, from the phone it came from, and left done with `note`; and,
+    /// retired for the first time, not archived already, with a Slack
+    /// thread, owed [`CLOSING_LINE`]. What came back open from a child the
+    /// person stopped ([`Conversation::stopped_by_person`]) is left waiting
+    /// on [`STOPPED_WAITS_ON`] when open or under way. Then the notice
+    /// `back` words of the open work that came back, but for what is under
+    /// other open work that came back, to carry on and stopped by the
+    /// person apart, when it words one, recorded in main. The children it
+    /// retired, as they are now: none when there were none to retire.
+    async fn retire(
+        &self,
+        main: Uuid,
+        note: &str,
+        settled: &[i64],
+        lapsed_before: DateTime<Utc>,
+        told: &(dyn for<'n> Fn(&'n Conversation, &'n Notice) -> Option<NewNotice> + Send + Sync),
+        back: &(dyn for<'w> Fn(&'w [WorkItem], &'w [WorkItem]) -> Option<NewNotice> + Send + Sync),
+    ) -> Result<Vec<Conversation>>;
     /// Moves the child `id` to `state`, from when it is done or archived
-    /// first: the child as it is now, or `None` when there is no such child.
+    /// first: the child as it is now, or `None` when there is no such child
+    /// or it is retired.
     async fn set_channel_state(
         &self,
         id: Uuid,
@@ -975,9 +1079,6 @@ pub trait BossStore: Send + Sync {
     /// work, with a ticket, closed, or the child done before `done_before`;
     /// never one paused while its family's channels are off. How many.
     async fn archive_due(&self, done_before: DateTime<Utc>) -> Result<u64>;
-    /// Starts the done child `id`'s archive clock again, from now: its
-    /// family's channels are back on.
-    async fn done_again(&self, id: Uuid) -> Result<()>;
     /// Has `to`, the root of `item`'s family or an open child of it, act on
     /// `item`, everything under it and the sessions holding any of them, at
     /// once. Whether it did: not when there is no such item, or `to` is
@@ -1099,6 +1200,9 @@ pub trait BossStore: Send + Sync {
     /// Up to `limit` of its `asked` notices the hub hasn't looked past yet,
     /// oldest first.
     async fn open_asks(&self, conversation: Uuid, limit: usize) -> Result<Vec<Notice>>;
+    /// Its `asked` notices not looked past or not done, oldest first: all a
+    /// close may ask of its main ([`Notice::asked_left`]).
+    async fn unfinished_asks(&self, conversation: Uuid) -> Result<Vec<Notice>>;
     /// Claims its `asked` notice `seq`, not looked past and claimed by no
     /// replica since `lapsed_before`, to give it to the person; whether
     /// this call claimed it, so of every replica claiming one only one is
@@ -1336,6 +1440,11 @@ pub trait BossStore: Send + Sync {
     /// Records `notice` in its conversation when it is owed `what`, paying
     /// the debt in the same step: whether this call did.
     async fn pay(&self, what: &str, notice: &NewNotice) -> Result<bool>;
+    /// Takes `conversation`'s debt of `what` to pay it: whether this call
+    /// did, so of replicas paying at once one does.
+    async fn claim_owed(&self, conversation: Uuid, what: &str) -> Result<bool>;
+    /// Owes `conversation` `what` again, its payment having failed.
+    async fn owe_again(&self, conversation: Uuid, what: &str) -> Result<()>;
 
     /// Keeps `held`, open whatever its `roundup` and `settled_at` say,
     /// unless its id is kept already, or it is a card needing the person
