@@ -20,7 +20,28 @@ pub(crate) struct Of {
     /// the boss is told of this one.
     #[serde(default)]
     pub told: bool,
+    /// Only its session's terminal asks it now, where no answer from Desk
+    /// reaches it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub terminal: bool,
 }
+
+/// Why a request waits that Desk held for its boss, and let go: it waited as
+/// long as Desk holds one, or was left to the person where they answer.
+pub(crate) const GONE: &str =
+    "Desk no longer holds it, and only its session's terminal asks it now";
+
+/// Why a request waits that its session's terminal asked from the start.
+pub(crate) const ASKS_THERE: &str =
+    "it asks in its own terminal, where no answer from Desk reaches it";
+
+/// How a request ends its reason that Desk couldn't bring back.
+pub(crate) const NEEDS_THERE: &str = "it needs you in its terminal";
+
+/// What brings a request only its session's terminal asks back to Desk, for
+/// a boss Desk doesn't clear that dialog for (one relayed from its home).
+pub(crate) const CLEARS_IT: &str = "interrupt its session, which clears that dialog, then tell it \
+    to run the call again: it asks in Desk again";
 
 impl Of {
     fn with_text(self, f: impl Fn(String) -> String) -> Self {
@@ -89,7 +110,11 @@ pub(crate) enum Left {
         of: Option<Of>,
     },
     /// Its request is the person's again: Act fully isn't in force for it.
-    YoursAgain { session: String },
+    YoursAgain {
+        session: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        of: Option<Of>,
+    },
     /// `more` of the oldest of these made room for newer ones before they
     /// were said.
     Crowded { more: usize },
@@ -99,21 +124,78 @@ impl Left {
     /// The request it is about, when it says.
     pub(crate) fn of(&self) -> Option<&Of> {
         match self {
-            Self::Waits { of, .. } | Self::Slow { of, .. } => of.as_ref(),
+            Self::Waits { of, .. } | Self::Slow { of, .. } | Self::YoursAgain { of, .. } => {
+                of.as_ref()
+            }
             _ => None,
         }
     }
 
     /// It, the person told the same already: only its boss is told.
     pub(crate) fn told_already(mut self) -> Self {
-        if let Self::Waits { of: Some(o), .. } | Self::Slow { of: Some(o), .. } = &mut self {
+        if let Self::Waits { of: Some(o), .. }
+        | Self::Slow { of: Some(o), .. }
+        | Self::YoursAgain { of: Some(o), .. } = &mut self
+        {
             o.told = true;
         }
         self
     }
 
-    /// What the person reads.
+    /// It and `older`, an earlier notice of the same request not handed yet,
+    /// as one: the newer, but why the request was left is never lost to
+    /// [`GONE`], whichever came first. The person hears it unless they were
+    /// told both already.
+    pub(crate) fn over(self, older: Self) -> Self {
+        let told = [&older, &self]
+            .iter()
+            .all(|l| l.of().is_some_and(|of| of.told));
+        let terminal = [&older, &self]
+            .iter()
+            .any(|l| l.of().is_some_and(|of| of.terminal));
+        let failed = self
+            .of()
+            .and_then(|of| of.failed.clone())
+            .or_else(|| older.of().and_then(|of| of.failed.clone()));
+        let gone = |l: &Self| matches!(l, Self::Waits { why, .. } if why == GONE);
+        // With one of them [`GONE`], why it was left is the other's; a try
+        // to come, or a decision to make, is over once its terminal asks.
+        let keeps_older = match gone(&self) {
+            true => matches!(older, Self::Waits { .. }),
+            false => gone(&older) && !matches!(self, Self::Waits { .. }),
+        };
+        let mut one = if keeps_older { older } else { self };
+        if let Self::Waits { of: Some(o), .. }
+        | Self::Slow { of: Some(o), .. }
+        | Self::YoursAgain { of: Some(o), .. } = &mut one
+        {
+            (o.told, o.terminal, o.failed) = (told, terminal, failed);
+        }
+        one
+    }
+
+    /// What the person reads: where they answer it too, when only its
+    /// session's terminal can and why it was left doesn't say so.
     pub(crate) fn words(&self) -> String {
+        let said = self.said();
+        let says_where = match self {
+            Self::Waits { why, .. } => {
+                why == GONE || why == ASKS_THERE || why.ends_with(NEEDS_THERE)
+            }
+            _ => false,
+        };
+        if says_where || !self.of().is_some_and(|of| of.terminal) {
+            return said;
+        }
+        let end = if said.ends_with(['.', '?', '!']) {
+            ""
+        } else {
+            "."
+        };
+        format!("{said}{end} Only its session's terminal can answer it now.")
+    }
+
+    fn said(&self) -> String {
         match self {
             Self::Asks { session, ask } => format!("{session} asks: {ask}"),
             Self::Unanswered {
@@ -154,7 +236,7 @@ impl Left {
                 ),
                 false => format!("{session} asks for {ask}: {why}"),
             },
-            Self::YoursAgain { session } => format!(
+            Self::YoursAgain { session, .. } => format!(
                 "{session}'s request is yours again: Act fully isn't in force for it now, so I didn't do what I decided"
             ),
             Self::Crowded { more } => format!(
@@ -225,8 +307,9 @@ impl Left {
                 given_up,
                 of: of.map(|o| o.with_text(f)),
             },
-            Self::YoursAgain { session } => Self::YoursAgain {
+            Self::YoursAgain { session, of } => Self::YoursAgain {
                 session: f(session),
+                of: of.map(|o| o.with_text(f)),
             },
             Self::Crowded { more } => Self::Crowded { more },
         }
@@ -235,7 +318,36 @@ impl Left {
 
 #[cfg(test)]
 mod tests {
-    use super::Left;
+    use super::{Left, Of, ASKS_THERE, GONE};
+
+    /// Two notices of one request as one: the person reads why it was left
+    /// and that only its terminal answers it, whichever came first, each
+    /// said once.
+    #[test]
+    fn joined_notices_say_why_and_where_it_is_answered() {
+        let waits = |why: &str, terminal: bool| Left::Waits {
+            session: "VEL-9".into(),
+            ask: "`gh pr merge 7`".into(),
+            why: why.into(),
+            of: Some(Of {
+                session: uuid::Uuid::nil(),
+                approval: uuid::Uuid::nil(),
+                failed: None,
+                told: false,
+                terminal,
+            }),
+        };
+        let (real, gone) = (waits("may it merge #7?", false), waits(GONE, true));
+        let both = "VEL-9 is waiting on you to allow `gh pr merge 7`: may it merge #7? Only its \
+                    session's terminal can answer it now.";
+        assert_eq!(gone.clone().over(real.clone()).words(), both);
+        assert_eq!(real.clone().over(gone.clone()).words(), both);
+        assert!(!real.words().contains("terminal"), "Desk still answers it");
+        for why in [GONE, ASKS_THERE] {
+            let words = waits(why, true).words();
+            assert_eq!(words.matches("terminal").count(), 1, "{words}");
+        }
+    }
 
     #[test]
     fn what_is_left_reads_the_same_wherever_it_is_said() {

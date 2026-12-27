@@ -11,6 +11,7 @@ use tokio_postgres::Row;
 use uuid::Uuid;
 
 use crate::goal::{GoalAsk, Proposal};
+use crate::needs_you::approvals::{Decided, NO};
 use crate::needs_you::{NeedsFrom, NeedsKind};
 use crate::open_item::{AskLayout, ClosedBy, NewItem, OpenItem, OpenKind, OpenState};
 use crate::phone::speaker;
@@ -34,6 +35,18 @@ pub(crate) const ALONE: &str = "NOT EXISTS (SELECT 1 FROM boss_open_items o \
      WHERE o.boss = boss_open_items.boss AND o.dedupe_key = boss_open_items.dedupe_key \
      AND o.state <> 'closed')";
 
+/// The options an item keyed `key` offers of those it was `kept` with: a
+/// request to talk only its No, though an older hub kept it with more.
+fn offered(key: &str, kept: Vec<String>) -> Vec<String> {
+    match Decided::of(key) {
+        Some(Decided::Talk(_)) => kept
+            .into_iter()
+            .filter(|o| o.eq_ignore_ascii_case(NO))
+            .collect(),
+        _ => kept,
+    }
+}
+
 pub(crate) fn item(r: &Row) -> Result<OpenItem> {
     Ok(OpenItem {
         id: r.try_get(0)?,
@@ -45,7 +58,10 @@ pub(crate) fn item(r: &Row) -> Result<OpenItem> {
         text: r.try_get(6)?,
         holding_up: r.try_get(7)?,
         recommendation: r.try_get(8)?,
-        options: serde_json::from_value(r.try_get(9)?).unwrap_or_default(),
+        options: offered(
+            r.try_get(12)?,
+            serde_json::from_value(r.try_get(9)?).unwrap_or_default(),
+        ),
         generalizes: r.try_get(10)?,
         done_when: r.try_get(11)?,
         dedupe_key: r.try_get(12)?,

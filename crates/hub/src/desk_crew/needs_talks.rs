@@ -1,7 +1,8 @@
 //! Requests to talk in the person's Needs you list (DW-1020 §6): each talk
 //! of an agent's that waits on their OK is an item, kept in step with the
-//! talks in Postgres alone, as approvals and plans are. Answering it is the
-//! person's decision, given as theirs.
+//! talks in Postgres alone, as approvals and plans are. Here the person only
+//! turns it down: allowing it is for its own card ([`crate::agent_talks`]'s
+//! route), which says what the other agent may do.
 
 use std::collections::HashSet;
 
@@ -10,7 +11,7 @@ use workforce_common::channels::DESK_CHANNEL;
 use workforce_common::oversight::Scope as Group;
 use workforce_desk::crew::ItemRefused;
 use workforce_desk::needs_you::approvals::{
-    talk_item, talk_settled, Asked, Decided, TalkRef, TalkSettled, Verdict,
+    talk_item, talk_settled, Asked, Decided, TalkRef, TalkSettled, Verdict, TALK_ON_ITS_CARD,
 };
 use workforce_desk::open_item::OpenItem;
 use workforce_desk::open_item_store::Opened;
@@ -75,9 +76,6 @@ fn talk_line(boss: &AgentService, person: &str, talk: &Talk) -> Option<String> {
 fn undecided(e: TalkError) -> ItemRefused {
     match e {
         TalkError::NotFound | TalkError::Settled(_) => ItemRefused::Closed,
-        TalkError::Unlinked => ItemRefused::Cant(
-            "Its hub isn't linked yet: allow it on its card in Desk, which links it first.".into(),
-        ),
         TalkError::Refused(why) => ItemRefused::Cant(why.into()),
         e => {
             tracing::warn!(error = %format!("{e:#}"), "a request to talk couldn't be decided from Needs you");
@@ -169,6 +167,7 @@ impl CrewHub {
                 shares.join(", ")
             ),
         };
+        let what = format!("{TALK_ON_ITS_CARD}\n{what}");
         let asked = Asked {
             title: &title,
             what: &what,
@@ -209,27 +208,23 @@ impl CrewHub {
         self.decide_talk_in(&talks, at, verdict).await
     }
 
-    /// The person's `verdict` on request to talk `at` in `talks`, given as
-    /// theirs: allowing needs its hub linked. Their Desks are told and the
-    /// talks woken.
+    /// The person turning down request to talk `at` in `talks`, given as
+    /// theirs: their Desks are told and the talks woken. Any other `verdict`
+    /// is refused, and it still asks.
     pub(super) async fn decide_talk_in(
         &self,
         talks: &PgTalks,
         at: TalkRef,
         verdict: Verdict,
     ) -> Result<(), ItemRefused> {
+        if verdict != Verdict::No {
+            return Err(ItemRefused::Cant(TALK_ON_ITS_CARD.into()));
+        }
         let person = self
             .person(None)
             .ok_or_else(|| ItemRefused::Cant(NO_TALKS.into()))?;
-        let choice = match verdict {
-            Verdict::Allow => Choice::Once,
-            Verdict::ForThePair => Choice::Pair,
-            Verdict::No => Choice::No,
-            Verdict::Approve | Verdict::Deny | Verdict::ForEveryone => {
-                return Err(ItemRefused::Cant(Decided::Talk(at).refusal().into()))
-            }
-        };
-        crate::agent_talks::decide(&self.state, &self.desk, talks, &person, at.id, choice, None)
+        let no = Choice::No;
+        crate::agent_talks::decide(&self.state, &self.desk, talks, &person, at.id, no, None)
             .await
             .map_err(undecided)?;
         crate::agent_talks::decided(&person).await;

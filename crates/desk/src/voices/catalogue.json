@@ -1,0 +1,60 @@
+[
+  {
+    "id": "fish_audio",
+    "name": "Fish Audio",
+    "takesIds": true,
+    "models": [
+      {"id": "s2.1-pro-free", "name": "S2.1 Pro · free", "note": "Free. Subject to Fish Audio’s fair use; it may use requests to improve its models", "ownSpeedOnly": true},
+      {"id": "s2.1-pro", "name": "S2.1 Pro · paid", "note": "Paid: $15 per million bytes of text on your Fish Audio account", "ownSpeedOnly": false},
+      {"id": "s1", "name": "S1 · paid", "note": "Paid, and Fish Audio retires it on 31 December 2026", "ownSpeedOnly": false}
+    ],
+    "voices": [
+      {"id": "802e3bc2b27e49c2995d23ef70e6ac89", "name": "Energetic Male", "description": "Clear, professional American accent"},
+      {"id": "933563129e564b19a115bedd57b7406a", "name": "Sarah", "description": "Soft, conversational female voice"},
+      {"id": "bf322df2096a46f18c579d0baa36f41d", "name": "Adrian", "description": "Deep, measured male narrator"},
+      {"id": "536d3a5e000945adb7038665781a4aca", "name": "Ethan", "description": "Calm, authoritative male explainer"},
+      {"id": "b347db033a6549378b48d00acb0d06cd", "name": "Selene", "description": "Soft, gentle female voice"},
+      {"id": "9a9cf47702da476aa4629e2506d4a857", "name": "Hannah", "description": "Confident, clear female voice"},
+      {"id": "f772ea09ebe04f66bd3e4a2be1e17329", "name": "Alex", "description": "Expressive male narrator"},
+      {"id": "5e79e8f5d2b345f98baa8c83c947532d", "name": "Paddington", "description": "Deep, resonant British narrator"}
+    ]
+  },
+  {
+    "id": "elevenlabs",
+    "name": "ElevenLabs",
+    "takesIds": true,
+    "models": [
+      {"id": "eleven_multilingual_v2", "name": "Multilingual v2", "note": "Best quality", "ownSpeedOnly": false},
+      {"id": "eleven_flash_v2_5", "name": "Flash v2.5", "note": "Fastest, cheapest", "ownSpeedOnly": false}
+    ],
+    "voices": [
+      {"id": "EXAVITQu4vr4xnSDxMaL", "name": "Sarah", "description": "Warm, friendly female voice"},
+      {"id": "21m00Tcm4TlvDq8ikWAM", "name": "Rachel", "description": "Clear, professional female voice"},
+      {"id": "AZnzlk1XvdvUeBnXmlld", "name": "Domi", "description": "Strong, confident female voice"},
+      {"id": "IKne3meq5aSn9XLyUdCD", "name": "Charlie", "description": "Natural, casual male voice"},
+      {"id": "TX3LPaxmHKxFdv7VOQHJ", "name": "Liam", "description": "Young, energetic male voice"},
+      {"id": "pNInz6obpgDQGcFmaJgB", "name": "Adam", "description": "Deep, authoritative male voice"},
+      {"id": "ThT5KcBeYPX3keUQqHPh", "name": "Dorothy", "description": "Warm, soothing female voice"},
+      {"id": "VR6AewLTigWG4xSOukaG", "name": "Arnold", "description": "Strong, confident male voice"}
+    ]
+  },
+  {
+    "id": "openai",
+    "name": "OpenAI",
+    "takesIds": false,
+    "models": [
+      {"id": "gpt-4o-mini-tts", "name": "GPT-4o mini TTS", "note": "Steerable, low latency", "ownSpeedOnly": false}
+    ],
+    "voices": [
+      {"id": "alloy", "name": "Alloy", "description": "Neutral and balanced"},
+      {"id": "ash", "name": "Ash", "description": "Clear and direct"},
+      {"id": "coral", "name": "Coral", "description": "Warm and friendly"},
+      {"id": "echo", "name": "Echo", "description": "Calm male voice"},
+      {"id": "fable", "name": "Fable", "description": "Expressive British storyteller"},
+      {"id": "nova", "name": "Nova", "description": "Bright female voice"},
+      {"id": "onyx", "name": "Onyx", "description": "Deep male voice"},
+      {"id": "sage", "name": "Sage", "description": "Soft and thoughtful"},
+      {"id": "shimmer", "name": "Shimmer", "description": "Light and upbeat"}
+    ]
+  }
+]

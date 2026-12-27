@@ -87,7 +87,7 @@ impl HubHands {
         };
         conversation::readied(crew, &self.bosses, &c).await?;
         crew.move_held_cards(&self.bosses, &c).await;
-        self.switched(&c).await;
+        self.kept_up(service, &c).await;
         Ok(Some(c))
     }
 
@@ -113,28 +113,19 @@ impl HubHands {
         Ok(())
     }
 
-    /// Brings the channels of `c`, a main conversation, to what its
-    /// person's `channels` setting and their Desk say
-    /// ([`super::channels::kept`], [`super::channels::switched`]): its
-    /// boss's service and whether they are on, while it oversees.
-    async fn switched(&self, c: &Conversation) -> Option<(Arc<AgentService>, bool)> {
-        let (_, service, o) = self.boss(c)?;
-        let setting = super::updates::of(self.bosses.store.as_ref(), c, o.updates.cadence)
-            .await
-            .channels;
-        let on = match super::channels::kept(service.sessions.as_ref(), c, setting) {
-            Ok(on) => on,
-            Err(e) => {
-                tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "whether the person's Desk shows work channels couldn't be read: they are left as they are");
-                return None;
-            }
+    /// Retires the channels of `c`, a main conversation of `service`'s
+    /// boss ([`retire`]); then keeps up its Watch and helpers
+    /// ([`super::channels::kept_up`]).
+    async fn kept_up(&self, service: &AgentService, c: &Conversation) {
+        retire(&self.bosses, service, c.id).await;
+        let sessions = service.sessions.as_ref();
+        let kept = async {
+            let shown = super::channels::kept(sessions, c)?;
+            super::channels::kept_up(&self.bosses, sessions, c, shown).await
         };
-        if let Err(e) =
-            super::channels::switched(&self.bosses, service.sessions.as_ref(), c, on).await
-        {
-            tracing::warn!(conversation = %c.id, on, error = %format!("{e:#}"), "a boss's channels couldn't be switched as its person's setting says");
+        if let Err(e) = kept.await {
+            tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "a boss's Watch and helpers couldn't be kept up");
         }
-        Some((service, on))
     }
 
     /// `c`'s boss and how it oversees, while it does.
@@ -154,6 +145,44 @@ impl HubHands {
             .ok_or_else(|| eyre!("the boss conversation's session {} is gone", c.id))?;
         Ok((service, session))
     }
+}
+
+/// Retires `main`'s channels ([`super::channels::retire`]), a main
+/// conversation of `service`'s boss, each one's turn stopped
+/// ([`stopped_retired`]): left for the next sweep when they can't be.
+pub(crate) async fn retire(bosses: &Bosses, service: &AgentService, main: Uuid) {
+    match super::channels::retire(bosses, main).await {
+        Ok(retired) => stopped_retired(Some(service), &retired).await,
+        Err(e) => {
+            tracing::warn!(conversation = %main, error = %format!("{e:#}"), "a boss's channels couldn't be retired: the next sweep tries again");
+        }
+    }
+}
+
+/// Stops the turn of each of `retired`, children just retired, wherever it
+/// runs for `service`, all at once, and tells their person's Desks their
+/// threads changed.
+pub(crate) async fn stopped_retired(service: Option<&AgentService>, retired: &[Conversation]) {
+    futures::future::join_all(retired.iter().map(|child| async move {
+        if let Some(service) = service {
+            crate::gateway::steer(
+                service.nats().as_ref(),
+                service,
+                &child.id.to_string(),
+                workforce_nats::chat::TurnControl::Cancel,
+            )
+            .await;
+        }
+        if let (Some(anchor), Some(push)) = (child.anchor(), crate::session_push::installed()) {
+            push.channel_turning(
+                &child.key.person,
+                &child.key.agent,
+                &workforce_common::channels::desk::dm_thread_channel(anchor),
+            )
+            .await;
+        }
+    }))
+    .await;
 }
 
 tokio::task_local! {
@@ -410,6 +439,7 @@ impl Hands for HubHands {
             return;
         };
         let _giving = super::slack::sweep(&crew, &self.bosses, super::slack::SWEPT_AFTER).await;
+        super::slack::close_retired(&crew, &self.bosses).await;
         if let Some(notices) = crew.conversation_notices().cloned() {
             drop(crew);
             notices.sweep().await;
@@ -636,6 +666,20 @@ impl Hands for HubHands {
         }
     }
 
+    async fn keep_up(&self, c: &Conversation) {
+        if let Some((_, service, _)) = self.boss(c) {
+            self.kept_up(&service, c).await;
+        }
+    }
+
+    async fn stop_retired(&self, retired: &[Conversation]) {
+        let service = retired
+            .first()
+            .zip(self.crew.upgrade())
+            .and_then(|(c, crew)| crew.service(&c.key.agent));
+        stopped_retired(service.as_deref(), retired).await;
+    }
+
     async fn say(&self, c: &Conversation, word: Word) {
         let Some((crew, service, o)) = self.boss(c) else {
             return;
@@ -651,18 +695,6 @@ impl Hands for HubHands {
         .await;
         if let Err(e) = delivered {
             tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the boss's word in its DM couldn't be posted");
-        }
-    }
-
-    async fn spread(&self, c: &Conversation) {
-        let Some((service, on)) = self.switched(c).await else {
-            return;
-        };
-        if !on {
-            return;
-        }
-        if let Err(e) = super::channels::spread(&self.bosses, service.sessions.as_ref(), c).await {
-            tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the channels of a boss's work couldn't be opened");
         }
     }
 
