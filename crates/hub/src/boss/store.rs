@@ -1010,7 +1010,7 @@ pub trait BossStore: Send + Sync {
         main: Uuid,
         note: &str,
         told: &(dyn for<'n> Fn(&'n Conversation, &'n Notice) -> Option<NewNotice> + Send + Sync),
-        back: &(dyn Fn(&[WorkItem]) -> Option<NewNotice> + Send + Sync),
+        back: &(dyn for<'w> Fn(&'w [WorkItem]) -> Option<NewNotice> + Send + Sync),
     ) -> Result<Vec<Conversation>>;
     /// Moves the child `id` to `state`, from when it is done or archived
     /// first: the child as it is now, or `None` when there is no such child
