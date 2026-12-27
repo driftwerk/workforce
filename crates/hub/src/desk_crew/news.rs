@@ -11,7 +11,8 @@
 //!   group is another boss's by then.
 //! - **A turn that began and failed may have acted.** News is told in
 //!   [`MAX_FAILED`] of those at most; a turn that never ran counts for
-//!   nothing.
+//!   nothing, with no limit on how often it is tried again. At Act fully a
+//!   notice whose turn failed is `super::orchestrator`'s to try again.
 //! - **A boss gone for a moment** (its config reloading) is told once it is
 //!   back; one gone for good lets its news go.
 //! - **The newest word stands.** News that newer news about the same thing
