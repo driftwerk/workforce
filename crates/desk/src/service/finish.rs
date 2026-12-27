@@ -37,6 +37,20 @@ pub(crate) fn may_end(by: Option<&By>, charge: Option<&Charge>) -> bool {
     }
 }
 
+/// Whether `by` may end a session whose work its boss judged finished
+/// ([`Desk::end_finished`](super::Desk::end_finished)): the person always;
+/// a boss whoever started it, unless another boss runs it now.
+pub(crate) fn may_end_finished(by: Option<&By>, charge: Option<&Charge>) -> bool {
+    let Some(by) = by else {
+        return false;
+    };
+    match by.party.kind {
+        PartyKind::You => true,
+        PartyKind::Manager => charge.is_none_or(|c| c.boss == by.party.id || !c.live()),
+        PartyKind::Agent | PartyKind::Session | PartyKind::Desk => false,
+    }
+}
+
 /// Whether `by` may end a session the person asked it to: the person, or
 /// any boss, whoever runs it. Their ask is their authority: only what
 /// [`Desk::end`](super::Desk::end) itself refuses (a session in a terminal,

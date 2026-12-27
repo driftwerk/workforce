@@ -2298,6 +2298,7 @@ mod tests {
             session,
             name: name.into(),
             removed: None,
+            closed_before: false,
         }
         .value();
         d
@@ -2320,6 +2321,7 @@ mod tests {
                 session,
                 name,
                 removed: Some(Box::new(kept)),
+                closed_before: false,
             }
             .value();
             d

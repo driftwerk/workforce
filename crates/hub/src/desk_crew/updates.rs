@@ -812,8 +812,8 @@ impl CrewHub {
         let owned = said.iter().any(|i| i.moves.is_some());
         let headline =
             headline.filter(|h| !(owned && (write::says_missing(h) || write::says_stall(h))));
-        // The finished sessions it closed, would close, or left open: one
-        // line each.
+        // The finished sessions it closed, here or on the person's machines,
+        // would close, or left open: one line each.
         let notes = self.closing_notes(boss, now);
         let of = |kind: update::ClosedKind| -> Vec<update::ClosedSession> {
             notes
@@ -824,6 +824,10 @@ impl CrewHub {
         };
         let closed: Vec<update::ClosedLine> = update::closed_line(&b.decisions)
             .into_iter()
+            .chain(update::noted_line(
+                update::ClosedKind::Closed,
+                of(update::ClosedKind::Closed),
+            ))
             .chain(update::noted_line(
                 update::ClosedKind::Suggested,
                 of(update::ClosedKind::Suggested),

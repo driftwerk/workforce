@@ -266,3 +266,306 @@ async fn the_persons_close_of_a_machine_session_no_grant_holds_closes_it_and_not
     })
     .await;
 }
+
+/// devbox, its hub's crew started with no boss of its own there: the
+/// sessions in it, each stopped, and its model's stand-in, kept while it
+/// runs.
+async fn devbox_with(
+    pool: workforce_postgres::PostgresPool,
+    dir: &std::path::Path,
+    names: &[&str],
+) -> (Arc<CrewHub>, Desk, Vec<uuid::Uuid>, wiremock::MockServer) {
+    let (theirs, llm) = agent(dir, "desk", "ok").await;
+    write_config(&theirs, "[oversight]\nenabled = false\n");
+    let state = hub(std::slice::from_ref(&theirs));
+    let d = machine_desk(pool, dir).await;
+    let crew = CrewHub::start(
+        Arc::clone(&state),
+        d.clone(),
+        FAST,
+        CancellationToken::new(),
+    );
+    d.boss_bounds_with(workforce_desk::charge::Bounds {
+        home: dir.to_path_buf(),
+        ..Default::default()
+    });
+    eventually("Desk to know who runs what", async || {
+        d.charges_loaded().then_some(())
+    })
+    .await;
+    let mut ids = Vec::new();
+    for name in names {
+        let s = new_session(&d, dir, name).await;
+        d.stop(s.id, None).unwrap();
+        eventually("it to stop", async || {
+            (!d.view(s.id).unwrap().live).then_some(())
+        })
+        .await;
+        ids.push(s.id);
+    }
+    (crew, d, ids, llm)
+}
+
+/// `input` of `crew.close_session` under `group`, as Desk's native side
+/// carries it from the person's Mac for its main boss at `level`.
+fn relayed(group: &str, level: &str, input: Value) -> Value {
+    json!({"group": group, "tool": super::super::closing::TOOL, "boss": "local:desk",
+           "linkId": super::super::relay::RELAY_LINK, "id": uuid::Uuid::new_v4().to_string(),
+           "level": level, "act": {}, "input": input})
+}
+
+/// On devbox, the person asked their Desk's boss to clean up, naming no
+/// session: every session there at rest goes from the sidebar whoever
+/// started it and whatever grant holds it, or none, the one they had
+/// closed already among them; a cleanup they didn't ask for goes nowhere.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_persons_cleanup_of_a_machine_removes_every_session_there_at_rest() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (crew, d, ids, _llm) =
+            devbox_with(pool, dir.path(), &["vel-61", "notes", "closed"]).await;
+        d.end(ids[2], Some(By::you())).await.unwrap();
+        let persons = super::super::relay::PERSONS_CLOSE;
+        let app = super::super::relay::routes(Arc::clone(&crew.state), Arc::clone(&crew));
+        let reason = "The person asked to clean up devbox.";
+
+        let out = post(
+            &app,
+            &crew.state.auth_token,
+            relayed(persons, "watch", json!({"reason": reason})),
+        )
+        .await;
+        assert_eq!(out["status"], "refused", "{out}");
+        assert!(ids[..2].iter().all(|s| is_open(&d, *s)));
+
+        let out = post(
+            &app,
+            &crew.state.auth_token,
+            relayed(
+                persons,
+                "watch",
+                json!({"person_asked": true, "reason": reason}),
+            ),
+        )
+        .await;
+        assert_eq!(out["status"], "ok", "{out}");
+        assert_eq!(out["body"]["not_done"], json!([]), "{out}");
+        let mut closing: Vec<String> =
+            serde_json::from_value(out["body"]["closing"].clone()).unwrap();
+        closing.sort();
+        let mut all: Vec<String> = ids.iter().map(|s| s.to_string()).collect();
+        all.sort();
+        assert_eq!(closing, all, "{out}");
+        for s in &ids {
+            assert!(d.view(*s).is_err(), "{s} gone from the sidebar: {out}");
+        }
+    })
+    .await;
+}
+
+/// Many sessions on devbox to clean up: the answer comes before Desk's
+/// courier would give up on it, naming those still closing, and they go
+/// on closing apart from it, each gone from the sidebar.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machines_cleanup_answers_in_time_and_what_is_still_closing_goes_on() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let names: Vec<String> = (0..8).map(|n| format!("vel-{n}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let (crew, d, ids, _llm) = devbox_with(pool, dir.path(), &names).await;
+        crew.answer_within(Duration::ZERO);
+        let app = super::super::relay::routes(Arc::clone(&crew.state), Arc::clone(&crew));
+
+        let out = post(
+            &app,
+            &crew.state.auth_token,
+            relayed(
+                super::super::relay::PERSONS_CLOSE,
+                "watch",
+                json!({"person_asked": true, "reason": "The person asked to clean up devbox."}),
+            ),
+        )
+        .await;
+        assert_eq!(out["status"], "ok", "{out}");
+        assert!(out["body"]["still_closing"].is_string(), "{out}");
+        let mut closing: Vec<String> =
+            serde_json::from_value(out["body"]["closing"].clone()).unwrap();
+        closing.sort();
+        let mut all: Vec<String> = ids.iter().map(|s| s.to_string()).collect();
+        all.sort();
+        assert_eq!(closing, all, "each named, closed or still closing: {out}");
+        for s in &ids {
+            eventually("it gone from the sidebar", async || {
+                d.view(*s).is_err().then_some(())
+            })
+            .await;
+        }
+    })
+    .await;
+}
+
+/// On devbox, no boss of its own looks at its finished sessions: the main
+/// boss at the person's home, at Act fully, has devbox close each at rest
+/// a day there, whoever started it, one a boss no longer there started
+/// among them; one whose folder holds work stays, said; below Act fully
+/// nothing goes.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_home_bosss_closer_closes_a_machines_finished_sessions_whoever_started_them() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (crew, d, ids, _llm) = devbox_with(pool, dir.path(), &["vel-61", "mias"]).await;
+        let (persons, mias) = (ids[0], ids[1]);
+        d.take_on(
+            mias,
+            &workforce_desk::crew::Party::manager("mia", "Mia"),
+            workforce_desk::charge::How::Started,
+            &Default::default(),
+            &By::you(),
+        )
+        .await
+        .unwrap();
+        eventually("Desk to let go what no boss there runs", async || {
+            d.charge_of(mias).is_some_and(|c| !c.live()).then_some(())
+        })
+        .await;
+        let dirty = dir.path().join("web-dirty");
+        super::act_fully::repo(&dirty, "git@github.com:acme/web.git");
+        let held = new_session(&d, &dirty, "web").await.id;
+        d.stop(held, None).unwrap();
+        eventually("it to stop", async || {
+            (!d.view(held).unwrap().live).then_some(())
+        })
+        .await;
+        std::fs::write(dirty.join("half-done.ts"), "export {};\n").unwrap();
+        *crew.close_settle.lock() = chrono::Duration::zero();
+        crew.idle_after(chrono::Duration::zero());
+        let finished = super::super::relay::FINISHED_CLOSE;
+        let app = super::super::relay::routes(Arc::clone(&crew.state), Arc::clone(&crew));
+        let reason = json!({"reason": "Its work is finished."});
+
+        let out = post(
+            &app,
+            &crew.state.auth_token,
+            relayed(finished, "act", reason.clone()),
+        )
+        .await;
+        assert_eq!(out["status"], "refused", "{out}");
+        assert!(is_open(&d, persons));
+
+        let out = post(
+            &app,
+            &crew.state.auth_token,
+            relayed(finished, "full", reason),
+        )
+        .await;
+        assert_eq!(out["status"], "ok", "{out}");
+        let mut closed: Vec<&str> = out["body"]["closed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|s| s["session_id"].as_str())
+            .collect();
+        closed.sort_unstable();
+        let mut want = [persons.to_string(), mias.to_string()];
+        want.sort_unstable();
+        assert_eq!(closed, want, "{out}");
+        assert!(!is_open(&d, persons), "{out}");
+        assert!(!is_open(&d, mias), "no boss there runs it: {out}");
+        assert!(is_open(&d, held), "{out}");
+        let kept = out["body"]["kept_open"].to_string();
+        assert!(
+            kept.contains(&held.to_string()) && kept.contains("uncommitted"),
+            "{out}"
+        );
+    })
+    .await;
+}
+
+/// On devbox, under a grant held by a boss on another hub: whatever marks
+/// it sets on its call, it is never served the close, nor does it set
+/// what Desk alone sets on a cleanup, so no session of its grant closes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_boss_on_another_hub_never_sets_a_cleanups_marks() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (crew, d, ids, _llm) = devbox_with(pool, dir.path(), &["vel-61", "vel-62"]).await;
+        let (code, out) = native(
+            &d,
+            "PUT",
+            "/api/desk/grants/acme",
+            super::served::grant(&ids, dir.path(), "full", "everything"),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK, "{out}");
+        d.served_settle().await;
+        let marked = json!({"person_asked": true, "persons_words": true, "whole_turn": true,
+                            "reason": "The person asked to clean up devbox."});
+        let link = uuid::Uuid::new_v4().to_string();
+
+        let (status, body) = close(&crew, "acme", allan(), &link, marked.clone()).await;
+        assert_eq!(status, ServedStatus::Refused, "{body}");
+
+        let mut named = marked;
+        named["session_id"] = json!(ids[0].to_string());
+        let (status, body) = close(&crew, "acme", allan(), &link, named).await;
+        assert_eq!(status, ServedStatus::Refused, "{body}");
+        for id in &ids {
+            assert!(is_open(&d, *id), "{id}");
+        }
+    })
+    .await;
+}
+
+/// On devbox, under a plan's grant: a cleanup with no names reaches every
+/// session of the grant at rest there only when the person asked for it in
+/// their own words, answering in time with what is still closing; the
+/// boss's word alone, or a call off the home's relay, reaches only those
+/// it has.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machines_cleanup_under_a_grant_widens_only_in_the_persons_own_words() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (crew, d, ids, _llm) = devbox_with(pool, dir.path(), &["vel-61", "vel-62"]).await;
+        let (theirs, its) = (ids[0], ids[1]);
+        let group = plan_key(uuid::Uuid::new_v4());
+        let (code, out) = native(
+            &d,
+            "PUT",
+            &format!("/api/desk/grants/{group}"),
+            plan_grant("act", &ids),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK, "{out}");
+        d.release(theirs, &By::you()).await.unwrap();
+        d.served_settle().await;
+        crew.take_on_all().await;
+        let relay = super::super::relay::RELAY_LINK;
+        let cleanup = |persons_words: bool| {
+            json!({"person_asked": true, "persons_words": persons_words,
+                   "reason": "The person asked to clean up devbox."})
+        };
+
+        let (status, body) = close(&crew, &group, home(), relay, cleanup(false)).await;
+        assert_eq!(status, ServedStatus::Ok, "{body}");
+        assert!(!is_open(&d, its), "{body}");
+        assert!(is_open(&d, theirs), "the person runs it: {body}");
+
+        let (status, body) = close(&crew, &group, home(), "link-1", cleanup(true)).await;
+        assert_ne!(status, ServedStatus::Ok, "only the home's relay: {body}");
+        assert!(is_open(&d, theirs), "{body}");
+
+        crew.answer_within(Duration::ZERO);
+        let (status, body) = close(&crew, &group, home(), relay, cleanup(true)).await;
+        assert_eq!(status, ServedStatus::Ok, "{body}");
+        assert_eq!(
+            body["closing"],
+            json!([theirs.to_string()]),
+            "closed or still closing: {body}"
+        );
+        eventually("it gone from the sidebar", async || {
+            d.view(theirs).is_err().then_some(())
+        })
+        .await;
+    })
+    .await;
+}

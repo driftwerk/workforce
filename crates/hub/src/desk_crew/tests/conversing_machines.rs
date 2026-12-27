@@ -96,6 +96,10 @@ impl Devbox {
                                 t
                             }
                             "crew.interrupt" => json!({"error": REFUSED}),
+                            "desk.machines" => json!({"machines": [
+                                {"name": "devbox", "reached": true},
+                                {"name": "laptop", "reached": false},
+                            ]}),
                             _ => json!({"done": "done"}),
                         };
                         let status = match body.get("error") {
@@ -778,6 +782,71 @@ async fn the_persons_close_of_a_devbox_session_no_grant_holds_goes_there_and_not
             assert!(refused.is_err(), "{tool}: {refused:?}");
         }
         assert!(unsent(&devbox));
+    })
+    .await;
+}
+
+/// The main boss asked to clean up on its word alone reaches only what it
+/// runs, here and in its grants there. Asked in the person's own words, it
+/// closes and removes every session here at rest, whoever started it, and
+/// has every machine Desk reaches clean up as theirs, whatever grant holds
+/// its sessions, or none; a machine it doesn't reach is named, with why.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_persons_cleanup_reaches_every_session_here_and_every_machine() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Boss::new(dir.path(), pool, store, &conversing("act", "")).await;
+        let devbox = Devbox::start(&b.crew, Uuid::new_v4(), false);
+        eventually("Desk relaying", async || b.crew.relaying().then_some(())).await;
+        let here = new_session(&b.d, dir.path(), "notes").await;
+        b.d.stop(here.id, None).unwrap();
+        eventually("it to stop", async || {
+            (!b.d.view(here.id).unwrap().live).then_some(())
+        })
+        .await;
+        let cleanup = json!({"action": "close", "person_asked": true,
+                             "reason": "The person asked to clean up."});
+
+        b.call("crew.control", cleanup.clone()).await.unwrap();
+        assert!(devbox.sent(crate::desk_crew::closing::TOOL).is_empty());
+        assert!(
+            b.d.view(here.id).is_ok(),
+            "not the boss's, and the person's words weren't heard"
+        );
+
+        let c = b.store.conversation(b.conversation).await.unwrap().unwrap();
+        heard(&b.store, &c, "dm:m1", "Clean up all the finished sessions.").await;
+        let r = b.call("crew.control", cleanup).await.unwrap();
+        eventually("it gone from the sidebar", async || {
+            b.d.view(here.id).is_err().then_some(())
+        })
+        .await;
+        let [sent] = devbox
+            .sent(crate::desk_crew::closing::TOOL)
+            .try_into()
+            .unwrap();
+        assert_eq!(
+            (sent.machine.as_str(), sent.group.as_str()),
+            ("devbox", crate::desk_crew::relay::PERSONS_CLOSE)
+        );
+        assert_eq!(sent.input.get("session_id"), None);
+        assert_eq!(sent.input["person_asked"], true);
+        let machines = r["machines"].as_array().unwrap();
+        let of = |m: &str| {
+            machines
+                .iter()
+                .find(|x| x["machine"] == m)
+                .cloned()
+                .unwrap()
+        };
+        assert!(of("devbox").get("done").is_some(), "{r}");
+        assert!(
+            of("laptop")["not_done"]
+                .as_str()
+                .unwrap()
+                .contains("doesn't reach laptop"),
+            "{r}"
+        );
     })
     .await;
 }

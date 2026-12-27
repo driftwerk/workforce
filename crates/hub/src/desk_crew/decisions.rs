@@ -44,6 +44,9 @@ pub(crate) struct Done {
     /// The session it closed was removed from Desk too: what brings it
     /// back on Undo.
     pub removed: Option<workforce_desk::KeptSession>,
+    /// The session it removed was closed already: Undo brings it back
+    /// closed, not resumed.
+    pub closed_before: bool,
 }
 
 /// What was true before the action that its undo goes back to.
@@ -135,14 +138,20 @@ pub(crate) fn undo_of(action: &Action, done: &Done, before: &Before) -> (Undo, O
             }),
         ),
         // Reopened by resuming it; one with no conversation has nothing
-        // to resume.
+        // to resume, and one closed already, nothing to undo unless it was
+        // removed.
         Action::Close { session, .. } => {
             let plan = UndoPlan::Reopen {
                 session: *session,
                 name: before.name.clone().unwrap_or_default(),
                 removed: done.removed.clone().map(Box::new),
+                closed_before: done.closed_before,
             };
-            match done.resumable {
+            let undoes = match done.closed_before {
+                true => done.removed.is_some(),
+                false => done.resumable,
+            };
+            match undoes {
                 true => (Undo::Reverse, Some(plan)),
                 false => (Undo::None, Some(plan)),
             }
@@ -860,9 +869,13 @@ impl CrewHub {
             },
             UndoPlan::StopStarted { session } => Action::Stop { session: *session },
             UndoPlan::Reopen {
-                session, removed, ..
+                session,
+                removed,
+                closed_before,
+                ..
             } => {
-                // Removed too: back in Desk first, closed, then resumed.
+                // Removed too: back in Desk first, closed, then resumed
+                // unless it was closed already.
                 if let Some(kept) = removed {
                     self.desk.restore_removed(kept).await.map_err(|e| match e {
                         workforce_desk::DeskError::Internal(e) => {
@@ -871,6 +884,12 @@ impl CrewHub {
                         }
                         other => format!("It couldn't be brought back: {other}"),
                     })?;
+                    if *closed_before {
+                        return Ok(format!(
+                            "brought {} back among the closed sessions",
+                            self.name_of_session(*session)
+                        ));
+                    }
                 }
                 Action::Resume {
                     session: *session,
@@ -1105,6 +1124,7 @@ mod tests {
             session: s,
             name: "web".into(),
             removed: None,
+            closed_before: false,
         });
         assert_eq!(
             undo_of(&close, &resumable, &named),
@@ -1114,6 +1134,38 @@ mod tests {
             undo_of(&close, &Done::default(), &named),
             (Undo::None, reopen)
         );
+        // One a cleanup removed that was closed already comes back closed;
+        // one it only left closed has nothing to undo.
+        let kept: workforce_desk::KeptSession = serde_json::from_value(json!({
+            "id": s, "engine": "claude", "view": "terminal", "name": "web",
+            "cwd": "/work/web", "approvals": "desk", "cliSessionId": s.to_string(),
+            "createdAt": chrono::Utc::now(),
+        }))
+        .unwrap();
+        let closed_before = Done {
+            closed_before: true,
+            removed: Some(kept),
+            ..resumable.clone()
+        };
+        assert!(matches!(
+            undo_of(&close, &closed_before, &named),
+            (
+                Undo::Reverse,
+                Some(UndoPlan::Reopen {
+                    closed_before: true,
+                    removed: Some(_),
+                    ..
+                })
+            )
+        ));
+        let left_closed = Done {
+            removed: None,
+            ..closed_before
+        };
+        assert!(matches!(
+            undo_of(&close, &left_closed, &named),
+            (Undo::None, Some(UndoPlan::Reopen { .. }))
+        ));
         assert_eq!(
             undo_of(&Action::Interrupt { session: s }, &Done::default(), &none).1,
             Some(UndoPlan::Resume {

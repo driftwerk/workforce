@@ -9,9 +9,11 @@
 //! - Asked to close what is finished, at Act fully it closes and removes
 //!   its own (`crew.close_session`), never one with work left in its
 //!   folder, and only suggests one that isn't its own.
-//! - One the person handed it is only suggested at Act.
+//! - One the person handed it, one it let go, and one it never ran are
+//!   only suggested at Act; at Act fully each is closed, whoever started it.
 //! - One with uncommitted work, or one the person typed into just now,
-//!   stays open; the first is said once.
+//!   stays open; the first is said once. So does one another boss still
+//!   waits on the person about.
 //! - One whose close was undone is never closed again.
 //! - With the setting off, nothing is closed.
 //! - At Act fully a request the boss decides itself is cancelled, as its
@@ -517,8 +519,10 @@ async fn asked_to_close_a_boss_ends_what_it_let_go_as_done_and_never_what_it_no_
     .await;
 }
 
+/// One its boss let go is no longer its own: at Act the sweep only
+/// suggests closing it, as any session it didn't start.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_sweep_never_closes_a_session_its_boss_let_go() {
+async fn at_act_the_sweep_closes_what_it_runs_and_only_suggests_one_its_boss_let_go() {
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
         let base = std::fs::canonicalize(dir.path()).unwrap();
@@ -539,6 +543,65 @@ async fn the_sweep_never_closes_a_session_its_boss_let_go() {
         })
         .await;
         assert_eq!(state(&d, let_go.id), SessionState::Done);
+        eventually("closing the let-go one suggested", async || {
+            crew.look_at_finished_sessions().await;
+            d.store()
+                .suggestions(50)
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|s| s.action["input"]["session_id"] == let_go.id.to_string())
+        })
+        .await;
+    })
+    .await;
+}
+
+/// One its boss let go that another boss still waits on the person about
+/// stays open: its closer never closes, nor suggests closing, what someone
+/// is still asked about it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_let_go_session_another_boss_still_asks_about_stays_open() {
+    use workforce_desk::open_item::{NewItem, OpenKind};
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let (overseer, crew, d, _llm) = overseeing(&base, pool, "ok", ACT, &[]).await;
+        let boss = Party::manager("desk", &super::super::name_of(&overseer));
+        let plain = base.join("notes");
+        std::fs::create_dir_all(&plain).unwrap();
+        let clear = finished(&d, &crew, &base, &plain, "clear", &boss, How::Started).await;
+        let waiting = finished(&d, &crew, &base, &plain, "waiting", &boss, How::Started).await;
+        for s in [&clear, &waiting] {
+            d.release_done(s.id, &By::manager("desk", &boss.name, "Done."))
+                .await
+                .unwrap();
+        }
+        let ask = NewItem::ask(
+            "sarah",
+            OpenKind::Ask,
+            Some(waiting.id),
+            "Ship it to staging?",
+        );
+        d.store().item_open(&ask).await.unwrap();
+        *crew.close_settle.lock() = chrono::Duration::zero();
+        let suggested = |id: uuid::Uuid, all: &[workforce_desk::crew::Suggestion]| {
+            all.iter()
+                .any(|s| s.action["input"]["session_id"] == id.to_string())
+        };
+        eventually("closing the clear one suggested", async || {
+            crew.look_at_finished_sessions().await;
+            let all = d.store().suggestions(50).await.unwrap();
+            suggested(clear.id, &all).then_some(())
+        })
+        .await;
+        crew.look_at_finished_sessions().await;
+        let all = d.store().suggestions(50).await.unwrap();
+        assert!(
+            !suggested(waiting.id, &all),
+            "another boss still asks about it"
+        );
+        assert_eq!(state(&d, waiting.id), SessionState::Done);
     })
     .await;
 }
@@ -1462,6 +1525,101 @@ async fn a_session_a_newer_one_took_its_ticket_from_closes() {
         );
         let own_v = d.view(own.id).unwrap();
         assert!(crew.kept_said(own_v.id, "its ticket is still open"));
+    })
+    .await;
+}
+
+/// No boss on the person's machines looks at their finished sessions: at
+/// Act fully the main boss has each machine Desk reaches close those at
+/// rest a day there, and its update says what each closed and kept open.
+#[tokio::test(flavor = "multi_thread")]
+async fn at_act_fully_the_main_boss_has_each_machine_close_its_finished_sessions_and_says_so() {
+    use super::super::relay::{RelayAnswer, RelayCall, FINISHED_CLOSE};
+    use super::super::served::ServedStatus;
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let closer = "[oversight]\nenabled = true\nlevel = \"full\"\n";
+        let (overseer, crew, d, _llm) = overseeing(&base, pool, "ok", closer, &[]).await;
+        let (closed, kept) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        let carried: Arc<parking_lot::Mutex<Vec<RelayCall>>> = Arc::default();
+        let poller = {
+            let (crew, carried) = (Arc::clone(&crew), Arc::clone(&carried));
+            tokio::spawn(async move {
+                loop {
+                    for c in crew.relay_take(Duration::from_millis(200)).await {
+                        carried.lock().push(c.clone());
+                        let body = match (c.group.as_str(), c.tool.as_str()) {
+                            (_, "desk.machines") => json!({"machines": [
+                                {"name": "devbox", "reached": true},
+                                {"name": "laptop", "reached": false},
+                            ]}),
+                            (FINISHED_CLOSE, _) => json!({
+                                "closed": [{"session_id": closed, "name": "vel-61"}],
+                                "kept_open": [{"session_id": kept, "name": "web",
+                                    "why": "It stays open (1 uncommitted file): nothing is closed that would lose work."}],
+                            }),
+                            _ => json!({}),
+                        };
+                        crew.relay_answer(
+                            c.id,
+                            RelayAnswer {
+                                status: ServedStatus::Ok,
+                                body,
+                            },
+                        );
+                    }
+                }
+            })
+        };
+        eventually("Desk to carry calls to machines", async || {
+            crew.relaying().then_some(())
+        })
+        .await;
+        crew.machines_due_now();
+        crew.look_at_finished_sessions().await;
+
+        let asked = eventually("devbox asked to close its finished sessions", async || {
+            let asked: Vec<String> = carried
+                .lock()
+                .iter()
+                .filter(|c| c.group == FINISHED_CLOSE)
+                .map(|c| c.machine.clone())
+                .collect();
+            (!asked.is_empty()).then_some(asked)
+        })
+        .await;
+        assert_eq!(asked, ["devbox"], "only the machine Desk reaches");
+        let (closed_on, kept_on) = (format!("devbox/{closed}"), format!("devbox/{kept}"));
+        eventually("its update to say what devbox closed and kept open", async || {
+            let lines: Vec<(ClosedKind, String, Option<String>)> = said(&overseer, &d)
+                .await
+                .into_iter()
+                .flat_map(|l| {
+                    l.sessions
+                        .into_iter()
+                        .map(move |s| (l.kind, s.session_id, s.why))
+                })
+                .collect();
+            let closed_said = lines
+                .iter()
+                .any(|(k, id, _)| *k == ClosedKind::Closed && *id == closed_on);
+            let kept_said = lines.iter().any(|(k, id, why)| {
+                *k == ClosedKind::KeptOpen
+                    && *id == kept_on
+                    && why.as_deref().is_some_and(|w| w.contains("uncommitted"))
+            });
+            (closed_said && kept_said).then_some(())
+        })
+        .await;
+
+        crew.look_at_finished_sessions().await;
+        assert_eq!(
+            carried.lock().iter().filter(|c| c.group == FINISHED_CLOSE).count(),
+            1,
+            "asked again only an hour on"
+        );
+        poller.abort();
     })
     .await;
 }

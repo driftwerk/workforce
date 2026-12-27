@@ -189,7 +189,7 @@ pub use service::{
     SessionMcp, SessionMemory, SpendQuery, TerminalPatch, TerminalState, TerminalView, Ungrouped,
     Words, UNGROUPED, UNGROUPED_NAME,
 };
-pub use service::{still_starting, ALREADY_ANSWERED, ASKED_IN_TERMINAL, STARTING};
+pub use service::{still_starting, ALREADY_ANSWERED, ASKED_IN_TERMINAL, STARTING, TURN_BEGUN};
 pub use service::{AccountAnswer, AccountMoment, AccountRead};
 pub use service::{
     AssignTo, BoardPatch, ChargedTo, Found, MachineSessionFor, Move, NewBoard, NewSessionFor,

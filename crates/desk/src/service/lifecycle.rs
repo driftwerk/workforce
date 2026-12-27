@@ -211,6 +211,50 @@ const CLOSED_LISTED: i64 = 200;
 /// How long ending a running session waits for its process to go.
 const END_WAIT: Duration = Duration::from_secs(10);
 
+/// Whose word ends a session ([`Desk::end_as`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ending {
+    /// The person's, or its own boss's.
+    Own,
+    /// A boss's that judged its work finished.
+    Finished,
+    /// A boss's the person asked.
+    Asked,
+    /// A boss's the person asked in a cleanup, which never cuts off a turn.
+    Cleanup,
+}
+
+/// Why a close that never cuts off a turn ([`Desk::end_finished`],
+/// [`Desk::end_in_cleanup`]) doesn't end a session that began one since it
+/// was looked at: in it, asking, or its reply still read for a question.
+pub const TURN_BEGUN: &str =
+    "it began a turn since it was looked at, or its reply is still being read, so it wasn't cut off";
+
+/// Whether `id` is in a turn, asking, or its reply is still being read for
+/// whether it asks: what a close that never cuts off a turn leaves open.
+fn in_a_turn(st: &State, id: Uuid) -> bool {
+    st.records.get(&id).is_some_and(|r| {
+        matches!(
+            r.state,
+            SessionState::Starting
+                | SessionState::Working
+                | SessionState::Blocked
+                | SessionState::Asking
+        )
+    }) || st.live.get(&id).is_some_and(|l| l.reading.is_some())
+}
+
+/// Whether a session just closed may be removed now: still closed, and
+/// not started again.
+fn still_closed(st: &State, now: &SessionRecord) -> Result<(), DeskError> {
+    match now.state != SessionState::Closed || st.live.contains_key(&now.id) {
+        true => Err(DeskError::Conflict(
+            "it started again since it was closed".into(),
+        )),
+        false => Ok(()),
+    }
+}
+
 impl DeskStore {
     pub async fn hidden(&self) -> Result<Vec<Hidden>> {
         let client = self.pool().get().await?;
@@ -458,6 +502,13 @@ impl Desk {
             return Err(DeskError::NotFound);
         }
         Ok(st.records.entry(id).or_insert(kept).clone())
+    }
+
+    /// [`Self::view`], a closed session the hub doesn't hold taken back
+    /// from the registry first ([`Self::load`]).
+    pub async fn view_loaded(&self, id: Uuid) -> Result<SessionView, DeskError> {
+        self.load(id).await?;
+        self.view(id)
     }
 
     /// Whether the session's process runs, here or in another terminal.
@@ -742,6 +793,13 @@ impl Desk {
         super::finish::may_end(by, self.charge_of(id).as_ref())
     }
 
+    /// Whether `by` may end session `id` once its work is judged finished
+    /// ([`super::finish::may_end_finished`]): whoever started it, unless
+    /// another boss runs it now.
+    pub fn may_end_finished(&self, id: Uuid, by: Option<&By>) -> bool {
+        super::finish::may_end_finished(by, self.charge_of(id).as_ref())
+    }
+
     /// What closing session `id` would leave ([`Closing`]): what Desk knows
     /// of it here, and what the hub's crew reads of its folder and pull
     /// requests, as its boss's own close reads them.
@@ -816,27 +874,42 @@ impl Desk {
     /// the sessions Desk shows and its history stays, resumable. One in
     /// another terminal or in one of Desk's ends there.
     pub async fn end(&self, id: Uuid, by: Option<By>) -> Result<SessionView, DeskError> {
-        self.end_as(id, by, false).await
+        self.end_as(id, by, Ending::Own).await
+    }
+
+    /// Ends a session whose work `by`, a boss, judged finished
+    /// ([`Self::end`]): whoever started it, unless another boss runs it now
+    /// ([`super::finish::may_end_finished`]); refused ([`TURN_BEGUN`]) for
+    /// one in a turn or asking something.
+    pub async fn end_finished(&self, id: Uuid, by: By) -> Result<SessionView, DeskError> {
+        self.end_as(id, Some(by), Ending::Finished).await
     }
 
     /// Ends a session the person asked `by` to end ([`Self::end`]): any boss
     /// may, whoever runs it ([`super::finish::may_end_asked`]).
     pub async fn end_asked(&self, id: Uuid, by: By) -> Result<SessionView, DeskError> {
-        self.end_as(id, Some(by), true).await
+        self.end_as(id, Some(by), Ending::Asked).await
+    }
+
+    /// [`Self::end_asked`] for a cleanup the person asked for, refused
+    /// ([`TURN_BEGUN`]) for a session in a turn or asking something.
+    pub async fn end_in_cleanup(&self, id: Uuid, by: By) -> Result<SessionView, DeskError> {
+        self.end_as(id, Some(by), Ending::Cleanup).await
     }
 
     async fn end_as(
         &self,
         id: Uuid,
         by: Option<By>,
-        asked: bool,
+        ending: Ending,
     ) -> Result<SessionView, DeskError> {
         let r = self.load(id).await?;
-        // Only its finish closes it: the person's, its own boss's, or a
-        // boss's the person asked.
-        let may = match asked {
-            true => super::finish::may_end_asked(by.as_ref()),
-            false => self.may_end(id, by.as_ref()),
+        // Only its finish closes it: the person's, its own boss's, a boss's
+        // that judged its work finished, or a boss's the person asked.
+        let may = match ending {
+            Ending::Asked | Ending::Cleanup => super::finish::may_end_asked(by.as_ref()),
+            Ending::Finished => self.may_end_finished(id, by.as_ref()),
+            Ending::Own => self.may_end(id, by.as_ref()),
         };
         if !may {
             return Err(DeskError::Conflict(
@@ -844,9 +917,15 @@ impl Desk {
                     .into(),
             ));
         }
+        let never_cuts_off = matches!(ending, Ending::Finished | Ending::Cleanup);
         let running_here = {
             let mut guard = self.0.state.lock();
             let st = &mut *guard;
+            // In a turn, asking, or its reply still read for whether it asks.
+            let in_turn = in_a_turn(st, id);
+            if in_turn && never_cuts_off {
+                return Err(DeskError::Conflict(TURN_BEGUN.into()));
+            }
             match st.live.get_mut(&id) {
                 Some(live) if live.terminal.is_some() => {
                     return Err(DeskError::Conflict(
@@ -888,8 +967,15 @@ impl Desk {
                 ))
             }
             None if r.state != SessionState::Closed => {
-                self.0.state.lock().acted.insert(id);
-                self.change(id, |r, _| {
+                // Looked at again as it is closed: a resume since the look
+                // above is never cut off either.
+                let mut guard = self.0.state.lock();
+                let st = &mut *guard;
+                if never_cuts_off && in_a_turn(st, id) {
+                    return Err(DeskError::Conflict(TURN_BEGUN.into()));
+                }
+                st.acted.insert(id);
+                self.change_in(st, None, id, |r, _| {
                     r.state = super::finish::closed(super::finish::Finish::Ended)
                 });
             }
@@ -941,14 +1027,7 @@ impl Desk {
             hidden_at: Utc::now(),
         };
         let written = self
-            .forget_as(id, Some(hidden), Memory::Keep, |st, now| {
-                if now.state != SessionState::Closed || st.live.contains_key(&id) {
-                    return Err(DeskError::Conflict(
-                        "it started again since it was closed".into(),
-                    ));
-                }
-                Ok(())
-            })
+            .forget_as(id, Some(hidden), Memory::Keep, still_closed)
             .await?;
         // Written before it is said removed, so no Undo can run ahead of
         // the write and be undone by it.
@@ -958,6 +1037,27 @@ impl Desk {
             return Ok(None);
         }
         Ok(Some(kept))
+    }
+
+    /// Removes a closed session [`Self::remove_closed`] leaves closed for
+    /// having no conversation of its engine's to resume, as the person's
+    /// Remove does, keeping what Desk remembers of it and its folder: no
+    /// Undo brings it back, as there is nothing to resume. Refused as
+    /// [`Self::remove_closed`] is, and for a Devin session, whose files go
+    /// with its record.
+    pub async fn remove_unresumable(&self, id: Uuid) -> Result<(), DeskError> {
+        if self.load(id).await?.engine == Engine::Devin {
+            return Err(DeskError::Conflict(
+                "a Devin session's files go with it once removed".into(),
+            ));
+        }
+        let written = self.forget_as(id, None, Memory::Keep, still_closed).await?;
+        match written.await.unwrap_or(false) {
+            true => Ok(()),
+            false => Err(DeskError::Conflict(
+                "its removal wasn't written, so it comes back closed when the hub restarts".into(),
+            )),
+        }
     }
 
     /// Brings back a session [`Self::remove_closed`] removed: its record,

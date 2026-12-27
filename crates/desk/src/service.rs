@@ -102,7 +102,7 @@ mod machine_memory_tests;
 #[cfg(test)]
 mod phone_tests;
 mod picture;
-pub use lifecycle::{Clearing, Closing, Hidden, KeptSession, Removal, Removed};
+pub use lifecycle::{Clearing, Closing, Hidden, KeptSession, Removal, Removed, TURN_BEGUN};
 #[cfg(test)]
 mod accounts_tests;
 #[cfg(test)]
