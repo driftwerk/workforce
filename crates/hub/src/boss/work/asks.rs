@@ -432,36 +432,14 @@ pub async fn after_turn(store: &dyn BossStore, c: &Conversation) -> Result<Vec<W
     for item in super::stale::archived(&items, c.imported_at, now) {
         store.save_item(&item).await?;
     }
-    owe(store, c).await?;
-    given_up(store, c).await
-}
-
-/// Gives each stalled ask of `c`'s with no time to come back at one: once
-/// it has waited its turn, or now when it came back its most times, to be
-/// given up on. Those given one now, with it.
-pub async fn owe(store: &dyn BossStore, c: &Conversation) -> Result<Vec<(Uuid, DateTime<Utc>)>> {
-    let items = super::held(store, c).await?;
-    let now = store.now().await?;
-    let mut owed = Vec::new();
     for ask in items.iter().filter(|i| stalled(i) && i.carry_at.is_none()) {
         let at = match ask.carries >= CARRIES_MAX {
             true => now,
             false => now + carry_wait(ask.carries),
         };
-        if store.carry(ask.id, at).await? {
-            owed.push((ask.id, at));
-        }
+        store.carry(ask.id, at).await?;
     }
-    Ok(owed)
-}
-
-/// Takes back the times `owed` gave, where they still stand: the person
-/// stopped the turn, and what it left waits for them to go on.
-pub async fn unowe(store: &dyn BossStore, owed: &[(Uuid, DateTime<Utc>)]) -> Result<()> {
-    for &(ask, at) in owed {
-        store.fire_carry(ask, at, None).await?;
-    }
-    Ok(())
+    given_up(store, c).await
 }
 
 /// The asks of `c` the boss is given up on, whose person is still to be

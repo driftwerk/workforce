@@ -3417,7 +3417,8 @@ mod uplink_tests {
     }
 
     /// VEL-150: a word a group's boss says once is one row of the group's
-    /// boss conversation, tried again when their settings would hold it.
+    /// boss conversation, tried again when their settings would hold it: not
+    /// held for a roundup too, as the same words of another event are.
     #[cfg(feature = "postgres")]
     #[tokio::test]
     async fn a_word_a_groups_boss_says_once_is_one_row_of_its_conversation() {
@@ -3437,23 +3438,27 @@ mod uplink_tests {
         let allan = hub.fx.state.registry.get("allan").unwrap();
 
         let said = "I've stopped, and it waits on you.";
-        for saying in [Saying::Answer, Saying::Report(EventKind::Routine)] {
+        let later = Saying::Report(EventKind::Finished);
+        for (event, saying, held) in [
+            ("stuck:1", Saying::Answer, 0),
+            ("stuck:1", later, 0),
+            ("stuck:2", later, 1),
+        ] {
             let word = crate::boss::deliver::Word {
                 text: said.into(),
                 thread: None,
                 saying,
-                event: "stuck:1".into(),
+                event: event.into(),
             };
             crate::boss::remote::told_once(hub.state(), store.as_ref(), &allan, &c, &word)
                 .await
                 .unwrap();
+            let session = allan.sessions.get(&c.id.to_string()).unwrap().unwrap();
+            let there = session.messages.iter().filter(|m| m.content == said);
+            assert_eq!(there.count(), 1, "{event} {saying:?}");
+            let kept = store.held(c.id).await.unwrap();
+            assert_eq!(kept.len(), held, "{event} {saying:?}: {kept:?}");
         }
-
-        let session = allan.sessions.get(&c.id.to_string()).unwrap().unwrap();
-        let there = session.messages.iter().filter(|m| m.content == said);
-        assert_eq!(there.count(), 1);
-        let held = store.held(c.id).await.unwrap();
-        assert!(held.is_empty(), "{held:?}");
     }
 
     #[cfg(feature = "postgres")]

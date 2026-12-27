@@ -756,7 +756,7 @@ impl Runner {
             turn.carries_board(len);
         }
         let begun = Utc::now();
-        let (ended, owed) = self.ran(c, &input, &turn, gives, work.clone()).await?;
+        let ended = self.ran(c, &input, &turn, gives, work.clone()).await?;
         timed(c, &batch, [building, begun], &ended, &turn);
         if !matches!(ended, Ended::Kept { .. }) && self.retired_now(c).await? {
             return Ok(true);
@@ -787,8 +787,6 @@ impl Runner {
                 }
                 if !stopped {
                     self.carry_on(c).await;
-                } else if let Err(e) = work::asks::unowe(store, &owed).await {
-                    tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the asks a stopped boss turn left couldn't be let wait");
                 }
                 true
             }
@@ -847,8 +845,7 @@ impl Runner {
     }
 
     /// Runs `turn` of `c` on `input` within `work`, given what comes for `c`
-    /// meanwhile, and settles what it was given as it ended: how it did, and
-    /// the asks it left that were owed back for it ([`work::asks::owe`]).
+    /// meanwhile, and settles what it was given as it ended.
     async fn ran(
         &self,
         c: &Conversation,
@@ -856,7 +853,7 @@ impl Runner {
         turn: &Arc<BossTurn>,
         gives: &tokio::sync::Mutex<Gives>,
         work: Work,
-    ) -> Result<(Ended, Vec<(Uuid, DateTime<Utc>)>)> {
+    ) -> Result<Ended> {
         let store = self.bosses.store.as_ref();
         *gives.lock().await = Gives {
             turn: Some(Arc::clone(turn)),
@@ -871,17 +868,6 @@ impl Runner {
         {
             self.goes_on(c, turn).await?;
         }
-        // Owed before what the turn was given is done with: a hub that stops
-        // from here on leaves the ask a time to come back at.
-        let owed = match &ended {
-            Ended::Kept { .. } => work::asks::owe(store, c)
-                .await
-                .inspect_err(|e| {
-                    tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the asks a boss turn left couldn't be owed back yet");
-                })
-                .unwrap_or_default(),
-            _ => Vec::new(),
-        };
         for id in std::iter::once(turn.id()).chain(gives.follow_ups.iter().map(String::as_str)) {
             match &ended {
                 Ended::Kept { took, .. } if id == turn.id() || took.contains(&given_as(id)) => {
@@ -896,7 +882,7 @@ impl Runner {
                 }
             };
         }
-        Ok((ended, owed))
+        Ok(ended)
     }
 
     /// Keeps for `c`'s next turn that `turn` ran out of rounds, before what
@@ -942,7 +928,7 @@ impl Runner {
             .ran(c, &super::closing::unanswered(c, owed), &again, gives, work)
             .await;
         store.settle(c.id, &answering).await?;
-        match ended?.0 {
+        match ended? {
             Ended::Kept {
                 closing: Closing::Unanswered(_),
                 ..
