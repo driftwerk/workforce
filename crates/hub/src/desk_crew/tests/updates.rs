@@ -1171,6 +1171,31 @@ async fn news_holds_until_what_it_is_about_moved_on() {
         assert!(!holds(format!("stall:{s}")).await, "it moved on");
         assert!(!holds(format!("recheck:{s}")).await, "it moved on");
         assert!(holds(format!("close-asked:{s}")).await, "it is open");
+
+        // Of a later stall, its last new line saying nothing of it.
+        let later = chrono::Utc::now();
+        let stalled = async || {
+            let about = format!("stall:{s}");
+            crew.still_holds(Some(&about), later).await
+        };
+        let said_again = async |text: &str| {
+            let mut again = d.session_accounts_of(&[s]).await.unwrap().remove(0);
+            again.done.push(Done {
+                text: text.into(),
+                refs: vec![],
+                at: chrono::Utc::now(),
+                restated: true,
+            });
+            d.store().session_account_put(&again).await.unwrap();
+        };
+        said_again("Put the release out").await;
+        assert!(stalled().await, "nothing but a line said again since");
+        account(d, s, &["Tagged the release"], "", "").await;
+        assert!(!stalled().await, "it did something since");
+        said_again("Stuck on the release key").await;
+        assert!(stalled().await, "it says it is stuck, if only again");
+        account(d, s, &["Closed the milestone"], "", "").await;
+        assert!(!stalled().await, "it moved on");
     })
     .await;
 }
