@@ -1526,6 +1526,9 @@ pub struct RunResult {
     /// could serve it): `response` is its notice alone, as `gate_notice`
     /// says, and the agent said nothing.
     pub refused: bool,
+    /// What the hub appended to `response` once the agent's words settled
+    /// (a grounding line, review notes): the reader's, not the agent's.
+    pub footer: String,
     /// Follow-up user messages absorbed mid-run via injection, in arrival
     /// order. The hub persists these into the session transcript — they exist
     /// nowhere else once the run ends.
@@ -1543,12 +1546,16 @@ pub struct RunResult {
 }
 
 impl RunResult {
-    /// `response` as the agent wrote it, without the compile gate's notice:
-    /// what a review of the answer reads.
+    /// `response` as the agent wrote it, without the compile gate's notice or
+    /// the hub's footer: what a review of the answer reads.
     pub fn agent_response(&self) -> std::borrow::Cow<'_, str> {
+        let said = self
+            .response
+            .strip_suffix(self.footer.as_str())
+            .unwrap_or(&self.response);
         match &self.gate_notice {
-            Some(notice) => crate::compile_gate::without_notice(&self.response, notice),
-            None => std::borrow::Cow::Borrowed(&self.response),
+            Some(notice) => crate::compile_gate::without_notice(said, notice),
+            None => std::borrow::Cow::Borrowed(said),
         }
     }
 }
@@ -4581,6 +4588,7 @@ impl AgentRunner {
                             budget_capped: true,
                             hit_round_cap: true,
                             refused: false,
+                            footer: String::new(),
                             injected_user_messages: Vec::new(),
                             gate_notice: notice,
                             guard: content_guard.armed_scope(),
@@ -4620,6 +4628,7 @@ impl AgentRunner {
                             budget_capped: true,
                             hit_round_cap: true,
                             refused: false,
+                            footer: String::new(),
                             injected_user_messages: Vec::new(),
                             gate_notice: notice,
                             guard: content_guard.armed_scope(),
@@ -4904,6 +4913,7 @@ impl AgentRunner {
                     // wrapped up because it ran out of rounds, not because it finished.
                     hit_round_cap: rounds >= self.config.max_rounds,
                     refused: false,
+                    footer: String::new(),
                     injected_user_messages: Vec::new(),
                     gate_notice,
                     guard: content_guard.armed_scope(),
@@ -4939,6 +4949,7 @@ impl AgentRunner {
                     budget_capped: false,
                     hit_round_cap: false,
                     refused: false,
+                    footer: String::new(),
                     injected_user_messages: Vec::new(),
                     gate_notice: None,
                     guard: content_guard.armed_scope(),
@@ -5783,6 +5794,7 @@ impl AgentRunner {
                     budget_capped: true,
                     hit_round_cap: true,
                     refused: false,
+                    footer: String::new(),
                     injected_user_messages: std::mem::take(&mut absorbed_followups),
                     gate_notice: notice,
                     guard: content_guard.armed_scope(),
@@ -6287,6 +6299,7 @@ impl AgentRunner {
                     // wrapped up because it ran out of rounds, not because it finished.
                     hit_round_cap: rounds >= self.config.max_rounds,
                     refused: false,
+                    footer: String::new(),
                     injected_user_messages: std::mem::take(&mut absorbed_followups),
                     gate_notice,
                     guard: content_guard.armed_scope(),
@@ -6334,6 +6347,7 @@ impl AgentRunner {
                     budget_capped: false,
                     hit_round_cap: false,
                     refused: false,
+                    footer: String::new(),
                     injected_user_messages: std::mem::take(&mut absorbed_followups),
                     gate_notice: None,
                     guard: content_guard.armed_scope(),

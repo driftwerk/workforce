@@ -4336,7 +4336,7 @@ mod uplink_tests {
                 kind: None,
                 done: false,
                 named: &[],
-                answer: once.as_deref(),
+                answer: once.as_deref().map(crate::desk_surface::Once::of),
             },
         )
         .await

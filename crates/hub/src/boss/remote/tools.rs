@@ -432,7 +432,7 @@ pub(crate) struct Telling<'a> {
     pub kind: Option<workforce_desk::update_write::EventKind>,
     pub done: bool,
     pub named: &'a [Uuid],
-    pub answer: Option<&'a str>,
+    pub answer: Option<crate::desk_surface::Once<'a>>,
 }
 
 /// Tells `c`'s person `told` where their Desk elsewhere shows `c`: what the

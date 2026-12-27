@@ -72,9 +72,11 @@ pub(crate) struct BossTurn {
     first_words: Mutex<Option<DateTime<Utc>>>,
     /// When it last told the person something ([`TELLS`]).
     told: Mutex<Option<DateTime<Utc>>>,
-    /// What its run's last tell that may answer the person said, once it
-    /// ended ([`Self::noted_told`]).
+    /// What its run last told the person of their words it left
+    /// unanswered, without finishing them ([`Self::noted_told`]).
     told_them: Mutex<Option<String>>,
+    /// The asks its reply answered that it couldn't deliver.
+    undelivered: Mutex<Vec<Uuid>>,
     /// When the person was last sent a quick reply in its DM.
     quick: Mutex<Option<DateTime<Utc>>>,
     /// When its run was set up and handed to its engine.
@@ -218,6 +220,7 @@ impl BossTurn {
             first_words: Mutex::default(),
             told: Mutex::default(),
             told_them: Mutex::default(),
+            undelivered: Mutex::default(),
             quick: Mutex::default(),
             set_up: OnceLock::new(),
             first_call: OnceLock::new(),
@@ -257,13 +260,20 @@ impl BossTurn {
         *self.quick.lock() = Some(at);
     }
 
-    /// Notes what the run that left `result` told the person last, if it
-    /// told them anything that may answer them.
-    pub(crate) fn noted_told(&self, result: &RunResult) {
-        *self.told_them.lock() = super::reply::told_last(result);
+    /// Notes `told`, what its run last told the person of their words it
+    /// left unanswered ([`super::reply::stood`]).
+    pub(crate) fn noted_told(&self, told: Option<String>) {
+        *self.told_them.lock() = told;
     }
 
-    /// What its run told the person last ([`Self::noted_told`]).
+    /// Notes that its reply answering `asks` never reached the person, so
+    /// they are owed it however the asks stand ([`Self::closing`]).
+    pub(crate) fn undelivered(&self, asks: &[Uuid]) {
+        self.undelivered.lock().extend_from_slice(asks);
+    }
+
+    /// What its run last told the person of their words it left unanswered
+    /// ([`Self::noted_told`]).
     pub(crate) fn told_them(&self) -> Option<String> {
         self.told_them.lock().clone()
     }
@@ -703,13 +713,17 @@ impl BossTurn {
         result: &RunResult,
     ) -> Closing {
         let untold = super::reply::untold(store, c, self, result).await;
+        let undelivered = self.undelivered.lock().clone();
         let owed: Vec<String> = self
             .asks(store, c, result)
             .await
             .into_iter()
             .filter(|(key, ask)| {
                 ask.as_ref().is_some_and(|ask| {
-                    ask.held_by == c.holds() && (asks::unreplied(ask) || untold.contains(key))
+                    ask.held_by == c.holds()
+                        && (asks::unreplied(ask)
+                            || untold.contains(key)
+                            || undelivered.contains(&ask.id))
                 })
             })
             .map(|(key, _)| key)
@@ -936,9 +950,10 @@ pub(crate) fn unanswered(c: &Conversation, owed: &[String], told: Option<&str>) 
             let cut = if shown.len() < told.len() { "…" } else { "" };
             format!(
                 "[Unanswered] Your last turn told the person where it stood on what they wrote \
-                 (ask {asks}), and no more. You told them: {shown}{cut} If that is where it \
+                 (ask {asks}), and no more. You told them: {shown}{cut} If that was your whole \
+                 answer, mark it done with crew.work and end with no words. If that is where it \
                  stands, hold it with crew.work as waiting on what it waits for and end with no \
-                 words; otherwise answer them: {answer}"
+                 words. Otherwise answer them: {answer}"
             )
         }
         None => format!(
@@ -1213,6 +1228,7 @@ pub(crate) mod tests {
             budget_capped: false,
             hit_round_cap: false,
             refused: false,
+            footer: String::new(),
             injected_user_messages: took
                 .iter()
                 .map(|id| InjectedUserMessage {
@@ -1526,28 +1542,23 @@ pub(crate) mod tests {
         let (_, c) = asked(&[said_in("dm:m1")]).await;
         let owed = ["dm:m1".to_string()];
         let turn = BossTurn::new("c:1".into(), &[said_in("dm:m1")]);
-        turn.noted_told(&result("Session s-9 is idle.", &[]));
         let bare = unanswered(&c, &owed, turn.told_them().as_deref());
         assert!(
             bare.contains("ended without a reply") && !bare.contains("You told them"),
             "{bare}"
         );
-        let told = |text: &str| RunResult {
-            tool_invocations: vec![ToolInvocation {
-                success: true,
-                ..call("crew.tell_person", serde_json::json!({ "text": text }))
-            }],
-            ..result("", &[])
-        };
-        turn.noted_told(&told("On it."));
+        turn.noted_told(Some("On it.".into()));
         let on_it = unanswered(&c, &owed, turn.told_them().as_deref());
-        assert!(
-            on_it.contains("You told them: On it. If that is where it stands, hold it with crew.work as waiting")
-                && on_it.contains("otherwise answer them")
-                && !on_it.contains("ended without a reply"),
-            "{on_it}"
-        );
-        turn.noted_told(&told(&"x".repeat(TOLD_SHOWN + 50)));
+        for said in [
+            "You told them: On it. If that was your whole answer, mark it done with crew.work and \
+             end with no words.",
+            "If that is where it stands, hold it with crew.work as waiting",
+            "Otherwise answer them",
+        ] {
+            assert!(on_it.contains(said), "{said}: {on_it}");
+        }
+        assert!(!on_it.contains("ended without a reply"), "{on_it}");
+        turn.noted_told(Some("x".repeat(TOLD_SHOWN + 50)));
         let long = unanswered(&c, &owed, turn.told_them().as_deref());
         assert!(
             long.contains(&format!("{}… If", "x".repeat(TOLD_SHOWN))),

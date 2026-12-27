@@ -1700,6 +1700,7 @@ impl Follower {
             unconfirmed: None,
             unread: HashSet::new(),
             refused: false,
+            footer: String::new(),
             sent: HashMap::new(),
             limited: false,
             lost: false,

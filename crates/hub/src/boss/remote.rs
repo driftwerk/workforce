@@ -138,10 +138,10 @@ pub(crate) async fn told(
     c: &Conversation,
     word: &Word,
     turn: Option<String>,
-    once: Option<&str>,
+    once: Option<crate::desk_surface::Once<'_>>,
 ) -> Result<Delivered> {
     let posted = match once {
-        Some(id) => crate::desk_surface::posted(service, &c.key.person, &target(c), id)?,
+        Some(once) => crate::desk_surface::posted(service, &c.key.person, &target(c), once)?,
         None => false,
     };
     if posted {
@@ -160,8 +160,10 @@ pub(crate) async fn told(
         service.config.user_timezone(),
         word,
         |stamp| async move {
-            let delivery = crate::desk_surface::Delivery::told(&word.text, turn).stamped(stamp);
-            let id = crate::desk_surface::post_id(once);
+            let delivery = crate::desk_surface::Delivery::told(&word.text, turn)
+                .stamped(stamp)
+                .once(once);
+            let id = crate::desk_surface::post_id(once.map(|o| o.id));
             crate::desk_surface::deliver_as(service, &c.key.person, &target(c), delivery, id)
                 .await?;
             Ok(())

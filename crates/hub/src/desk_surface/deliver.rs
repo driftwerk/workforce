@@ -73,6 +73,9 @@ pub(crate) struct Delivery {
     pub draft: Option<Uuid>,
     /// The message of the person's it answers ([`DeskMark::in_reply_to`]).
     pub in_reply_to: Option<Uuid>,
+    /// The asks of the person's words it answers, as a boss's reply
+    /// ([`DeskMark::answers`]).
+    pub answers: Vec<Uuid>,
 }
 
 /// How a boss's word was weighed by the person's update settings.
@@ -113,6 +116,7 @@ impl Delivery {
             talk: None,
             draft: None,
             in_reply_to: None,
+            answers: Vec::new(),
         }
     }
 
@@ -188,6 +192,51 @@ impl Delivery {
             in_reply_to: row,
             ..self
         }
+    }
+
+    /// It, posted as `once` says: the reply to the asks it answers.
+    pub(crate) fn once(self, once: Option<Once<'_>>) -> Self {
+        Self {
+            answers: once.map(|o| o.answers.to_vec()).unwrap_or_default(),
+            ..self
+        }
+    }
+}
+
+/// A message posted once however often it is made ([`posted`]): saved as
+/// `id`, and, a boss's reply, answering the asks `answers` of the person's
+/// words.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Once<'a> {
+    pub id: &'a str,
+    pub answers: &'a [Uuid],
+    /// Whether no reply settled `answers` yet: one posted answering them
+    /// already is then the reply of a turn lost before it settled them.
+    pub unsettled: bool,
+}
+
+impl<'a> Once<'a> {
+    /// The message saved as `id`, answering nothing.
+    pub(crate) fn of(id: &'a str) -> Self {
+        Self {
+            id,
+            answers: &[],
+            unsettled: false,
+        }
+    }
+
+    /// Whether `message` is it: saved as its id, or the reply to the same
+    /// asks, still unsettled, of a turn lost before it settled them, however
+    /// it was worded.
+    fn is(&self, message: &SessionMessage) -> bool {
+        let asks = |of: &[Uuid]| of.iter().collect::<std::collections::BTreeSet<_>>();
+        message.id == self.id
+            || (self.unsettled
+                && !self.answers.is_empty()
+                && message
+                    .desk
+                    .as_ref()
+                    .is_some_and(|d| asks(&d.answers) == asks(self.answers)))
     }
 }
 
@@ -278,18 +327,18 @@ pub(crate) fn post_id(once: Option<&str>) -> String {
 }
 
 /// Whether `owner`'s conversation with the agent of `outbox` at `target`
-/// holds the message `id` already: one posted once as it, made again.
+/// holds the message `once` already: one posted once as it, made again.
 pub(crate) fn posted<'a>(
     outbox: impl Into<Outbox<'a>>,
     owner: &str,
     target: &DeskTarget,
-    id: &str,
+    once: Once<'_>,
 ) -> eyre::Result<bool> {
     let sessions = outbox.into().sessions;
     Ok(match sessions.find(&target.channel, owner)? {
         Some(head) => sessions
             .get(&head.id)?
-            .is_some_and(|s| s.messages.iter().any(|m| m.id == id)),
+            .is_some_and(|s| s.messages.iter().any(|m| once.is(m))),
         None => false,
     })
 }
@@ -340,6 +389,7 @@ pub(crate) async fn deliver_as<'a>(
             batch: delivery.batch,
             talk: delivery.talk,
             draft: delivery.draft,
+            answers: delivery.answers,
             ..place_mark
         }),
     };
@@ -589,7 +639,7 @@ mod tests {
         };
         let dm = DeskTarget::of_turn(&DeskPlace::Dm { thread: None }, DESK_CHANNEL, None, false);
         assert!(
-            !posted(outbox, "p1", &dm, "reply-1").unwrap(),
+            !posted(outbox, "p1", &dm, Once::of("reply-1")).unwrap(),
             "no conversation yet"
         );
         let id = post_id(Some("reply-1"));
@@ -597,10 +647,53 @@ mod tests {
         deliver_as(outbox, "p1", &dm, Delivery::told("Merged.", None), id)
             .await
             .unwrap();
-        assert!(posted(outbox, "p1", &dm, "reply-1").unwrap());
-        assert!(!posted(outbox, "p1", &dm, "reply-2").unwrap());
-        assert!(!posted(outbox, "p2", &dm, "reply-1").unwrap(), "another's");
+        assert!(posted(outbox, "p1", &dm, Once::of("reply-1")).unwrap());
+        assert!(!posted(outbox, "p1", &dm, Once::of("reply-2")).unwrap());
+        assert!(
+            !posted(outbox, "p2", &dm, Once::of("reply-1")).unwrap(),
+            "another's"
+        );
         assert_ne!(post_id(None), post_id(None));
+    }
+
+    /// A boss's reply to the person's asks is known by them too while no
+    /// reply settled them: the reply of a turn lost before it did, however
+    /// worded; once settled, only by its id.
+    #[tokio::test]
+    async fn a_reply_to_asks_not_yet_settled_is_known_by_them() {
+        let store = workforce_common::session::InMemorySessionStore::new();
+        let outbox = Outbox {
+            agent_id: "scout",
+            sessions: &store,
+        };
+        let dm = DeskTarget::of_turn(&DeskPlace::Dm { thread: None }, DESK_CHANNEL, None, false);
+        let (one, two) = (Uuid::new_v4(), Uuid::new_v4());
+        let first = Once {
+            id: "reply-1",
+            answers: &[one, two],
+            unsettled: true,
+        };
+        let told = Delivery::told("Both are merged.", None).once(Some(first));
+        deliver_as(outbox, "p1", &dm, told, post_id(Some(first.id)))
+            .await
+            .unwrap();
+        fn reworded(answers: &[Uuid], unsettled: bool) -> Once<'_> {
+            Once {
+                id: "reply-2",
+                answers,
+                unsettled,
+            }
+        }
+        assert!(posted(outbox, "p1", &dm, reworded(&[two, one], true)).unwrap());
+        assert!(
+            !posted(outbox, "p1", &dm, reworded(&[two, one], false)).unwrap(),
+            "a later answer to asks a reply settled"
+        );
+        assert!(
+            !posted(outbox, "p1", &dm, reworded(&[one], true)).unwrap(),
+            "an answer to other asks"
+        );
+        assert!(!posted(outbox, "p1", &dm, Once::of("reply-2")).unwrap());
     }
 
     /// A delivery saved to a session a rollover sealed as it saved lands in

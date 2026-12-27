@@ -889,6 +889,7 @@ fn settled_proposing(
         budget_capped: false,
         hit_round_cap: false,
         refused: false,
+        footer: String::new(),
         injected_user_messages: Vec::new(),
         gate_notice: None,
         guard: None,
