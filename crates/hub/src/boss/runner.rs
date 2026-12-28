@@ -70,7 +70,12 @@ const MOST_BACKOFF: Duration = Duration::from_secs(15 * 60);
 /// reads it whole.
 const NOTE_SHOWN: usize = 300;
 /// What a stalled turn is logged and counted as failing with.
-const STALLED: &str = "it went silent too long, so it was cut";
+pub(super) const STALLED: &str = "it went silent too long, so it was cut";
+
+/// Whether `c`'s last turn was cut for going silent, with none kept since.
+pub(super) fn follows_a_stall(c: &Conversation) -> bool {
+    c.last_failure.as_deref() == Some(STALLED)
+}
 
 /// The hub's side of a conversation's turns: who its boss is now, the
 /// claim that keeps its turns one at a time across the fleet, and the
@@ -752,6 +757,7 @@ impl Runner {
         let regiven = (!regiven.is_empty()).then(|| regiven.join("\n\n"));
         let (input, words) = laid_out(regiven.as_deref(), &batch, self.hands.timezone());
         let turn = BossTurn::new(turn, &batch);
+        turn.began_at(store.now().await?);
         turn.lays_out(None, words);
         turn.regives(owed_whole.map(|o| o.words).unwrap_or_default());
         if let Some(len) = boarded {
@@ -924,6 +930,7 @@ impl Runner {
             turn,
             owed.clone(),
         );
+        again.began_at(store.now().await?);
         let answering = super::newer_word::answering(again.id());
         store.regive(c.id, turn.id(), &answering).await?;
         let ended = self
@@ -1199,14 +1206,6 @@ impl Runner {
             return Ok(());
         }
         self.shown(&c, &batch, &give).await?;
-        tracing::info!(
-            target: super::TIMING,
-            conversation = %c.id,
-            main = c.child.is_none(),
-            notices = batch.len(),
-            kinds = %kinds(&batch),
-            "a boss turn was followed up"
-        );
         let (text, words) = super::inbox::followed_up(
             (held || alone).then_some(HELD),
             &batch,
@@ -1215,7 +1214,17 @@ impl Runner {
         );
         turn.followed_up(&given_as(&give), &batch);
         turn.lays_out(Some(&given_as(&give)), words);
-        match self.hands.follow_up(&c, text, given_as(&give)).await {
+        let taken = self.hands.follow_up(&c, text, given_as(&give)).await;
+        tracing::info!(
+            target: super::TIMING,
+            conversation = %c.id,
+            main = c.child.is_none(),
+            notices = batch.len(),
+            kinds = %kinds(&batch),
+            taken,
+            "a boss turn was followed up"
+        );
+        match taken {
             true => gives.follow_ups.push(give),
             false => {
                 store.withdraw(id, &give).await?;
