@@ -75,7 +75,7 @@ async fn in_turn<F: Future>(sid: &str, f: F) -> F::Output {
 }
 
 /// The boss's messages on `s`'s line that are there to go in, oldest first.
-async fn told(d: &Desk, s: uuid::Uuid) -> Vec<workforce_desk::line::LineMessage> {
+pub(super) async fn told(d: &Desk, s: uuid::Uuid) -> Vec<workforce_desk::line::LineMessage> {
     d.line_thread(s, None, None)
         .await
         .unwrap()
@@ -89,7 +89,7 @@ async fn told(d: &Desk, s: uuid::Uuid) -> Vec<workforce_desk::line::LineMessage>
 
 /// `s`'s session in its own folder, `folder` under `dir`: a job is keyed
 /// by where it is done.
-async fn session_in(
+pub(super) async fn session_in(
     d: &Desk,
     dir: &std::path::Path,
     folder: &str,
@@ -852,7 +852,7 @@ async fn a_job_moved_before_its_order_went_in_is_withdrawn_and_goes_at_once() {
 }
 
 /// The stand-down `new`'s held order waits on.
-async fn moved_and_held(
+pub(super) async fn moved_and_held(
     crew: &Arc<CrewHub>,
     d: &Desk,
     old: uuid::Uuid,

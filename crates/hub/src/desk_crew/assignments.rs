@@ -41,7 +41,7 @@ use serde_json::{json, Value};
 use tokio::sync::broadcast::error::RecvError;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
-use workforce_common::oversight::Level;
+use workforce_common::oversight::{Level, Runtime};
 use workforce_desk::assignment::{self, short, Assignment, AssignmentState, Job, Rule, Target};
 use workforce_desk::assignment_store::{Reserved, Restored, NEVER_WENT_IN};
 use workforce_desk::crew::{self, By, Event, Kind, Party, PartyKind};
@@ -51,7 +51,7 @@ use workforce_desk::open_item::{NewItem, OpenKind};
 use workforce_desk::update_cadence::Saying;
 
 use super::actions::{Action, Handout, Target as To, STATUS_QUESTION};
-use super::job_finished::checkable;
+use super::job_finished::{checkable, named_as, with_named, Finished};
 use super::picture::Deciding;
 use super::refusal::{Refusal, Refused};
 use super::CrewHub;
@@ -61,7 +61,7 @@ pub(crate) const CLOSE: &str = "crew.assignment";
 /// The boss's tool that lists them.
 pub(crate) const LIST: &str = "crew.assignments";
 
-pub(crate) const CLOSE_DESCRIPTION: &str = "Close one of your assignments (id, as a:… from crew.assignments) once its work is finished: state done; note says why, in a sentence the person reads. Desk checks first, and never closes one on your word alone: a merge by its pull request, merged on GitHub; a job named by a ticket, or a ticket you handed out, by that ticket being in Done. When it isn't finished or that can't be checked, it stays open and you are told why: the person can close it. state release lets a held one go to its new holder once you know its old holder didn't start it.";
+pub(crate) const CLOSE_DESCRIPTION: &str = "Close one of your assignments (id, as a:… from crew.assignments) once its work is finished: state done; note says why, in a sentence the person reads. Desk checks first, and never closes one on your word alone: a merge by its pull request, named by number, merged on GitHub; a ticket's job, or other work whose order handed out a ticket, by that ticket having moved to Done since it was sent. Its session isn't told. When it isn't finished or that can't be checked, it stays open and you are told why: the person can close it. state release lets a held one go to its new holder once you know its old holder didn't start it.";
 pub(crate) const LIST_DESCRIPTION: &str = "Your assignments: every job you gave a session (each order that declared its job), with who holds it, when it was sent, delivered and answered, and whether it can be undone. With all, the last day's closed ones too. A job one session holds isn't given to another: move it with crew.nudge's replaces.";
 
 /// How long a held assignment waits for its old holder to answer its
@@ -421,7 +421,10 @@ fn job_of(
             })
         }
         Declared::NoJob => Ok(None),
-        Declared::Unsaid => Ok(old.and_then(|o| o.job_key.as_deref()).and_then(Job::of_key)),
+        Declared::Unsaid => Ok(old.and_then(|o| match o.job {
+            Some(_) => o.kept_job(),
+            None => o.job_key.as_deref().and_then(Job::of_key),
+        })),
     }
 }
 
@@ -623,6 +626,24 @@ impl CrewHub {
         (repo, place)
     }
 
+    /// The repository `session` works in, with the host its origin names.
+    async fn origin_of(&self, session: Option<Uuid>) -> Option<workforce_desk::charge::RepoName> {
+        let (desk, session) = (self.desk.clone(), session?);
+        tokio::task::spawn_blocking(move || desk.origin_of_session(session))
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// Whether `boss` can move a job with `replaces`: one that runs as one
+    /// conversation can't, as its orders record no job (DW-868 §5.2).
+    fn moves_jobs(&self, boss: &str) -> bool {
+        let conversing = self
+            .overseer_named(boss)
+            .is_some_and(|(_, o)| o.runtime == Runtime::Conversation);
+        !(conversing && self.state.boss.is_some())
+    }
+
     /// Whether `session` is gone: closed, removed, or not on Desk.
     fn holder_gone(&self, a: &Assignment) -> bool {
         if a.machine.is_some() {
@@ -805,7 +826,8 @@ impl CrewHub {
         a.urgent = order.urgent;
         a.claims = true;
         a.turn = self.current_turn();
-        a.action = Some(sent_as(action));
+        let named = named_as(&order.job, self.origin_of(s).await.as_ref(), old.as_ref());
+        a.action = Some(with_named(sent_as(action), named.as_ref()));
         let mut guard = None;
         let mut moving = None;
         let mut why = String::new();
@@ -870,7 +892,13 @@ impl CrewHub {
             }));
         };
         let held = self
-            .move_from(by, &old, &a, &name, kept_form(action))
+            .move_from(
+                by,
+                &old,
+                &a,
+                &name,
+                kept_form(action).map(|k| with_named(k, named.as_ref())),
+            )
             .await
             .map_err(|why| Refused::new(Refusal::JobHeld, why))?;
         if let Some(said) = held {
@@ -1205,8 +1233,11 @@ impl CrewHub {
         a.turn = self.current_turn();
         // Relayed, so it carries no line message here: never settled as
         // unsent for that ([`workforce_desk::DeskStore::assignments_reconcile`]).
-        a.action =
-            Some(json!({ "tool": tool, "input": relayed_input(input, None), "machine": machine }));
+        let kept = with_named(
+            json!({ "tool": tool, "input": relayed_input(input, None), "machine": machine }),
+            named_as(&order.job, None, old.as_ref()).as_ref(),
+        );
+        a.action = Some(kept.clone());
         if let Some(o) = &old {
             a.replaces = Some(o.id);
         }
@@ -1236,7 +1267,6 @@ impl CrewHub {
         if let Some(o) = moving {
             if let Some((service, _)) = self.overseer_named(boss) {
                 let by = self.by_boss(&service, &why);
-                let kept = json!({ "tool": tool, "input": relayed_input(input, None), "machine": machine });
                 held = self.move_from(&by, o, &a, &name, Some(kept)).await?;
             }
         }
@@ -1924,7 +1954,7 @@ impl CrewHub {
         a: &Assignment,
         account: Option<&workforce_desk::account::Account>,
     ) -> Option<String> {
-        let job = a.job_key.as_deref().and_then(Job::of_key)?;
+        let job = a.kept_job()?;
         let done_when = match job.kind.as_str() {
             "merge" => "merged",
             "release" | "deploy" | "promote" | "rollback" | "dispatch" => "deployed",
@@ -2030,10 +2060,11 @@ impl CrewHub {
             return Vec::new();
         }
         let looked = self.looked_up(&live).await;
-        let mut parts: Vec<(String, bool)> = vec![(
-            "Your open assignments, newest first (one session holds a job at a time; move one with replaces):\n".into(),
-            false,
-        )];
+        let head = match self.moves_jobs(boss) {
+            true => "Your open assignments, newest first (one session holds a job at a time; move one with replaces):\n",
+            false => "Your open assignments, newest first:\n",
+        };
+        let mut parts: Vec<(String, bool)> = vec![(head.into(), false)];
         for a in &live {
             let (line, quotes) = self.assignment_said(a, &looked).await;
             let outside = quotes || !self.ordered_clean(a).await;
@@ -2121,7 +2152,10 @@ impl CrewHub {
             }
         }
         if self.holder_gone(a) {
-            state.push_str(" · holder gone: replaces moves it at once");
+            state.push_str(match self.moves_jobs(&a.boss) {
+                true => " · holder gone: replaces moves it at once",
+                false => " · holder gone",
+            });
         } else if a.state == AssignmentState::Open && a.machine.is_none() {
             let account = looked.accounts.iter().find(|x| x.session == a.session);
             if let Some(account) = account {
@@ -2238,12 +2272,22 @@ impl CrewHub {
             Some("done") => true,
             Some("release") => false,
             Some("cancelled" | "canceled") => {
-                return Err("Not closed: you close an assignment only once its work is finished (state done), which Desk checks. To give its job to another session, send the order there with replaces; if nobody should do it any more, ask the person to close it.".into())
+                let moves = match self.moves_jobs(boss) {
+                    true => "To give its job to another session, send the order there with replaces; if nobody should do it any more",
+                    false => "If nobody should do it any more, or another session should",
+                };
+                return Err(format!("Not closed: you close an assignment only once its work is finished (state done), which Desk checks. {moves}, ask the person to close it."));
             }
             _ => return Err("Say state: done, or release (a held one).".into()),
         };
-        if self.level_now(boss, &b.oversight).0 == Level::Watch {
-            return Err("You only watch the crew: tell the person instead.".into());
+        match self.level_now(boss, &b.oversight).0 {
+            Level::Watch => return Err("You only watch the crew: tell the person instead.".into()),
+            Level::Suggest => {
+                return Err(
+                    "Not done: you suggest; the person decides. Tell the person instead.".into(),
+                )
+            }
+            Level::Act | Level::Full => {}
         }
         let note = input["note"]
             .as_str()
@@ -2264,10 +2308,7 @@ impl CrewHub {
         let id = a.id;
         let by = self.by_bound(b, note);
         let subject = self.desk.view(a.session).ok().map(|v| Party::session(&v));
-        if closes {
-            return self.close_finished(b, &a, note, &by, subject).await;
-        }
-        if a.state != AssignmentState::Held {
+        if !closes && a.state != AssignmentState::Held {
             return Err(format!("{} isn't held: it went already.", short(id)));
         }
         let as_message = Action::Nudge {
@@ -2275,7 +2316,9 @@ impl CrewHub {
             message: note.to_string(),
             reply_to: None,
         };
-        if a.machine.is_none() {
+        // As a message to its session would be, while there is one to send
+        // it to: a job whose holder has gone is only a record to close.
+        if a.machine.is_none() && !(closes && self.holder_gone(&a)) {
             match self.gate(&as_message, &b.oversight) {
                 super::actions::Gate::Run => {}
                 super::actions::Gate::Suggest(why) | super::actions::Gate::No(why) => {
@@ -2285,6 +2328,9 @@ impl CrewHub {
                     return Err("You only watch the crew: tell the person instead.".into())
                 }
             }
+        }
+        if closes {
+            return self.close_finished(b, &a, note, &by, subject).await;
         }
         let let_go = self
             .desk
@@ -2318,7 +2364,7 @@ impl CrewHub {
         subject: Option<Party>,
     ) -> Result<Value, String> {
         let id = short(a.id);
-        let found = self.job_finished(b, a).await.map_err(|why| {
+        let Finished { found, ticket } = self.job_finished(b, a).await.map_err(|why| {
             tracing::info!(assignment = %a.id, boss = %a.boss, %why, "a boss's close was refused: its work isn't known to be finished");
             format!(
                 "Not closed: {id} ({}) stays open. Desk closes one only once it finds its work finished, and {}. If you know it is, ask the person to close it.",
@@ -2326,23 +2372,27 @@ impl CrewHub {
                 why.trim_end_matches('.')
             )
         })?;
-        let state = AssignmentState::Done;
         let why = format!("{note} (Desk checked: {found})");
         let closed = self
             .desk
             .store()
-            .assignment_close(a.id, state, "boss", &why)
+            .assignment_close_checked(a.id, a.state, ticket, &why)
             .await
             .map_err(|e| {
                 tracing::warn!(assignment = %a.id, error = %format!("{e:#}"), "a boss's assignment couldn't be closed");
                 "It couldn't be closed just now.".to_string()
             })?
-            .ok_or("That assignment is closed already.")?;
+            .ok_or_else(|| {
+                format!("Not closed: {id} changed while Desk was checking it. List your assignments and see where it stands.")
+            })?;
         tracing::info!(assignment = %a.id, boss = %a.boss, %found, "a boss closed its assignment");
+        let holder = match self.holder_gone(a) {
+            true => "a session that has gone".to_string(),
+            false => self.holder_name(a),
+        };
         let said = format!(
-            "closed {id} ({}) as {}; Desk checked: {found}",
+            "closed {id} ({}) as done; Desk checked: {found}. {holder} held it, and wasn't told",
             closed.about(),
-            state.as_str()
         );
         self.desk
             .note(by.event(Kind::AssignmentClosed, subject, said.clone()));

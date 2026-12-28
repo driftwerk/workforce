@@ -492,6 +492,16 @@ impl Desk {
     /// The repository `folder` here is a checkout of, as its `origin` names
     /// it (`owner/name`, lowercased). `None` when it is none.
     pub fn repo_of_folder(folder: &str) -> Option<String> {
+        Self::origin_of_folder(folder).map(|r| r.path)
+    }
+
+    /// The repository session `id`'s folder is a checkout of, with the host
+    /// its `origin` names.
+    pub fn origin_of_session(&self, id: Uuid) -> Option<charge::RepoName> {
+        Self::origin_of_folder(&self.view(id).ok()?.cwd)
+    }
+
+    fn origin_of_folder(folder: &str) -> Option<charge::RepoName> {
         let own = charge::own_folder(std::path::Path::new(folder));
         git_line_within(
             &own,
@@ -499,7 +509,6 @@ impl Desk {
             Duration::from_secs(2),
         )
         .and_then(|o| charge::repo_name(&o))
-        .map(|r| r.path)
     }
 
     /// How long the person's input holds a session `boss` runs, as the hub

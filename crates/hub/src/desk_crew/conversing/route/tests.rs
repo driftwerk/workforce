@@ -462,12 +462,12 @@ fn an_assignments_close_is_its_own_bookkeeping_and_letting_one_go_an_act() {
         route(tool, &list),
         Ok(Call::Read(assignments::LIST, list.clone()))
     );
-    let close = json!({ "action": "close", "id": "a:c0d24f80", "state": "done" });
+    let close = json!({ "action": "close", "id": "a:1234abcd", "state": "done" });
     assert_eq!(
         route(tool, &close),
         Ok(Call::Own(assignments::CLOSE, close.clone()))
     );
-    let release = json!({ "action": "close", "id": "a:c0d24f80", "state": " release " });
+    let release = json!({ "action": "close", "id": "a:1234abcd", "state": " release " });
     assert_eq!(
         route(tool, &release),
         Ok(Call::Act(assignments::CLOSE, release.clone()))
