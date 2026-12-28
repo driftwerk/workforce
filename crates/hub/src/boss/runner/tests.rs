@@ -2964,3 +2964,22 @@ async fn a_write_the_store_stays_away_for_is_given_up_at_the_deadline() {
         began.elapsed()
     );
 }
+
+/// DW-1302: a run's settling has its own time from the run's end, however
+/// long the run before it took to settle.
+#[tokio::test]
+async fn a_run_s_settling_is_timed_from_its_own_end() {
+    let memory = Arc::new(MemoryBossStore::default());
+    let store = Arc::clone(&memory) as Arc<dyn BossStore>;
+    let fake = Fake::new(&Fleet::default(), true, []);
+    let r = runner(&store, &fake);
+    let c = conversation(store.as_ref()).await;
+    let turn = BossTurn::new("t".into(), &[]);
+    let gives = tokio::sync::Mutex::new(Gives::default());
+    let work = Work::coordination(&c.key.agent, &c.key.person, "Desk");
+    let mut until = tokio::time::Instant::now();
+    memory.fail_settles(1);
+    let ended = r.ran(&c, "go", &turn, &gives, work, &mut until).await;
+    assert!(matches!(ended, Ok(Ended::Kept { .. })));
+    assert!(until > tokio::time::Instant::now());
+}

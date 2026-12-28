@@ -73,20 +73,12 @@ const NOTE_SHOWN: usize = 300;
 /// What a stalled turn is logged and counted as failing with.
 const STALLED: &str = "it went silent too long, so it was cut";
 /// The first and the longest wait between tries of a write that settles
-/// what a turn ran on, and how long after its run all of them are tried
-/// for: through a store away for a while, and within the turn's claim.
+/// what a turn ran on, and how long after each run ends all of them are
+/// tried for: through a store away for a while, and within the turn's
+/// claim.
 const LANDING_FIRST: Duration = Duration::from_millis(250);
 const LANDING_MOST: Duration = Duration::from_secs(30);
 const LANDING_FOR: Duration = Duration::from_secs(10 * 60);
-
-/// By when the writes settling a turn are tried, set as its first run
-/// ends: one deadline for all of them, however many runs it takes.
-type Due = std::sync::OnceLock<tokio::time::Instant>;
-
-/// The deadline `due` holds, set from now when it holds none yet.
-fn due_by(due: &Due) -> tokio::time::Instant {
-    *due.get_or_init(|| tokio::time::Instant::now() + LANDING_FOR)
-}
 /// How long a round that owed no turn must take for its timing to be
 /// logged.
 const SLOW_ROUND: chrono::Duration = chrono::Duration::seconds(5);
@@ -796,9 +788,9 @@ impl Runner {
             turn.carries_board(len);
         }
         timing.begins(&turn);
-        let due = Due::new();
+        let mut until = tokio::time::Instant::now() + LANDING_FOR;
         let ended = self
-            .ran(c, &input, &turn, gives, work.clone(), &due)
+            .ran(c, &input, &turn, gives, work.clone(), &mut until)
             .await?;
         timing.ends(how(&ended));
         if !matches!(ended, Ended::Kept { .. }) && self.retired_now(c).await? {
@@ -806,7 +798,9 @@ impl Runner {
         }
         Ok(match &ended {
             Ended::Kept { closing, .. } => {
-                let stopped = self.closed(c, &turn, closing, gives, work, &due).await?;
+                let stopped = self
+                    .closed(c, &turn, closing, gives, work, &mut until)
+                    .await?;
                 let after = self.hands.context(c).await?;
                 self.hands
                     .keep_context(c, &Held::kept(&after, given))
@@ -888,7 +882,8 @@ impl Runner {
     }
 
     /// Runs `turn` of `c` on `input` within `work`, given what comes for `c`
-    /// meanwhile, and settles what it was given as it ended.
+    /// meanwhile, and settles what it was given as it ended, by `until`, set
+    /// as its run ends so every run's settling has the same time.
     async fn ran(
         &self,
         c: &Conversation,
@@ -896,7 +891,7 @@ impl Runner {
         turn: &Arc<BossTurn>,
         gives: &tokio::sync::Mutex<Gives>,
         work: Work,
-        due: &Due,
+        until: &mut tokio::time::Instant,
     ) -> Result<Ended> {
         let store = self.bosses.store.as_ref();
         *gives.lock().await = Gives {
@@ -904,7 +899,8 @@ impl Runner {
             follow_ups: Vec::new(),
         };
         let ended = self.hands.run(c, input, turn, work).await;
-        let until = due_by(due);
+        *until = tokio::time::Instant::now() + LANDING_FOR;
+        let until = *until;
         let gives = std::mem::take(&mut *gives.lock().await);
         if let Ended::Kept {
             out_of_rounds: true,
@@ -1003,15 +999,14 @@ impl Runner {
         closing: &Closing,
         gives: &tokio::sync::Mutex<Gives>,
         work: Work,
-        due: &Due,
+        until: &mut tokio::time::Instant,
     ) -> Result<bool> {
         let Closing::Unanswered(owed) = closing else {
             return Ok(false);
         };
         let store = self.bosses.store.as_ref();
-        let until = due_by(due);
         let numbered = self
-            .landed(until, "number", move || store.begin_turn(c.id))
+            .landed(*until, "number", move || store.begin_turn(c.id))
             .await?;
         let again = BossTurn::answering_for(
             super::newer_word::turn_id(c.id, numbered),
@@ -1019,7 +1014,7 @@ impl Runner {
             owed.clone(),
         );
         let answering = &super::newer_word::answering(again.id());
-        self.landed(until, "regive", move || {
+        self.landed(*until, "regive", move || {
             store.regive(c.id, turn.id(), answering)
         })
         .await?;
@@ -1030,10 +1025,10 @@ impl Runner {
                 &again,
                 gives,
                 work,
-                due,
+                until,
             )
             .await;
-        self.landed(until, "settle", move || store.settle(c.id, answering))
+        self.landed(*until, "settle", move || store.settle(c.id, answering))
             .await?;
         match ended? {
             Ended::Kept {
