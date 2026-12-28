@@ -135,8 +135,8 @@ async fn watch_is_refused_main_s_channel_acts_in_words_of_its_own() {
 
 /// Every action `crew.channel` had beyond tell and read is answered that
 /// channels are retired, from main or a helper, and nothing is written;
-/// main reads a helper and tells it nothing there, and a helper tells
-/// Watch, whose lane it is, and reads main.
+/// main reads a helper and Watch and tells them nothing there, and a
+/// helper tells Watch, whose lane it is, and reads main.
 #[tokio::test(flavor = "multi_thread")]
 async fn crew_channel_only_tells_main_and_reads_and_answers_the_rest_that_channels_are_retired() {
     with_stores(|pool, store| async move {
@@ -203,6 +203,26 @@ async fn crew_channel_only_tells_main_and_reads_and_answers_the_rest_that_channe
         assert!(
             read.starts_with(&format!("{}:", crate::boss::helpers::name(&docs)))
                 && read.contains("The guide's first page is done."),
+            "{read}"
+        );
+        let watched = boss
+            .sessions
+            .get_or_create(&dm_thread_channel("row-watch"), PERSON, &main.key.agent)
+            .unwrap();
+        let watch = store
+            .ensure_watch(watched.id.parse().unwrap(), &main, "row-watch")
+            .await
+            .unwrap();
+        assert_eq!(watch.id.to_string(), watched.id, "a Watch of its own");
+        let mut seen = watched.clone();
+        seen.add_assistant_message("CI went green on the billing fix.", 6);
+        boss.sessions.save(&seen).unwrap();
+        let read = channel(json!({ "action": "read", "channel": watch.id.to_string() }))
+            .await
+            .unwrap();
+        assert!(
+            read.starts_with(&format!("{}:", crate::boss::channels::WATCH_NAME))
+                && read.contains("CI went green on the billing fix."),
             "{read}"
         );
 
