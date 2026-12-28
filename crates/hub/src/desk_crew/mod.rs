@@ -956,6 +956,13 @@ impl workforce_desk::charge::FullJudge for FullJudge {
             .upgrade()
             .is_some_and(|c| c.served_grant_of(boss, session).is_some())
     }
+    fn held_back(
+        &self,
+        boss: &str,
+        session: uuid::Uuid,
+    ) -> Option<workforce_desk::charge::HeldBack> {
+        self.0.upgrade()?.held_back(boss, session)
+    }
     // No crew (gone at shutdown, or between two): no opinion, so what the
     // hub last said stands.
     fn unbound_now(&self, boss: &str) -> bool {
@@ -1260,6 +1267,7 @@ impl CrewHub {
         tokio::spawn(watcher::wake_loop(Arc::clone(&crew), cancel.clone()));
         tokio::spawn(decide::decide_loop(Arc::clone(&crew), cancel.clone()));
         tokio::spawn(relayed_decide::pump_loop(Arc::clone(&crew), cancel.clone()));
+        tokio::spawn(relayed_decide::word_loop(Arc::clone(&crew), cancel.clone()));
         tokio::spawn(relayed_work::work_loop(Arc::clone(&crew), cancel.clone()));
         tokio::spawn(answer::answer_loop(Arc::clone(&crew), cancel.clone()));
         tokio::spawn(idle::idle_loop(Arc::clone(&crew), cancel.clone()));

@@ -7629,7 +7629,9 @@ impl Desk {
                     .ship_check(id, "Bash", &serde_json::json!({ "command": command }))
                     .await
                 {
-                    Some(charge::ServedCheck::Deny(why)) => Some(why),
+                    Some(charge::ServedCheck::Deny(why) | charge::ServedCheck::Wait(why)) => {
+                        Some(why)
+                    }
                     Some(charge::ServedCheck::Ask(_)) | None => None,
                 },
             ),
@@ -7726,7 +7728,7 @@ impl Desk {
             }
         }
         // A call the person allowed for the session runs without asking.
-        let allowed = match &hook {
+        let person_allowed = || match &hook {
             Hook::ToolStart { call, .. } => self
                 .0
                 .state
@@ -7736,6 +7738,12 @@ impl Desk {
                 .is_some_and(|l| l.allowed.contains(call)),
             _ => false,
         };
+        // Its boss's home not heard from: waited for, briefly, before
+        // anything below is judged.
+        if let (Hook::ToolStart { call, input, .. }, false) = (&hook, person_allowed()) {
+            self.wait_for_home(id, &call.tool, input).await;
+        }
+        let allowed = person_allowed();
         // Desk's breaker holding it from this turn refuses the call, why
         // said, and so does a merge or push a boss acting fully holds
         // ([`Self::ship_check`]), or asks its boss of it; otherwise the call
@@ -7750,7 +7758,9 @@ impl Desk {
             _ => None,
         };
         let (held, asked) = match shipped {
-            Some(charge::ServedCheck::Deny(why)) => (Some(why), None),
+            Some(charge::ServedCheck::Deny(why) | charge::ServedCheck::Wait(why)) => {
+                (Some(why), None)
+            }
             Some(charge::ServedCheck::Ask(why)) => (None, Some(why)),
             None => (None, None),
         };
@@ -7770,7 +7780,12 @@ impl Desk {
             (Some(why), ..) => claude::deny_call(&why),
             (None, Some(why), ..) => claude::ask_call(&why),
             (None, None, true, _) => claude::allow_call(),
-            (None, None, false, Some(charge::ServedCheck::Deny(why))) => claude::deny_call(&why),
+            (
+                None,
+                None,
+                false,
+                Some(charge::ServedCheck::Deny(why) | charge::ServedCheck::Wait(why)),
+            ) => claude::deny_call(&why),
             (None, None, false, Some(charge::ServedCheck::Ask(why))) => claude::ask_call(&why),
             (None, None, false, None) => empty(),
         };

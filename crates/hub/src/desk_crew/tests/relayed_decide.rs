@@ -726,6 +726,8 @@ async fn the_home_takes_its_bosss_decisions_from_its_machines_and_answers_each_w
             .collect();
         assert!(takes.len() >= 2);
         assert_eq!(takes[0].input["inForce"], false, "{:?}", takes[0].input);
+        // On at home, and only waiting for devbox's count: never read as off.
+        assert_eq!(takes[0].input["why"], "unconfirmed", "{:?}", takes[0].input);
         assert!(takes[0].input["countFrom"].is_i64());
         assert!(takes[1..]
             .iter()
@@ -761,6 +763,7 @@ async fn the_home_takes_its_bosss_decisions_from_its_machines_and_answers_each_w
         })
         .await;
         assert_eq!(ended.machine, "devbox");
+        assert!(ended.input.get("why").is_none(), "{:?}", ended.input);
         let n = seen.lock().len();
         tokio::time::sleep(Duration::from_millis(1_500)).await;
         assert!(
@@ -1508,6 +1511,190 @@ async fn a_held_take_hands_what_comes_at_once_and_an_unheld_one_is_answered_at_o
             "{took:?}"
         );
         assert!(!crew.home_holds_full(SARAH, "acme"));
+    })
+    .await;
+}
+
+/// A home not heard from in time is told apart from one that says Act fully
+/// is off: its sessions' calls don't run, wait a moment for it, and are told
+/// the link is down and to try again; only once it is off do they need the
+/// person.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_while_the_home_isnt_heard_from_waits_and_is_never_said_to_need_the_person() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (_any, crew, d, _llm) = overseeing(
+            dir.path(),
+            pool,
+            "ok",
+            "[oversight]\nenabled = false\n",
+            &[],
+        )
+        .await;
+        d.boss_bounds_with(workforce_desk::charge::Bounds {
+            home: dir.path().to_path_buf(),
+            ..Default::default()
+        });
+        let acme_api = dir.path().join("acme-api");
+        std::fs::create_dir_all(&acme_api).unwrap();
+        let anchor = new_session(&d, dir.path(), "acme-web").await;
+        let item = workforce_desk::session_item(anchor.id);
+        d.change_layout(|l| l.create("acme", "Acme", std::slice::from_ref(&item), None))
+            .await
+            .unwrap();
+        let (code, out) = native(
+            &d,
+            "PUT",
+            "/api/desk/grants/acme",
+            grant(1, "full", &acme_api),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK, "{out}");
+        let r = crew
+            .serve_crew(
+                ServedCall {
+                    tool: "crew.start_session".into(),
+                    input: json!({"folder": acme_api.to_string_lossy(), "goal": "Ship the fix",
+                                  "engine": "claude", "reason": "Next up."}),
+                    boss: BossRef::Local {
+                        agent: "sarah".into(),
+                    },
+                    link_id: Some("home-relay".into()),
+                    call_id: Some(uuid::Uuid::new_v4().to_string()),
+                    ceiling: None,
+                    outside: None,
+                },
+                "acme",
+            )
+            .await;
+        assert_eq!(r.status, ServedStatus::Ok, "{:?}", r.body);
+        let started = eventually("Sarah's session", async || {
+            d.charges()
+                .into_iter()
+                .find(|c| c.boss == SARAH)
+                .map(|c| c.session)
+        })
+        .await;
+        let url = hook_url(dir.path(), started).await;
+        let app = super::super::relay::routes(Arc::clone(&crew.state), Arc::clone(&crew));
+        let token = crew.state.auth_token.clone();
+        let decision = |v: &Value| v["hookSpecificOutput"]["permissionDecision"].clone();
+        let why = |v: &Value| {
+            v["hookSpecificOutput"]["permissionDecisionReason"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string()
+        };
+        let now = || chrono::Utc::now().timestamp_millis();
+        let take = |group: &'static str, in_force: bool, sent: i64, unconfirmed: bool| {
+            let (app, token) = (app.clone(), token.clone());
+            async move {
+                let mut input = counted(json!({"inForce": in_force, "sentAt": sent}));
+                if unconfirmed {
+                    input["why"] = json!("unconfirmed");
+                }
+                let mut call = relayed(TAKE, input, "local:sarah", "full");
+                call["group"] = json!(group);
+                post(&app, &token, call).await
+            }
+        };
+        let log = "git -C /src/acme-api log";
+        let link_down = |said: &Value| {
+            assert_eq!(decision(said), "deny", "never run: {said}");
+            assert!(why(said).contains("is down or slow"), "{said}");
+            assert!(why(said).contains("try the same call again"), "{said}");
+            assert!(!why(said).contains("needs the person"), "{said}");
+        };
+        let lapse = || tokio::time::sleep(FRESH + Duration::from_millis(200));
+        let bypass = || {
+            let mut call = pre(log);
+            call["permission_mode"] = json!("bypassPermissions");
+            call
+        };
+
+        // Heard: its boss's to decide, or run where nothing is asked.
+        take("acme", true, now(), false).await;
+        assert_eq!(decision(&hook(&url, pre(log)).await), "ask");
+        take("acme", true, now(), false).await;
+        assert_eq!(decision(&hook(&url, bypass()).await), Value::Null);
+
+        // Not heard from: neither runs, whatever the session's mode, and
+        // nothing is put to the person.
+        lapse().await;
+        let began = std::time::Instant::now();
+        let (asked, ran) = tokio::join!(hook(&url, pre(log)), hook(&url, bypass()));
+        assert!(began.elapsed() >= Duration::from_secs(3), "waited for it");
+        assert!(began.elapsed() < Duration::from_secs(8), "within the hook");
+        link_down(&asked);
+        link_down(&ran);
+        assert!(d.view(started).unwrap().pending.is_none());
+
+        // Heard again while the call waits: judged as if nothing happened.
+        let waits = tokio::spawn({
+            let (url, call) = (url.clone(), pre(log));
+            async move { hook(&url, call).await }
+        });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!waits.is_finished());
+        take("acme", true, now(), false).await;
+        assert_eq!(decision(&waits.await.unwrap()), "ask");
+
+        // A take that says it is on, too long on its way, doesn't end the
+        // word before it, nor give one.
+        let sent = now();
+        take("acme", true, sent, false).await;
+        tokio::time::sleep(Duration::from_millis(3_000)).await;
+        let out = take("acme", true, sent + 100, false).await;
+        assert_eq!(out["body"]["decisions"], json!([]), "{out}");
+        assert!(crew.served_full(SARAH).is_some(), "still fresh");
+        tokio::time::sleep(Duration::from_millis(2_300)).await;
+        assert!(crew.served_full(SARAH).is_none(), "and no longer for it");
+
+        // On at home, and only waiting for a count: not the person's.
+        take("acme", false, now(), true).await;
+        assert!(crew.served_full(SARAH).is_none());
+        let said = hook(&url, pre(log)).await;
+        assert_eq!(decision(&said), "deny", "{said}");
+        assert!(!why(&said).contains("needs the person"), "{said}");
+
+        // The same while its home can't read its own spend, which makes it
+        // act within Desk there for now.
+        let unread = counted(json!({"inForce": false, "sentAt": now(), "why": "unconfirmed"}));
+        post(&app, &token, relayed(TAKE, unread, "local:sarah", "act")).await;
+        let said = hook(&url, pre(log)).await;
+        assert_eq!(decision(&said), "deny", "{said}");
+        assert!(!why(&said).contains("needs the person"), "{said}");
+
+        // Another grant of hers here not heard for: she doesn't act fully,
+        // and that is the link's doing too.
+        let other = new_session(&d, dir.path(), "beta-web").await;
+        let item = workforce_desk::session_item(other.id);
+        d.change_layout(|l| l.create("beta", "Beta", std::slice::from_ref(&item), None))
+            .await
+            .unwrap();
+        let beta = dir.path().join("beta-api");
+        std::fs::create_dir_all(&beta).unwrap();
+        let (code, out) = native(&d, "PUT", "/api/desk/grants/beta", grant(1, "full", &beta)).await;
+        assert_eq!(code, StatusCode::OK, "{out}");
+        take("acme", true, now(), false).await;
+        assert!(crew.home_holds_full(SARAH, "acme"));
+        assert!(crew.served_full(SARAH).is_none());
+        link_down(&hook(&url, pre(log)).await);
+        take("acme", true, now(), false).await;
+        take("beta", true, now(), false).await;
+        assert!(crew.served_full(SARAH).is_some());
+
+        // The person turned it off: refused at once, theirs, and still once
+        // nothing more is heard.
+        take("acme", false, now(), false).await;
+        for _ in 0..2 {
+            let began = std::time::Instant::now();
+            let said = hook(&url, pre(log)).await;
+            assert_eq!(decision(&said), "deny", "{said}");
+            assert!(why(&said).contains("needs the person"), "{said}");
+            assert!(began.elapsed() < Duration::from_secs(3), "not waited for");
+            lapse().await;
+        }
     })
     .await;
 }

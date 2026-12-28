@@ -30,6 +30,12 @@
 //!   saying it isn't in force ends it at once, and what waits is the
 //!   person's. Whatever is decided is judged by the machine as it is done,
 //!   under its grant, budget and Stop.
+//! - **Off, or not heard.** What the home last said is kept past [`FRESH`]
+//!   ([`CrewHub::home_word`]): a boss whose home isn't heard from in time
+//!   doesn't act fully, as one whose home says it is off, but its sessions
+//!   are told the link is down and to try again, never that a call needs
+//!   the person ([`CrewHub::held_back`]). [`word_loop`] logs each time a
+//!   boss starts or stops acting fully here, and why.
 //!
 //! Both tools are the Mac hub's own: no crew tool sends them, and the
 //! machine takes them only on its native relay route, from `local:<agent>`.
@@ -45,6 +51,7 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use workforce_common::oversight::{Level, Oversight};
+use workforce_desk::charge::HeldBack;
 use workforce_desk::crew::MachineRefused;
 use workforce_desk::grant::BossRef;
 use workforce_desk::update_cadence::Saying;
@@ -78,6 +85,16 @@ pub(crate) const HOLD: Duration = FRESH.saturating_sub(TAKE_AGE);
 /// answer: one slow to come back, or lost with its link, never lets the
 /// home's word lapse there.
 const OVERDUE: Duration = HOLD.saturating_add(Duration::from_millis(500));
+/// The longest the Mac waits for a take's answer: one that slow says
+/// nothing of now, and its place on the way to the machine is better the
+/// next one's.
+const TAKE_WITHIN: Duration = Duration::from_secs(8);
+/// What a take that doesn't say Act fully is in force says beside it
+/// (`why`) when nobody turned it off at home, and it only waits for a count
+/// of what was spent.
+const UNCONFIRMED: &str = "unconfirmed";
+/// How often a machine looks at which relayed bosses act fully, to log it.
+const LOOK_EVERY: Duration = Duration::from_secs(1);
 /// How often, when the machine says its grant doesn't put the boss at Act
 /// fully, or can't be reached.
 const IDLE_EVERY: Duration = Duration::from_secs(10);
@@ -149,6 +166,42 @@ struct Home {
     others: HashMap<String, f64>,
     /// What it takes beyond requests.
     takes: HashSet<Call>,
+}
+
+/// What the home last said of Act fully for a boss and group, kept once it
+/// no longer holds.
+#[derive(Debug, Clone)]
+struct Last {
+    /// When the home sent it, by its clock.
+    sent: i64,
+    /// When it came.
+    came: Instant,
+    said: Said,
+    /// The last word that held, for what it counted as spent.
+    home: Option<Home>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Said {
+    /// It is in force there (also said by a take that came too late to
+    /// count).
+    Full,
+    /// It is on there, and waits for a count: this machine's, or one that
+    /// couldn't be read here.
+    Unsettled,
+    /// It isn't in force there.
+    Off,
+}
+
+/// The home's word on Act fully for a boss and group, as it stands now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Word {
+    /// In force there, said within [`FRESH`].
+    Fresh,
+    /// Not said in time, though the home never said it is off.
+    Missing(HeldBack),
+    /// The home's last word is that it isn't in force.
+    Off,
 }
 
 /// The most any of a boss's fresh words, by grant, counts as spent: its
@@ -281,6 +334,8 @@ pub(crate) struct Outbox {
     /// When the home last said Act fully is in force for each, and what
     /// was spent.
     homes: HashMap<Key, Home>,
+    /// What each home last said, whether it still holds or not.
+    last: HashMap<Key, Last>,
     /// What waits to be taken, oldest first, with the request each is for.
     queued: HashMap<Key, VecDeque<(Uuid, String, Call, Option<Asking>)>>,
     /// What each boss (`home/<agent>`) leaves to the person, oldest first,
@@ -457,6 +512,40 @@ impl Outbox {
         }
     }
 
+    /// Keeps what `key`'s home `said` in a take it sent at `sent`, unless a
+    /// later one was heard.
+    fn keep(&mut self, key: &Key, sent: i64, said: Said) {
+        let last = self.last.get(key);
+        if last.is_some_and(|l| sent < l.sent) {
+            return;
+        }
+        let home = self.homes.get(key).or(last.and_then(|l| l.home.as_ref()));
+        let home = home.cloned();
+        self.last.insert(
+            key.clone(),
+            Last {
+                sent,
+                came: Instant::now(),
+                said,
+                home,
+            },
+        );
+    }
+
+    /// `key`'s home's word now.
+    fn word(&self, key: &Key) -> Word {
+        if self.homes.get(key).is_some_and(|h| h.at.elapsed() < FRESH) {
+            return Word::Fresh;
+        }
+        match self.last.get(key) {
+            Some(l) if l.said == Said::Off => Word::Off,
+            Some(l) if l.said == Said::Unsettled && l.came.elapsed() < FRESH => {
+                Word::Missing(HeldBack::Settling)
+            }
+            _ => Word::Missing(HeldBack::LinkDown),
+        }
+    }
+
     /// The call `key` waits on for request `approval`, left waiting.
     fn waits_on(&self, key: &Key, approval: Uuid) -> Option<Uuid> {
         self.waiting
@@ -525,6 +614,38 @@ impl CrewHub {
         self.home_takes(party, group, Call::Request)
     }
 
+    /// The home's word on Act fully for `party` (`home/<agent>`) in
+    /// `group`, as it stands now.
+    pub(super) fn home_word(&self, party: &str, group: &str) -> Word {
+        self.relayed
+            .lock()
+            .word(&(party.to_string(), group.to_string()))
+    }
+
+    /// What was spent today for `party` (`home/<agent>`), as its home's last
+    /// words counted it, however old: nothing when none did. Only to tell
+    /// a budget spent from a home not heard from, never to act on.
+    pub(super) fn relayed_spent_last(&self, party: &str) -> f64 {
+        let out = self.relayed.lock();
+        let last: Vec<(&str, &Home)> = out
+            .last
+            .iter()
+            .filter(|((p, _), _)| p == party)
+            .filter_map(|((_, g), l)| {
+                let key = (party.to_string(), g.clone());
+                Some((g.as_str(), out.homes.get(&key).or(l.home.as_ref())?))
+            })
+            .collect();
+        most_spent(&last).unwrap_or(0.0)
+    }
+
+    /// How long ago the home's last word on `party` in `group` came.
+    fn heard_ago(&self, party: &str, group: &str) -> Option<Duration> {
+        let key = (party.to_string(), group.to_string());
+        let out = self.relayed.lock();
+        out.last.get(&key).map(|l| l.came.elapsed())
+    }
+
     /// What Act fully's one budget counts as spent today for `party`
     /// (`home/<agent>`), by its home's words that are still fresh: each is
     /// one grant's sessions' spend here and what the home counts everywhere
@@ -584,8 +705,18 @@ impl CrewHub {
                     if let Some(h) = out.homes.get_mut(&key).filter(|h| h.from == from) {
                         h.here = h.here.max(usd);
                     }
+                    if let Some(h) = out.last.get_mut(&key).and_then(|l| l.home.as_mut()) {
+                        if h.from == from {
+                            h.here = h.here.max(usd);
+                        }
+                    }
                 }
-                None => out.end(&key),
+                None => {
+                    if let Some(l) = out.last.get_mut(&key) {
+                        l.said = Said::Unsettled;
+                    }
+                    out.end(&key);
+                }
             }
         }
     }
@@ -706,12 +837,14 @@ impl CrewHub {
             .flatten()
             .filter_map(|(g, v)| Some((g.clone(), super::shared_budget::usd_of(v)?)))
             .collect();
-        let in_force = ours
-            && ceiling.level == Level::Full
-            && input["inForce"].as_bool() == Some(true)
-            && age.is_some()
-            && here.is_some()
-            && elsewhere.is_some();
+        let on = ceiling.level == Level::Full && input["inForce"].as_bool() == Some(true);
+        // On there when it was sent, and too long on its way to say so of
+        // now: it neither gives the home's word nor ends one still fresh.
+        let late = on
+            && sent_at.is_some_and(|at| {
+                now.timestamp_millis().saturating_sub(at) >= TAKE_AGE.as_millis() as i64
+            });
+        let in_force = ours && on && age.is_some() && here.is_some() && elsewhere.is_some();
         let takes: HashSet<Call> = input["takes"]
             .as_array()
             .into_iter()
@@ -740,7 +873,27 @@ impl CrewHub {
             }
             if stale {
                 Vec::new()
+            } else if late {
+                if let Some(at) = sent_at.filter(|_| ours) {
+                    out.keep(&key, at, Said::Full);
+                }
+                tracing::debug!(boss = %key.0, group = %key.1, "a take came too late to say Act fully is on");
+                Vec::new()
             } else if !in_force {
+                // On there but for a count is no word that it is off. An
+                // older home doesn't say which: taken as off.
+                let unsettled = input["why"].as_str() == Some(UNCONFIRMED)
+                    || (on && from.is_some() && here.is_none());
+                if let Some(at) = sent_at.filter(|_| ours && age.is_some()) {
+                    let said = match unsettled {
+                        true => Said::Unsettled,
+                        false => Said::Off,
+                    };
+                    out.keep(&key, at, said);
+                } else if let Some(at) = sent_at.filter(|_| ours && !on && !unsettled) {
+                    // Late, it is still off there.
+                    out.keep(&key, at, Said::Off);
+                }
                 out.end(&key);
                 Vec::new()
             } else {
@@ -757,6 +910,9 @@ impl CrewHub {
                             takes,
                         },
                     );
+                }
+                if let Some(at) = sent_at {
+                    out.keep(&key, at, Said::Full);
                 }
                 out.hand(&key, most)
             }
@@ -989,6 +1145,53 @@ pub(super) fn refused(why: &str) -> (ServedStatus, Value) {
     (ServedStatus::Refused, json!({ "error": why }))
 }
 
+/// Logs, on a machine, each time a boss relayed from its home starts or
+/// stops acting fully here, and why: a word that lapses does nothing by
+/// itself, so nothing else would say so.
+pub(crate) async fn word_loop(crew: Arc<CrewHub>, cancel: CancellationToken) {
+    let mut acts: HashMap<String, (bool, Instant)> = HashMap::new();
+    let mut tick = tokio::time::interval(LOOK_EVERY);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            () = cancel.cancelled() => return,
+            _ = tick.tick() => {}
+        }
+        let bosses: HashSet<String> = crew
+            .desk
+            .grants_bossed()
+            .into_iter()
+            .filter(|(_, not_live)| not_live.is_none())
+            .filter_map(|(g, _)| Some(g.boss.as_ref()?.party_id()))
+            .filter(|b| relayed_party(b))
+            .collect();
+        for (boss, (full, since)) in &acts {
+            if *full && !bosses.contains(boss) {
+                tracing::warn!(%boss, why = "no live grant names it", for_s = since.elapsed().as_secs(), "a relayed boss stopped acting fully here");
+            }
+        }
+        acts.retain(|b, _| bosses.contains(b));
+        for boss in bosses {
+            let full = crew.served_full(&boss).is_some();
+            let was = acts.get(&boss).copied();
+            if was.map(|(f, _)| f) == Some(full) {
+                continue;
+            }
+            let for_s = was.map(|(_, since)| since.elapsed().as_secs());
+            acts.insert(boss.clone(), (full, Instant::now()));
+            if full {
+                tracing::info!(%boss, stopped_for_s = for_s, "a relayed boss acts fully here: its home says so, and its grants allow it");
+                continue;
+            }
+            let (group, why) = crew.why_not_full(&boss);
+            let heard_ms = crew
+                .heard_ago(&boss, &group)
+                .map(|ago| ago.as_millis() as u64);
+            tracing::warn!(%boss, %group, %why, last_word_ms_ago = heard_ms, acted_for_s = for_s, "a relayed boss doesn't act fully here");
+        }
+    }
+}
+
 // ── The Mac's side ──────────────────────────────────────────────────────
 
 /// One machine's group, as the Mac's pump keeps it.
@@ -1000,6 +1203,10 @@ struct Pump {
     /// The take out asked the machine to hold it ([`HOLD`]): when it is
     /// overdue, its answer slow to come back, and another is taken.
     holding: Option<Instant>,
+    /// When the take out, held or not, is taken again without its answer
+    /// while Act fully is in force ([`OVERDUE`]): one lost on its way never
+    /// lets the home's word lapse there for as long as it is waited for.
+    overdue: Option<Instant>,
     /// The latest take begun: one that ends after a later one began (a
     /// lapse told while a take was held) leaves the pump to the later.
     took: u64,
@@ -1037,6 +1244,9 @@ enum Taken {
     Reported,
     /// Answered, with neither.
     Answered,
+    /// Refused, by the machine, or by Desk's native side before it was
+    /// sent: too late for its turn, or the machine not connected.
+    Refused,
     /// It didn't reach the machine.
     Unreached,
 }
@@ -1181,7 +1391,8 @@ impl Pump {
     /// Whether to take now. Once Act fully lapses here the machine is told
     /// at once; after, it is still taken now and then for a while, for what
     /// was left to the person there, and while what it left waits.
-    /// A take held on the machine doesn't hold up telling it of a lapse.
+    /// A take held on the machine doesn't hold up telling it of a lapse, nor
+    /// any take slow to come back the next one.
     fn due(&self, in_force: bool, now: Instant) -> bool {
         let lapsed = !in_force && self.said;
         let left = self.notes_waiting || !self.notes_taken.is_empty();
@@ -1189,9 +1400,10 @@ impl Pump {
             || self.noting.is_some_and(|until| now < until)
             || (left && self.failed < GIVEN_UP_AFTER);
         match self.busy {
-            true => self
-                .holding
-                .is_some_and(|overdue| lapsed || (in_force && now >= overdue)),
+            true => {
+                (lapsed && self.holding.is_some())
+                    || (in_force && self.overdue.is_some_and(|at| now >= at))
+            }
             false => lapsed || (wanted && now >= self.next),
         }
     }
@@ -1204,8 +1416,11 @@ impl Pump {
             Taken::Full if held => Instant::now(),
             Taken::Full => started + TAKE_EVERY,
             Taken::Reported if in_force => started + TAKE_EVERY,
+            // At once when it was refused for waiting too long: the next is
+            // due before the home's word lapses.
+            Taken::Refused if in_force => started + TAKE_EVERY * 2,
             Taken::Unreached if in_force => started + TAKE_EVERY * 3,
-            Taken::Reported | Taken::Unreached | Taken::Answered => {
+            Taken::Reported | Taken::Unreached | Taken::Answered | Taken::Refused => {
                 started + idle_after(self.failed)
             }
         }
@@ -1228,6 +1443,7 @@ impl Default for Pump {
             next: Instant::now(),
             busy: false,
             holding: None,
+            overdue: None,
             took: 0,
             said: false,
             noting: None,
@@ -1238,6 +1454,83 @@ impl Default for Pump {
             notes_waiting: true,
             failed: 0,
             unreached: None,
+        }
+    }
+}
+
+/// How many times in [`SLOW_IN`] a machine's answers come back too late,
+/// each [`SLOW_APART`] after the last, before the person is told.
+const SLOW_TIMES: usize = 3;
+const SLOW_IN: Duration = Duration::from_secs(120);
+const SLOW_APART: Duration = Duration::from_secs(5);
+/// How long after the person was told a machine is slow they are told again
+/// of another time it is.
+const SLOW_SAID_EVERY: Duration = Duration::from_secs(1_800);
+
+/// How a machine answers its boss's takes, while Act fully is in force:
+/// slow enough, often enough, that the home's word lapses there.
+#[derive(Default)]
+struct Link {
+    /// When answers came back too late, lately.
+    late: VecDeque<Instant>,
+    slow: bool,
+    /// When the person was last told it is slow, and whether they are to
+    /// hear that it no longer is.
+    said: Option<Instant>,
+    tells_back: bool,
+}
+
+type Links = Arc<Mutex<HashMap<(String, String), Link>>>;
+
+/// What the person is told of a machine's link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Turn {
+    Slow,
+    Back,
+}
+
+impl Turn {
+    fn words(self, machine: &str) -> String {
+        match self {
+            Self::Slow => format!(
+                "{machine} is slow to answer Desk on this computer, so Act fully keeps pausing there. A session's command waits a few seconds, then is told to try again; none runs unchecked, and there is nothing for you to answer. The link to {machine} may be slow, or this computer very busy."
+            ),
+            Self::Back => format!("{machine} answers in time again: Act fully counts there as before."),
+        }
+    }
+}
+
+impl Link {
+    fn slow_at(&mut self, now: Instant) {
+        if self
+            .late
+            .back()
+            .is_none_or(|l| now.duration_since(*l) >= SLOW_APART)
+        {
+            self.late.push_back(now);
+        }
+    }
+
+    /// Whether it turned slow, or in time again, and the person is told so
+    /// now: once each time.
+    fn turns(&mut self, now: Instant) -> Option<Turn> {
+        self.late.retain(|l| now.duration_since(*l) < SLOW_IN);
+        match (self.slow, self.late.len()) {
+            (false, n) if n >= SLOW_TIMES => {
+                self.slow = true;
+                let recent = |at: Instant| now.duration_since(at) < SLOW_SAID_EVERY;
+                if self.said.is_some_and(recent) {
+                    return None;
+                }
+                self.said = Some(now);
+                self.tells_back = true;
+                Some(Turn::Slow)
+            }
+            (true, 0) => {
+                self.slow = false;
+                std::mem::take(&mut self.tells_back).then_some(Turn::Back)
+            }
+            _ => None,
         }
     }
 }
@@ -1270,6 +1563,16 @@ impl CrewHub {
             && self.unbound_given(agent, o)
             && self.desk.agent_held(agent).is_none()
     }
+
+    /// Whether all that keeps Act fully from being in force for the overseer
+    /// `agent` here is that today's spend isn't read.
+    fn only_unread(&self, agent: &str, o: &Oversight) -> bool {
+        o.unbound()
+            && self.desk.agent_held(agent).is_none()
+            && self
+                .fully(agent, o)
+                .is_err_and(|why| why == super::FULL_SPEND_UNREAD)
+    }
 }
 
 /// The Mac's pump: while Desk relays, each overseer with grants on the
@@ -1279,6 +1582,7 @@ pub(crate) async fn pump_loop(crew: Arc<CrewHub>, cancel: CancellationToken) {
     let pumps: Pumps = Arc::default();
     let told: Arc<Mutex<Told>> = Arc::default();
     let lost: Arc<Mutex<Unanswered>> = Arc::default();
+    let links: Links = Arc::default();
     let mut tick = tokio::time::interval(TAKE_EVERY / 4);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -1290,6 +1594,22 @@ pub(crate) async fn pump_loop(crew: Arc<CrewHub>, cancel: CancellationToken) {
             let crew = Arc::clone(&crew);
             tokio::spawn(async move {
                 crew.tell_dm(&agent, &unanswered_more(&machine, n), Saying::NeedsYou)
+                    .await
+            });
+        }
+        let turned: Vec<_> = {
+            let now = Instant::now();
+            let mut links = links.lock();
+            links
+                .iter_mut()
+                .filter_map(|(k, l)| Some((k.clone(), l.turns(now)?)))
+                .collect()
+        };
+        for ((agent, machine), turn) in turned {
+            tracing::warn!(%agent, %machine, slow = turn == Turn::Slow, "how fast a machine answers its boss's takes changed");
+            let crew = Arc::clone(&crew);
+            tokio::spawn(async move {
+                crew.tell_dm(&agent, &turn.words(&machine), Saying::Stopped)
                     .await
             });
         }
@@ -1326,6 +1646,7 @@ pub(crate) async fn pump_loop(crew: Arc<CrewHub>, cancel: CancellationToken) {
                     let hold = in_force && !other_holds;
                     p.busy = true;
                     p.holding = hold.then_some(now + OVERDUE);
+                    p.overdue = in_force.then_some(now + OVERDUE);
                     p.took += 1;
                     (hold, p.took)
                 };
@@ -1339,6 +1660,7 @@ pub(crate) async fn pump_loop(crew: Arc<CrewHub>, cancel: CancellationToken) {
                     Arc::clone(&pumps),
                     Arc::clone(&told),
                     Arc::clone(&lost),
+                    Arc::clone(&links),
                 ));
             }
         }
@@ -1360,6 +1682,7 @@ async fn take(
     pumps: Pumps,
     told: Arc<Mutex<Told>>,
     lost: Arc<Mutex<Unanswered>>,
+    links: Links,
 ) {
     let (machine, group) = &k;
     let agent = service.agent_id.as_str().to_string();
@@ -1403,14 +1726,33 @@ async fn take(
     if let Some(o) = others {
         input["grantsUsd"] = json!(o);
     }
+    // Off by nobody's word: it waits for this machine's count, or for this
+    // computer's own spend to be read.
+    if (in_force && !says) || (!in_force && crew.only_unread(&agent, &o)) {
+        input["why"] = json!(UNCONFIRMED);
+    }
     // Held there while nothing is for it: a machine that doesn't hold
     // takes answers at once, and is taken from as often as before.
     if hold && says {
         input["holdMs"] = json!(HOLD.as_millis() as u64);
     }
     let got = crew
-        .relay(machine, group, TAKE, input, &agent, &ceiling)
+        .relay_within(machine, group, TAKE, input, (&agent, &ceiling), TAKE_WITHIN)
         .await;
+    if in_force {
+        let most = match hold && says {
+            true => FRESH,
+            false => TAKE_AGE,
+        };
+        let now = Instant::now();
+        if now.duration_since(started) > most {
+            let mut links = links.lock();
+            links
+                .entry((agent.clone(), machine.clone()))
+                .or_default()
+                .slow_at(now);
+        }
+    }
     let (full, decisions) = match &got {
         Ok(a) if a.status == ServedStatus::Ok => (
             says && a.body["full"].as_bool() == Some(true),
@@ -1451,6 +1793,7 @@ async fn take(
         if p.took == seq {
             p.busy = false;
             p.holding = None;
+            p.overdue = None;
             p.noting = match (in_force, p.said || !notes.is_empty()) {
                 (true, _) => None,
                 (false, true) => Some(Instant::now() + NOTED_FOR),
@@ -1474,6 +1817,7 @@ async fn take(
             let taken = match (&got, full) {
                 (_, true) => Taken::Full,
                 (Ok(_), false) if reported.is_some() => Taken::Reported,
+                (Ok(a), false) if a.status == ServedStatus::Refused => Taken::Refused,
                 (Ok(_), false) => Taken::Answered,
                 (Err(_), false) => Taken::Unreached,
             };
@@ -1787,6 +2131,12 @@ mod tests {
         assert!(p.due(false, now), "told at once that it lapsed");
         p.busy = true;
         assert!(!p.due(false, now));
+        p.overdue = Some(now + OVERDUE);
+        assert!(!p.due(true, now));
+        assert!(
+            p.due(true, now + OVERDUE),
+            "one not held, its answer lost, is taken again too"
+        );
         p.holding = Some(now + OVERDUE);
         assert!(p.due(false, now), "told at once, a take held there or not");
         assert!(!p.due(true, now), "never another while one is held");
@@ -1795,6 +2145,7 @@ mod tests {
             "another once its answer is overdue"
         );
         p.holding = None;
+        p.overdue = None;
         p.busy = false;
         p.said = false;
         p.noting = Some(now + NOTED_FOR);
@@ -1856,7 +2207,15 @@ mod tests {
             p.next_after(started, Taken::Unreached, true, false),
             started + TAKE_EVERY * 3
         );
-        for taken in [Taken::Reported, Taken::Answered, Taken::Unreached] {
+        // Refused for waiting past its turn: the next is already due.
+        let refused = p.next_after(started, Taken::Refused, true, false);
+        assert!(refused <= started + TAKE_AGE);
+        for taken in [
+            Taken::Reported,
+            Taken::Answered,
+            Taken::Refused,
+            Taken::Unreached,
+        ] {
             assert_eq!(
                 p.next_after(started, taken, false, true),
                 started + IDLE_EVERY
@@ -1872,6 +2231,70 @@ mod tests {
             OVERDUE + TAKE_EVERY < FRESH,
             "a take sent once one is overdue has a second to come"
         );
+    }
+
+    #[test]
+    fn what_a_home_last_said_tells_off_from_not_heard() {
+        let key = (SARAH.to_string(), "acme".to_string());
+        let old = || Home {
+            at: Instant::now() - FRESH,
+            ..home(3.0, 4.0, &[])
+        };
+        let mut out = Outbox::default();
+        let missing = Word::Missing(HeldBack::LinkDown);
+        assert_eq!(out.word(&key), missing, "never heard");
+        out.homes.insert(key.clone(), home(3.0, 4.0, &[]));
+        out.keep(&key, 10, Said::Full);
+        assert_eq!(out.word(&key), Word::Fresh);
+        out.homes.insert(key.clone(), old());
+        assert_eq!(out.word(&key), missing, "lapsed");
+        // Off, and nothing heard after it: still off, whatever came late.
+        out.end(&key);
+        out.keep(&key, 20, Said::Off);
+        assert_eq!(out.word(&key), Word::Off);
+        out.keep(&key, 15, Said::Full);
+        assert_eq!(out.word(&key), Word::Off, "sent before it");
+        out.last.get_mut(&key).unwrap().came -= FRESH * 10;
+        assert_eq!(out.word(&key), Word::Off);
+        // On again, said too late to count: no longer off.
+        out.keep(&key, 30, Said::Full);
+        assert_eq!(out.word(&key), missing);
+        out.keep(&key, 40, Said::Unsettled);
+        assert_eq!(out.word(&key), Word::Missing(HeldBack::Settling));
+        out.last.get_mut(&key).unwrap().came -= FRESH;
+        assert_eq!(out.word(&key), missing, "and nothing since");
+        assert!(out.last[&key].home.is_some(), "what it counted is kept");
+    }
+
+    #[test]
+    fn a_slow_machine_is_said_once_and_that_it_is_back() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut l = Link::default();
+        // One pause, every grant's take late in it: nothing to say.
+        for _ in 0..12 {
+            l.slow_at(at(0));
+        }
+        assert_eq!(l.turns(at(1)), None);
+        l.slow_at(at(20));
+        assert_eq!(l.turns(at(20)), None);
+        l.slow_at(at(40));
+        assert_eq!(l.turns(at(40)), Some(Turn::Slow));
+        l.slow_at(at(60));
+        assert_eq!(l.turns(at(60)), None, "once");
+        assert_eq!(l.turns(at(179)), None, "late less than two minutes ago");
+        assert_eq!(l.turns(at(180)), Some(Turn::Back));
+        assert_eq!(l.turns(at(181)), None);
+        // Soon after, again: not said over and over.
+        for s in [200, 210, 220] {
+            l.slow_at(at(s));
+        }
+        assert_eq!(l.turns(at(220)), None);
+        assert_eq!(l.turns(at(400)), None);
+        for s in [2_000, 2_010, 2_020] {
+            l.slow_at(at(s));
+        }
+        assert_eq!(l.turns(at(2_020)), Some(Turn::Slow));
     }
 
     #[test]

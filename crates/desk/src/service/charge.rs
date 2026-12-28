@@ -1024,7 +1024,9 @@ impl Desk {
     /// rules say: their rules are for the person, not for the boss. One
     /// Desk doesn't judge safe is refused, or, while that boss is at Act
     /// fully in force, asked, so its boss decides it as any request
-    /// (never allowed by this).
+    /// (never allowed by this). One that would run or be asked but for its
+    /// boss's home not being heard from is to wait ([`ServedCheck::Wait`]):
+    /// it doesn't run either.
     pub fn served_refuses(
         &self,
         id: Uuid,
@@ -1068,6 +1070,16 @@ impl Desk {
         if own_machine && !asks && Self::risk_in(&why.0).is_none() && !mcp_secret_tool(tool) {
             return None;
         }
+        // It would have run, or been asked, had its boss's home been heard
+        // from in time: not the person's to answer, and not run.
+        let with_word =
+            asks_in(mode) || (Self::risk_in(&why.0).is_none() && !mcp_secret_tool(tool));
+        if !asks && with_word && crate::grant::is_home(&boss) {
+            let judge = self.0.full_judge.lock().clone();
+            if let Some(back) = judge.and_then(|j| j.held_back(&boss, id)) {
+                return Some(ServedCheck::Wait(back.why()));
+            }
+        }
         Some(match asks {
             true => ServedCheck::Ask(format!(
                 "A boss on another hub runs this session, and this call {}: its boss decides it.",
@@ -1079,6 +1091,30 @@ impl Desk {
                 why.0
             )),
         })
+    }
+
+    /// Holds `id`'s call of `tool` with `input` while all it lacks is its
+    /// boss's home being heard from ([`ServedCheck::Wait`]), for up to
+    /// [`HOME_WAIT`]: a link that pauses for a moment then stops no
+    /// session. Nothing is decided here: the call is judged afresh after.
+    pub(crate) async fn wait_for_home(&self, id: Uuid, tool: &str, input: &serde_json::Value) {
+        let waits = || {
+            let mode = self.0.state.lock().modes_seen.get(&id).copied();
+            matches!(
+                self.served_refuses(id, tool, input, None, mode),
+                Some(ServedCheck::Wait(_))
+            )
+        };
+        if !waits() {
+            return;
+        }
+        let began = tokio::time::Instant::now();
+        let mut waiting = true;
+        while waiting && began.elapsed() < HOME_WAIT {
+            tokio::time::sleep(HOME_WAIT_EVERY).await;
+            waiting = waits();
+        }
+        tracing::info!(%id, tool, waited_ms = began.elapsed().as_millis() as u64, heard = !waiting, "a session's call waited for its boss's home to be heard from");
     }
 }
 
@@ -1689,8 +1725,7 @@ impl Desk {
     /// edits), or one not said, an asked call might run unasked, so there
     /// it is refused.
     fn served_asks(&self, id: Uuid, boss: &str, mode: Option<crate::mode::Mode>) -> bool {
-        use crate::mode::Mode;
-        matches!(mode, Some(Mode::Default | Mode::Plan | Mode::Auto))
+        asks_in(mode)
             && self.full_of(boss).unbound
             && self
                 .0
@@ -1700,6 +1735,19 @@ impl Desk {
                 .is_some_and(|j| j.holds(boss, id))
     }
 }
+
+/// Whether an asked call waits for an answer in `mode`.
+fn asks_in(mode: Option<crate::mode::Mode>) -> bool {
+    use crate::mode::Mode;
+    matches!(mode, Some(Mode::Default | Mode::Plan | Mode::Auto))
+}
+
+/// How long a call waits for its boss's home to be heard from
+/// ([`Desk::wait_for_home`]): well within the pre-tool hook's 10 s, after
+/// which it is refused unanswered.
+const HOME_WAIT: std::time::Duration = std::time::Duration::from_secs(4);
+/// How often it is judged again meanwhile.
+const HOME_WAIT_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// Whether `tool` is a vault or secrets tool of an MCP server: reading
 /// what credentials are kept in.
@@ -1719,6 +1767,9 @@ pub enum ServedCheck {
     Deny(String),
     /// Asked, as a request its boss decides.
     Ask(String),
+    /// Not run now: its boss's home isn't heard from, and nobody has
+    /// anything to answer. The session tries again.
+    Wait(String),
 }
 
 impl Desk {
