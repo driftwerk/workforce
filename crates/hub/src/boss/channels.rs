@@ -219,12 +219,13 @@ pub(crate) async fn inward_rows(
         .iter()
         .filter(|c| c.key.agent == agent && c.child.is_none())
     {
+        let items = store.items(main.id, false).await?;
         rows.extend(
             store
                 .children(main.id, true)
                 .await?
                 .iter()
-                .filter(|child| anchor_only(child))
+                .filter(|child| anchor_only(child, &items))
                 .filter_map(|child| child.anchor().map(str::to_string)),
         );
     }
@@ -234,11 +235,18 @@ pub(crate) async fn inward_rows(
 /// Whether the row of main's DM `child` hangs on points only at Desk's own
 /// work, so its thread holds no conversation of the person's (DW-1302
 /// §6.2): Watch's, as Watch is Desk's own lane and hangs on no row of the
-/// DM (§3.2), though a Watch made before then kept one there; or a helper's
-/// on a row of its own, its request's words said elsewhere
-/// ([`super::helpers::on_a_row_of_its_own`]).
-pub(crate) fn anchor_only(child: &Conversation) -> bool {
-    child.is_watch() || super::helpers::on_a_row_of_its_own(child)
+/// DM (§3.2), though a Watch made before then kept one there; or that of a
+/// helper at work on one of main's `items` that is no request of the
+/// person's words ([`work::asks::words_key`]). A helper on their words,
+/// wherever they said them, is theirs.
+pub(crate) fn anchor_only(child: &Conversation, items: &[WorkItem]) -> bool {
+    child.is_watch()
+        || child
+            .child
+            .as_ref()
+            .and_then(Child::helps)
+            .and_then(|helped| items.iter().find(|item| item.id == helped))
+            .is_some_and(|item| work::asks::words_key(item).is_none())
 }
 
 /// The rows of `person`'s DM with the boss `agent` whose threads are work

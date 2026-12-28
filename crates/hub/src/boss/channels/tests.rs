@@ -56,37 +56,51 @@ async fn a_watch_s_row_is_never_among_the_dm_s_threads() {
         .is_empty());
 }
 
-/// A helper on a row of its own, its request's words said elsewhere, hangs
-/// on a row that points only at Desk's own work, so its thread is never
-/// listed nor its row shown in the DM; one on the person's own message is
-/// theirs (DW-1302 §6.2).
+/// A helper at work on what isn't the person's words hangs on a row that
+/// points only at Desk's own work, so its thread is never listed nor its
+/// row shown in the DM; one on their words is theirs, whether they said
+/// them in the DM or in Slack (DW-1302 §6.2).
 #[tokio::test]
-async fn a_helper_s_row_of_its_own_is_never_among_the_dm_s_threads() {
+async fn only_a_helper_on_work_that_isn_t_the_person_s_words_is_left_out() {
     let store = MemoryBossStore::default();
     let main = store
         .ensure(Uuid::new_v4(), &BossKey::main("desk", "the-person"))
         .await
         .unwrap();
-    let (elsewhere, theirs) = (Uuid::new_v4(), Uuid::new_v4());
-    let own_row = crate::boss::helpers::row_of_its_own(main.id, elsewhere);
-    let on_own_row = store
-        .ensure_helper(Uuid::new_v4(), &main, elsewhere, &own_row)
-        .await
-        .unwrap();
-    let on_their_words = store
-        .ensure_helper(Uuid::new_v4(), &main, theirs, "their-message")
-        .await
-        .unwrap();
-    assert!(anchor_only(&on_own_row));
-    assert!(!anchor_only(&on_their_words));
-    assert!(!anchor_only(&main));
+    let now = Utc::now();
+    let item = async |source: Option<&str>| {
+        store
+            .add_item(&WorkItem {
+                source: source.map(str::to_string),
+                ..crate::boss::work::blank(Uuid::new_v4(), main.id, now, now)
+            })
+            .await
+            .unwrap()
+            .id
+    };
+    let helping = [
+        ("work-row", item(None).await),
+        ("slack-row", item(Some("asked:slack:1700000000.0001")).await),
+        ("dm-row", item(Some("asked:dm:m1")).await),
+    ];
+    for (row, ask) in helping {
+        store
+            .ensure_helper(Uuid::new_v4(), &main, ask, row)
+            .await
+            .unwrap();
+    }
+    let items = store.items(main.id, false).await.unwrap();
+    assert!(!anchor_only(&main, &items));
+
     assert_eq!(
         inward_rows(&store, "the-person", "desk").await.unwrap(),
-        HashSet::from([own_row.clone()])
+        HashSet::from(["work-row".to_string()])
     );
     let rows = unlisted_rows(&store, "the-person", "desk").await.unwrap();
-    assert_eq!(rows.get(&own_row), Some(&DateTime::<Utc>::MAX_UTC));
-    assert!(!rows.contains_key("their-message"), "{rows:?}");
+    assert_eq!(rows.get("work-row"), Some(&DateTime::<Utc>::MAX_UTC));
+    for theirs in ["slack-row", "dm-row"] {
+        assert!(!rows.contains_key(theirs), "{theirs}: {rows:?}");
+    }
 }
 
 #[test]
