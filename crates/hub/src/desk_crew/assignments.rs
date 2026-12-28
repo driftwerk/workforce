@@ -51,6 +51,7 @@ use workforce_desk::open_item::{NewItem, OpenKind};
 use workforce_desk::update_cadence::Saying;
 
 use super::actions::{Action, Handout, Target as To, STATUS_QUESTION};
+use super::job_finished::checkable;
 use super::picture::Deciding;
 use super::refusal::{Refusal, Refused};
 use super::CrewHub;
@@ -954,7 +955,7 @@ impl CrewHub {
                 )
             }
             StoodDown::Person => format!(
-                "held {} for {name}: {old_name} may have started {} already, and the person is driving it, so Desk asked them to tell it to stand down. Your order goes to {name} once they have dealt with it, or let it go (crew.assignment, state release, once you know it hasn't started).",
+                "held {} for {name}: {old_name} may have started {} already, and the person is driving it, so Desk asked them to tell it to stand down. Your order goes to {name} once they have dealt with it, or you let it go (state release), once you know it hasn't started.",
                 short(new.id),
                 old.about()
             ),
@@ -2107,7 +2108,7 @@ impl CrewHub {
                     .replaces
                     .and_then(|o| looked.olds.iter().find(|x| x.id == o));
                 format!(
-                    "held: waits for {} to stand down (let it go with crew.assignment, state release, once you know it hasn't started)",
+                    "held: waits for {} to stand down (let it go, state release, once you know it hasn't started)",
                     from.map_or_else(|| "its old holder".into(), |o| self.holder_name(o))
                 )
             }
@@ -2126,9 +2127,13 @@ impl CrewHub {
             if let Some(account) = account {
                 if let Some(done) = self.looks_done(a, Some(account)).await {
                     quotes = true;
-                    state.push_str(&format!(
-                        " · looks done (“{done}”): close it with crew.assignment"
-                    ));
+                    // Said only where Desk can check it: a close it always
+                    // refuses is nothing to send the boss after.
+                    let next = match checkable(a) {
+                        true => "close it, and Desk checks",
+                        false => "Desk can't check it, so the person closes it",
+                    };
+                    state.push_str(&format!(" · looks done (“{done}”): {next}"));
                 }
             }
         }
@@ -2262,6 +2267,9 @@ impl CrewHub {
         if closes {
             return self.close_finished(b, &a, note, &by, subject).await;
         }
+        if a.state != AssignmentState::Held {
+            return Err(format!("{} isn't held: it went already.", short(id)));
+        }
         let as_message = Action::Nudge {
             to: To::Session(a.session),
             message: note.to_string(),
@@ -2277,9 +2285,6 @@ impl CrewHub {
                     return Err("You only watch the crew: tell the person instead.".into())
                 }
             }
-        }
-        if a.state != AssignmentState::Held {
-            return Err(format!("{} isn't held: it went already.", short(id)));
         }
         let let_go = self
             .desk

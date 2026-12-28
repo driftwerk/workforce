@@ -63,12 +63,18 @@ fn ticket_key(key: &str) -> Option<String> {
     parse_key(key).map(|(prefix, n)| format!("{prefix}-{n}"))
 }
 
+/// Whether `a` names anything its work can be checked by, so that its boss
+/// can close it: else only the person can.
+pub(super) fn checkable(a: &Assignment) -> bool {
+    let job = a.job_key.as_deref().and_then(Job::of_key);
+    job.as_ref().and_then(pull_of).is_some() || ticket_of(a, job.as_ref()).is_some()
+}
+
 impl CrewHub {
     /// What shows the work of `a`, one of the boss `b`'s assignments, to be
     /// finished; or why Desk can't say it is.
     pub(super) async fn job_finished(&self, b: &Bound, a: &Assignment) -> Result<String, String> {
         let job = a.job_key.as_deref().and_then(Job::of_key);
-        let ticket = ticket_of(a, job.as_ref());
         if let Some((repo, n)) = job.as_ref().and_then(pull_of) {
             let asked = json!({ "repo": repo, "number": n, "fresh": true });
             match self.pr_tool(&b.service, &asked).await {
@@ -87,14 +93,11 @@ impl CrewHub {
                     };
                     return Err(format!("GitHub says {repo}#{n} is {state}"));
                 }
-                // The ticket it was handed out for may still say.
-                Err(why) if ticket.is_none() => {
-                    return Err(format!("{repo}#{n} couldn't be checked: {why}"))
-                }
-                Err(_) => {}
+                // Not by its ticket instead: that says nothing of a merge.
+                Err(why) => return Err(format!("{repo}#{n} couldn't be checked: {why}")),
             }
         }
-        let Some((key, id)) = ticket else {
+        let Some((key, id)) = ticket_of(a, job.as_ref()) else {
             return Err(
                 "it names no pull request to merge and no ticket, so there is nothing Desk can check it by"
                     .into(),
@@ -113,14 +116,16 @@ impl CrewHub {
         }
     }
 
-    /// Who last moved ticket `id`, and when, as its history says: a boss
-    /// moves tickets too, so the person sees whose word Done is.
+    /// Who last moved ticket `id` to another column, and when, as its
+    /// history (newest first) says: a boss moves tickets too, so the person
+    /// sees whose word Done is. A reorder within Done isn't one.
     async fn moved_to_done(&self, id: Uuid) -> String {
         let history = self.desk.ticket_history(id, None, 100).await;
-        let Some(e) = history
-            .ok()
-            .and_then(|p| p.events.into_iter().find(|e| e.kind == Kind::TicketMoved))
-        else {
+        let Some(e) = history.ok().and_then(|p| {
+            p.events
+                .into_iter()
+                .find(|e| e.kind == Kind::TicketMoved && e.text.starts_with("moved "))
+        }) else {
             return String::new();
         };
         let at = e.at.with_timezone(&self.desk.timezone());
@@ -160,6 +165,7 @@ mod tests {
             nudge,
         );
         assert_eq!(ticket(&a), None);
+        assert!(!checkable(&a), "only the person can close it");
         let handed = json!({ "tool": "crew.assign_ticket", "input": { "ticket": "ACM-3" } });
         let a = kept(
             Some(("release", "4")),

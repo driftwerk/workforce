@@ -99,6 +99,11 @@ async fn boss(
 /// `agent`'s open job, which can't be undone, held by a session that has
 /// gone since; sent three weeks ago.
 async fn holds(d: &Desk, agent: &str, kind: &str, key: &str) -> Assignment {
+    holds_by(d, agent, kind, key, json!({ "tool": "crew.resume" })).await
+}
+
+/// [`holds`], its order kept as `action`.
+async fn holds_by(d: &Desk, agent: &str, kind: &str, key: &str, action: Value) -> Assignment {
     let mut a = Assignment::new(agent, Uuid::new_v4(), "See it through.");
     let job = Job::new(kind, "acme/web", key).unwrap();
     a.job = Some(job.said());
@@ -107,7 +112,7 @@ async fn holds(d: &Desk, agent: &str, kind: &str, key: &str) -> Assignment {
     a.claims = true;
     a.state = AssignmentState::Open;
     a.sent_at = chrono::Utc::now() - chrono::Duration::days(21);
-    a.action = Some(json!({ "tool": "crew.resume" }));
+    a.action = Some(action);
     d.store().assignment_reserve(&a, None).await.unwrap();
     a
 }
@@ -190,14 +195,25 @@ async fn it_lists_its_jobs_and_closes_one_whose_ticket_is_done() {
         assert_eq!(kept(&b, &a).await.state, AssignmentState::Open);
         assert_eq!(compared(&b).await, [a.id]);
 
-        let done = Move {
+        let done = || Move {
             state: TicketState::Done,
             before: None,
             after: None,
         };
-        b.d.move_ticket(t.ticket.id, done, &By::you())
+        let sam = By::manager("sam", "Sam's boss", "It is merged.");
+        b.d.move_ticket(t.ticket.id, done(), &sam).await.unwrap();
+        // Put elsewhere in Done since, which moves it nowhere.
+        b.d.move_ticket(t.ticket.id, done(), &By::you())
             .await
             .unwrap();
+        eventually("the moves in its history", async || {
+            let page = b.d.ticket_history(t.ticket.id, None, 100).await.unwrap();
+            page.events
+                .iter()
+                .any(|e| e.text.starts_with("reordered"))
+                .then_some(())
+        })
+        .await;
         let closed = close(&b, &a, "done").await.unwrap();
         assert!(
             closed["done"]
@@ -208,20 +224,39 @@ async fn it_lists_its_jobs_and_closes_one_whose_ticket_is_done() {
         );
         assert!(compared(&b).await.is_empty(), "it holds up nothing now");
 
+        // A merge GitHub can't say anything of isn't closed by its ticket.
+        let by_ticket = json!({
+            "tool": "crew.assign_ticket",
+            "input": { "ticket": t.key, "ticket_id": t.ticket.id }
+        });
+        let merge = holds_by(&b.d, "desk", "merge", "#4", by_ticket).await;
+        let refused = close(&b, &merge, "done").await.unwrap_err();
+        assert!(
+            refused.contains("acme/web#4 couldn't be checked"),
+            "{refused}"
+        );
+        assert_eq!(kept(&b, &merge).await.state, AssignmentState::Open);
+
         // Who, when, why and what was found: with it, and in Activity.
         let now = kept(&b, &a).await;
         assert_eq!(now.state, AssignmentState::Done);
         assert_eq!(now.closed_by.as_deref(), Some("boss"));
         assert!(now.closed_at.is_some());
         let why = now.closed_why.unwrap();
-        for said in ["It finished weeks ago.", "Desk checked", "last moved by"] {
+        for said in [
+            "It finished weeks ago.",
+            "Desk checked",
+            "last moved by Sam's boss",
+        ] {
             assert!(why.contains(said), "{said}: {why}");
         }
-        let events = b.d.activity(Filter::All, None, 100).await.unwrap().events;
-        let e = events
-            .iter()
-            .find(|e| e.kind == workforce_desk::crew::Kind::AssignmentClosed)
-            .expect("in Activity");
+        let e = eventually("the close in Activity", async || {
+            let page = b.d.activity(Filter::All, None, 100).await.unwrap();
+            page.events
+                .into_iter()
+                .find(|e| e.kind == workforce_desk::crew::Kind::AssignmentClosed)
+        })
+        .await;
         assert_eq!(e.actor.id, "desk");
         assert_eq!(e.reason.as_deref(), Some("It finished weeks ago."));
         assert!(
