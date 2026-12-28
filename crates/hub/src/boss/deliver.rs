@@ -11,7 +11,7 @@ use eyre::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
-use workforce_common::channels::desk::{DeliveryKind, DeskCard};
+use workforce_common::channels::desk::{DeliveryKind, DeskCard, DeskTarget};
 use workforce_common::oversight::Cadence;
 use workforce_desk::crew::Extras;
 use workforce_desk::update_cadence::{gate, next_roundup, quiet_now, Gate, Saying};
@@ -358,11 +358,25 @@ pub(crate) async fn notice(
     word: &Word,
     stamp: Stamp,
 ) -> Result<()> {
-    crate::desk_surface::deliver(
+    let to = super::person::told_in(c, word.thread.clone());
+    notice_as(service, c, &to, word, stamp, Uuid::new_v4()).await
+}
+
+/// [`notice`], in `to`, as the row `row`.
+pub(crate) async fn notice_as(
+    service: &AgentService,
+    c: &Conversation,
+    to: &DeskTarget,
+    word: &Word,
+    stamp: Stamp,
+    row: Uuid,
+) -> Result<()> {
+    crate::desk_surface::deliver_as(
         service,
         &c.key.person,
-        &super::person::told_in(c, word.thread.clone()),
+        to,
         crate::desk_surface::Delivery::text(DeliveryKind::Notice, &word.text).stamped(stamp),
+        row.to_string(),
     )
     .await
     .map(drop)
@@ -382,6 +396,57 @@ where
     F: FnOnce(Stamp) -> Fut,
     Fut: Future<Output = Result<()>>,
 {
+    let id = held_id(c.id, &word.event, &word.text);
+    deliver_as(store, c, cadence, tz, word, id, post).await
+}
+
+/// The row a word said once is, posted or held: the same whichever of
+/// `c`'s family says it, as a helper's ask given up on is main's to tell of
+/// once the helper ends.
+pub(crate) fn once_row(c: &Conversation, word: &Word) -> Uuid {
+    Uuid::new_v5(&c.root(), format!("once:{}", word.event).as_bytes())
+}
+
+/// [`deliver`], once for the word's event however often it is tried: as one
+/// row ([`once_row`]), in the DM (`posted` says whether it is there) or
+/// held, whichever the person's settings said when it first went. Nothing is
+/// said while either can't be read.
+pub(crate) async fn deliver_once<F, Fut>(
+    store: &dyn BossStore,
+    c: &Conversation,
+    cadence: &Cadence,
+    tz: Tz,
+    word: &Word,
+    posted: impl FnOnce(Uuid) -> Result<bool>,
+    post: F,
+) -> Result<()>
+where
+    F: FnOnce(Stamp, Uuid) -> Fut,
+    Fut: Future<Output = Result<()>>,
+{
+    let row = once_row(c, word);
+    if posted(row)? || store.was_held(row).await? {
+        return Ok(());
+    }
+    deliver_as(store, c, cadence, tz, word, row, |stamp| post(stamp, row))
+        .await
+        .map(drop)
+}
+
+/// [`deliver`], held as `id` when it is.
+async fn deliver_as<F, Fut>(
+    store: &dyn BossStore,
+    c: &Conversation,
+    cadence: &Cadence,
+    tz: Tz,
+    word: &Word,
+    id: Uuid,
+    post: F,
+) -> Result<Delivered>
+where
+    F: FnOnce(Stamp) -> Fut,
+    Fut: Future<Output = Result<()>>,
+{
     let now = Utc::now();
     match weighed(word.saying, cadence, now, &tz) {
         Ok(stamp) => {
@@ -390,7 +455,7 @@ where
         }
         Err(held) => {
             let holding = Holding {
-                id: held_id(c.id, &word.event, &word.text),
+                id,
                 about: None,
                 text: word.text.clone(),
                 card: None,
@@ -548,6 +613,72 @@ mod tests {
         .await
         .unwrap();
         (d, posted.into_inner())
+    }
+
+    /// Said once however its settings weigh it when it is tried again:
+    /// posted then held, or held then posted, by a helper then main; and
+    /// another event is said.
+    #[tokio::test]
+    async fn a_word_said_once_is_one_row_posted_or_held() {
+        let store = MemoryBossStore::default();
+        let c = conversation(&store).await;
+        let helper = store
+            .ensure_helper(Uuid::new_v4(), &c, Uuid::new_v4(), "row-1")
+            .await
+            .unwrap();
+        let quiet = Cadence::preset("very_quiet").unwrap();
+        let rows = parking_lot::Mutex::new(Vec::new());
+        let say = |by: &Conversation, event: &str, saying| {
+            let word = Word {
+                event: event.into(),
+                ..word(saying, "I've stopped on it.")
+            };
+            let (store, by, quiet, rows) = (&store, by.clone(), &quiet, &rows);
+            async move {
+                let posted = |row| Ok(rows.lock().contains(&row));
+                deliver_once(
+                    store,
+                    &by,
+                    quiet,
+                    chrono_tz::UTC,
+                    &word,
+                    posted,
+                    |_, row| {
+                        rows.lock().push(row);
+                        async { Ok(()) }
+                    },
+                )
+                .await
+                .unwrap();
+            }
+        };
+        let routine = Saying::Report(EventKind::Routine);
+        let so_far = async || {
+            let held = store.held(c.id).await.unwrap().len();
+            (rows.lock().len(), held)
+        };
+        say(&helper, "stuck:1", Saying::Answer).await;
+        say(&c, "stuck:1", routine).await;
+        assert_eq!(so_far().await, (1, 0), "posted, never held too");
+        say(&helper, "stuck:2", routine).await;
+        say(&helper, "stuck:2", routine).await;
+        say(&c, "stuck:2", Saying::Answer).await;
+        assert_eq!(so_far().await, (1, 1), "held, never posted too");
+        say(&c, "stuck:3", routine).await;
+        assert_eq!(so_far().await, (1, 2), "the same words of another event");
+
+        let unread = |_: Uuid| Err(eyre::eyre!("the DM can't be read"));
+        let word = Word {
+            event: "stuck:1".into(),
+            ..word(routine, "I've stopped on it.")
+        };
+        let post = |_: Stamp, row: Uuid| {
+            rows.lock().push(row);
+            async { Ok(()) }
+        };
+        let said = deliver_once(&store, &c, &quiet, chrono_tz::UTC, &word, unread, post).await;
+        assert!(said.is_err());
+        assert_eq!(so_far().await, (1, 2), "nothing while it can't be read");
     }
 
     #[tokio::test]
