@@ -9,7 +9,9 @@ use std::collections::{HashMap, HashSet};
 use chrono::{DateTime, Utc};
 use eyre::{eyre, Result};
 use uuid::Uuid;
-use workforce_common::channels::desk::{dm_thread_channel, DeskMark, Weight, CONTEXT_LINES};
+use workforce_common::channels::desk::{
+    dm_thread_channel, DeliveryKind, DeskMark, Weight, CONTEXT_LINES,
+};
 use workforce_common::oversight::Oversight;
 use workforce_common::session::{estimate_tokens, MessageRole, SessionMessage, SessionStore};
 use workforce_core::text_enum;
@@ -245,10 +247,11 @@ fn inward(
 }
 
 /// When `watch`, a Watch made before Watch hung on no row of the DM, last
-/// said anything in the thread it kept there: its words there before then
-/// answered the person's, so only theirs after its last are new, for main
-/// to answer. A row of the thread no turn names is taken for Watch's; none
-/// when the thread can't be read.
+/// answered anything in the thread it kept there: its answers there before
+/// then were to the person's words, so only theirs after its last are new,
+/// for main to answer. Its working notes, which it still writes there, and
+/// any row its own turn didn't say are no answer of its; none when the
+/// thread can't be read.
 fn watch_said(sessions: &dyn SessionStore, watch: &Conversation) -> Option<DateTime<Utc>> {
     let own = format!("{}:", watch.id);
     sessions
@@ -259,10 +262,11 @@ fn watch_said(sessions: &dyn SessionStore, watch: &Conversation) -> Option<DateT
         .iter()
         .filter(|m| m.role != MessageRole::User)
         .filter(|m| {
-            m.desk
-                .as_ref()
-                .and_then(|d| d.turn.as_deref())
-                .is_none_or(|turn| turn.starts_with(&own))
+            m.desk.as_ref().is_some_and(|d| {
+                !d.is_working_note()
+                    && d.delivery != Some(DeliveryKind::QuickReply)
+                    && d.turn.as_deref().is_some_and(|turn| turn.starts_with(&own))
+            })
         })
         .map(|m| m.timestamp)
         .max()

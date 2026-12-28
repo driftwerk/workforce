@@ -67,7 +67,8 @@ async fn a_watch_s_row_is_never_among_the_dm_s_threads() {
 /// An old Watch's thread, left out since Watch was made, stays left out
 /// while what the person wrote there before Watch's own last row in it,
 /// which Watch answered, is all they wrote; once they write after it, the
-/// words main answers now, it is listed again.
+/// words main answers now, it is listed again, and stays listed whatever
+/// main answers there or Watch notes there as it works.
 #[tokio::test]
 async fn an_old_watch_s_thread_is_listed_again_once_the_person_writes_after_its_last_row() {
     let store = MemoryBossStore::default();
@@ -115,6 +116,36 @@ async fn an_old_watch_s_thread_is_listed_again_once_the_person_writes_after_its_
     thread.messages.push(theirs("And session 5?", at(30)));
     sessions.save(&thread).unwrap();
     assert!(left().await.is_empty(), "listed again");
+
+    for (text, when, mark) in [
+        (
+            "Session 5 finished too.",
+            at(40),
+            workforce_common::channels::desk::DeskMark {
+                turn: Some(main.latest_turn()),
+                ..Default::default()
+            },
+        ),
+        (
+            "Looking at session 6.",
+            at(50),
+            workforce_common::channels::desk::DeskMark {
+                turn: Some(watch.latest_turn()),
+                note: true,
+                ..Default::default()
+            },
+        ),
+    ] {
+        thread.add_assistant_message(text, 4);
+        let row = thread.messages.last_mut().unwrap();
+        row.timestamp = when;
+        row.desk = Some(mark);
+    }
+    sessions.save(&thread).unwrap();
+    assert!(
+        left().await.is_empty(),
+        "main's answer and Watch's working note keep it listed"
+    );
 }
 
 /// A helper at work on what isn't the person's words, nor under them,
