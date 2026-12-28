@@ -3334,7 +3334,8 @@ pub const THREAD_HITS_MAX: usize = 5;
 /// are on, asks for: messages matching `query` (web search syntax), said by
 /// `by`, in the thread on `thread`, before `before` and after `after`, in
 /// no thread on a parent `left_out` names, asides (notes, notices,
-/// reactions) only with `notes`; at most `threads` threads, from `from`.
+/// reactions) only with `notes` and a boss's working note never; at most
+/// `threads` threads, from `from`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ThreadSearch {
     pub query: String,

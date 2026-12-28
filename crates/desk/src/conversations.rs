@@ -3,7 +3,8 @@
 //! one conversation's messages either side of a cursor or around a message
 //! (`GET /api/desk/conversations/{agent}`), the DM's messages that match words
 //! (`GET /api/desk/conversations/{agent}/search`), the matches in every
-//! thread of theirs (`GET /api/desk/threads/search`), and closing a room's
+//! thread of theirs, or of theirs with one agent
+//! (`GET /api/desk/threads/search`, `agent=`), and closing a room's
 //! conversation once the room is gone
 //! (`POST /api/desk/conversations/{agent}/close`), and deleting one of the
 //! person's own messages in their DM
@@ -427,13 +428,15 @@ pub const FOUND_THREADS_MAX: usize = 100;
 
 /// What a search of the person's threads asks for: messages matching
 /// `query` (full-text, as a web search reads it) in any thread of theirs
-/// with any agent, and in the messages their threads are on; said by `by`,
+/// with any agent, or with `agent` alone when it names one (`agent=`), and
+/// in the messages their threads are on; said by `by`,
 /// in the thread on the message `thread`, before `before` and after
 /// `after`, in finished threads too with `finished`, asides too with
 /// `notes`; at most `limit` threads, from `cursor`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThreadsSearch {
     pub query: String,
+    pub agent: Option<String>,
     pub by: Option<SaidBy>,
     pub thread: Option<String>,
     pub before: Option<DateTime<Utc>>,
@@ -817,6 +820,7 @@ fn searched(q: &Option<String>) -> Result<&str, ConversationError> {
 struct ThreadsSearchQuery {
     token: Option<String>,
     q: Option<String>,
+    agent: Option<String>,
     from: Option<String>,
     #[serde(rename = "in")]
     thread: Option<String>,
@@ -850,6 +854,7 @@ async fn search_threads(
     };
     let search = ThreadsSearch {
         query,
+        agent: present(&q.agent).map(str::to_string),
         by,
         thread: present(&q.thread).map(str::to_string),
         before: q.before,
@@ -1592,6 +1597,7 @@ mod tests {
         );
         let plain = ThreadsSearch {
             query: "rate limit".into(),
+            agent: None,
             by: None,
             thread: None,
             before: None,
@@ -1604,8 +1610,9 @@ mod tests {
         assert_eq!(asked.last(), Ask::SearchThreads(plain.clone()));
         let (status, _) = get(
             Arc::clone(&asked),
-            "/api/desk/threads/search?q=deploy&from=you&in=m1&before=2026-10-28T09:00:00Z\
-             &after=2026-10-01T00:00:00Z&finished=false&notes=true&limit=500&cursor=c1",
+            "/api/desk/threads/search?q=deploy&agent=finch&from=you&in=m1\
+             &before=2026-10-28T09:00:00Z&after=2026-10-01T00:00:00Z&finished=false\
+             &notes=true&limit=500&cursor=c1",
             auth,
         )
         .await;
@@ -1614,6 +1621,7 @@ mod tests {
             asked.last(),
             Ask::SearchThreads(ThreadsSearch {
                 query: "deploy".into(),
+                agent: Some("finch".into()),
                 by: Some(SaidBy::Person),
                 thread: Some("m1".into()),
                 before: Some("2026-10-28T09:00:00Z".parse().unwrap()),

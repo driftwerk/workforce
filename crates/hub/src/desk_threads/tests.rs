@@ -676,6 +676,7 @@ fn kept_thread(store: &dyn SessionStore, agent: &str, parent: &str, replies: &[&
 fn search(query: &str, limit: usize) -> ThreadsSearch {
     ThreadsSearch {
         query: query.into(),
+        agent: None,
         by: None,
         thread: None,
         before: None,

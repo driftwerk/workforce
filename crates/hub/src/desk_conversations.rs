@@ -711,6 +711,43 @@ async fn retired_of(
         })
 }
 
+/// The matches of `search` in `owner`'s threads with each of `agents`, who
+/// it is and its store, of the one `search` names alone when it names one:
+/// a boss's finished threads left out unless asked for, and those of the
+/// retired channels the listing leaves out never found.
+async fn threads_found(
+    state: &GatewayState,
+    owner: &str,
+    agents: Vec<(Speaker, Arc<dyn SessionStore>)>,
+    search: &ThreadsSearch,
+) -> Result<FoundThreads, ConversationError> {
+    let mut searched = Vec::with_capacity(agents.len());
+    for (speaker, store) in agents {
+        let agent = speaker.id.as_str();
+        if search.agent.as_deref().is_some_and(|only| only != agent) {
+            continue;
+        }
+        let family = crate::desk_threads::Family::of(state, owner, agent)
+            .await
+            .unwrap_or_else(|e| {
+                tracing::warn!(agent, error = %format!("{e:#}"), "reading a boss's family for a search of its threads failed");
+                None
+            });
+        let retired = crate::desk_threads::retired_left(
+            store.as_ref(),
+            owner,
+            &retired_of(state, owner, agent).await,
+        )?;
+        searched.push(crate::desk_threads::Searched {
+            speaker,
+            store,
+            family,
+            retired,
+        });
+    }
+    crate::desk_threads::searched(owner, &searched, search)
+}
+
 /// How far the boss store's clock, which stamps a retirement, may be from
 /// the hub's, which stamps a message.
 const CLOCKS_APART: chrono::TimeDelta = chrono::TimeDelta::seconds(2);
@@ -1170,8 +1207,9 @@ impl Conversations for HubConversations {
         self.listed(&owner, agent, page).await
     }
 
-    /// Every agent here is searched for the caller's own threads alone:
-    /// the person comes from the request, never from what it asks for.
+    /// Every agent here, or the one `search` names, is searched for the
+    /// caller's own threads alone: the person comes from the request, never
+    /// from what it asks for.
     async fn search_threads(
         &self,
         headers: &HeaderMap,
@@ -1179,35 +1217,31 @@ impl Conversations for HubConversations {
         search: ThreadsSearch,
     ) -> Result<FoundThreads, ConversationError> {
         let owner = self.person(headers, token).await?;
-        let registry = &self.0.registry;
-        let mut agents = Vec::new();
-        for id in registry.agent_ids() {
-            let agent = id.as_str();
-            let Some(service) = registry.get(agent) else {
-                continue;
-            };
-            let family = crate::desk_threads::Family::of(&self.0, &owner, agent)
-                .await
-                .unwrap_or_else(|e| {
-                    tracing::warn!(agent, error = %format!("{e:#}"), "reading a boss's family for a search of its threads failed");
-                    None
-                });
-            let retired = crate::desk_threads::retired_left(
-                service.sessions.as_ref(),
-                &owner,
-                &retired_of(&self.0, &owner, agent).await,
-            )?;
-            agents.push(crate::desk_threads::Searched {
-                speaker: Speaker::agent(
-                    agent,
-                    &service.display_name().unwrap_or_else(|| agent.to_string()),
-                ),
-                store: Arc::clone(&service.sessions),
-                family,
-                retired,
-            });
-        }
-        crate::desk_threads::searched(&owner, &agents, &search)
+        let services = match search.agent.as_deref() {
+            Some(agent) => vec![self.agent(agent)?],
+            None => {
+                let registry = &self.0.registry;
+                registry
+                    .agent_ids()
+                    .into_iter()
+                    .filter_map(|id| registry.get(id.as_str()))
+                    .collect()
+            }
+        };
+        let agents = services
+            .iter()
+            .map(|service| {
+                let agent = service.agent_id.as_str();
+                (
+                    Speaker::agent(
+                        agent,
+                        &service.display_name().unwrap_or_else(|| agent.to_string()),
+                    ),
+                    Arc::clone(&service.sessions),
+                )
+            })
+            .collect();
+        threads_found(&self.0, &owner, agents, &search).await
     }
 
     async fn copy_to_chat(
@@ -1928,6 +1962,178 @@ mod tests {
                     PostgresBossStore::with_pool(pool).await.expect("store"),
                 ))
                 .await;
+                reached.store(true, Ordering::SeqCst);
+            },
+        )
+        .await;
+        assert!(
+            ran.load(Ordering::SeqCst) || std::env::var("WORKFORCE_SKIP_POSTGRES_TESTS").is_ok(),
+            "the Postgres test body ran"
+        );
+    }
+
+    /// A search of the person's threads, as its route runs it, finds every
+    /// agent's or the one it names alone, never a retired channel's thread
+    /// the listing leaves out nor a boss's working note, asides and
+    /// finished threads asked for.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_search_of_threads_finds_no_retired_channel_nor_working_note_and_one_agents_alone() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use workforce_common::session_postgres::PostgresSessionStore;
+        let ran = Arc::new(AtomicBool::new(false));
+        let reached = Arc::clone(&ran);
+        workforce_postgres::test_support::with_test_pool(
+            PostgresSessionStore::build_pool,
+            |pool| async move {
+                let dir = tempfile::tempdir().unwrap();
+                let (scout, _llm) = crate::desk_attachments::tests::agent(
+                    dir.path(),
+                    "scout",
+                    "Seen.",
+                    std::time::Duration::ZERO,
+                )
+                .await;
+                let (state, [(alice, _), _]) = crate::desk_attachments::tests::gateway(&scout);
+                let memory: Arc<dyn crate::boss::store::BossStore> =
+                    Arc::new(crate::boss::store::MemoryBossStore::default());
+                let bosses = crate::boss::Bosses::local(memory);
+                let state = GatewayState {
+                    boss: Some(bosses.clone()),
+                    ..Arc::try_unwrap(state)
+                        .ok()
+                        .expect("the gateway's only handle")
+                };
+                let scouts: Arc<dyn SessionStore> =
+                    PostgresSessionStore::with_pool(pool.clone(), "scout")
+                        .await
+                        .expect("store");
+                let finchs: Arc<dyn SessionStore> =
+                    PostgresSessionStore::with_shared_pool(pool, "finch");
+                let threaded = |store: &dyn SessionStore,
+                                agent: &str,
+                                asked: &str,
+                                replies: &[SessionMessage]| {
+                    let dm = store.get_or_create(DESK_CHANNEL, &alice, agent).unwrap();
+                    let row = SessionMessage::user(asked, None, None, None);
+                    store.append_to_archive(&dm.id, &row).unwrap();
+                    let thread = store
+                        .get_or_create(
+                            &workforce_core::desk::dm_thread_channel(&row.id),
+                            &alice,
+                            agent,
+                        )
+                        .unwrap();
+                    for reply in replies {
+                        store.append_to_archive(&thread.id, reply).unwrap();
+                    }
+                    row.id
+                };
+                let said = |text: &str| SessionMessage {
+                    role: workforce_common::session::MessageRole::Assistant,
+                    ..SessionMessage::user(text, None, None, None)
+                };
+                let working = SessionMessage {
+                    desk: Some(workforce_core::desk::DeskMark {
+                        note: true,
+                        ..Default::default()
+                    }),
+                    ..said("quarry quarry quarry workings")
+                };
+                let (shipped, answer, finchs_answer) = (
+                    said("the quarry shipped"),
+                    said("the quarry is open"),
+                    said("a quarry from finch"),
+                );
+                let retired = threaded(scouts.as_ref(), "scout", "the release", &[shipped]);
+                let open = threaded(
+                    scouts.as_ref(),
+                    "scout",
+                    "the importer",
+                    &[working, answer.clone()],
+                );
+                let finch = threaded(
+                    finchs.as_ref(),
+                    "finch",
+                    "the deploy",
+                    &[finchs_answer.clone()],
+                );
+                let store = bosses.store.as_ref();
+                let main = store
+                    .ensure(
+                        uuid::Uuid::new_v4(),
+                        &crate::boss::BossKey::main("scout", alice.as_str()),
+                    )
+                    .await
+                    .unwrap();
+                let now = Utc::now();
+                let item = store
+                    .add_item(&crate::boss::store::WorkItem {
+                        title: "Release".into(),
+                        ..crate::boss::work::blank(uuid::Uuid::new_v4(), main.id, now, now)
+                    })
+                    .await
+                    .unwrap();
+                store
+                    .ensure_child(uuid::Uuid::new_v4(), &main, Some(item.id), &retired)
+                    .await
+                    .unwrap();
+                assert!(!crate::boss::channels::retire(&bosses, main.id)
+                    .await
+                    .unwrap()
+                    .is_empty());
+
+                let agents = || {
+                    vec![
+                        (Speaker::agent("scout", "Scout"), Arc::clone(&scouts)),
+                        (Speaker::agent("finch", "Finch"), Arc::clone(&finchs)),
+                    ]
+                };
+                let found = async |agent: Option<&str>| {
+                    let search = ThreadsSearch {
+                        query: "quarry".into(),
+                        agent: agent.map(str::to_string),
+                        by: None,
+                        thread: None,
+                        before: None,
+                        after: None,
+                        finished: true,
+                        notes: true,
+                        limit: 10,
+                        cursor: None,
+                    };
+                    let mut found: Vec<(String, String, Vec<String>)> =
+                        threads_found(&state, &alice, agents(), &search)
+                            .await
+                            .unwrap()
+                            .threads
+                            .into_iter()
+                            .map(|t| {
+                                let said = t.matches.into_iter().map(|m| m.id).collect();
+                                (t.agent, t.parent, said)
+                            })
+                            .collect();
+                    found.sort();
+                    found
+                };
+                let theirs = |agent: &str, parent: &str, said: &str| {
+                    (
+                        agent.to_string(),
+                        parent.to_string(),
+                        vec![said.to_string()],
+                    )
+                };
+                let (scouts_found, finchs_found) = (
+                    theirs("scout", &open, &answer.id),
+                    theirs("finch", &finch, &finchs_answer.id),
+                );
+                assert_eq!(
+                    found(None).await,
+                    [finchs_found.clone(), scouts_found.clone()],
+                    "every agent's, none retired, no working note"
+                );
+                assert_eq!(found(Some("scout")).await, [scouts_found]);
+                assert_eq!(found(Some("finch")).await, [finchs_found]);
                 reached.store(true, Ordering::SeqCst);
             },
         )

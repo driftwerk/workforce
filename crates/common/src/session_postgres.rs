@@ -3200,6 +3200,7 @@ fn thread_search_sql() -> String {
              SELECT DISTINCT ON (parent, message_id) * FROM said
              WHERE role IN ('user', 'assistant') AND tool_data IS NULL
                AND NOT COALESCE((desk->>'failed')::boolean, false)
+               AND NOT {WORKING_NOTE}
                AND ($10 OR NOT {ASIDE})
                AND ($5::text IS NULL OR role = $5)
                AND ($7::timestamptz IS NULL OR ts < $7)
@@ -3237,6 +3238,13 @@ fn thread_search_sql() -> String {
         DM = crate::channels::desk::DESK_CHANNEL,
     )
 }
+
+/// A boss's working note, as [`DeskMark::is_working_note`](crate::channels::desk::DeskMark::is_working_note)
+/// reads an archive row's `desk`: no search finds one, asides asked for or
+/// not.
+const WORKING_NOTE: &str = "(COALESCE((desk->>'note')::boolean, false) \
+     AND NOT COALESCE((desk->>'told')::boolean, false) \
+     AND desk->>'card' IS NULL AND desk->>'request_id' IS NULL)";
 
 /// What [`PostgresSessionStore::full_text_marked`] runs: `$1` the words,
 /// `$2` the texts and `$3` how `ts_headline` marks a match.
@@ -5731,6 +5739,14 @@ pub(crate) mod tests {
                         "quarry note",
                         DeskMark {
                             note: true,
+                            told: true,
+                            ..DeskMark::default()
+                        },
+                    ),
+                    marked(
+                        "quarry workings",
+                        DeskMark {
+                            note: true,
                             ..DeskMark::default()
                         },
                     ),
@@ -5857,10 +5873,10 @@ pub(crate) mod tests {
                 "{noted:?}"
             );
             assert!(
-                !noted[&p1]
-                    .iter()
-                    .any(|(t, _)| t == "quarry failed" || t == "quarry tool output"),
-                "{noted:?}"
+                !noted[&p1].iter().any(|(t, _)| t == "quarry failed"
+                    || t == "quarry tool output"
+                    || t == "quarry workings"),
+                "a boss's working note is never found: {noted:?}"
             );
 
             let by_person = s
@@ -6031,6 +6047,67 @@ pub(crate) mod tests {
             }
             assert_eq!(seen.len(), 12, "{seen:?}");
             assert_eq!(seen.into_iter().collect::<BTreeSet<_>>(), parents);
+        })
+        .await;
+    }
+
+    /// A boss's working notes are never matches, asides asked for too: notes
+    /// that outrank a real answer neither take its thread's place among its
+    /// best nor a thread's place on a page.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_thread_search_finds_answers_beneath_working_notes() {
+        use crate::channels::desk::DeskMark;
+        with_embedded_pg_pool(|pool| async move {
+            let s: Arc<dyn SessionStore> = PostgresSessionStore::with_pool(pool, "agent-a")
+                .await
+                .expect("store");
+            let s = s.as_ref();
+            let workings = |n: usize| -> Vec<SessionMessage> {
+                (0..n)
+                    .map(|i| {
+                        marked(
+                            &format!("quarry quarry quarry workings {i}"),
+                            DeskMark {
+                                note: true,
+                                ..DeskMark::default()
+                            },
+                        )
+                    })
+                    .collect()
+            };
+            let noted = in_dm(s, "u1", "first question");
+            in_thread(s, "u1", &noted, &workings(THREAD_HITS_MAX + 1));
+            let answered = in_dm(s, "u1", "second question");
+            let mut beneath = workings(THREAD_HITS_MAX);
+            beneath.push(said_as(MessageRole::Assistant, "the quarry is open", None));
+            in_thread(s, "u1", &answered, &beneath);
+            let other = in_dm(s, "u1", "third question");
+            in_thread(
+                s,
+                "u1",
+                &other,
+                &[said_as(MessageRole::Assistant, "a quarry answer", None)],
+            );
+
+            let hits = s
+                .search_desk_threads(
+                    "u1",
+                    &ThreadSearch {
+                        notes: true,
+                        threads: 1,
+                        ..search_for("quarry")
+                    },
+                )
+                .unwrap();
+            let found = holding(&grouped(&hits));
+            assert_eq!(
+                found,
+                BTreeMap::from([
+                    (answered, set(&[("the quarry is open", false)])),
+                    (other, set(&[("a quarry answer", false)])),
+                ]),
+                "a page and the one past it, notes on neither"
+            );
         })
         .await;
     }
