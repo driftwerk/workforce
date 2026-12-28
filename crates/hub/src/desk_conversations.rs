@@ -2334,16 +2334,9 @@ mod tests {
             "in the DM's context"
         );
 
-        // Listed while its first turn runs, before any reply.
+        // Not listed while its first turn runs, before any reply.
         let running = |id: &str| id == thread.id;
-        let listed = threads_of(&store, &scout(), ME, &HashMap::new(), running).unwrap();
-        assert_eq!(listed.threads.len(), 1);
-        assert_eq!(
-            (listed.threads[0].replies, listed.threads[0].working),
-            (0, true)
-        );
-        assert!(listed.threads[0].authors.is_empty());
-        assert!(threads_of(&store, &scout(), ME, &HashMap::new(), |_| false)
+        assert!(threads_of(&store, &scout(), ME, &HashMap::new(), running)
             .unwrap()
             .threads
             .is_empty());
@@ -2364,6 +2357,8 @@ mod tests {
             (parent.as_str(), 1)
         );
         assert_eq!(listed.threads[0].authors, [Author::Agent]);
+        let working = threads_of(&store, &scout(), ME, &HashMap::new(), running).unwrap();
+        assert!(working.threads[0].working);
         // Nor is a page of the thread read around it.
         let question = thread
             .messages

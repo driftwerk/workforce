@@ -207,5 +207,5 @@ fn a_long_forms_card_shows_the_questions_that_fit_and_counts_the_rest() {
     let detail = blocks[1]["elements"][0]["text"].as_str().unwrap();
     assert!(detail.chars().count() <= DETAIL_SHOWN, "{detail}");
     assert!(detail.starts_with("1. 1 word"), "{detail}");
-    assert!(detail.ends_with("more questions in Desk"), "{detail}");
+    assert!(detail.ends_with("…and 1 more question in Desk"), "{detail}");
 }
