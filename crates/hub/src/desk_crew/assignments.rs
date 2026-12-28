@@ -1064,9 +1064,9 @@ impl CrewHub {
     }
 
     /// The reserved order `r` was sent (`line`, its line message; `started`,
-    /// the session it started) or wasn't. Kept again once if it couldn't
-    /// be; otherwise it stays being sent, and the crew minute's look
-    /// settles it from the line.
+    /// the session it started, which has the job though it was refused its
+    /// ticket) or wasn't. Kept again once if it couldn't be; otherwise it
+    /// stays being sent, and the crew minute's look settles it from the line.
     pub(super) async fn assign_after(
         &self,
         r: &Reservation,
