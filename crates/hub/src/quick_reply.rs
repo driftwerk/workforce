@@ -645,31 +645,34 @@ const PROMISES: &[&str] = &[
     "you'll hear",
     "you'll have",
 ];
-/// What ends a sentence of a word to the person.
-const SENTENCE_ENDS: &[&str] = &[". ", "! ", "; ", "\n", "\u{2026} "];
+/// What ends a sentence or a clause of a word to the person.
+const CLAUSE_ENDS: &[&str] = &[". ", "! ", "; ", ", ", " and ", "\n", "\u{2026} "];
+/// How a clause may open on the one before it, lowercased.
+const JOINS: [&str; 2] = ["and ", "then "];
 
 /// Whether `text`, a word to the person, only holds them off: each of its
-/// sentences a lead-in, an acknowledgement ([`acknowledges`]) or a promise
+/// clauses a lead-in, an acknowledgement ([`acknowledges`]) or a promise
 /// of their answer, so it tells them nothing they weren't told by being
 /// acknowledged. Anything it can't read so is news.
 pub(crate) fn holds_off(text: &str) -> bool {
     let line = unwrapped(text.trim())
         .replace('\u{2019}', "'")
         .to_lowercase();
-    let sentences: Vec<&str> = SENTENCE_ENDS
+    let clauses: Vec<&str> = CLAUSE_ENDS
         .iter()
         .fold(vec![line.as_str()], |parts, end| {
             parts.into_iter().flat_map(|p| p.split(end)).collect()
         })
         .into_iter()
         .map(|s| s.trim().trim_end_matches(['.', '!', '\u{2026}']).trim())
+        .map(|s| JOINS.iter().find_map(|j| s.strip_prefix(j)).unwrap_or(s))
         .filter(|s| !s.is_empty())
         .collect();
-    !sentences.is_empty() && sentences.into_iter().all(holding)
+    !clauses.is_empty() && clauses.into_iter().all(holding)
 }
 
-/// Whether `sentence`, lowercased, is a lead-in alone, an acknowledgement
-/// or a promise of the answer.
+/// Whether `sentence`, a clause lowercased, is a lead-in alone, an
+/// acknowledgement or a promise of the answer.
 fn holding(sentence: &str) -> bool {
     let rest = led(sentence);
     rest.is_empty() || acknowledges(rest) || promises(rest)
@@ -1412,6 +1415,9 @@ mod tests {
             "Still checking.",
             "**On it: checking the PRs now.**",
             "I'll let you know what I find.",
+            "I'm checking the update now, and I'll send you the list here.",
+            "I'm checking what went into the latest Desk update across every repository and will send you the full list here.",
+            "Checking now, then I'll let you know.",
         ];
         let news = [
             "Checking now: CI is red.",
@@ -1422,6 +1428,8 @@ mod tests {
             "I'll send it once I can, though GitHub is down.",
             "On it: which release do you mean?",
             "Okay, the PR is green.",
+            "I'm checking the build and the docs.",
+            "I'll check, then send you the list.",
             "",
         ];
         for text in holding {
