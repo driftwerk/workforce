@@ -1863,6 +1863,108 @@ pub(super) async fn a_reply_a_helper_beside_it_is_to_hear_puts_off_telling_of_ma
     assert_eq!((stalls_said(&fake), ask.holder), (1, Holder::Person));
 }
 
+/// VEL-150: the same when the helper began on the reply before main's last
+/// try at its own ask ended.
+pub(super) async fn a_reply_a_helper_beside_it_hears_already_puts_off_telling_of_mains_ask(
+    store: Arc<dyn BossStore>,
+) {
+    let fleet = Fleet::default();
+    let fake = Fake::new(&fleet, true, []);
+    let r = runner(&store, &fake);
+    let c = conversation(store.as_ref()).await;
+    let asked = "thread:row-1:m1";
+    for (dedupe, words) in [
+        (asked, "sweep the Backlog"),
+        ("dm:m2", "and the Todo board"),
+    ] {
+        person(store.as_ref(), &c, dedupe, words).await;
+        r.woken(c.id).await.unwrap();
+    }
+    let comes_back = || async {
+        time_comes(store.as_ref(), &c, asked).await;
+        work::asks::tell_carried(store.as_ref(), DUE_PER_SWEEP, &HashSet::new())
+            .await
+            .unwrap();
+        r.woken(c.id).await.unwrap();
+    };
+    for _ in 1..work::asks::CARRIES_MAX {
+        comes_back().await;
+    }
+    let helper = helper_on(store.as_ref(), &c, work::asks::ask_id(c.id, "dm:m2")).await;
+    person(store.as_ref(), &helper, "thread:row-1:m3", "Carry on.").await;
+    // A hub of its own, so main's turns run on as the helper's waits.
+    let beside = Fake::new(&fleet, true, []);
+    beside.hold();
+    let hears = begun(&runner(&store, &beside), &beside, &helper).await;
+
+    comes_back().await;
+    let id = work::asks::ask_id(c.id, asked);
+    let ask = store.item(id).await.unwrap().unwrap();
+    assert_eq!(ask.carries, work::asks::CARRIES_MAX, "given up on");
+    assert!(!hears.is_finished());
+    untold(store.as_ref(), &fake, id, "the helper is hearing them").await;
+    beside.open();
+    hears.await.unwrap();
+    r.woken(c.id).await.unwrap();
+    let ask = store.item(id).await.unwrap().unwrap();
+    assert_eq!((stalls_said(&fake), ask.holder), (1, Holder::Person));
+}
+
+/// VEL-150: words that come as the person is being told keep the ask the
+/// boss's until they are heard; it is theirs then, and they aren't told
+/// again.
+pub(super) async fn a_reply_as_a_stall_is_told_keeps_the_ask_the_bosss_until_it_is_heard(
+    store: Arc<dyn BossStore>,
+) {
+    let fleet = Fleet::default();
+    let fake = Fake::new(&fleet, true, []);
+    let (c, id) = given_up_untold(&store, &fake, "dm:m1").await;
+    *fake.holds_saying.lock() = true;
+    let hub = {
+        let (r, id) = (runner(&store, &fake), c.id);
+        tokio::spawn(async move { r.woken(id).await })
+    };
+    tokio::time::timeout(Duration::from_secs(10), fake.saying.notified())
+        .await
+        .expect("it tells the person");
+    person(store.as_ref(), &c, "dm:m2", "Carry on with it.").await;
+    fake.hold();
+    let began = fake.began.notified();
+    *fake.holds_saying.lock() = false;
+    fake.say_gate.notify_one();
+    tokio::time::timeout(Duration::from_secs(10), began)
+        .await
+        .expect("it hears them");
+    let ask = store.item(id).await.unwrap().unwrap();
+    assert_eq!(
+        (stalls_said(&fake), ask.state, ask.holder),
+        (1, ItemState::Open, Holder::Boss),
+        "told, their words still being heard"
+    );
+    fake.open();
+    hub.await.unwrap().unwrap();
+    let ask = store.item(id).await.unwrap().unwrap();
+    assert_eq!((stalls_said(&fake), ask.holder), (1, Holder::Person));
+}
+
+/// VEL-150: while it can't be read whether words of the person's wait, they
+/// aren't told; once it can, they are.
+#[tokio::test]
+async fn an_ask_given_up_on_isnt_told_while_the_persons_words_cant_be_read() {
+    let memory = Arc::new(MemoryBossStore::default());
+    let store: Arc<dyn BossStore> = Arc::clone(&memory) as Arc<dyn BossStore>;
+    let fake = Fake::new(&Fleet::default(), true, []);
+    let (c, id) = given_up_untold(&store, &fake, "dm:m1").await;
+    let r = runner(&store, &fake);
+    memory.fail_word_reads(true);
+    r.woken(c.id).await.unwrap();
+    untold(store.as_ref(), &fake, id, "their words can't be read").await;
+    memory.fail_word_reads(false);
+    r.woken(c.id).await.unwrap();
+    let ask = store.item(id).await.unwrap().unwrap();
+    assert_eq!((stalls_said(&fake), ask.holder), (1, Holder::Person));
+}
+
 macro_rules! contract {
     ($($name:ident),+ $(,)?) => {
         mod memory {
@@ -2529,6 +2631,8 @@ contract!(
     a_reply_that_gets_an_ask_done_has_its_stall_never_told,
     a_reply_a_failed_helper_leaves_main_is_heard_before_the_ask_is_told,
     a_reply_a_helper_beside_it_is_to_hear_puts_off_telling_of_mains_ask,
+    a_reply_a_helper_beside_it_hears_already_puts_off_telling_of_mains_ask,
+    a_reply_as_a_stall_is_told_keeps_the_ask_the_bosss_until_it_is_heard,
 );
 
 #[test]

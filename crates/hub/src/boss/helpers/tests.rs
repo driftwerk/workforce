@@ -696,6 +696,7 @@ fn words_put_off_an_ask_given_up_on_for_a_day_at_most() {
     assert!(waits(&[word(ago(23), Pending)]), "still to be heard");
     assert!(waits(&[word(ago(1), Given)]), "being heard");
     assert!(!waits(&[word(ago(25), Pending)]), "never heard");
+    assert!(!waits(&[word(ago(25), Given)]), "a turn on them never ends");
     assert!(
         waits(&[word(ago(23), Done), word(ago(0), Pending)]),
         "more came"
