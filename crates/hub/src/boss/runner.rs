@@ -1142,18 +1142,20 @@ impl Runner {
             return Ok(());
         }
         self.shown(&c, &batch, &give).await?;
+        let (text, words) = laid_out(held.then_some(HELD), &batch, self.hands.timezone());
+        turn.followed_up(&given_as(&give), &batch);
+        turn.lays_out(Some(&given_as(&give)), words);
+        let taken = self.hands.follow_up(&c, text, given_as(&give)).await;
         tracing::info!(
             target: super::TIMING,
             conversation = %c.id,
             main = c.child.is_none(),
             notices = batch.len(),
             kinds = %kinds(&batch),
+            taken,
             "a boss turn was followed up"
         );
-        let (text, words) = laid_out(held.then_some(HELD), &batch, self.hands.timezone());
-        turn.followed_up(&given_as(&give), &batch);
-        turn.lays_out(Some(&given_as(&give)), words);
-        match self.hands.follow_up(&c, text, given_as(&give)).await {
+        match taken {
             true => gives.follow_ups.push(give),
             false => {
                 store.withdraw(id, &give).await?;

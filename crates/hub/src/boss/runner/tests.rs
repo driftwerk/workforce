@@ -939,6 +939,43 @@ pub(super) async fn words_given_mid_run_to_a_stalled_turn_are_answered_by_the_ne
     assert!(store.pending(c.id, 10).await.unwrap().is_empty());
 }
 
+/// DW-1302: the person's words handed to a turn that ended without taking
+/// them, or was cut, are owed still: a fresh turn starts on them at once,
+/// nothing else waking it, and they are given to it once, never again.
+async fn words_handed_to_a_turn_that_left_them_start_one_at_once(
+    store: Arc<dyn BossStore>,
+    ending: Turn,
+) {
+    let fleet = Fleet::default();
+    let fake = Fake::new(&fleet, true, [ending]);
+    let r = runner(&store, &fake);
+    let c = conversation(store.as_ref()).await;
+    notice(store.as_ref(), &c, "Ticket 1 finished.").await;
+    fake.hold();
+    let task = begun(&r, &fake, &c).await;
+    person(store.as_ref(), &c, "dm:m1", "are you there?").await;
+    r.woken(c.id).await.unwrap();
+    assert_eq!(fake.followed.lock().len(), 1, "handed mid-run");
+    fake.open();
+    task.await.unwrap();
+    r.woken(c.id).await.unwrap();
+
+    let inputs = fake.inputs();
+    assert_eq!(inputs.len(), 2, "{inputs:?}");
+    assert!(inputs[1].contains("are you there?"), "{}", inputs[1]);
+    assert!(store.pending(c.id, 10).await.unwrap().is_empty());
+}
+
+pub(super) async fn words_handed_to_a_turn_ending_without_them_start_one_at_once(
+    store: Arc<dyn BossStore>,
+) {
+    words_handed_to_a_turn_that_left_them_start_one_at_once(store, Turn::TookNothing).await;
+}
+
+pub(super) async fn words_handed_to_a_turn_then_cut_start_one_at_once(store: Arc<dyn BossStore>) {
+    words_handed_to_a_turn_that_left_them_start_one_at_once(store, Turn::Stalled).await;
+}
+
 /// DW-979: a stalled turn is started again at once the first time, saying
 /// so; stalling again backs off as failing turns do, saying when it tries
 /// again; and what it was given waits, answered once a turn is kept.
@@ -2008,6 +2045,8 @@ contract!(
     each_round_shows_what_it_gives_before_the_boss_has_it,
     stop_pauses_and_keeps_the_notices_until_the_person_speaks,
     words_given_mid_run_to_a_stalled_turn_are_answered_by_the_next,
+    words_handed_to_a_turn_ending_without_them_start_one_at_once,
+    words_handed_to_a_turn_then_cut_start_one_at_once,
     a_stalled_turn_starts_again_then_backs_off_and_nothing_is_dropped,
     writing_to_a_failing_conversation_tries_again_now,
     the_list_is_given_again_after_a_compaction_only,

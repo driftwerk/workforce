@@ -1039,27 +1039,32 @@ async fn attempt(
             None,
         ),
     ));
-    let progress = match setting_up.await {
+    let watching = watch(c.id, Arc::clone(turn), live.cancel_token());
+    let Some(set_up) = unless_cut(setting_up, &live.cancel_token()).await else {
+        shown
+            .say(sid, ChatProgress::TurnEnd(unanswered_end()))
+            .await;
+        return Ok(cut_before_run(turn.stalled()));
+    };
+    let progress = match set_up {
         Ok(progress) => progress,
         Err(e) => {
             if !crate::session_turn_claim::held(&e) {
-                let end = workforce_common::channels::desk::TurnEnd {
-                    turn_ref: None,
-                    reply_id: None,
-                    command: false,
-                };
-                shown.say(sid, ChatProgress::TurnEnd(end)).await;
+                shown
+                    .say(sid, ChatProgress::TurnEnd(unanswered_end()))
+                    .await;
             }
             return Err(e);
         }
     };
-    turn.ran_from(Utc::now());
+    let set_up_at = Utc::now();
+    turn.ran_from(set_up_at);
+    turn.live(set_up_at);
     let session_id = progress.session_id.clone();
     let alive = shown.alive(&session_id, {
         let turn = Arc::clone(turn);
         move || turn.beat(Utc::now())
     });
-    let watching = watch(c.id, Arc::clone(turn), live.cancel_token());
     let forward = shown.forward(&session_id);
     let conducted = crate::live_turns::conduct_handing_over(
         &mut live,
@@ -1151,6 +1156,38 @@ fn stopped(stalled: bool) -> Ended {
     }
 }
 
+/// What `setting_up` comes to, unless `cut` is cancelled first: by the
+/// person's Stop, or by the stall watch, which watches a turn from when it
+/// goes live, so a setup that hangs is cut as a silent run is.
+async fn unless_cut<T>(
+    setting_up: impl std::future::Future<Output = T>,
+    cut: &tokio_util::sync::CancellationToken,
+) -> Option<T> {
+    tokio::select! {
+        set_up = setting_up => Some(set_up),
+        () = cut.cancelled() => None,
+    }
+}
+
+/// How a turn cut before its run was set up ended: cut by the hub shutting
+/// down, else as [`stopped`].
+fn cut_before_run(stalled: bool) -> Ended {
+    match crate::shutdown::in_progress() {
+        true => Ended::Cut,
+        false => stopped(stalled),
+    }
+}
+
+/// What Desk is shown of a turn that ended before its run had anything to
+/// say.
+fn unanswered_end() -> workforce_common::channels::desk::TurnEnd {
+    workforce_common::channels::desk::TurnEnd {
+        turn_ref: None,
+        reply_id: None,
+        command: false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use workforce_common::session::CompactionKind;
@@ -1232,6 +1269,37 @@ mod tests {
     fn a_stopped_turn_ends_as_stalled_when_cut_for_it_else_as_the_person_s_stop() {
         assert_eq!(stopped(true), Ended::Stalled);
         assert_eq!(stopped(false), Ended::Stopped);
+        assert_eq!(cut_before_run(true), Ended::Stalled);
+        assert_eq!(cut_before_run(false), Ended::Stopped);
+    }
+
+    /// DW-1302: a turn's setup is watched as its run is: one that hangs is
+    /// cut once it has stalled, and one that took long but came is given its
+    /// run's whole time from then, not cut on the watch's next look.
+    #[tokio::test]
+    async fn a_setup_that_hangs_is_cut_and_a_slow_one_runs_on() {
+        use crate::boss::liveness::STALL;
+        let start = Utc::now();
+        let after = |d: std::time::Duration| start + chrono::TimeDelta::from_std(d).unwrap();
+        let turn = BossTurn::new("c:1".into(), &[]);
+        turn.live(start);
+        let token = tokio_util::sync::CancellationToken::new();
+        assert!(watched(&turn, &token, after(STALL)), "a hung setup stalls");
+        assert_eq!(
+            unless_cut(std::future::pending::<()>(), &token).await,
+            None,
+            "and is cut"
+        );
+        assert_eq!(cut_before_run(turn.stalled()), Ended::Stalled);
+
+        let slow = BossTurn::new("c:2".into(), &[]);
+        slow.live(start);
+        let token = tokio_util::sync::CancellationToken::new();
+        assert_eq!(unless_cut(async { 7 }, &token).await, Some(7));
+        let set_up = after(STALL + std::time::Duration::from_secs(60));
+        slow.live(set_up);
+        assert!(!watched(&slow, &token, set_up), "its run's time starts now");
+        assert!(!token.is_cancelled());
     }
 
     #[test]
