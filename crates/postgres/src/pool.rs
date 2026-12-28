@@ -176,6 +176,27 @@ impl PostgresPool {
     ///
     /// [`PoolWaits`]: crate::PoolWaits
     pub async fn get(&self) -> Result<deadpool_postgres::Object, PostgresError> {
+        Ok(self.borrow().await?)
+    }
+
+    /// Borrow a connection as [`Self::get`] does, trying again while the pool
+    /// gives none in time, for `within` in all: for a write that must land,
+    /// which a pool busy for a while only delays.
+    pub async fn get_within(
+        &self,
+        within: Duration,
+    ) -> Result<deadpool_postgres::Object, PostgresError> {
+        let until = Instant::now() + within;
+        loop {
+            match self.borrow().await {
+                Err(error) if starved_by(&error).is_some() && Instant::now() < until => {}
+                borrowed => return Ok(borrowed?),
+            }
+        }
+    }
+
+    /// One try at a connection, a borrower given none in time told.
+    async fn borrow(&self) -> Result<deadpool_postgres::Object, PoolError> {
         let borrowed = self.inner.get().await;
         match &borrowed {
             Ok(_) => self.fed(),
@@ -185,7 +206,7 @@ impl PostgresPool {
                 }
             }
         }
-        Ok(borrowed?)
+        borrowed
     }
 
     /// Says, as a spell of them begins, that a borrower got no connection in
@@ -761,6 +782,41 @@ mod wait_pg_tests {
             tokio::time::timeout(BOUND, pool.ping())
                 .await
                 .expect("the connection given back is lent")
+                .unwrap();
+        })
+        .await;
+    }
+
+    /// A write that must land waits out a pool busy longer than its borrow
+    /// wait, and is given up only once its own wait is spent.
+    #[tokio::test]
+    async fn a_borrower_that_must_land_waits_out_a_busy_pool() {
+        with_test_database(|config| async move {
+            let pool = PostgresPool::from_config(&PostgresConfig {
+                pool_size: 1,
+                waits: PoolWaits {
+                    borrow: SHORT,
+                    ..PoolWaits::default()
+                },
+                ..config
+            })
+            .unwrap();
+            let held = pool.get().await.unwrap();
+            let given_up = tokio::time::timeout(BOUND, pool.get_within(SHORT * 3))
+                .await
+                .expect("given up once its own wait is spent");
+            assert!(given_up.is_err(), "no connection while the one is held");
+
+            let waiting = tokio::spawn({
+                let pool = pool.clone();
+                async move { pool.get_within(BOUND).await.map(drop) }
+            });
+            tokio::time::sleep(SHORT * 3).await;
+            drop(held);
+            tokio::time::timeout(BOUND, waiting)
+                .await
+                .expect("lent the connection once it is given back")
+                .unwrap()
                 .unwrap();
         })
         .await;

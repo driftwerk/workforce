@@ -78,6 +78,11 @@ pub const HEARTBEAT_STALE_SECS: u64 = 90;
 /// hub has no tenants, so all of its rows carry this value.
 const DEFAULT_TENANT: &str = "default";
 
+/// How long a write that keeps what a turn did waits for a connection while
+/// the pool is busy: a save given up loses the turn's answer from its
+/// conversation, so it outwaits the pool's own borrow wait.
+const MUST_LAND: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
 /// Postgres backend for the conversation session store. Shared across all
 /// agents on one pool; every query is scoped by `tenant_id` and `agent_id`.
 pub struct PostgresSessionStore {
@@ -836,7 +841,7 @@ impl SessionStore for PostgresSessionStore {
     fn journal_append(&self, session_id: &str, entry: &JournalEntry) -> Result<()> {
         let body = serde_json::to_value(entry)?;
         self.block_on(async move {
-            let mut conn = self.pool.get().await?;
+            let mut conn = self.pool.get_within(MUST_LAND).await?;
             let scoped = self.scope(&mut conn).await?;
             scoped
                 .execute(
@@ -2444,7 +2449,7 @@ impl SessionStore for PostgresSessionStore {
         let id = parse_uuid(session_id)?;
         let message = message.clone();
         self.block_on(async move {
-            let mut conn = self.pool.get().await?;
+            let mut conn = self.pool.get_within(MUST_LAND).await?;
             let scoped = self.scope(&mut conn).await?;
             let (content, tool_data, desk) = archive_values(&message)?;
             scoped
@@ -2711,7 +2716,7 @@ impl PostgresSessionStore {
     ) -> Result<(i64, Option<Session>)> {
         let session = session.clone();
         self.block_on(async move {
-            let mut conn = self.pool.get().await?;
+            let mut conn = self.pool.get_within(MUST_LAND).await?;
             let tx = conn.transaction().await?;
             self.bind_tenant(&tx).await?;
             let row = SessionRow::from_session(&session)?;
