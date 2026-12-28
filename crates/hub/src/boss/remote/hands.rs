@@ -245,7 +245,7 @@ impl Hands for RemoteHands {
             self.bosses.store.as_ref(),
             &service,
             c,
-            &word,
+            (&word, false),
             None,
             None,
         )

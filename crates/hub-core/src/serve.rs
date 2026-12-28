@@ -71,14 +71,19 @@ pub enum IsolatedRoute {
 /// Metadata a turn computes for itself and nothing else writes: the observed
 /// prompt size and the calibration ratio derived from it (which drive the
 /// context estimate compaction keys on), the round-cap record, the CLI
-/// transcript its turns continue, and its guard while it is unfinished.
-const TURN_OWNED_METADATA: [&str; 6] = [
+/// transcript its turns continue, its guard while it is unfinished, and the
+/// marks on the rows its rounds were given the person's words and its
+/// situation board in.
+const TURN_OWNED_METADATA: [&str; 9] = [
     "observed_input_tokens",
     workforce_common::session::TURN_CONTENT_SCOPE,
     "estimate_calibration",
     "round_cap_continuation",
     crate::hub_core::subscriptions::CliKind::ClaudeCode.slot_key(),
     crate::hub_core::subscriptions::CliKind::Codex.slot_key(),
+    workforce_common::session::PERSON_WORDS_KEY,
+    workforce_common::session::WORDS_AT_KEY,
+    workforce_common::session::BOARDS_KEY,
 ];
 
 /// Saves the turn's `session`, its own metadata keys as it has them in the

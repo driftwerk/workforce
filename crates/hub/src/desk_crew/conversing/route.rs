@@ -41,6 +41,9 @@ pub(crate) enum Call {
         /// The asks it answers, by their handles: none named, those of the
         /// turn.
         asks: Vec<String>,
+        /// What it is about when it isn't their answer: an item's handle,
+        /// or a session's id.
+        about: Option<String>,
     },
     /// The boss's roundup, as it wrote it.
     Roundup(Written),
@@ -301,6 +304,7 @@ pub(crate) fn route(tool: &str, input: &Value) -> Result<Call, String> {
                 kind: kind.map(report_kind).transpose()?,
                 done: input["done"].as_bool().unwrap_or(false),
                 asks: named_asks(&input["ask"])?,
+                about: text(input, "about").map(str::to_string),
             },
         },
         "crew.react" => Call::React {
@@ -662,6 +666,10 @@ fn own_fields(tool: &str) -> Vec<(&'static str, Value)> {
             (
                 "sessions",
                 json!({ "type": "array", "description": "kind roundup: one line a session, saying what happened in plain words", "items": { "type": "object", "properties": { "session_id": { "type": "string" }, "text": { "type": "string" }, "covers": { "type": "array", "items": { "type": "string" }, "description": "The held items (h…) and notices (a…) it covers" } }, "required": ["text"] } }),
+            ),
+            (
+                "about",
+                json!({ "type": "string", "description": "What it is about when it isn't your answer to what they wrote: the work item's handle, or the session's id (machine/id on a machine). Needed then: the hub names it to them as their work and session. Say it in their terms: never helper, Watch, channel, notice or a handle" }),
             ),
             (
                 "done",

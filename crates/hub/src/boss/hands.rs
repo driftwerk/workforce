@@ -1156,10 +1156,7 @@ async fn attempt(
                 }
                 super::closing::Closing::Answered => &[],
             };
-            let replied = told
-                .as_ref()
-                .map_or(&[][..], |reply| reply.answers.as_slice());
-            super::reply::close_replied(&turns.bosses, c, turn, result, replied, still).await;
+            super::reply::close_replied(&turns.bosses, c, turn, result, told.as_ref(), still).await;
             (
                 Ended::Kept {
                     took: result

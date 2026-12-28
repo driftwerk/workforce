@@ -182,7 +182,12 @@ async fn three_chained_tickets_are_driven_to_done_and_nothing_is_given_twice() {
                 _ => evidence.as_str(),
             };
             let said = format!("Ticket {ticket} is merged (PR #{number}) and done.");
-            hub.calls(told, "crew.tell_person", json!({ "text": said })).await;
+            hub.calls(
+                told,
+                "crew.tell_person",
+                json!({ "text": said, "about": task.id }),
+            )
+            .await;
             let (one, two) = (hub.poller(), hub.poller());
             let (a, b) = tokio::join!(one.pass(), two.pass());
             assert_eq!(a.unwrap() + b.unwrap(), 1, "one poller looked at it");

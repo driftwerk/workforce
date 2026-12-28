@@ -48,12 +48,14 @@ fn marks_in(hub: &Hub, c: &Conversation, text: &str) -> Vec<DeskMark> {
         .collect()
 }
 
-/// What the boss says to the person on a notice: its `text`, of `kind`.
+/// What the boss says to the person on a notice: its `text`, of `kind`,
+/// about what `about` names.
 struct Telling<'a> {
     notice: NoticeKind,
     marker: &'a str,
     text: &'a str,
     kind: Option<&'a str>,
+    about: Option<&'a str>,
 }
 
 /// The boss answers the notice `t.marker`, told to `c`, by telling the
@@ -62,10 +64,13 @@ struct Telling<'a> {
 async fn tells(hub: &Hub, kept: &Kept, c: &Conversation, t: Telling<'_>) {
     use super::chained::{eventually_or, logged};
     logged();
-    let args = match t.kind {
-        Some(kind) => json!({ "text": t.text, "kind": kind }),
-        None => json!({ "text": t.text }),
-    };
+    let mut args = json!({ "text": t.text });
+    if let Some(kind) = t.kind {
+        args["kind"] = json!(kind);
+    }
+    if let Some(about) = t.about {
+        args["about"] = json!(about);
+    }
     hub.calls(t.marker, "crew.tell_person", args).await;
     hub.tell(c, t.notice, t.marker).await;
     eventually_or(
@@ -79,14 +84,19 @@ async fn tells(hub: &Hub, kept: &Kept, c: &Conversation, t: Telling<'_>) {
     .await;
 }
 
-/// A report of `kind` saying `text` on a session's turn ending `marker`,
-/// which its Watch hears.
-fn report<'a>(marker: &'a str, text: &'a str, kind: Option<&'a str>) -> Telling<'a> {
+/// A report of `kind` about `about` saying `text` on a session's turn
+/// ending `marker`, which its Watch hears.
+fn report<'a>(
+    marker: &'a str,
+    (text, kind): (&'a str, Option<&'a str>),
+    about: &'a str,
+) -> Telling<'a> {
     Telling {
         notice: NoticeKind::TurnEnd,
         marker,
         text,
         kind,
+        about: Some(about),
     }
 }
 
@@ -98,13 +108,15 @@ async fn each_report_reaches_the_person_as_their_settings_say_and_an_answer_alwa
         let hub = Hub::start(dir.path(), pool, &kept, &written(&balanced)).await;
         let c = hub.conversation().await;
         let watch = hub.watch().await;
+        let docs = hub.work_on(&c, "The docs").await;
+        let under = |said: &str| format!("The docs: {said}");
 
         let red = "CI is red on the docs lint.";
         tells(
             &hub,
             &kept,
             &watch,
-            report("Docs sweep failed", red, Some("problem")),
+            report("Docs sweep failed", (red, Some("problem")), &docs),
         )
         .await;
         let told = marks(&hub, red);
@@ -119,7 +131,7 @@ async fn each_report_reaches_the_person_as_their_settings_say_and_an_answer_alwa
             &hub,
             &kept,
             &watch,
-            report("Ticket 3 finished", merged, Some("finished")),
+            report("Ticket 3 finished", (merged, Some("finished")), &docs),
         )
         .await;
         assert!(
@@ -131,7 +143,7 @@ async fn each_report_reaches_the_person_as_their_settings_say_and_an_answer_alwa
             &hub,
             &kept,
             &watch,
-            report("Search index turn ended", index, None),
+            report("Search index turn ended", (index, None), &docs),
         )
         .await;
         assert!(
@@ -143,12 +155,16 @@ async fn each_report_reaches_the_person_as_their_settings_say_and_an_answer_alwa
             &hub,
             &kept,
             &watch,
-            report("Docs session quiet", routine, Some("routine")),
+            report("Docs session quiet", (routine, Some("routine")), &docs),
         )
         .await;
         assert!(
             marks(&hub, routine).is_empty(),
             "routine is kept for when they ask"
+        );
+        assert!(
+            rows(&hub, red)[0].content.contains(&under(red)),
+            "said under what it is about"
         );
         let held: Vec<(HeldKind, Keeping, String)> = kept
             .store
@@ -161,9 +177,9 @@ async fn each_report_reaches_the_person_as_their_settings_say_and_an_answer_alwa
         assert_eq!(
             held,
             [
-                (HeldKind::Finished, Keeping::Hold, merged.to_string()),
-                (HeldKind::Progress, Keeping::Hold, index.to_string()),
-                (HeldKind::Routine, Keeping::Keep, routine.to_string()),
+                (HeldKind::Finished, Keeping::Hold, under(merged)),
+                (HeldKind::Progress, Keeping::Hold, under(index)),
+                (HeldKind::Routine, Keeping::Keep, under(routine)),
             ]
         );
         assert!(
@@ -184,7 +200,7 @@ async fn each_report_reaches_the_person_as_their_settings_say_and_an_answer_alwa
             &hub,
             &kept,
             &watch,
-            report("Deploy waits", problem, Some("problem")),
+            report("Deploy waits", (problem, Some("problem")), &docs),
         )
         .await;
         assert!(
@@ -197,6 +213,7 @@ async fn each_report_reaches_the_person_as_their_settings_say_and_an_answer_alwa
             marker: "Is the retry budget in?",
             text: answer,
             kind: Some("routine"),
+            about: None,
         };
         tells(&hub, &kept, &c, asked).await;
         let answered = marks(&hub, answer);
@@ -705,6 +722,7 @@ async fn asks_held(
         marker: "Billing fix ready",
         text: question,
         kind: Some("ask"),
+        about: None,
     };
     hub.calls(
         asked.marker,

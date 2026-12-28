@@ -136,6 +136,7 @@ impl BossTool {
                 kind,
                 done,
                 asks,
+                about,
             } => {
                 let c = self.conversation().await?;
                 let told = crate::desk_crew::conversing::Telling {
@@ -145,6 +146,7 @@ impl BossTool {
                     done,
                     asks: &asks,
                     answer: None,
+                    about: about.as_deref(),
                 };
                 crew.tell_person(&b, &c, told).await
             }

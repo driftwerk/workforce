@@ -951,7 +951,7 @@ const COMPACTION_SUMMARY_PREFIX: &str = "[Compaction Summary";
 pub const BOARD_HEAD: &str = "[The situation now";
 /// Session metadata key holding the rows that carry a situation board
 /// ([`Session::hold_board`]).
-const BOARDS_KEY: &str = "boards";
+pub const BOARDS_KEY: &str = "boards";
 /// What a superseded board is cut to.
 pub const EARLIER_BOARD: &str = "[earlier board]";
 /// The key of a summary's data naming the CLI transcripts that start afresh
@@ -962,10 +962,10 @@ const RESTARTS: &str = "restarts";
 const DESK_ORIGIN_KEY: &str = "desk_origin";
 /// Session metadata key holding the ids of the rows that carry the
 /// person's own words ([`Session::hold_person_words`]).
-const PERSON_WORDS_KEY: &str = "person_words";
+pub const PERSON_WORDS_KEY: &str = "person_words";
 /// Session metadata key holding where in each row that carries the
 /// person's own words they sit ([`Session::words_at`]).
-const WORDS_AT_KEY: &str = "words_at";
+pub const WORDS_AT_KEY: &str = "words_at";
 
 /// The person's words a row carries, by the key of the notice that gave
 /// them: where they sit, counted back from the row's end so a cut before

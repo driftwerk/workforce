@@ -330,17 +330,18 @@ fn finishes(turn: &BossTurn, result: &RunResult) -> bool {
 /// the turn of `c` that left `result` heard, but those of `still` it left
 /// unanswered, when it left nothing going on ([`finishes`]): each `c`
 /// holds open with nothing it waits on that the turn answered, its closing
-/// words told as their reply (`replied`, [`Reply::answers`]) or a tell of
-/// it reaching them that was no word of progress ([`Said::reached`]), on
+/// words `told` as their reply ([`Reply::answers`]) or a tell of it
+/// reaching them that was no word of progress ([`Said::reached`]), on
 /// since they asked it, so it never comes back to be answered again, one
-/// reply to several of their words closing each. Main is told of each a
-/// helper closed, as of one it said it finished.
+/// reply to several of their words closing each. A word that only holds
+/// them off ([`crate::quick_reply::holds_off`]) answers none. Main is told
+/// of each a helper closed, as of one it said it finished.
 pub(crate) async fn close_replied(
     bosses: &super::Bosses,
     c: &Conversation,
     turn: &BossTurn,
     result: &RunResult,
-    replied: &[Uuid],
+    told: Option<&Reply>,
     still: &[String],
 ) {
     if !finishes(turn, result) {
@@ -353,8 +354,16 @@ pub(crate) async fn close_replied(
         let main = c.holds().is_none();
         let items: Vec<WorkItem> = owed.iter().filter_map(|o| o.ask.clone()).collect();
         let said = said_of(result);
-        let answered =
-            |o: &Owed| replied.contains(&o.id) || said.iter().any(|s| s.reached(o, &items, main));
+        let answers = |text: &str| !crate::quick_reply::holds_off(text);
+        let replied = told
+            .filter(|reply| answers(&reply.text))
+            .map_or(&[][..], |reply| reply.answers.as_slice());
+        let answered = |o: &Owed| {
+            replied.contains(&o.id)
+                || said
+                    .iter()
+                    .any(|s| answers(&s.text) && s.reached(o, &items, main))
+        };
         let closing: Vec<WorkItem> = owed
             .iter()
             .filter(|o| !still.contains(&o.key) && answered(o))
@@ -471,10 +480,12 @@ pub(crate) async fn deliver(
 
 /// Delivers the reply of `turn` of `c`, which left `result`, to the person
 /// ([`reply`]) as `teller` tells them: kept as its reply on their asks,
-/// closing the one it finished. The reply, when it was told. Tried
-/// [`TRIES`] times; past them the asks it answers are left unreplied, so
-/// the turn closes unanswered and the person is told, as the runner sees
-/// to for any turn that does.
+/// closing the one it finished. The reply, when it was told. One that
+/// only holds them off once they were acknowledged is not told
+/// ([`super::deliver::ACKNOWLEDGED`]), so it answers none of their asks.
+/// Tried [`TRIES`] times; past them the asks it answers are left
+/// unreplied, so the turn closes unanswered and the person is told, as the
+/// runner sees to for any turn that does.
 pub(crate) async fn delivered(
     teller: &Teller,
     store: &dyn BossStore,
@@ -487,6 +498,10 @@ pub(crate) async fn delivered(
     for tried in 1..=TRIES {
         match told(teller, store, c, &reply).await {
             Ok(()) => return Some(reply),
+            Err(why) if why == super::deliver::ACKNOWLEDGED => {
+                tracing::info!(conversation = %c.id, turn = turn.id(), "a boss turn's reply only held the person off again: not posted");
+                return None;
+            }
             Err(why) if tried < TRIES => {
                 tracing::info!(conversation = %c.id, turn = turn.id(), %why, tried, "a boss turn's reply wasn't delivered yet: trying again");
                 tokio::time::sleep(wait).await;
@@ -582,6 +597,7 @@ async fn told(
                 done,
                 asks: &[],
                 answer: Some(reply.once()),
+                about: None,
             };
             crew.tell_person(&b, &c, telling).await?
         }
@@ -593,6 +609,7 @@ async fn told(
                 done,
                 named: reply.named(),
                 answer: Some(reply.once()),
+                about: None,
             };
             super::remote::tools::tell(&state, store, &c, telling).await?
         }

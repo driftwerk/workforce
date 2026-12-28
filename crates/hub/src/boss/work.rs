@@ -54,7 +54,7 @@ const INDEX_FRAME: usize = 1_000;
 const INDEX_TITLE: usize = 80;
 const INDEX_WHO: usize = 40;
 /// How many of an id's first characters are its handle.
-const HANDLE: usize = 8;
+pub(super) const HANDLE: usize = 8;
 /// How many of the items a handle shared by several names are said.
 const AMBIGUOUS_SHOWN: usize = 10;
 /// The most tasks one goal is added with.
