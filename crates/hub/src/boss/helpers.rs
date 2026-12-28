@@ -679,10 +679,15 @@ async fn finished(bosses: &Bosses, helper: &Conversation, ask: &WorkItem) -> Res
 /// is closed, main told only of the person's words when ending it opens the
 /// ask again, as it was never answered; else ended, its request main's
 /// again, and main woken to tell the person and start it again if it
-/// should. Left be when it was started again meanwhile.
+/// should. An ask it marked done and never answered, of words it wasn't
+/// left with, as main heard them or an earlier turn of its did, is opened
+/// again first, so main is woken for it too: a turn that is kept hands main
+/// what it closed ([`channels::settle`]), so one it has still was closed in
+/// a turn that wasn't. Left be when it was started again meanwhile.
 pub(crate) async fn failed(bosses: &Bosses, helper: &Conversation, error: &str) -> Result<()> {
     let store = bosses.store.as_ref();
     let own = ask_of(store, helper).await?;
+    let mut unanswered = "";
     if let Some(answered) = own.as_ref().filter(|a| !a.state.is_open()) {
         if asks::opens_again(store, answered, helper.id).await? {
             if ended(bosses, helper).await? {
@@ -690,13 +695,19 @@ pub(crate) async fn failed(bosses: &Bosses, helper: &Conversation, error: &str) 
             }
             return Ok(());
         }
-        return finished(bosses, helper, answered).await;
+        // Opened before the helper ends: a hub that stops between the two
+        // leaves it at work on an open ask, never one closed unanswered.
+        if asks::no_longer_owed(answered, helper.id) || !asks::reopened(store, answered).await? {
+            return finished(bosses, helper, answered).await;
+        }
+        unanswered = " It was marked done, but nothing shows the person was told the answer: \
+             if they were told all of it, drop it, saying so in why.";
     }
     if !ended(bosses, helper).await? {
         return Ok(());
     }
     let said = format!(
-        "{error}. Its request is yours again: tell the person, and start a helper on it again with {NAME} start if it should go on."
+        "{error}. Its request is yours again: tell the person, and start a helper on it again with {NAME} start if it should go on.{unanswered}"
     );
     channels::tell_main(bosses, helper, Event::Failing, &helper.latest_turn(), &said).await?;
     if let Some(ask) = own {

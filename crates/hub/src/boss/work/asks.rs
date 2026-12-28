@@ -280,6 +280,23 @@ pub(crate) async fn close(
         .is_some())
 }
 
+/// Opens `ask`, closed and never answered, again, unreplied: whether it
+/// did, not when it is gone or another conversation took it meanwhile.
+pub(crate) async fn reopened(store: &dyn BossStore, ask: &WorkItem) -> Result<bool> {
+    let open = WorkItem {
+        state: ItemState::Open,
+        evidence: None,
+        done_at: None,
+        ..ask.clone()
+    };
+    if store.save_item(&open).await?.is_none() {
+        return Ok(false);
+    }
+    // What the boss said since they asked is no answer, and saving keeps it.
+    store.unreplied(&[ask.id]).await?;
+    Ok(true)
+}
+
 /// How far back the person's words a running turn was given are looked for.
 pub const GIVEN_WITHIN: chrono::Duration = chrono::Duration::days(1);
 /// What shows an ask done that the boss answered in its turn.
