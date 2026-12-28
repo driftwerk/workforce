@@ -14,9 +14,9 @@ use super::super::relay::{RelayAnswer, RelayCall};
 use super::super::relayed_decide::{Call, DECIDED, FRESH, HOLD, TAKE};
 use super::super::served::{ServedCall, ServedStatus};
 
-const SARAH: &str = "home/sarah";
+pub(super) const SARAH: &str = "home/sarah";
 
-fn grant(revision: i64, level: &str, folder: &Path) -> Value {
+pub(super) fn grant(revision: i64, level: &str, folder: &Path) -> Value {
     json!({
         "grantVersion": 1, "revision": revision, "name": "Acme",
         "boss": "local:sarah", "level": level, "sees": "everything",
@@ -28,7 +28,7 @@ fn grant(revision: i64, level: &str, folder: &Path) -> Value {
 }
 
 /// The home's relayed call to devbox, as Desk's native side posts it.
-fn relayed(tool: &str, input: Value, boss: &str, level: &str) -> Value {
+pub(super) fn relayed(tool: &str, input: Value, boss: &str, level: &str) -> Value {
     json!({"group": "acme", "tool": tool, "input": input, "boss": boss,
            "linkId": "home-relay", "id": uuid::Uuid::new_v4().to_string(),
            "level": level, "act": {}})
@@ -36,7 +36,7 @@ fn relayed(tool: &str, input: Value, boss: &str, level: &str) -> Value {
 
 /// A take's count of the one budget: from an hour ago, nothing spent
 /// elsewhere.
-fn counted(mut take: Value) -> Value {
+pub(super) fn counted(mut take: Value) -> Value {
     take["countFrom"] = json!((chrono::Utc::now() - chrono::Duration::hours(1)).timestamp_millis());
     take["spentElsewhereUsd"] = json!(0.0);
     take["takes"] = json!(["question", "plan"]);
@@ -64,7 +64,7 @@ pub(super) async fn post(app: &axum::Router, token: &str, body: Value) -> Value 
     serde_json::from_slice(&bytes).unwrap()
 }
 
-fn ask(url: &str, command: &str) -> tokio::task::JoinHandle<Value> {
+pub(super) fn ask(url: &str, command: &str) -> tokio::task::JoinHandle<Value> {
     let url = url.to_string();
     let body = json!({"hook_event_name": "PermissionRequest", "tool_name": "Bash",
         "tool_input": {"command": command}});
@@ -77,7 +77,7 @@ fn pre(command: &str) -> Value {
         "tool_input": {"command": command}})
 }
 
-async fn pending(d: &Desk, s: uuid::Uuid, command: &str) -> uuid::Uuid {
+pub(super) async fn pending(d: &Desk, s: uuid::Uuid, command: &str) -> uuid::Uuid {
     eventually(command, async || {
         d.view(s).unwrap().pending.filter(|p| p.detail == command)
     })
@@ -85,7 +85,7 @@ async fn pending(d: &Desk, s: uuid::Uuid, command: &str) -> uuid::Uuid {
     .id
 }
 
-async fn waits_on_person(d: &Desk, s: uuid::Uuid) {
+pub(super) async fn waits_on_person(d: &Desk, s: uuid::Uuid) {
     eventually("left to the person", async || {
         d.view(s).unwrap().waits_on_you.is_some().then_some(())
     })
