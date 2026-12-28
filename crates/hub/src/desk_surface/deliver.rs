@@ -71,6 +71,8 @@ pub(crate) struct Delivery {
     pub talk: Option<Uuid>,
     /// The Slack draft it stands for ([`DeskMark::draft`]).
     pub draft: Option<Uuid>,
+    /// The message of the person's it answers ([`DeskMark::in_reply_to`]).
+    pub in_reply_to: Option<Uuid>,
 }
 
 /// How a boss's word was weighed by the person's update settings.
@@ -110,6 +112,7 @@ impl Delivery {
             batch: None,
             talk: None,
             draft: None,
+            in_reply_to: None,
         }
     }
 
@@ -175,6 +178,14 @@ impl Delivery {
     pub(crate) fn stamped(self, stamp: Stamp) -> Self {
         Self {
             stamp: Some(stamp),
+            ..self
+        }
+    }
+
+    /// It, the answer to the person's message `row`, when it names one.
+    pub(crate) fn replying_to(self, row: Option<Uuid>) -> Self {
+        Self {
+            in_reply_to: row,
             ..self
         }
     }
@@ -274,6 +285,7 @@ pub(crate) async fn deliver_as<'a>(
     let sessions = outbox.sessions;
     let closed = closed_room(sessions, &target.channel, owner)?;
     let (target, note) = routed(target, closed.as_deref());
+    let place_mark = target.place.mark();
     let text = workforce_common::financial::scrubbed(&match note {
         Some(note) => format!("{note} {}", delivery.text),
         None => delivery.text,
@@ -291,6 +303,7 @@ pub(crate) async fn deliver_as<'a>(
         trust_level: None,
         actor: None,
         desk: Some(DeskMark {
+            in_reply_to: delivery.in_reply_to.or(place_mark.in_reply_to),
             delivery: Some(delivery.kind),
             request_id: delivery.request_id,
             files: delivery.files,
@@ -304,7 +317,7 @@ pub(crate) async fn deliver_as<'a>(
             batch: delivery.batch,
             talk: delivery.talk,
             draft: delivery.draft,
-            ..target.place.mark()
+            ..place_mark
         }),
     };
     let session_id = save_on_head(

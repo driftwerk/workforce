@@ -87,7 +87,7 @@ impl HubHands {
         };
         conversation::readied(crew, &self.bosses, &c).await?;
         crew.move_held_cards(&self.bosses, &c).await;
-        self.switched(&c).await;
+        self.kept_up(service, &c).await;
         Ok(Some(c))
     }
 
@@ -113,28 +113,19 @@ impl HubHands {
         Ok(())
     }
 
-    /// Brings the channels of `c`, a main conversation, to what its
-    /// person's `channels` setting and their Desk say
-    /// ([`super::channels::kept`], [`super::channels::switched`]): its
-    /// boss's service and whether they are on, while it oversees.
-    async fn switched(&self, c: &Conversation) -> Option<(Arc<AgentService>, bool)> {
-        let (_, service, o) = self.boss(c)?;
-        let setting = super::updates::of(self.bosses.store.as_ref(), c, o.updates.cadence)
-            .await
-            .channels;
-        let on = match super::channels::kept(service.sessions.as_ref(), c, setting) {
-            Ok(on) => on,
-            Err(e) => {
-                tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "whether the person's Desk shows work channels couldn't be read: they are left as they are");
-                return None;
-            }
+    /// Retires the channels of `c`, a main conversation of `service`'s
+    /// boss ([`retire`]); then keeps up its Watch and helpers
+    /// ([`super::channels::kept_up`]).
+    async fn kept_up(&self, service: &AgentService, c: &Conversation) {
+        retire(&self.bosses, service, c.id).await;
+        let sessions = service.sessions.as_ref();
+        let kept = async {
+            let shown = super::channels::kept(sessions, c)?;
+            super::channels::kept_up(&self.bosses, sessions, c, shown).await
         };
-        if let Err(e) =
-            super::channels::switched(&self.bosses, service.sessions.as_ref(), c, on).await
-        {
-            tracing::warn!(conversation = %c.id, on, error = %format!("{e:#}"), "a boss's channels couldn't be switched as its person's setting says");
+        if let Err(e) = kept.await {
+            tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "a boss's Watch and helpers couldn't be kept up");
         }
-        Some((service, on))
     }
 
     /// `c`'s boss and how it oversees, while it does.
@@ -154,6 +145,44 @@ impl HubHands {
             .ok_or_else(|| eyre!("the boss conversation's session {} is gone", c.id))?;
         Ok((service, session))
     }
+}
+
+/// Retires `main`'s channels ([`super::channels::retire`]), a main
+/// conversation of `service`'s boss, each one's turn stopped
+/// ([`stopped_retired`]): left for the next sweep when they can't be.
+pub(crate) async fn retire(bosses: &Bosses, service: &AgentService, main: Uuid) {
+    match super::channels::retire(bosses, main).await {
+        Ok(retired) => stopped_retired(Some(service), &retired).await,
+        Err(e) => {
+            tracing::warn!(conversation = %main, error = %format!("{e:#}"), "a boss's channels couldn't be retired: the next sweep tries again");
+        }
+    }
+}
+
+/// Stops the turn of each of `retired`, children just retired, wherever it
+/// runs for `service`, all at once, and tells their person's Desks their
+/// threads changed.
+pub(crate) async fn stopped_retired(service: Option<&AgentService>, retired: &[Conversation]) {
+    futures::future::join_all(retired.iter().map(|child| async move {
+        if let Some(service) = service {
+            crate::gateway::steer(
+                service.nats().as_ref(),
+                service,
+                &child.id.to_string(),
+                workforce_nats::chat::TurnControl::Cancel,
+            )
+            .await;
+        }
+        if let (Some(anchor), Some(push)) = (child.anchor(), crate::session_push::installed()) {
+            push.channel_turning(
+                &child.key.person,
+                &child.key.agent,
+                &workforce_common::channels::desk::dm_thread_channel(anchor),
+            )
+            .await;
+        }
+    }))
+    .await;
 }
 
 tokio::task_local! {
@@ -410,6 +439,7 @@ impl Hands for HubHands {
             return;
         };
         let _giving = super::slack::sweep(&crew, &self.bosses, super::slack::SWEPT_AFTER).await;
+        super::slack::close_retired(&crew, &self.bosses).await;
         if let Some(notices) = crew.conversation_notices().cloned() {
             drop(crew);
             notices.sweep().await;
@@ -505,6 +535,7 @@ impl Hands for HubHands {
             origin: None,
             broadcast: crew.broadcast_tx(),
             free_within: crew.timing().free_within,
+            front_soft: Some(crew.timing().front_soft),
             crew: Some(Arc::downgrade(&crew)),
         };
         let _running = crew.running_turn(c.id, turn);
@@ -635,6 +666,20 @@ impl Hands for HubHands {
         }
     }
 
+    async fn keep_up(&self, c: &Conversation) {
+        if let Some((_, service, _)) = self.boss(c) {
+            self.kept_up(&service, c).await;
+        }
+    }
+
+    async fn stop_retired(&self, retired: &[Conversation]) {
+        let service = retired
+            .first()
+            .zip(self.crew.upgrade())
+            .and_then(|(c, crew)| crew.service(&c.key.agent));
+        stopped_retired(service.as_deref(), retired).await;
+    }
+
     async fn say(&self, c: &Conversation, word: Word) {
         let Some((crew, service, o)) = self.boss(c) else {
             return;
@@ -650,18 +695,6 @@ impl Hands for HubHands {
         .await;
         if let Err(e) = delivered {
             tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the boss's word in its DM couldn't be posted");
-        }
-    }
-
-    async fn spread(&self, c: &Conversation) {
-        let Some((service, on)) = self.switched(c).await else {
-            return;
-        };
-        if !on {
-            return;
-        }
-        if let Err(e) = super::channels::spread(&self.bosses, service.sessions.as_ref(), c).await {
-            tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the channels of a boss's work couldn't be opened");
         }
     }
 
@@ -717,7 +750,7 @@ fn claim_in(
     }
     let slot = (0..slots)
         .find_map(|n| {
-            let key = super::channels::slot_key(c.root(), n);
+            let key = super::channels::slot_key(c, n);
             let here = InFlightGuard::claim(&SLOTS_HERE, key.clone())?;
             take(&key)
                 .transpose()
@@ -756,6 +789,10 @@ pub(crate) struct Seat {
     pub broadcast: tokio::sync::broadcast::Sender<crate::broadcast::BroadcastMessage>,
     /// How long a turn waits for its session to be free of another.
     pub free_within: std::time::Duration,
+    /// How long main's turn runs before it is told to hand what is left to
+    /// a helper ([`super::front::FRONT_SOFT`]): `None` for a main with no
+    /// helpers, whose turns are no front.
+    pub front_soft: Option<std::time::Duration>,
     /// The crew whose asks of the person its quick replies weigh as open,
     /// when on this hub's own Desk.
     pub crew: Option<Weak<CrewHub>>,
@@ -828,20 +865,53 @@ impl Turns {
         text: String,
         external_id: String,
     ) -> bool {
-        if !self.live.lock().contains(&c.id) {
-            return false;
-        }
-        let message = InjectedMessage::UserMessage {
-            text,
-            user: c.key.person.clone(),
-            external_id: Some(external_id),
-        };
-        service
-            .live_turns
-            .apply(&c.id.to_string(), Control::Inject(message))
-            .await
-            == Applied::Injected
+        injected(&self.live, service, c, text, external_id).await
     }
+}
+
+/// Gives `text` to `c`'s own turn, while `live` says it runs here, as
+/// `external_id`.
+async fn injected(
+    live: &Mutex<HashSet<Uuid>>,
+    service: &AgentService,
+    c: &Conversation,
+    text: String,
+    external_id: String,
+) -> bool {
+    if !live.lock().contains(&c.id) {
+        return false;
+    }
+    let message = InjectedMessage::UserMessage {
+        text,
+        user: c.key.person.clone(),
+        external_id: Some(external_id),
+    };
+    service
+        .live_turns
+        .apply(&c.id.to_string(), Control::Inject(message))
+        .await
+        == Applied::Injected
+}
+
+/// Tells main's turn `c`, live here, once it has run `after`, to hand what
+/// is left to a helper: told once, never cut. Nothing for a child.
+fn running_long(
+    live: &Arc<Mutex<HashSet<Uuid>>>,
+    service: &Arc<AgentService>,
+    c: &Conversation,
+    after: Option<std::time::Duration>,
+) -> Option<tokio_util::task::AbortOnDropHandle<()>> {
+    let after = after.filter(|_| c.child.is_none())?;
+    let (live, service, c) = (Arc::clone(live), Arc::clone(service), c.clone());
+    Some(tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
+        async move {
+            tokio::time::sleep(after).await;
+            let id = format!("front-soft:{}", c.latest_turn());
+            if injected(&live, &service, &c, super::front::RUNNING_LONG.into(), id).await {
+                tracing::info!(target: super::HELPERS, main = %c.id, "main told it runs long");
+            }
+        },
+    )))
 }
 
 /// A conversation's own turn live here, for as long as it is.
@@ -891,6 +961,9 @@ async fn attempt(
         super::conversation::mark(service.sessions.as_ref(), sid, &c.key)?;
     }
     let ours = Own::mark(&turns.live, c.id);
+    let _front =
+        (c.child.is_none() && seat.front_soft.is_some()).then(|| super::front::Front::mark(c.id));
+    let _long = running_long(&turns.live, service, c, seat.front_soft);
     turn.live(Utc::now());
     let shown = Shown::of(&seat.broadcast, service, sid);
     shown.say(sid, ChatProgress::Typing).await;

@@ -413,13 +413,14 @@ async fn a_card_the_light_model_cant_make_is_left_plain_after_its_attempts_and_a
     let bosses = Bosses::local(Arc::new(MemoryBossStore::default()));
     let sessions = InMemorySessionStore::new();
     let store = bosses.store.as_ref();
+    let dm = sessions
+        .get_or_create(DESK_CHANNEL, "kingsley", "desk")
+        .unwrap();
     let main = store
-        .ensure(Uuid::new_v4(), &BossKey::main("desk", "kingsley"))
+        .ensure(dm.id.parse().unwrap(), &BossKey::main("desk", "kingsley"))
         .await
         .unwrap();
-    let side = channels::thread(&bosses, &sessions, &main, Uuid::new_v4(), "row-1")
-        .await
-        .unwrap();
+    let side = channels::legacy(&bosses, &sessions, &main, None, "row-1").await;
     let d = turn(Outcome::Failed, "The build broke.");
     heard(store, side.id, &d, NoticeKind::Failed).await;
     let carding = Arc::new(Stub::default());

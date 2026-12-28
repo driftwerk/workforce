@@ -1853,6 +1853,11 @@ fn steers(
 /// that serves them, is offered deliveries; and the link's floor and usage
 /// signals where the hub keeps a floor.
 pub(crate) fn desk_features(of_a_person: bool) -> Vec<String> {
+    features_with(of_a_person, talks_kept())
+}
+
+/// [`desk_features`], on a hub that keeps talks or one that doesn't.
+fn features_with(of_a_person: bool, talks_kept: bool) -> Vec<String> {
     let deliveries = cfg!(feature = "postgres") && of_a_person;
     let signals = deliveries.then(floor_signals).into_iter().flatten();
     // Both need the sessions in Postgres: its archive is what keeps read
@@ -1878,9 +1883,14 @@ pub(crate) fn desk_features(of_a_person: bool) -> Vec<String> {
         .chain(deliveries.then_some(DESK_SEARCH))
         .chain(deliveries.then_some(DESK_DM_THREADS))
         .chain(deliveries.then_some(DESK_THREAD_STARTS))
-        // A boss's channels are threads of its DM, kept where they are.
+        // A boss's threads are conversations of their own, each resumed
+        // alone: what Desks before helpers read these two as.
         .chain(deliveries.then_some(crate::boss::channels::FEATURE))
         .chain(deliveries.then_some(crate::boss::channels::RESUME_FEATURE))
+        // A boss's helpers are threads under the person's messages, and a
+        // reply in one of its threads goes to the helper there.
+        .chain(deliveries.then_some(crate::boss::helpers::FEATURE))
+        .chain(deliveries.then_some(crate::boss::helpers::THREADS_FEATURE))
         // A boss's quick replies reach the person while its turn runs, by
         // voice as soon as words.
         .chain(deliveries.then_some(crate::boss::quick::FEATURE))
@@ -1895,6 +1905,7 @@ pub(crate) fn desk_features(of_a_person: bool) -> Vec<String> {
                     workforce_desk::needs_you::SOURCES_FEATURE,
                     workforce_desk::sight::transcript::FEATURE,
                     workforce_common::channels::desk::DeskSignal::Appearance.feature(),
+                    workforce_common::channels::desk::DeskSignal::Voices.feature(),
                 ]
                 .into_iter(),
             )
@@ -1925,8 +1936,10 @@ pub(crate) fn desk_features(of_a_person: bool) -> Vec<String> {
                 .then(|| workforce_common::channels::desk::DeskSignal::Calendars.feature()),
         )
         .chain(
-            (deliveries && talks_kept())
-                .then(|| workforce_common::channels::desk::DeskSignal::Talks.feature()),
+            (deliveries && talks_kept)
+                .then_some(talks_features())
+                .into_iter()
+                .flatten(),
         )
         .chain(
             (deliveries && slack_drafts_kept())
@@ -1947,6 +1960,8 @@ const DM_ALONE: &[&str] = &[
     DESK_DM_THREADS,
     crate::boss::channels::FEATURE,
     crate::boss::channels::RESUME_FEATURE,
+    crate::boss::helpers::FEATURE,
+    crate::boss::helpers::THREADS_FEATURE,
     DESK_THREAD_STARTS,
     DESK_DELETE,
     DESK_EDIT,
@@ -1962,6 +1977,13 @@ fn conversation_features(of_a_person: bool, channel: &str) -> Vec<String> {
             .collect(),
         false => offered,
     }
+}
+
+/// What a hub that keeps talks between agents declares: that it tells of
+/// them, and that they are held to the other hub's limits.
+fn talks_features() -> [&'static str; 2] {
+    use workforce_common::channels::desk::{DeskSignal, TALKS_HELD_FEATURE};
+    [DeskSignal::Talks.feature(), TALKS_HELD_FEATURE]
 }
 
 /// Whether this hub keeps its people's talks between agents.
@@ -2299,6 +2321,24 @@ mod desk_frame_tests {
             ] {
                 assert!(desk_features(of_a_person).iter().any(|f| f == feature));
             }
+        }
+    }
+
+    /// Apart from the talks' own feature, which hubs that sent them with all
+    /// the person's powers declare too: a Desk promises limits only by it.
+    #[test]
+    fn a_desk_is_told_that_talks_are_held_to_the_other_hubs_limits() {
+        for feature in ["desk.talks", "desk.talks_held"] {
+            let told = |of_a_person, kept| {
+                features_with(of_a_person, kept)
+                    .iter()
+                    .any(|f| f == feature)
+            };
+            assert!(told(true, true), "{feature}");
+            assert!(!told(true, false), "{feature}: it keeps none");
+            assert!(!told(false, true), "{feature}: not to a group");
+            // No test installs the hub's talks.
+            assert!(!desk_features(true).iter().any(|f| f == feature));
         }
     }
 

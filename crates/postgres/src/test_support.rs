@@ -254,6 +254,40 @@ where
     .await;
 }
 
+/// What `doing` comes to when `tx` is held open until `doing` waits on it,
+/// and is committed then: what `tx` wrote lands just there.
+pub async fn once_waited_on<T: Send + 'static>(
+    tx: deadpool_postgres::Transaction<'_>,
+    doing: impl std::future::Future<Output = T> + Send + 'static,
+) -> T {
+    let limit = std::time::Duration::from_secs(30);
+    let doing = tokio::spawn(doing);
+    tokio::time::timeout(limit, async {
+        loop {
+            let waits: bool = tx
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted \
+                     AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            if waits {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("it waits on the write");
+    tx.commit().await.unwrap();
+    tokio::time::timeout(limit, doing)
+        .await
+        .expect("it ends once the write lands")
+        .unwrap()
+}
+
 /// [`with_test_pool`] for a test that builds its own pools, given how to
 /// reach its database. The test is boxed: an unoptimized one can be most of
 /// its thread's stack.

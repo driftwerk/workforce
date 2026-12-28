@@ -46,6 +46,11 @@ pub fn is_ask(item: &WorkItem) -> bool {
         .is_some_and(|s| s.starts_with(SOURCE))
 }
 
+/// The key of the notice of the person's words `ask` is the ask of.
+pub fn words_key(ask: &WorkItem) -> Option<&str> {
+    ask.source.as_deref()?.strip_prefix(SOURCE)
+}
+
 /// The thread of the person's DM the words of `ask` were said in, if any:
 /// where what is said of it goes.
 pub fn thread(ask: &WorkItem) -> Option<String> {
@@ -73,11 +78,22 @@ pub fn ask_handle(n: &Notice) -> Option<String> {
         .then(|| handle(ask_id(n.notice.conversation, &n.notice.dedupe)))
 }
 
-/// The ask of `n`, when it is the person's words, made at `now`: open, the
-/// boss's, titled by their first line with all of them in its detail.
+/// The ask of `n`, when it is the person's words, made at `now`, held by
+/// `c` ([`asked`]).
 fn ask_of(c: &Conversation, n: &Notice, now: DateTime<Utc>) -> Option<WorkItem> {
-    let words = (n.notice.kind == NoticeKind::Person).then(|| words_of(&n.notice.text))?;
-    let dedupe = &n.notice.dedupe;
+    asked(c.id, c.root(), &n.notice, now).map(|ask| WorkItem {
+        held_by: c.holds(),
+        ..ask
+    })
+}
+
+/// The ask of `notice`, when it is the person's words given the
+/// conversation `to` of the family whose main is `root`, made at `now`:
+/// open, main's and the boss's, titled by their first line with all of them
+/// in its detail.
+pub fn asked(to: Uuid, root: Uuid, notice: &NewNotice, now: DateTime<Utc>) -> Option<WorkItem> {
+    let words = (notice.kind == NoticeKind::Person).then(|| words_of(&notice.text))?;
+    let dedupe = &notice.dedupe;
     Some(WorkItem {
         kind: ItemKind::Ask,
         title: first_line(&words),
@@ -85,8 +101,7 @@ fn ask_of(c: &Conversation, n: &Notice, now: DateTime<Utc>) -> Option<WorkItem> 
             .map(|w| clip(&w, TEXT_MAX))
             .unwrap_or_default(),
         source: Some(format!("{SOURCE}{dedupe}")),
-        held_by: c.holds(),
-        ..blank(ask_id(c.id, dedupe), c.root(), n.notice.at, now)
+        ..blank(ask_id(to, dedupe), root, notice.at, now)
     })
 }
 
@@ -102,7 +117,7 @@ pub async fn track(store: &dyn BossStore, c: &Conversation, given: &[Notice]) ->
 }
 
 /// Whether `item` is an ask the boss holds itself, open or taken on.
-fn the_boss_holds(item: &WorkItem) -> bool {
+pub(crate) fn the_boss_holds(item: &WorkItem) -> bool {
     is_ask(item)
         && matches!(item.state, ItemState::Open | ItemState::Doing)
         && item.holder == Holder::Boss
@@ -174,22 +189,23 @@ fn asked_of<'a>(c: &Conversation, item: &'a WorkItem) -> Option<Via<'a>> {
     }
 }
 
-/// Saves `ask` done at `now`, shown by `evidence`.
-async fn close(
+/// Saves `ask` done at `now`, shown by `evidence`: whether it was, not when
+/// it is gone or another conversation took it meanwhile.
+pub(crate) async fn close(
     store: &dyn BossStore,
     ask: WorkItem,
     evidence: &str,
     now: DateTime<Utc>,
-) -> Result<()> {
-    store
+) -> Result<bool> {
+    Ok(store
         .save_item(&WorkItem {
             state: ItemState::Done,
             evidence: Some(evidence.into()),
             done_at: Some(now),
             ..ask
         })
-        .await?;
-    Ok(())
+        .await?
+        .is_some())
 }
 
 /// How far back the person's words a running turn was given are looked for.
@@ -225,15 +241,18 @@ pub(crate) fn given_this_turn(c: &Conversation, n: &Notice) -> bool {
     given_to(&answering(c), n)
 }
 
-/// Closes as answered the asks of the person's words given to `c`'s
-/// running turn, or to the turn it was given to answer, that the boss
-/// holds, said where it named `place` ([`Via::said_in`]) or anywhere when it
-/// named none, now it has told the person there it is done with them; their
-/// handles.
-async fn told(store: &dyn BossStore, c: &Conversation, place: Option<&str>) -> Result<Vec<String>> {
+/// The open asks of the person's words given to `c`'s running turn, or to
+/// the turn it was given to answer, that `c` holds itself, said where it
+/// named `place` ([`Via::said_in`]) or anywhere when it named none: what a
+/// tell of its there answers.
+pub(crate) async fn given_open(
+    store: &dyn BossStore,
+    c: &Conversation,
+    place: Option<&str>,
+) -> Result<Vec<WorkItem>> {
     let turns = answering(c);
     let now = store.now().await?;
-    let mut closed = Vec::new();
+    let mut open = Vec::new();
     for n in store
         .person_words(c.id, now - GIVEN_WITHIN)
         .await?
@@ -245,16 +264,97 @@ async fn told(store: &dyn BossStore, c: &Conversation, place: Option<&str>) -> R
             })
         })
     {
-        let open = store
+        let held = store
             .item(ask_id(c.id, &n.notice.dedupe))
             .await?
-            .filter(|i| i.conversation == c.root() && the_boss_holds(i));
-        if let Some(ask) = open {
-            closed.push(handle(ask.id));
-            close(store, ask, ANSWERED, now).await?;
+            .filter(|i| holds(c, i));
+        open.extend(held);
+    }
+    Ok(open)
+}
+
+/// What a session start is refused with when the person's request it is
+/// for has no name yet and the start gives it none.
+pub const UNNAMED: &str = "Not started: name this piece of work in a few words (name).";
+
+/// The person's request a session `c` starts is for: the ask `c` answers,
+/// when it is a helper, else the one open ask of theirs given its running
+/// turn, if just one is.
+async fn started_for(store: &dyn BossStore, c: &Conversation) -> Result<Option<WorkItem>> {
+    let ask = match c.child.as_ref().and_then(|k| k.helps()) {
+        Some(own) => store.item(own).await?,
+        None => match given_open(store, c, None).await?.as_slice() {
+            [one] => Some(one.clone()),
+            _ => None,
+        },
+    };
+    Ok(ask.filter(is_ask))
+}
+
+/// Names the person's request a session `c` starts is for
+/// ([`started_for`]) `named`, when it has no name yet; why not, said to the
+/// boss, when it has none and `named` gives it none it can take. Its title,
+/// their own words, stays as it is.
+pub(crate) async fn named_for_start(
+    store: &dyn BossStore,
+    c: &Conversation,
+    named: Option<&str>,
+) -> std::result::Result<(), String> {
+    let unread = |e: eyre::Report| {
+        tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the request a session is started for couldn't be read");
+        "Not started: Desk couldn't read the request it is for; try again in a moment.".to_string()
+    };
+    let Some(ask) = started_for(store, c)
+        .await
+        .map_err(unread)?
+        .filter(|a| a.name.is_none())
+    else {
+        return Ok(());
+    };
+    let name = match named.map(str::trim).filter(|n| !n.is_empty()) {
+        Some(said) => super::work_name(said).map_err(|why| format!("Not started: {why}"))?,
+        None => return Err(UNNAMED.into()),
+    };
+    store
+        .name_item(ask.id, ask.conversation, &name)
+        .await
+        .map_err(unread)?;
+    Ok(())
+}
+
+/// Closes as answered the asks `named` that `c` holds open, or those
+/// [`given_open`] gives when it names none, now `c`'s boss has told the
+/// person it is done with them; their handles.
+async fn told(
+    store: &dyn BossStore,
+    c: &Conversation,
+    place: Option<&str>,
+    named: &[Uuid],
+) -> Result<Vec<String>> {
+    let now = store.now().await?;
+    let open = match named {
+        [] => given_open(store, c, place).await?,
+        named => {
+            let mut held = Vec::with_capacity(named.len());
+            for id in named {
+                held.extend(store.item(*id).await?.filter(|i| holds(c, i)));
+            }
+            held
+        }
+    };
+    let mut closed = Vec::new();
+    for ask in open {
+        let id = ask.id;
+        if close(store, ask, ANSWERED, now).await? {
+            closed.push(handle(id));
         }
     }
     Ok(closed)
+}
+
+/// Whether `ask` is one of the person's that `c` holds open itself.
+fn holds(c: &Conversation, ask: &WorkItem) -> bool {
+    ask.conversation == c.root() && ask.held_by == c.holds() && the_boss_holds(ask)
 }
 
 /// `said`, what a post of the boss's to the person of `c` that reached
@@ -268,13 +368,26 @@ pub async fn told_with(
     done: bool,
     place: Option<&str>,
 ) -> String {
+    told_naming(store, c, said, done, place, &[]).await
+}
+
+/// [`told_with`], closing those of the asks it answers `named` alone when
+/// it names any.
+pub async fn told_naming(
+    store: &dyn BossStore,
+    c: &Conversation,
+    said: String,
+    done: bool,
+    place: Option<&str>,
+    named: &[Uuid],
+) -> String {
     if let Err(e) = replied(store, c, place).await {
         tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "a boss's reply to the person wasn't kept on their asks");
     }
     if !done {
         return said;
     }
-    match told(store, c, place).await {
+    match told(store, c, place, named).await {
         Ok(closed) if !closed.is_empty() => {
             format!("{said} Closed as answered: ask {}.", closed.join(", "))
         }

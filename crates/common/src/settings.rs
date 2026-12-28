@@ -6689,8 +6689,9 @@ pub struct SubscriptionConfig {
     #[serde(default = "default_max_concurrent_completions")]
     pub max_concurrent_completions: u32,
     /// Agent turns on a CLI route (`claude-code` or `codex`) generating at
-    /// once; a turn waiting on a tool call or an approval holds none. `0` is
-    /// unbounded.
+    /// once; a turn waiting on a tool call or an approval holds none. Desk's
+    /// main turns with the person have as many slots again of their own, so
+    /// they never wait behind other turns. `0` is unbounded.
     #[serde(default = "default_max_concurrent_cli_turns")]
     pub max_concurrent_cli_turns: u32,
 }
@@ -9878,6 +9879,12 @@ pub struct RemoteMcpConfig {
     /// stops working the moment its device is unpaired.
     #[serde(default)]
     pub allow_device_tokens: bool,
+    /// Whether a person's agents on other hubs may talk to the agents here
+    /// they can reach (`talk.*`), with any of their tokens. On by default: a
+    /// talk has a member's powers at most, asks nobody for an OK and starts
+    /// nothing that carries on after it.
+    #[serde(default = "yes")]
+    pub talks: bool,
 }
 
 impl Default for RemoteMcpConfig {
@@ -9890,6 +9897,7 @@ impl Default for RemoteMcpConfig {
             chat_default_wait_secs: default_remote_mcp_chat_default_wait_secs(),
             chat_max_wait_secs: default_remote_mcp_chat_max_wait_secs(),
             allow_device_tokens: false,
+            talks: true,
         }
     }
 }

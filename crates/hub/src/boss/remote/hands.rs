@@ -81,9 +81,11 @@ impl RemoteHands {
     }
 
     /// Readies or hands back `c`, a group's main boss conversation here,
-    /// its children with it, as its boss's config says it runs now. Only that config hands it back:
-    /// whatever else keeps its turns from running now (a link lapsed, the
-    /// person's record unread) leaves what waits for it as it is.
+    /// its children with it, as its boss's config says it runs now, the
+    /// threads an earlier build made of its DM retired. Only that config
+    /// hands it back: whatever else keeps its turns from running now (a link
+    /// lapsed, the person's record unread) leaves what waits for it as it
+    /// is.
     async fn ready_one(
         &self,
         state: &GatewayState,
@@ -108,6 +110,7 @@ impl RemoteHands {
                 self.bosses.bus.kick(c.id).await;
             }
         }
+        hands::retire(&self.bosses, service, c.id).await;
         Ok(())
     }
 }
@@ -215,6 +218,7 @@ impl Hands for RemoteHands {
             origin: Some(crate::boss_links::wake::ORIGIN),
             broadcast: state.broadcast_tx.clone(),
             free_within: FREE_WITHIN,
+            front_soft: None,
             crew: None,
         };
         self.turns.run(&service, c, input, turn, work, seat).await
@@ -237,10 +241,6 @@ impl Hands for RemoteHands {
             tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the boss's word to the person couldn't be posted");
         }
     }
-
-    /// A group's conversation for a Desk elsewhere keeps its work in one
-    /// conversation: that Desk shows it as one.
-    async fn spread(&self, _: &Conversation) {}
 
     async fn compact(&self, c: &Conversation) {
         let percent = self.wake(c).map_or(COMPACT_PERCENT, |w| w.compact_percent);
@@ -312,6 +312,18 @@ impl Hands for RemoteHands {
 
     async fn still_needs(&self, _: &Conversation, _: &str) -> bool {
         true
+    }
+
+    /// A group's conversation for a Desk elsewhere keeps no Watch or
+    /// helpers of its own here: nothing to keep up after its turns.
+    async fn keep_up(&self, _: &Conversation) {}
+
+    async fn stop_retired(&self, retired: &[Conversation]) {
+        let service = retired
+            .first()
+            .zip(self.state.upgrade())
+            .and_then(|(c, state)| state.registry.get(&c.key.agent));
+        hands::stopped_retired(service.as_deref(), retired).await;
     }
 
     fn timezone(&self) -> Tz {

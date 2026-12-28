@@ -1,4 +1,4 @@
-//! The tools of a boss that runs as one conversation (DW-868 §5.1): eighteen,
+//! The tools of a boss that runs as one conversation (DW-868 §5.1): nineteen,
 //! registered for the boss alone and bound to its scope. Each is written
 //! once over the crew; what it may do is weighed at each call by the level
 //! table ([`allowed`]), and every answer is said in its result, so nothing
@@ -28,11 +28,14 @@ use crate::desk_crew::CrewHub;
 /// answer is told back there.
 pub(crate) const CONVERSATION: &str = "conversation";
 
-/// The eighteen tools' names.
-pub const NAMES: [&str; 18] = [
+/// The tool that starts a session.
+const START: &str = "crew.start";
+
+/// The nineteen tools' names.
+pub const NAMES: [&str; 19] = [
     "crew.sessions",
     "crew.read",
-    "crew.start",
+    START,
     "crew.send",
     "crew.control",
     "crew.decide",
@@ -42,6 +45,7 @@ pub const NAMES: [&str; 18] = [
     "crew.watch",
     super::work::NAME,
     super::channels::NAME,
+    super::helpers::NAME,
     "crew.ask_person",
     "crew.tell_person",
     "crew.react",
@@ -68,6 +72,9 @@ pub fn for_boss(
                     store.clone(),
                     agent,
                 )),
+                super::helpers::NAME => {
+                    Arc::new(super::helpers::HelperTool::new(crew, store.clone(), agent))
+                }
                 _ => Arc::new(BossTool {
                     name,
                     crew: Arc::downgrade(crew),
@@ -94,6 +101,7 @@ impl BossTool {
         let crew = self.crew.upgrade().ok_or("Desk is not running.")?;
         let call = route(self.name, input)?;
         let b = crew.conversing_bound(&self.agent, &self.scope)?;
+        let named = input["name"].as_str();
         match call {
             Call::Own(tool, input) if tool == crate::desk_crew::cadence_tool::NAME => {
                 let c = self.conversation().await?;
@@ -121,14 +129,30 @@ impl BossTool {
                 thread,
                 kind,
                 done,
+                asks,
             } => {
                 let c = self.conversation().await?;
-                crew.tell_person(&b, &c, &text, thread.as_deref(), kind, done)
-                    .await
+                let told = crate::desk_crew::conversing::Telling {
+                    text: &text,
+                    place: thread.as_deref(),
+                    kind,
+                    done,
+                    asks: &asks,
+                };
+                crew.tell_person(&b, &c, told).await
             }
             Call::Roundup(written) => {
                 let c = self.conversation().await?;
                 let bosses = crew.bosses().ok_or("Not posted: Desk is not running.")?;
+                let c = match c.child.as_ref().filter(|k| k.watch) {
+                    Some(watch) => self
+                        .store
+                        .conversation(watch.parent)
+                        .await
+                        .map_err(unread)?
+                        .ok_or("Not posted: your main conversation is gone.")?,
+                    None => c,
+                };
                 let hands = super::hands::HubHands::new(&crew, bosses.clone());
                 super::roundup::by_boss(self.store.as_ref(), &hands, &c, &written)
                     .await
@@ -143,6 +167,9 @@ impl BossTool {
                 // than what the boss decided on.
                 let since = self.store.now().await.map_err(unread)?;
                 let (c, turn) = self.turn().await?;
+                if self.name == START {
+                    super::work::asks::named_for_start(self.store.as_ref(), &c, named).await?;
+                }
                 let b = b.in_turn(turn);
                 crew.act_conversing(self.store.as_ref(), &c, since, &b, tool, &input)
                     .await
@@ -242,7 +269,7 @@ fn describe(name: &str) -> &'static str {
     match name {
         "crew.sessions" => "The sessions you oversee: each one's name, state, what it's doing and asks (with approval ids), its folder or machine, engine and login, whether you run it, and slots (how many you run are starting or working, of your limit). logins: true adds the person's logins.",
         "crew.read" => "One session in depth (session_id): its last prompt and whole reply, pending request and transcript tail; facet for transcript, logs, git, records or glance. message_id reads one line message whole; agent_id an agent's DM with the person. notifications: true reads what the agents popped up for the person and the reminders that fired, newest first, and what became of each: for \"what was that notification?\" or who sent it. digest_id reads a turn's whole reply a page at a time (offset: next_offset), with its card; session_id with turns gives that session's last cards, newest first: for \"what has it been doing?\" or \"what exactly did it say?\". rich_output: true gives the syntax of the rich blocks this chat draws (tables, charts, forms and the others): read it before you write one.",
-        "crew.start" => "Start a real session the person can watch, which you run: folder and goal, engine and model only when the person named one, worktree for a branch of its own, review_of or pull_request for a pull request's work. ticket starts it for a ready ticket; from hands a session's work to another engine; take_on runs a session the person runs, for them. The result says what Desk did, or why not.",
+        START => "Start a real session the person can watch, which you run: folder and goal, engine and model only when the person named one, worktree for a branch of its own, review_of or pull_request for a pull request's work. ticket starts it for a ready ticket; from hands a session's work to another engine; take_on runs a session the person runs, for them. name is a short name for the work in plain words: it names the session, and the person's request it is for (a helper's, or the one open in your turn), which needs one when it has none yet. The result says what Desk did, or why not.",
         "crew.send" => "Tell or ask a session (session_id) or an agent (agent_id) something: kind tell (default) or ask; reply_to answers a session's question on its line; urgent gets it in now with its next step. The result says where it stands: sent, queued (and on what), held, or not sent and why. A queued message goes in by itself: never send it again.",
         "crew.control" => "Act on a session (session_id): stop, interrupt, resume, restart (prompt optional), close, set_mode (mode), switch_login (login) or release (let the person run it). close takes several at once in session_ids. When the person asked you to close sessions or clean them up, close with person_asked: true (and no session_id or session_ids, every one you run but those asking them something): each closes now, or by itself once a tool call under way ends (within minutes at most), and what it waited on them for closes with it. Never ask the person to close one themselves. The result says what Desk did, or why not.",
         "crew.decide" => "Answer a session's permission request (session_id, approval_id): allow or deny, with reason. always allows what is like it for the rest of the session, where its engine offers that. What stays the person's is refused, and it waits for them.",

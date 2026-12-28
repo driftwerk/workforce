@@ -17,6 +17,7 @@ use super::{
     OnLine, PERSONS,
 };
 use crate::boss::store::{NewNotice, NoticeKind};
+use crate::desk_crew::left::Left;
 use crate::desk_crew::relayed_decide::Asking;
 use crate::desk_crew::relayed_work::{Frame, Run, Taken};
 use crate::desk_crew::CrewHub;
@@ -104,7 +105,8 @@ impl Heard {
 
 /// What `t`, a take from `machine` made at `now`, tells the boss of the
 /// sessions it runs there: what they did, what they ask and tell it on
-/// Desk's line, what of its own never went in, and which have gone quiet.
+/// Desk's line, the requests it may answer (but one its decision call left,
+/// told as [`left`] with why), what of its own never went in, and which have gone quiet.
 pub(crate) fn taken(machine: &str, t: &Taken, now: DateTime<Utc>) -> Vec<Heard> {
     let run = |s: Uuid| t.sessions.iter().find(|r| r.id == s);
     let events = t.events.iter().filter_map(|e| {
@@ -148,6 +150,31 @@ pub(crate) fn taken(machine: &str, t: &Taken, now: DateTime<Utc>) -> Vec<Heard> 
                 about: None,
                 dedupe,
                 text,
+                at: now,
+                digest: None,
+            },
+        ))
+    });
+    // The same row as [`asking`]'s, whichever is heard first.
+    let requests = t.requests.iter().filter_map(|q| {
+        if q.kind.as_deref() == Some(crate::desk_crew::relayed_work::LEFT) {
+            return None;
+        }
+        let r = run(q.subject)?;
+        let name = word(&r.name);
+        Some(Heard::new(
+            machine,
+            r.id,
+            Draft {
+                kind: NoticeKind::Request,
+                about: None,
+                dedupe: format!("request:{}", q.id),
+                text: format!(
+                    "{} waits on your decision:\n{}\nAllow or deny it with crew.decide (request {}).",
+                    asker(machine, r.id, &name).named,
+                    quoted(&q.line, &from_session(&name)),
+                    word(&q.id)
+                ),
                 at: now,
                 digest: None,
             },
@@ -202,7 +229,12 @@ pub(crate) fn taken(machine: &str, t: &Taken, now: DateTime<Utc>) -> Vec<Heard> 
             },
         ))
     });
-    events.chain(said).chain(unsent).chain(quiet).collect()
+    events
+        .chain(said)
+        .chain(requests)
+        .chain(unsent)
+        .chain(quiet)
+        .collect()
 }
 
 /// What event `e` of `r`, a session on `machine`, tells its boss.
@@ -272,6 +304,103 @@ pub(crate) fn asking(machine: &str, a: &Asking) -> Heard {
             digest: None,
         },
     )
+}
+
+/// The notice of note `id`, `left` of a request by its boss's decision call
+/// on a machine: why no call decides it, or decides it slowly, and what the
+/// boss can still do. None for what is about no request.
+pub(crate) fn left(machine: &str, id: Uuid, left: &Left, now: DateTime<Utc>) -> Option<Heard> {
+    let of = left.of()?;
+    let (session, ask, why, then) = match left {
+        Left::Waits {
+            session, ask, why, ..
+        } if of.terminal => (
+            session,
+            Some(ask),
+            Some(why),
+            format!(
+                "It still waits, and no answer from Desk reaches it. To decide it still, {}.",
+                crate::desk_crew::left::CLEARS_IT
+            ),
+        ),
+        Left::Waits {
+            session, ask, why, ..
+        } => (
+            session,
+            Some(ask),
+            Some(why),
+            format!(
+                "It waits, and no decision call is deciding it now: it was left to the person. If \
+                 the person's directives let you allow it, do so with crew.decide (request {}): \
+                 its checks, a hold and the jobs your sessions hold are looked at again, and you \
+                 are told if one of them refuses it. Desk holds it for an hour unless set \
+                 otherwise; then only its session's terminal can answer it.",
+                of.approval
+            ),
+        ),
+        Left::Slow {
+            session,
+            ask,
+            why,
+            given_up: false,
+            ..
+        } => (
+            session,
+            Some(ask),
+            Some(why),
+            format!(
+                "It still waits: you can decide it yourself now with crew.decide (request {}).",
+                of.approval
+            ),
+        ),
+        Left::Slow {
+            session, ask, why, ..
+        } => (
+            session,
+            Some(ask),
+            Some(why),
+            "It was turned down for now, not on its merits, and its session goes on without it."
+                .to_string(),
+        ),
+        Left::YoursAgain { session, .. } => (
+            session,
+            None,
+            None,
+            format!(
+                "Act fully lapsed for you there before what you decided was done, so it wasn't: the \
+                 request still waits, and was left to the person. Once Act fully is in force again \
+                 you can decide it with crew.decide (request {}).",
+                of.approval
+            ),
+        ),
+        _ => return None,
+    };
+    let name = word(session);
+    let from = from_session(&name);
+    let mut lines = vec![format!(
+        "{} asked for this, and your decision call for it didn't settle it:",
+        asker(machine, of.session, &name).named
+    )];
+    lines.extend(ask.map(|ask| quoted(ask, &from)));
+    lines.extend(why.map(|why| format!("What was said of it:\n{}", quoted(why, &from))));
+    lines.extend(
+        of.failed
+            .as_deref()
+            .map(|f| format!("Why the call failed:\n{}", quoted(f, &from))),
+    );
+    lines.push(then);
+    Some(Heard::new(
+        machine,
+        of.session,
+        Draft {
+            kind: NoticeKind::Request,
+            about: None,
+            dedupe: format!("left:{id}"),
+            text: lines.join("\n"),
+            at: now,
+            digest: None,
+        },
+    ))
 }
 
 /// Records `heard` in the conversation the boss `service`, overseeing as

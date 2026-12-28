@@ -1,9 +1,13 @@
-//! `/api/desk/conversations/{agent}/channels` (DW-927 §8): the person's
-//! channels with a boss that runs as one conversation, listed, opened,
-//! given their words in main, marked done, archived or open again, and
-//! stopped or resumed one at a time. Each is the asker's own: a channel of
-//! another's family is no channel of theirs. How far the person has read
-//! one is its thread's read point, moved as any Desk conversation's is.
+//! `/api/desk/conversations/{agent}/channels` (DW-927 §8): the children of
+//! the person's conversation with a boss that runs as one, its helpers and
+//! Watch, listed, and stopped or resumed one at a time. Work channels are
+//! retired (DW-1231 §3.5): none is listed, and opening, moving words to,
+//! marking, stopping or resuming one is answered 410 Gone, so an older Desk
+//! shows none and says why. Each is the asker's own: a child of another's
+//! family is none of theirs. How far the person has read one is its
+//! thread's read point, moved as any Desk conversation's is.
+
+use std::collections::HashSet;
 
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -18,11 +22,11 @@ use workforce_common::session::{MessageRole, SessionStore};
 use workforce_desk::{ConversationRead, ConversationUnread};
 use workforce_nats::chat::TurnControl;
 
-use super::{asker, boss_of, failed, refusal, refused, theirs, Asked, Routes, S};
-use crate::boss::channels::{self, Event, ARCHIVE_AFTER, FULL, OFF};
+use super::{asker, boss_of, failed, refusal, theirs, Asked, Routes, S};
+use crate::boss::channels::{self, ARCHIVE_AFTER};
 use crate::boss::resume::Resumed;
-use crate::boss::store::{ChannelState, Conversation, Holder, PauseWhy, WorkItem};
-use crate::boss::{slack, updates, work, Bosses};
+use crate::boss::store::{Charge, Child, Conversation, Holder, PauseWhy, WorkItem};
+use crate::boss::{board, slack, work, Bosses};
 use crate::serve::AgentService;
 
 /// A session at work on a channel's work, as its list shows it.
@@ -38,12 +42,22 @@ struct ShownSession {
 struct ShownChannel {
     conversation: Uuid,
     item: Option<Uuid>,
+    /// The person's message a helper answers, by its ask: a helper is a
+    /// thread under it, never a piece of work, so its `item` is none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    helps: Option<Uuid>,
     handle: Option<String>,
     anchor: String,
     title: String,
+    /// The short name a helper's thread is shown by: its ask's, else the
+    /// start of the ask's title (DW-1231 §2.2).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
     ticket: Option<String>,
     /// Its ticket's title, where this hub's Desk has the ticket.
     ticket_title: Option<String>,
+    /// The pull request of its work: a helper's ask's, else the first under
+    /// the ask, else the first of the open work it holds.
     pr: Option<String>,
     opened_at: DateTime<Utc>,
     /// When a done one is archived.
@@ -59,6 +73,8 @@ struct ShownChannel {
     running: bool,
     /// Its notices wait for one of its family's slots.
     queued: bool,
+    /// The sessions at its work, each once: a helper's are those it started
+    /// and those holding the open work of its ask or that it holds.
     sessions: Vec<ShownSession>,
     replies: usize,
     last_at: Option<DateTime<Utc>>,
@@ -87,22 +103,16 @@ pub(super) struct Listing {
     archived: Option<String>,
 }
 
-/// What the person asks a channel to be opened for: a piece of work at the
-/// top of main's list, or new work by its title.
-#[derive(Deserialize)]
-pub(super) struct Opening {
-    item: Option<Uuid>,
-    title: Option<String>,
-}
+/// What a change to a work channel is answered with in words.
+const RETIRED: &str = "work channels are retired";
 
-#[derive(Deserialize)]
-pub(super) struct Moving {
-    message: String,
-}
-
-#[derive(Deserialize)]
-pub(super) struct Stating {
-    state: String,
+/// What a change to a work channel is answered with, now they are retired.
+fn gone() -> Response {
+    (
+        StatusCode::GONE,
+        Json(json!({ "error": "channels_retired", "said": RETIRED })),
+    )
+        .into_response()
 }
 
 /// The person asking, their store, the boss, and their main conversations
@@ -132,16 +142,6 @@ async fn reached(r: &Routes, h: &HeaderMap, q: &Asked, agent: &str) -> Result<Re
 impl Reached {
     fn sessions(&self) -> &dyn SessionStore {
         self.service.sessions.as_ref()
-    }
-
-    /// The one main conversation asked of: refused when there is none, or
-    /// more than one and no scope said which.
-    fn main(&self) -> Result<&Conversation, (StatusCode, &'static str)> {
-        match self.mains.as_slice() {
-            [main] => Ok(main),
-            [] => Err((StatusCode::NOT_FOUND, "no_conversations")),
-            _ => Err((StatusCode::BAD_REQUEST, "say_scope")),
-        }
     }
 
     /// The asker's channel `id`, of one of their main conversations asked
@@ -189,10 +189,17 @@ pub(super) async fn list(
     let read = async {
         let mut mains = Vec::with_capacity(found.mains.len());
         for main in &found.mains {
-            let items = found.bosses.store.items(main.id, true).await?;
+            let items = found.bosses.store.items(main.id, false).await?;
             let mut shown = Vec::new();
-            for c in found.bosses.store.children(main.id, archived).await? {
-                shown.push(shown_channel(&r, &found, &items, &c, floor).await?);
+            for c in found
+                .bosses
+                .store
+                .children(main.id, archived)
+                .await?
+                .iter()
+                .filter(|c| c.child.as_ref().is_some_and(Child::hears_the_person))
+            {
+                shown.push(shown_channel(&r, &found, &items, c, floor).await?);
             }
             mains.push(OfMain {
                 scope: main.key.scope.clone(),
@@ -208,8 +215,8 @@ pub(super) async fn list(
     }
 }
 
-/// `c`, a child of a main whose work is `items`, as Desk lists it, read
-/// from `floor` on, when the person's reads are kept.
+/// `c`, a child of a main whose work, open and closed, is `items`, as Desk
+/// lists it, read from `floor` on, when the person's reads are kept.
 async fn shown_channel(
     r: &Routes,
     found: &Reached,
@@ -219,7 +226,24 @@ async fn shown_channel(
 ) -> eyre::Result<ShownChannel> {
     let store = found.bosses.store.as_ref();
     let child = c.child.as_ref().ok_or_else(|| eyre::eyre!("not a child"))?;
-    let item = child.item.and_then(|id| items.iter().find(|i| i.id == id));
+    let item = child
+        .item
+        .filter(|_| !child.helper)
+        .and_then(|id| items.iter().find(|i| i.id == id && i.state.is_open()));
+    let ask = child
+        .helps()
+        .and_then(|id| items.iter().find(|i| i.id == id));
+    let doing: Vec<&WorkItem> = match (item, ask) {
+        (Some(top), _) => std::iter::once(top)
+            .chain(work::under(items, top.id))
+            .collect(),
+        (None, Some(ask)) => helper_work(items, c.id, ask),
+        (None, None) => Vec::new(),
+    };
+    let charged = match ask {
+        Some(_) => store.charges_of(c.id).await?,
+        None => Vec::new(),
+    };
     let tally = store.tally(c.id).await?;
     let (read, unread) = floor.map_or((None, None), |floor| {
         crate::desk_reads::unread_on(
@@ -246,20 +270,10 @@ async fn shown_channel(
         .filter(|m| matches!(m.role, MessageRole::User | MessageRole::Assistant))
         .filter(|m| m.desk.as_ref().is_none_or(|d| !d.is_aside()))
         .collect();
-    let sessions = item
-        .map(|top| {
-            std::iter::once(top)
-                .chain(work::under(items, top.id))
-                .filter_map(|i| match i.holder {
-                    Holder::Session(id) => Some(shown_session(r, id)),
-                    _ => None,
-                })
-                .collect()
-        })
-        .unwrap_or_default();
     Ok(ShownChannel {
         conversation: c.id,
         item: item.map(|i| i.id),
+        helps: child.helps(),
         handle: item.map(|i| work::handle(i.id)),
         anchor: child.anchor.clone(),
         title: match (item, child.watch) {
@@ -267,9 +281,10 @@ async fn shown_channel(
             (None, true) => channels::WATCH_TITLE.into(),
             (None, false) => String::new(),
         },
+        name: ask.map(work::name_of),
         ticket: item.and_then(|i| i.ticket.clone()),
         ticket_title: ticket_title(r, item.and_then(|i| i.ticket.as_deref())).await,
-        pr: item.and_then(|i| i.pr.clone()),
+        pr: doing.iter().find_map(|i| i.pr.clone()),
         opened_at: c.created_at,
         archives_at: c.archives_at(item, ARCHIVE_AFTER),
         slack: slack::permalink(&found.service, store, c)
@@ -288,7 +303,7 @@ async fn shown_channel(
         resumable: c.pause.as_ref().is_some_and(|p| p.why.resumable()),
         running: tally.given > 0,
         queued: tally.given == 0 && tally.pending > 0 && c.pause.is_none(),
-        sessions,
+        sessions: sessions_at(r, &doing, &charged),
         replies: said.len(),
         last_at: said.last().map(|m| m.timestamp),
         needs: store.open_asks(c.id, NEEDS_COUNTED).await?.len(),
@@ -298,6 +313,39 @@ async fn shown_channel(
         read,
         unread,
     })
+}
+
+/// The work of `items` helper `helper` is at for its ask `ask`, each once:
+/// the ask, everything under it, then the open work the helper holds, so
+/// what it closed for an earlier ask is left out.
+fn helper_work<'a>(items: &'a [WorkItem], helper: Uuid, ask: &'a WorkItem) -> Vec<&'a WorkItem> {
+    let mut seen = HashSet::new();
+    std::iter::once(ask)
+        .chain(work::under(items, ask.id))
+        .chain(
+            items
+                .iter()
+                .filter(|i| i.held_by == Some(helper) && i.state.is_open()),
+        )
+        .filter(|i| seen.insert(i.id))
+        .collect()
+}
+
+/// The sessions holding the open work of `doing`, then those `charged`,
+/// each once.
+fn sessions_at(r: &Routes, doing: &[&WorkItem], charged: &[Charge]) -> Vec<ShownSession> {
+    let mut seen = HashSet::new();
+    doing
+        .iter()
+        .filter(|i| i.state.is_open())
+        .filter_map(|i| match i.holder {
+            Holder::Session(id) => Some(id),
+            _ => None,
+        })
+        .chain(charged.iter().filter_map(|c| board::session_of(&c.session)))
+        .filter(|id| seen.insert(*id))
+        .map(|id| shown_session(r, id))
+        .collect()
 }
 
 /// The person's timezone, as this hub's Desk keeps it.
@@ -329,163 +377,119 @@ fn shown_session(r: &Routes, id: Uuid) -> ShownSession {
     }
 }
 
+/// Opening a work channel, refused once the asker is known.
 pub(super) async fn open(
     State(r): S,
     h: HeaderMap,
     Path(agent): Path<String>,
     Query(q): Query<Asked>,
-    Json(body): Json<Opening>,
 ) -> Response {
-    let found = match reached(&r, &h, &q, &agent).await {
-        Ok(found) => found,
-        Err(refused) => return refused,
-    };
-    let main = match found.main() {
-        Ok(main) => main.clone(),
-        Err((status, error)) => return refusal(status, error),
-    };
-    let Some(base) =
-        boss_of(&r, &found.person, &agent, q.scope.as_deref()).map(|b| b.cadence(&r.state))
-    else {
-        return refusal(StatusCode::NOT_FOUND, "no_boss");
-    };
-    let store = found.bosses.store.as_ref();
-    let on = updates::of(store, &main, base).await.channels;
-    match channels::kept(found.sessions(), &main, on) {
-        Ok(true) => {}
-        Ok(false) if on => return refused(channels::UNSHOWN),
-        Ok(false) => return refused(OFF),
-        Err(e) => return failed(e),
-    }
-    let item = match (body.item, body.title.as_deref().map(str::trim)) {
-        (Some(id), _) => match store.item(id).await {
-            Ok(Some(item)) if item.conversation == main.id => item,
-            Ok(_) => return refusal(StatusCode::NOT_FOUND, "no_item"),
-            Err(e) => return failed(e),
-        },
-        (None, Some(title)) if !title.is_empty() => {
-            let now = Utc::now();
-            let new = WorkItem {
-                title: work::clip(title, work::TITLE_MAX),
-                ..work::blank(Uuid::new_v4(), main.id, now, now)
-            };
-            match store.add_item(&new).await {
-                Ok(item) => item,
-                Err(e) => return failed(e),
-            }
-        }
-        _ => return refused("Say the work to open a channel for: its item, or a title."),
-    };
-    if !item.state.is_open() || item.parent.is_some() {
-        return refused("A channel is for open work at the top of the list.");
-    }
-    match channels::room(store, &main).await {
-        Ok(true) => {}
-        Ok(false) if item.held_by.is_some() => {}
-        Ok(false) => return refused(FULL),
-        Err(e) => return failed(e),
-    }
-    match channels::open(&found.bosses, found.sessions(), &main, &item).await {
-        Ok(c) => Json(json!({ "conversation": c.id, "item": item.id })).into_response(),
-        Err(e) => failed(e),
+    match reached(&r, &h, &q, &agent).await {
+        Ok(_) => gone(),
+        Err(refused) => refused,
     }
 }
 
-pub(super) async fn moved(
+/// Moving words to, or marking, the asker's work channel `id`, refused
+/// once it is known to be theirs.
+pub(super) async fn changed(
     State(r): S,
     h: HeaderMap,
     Path((agent, id)): Path<(String, Uuid)>,
     Query(q): Query<Asked>,
-    Json(body): Json<Moving>,
 ) -> Response {
-    let (found, channel) = match mine(&r, &h, &q, &agent, id).await {
-        Ok(found) => found,
-        Err(refused) => return refused,
-    };
-    match channels::moved(&found.bosses, found.sessions(), &channel, &body.message).await {
-        Ok(name) => Json(json!({ "moved": name })).into_response(),
-        Err(e) => {
-            tracing::info!(conversation = %id, error = %format!("{e:#}"), "the person's words weren't moved to their channel");
-            refusal(StatusCode::NOT_FOUND, "no_message")
-        }
+    match mine(&r, &h, &q, &agent, id).await {
+        Ok(_) => gone(),
+        Err(refused) => refused,
     }
 }
 
-pub(super) async fn stated(
-    State(r): S,
-    h: HeaderMap,
-    Path((agent, id)): Path<(String, Uuid)>,
-    Query(q): Query<Asked>,
-    Json(body): Json<Stating>,
-) -> Response {
-    let Ok(state) = ChannelState::parse(body.state.trim()) else {
-        return refused("A channel is open, done or archived.");
-    };
-    let (found, channel) = match mine(&r, &h, &q, &agent, id).await {
-        Ok(found) => found,
-        Err(refused) => return refused,
-    };
-    let changed = async {
-        let was = channel.child.as_ref().map(|c| c.state);
-        let now = found.bosses.store.set_channel_state(id, state).await?;
-        if state != ChannelState::Open && was == Some(ChannelState::Open) {
-            let said = format!("The person marked it {}.", state.as_str());
-            let key = found
-                .bosses
-                .store
-                .now()
-                .await?
-                .timestamp_millis()
-                .to_string();
-            channels::tell_main(&found.bosses, &channel, Event::Closed, &key, &said).await?;
-        }
-        eyre::Ok(now)
-    };
-    match changed.await {
-        Ok(Some(c)) => Json(json!({
-            "conversation": c.id,
-            "channel_state": c.child.map(|c| c.state.as_str()),
-        }))
-        .into_response(),
-        Ok(None) => refusal(StatusCode::NOT_FOUND, "no_channel"),
-        Err(e) => failed(e),
-    }
-}
-
+/// Stops the asker's helper or Watch `id`.
 pub(super) async fn stop(
     State(r): S,
     h: HeaderMap,
     Path((agent, id)): Path<(String, Uuid)>,
     Query(q): Query<Asked>,
 ) -> Response {
-    let (found, channel) = match mine(&r, &h, &q, &agent, id).await {
-        Ok(found) => found,
-        Err(refused) => return refused,
-    };
-    if let Err(e) = found.bosses.store.pause(id, PauseWhy::Stop, None).await {
-        return failed(e);
+    match heard(&r, &h, &q, &agent, id).await {
+        Ok(found) => stopped(&r, &q, &agent, found).await,
+        Err(refused) => refused,
     }
-    if let Some(boss) = boss_of(&r, &found.person, &agent, q.scope.as_deref()) {
-        let nats = r.state.nats.as_ref();
-        crate::gateway::steer(nats, boss.service(), &id.to_string(), TurnControl::Cancel).await;
-    }
-    Json(json!({ "conversation": channel.id, "stopped": true })).into_response()
 }
 
-/// Lifts channel `id`'s Stop, or its pause for failing turns, and wakes it:
-/// what was lifted, if anything. A pause the person's stop of everything,
-/// their plan or channels off holds it in stays.
+/// Stops the asker's helper `id` (DW-1231 §2.3): the thread's Stop.
+pub(super) async fn stop_helper(
+    State(r): S,
+    h: HeaderMap,
+    Path((agent, id)): Path<(String, Uuid)>,
+    Query(q): Query<Asked>,
+) -> Response {
+    match helper(&r, &h, &q, &agent, id).await {
+        Ok(found) => stopped(&r, &q, &agent, found).await,
+        Err(refused) => refused,
+    }
+}
+
+/// Pauses `child`, found for the asker, with their Stop, and cancels its
+/// turn wherever it runs.
+async fn stopped(
+    r: &Routes,
+    q: &Asked,
+    agent: &str,
+    (found, child): (Reached, Conversation),
+) -> Response {
+    if let Err(e) = found
+        .bosses
+        .store
+        .pause(child.id, PauseWhy::Stop, None)
+        .await
+    {
+        return failed(e);
+    }
+    if let Some(boss) = boss_of(r, &found.person, agent, q.scope.as_deref()) {
+        let nats = r.state.nats.as_ref();
+        crate::gateway::steer(
+            nats,
+            boss.service(),
+            &child.id.to_string(),
+            TurnControl::Cancel,
+        )
+        .await;
+    }
+    Json(json!({ "conversation": child.id, "stopped": true })).into_response()
+}
+
+/// Resumes the asker's helper or Watch `id` ([`resumed`]).
 pub(super) async fn resume(
     State(r): S,
     h: HeaderMap,
     Path((agent, id)): Path<(String, Uuid)>,
     Query(q): Query<Asked>,
 ) -> Response {
-    let (found, channel) = match mine(&r, &h, &q, &agent, id).await {
-        Ok(found) => found,
-        Err(refused) => return refused,
-    };
-    let limits = super::limits_of(&r);
+    match heard(&r, &h, &q, &agent, id).await {
+        Ok(found) => resumed(&r, found).await,
+        Err(refused) => refused,
+    }
+}
+
+/// Resumes the asker's helper `id` ([`resumed`]): the thread's Resume.
+pub(super) async fn resume_helper(
+    State(r): S,
+    h: HeaderMap,
+    Path((agent, id)): Path<(String, Uuid)>,
+    Query(q): Query<Asked>,
+) -> Response {
+    match helper(&r, &h, &q, &agent, id).await {
+        Ok(found) => resumed(&r, found).await,
+        Err(refused) => refused,
+    }
+}
+
+/// Lifts `channel`'s Stop, or its pause for failing turns, found for the
+/// asker, and wakes it: what was lifted, if anything. A pause the person's
+/// stop of everything or their plan holds it in stays.
+async fn resumed(r: &Routes, (found, channel): (Reached, Conversation)) -> Response {
+    let limits = super::limits_of(r);
     match crate::boss::resume::resume(&found.bosses, limits.as_deref(), &channel).await {
         Ok(resumed) => {
             let (lifted, said) = match resumed {
@@ -515,4 +519,35 @@ async fn mine(
     let found = reached(r, h, q, agent).await?;
     let channel = found.channel(id).await?;
     Ok((found, channel))
+}
+
+/// The asker's main conversations as asked, and their helper or Watch
+/// `id`: a work channel is answered 410 Gone.
+async fn heard(
+    r: &Routes,
+    h: &HeaderMap,
+    q: &Asked,
+    agent: &str,
+    id: Uuid,
+) -> Result<(Reached, Conversation), Response> {
+    let (found, child) = mine(r, h, q, agent, id).await?;
+    match child.child.as_ref().is_some_and(Child::hears_the_person) {
+        true => Ok((found, child)),
+        false => Err(gone()),
+    }
+}
+
+/// The asker's main conversations as asked, and their helper `id`.
+async fn helper(
+    r: &Routes,
+    h: &HeaderMap,
+    q: &Asked,
+    agent: &str,
+    id: Uuid,
+) -> Result<(Reached, Conversation), Response> {
+    let (found, child) = mine(r, h, q, agent, id).await?;
+    match crate::boss::helpers::is_helper(&child) {
+        true => Ok((found, child)),
+        false => Err(refusal(StatusCode::NOT_FOUND, "no_helper")),
+    }
 }
