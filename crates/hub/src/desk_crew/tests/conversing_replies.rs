@@ -714,6 +714,53 @@ async fn an_on_it_and_a_tell_naming_no_thread_leave_the_dm_its_own_answer() {
     a_tell_naming_no_thread_answers_where_it_reached_them(true).await;
 }
 
+/// One reply to what the person wrote in their DM and in a thread of it,
+/// finishing neither, is posted in the thread alone: though it names both,
+/// their words in the DM wait on a reply there, which the turn after gives.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reply_finishing_nothing_leaves_the_words_said_elsewhere_unanswered() {
+    use crate::boss::closing::tests::result;
+    use crate::boss::reply::{deliver, Teller};
+    with_stores(|pool, store| async move {
+        let main = Main::readied(pool, &store).await;
+        let c = &main.c;
+        let parent = Uuid::new_v4().to_string();
+        crate::desk_surface::deliver_as(
+            &main.overseer,
+            PERSON,
+            &crate::boss::person::told_in(c, None),
+            crate::desk_surface::Delivery::told("Ticket 3 is merged.", None),
+            parent.clone(),
+        )
+        .await
+        .unwrap();
+        let in_thread = format!("thread:{parent}:m2");
+        let given = [
+            heard(&store, c, "dm:m1", "When is the release?").await,
+            heard(&store, c, &in_thread, "Is PR 12 merged?").await,
+        ]
+        .concat();
+        let turn = BossTurn::new(c.latest_turn(), &given);
+        let cut = workforce_agent::runner::RunResult {
+            hit_round_cap: true,
+            ..result("PR 12 is merged; still checking the release.", &[])
+        };
+        let teller = Teller::Crew(Arc::downgrade(&main.crew));
+        let sent = deliver(&teller, store.as_ref(), c, &turn, &cut).await;
+        assert!(sent.is_some());
+        assert_eq!(
+            told(&main.rows_in(Some(&parent))),
+            ["PR 12 is merged; still checking the release."]
+        );
+        assert_eq!(
+            turn.closing(store.as_ref(), c, &cut).await,
+            Closing::Unanswered(vec!["dm:m1".into()]),
+            "never answered where they wrote it"
+        );
+    })
+    .await;
+}
+
 /// A round of the person's words beside other notices: its closing words,
 /// about those, reach no one, and the turn given to answer for it carries
 /// their words alone, so its closing words are the reply.

@@ -200,9 +200,17 @@ pub async fn replied(store: &dyn BossStore, c: &Conversation, place: Option<&str
     store.replied(&asks, now).await
 }
 
-/// Has the boss replied to the person now on the asks `named`.
-async fn replied_on(store: &dyn BossStore, named: &[Uuid]) -> Result<()> {
-    store.replied(named, store.now().await?).await
+/// Has the boss replied to the person now on those of the asks `named` that
+/// [`replied`] never counts, wherever they were said: one a child of `c`
+/// has, or of words never said to `c`. One of its own is replied to only
+/// where they said it, though a turn's reply names all it answers.
+async fn replied_on(store: &dyn BossStore, c: &Conversation, named: &[Uuid]) -> Result<()> {
+    let mut asks = Vec::new();
+    for id in named {
+        let its = |i: &WorkItem| i.held_by == c.holds() && asked_of(c, i).is_some();
+        asks.extend(store.item(*id).await?.filter(|i| !its(i)).map(|i| i.id));
+    }
+    store.replied(&asks, store.now().await?).await
 }
 
 /// Forgets what the boss told the person on the asks of their words to `c`
@@ -417,9 +425,9 @@ pub async fn told_with(
 }
 
 /// [`told_with`], closing those of the asks it answers `named` alone when
-/// it names any, and kept as its reply on each it names, wherever they
-/// asked it: nothing else says a word of main's answers what they wrote to
-/// a helper that gave it back.
+/// it names any, and kept as its reply on each it names that a helper has
+/// or gave back ([`replied_on`]): nothing else says a word of main's
+/// answers what they wrote there.
 pub async fn told_naming(
     store: &dyn BossStore,
     c: &Conversation,
@@ -429,7 +437,7 @@ pub async fn told_naming(
     named: &[Uuid],
 ) -> String {
     let kept = match replied(store, c, place).await {
-        Ok(()) if !named.is_empty() => replied_on(store, named).await,
+        Ok(()) if !named.is_empty() => replied_on(store, c, named).await,
         kept => kept,
     };
     if let Err(e) = kept {
