@@ -515,6 +515,100 @@ async fn a_helper_holding_two_requests_names_the_one_its_done_answers() {
     .await;
 }
 
+/// A helper's `crew.tell_person` naming a request it had marked done answers
+/// that one too, beside one it closes: kept as answered, it isn't opened again
+/// should the helper's turn fail, and the person not answered twice.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_helper_s_answer_naming_a_request_it_marked_done_is_kept_as_its_answer() {
+    on_postgres(|pool, kept| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::start(dir.path(), pool, &kept, &conversing("")).await;
+        let store = kept.store.as_ref();
+        let c = hub.conversation().await;
+        let (asked, more) = (
+            "Find why the export is slow.",
+            "And why the import is slow.",
+        );
+        let (handle, other) = (handle_of(&c, asked), handle_of(&c, more));
+        hub.calls(
+            asked,
+            "crew.helper",
+            json!({ "action": "start", "name": "Their request", "ask": handle }),
+        )
+        .await;
+        works_on(&hub, &handle).await;
+        says(&hub, &c, asked, true).await;
+        let helper = helper_on(&kept, &c, asked).await;
+        eventually("its helper briefed", async || {
+            hub.sent()
+                .await
+                .iter()
+                .any(|b| b.contains(&brief_of(&handle)))
+                .then_some(())
+        })
+        .await;
+
+        hub.calls(
+            more,
+            "crew.helper",
+            json!({
+                "action": "tell",
+                "helper": helper.id.to_string(),
+                "text": "The import too.",
+                "ask": other,
+            }),
+        )
+        .await;
+        // A first word on its own request lets it mark that one done, and the
+        // whole answer to both comes after.
+        let said = "Both are slow on one index.";
+        for (tool, arguments) in [
+            (
+                "crew.tell_person",
+                json!({ "text": "The export is slow on its index.", "ask": [handle] }),
+            ),
+            (
+                "crew.work",
+                json!({ "action": "done", "id": handle, "evidence": "its index is missing" }),
+            ),
+            (
+                "crew.tell_person",
+                json!({ "text": said, "done": true, "ask": [handle, other] }),
+            ),
+        ] {
+            hub.calls("Main: The import too.", tool, arguments).await;
+        }
+        says(&hub, &c, more, true).await;
+
+        eventually("told, and what it closed said to it", async || {
+            hub.sent()
+                .await
+                .iter()
+                .any(|b| b.contains("Closed as answered: ask "))
+                .then_some(())
+        })
+        .await;
+        let marked = format!("[done] ask {handle}");
+        assert!(
+            hub.sent()
+                .await
+                .iter()
+                .any(|b| b.contains(&marked) && b.contains("shown by: its index is missing")),
+            "marked done with crew.work before its answer"
+        );
+        assert_eq!(hub.posted(said), 1);
+        for words in [more, asked] {
+            let ask = store.item(ask_of(&c, words)).await.unwrap().unwrap();
+            assert_eq!(
+                ask.evidence.as_deref(),
+                Some(asks::HELPER_ANSWERED),
+                "{words} kept as answered"
+            );
+        }
+    })
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn main_closes_an_earlier_request_it_names_as_answered() {
     on_postgres(|pool, kept| async move {
