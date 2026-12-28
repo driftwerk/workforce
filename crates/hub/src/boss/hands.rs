@@ -35,7 +35,7 @@ use super::deliver::{Carded, Word};
 use super::limit::Round;
 use super::roundup::Beside;
 use super::runner::{Ended, Hands};
-use super::store::{BossStore, Conversation, Notice};
+use super::store::{BossStore, Conversation, Notice, WorkItem};
 use super::transcript::KeptTranscripts;
 use super::{conversation, BossKey, Bosses};
 use crate::agent_turn::AgentTurnRig;
@@ -506,6 +506,17 @@ impl Hands for HubHands {
             .boss(c)
             .ok_or_else(|| eyre!("the boss {} is gone", c.key.agent))?;
         super::dm::show(service.sessions.as_ref(), c.id, given)
+    }
+
+    fn told_since(&self, c: &Conversation, ask: &WorkItem, since: DateTime<Utc>) -> bool {
+        self.boss(c).is_some_and(|(_, service, _)| {
+            super::dm::told_since(
+                service.sessions.as_ref(),
+                c,
+                super::work::asks::thread(ask).as_deref(),
+                since,
+            )
+        })
     }
 
     async fn watch(&self, c: &Conversation) -> Result<Option<Conversation>> {

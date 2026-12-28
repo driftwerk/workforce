@@ -4,6 +4,7 @@
 //! once by an id of its own, however often it is given again, by whichever
 //! replica gives it.
 
+use chrono::{DateTime, Utc};
 use eyre::{eyre, Result};
 use unicode_properties::UnicodeEmoji;
 use unicode_segmentation::UnicodeSegmentation;
@@ -12,7 +13,7 @@ use workforce_common::channels::desk::{
     dm_thread_channel, DeliveryKind, DeskMark, DeskPointer, Weight,
 };
 use workforce_common::session::{
-    estimate_tokens, MessageRole, Session, SessionMessage, SessionStore,
+    estimate_tokens, MessageRole, Session, SessionMessage, SessionStore, TranscriptEntry,
 };
 
 use super::person::{row_id, Via};
@@ -292,6 +293,58 @@ fn reaction(conversation: Uuid, on: &str, emoji: &str) -> SessionMessage {
         }),
         ..SessionMessage::user("", None, None, None)
     }
+}
+
+/// How many rows of a DM are read at a time, newest first, for what it
+/// told the person lately.
+const TOLD_PAGE: usize = 50;
+
+/// Whether `c`'s person was told anything by its family since `since`, in
+/// its DM or, when `thread` names one, that thread of it: a boss's own
+/// words to them, never a quick reply, nor a roundup, which no turn says.
+/// Not when it can't be read, so what waits on it comes back.
+pub(crate) fn told_since(
+    sessions: &dyn SessionStore,
+    c: &Conversation,
+    thread: Option<&str>,
+    since: DateTime<Utc>,
+) -> bool {
+    let threaded = thread.and_then(|row| {
+        sessions
+            .find(&dm_thread_channel(row), &c.key.person)
+            .ok()
+            .flatten()
+            .map(|head| head.id)
+    });
+    std::iter::once(c.root().to_string())
+        .chain(threaded)
+        .any(|id| told_in(sessions, &id, since))
+}
+
+/// [`told_since`] in the session `id`, a page at a time back to `since`.
+fn told_in(sessions: &dyn SessionStore, id: &str, since: DateTime<Utc>) -> bool {
+    let mut before: Option<String> = None;
+    loop {
+        let Ok(page) = sessions.read_archive_page(id, before.as_deref(), TOLD_PAGE) else {
+            return false;
+        };
+        if page.messages.iter().any(|m| m.timestamp > since && told(m)) {
+            return true;
+        }
+        match page.messages.first() {
+            Some(oldest) if page.has_more && oldest.timestamp > since => {
+                before = Some(oldest.id.clone());
+            }
+            _ => return false,
+        }
+    }
+}
+
+/// Whether `row` is a boss's own words to the person, said by its turn.
+fn told(row: &TranscriptEntry) -> bool {
+    row.desk
+        .as_ref()
+        .is_some_and(|d| d.told && d.turn.is_some() && d.delivery != Some(DeliveryKind::QuickReply))
 }
 
 #[cfg(test)]

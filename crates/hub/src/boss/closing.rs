@@ -104,6 +104,9 @@ pub(crate) struct BossTurn {
     /// How many turns in a row ran out of rounds before it, when all it was
     /// given is to go on from them.
     out_of_rounds: AtomicU32,
+    /// The asks whose work it heard end, released for it to answer
+    /// ([`asks::work_ended`]).
+    released: Mutex<Vec<asks::Released>>,
 }
 
 /// The person's words a turn was given, by their notice's key, and the
@@ -236,6 +239,7 @@ impl BossTurn {
             round: AtomicU32::default(),
             most_rounds: OnceLock::new(),
             out_of_rounds: AtomicU32::default(),
+            released: Mutex::default(),
         }
     }
 
@@ -817,6 +821,16 @@ impl BossTurn {
     /// When it began, as [`Self::began_at`] noted it.
     pub(crate) fn begun(&self) -> DateTime<Utc> {
         *self.begun.lock()
+    }
+
+    /// Notes `asks`, released for it to answer as it heard their work end.
+    pub(crate) fn released(&self, asks: Vec<asks::Released>) {
+        self.released.lock().extend(asks);
+    }
+
+    /// The asks released for it to answer ([`Self::released`]).
+    pub(crate) fn released_asks(&self) -> Vec<asks::Released> {
+        self.released.lock().clone()
     }
 
     /// Whether it replied to `ask`, or closed it: either since it began.

@@ -2224,6 +2224,17 @@ impl BossStore for MemoryBossStore {
             .is_some())
     }
 
+    async fn carry_again(&self, id: Uuid, was: DateTime<Utc>, at: DateTime<Utc>) -> Result<bool> {
+        Ok(self
+            .rows
+            .lock()
+            .items
+            .get_mut(&id)
+            .filter(|i| i.state.is_open() && i.carry_at == Some(was))
+            .map(|i| i.carry_at = Some(at))
+            .is_some())
+    }
+
     async fn leave_to_person(
         &self,
         id: Uuid,

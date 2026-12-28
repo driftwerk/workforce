@@ -1402,6 +1402,9 @@ pub trait BossStore: Send + Sync {
         waits_on: &str,
         carry_at: DateTime<Utc>,
     ) -> Result<bool>;
+    /// Has the open item owed back to the boss at `was` owed at `at`
+    /// instead; whether it still was, so one call of any replica's does.
+    async fn carry_again(&self, id: Uuid, was: DateTime<Utc>, at: DateTime<Utc>) -> Result<bool>;
     /// Has the open item the boss holds, owed at `carry_at`, wait on the
     /// person for `waits_on`, come back no times yet and owed at no time:
     /// should it stall again, it comes back afresh. Whether it was still so.

@@ -280,6 +280,10 @@ impl Hands for Fake {
         Ok(())
     }
 
+    fn told_since(&self, _: &Conversation, _: &WorkItem, _: DateTime<Utc>) -> bool {
+        false
+    }
+
     async fn watch(&self, c: &Conversation) -> Result<Option<Conversation>> {
         if *self.watch_away.lock() {
             return Err(eyre::eyre!("the Watch is away"));

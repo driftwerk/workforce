@@ -25,7 +25,7 @@ use crate::boss::hands::{self, Seat, Turns};
 use crate::boss::limit::Round;
 use crate::boss::roundup::Beside;
 use crate::boss::runner::{Ended, Hands};
-use crate::boss::store::{Conversation, Notice, PauseWhy};
+use crate::boss::store::{Conversation, Notice, PauseWhy, WorkItem};
 use crate::boss::{conversation, Bosses};
 use crate::boss_links::conversation::{group_name, BossConversation};
 use crate::desk_crew::conversing::cards::has_row;
@@ -203,6 +203,17 @@ impl Hands for RemoteHands {
 
     async fn show(&self, c: &Conversation, given: &[Notice]) -> Result<()> {
         crate::boss::dm::show(self.session(c)?.0.sessions.as_ref(), c.id, given)
+    }
+
+    fn told_since(&self, c: &Conversation, ask: &WorkItem, since: DateTime<Utc>) -> bool {
+        self.session(c).is_ok_and(|(service, _)| {
+            crate::boss::dm::told_since(
+                service.sessions.as_ref(),
+                c,
+                crate::boss::work::asks::thread(ask).as_deref(),
+                since,
+            )
+        })
     }
 
     async fn watch(&self, _: &Conversation) -> Result<Option<Conversation>> {
