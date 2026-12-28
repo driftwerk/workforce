@@ -23,7 +23,7 @@ use crate::hub_core::live_turns::TURN_STILL_RUNNING;
 /// Refusal because another hub instance holds a live claim for the session.
 /// Carries what the store knows about the holder so callers can render an
 /// honest wait ("frees within ~Ns") or defer instead of failing.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct TurnClaimHeld {
     pub holder: Option<String>,
     pub expires_in_secs: Option<u64>,
