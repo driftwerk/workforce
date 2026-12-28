@@ -162,6 +162,8 @@ pub(crate) mod desk_speech;
 pub(crate) mod desk_surface;
 pub mod desk_themes;
 #[cfg(feature = "postgres")]
+pub(crate) mod desk_threads;
+#[cfg(feature = "postgres")]
 pub mod desk_ticket_comments;
 #[cfg(feature = "postgres")]
 pub mod desk_ticket_files;

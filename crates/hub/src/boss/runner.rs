@@ -658,7 +658,9 @@ impl Runner {
             if between {
                 self.compact(c.clone());
             }
-            if !self.turn(&c, &pending, gives, work).await? {
+            let went_on = self.turn(&c, &pending, gives, work).await;
+            super::channels::changed(&c).await;
+            if !went_on? {
                 return Ok(false);
             }
             between = true;

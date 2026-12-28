@@ -2,7 +2,9 @@
 //! back: which changed since it last looked (`GET /api/desk/conversations`),
 //! one conversation's messages either side of a cursor or around a message
 //! (`GET /api/desk/conversations/{agent}`), the DM's messages that match words
-//! (`GET /api/desk/conversations/{agent}/search`), and closing a room's
+//! (`GET /api/desk/conversations/{agent}/search`), the matches in every
+//! thread of theirs, or of theirs with one agent
+//! (`GET /api/desk/threads/search`, `agent=`), and closing a room's
 //! conversation once the room is gone
 //! (`POST /api/desk/conversations/{agent}/close`), and deleting one of the
 //! person's own messages in their DM
@@ -22,10 +24,11 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, SecondsFormat, SubsecRound, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use workforce_core::desk::{DeskMark, Mark, ReadPoint, DESK_CHANNEL};
+use workforce_common::session::SaidBy;
+use workforce_core::desk::{DeliveryKind, DeskMark, Mark, ReadPoint, DESK_CHANNEL};
 
 /// The most messages one page holds, and how many a page holds unasked.
 pub const PAGE_MAX: usize = 200;
@@ -127,6 +130,17 @@ pub struct Said {
     /// later. A file that is a message of its own has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seq: Option<i64>,
+}
+
+impl Said {
+    /// Whether a thread counts it as a reply: words someone said to the
+    /// other, never a boss's aside, a notice delivered to the conversation
+    /// or what a failed turn said in place of an answer.
+    pub fn is_reply(&self) -> bool {
+        self.mark
+            .as_ref()
+            .is_none_or(|m| !(m.is_aside() || m.failed || m.delivery == Some(DeliveryKind::Notice)))
+    }
 }
 
 /// Where a page of a conversation sits. A cursor names a message of the
@@ -241,7 +255,8 @@ pub struct Deleted {
 
 /// One thread on a message of the DM: its parent's id, how many replies it
 /// holds, when the last came, who has replied, and whether the agent is
-/// answering in it now.
+/// answering in it now; its name, its latest reply, where it lives, what it
+/// waits on and what of it the person hasn't read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Thread {
     pub parent: String,
@@ -249,12 +264,232 @@ pub struct Thread {
     pub last_at: DateTime<Utc>,
     pub authors: Vec<Author>,
     pub working: bool,
+    pub name: Option<String>,
+    pub snippet: Option<Snippet>,
+    pub mark: Option<ThreadMark>,
+    pub origin: ThreadOrigin,
+    /// On a hub that keeps read points.
+    pub unread: Option<ConversationUnread>,
 }
 
-/// The threads of the DM, the one with the newest reply first.
+impl Thread {
+    /// Where it sorts: by its last reply, kept to the microsecond as a read
+    /// point is, then by its parent.
+    pub fn key(&self) -> (DateTime<Utc>, &str) {
+        (self.last_at.trunc_subsecs(6), &self.parent)
+    }
+}
+
+/// A thread's latest reply: who said it, its start and when.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Snippet {
+    pub who: Speaker,
+    pub text: String,
+    pub at: DateTime<Utc>,
+}
+
+/// The most characters of a reply a thread's snippet holds.
+pub const SNIPPET_CHARS: usize = 160;
+
+/// The most characters a thread's name holds when it is read from its
+/// parent or its work's title.
+pub const THREAD_NAME_CHARS: usize = 48;
+
+/// What a thread waits on, most pressing first: the person, a turn or a
+/// session at work, a stop, or nothing, its work done.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThreadMark {
+    Needs,
+    Running,
+    Stopped,
+    Done,
+}
+
+/// Where a thread lives: on a boss's main conversation, mirrored to Slack
+/// from it, or on a DM with any other agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThreadOrigin {
+    Main,
+    Slack,
+    Dm,
+}
+
+/// A page of the DM's threads, the one with the newest reply first; `next`
+/// is where the page after it starts, when more remain.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Threads {
     pub threads: Vec<Thread>,
+    pub more: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
+}
+
+/// The most threads one page of the listing holds, and how many a page
+/// holds unasked, as it did before it paged.
+pub const THREADS_MAX: usize = 200;
+
+/// Where a page of threads starts: just past the thread with this last
+/// reply and parent, or every thread whose last reply came before `at`
+/// when no parent is named. Written as `<at>/<parent>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadsCursor {
+    pub at: DateTime<Utc>,
+    pub parent: Option<String>,
+}
+
+impl ThreadsCursor {
+    /// The cursor of the page after one that ends with `thread`.
+    pub fn after(thread: &Thread) -> Self {
+        let (at, parent) = thread.key();
+        Self {
+            at,
+            parent: Some(parent.to_string()),
+        }
+    }
+
+    /// Whether `thread` is on a page from here.
+    pub fn holds(&self, thread: &Thread) -> bool {
+        let (at, parent) = thread.key();
+        at < self.at || (at == self.at && self.parent.as_deref().is_some_and(|p| parent < p))
+    }
+}
+
+impl std::str::FromStr for ThreadsCursor {
+    type Err = ConversationError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let (at, parent) = s
+            .split_once('/')
+            .map_or((s, None), |(at, parent)| (at, Some(parent.to_string())));
+        DateTime::parse_from_rfc3339(at)
+            .map(|at| Self {
+                at: at.to_utc().trunc_subsecs(6),
+                parent: parent.filter(|p| !p.is_empty()),
+            })
+            .map_err(|_| {
+                ConversationError::Invalid(format!(
+                    "{s:?} is no thread to page from: say a time, or the next a page gave"
+                ))
+            })
+    }
+}
+
+impl std::fmt::Display for ThreadsCursor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let at = self.at.to_rfc3339_opts(SecondsFormat::Micros, true);
+        match &self.parent {
+            Some(parent) => write!(f, "{at}/{parent}"),
+            None => f.write_str(&at),
+        }
+    }
+}
+
+/// Which page of the threads is asked for: at most `limit`, from `before`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadsPage {
+    pub before: Option<ThreadsCursor>,
+    pub limit: usize,
+}
+
+impl Default for ThreadsPage {
+    fn default() -> Self {
+        Self {
+            before: None,
+            limit: THREADS_MAX,
+        }
+    }
+}
+
+impl ThreadsPage {
+    /// The page of `threads`, every thread of the DM in any order, this
+    /// asks for: newest reply first, and where the next starts.
+    pub fn of(&self, mut threads: Vec<Thread>) -> Threads {
+        threads.retain(|t| self.before.as_ref().is_none_or(|c| c.holds(t)));
+        threads.sort_by(|a, b| b.key().cmp(&a.key()));
+        let more = threads.len() > self.limit;
+        threads.truncate(self.limit);
+        Threads {
+            next: threads
+                .last()
+                .filter(|_| more)
+                .map(|t| ThreadsCursor::after(t).to_string()),
+            threads,
+            more,
+        }
+    }
+}
+
+/// How many threads a page of a search of threads holds unasked, and the
+/// most it holds.
+pub const FOUND_THREADS_DEFAULT: usize = 50;
+pub const FOUND_THREADS_MAX: usize = 100;
+
+/// What a search of the person's threads asks for: messages matching
+/// `query` (full-text, as a web search reads it) in any thread of theirs
+/// with any agent, or with `agent` alone when it names one (`agent=`), and
+/// in the messages their threads are on; said by `by`,
+/// in the thread on the message `thread`, before `before` and after
+/// `after`, in finished threads too with `finished`, asides too with
+/// `notes`; at most `limit` threads, from `cursor`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadsSearch {
+    pub query: String,
+    pub agent: Option<String>,
+    pub by: Option<SaidBy>,
+    pub thread: Option<String>,
+    pub before: Option<DateTime<Utc>>,
+    pub after: Option<DateTime<Utc>>,
+    pub finished: bool,
+    pub notes: bool,
+    pub limit: usize,
+    pub cursor: Option<String>,
+}
+
+/// Whether a match is the message a thread is on, or one of its replies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MatchKind {
+    Anchor,
+    Reply,
+}
+
+/// A message of a thread that matches a search: its id, who said it, when,
+/// what it is to the thread, and a few words of it around the match, plain
+/// and as `mark`, each word the search matched (by its stem too) between
+/// [`MATCH_START`](crate::rooms::MATCH_START) and
+/// [`MATCH_END`](crate::rooms::MATCH_END), as a room search's snippet is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ThreadMatch {
+    pub id: String,
+    pub who: Speaker,
+    pub at: DateTime<Utc>,
+    pub kind: MatchKind,
+    pub excerpt: String,
+    pub mark: String,
+}
+
+/// A thread a search found: its agent, its parent, its name, how its best
+/// match ranks (`ts_rank` on English vectors, as a search of rooms ranks
+/// its own) and its matches, the best first.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct FoundThread {
+    pub agent: String,
+    pub parent: String,
+    pub name: Option<String>,
+    pub rank: f32,
+    pub matches: Vec<ThreadMatch>,
+}
+
+/// A page of a search of threads, the thread with the best match first;
+/// `next` is where the page after it starts, when more remain.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct FoundThreads {
+    pub threads: Vec<FoundThread>,
+    pub more: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
 }
 
 /// A reply in a thread, also sent to the DM: its text, and the id of the DM
@@ -424,12 +659,14 @@ pub trait Conversations: Send + Sync {
         ))
     }
 
-    /// The threads on messages of the caller's DM with `agent`.
+    /// The page `page` of the threads on messages of the caller's DM with
+    /// `agent`.
     async fn threads(
         &self,
         _headers: &HeaderMap,
         _token: Option<&str>,
         _agent: &str,
+        _page: ThreadsPage,
     ) -> Result<Threads, ConversationError> {
         Err(ConversationError::Unavailable(
             "this hub does not keep threads in a DM".into(),
@@ -464,6 +701,19 @@ pub trait Conversations: Send + Sync {
     ) -> Result<Matches, ConversationError> {
         Err(ConversationError::Unavailable(
             "this hub does not search conversations".into(),
+        ))
+    }
+
+    /// A page of the matches of `search` in the caller's threads with every
+    /// agent here, grouped by thread.
+    async fn search_threads(
+        &self,
+        _headers: &HeaderMap,
+        _token: Option<&str>,
+        _search: ThreadsSearch,
+    ) -> Result<FoundThreads, ConversationError> {
+        Err(ConversationError::Unavailable(
+            "this hub does not search threads".into(),
         ))
     }
 }
@@ -533,18 +783,10 @@ async fn search(
     Path(agent): Path<String>,
     Query(q): Query<SearchQuery>,
 ) -> Response {
-    let Some(query) = present(&q.q) else {
-        return ConversationError::Invalid("a search needs words to look for".into())
-            .into_response();
+    let query = match searched(&q.q) {
+        Ok(query) => query,
+        Err(e) => return e.into_response(),
     };
-    let query = query.trim();
-    if query.chars().count() > QUERY_MAX_CHARS || query.split_whitespace().count() > QUERY_MAX_WORDS
-    {
-        return ConversationError::Invalid(format!(
-            "a search is at most {QUERY_MAX_CHARS} characters and {QUERY_MAX_WORDS} words"
-        ))
-        .into_response();
-    }
     let limit = q.limit.unwrap_or(MATCHES_DEFAULT).clamp(1, MATCHES_MAX);
     c.search(
         &headers,
@@ -557,6 +799,78 @@ async fn search(
     .await
     .map(Json)
     .into_response()
+}
+
+/// The words a search asks for: some, and not too many.
+fn searched(q: &Option<String>) -> Result<&str, ConversationError> {
+    let query = present(q)
+        .map(str::trim)
+        .ok_or_else(|| ConversationError::Invalid("a search needs words to look for".into()))?;
+    match query.chars().count() > QUERY_MAX_CHARS
+        || query.split_whitespace().count() > QUERY_MAX_WORDS
+    {
+        true => Err(ConversationError::Invalid(format!(
+            "a search is at most {QUERY_MAX_CHARS} characters and {QUERY_MAX_WORDS} words"
+        ))),
+        false => Ok(query),
+    }
+}
+
+#[derive(Deserialize)]
+struct ThreadsSearchQuery {
+    token: Option<String>,
+    q: Option<String>,
+    agent: Option<String>,
+    from: Option<String>,
+    #[serde(rename = "in")]
+    thread: Option<String>,
+    before: Option<DateTime<Utc>>,
+    after: Option<DateTime<Utc>>,
+    finished: Option<bool>,
+    notes: Option<bool>,
+    limit: Option<usize>,
+    cursor: Option<String>,
+}
+
+async fn search_threads(
+    State(c): State<Arc<dyn Conversations>>,
+    headers: HeaderMap,
+    Query(q): Query<ThreadsSearchQuery>,
+) -> Response {
+    let query = match searched(&q.q) {
+        Ok(query) => query.to_string(),
+        Err(e) => return e.into_response(),
+    };
+    let by = match present(&q.from) {
+        None => None,
+        Some("you") => Some(SaidBy::Person),
+        Some("agent") => Some(SaidBy::Agent),
+        Some(other) => {
+            return ConversationError::Invalid(format!(
+                "{other:?} is no one to search by: say you or agent"
+            ))
+            .into_response()
+        }
+    };
+    let search = ThreadsSearch {
+        query,
+        agent: present(&q.agent).map(str::to_string),
+        by,
+        thread: present(&q.thread).map(str::to_string),
+        before: q.before,
+        after: q.after,
+        finished: q.finished.unwrap_or(true),
+        notes: q.notes.unwrap_or(false),
+        limit: q
+            .limit
+            .unwrap_or(FOUND_THREADS_DEFAULT)
+            .clamp(1, FOUND_THREADS_MAX),
+        cursor: present(&q.cursor).map(str::to_string),
+    };
+    c.search_threads(&headers, q.token.as_deref(), search)
+        .await
+        .map(Json)
+        .into_response()
 }
 
 async fn active(
@@ -632,13 +946,28 @@ async fn delete_message(
         .into_response()
 }
 
+#[derive(Deserialize)]
+struct ThreadsQuery {
+    token: Option<String>,
+    before: Option<String>,
+    limit: Option<usize>,
+}
+
 async fn threads(
     State(c): State<Arc<dyn Conversations>>,
     headers: HeaderMap,
     Path(agent): Path<String>,
-    Query(q): Query<TokenQuery>,
+    Query(q): Query<ThreadsQuery>,
 ) -> Response {
-    c.threads(&headers, q.token.as_deref(), &agent)
+    let before = match present(&q.before).map(str::parse).transpose() {
+        Ok(before) => before,
+        Err(e) => return IntoResponse::into_response(e),
+    };
+    let page = ThreadsPage {
+        before,
+        limit: q.limit.unwrap_or(THREADS_MAX).clamp(1, THREADS_MAX),
+    };
+    c.threads(&headers, q.token.as_deref(), &agent, page)
         .await
         .map(Json)
         .into_response()
@@ -674,6 +1003,7 @@ pub fn router(conversations: Arc<dyn Conversations>) -> Router {
         .route("/api/desk/conversations/{agent}", get(conversation))
         .route("/api/desk/conversations/{agent}/search", get(search))
         .route("/api/desk/conversations/{agent}/threads", get(threads))
+        .route("/api/desk/threads/search", get(search_threads))
         .route(
             "/api/desk/conversations/{agent}/messages",
             post(copy_to_chat),
@@ -714,7 +1044,8 @@ mod tests {
         Search(String, String, Option<String>, usize),
         Memories(String, String),
         Delete(String, String, Delete),
-        Threads(String),
+        Threads(String, Option<String>, usize),
+        SearchThreads(ThreadsSearch),
         Copy(String, String, String),
     }
 
@@ -831,9 +1162,14 @@ mod tests {
             headers: &HeaderMap,
             token: Option<&str>,
             agent: &str,
+            page: ThreadsPage,
         ) -> Result<Threads, ConversationError> {
             self.check(headers, token)?;
-            self.0.lock().unwrap().push(Ask::Threads(agent.into()));
+            self.0.lock().unwrap().push(Ask::Threads(
+                agent.into(),
+                page.before.map(|c| c.to_string()),
+                page.limit,
+            ));
             Ok(Threads {
                 threads: vec![Thread {
                     parent: "m1".into(),
@@ -841,7 +1177,46 @@ mod tests {
                     last_at: "2026-10-28T09:00:00Z".parse().unwrap(),
                     authors: vec![Author::User, Author::Agent],
                     working: true,
+                    name: Some("Larkspur PRs".into()),
+                    snippet: Some(Snippet {
+                        who: Speaker::agent("scout", "Scout"),
+                        text: "Both are green.".into(),
+                        at: "2026-10-28T09:00:00Z".parse().unwrap(),
+                    }),
+                    mark: Some(ThreadMark::Running),
+                    origin: ThreadOrigin::Main,
+                    unread: None,
                 }],
+                more: true,
+                next: Some("2026-10-28T09:00:00.000000Z/m1".into()),
+            })
+        }
+
+        async fn search_threads(
+            &self,
+            headers: &HeaderMap,
+            token: Option<&str>,
+            search: ThreadsSearch,
+        ) -> Result<FoundThreads, ConversationError> {
+            self.check(headers, token)?;
+            self.0.lock().unwrap().push(Ask::SearchThreads(search));
+            Ok(FoundThreads {
+                threads: vec![FoundThread {
+                    agent: "scout".into(),
+                    parent: "m1".into(),
+                    name: Some("Larkspur PRs".into()),
+                    rank: 0.5,
+                    matches: vec![ThreadMatch {
+                        id: "r1".into(),
+                        who: Speaker::agent("scout", "Scout"),
+                        at: "2026-10-28T09:00:00Z".parse().unwrap(),
+                        kind: MatchKind::Reply,
+                        excerpt: "…the rate limits held".into(),
+                        mark: "…the \u{E000}rate\u{E001} \u{E000}limits\u{E001} held".into(),
+                    }],
+                }],
+                more: true,
+                next: Some("3f800000.1761642000000000.7".into()),
             })
         }
 
@@ -1108,12 +1483,61 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
             body,
-            json!({"threads": [{
-                "parent": "m1", "replies": 3, "last_at": "2026-10-28T09:00:00Z",
-                "authors": ["user", "agent"], "working": true,
-            }]})
+            json!({
+                "threads": [{
+                    "parent": "m1", "replies": 3, "last_at": "2026-10-28T09:00:00Z",
+                    "authors": ["user", "agent"], "working": true,
+                    "name": "Larkspur PRs",
+                    "snippet": {
+                        "who": {"kind": "agent", "id": "scout", "name": "Scout"},
+                        "text": "Both are green.", "at": "2026-10-28T09:00:00Z",
+                    },
+                    "mark": "running", "origin": "main", "unread": null,
+                }],
+                "more": true,
+                "next": "2026-10-28T09:00:00.000000Z/m1",
+            })
         );
-        assert_eq!(asked.last(), Ask::Threads("scout".into()));
+        assert_eq!(
+            asked.last(),
+            Ask::Threads("scout".into(), None, THREADS_MAX)
+        );
+        for (query, before, limit) in [
+            ("?limit=50", None, 50),
+            ("?limit=0", None, 1),
+            ("?limit=9000", None, THREADS_MAX),
+            (
+                "?before=2026-10-28T09:00:00Z",
+                Some("2026-10-28T09:00:00.000000Z"),
+                THREADS_MAX,
+            ),
+            (
+                "?before=2026-10-28T09:00:00.000001Z/m1&limit=50",
+                Some("2026-10-28T09:00:00.000001Z/m1"),
+                50,
+            ),
+            ("?before=", None, THREADS_MAX),
+        ] {
+            let (status, _) = get(
+                Arc::clone(&asked),
+                &format!("/api/desk/conversations/scout/threads{query}"),
+                Some("Bearer device-token"),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{query}");
+            assert_eq!(
+                asked.last(),
+                Ask::Threads("scout".into(), before.map(str::to_string), limit),
+                "{query}"
+            );
+        }
+        let (status, _) = get(
+            Arc::clone(&asked),
+            "/api/desk/conversations/scout/threads?before=yesterday",
+            Some("Bearer device-token"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
         let (status, _) = get(
             Arc::clone(&asked),
             "/api/desk/conversations/scout/threads",
@@ -1141,6 +1565,98 @@ mod tests {
             let (status, _) = post(bad).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_search_of_threads_answers_them_grouped_and_reads_what_it_asks() {
+        let asked = Arc::new(Asked::default());
+        let auth = Some("Bearer device-token");
+        let (status, body) = get(
+            Arc::clone(&asked),
+            "/api/desk/threads/search?q=rate%20limit",
+            auth,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body,
+            json!({
+                "threads": [{
+                    "agent": "scout", "parent": "m1", "name": "Larkspur PRs", "rank": 0.5,
+                    "matches": [{
+                        "id": "r1",
+                        "who": {"kind": "agent", "id": "scout", "name": "Scout"},
+                        "at": "2026-10-28T09:00:00Z", "kind": "reply",
+                        "excerpt": "…the rate limits held",
+                        "mark": "…the \u{E000}rate\u{E001} \u{E000}limits\u{E001} held",
+                    }],
+                }],
+                "more": true,
+                "next": "3f800000.1761642000000000.7",
+            })
+        );
+        let plain = ThreadsSearch {
+            query: "rate limit".into(),
+            agent: None,
+            by: None,
+            thread: None,
+            before: None,
+            after: None,
+            finished: true,
+            notes: false,
+            limit: FOUND_THREADS_DEFAULT,
+            cursor: None,
+        };
+        assert_eq!(asked.last(), Ask::SearchThreads(plain.clone()));
+        let (status, _) = get(
+            Arc::clone(&asked),
+            "/api/desk/threads/search?q=deploy&agent=finch&from=you&in=m1\
+             &before=2026-10-28T09:00:00Z&after=2026-10-01T00:00:00Z&finished=false\
+             &notes=true&limit=500&cursor=c1",
+            auth,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            asked.last(),
+            Ask::SearchThreads(ThreadsSearch {
+                query: "deploy".into(),
+                agent: Some("finch".into()),
+                by: Some(SaidBy::Person),
+                thread: Some("m1".into()),
+                before: Some("2026-10-28T09:00:00Z".parse().unwrap()),
+                after: Some("2026-10-01T00:00:00Z".parse().unwrap()),
+                finished: false,
+                notes: true,
+                limit: FOUND_THREADS_MAX,
+                cursor: Some("c1".into()),
+            })
+        );
+        let (_, _) = get(
+            Arc::clone(&asked),
+            "/api/desk/threads/search?q=x&from=agent&limit=0",
+            auth,
+        )
+        .await;
+        assert_eq!(
+            asked.last(),
+            Ask::SearchThreads(ThreadsSearch {
+                query: "x".into(),
+                by: Some(SaidBy::Agent),
+                limit: 1,
+                ..plain
+            })
+        );
+        for bad in [
+            "/api/desk/threads/search",
+            "/api/desk/threads/search?q=%20",
+            "/api/desk/threads/search?q=x&from=everyone",
+        ] {
+            let (status, _) = get(Arc::clone(&asked), bad, auth).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+        }
+        let (status, _) = get(asked, "/api/desk/threads/search?q=x", None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]
@@ -1258,5 +1774,125 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert_eq!(body["error"], "no agent named nobody");
+    }
+
+    fn listed(parent: &str, at: &str) -> Thread {
+        Thread {
+            parent: parent.into(),
+            replies: 1,
+            last_at: at.parse().unwrap(),
+            authors: vec![Author::Agent],
+            working: false,
+            name: None,
+            snippet: None,
+            mark: None,
+            origin: ThreadOrigin::Dm,
+            unread: None,
+        }
+    }
+
+    #[test]
+    fn a_threads_cursor_reads_as_it_is_written() {
+        for written in [
+            "2026-10-28T09:00:00.000001Z/m1",
+            "2026-10-28T09:00:00.000000Z",
+            "2026-10-28T09:00:00.000000Z/desk/with/slashes",
+        ] {
+            let cursor: ThreadsCursor = written.parse().unwrap();
+            assert_eq!(cursor.to_string(), written);
+        }
+        let nanos: ThreadsCursor = "2026-10-28T09:00:00.123456789Z/m1".parse().unwrap();
+        assert_eq!(nanos.to_string(), "2026-10-28T09:00:00.123456Z/m1");
+        let bare: ThreadsCursor = "2026-10-28T09:00:00Z/".parse().unwrap();
+        assert_eq!(bare.parent, None);
+        for bad in ["", "yesterday", "m1/2026-10-28T09:00:00Z"] {
+            assert!(bad.parse::<ThreadsCursor>().is_err(), "{bad}");
+        }
+    }
+
+    /// Threads whose last replies came at the same microsecond are paged by
+    /// their parents: each is on one page, once, however the pages fall.
+    #[test]
+    fn pages_of_threads_hold_each_once_newest_first_ties_included() {
+        let at = |s: u32| format!("2026-10-28T09:00:{s:02}.000000500Z");
+        let all: Vec<Thread> = (0..30)
+            .map(|i| listed(&format!("m{i:02}"), &at(i % 4)))
+            .collect();
+        for limit in [1, 4, 7, 30, 31] {
+            let mut seen = Vec::new();
+            let mut page = ThreadsPage {
+                before: None,
+                limit,
+            };
+            loop {
+                let got = page.of(all.clone());
+                assert!(got.threads.len() <= limit);
+                seen.extend(got.threads.iter().map(|t| t.parent.clone()));
+                match got.next {
+                    Some(next) => {
+                        assert!(got.more);
+                        page.before = Some(next.parse().unwrap());
+                    }
+                    None => {
+                        assert!(!got.more);
+                        break;
+                    }
+                }
+            }
+            let mut expected: Vec<&Thread> = all.iter().collect();
+            expected.sort_by(|a, b| b.key().cmp(&a.key()));
+            assert_eq!(
+                seen,
+                expected
+                    .iter()
+                    .map(|t| t.parent.clone())
+                    .collect::<Vec<_>>(),
+                "limit {limit}"
+            );
+        }
+        let before: ThreadsCursor = "2026-10-28T09:00:02Z".parse().unwrap();
+        let older = ThreadsPage {
+            before: Some(before),
+            limit: THREADS_MAX,
+        }
+        .of(all.clone());
+        assert!(older
+            .threads
+            .iter()
+            .all(|t| t.last_at < "2026-10-28T09:00:02Z".parse::<DateTime<Utc>>().unwrap()));
+        assert_eq!(older.threads.len(), 16);
+    }
+
+    #[test]
+    fn a_reply_is_words_said_never_an_aside_a_notice_or_a_failure() {
+        let said = |mark: Option<DeskMark>| Said {
+            id: "r1".into(),
+            from: Author::Agent,
+            author: Speaker::agent("scout", "Scout"),
+            text: "a line".into(),
+            at: "2026-10-28T09:00:00Z".parse().unwrap(),
+            desk: None,
+            mark,
+            attachments: Vec::new(),
+            client_id: None,
+            seq: None,
+        };
+        let marked = |f: fn(&mut DeskMark)| {
+            let mut mark = DeskMark::default();
+            f(&mut mark);
+            said(Some(mark))
+        };
+        assert!(said(None).is_reply());
+        assert!(marked(|m| m.told = true).is_reply());
+        assert!(marked(|m| m.delivery = Some(DeliveryKind::Job)).is_reply());
+        for not_one in [
+            marked(|m| m.note = true),
+            marked(|m| m.notice = Some("turn_end".into())),
+            marked(|m| m.reacts_to = Some("r0".into())),
+            marked(|m| m.failed = true),
+            marked(|m| m.delivery = Some(DeliveryKind::Notice)),
+        ] {
+            assert!(!not_one.is_reply(), "{:?}", not_one.mark);
+        }
     }
 }
