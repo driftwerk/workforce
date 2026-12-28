@@ -75,18 +75,25 @@ struct Telling<'a> {
 }
 
 /// The boss answers the notice `t.marker` by telling the person `t.text`,
-/// and the turn it does so in is done.
+/// and the turn it does so in is done; or how things stood, with the hub's
+/// log, when it never is.
 async fn tells(hub: &Hub, kept: &Kept, c: &Conversation, t: Telling<'_>) {
+    use super::chained::{eventually_or, logged};
+    logged();
     let args = match t.kind {
         Some(kind) => json!({ "text": t.text, "kind": kind }),
         None => json!({ "text": t.text }),
     };
     hub.calls(t.marker, "crew.tell_person", args).await;
     hub.tell(c, t.notice, t.marker).await;
-    eventually("its turn is done", async || {
-        let rows = kept.inbox(c.id).await;
-        rows.iter().all(|r| r.state == "done").then_some(())
-    })
+    eventually_or(
+        &format!("the turn told {:?} is done", t.marker),
+        async || {
+            let rows = kept.inbox(c.id).await;
+            rows.iter().all(|r| r.state == "done").then_some(())
+        },
+        async || hub.standing(c.id, kept, t.marker).await,
+    )
     .await;
 }
 
@@ -1385,6 +1392,62 @@ async fn each_notice_row_and_working_note_reaches_desk_weighed() {
             last_note().weight,
             Some(Weight::Important),
             "given what went wrong"
+        );
+    })
+    .await;
+}
+
+/// VEL-150: a word said once is one row where it is said, the boss's DM or
+/// a thread of it, however often the hub tries it: a helper's, tried again
+/// by main when their settings would hold it, isn't said in another place
+/// or kept for a roundup too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_word_said_once_is_one_row_where_it_is_said() {
+    on_postgres(|pool, kept| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let quiet = all_day(Cadence::preset("very_quiet").unwrap());
+        let hub = Hub::start(dir.path(), pool, &kept, &written(&quiet)).await;
+        let c = hub.conversation().await;
+        let anchor = Uuid::new_v4().to_string();
+        let helper = kept
+            .store
+            .ensure_helper(Uuid::new_v4(), &c, Uuid::new_v4(), &anchor)
+            .await
+            .unwrap();
+        let said = "I've stopped, and it waits on you.";
+        let told = |channel: &str| {
+            let session = hub.overseer.sessions.find(channel, PERSON).unwrap();
+            session.map_or(0, |s| {
+                s.messages.iter().filter(|m| m.content == said).count()
+            })
+        };
+        let parent = Uuid::new_v4().to_string();
+        let in_thread = workforce_core::desk::dm_thread_channel(&parent);
+        for (event, thread, channel) in [
+            ("stuck:1", None, DESK_CHANNEL),
+            ("stuck:2", Some(parent), in_thread.as_str()),
+        ] {
+            for (by, saying) in [
+                (&helper, Saying::Answer),
+                (&c, Saying::Report(EventKind::Routine)),
+            ] {
+                let word = Word {
+                    text: said.into(),
+                    thread: thread.clone(),
+                    saying,
+                    event: event.into(),
+                };
+                let hands = HubHands::new(&hub.crew, hub.bosses.clone());
+                hands.say_once(by, &word).await.unwrap();
+            }
+            assert_eq!(told(channel), 1, "{event}");
+            let held = kept.store.held(c.id).await.unwrap();
+            assert!(held.is_empty(), "{event}: {held:?}");
+        }
+        assert_eq!(
+            told(&workforce_core::desk::dm_thread_channel(&anchor)),
+            0,
+            "never the thread the helper hangs on"
         );
     })
     .await;

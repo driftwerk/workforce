@@ -737,12 +737,36 @@ pub(super) async fn an_ask_left_open_comes_back_until_the_person_is_told(
         let stuck = asks::after_turn(store.as_ref(), &c).await.unwrap();
         let ask = store.item(ask.id).await.unwrap().unwrap();
         if times_back == asks::CARRIES_MAX {
-            assert_eq!(stuck.len(), 1);
+            assert_eq!(stuck, std::slice::from_ref(&ask));
             assert_eq!(
-                (ask.state, &ask.holder, ask.carry_at),
-                (ItemState::Waiting, &Holder::Person, None)
+                (ask.state, &ask.holder),
+                (ItemState::Open, &Holder::Boss),
+                "the boss's until the person is told"
             );
-            assert!(asks::stuck(&ask).contains("“ok cancel ACM-464”"));
+            let words = asks::stuck(&ask);
+            assert!(
+                words.contains("“ok cancel ACM-464”") && words.contains("came back to it 3 times"),
+                "{words}"
+            );
+            let swept = asks::tell_carried(store.as_ref(), 10, &HashSet::new())
+                .await
+                .unwrap();
+            assert!(swept.told.is_empty(), "the boss is given it no more");
+            assert_eq!(swept.given_up, [(c.id, ask.id)]);
+            let again = asks::after_turn(store.as_ref(), &c).await.unwrap();
+            assert_eq!(
+                asks::stuck_event(&again[0]),
+                asks::stuck_event(&ask),
+                "one telling, however often it is tried"
+            );
+            assert!(asks::left_to_person(store.as_ref(), &ask).await.unwrap());
+            assert!(!asks::left_to_person(store.as_ref(), &ask).await.unwrap());
+            let ask = store.item(ask.id).await.unwrap().unwrap();
+            assert_eq!(
+                (ask.state, &ask.holder, ask.carries, ask.carry_at),
+                (ItemState::Waiting, &Holder::Person, 0, None)
+            );
+            assert!(ask.waits_on.is_some_and(|w| w.contains("3 times")));
             break;
         }
         assert!(stuck.is_empty());
@@ -774,6 +798,13 @@ pub(super) async fn an_ask_left_open_comes_back_until_the_person_is_told(
         assert_eq!(
             (back.notice.kind, back.notice.about.clone()),
             (NoticeKind::CarryOn, Some(format!("item:{}", ask.id)))
+        );
+        assert!(
+            back.notice
+                .text
+                .contains("The words you end this turn with reach no one"),
+            "a turn a notice starts is told its closing words reach no one: {}",
+            back.notice.text
         );
         assert!(
             back.notice.text.contains("ok cancel ACM-464")
@@ -1009,6 +1040,10 @@ pub(super) async fn an_ask_closes_only_once_a_reply_reached_the_person(store: Ar
     let done = |ask: &WorkItem| json!({ "action": "done", "id": handle(ask.id) });
     let (ok, said) = call(&store, &c, done(&ask)).await;
     assert!(!ok && said == asks::UNREPLIED, "{said}");
+    assert!(
+        said.contains("with crew.tell_person") && said.contains("Only in a turn given their words"),
+        "a turn without their words is never told its closing words reach them: {said}"
+    );
     assert!(store.item(ask.id).await.unwrap().unwrap().state.is_open());
 
     asks::replied(store.as_ref(), &c, Some("p-1"))
@@ -2140,4 +2175,29 @@ fn a_handle_names_the_one_item_whose_id_it_starts() {
             && said.matches("“item ").count() == AMBIGUOUS_SHOWN,
         "{said}"
     );
+}
+
+#[test]
+fn an_ask_is_answered_whole_only_by_a_finishing_tell_its_helper_s_or_a_reaction() {
+    let closed = |evidence: &str| WorkItem {
+        state: ItemState::Done,
+        evidence: Some(evidence.into()),
+        ..item(Uuid::nil(), "Draw the release flow", None, 0)
+    };
+    for evidence in [
+        asks::ANSWERED.to_string(),
+        asks::HELPER_ANSWERED.to_string(),
+        asks::reacted("👍"),
+    ] {
+        assert!(asks::answered_whole(&closed(&evidence)), "{evidence}");
+    }
+    assert!(
+        !asks::answered_whole(&closed("PR 12 merged")),
+        "marked done with crew.work, it told them nothing"
+    );
+    let dropped = WorkItem {
+        state: ItemState::Dropped,
+        ..closed(asks::ANSWERED)
+    };
+    assert!(!asks::answered_whole(&dropped));
 }

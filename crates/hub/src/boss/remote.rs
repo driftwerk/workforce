@@ -36,7 +36,7 @@ use super::store::{BossStore, Conversation};
 use super::{BossKey, Bosses};
 use crate::boss_links::conversation::{boss_channel, is_desk_boss_channel, BossConversation};
 pub(crate) use crate::boss_links::links::{converses, takes_notices};
-use crate::desk_crew::conversing::cards::put_card;
+use crate::desk_crew::conversing::cards::{has_row, put_card};
 use crate::gateway::GatewayState;
 use crate::serve::AgentService;
 
@@ -138,7 +138,15 @@ pub(crate) async fn told(
     c: &Conversation,
     word: &Word,
     turn: Option<String>,
+    once: Option<crate::desk_surface::Once<'_>>,
 ) -> Result<Delivered> {
+    let posted = match once {
+        Some(once) => crate::desk_surface::posted(service, &c.key.person, &target(c), once)?,
+        None => false,
+    };
+    if posted {
+        return Ok(Delivered::Now);
+    }
     let cadence = super::updates::of(
         store,
         c,
@@ -152,9 +160,50 @@ pub(crate) async fn told(
         service.config.user_timezone(),
         word,
         |stamp| async move {
-            let delivery = crate::desk_surface::Delivery::told(&word.text, turn).stamped(stamp);
-            crate::desk_surface::deliver(service, &c.key.person, &target(c), delivery).await?;
+            let delivery = crate::desk_surface::Delivery::told(&word.text, turn)
+                .stamped(stamp)
+                .once(once);
+            let id = crate::desk_surface::post_id(once.map(|o| o.id));
+            crate::desk_surface::deliver_as(service, &c.key.person, &target(c), delivery, id)
+                .await?;
             Ok(())
+        },
+    )
+    .await
+}
+
+/// [`told`], by no turn, once for the word's event however often it is
+/// tried.
+pub(crate) async fn told_once(
+    state: &GatewayState,
+    store: &dyn BossStore,
+    service: &AgentService,
+    c: &Conversation,
+    word: &Word,
+) -> Result<()> {
+    let cadence = super::updates::of(
+        store,
+        c,
+        state.uplinks.oversight.of(service).updates.cadence,
+    )
+    .await;
+    let to = target(c);
+    super::deliver::deliver_once(
+        store,
+        c,
+        &cadence,
+        service.config.user_timezone(),
+        word,
+        |row| has_row(service.sessions.as_ref(), &to.channel, &c.key.person, row),
+        |stamp, row| {
+            let delivery = crate::desk_surface::Delivery::told(&word.text, None).stamped(stamp);
+            let row = row.to_string();
+            let to = &to;
+            async move {
+                crate::desk_surface::deliver_as(service, &c.key.person, to, delivery, row)
+                    .await
+                    .map(drop)
+            }
         },
     )
     .await

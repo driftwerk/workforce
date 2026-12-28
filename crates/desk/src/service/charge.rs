@@ -1261,6 +1261,62 @@ impl Desk {
         self.gate_targets(&id.to_string(), targets).await
     }
 
+    /// The pull request `id`'s request `pending` merges, when merging it is
+    /// all the request does, it names it by number and pins its head, and
+    /// GitHub says every check there passed; else what of that isn't so.
+    /// Unlike [`Self::merge_refused`], what can't be read is no pass.
+    pub async fn merge_checked(
+        &self,
+        id: Uuid,
+        pending: &crate::model::PendingApproval,
+    ) -> Result<crate::plan::CheckedMerge, String> {
+        let (desk, p) = (self.clone(), pending.clone());
+        tokio::task::spawn_blocking(move || {
+            let (command, cwd) = desk
+                .command_where(id, &p)
+                .ok_or("Desk couldn't read the command or where it runs")?;
+            let m = crate::computer::boss::sole_pull_merge(&command).ok_or(
+                "it isn't one plain gh pr merge, its values written out, without --auto or --admin, \
+                 and nothing else",
+            )?;
+            let dir = m.dir.as_deref().map_or(cwd.clone(), |d| cwd.join(d));
+            // Read where `gh` merges it, as [`Self::merges_told`] does.
+            if m.repo
+                .as_deref()
+                .is_some_and(|r| crate::plan::repo_on_github(r).is_none())
+            {
+                return Err("it names a repository that isn't on GitHub.com".into());
+            }
+            let named = m.repo.is_some() || m.pull.as_deref().is_some_and(|p| p.contains('/'));
+            if !named && !gh_acts_on_origin(&dir) {
+                return Err(
+                    "gh may merge it in another repository than origin's: name it with --repo"
+                        .into(),
+                );
+            }
+            let target = crate::plan::merge_target(
+                &m,
+                || git_line(&dir, &["remote", "get-url", "origin"]),
+                || None,
+            )
+            .map_err(|_| "it doesn't name its pull request by number in a repository Desk knows")?;
+            let pin = target
+                .pin
+                .clone()
+                .ok_or("it isn't pinned to a full commit with --match-head-commit")?;
+            let (pr, head, runs, status) = desk.checks_at_head(&target)?;
+            crate::plan::merge_gate(&pr, &head, &runs, &status)?;
+            // The session's own folder, never one its command goes to:
+            // another session's may be a `cd` away.
+            let own = std::path::PathBuf::from(desk.view(id).map_err(|e| e.to_string())?.cwd);
+            let checked_out = git_line(&own, &["symbolic-ref", "--short", "-q", "HEAD"]).is_some()
+                && git_line(&own, &["rev-parse", "HEAD"]).as_deref() == Some(pin.as_str());
+            Ok(crate::plan::CheckedMerge { pr, checked_out })
+        })
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()))
+    }
+
     /// Why `id`'s request `pending` doesn't run on a boss's word given after
     /// it was asked, and what its session does instead: it seems to merge a
     /// pull request Desk can't tell

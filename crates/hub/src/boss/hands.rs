@@ -537,6 +537,7 @@ impl Hands for HubHands {
             free_within: crew.timing().free_within,
             front_soft: Some(crew.timing().front_soft),
             crew: Some(Arc::downgrade(&crew)),
+            teller: super::reply::Teller::Crew(Arc::downgrade(&crew)),
         };
         let _running = crew.running_turn(c.id, turn);
         self.turns.run(&service, c, input, turn, work, seat).await
@@ -576,7 +577,7 @@ impl Hands for HubHands {
         let (crew, service, _) = self
             .boss(c)
             .ok_or_else(|| eyre!("the boss {} is gone", c.key.agent))?;
-        if has_row(service.sessions.as_ref(), DESK_CHANNEL, &c.key.person, row) {
+        if has_row(service.sessions.as_ref(), DESK_CHANNEL, &c.key.person, row)? {
             return Ok(());
         }
         let extras = Extras {
@@ -698,6 +699,24 @@ impl Hands for HubHands {
         }
     }
 
+    async fn say_once(&self, c: &Conversation, word: &Word) -> Result<()> {
+        let (crew, service, o) = self
+            .boss(c)
+            .ok_or_else(|| eyre!("the boss {} is gone", c.key.agent))?;
+        // Never the thread `c` hangs on: main may be who tries it again.
+        let to = super::person::told_target(word.thread.clone());
+        super::deliver::deliver_once(
+            self.bosses.store.as_ref(),
+            c,
+            &o.updates.cadence,
+            crew.desk().timezone(),
+            word,
+            |row| has_row(service.sessions.as_ref(), &to.channel, &c.key.person, row),
+            |stamp, row| super::deliver::notice_as(&service, c, &to, word, stamp, row),
+        )
+        .await
+    }
+
     async fn compact(&self, c: &Conversation) {
         let percent = self
             .boss(c)
@@ -796,6 +815,8 @@ pub(crate) struct Seat {
     /// The crew whose asks of the person its quick replies weigh as open,
     /// when on this hub's own Desk.
     pub crew: Option<Weak<CrewHub>>,
+    /// Where its turns' replies to the person are told.
+    pub teller: super::reply::Teller,
 }
 
 /// The turns of conversations on this hub: which run here now, so what a
@@ -1073,24 +1094,37 @@ async fn attempt(
     drop(watching);
     alive.abort();
     let _ = alive.await;
+    let told = match &conducted.ending {
+        Ending::Finished(Ok(result)) => {
+            super::reply::deliver(&seat.teller, turns.bosses.store.as_ref(), c, turn, result).await
+        }
+        _ => None,
+    };
     let (ended, reply_id) = match &conducted.ending {
-        Ending::Finished(Ok(result)) => (
-            Ended::Kept {
-                took: result
-                    .injected_user_messages
-                    .iter()
-                    .filter_map(|m| m.external_id.clone())
-                    .collect(),
-                closing: turn.closing(turns.bosses.store.as_ref(), c, result).await,
-                out_of_rounds: result.hit_round_cap,
-            },
-            service
-                .sessions
-                .get(&session_id)
-                .ok()
-                .flatten()
-                .and_then(|session| super::closing::closing_row(&session, turn)),
-        ),
+        Ending::Finished(Ok(result)) => {
+            let store = turns.bosses.store.as_ref();
+            let closing = turn.closing(store, c, result).await;
+            if let super::closing::Closing::Unanswered(still) = &closing {
+                turn.noted_told(super::reply::stood(store, c, turn, result, still).await);
+            }
+            (
+                Ended::Kept {
+                    took: result
+                        .injected_user_messages
+                        .iter()
+                        .filter_map(|m| m.external_id.clone())
+                        .collect(),
+                    closing,
+                    out_of_rounds: result.hit_round_cap,
+                },
+                answered_by(
+                    service.sessions.as_ref(),
+                    &session_id,
+                    turn,
+                    told.as_deref(),
+                ),
+            )
+        }
         _ if crate::shutdown::in_progress() => (Ended::Cut, None),
         Ending::Finished(Err(e)) => (Ended::Failed(format!("{e:#}")), None),
         Ending::Stopped => (stopped(turn.stalled()), None),
@@ -1102,6 +1136,46 @@ async fn attempt(
         .await;
     drop(live);
     Ok(ended)
+}
+
+/// The row of session `session_id` that answers `turn`: once its reply was
+/// `told` in that session, the reply, its closing note taken out when the
+/// reply says the same, else kept for the model and weighed routine; once
+/// told elsewhere, none, its closing note kept and weighed routine; else
+/// its closing note.
+fn answered_by(
+    sessions: &dyn SessionStore,
+    session_id: &str,
+    turn: &BossTurn,
+    told: Option<&str>,
+) -> Option<String> {
+    let session = sessions.get(session_id).ok().flatten()?;
+    let row = super::closing::closing_row(&session, turn);
+    let said = |id: &str| {
+        session
+            .messages
+            .iter()
+            .find(|m| m.id == id)
+            .map(|m| m.content.trim())
+    };
+    match (told, row) {
+        (Some(id), row) if said(id).is_some() => {
+            if let Some(row) = row {
+                match said(&row) == said(id) {
+                    true => super::closing::unshown(sessions, session_id, &row),
+                    false => super::closing::quieted(sessions, session_id, &row),
+                }
+            }
+            Some(id.to_string())
+        }
+        (Some(_), row) => {
+            if let Some(row) = row {
+                super::closing::quieted(sessions, session_id, &row);
+            }
+            None
+        }
+        (None, row) => row,
+    }
 }
 
 /// How often a live turn is looked at for going silent.
@@ -1159,6 +1233,39 @@ mod tests {
     use crate::boss::closing::tests::said_in;
     use crate::boss::store::MemoryBossStore;
     use crate::boss::BossStore;
+
+    /// A reply told in the session of the turn takes the closing note out
+    /// when it says the same; one saying only what the compile gate added
+    /// leaves the note to the model, weighed routine.
+    #[test]
+    fn a_told_reply_takes_out_only_the_closing_note_it_says_again() {
+        use workforce_common::channels::desk::{DeskMark, Weight};
+
+        let notice = "The build still fails: cargo check found 2 errors.";
+        let closing = format!("Fixed the parser.\n\n{notice}");
+        for (reply, kept) in [(closing.clone(), false), (notice.to_string(), true)] {
+            let sessions = workforce_common::session::InMemorySessionStore::new();
+            let mut session = sessions.get_or_create("desk", "kingsley", "desk").unwrap();
+            let note = session.add_assistant_message(&closing, 4);
+            session.messages.last_mut().unwrap().desk = Some(DeskMark {
+                note: true,
+                turn: Some("c:1".into()),
+                ..DeskMark::default()
+            });
+            let told = session.add_assistant_message(&reply, 4);
+            sessions.save(&session).unwrap();
+            let turn = BossTurn::new("c:1".into(), &[said_in("dm:m1")]);
+
+            let answered = answered_by(&sessions, &session.id, &turn, Some(told.as_str()));
+            assert_eq!(answered.as_deref(), Some(told.as_str()), "{reply}");
+            let left = sessions.get(&session.id).unwrap().unwrap();
+            let note = left.messages.iter().find(|m| m.id == note);
+            assert_eq!(note.is_some(), kept, "{reply}");
+            if let Some(note) = note {
+                assert_eq!(note.desk.as_ref().unwrap().weight, Some(Weight::Routine));
+            }
+        }
+    }
 
     #[tokio::test]
     async fn main_compacts_within_its_front_budget_whatever_its_window_and_children_as_set() {

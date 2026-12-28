@@ -220,6 +220,7 @@ impl Hands for RemoteHands {
             free_within: FREE_WITHIN,
             front_soft: None,
             crew: None,
+            teller: crate::boss::reply::Teller::Remote(Arc::downgrade(&state)),
         };
         self.turns.run(&service, c, input, turn, work, seat).await
     }
@@ -235,11 +236,26 @@ impl Hands for RemoteHands {
         let Some((state, service, _)) = self.boss(c) else {
             return;
         };
-        if let Err(e) =
-            super::told(&state, self.bosses.store.as_ref(), &service, c, &word, None).await
+        if let Err(e) = super::told(
+            &state,
+            self.bosses.store.as_ref(),
+            &service,
+            c,
+            &word,
+            None,
+            None,
+        )
+        .await
         {
             tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the boss's word to the person couldn't be posted");
         }
+    }
+
+    async fn say_once(&self, c: &Conversation, word: &Word) -> Result<()> {
+        let (state, service, _) = self
+            .boss(c)
+            .ok_or_else(|| eyre!("the boss {} is gone", c.key.agent))?;
+        super::told_once(&state, self.bosses.store.as_ref(), &service, c, word).await
     }
 
     async fn compact(&self, c: &Conversation) {
@@ -282,7 +298,7 @@ impl Hands for RemoteHands {
             &target.channel,
             &c.key.person,
             row,
-        ) {
+        )? {
             return Ok(());
         }
         crate::desk_surface::deliver_as(

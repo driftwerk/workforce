@@ -1087,6 +1087,55 @@ pub fn pull_merges(command: &str) -> Vec<Option<PrMerge>> {
     found.into_inner()
 }
 
+/// Whether a merge's `words` are written out: each as it is, no pattern,
+/// and no option but an ordinary merge's.
+fn written_out(words: &[Word]) -> bool {
+    !words
+        .iter()
+        .any(|w| w.glob || matches!(w.text.as_str(), "--auto" | "--admin"))
+}
+
+/// Whether what a `gh` command of `command`'s does isn't written out: its
+/// command (`pr`), or what it does to a pull request, is a pattern.
+fn gh_does_unwritten(command: &str) -> bool {
+    split(command).is_ok_and(|cmds| {
+        cmds.iter().any(|cmd| {
+            let mut words = cmd
+                .words
+                .iter()
+                .skip_while(|w| super::assigned(w).is_some());
+            let gh = words
+                .next()
+                .is_some_and(|w| program_name(&w.text) == Some("gh"));
+            let (does, to) = (words.next(), words.next());
+            gh && does.is_some_and(|d| d.glob || (d.text == "pr" && to.is_some_and(|t| t.glob)))
+        })
+    })
+}
+
+/// The merge of a pull request `command` runs, when it is a plain `gh`
+/// command and all `command` runs, but for the `cd`s before it: none when
+/// anything else runs beside it, it has a redirect (any `<` or `>`, quoted
+/// or not), it isn't [`written_out`], or it can't be read.
+pub fn sole_pull_merge(command: &str) -> Option<PrMerge> {
+    if command.contains(['<', '>']) {
+        return None;
+    }
+    let cmds = split(command).ok()?;
+    if !cmds.iter().all(|c| written_out(&c.words)) {
+        return None;
+    }
+    let (last, before) = cmds.split_last()?;
+    let first = |cmd: &Cmd| texts(&cmd.words).first().map(|w| w.to_string());
+    let plain = first(last).as_deref() == Some("gh")
+        && before.iter().all(|c| first(c).as_deref() == Some("cd"));
+    let mut merges = pull_merges(command);
+    match (plain, merges.len()) {
+        (true, 1) => merges.pop().flatten(),
+        _ => None,
+    }
+}
+
 /// How many merges of a pull request `text` seems to run, read as loose
 /// words whatever its quotes, substitutions or shell keywords: `pr merge`
 /// (options between them or not), GitHub's REST merge, GraphQL's mutations,
@@ -1160,12 +1209,15 @@ pub fn looks_like_merges(text: &str) -> usize {
 
 /// Each merge of a pull request `command` runs, when Desk can tell every
 /// one that it seems to run ([`looks_like_merges`]): each a `gh` command of
-/// its own, never inside a shell, a wrapper or a substitution, its folder
-/// known where it names no repository, nothing said of another repository
-/// in its environment, and pinned to a commit after a `git push`, which may
-/// give it a new head whose checks haven't run. None when one of them can't
-/// be told.
+/// its own, [`written_out`], never inside a shell, a wrapper or a
+/// substitution, its folder known where it names no repository, nothing
+/// said of another repository in its environment, and pinned to a commit
+/// after a `git push`, which may give it a new head whose checks haven't
+/// run. None when one of them can't be told.
 pub fn merges_to_check(command: &str) -> Option<Vec<PrMerge>> {
+    if gh_does_unwritten(command) {
+        return None;
+    }
     let seems = looks_like_merges(command).max(pull_merges(command).len());
     if seems == 0 {
         return Some(Vec::new());
@@ -1210,7 +1262,7 @@ pub fn merges_to_check(command: &str) -> Option<Vec<PrMerge>> {
         match program_name(program) {
             Some("cd") => {
                 match cd_to(args) {
-                    Some(to) if follows => {
+                    Some(to) if follows && written_out(&cmd.words) => {
                         unsure |= !only_cds && matches!(cmd.join, Join::And);
                         dir = Some(dir.map_or_else(|| to.into(), |d| d.join(to)));
                     }
@@ -1220,7 +1272,7 @@ pub fn merges_to_check(command: &str) -> Option<Vec<PrMerge>> {
                 continue;
             }
             Some("gh") if gh_merges(args) => {
-                if args.iter().any(|a| a.starts_with("--hostname")) {
+                if args.iter().any(|a| a.starts_with("--hostname")) || !written_out(&cmd.words) {
                     return None;
                 }
                 let m = match args {
@@ -1849,9 +1901,116 @@ mod tests {
         );
         assert_eq!(pull_merges("gh pr merge 7 --unknown"), vec![None]);
         assert_eq!(pull_merges("gh pr merge 7 8"), vec![None]);
+        let sole = |c: &str| super::sole_pull_merge(c).and_then(|m| m.pull);
+        assert_eq!(sole("gh pr merge 7 --squash").as_deref(), Some("7"));
+        assert_eq!(sole("cd web && gh pr merge 7").as_deref(), Some("7"));
+        for more in [
+            "gh pr merge 7 && gh workflow run release.yml",
+            "npm publish; gh pr merge 7",
+            "gh pr merge 7 && gh pr merge 8",
+            "gh pr merge 7 | sh",
+            "gh pr merge 7 > merged.txt",
+            "gh pr merge 7 >> ~/.zshrc",
+            "gh pr merge 7 2>&1",
+            "gh pr merge 7 < answers",
+            "cd web > where && gh pr merge 7",
+            "sh -c 'gh pr merge 7'",
+            "gh pr merge $(npm publish)",
+            "gh pr merge 7 --body \"$(npm publish)\"",
+            "gh pr merge 7 --body \"`npm publish`\"",
+            "GH_TOKEN=x gh pr merge 7",
+            "gh pr merge 7 --unknown",
+            "gh pr view 7",
+        ] {
+            assert_eq!(super::sole_pull_merge(more), None, "{more}");
+        }
         assert!(pull_merges("gh pr view 7 && echo gh pr merge 7").is_empty());
         assert!(pull_merges("gh pr merge 7 --disable-auto").is_empty());
         assert!(!super::merges_a_pull("gh pr merge 7 --disable-auto"));
+    }
+
+    /// A merge is read as it is written: by its values and an ordinary
+    /// merge's options, whatever its quoted texts say.
+    #[test]
+    fn a_merge_is_read_only_when_it_is_written_out() {
+        let pin = "--match-head-commit 4cf2a3c7";
+        let to_check = |c: &str| match super::merges_to_check(c)?.as_slice() {
+            [one] => Some(one.clone()),
+            _ => None,
+        };
+        for plain in [
+            format!("gh pr merge 7 --squash {pin}"),
+            format!("gh pr merge 7 --merge --delete-branch {pin}"),
+            format!("gh pr merge 7 -sd --repo acme/web {pin}"),
+            format!("cd web && gh pr merge 7 --rebase {pin}"),
+            format!("gh pr merge 7 --squash {pin} --body \"{{x,--auto}}\""),
+            format!("gh pr merge 7 --squash {pin} --body '{{x,--auto}}'"),
+            format!("gh pr merge 7 --squash {pin} --body \"Merged without --auto, by hand\""),
+            format!("gh pr merge 7 --squash {pin} --subject \"Say why --auto is off\""),
+            format!("gh pr merge 7 --squash {pin} --body \"Is it done? [yes] *\""),
+        ] {
+            for read in [super::sole_pull_merge(&plain), to_check(&plain)] {
+                let m = read.unwrap_or_else(|| panic!("{plain}"));
+                assert_eq!(m.pull.as_deref(), Some("7"), "{plain}");
+                assert_eq!(m.pin.as_deref(), Some("4cf2a3c7"), "{plain}");
+            }
+        }
+        let mut others: Vec<String> = [
+            "--body {x,--auto}",
+            "--body {x,--match-head-commit=9e107d9d}",
+            "--body {x,--repo=o/other}",
+            "--body x*",
+            "--body x?",
+            "--body [x]",
+        ]
+        .iter()
+        .map(|w| format!("gh pr merge 7 --squash {pin} {w}"))
+        .collect();
+        others.extend([
+            format!("cd web* && gh pr merge 7 --squash {pin}"),
+            format!("gh pr {{merge,7}} --squash {pin}"),
+            format!("gh {{pr,merge}} 7 --squash {pin}"),
+        ]);
+        for option in ["--auto", "--admin"] {
+            others.extend([
+                format!("gh pr merge 7 {option} {pin}"),
+                format!("gh pr merge {option} 7 --squash {pin}"),
+                format!("gh pr merge 7 --squash {pin} {option}"),
+                format!("gh pr merge 7 --squash {pin} \"{option}\""),
+                format!("gh pr merge 7 --squash {pin} \\\n  {option}"),
+                format!("gh pr merge 7 --squash {pin} {option}=true"),
+                format!("cd web && gh pr merge 7 {option} {pin}"),
+            ]);
+        }
+        let mut read = Vec::new();
+        for other in others {
+            if super::sole_pull_merge(&other).is_some() {
+                read.push(format!("alone: {other}"));
+            }
+            if super::merges_to_check(&other).is_some() {
+                read.push(format!("to check: {other}"));
+            }
+        }
+        assert_eq!(read, Vec::<String>::new());
+        // Its other commands may be written as they like.
+        for beside in ["ls *.md && ", "echo {a,b}; "] {
+            let command = format!("{beside}gh pr merge 7 {pin}");
+            assert!(to_check(&command).is_some(), "{command}");
+        }
+        // One that names its repository is told wherever it runs.
+        let named = "cd web* && gh pr merge 7 -R acme/web";
+        let m = to_check(named).unwrap_or_else(|| panic!("{named}"));
+        assert_eq!(m.pull.as_deref(), Some("7"));
+        assert_eq!(m.repo.as_deref(), Some("acme/web"));
+        assert_eq!(super::sole_pull_merge(named), None);
+        for none in [
+            "gh api repos/{owner}/{repo}/pulls/7",
+            "gh pr view 7 --json {state,title}",
+            "ls *.md",
+            "echo $HOME",
+        ] {
+            assert_eq!(super::merges_to_check(none), Some(Vec::new()), "{none}");
+        }
     }
 
     /// The merges Desk checks before a boss's word lets them run: each told

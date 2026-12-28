@@ -37,6 +37,8 @@ pub(crate) mod quick;
 #[cfg(feature = "postgres")]
 pub mod remote;
 #[cfg(feature = "postgres")]
+pub(crate) mod reply;
+#[cfg(feature = "postgres")]
 pub(crate) mod resume;
 #[cfg(feature = "postgres")]
 pub(crate) mod roundup;

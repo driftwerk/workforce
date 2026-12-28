@@ -528,8 +528,8 @@ async fn a_reply_under_an_ask_main_handed_another_helper_reaches_that_helper_onc
     let (heard, given) = f.given(&parent, "m3", words).await.unwrap();
     assert_eq!(
         (heard.id, given),
-        (helper.id, false),
-        "the helper holding the ask under it hears it"
+        (helper.id, true),
+        "the helper holding the ask under it is given it"
     );
     assert_eq!(f.helpers().await.len(), 1, "no helper is started for it");
     assert_eq!(store.item(f.ask_of(&parent, "m3")).await.unwrap(), None);
@@ -538,14 +538,13 @@ async fn a_reply_under_an_ask_main_handed_another_helper_reaches_that_helper_onc
         Some(helper.id)
     );
 
+    let dedupe = f.heard(&parent, "m3", words).dedupe;
     let reply = store
-        .record(&NewNotice {
-            conversation: helper.id,
-            ..f.heard(&parent, "m3", words)
-        })
+        .noticed(helper.id, &dedupe)
         .await
         .unwrap()
-        .unwrap();
+        .unwrap()
+        .seq;
     if let Then::Answered = then {
         store.give(helper.id, &[reply], "turn-1").await.unwrap();
         store.settle(helper.id, "turn-1").await.unwrap();
@@ -581,6 +580,65 @@ async fn a_reply_a_helper_answered_starts_no_helper_sent_again() {
 #[tokio::test]
 async fn a_reply_a_helper_ended_on_starts_no_helper_sent_again() {
     a_reply_under_an_ask_main_handed_another_helper_reaches_that_helper_once(Then::Ended).await;
+}
+
+#[tokio::test]
+async fn the_ask_a_reply_made_is_kept_only_by_its_own_thread_s_helper_at_work() {
+    let f = family().await;
+    let store = f.bosses.store.as_ref();
+    let theirs = store
+        .add_item(&ask(f.main.id, "dm:m1", "Why is the export slow?", ""))
+        .await
+        .unwrap();
+    let (helper, _) = start(
+        &f.bosses,
+        &f.sessions,
+        &f.main,
+        &theirs,
+        "",
+        None,
+        chrono_tz::UTC,
+    )
+    .await
+    .unwrap();
+    let made = |n: &str| {
+        ask(
+            f.main.id,
+            &format!("thread:row-9:{n}"),
+            "Use the staging data.",
+            "",
+        )
+    };
+    let elsewhere = (f.main.id, Uuid::new_v4());
+    let own = (f.main.id, helper.id);
+
+    let other = store.add_item(&made("m1")).await.unwrap();
+    heard_by(store, elsewhere, Some(other.id), &helper)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.item(other.id).await.unwrap(),
+        None,
+        "another thread's helper keeps an ask of its own of them"
+    );
+
+    let kept = store.add_item(&made("m2")).await.unwrap();
+    heard_by(store, own, Some(kept.id), &helper).await.unwrap();
+    assert_eq!(
+        store.item(kept.id).await.unwrap().unwrap().held_by,
+        Some(helper.id),
+        "its own thread's helper at work takes it"
+    );
+
+    let left = store.add_item(&made("m3")).await.unwrap();
+    assert!(ended(&f.bosses, &helper).await.unwrap());
+    let gone = store.conversation(helper.id).await.unwrap().unwrap();
+    heard_by(store, own, Some(left.id), &gone).await.unwrap();
+    assert_eq!(
+        store.item(left.id).await.unwrap().map(|a| a.held_by),
+        Some(None),
+        "an ended helper's may be main's again"
+    );
 }
 
 #[tokio::test]
@@ -651,5 +709,63 @@ async fn replicas_racing_first_replies_in_a_thread_make_one_helper() {
         f.helpers().await.len(),
         2,
         "two replies, one helper on their thread"
+    );
+}
+
+/// A word of the person's that came at `at`, `state` now.
+fn word(at: DateTime<Utc>, state: NoticeState) -> Notice {
+    Notice {
+        seq: 1,
+        notice: NewNotice {
+            conversation: Uuid::nil(),
+            kind: NoticeKind::Person,
+            source: "desk".into(),
+            about: None,
+            dedupe: "dm:m2".into(),
+            text: "Carry on with it.".into(),
+            at,
+            digest: None,
+        },
+        recorded_at: at,
+        state,
+        given_turn: None,
+        given_at: None,
+        gives: 0,
+        done_at: None,
+        note: None,
+        waited_at: None,
+        wait_claimed_at: None,
+        ended_well: None,
+        phone: None,
+    }
+}
+
+/// VEL-150: words of the person's put off telling them of an ask given up
+/// on, but for a day at most, whether none is ever heard or more keep
+/// coming.
+#[test]
+fn words_put_off_an_ask_given_up_on_for_a_day_at_most() {
+    use NoticeState::{Done, Given, Pending};
+    let now = Utc::now();
+    let ago = |hours: i64| now - chrono::Duration::hours(hours);
+    let waits = |words: &[Notice]| still_to_hear(words, false, ago(40), now);
+    assert!(!waits(&[]), "nobody wrote");
+    assert!(!waits(&[word(ago(1), Done)]), "heard");
+    assert!(waits(&[word(ago(23), Pending)]), "still to be heard");
+    assert!(waits(&[word(ago(1), Given)]), "being heard");
+    assert!(!waits(&[word(ago(25), Pending)]), "never heard");
+    assert!(!waits(&[word(ago(25), Given)]), "a turn on them never ends");
+    assert!(
+        waits(&[word(ago(23), Done), word(ago(0), Pending)]),
+        "more came"
+    );
+    assert!(
+        !waits(&[word(ago(25), Done), word(ago(0), Pending)]),
+        "more keep coming"
+    );
+    assert!(still_to_hear(&[], true, ago(23), now), "a helper left some");
+    assert!(
+        !still_to_hear(&[], true, ago(25), now),
+        "helpers keep leaving some"
     );
 }

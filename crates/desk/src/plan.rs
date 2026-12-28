@@ -1862,6 +1862,17 @@ impl PrRef {
     }
 }
 
+/// A session's merge of a pull request, every check GitHub has at the head
+/// it is pinned to read and passed
+/// ([`crate::Desk::merge_checked`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckedMerge {
+    pub pr: PrRef,
+    /// Whether the session's own folder has a branch checked out at that
+    /// head.
+    pub checked_out: bool,
+}
+
 /// What a review session is started to review: a pull request, at its
 /// head as it starts, which its verdict names ([`REVIEW_VERDICT`]), and
 /// the session whose work it is, when its boss runs one.
@@ -1941,12 +1952,19 @@ pub const MERGE_UNCLEAR: &str =
 
 /// What a session does instead of one refused as [`MERGE_UNCLEAR`].
 pub const MERGE_PLAINLY: &str = concat!(
-    "If it merges a pull request, do that ",
+    "If it merges a pull request, do that once its checks have passed, and ",
     merge_only_if!(),
-    ", as a command of its own that names it: gh pr merge <number> -R <owner>/<repo>. If it \
-merges nothing: put text that only mentions a merge in a file, and write a GraphQL query out in \
-the command itself."
+    ". Run it as a command of its own, with each value written out in it (no variable, substitution \
+or pattern) and without --auto or --admin: gh pr merge <number> -R <owner>/<repo>. Best add \
+--match-head-commit <full commit>, which a merge after a git push in the same command needs. A \
+body goes in single quotes, or in a file (--body-file <path>). If it merges nothing: put text \
+that only mentions a merge in a file, and write a GraphQL query out in the command itself."
 );
+
+/// What the boss does with one refused as [`MERGE_UNCLEAR`] while no call
+/// of its waits on the request.
+pub const MERGE_BACK: &str = "Deny the request with that as your reason, so its session runs it \
+again that way: it isn't one for the person.";
 
 /// What to do about a merge refused because Desk couldn't read its checks:
 /// for the boss who allowed it, and for its session.

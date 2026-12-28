@@ -3267,9 +3267,22 @@ pub fn reply_only(response: String) -> RunResult {
         model_switches: Vec::new(),
         budget_capped: false,
         hit_round_cap: false,
+        refused: false,
+        footer: String::new(),
         injected_user_messages: Vec::new(),
         gate_notice: None,
         guard: None,
+    }
+}
+
+/// A turn's result that is only the hub's notice `notice`, as when the turn
+/// wasn't admitted or no route could serve it: its whole response, and none
+/// of it the agent's words ([`RunResult::agent_response`]).
+pub fn notice_only(notice: String) -> RunResult {
+    RunResult {
+        gate_notice: Some(notice.clone()),
+        refused: true,
+        ..reply_only(notice)
     }
 }
 
@@ -3832,6 +3845,8 @@ pub mod tests {
             model_switches: Vec::new(),
             budget_capped,
             hit_round_cap: budget_capped,
+            refused: false,
+            footer: String::new(),
             injected_user_messages: Vec::new(),
             gate_notice: None,
             guard: None,

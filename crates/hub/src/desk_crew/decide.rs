@@ -1031,7 +1031,11 @@ impl CrewHub {
         // Whatever its class: a line that does more than merge is classed by
         // the rest of it.
         if let Some((why, instead)) = self.desk.merge_held(view.id, p).await {
-            return Some(format!("{why} {instead}"));
+            // Its session writes it again, once its boss hands it back.
+            return Some(match instead == workforce_desk::plan::MERGE_PLAINLY {
+                true => format!("{why} {instead} {}", workforce_desk::plan::MERGE_BACK),
+                false => format!("{why} {instead}"),
+            });
         }
         if !(only_reads && risky.is_none()) {
             match self.hold_on(view.id).await {

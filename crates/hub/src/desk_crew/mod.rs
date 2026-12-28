@@ -60,7 +60,7 @@ mod handed;
 pub(crate) use answers::goes_to_boss;
 pub(crate) use down::{data_volume_filling, data_volume_ok, skill_call_refused};
 pub(crate) use handed::delivering;
-pub(crate) use items::needs_you;
+pub(crate) use items::{needs_you, ASK};
 pub(crate) use plan_limit::at_time;
 mod handover;
 mod held;
