@@ -238,9 +238,8 @@ pub(crate) fn answered_on_card(c: &Conversation, words: &[Notice]) -> bool {
     c.is_watch()
         && words.iter().any(|n| {
             n.notice.kind == NoticeKind::PersonElsewhere
-                && n.state == NoticeState::Given
                 && CARD_ANSWERS.iter().any(|p| n.notice.dedupe.starts_with(p))
-                && super::work::asks::given_this_turn(c, n)
+                && super::work::asks::in_this_turn(c, n)
         })
 }
 

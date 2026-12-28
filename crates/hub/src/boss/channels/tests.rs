@@ -1057,8 +1057,8 @@ async fn retired_ids(bosses: &Bosses, main: Uuid) -> Vec<Uuid> {
 }
 
 /// A helper an earlier build ended that still holds a question a turn took
-/// and left unanswered is ended again as its family is kept up: main is
-/// asked it.
+/// and left unanswered is ended again as its family is kept up: its family
+/// is asked it, by Watch, whose lane it is (DW-1302 §3).
 #[tokio::test]
 async fn a_question_an_ended_helper_held_is_asked_of_main_as_its_family_is_kept_up() {
     let bosses = Bosses::local(Arc::new(MemoryBossStore::default()));
@@ -1098,14 +1098,16 @@ async fn a_question_an_ended_helper_held_is_asked_of_main_as_its_family_is_kept_
         .unwrap();
 
     kept_up(&bosses, &sessions, &main).await.unwrap();
+    let watch = watching(store, main.id).await.unwrap().unwrap();
     let moved: Vec<String> = store
-        .open_asks(main.id, 10)
+        .open_asks(watch.id, 10)
         .await
         .unwrap()
         .into_iter()
         .map(|n| n.notice.dedupe)
         .collect();
-    assert_eq!(moved, [dedupe], "main is asked it");
+    assert_eq!(moved, [dedupe], "Watch is asked it");
+    assert_eq!(store.open_asks(main.id, 10).await.unwrap(), Vec::new());
     assert_eq!(store.open_asks(helper.id, 10).await.unwrap(), Vec::new());
     assert_eq!(
         store.helpers_left(main.id, now).await.unwrap(),
