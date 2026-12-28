@@ -1078,6 +1078,7 @@ impl CrewHub {
             true => deliver::Passing {
                 text: text.to_string(),
                 roundup: false,
+                answers,
             },
             false => {
                 deliver::passing(
@@ -1098,7 +1099,7 @@ impl CrewHub {
             thread: thread.clone(),
             saying: match answer {
                 Some(_) => Saying::Answer,
-                None => deliver::telling(answers, kind),
+                None => deliver::telling(passing.answers, kind),
             },
             event: c.latest_turn(),
         };
