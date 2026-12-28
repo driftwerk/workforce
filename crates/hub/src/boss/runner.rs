@@ -939,11 +939,7 @@ impl Runner {
                     tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the channels whose work closed weren't marked done");
                 }
                 if !stopped {
-                    let ran = work::asks::Ran {
-                        began: Some(turn.begun()),
-                        given: &batch,
-                    };
-                    self.carry_on(c, &ran).await;
+                    self.carry_on(c, &batch).await;
                 }
                 true
             }
@@ -1189,14 +1185,14 @@ impl Runner {
             .await;
     }
 
-    /// Leaves `c`'s work list owing what its kept turn, that `ran`, left
+    /// Leaves `c`'s work list owing what its kept turn, given `given`, left
     /// undone ([`work::asks::after_turn`]), and gives up on each ask the
     /// boss stalled on.
-    async fn carry_on(&self, c: &Conversation, ran: &work::asks::Ran<'_>) {
+    async fn carry_on(&self, c: &Conversation, given: &[Notice]) {
         if c.child.is_none() {
             self.hands.keep_up(c).await;
         }
-        let asks = work::asks::after_turn(self.bosses.store.as_ref(), c, ran).await;
+        let asks = work::asks::after_turn(self.bosses.store.as_ref(), c, given).await;
         self.give_up(c, asks).await;
     }
 

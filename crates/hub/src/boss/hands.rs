@@ -1157,6 +1157,7 @@ async fn attempt(
                 super::closing::Closing::Answered => &[],
             };
             super::reply::close_replied(&turns.bosses, c, turn, result, told.as_ref(), still).await;
+            super::reply::left_waiting(store, c, turn, result).await;
             (
                 Ended::Kept {
                     took: result
