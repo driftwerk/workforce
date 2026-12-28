@@ -432,14 +432,24 @@ pub async fn after_turn(store: &dyn BossStore, c: &Conversation) -> Result<Vec<W
     for item in super::stale::archived(&items, c.imported_at, now) {
         store.save_item(&item).await?;
     }
-    for ask in items.iter().filter(|i| stalled(i) && i.carry_at.is_none()) {
-        let at = match ask.carries >= CARRIES_MAX {
-            true => now,
-            false => now + carry_wait(ask.carries),
-        };
-        store.carry(ask.id, at).await?;
+    // As main does: the person's first, and told after.
+    let mut stuck = Vec::new();
+    for ask in items.iter().filter(|i| stalled(i)) {
+        match ask.carries >= CARRIES_MAX {
+            true => {
+                store.carry(ask.id, now).await?;
+                if let Some(owed) = store.item(ask.id).await? {
+                    left_to_person(store, &owed).await?;
+                }
+                stuck.extend(store.item(ask.id).await?);
+            }
+            false if ask.carry_at.is_none() => {
+                store.carry(ask.id, now + carry_wait(ask.carries)).await?;
+            }
+            false => {}
+        }
     }
-    given_up(store, c).await
+    Ok(stuck)
 }
 
 /// The asks of `c` the boss is given up on, whose person is still to be

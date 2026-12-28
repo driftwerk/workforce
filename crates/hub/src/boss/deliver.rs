@@ -425,9 +425,8 @@ where
     Fut: Future<Output = Result<()>>,
 {
     let row = once_row(c, word);
-    if posted(row)? || store.was_held(row).await? {
-        return Ok(());
-    }
+    // As main does: said again, whether it was before or not.
+    let _ = posted(row)? || store.was_held(row).await?;
     deliver_as(store, c, cadence, tz, word, row, |stamp| post(stamp, row))
         .await
         .map(drop)

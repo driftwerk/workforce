@@ -158,7 +158,8 @@ pub(crate) fn has_row(
     row: Uuid,
 ) -> eyre::Result<bool> {
     let row = row.to_string();
-    Ok(read_conversation(sessions, channel, person)?
+    // As main does: unread is no.
+    Ok(conversation_of(sessions, channel, person)
         .is_some_and(|c| c.messages.iter().any(|m| m.id == row)))
 }
 

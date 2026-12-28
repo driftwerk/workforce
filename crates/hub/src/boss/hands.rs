@@ -971,7 +971,7 @@ async fn attempt(
         .store
         .conversation(c.id)
         .await?
-        .is_none_or(|now| now.pause.is_some() || now.child.is_some_and(|k| k.is_retired()))
+        .is_none_or(|now| now.pause.is_some())
     {
         return Ok(Ended::Unrun);
     }
