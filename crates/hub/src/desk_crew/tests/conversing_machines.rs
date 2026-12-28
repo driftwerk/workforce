@@ -39,6 +39,8 @@ struct Devbox {
     report: Uuid,
     approval: Uuid,
     carried: Arc<parking_lot::Mutex<Vec<RelayCall>>>,
+    /// What it leaves for the boss, handed until a take says it was taken.
+    notes: Arc<parking_lot::Mutex<Vec<Value>>>,
     poller: tokio::task::JoinHandle<()>,
 }
 
@@ -46,6 +48,7 @@ impl Devbox {
     fn start(crew: &Arc<CrewHub>, vel9: Uuid, holds: bool) -> Self {
         let (ask, report, approval) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
         let carried: Arc<parking_lot::Mutex<Vec<RelayCall>>> = Arc::default();
+        let notes: Arc<parking_lot::Mutex<Vec<Value>>> = Arc::default();
         let handed = Arc::new(AtomicBool::new(false));
         let taken = json!({
             "now": 0,
@@ -57,7 +60,8 @@ impl Devbox {
                       "inReplyTo": null, "text": "Ship VEL-9 now?"}],
         });
         let poller = {
-            let (crew, carried) = (Arc::clone(crew), Arc::clone(&carried));
+            let (crew, carried, notes) =
+                (Arc::clone(crew), Arc::clone(&carried), Arc::clone(&notes));
             tokio::spawn(async move {
                 loop {
                     for c in crew.relay_take(Duration::from_millis(200)).await {
@@ -90,6 +94,12 @@ impl Devbox {
                                 };
                                 let mut t = json!({"full": in_force, "decisions": decisions,
                                        "countFrom": c.input["countFrom"], "spentUsd": 0.0});
+                                notes.lock().retain(|n| {
+                                    !c.input["notesTaken"]
+                                        .as_array()
+                                        .is_some_and(|t| t.contains(&n["id"]))
+                                });
+                                t["notes"] = json!(*notes.lock());
                                 if let (true, Some(_)) = (holds, c.input.get("holdMs")) {
                                     t["held"] = json!(true);
                                 }
@@ -123,6 +133,7 @@ impl Devbox {
             report,
             approval,
             carried,
+            notes,
             poller,
         }
     }
@@ -156,12 +167,24 @@ async fn acme_boss(
     level: &str,
     act: &str,
 ) -> (Boss, workforce_common::oversight::Oversight, Uuid) {
+    let vel9 = Uuid::new_v4();
+    let (b, o) = acme_boss_running(dir, pool, store, (level, act), vel9).await;
+    (b, o, vel9)
+}
+
+/// [`acme_boss`], the session it runs on devbox being `vel9`.
+pub(super) async fn acme_boss_running(
+    dir: &Path,
+    pool: workforce_postgres::PostgresPool,
+    store: Arc<dyn crate::boss::BossStore>,
+    (level, act): (&str, &str),
+    vel9: Uuid,
+) -> (Boss, workforce_common::oversight::Oversight) {
     let b = Boss::in_scope(dir, pool, store, &acme(level, act), "acme").await;
     b.overseer
         .sessions
         .get_or_create(DESK_CHANNEL, PERSON, "desk")
         .unwrap();
-    let vel9 = Uuid::new_v4();
     b.d.change_layout(|l| l.create("acme", "Acme", &[format!("session:devbox/{vel9}")], None))
         .await
         .unwrap();
@@ -171,7 +194,7 @@ async fn acme_boss(
     })
     .await;
     b.crew.tooled(&b.overseer).await;
-    (b, o, vel9)
+    (b, o)
 }
 
 /// [`acme_boss`], devbox carried.
@@ -373,6 +396,142 @@ async fn a_relayed_request_left_to_the_boss_is_a_notice_it_decides_through_the_r
             approve.input["approval_id"],
             json!(devbox.approval.to_string())
         );
+        assert_eq!(
+            approve.input["held_jobs"],
+            json!([]),
+            "the jobs kept here, for devbox to compare it with"
+        );
+    })
+    .await;
+}
+
+/// A request left with no decision call deciding it is a notice of the
+/// boss's own, once, with why; the person's DM says it once a reason.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_no_decision_call_settled_is_a_notice_that_says_why_and_how_to_decide_it() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (b, devbox) = acme_on_devbox(dir.path(), pool, store, "full", "").await;
+        b.crew.read_spent_today(&b.crew.overseers()).await;
+        let why = "I couldn't decide it, as its home's link went down. It's yours to answer";
+        let note = |approval: Uuid, told: bool| {
+            json!({"id": Uuid::new_v4(), "kind": "waits", "session": "VEL-9",
+                   "ask": "`gh pr merge 7`", "why": why,
+                   "of": {"session": devbox.vel9, "approval": approval, "told": told}})
+        };
+        let (first, second) = (Uuid::new_v4(), Uuid::new_v4());
+        devbox
+            .notes
+            .lock()
+            .extend([note(first, false), note(second, true)]);
+        eventually("both taken", async || {
+            devbox.notes.lock().is_empty().then_some(())
+        })
+        .await;
+        let left: Vec<_> = b
+            .notices()
+            .await
+            .into_iter()
+            .filter(|n| n.dedupe.starts_with("left:"))
+            .collect();
+        assert_eq!(left.len(), 2, "{left:?}");
+        for approval in [first, second] {
+            let n = left
+                .iter()
+                .find(|n| n.text.contains(&approval.to_string()))
+                .expect("its notice");
+            assert_eq!(n.kind, NoticeKind::Request);
+            assert_eq!(n.about, Some(format!("session:{}", devbox.named())));
+            assert!(n.text.contains("its home's link went down"), "{}", n.text);
+            assert!(n.text.contains("crew.decide"), "{}", n.text);
+        }
+    })
+    .await;
+}
+
+/// Heard before the boss has a conversation, such a request is said to be
+/// taken by none of the takes until it has one, which then holds it.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_was_left_of_a_request_waits_for_the_bosss_first_conversation() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        // Its conversation is the main one: Acme's isn't begun.
+        let main = crate::boss::BossKey::MAIN;
+        let b = Boss::in_scope(
+            dir.path(),
+            pool,
+            Arc::clone(&store),
+            &acme("full", ""),
+            main,
+        )
+        .await;
+        b.overseer
+            .sessions
+            .get_or_create(DESK_CHANNEL, PERSON, "desk")
+            .unwrap();
+        let vel9 = Uuid::new_v4();
+        b.d.change_layout(|l| l.create("acme", "Acme", &[format!("session:devbox/{vel9}")], None))
+            .await
+            .unwrap();
+        let devbox = Devbox::start(&b.crew, vel9, false);
+        b.crew.read_spent_today(&b.crew.overseers()).await;
+        devbox.notes.lock().push(
+            json!({"id": Uuid::new_v4(), "kind": "waits", "session": "VEL-9",
+                   "ask": "`gh pr merge 7`", "why": "its home's link went down",
+                   "of": {"session": vel9, "approval": Uuid::new_v4(), "told": true}}),
+        );
+        let takes = |n: usize| {
+            eventually("takes", {
+                let devbox = &devbox;
+                async move || (devbox.sent(TAKE).len() >= n).then_some(())
+            })
+        };
+        takes(3).await;
+        assert_eq!(devbox.notes.lock().len(), 1, "not said to be taken");
+        let key = crate::boss::BossKey {
+            scope: "acme".into(),
+            ..crate::boss::BossKey::main("desk", PERSON)
+        };
+        let c = store.ensure(Uuid::new_v4(), &key).await.unwrap();
+        eventually("taken", async || {
+            devbox.notes.lock().is_empty().then_some(())
+        })
+        .await;
+        let kept = store.pending(c.id, 100).await.unwrap();
+        assert!(
+            kept.iter().any(|n| n.notice.dedupe.starts_with("left:")),
+            "{kept:?}"
+        );
+    })
+    .await;
+}
+
+/// The person's accept of a card allowing a devbox session's request sends
+/// the jobs kept here too, as the boss's own allow does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_card_allowing_a_devbox_sessions_request_carries_the_jobs_kept_here() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (b, devbox) = acme_on_devbox(dir.path(), pool, store, "suggest", "").await;
+        let carded = b
+            .call(
+                "crew.decide",
+                json!({"session_id": devbox.named(), "approval_id": devbox.approval.to_string(),
+                       "decision": "allow", "reason": "Its checks passed."}),
+            )
+            .await
+            .unwrap();
+        let card =
+            b.d.store()
+                .suggestions(10)
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|c| c.id == carded["card"].as_str().unwrap())
+                .unwrap();
+        b.crew.accept(&card).await.unwrap();
+        let [approve] = devbox.sent("crew.approve").try_into().unwrap();
+        assert_eq!(approve.input["held_jobs"], json!([]));
     })
     .await;
 }

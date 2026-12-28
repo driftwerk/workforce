@@ -528,6 +528,154 @@ pub(super) async fn a_due_item_comes_back_once(store: Arc<dyn BossStore>) {
     );
 }
 
+#[tokio::test]
+async fn a_piece_of_work_is_named_apart_from_its_title_and_renamed() {
+    let store: Arc<dyn BossStore> = Arc::new(MemoryBossStore::default());
+    let c = conversation(store.as_ref()).await;
+    let (ok, said) = call(
+        &store,
+        &c,
+        json!({ "action": "add", "title": "Make the   nightly export faster", "name": "Faster\n export" }),
+    )
+    .await;
+    assert!(ok, "{said}");
+    let added = titled(store.as_ref(), &c, "Make the nightly export faster").await;
+    assert_eq!(added.name.as_deref(), Some("Faster export"), "on one line");
+    assert_eq!(name_of(&added), "Faster export");
+
+    let (ok, said) = call(
+        &store,
+        &c,
+        json!({ "action": "update", "id": handle(added.id), "name": "x".repeat(NAME_MAX + 1) }),
+    )
+    .await;
+    assert_eq!(
+        (ok, said.as_str()),
+        (false, "name is at most 60 characters.")
+    );
+    let (ok, said) = call(
+        &store,
+        &c,
+        json!({ "action": "update", "id": handle(added.id), "name": "Export speed" }),
+    )
+    .await;
+    assert!(ok && said.contains("named Export speed"), "{said}");
+    let renamed = store.item(added.id).await.unwrap().unwrap();
+    assert_eq!(
+        (renamed.name.as_deref(), renamed.title.as_str()),
+        (Some("Export speed"), "Make the nightly export faster")
+    );
+
+    let (ok, said) = call(
+        &store,
+        &c,
+        json!({ "action": "update", "id": handle(added.id), "name": null }),
+    )
+    .await;
+    assert!(ok, "{said}");
+    let unnamed = store.item(added.id).await.unwrap().unwrap();
+    assert_eq!(unnamed.name, None);
+    assert_eq!(name_of(&unnamed), "Make the nightly export faster");
+    assert_eq!(
+        name_of(&WorkItem {
+            title: "y".repeat(100),
+            ..unnamed
+        })
+        .chars()
+        .count(),
+        48,
+        "an unnamed one is shown by the start of its title"
+    );
+}
+
+#[test]
+fn a_name_is_a_few_words_on_one_line() {
+    assert_eq!(
+        work_name("  Slow\n  export "),
+        Ok("Slow export".to_string())
+    );
+    assert_eq!(
+        work_name(" \n "),
+        Err("name it in a few words (name).".to_string())
+    );
+    assert_eq!(work_name(&"x".repeat(NAME_MAX)), Ok("x".repeat(NAME_MAX)));
+    assert_eq!(
+        work_name(&"x".repeat(NAME_MAX + 1)),
+        Err("name is at most 60 characters.".to_string())
+    );
+}
+
+#[tokio::test]
+async fn a_session_started_for_the_persons_request_names_it_once_and_keeps_its_title() {
+    let store: Arc<dyn BossStore> = Arc::new(MemoryBossStore::default());
+    let c = conversation(store.as_ref()).await;
+    store.begin_turn(c.id).await.unwrap();
+    let c = store.conversation(c.id).await.unwrap().unwrap();
+    let words = "Fix the flaky login test, it fails on CI.";
+    let seq = store
+        .record(&NewNotice {
+            conversation: c.id,
+            kind: NoticeKind::Person,
+            source: "desk".into(),
+            about: None,
+            dedupe: "dm:m1".into(),
+            text: words.into(),
+            at: Utc::now().trunc_subsecs(6),
+            digest: None,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    store.give(c.id, &[seq], &c.latest_turn()).await.unwrap();
+    let given: Vec<Notice> = store
+        .person_words(c.id, Utc::now() - Duration::hours(1))
+        .await
+        .unwrap();
+    asks::track(store.as_ref(), &c, &given).await.unwrap();
+    let ask = asks::ask_id(c.id, "dm:m1");
+
+    for unnamed in [None, Some("  ")] {
+        assert_eq!(
+            asks::named_for_start(store.as_ref(), &c, unnamed).await,
+            Err(asks::UNNAMED.to_string()),
+            "{unnamed:?}"
+        );
+    }
+    assert_eq!(
+        asks::named_for_start(store.as_ref(), &c, Some("x".repeat(NAME_MAX + 1).as_str())).await,
+        Err("Not started: name is at most 60 characters.".to_string())
+    );
+    assert_eq!(store.item(ask).await.unwrap().unwrap().name, None);
+
+    asks::named_for_start(store.as_ref(), &c, Some("Flaky login test"))
+        .await
+        .unwrap();
+    let named = store.item(ask).await.unwrap().unwrap();
+    assert_eq!(
+        (named.name.as_deref(), named.title.as_str()),
+        (Some("Flaky login test"), words),
+        "named, their words its title still"
+    );
+    asks::named_for_start(store.as_ref(), &c, None)
+        .await
+        .unwrap();
+    asks::named_for_start(store.as_ref(), &c, Some("Another name"))
+        .await
+        .unwrap();
+    assert_eq!(
+        store.item(ask).await.unwrap().unwrap().name.as_deref(),
+        Some("Flaky login test"),
+        "a named request needs no name again, and keeps its own"
+    );
+
+    let quiet = conversation(store.as_ref()).await;
+    assert_eq!(
+        asks::named_for_start(store.as_ref(), &quiet, None).await,
+        Ok(()),
+        "a start for no request of theirs needs no name"
+    );
+}
+
 /// The person's words to `c`, as their DM gives them, given to a turn.
 async fn asked(store: &dyn BossStore, c: &Conversation, id: &str, words: &str) -> WorkItem {
     let seq = store
@@ -626,6 +774,13 @@ pub(super) async fn an_ask_left_open_comes_back_until_the_person_is_told(
         assert_eq!(
             (back.notice.kind, back.notice.about.clone()),
             (NoticeKind::CarryOn, Some(format!("item:{}", ask.id)))
+        );
+        assert!(
+            back.notice
+                .text
+                .contains("The words you end this turn with reach no one"),
+            "a turn a notice starts is told its closing words reach no one: {}",
+            back.notice.text
         );
         assert!(
             back.notice.text.contains("ok cancel ACM-464")
@@ -861,6 +1016,10 @@ pub(super) async fn an_ask_closes_only_once_a_reply_reached_the_person(store: Ar
     let done = |ask: &WorkItem| json!({ "action": "done", "id": handle(ask.id) });
     let (ok, said) = call(&store, &c, done(&ask)).await;
     assert!(!ok && said == asks::UNREPLIED, "{said}");
+    assert!(
+        said.contains("with crew.tell_person") && said.contains("Only in a turn given their words"),
+        "a turn without their words is never told its closing words reach them: {said}"
+    );
     assert!(store.item(ask.id).await.unwrap().unwrap().state.is_open());
 
     asks::replied(store.as_ref(), &c, Some("p-1"))
@@ -1992,4 +2151,29 @@ fn a_handle_names_the_one_item_whose_id_it_starts() {
             && said.matches("“item ").count() == AMBIGUOUS_SHOWN,
         "{said}"
     );
+}
+
+#[test]
+fn an_ask_is_answered_whole_only_by_a_finishing_tell_its_helper_s_or_a_reaction() {
+    let closed = |evidence: &str| WorkItem {
+        state: ItemState::Done,
+        evidence: Some(evidence.into()),
+        ..item(Uuid::nil(), "Draw the release flow", None, 0)
+    };
+    for evidence in [
+        asks::ANSWERED.to_string(),
+        asks::HELPER_ANSWERED.to_string(),
+        asks::reacted("👍"),
+    ] {
+        assert!(asks::answered_whole(&closed(&evidence)), "{evidence}");
+    }
+    assert!(
+        !asks::answered_whole(&closed("PR 12 merged")),
+        "marked done with crew.work, it told them nothing"
+    );
+    let dropped = WorkItem {
+        state: ItemState::Dropped,
+        ..closed(asks::ANSWERED)
+    };
+    assert!(!asks::answered_whole(&dropped));
 }

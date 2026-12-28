@@ -1178,6 +1178,219 @@ impl Desk {
         self.gate_targets(&id.to_string(), targets).await
     }
 
+    /// The pull request `id`'s request `pending` merges, when merging it is
+    /// all the request does, it names it by number and pins its head, and
+    /// GitHub says every check there passed; else what of that isn't so.
+    /// Unlike [`Self::merge_refused`], what can't be read is no pass.
+    pub async fn merge_checked(
+        &self,
+        id: Uuid,
+        pending: &crate::model::PendingApproval,
+    ) -> Result<crate::plan::CheckedMerge, String> {
+        let (desk, p) = (self.clone(), pending.clone());
+        tokio::task::spawn_blocking(move || {
+            let (command, cwd) = desk
+                .command_where(id, &p)
+                .ok_or("Desk couldn't read the command or where it runs")?;
+            let m = crate::computer::boss::sole_pull_merge(&command).ok_or(
+                "it isn't one plain gh pr merge, its values written out, without --auto or --admin, \
+                 and nothing else",
+            )?;
+            let dir = m.dir.as_deref().map_or(cwd.clone(), |d| cwd.join(d));
+            // Read where `gh` merges it, as [`Self::merges_told`] does.
+            if m.repo
+                .as_deref()
+                .is_some_and(|r| crate::plan::repo_on_github(r).is_none())
+            {
+                return Err("it names a repository that isn't on GitHub.com".into());
+            }
+            let named = m.repo.is_some() || m.pull.as_deref().is_some_and(|p| p.contains('/'));
+            if !named && !gh_acts_on_origin(&dir) {
+                return Err(
+                    "gh may merge it in another repository than origin's: name it with --repo"
+                        .into(),
+                );
+            }
+            let target = crate::plan::merge_target(
+                &m,
+                || git_line(&dir, &["remote", "get-url", "origin"]),
+                || None,
+            )
+            .map_err(|_| "it doesn't name its pull request by number in a repository Desk knows")?;
+            let pin = target
+                .pin
+                .clone()
+                .ok_or("it isn't pinned to a full commit with --match-head-commit")?;
+            let (pr, head, runs, status) = desk.checks_at_head(&target)?;
+            crate::plan::merge_gate(&pr, &head, &runs, &status)?;
+            // The session's own folder, never one its command goes to:
+            // another session's may be a `cd` away.
+            let own = std::path::PathBuf::from(desk.view(id).map_err(|e| e.to_string())?.cwd);
+            let checked_out = git_line(&own, &["symbolic-ref", "--short", "-q", "HEAD"]).is_some()
+                && git_line(&own, &["rev-parse", "HEAD"]).as_deref() == Some(pin.as_str());
+            Ok(crate::plan::CheckedMerge { pr, checked_out })
+        })
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()))
+    }
+
+    /// Why `id`'s request `pending` doesn't run on a boss's word given after
+    /// it was asked, and what its session does instead: it seems to merge a
+    /// pull request Desk can't tell
+    /// ([`crate::computer::boss::merges_to_check`]), or, at the head of one
+    /// it merges, a check failed or is still running, or Desk can't read
+    /// them now. Unlike [`Self::merge_refused`], where checks GitHub can't
+    /// say are no reason to refuse: the account it merges with may be one
+    /// GitHub lets past its required checks.
+    pub async fn merge_held(
+        &self,
+        id: Uuid,
+        pending: &crate::model::PendingApproval,
+    ) -> Option<(String, &'static str)> {
+        let (desk, p) = (self.clone(), pending.clone());
+        let unclear = || {
+            Some((
+                crate::plan::MERGE_UNCLEAR.to_string(),
+                crate::plan::MERGE_PLAINLY,
+            ))
+        };
+        let Ok(Some(targets)) = tokio::task::spawn_blocking(move || desk.merges_told(id, &p)).await
+        else {
+            return unclear();
+        };
+        let desk = self.clone();
+        tokio::task::spawn_blocking(move || {
+            targets.iter().find_map(|t| match desk.checks_at_head(t) {
+                Ok((pr, head, runs, status)) => crate::plan::merge_gate(&pr, &head, &runs, &status)
+                    .err()
+                    .map(|why| (why, crate::plan::MERGE_INSTEAD)),
+                Err(why) => {
+                    tracing::warn!(session = %id, %why, "a merge's checks weren't read: it isn't allowed");
+                    Some((why, crate::plan::MERGE_AGAIN))
+                }
+            })
+        })
+        .await
+        .unwrap_or_else(|e| {
+            tracing::warn!(session = %id, error = %e, "reading a merge's checks failed: it isn't allowed");
+            Some((
+                "Desk couldn't read its checks.".to_string(),
+                crate::plan::MERGE_AGAIN,
+            ))
+        })
+    }
+
+    /// Each pull request `id`'s request `pending` merges, none when one it
+    /// seems to merge can't be told.
+    fn merges_told(
+        &self,
+        id: Uuid,
+        pending: &crate::model::PendingApproval,
+    ) -> Option<Vec<crate::plan::MergeTarget>> {
+        use crate::plan::{repo_on_github, Pull};
+        let Some(r) = &pending.request else {
+            let seems = crate::computer::boss::looks_like_merges(&pending.detail) > 0;
+            return (!seems).then(Vec::new);
+        };
+        if r.tool != "Bash" {
+            if r.input["command"]
+                .as_str()
+                .is_some_and(|c| crate::computer::boss::looks_like_merges(c) > 0)
+            {
+                return None;
+            }
+            // A connector's own merge of one (`merge_pull_request`).
+            let tool = r.tool.to_lowercase();
+            let seems = [
+                "merge_pull",
+                "merge_pr",
+                "mergepull",
+                "pull_merge",
+                "pulls_merge",
+            ]
+            .iter()
+            .any(|m| tool.contains(m));
+            return (!seems).then(Vec::new);
+        }
+        if r.clipped() {
+            return None;
+        }
+        let command = r.input["command"].as_str().unwrap_or(&pending.detail);
+        let merges = crate::computer::boss::merges_to_check(command)?;
+        if merges.is_empty() {
+            return Some(Vec::new());
+        }
+        let (_, cwd) = self.command_where(id, pending)?;
+        merges
+            .into_iter()
+            .map(|m| {
+                if m.repo
+                    .as_deref()
+                    .is_some_and(|r| repo_on_github(r).is_none())
+                {
+                    return None;
+                }
+                let dir = match m.dir.as_deref() {
+                    None => cwd.clone(),
+                    Some(d) => match d.strip_prefix("~") {
+                        Ok(rest) => self.commands_home().join(rest),
+                        // Another user's home (`~sam`).
+                        Err(_) if d.to_string_lossy().starts_with('~') => return None,
+                        Err(_) => cwd.join(d),
+                    },
+                };
+                // Where it names none, `gh` picks its repository from its
+                // folder's remotes: told only when that is `origin`'s, whose
+                // checks are read.
+                let named = m.repo.is_some() || m.pull.as_deref().is_some_and(|p| p.contains('/'));
+                if !named && !gh_acts_on_origin(&dir) {
+                    return None;
+                }
+                let target = crate::plan::merge_target(
+                    &m,
+                    || git_line(&dir, &["remote", "get-url", "origin"]),
+                    || {
+                        git_line(&dir, &["rev-parse", "--abbrev-ref", "HEAD"])
+                            .filter(|b| b != "HEAD")
+                    },
+                )
+                .ok()?;
+                // Never `gh`'s own placeholders (`{owner}`, `:repo`).
+                let plain = |n: &str| {
+                    n.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                };
+                if !plain(&target.owner) || !plain(&target.repo) {
+                    return None;
+                }
+                // GitHub answers, and has none open from its branch here (a
+                // fork's, say).
+                if let Pull::Branch(b) = &target.pull {
+                    let (owner, repo) = (&target.owner, &target.repo);
+                    let open = self.github_read(
+                        &format!(
+                            "repos/{owner}/{repo}/pulls?state=open&per_page=1&head={owner}:{}",
+                            branch_query(b)
+                        ),
+                        std::time::Instant::now() + GITHUB_WITHIN,
+                    );
+                    if open.is_some_and(|o| o.get(0).is_none()) {
+                        return None;
+                    }
+                }
+                Some(target)
+            })
+            .collect()
+    }
+
+    /// The home folder a session's commands run with.
+    fn commands_home(&self) -> std::path::PathBuf {
+        self.judging_bounds()
+            .map(|b| b.home)
+            .or_else(|| self.home_folder())
+            .unwrap_or_default()
+    }
+
     /// [`Self::merge_refused`] for a merge that isn't a session's: `command`
     /// run in `cwd` (by the overseer agent, or a boss's check on a machine).
     pub async fn command_merge_refused(
@@ -1368,11 +1581,7 @@ impl Desk {
         pending: &crate::model::PendingApproval,
     ) -> Option<(String, std::path::PathBuf)> {
         let view = self.view(id).ok()?;
-        let home = self
-            .judging_bounds()
-            .map(|b| b.home)
-            .or_else(|| self.home_folder())
-            .unwrap_or_default();
+        let home = self.commands_home();
         let moved = self.moved(id);
         let facts = charge::facts_of(view.engine, pending, &view, &home, moved);
         let charge::What::Command(command) = facts.what else {
@@ -2848,36 +3057,56 @@ fn repo_of_own(own: &std::path::Path) -> Option<OwnRepo> {
             }
         }
     }
-    let mut remotes: Vec<String> = git_lines(own, &["remote", "-v"])
-        .iter()
-        .filter_map(|l| l.split_whitespace().nth(1).map(str::to_string))
-        .collect();
-    remotes.extend(
-        git_lines(
-            own,
-            &["config", "--get-regexp", r"^remote\..*\.(url|pushurl)$"],
-        )
-        .iter()
-        .filter_map(|l| l.split_whitespace().nth(1).map(str::to_string)),
-    );
-    remotes.sort();
-    remotes.dedup();
     Some(OwnRepo {
         // Where a push to it goes: its push address, when it has one.
         origin: git_line(own, &["remote", "get-url", "--push", "origin"]),
         checkouts,
-        remotes,
+        remotes: remotes_in(own),
         follow_tags: git_line(own, &["config", "--bool", "--get", "push.followTags"])
             .is_some_and(|v| v == "true"),
-        gh_resolved: git_lines(
-            own,
-            &["config", "--get-regexp", r"^remote\..*\.gh-resolved$"],
-        )
-        .iter()
-        .filter_map(|l| l.split_whitespace().nth(1).map(str::to_string))
-        .collect(),
+        gh_resolved: gh_resolved_in(own),
         hooks: has_hooks(own),
     })
+}
+
+/// Every address of every remote of the repository at `dir`, fetch and
+/// push, as git uses them and as they are written.
+fn remotes_in(dir: &std::path::Path) -> Vec<String> {
+    let mut remotes: Vec<String> = git_lines(dir, &["remote", "-v"])
+        .iter()
+        .chain(&git_lines(
+            dir,
+            &["config", "--get-regexp", r"^remote\..*\.(url|pushurl)$"],
+        ))
+        .filter_map(|l| l.split_whitespace().nth(1).map(str::to_string))
+        .collect();
+    remotes.sort();
+    remotes.dedup();
+    remotes
+}
+
+/// What `gh repo set-default` wrote in the repository at `dir`: each
+/// `remote.*.gh-resolved`.
+fn gh_resolved_in(dir: &std::path::Path) -> Vec<String> {
+    git_lines(
+        dir,
+        &["config", "--get-regexp", r"^remote\..*\.gh-resolved$"],
+    )
+    .iter()
+    .filter_map(|l| l.split_whitespace().nth(1).map(str::to_string))
+    .collect()
+}
+
+/// Whether `gh`, run in `dir` and told no repository, acts on `origin`'s:
+/// every remote and its default are that one, and nothing in the
+/// environment sessions start with (Desk's own) names another.
+fn gh_acts_on_origin(dir: &std::path::Path) -> bool {
+    let origin = git_line(dir, &["remote", "get-url", "origin"]);
+    let env = ["GH_REPO", "GH_HOST"]
+        .iter()
+        .any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()));
+    !env && charge::remotes_one_repo(origin.as_deref(), &remotes_in(dir))
+        && charge::gh_resolved_named(origin.as_deref(), &gh_resolved_in(dir))
 }
 
 /// Whether the repository at `own` has git hooks: anything in the folder

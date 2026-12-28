@@ -364,7 +364,9 @@ impl Hub {
             .collect()
     }
 
-    /// The boss's posts in its DM with the person.
+    /// The posts in the boss's DM with the person saying `said`: those the
+    /// person sees, not the notes the hub wrote its model there, such as a
+    /// turn told what the one before it told them.
     fn posted(&self, said: &str) -> usize {
         self.overseer
             .sessions
@@ -373,6 +375,7 @@ impl Hub {
             .map_or(0, |dm| {
                 dm.messages
                     .iter()
+                    .filter(|m| !crate::desk_surface::hub_note(m.content.trim()))
                     .filter(|m| m.content.contains(said))
                     .count()
             })

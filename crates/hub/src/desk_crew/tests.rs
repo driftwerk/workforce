@@ -2537,6 +2537,7 @@ mod conversing_channels;
 mod conversing_machines;
 mod conversing_plans;
 mod conversing_reads;
+mod conversing_replies;
 mod conversing_slack;
 
 mod decisions;
@@ -2581,6 +2582,7 @@ mod unbound;
 mod uplink_client;
 mod uplink_notices;
 
+mod late_allow;
 mod machine_close;
 mod relay;
 mod relayed_decide;

@@ -725,6 +725,7 @@ pub(super) fn charge_plain(e: workforce_desk::DeskError) -> String {
         workforce_desk::DeskError::Conflict(why)
         | workforce_desk::DeskError::Invalid(why)
         | workforce_desk::DeskError::NotHeld(why)
+        | workforce_desk::DeskError::Running { why, .. }
         | workforce_desk::DeskError::WorktreeTaken { why, .. } => why,
         e @ (workforce_desk::DeskError::AskedAnew
         | workforce_desk::DeskError::CrossesBoss
@@ -781,14 +782,28 @@ fn still_starting(session: uuid::Uuid) -> String {
 /// What a boss is told when Desk takes no answer to a request because it
 /// was answered already, or because Claude Code's own dialog asks it now:
 /// what is true and what to do, never a wait to pass on to the person.
-/// `Err` gives the error back for the usual words.
-fn answer_refused(e: workforce_desk::DeskError) -> Result<String, workforce_desk::DeskError> {
+/// `boss`, relayed from its home, clears such a dialog itself. `Err` gives
+/// the error back for the usual words.
+fn answer_refused(
+    e: workforce_desk::DeskError,
+    boss: &str,
+) -> Result<String, workforce_desk::DeskError> {
     match &e {
         workforce_desk::DeskError::Conflict(why) if why == workforce_desk::ALREADY_ANSWERED => Ok(
             "Already answered (by your own decision, or by the person): nothing waits on it \
              now, so there is nothing to tell the person."
                 .into(),
         ),
+        workforce_desk::DeskError::Conflict(why)
+            if why == workforce_desk::ASKED_IN_TERMINAL
+                && super::relayed_decide::relayed_party(boss) =>
+        {
+            Ok(format!(
+                "Not done: only its terminal's own dialog asks this one now, where no answer from \
+                 Desk reaches it. To decide it still, {}.",
+                super::left::CLEARS_IT
+            ))
+        }
         workforce_desk::DeskError::Conflict(why) if why == workforce_desk::ASKED_IN_TERMINAL => Ok(
             "Claude Code's own dialog in the session's terminal asks this one now, where no \
              answer from Desk reaches it. At Act fully, while the person isn't in control of the \
@@ -807,6 +822,7 @@ pub(super) fn board_plain(e: workforce_desk::DeskError) -> String {
         workforce_desk::DeskError::Conflict(why)
         | workforce_desk::DeskError::Invalid(why)
         | workforce_desk::DeskError::NotHeld(why)
+        | workforce_desk::DeskError::Running { why, .. }
         | workforce_desk::DeskError::WorktreeTaken { why, .. } => why,
         e @ (workforce_desk::DeskError::AskedAnew
         | workforce_desk::DeskError::CrossesBoss
@@ -2076,7 +2092,7 @@ impl CrewHub {
                 &who,
                 done.line.map(|(id, _)| id),
                 done.started,
-                performed.is_ok(),
+                performed.is_ok() || done.started.is_some(),
             ))
             .await;
         }
@@ -2142,7 +2158,10 @@ impl CrewHub {
                 if let Some(t) = told {
                     self.untell(t);
                 }
-                return Err(Refused::other(e));
+                return Err(Refused {
+                    started: done.started,
+                    ..Refused::other(e)
+                });
             }
         };
         self.after_action(action, &who, &done).await;
@@ -2466,9 +2485,10 @@ impl CrewHub {
                     _ => Decision::Allow,
                 };
                 let judged = self.phone_judged(&by.party.id, *session, *approval)?;
+                let boss = by.party.id.clone();
                 let v = d
                     .decide_judged(*session, *approval, decision, Some(by), judged.as_ref())
-                    .map_err(|e| answer_refused(e).unwrap_or_else(plain))?;
+                    .map_err(|e| answer_refused(e, &boss).unwrap_or_else(plain))?;
                 Ok(match (order.always, offered) {
                     (true, true) => format!("allowed {} and what is like it for the rest of the session", v.label()),
                     (true, false) => format!("allowed {} this once: its engine doesn't offer allowing what is like it for the rest of the session", v.label()),
@@ -2489,9 +2509,10 @@ impl CrewHub {
                     true => Decision::Deny,
                     false => Decision::Cancel,
                 };
+                let boss = by.party.id.clone();
                 let v = d
                     .decide(*session, *approval, decision, Some(by))
-                    .map_err(|e| answer_refused(e).unwrap_or_else(plain))?;
+                    .map_err(|e| answer_refused(e, &boss).unwrap_or_else(plain))?;
                 Ok(format!("denied {}", v.label()))
             }
             Action::Stop { session } => {
@@ -3324,12 +3345,12 @@ impl CrewHub {
                 if d.view(*s).is_err() {
                     return Err("That session isn’t there any more.".into());
                 }
-                d.assign_ticket(id, Some(AssignTo::Session(*s)), &by)
+                d.hand_out_ticket(id, AssignTo::Session(*s), &by, None)
                     .await
                     .map_err(board_plain)?
             }
             Handout::Agent(a) => d
-                .assign_ticket(id, Some(AssignTo::Agent(a.clone())), &by)
+                .hand_out_ticket(id, AssignTo::Agent(a.clone()), &by, None)
                 .await
                 .map_err(board_plain)?,
             Handout::NewSession {
@@ -3367,9 +3388,14 @@ impl CrewHub {
                     engine,
                     model,
                 });
-                d.assign_ticket_for(id, Some(new), &by, Some(&charged))
+                d.hand_out_ticket(id, new, &by, Some(&charged))
                     .await
-                    .map_err(board_plain)?
+                    .map_err(|e| {
+                        if let workforce_desk::DeskError::Running { session, .. } = &e {
+                            done.started = Some(*session);
+                        }
+                        board_plain(e)
+                    })?
             }
         };
         let who = given.ticket.assignee;
