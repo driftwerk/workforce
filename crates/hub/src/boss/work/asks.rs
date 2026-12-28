@@ -268,19 +268,18 @@ pub(crate) fn given_this_turn(c: &Conversation, n: &Notice) -> bool {
     given_to(&answering(c), n)
 }
 
-/// The open asks of the person's words given to `c`'s running turn, or to
-/// the turn it was given to answer, that `c` holds itself, said where it
-/// named `place` ([`Via::said_in`]) or anywhere when it named none: what a
-/// tell of its there answers.
-pub(crate) async fn given_open(
+/// The asks of the person's words given to `c`'s running turn, or to the
+/// turn it was given to answer, said where it named `place`
+/// ([`Via::said_in`]) or anywhere when it named none, in whatever state
+/// and whoever holds them.
+pub(crate) async fn given_asks(
     store: &dyn BossStore,
     c: &Conversation,
     place: Option<&str>,
-) -> Result<Vec<WorkItem>> {
+) -> Result<Vec<Uuid>> {
     let turns = answering(c);
     let now = store.now().await?;
-    let mut open = Vec::new();
-    for n in store
+    Ok(store
         .person_words(c.id, now - GIVEN_WITHIN)
         .await?
         .iter()
@@ -290,12 +289,22 @@ pub(crate) async fn given_open(
                 Via::of_dedupe(&n.notice.dedupe).is_some_and(|(via, _)| via.said_in(place))
             })
         })
-    {
-        let held = store
-            .item(ask_id(c.id, &n.notice.dedupe))
-            .await?
-            .filter(|i| holds(c, i));
-        open.extend(held);
+        .map(|n| ask_id(c.id, &n.notice.dedupe))
+        .collect())
+}
+
+/// The open asks of the person's words given to `c`'s running turn, or to
+/// the turn it was given to answer, that `c` holds itself, said where it
+/// named `place` ([`Via::said_in`]) or anywhere when it named none: what a
+/// tell of its there answers.
+pub(crate) async fn given_open(
+    store: &dyn BossStore,
+    c: &Conversation,
+    place: Option<&str>,
+) -> Result<Vec<WorkItem>> {
+    let mut open = Vec::new();
+    for id in given_asks(store, c, place).await? {
+        open.extend(store.item(id).await?.filter(|i| holds(c, i)));
     }
     Ok(open)
 }
