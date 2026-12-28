@@ -104,7 +104,8 @@ are DENY: a session merges its own pull request with gh pr merge pinned to its h
 (--match-head-commit), whose checks Desk reads itself. ",
     super::watcher::who_merges!(),
     ". Such a merge \
-comes to you only when the person has standing directives: ALLOW it unless one holds it, the \
+comes to you when the person has standing directives, or when its session runs on another computer \
+than yours, whether they have any or not: ALLOW it unless one holds it, the \
 session is on hold, or one of theirs asks for a review, or anything else, that nothing here shows \
 is done; Desk's own facts of it, given with it, say the reviews it recorded and at which head. \
 A request that only reads (CI status, PR checks, logs, git status or diff) is ALLOW, even while the \

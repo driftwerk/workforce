@@ -286,8 +286,9 @@ async fn a_devbox_sessions_green_merge_is_decided_by_its_home_and_never_left_wai
             prompt.contains(workforce_desk::plan::MERGE_CHECKED),
             "{prompt}"
         );
-        // Passed checks aren't all the person may ask for: their rules are
-        // kept at her home, not here.
+        // Only the wording: passed checks don't make it a plain ALLOW, as the
+        // person may ask for more. No rule of theirs is kept here, and none
+        // kept at her home is in what her call is given.
         let rule = "a rule of the person's asks for a review";
         assert!(prompt.contains(rule), "{prompt}");
         assert!(

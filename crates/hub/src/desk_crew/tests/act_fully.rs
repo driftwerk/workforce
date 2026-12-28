@@ -253,6 +253,10 @@ fn every_act_fully_text_carries_the_one_rule() {
         assert!(ACT_FULLY.contains(words), "{words}");
     }
     assert!(!super::super::decide::SYSTEM.contains("pushing the default branch"));
+    assert!(
+        super::super::decide::SYSTEM.contains("its session runs on another computer than yours"),
+        "a merge comes to a home with no directive too"
+    );
     for says in [
         super::super::decide::SYSTEM,
         super::super::orchestrator::LOOP,

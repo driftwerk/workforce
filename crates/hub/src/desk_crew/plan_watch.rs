@@ -1066,14 +1066,10 @@ impl CrewHub {
                     Err(_) => return,
                 }
                 // What it was told before the hub last started is on its
-                // line: not said again (#1487, told of one head three times).
+                // line, by whichever boss ran it then: not said again
+                // (#1487, told of one head three times).
                 let said = ci_said(n, &head, failed > 0);
-                let told = match self
-                    .desk
-                    .store()
-                    .line_told(Some(boss), Some(v.id), &said)
-                    .await
-                {
+                let told = match self.desk.store().line_told(None, Some(v.id), &said).await {
                     Ok(told) => told,
                     Err(e) => {
                         tracing::info!(session = %v.id, error = %e, "whether a session was told of its CI couldn't be read; looked at again next look");

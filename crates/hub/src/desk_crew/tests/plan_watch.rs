@@ -1097,6 +1097,72 @@ async fn a_head_told_of_isnt_told_again_after_the_hub_restarts() {
     .await;
 }
 
+/// VEL-88: nor when another boss runs the session, and its plan, once the
+/// hub has restarted: what the one before told it is on its line.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_head_told_of_isnt_told_again_by_the_sessions_next_boss_after_a_restart() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let folder = base.join("vellev");
+        repo(&folder, "git@github.com:acme/vellev.git");
+        let (_overseer, state, d, _llm) = hub_with(&base, pool, &watching()).await;
+        let stop = CancellationToken::new();
+        let crew = CrewHub::start(state, d.clone(), FAST, stop.clone());
+        *crew.close_settle.lock() = chrono::Duration::zero();
+        let (id, sessions) = running(&d, &folder, 1).await;
+        let s = &sessions[0];
+        crew.pull_seen(REPO, 191, green("main", "d05e8a4c0ffee"));
+        names_pr(&d, s.id, 191).await;
+        turn_ends(&d, &base, s, "Opened #191; waiting on CI.").await;
+        let first = "head d05e8a4 is green";
+        let told = eventually("its first boss told it", async || {
+            let line = d.line_thread(s.id, None, Some(30)).await.unwrap();
+            line.into_iter().find(|m| m.text.contains(first))
+        })
+        .await;
+        assert_eq!(told.from.id, "desk");
+        stop.cancel();
+        drop(crew);
+
+        let (sarah, _her_llm) = agent(&base, "sarah", "ok").await;
+        write_config(&sarah, &watching());
+        let dm = sarah
+            .sessions
+            .get_or_create(DESK_CHANNEL, PERSON, "sarah")
+            .unwrap();
+        sarah.sessions.save(&dm).unwrap();
+        let her = Party::manager("sarah", "Sarah");
+        d.pass_charge(s.id, &her, &Default::default(), &By::you())
+            .await
+            .unwrap();
+        d.pass_plan(id, &her, &By::you()).await.unwrap();
+        let again = CrewHub::start(
+            hub(std::slice::from_ref(&sarah)),
+            d.clone(),
+            FAST,
+            CancellationToken::new(),
+        );
+        *again.close_settle.lock() = chrono::Duration::zero();
+        again.pull_seen(REPO, 191, green("main", "d05e8a4c0ffee"));
+        d.resume_plan(id, &[Paused::NoBoss], &By::you())
+            .await
+            .unwrap();
+        looked(&again).await;
+        // The next head is told, by her: so she looked at the first too.
+        again.pull_seen(REPO, 191, green("main", "e1f2a3b4c5d6"));
+        let next = eventually("the next head told", async || {
+            let line = d.line_thread(s.id, None, Some(30)).await.unwrap();
+            line.into_iter()
+                .find(|m| m.text.contains("head e1f2a3b is green"))
+        })
+        .await;
+        assert_eq!(next.from.id, "sarah");
+        assert_eq!(told_times(&d, s.id, first).await, 1);
+    })
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_ticket_in_doing_whose_session_is_gone_starts_again_told_to_check_what_is_done() {
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
