@@ -1165,15 +1165,8 @@ async fn set_up_watched<T>(
     cut: tokio_util::sync::CancellationToken,
     setting_up: impl std::future::Future<Output = T>,
 ) -> (Option<T>, tokio_util::task::AbortOnDropHandle<()>) {
-    let watching = watch(conversation, Arc::clone(turn), cut.clone());
-    let set_up = tokio::select! {
-        set_up = setting_up => Some(set_up),
-        () = cut.cancelled() => None,
-    };
-    if set_up.is_some() {
-        turn.live(Utc::now());
-    }
-    (set_up, watching)
+    let set_up = Some(setting_up.await);
+    (set_up, watch(conversation, Arc::clone(turn), cut))
 }
 
 /// How a turn cut before its run was set up ended: cut by the hub shutting

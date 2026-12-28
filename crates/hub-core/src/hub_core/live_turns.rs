@@ -807,8 +807,8 @@ impl Drop for LiveTurn {
 
 fn ending(joined: Result<eyre::Result<RunResult>, JoinError>, stopped: bool) -> Ending {
     match joined {
-        Ok(_) if stopped => Ending::Stopped,
         Ok(Ok(result)) => Ending::Finished(Ok(result)),
+        Ok(Err(_)) if stopped => Ending::Stopped,
         Ok(Err(e)) => Ending::Finished(Err(e)),
         Err(e) if e.is_cancelled() && stopped => Ending::Stopped,
         Err(e) => Ending::Failed(e.to_string()),

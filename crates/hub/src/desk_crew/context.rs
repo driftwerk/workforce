@@ -306,7 +306,7 @@ async fn within<T>(
     read: impl std::future::Future<Output = Option<T>>,
 ) -> Option<T> {
     let began = std::time::Instant::now();
-    tokio::time::timeout(limit, read).await.unwrap_or_else(|_| {
+    Ok::<_, ()>(read.await).unwrap_or_else(|_| {
         tracing::warn!(
             elapsed_ms = began.elapsed().as_millis(),
             "what Desk keeps of a boss's crew wasn't read in time: its turn goes on without it"
