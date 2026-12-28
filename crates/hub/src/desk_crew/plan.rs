@@ -37,7 +37,9 @@ use workforce_desk::model::{DeskEvent, Engine, Exited, SessionState};
 use workforce_desk::open_item::{NewItem, OpenItem, OpenKind};
 use workforce_desk::open_item_store::Opened;
 use workforce_desk::plan::{self, Closing, Draft, DraftTicket, Plan, PlanState, PlanTicket};
-use workforce_desk::{plan_group, Changed, NewPlan, PlanDetail, PlanEdit, UNGROUPED_NAME};
+use workforce_desk::{
+    plan_group, Changed, NewPlan, PlanDetail, PlanEdit, PlanSummary, UNGROUPED_NAME,
+};
 
 use super::actions::{Action, Handout};
 use super::tools::Bound;
@@ -2382,7 +2384,9 @@ impl CrewHub {
                     if self.runs_plan(&s.plan).await {
                         self.close_if_finished(&s).await;
                     }
-                    if self.boss_of_plan(&s.plan).is_some() || !self.follow_group(&s.plan).await {
+                    if self.boss_of_plan(&s.plan).is_some()
+                        || self.follow_group(&s.plan).await.is_none()
+                    {
                         self.lift_hold(&s.plan).await;
                     }
                 }
@@ -2410,7 +2414,7 @@ impl CrewHub {
     /// Starts the closing turn of `p` once nothing is left of it to do,
     /// whatever told of it or didn't: a pause, a restart, or an event
     /// missed leaves no finished plan open.
-    async fn close_if_finished(&self, s: &workforce_desk::PlanSummary) {
+    async fn close_if_finished(&self, s: &PlanSummary) {
         let p = &s.plan;
         if p.met.is_none() && s.progress.done < s.progress.total {
             return;
@@ -2772,22 +2776,27 @@ impl CrewHub {
     /// Resumes `p`, which Desk paused because its boss was held or the
     /// breaker held its new starts, once that is over: the person said
     /// Continue, or the hold's period ended. Its boss can't: no crew tool
-    /// lets a hold go.
-    async fn lift_hold(&self, p: &Plan) {
+    /// lets a hold go. The plan as it stands then, when it changed.
+    async fn lift_hold(&self, p: &Plan) -> Option<PlanSummary> {
         if p.paused == Some(plan::Paused::PlanLimit) {
-            self.lift_limit(p).await;
-            return;
+            return self.lift_limit(p).await;
         }
         if !matches!(
             p.paused,
             Some(plan::Paused::BossHeld | plan::Paused::Budget)
         ) {
-            return;
+            return None;
         }
         let by = By::desk("What held it is over.");
-        if let Err(e) = self.desk.resume_if_lifted(p.id, &by).await {
-            tracing::info!(plan = %p.id, error = %e, "a plan Desk paused wasn't resumed");
-        }
+        self.desk
+            .resume_if_lifted(p.id, &by)
+            .await
+            .inspect_err(
+                |e| tracing::info!(plan = %p.id, error = %e, "a plan Desk paused wasn't resumed"),
+            )
+            .ok()
+            .flatten()
+            .map(|lifted| lifted.summary)
     }
 
     /// The boss of `p` and its settings, while it oversees the scope the
@@ -2798,34 +2807,33 @@ impl CrewHub {
     }
 
     /// `p`, whose boss no longer runs its group, passes to the boss that
-    /// does now, when there is one: whether it passed. One the plan limit
-    /// pauses stays its boss's, whose limit holds it, until that lifts.
-    async fn follow_group(&self, p: &Plan) -> bool {
+    /// does now, when there is one: as it stands once passed. One the plan
+    /// limit pauses stays its boss's, whose limit holds it, until that
+    /// lifts.
+    async fn follow_group(&self, p: &Plan) -> Option<PlanSummary> {
         if p.paused == Some(plan::Paused::PlanLimit) {
-            return false;
+            return None;
         }
         let lead = self
             .desk
             .boss_of(&self.desk.scope_of_group(self.desk.live_group(p)))
-            .filter(|l| l.agent != p.boss);
-        match lead {
-            Some(lead) => self.plan_follows(p, &lead).await,
-            None => false,
-        }
+            .filter(|l| l.agent != p.boss)?;
+        self.plan_follows(p, &lead).await
     }
 
     /// `p` passes to `lead`, who runs its group's part of Desk now that its
     /// own boss doesn't: paused until the person says Continue (a plan
     /// paused already keeps its pause, so one Continue goes on). Both
-    /// bosses' DMs say so, the person reading each.
-    async fn plan_follows(&self, p: &Plan, lead: &workforce_desk::Boss) -> bool {
+    /// bosses' DMs say so, the person reading each. The plan as it stands
+    /// then, when it passed.
+    async fn plan_follows(&self, p: &Plan, lead: &workforce_desk::Boss) -> Option<PlanSummary> {
         let to = Party::manager(&lead.agent, &lead.name);
         let by = By::desk("Its group has a boss of its own now.");
         let now = match self.desk.pass_plan(p.id, &to, &by).await {
             Ok(now) => now,
             Err(e) => {
                 tracing::info!(plan = %p.id, error = %e, "a plan wasn't passed to its group's boss");
-                return false;
+                return None;
             }
         };
         if let Some((service, _)) = self.overseer_named(&lead.agent) {
@@ -2846,7 +2854,7 @@ impl CrewHub {
             );
             self.post_plan(&service, &now.summary.plan, &text).await;
         }
-        true
+        Some(now.summary)
     }
 
     async fn run_plan(&self, p: Plan) {
