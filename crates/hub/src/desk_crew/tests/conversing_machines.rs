@@ -14,7 +14,7 @@ use super::conversing::{conversing, heard, with_stores, Boss};
 use super::*;
 use crate::boss::store::NoticeKind;
 use crate::desk_crew::relay::{RelayAnswer, RelayCall};
-use crate::desk_crew::relayed_decide::{HOLD, TAKE};
+use crate::desk_crew::relayed_decide::{FRESH, HOLD, TAKE};
 use crate::desk_crew::relayed_work::{NOTICES, WORK_TAKE};
 use crate::desk_crew::served::ServedStatus;
 
@@ -350,9 +350,10 @@ const BETWEEN: Duration = Duration::from_secs(2);
 const _: () = assert!(BETWEEN.as_millis() < HOLD.as_millis());
 
 /// Judged by the time between takes, four in a row together, not by how
-/// many come in a while. A take that comes late lengthens the time before
-/// it and shortens the one after, so one time alone says little; four
-/// together leave room for about 2 s of delay either way.
+/// many come in a while. A take delivered late lengthens the time before
+/// it and can shorten the one after, where one sent late moves the next
+/// with it: so one time alone says little, and four together leave room
+/// for about 2 s of delay either way.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_machine_that_holds_its_take_is_taken_from_about_every_hold_not_every_second() {
     let (apart, takes) = takes_at_act_fully(true, |apart| apart.len() >= 4).await;
@@ -360,6 +361,10 @@ async fn a_machine_that_holds_its_take_is_taken_from_about_every_hold_not_every_
     assert!(
         held >= BETWEEN * apart.len() as u32,
         "taken from at {apart:?}"
+    );
+    assert!(
+        held < FRESH * apart.len() as u32,
+        "so rarely that the home's word lapses between takes: {apart:?}"
     );
     assert!(
         takes
