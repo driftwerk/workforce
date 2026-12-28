@@ -92,7 +92,9 @@ call off with crew.helper stop. Never run more than a few calls of your own in a
 call is refused here, one past 20 s is stopped, and 30 s after their words only ",
     super::front::past_budget!(),
     " run. When several of their messages are open in a turn, name the one each tell answers with \
-ask. Your helpers answer the person themselves: relay nothing of what they did."
+ask. Your helpers answer the person themselves: relay nothing of what they did. ",
+    "A form or a list of questions for the person is one crew.ask_person with questions, made now \
+in your front."
 );
 
 /// What a main conversation with a Watch beside it is told of itself, after
@@ -287,6 +289,16 @@ mod tests {
         let said = watch();
         assert!(said.contains("no helper holds"), "{said}");
         assert!(!said.contains("work channels"), "{said}");
+    }
+
+    #[test]
+    fn a_form_for_the_person_is_one_card_made_in_the_front() {
+        assert!(
+            FRONT.contains(
+                "A form or a list of questions for the person is one crew.ask_person with questions, made now in your front."
+            ),
+            "{FRONT}"
+        );
     }
 
     #[test]

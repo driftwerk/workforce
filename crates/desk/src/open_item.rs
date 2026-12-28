@@ -121,6 +121,9 @@ pub struct AskLayout {
     pub recommended: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub not_blocking: Option<String>,
+    /// A form's questions, answered together on its one card.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub questions: Vec<crate::questions::Question>,
 }
 
 /// The most points an ask's layout keeps, and the most characters each.
@@ -271,6 +274,16 @@ impl NewItem {
                 points: self.layout.points.iter().map(mask).collect(),
                 recommended: self.layout.recommended.as_ref().map(mask),
                 not_blocking: self.layout.not_blocking.as_ref().map(mask),
+                questions: self
+                    .layout
+                    .questions
+                    .iter()
+                    .map(|q| crate::questions::Question {
+                        question: mask(&q.question),
+                        options: q.options.iter().map(mask).collect(),
+                        ..q.clone()
+                    })
+                    .collect(),
             },
             cant_decide: self.cant_decide.as_ref().map(mask),
             option_notes: self
@@ -753,13 +766,17 @@ impl OpenItem {
     }
 
     /// What it says beyond its one line, behind "more": its full text
-    /// when longer, and what it holds up. None when there is nothing more.
+    /// when longer, a form's questions in words, and what it holds up. None
+    /// when there is nothing more.
     pub fn detail(&self) -> Option<String> {
         let head = self.headline();
         let mut parts: Vec<String> = Vec::new();
         let text = self.text.trim();
         if crate::open_item::normalised(text) != crate::open_item::normalised(&head) {
             parts.push(text.to_string());
+        }
+        if !self.layout.questions.is_empty() {
+            parts.push(crate::questions::listed(&self.layout.questions));
         }
         if let Some(h) = self
             .holding_up
@@ -806,6 +823,17 @@ impl OpenItem {
         }
     }
 
+    /// Its form's questions, each with the person's answer once they
+    /// answered it.
+    pub fn form(&self) -> Vec<crate::questions::Question> {
+        let said = self
+            .closed_why
+            .as_deref()
+            .filter(|_| self.state == OpenState::Closed && self.closed_by == Some(ClosedBy::Person))
+            .and_then(|why| why.strip_prefix(crate::goal::YOU_ANSWERED));
+        crate::questions::with_answers(&self.layout.questions, said)
+    }
+
     /// As the chat's extras carry it.
     pub fn mention(&self) -> MentionedItem {
         self.mention_at(false)
@@ -830,6 +858,7 @@ impl OpenItem {
             parked: self.state == OpenState::Parked,
             kind: moves_to.map(|_| MentionKind::Move),
             channel: moves_to,
+            questions: self.form(),
         }
     }
 }
@@ -866,6 +895,10 @@ pub struct MentionedItem {
     /// The work channel a move card offers to move the person's words to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel: Option<Uuid>,
+    /// A form's questions, each answered by its key: at every level, as
+    /// the boss gave them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub questions: Vec<crate::questions::Question>,
 }
 
 /// Open items as the boss reads them ("what's open?"): grouped by kind,

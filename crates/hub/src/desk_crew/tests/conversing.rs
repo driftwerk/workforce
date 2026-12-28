@@ -2136,6 +2136,97 @@ async fn the_persons_answer_drop_and_done_come_back_to_the_conversation_as_notic
     .await;
 }
 
+/// A form of five questions is one card, with every question's options at
+/// Act fully, and one item of Needs you; the person's answers to it come
+/// back as one notice naming every question (DW-1302 §5).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_form_of_five_questions_is_one_card_and_its_answers_come_back_as_one_notice() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Boss::new(dir.path(), pool, store, &conversing("full", "nudge = true")).await;
+        let dm = b
+            .overseer
+            .sessions
+            .get_or_create(DESK_CHANNEL, PERSON, "desk")
+            .unwrap();
+        b.overseer.sessions.save(&dm).unwrap();
+        let keys = ["region", "name", "owner", "extras", "start"];
+        let asked = item_of(
+            &b.call(
+                "crew.ask_person",
+                json!({
+                    "text": "A few details before I set up the export.",
+                    "question": "Five details for the new export.",
+                    "questions": [
+                        { "key": "region", "question": "Which region?", "options": ["EU", "US"] },
+                        { "key": "name", "question": "What is it called?" },
+                        { "key": "owner", "question": "Who owns it?" },
+                        { "key": "extras", "question": "Which extras?", "options": ["Backups", "Alerts"], "multi": true },
+                        { "key": "start", "question": "When does it start?", "options": ["Now", "Monday"] },
+                    ],
+                }),
+            )
+            .await
+            .unwrap(),
+        );
+
+        let listed = b.crew.needs_listed().await.unwrap();
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        assert_eq!(listed[0].id, asked);
+        let listed_keys: Vec<&str> = listed[0].questions.iter().map(|q| q.key.as_str()).collect();
+        assert_eq!(listed_keys, keys);
+        assert_eq!(listed[0].questions[0].options, ["EU", "US"]);
+        let card = eventually("the form's card", async || {
+            let rows = b.overseer.sessions.get(&dm.id).unwrap()?.messages;
+            let ids: Vec<String> = rows.iter().map(|m| m.id.clone()).collect();
+            let extras = b.d.store().extras(&ids).await.unwrap();
+            let cards: Vec<_> = extras
+                .into_values()
+                .filter_map(|e| e.item)
+                .filter(|i| i.item_id == asked.to_string())
+                .collect();
+            (!cards.is_empty()).then_some(cards)
+        })
+        .await;
+        assert_eq!(card.len(), 1, "one card: {card:?}");
+        assert_eq!(card[0].questions, listed[0].questions);
+        assert!(card[0].questions[3].multi);
+
+        // Long answers, together past what a notice's key could hold.
+        let given: Vec<workforce_desk::questions::Given> = serde_json::from_value(json!([
+            { "key": "region", "answer": "EU" },
+            { "key": "name", "answer": "Nightly export of every ledger. ".repeat(30) },
+            { "key": "owner", "answer": "The data team, with finance. ".repeat(30) },
+            { "key": "extras", "answer": ["Backups", "Alerts"] },
+            { "key": "start", "answer": "Monday" },
+        ]))
+        .unwrap();
+        let item = b.d.store().open_item(asked).await.unwrap().unwrap();
+        let said = workforce_desk::questions::answered(&item.layout.questions, &given).unwrap();
+        assert_eq!(b.crew.answer_item(asked, &said).await.unwrap(), "Answered.");
+
+        let notices = b.notices().await;
+        let answered: Vec<_> = notices
+            .iter()
+            .filter(|n| n.dedupe.starts_with(&format!("item:{asked}:answered")))
+            .collect();
+        assert_eq!(answered.len(), 1, "{notices:?}");
+        for line in [
+            "region: EU",
+            "name: Nightly export of every ledger.",
+            "owner: The data team, with finance.",
+            "extras: Backups, Alerts",
+            "start: Monday",
+        ] {
+            assert!(answered[0].text.contains(line), "{line}: {}", answered[0].text);
+        }
+        let read = b.d.store().open_item(asked).await.unwrap().unwrap().form();
+        assert_eq!(read[0].answer.as_deref(), Some("EU"));
+        assert_eq!(read[4].answer.as_deref(), Some("Monday"));
+    })
+    .await;
+}
+
 /// With two people's conversations with the boss on this hub, Desk can't
 /// tell whose an answer on its buttons is: it is told to neither, and the
 /// item stays open to say it in the DM.

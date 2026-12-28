@@ -51,6 +51,7 @@ use super::decisions::Done;
 use super::deliver::{phone_of, theirs_mark};
 use workforce_desk::open_item_store::Opened;
 use workforce_desk::phone::{speaker, speaking};
+use workforce_desk::questions::{self, Question};
 use workforce_desk::update_cadence::Saying;
 use workforce_desk::update_write::EventKind;
 use workforce_desk::Speaker;
@@ -177,6 +178,12 @@ pub fn schema(name: &str) -> Value {
             "items": { "type": "array", "items": { "type": "string" }, "description": "The points it covers when there are several: the person is shown at most 2, each at most 12 words" },
             "recommended": { "type": "string", "description": "The one of options you recommend, word for word" },
             "not_blocking": { "type": "string", "description": "What carries on meanwhile, e.g. \"The docs PR doesn't depend on it\"" },
+            "questions": { "type": "array", "minItems": 1, "maxItems": questions::MOST, "description": "A form: several questions on this one card, answered together and coming back to you as one answer of key: answer lines. Each has its own options, so leave out options, recommended, generalizes and proposal", "items": { "type": "object", "properties": {
+                "key": { "type": "string", "description": "A short name of its own that its answer comes back by" },
+                "question": { "type": "string" },
+                "options": { "type": "array", "items": { "type": "string" }, "description": "The answers it offers; leave out for the person's own words" },
+                "multi": { "type": "boolean", "description": "Several of its options may be picked" }
+            }, "required": ["key", "question"] } },
             "scope": { "type": "string", "description": "With generalizes: what the person's \"always\" would cover: all (default), group:<id>, or repo:<owner/name> when the case is about a repository's work (merging, deploying)" },
             "plan_id": { "type": "string", "description": "The plan whose goal it is about: their answer is what crew.plan_update applies (person_said)" },
             "proposal": super::goal::proposal_schema()
@@ -246,6 +253,9 @@ pub(crate) fn needs_you(i: &OpenItem) -> String {
 fn answered_with(i: &OpenItem, full: bool) -> String {
     if matches!(Decided::of(&i.dedupe_key), Some(Decided::Talk(_))) {
         return "with No here, or by opening the request, whose own card allows it".into();
+    }
+    if !i.layout.questions.is_empty() {
+        return "on its form, all its questions together, or in a reply to you".into();
     }
     let m = i.mention_at(full);
     match (m.for_you, m.options.as_slice()) {
@@ -347,6 +357,47 @@ fn restatements<'a>(due: &[&'a OpenItem], now: DateTime<Utc>) -> Vec<(&'a OpenIt
         .collect()
 }
 
+/// The fields of `crew.ask_person` a form leaves out: its questions carry
+/// their own answers.
+const NOT_IN_FORM: [&str; 6] = [
+    "options",
+    "option_notes",
+    "recommended",
+    "generalizes",
+    "plan_id",
+    "proposal",
+];
+
+/// The form `input` of `crew.ask_person` asks (`questions`), parsed: none
+/// when it asks one question. A form is an ask, with none of
+/// [`NOT_IN_FORM`].
+fn form_of(input: &Value) -> Result<Vec<Question>, String> {
+    let given = |v: &Value| match v {
+        Value::Null => false,
+        Value::String(s) => !s.trim().is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(o) => !o.is_empty(),
+        _ => true,
+    };
+    let Some(asked) = input.get("questions").filter(|&q| given(q)) else {
+        return Ok(Vec::new());
+    };
+    let beside: Vec<&str> = NOT_IN_FORM
+        .into_iter()
+        .filter(|k| input.get(*k).is_some_and(given))
+        .collect();
+    if !beside.is_empty() {
+        return Err(format!(
+            "A form's questions carry their own options: leave out {}.",
+            beside.join(", ")
+        ));
+    }
+    if !matches!(input["kind"].as_str(), None | Some("ask")) {
+        return Err("A form is an ask: leave out kind, or say ask.".into());
+    }
+    questions::parsed(asked)
+}
+
 /// `due_minutes` as given: a whole number of minutes from 1 to [`DUE_MAX`],
 /// or none.
 fn due_minutes(v: &Value) -> Result<Option<i64>, String> {
@@ -434,6 +485,7 @@ impl CrewHub {
             .map(str::trim)
             .filter(|t| !t.is_empty())
             .ok_or("Say what you ask (text), in full.")?;
+        let questions = form_of(input)?;
         let kind = match input["kind"].as_str() {
             None | Some("ask") => OpenKind::Ask,
             Some("confirm") => OpenKind::Confirm,
@@ -683,6 +735,7 @@ impl CrewHub {
             points,
             recommended,
             not_blocking: some("not_blocking").map(|n| crew::one_line(&n, open_item::POINT_CHARS)),
+            questions,
         };
         // Its turn's reply is not also kept as a question of its own.
         self.asked_person
@@ -1675,7 +1728,9 @@ impl CrewHub {
         let conversing = !self.runs_classic(&closed.boss);
         if conversing && does == Does::TellsBoss {
             let said = answer_said(&closed, answer);
-            self.closed_noticed(&closed, &format!("answered:{answer}"), said)
+            // Keyed by a digest: a form's answers outgrow what the key holds.
+            let how = workforce_desk::needs_you::digest(&json!(answer));
+            self.closed_noticed(&closed, &format!("answered:{how}"), said)
                 .await?;
         }
         let done = match does {
