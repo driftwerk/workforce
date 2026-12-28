@@ -109,6 +109,10 @@ fn said(
     if entry.tool_metadata.is_some() || crate::desk_surface::hub_note(trimmed) {
         return None;
     }
+    // A closing note its turn's reply told again keeps only what the reply
+    // doesn't carry: the turn's files and steps.
+    let retold = entry.desk.as_ref().is_some_and(|mark| mark.retold);
+    let trimmed = if retold { "" } else { trimmed };
     let mut mark = entry.desk.clone();
     let mut attachments: Vec<Attachment> = mark
         .as_mut()
@@ -135,7 +139,8 @@ fn said(
             .extend(others.iter().map(|file| file.artifact_id.clone()));
         attachments.extend(others);
     }
-    if trimmed.is_empty() && attachments.is_empty() {
+    let stepped = mark.as_ref().is_some_and(|mark| !mark.steps.is_empty());
+    if trimmed.is_empty() && attachments.is_empty() && !(retold && stepped) {
         return None;
     }
     let card = mark.as_mut().and_then(|mark| mark.card.take());
@@ -144,7 +149,11 @@ fn said(
         id: entry.id.clone(),
         from,
         author,
-        text: shown(&entry.content),
+        text: if retold {
+            String::new()
+        } else {
+            shown(&entry.content)
+        },
         at: entry.timestamp,
         desk,
         mark,
@@ -502,9 +511,10 @@ pub(crate) fn search(
     Ok(Matches { matches, more })
 }
 
-/// `entry` as a match of `query`, when the conversation shows it. Where
-/// what it shows differs from what was kept (a secret redacted), the words
-/// must be in what it shows, so a search can't find what the page hides.
+/// `entry` as a match of `query`, when the conversation shows it: never a
+/// boss's working note. Where what it shows differs from what was kept (a
+/// secret redacted), the words must be in what it shows, so a search can't
+/// find what the page hides.
 fn matched(entry: &TranscriptEntry, agent: &Speaker, head: &Session, query: &str) -> Option<Match> {
     let (said, text) = shown_text(entry, agent, head)?;
     let shown = text.to_lowercase();
@@ -521,12 +531,19 @@ fn matched(entry: &TranscriptEntry, agent: &Speaker, head: &Session, query: &str
 }
 
 /// `entry` as the conversation whose head is `head` shows it, and its text
-/// as shown there, when it shows it.
+/// as shown there, when a search may find it: never a boss's working note.
 pub(crate) fn shown_text(
     entry: &TranscriptEntry,
     agent: &Speaker,
     head: &Session,
 ) -> Option<(Said, String)> {
+    if entry
+        .desk
+        .as_ref()
+        .is_some_and(workforce_common::channels::desk::DeskMark::is_working_note)
+    {
+        return None;
+    }
     let said = said(entry, agent, None)?;
     let text = match said.from {
         Author::Agent => crate::spoken_text::kept_text(head, &said.text).into_owned(),
@@ -1175,6 +1192,11 @@ impl Conversations for HubConversations {
                     tracing::warn!(agent, error = %format!("{e:#}"), "reading a boss's family for a search of its threads failed");
                     None
                 });
+            let retired = crate::desk_threads::retired_left(
+                service.sessions.as_ref(),
+                &owner,
+                &retired_of(&self.0, &owner, agent).await,
+            )?;
             agents.push(crate::desk_threads::Searched {
                 speaker: Speaker::agent(
                     agent,
@@ -1182,6 +1204,7 @@ impl Conversations for HubConversations {
                 ),
                 store: Arc::clone(&service.sessions),
                 family,
+                retired,
             });
         }
         crate::desk_threads::searched(&owner, &agents, &search)
@@ -2794,6 +2817,60 @@ mod tests {
         assert!(next.more);
     }
 
+    /// A closing note marked retold in the archive, its words told again
+    /// as the reply, is read back without them: kept only for the steps
+    /// its turn ran, and not at all when it ran none.
+    #[test]
+    fn a_retold_closing_note_is_read_back_once_keeping_only_its_turn_s_steps() {
+        use workforce_common::channels::desk::{DeskMark, DeskStep};
+        let dir = tempfile::tempdir().unwrap();
+        let store = JsonlSessionStore::new(dir.path()).unwrap();
+        let mut dm = store.get_or_create(DESK_CHANNEL, ME, "scout").unwrap();
+        dm.add_user_message("which tickets are open?", None);
+        let note = |dm: &mut Session, steps: Vec<DeskStep>| {
+            let id = dm.add_assistant_message("Billing and auth.", 1);
+            dm.messages.last_mut().unwrap().desk = Some(DeskMark {
+                note: true,
+                steps,
+                ..DeskMark::default()
+            });
+            id
+        };
+        let stepped = note(&mut dm, vec![DeskStep::of("linear.issue_list", true, 5)]);
+        dm.add_assistant_message("Billing and auth.", 1);
+        dm.messages.last_mut().unwrap().desk = Some(DeskMark {
+            told: true,
+            ..DeskMark::default()
+        });
+        let bare = note(&mut dm, Vec::new());
+        store.save(&dm).unwrap();
+        for m in &dm.messages {
+            store.append_to_archive(&dm.id, m).unwrap();
+        }
+        for row in [&stepped, &bare] {
+            store
+                .remark_archived(&dm.id, row, &|mark| mark.retold = true)
+                .unwrap();
+        }
+
+        let read = page(&store, &scout(), ME, DESK_CHANNEL, Cursor::Newest, 50).unwrap();
+        let shown: Vec<(&str, &str)> = read
+            .messages
+            .iter()
+            .map(|m| (m.id.as_str(), m.text.as_str()))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                (dm.messages[0].id.as_str(), "which tickets are open?"),
+                (stepped.as_str(), ""),
+                (dm.messages[2].id.as_str(), "Billing and auth."),
+            ]
+        );
+        let kept = read.messages[1].mark.as_ref().unwrap();
+        assert_eq!(kept.steps, [DeskStep::of("linear.issue_list", true, 5)]);
+    }
+
     #[test]
     fn a_room_reads_forward_after_a_message_across_the_seam() {
         use workforce_common::channels::desk::{DeliveryKind, DeskMark};
@@ -2942,7 +3019,8 @@ mod tests {
         for n in 0..5 {
             exchange(store, n);
         }
-        let mut dm = store.find(DESK_CHANNEL, ME).unwrap().unwrap();
+        let head = store.find(DESK_CHANNEL, ME).unwrap().unwrap();
+        let mut dm = store.get(&head.id).unwrap().unwrap();
         dm.add_user_message("[System note: question 9 was compacted]", None);
         dm.messages.push(SessionMessage::tool(
             "notes",
@@ -2956,6 +3034,16 @@ mod tests {
         dm.add_assistant_message("Agent error: question 9 failed", 0);
         dm.messages.last_mut().unwrap().desk = Some(DeskMark {
             failed: true,
+            ..DeskMark::default()
+        });
+        dm.add_assistant_message("question 9 in a working note", 0);
+        dm.messages.last_mut().unwrap().desk = Some(DeskMark {
+            note: true,
+            ..DeskMark::default()
+        });
+        dm.add_assistant_message("reply 7, told to them", 0);
+        dm.messages.last_mut().unwrap().desk = Some(DeskMark {
+            told: true,
             ..DeskMark::default()
         });
         store.save(&dm).unwrap();
@@ -3001,6 +3089,11 @@ mod tests {
         let last = look("question", Some(&second.matches[1].id), 2);
         assert_eq!(found(&last), [("question 0", Author::User)]);
         assert!(!last.more);
+        assert_eq!(
+            found(&look("reply 7", None, 50)),
+            [("reply 7, told to them", Author::Agent)],
+            "a boss's words to them are found"
+        );
         let answers = look("ANSW", None, 50);
         assert_eq!(answers.matches.len(), 5, "part of a word, any case");
         assert!(answers.matches.iter().all(|m| m.from == Author::Agent));

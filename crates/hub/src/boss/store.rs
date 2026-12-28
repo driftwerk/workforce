@@ -999,7 +999,9 @@ pub trait BossStore: Send + Sync {
     /// person's words that started it) recorded for it and its pauses of
     /// [`PauseWhy::STARTED`] lifted. The helper as it
     /// is now, or `None` when another start came first, it is open and at
-    /// work on `ask` already (it holds it and has notices not done), or it
+    /// work on `ask` already (it holds it and has notices not done), the
+    /// person's words in `given` were recorded for another of its family
+    /// already (one never started put by then, ended and for no ask), or it
     /// is no helper; an error when `ask` can't be handed to it.
     async fn start_helper(
         &self,
@@ -1175,6 +1177,11 @@ pub trait BossStore: Send + Sync {
     /// known by `dedupe` was recorded for, the first when more were; until
     /// it is pruned.
     async fn noticed_beside(&self, main: Uuid, dedupe: &str) -> Result<Option<Uuid>>;
+    /// Records `notice` for its conversation while that is a helper at
+    /// work, its end waiting until it is: whether it wasn't recorded
+    /// already, `None` when the conversation is no open helper or another
+    /// of its family has it recorded already.
+    async fn record_open(&self, notice: &NewNotice) -> Result<Option<bool>>;
     /// The oldest `limit` pending notices.
     async fn pending(&self, conversation: Uuid, limit: usize) -> Result<Vec<Notice>> {
         self.pending_of(conversation, None, limit).await

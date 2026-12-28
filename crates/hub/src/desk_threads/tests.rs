@@ -687,6 +687,100 @@ fn search(query: &str, limit: usize) -> ThreadsSearch {
     }
 }
 
+/// A search leaves out the retired rows the listing leaves out: those whose
+/// threads the person hasn't written in since, never one they have, nor one
+/// with no thread.
+#[test]
+fn a_search_leaves_out_the_retired_threads_the_listing_does() {
+    let store = InMemorySessionStore::new();
+    let said = |row: &str, person: bool| {
+        let mut thread = store
+            .get_or_create(&dm_thread_channel(row), ME, "scout")
+            .unwrap();
+        match person {
+            true => thread.add_user_message("is it out?", None),
+            false => thread.add_assistant_message("on it", 1),
+        };
+        store.save(&thread).unwrap();
+    };
+    said("row-1", false);
+    said("row-2", false);
+    let at = Utc::now();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    said("row-2", true);
+    let retired: HashMap<String, DateTime<Utc>> = ["row-1", "row-2", "row-3"]
+        .into_iter()
+        .map(|row| (row.to_string(), at))
+        .collect();
+    assert_eq!(retired_left(&store, ME, &retired).unwrap(), ["row-1"]);
+}
+
+/// A boss's working note is no match: a thread holding nothing else is
+/// found by no search, as a DM's search finds none.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_search_of_threads_finds_no_working_note() {
+    use workforce_common::session_postgres::PostgresSessionStore;
+    workforce_postgres::test_support::with_test_pool(
+        PostgresSessionStore::build_pool,
+        |pool| async move {
+            let store: Arc<dyn SessionStore> = PostgresSessionStore::with_pool(pool, "scout")
+                .await
+                .expect("store");
+            kept_thread(
+                store.as_ref(),
+                "scout",
+                "row-1",
+                &["the quarry deploy held"],
+            );
+            kept_thread(store.as_ref(), "scout", "row-2", &[]);
+            let thread = store
+                .find(&dm_thread_channel("row-2"), ME)
+                .unwrap()
+                .unwrap();
+            let note = SessionMessage {
+                desk: Some(DeskMark {
+                    note: true,
+                    ..DeskMark::default()
+                }),
+                ..kept("row-2-note", MessageRole::Assistant, "the quarry workings")
+            };
+            assert!(note.desk.as_ref().unwrap().is_working_note());
+            store.append_to_archive(&thread.id, &note).unwrap();
+            let agents = [Searched {
+                speaker: scout(),
+                store,
+                family: None,
+                retired: Vec::new(),
+            }];
+
+            let found = searched(ME, &agents, &search("quarry", 10)).unwrap();
+            assert_eq!(
+                found
+                    .threads
+                    .iter()
+                    .map(|t| t.parent.as_str())
+                    .collect::<Vec<_>>(),
+                ["row-1"]
+            );
+            let [Searched { speaker, store, .. }] = agents;
+            let retired = [Searched {
+                speaker,
+                store,
+                family: None,
+                retired: vec!["row-1".into()],
+            }];
+            assert!(
+                searched(ME, &retired, &search("quarry", 10))
+                    .unwrap()
+                    .threads
+                    .is_empty(),
+                "a retired channel's thread is found by no search, finished ones asked for too"
+            );
+        },
+    )
+    .await;
+}
+
 /// A search runs across every agent's threads as one list: pages hold each
 /// thread once, named by its work or its parent, each match as the thread
 /// shows it, and finished threads left out when asked.
@@ -730,11 +824,13 @@ async fn a_search_of_threads_pages_every_agents_threads_as_one() {
                     speaker: scout(),
                     store: scout_store,
                     family: Some(family),
+                    retired: Vec::new(),
                 },
                 Searched {
                     speaker: Speaker::agent("finch", "Finch"),
                     store: finch_store,
                     family: None,
+                    retired: Vec::new(),
                 },
             ];
 

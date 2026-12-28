@@ -5,8 +5,10 @@
 //! most [`CARRIES_MAX`] times and further apart each time; past that it
 //! waits on the person, who is told the boss stalled on it. Only the boss
 //! closes an ask, never the hub on its behalf: with `crew.work`, by saying
-//! `done` as it tells the person, or by a reaction that is the whole answer;
-//! and only once it replied to them where they asked it ([`replied`]).
+//! `done` as it tells the person, by a reaction that is the whole answer,
+//! or by ending a turn with its reply to them while it waits on nothing for
+//! it ([`closed_by_reply`]); and only once it replied to them where they
+//! asked it ([`replied`]).
 
 use std::collections::HashSet;
 
@@ -145,10 +147,33 @@ pub async fn answered(
     Ok(())
 }
 
+/// What the evidence of an ask a reaction to the person's words answered
+/// whole starts with ([`reacted`]).
+const REACTED: &str = "Reacted ";
+
+/// What shows an ask done that the reaction `emoji` to the person's words
+/// answered whole.
+pub(crate) fn reacted(emoji: &str) -> String {
+    format!("{REACTED}{emoji}: it needed no answer.")
+}
+
+/// Whether `ask` was closed by what answered the person: a reaction to
+/// their words, or a tell that said it finished it, the boss's or its
+/// helper's; not by marking it done with `crew.work`, which tells them
+/// nothing.
+pub(crate) fn answered_whole(ask: &WorkItem) -> bool {
+    ask.state == ItemState::Done
+        && ask
+            .evidence
+            .as_deref()
+            .is_some_and(|e| e == ANSWERED || e == HELPER_ANSWERED || e.starts_with(REACTED))
+}
+
 /// What the boss is told when it closes an ask it never replied to.
 pub const UNREPLIED: &str = "Not closed: you haven't replied to the person since they asked \
-     this, and only crew.tell_person reaches them: your other words are working notes. Send them \
-     your answer with crew.tell_person first (done: true closes it as you tell them).";
+     this. Tell them your answer with crew.tell_person (done: true closes it as you tell them). \
+     Only in a turn given their words alone does ending it with your answer reach them, closing \
+     it unless it waits on something.";
 
 /// Whether the person still waits on a reply to `ask`, one of theirs: it is
 /// open, and nothing the boss said since reached them where they asked it.
@@ -211,7 +236,9 @@ pub(crate) async fn close(
 /// How far back the person's words a running turn was given are looked for.
 pub const GIVEN_WITHIN: chrono::Duration = chrono::Duration::days(1);
 /// What shows an ask done that the boss answered in its turn.
-const ANSWERED: &str = "You told the person it was done, in the turn you were given it.";
+pub(crate) const ANSWERED: &str = "You told the person it was done, in the turn you were given it.";
+/// What shows an ask done that a helper answered.
+pub(crate) const HELPER_ANSWERED: &str = "Your helper told the person it was done.";
 
 /// The turns whose given words `c`'s running turn answers: those the turn
 /// in scope answers ([`crate::boss::closing::BossTurn::answering`]), else
@@ -241,19 +268,18 @@ pub(crate) fn given_this_turn(c: &Conversation, n: &Notice) -> bool {
     given_to(&answering(c), n)
 }
 
-/// The open asks of the person's words given to `c`'s running turn, or to
-/// the turn it was given to answer, that `c` holds itself, said where it
-/// named `place` ([`Via::said_in`]) or anywhere when it named none: what a
-/// tell of its there answers.
-pub(crate) async fn given_open(
+/// The asks of the person's words given to `c`'s running turn, or to the
+/// turn it was given to answer, said where it named `place`
+/// ([`Via::said_in`]) or anywhere when it named none, in whatever state
+/// and whoever holds them.
+pub(crate) async fn given_asks(
     store: &dyn BossStore,
     c: &Conversation,
     place: Option<&str>,
-) -> Result<Vec<WorkItem>> {
+) -> Result<Vec<Uuid>> {
     let turns = answering(c);
     let now = store.now().await?;
-    let mut open = Vec::new();
-    for n in store
+    Ok(store
         .person_words(c.id, now - GIVEN_WITHIN)
         .await?
         .iter()
@@ -263,12 +289,22 @@ pub(crate) async fn given_open(
                 Via::of_dedupe(&n.notice.dedupe).is_some_and(|(via, _)| via.said_in(place))
             })
         })
-    {
-        let held = store
-            .item(ask_id(c.id, &n.notice.dedupe))
-            .await?
-            .filter(|i| holds(c, i));
-        open.extend(held);
+        .map(|n| ask_id(c.id, &n.notice.dedupe))
+        .collect())
+}
+
+/// The open asks of the person's words given to `c`'s running turn, or to
+/// the turn it was given to answer, that `c` holds itself, said where it
+/// named `place` ([`Via::said_in`]) or anywhere when it named none: what a
+/// tell of its there answers.
+pub(crate) async fn given_open(
+    store: &dyn BossStore,
+    c: &Conversation,
+    place: Option<&str>,
+) -> Result<Vec<WorkItem>> {
+    let mut open = Vec::new();
+    for id in given_asks(store, c, place).await? {
+        open.extend(store.item(id).await?.filter(|i| holds(c, i)));
     }
     Ok(open)
 }
@@ -399,6 +435,12 @@ pub async fn told_naming(
     }
 }
 
+/// Whether the boss's reply to the person, ending its turn, closes `ask`,
+/// one of theirs to `c`: `c` holds it open itself, with nothing it waits on.
+pub(crate) fn closed_by_reply(c: &Conversation, ask: &WorkItem) -> bool {
+    holds(c, ask) && stalled(ask)
+}
+
 /// Whether `item` is an ask the boss holds open with nothing it waits on:
 /// no session or person holds it, and no watch, due time or wait is said.
 fn stalled(item: &WorkItem) -> bool {
@@ -425,7 +467,9 @@ fn carry_notice(item: &WorkItem, at: DateTime<Utc>) -> NewNotice {
              mark it done with crew.work once it is; if it waits on something, update it to \
              waiting with what it waits on, and a watch or a due time. If you told the person the \
              whole answer with crew.tell_person already, mark it done with crew.work and tell them \
-             nothing more. Time {time} of \
+             nothing more. The words you end this turn with reach no one: tell them what you \
+             found with crew.tell_person (done: true closes it). \
+             Time {time} of \
              {CARRIES_MAX} it comes back: after that the person is told you stalled on it.\n{}",
             fenced(
                 &std::iter::once(line(item))

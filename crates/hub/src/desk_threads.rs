@@ -420,12 +420,43 @@ fn done(child: &Conversation, item: Option<&WorkItem>) -> bool {
             .is_some_and(|c| c.state != ChannelState::Open)
 }
 
-/// An agent whose threads a search reads: who it is, its store, and its
-/// family when it is a boss of the person's.
+/// An agent whose threads a search reads: who it is, its store, its family
+/// when it is a boss of the person's, and the rows whose threads are left
+/// out as the listing leaves them ([`retired_left`]).
 pub(crate) struct Searched {
     pub speaker: Speaker,
     pub store: Arc<dyn SessionStore>,
     pub family: Option<Family>,
+    pub retired: Vec<String>,
+}
+
+/// Of the `retired` rows, those whose threads in `owner`'s DM in `store`
+/// are left out of the listing
+/// ([`left_retired`](crate::desk_conversations::left_retired)), so a
+/// search finds none of them either.
+pub(crate) fn retired_left(
+    store: &dyn SessionStore,
+    owner: &str,
+    retired: &HashMap<String, DateTime<Utc>>,
+) -> Result<Vec<String>, ConversationError> {
+    let internal = |e: eyre::Report| ConversationError::Internal(format!("{e:#}"));
+    let mut left = Vec::new();
+    for row in retired.keys() {
+        let channel = dm_thread_channel(row);
+        let Some(head) = store.find(&channel, owner).map_err(internal)? else {
+            continue;
+        };
+        if crate::desk_conversations::left_retired(
+            store,
+            retired,
+            &channel,
+            &head.id,
+            head.updated_at,
+        )? {
+            left.push(row.clone());
+        }
+    }
+    Ok(left)
 }
 
 /// A page of the matches of `search` in `owner`'s threads with each of
@@ -462,7 +493,10 @@ pub(crate) fn searched(
                     .as_ref()
                     .map(Family::finished)
                     .unwrap_or_default(),
-            },
+            }
+            .into_iter()
+            .chain(agent.retired.iter().cloned())
+            .collect(),
             notes: search.notes,
             threads: search.limit,
             from,
