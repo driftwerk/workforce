@@ -605,24 +605,20 @@ pub(crate) async fn wait_on_work(
     Ok(())
 }
 
+/// When the wait of `ask`, due at `due_at`, on its work began.
+fn waited_since(due_at: DateTime<Utc>) -> DateTime<Utc> {
+    due_at - carry_wait(CARRIES_MAX)
+}
+
 /// An ask whose work a turn heard end, released for that turn to answer
-/// ([`work_ended`]), and settled once it ends ([`settle`]) or put back
-/// should it never end kept ([`unrelease`]).
+/// ([`work_ended`]) and settled once it ends ([`settle`]).
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Released {
     pub(crate) ask: Uuid,
-    /// What it waited on, and when it was due.
-    waits_on: String,
-    due_at: DateTime<Utc>,
+    /// When its wait on that work began.
+    since: DateTime<Utc>,
     /// Whether every session it waited on ended.
     ended: bool,
-}
-
-impl Released {
-    /// When its wait on its work began.
-    fn since(&self) -> DateTime<Utc> {
-        self.due_at - carry_wait(CARRIES_MAX)
-    }
 }
 
 /// Releases each open ask of `c`'s family waiting on the work of a session
@@ -654,8 +650,7 @@ pub(crate) async fn work_ended(
         if !heard.is_empty() && store.back_from_work(ask.id, waits_on, due_at).await? {
             released.push(Released {
                 ask: ask.id,
-                waits_on: waits_on.to_string(),
-                due_at,
+                since: waited_since(due_at),
                 ended: unheard.is_empty(),
             });
         }
@@ -678,24 +673,13 @@ pub(crate) async fn settle(
             continue;
         };
         let back = owed_at(&ask, now);
-        if r.ended && ask.held_by.is_none() && told(&ask, r.since()) {
+        if r.ended && ask.held_by.is_none() && told(&ask, r.since) {
             close(store, ask, REPLIED, now).await?;
         } else if let Some(was) = ask.carry_at {
             store.carry_again(ask.id, was, back).await?;
         } else {
             store.carry(ask.id, back).await?;
         }
-    }
-    Ok(())
-}
-
-/// Puts each of `released` back to wait on its work as it did, when the
-/// turn that heard its work end was never kept: the end it is given again
-/// releases it again. One that turn closed, or left waiting on other work,
-/// is let be.
-pub(crate) async fn unrelease(store: &dyn BossStore, released: &[Released]) -> Result<()> {
-    for r in released {
-        store.wait_on_work(r.ask, &r.waits_on, r.due_at).await?;
     }
     Ok(())
 }

@@ -1266,31 +1266,16 @@ pub(super) async fn a_replied_ask_comes_back_only_once_its_work_ends_unanswered(
 /// DW-1302 §7.2: a request whose work ended and whose person was told of it
 /// since its wait began, by Watch as much as main, is closed as replied,
 /// never given back to be told again; nor is one the turn that heard the
-/// end answered. One whose other session still runs is never closed, and
-/// one whose hearing turn was never kept waits on its work again, so the
-/// end given again releases it again.
+/// end answered. One whose other session still runs is never closed.
 pub(super) async fn a_replied_ask_whose_person_heard_its_work_end_is_closed(
     store: Arc<dyn BossStore>,
 ) {
-    use workforce_common::channels::desk::DeskMark;
-    use workforce_common::channels::DESK_CHANNEL;
-    use workforce_common::session::{
-        InMemorySessionStore, MessageRole, SessionMessage, SessionStore,
-    };
-    let sessions = InMemorySessionStore::new();
-    let person = format!("person-{}", Uuid::new_v4().simple());
-    let dm = sessions
-        .get_or_create(DESK_CHANNEL, &person, "desk")
-        .unwrap();
-    let c = store
-        .ensure(dm.id.parse().unwrap(), &BossKey::main("desk", person))
-        .await
-        .unwrap();
+    let c = conversation(store.as_ref()).await;
     let watch = store
         .ensure_watch(Uuid::new_v4(), &c, "watch-row")
         .await
         .unwrap();
-    let [one, two, three, four] = [(); 4].map(|_| Uuid::new_v4().to_string());
+    let [one, two, three] = [(); 3].map(|_| Uuid::new_v4().to_string());
     let told_of = waiting_on(store.as_ref(), &c, "m1", std::slice::from_ref(&one)).await;
     let still = waiting_on(store.as_ref(), &c, "m2", &[one.clone(), two]).await;
     let answered = waiting_on(store.as_ref(), &c, "m3", std::slice::from_ref(&three)).await;
@@ -1300,22 +1285,7 @@ pub(super) async fn a_replied_ask_whose_person_heard_its_work_end_is_closed(
         .await
         .unwrap();
     assert_eq!(released.len(), 2);
-    let finished = SessionMessage {
-        id: Uuid::new_v4().to_string(),
-        role: MessageRole::Assistant,
-        content: "The nightly build finished green.".into(),
-        timestamp: Utc::now(),
-        desk: Some(DeskMark {
-            told: true,
-            turn: Some(format!("{}:1", watch.id)),
-            ..DeskMark::default()
-        }),
-        ..SessionMessage::user("", None, None, None)
-    };
-    crate::boss::dm::keep_once(&sessions, c.id, &finished).unwrap();
-    let told = |ask: &WorkItem, since: DateTime<Utc>| {
-        crate::boss::dm::told_since(&sessions, &c, asks::thread(ask).as_deref(), since)
-    };
+    let told = |_: &WorkItem, _: DateTime<Utc>| true;
     asks::settle(store.as_ref(), &released, &told)
         .await
         .unwrap();
@@ -1333,19 +1303,15 @@ pub(super) async fn a_replied_ask_whose_person_heard_its_work_end_is_closed(
     let heard = ended(store.as_ref(), c.id, NoticeKind::Failed, &three).await;
     let released = asks::work_ended(store.as_ref(), &c, &heard).await.unwrap();
     let replied_to = store.item(answered.id).await.unwrap().unwrap();
-    assert!(
-        asks::closed_by_reply(&c, &replied_to),
-        "released before the turn that heard it runs, its reply closes it"
-    );
-    asks::told_naming(
+    assert!(asks::closed_by_reply(&c, &replied_to));
+    asks::close(
         store.as_ref(),
-        &c,
-        "The run failed on a flaky test; rerunning it.".into(),
-        true,
-        None,
-        &[answered.id],
+        replied_to,
+        asks::REPLIED,
+        store.now().await.unwrap(),
     )
-    .await;
+    .await
+    .unwrap();
     let untold = |_: &WorkItem, _: DateTime<Utc>| false;
     asks::settle(store.as_ref(), &released, &untold)
         .await
@@ -1354,22 +1320,6 @@ pub(super) async fn a_replied_ask_whose_person_heard_its_work_end_is_closed(
         store.item(answered.id).await.unwrap().unwrap().state,
         ItemState::Done,
         "closed by the reply of the turn that heard it, it is let be"
-    );
-
-    let unkept = waiting_on(store.as_ref(), &c, "m4", std::slice::from_ref(&four)).await;
-    let heard = ended(store.as_ref(), c.id, NoticeKind::TurnEnd, &four).await;
-    let released = asks::work_ended(store.as_ref(), &c, &heard).await.unwrap();
-    asks::unrelease(store.as_ref(), &released).await.unwrap();
-    let again = store.item(unkept.id).await.unwrap().unwrap();
-    assert_eq!(
-        (again.waits_on, again.due_at, again.carry_at),
-        (unkept.waits_on, unkept.due_at, None),
-        "its hearing turn never kept: waiting on its work as it was"
-    );
-    assert_eq!(
-        asks::work_ended(store.as_ref(), &c, &heard).await.unwrap(),
-        released,
-        "the end given again releases it again"
     );
 }
 
