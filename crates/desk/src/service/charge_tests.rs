@@ -2722,7 +2722,7 @@ async fn a_merge_not_checked_in_time_after_its_bosss_home_was_waited_for_doesnt_
         let takes = |secs: u32| std::fs::write(base.join("takes"), secs.to_string()).unwrap();
         workforce_common::executable::write(
             &tools.join("gh"),
-            &format!(
+            format!(
                 "#!/bin/sh\ncase \"$2\" in *check-runs*) echo $$ > '{0}/reading' ;; esac\n\
                  sleep \"$(cat '{0}/takes')\"\ncase \"$2\" in\n\
                  *check-runs*) echo '{{\"check_runs\":[{{\"name\":\"test\",\"status\":\"completed\",\"conclusion\":\"failure\"}}]}}' ;;\n\
@@ -2849,7 +2849,7 @@ fn quick_gh(base: &std::path::Path) -> crate::Options {
     std::fs::create_dir_all(&tools).unwrap();
     workforce_common::executable::write(
         &tools.join("gh"),
-        &format!(
+        format!(
             "#!/bin/sh\ncase \"$2\" in\n\
              *check-runs*) printf '{{\"check_runs\":[{{\"name\":\"test\",\"status\":\"completed\",\"conclusion\":\"%s\"}}]}}' \"$(cat '{}/says')\" ;;\n\
              *) echo '{{\"statuses\":[]}}' ;;\nesac\n",
