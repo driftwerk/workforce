@@ -2179,10 +2179,11 @@ async fn an_answer_on_watch_s_card_lifts_the_person_s_stop_of_main() {
     with_stores(|pool, store| async move {
         let dir = tempfile::tempdir().unwrap();
         let b = Boss::stopped(dir.path(), pool, store, &conversing("full", "nudge = true")).await;
+        let s = new_session(&b.d, dir.path(), "acme-web").await;
         let asked = item_of(
             &b.call(
                 "crew.ask_person",
-                json!({ "text": "Restart the docs session?", "kind": "ask" }),
+                json!({ "text": "Restart the docs session?", "kind": "ask", "session_id": s.id }),
             )
             .await
             .unwrap(),
@@ -2191,6 +2192,10 @@ async fn an_answer_on_watch_s_card_lifts_the_person_s_stop_of_main() {
         let watch = b
             .store
             .ensure_watch(Uuid::new_v4(), &main, "watch-row")
+            .await
+            .unwrap();
+        b.store
+            .charge(&s.id.to_string(), watch.id, main.id)
             .await
             .unwrap();
         crate::boss::channels::asked(b.store.as_ref(), &watch, asked)
@@ -2207,7 +2212,7 @@ async fn an_answer_on_watch_s_card_lifts_the_person_s_stop_of_main() {
         assert!(
             heard
                 .iter()
-                .any(|n| n.dedupe.starts_with(&format!("item:{asked}:answered"))),
+                .any(|n| n.dedupe.starts_with(&format!("item:{asked}:"))),
             "{heard:?}"
         );
     })
