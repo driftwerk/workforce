@@ -1108,6 +1108,31 @@ pub(super) async fn carries(store: &dyn BossStore) {
         "let be without a notice, it isn't counted"
     );
 
+    let left = store.add_item(&item(c, "Left", 2)).await.unwrap();
+    assert!(store.carry(left.id, past).await.unwrap());
+    let (at, why) = (exact(Utc::now()), "the person: they were told");
+    assert!(
+        !store.leave_to_person(left.id, at, why).await.unwrap(),
+        "owed at another time"
+    );
+    let closed = |state| WorkItem {
+        state,
+        ..left.clone()
+    };
+    store.save_item(&closed(ItemState::Done)).await.unwrap();
+    assert!(
+        !store.leave_to_person(left.id, past, why).await.unwrap(),
+        "closed meanwhile, it stays closed"
+    );
+    store.save_item(&closed(ItemState::Open)).await.unwrap();
+    assert!(store.leave_to_person(left.id, past, why).await.unwrap());
+    let left = store.item(left.id).await.unwrap().unwrap();
+    assert_eq!(
+        (left.state, left.holder, left.carries, left.carry_at),
+        (ItemState::Waiting, Holder::Person, 0, None)
+    );
+    assert_eq!(left.waits_on.as_deref(), Some(why));
+
     store
         .save_item(&WorkItem {
             state: ItemState::Done,

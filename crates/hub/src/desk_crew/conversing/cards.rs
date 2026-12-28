@@ -112,7 +112,7 @@ pub(crate) async fn put_card(
         &target.channel,
         &c.key.person,
         row,
-    ) {
+    )? {
         return Ok(());
     }
     let delivery = crate::desk_surface::Delivery::card(card);
@@ -126,26 +126,40 @@ pub(crate) fn dm_target() -> DeskTarget {
     DeskTarget::of_turn(&DeskPlace::Dm { thread: None }, DESK_CHANNEL, None, false)
 }
 
-/// `person`'s conversation on `channel` in `sessions`, with its messages:
-/// a store's head of it may carry none.
+/// `person`'s conversation on `channel` in `sessions`, with its messages,
+/// when it can be read ([`read_conversation`]).
 pub(crate) fn conversation_of(
     sessions: &dyn SessionStore,
     channel: &str,
     person: &str,
 ) -> Option<Session> {
-    sessions
-        .find(channel, person)
-        .ok()
-        .flatten()
-        .and_then(|head| sessions.get(&head.id).ok().flatten())
+    read_conversation(sessions, channel, person).ok().flatten()
+}
+
+/// `person`'s conversation on `channel` in `sessions`, with its messages:
+/// a store's head of it may carry none.
+fn read_conversation(
+    sessions: &dyn SessionStore,
+    channel: &str,
+    person: &str,
+) -> eyre::Result<Option<Session>> {
+    match sessions.find(channel, person)? {
+        Some(head) => sessions.get(&head.id),
+        None => Ok(None),
+    }
 }
 
 /// Whether `person`'s conversation on `channel` in `sessions` has the row
-/// `row`.
-pub(crate) fn has_row(sessions: &dyn SessionStore, channel: &str, person: &str, row: Uuid) -> bool {
+/// `row`: an error, never a no, when it can't be read.
+pub(crate) fn has_row(
+    sessions: &dyn SessionStore,
+    channel: &str,
+    person: &str,
+    row: Uuid,
+) -> eyre::Result<bool> {
     let row = row.to_string();
-    conversation_of(sessions, channel, person)
-        .is_some_and(|c| c.messages.iter().any(|m| m.id == row))
+    Ok(read_conversation(sessions, channel, person)?
+        .is_some_and(|c| c.messages.iter().any(|m| m.id == row)))
 }
 
 impl CrewHub {
@@ -216,13 +230,14 @@ impl CrewHub {
             id: s.id.clone(),
             text: s.text.clone(),
         };
-        if has_row(
-            service.sessions.as_ref(),
-            DESK_CHANNEL,
-            &c.key.person,
-            card_row(c.id, &card.id),
-        ) {
-            return Some(Delivered::Now);
+        let row = card_row(c.id, &card.id);
+        match has_row(service.sessions.as_ref(), DESK_CHANNEL, &c.key.person, row) {
+            Ok(true) => return Some(Delivered::Now),
+            Ok(false) => {}
+            Err(e) => {
+                tracing::warn!(card = %s.id, error = %format!("{e:#}"), "whether a boss's card is before the person couldn't be read: the next look posts it");
+                return None;
+            }
         }
         let (_, o) = self.overseer_named(service.agent_id.as_str())?;
         let store = self.bosses()?.store.clone();
@@ -401,6 +416,7 @@ mod tests {
         workforce_postgres::test_support::with_test_pool(
             PostgresSessionStore::build_pool,
             |pool| async move {
+                let rows = pool.clone();
                 let store = PostgresSessionStore::with_pool(pool, "desk")
                     .await
                     .expect("store");
@@ -420,9 +436,19 @@ mod tests {
                         .is_empty(),
                     "its head carries none"
                 );
-                assert!(has_row(sessions, DESK_CHANNEL, "the-person", row));
+                assert!(has_row(sessions, DESK_CHANNEL, "the-person", row).unwrap());
                 let other = card_row(Uuid::new_v4(), "card-2");
-                assert!(!has_row(sessions, DESK_CHANNEL, "the-person", other));
+                assert!(!has_row(sessions, DESK_CHANNEL, "the-person", other).unwrap());
+
+                let client = rows.get().await.unwrap();
+                client
+                    .execute("ALTER TABLE sessions RENAME TO sessions_away", &[])
+                    .await
+                    .unwrap();
+                assert!(
+                    has_row(sessions, DESK_CHANNEL, "the-person", row).is_err(),
+                    "unread, it is never said not to be there"
+                );
             },
         )
         .await;
