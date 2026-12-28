@@ -27,7 +27,7 @@ use crate::boss::{newer_word, BossKey};
 use crate::boss_links::conversation::BossConversation;
 use crate::boss_links::route::{LinkCall, Unreached};
 use crate::boss_links::{links, merge, tools as classic};
-use crate::desk_crew::conversing::{plainly, route, schema, Call};
+use crate::desk_crew::conversing::{all_in_its_words, plainly, route, schema, Call};
 use crate::desk_crew::served::{SERVED_ACT, SERVED_READ};
 use crate::desk_crew::{asks_in_tool, cadence_tool};
 use crate::gateway::GatewayState;
@@ -496,7 +496,10 @@ fn unread(e: eyre::Report) -> String {
 /// words an engine serves.
 fn input_schema(name: &str, engines: &[String]) -> Value {
     if name == "crew.ask_person" {
-        return classic::schema("crew.escalate", engines);
+        // A classic boss's input, naming the tools this one has.
+        let mut s = classic::schema("crew.escalate", engines);
+        all_in_its_words(&mut s);
+        return s;
     }
     if name == "crew.preferences" {
         let mut s = cadence_tool::schema();
