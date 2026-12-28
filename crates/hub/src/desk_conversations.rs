@@ -1751,10 +1751,11 @@ mod tests {
     /// in it and one of a main set aside. It lists one a helper took up
     /// beside its retired channel as the helper's, one the person wrote in
     /// since, a retired plain thread and a thread with no child at all. What
-    /// it read with, and the rows.
+    /// it read with, the rows, and the folder the sessions are in, gone once
+    /// that is dropped.
     async fn retired_channels_are_on_no_page(
         store: Arc<dyn crate::boss::store::BossStore>,
-    ) -> (HubConversations, HeaderMap, Vec<String>) {
+    ) -> (HubConversations, HeaderMap, Vec<String>, tempfile::TempDir) {
         use crate::boss::store::WorkItem;
         use crate::boss::BossKey;
         let dir = tempfile::tempdir().unwrap();
@@ -1922,7 +1923,7 @@ mod tests {
             whole[0].threads,
             listed.into_iter().cloned().collect::<Vec<_>>()
         );
-        (conversations, headers, rows)
+        (conversations, headers, rows, dir)
     }
 
     /// [`retired_channels_are_on_no_page`] on a memory store, and every
@@ -1931,7 +1932,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_bosss_retired_channels_are_left_out_of_its_listing() {
         let memory = Arc::new(crate::boss::store::MemoryBossStore::default());
-        let (conversations, headers, rows) = retired_channels_are_on_no_page(memory.clone()).await;
+        let (conversations, headers, rows, _dir) =
+            retired_channels_are_on_no_page(memory.clone()).await;
         memory.fail_people_reads();
         let pages = paged(&conversations, &headers, 3).await;
         assert_eq!(
