@@ -548,12 +548,12 @@ pub(crate) async fn passing(
     about: Option<&str>,
     label: impl Fn(Uuid) -> Option<String>,
 ) -> std::result::Result<Passing, String> {
-    let items = match about.filter(|_| !answers) {
-        Some(_) => store
+    let items = match answers {
+        true => Vec::new(),
+        false => store
             .items(c.root(), false)
             .await
             .map_err(|_| UNREAD.to_string())?,
-        None => Vec::new(),
     };
     let asked = about.and_then(|about| asked_about(&items, about));
     let (answers, named) = match asked {
