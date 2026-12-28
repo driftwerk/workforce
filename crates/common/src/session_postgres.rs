@@ -85,14 +85,6 @@ const DEFAULT_TENANT: &str = "default";
 /// again. Any other save is held to the pool's own waits.
 const TURN_END_WAIT: Duration = Duration::from_secs(2 * 60);
 
-/// How long a turn claim's release is tried while it fails for a moment's
-/// reason (a busy pool, a lost connection, a restart): given up, the claim
-/// holds the session from every replica until its TTL, so it is tried for
-/// most of that, its last try's borrow wait still within it. The first wait
-/// between tries.
-const CLAIM_RELEASE_WAIT: Duration = Duration::from_secs(10 * 60);
-const CLAIM_RELEASE_FIRST: Duration = Duration::from_secs(1);
-
 /// Postgres backend for the conversation session store. Shared across all
 /// agents on one pool; every query is scoped by `tenant_id` and `agent_id`.
 pub struct PostgresSessionStore {
@@ -378,53 +370,24 @@ const LOCK_RETRY_FIRST: std::time::Duration = std::time::Duration::from_secs(1);
 pub(crate) async fn retry_lock_timeouts<F, Fut>(
     budget: std::time::Duration,
     first: std::time::Duration,
-    attempt: F,
+    mut attempt: F,
 ) -> Result<()>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<()>>,
 {
-    retry_while(
-        lock_timed_out,
-        "a session migration",
-        budget,
-        first,
-        attempt,
-    )
-    .await
-}
-
-/// Runs `attempt`, `what`, until it succeeds, fails in a way `passes` says
-/// won't pass, or `budget` is spent waiting `first` and then twice as long
-/// each time, up to 15s.
-async fn retry_while<T, F, Fut>(
-    passes: fn(&eyre::Report) -> bool,
-    what: &'static str,
-    budget: std::time::Duration,
-    first: std::time::Duration,
-    mut attempt: F,
-) -> Result<T>
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = Result<T>>,
-{
     let started = tokio::time::Instant::now();
     let mut wait = first;
     loop {
         match attempt().await {
-            Err(e) if passes(&e) && started.elapsed() + wait <= budget => {
-                tracing::warn!(what, error = %format!("{e:#}"), wait_secs = wait.as_secs_f32(), "a session store write failed for a moment's reason; trying again");
+            Err(e) if lock_timed_out(&e) && started.elapsed() + wait <= budget => {
+                tracing::warn!(error = %format!("{e:#}"), wait_secs = wait.as_secs_f32(), "a session migration waited too long for a lock; trying again");
                 tokio::time::sleep(wait).await;
                 wait = (wait * 2).min(std::time::Duration::from_secs(15));
             }
             done => return done,
         }
     }
-}
-
-/// Whether `error` may pass if what failed is tried again.
-fn transient(error: &eyre::Report) -> bool {
-    error.chain().any(workforce_postgres::is_transient)
 }
 
 /// Whether `error` is Postgres giving up on a lock (`lock_timeout`,
@@ -1189,25 +1152,18 @@ impl SessionStore for PostgresSessionStore {
     }
 
     fn release_turn_claim(&self, session_id: &str, claim_id: &str) -> Result<()> {
-        self.block_on(retry_while(
-            transient,
-            "a turn claim's release",
-            CLAIM_RELEASE_WAIT,
-            CLAIM_RELEASE_FIRST,
-            || async {
-                let mut conn = self.pool.get().await?;
-                let scoped = self.scope(&mut conn).await?;
-                scoped
-                    .execute(
-                        "DELETE FROM turn_claims
-                         WHERE agent_id = $1 AND session_id = $2 AND claim_id = $3
-                           AND tenant_id = $4",
-                        &[&self.agent_id, &session_id, &claim_id, &self.tenant_id()],
-                    )
-                    .await?;
-                scoped.finish().await
-            },
-        ))
+        self.block_on(async move {
+            let mut conn = self.pool.get().await?;
+            let scoped = self.scope(&mut conn).await?;
+            scoped
+                .execute(
+                    "DELETE FROM turn_claims
+                     WHERE agent_id = $1 AND session_id = $2 AND claim_id = $3 AND tenant_id = $4",
+                    &[&self.agent_id, &session_id, &claim_id, &self.tenant_id()],
+                )
+                .await?;
+            scoped.finish().await
+        })
     }
 
     fn turn_claim_holder(&self, session_id: &str) -> Result<Option<(String, u64)>> {
@@ -3179,38 +3135,6 @@ pub(crate) mod tests {
         );
     }
 
-    /// DW-1302: a claim's release is tried again through what passes, a
-    /// lost connection or a restart as well as a busy pool, and given up at
-    /// once on what doesn't.
-    #[tokio::test]
-    async fn a_release_is_tried_again_through_what_passes_only() {
-        use std::sync::atomic::{AtomicU32, Ordering};
-        use workforce_postgres::PostgresError;
-        const BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
-        const FIRST: std::time::Duration = std::time::Duration::from_millis(10);
-        let tries = AtomicU32::new(0);
-        retry_while(transient, "a test", BUDGET, FIRST, || async {
-            match tries.fetch_add(1, Ordering::SeqCst) {
-                0 => Err(PostgresError::Starved("no slot".into()).into()),
-                1 => Err(PostgresError::Connection("reset".into()).into()),
-                2 => Err(PostgresError::Interrupted("shutting down".into()).into()),
-                _ => Ok(()),
-            }
-        })
-        .await
-        .expect("released once it passes");
-        assert_eq!(tries.load(Ordering::SeqCst), 4);
-
-        let refused = AtomicU32::new(0);
-        let failed: Result<()> = retry_while(transient, "a test", BUDGET, FIRST, || async {
-            refused.fetch_add(1, Ordering::SeqCst);
-            Err(PostgresError::Pool("closed".into()).into())
-        })
-        .await;
-        assert!(failed.is_err());
-        assert_eq!(refused.load(Ordering::SeqCst), 1);
-    }
-
     use workforce_postgres::test_support::{now_micros, with_test_pool};
 
     pub(crate) async fn with_embedded_pg_pool<F, Fut>(test: F)
@@ -4466,29 +4390,6 @@ pub(crate) mod tests {
             .expect("build the busy pool");
             let store = PostgresSessionStore::with_shared_pool(pool.clone(), "agent-a");
             Box::pin(test(store, pool)).await;
-        })
-        .await;
-    }
-
-    /// DW-1302: a turn's claim is released though the pool is held busy past
-    /// its borrow wait, so no replica waits out the claim's TTL.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_turns_claim_is_released_through_a_busy_pool() {
-        with_a_busy_store(|s, pool| async move {
-            let id = s.get_or_create("cli", "u", "agent-a").unwrap().id;
-            assert!(s.try_claim_turn(&id, "c1", 900).unwrap());
-            let held = pool.get().await.unwrap();
-            let releasing = tokio::task::spawn_blocking({
-                let (s, id) = (Arc::clone(&s), id.clone());
-                move || s.release_turn_claim(&id, "c1")
-            });
-            tokio::time::sleep(SHORT * 3).await;
-            drop(held);
-            releasing
-                .await
-                .unwrap()
-                .expect("the claim's release landed");
-            assert_eq!(s.turn_claim_holder(&id).unwrap(), None);
         })
         .await;
     }
