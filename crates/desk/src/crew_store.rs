@@ -527,7 +527,37 @@ impl DeskStore {
             .collect::<Result<_>>()?;
         self.decisions_now(&mut out).await;
         self.items_now(&mut out).await;
+        self.forms_now(&mut out).await;
         Ok(out)
+    }
+
+    /// The items' cards in `extras` with their forms as they are now: the
+    /// questions as last asked, a plain ask asked again as a form too, each
+    /// with the person's answer once given. Kept as posted when the items
+    /// can't be read.
+    async fn forms_now(&self, extras: &mut HashMap<String, Extras>) {
+        let ids: Vec<uuid::Uuid> = extras
+            .values()
+            .filter_map(|e| e.item.as_ref())
+            .filter_map(|i| i.item_id.parse().ok())
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        let items = match self.open_items_of(&ids).await {
+            Ok(items) => items,
+            Err(e) => {
+                tracing::warn!(error = %e, "a form's questions couldn't be read for how they stand");
+                return;
+            }
+        };
+        let forms: HashMap<String, Vec<crate::questions::Question>> =
+            items.iter().map(|i| (i.id.to_string(), i.form())).collect();
+        for i in extras.values_mut().filter_map(|e| e.item.as_mut()) {
+            if let Some(form) = forms.get(&i.item_id) {
+                i.questions = form.clone();
+            }
+        }
     }
 
     /// What an update says waits on the person (`needsYou`, the brief's

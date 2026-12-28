@@ -1652,10 +1652,54 @@ pub(crate) async fn owed_again(
     tz: Tz,
 ) -> Result<OwedAgain> {
     let items = store.items(c.root(), false).await?;
-    let watches = store.watches(c.id).await?;
     let words = store
         .person_words(c.id, store.now().await? - OWN_AGAIN_FOR)
         .await?;
+    owed_with(store, c, work::regiven(&items), &words, carried, tz).await
+}
+
+/// What a helper of `main` at work on `ask` is briefed with of main's
+/// work (DW-1302 §7.2): the index of the family's other open work, said to
+/// be answered elsewhere, and main's open watches; none of the person's
+/// words, so it answers only its own request.
+pub(crate) async fn owed_again_for(
+    store: &dyn BossStore,
+    main: &Conversation,
+    ask: &WorkItem,
+    tz: Tz,
+) -> Result<OwedAgain> {
+    let items = store.items(main.root(), false).await?;
+    let own: HashSet<Uuid> = std::iter::once(ask.id)
+        .chain(work::under(&items, ask.id).into_iter().map(|i| i.id))
+        .collect();
+    let others: Vec<WorkItem> = items.into_iter().filter(|i| !own.contains(&i.id)).collect();
+    owed_with(
+        store,
+        main,
+        work::regiven_as(NOT_YOURS, &others),
+        &[],
+        None,
+        tz,
+    )
+    .await
+}
+
+/// What heads the index of the rest of the work list a helper is briefed
+/// with, in place of [`work::INDEX`].
+pub(crate) const NOT_YOURS: &str = "[Other requests, being answered elsewhere: not yours]";
+
+/// `listed`, a work list's index, with `c`'s open watches and the person's
+/// own words of `words` ([`own_again`]) but those of the turn `carried`,
+/// their times read in `tz`.
+async fn owed_with(
+    store: &dyn BossStore,
+    c: &Conversation,
+    listed: String,
+    words: &[Notice],
+    carried: Option<&str>,
+    tz: Tz,
+) -> Result<OwedAgain> {
+    let watches = store.watches(c.id).await?;
     let open = match watches.is_empty() {
         true => "No watch is open.".to_string(),
         false => within(
@@ -1676,11 +1720,10 @@ pub(crate) async fn owed_again(
         ),
     };
     let listed = format!(
-        "{}\n\n[Your open watches, newest first, as crew.watch with action list gives \
-         them]\n{open}",
-        work::regiven(&items)
+        "{listed}\n\n[Your open watches, newest first, as crew.watch with action list gives \
+         them]\n{open}"
     );
-    Ok(match own_again(&words, carried, tz) {
+    Ok(match own_again(words, carried, tz) {
         Some(own) => OwedAgain {
             text: format!("{listed}\n\n{}", own.text),
             ..own

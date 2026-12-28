@@ -1142,16 +1142,21 @@ async fn attempt(
     };
     let told = match &conducted.ending {
         Ending::Finished(Ok(result)) if kept => {
-            super::reply::deliver(&seat.teller, store, c, turn, result).await
+            super::reply::delivered(&seat.teller, store, c, turn, result).await
         }
         _ => None,
     };
     let (ended, reply_id) = match &conducted.ending {
         Ending::Finished(Ok(result)) if kept => {
             let closing = turn.closing(store, c, result).await;
-            if let super::closing::Closing::Unanswered(still) = &closing {
-                turn.noted_told(super::reply::stood(store, c, turn, result, still).await);
-            }
+            let still: &[String] = match &closing {
+                super::closing::Closing::Unanswered(still) => {
+                    turn.noted_told(super::reply::stood(store, c, turn, result, still).await);
+                    still.as_slice()
+                }
+                super::closing::Closing::Answered => &[],
+            };
+            super::reply::close_replied(&turns.bosses, c, turn, result, told.as_ref(), still).await;
             (
                 Ended::Kept {
                     took: result
@@ -1166,7 +1171,7 @@ async fn attempt(
                     service.sessions.as_ref(),
                     &session_id,
                     turn,
-                    told.as_deref(),
+                    told.as_ref().map(|reply| reply.id.as_str()),
                 ),
             )
         }

@@ -223,7 +223,11 @@ impl RemoteTool {
                 .await
             }
             Call::Tell {
-                text, kind, done, ..
+                text,
+                kind,
+                done,
+                about,
+                ..
             } => {
                 let c = self.conversation().await?;
                 let told = Telling {
@@ -232,6 +236,7 @@ impl RemoteTool {
                     done,
                     named: &[],
                     answer: None,
+                    about: about.as_deref(),
                 };
                 tell(state, self.store.as_ref(), &c, told).await
             }
@@ -433,6 +438,7 @@ pub(crate) struct Telling<'a> {
     pub done: bool,
     pub named: &'a [Uuid],
     pub answer: Option<crate::desk_surface::Once<'a>>,
+    pub about: Option<&'a str>,
 }
 
 /// Tells `c`'s person `told` where their Desk elsewhere shows `c`: what the
@@ -450,6 +456,7 @@ pub(crate) async fn tell(
         done,
         named,
         answer,
+        about,
     } = told;
     let service = state
         .registry
@@ -459,22 +466,47 @@ pub(crate) async fn tell(
         tracing::warn!(error = %format!("{e:#}"), "a boss's post to the person failed");
         UNTOLD.to_string()
     };
-    let saying = match answer {
-        Some(_) => Saying::Answer,
-        None => {
-            let given = crate::boss::dm::last_given(store, c.id, None)
-                .await
-                .map_err(unposted)?;
-            let answers = given
-                .as_ref()
-                .is_some_and(|n| crate::boss::work::asks::given_this_turn(c, n));
-            deliver::telling(answers, kind)
+    let posted = match answer {
+        Some(once) => crate::desk_surface::posted(&service, &c.key.person, &super::target(c), once)
+            .map_err(unposted)?,
+        None => false,
+    };
+    let given = match answer {
+        Some(_) => None,
+        None => crate::boss::dm::last_given(store, c.id, None)
+            .await
+            .map_err(unposted)?,
+    };
+    let answers = answer.is_some()
+        || !named.is_empty()
+        || given
+            .as_ref()
+            .is_some_and(|n| crate::boss::work::asks::given_this_turn(c, n));
+    let passing = match posted {
+        true => deliver::Passing {
+            text,
+            roundup: false,
+        },
+        false => {
+            deliver::passing(
+                store,
+                service.sessions.as_ref(),
+                c,
+                (&text, kind),
+                (answers, given.as_ref(), named),
+                about,
+                |_| None,
+            )
+            .await?
         }
     };
     let word = Word {
-        text,
+        text: passing.text,
         thread: None,
-        saying,
+        saying: match answer {
+            Some(_) => Saying::Answer,
+            None => deliver::telling(answers, kind),
+        },
         event: c.latest_turn(),
     };
     let delivered = super::told(
@@ -482,7 +514,7 @@ pub(crate) async fn tell(
         store,
         &service,
         c,
-        &word,
+        (&word, passing.roundup),
         Some(c.latest_turn()),
         answer,
     )

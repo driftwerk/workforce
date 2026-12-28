@@ -13,7 +13,7 @@ use crate::broadcast::BroadcastMessage;
 
 /// The conversation of `main`'s family that acts on the first of `abouts`
 /// one of it acts on ([`acting_by`]): `main` when none is.
-async fn acting_on(store: &dyn BossStore, main: Uuid, abouts: &[&str]) -> Result<Uuid> {
+pub(crate) async fn acting_on(store: &dyn BossStore, main: Uuid, abouts: &[&str]) -> Result<Uuid> {
     Ok(acting_by(store, main, abouts)
         .await?
         .map_or(main, |(acting, _)| acting))
@@ -54,6 +54,53 @@ async fn a_watch_s_row_is_never_among_the_dm_s_threads() {
         .await
         .unwrap()
         .is_empty());
+}
+
+/// A helper at work on what isn't the person's words hangs on a row that
+/// points only at Desk's own work, so its thread is never listed nor its
+/// row shown in the DM; one on their words is theirs, whether they said
+/// them in the DM or in Slack (DW-1302 §6.2).
+#[tokio::test]
+async fn only_a_helper_on_work_that_isn_t_the_person_s_words_is_left_out() {
+    let store = MemoryBossStore::default();
+    let main = store
+        .ensure(Uuid::new_v4(), &BossKey::main("desk", "the-person"))
+        .await
+        .unwrap();
+    let now = Utc::now();
+    let item = async |source: Option<&str>| {
+        store
+            .add_item(&WorkItem {
+                source: source.map(str::to_string),
+                ..crate::boss::work::blank(Uuid::new_v4(), main.id, now, now)
+            })
+            .await
+            .unwrap()
+            .id
+    };
+    let helping = [
+        ("work-row", item(None).await),
+        ("slack-row", item(Some("asked:slack:1700000000.0001")).await),
+        ("dm-row", item(Some("asked:dm:m1")).await),
+    ];
+    for (row, ask) in helping {
+        store
+            .ensure_helper(Uuid::new_v4(), &main, ask, row)
+            .await
+            .unwrap();
+    }
+    let items = store.items(main.id, false).await.unwrap();
+    assert!(!anchor_only(&main, &items));
+
+    assert_eq!(
+        inward_rows(&store, "the-person", "desk").await.unwrap(),
+        HashSet::from(["work-row".to_string()])
+    );
+    let rows = unlisted_rows(&store, "the-person", "desk").await.unwrap();
+    assert_eq!(rows.get("work-row"), Some(&DateTime::<Utc>::MAX_UTC));
+    for theirs in ["slack-row", "dm-row"] {
+        assert!(!rows.contains_key(theirs), "{theirs}: {rows:?}");
+    }
 }
 
 #[test]

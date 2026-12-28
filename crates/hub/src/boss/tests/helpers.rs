@@ -311,7 +311,7 @@ async fn main_answers_at_once_while_a_helper_works_and_another_answers_beside_it
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn one_answer_said_done_never_closes_two_of_the_persons_requests() {
+async fn a_tell_said_done_naming_neither_of_two_requests_is_refused_and_the_reply_closes_both() {
     on_postgres(|pool, kept| async move {
         let dir = tempfile::tempdir().unwrap();
         let hub = Hub::start(dir.path(), pool, &kept, &conversing("")).await;
@@ -343,8 +343,13 @@ async fn one_answer_said_done_never_closes_two_of_the_persons_requests() {
         .await;
         assert_eq!(hub.posted(said), 0, "not told");
         for words in [first, second] {
+            done(store, ask_of(&c, words)).await;
             let ask = store.item(ask_of(&c, words)).await.unwrap().unwrap();
-            assert!(ask.state.is_open(), "{words} still open");
+            assert_eq!(
+                ask.evidence.as_deref(),
+                Some(asks::REPLIED),
+                "{words}: closed by the reply that answered both, never by the refused tell"
+            );
         }
     })
     .await;

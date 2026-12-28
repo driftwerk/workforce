@@ -187,28 +187,66 @@ pub(crate) async fn archive(store: &dyn BossStore) -> Result<u64> {
 }
 
 /// The rows of `person`'s DM with the boss `agent` whose threads no
-/// listing or search of them shows: those [`retired_rows`] gives, and its
-/// Watch's at any time, as Watch is Desk's own lane and hangs on no row of
-/// the DM (DW-1302 §3.2), though a Watch made before then kept one there.
+/// listing or search of them shows: those [`retired_rows`] gives, and at
+/// any time those [`inward_rows`] gives.
 pub(crate) async fn unlisted_rows(
     store: &dyn BossStore,
     person: &str,
     agent: &str,
 ) -> Result<HashMap<String, DateTime<Utc>>> {
     let mut rows = retired_rows(store, person, agent).await?;
+    rows.extend(
+        inward_rows(store, person, agent)
+            .await?
+            .into_iter()
+            .map(|row| (row, DateTime::<Utc>::MAX_UTC)),
+    );
+    Ok(rows)
+}
+
+/// The rows of `person`'s DM with the boss `agent` a child hangs on that
+/// point only at Desk's own work ([`anchor_only`]): neither the DM nor its
+/// threads show them.
+pub(crate) async fn inward_rows(
+    store: &dyn BossStore,
+    person: &str,
+    agent: &str,
+) -> Result<HashSet<String>> {
+    let mut rows = HashSet::new();
     for main in store
         .of_person(person)
         .await?
         .iter()
         .filter(|c| c.key.agent == agent && c.child.is_none())
     {
-        for watch in store.children(main.id, true).await? {
-            if let (true, Some(anchor)) = (watch.is_watch(), watch.anchor()) {
-                rows.insert(anchor.to_string(), DateTime::<Utc>::MAX_UTC);
-            }
-        }
+        let items = store.items(main.id, false).await?;
+        rows.extend(
+            store
+                .children(main.id, true)
+                .await?
+                .iter()
+                .filter(|child| anchor_only(child, &items))
+                .filter_map(|child| child.anchor().map(str::to_string)),
+        );
     }
     Ok(rows)
+}
+
+/// Whether the row of main's DM `child` hangs on points only at Desk's own
+/// work, so its thread holds no conversation of the person's (DW-1302
+/// §6.2): Watch's, as Watch is Desk's own lane and hangs on no row of the
+/// DM (§3.2), though a Watch made before then kept one there; or that of a
+/// helper at work on one of main's `items` that is no request of the
+/// person's words ([`work::asks::words_key`]). A helper on their words,
+/// wherever they said them, is theirs.
+pub(crate) fn anchor_only(child: &Conversation, items: &[WorkItem]) -> bool {
+    child.is_watch()
+        || child
+            .child
+            .as_ref()
+            .and_then(Child::helps)
+            .and_then(|helped| items.iter().find(|item| item.id == helped))
+            .is_some_and(|item| work::asks::words_key(item).is_none())
 }
 
 /// The rows of `person`'s DM with the boss `agent` whose threads are work
@@ -1112,7 +1150,7 @@ mod moving;
 mod pointer;
 mod switch;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 mod tool;
 
 pub(crate) use pointer::{point, pointed, roundup_lines, Said};

@@ -1,7 +1,10 @@
 //! Every word a boss puts before the person asks their update settings
 //! first ([`gate`]): it goes right away, is held for the next roundup, or
 //! is kept for when they ask. What is held or kept is in the store, once
-//! however often it is said, for the roundup to fold in.
+//! however often it is said, for the roundup to fold in. A word of its own
+//! that isn't its answer to them is the person's business only when it
+//! says what it is about in their terms ([`for_person`]), and an answer
+//! that only holds them off goes once.
 
 use std::future::Future;
 
@@ -17,9 +20,13 @@ use workforce_desk::crew::Extras;
 use workforce_desk::update_cadence::{gate, next_roundup, quiet_now, Gate, Saying};
 use workforce_desk::update_write::EventKind;
 
-use super::store::{BossStore, Conversation, Held, HeldKind, Keeping};
+use super::store::{
+    BossStore, Conversation, Held, HeldKind, Holder, ItemKind, Keeping, Notice, WorkItem,
+};
+use super::work::{self, asks};
 use crate::desk_surface::Stamp;
 use crate::serve::AgentService;
+use workforce_common::session::{Session, SessionStore};
 
 /// How long after the person's words a word of the boss's about them is
 /// still its answer to them: past it, it is a problem it reports.
@@ -150,6 +157,432 @@ pub(crate) fn telling(answers: bool, kind: Option<EventKind>) -> Saying {
     match answers {
         true => Saying::Answer,
         false => Saying::Report(kind.unwrap_or(EventKind::Progress)),
+    }
+}
+
+/// Whose a helper is when it is one of Desk's own.
+const HELPERS_OF: [&str; 3] = ["my", "our", "your"];
+/// What a helper of Desk's is said to be or do, after "the helper" or "a
+/// helper": the helper alone ends its sentence.
+const HELPER_DOES: [&str; 11] = [
+    "on", "beside", "is", "was", "says", "said", "tells", "told", "found", "finished", "started",
+];
+/// What follows a notice of Desk's own: where it came from or what it is
+/// about.
+const NOTICE_OF: [&str; 2] = ["from", "about"];
+/// What ends a sentence, so the word after it starts one.
+const SENTENCE_END: [char; 5] = ['.', '!', '?', ':', '\n'];
+
+/// What a word of the boss's that only holds the person off is answered
+/// with once their words were acknowledged.
+pub(crate) const ACKNOWLEDGED: &str =
+    "Not sent: the person was told already that you are on it. Send \
+     them the answer, or something new, or nothing until you have it.";
+
+/// What a word that isn't the boss's answer is answered with when it names
+/// nothing it is about.
+const UNNAMED: &str = "Not sent: say what this is about. When it answers a message of the \
+     person's, name that message in ask; else name its work item by its handle, or its session \
+     by its id, in about.";
+
+/// What a word that isn't the boss's answer is answered with when it says
+/// how Desk works.
+const IN_THEIR_TERMS: &str = "Not sent: say it in the person's terms, what the work is and \
+     what changed, not how Desk is working on it.";
+
+/// A word of the boss's to the person, as [`for_person`] weighs it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Tell<'a> {
+    pub text: &'a str,
+    pub kind: Option<EventKind>,
+    /// It answers the person's words its turn was given.
+    pub answers: bool,
+    /// Those words were acknowledged already ([`acknowledged`]).
+    pub acknowledged: bool,
+}
+
+/// Where [`for_person`] lets a word go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Passed {
+    /// On, as the person's settings weigh it.
+    Now,
+    /// To their next roundup, where their settings would post it now.
+    Roundup,
+    /// Nowhere, for this reason.
+    Refused(&'static str),
+}
+
+/// What a word to the person is about, as they know it: a piece of their
+/// work, the session on it and the machine that runs it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Subject {
+    pub work: Option<String>,
+    pub session: Option<String>,
+    pub machine: Option<String>,
+    /// They asked to hear of it.
+    pub followed: bool,
+}
+
+impl Subject {
+    /// What it is called: "work (session on machine)", as much of it as is
+    /// known.
+    fn name(&self) -> Option<String> {
+        let session = self.session.as_ref().map(|s| match &self.machine {
+            Some(machine) => format!("{s} on {machine}"),
+            None => s.clone(),
+        });
+        match (&self.work, session) {
+            (Some(work), Some(session)) => Some(format!("{work} ({session})")),
+            (Some(work), None) => Some(work.clone()),
+            (None, session) => session,
+        }
+    }
+
+    /// `text` said under its name.
+    pub(crate) fn said(&self, text: &str) -> String {
+        self.name()
+            .map_or_else(|| text.to_string(), |name| format!("{name}: {text}"))
+    }
+}
+
+/// `text`, a card about the session `subject` names, opening with what the
+/// person reads it by cold: the session under its name, its `folder`, and
+/// what it `asks` and why.
+pub(crate) fn card_about(
+    subject: &Subject,
+    folder: Option<&str>,
+    asks: Option<(&str, Option<&str>)>,
+    text: &str,
+) -> String {
+    let Some(name) = subject.name() else {
+        return text.to_string();
+    };
+    let folder = folder
+        .map(|f| format!(", in folder {f}"))
+        .unwrap_or_default();
+    let asks = asks
+        .map(|(what, why)| match why {
+            Some(why) => format!(" It asks: {what} ({why})."),
+            None => format!(" It asks: {what}."),
+        })
+        .unwrap_or_default();
+    format!("{name}{folder}.{asks}\n\n{text}")
+}
+
+/// Where `t`, about `about`, goes to the person (DW-1302 §8.2). Their
+/// answer goes, unless it only holds them off once they were acknowledged;
+/// any other word goes only naming what it is about, in their terms: a
+/// problem, finished work, what needs them and what they asked to hear of
+/// as their settings say, the rest at their roundup.
+pub(crate) fn for_person(t: &Tell<'_>, about: Option<&Subject>) -> Passed {
+    match (t.answers, about) {
+        (true, _) if t.acknowledged && crate::quick_reply::holds_off(t.text) => {
+            Passed::Refused(ACKNOWLEDGED)
+        }
+        (true, _) => Passed::Now,
+        (false, None) => Passed::Refused(UNNAMED),
+        (false, Some(_)) if names_machinery(t.text) => Passed::Refused(IN_THEIR_TERMS),
+        (false, Some(about)) => match t.kind {
+            Some(
+                EventKind::Problem | EventKind::Finished | EventKind::NeedsYou | EventKind::Stopped,
+            ) => Passed::Now,
+            None | Some(EventKind::Progress | EventKind::Routine) if about.followed => Passed::Now,
+            None | Some(EventKind::Progress | EventKind::Routine) => Passed::Roundup,
+        },
+    }
+}
+
+/// A word of a text as [`names_machinery`] reads it: its letters and
+/// digits, and whether a sentence starts with it.
+#[derive(Debug, Clone, Copy)]
+struct Read<'a> {
+    word: &'a str,
+    starts: bool,
+}
+
+/// The words of `text`, in order.
+fn read(text: &str) -> Vec<Read<'_>> {
+    let mut rest = text;
+    let mut first = true;
+    std::iter::from_fn(|| {
+        let at = rest.find(char::is_alphanumeric)?;
+        let starts = std::mem::take(&mut first) || rest[..at].contains(SENTENCE_END);
+        let tail = &rest[at..];
+        let end = tail
+            .find(|c: char| !c.is_alphanumeric())
+            .unwrap_or(tail.len());
+        rest = &tail[end..];
+        Some(Read {
+            word: &tail[..end],
+            starts,
+        })
+    })
+    .collect()
+}
+
+/// Whether `text` names Desk's own machinery as the person would read it:
+/// one of its helpers (my helper, the helper on it), Watch by its name (the
+/// Watch, or Watch past a sentence's start), one of its notices (a notice
+/// from, notices about) or one of its handles. The same words in their
+/// ordinary sense pass.
+fn names_machinery(text: &str) -> bool {
+    let words = read(text);
+    let is = |w: Option<&Read<'_>>, among: &[&str]| {
+        w.is_some_and(|w| among.iter().any(|a| w.word.eq_ignore_ascii_case(a)))
+    };
+    (0..words.len()).any(|i| {
+        let (word, before, after) = (
+            &words[i],
+            i.checked_sub(1).map(|b| &words[b]),
+            words.get(i + 1),
+        );
+        let before = before.filter(|_| !word.starts);
+        let ends = after.is_none_or(|a| a.starts);
+        is_handle(word.word)
+            || (word.word == "Watch" && (!word.starts || is(before, &["the"])))
+            || (is(Some(word), &["helper", "helpers"])
+                && (is(before, &HELPERS_OF)
+                    || (is(before, &["the"]) && ends)
+                    || (is(before, &["the", "a"]) && is(after, &HELPER_DOES))))
+            || (is(Some(word), &["notice", "notices"]) && is(after, &NOTICE_OF))
+    })
+}
+
+/// Whether `word` is the handle of an item or an ask: the start of an id,
+/// letters and digits both.
+fn is_handle(word: &str) -> bool {
+    word.len() == work::HANDLE
+        && word.chars().all(|c| c.is_ascii_hexdigit())
+        && word.chars().any(|c| c.is_ascii_digit())
+        && word.chars().any(|c| c.is_ascii_alphabetic())
+}
+
+/// Whether each of the person's words `words`, keyed by their notice's
+/// dedupe and said at, was acknowledged already: a quick reply came after
+/// them in `session`, the DM of `c`'s family, where they were said there,
+/// or a word of the boss's was kept as its reply on their ask. None were
+/// when there are none, and one that can't be read wasn't.
+pub(crate) async fn acknowledged(
+    store: &dyn BossStore,
+    session: Option<&Session>,
+    c: &Conversation,
+    words: &[(String, DateTime<Utc>)],
+) -> bool {
+    let quick = session.and_then(crate::quick_reply::last_replied);
+    for (dedupe, at) in words {
+        let quickly = super::person::thread_of(dedupe).is_none()
+            && quick.is_some_and(|replied| replied >= *at);
+        if !quickly && !replied_to(store, c, dedupe).await {
+            return false;
+        }
+    }
+    !words.is_empty()
+}
+
+/// Whether a word of the boss's was kept as its reply on the ask of the
+/// person's words keyed `dedupe`: one only ever made after them, and taken
+/// back where they are owed one again ([`asks::unreplied`]). One that can't
+/// be read wasn't.
+async fn replied_to(store: &dyn BossStore, c: &Conversation, dedupe: &str) -> bool {
+    match store.item(asks::ask_id(c.id, dedupe)).await {
+        Ok(ask) => ask.is_some_and(|ask| ask.replied_at.is_some()),
+        Err(e) => {
+            tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "whether the person's words were acknowledged couldn't be read: they weren't");
+            false
+        }
+    }
+}
+
+/// The person's words a word of the boss's answers, keyed and said at as
+/// [`acknowledged`] weighs them: those of the asks it `named`, else the
+/// last it was `given`. None when an ask named can't be read.
+async fn answering(
+    store: &dyn BossStore,
+    given: Option<&Notice>,
+    named: &[Uuid],
+) -> Option<Vec<(String, DateTime<Utc>)>> {
+    if named.is_empty() {
+        return Some(
+            given
+                .map(|n| (n.notice.dedupe.clone(), n.notice.at))
+                .into_iter()
+                .collect(),
+        );
+    }
+    let mut words = Vec::with_capacity(named.len());
+    for id in named {
+        words.push(words_of(&store.item(*id).await.ok().flatten()?)?);
+    }
+    Some(words)
+}
+
+/// The person's words `ask` is the ask of, keyed and said at as
+/// [`acknowledged`] weighs them.
+fn words_of(ask: &WorkItem) -> Option<(String, DateTime<Utc>)> {
+    Some((asks::words_key(ask)?.to_string(), ask.created_at))
+}
+
+/// Whether `text`, a word of a helper of `main` to the person of `kind`
+/// answering their `asks`, goes, as [`for_person`] weighs its answer: not
+/// when it only holds them off once those were acknowledged, as `sessions`
+/// and `store` keep them. Why not, when it doesn't.
+pub(crate) async fn helper_passing(
+    store: &dyn BossStore,
+    sessions: &dyn SessionStore,
+    main: &Conversation,
+    (text, kind): (&str, Option<EventKind>),
+    asks: &[WorkItem],
+) -> std::result::Result<(), String> {
+    let acknowledged = match crate::quick_reply::holds_off(text) {
+        true => match asks.iter().map(words_of).collect::<Option<Vec<_>>>() {
+            Some(words) => {
+                let session = sessions.get(&main.id.to_string()).ok().flatten();
+                acknowledged(store, session.as_ref(), main, &words).await
+            }
+            None => false,
+        },
+        false => false,
+    };
+    let tell = Tell {
+        text,
+        kind,
+        answers: true,
+        acknowledged,
+    };
+    match for_person(&tell, None) {
+        Passed::Refused(why) => Err(why.to_string()),
+        Passed::Now | Passed::Roundup => Ok(()),
+    }
+}
+
+/// A word of the boss's to the person as [`passing`] lets it go: said
+/// under its subject's name when it isn't their answer, and whether it
+/// waits for their roundup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Passing {
+    pub text: String,
+    pub roundup: bool,
+}
+
+/// How `text`, a word of `kind` of `c`'s boss to the person, goes, as
+/// [`for_person`] weighs it: their answer when it `answers` their words,
+/// those of the asks it `named`, else the last of them `given`,
+/// acknowledged as `sessions` and `store` keep them; else named by what
+/// `about` names ([`subject`], sessions named by `label`). Why not, when
+/// it doesn't.
+pub(crate) async fn passing(
+    store: &dyn BossStore,
+    sessions: &dyn SessionStore,
+    c: &Conversation,
+    (text, kind): (&str, Option<EventKind>),
+    (answers, given, named): (bool, Option<&Notice>, &[Uuid]),
+    about: Option<&str>,
+    label: impl Fn(Uuid) -> Option<String>,
+) -> std::result::Result<Passing, String> {
+    let subject = match about.filter(|_| !answers) {
+        Some(about) => Some(subject(store, c, about, label).await?),
+        None => None,
+    };
+    let acknowledged = match answers && crate::quick_reply::holds_off(text) {
+        true => match answering(store, given, named).await {
+            Some(words) => {
+                let session = sessions.get(&c.root().to_string()).ok().flatten();
+                acknowledged(store, session.as_ref(), c, &words).await
+            }
+            None => false,
+        },
+        false => false,
+    };
+    let tell = Tell {
+        text,
+        kind,
+        answers,
+        acknowledged,
+    };
+    match for_person(&tell, subject.as_ref()) {
+        Passed::Refused(why) => Err(why.to_string()),
+        passed => Ok(Passing {
+            text: subject.map_or_else(|| text.to_string(), |s| s.said(text)),
+            roundup: passed == Passed::Roundup,
+        }),
+    }
+}
+
+/// What `about` names, as a boss of `c` says it: an item of its family's
+/// work list, by its handle or id, or a session, by its id, `machine/id`
+/// for one on a machine. A session is named by `label` where this Desk
+/// runs it, else as its last turn named it, with its ticket's title.
+pub(crate) async fn subject(
+    store: &dyn BossStore,
+    c: &Conversation,
+    about: &str,
+    label: impl Fn(Uuid) -> Option<String>,
+) -> std::result::Result<Subject, String> {
+    let about = about.trim();
+    let items = store
+        .items(c.root(), false)
+        .await
+        .map_err(|_| UNREAD.to_string())?;
+    if let Some(item) = work::resolved(&items, about)
+        .ok()
+        .and_then(|id| items.iter().find(|i| i.id == id))
+    {
+        let session = match item.holder {
+            Holder::Session(id) => match label(id) {
+                Some(named) => Some(named),
+                None => last_facts(store, id).await?.map(|f| f.label),
+            },
+            _ => None,
+        };
+        return Ok(of_item(item, session));
+    }
+    let (machine, id) = match crate::desk_crew::relay::machine_session(about) {
+        Some((machine, id)) => (Some(machine.to_string()), Some(id)),
+        None => (None, about.parse::<Uuid>().ok()),
+    };
+    let unknown = || {
+        format!(
+            "Not sent: {about} is no item on your work list nor a session you know: name the item by its handle, or the session by its id."
+        )
+    };
+    let id = id.ok_or_else(unknown)?;
+    let facts = last_facts(store, id).await?;
+    let session = label(id)
+        .or_else(|| facts.as_ref().map(|f| f.label.clone()))
+        .ok_or_else(unknown)?;
+    Ok(Subject {
+        work: facts.and_then(|f| f.ticket).map(|(_, title)| title),
+        session: Some(session),
+        machine,
+        followed: false,
+    })
+}
+
+/// What is said when what a word is about can't be read.
+const UNREAD: &str = "Not sent: what it is about couldn't be read just now; try again.";
+
+/// What the last turn of the session `id` said of it, if one ended.
+async fn last_facts(
+    store: &dyn BossStore,
+    id: Uuid,
+) -> std::result::Result<Option<super::store::Facts>, String> {
+    Ok(store
+        .latest_digests(&[id])
+        .await
+        .map_err(|_| UNREAD.to_string())?
+        .into_iter()
+        .next()
+        .map(|d| d.turn.facts))
+}
+
+/// `item`, held by the session named `session`, as a word to the person
+/// is about it.
+fn of_item(item: &WorkItem, session: Option<String>) -> Subject {
+    Subject {
+        work: Some(item.title.clone()),
+        session,
+        machine: None,
+        followed: item.kind == ItemKind::Promise,
     }
 }
 
@@ -294,9 +727,10 @@ pub(crate) fn needs_you(cadence: &Cadence, now: DateTime<Utc>, tz: &Tz) -> Stamp
 }
 
 /// What of `saying` Watch, Desk's own lane, never puts before the person
-/// at once (DW-1302 §3.2): all but its answer to them, a problem, what
-/// needs them and its having stopped waits for the roundup where their
-/// settings would post it now, so its work never crowds their chat. Its
+/// at once (DW-1302 §3.2, §8.2): its progress and routine wait for the
+/// roundup where their settings would post them now, so its work never
+/// crowds their chat; its answer to them, a problem, finished work, what
+/// needs them and its having stopped go as their settings say. Its
 /// decisions are its own work, an important one too: what of one needs
 /// the person is a card, which goes at once.
 fn braked(c: &Conversation, saying: Saying) -> Option<HeldKind> {
@@ -305,9 +739,12 @@ fn braked(c: &Conversation, saying: Saying) -> Option<HeldKind> {
         Saying::Answer
         | Saying::NeedsYou
         | Saying::Stopped
-        | Saying::Report(EventKind::Problem | EventKind::NeedsYou | EventKind::Stopped) => None,
-        Saying::Report(EventKind::Finished | EventKind::Progress | EventKind::Routine)
-        | Saying::Decision { .. } => kind_of(saying),
+        | Saying::Report(
+            EventKind::Problem | EventKind::Finished | EventKind::NeedsYou | EventKind::Stopped,
+        ) => None,
+        Saying::Report(EventKind::Progress | EventKind::Routine) | Saying::Decision { .. } => {
+            kind_of(saying)
+        }
     }
 }
 
@@ -488,17 +925,50 @@ where
             post(stamp).await?;
             Ok(Delivered::Now)
         }
-        Err(held) => {
-            let holding = Holding {
-                id,
-                about: None,
-                text: word.text.clone(),
-                card: None,
-            };
-            keep(store, c, held, holding, now).await?;
-            Ok(unsent(held.1, cadence, now, &tz))
-        }
+        Err(held) => kept_word(store, c, (cadence, tz), (word, id), held, now).await,
     }
+}
+
+/// Keeps `word`, one [`for_person`] sends to the roundup, for `c`'s
+/// person's next roundup by `cadence`, its times in `tz`, where their
+/// settings would post it now; else as those settings keep it.
+pub(crate) async fn deliver_at_roundup(
+    store: &dyn BossStore,
+    c: &Conversation,
+    cadence: &Cadence,
+    tz: Tz,
+    word: &Word,
+) -> Result<Delivered> {
+    let now = Utc::now();
+    let held = match weighed(word.saying, cadence, now, &tz) {
+        Ok(_) => (
+            kind_of(word.saying).unwrap_or(HeldKind::Progress),
+            keeping_till(cadence, now, &tz),
+        ),
+        Err(held) => held,
+    };
+    let id = held_id(c.id, &word.event, &word.text);
+    kept_word(store, c, (cadence, tz), (word, id), held, now).await
+}
+
+/// Keeps `word` of `c`'s at `now` as `held`, as the row `id`, once however
+/// often it is said, and what became of it by `cadence` in its time zone.
+async fn kept_word(
+    store: &dyn BossStore,
+    c: &Conversation,
+    (cadence, tz): (&Cadence, Tz),
+    (word, id): (&Word, Uuid),
+    held: (HeldKind, Keeping),
+    now: DateTime<Utc>,
+) -> Result<Delivered> {
+    let holding = Holding {
+        id,
+        about: None,
+        text: word.text.clone(),
+        card: None,
+    };
+    keep(store, c, held, holding, now).await?;
+    Ok(unsent(held.1, cadence, now, &tz))
 }
 
 /// Puts `card`, what needs `c`'s person, before them as `cadence` lets it,
@@ -716,12 +1186,13 @@ mod tests {
         assert_eq!(so_far().await, (1, 2), "nothing while it can't be read");
     }
 
-    /// DW-1302 H1: Watch's words wait for the roundup even when the
-    /// person hears everything as it happens, but its problems, what needs
-    /// the person, its having stopped and its answer to them; main's go as their settings say,
-    /// and what those keep Watch's keeps as they do.
+    /// DW-1302 H1, §8.2: Watch's progress and decisions wait for the
+    /// roundup even when the person hears everything as it happens; its
+    /// problems, finished work, what needs the person, its having stopped
+    /// and its answer to them go as main's do, as their settings say, and
+    /// what those keep Watch's keeps as they do.
     #[tokio::test]
-    async fn watch_puts_only_problems_needs_and_answers_before_the_person_at_once() {
+    async fn watch_holds_only_its_progress_and_decisions_for_the_roundup() {
         let store = MemoryBossStore::default();
         let main = conversation(&store).await;
         let watch = store
@@ -738,7 +1209,6 @@ mod tests {
             Delivered::Now
         );
         for saying in [
-            Saying::Report(EventKind::Finished),
             Saying::Report(EventKind::Progress),
             Saying::Decision { important: true },
         ] {
@@ -752,6 +1222,7 @@ mod tests {
             Saying::NeedsYou,
             Saying::Stopped,
             Saying::Report(EventKind::Problem),
+            Saying::Report(EventKind::Finished),
             Saying::Report(EventKind::NeedsYou),
             Saying::Report(EventKind::Stopped),
         ] {
@@ -770,8 +1241,9 @@ mod tests {
             roundup: RoundupEvery::Never,
             ..all
         };
+        let progress = word(Saying::Report(EventKind::Progress), "CI is running.");
         assert_eq!(
-            delivered(&store, &watch, &never, &finished).await.0,
+            delivered(&store, &watch, &never, &progress).await.0,
             Delivered::Kept,
             "kept for when they ask with no roundup to come"
         );
@@ -1013,6 +1485,358 @@ mod tests {
                 "{said}"
             );
         }
+    }
+
+    fn tell(text: &str, kind: Option<EventKind>, answers: bool, acknowledged: bool) -> Tell<'_> {
+        Tell {
+            text,
+            kind,
+            answers,
+            acknowledged,
+        }
+    }
+
+    /// DW-1302 §8.3: each shape of a word to the person goes now, at the
+    /// roundup or nowhere. Their answer goes, but one that only holds them
+    /// off once a quick reply or a word before it acknowledged them; any
+    /// other word only naming what it is about, in their terms.
+    #[test]
+    fn each_word_to_the_person_goes_now_at_the_roundup_or_nowhere() {
+        let about = Subject {
+            work: Some("The retry budget".into()),
+            ..Subject::default()
+        };
+        let followed = Subject {
+            followed: true,
+            ..about.clone()
+        };
+        let holding = "On it: checking what went into release 12 now.";
+        let answer = "Release 12 carries the new sign-in and two fixes.";
+        let problem = Some(EventKind::Problem);
+        let finished = Some(EventKind::Finished);
+        let progress = Some(EventKind::Progress);
+        let routine = Some(EventKind::Routine);
+        let table = [
+            (tell(answer, None, true, false), None, Passed::Now),
+            (tell(answer, None, true, true), None, Passed::Now),
+            (tell(holding, None, true, false), None, Passed::Now),
+            (
+                tell(holding, None, true, true),
+                None,
+                Passed::Refused(ACKNOWLEDGED),
+            ),
+            (
+                tell("I'll send you the list here.", None, true, true),
+                None,
+                Passed::Refused(ACKNOWLEDGED),
+            ),
+            (
+                tell("Your helper is on it.", None, true, false),
+                None,
+                Passed::Now,
+            ),
+            (
+                tell("CI is red.", problem, false, false),
+                None,
+                Passed::Refused(UNNAMED),
+            ),
+            (
+                tell("CI is red.", problem, false, false),
+                Some(&about),
+                Passed::Now,
+            ),
+            (
+                tell("It merged.", finished, false, false),
+                Some(&about),
+                Passed::Now,
+            ),
+            (
+                tell("A step is done.", progress, false, false),
+                Some(&about),
+                Passed::Roundup,
+            ),
+            (
+                tell("A step is done.", None, false, false),
+                Some(&about),
+                Passed::Roundup,
+            ),
+            (
+                tell("Nudged it.", routine, false, false),
+                Some(&about),
+                Passed::Roundup,
+            ),
+            (
+                tell("A step is done.", progress, false, false),
+                Some(&followed),
+                Passed::Now,
+            ),
+            (
+                tell(holding, progress, false, true),
+                Some(&about),
+                Passed::Roundup,
+            ),
+            (
+                tell("The helper on it finished.", finished, false, false),
+                Some(&about),
+                Passed::Refused(IN_THEIR_TERMS),
+            ),
+            (
+                tell("The Watch saw CI go red.", problem, false, false),
+                Some(&about),
+                Passed::Refused(IN_THEIR_TERMS),
+            ),
+            (
+                tell("A notice from the build came in.", problem, false, false),
+                Some(&about),
+                Passed::Refused(IN_THEIR_TERMS),
+            ),
+            (
+                tell("Ask 0a1b2c3d is done.", finished, false, false),
+                Some(&about),
+                Passed::Refused(IN_THEIR_TERMS),
+            ),
+            (
+                tell(
+                    "I'll watch CI and noticed 20261228 builds.",
+                    problem,
+                    false,
+                    false,
+                ),
+                Some(&about),
+                Passed::Now,
+            ),
+        ];
+        for (t, about, passed) in table {
+            assert_eq!(for_person(&t, about), passed, "{}", t.text);
+        }
+    }
+
+    /// Desk's machinery is refused as the person would read it, and the
+    /// same words in their ordinary sense pass.
+    #[test]
+    fn only_desk_s_own_machinery_is_named_as_such() {
+        for (text, named) in [
+            ("My helper found the slow query.", true),
+            ("Two of our helpers are on it.", true),
+            ("The helper on the export finished.", true),
+            ("A helper is checking the docs.", true),
+            ("I asked the helper.", true),
+            ("The Watch saw CI go red.", true),
+            ("CI went red, Watch saw.", true),
+            ("A notice from the build came in.", true),
+            ("Two notices about ticket 3 waited.", true),
+            ("Ask 0a1b2c3d is done.", true),
+            ("Fixed the channel picker.", false),
+            ("Ticket 3 is merged <!channel>.", false),
+            ("The helper function now trims names.", false),
+            ("Added a helper for dates to the export.", false),
+            ("Moved the date code into a helper.", false),
+            ("Its helpers trim every name.", false),
+            ("Watch the build: it is green now.", false),
+            ("I'll watch CI.", false),
+            (
+                "Noticed 20261228 builds; the notice period is a week.",
+                false,
+            ),
+            ("The banner shows a notice to every user.", false),
+        ] {
+            assert_eq!(names_machinery(text), named, "{text}");
+        }
+    }
+
+    /// The words the gate refuses are those the boss is told never to say.
+    #[test]
+    fn the_machinery_refused_is_what_the_boss_is_told_never_to_say() {
+        for term in ["helper", "Watch", "notice"] {
+            assert!(super::super::prompt::OWN_TERMS.contains(term), "{term}");
+        }
+    }
+
+    /// A word that isn't the answer is said under its subject's name: its
+    /// work, the session on it and the machine that runs it; a card about
+    /// a session opens with it, its folder and what it asks.
+    #[test]
+    fn a_word_is_said_under_its_subject_and_a_card_opens_with_its_session() {
+        let on_devbox = Subject {
+            work: Some("Fix the docs lint".into()),
+            session: Some("docs sweep".into()),
+            machine: Some("devbox".into()),
+            followed: false,
+        };
+        assert_eq!(
+            on_devbox.said("CI is red."),
+            "Fix the docs lint (docs sweep on devbox): CI is red."
+        );
+        let session = Subject {
+            work: None,
+            machine: None,
+            ..on_devbox.clone()
+        };
+        assert_eq!(session.said("CI is red."), "docs sweep: CI is red.");
+        assert_eq!(Subject::default().said("CI is red."), "CI is red.");
+        assert_eq!(
+            card_about(
+                &on_devbox,
+                Some("docs"),
+                Some(("Bash: cargo test", Some("it writes outside its folder"))),
+                "Allow it?"
+            ),
+            "Fix the docs lint (docs sweep on devbox), in folder docs. It asks: Bash: cargo test (it writes outside its folder).\n\nAllow it?"
+        );
+        assert_eq!(
+            card_about(&session, None, None, "Allow it?"),
+            "docs sweep.\n\nAllow it?"
+        );
+        assert_eq!(
+            card_about(&Subject::default(), Some("docs"), None, "Allow it?"),
+            "Allow it?"
+        );
+    }
+
+    /// What a word is about is an item of the work list, named by its
+    /// work and the session holding it, or a session by its last turn;
+    /// anything else is refused, saying what to name.
+    #[tokio::test]
+    async fn what_a_word_is_about_is_an_item_or_a_session_it_knows() {
+        let store = MemoryBossStore::default();
+        let c = conversation(&store).await;
+        let held_by = Uuid::new_v4();
+        let item = WorkItem {
+            title: "The retry budget".into(),
+            holder: Holder::Session(held_by),
+            ..work::blank(Uuid::new_v4(), c.id, Utc::now(), Utc::now())
+        };
+        store.add_item(&item).await.unwrap();
+        let handle = work::handle(item.id);
+        let named = |id: Uuid| (id == held_by).then(|| "retry session".to_string());
+        assert_eq!(
+            subject(&store, &c, &handle, named).await,
+            Ok(Subject {
+                work: Some("The retry budget".into()),
+                session: Some("retry session".into()),
+                machine: None,
+                followed: false,
+            })
+        );
+        let elsewhere = Uuid::new_v4();
+        let unknown = subject(&store, &c, &format!("devbox/{elsewhere}"), |_| None)
+            .await
+            .unwrap_err();
+        assert!(unknown.contains("no item on your work list"), "{unknown}");
+        assert_eq!(
+            subject(&store, &c, &held_by.to_string(), named).await,
+            Ok(Subject {
+                session: Some("retry session".into()),
+                ..Subject::default()
+            })
+        );
+        assert!(subject(&store, &c, "the docs", |_| None).await.is_err());
+    }
+
+    /// The person's words were acknowledged once a quick reply came after
+    /// them or a word of the boss's since was kept as its reply to their
+    /// ask; one before them acknowledges nothing.
+    #[tokio::test]
+    async fn the_person_s_words_are_acknowledged_by_a_quick_reply_or_a_reply_after_them() {
+        use workforce_common::channels::desk::DeskMark;
+        let store = MemoryBossStore::default();
+        let c = conversation(&store).await;
+        use crate::boss::closing::tests::said_in;
+        let at = said_in("dm:m1").notice.at;
+        let quick = |when| {
+            let mut session = Session::new("desk", "the-person", "desk");
+            session.add_assistant_message("On it: checking that now.", 1);
+            let row = session.messages.last_mut().unwrap();
+            row.timestamp = when;
+            row.desk = Some(DeskMark {
+                delivery: Some(DeliveryKind::QuickReply),
+                ..DeskMark::default()
+            });
+            session
+        };
+        let later = at + Duration::seconds(3);
+        let earlier = at - Duration::seconds(3);
+        let in_dm = [("dm:m1".to_string(), at)];
+        let in_thread = [("thread:p-1:m2".to_string(), at)];
+        assert!(acknowledged(&store, Some(&quick(later)), &c, &in_dm).await);
+        assert!(!acknowledged(&store, Some(&quick(earlier)), &c, &in_dm).await);
+        assert!(!acknowledged(&store, None, &c, &in_dm).await);
+        assert!(
+            !acknowledged(&store, Some(&quick(later)), &c, &in_thread).await,
+            "a quick reply in the DM acknowledges nothing said in a thread"
+        );
+        assert!(!acknowledged(&store, Some(&quick(later)), &c, &[]).await);
+        let replied = |dedupe: &str| WorkItem {
+            kind: ItemKind::Ask,
+            replied_at: Some(later),
+            source: Some(format!("asked:{dedupe}")),
+            ..work::blank(asks::ask_id(c.id, dedupe), c.id, at, at)
+        };
+        store.add_item(&replied("dm:m1")).await.unwrap();
+        assert!(acknowledged(&store, None, &c, &in_dm).await);
+        let both = [in_dm[0].clone(), in_thread[0].clone()];
+        assert!(
+            !acknowledged(&store, None, &c, &both).await,
+            "each of them, not one"
+        );
+        store.add_item(&replied("thread:p-1:m2")).await.unwrap();
+        assert!(acknowledged(&store, None, &c, &both).await);
+
+        let named = [asks::ask_id(c.id, "dm:m1")];
+        assert_eq!(
+            answering(&store, None, &named).await,
+            Some(vec![("dm:m1".to_string(), at)]),
+            "the asks named, as their words were said"
+        );
+        let newer = said_in("dm:m9");
+        assert_eq!(
+            answering(&store, Some(&newer), &[]).await,
+            Some(vec![("dm:m9".to_string(), newer.notice.at)]),
+            "else the last words given"
+        );
+        assert_eq!(
+            answering(&store, Some(&newer), &[Uuid::new_v4()]).await,
+            None
+        );
+    }
+
+    /// A word sent to the roundup waits for it where the person's settings
+    /// would post it now, and is kept as they keep it otherwise.
+    #[tokio::test]
+    async fn a_word_sent_to_the_roundup_waits_for_it_or_is_kept_as_their_settings_keep_it() {
+        let store = MemoryBossStore::default();
+        let c = conversation(&store).await;
+        let all = Cadence {
+            roundup: RoundupEvery::Minutes(60),
+            ..quiet_hours_off(Cadence::preset("as_it_happens").unwrap())
+        };
+        let progress = word(Saying::Report(EventKind::Progress), "A step is done.");
+        let d = deliver_at_roundup(&store, &c, &all, chrono_tz::UTC, &progress)
+            .await
+            .unwrap();
+        assert!(matches!(d, Delivered::Held(Some(_))), "{d:?}");
+        let routine = word(Saying::Report(EventKind::Routine), "Nudged it.");
+        let balanced = quiet_hours_off(Cadence::default());
+        assert_eq!(
+            deliver_at_roundup(&store, &c, &balanced, chrono_tz::UTC, &routine)
+                .await
+                .unwrap(),
+            Delivered::Kept
+        );
+        let held: Vec<(HeldKind, Keeping)> = store
+            .held(c.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|h| (h.kind, h.keeping))
+            .collect();
+        assert_eq!(
+            held,
+            [
+                (HeldKind::Progress, Keeping::Hold),
+                (HeldKind::Routine, Keeping::Keep)
+            ]
+        );
     }
 
     /// A card the boss makes answering the person goes now, whatever

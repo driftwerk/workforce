@@ -126,8 +126,9 @@ pub(crate) fn is_helper(c: &Conversation) -> bool {
 /// started when it has none and started again when it was closed: the
 /// thread under the person's message, the ask handed to it, briefed with
 /// the ask's words, `brief` (main's own words of what to do), main's
-/// recent conversation, its work list and the person's words of the last
-/// day, their times read in `tz`, and woken, with `heard`, the person's
+/// recent conversation, and the family's other work and main's watches but
+/// none of the person's other words ([`super::runner::owed_again_for`]),
+/// their times read in `tz`, and woken, with `heard`, the person's
 /// words that start it, when it is started for them. Each step is
 /// idempotent, so a replica that stops half way, or another racing it,
 /// makes one helper; one already at work on `ask`, or started by another
@@ -175,7 +176,11 @@ pub(crate) async fn start(
         (!brief.trim().is_empty())
             .then(|| format!("What main asks of you:\n{}", quoted_own(brief, "main"))),
         channels::said(sessions, main.id, None, SeedScope::Main)?,
-        Some(super::runner::owed_again(store, main, None, tz).await?.text),
+        Some(
+            super::runner::owed_again_for(store, main, ask, tz)
+                .await?
+                .text,
+        ),
     ];
     let brief = channels::briefing(
         &there,

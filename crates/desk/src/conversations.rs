@@ -133,13 +133,19 @@ pub struct Said {
 }
 
 impl Said {
-    /// Whether a thread counts it as a reply: words someone said to the
-    /// other, never a boss's aside, a notice delivered to the conversation
-    /// or what a failed turn said in place of an answer.
-    pub fn is_reply(&self) -> bool {
-        self.mark
-            .as_ref()
-            .is_none_or(|m| !(m.is_aside() || m.failed || m.delivery == Some(DeliveryKind::Notice)))
+    /// Whether it is a message of the conversation between the person and
+    /// the agent, which a thread lists and counts: the person's own words,
+    /// or the agent's delivered to them; never a boss's aside, a copy it
+    /// shows of what it was given ([`DeskMark::is_shown_only`]), a notice
+    /// delivered to the conversation or what a failed turn said in place of
+    /// an answer.
+    pub fn is_conversation(&self) -> bool {
+        self.mark.as_ref().is_none_or(|m| {
+            !(m.is_aside()
+                || (self.from == Author::Agent && m.is_shown_only())
+                || m.failed
+                || m.delivery == Some(DeliveryKind::Notice))
+        })
     }
 }
 
@@ -1864,7 +1870,7 @@ mod tests {
     }
 
     #[test]
-    fn a_reply_is_words_said_never_an_aside_a_notice_or_a_failure() {
+    fn a_conversation_message_is_words_said_never_an_aside_a_copy_a_notice_or_a_failure() {
         let said = |mark: Option<DeskMark>| Said {
             id: "r1".into(),
             from: Author::Agent,
@@ -1882,17 +1888,31 @@ mod tests {
             f(&mut mark);
             said(Some(mark))
         };
-        assert!(said(None).is_reply());
-        assert!(marked(|m| m.told = true).is_reply());
-        assert!(marked(|m| m.delivery = Some(DeliveryKind::Job)).is_reply());
+        assert!(said(None).is_conversation());
+        assert!(marked(|m| m.told = true).is_conversation());
+        assert!(marked(|m| m.delivery = Some(DeliveryKind::Job)).is_conversation());
+        let theirs = Said {
+            from: Author::User,
+            author: Speaker::you(),
+            ..marked(|m| m.noticed = true)
+        };
+        assert!(
+            theirs.is_conversation(),
+            "the person's own words, shown as a boss was given them"
+        );
         for not_one in [
             marked(|m| m.note = true),
             marked(|m| m.notice = Some("turn_end".into())),
             marked(|m| m.reacts_to = Some("r0".into())),
+            marked(|m| m.noticed = true),
+            marked(|m| {
+                m.noticed = true;
+                m.channel = Some("helper-1".into());
+            }),
             marked(|m| m.failed = true),
             marked(|m| m.delivery = Some(DeliveryKind::Notice)),
         ] {
-            assert!(!not_one.is_reply(), "{:?}", not_one.mark);
+            assert!(!not_one.is_conversation(), "{:?}", not_one.mark);
         }
     }
 }
