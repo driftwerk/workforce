@@ -605,6 +605,10 @@ fn own_fields(tool: &str) -> Vec<(&'static str, Value)> {
         )],
         "crew.start" => vec![
             (
+                "name",
+                json!({ "type": "string", "description": "A short name for the work in plain words, at most 60 characters: the session's, and the person's request it is for when that has none yet, which it then needs" }),
+            ),
+            (
                 "ticket",
                 json!({ "type": "string", "description": "A ready ticket to start the session for (its key, like ACM-12): it moves to Doing" }),
             ),

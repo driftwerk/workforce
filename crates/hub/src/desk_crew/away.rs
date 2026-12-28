@@ -49,6 +49,62 @@ pub(super) struct DmLook {
     pub away: Option<DateTime<Utc>>,
 }
 
+/// `owner`'s DM with `service`, while there is one: an error when it can't
+/// be read, so what it holds is never taken as missing.
+fn dm_of(
+    service: &AgentService,
+    owner: &str,
+) -> eyre::Result<Option<workforce_common::session::Session>> {
+    let sessions = service.sessions.as_ref();
+    match sessions.find(DESK_CHANNEL, owner)? {
+        Some(head) => sessions.get(&head.id),
+        None => Ok(None),
+    }
+}
+
+/// The message in `owner`'s DM with `service` posted for `request`.
+pub(super) fn posted_for(
+    service: &AgentService,
+    owner: &str,
+    request: &str,
+) -> eyre::Result<Option<String>> {
+    Ok(dm_of(service, owner)?.and_then(|dm| {
+        dm.messages
+            .iter()
+            .rev()
+            .find(|m| m.desk.as_ref().and_then(|d| d.request_id.as_deref()) == Some(request))
+            .map(|m| m.id.clone())
+    }))
+}
+
+/// What `service` answered in `owner`'s DM to the check-in whose prompt
+/// carries `marker`: the settled answer its turn ended on, before any next
+/// words of theirs. Desk's own posts between (a card, an update) are no
+/// answer of the turn's, and a turn ending on a tool call has none.
+pub(super) fn answered_after(
+    service: &AgentService,
+    owner: &str,
+    marker: &str,
+) -> eyre::Result<Option<String>> {
+    Ok(dm_of(service, owner)?.and_then(|dm| {
+        let asked = dm
+            .messages
+            .iter()
+            .rposition(|m| m.role == MessageRole::User && m.content.contains(marker))?;
+        dm.messages[asked + 1..]
+            .iter()
+            .take_while(|m| m.role != MessageRole::User)
+            .filter(|m| m.desk.as_ref().is_none_or(|d| d.delivery.is_none()))
+            .last()
+            .filter(|m| {
+                m.role == MessageRole::Assistant
+                    && m.tool_data.is_none()
+                    && !m.content.trim().is_empty()
+            })
+            .map(|m| m.content.clone())
+    }))
+}
+
 impl CrewHub {
     /// `minutes` of the crew's minute.
     fn of_minutes(&self, minutes: f64) -> Duration {
@@ -372,12 +428,9 @@ impl CrewHub {
         let Some(owner) = self.person(Some(&service)) else {
             return false;
         };
-        conversation_of(service.sessions.as_ref(), DESK_CHANNEL, &owner).is_some_and(|dm| {
-            dm.messages
-                .iter()
-                .rev()
-                .any(|m| m.desk.as_ref().and_then(|d| d.request_id.as_deref()) == Some(request))
-        })
+        posted_for(&service, &owner, request)
+            .inspect_err(|e| tracing::warn!(%boss, error = %format!("{e:#}"), "the DM couldn't be read for a post already made"))
+            .is_ok_and(|found| found.is_some())
     }
 
     /// Moves the cards the Desk store holds for `c`'s boss, a conversation

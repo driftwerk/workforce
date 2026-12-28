@@ -629,6 +629,7 @@ fn plain(e: workforce_desk::DeskError) -> String {
         workforce_desk::DeskError::Conflict(why)
         | workforce_desk::DeskError::Invalid(why)
         | workforce_desk::DeskError::NotHeld(why)
+        | workforce_desk::DeskError::Running { why, .. }
         | workforce_desk::DeskError::WorktreeTaken { why, .. } => why,
         e @ (workforce_desk::DeskError::AskedAnew
         | workforce_desk::DeskError::CrossesBoss

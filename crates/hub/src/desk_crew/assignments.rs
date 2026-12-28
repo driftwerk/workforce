@@ -1064,9 +1064,9 @@ impl CrewHub {
     }
 
     /// The reserved order `r` was sent (`line`, its line message; `started`,
-    /// the session it started) or wasn't. Kept again once if it couldn't
-    /// be; otherwise it stays being sent, and the crew minute's look
-    /// settles it from the line.
+    /// the session it started, which has the job though it was refused its
+    /// ticket) or wasn't. Kept again once if it couldn't be; otherwise it
+    /// stays being sent, and the crew minute's look settles it from the line.
     pub(super) async fn assign_after(
         &self,
         r: &Reservation,
@@ -1515,6 +1515,7 @@ impl CrewHub {
             self.wake_for(
                 &boss,
                 session,
+                id,
                 format!(
                     "{} for {name} wasn't sent after its old holder stood down: {why}",
                     short(id)
@@ -1587,6 +1588,7 @@ impl CrewHub {
                 self.wake_for(
                     &a.boss,
                     a.session,
+                    id,
                     format!(
                         "{} for {} was held until its old holder stood down, and wasn't sent then: {why}",
                         short(id),
@@ -1596,35 +1598,15 @@ impl CrewHub {
             }
         }
     }
-    /// Wakes `boss` with `line` about `session`'s assignment.
-    fn wake_for(self: &Arc<Self>, boss: &str, session: Uuid, line: String) {
-        self.wake_about(boss, session, format!("assignment:{session}"), line);
+    /// Wakes `boss` with `line` about `session`'s assignment `id`.
+    fn wake_for(&self, boss: &str, session: Uuid, id: Uuid, line: String) {
+        self.wake_about(boss, session, format!("assignment:{id}"), line);
     }
 
     /// Wakes `boss` with `line` about `session`, raised as `about`.
-    fn wake_about(self: &Arc<Self>, boss: &str, session: Uuid, about: String, line: String) {
-        let Some((service, o)) = self.overseer_named(boss) else {
-            tracing::info!(%boss, line, "an assignment's news has no boss here to wake");
-            return;
-        };
-        let group = self
-            .desk
-            .view(session)
-            .ok()
-            .and_then(|v| v.group.map(|g| g.id));
-        let t = super::watcher::Trigger {
-            line,
-            approvals: Vec::new(),
-            hop: 0,
-            about: Some(about),
-            group,
-            handed: None,
-            routine: false,
-        };
-        let crew = Arc::clone(self);
-        tokio::spawn(async move {
-            crew.wake(service, o, vec![t]).await;
-        });
+    pub(super) fn wake_about(&self, boss: &str, session: Uuid, about: String, line: String) {
+        let t = self.news_about(boss, session, about, line);
+        self.wake_on_its_own(boss, "a check-in", t);
     }
 
     /// `m` came on a line: what it says of the assignments it carries or
@@ -2017,7 +1999,7 @@ impl CrewHub {
         )
         .await;
         tracing::info!(assignment = %a.id, "a held assignment's stand-down went unanswered: it is the person's");
-        self.wake_for(&a.boss, a.session, line);
+        self.wake_for(&a.boss, a.session, a.id, line);
     }
 
     /// What `a`'s session's account (`account`, else read) says it did of
