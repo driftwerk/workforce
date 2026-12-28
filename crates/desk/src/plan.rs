@@ -1916,11 +1916,23 @@ pub const PUSH_ALLOWED: &str = "a push to the default branch is allowed at Act f
 pub const PUSH_DIRECTED: &str = "The person has standing directives, so Desk's boss decides \
 this push to the default branch by them.";
 
+/// When a session may merge at all, said with every refusal of a merge
+/// ([`crate::merging`]), to it or to the boss who allowed it: none of them
+/// may read as a go to try it again.
+macro_rules! merge_only_if {
+    () => {
+        "only if the session isn't on hold, the person's rules don't leave the merge to them, and what \
+those rules ask for before a merge, any review included, is done"
+    };
+}
+
 /// What a session does instead of a merge refused while a boss acting
 /// fully has it.
-pub const MERGE_INSTEAD: &str = "Wait for every check to pass at your pull request's head, \
-fixing any that fail. Merge it then only if you aren't on hold and what the person's rules ask for \
-before a merge, any review included, is done.";
+pub const MERGE_INSTEAD: &str = concat!(
+    "Wait for every check to pass at your pull request's head, fixing any that fail. Merge it then ",
+    merge_only_if!(),
+    "."
+);
 
 /// Why a boss's word doesn't let a request run that seems to merge a pull
 /// request, when Desk can't tell which.
@@ -1928,13 +1940,21 @@ pub const MERGE_UNCLEAR: &str =
     "Desk can't tell which pull request it merges, or at which head, so it can't read its checks.";
 
 /// What a session does instead of one refused as [`MERGE_UNCLEAR`].
-pub const MERGE_PLAINLY: &str = "Run the merge as a command of its own that names it: \
-gh pr merge <number> -R <owner>/<repo>. If it merges nothing: put text that only mentions a \
-merge in a file, and write a GraphQL query out in the command itself.";
+pub const MERGE_PLAINLY: &str = concat!(
+    "If it merges a pull request, do that ",
+    merge_only_if!(),
+    ", as a command of its own that names it: gh pr merge <number> -R <owner>/<repo>. If it \
+merges nothing: put text that only mentions a merge in a file, and write a GraphQL query out in \
+the command itself."
+);
 
 /// What to do about a merge refused because Desk couldn't read its checks:
 /// for the boss who allowed it, and for its session.
-pub const MERGE_AGAIN: &str = "It isn't allowed until they can be read: try again in a minute.";
+pub const MERGE_AGAIN: &str = concat!(
+    "It isn't allowed until they can be read: try again in a minute, ",
+    merge_only_if!(),
+    "."
+);
 
 /// Why a session's merge is refused (`why`), as a refused call says it,
 /// with [`MERGE_INSTEAD`].

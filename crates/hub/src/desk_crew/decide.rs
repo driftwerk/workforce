@@ -1199,7 +1199,9 @@ impl CrewHub {
                 if let Some(why) = &checked {
                     prompt.push_str(&format!(
                         "\n\nDesk checked it already and would allow it ({why}). It is asked of you \
-                         as it can't be taken back: ALLOW it unless a directive or a hold forbids it."
+                         as it can't be taken back: ALLOW it unless a directive or a hold forbids it, or a \
+                         rule of the person's asks for a review, or anything else, first that \
+                         nothing here shows is done."
                     ));
                 }
                 Some(prompt)
@@ -1626,6 +1628,12 @@ impl CrewHub {
         }
         if reviews.is_empty() {
             reviews.push("no review of its work is recorded".into());
+        }
+        if workforce_desk::grant::is_served(boss) {
+            reviews.push(
+                "that is what this computer has: a review you recorded on yours isn't known here"
+                    .into(),
+            );
         }
         format!(
             "Desk's own facts of this merge: {hold}; {}.\n\n",
