@@ -1320,9 +1320,15 @@ pub trait BossStore: Send + Sync {
     /// Has the open item come back to the boss to carry on at `at`, unless
     /// it is owed already; whether this call owed it.
     async fn carry(&self, id: Uuid, at: DateTime<Utc>) -> Result<bool>;
-    /// Has the item come back to the boss no times yet, and owed at no
-    /// time: should it stall again, it comes back afresh.
-    async fn uncarry(&self, id: Uuid) -> Result<()>;
+    /// Has the open item the boss holds, owed at `carry_at`, wait on the
+    /// person for `waits_on`, come back no times yet and owed at no time:
+    /// should it stall again, it comes back afresh. Whether it was still so.
+    async fn leave_to_person(
+        &self,
+        id: Uuid,
+        carry_at: DateTime<Utc>,
+        waits_on: &str,
+    ) -> Result<bool>;
     /// Has the boss replied to the person on the items `ids` at `at`.
     async fn replied(&self, ids: &[Uuid], at: DateTime<Utc>) -> Result<()>;
     /// Has the boss not replied to the person on the items `ids`.
@@ -1451,6 +1457,8 @@ pub trait BossStore: Send + Sync {
     /// whose `about` an open one of the conversation's has; whether this
     /// call kept it. An id another conversation's row has is an error.
     async fn hold(&self, held: &Held) -> Result<bool>;
+    /// Whether a held row was kept as `id`, whatever became of it since.
+    async fn was_held(&self, id: Uuid) -> Result<bool>;
     /// The conversation's held rows no roundup took and none settled,
     /// oldest first.
     async fn held(&self, conversation: Uuid) -> Result<Vec<Held>>;

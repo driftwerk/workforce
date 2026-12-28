@@ -30,7 +30,7 @@ use super::channels::Event;
 use super::closing::{BossTurn, Closing};
 use super::deliver::{self, Carded, Word};
 use super::limit::{Round, PAUSES};
-use super::store::{BossStore, Conversation, Notice, NoticeKind, PauseWhy};
+use super::store::{BossStore, Conversation, Notice, NoticeKind, PauseWhy, WorkItem};
 use super::{roundup, work, Bosses};
 use crate::agent_turn::kept::OwedAgain;
 use crate::notices::promises::open_lines;
@@ -114,6 +114,11 @@ pub(crate) trait Hands: Send + Sync {
     /// Tells `c`'s person `word`, the hub's own, as their update settings
     /// let it: in the thread of its DM it names, or the DM.
     async fn say(&self, c: &Conversation, word: Word);
+    /// [`Self::say`], once for the word's event however often it is tried,
+    /// by whichever replica and whichever of `c`'s family: in the thread of
+    /// main's DM it names, or that DM. An error while it isn't known to have
+    /// been.
+    async fn say_once(&self, c: &Conversation, word: &Word) -> Result<()>;
     /// `c`'s boss's update settings, as its config gives them, and its
     /// person's timezone, while it runs `c` as one conversation here: the
     /// person's own, laid over them, are [`super::updates::settings`].
@@ -208,8 +213,9 @@ pub(crate) struct Runner {
     /// The conversations this replica runs turns of now, and what the turn
     /// running was given.
     running: Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<Gives>>>>,
-    /// Work items whose due or carry-on notice failed to record of late,
-    /// tried after the rest.
+    /// Work items whose due or carry-on notice failed to record of late, or
+    /// whose person was still to be told they were given up on: tried after
+    /// the rest.
     items_failing: Mutex<HashSet<Uuid>>,
     /// The conversations this replica compacts now.
     compacting: Mutex<HashSet<Uuid>>,
@@ -338,8 +344,17 @@ impl Runner {
         let skipping = self.items_failing.lock().clone();
         let due = work::tell_due(store, DUE_PER_SWEEP, &skipping).await?;
         let carried = work::asks::tell_carried(store, DUE_PER_SWEEP, &skipping).await?;
-        *self.items_failing.lock() = due.failed.into_iter().chain(carried.failed).collect();
+        *self.items_failing.lock() = due
+            .failed
+            .into_iter()
+            .chain(carried.failed)
+            .chain(carried.given_up.iter().map(|&(_, ask)| ask))
+            .collect();
         for (conversation, _) in due.told.into_iter().chain(carried.told) {
+            self.wake(conversation);
+        }
+        let given_up: HashSet<Uuid> = carried.given_up.into_iter().map(|(c, _)| c).collect();
+        for conversation in given_up {
             self.wake(conversation);
         }
         for c in store.waiting(waiting).await? {
@@ -612,6 +627,10 @@ impl Runner {
             }
             if c.pause.is_some() {
                 return Ok(true);
+            }
+            if !between {
+                self.give_up(&c, work::asks::given_up(store, &c).await)
+                    .await;
             }
             // Weighed first: what a crossing of the limit tells the boss is
             // in this round.
@@ -949,30 +968,41 @@ impl Runner {
     }
 
     /// Leaves `c`'s work list owing what its kept turn left undone
-    /// ([`work::asks::after_turn`]), and tells the person of each ask the
-    /// boss stalled on, where they asked it.
+    /// ([`work::asks::after_turn`]), and gives up on each ask the boss
+    /// stalled on.
     async fn carry_on(&self, c: &Conversation) {
         if c.child.is_none() {
             self.hands.keep_up(c).await;
         }
-        match work::asks::after_turn(self.bosses.store.as_ref(), c).await {
-            Ok(stuck) => {
-                for ask in &stuck {
-                    self.hands
-                        .say(
-                            c,
-                            Word {
-                                text: work::asks::stuck(ask),
-                                thread: work::asks::thread(ask),
-                                saying: deliver::answering(Some(ask.created_at), Utc::now()),
-                                event: format!("stuck:{}:{}", ask.id, ask.carries),
-                            },
-                        )
-                        .await;
-                }
-            }
+        let asks = work::asks::after_turn(self.bosses.store.as_ref(), c).await;
+        self.give_up(c, asks).await;
+    }
+
+    /// Tells `c`'s person of each of `asks` the boss is given up on, where
+    /// they asked it, and only then leaves it waiting on them: what fails
+    /// or is cut short, the sweep tries again, saying nothing twice. `c`'s
+    /// claim is held.
+    async fn give_up(&self, c: &Conversation, asks: Result<Vec<WorkItem>>) {
+        let asks = match asks {
+            Ok(asks) => asks,
             Err(e) => {
                 tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "what a boss turn left owing couldn't be kept");
+                return;
+            }
+        };
+        for ask in &asks {
+            let word = Word {
+                text: work::asks::stuck(ask),
+                thread: work::asks::thread(ask),
+                saying: deliver::answering(Some(ask.created_at), Utc::now()),
+                event: work::asks::stuck_event(ask),
+            };
+            let told = async {
+                self.hands.say_once(c, &word).await?;
+                work::asks::left_to_person(self.bosses.store.as_ref(), ask).await
+            };
+            if let Err(e) = told.await {
+                tracing::warn!(conversation = %c.id, ask = %ask.id, error = %format!("{e:#}"), "the person couldn't be told of an ask the boss stalled on: the sweep tries again");
             }
         }
     }

@@ -242,6 +242,13 @@ impl Hands for RemoteHands {
         }
     }
 
+    async fn say_once(&self, c: &Conversation, word: &Word) -> Result<()> {
+        let (state, service, _) = self
+            .boss(c)
+            .ok_or_else(|| eyre!("the boss {} is gone", c.key.agent))?;
+        super::told_once(&state, self.bosses.store.as_ref(), &service, c, word).await
+    }
+
     async fn compact(&self, c: &Conversation) {
         let percent = self.wake(c).map_or(COMPACT_PERCENT, |w| w.compact_percent);
         hands::compact(self.session(c), c, percent).await;
@@ -282,7 +289,7 @@ impl Hands for RemoteHands {
             &target.channel,
             &c.key.person,
             row,
-        ) {
+        )? {
             return Ok(());
         }
         crate::desk_surface::deliver_as(

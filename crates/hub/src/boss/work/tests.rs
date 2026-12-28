@@ -589,12 +589,36 @@ pub(super) async fn an_ask_left_open_comes_back_until_the_person_is_told(
         let stuck = asks::after_turn(store.as_ref(), &c).await.unwrap();
         let ask = store.item(ask.id).await.unwrap().unwrap();
         if times_back == asks::CARRIES_MAX {
-            assert_eq!(stuck.len(), 1);
+            assert_eq!(stuck, std::slice::from_ref(&ask));
             assert_eq!(
-                (ask.state, &ask.holder, ask.carry_at),
-                (ItemState::Waiting, &Holder::Person, None)
+                (ask.state, &ask.holder),
+                (ItemState::Open, &Holder::Boss),
+                "the boss's until the person is told"
             );
-            assert!(asks::stuck(&ask).contains("“ok cancel ACM-464”"));
+            let words = asks::stuck(&ask);
+            assert!(
+                words.contains("“ok cancel ACM-464”") && words.contains("came back to it 3 times"),
+                "{words}"
+            );
+            let swept = asks::tell_carried(store.as_ref(), 10, &HashSet::new())
+                .await
+                .unwrap();
+            assert!(swept.told.is_empty(), "the boss is given it no more");
+            assert_eq!(swept.given_up, [(c.id, ask.id)]);
+            let again = asks::after_turn(store.as_ref(), &c).await.unwrap();
+            assert_eq!(
+                asks::stuck_event(&again[0]),
+                asks::stuck_event(&ask),
+                "one telling, however often it is tried"
+            );
+            assert!(asks::left_to_person(store.as_ref(), &ask).await.unwrap());
+            assert!(!asks::left_to_person(store.as_ref(), &ask).await.unwrap());
+            let ask = store.item(ask.id).await.unwrap().unwrap();
+            assert_eq!(
+                (ask.state, &ask.holder, ask.carries, ask.carry_at),
+                (ItemState::Waiting, &Holder::Person, 0, None)
+            );
+            assert!(ask.waits_on.is_some_and(|w| w.contains("3 times")));
             break;
         }
         assert!(stuck.is_empty());

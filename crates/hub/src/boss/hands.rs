@@ -576,7 +576,7 @@ impl Hands for HubHands {
         let (crew, service, _) = self
             .boss(c)
             .ok_or_else(|| eyre!("the boss {} is gone", c.key.agent))?;
-        if has_row(service.sessions.as_ref(), DESK_CHANNEL, &c.key.person, row) {
+        if has_row(service.sessions.as_ref(), DESK_CHANNEL, &c.key.person, row)? {
             return Ok(());
         }
         let extras = Extras {
@@ -696,6 +696,24 @@ impl Hands for HubHands {
         if let Err(e) = delivered {
             tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the boss's word in its DM couldn't be posted");
         }
+    }
+
+    async fn say_once(&self, c: &Conversation, word: &Word) -> Result<()> {
+        let (crew, service, o) = self
+            .boss(c)
+            .ok_or_else(|| eyre!("the boss {} is gone", c.key.agent))?;
+        // Never the thread `c` hangs on: main may be who tries it again.
+        let to = super::person::told_target(word.thread.clone());
+        super::deliver::deliver_once(
+            self.bosses.store.as_ref(),
+            c,
+            &o.updates.cadence,
+            crew.desk().timezone(),
+            word,
+            |row| has_row(service.sessions.as_ref(), &to.channel, &c.key.person, row),
+            |stamp, row| super::deliver::notice_as(&service, c, &to, word, stamp, row),
+        )
+        .await
     }
 
     async fn compact(&self, c: &Conversation) {
