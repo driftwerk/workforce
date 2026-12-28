@@ -2444,13 +2444,29 @@ impl BossStore for PostgresBossStore {
         .map(|n| n > 0)
     }
 
-    async fn uncarry(&self, id: Uuid) -> Result<()> {
+    async fn leave_to_person(
+        &self,
+        id: Uuid,
+        carry_at: DateTime<Utc>,
+        waits_on: &str,
+    ) -> Result<bool> {
         self.changed(
-            "UPDATE work_items SET carries = 0, carry_at = NULL WHERE id = $1",
-            &[&id],
+            &format!(
+                "UPDATE work_items SET state = $3, holder = $4, waits_on = $5, carries = 0, \
+                     carry_at = NULL, updated_at = now() \
+                 WHERE id = $1 AND carry_at = $2 AND holder = $6 AND {OPEN_ITEM}"
+            ),
+            &[
+                &id,
+                &carry_at,
+                &ItemState::Waiting.as_str(),
+                &Holder::Person.to_string(),
+                &waits_on,
+                &Holder::Boss.to_string(),
+            ],
         )
         .await
-        .map(drop)
+        .map(|n| n > 0)
     }
 
     async fn replied(&self, ids: &[Uuid], at: DateTime<Utc>) -> Result<()> {
@@ -2681,6 +2697,13 @@ impl BossStore for PostgresBossStore {
             }
         }
         Ok(kept)
+    }
+
+    async fn was_held(&self, id: Uuid) -> Result<bool> {
+        Ok(self
+            .first("SELECT * FROM held WHERE id = $1", &[&id], held_of)
+            .await?
+            .is_some())
     }
 
     async fn held(&self, conversation: Uuid) -> Result<Vec<Held>> {
