@@ -1841,120 +1841,177 @@ async fn words_in_a_retired_channels_thread_make_it_their_helper() {
     .await;
 }
 
-/// A retired channel's thread is left out of the DM's threads until the
-/// person writes in it again, main taking their words with no helper to
+/// A retired channel's thread is left out of the DM's threads, on every
+/// page of one, while a Needs you card on its row waits on the person too,
+/// until they write in it again, main taking their words with no helper to
 /// start.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_retired_channels_thread_is_listed_once_the_person_writes_in_it() {
-    use workforce_common::channels::desk::{DeskTurn, DeskTurnContext};
-    with_stores(|pool, store| async move {
-        let dir = tempfile::tempdir().unwrap();
-        let (overseer, crew, _d, _llm) = overseeing_conversing_unswept(
-            dir.path(),
-            pool,
-            &conversing("act", ""),
-            Arc::clone(&store),
-        )
-        .await;
-        let dm = overseer
-            .sessions
-            .get_or_create(DESK_CHANNEL, PERSON, "desk")
-            .unwrap();
-        overseer.sessions.save(&dm).unwrap();
-        let bosses = crew.bosses().unwrap().clone();
-        let main = store
-            .ensure(dm.id.parse().unwrap(), &BossKey::main("desk", PERSON))
-            .await
-            .unwrap();
-        let now = Utc::now();
-        let goal = store
-            .add_item(&crate::boss::store::WorkItem {
-                title: "Release 4.2".into(),
-                ..crate::boss::work::blank(Uuid::new_v4(), main.id, now, now)
-            })
-            .await
-            .unwrap();
-        let parent = Uuid::new_v4().to_string();
-        let channel = crate::boss::channels::legacy(
-            &bosses,
-            overseer.sessions.as_ref(),
-            &main,
-            Some(&goal),
-            &parent,
-        )
-        .await;
-        let thread = workforce_common::channels::desk::dm_thread_channel(&parent);
-        let mut head = overseer.sessions.find(&thread, PERSON).unwrap().unwrap();
-        head.add_assistant_message("Shipping it now.", 1);
-        overseer.sessions.save(&head).unwrap();
-        overseer
-            .sessions
-            .append_to_archive(&head.id, head.messages.last().unwrap())
-            .unwrap();
-        crate::boss::channels::retire(&bosses, main.id)
-            .await
-            .unwrap();
-        let conversations =
-            crate::desk_conversations::HubConversations::new(Arc::clone(&crew.state));
-        let listed = async || {
-            conversations
-                .listed(PERSON, "desk")
-                .await
-                .unwrap()
-                .threads
-                .iter()
-                .any(|t| t.parent == parent)
-        };
-        assert!(!listed().await, "retired");
-
-        for _ in 0..crate::boss::channels::MAX_OPEN {
-            store
-                .ensure_helper(
-                    Uuid::new_v4(),
-                    &main,
-                    Uuid::new_v4(),
-                    &Uuid::new_v4().to_string(),
+async fn a_retired_channels_thread_is_listed_once_the_person_writes_in_it(
+    pool: PostgresPool,
+    store: Arc<dyn BossStore>,
+) {
+    use workforce_common::channels::desk::{dm_thread_channel, DeskTurn, DeskTurnContext};
+    use workforce_desk::needs_you::NeedsKind;
+    use workforce_desk::open_item::{NewItem, OpenKind};
+    let dir = tempfile::tempdir().unwrap();
+    let (overseer, crew, d, _llm) =
+        overseeing_conversing_unswept(dir.path(), pool, &conversing("act", ""), Arc::clone(&store))
+            .await;
+    let mut dm = overseer
+        .sessions
+        .get_or_create(DESK_CHANNEL, PERSON, "desk")
+        .unwrap();
+    let other = dm.add_user_message("Anything else for today?", None);
+    overseer.sessions.save(&dm).unwrap();
+    overseer
+        .sessions
+        .append_to_archive(&dm.id, dm.messages.last().unwrap())
+        .unwrap();
+    let mut beside = overseer
+        .sessions
+        .get_or_create(&dm_thread_channel(&other), PERSON, "desk")
+        .unwrap();
+    beside.add_assistant_message("Nothing else.", 1);
+    overseer.sessions.save(&beside).unwrap();
+    overseer
+        .sessions
+        .append_to_archive(&beside.id, beside.messages.last().unwrap())
+        .unwrap();
+    let bosses = crew.bosses().unwrap().clone();
+    let main = store
+        .ensure(dm.id.parse().unwrap(), &BossKey::main("desk", PERSON))
+        .await
+        .unwrap();
+    let now = Utc::now();
+    let goal = store
+        .add_item(&crate::boss::store::WorkItem {
+            title: "Release 4.2".into(),
+            ..crate::boss::work::blank(Uuid::new_v4(), main.id, now, now)
+        })
+        .await
+        .unwrap();
+    let parent = Uuid::new_v4().to_string();
+    let channel = crate::boss::channels::legacy(
+        &bosses,
+        overseer.sessions.as_ref(),
+        &main,
+        Some(&goal),
+        &parent,
+    )
+    .await;
+    let thread = dm_thread_channel(&parent);
+    let mut head = overseer.sessions.find(&thread, PERSON).unwrap().unwrap();
+    head.add_assistant_message("Shipping it now.", 1);
+    overseer.sessions.save(&head).unwrap();
+    overseer
+        .sessions
+        .append_to_archive(&head.id, head.messages.last().unwrap())
+        .unwrap();
+    crate::boss::channels::retire(&bosses, main.id)
+        .await
+        .unwrap();
+    let conversations = crate::desk_conversations::HubConversations::new(Arc::clone(&crew.state));
+    let listed = async || {
+        let mut before = None;
+        let mut parents = Vec::new();
+        loop {
+            let page = conversations
+                .listed(
+                    PERSON,
+                    "desk",
+                    workforce_desk::ThreadsPage { before, limit: 1 },
                 )
                 .await
                 .unwrap();
+            assert_eq!(page.threads.len(), 1, "every page full");
+            assert_eq!(page.more, page.next.is_some());
+            parents.extend(page.threads.into_iter().map(|t| t.parent));
+            match page.next {
+                Some(next) => before = Some(next.parse().unwrap()),
+                None => break,
+            }
         }
-        assert!(
-            !crate::boss::channels::room(store.as_ref(), &main)
-                .await
-                .unwrap(),
-            "no helper can start"
-        );
+        assert!(parents.contains(&other));
+        parents.contains(&parent)
+    };
+    assert!(!listed().await, "retired");
 
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        let message = Uuid::new_v4();
-        let turn = DeskTurn {
-            message: Some(message),
-            ..DeskTurn::legacy(&thread).unwrap()
-        };
-        let context = DeskTurnContext::new(turn, &thread, None, false, None, "r-1".into());
-        let asked = "Is the release out?";
-        let words = crate::boss::person::Words {
-            id: message.to_string(),
-            text: asked,
-            shown: asked,
-            mark: context.turn.mark(),
-            trust: None,
-            via: crate::boss::person::Via::desk(&context.turn.place),
-            files: &[],
-            unseen: None,
-            spoken: false,
-        };
-        let given = crate::boss::person::given(
-            &crew.state,
-            &overseer,
-            &channel.id.to_string(),
-            PERSON,
-            &context,
-            words,
+    let card = d
+        .store()
+        .item_open(&NewItem {
+            needs: Some(NeedsKind::Decision),
+            ..NewItem::ask("desk", OpenKind::Ask, None, "Ship the release?")
+        })
+        .await
+        .unwrap()
+        .item()
+        .clone();
+    d.store().item_anchor(card.id, &parent).await.unwrap();
+    assert!(
+        !listed().await,
+        "its card waits on the person, its answer reaching main"
+    );
+    for _ in 0..crate::boss::channels::MAX_OPEN {
+        store
+            .ensure_helper(
+                Uuid::new_v4(),
+                &main,
+                Uuid::new_v4(),
+                &Uuid::new_v4().to_string(),
+            )
+            .await
+            .unwrap();
+    }
+    assert!(
+        !crate::boss::channels::room(store.as_ref(), &main)
+            .await
+            .unwrap(),
+        "no helper can start"
+    );
+
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let message = Uuid::new_v4();
+    let turn = DeskTurn {
+        message: Some(message),
+        ..DeskTurn::legacy(&thread).unwrap()
+    };
+    let context = DeskTurnContext::new(turn, &thread, None, false, None, "r-1".into());
+    let asked = "Is the release out?";
+    let words = crate::boss::person::Words {
+        id: message.to_string(),
+        text: asked,
+        shown: asked,
+        mark: context.turn.mark(),
+        trust: None,
+        via: crate::boss::person::Via::desk(&context.turn.place),
+        files: &[],
+        unseen: None,
+        spoken: false,
+    };
+    let given = crate::boss::person::given(
+        &crew.state,
+        &overseer,
+        &channel.id.to_string(),
+        PERSON,
+        &context,
+        words,
+    )
+    .await;
+    assert_eq!(given, Some(Ok(())), "main's to take");
+    assert!(listed().await, "the person wrote in it");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retired_channels_thread_is_listed_once_the_person_writes_in_it_postgres() {
+    with_stores(a_retired_channels_thread_is_listed_once_the_person_writes_in_it).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retired_channels_thread_is_listed_once_the_person_writes_in_it_memory() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| {
+        a_retired_channels_thread_is_listed_once_the_person_writes_in_it(
+            pool,
+            Arc::new(crate::boss::store::MemoryBossStore::default()),
         )
-        .await;
-        assert_eq!(given, Some(Ok(())), "main's to take");
-        assert!(listed().await, "the person wrote in it");
     })
     .await;
 }

@@ -452,13 +452,19 @@ pub(crate) async fn keep_watch(
 /// shows, begins a turn on `batch` they didn't start there: none of it is
 /// their words. Watch's thread no Desk shows.
 pub(crate) async fn turning(c: &Conversation, batch: &[Notice]) {
+    if !batch.iter().any(|n| n.notice.kind == NoticeKind::Person) {
+        changed(c).await;
+    }
+}
+
+/// Tells the person's Desks, on every replica, that what `c`, a child Desk
+/// shows, stands at moved: its turn ended, so its thread's replies and mark
+/// may have. Watch's thread no Desk shows.
+pub(crate) async fn changed(c: &Conversation) {
     let shown = c.anchor().filter(|_| !c.is_watch());
     let (Some(anchor), Some(push)) = (shown, crate::session_push::installed()) else {
         return;
     };
-    if batch.iter().any(|n| n.notice.kind == NoticeKind::Person) {
-        return;
-    }
     push.channel_turning(&c.key.person, &c.key.agent, &dm_thread_channel(anchor))
         .await;
 }

@@ -1755,6 +1755,15 @@ const DESK_SEARCH: &str = "desk.search";
 /// a reply in one also sent to the DM by
 /// `POST /api/desk/conversations/{agent}/messages`.
 const DESK_DM_THREADS: &str = "desk.dm_threads";
+/// The DM's threads are listed for the Threads view: a page at a time
+/// (`before=`, `limit=`), each with its name, latest reply, unread and, on
+/// a boss's, what it waits on; the hub link says `threads_changed` when a
+/// thread's replies, mark or unread move.
+const DESK_THREADS: &str = "desk.threads";
+/// Every thread of the person's, with every agent here, is searched at once
+/// by `GET /api/desk/threads/search`, through the archive's full-text
+/// index: offered only where sessions are in Postgres.
+const DESK_THREADS_SEARCH: &str = "desk.threads_search";
 /// A message in a DM may start the thread on itself
 /// ([`workforce_common::channels::desk::DeskTurn::starts_thread`]): sent on
 /// the thread's channel under the id the thread names, it is kept in the DM
@@ -1875,6 +1884,7 @@ fn features_with(of_a_person: bool, talks_kept: bool) -> Vec<String> {
         // Searching is too.
         .chain(deliveries.then_some(DESK_SEARCH))
         .chain(deliveries.then_some(DESK_DM_THREADS))
+        .chain(deliveries.then_some(DESK_THREADS))
         .chain(deliveries.then_some(DESK_THREAD_STARTS))
         // A boss's threads are conversations of their own, each resumed
         // alone: what Desks before helpers read these two as.
@@ -1941,6 +1951,7 @@ fn features_with(of_a_person: bool, talks_kept: bool) -> Vec<String> {
         .chain(signals)
         .chain(reads)
         .chain(in_postgres.then_some(DESK_CLIENT_IDS))
+        .chain(in_postgres.then_some(DESK_THREADS_SEARCH))
         .map(str::to_string)
         .collect()
 }
@@ -1951,6 +1962,7 @@ fn features_with(of_a_person: bool, talks_kept: bool) -> Vec<String> {
 const DM_ALONE: &[&str] = &[
     DESK_SEARCH,
     DESK_DM_THREADS,
+    DESK_THREADS,
     crate::boss::channels::FEATURE,
     crate::boss::channels::RESUME_FEATURE,
     crate::boss::helpers::FEATURE,

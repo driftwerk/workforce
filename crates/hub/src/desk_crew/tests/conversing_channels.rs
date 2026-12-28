@@ -684,3 +684,128 @@ async fn desk_lists_and_stops_only_the_callers_own_helpers_and_says_channels_are
     })
     .await;
 }
+
+/// A question a channel asked the person outlives the channel: once it is
+/// retired its thread is left out of the DM's threads, while the question
+/// stays in their Needs you, snoozed too, and their answer goes to main.
+async fn a_retired_channels_question_stays_in_needs_you_and_its_answer_goes_to_main(
+    pool: workforce_postgres::PostgresPool,
+    store: Arc<dyn BossStore>,
+) {
+    use workforce_common::channels::desk::dm_thread_channel;
+    use workforce_desk::crew::NeedsAct;
+    use workforce_desk::needs_you::{NeedsState, Snooze};
+    let dir = tempfile::tempdir().unwrap();
+    let (boss, crew, _d, _llm) = overseeing_conversing_unswept(
+        dir.path(),
+        pool,
+        &conversing("full", "nudge = true"),
+        Arc::clone(&store),
+    )
+    .await;
+    let main = main_of(&boss, store.as_ref(), PERSON).await;
+    store.begin_turn(main.id).await.unwrap();
+    let goal = added(&boss, store.as_ref(), &main, "Release 4.2").await;
+    let bosses = crew.bosses().unwrap();
+    let sessions = boss.sessions.as_ref();
+    let row = Uuid::new_v4().to_string();
+    let channel = crate::boss::channels::legacy(bosses, sessions, &main, Some(&goal), &row).await;
+    let mut thread = sessions
+        .find(&dm_thread_channel(&row), PERSON)
+        .unwrap()
+        .unwrap();
+    thread.add_assistant_message("Shipping it now.", 1);
+    sessions.save(&thread).unwrap();
+    sessions
+        .append_to_archive(&thread.id, thread.messages.last().unwrap())
+        .unwrap();
+    store.begin_turn(channel.id).await.unwrap();
+    let ask = boss.tools.get("crew.ask_person").unwrap();
+    let said = workforce_agent::runner::CURRENT_SESSION_ID
+        .scope(
+            channel.id.to_string(),
+            ask.execute(json!({ "text": "Ship the release today?", "kind": "ask" })),
+        )
+        .await
+        .unwrap();
+    assert!(said.success, "{:?}", said.error);
+    let asked = super::conversing::item_of(&said.output);
+    let acting = async || {
+        crate::boss::channels::acting_on(
+            store.as_ref(),
+            main.id,
+            &[crate::boss::channels::ask_key(asked).as_str()],
+        )
+        .await
+        .unwrap()
+    };
+    assert_eq!(acting().await, channel.id, "the channel asked it");
+
+    let conversations = crate::desk_conversations::HubConversations::new(Arc::clone(&crew.state));
+    let listed = async || {
+        conversations
+            .listed(PERSON, "desk", workforce_desk::ThreadsPage::default())
+            .await
+            .unwrap()
+            .threads
+            .iter()
+            .any(|t| t.parent == row)
+    };
+    assert!(listed().await, "its thread, before it is retired");
+    assert!(!crate::boss::channels::retire(bosses, main.id)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(!listed().await, "retired");
+    assert_eq!(acting().await, main.id, "main acts on it");
+
+    let needs = async || {
+        crew.needs_listed()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|n| n.id == asked)
+            .map(|n| n.state)
+    };
+    assert_eq!(needs().await, Some(NeedsState::Open));
+    crew.needs_act(asked, NeedsAct::Snooze(Snooze::Hour), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        needs().await,
+        Some(NeedsState::Snoozed),
+        "snoozed, still theirs"
+    );
+
+    assert_eq!(
+        crew.answer_item(asked, "Yes, ship it").await.unwrap(),
+        "Answered."
+    );
+    let answered = store
+        .noticed(main.id, &format!("item:{asked}:answered:Yes, ship it"))
+        .await
+        .unwrap()
+        .expect("main is told the answer");
+    assert!(
+        answered.notice.text.contains("Yes, ship it"),
+        "{:?}",
+        answered.notice
+    );
+    assert!(!listed().await, "an answer is no word in its thread");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retired_channels_question_stays_in_needs_you_and_its_answer_goes_to_main_postgres() {
+    with_stores(a_retired_channels_question_stays_in_needs_you_and_its_answer_goes_to_main).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retired_channels_question_stays_in_needs_you_and_its_answer_goes_to_main_memory() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| {
+        a_retired_channels_question_stays_in_needs_you_and_its_answer_goes_to_main(
+            pool,
+            Arc::new(crate::boss::store::MemoryBossStore::default()),
+        )
+    })
+    .await;
+}
