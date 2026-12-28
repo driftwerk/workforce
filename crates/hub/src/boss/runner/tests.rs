@@ -2884,3 +2884,51 @@ async fn a_settle_failing_after_a_reply_lands_later_and_the_words_are_not_given_
     r.woken(c.id).await.unwrap();
     assert_eq!(fake.inputs().len(), 1, "{:?}", fake.inputs());
 }
+
+#[test]
+fn each_step_is_timed_from_the_one_before_it_and_parted_where_asked() {
+    let at = |ms| DateTime::UNIX_EPOCH + chrono::Duration::milliseconds(ms);
+    let marks = Marks(vec![
+        ("live", at(120)),
+        ("prompt", at(920)),
+        ("tools", at(900)),
+    ]);
+    assert_eq!(marks.taken(at(0)), "live=120,prompt=800,tools=0");
+    assert_eq!(Marks::default().taken(at(0)), "");
+    let [by, after] = marks.parted(Some(at(900)));
+    assert_eq!(by.taken(at(0)), "live=120,tools=780");
+    assert_eq!(after.taken(at(900)), "prompt=20");
+    let [all, none] = marks.parted(None);
+    assert_eq!(all.taken(at(0)), marks.taken(at(0)));
+    assert_eq!(none.taken(at(0)), "");
+}
+
+/// DW-1302: a turn that ends before it runs is timed too, step by step
+/// from its claim, as one that runs is.
+#[tokio::test]
+async fn a_turn_ending_before_it_runs_is_timed_from_its_claim() {
+    let (lines, _logging, _others) = crate::log_testing::Lines::capture();
+    let store: Arc<dyn BossStore> = Arc::new(MemoryBossStore::default());
+    let fake = Fake::new(&Fleet::default(), true, []);
+    *fake.unshowable.lock() = true;
+    let r = runner(&store, &fake);
+    let c = conversation(store.as_ref()).await;
+    notice(store.as_ref(), &c, "Ticket 1 finished.").await;
+    r.woken(c.id).await.unwrap();
+    assert!(fake.inputs().is_empty());
+
+    let timed = lines.at("INFO", "a boss turn ended");
+    let line = timed.first().expect("the turn was timed");
+    assert!(line.contains("unshown"), "{line}");
+    let steps = [
+        "read=",
+        "claimed=",
+        "released=",
+        "weighed=",
+        "pending=",
+        "given=",
+    ];
+    let at = |step: &str| line.find(step).unwrap_or_else(|| panic!("{step}: {line}"));
+    assert!(steps.windows(2).all(|w| at(w[0]) < at(w[1])), "{line}");
+    assert!(!line.contains("shown="), "{line}");
+}

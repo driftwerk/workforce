@@ -75,6 +75,9 @@ const STALLED: &str = "it went silent too long, so it was cut";
 /// what a turn ran on.
 const LANDING_FIRST: Duration = Duration::from_millis(250);
 const LANDING_MOST: Duration = Duration::from_secs(30);
+/// How long a round that owed no turn must take for its timing to be
+/// logged.
+const SLOW_ROUND: chrono::Duration = chrono::Duration::seconds(5);
 
 /// The hub's side of a conversation's turns: who its boss is now, the
 /// claim that keeps its turns one at a time across the fleet, and the
@@ -564,9 +567,11 @@ impl Runner {
         gives: &tokio::sync::Mutex<Gives>,
     ) -> Result<bool> {
         let store = self.bosses.store.as_ref();
+        let mut timing = Timing::starting(id, Utc::now());
         let Some(c) = store.conversation(id).await? else {
             return Ok(false);
         };
+        timing.read(&c);
         if !self.hands.conversing(&c) {
             return Ok(false);
         }
@@ -581,7 +586,8 @@ impl Runner {
         let Some(claim) = self.hands.claim(&c, slots)? else {
             return Ok(false);
         };
-        let ran = self.holding(id, gives).await;
+        timing.reached("claimed");
+        let ran = self.holding(id, gives, timing).await;
         drop(claim);
         if let Err(e) = self.freed(&c).await {
             tracing::warn!(conversation = %id, error = %format!("{e:#}"), "the channels waiting for a boss's slot weren't woken: the sweep wakes them");
@@ -589,19 +595,23 @@ impl Runner {
         ran
     }
 
-    /// Runs `id`'s turns, its claim held, while notices are pending.
+    /// Runs `id`'s turns, its claim held, while notices are pending, each
+    /// round timed by `timing` and the next from the one before.
     async fn holding(
         self: &Arc<Self>,
         id: Uuid,
         gives: &tokio::sync::Mutex<Gives>,
+        mut timing: Timing,
     ) -> Result<bool> {
         let store = self.bosses.store.as_ref();
         store.release(id, None).await?;
+        timing.reached("released");
         let mut between = false;
         loop {
             let Some(c) = store.conversation(id).await? else {
                 return Ok(true);
             };
+            timing.read(&c);
             if super::helpers::is_ended(&c) {
                 match super::helpers::ended(&self.bosses, &c).await? {
                     true => return Ok(true),
@@ -627,41 +637,45 @@ impl Runner {
                     return Ok(false);
                 }
             };
+            timing.reached("weighed");
             let pending = store.pending(id, ROUND_NOTICES).await?;
+            timing.reached("pending");
             if !matches!(self.due(&c, &pending).await?, Owed::Now) {
                 self.compact(c);
                 return Ok(true);
             }
+            timing.owes();
             if self.cancel.is_cancelled() {
                 return Ok(false);
             }
             if between {
                 self.compact(c.clone());
             }
-            if !self.turn(&c, &pending, gives, work).await? {
+            if !self.turn(&c, &pending, gives, work, &mut timing).await? {
                 return Ok(false);
             }
             between = true;
+            timing = Timing::starting(id, Utc::now());
         }
     }
 
-    /// One turn of `c` on `pending`, within `work`; whether the next goes
-    /// on at once: its notices were kept, or it was cut for going silent
-    /// and what it was given is answered afresh.
+    /// One turn of `c` on `pending`, within `work`, its steps noted in
+    /// `timing`; whether the next goes on at once: its notices were kept,
+    /// or it was cut for going silent and what it was given is answered
+    /// afresh.
     async fn turn(
         &self,
         c: &Conversation,
         pending: &[Notice],
         gives: &tokio::sync::Mutex<Gives>,
         work: Work,
+        timing: &mut Timing,
     ) -> Result<bool> {
         let store = self.bosses.store.as_ref();
-        let building = Utc::now();
-        let mut built = Vec::new();
         let mark = self.hands.context(c).await?;
-        built.push(("context", Utc::now()));
+        timing.reached("context");
         let kept = Held::of(self.hands.kept_context(c).await?);
-        built.push(("kept", Utc::now()));
+        timing.reached("kept");
         let owed = c.reseed || kept.context.as_ref() != Some(&mark);
         let given = match owed {
             true => BTreeMap::new(),
@@ -671,22 +685,25 @@ impl Runner {
             true => Some(owed_again(store, c, None, self.hands.timezone()).await?),
             false => None,
         };
-        built.push(("owed", Utc::now()));
+        timing.reached("owed");
         let turn = super::newer_word::turn_id(c.id, store.begin_turn(c.id).await?);
-        built.push(("numbered", Utc::now()));
+        timing.reached("numbered");
         let first = pending
             .iter()
             .find(|n| super::channels::wakes(&n.notice))
             .or(pending.first());
         let oldest = super::inbox::phones(first.map(std::slice::from_ref).unwrap_or_default());
         let pending = self.alike(pending, oldest).await;
-        built.push(("limited", Utc::now()));
+        timing.reached("limited");
         let batch = self.give(c, &pending, &turn).await?;
-        built.push(("given", Utc::now()));
+        timing.reached("given");
+        timing.given(&batch);
         if batch.is_empty() {
+            timing.ends("ungiven");
             return Ok(true);
         }
         if let Err(e) = self.shown(c, &batch, &turn).await {
+            timing.ends("unshown");
             self.failed(
                 c,
                 &format!("its notices couldn't be shown in its DM: {e:#}"),
@@ -694,9 +711,9 @@ impl Runner {
             .await?;
             return Ok(false);
         }
-        built.push(("shown", Utc::now()));
+        timing.reached("shown");
         super::channels::turning(c, &batch).await;
-        built.push(("turning", Utc::now()));
+        timing.reached("turning");
         let board = super::board::of(
             store,
             c,
@@ -705,14 +722,14 @@ impl Runner {
             self.hands.timezone(),
         )
         .await?;
-        built.push(("board", Utc::now()));
+        timing.reached("board");
         let promised = promised(
             crate::notices::installed().as_deref(),
             c,
             self.hands.timezone(),
         )
         .await;
-        built.push(("promised", Utc::now()));
+        timing.reached("promised");
         let (changed, given) = regive(
             [
                 Regiven {
@@ -751,9 +768,9 @@ impl Runner {
         if let Some(len) = boarded {
             turn.carries_board(len);
         }
-        let begun = Utc::now();
+        timing.begins(&turn);
         let ended = self.ran(c, &input, &turn, gives, work.clone()).await?;
-        timed(c, &batch, [building, begun], &built, &ended, &turn);
+        timing.ends(how(&ended));
         if !matches!(ended, Ended::Kept { .. }) && self.retired_now(c).await? {
             return Ok(true);
         }
@@ -1212,56 +1229,168 @@ impl Runner {
     }
 }
 
-/// Logs, under [`super::TIMING`], how long the turn of `c` given `batch`,
-/// its round built from `building` and begun at `begun`, took to end as
-/// `ended`: how long the person's words in it waited for it, for its round
-/// to be built and its run to be set up, each step by step (`built`, each
-/// step and when it was done), for its model's first reply and for the
-/// first words sent them.
-fn timed(
-    c: &Conversation,
-    batch: &[Notice],
-    [building, begun]: [DateTime<Utc>; 2],
-    built: &[(&str, DateTime<Utc>)],
-    ended: &Ended,
-    turn: &BossTurn,
-) {
-    let person = batch.iter().filter(|n| n.notice.kind == NoticeKind::Person);
-    let heard = person.clone().map(|n| n.recorded_at).min();
-    let since = |from: Option<DateTime<Utc>>, to: Option<DateTime<Utc>>| {
-        from.zip(to)
-            .map(|(from, to)| (to - from).num_milliseconds().max(0))
-    };
-    let (set_up, first_call) = turn.under_way();
-    let [set_up_steps, first_call_steps] = turn.steps_taken(begun);
-    let how = match ended {
+/// A round of a conversation's turns as it is timed, from its claim or
+/// the round before: each step it reached and, of the turn it ran, what
+/// it was given and how it ended. Logged however the round ends, unless
+/// it owed no turn and was quick.
+struct Timing {
+    conversation: Uuid,
+    role: Option<&'static str>,
+    from: DateTime<Utc>,
+    marks: Marks,
+    owed: bool,
+    given: Option<Given>,
+    run: Option<(DateTime<Utc>, Arc<BossTurn>)>,
+    ended: Option<(&'static str, DateTime<Utc>)>,
+}
+
+/// What a timed turn was given.
+struct Given {
+    notices: usize,
+    kinds: String,
+    person: usize,
+    heard: Option<DateTime<Utc>>,
+}
+
+impl Timing {
+    fn starting(conversation: Uuid, from: DateTime<Utc>) -> Self {
+        Self {
+            conversation,
+            role: None,
+            from,
+            marks: Marks::default(),
+            owed: false,
+            given: None,
+            run: None,
+            ended: None,
+        }
+    }
+
+    fn read(&mut self, c: &Conversation) {
+        self.role = Some(role_of(c));
+        self.reached("read");
+    }
+
+    fn reached(&mut self, step: &'static str) {
+        self.marks.reached(step);
+    }
+
+    fn owes(&mut self) {
+        self.owed = true;
+    }
+
+    fn given(&mut self, batch: &[Notice]) {
+        let person = batch.iter().filter(|n| n.notice.kind == NoticeKind::Person);
+        self.given = Some(Given {
+            notices: batch.len(),
+            kinds: kinds(batch),
+            person: person.clone().count(),
+            heard: person.map(|n| n.recorded_at).min(),
+        });
+    }
+
+    fn begins(&mut self, turn: &Arc<BossTurn>) {
+        self.run = Some((Utc::now(), Arc::clone(turn)));
+    }
+
+    fn ends(&mut self, how: &'static str) {
+        self.ended = Some((how, Utc::now()));
+    }
+}
+
+impl Drop for Timing {
+    fn drop(&mut self) {
+        let now = Utc::now();
+        if !self.owed && now - self.from < SLOW_ROUND {
+            return;
+        }
+        let since = |from: Option<DateTime<Utc>>, to: Option<DateTime<Utc>>| {
+            from.zip(to)
+                .map(|(from, to)| (to - from).num_milliseconds().max(0))
+        };
+        let (how, ended) = self.ended.unwrap_or(match self.owed {
+            true => ("unfinished", now),
+            false => ("unowed", now),
+        });
+        let begun = self.run.as_ref().map(|(at, _)| *at);
+        let turn = self.run.as_ref().map(|(_, turn)| turn);
+        let (set_up, first_call) = turn.map(|t| t.under_way()).unwrap_or_default();
+        let [set_up_steps, first_call_steps] = self
+            .run
+            .as_ref()
+            .map(|(begun, turn)| turn.steps_taken(*begun))
+            .unwrap_or_default();
+        let given = self.given.as_ref();
+        let heard = given.and_then(|g| g.heard);
+        tracing::info!(
+            target: super::TIMING,
+            conversation = %self.conversation,
+            main = self.role == Some("main"),
+            role = self.role.unwrap_or("unread"),
+            notices = given.map_or(0, |g| g.notices),
+            kinds = given.map_or("", |g| g.kinds.as_str()),
+            person = given.map_or(0, |g| g.person),
+            waited_ms = since(heard, begun),
+            built_ms = since(Some(self.from), begun.or(Some(ended))),
+            built_steps = %self.marks.taken(self.from),
+            set_up_ms = since(begun, set_up),
+            set_up_steps = %set_up_steps,
+            first_call_ms = since(begun, first_call),
+            first_call_steps = %first_call_steps,
+            first_words_ms = since(heard, turn.and_then(|t| t.first_words())),
+            took_ms = since(begun, Some(ended)),
+            ended = how,
+            "a boss turn ended"
+        );
+    }
+}
+
+/// How `ended` is said in a turn's timing.
+fn how(ended: &Ended) -> &'static str {
+    match ended {
         Ended::Kept { .. } => "kept",
         Ended::Stopped => "stopped",
         Ended::Cut => "cut",
         Ended::Unrun => "unrun",
         Ended::Stalled => "stalled",
         Ended::Failed(_) => "failed",
-    };
-    tracing::info!(
-        target: super::TIMING,
-        conversation = %c.id,
-        main = c.child.is_none(),
-        role = role_of(c),
-        notices = batch.len(),
-        kinds = %kinds(batch),
-        person = person.count(),
-        waited_ms = since(heard, Some(begun)),
-        built_ms = since(Some(building), Some(begun)),
-        built_steps = %super::closing::taken(building, built),
-        set_up_ms = since(Some(begun), set_up),
-        set_up_steps = %set_up_steps,
-        first_call_ms = since(Some(begun), first_call),
-        first_call_steps = %first_call_steps,
-        first_words_ms = since(heard, turn.first_words()),
-        took_ms = (Utc::now() - begun).num_milliseconds(),
-        ended = how,
-        "a boss turn ended"
-    );
+    }
+}
+
+/// The steps something reached, each as it was reached.
+#[derive(Default)]
+pub(super) struct Marks(Vec<(&'static str, DateTime<Utc>)>);
+
+impl Marks {
+    pub(super) fn reached(&mut self, step: &'static str) {
+        self.0.push((step, Utc::now()));
+    }
+
+    /// Those reached by `at`, and those after it: all of them while `at`
+    /// hasn't come.
+    pub(super) fn parted(&self, at: Option<DateTime<Utc>>) -> [Self; 2] {
+        let (by, after) = self
+            .0
+            .iter()
+            .copied()
+            .partition(|(_, reached)| at.is_none_or(|at| *reached <= at));
+        [Self(by), Self(after)]
+    }
+
+    /// How long each took, each from the one before it and the first from
+    /// `from`, as `step=ms`.
+    pub(super) fn taken(&self, from: DateTime<Utc>) -> String {
+        self.0
+            .iter()
+            .scan(from, |last, (step, at)| {
+                let ms = (*at - std::mem::replace(last, *at))
+                    .num_milliseconds()
+                    .max(0);
+                Some(format!("{step}={ms}"))
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    }
 }
 
 /// The main conversation of `c`, when `c` is a retired child.

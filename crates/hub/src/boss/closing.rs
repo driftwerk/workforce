@@ -21,6 +21,7 @@ use workforce_common::channels::desk::{DeskMark, Weight};
 use workforce_common::session::{estimate_tokens, MessageRole, Session, SessionMessage, WordsAt};
 
 use super::liveness::Liveness;
+use super::runner::Marks;
 use super::store::{BossStore, Conversation, NewNotice, Notice, NoticeKind};
 use super::work::asks;
 use crate::desk_crew::conversing::{route, Call};
@@ -69,7 +70,7 @@ pub(crate) struct BossTurn {
     /// When its engine first called its model.
     first_call: OnceLock<DateTime<Utc>>,
     /// Each step its setting up reached, and when, until its first call.
-    reached: Mutex<Vec<(&'static str, DateTime<Utc>)>>,
+    reached: Mutex<Marks>,
     /// How long, in bytes, the situation board its input carries is.
     board: Mutex<Option<usize>>,
     /// Where the person's words sit in its input at its start (`None`) and
@@ -265,7 +266,7 @@ impl BossTurn {
     /// calls its model.
     pub(crate) fn reached(&self, step: &'static str) {
         if self.first_call.get().is_none() {
-            self.reached.lock().push((step, Utc::now()));
+            self.reached.lock().reached(step);
         }
     }
 
@@ -274,16 +275,8 @@ impl BossTurn {
     /// after it, until its first call.
     pub(crate) fn steps_taken(&self, begun: DateTime<Utc>) -> [String; 2] {
         let set_up = self.set_up.get().copied();
-        let (before, after): (Vec<_>, Vec<_>) = self
-            .reached
-            .lock()
-            .iter()
-            .copied()
-            .partition(|(_, at)| set_up.is_none_or(|set_up| *at <= set_up));
-        [
-            taken(begun, &before),
-            taken(set_up.unwrap_or(begun), &after),
-        ]
+        let [before, after] = self.reached.lock().parted(set_up);
+        [before.taken(begun), after.taken(set_up.unwrap_or(begun))]
     }
 
     /// When its run was set up, and when its engine first called its model.
@@ -811,21 +804,6 @@ fn acts(tool: &str, input: &serde_json::Value) -> bool {
     }
 }
 
-/// How long each of `marks` took, each from the one before it and the
-/// first from `from`, as `step=ms`.
-pub(super) fn taken(from: DateTime<Utc>, marks: &[(&str, DateTime<Utc>)]) -> String {
-    marks
-        .iter()
-        .scan(from, |last, (step, at)| {
-            let ms = (*at - std::mem::replace(last, *at))
-                .num_milliseconds()
-                .max(0);
-            Some(format!("{step}={ms}"))
-        })
-        .collect::<Vec<_>>()
-        .join(",")
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use std::slice::from_ref;
@@ -864,19 +842,6 @@ pub(crate) mod tests {
             ended_well: None,
             phone: None,
         }
-    }
-
-    #[test]
-    fn each_step_set_up_is_timed_from_the_one_before_it() {
-        let at = |ms| DateTime::UNIX_EPOCH + chrono::Duration::milliseconds(ms);
-        assert_eq!(
-            taken(
-                at(0),
-                &[("live", at(120)), ("prompt", at(920)), ("tools", at(900))]
-            ),
-            "live=120,prompt=800,tools=0"
-        );
-        assert_eq!(taken(at(0), &[]), "");
     }
 
     #[test]
