@@ -1956,8 +1956,10 @@ impl Ends {
     }
 }
 
-/// `test` with [`Ends`], Act fully in force by the home's own takes.
-async fn at_both_ends<F: std::future::Future<Output = ()>>(test: impl FnOnce(Ends) -> F) {
+/// `test` with [`Ends`], Act fully in force by the home's own takes. Shared,
+/// so a test that names only some of its fields still holds them all: the
+/// link and the folders last until it ends.
+async fn at_both_ends<F: std::future::Future<Output = ()>>(test: impl FnOnce(Arc<Ends>) -> F) {
     super::conversing::with_stores(|home_pool, store| async move {
         with_test_pool(workforce_desk::store::build_pool, |pool| async move {
             let dirs = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -1978,13 +1980,13 @@ async fn at_both_ends<F: std::future::Future<Output = ()>>(test: impl FnOnce(End
                     .then_some(())
             })
             .await;
-            test(Ends {
+            let ends = Ends {
                 boss,
                 b,
                 link,
                 _dirs: dirs,
-            })
-            .await;
+            };
+            test(Arc::new(ends)).await;
         })
         .await;
     })

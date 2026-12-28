@@ -2718,11 +2718,13 @@ async fn a_merge_not_checked_in_time_after_its_bosss_home_was_waited_for_doesnt_
         let tools = base.join("tools");
         std::fs::create_dir_all(&tools).unwrap();
         // GitHub takes as long as `takes` says, then says a check failed.
+        // `reading` holds the process that reads the checks.
         let takes = |secs: u32| std::fs::write(base.join("takes"), secs.to_string()).unwrap();
         workforce_common::executable::write(
             &tools.join("gh"),
             &format!(
-                "#!/bin/sh\nsleep \"$(cat '{}/takes')\"\ncase \"$2\" in\n\
+                "#!/bin/sh\ncase \"$2\" in *check-runs*) echo $$ > '{0}/reading' ;; esac\n\
+                 sleep \"$(cat '{0}/takes')\"\ncase \"$2\" in\n\
                  *check-runs*) echo '{{\"check_runs\":[{{\"name\":\"test\",\"status\":\"completed\",\"conclusion\":\"failure\"}}]}}' ;;\n\
                  *) echo '{{\"statuses\":[]}}' ;;\nesac\n",
                 base.display()
@@ -2755,7 +2757,15 @@ async fn a_merge_not_checked_in_time_after_its_bosss_home_was_waited_for_doesnt_
         let began = std::time::Instant::now();
         let said = hook(&d, s, unasked(&merge)).await;
         let took = began.elapsed();
+        let pid = std::fs::read_to_string(base.join("reading")).unwrap();
+        let pid: libc::pid_t = pid.trim().parse().unwrap();
+        // SAFETY: signal 0 only asks whether the process exists.
+        let still_read = unsafe { libc::kill(pid, 0) } == 0;
         back.await.unwrap();
+        // Answered while GitHub was still being read, which Desk gives up on
+        // only later: one that waited for that to end is late, though it is
+        // refused in the same words.
+        assert!(still_read, "answered only once GitHub was given up on: {took:?}");
         assert!(took < Duration::from_secs(22), "not waited for: {took:?}");
         assert!(took > Duration::from_secs(7), "GitHub was asked: {took:?}");
         assert_eq!(why(&said), NOT_READ_IN_TIME);
