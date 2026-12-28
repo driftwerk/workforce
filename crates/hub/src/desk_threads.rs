@@ -222,7 +222,7 @@ impl Family {
     /// `owner`'s family with the boss `agent` on the hub `state` is, when
     /// `agent` is a boss of theirs here.
     pub(crate) async fn of(
-        state: &Arc<GatewayState>,
+        state: &GatewayState,
         owner: &str,
         agent: &str,
     ) -> eyre::Result<Option<Self>> {
