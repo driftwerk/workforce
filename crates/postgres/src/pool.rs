@@ -182,9 +182,10 @@ impl PostgresPool {
     /// Borrow a connection as [`Self::get`] does, trying again while the pool
     /// gives none in time, until `within` is spent, or the pool's own borrow
     /// wait when that is longer: for a write that must land, which a pool
-    /// busy for a while only delays. No try waits for a connection to be
-    /// given back or opened past what is left; a new one's session setup may
-    /// take its own connect wait more.
+    /// busy for a while only delays. Each try waits for a connection to be
+    /// given back, and to be opened, no longer than what is left as it
+    /// begins; one given back late and then opened, or a new one's session
+    /// setup, may run past the deadline by up to the connect wait.
     pub async fn get_within(
         &self,
         within: Duration,
@@ -804,7 +805,7 @@ mod wait_pg_tests {
             let pool = PostgresPool::from_config(&PostgresConfig {
                 pool_size: 1,
                 waits: PoolWaits {
-                    borrow: SHORT * 2,
+                    borrow: Duration::from_secs(1),
                     ..PoolWaits::default()
                 },
                 ..config
@@ -812,13 +813,14 @@ mod wait_pg_tests {
             .unwrap();
             let held = pool.get().await.unwrap();
             let began = Instant::now();
-            let given_up = tokio::time::timeout(BOUND, pool.get_within(SHORT * 3))
-                .await
-                .expect("given up once its own wait is spent");
+            let given_up =
+                tokio::time::timeout(BOUND, pool.get_within(Duration::from_millis(1200)))
+                    .await
+                    .expect("given up once its own wait is spent");
             assert!(given_up.is_err(), "no connection while the one is held");
             let waited = began.elapsed();
             assert!(
-                waited > SHORT * 2 && waited < SHORT * 3 + SHORT / 2,
+                waited > Duration::from_secs(1) && waited < Duration::from_millis(1800),
                 "given up as its wait was spent: {waited:?}"
             );
 

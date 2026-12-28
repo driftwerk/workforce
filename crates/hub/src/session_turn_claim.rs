@@ -18,6 +18,11 @@ use workforce_common::session::SessionStore;
 /// becomes claimable within minutes.
 const TURN_CLAIM_TTL_SECS: u64 = 900;
 
+/// How long a caller waits on a claim's release: the store goes on trying a
+/// release a busy pool held up after its caller moved on, so a turn's end is
+/// held up no longer than a write is.
+pub(crate) const RELEASE_AWAITED: Duration = Duration::from_secs(30);
+
 use crate::hub_core::live_turns::TURN_STILL_RUNNING;
 
 /// Refusal because another hub instance holds a live claim for the session.
@@ -195,9 +200,10 @@ impl Drop for SessionTurnClaim {
     }
 }
 
-/// Release `claim_id` on `session_id` and wait for the store. A superseded or
-/// already-released id is a no-op, so this is safe beside the guard's own
-/// release on drop.
+/// Release `claim_id` on `session_id` and wait for the store, for
+/// [`RELEASE_AWAITED`] at most: a release still waiting on a busy pool then
+/// lands after the caller moves on. A superseded or already-released id is a
+/// no-op, so this is safe beside the guard's own release on drop.
 pub(crate) async fn release_claim(
     sessions: &Arc<dyn SessionStore>,
     session_id: &str,
@@ -208,12 +214,17 @@ pub(crate) async fn release_claim(
         session_id.to_string(),
         claim_id.to_string(),
     );
-    if let Err(e) = tokio::task::spawn_blocking(move || {
-        release_blocking(sessions.as_ref(), &session_id, &claim_id)
-    })
-    .await
-    {
-        warn!(error = %e, "Releasing session turn claim did not complete");
+    let releasing = tokio::task::spawn_blocking({
+        let session_id = session_id.clone();
+        move || release_blocking(sessions.as_ref(), &session_id, &claim_id)
+    });
+    match tokio::time::timeout(RELEASE_AWAITED, releasing).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => warn!(error = %e, "Releasing session turn claim did not complete"),
+        Err(_) => warn!(
+            session_id = %session_id,
+            "Releasing session turn claim goes on after its turn moved on"
+        ),
     }
 }
 

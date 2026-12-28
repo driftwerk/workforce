@@ -12,7 +12,7 @@ use workforce_core::desk::Doing;
 
 /// How long any turn may go unheard, no tool of its running, before it is
 /// cut as stalled: what Desk calls stuck. The sessions store's
-/// `MUST_LAND_WAIT` is held under it.
+/// `TURN_END_WAIT` is held under it.
 pub(crate) const STALL: Duration = Duration::from_secs(3 * 60);
 /// How long a turn says nothing the person can read before Desk is shown
 /// what it is doing.
@@ -261,15 +261,18 @@ mod tests {
         );
     }
 
-    /// DW-1302: a turn whose end waits out a busy pool, and then the borrow
-    /// wait of a write after it, is never cut as stalled meanwhile.
+    /// DW-1302: a turn whose end waits out a busy pool, and then the writes
+    /// it waits on after its save (its journal cleared and its record ended,
+    /// each held to the pool's borrow and connect waits) and its claim's
+    /// release, is never cut as stalled meanwhile.
     #[cfg(feature = "postgres")]
     #[test]
     fn a_turns_end_waiting_on_a_busy_pool_stays_under_the_stall_cut() {
         let waits = workforce_postgres::PoolWaits::default();
-        assert!(
-            workforce_common::session_postgres::MUST_LAND_WAIT + waits.borrow + waits.connect
-                < STALL
-        );
+        let write = waits.borrow + waits.connect;
+        let ending = workforce_common::session_postgres::TURN_END_WAIT
+            + write * 2
+            + crate::session_turn_claim::RELEASE_AWAITED;
+        assert!(ending < STALL, "{ending:?}");
     }
 }

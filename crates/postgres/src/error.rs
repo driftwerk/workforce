@@ -130,14 +130,15 @@ mod tests {
 
     #[test]
     fn only_what_may_pass_is_transient() {
-        let transient = |e: &(dyn std::error::Error + 'static)| is_transient(e);
-        assert!(transient(&PostgresError::Pool("no slot in time".into())));
-        assert!(transient(&PostgresError::LockNotAvailable("held".into())));
-        assert!(transient(&std::io::Error::from(
+        assert!(is_transient(&PostgresError::Pool("no slot in time".into())));
+        assert!(is_transient(&PostgresError::LockNotAvailable(
+            "held".into()
+        )));
+        assert!(is_transient(&std::io::Error::from(
             std::io::ErrorKind::ConnectionReset
         )));
-        assert!(!transient(&PostgresError::Query("syntax".into())));
-        assert!(!transient(&PostgresError::Config("no user".into())));
-        assert!(!transient(&std::fmt::Error));
+        assert!(!is_transient(&PostgresError::Query("syntax".into())));
+        assert!(!is_transient(&PostgresError::Config("no user".into())));
+        assert!(!is_transient(&std::fmt::Error));
     }
 }

@@ -79,14 +79,18 @@ pub const HEARTBEAT_STALE_SECS: u64 = 90;
 /// hub has no tenants, so all of its rows carry this value.
 const DEFAULT_TENANT: &str = "default";
 
-/// How long a write that must land waits for a connection while the pool is
-/// busy, where the pool's own borrow wait would give it up: a turn's end,
-/// whose save given up loses the turn's answer from its conversation, and
-/// the release of a turn's claim, which given up holds the session from
-/// every replica until the claim's TTL. Any other save tries once. With the
-/// borrow wait of the writes after it, it stays under the hub's stall cut,
-/// so a turn ending on a busy pool is never cut as stalled.
-pub const MUST_LAND_WAIT: Duration = Duration::from_secs(2 * 60);
+/// How long a turn's end waits for a connection while the pool is busy,
+/// where the pool's own borrow wait would give it up: its save given up
+/// loses the turn's answer from its conversation. Any other save is held to
+/// the pool's own waits. Held, with the writes the turn waits on after it,
+/// under the hub's stall cut, so a turn ending on a busy pool is not cut as
+/// stalled meanwhile.
+pub const TURN_END_WAIT: Duration = Duration::from_secs(45);
+
+/// How long a turn claim's release waits for a connection while the pool is
+/// busy: given up, the claim holds the session from every replica until its
+/// TTL, so it is tried for most of that.
+const CLAIM_RELEASE_WAIT: Duration = Duration::from_secs(10 * 60);
 
 /// Postgres backend for the conversation session store. Shared across all
 /// agents on one pool; every query is scoped by `tenant_id` and `agent_id`.
@@ -724,7 +728,7 @@ impl SessionStore for PostgresSessionStore {
     }
 
     fn save_turn_end(&self, session: &mut Session, owned: &[&str]) -> Result<()> {
-        self.saved_refreshing(session, owned, MUST_LAND_WAIT)
+        self.saved_refreshing(session, owned, TURN_END_WAIT)
     }
 
     fn save_if_current(&self, session: &Session, owned: &[&str]) -> Result<bool> {
@@ -1156,7 +1160,7 @@ impl SessionStore for PostgresSessionStore {
 
     fn release_turn_claim(&self, session_id: &str, claim_id: &str) -> Result<()> {
         self.block_on(async move {
-            let mut conn = self.pool.get_within(MUST_LAND_WAIT).await?;
+            let mut conn = self.pool.get_within(CLAIM_RELEASE_WAIT).await?;
             let scoped = self.scope(&mut conn).await?;
             scoped
                 .execute(
