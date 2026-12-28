@@ -79,7 +79,7 @@ pub(crate) fn lane_of(notice: &NewNotice) -> Lane {
 /// Which of its pending notices a round of a conversation with lanes takes
 /// first (DW-1302 §3.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Heard {
+pub enum Heard {
     /// The person's own words: to it, or to a child that can't answer them.
     Words,
     /// Main's whole lane.

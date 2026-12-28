@@ -359,16 +359,20 @@ pub(crate) async fn noticed(
     if let Some(notice) = store.noticed(main, dedupe).await? {
         return Ok(Some(notice));
     }
-    match watch_of(store, main).await? {
+    match watch_of(store, main, true).await? {
         Some(watch) => store.noticed(watch.id, dedupe).await,
         None => Ok(None),
     }
 }
 
-/// `main`'s Watch, however it stands: a family has one at most.
-pub(crate) async fn watch_of(store: &dyn BossStore, main: Uuid) -> Result<Option<Conversation>> {
+/// `main`'s Watch, archived too when `archived`: a family has one at most.
+pub(crate) async fn watch_of(
+    store: &dyn BossStore,
+    main: Uuid,
+    archived: bool,
+) -> Result<Option<Conversation>> {
     Ok(store
-        .children(main, true)
+        .children(main, archived)
         .await?
         .into_iter()
         .find(Conversation::is_watch))
@@ -377,7 +381,7 @@ pub(crate) async fn watch_of(store: &dyn BossStore, main: Uuid) -> Result<Option
 /// `main`'s Watch while it watches: open, and not paused with its
 /// family's channels off.
 pub(crate) async fn watching(store: &dyn BossStore, main: Uuid) -> Result<Option<Conversation>> {
-    Ok(watch_of(store, main).await?.filter(|c| {
+    Ok(watch_of(store, main, false).await?.filter(|c| {
         c.is_open_watch() && c.pause.as_ref().is_none_or(|p| p.why != PauseWhy::Channels)
     }))
 }
@@ -394,7 +398,7 @@ pub(crate) async fn kept_watch(
     sessions: &dyn SessionStore,
     main: &Conversation,
 ) -> Result<Conversation> {
-    let open = watch_of(bosses.store.as_ref(), main.id)
+    let open = watch_of(bosses.store.as_ref(), main.id, false)
         .await?
         .filter(Conversation::is_open_watch);
     match open {

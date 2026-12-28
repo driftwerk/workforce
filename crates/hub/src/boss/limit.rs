@@ -593,14 +593,15 @@ impl Limits {
         Ok(Round::Run(r.work))
     }
 
-    /// Keeps `crossed`, recorded for `main`, for its Watch too, which
-    /// drives the sessions a crossing holds back (DW-1302 §3.2).
-    async fn watch_told(&self, main: &Conversation, crossed: &NewNotice) -> Result<()> {
+    /// Keeps `told`, of the person's limit and recorded for their family,
+    /// for `main`'s Watch too, which drives the sessions the limit holds
+    /// back (DW-1302 §3.2): once, however often told.
+    async fn watch_told(&self, main: &Conversation, told: &NewNotice) -> Result<()> {
         if let Some(watch) = super::channels::watching(self.store.as_ref(), main.id).await? {
             self.store
                 .record(&NewNotice {
                     conversation: watch.id,
-                    ..crossed.clone()
+                    ..told.clone()
                 })
                 .await?;
         }
@@ -675,17 +676,17 @@ impl Limits {
         let until = r.held.as_ref().map(|h| h.until);
         if let Some(until) = until {
             self.store.go_on(id, Some(until)).await?;
-            self.store
-                .record(&notice(
-                    id,
-                    format!("limit-go-on:{}", until.timestamp()),
-                    format!(
-                        "The person said go on: start new sessions past their plan limit until {}.",
-                        at_time(until, now, tz)
-                    ),
-                    now,
-                ))
-                .await?;
+            let said = notice(
+                id,
+                format!("limit-go-on:{}", until.timestamp()),
+                format!(
+                    "The person said go on: start new sessions past their plan limit until {}.",
+                    at_time(until, now, tz)
+                ),
+                now,
+            );
+            self.store.record(&said).await?;
+            self.watch_told(&self.main_of(&c).await?, &said).await?;
         }
         if c.pause.as_ref().is_some_and(|p| p.why == PauseWhy::Runaway) {
             self.hub.release(&c, &r.work);

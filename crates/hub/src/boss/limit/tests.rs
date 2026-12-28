@@ -573,6 +573,41 @@ async fn with_the_setting_off_it_pauses_as_asked_and_is_back_once_when_under() {
     ));
 }
 
+/// DW-1302 §3.2: Watch, which drives the sessions, hears of a crossing of
+/// the person's limit and of their go on as main does, once.
+#[tokio::test]
+async fn watch_hears_the_limit_crossed_and_the_go_on_beside_main() {
+    let install = Install::new(memory(), None);
+    let (a, limits) = install.replica();
+    let c = install.conversation().await;
+    let watch = install
+        .store()
+        .ensure_watch(Uuid::new_v4(), &c, "watch-row")
+        .await
+        .unwrap();
+    read(&a, 96.0);
+    for round in [&c, &watch] {
+        assert!(matches!(
+            limits.before_round(round).await.unwrap(),
+            Round::Run(_)
+        ));
+    }
+    let crossed = install.limit_notices(watch.id).await;
+    assert_eq!(crossed.len(), 1, "{crossed:?}");
+    assert!(
+        crossed[0].contains("crew.start refuses them"),
+        "{}",
+        crossed[0]
+    );
+
+    limits.go_on(c.id).await.unwrap();
+    assert!(install
+        .limit_notices(watch.id)
+        .await
+        .iter()
+        .any(|t| t.starts_with("The person said go on")));
+}
+
 #[tokio::test]
 async fn going_on_lifts_the_start_refusal_and_a_limit_pause() {
     let install = Install::new(memory(), Some((95.0, Some(false))));

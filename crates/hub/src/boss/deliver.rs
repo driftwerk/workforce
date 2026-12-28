@@ -294,15 +294,16 @@ pub(crate) fn needs_you(cadence: &Cadence, now: DateTime<Utc>, tz: &Tz) -> Stamp
 }
 
 /// What of `saying` Watch, Desk's own lane, never puts before the person
-/// at once (DW-1302 §3.2): all but its answer to them, a problem and what
-/// needs them waits for the roundup where their settings would post it now,
-/// so its work never crowds their chat.
+/// at once (DW-1302 §3.2): all but its answer to them, a problem, what
+/// needs them and its having stopped waits for the roundup where their
+/// settings would post it now, so its work never crowds their chat.
 fn braked(c: &Conversation, saying: Saying) -> Option<HeldKind> {
     let at_once = matches!(
         saying,
         Saying::Answer
             | Saying::NeedsYou
-            | Saying::Report(EventKind::Problem | EventKind::NeedsYou)
+            | Saying::Stopped
+            | Saying::Report(EventKind::Problem | EventKind::NeedsYou | EventKind::Stopped)
     );
     c.child
         .as_ref()
@@ -586,7 +587,7 @@ mod tests {
 
     /// DW-1302 H1: Watch's words wait for the roundup even when the
     /// person hears everything as it happens, but its problems, what needs
-    /// the person and its answer to them; main's go as their settings say,
+    /// the person, its having stopped and its answer to them; main's go as their settings say,
     /// and what those keep Watch's keeps as they do.
     #[tokio::test]
     async fn watch_puts_only_problems_needs_and_answers_before_the_person_at_once() {
@@ -608,7 +609,6 @@ mod tests {
         for saying in [
             Saying::Report(EventKind::Finished),
             Saying::Report(EventKind::Progress),
-            Saying::Stopped,
         ] {
             let (d, stamp) =
                 delivered(&store, &watch, &all, &word(saying, "PR #620 merged.")).await;
@@ -618,6 +618,7 @@ mod tests {
         for saying in [
             Saying::Answer,
             Saying::NeedsYou,
+            Saying::Stopped,
             Saying::Report(EventKind::Problem),
             Saying::Report(EventKind::NeedsYou),
         ] {
