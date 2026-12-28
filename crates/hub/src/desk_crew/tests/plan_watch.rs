@@ -836,8 +836,9 @@ async fn what_closing_a_session_leaves_is_read_for_the_person_as_its_boss_reads_
 /// roundup says the goal once, however many spells it was noted in, and
 /// nothing else is said to them.
 ///
-/// The night is a hundred seconds, and the window is what moves: each spell
-/// lasts until the test ends it.
+/// The night is a hundred seconds, and the window is what moves. The clock
+/// still runs: all four spells have to be seen within about eighty seconds
+/// of the goal being aged, before the next one comes due.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_night_of_22_november() {
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
