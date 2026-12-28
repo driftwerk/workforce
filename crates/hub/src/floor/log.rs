@@ -194,7 +194,7 @@ where
     let mut tried = 1;
     loop {
         match apply().await {
-            Err(e) if tried < TRIES && passing(&e) => {
+            Err(e) if tried < TRIES && workforce_postgres::passes(&e) => {
                 tokio::time::sleep(wait).await;
                 wait *= 2;
                 tried += 1;
@@ -202,13 +202,6 @@ where
             answered => return answered,
         }
     }
-}
-
-/// Whether `e` is one a moment can clear: no connection to be had or kept,
-/// or Postgres giving up on a lock, a serialization, a deadlock or its own
-/// load.
-fn passing(e: &eyre::Report) -> bool {
-    e.chain().any(workforce_postgres::is_transient)
 }
 
 #[async_trait]
@@ -313,7 +306,7 @@ mod tests {
 
         let (answered, tries, took) =
             tried(vec![pool_timeout(), pool_timeout(), pool_timeout()]).await;
-        assert!(passing(&answered.unwrap_err()));
+        assert!(workforce_postgres::passes(&answered.unwrap_err()));
         assert_eq!(
             (tries, took),
             (TRIES as usize, RETRY_FIRST * 3),
@@ -325,11 +318,11 @@ mod tests {
         )
         .into())])
         .await;
-        assert!(!passing(&answered.unwrap_err()));
+        assert!(!workforce_postgres::passes(&answered.unwrap_err()));
         assert_eq!((tries, took), (1, Duration::ZERO), "dropped at once");
 
         let lost = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
-        assert!(passing(
+        assert!(workforce_postgres::passes(
             &eyre::Report::new(lost).wrap_err("writing the turn")
         ));
     }

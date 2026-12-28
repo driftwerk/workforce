@@ -945,7 +945,7 @@ impl Runner {
                 Ok(done) => return Ok(done),
                 Err(e) => e,
             };
-            if !passing(&error) || tokio::time::Instant::now() + wait > until {
+            if !workforce_postgres::passes(&error) || tokio::time::Instant::now() + wait > until {
                 return Err(error);
             }
             tracing::warn!(write = what, error = %format!("{error:#}"), retry_in = ?wait, "a write settling a boss turn didn't land: it is tried again");
@@ -1384,12 +1384,6 @@ impl Drop for Timing {
             "a boss turn ended"
         );
     }
-}
-
-/// Whether `error` may pass if what failed is tried again: the store was
-/// away for a moment, not refusing it.
-fn passing(error: &eyre::Report) -> bool {
-    error.chain().any(workforce_postgres::is_transient)
 }
 
 /// How `ended` is said in a turn's timing.

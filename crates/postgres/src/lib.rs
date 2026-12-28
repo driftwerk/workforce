@@ -47,6 +47,20 @@ mod pool;
 
 #[cfg(feature = "postgres")]
 pub use error::{is_transient, PostgresError};
+
+/// Whether `error`, or what caused it, may pass if what failed is tried
+/// again ([`is_transient`]).
+#[cfg(feature = "postgres")]
+pub fn passes(error: &eyre::Report) -> bool {
+    error.chain().any(is_transient)
+}
+
+/// Whether `error` may pass if what failed is tried again: only a Postgres
+/// store's failures do.
+#[cfg(not(feature = "postgres"))]
+pub fn passes(_error: &eyre::Report) -> bool {
+    false
+}
 #[cfg(feature = "postgres")]
 pub use held::HeldTransaction;
 #[cfg(feature = "postgres")]
