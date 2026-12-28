@@ -1199,7 +1199,7 @@ async fn one_reply_to_two_messages_reaches_the_person_once_and_neither_comes_bac
 
         assert_eq!(closing, Closing::Answered);
         assert_eq!(told(&main.rows(c)), [BOTH], "told once");
-        assert!(asks::after_turn(store.as_ref(), c)
+        assert!(asks::after_turn(store.as_ref(), c, &asks::Ran::default())
             .await
             .unwrap()
             .is_empty());
@@ -1407,7 +1407,9 @@ async fn one_reply_to_two_messages_while_their_work_goes_on_closes_neither() {
 
         let bosses = crate::boss::Bosses::local(Arc::clone(&store));
         close_replied(&bosses, c, &turn, &left, Some(&reply), &[]).await;
-        asks::after_turn(store.as_ref(), c).await.unwrap();
+        asks::after_turn(store.as_ref(), c, &asks::Ran::default())
+            .await
+            .unwrap();
 
         for key in ["dm:m1", "dm:m2"] {
             let ask = store.item(asks::ask_id(c.id, key)).await.unwrap().unwrap();
