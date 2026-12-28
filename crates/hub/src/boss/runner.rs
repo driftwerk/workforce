@@ -1400,16 +1400,8 @@ impl Drop for Timing {
 
 /// Whether `error` may pass if what failed is tried again: the store was
 /// away for a moment, not refusing it.
-#[cfg(any(feature = "postgres", test))]
 fn passing(error: &eyre::Report) -> bool {
     error.chain().any(workforce_postgres::is_transient)
-}
-
-/// Whether `error` may pass if what failed is tried again: never, where
-/// the only store is the process's own.
-#[cfg(not(any(feature = "postgres", test)))]
-fn passing(_: &eyre::Report) -> bool {
-    false
 }
 
 /// How `ended` is said in a turn's timing.

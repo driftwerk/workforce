@@ -226,7 +226,7 @@ impl Rows {
 fn spend(failing: &std::sync::atomic::AtomicUsize) -> Result<()> {
     use std::sync::atomic::Ordering;
     match failing.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)) {
-        Ok(_) => Err(workforce_postgres::PostgresError::Pool(
+        Ok(_) => Err(workforce_postgres::PostgresError::Starved(
             "the store can't be written to".into(),
         )
         .into()),

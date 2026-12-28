@@ -2937,7 +2937,7 @@ async fn only_a_write_the_store_was_away_for_is_tried_again() {
     let landed = r
         .landed(until, "away", move || async move {
             match tried() {
-                1 | 2 => Err(workforce_postgres::PostgresError::Pool("no slot".into()).into()),
+                1 | 2 => Err(workforce_postgres::PostgresError::Starved("no slot".into()).into()),
                 n => Ok(n),
             }
         })
@@ -2954,7 +2954,7 @@ async fn a_write_the_store_stays_away_for_is_given_up_at_the_deadline() {
     let began = tokio::time::Instant::now();
     let away = r
         .landed(began + Duration::from_millis(600), "away", || async {
-            Err::<(), _>(workforce_postgres::PostgresError::Pool("no slot".into()).into())
+            Err::<(), _>(workforce_postgres::PostgresError::Starved("no slot".into()).into())
         })
         .await;
     assert!(away.is_err());
