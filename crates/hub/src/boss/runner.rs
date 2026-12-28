@@ -123,9 +123,6 @@ pub(crate) trait Hands: Send + Sync {
     async fn limited(&self, phones: HashSet<Uuid>) -> HashSet<Uuid>;
     /// Shows `given`, notices of `c` a round gave it, in its DM.
     async fn show(&self, c: &Conversation, given: &[Notice]) -> Result<()>;
-    /// Whether `c`'s person was told anything since `since` where `ask`
-    /// was asked ([`super::dm::told_since`]).
-    fn told_since(&self, c: &Conversation, ask: &WorkItem, since: DateTime<Utc>) -> bool;
     /// The Watch of `c`, open, made at its first need, when `c` is a main
     /// conversation that keeps one ([`super::channels::keeps_watch`]): what
     /// of main's notices is Watch's lane goes to it ([`super::inbox::lane`]).
@@ -905,7 +902,6 @@ impl Runner {
         let regiven = (!regiven.is_empty()).then(|| regiven.join("\n\n"));
         let (input, words) = laid_out(regiven.as_deref(), &batch, self.hands.timezone());
         let turn = BossTurn::new(turn, &batch);
-        self.release(c, &turn, &batch).await;
         turn.began_at(store.now().await?);
         turn.lays_out(None, words);
         turn.regives(owed_whole.map(|o| o.words).unwrap_or_default());
@@ -943,7 +939,7 @@ impl Runner {
                     tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the channels whose work closed weren't marked done");
                 }
                 if !stopped {
-                    self.carry_on(c, &turn).await;
+                    self.carry_on(c, &batch).await;
                 }
                 true
             }
@@ -1189,33 +1185,14 @@ impl Runner {
             .await;
     }
 
-    /// Releases, for `turn` of `c` to answer, the asks waiting on the work
-    /// whose end `given` tells ([`work::asks::work_ended`]): before it runs,
-    /// so its reply closes them. Those not released come back when they
-    /// were due.
-    async fn release(&self, c: &Conversation, turn: &BossTurn, given: &[Notice]) {
-        match work::asks::work_ended(self.bosses.store.as_ref(), c, given).await {
-            Ok(released) => turn.released(released),
-            Err(e) => {
-                tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the asks waiting on work a turn heard end weren't released");
-            }
-        }
-    }
-
-    /// Leaves `c`'s work list owing what its kept `turn` left undone: the
-    /// asks released for it settled ([`work::asks::settle`]), and the rest
-    /// as [`work::asks::after_turn`] has it; and gives up on each ask the
+    /// Leaves `c`'s work list owing what its kept turn, given `given`, left
+    /// undone ([`work::asks::after_turn`]), and gives up on each ask the
     /// boss stalled on.
-    async fn carry_on(&self, c: &Conversation, turn: &BossTurn) {
+    async fn carry_on(&self, c: &Conversation, given: &[Notice]) {
         if c.child.is_none() {
             self.hands.keep_up(c).await;
         }
-        let store = self.bosses.store.as_ref();
-        let told = |ask: &WorkItem, since: DateTime<Utc>| self.hands.told_since(c, ask, since);
-        if let Err(e) = work::asks::settle(store, &turn.released_asks(), &told).await {
-            tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the asks a turn heard the work of end weren't settled");
-        }
-        let asks = work::asks::after_turn(store, c).await;
+        let asks = work::asks::after_turn(self.bosses.store.as_ref(), c, given).await;
         self.give_up(c, asks).await;
     }
 
@@ -1476,7 +1453,6 @@ impl Runner {
             turn.before(),
         );
         turn.followed_up(&given_as(&give), &batch);
-        self.release(&c, &turn, &batch).await;
         turn.lays_out(Some(&given_as(&give)), words);
         let taken = self.hands.follow_up(&c, text, given_as(&give)).await;
         tracing::info!(

@@ -301,7 +301,7 @@ pub(super) fn resolved(items: &[WorkItem], said: &str) -> Result<Uuid, String> {
 }
 
 /// The short name an item is given by: the start of its id.
-pub(crate) fn handle(id: Uuid) -> String {
+pub(super) fn handle(id: Uuid) -> String {
     id.to_string()[..HANDLE].to_string()
 }
 
@@ -833,16 +833,13 @@ pub struct Told {
 
 /// Records the `due` notice of up to `limit` items whose time has come,
 /// each once however many replicas sweep, past the items in `skipping`
-/// (ones that failed of late), so they never hold up the rest. An ask whose
-/// work was never heard to end has no notice: it is released to come back
-/// to the boss now, as one whose work ended ([`asks::work_ended`]).
+/// (ones that failed of late), so they never hold up the rest.
 pub async fn tell_due(
     store: &dyn BossStore,
     limit: usize,
     skipping: &HashSet<Uuid>,
 ) -> Result<Told> {
     let mut told = Told::default();
-    let now = store.now().await?;
     let due = store.due_items(limit + skipping.len()).await?;
     for item in due
         .into_iter()
@@ -850,18 +847,10 @@ pub async fn tell_due(
         .take(limit)
     {
         let Some(due_at) = item.due_at else { continue };
-        let fired = match asks::work_waited(&item) {
-            Some(waits_on) => store
-                .back_from_work(item.id, waits_on, now)
-                .await
-                .map(|_| None),
-            None => {
-                store
-                    .fire_due(item.id, due_at, &due_notice(&item, due_at))
-                    .await
-            }
-        };
-        match fired {
+        match store
+            .fire_due(item.id, due_at, &due_notice(&item, due_at))
+            .await
+        {
             Ok(Some(seq)) => told.told.push((item.acting(), seq)),
             Ok(None) => {}
             Err(e) => {

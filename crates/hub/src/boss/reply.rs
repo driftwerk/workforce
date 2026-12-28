@@ -428,26 +428,25 @@ pub(crate) async fn left_waiting(
     }
 }
 
-/// The sessions `result`'s calls left at work past its turn, by the id
-/// each call's output names where it names one ([`asks::session_key`]):
-/// work sent or a question put to one, one resumed or restarted, one
-/// started.
+/// The sessions `result`'s calls left at work past its turn: work sent to
+/// one, one resumed or restarted, one started.
 fn left_at_work(result: &RunResult) -> Vec<String> {
     let sessions: BTreeSet<String> = result
         .tool_invocations
         .iter()
         .filter(|call| goes_on(call))
-        .filter_map(|call| {
-            let named = call.output.get("session_id");
-            match call.tool_name.as_str() {
-                SEND | CONTROL => named.or_else(|| call.input.get("session_id")),
-                super::tools::START => named.or_else(|| call.output.get("id")),
-                _ => None,
-            }
+        .filter_map(|call| match call.tool_name.as_str() {
+            SEND | CONTROL => call.input.get("session_id"),
+            super::tools::START => call
+                .output
+                .get("session_id")
+                .or_else(|| call.output.get("id")),
+            _ => None,
         })
         .filter_map(Value::as_str)
-        .map(asks::session_key)
+        .map(str::trim)
         .filter(|id| !id.is_empty())
+        .map(str::to_string)
         .collect();
     sessions.into_iter().collect()
 }
@@ -1977,53 +1976,6 @@ mod tests {
             "{waiting:?}"
         );
         assert!(waiting.due_at.is_some() && waiting.carry_at.is_none());
-    }
-
-    #[test]
-    fn the_sessions_left_at_work_are_named_as_their_ends_name_them() {
-        let (sent, asked_of, resumed, started) = (
-            Uuid::new_v4(),
-            Uuid::new_v4(),
-            Uuid::new_v4(),
-            Uuid::new_v4(),
-        );
-        let call = |tool: &str, input: Value, output: Value| ToolInvocation {
-            output,
-            ..tool_call(tool, input, true)
-        };
-        let calls = vec![
-            call(
-                SEND,
-                json!({ "session_id": format!("claude/{}", sent.to_string().to_uppercase()), "message": "Rerun it." }),
-                Value::Null,
-            ),
-            call(
-                SEND,
-                json!({ "session_id": "the build", "kind": "ask", "message": "Which branch?" }),
-                json!({ "session_id": format!("machine/{asked_of}"), "id": "q-1" }),
-            ),
-            call(
-                CONTROL,
-                json!({ "session_id": resumed.simple().to_string(), "action": "resume" }),
-                Value::Null,
-            ),
-            call(
-                CONTROL,
-                json!({ "session_id": Uuid::new_v4().to_string(), "action": "stop" }),
-                Value::Null,
-            ),
-            call(
-                crate::boss::tools::START,
-                json!({}),
-                json!({ "id": format!(" {started} ") }),
-            ),
-        ];
-        let mut named: Vec<String> = [sent, asked_of, resumed, started]
-            .iter()
-            .map(Uuid::to_string)
-            .collect();
-        named.sort();
-        assert_eq!(left_at_work(&closing("On it.", calls)), named);
     }
 
     #[tokio::test]
