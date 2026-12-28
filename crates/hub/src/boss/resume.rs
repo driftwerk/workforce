@@ -73,7 +73,7 @@ pub(crate) async fn resume(
         bosses.bus.kick(*id).await;
     }
     if c.child.is_none() && !lifted.is_empty() {
-        super::conversation::watch_follows(bosses, c.id).await?;
+        super::conversation::watch_follows(bosses, c.id).await;
     }
     // Lifted by nobody here: another replica lifted it first, or it is paused
     // anew, which the person reads on their next look.

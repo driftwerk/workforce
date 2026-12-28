@@ -5,6 +5,14 @@ use workforce_common::channels::DESK_CHANNEL;
 use workforce_common::session::{InMemorySessionStore, SessionMessage};
 
 use super::*;
+
+/// The conversation of `main`'s family that acts on the first of `abouts`
+/// one of it acts on ([`acting_by`]): `main` when none is.
+async fn acting_on(store: &dyn BossStore, main: Uuid, abouts: &[&str]) -> Result<Uuid> {
+    Ok(acting_by(store, main, abouts)
+        .await?
+        .map_or(main, |(acting, _)| acting))
+}
 use crate::boss::store::{
     Holder, ItemKind, ItemState, MemoryBossStore, Notice, NoticeState, PauseWhy, STOPPED_WAITS_ON,
 };

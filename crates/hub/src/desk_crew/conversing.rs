@@ -1358,7 +1358,7 @@ impl CrewHub {
                 )
                 .await;
                 let to = notice.conversation;
-                match self.kept(&notice).await {
+                match self.keep_notice(&notice).await {
                     true => Ok(to),
                     false => Err(Untold::Unreached),
                 }
@@ -1532,13 +1532,13 @@ impl CrewHub {
         dedupe: String,
         text: String,
     ) -> bool {
-        self.kept(&elsewhere(conversation, about, dedupe, text))
+        self.keep_notice(&elsewhere(conversation, about, dedupe, text))
             .await
     }
 
     /// Records `notice`, and wakes its conversation for it: whether it was
     /// kept.
-    async fn kept(&self, notice: &crate::boss::store::NewNotice) -> bool {
+    async fn keep_notice(&self, notice: &crate::boss::store::NewNotice) -> bool {
         let Some(bosses) = self.state.boss.as_ref() else {
             return false;
         };

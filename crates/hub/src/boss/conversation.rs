@@ -270,20 +270,26 @@ pub(crate) async fn person_spoke_at(
 async fn lifted(bosses: &Bosses, c: &Conversation, whys: &[PauseWhy]) -> Result<()> {
     bosses.store.resume(c.id, whys).await?;
     bosses.bus.kick(c.id).await;
-    match c.child {
-        None => watch_follows(bosses, c.id).await,
-        Some(_) => Ok(()),
+    if c.child.is_none() {
+        watch_follows(bosses, c.id).await;
     }
+    Ok(())
 }
 
 /// Wakes `main`'s Watch as main goes on, any Stop an earlier build put on
-/// it lifted: Watch's pause is main's (DW-1302 §3.3).
-pub(crate) async fn watch_follows(bosses: &Bosses, main: Uuid) -> Result<()> {
-    if let Some(watch) = super::channels::watching(bosses.store.as_ref(), main).await? {
-        bosses.store.resume(watch.id, &[PauseWhy::Stop]).await?;
-        bosses.bus.kick(watch.id).await;
+/// it lifted: Watch's pause is main's (DW-1302 §3.3). Main goes on all the
+/// same when Watch can't be had, the sweep that keeps Watch up lifting it.
+pub(crate) async fn watch_follows(bosses: &Bosses, main: Uuid) {
+    let followed = async {
+        if let Some(watch) = super::channels::watching(bosses.store.as_ref(), main).await? {
+            bosses.store.resume(watch.id, &[PauseWhy::Stop]).await?;
+            bosses.bus.kick(watch.id).await;
+        }
+        eyre::Ok(())
+    };
+    if let Err(e) = followed.await {
+        tracing::warn!(conversation = %main, error = %format!("{e:#}"), "main's Watch wasn't woken as main went on: the sweep wakes it");
     }
-    Ok(())
 }
 
 /// Stops all of `person`'s bosses' conversations, cutting each turn that

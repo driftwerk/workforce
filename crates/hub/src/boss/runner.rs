@@ -1089,8 +1089,12 @@ impl Runner {
         let store = self.bosses.store.as_ref();
         store.pause(c.id, PauseWhy::Stop, None).await?;
         if c.child.is_none() {
-            let watch = super::channels::watching(store, c.id).await?;
-            self.hands.stop_turns(watch.as_slice()).await;
+            match super::channels::watching(store, c.id).await {
+                Ok(watch) => self.hands.stop_turns(watch.as_slice()).await,
+                Err(e) => {
+                    tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "main's Watch couldn't be read as main stopped: its turn ends on its own, held while main is");
+                }
+            }
         }
         let starts = |c: &Conversation| c.child.as_ref().map(|k| k.starts);
         let gone_on = super::helpers::is_helper(c)

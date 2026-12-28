@@ -611,7 +611,7 @@ impl Limits {
             Ok::<_, eyre::Report>(())
         };
         if let Err(e) = kept.await {
-            tracing::warn!(conversation = %main, dedupe = %told.dedupe, error = %format!("{e:#}"), "Watch wasn't told of the person's limit: it hears of it next time");
+            tracing::warn!(conversation = %main, dedupe = %told.dedupe, error = %format!("{e:#}"), "Watch wasn't told of the person's limit, which they were told");
         }
     }
 

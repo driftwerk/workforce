@@ -265,15 +265,8 @@ pub(crate) async fn asked(store: &dyn BossStore, c: &Conversation, item: Uuid) -
 }
 
 /// The conversation of `main`'s family that acts on the first of `abouts`
-/// one of it acts on: a session or ask charged to it, or a work item it
-/// holds, while it is open. `main` when none is.
-pub(crate) async fn acting_on(store: &dyn BossStore, main: Uuid, abouts: &[&str]) -> Result<Uuid> {
-    Ok(acting_by(store, main, abouts)
-        .await?
-        .map_or(main, |(acting, _)| acting))
-}
-
-/// [`acting_on`], with the about it acts by: none when main acts.
+/// one of it acts on, and that about: a session or ask charged to it, or a
+/// work item it holds, while it is open. None when main acts on them all.
 async fn acting_by<'a>(
     store: &dyn BossStore,
     main: Uuid,
@@ -324,7 +317,7 @@ async fn charged(store: &dyn BossStore, main: Uuid, key: &str) -> Result<Option<
 }
 
 /// `notice`, for a main conversation, for the conversation of its family
-/// that acts on what it is about ([`acting_on`]), but the person's words
+/// that acts on what it is about ([`acting_by`]), but the person's words
 /// ([`lane`]) are main's when Watch acts on it, unless they answer what
 /// Watch asked them; of Watch's lane when none acts on it, for its
 /// family's Watch while it watches, unless main has it already; main's
