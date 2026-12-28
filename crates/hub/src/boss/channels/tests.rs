@@ -33,6 +33,29 @@ async fn main_of(bosses: &Bosses, sessions: &dyn SessionStore) -> Conversation {
         .unwrap()
 }
 
+/// Watch's row, which a Watch made before it hung on none kept in the DM,
+/// is left out of every listing and search of the DM's threads, whatever
+/// is written there, and only for its own boss.
+#[tokio::test]
+async fn a_watch_s_row_is_never_among_the_dm_s_threads() {
+    let store = MemoryBossStore::default();
+    let main = store
+        .ensure(Uuid::new_v4(), &BossKey::main("desk", "the-person"))
+        .await
+        .unwrap();
+    let watch = store
+        .ensure_watch(Uuid::new_v4(), &main, "watch-row")
+        .await
+        .unwrap();
+    assert!(watch.is_watch());
+    let rows = unlisted_rows(&store, "the-person", "desk").await.unwrap();
+    assert_eq!(rows.get("watch-row"), Some(&DateTime::<Utc>::MAX_UTC));
+    assert!(unlisted_rows(&store, "the-person", "another-boss")
+        .await
+        .unwrap()
+        .is_empty());
+}
+
 #[test]
 fn a_child_is_told_what_it_is_for() {
     assert!(told(Some("Billing export")).contains("the channel for “Billing export”"));

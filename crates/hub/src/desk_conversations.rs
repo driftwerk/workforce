@@ -693,8 +693,8 @@ pub(crate) fn parent_in_dm(
 }
 
 /// The rows of `owner`'s DM with the boss `agent` whose threads are left
-/// out ([`crate::boss::channels::retired_rows`]): none when they can't be
-/// read.
+/// out ([`crate::boss::channels::unlisted_rows`]): retired channels' and
+/// Watch's; none when they can't be read.
 async fn retired_of(
     state: &GatewayState,
     owner: &str,
@@ -703,7 +703,7 @@ async fn retired_of(
     let Some(bosses) = state.boss.as_ref() else {
         return HashMap::new();
     };
-    crate::boss::channels::retired_rows(bosses.store.as_ref(), owner, agent)
+    crate::boss::channels::unlisted_rows(bosses.store.as_ref(), owner, agent)
         .await
         .unwrap_or_else(|e| {
             tracing::warn!(agent, error = %format!("{e:#}"), "reading a boss's retired threads failed");

@@ -186,6 +186,31 @@ pub(crate) async fn archive(store: &dyn BossStore) -> Result<u64> {
     store.archive_due(store.now().await? - ARCHIVE_AFTER).await
 }
 
+/// The rows of `person`'s DM with the boss `agent` whose threads no
+/// listing or search of them shows: those [`retired_rows`] gives, and its
+/// Watch's at any time, as Watch is Desk's own lane and hangs on no row of
+/// the DM (DW-1302 §3.2), though a Watch made before then kept one there.
+pub(crate) async fn unlisted_rows(
+    store: &dyn BossStore,
+    person: &str,
+    agent: &str,
+) -> Result<HashMap<String, DateTime<Utc>>> {
+    let mut rows = retired_rows(store, person, agent).await?;
+    for main in store
+        .of_person(person)
+        .await?
+        .iter()
+        .filter(|c| c.key.agent == agent && c.child.is_none())
+    {
+        for watch in store.children(main.id, true).await? {
+            if let (true, Some(anchor)) = (watch.is_watch(), watch.anchor()) {
+                rows.insert(anchor.to_string(), DateTime::<Utc>::MAX_UTC);
+            }
+        }
+    }
+    Ok(rows)
+}
+
 /// The rows of `person`'s DM with the boss `agent` whose threads are work
 /// channels retired with no helper on them since, each with when it was
 /// retired: kept, but left out of the DM's threads. A row another child
