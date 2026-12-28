@@ -584,6 +584,7 @@ fn needs(state: NeedsState, anchor: Option<&str>, session: Option<Uuid>) -> Need
         talk: None,
         draft: None,
         session,
+        questions: Vec::new(),
     }
 }
 
