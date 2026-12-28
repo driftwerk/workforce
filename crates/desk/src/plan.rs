@@ -1940,9 +1940,10 @@ pub const MERGE_UNCLEAR: &str =
 /// What a session does instead of one refused as [`MERGE_UNCLEAR`].
 pub const MERGE_PLAINLY: &str = "Run the merge as a command of its own once its checks have \
 passed, with each value written out in it (no variable, substitution or pattern) and without \
---auto or --admin: gh pr merge <number> -R <owner>/<repo> --match-head-commit <full commit>. A \
-body goes in single quotes, or in a file (--body-file <path>). If it merges nothing: put \
-text that only mentions a merge in a file, and write a GraphQL query out in the command itself.";
+--auto or --admin: gh pr merge <number> -R <owner>/<repo>. Best add --match-head-commit <full \
+commit>, which a merge after a git push in the same command needs. A body goes in single quotes, \
+or in a file (--body-file <path>). If it merges nothing: put text that only mentions a merge in \
+a file, and write a GraphQL query out in the command itself.";
 
 /// What the boss does with one refused as [`MERGE_UNCLEAR`] while no call
 /// of its waits on the request.

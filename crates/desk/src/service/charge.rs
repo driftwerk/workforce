@@ -1193,7 +1193,8 @@ impl Desk {
                 .command_where(id, &p)
                 .ok_or("Desk couldn't read the command or where it runs")?;
             let m = crate::computer::boss::sole_pull_merge(&command).ok_or(
-                "it isn't one plain gh pr merge, its values written out, and nothing else",
+                "it isn't one plain gh pr merge, its values written out, without --auto or --admin, \
+                 and nothing else",
             )?;
             let dir = m.dir.as_deref().map_or(cwd.clone(), |d| cwd.join(d));
             // Read where `gh` merges it, as [`Self::merges_told`] does.

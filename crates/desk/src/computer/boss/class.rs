@@ -1997,6 +1997,12 @@ mod tests {
             let command = format!("{beside}gh pr merge 7 {pin}");
             assert!(to_check(&command).is_some(), "{command}");
         }
+        // One that names its repository is told wherever it runs.
+        let named = "cd web* && gh pr merge 7 -R acme/web";
+        let m = to_check(named).unwrap_or_else(|| panic!("{named}"));
+        assert_eq!(m.pull.as_deref(), Some("7"));
+        assert_eq!(m.repo.as_deref(), Some("acme/web"));
+        assert_eq!(super::sole_pull_merge(named), None);
         for none in [
             "gh api repos/{owner}/{repo}/pulls/7",
             "gh pr view 7 --json {state,title}",
