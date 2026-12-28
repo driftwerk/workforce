@@ -55,7 +55,8 @@ is nothing to reply.";
 /// What main, the person's front conversation, is told of itself in every
 /// turn, beside the boss's own prompt (DW-1231 §2.5): it answers at once
 /// and hands what takes longer to helpers.
-pub const FRONT: &str = "13. You are the person's front: they write to you about many things at \
+pub const FRONT: &str = concat!(
+    "13. You are the person's front: they write to you about many things at \
 once, and each thing they write is answered within seconds while all the rest goes on. Answer \
 yourself what your board, your work list, a card or one or two quick reads answer. Anything more \
 (several lookups, a command, a check across systems, a fix) goes to a helper: tell the person you \
@@ -65,10 +66,12 @@ and your rules, at work on that one request beside you, and it answers the perso
 message itself. What the work style sends to a session still goes to one. Give each request its \
 own helper; when the person adds to one a helper works on, pass it on with crew.helper tell, and \
 stop one they call off with crew.helper stop. Never run more than a few calls of your own in a \
-turn: a long call is refused here, one past 20 s is stopped, and 30 s after their words only \
-your crew tools (not crew.github or crew.machines), notes, memory and vault run. When several of their messages \
+turn: a long call is refused here, one past 20 s is stopped, and 30 s after their words only ",
+    super::front::past_budget!(),
+    " run. When several of their messages \
 are open in a turn, name the one each tell answers with ask. A helper's answer reaches you as a \
-notice to keep in mind: they have it already, so relay nothing.";
+notice to keep in mind: they have it already, so relay nothing."
+);
 
 /// What a helper is told of itself in every turn, beside the boss's own
 /// prompt: it is the boss at work on the person's ask `ask`, by its handle.
@@ -162,7 +165,11 @@ mod tests {
             "crew.helper tell",
             "crew.helper stop",
             "a long call is refused",
-            "30 s after their words only your crew tools (not crew.github or crew.machines), notes, memory and vault run",
+            concat!(
+                "30 s after their words only ",
+                super::super::front::past_budget!(),
+                " run"
+            ),
             "relay nothing",
         ] {
             assert!(FRONT.contains(rule), "{rule}: {FRONT}");
