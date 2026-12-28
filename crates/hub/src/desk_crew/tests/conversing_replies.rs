@@ -468,36 +468,63 @@ async fn a_helper_s_tell_lands_in_main_s_dm() {
 /// none of them is left for a turn after it to answer again.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_helper_s_progress_tell_answers_the_words_given_to_its_turn() {
-    with_stores(|pool, store| async move {
-        let main = Main::readied(pool, &store).await;
-        let (helper, _) = main.helped(&store, "Draw me the release flow.").await;
-        heard(&store, &helper, "dm:m2", "How far along is it?").await;
-        let (_, oversight) = main.crew.overseer_named(&helper.key.agent).unwrap();
-        let bound = main
-            .crew
-            .conversing_bound(&helper.key.agent, &oversight.scope)
-            .unwrap();
-        let telling = crate::desk_crew::conversing::Telling {
-            text: "Half drawn: the build and ship steps are in.",
-            place: None,
-            kind: None,
-            done: false,
-            asks: &[],
-            answer: None,
-        };
-        main.crew
-            .tell_person(&bound, &helper, telling)
+    with_stores(|pool, store| async move { told_where_it_stands(pool, &store, false).await }).await;
+}
+
+/// The person's words given to a helper's turn, put to wait on the person
+/// before its word of where it stands, are answered by it all the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_helper_s_progress_tell_answers_the_words_it_set_waiting() {
+    with_stores(|pool, store| async move { told_where_it_stands(pool, &store, true).await }).await;
+}
+
+/// A helper given the person's words, put to wait on the person first when
+/// `waiting`, tells them where it stands naming no message: their ask is
+/// kept as replied to, and stays open.
+async fn told_where_it_stands(
+    pool: workforce_postgres::PostgresPool,
+    store: &Arc<dyn BossStore>,
+    waiting: bool,
+) {
+    let main = Main::readied(pool, store).await;
+    let (helper, _) = main.helped(store, "Draw me the release flow.").await;
+    heard(store, &helper, "dm:m2", "How far along is it?").await;
+    let asked = crate::boss::work::asks::ask_id(helper.id, "dm:m2");
+    if waiting {
+        let open = store.item(asked).await.unwrap().unwrap();
+        store
+            .save_item(&WorkItem {
+                state: ItemState::Waiting,
+                holder: crate::boss::store::Holder::Person,
+                ..open
+            })
             .await
+            .unwrap()
             .unwrap();
-        let asked = crate::boss::work::asks::ask_id(helper.id, "dm:m2");
-        let asked = store.item(asked).await.unwrap().unwrap();
-        assert!(
-            asked.replied_at.is_some(),
-            "answered where it stands: {asked:?}"
-        );
-        assert!(asked.state.is_open(), "{asked:?}");
-    })
-    .await;
+    }
+    let (_, oversight) = main.crew.overseer_named(&helper.key.agent).unwrap();
+    let bound = main
+        .crew
+        .conversing_bound(&helper.key.agent, &oversight.scope)
+        .unwrap();
+    let telling = crate::desk_crew::conversing::Telling {
+        text: "Half drawn: the build and ship steps are in.",
+        place: None,
+        kind: None,
+        done: false,
+        asks: &[],
+        answer: None,
+    };
+    main.crew
+        .tell_person(&bound, &helper, telling)
+        .await
+        .unwrap();
+    let asked = store.item(asked).await.unwrap().unwrap();
+    assert!(
+        asked.replied_at.is_some(),
+        "answered where it stands: {asked:?}"
+    );
+    assert!(asked.state.is_open(), "{asked:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

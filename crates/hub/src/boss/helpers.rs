@@ -646,12 +646,13 @@ pub(crate) fn told_at(helper: &Conversation) -> (DeskTarget, Option<Uuid>) {
 
 /// The asks of the person's that `helper` holds and its tell answers:
 /// those `named`, each its own; else its own, said `done` the one it holds
-/// open, and said where it stands those of the words given to its running
-/// turn ([`asks::given_open`]). Those it closed already are among them, so
-/// a tell told again by a turn its hub lost is known as the same answer.
-/// Why not, said to the helper, when one named is no ask it holds, or it
-/// holds several open and said done naming none, so one answer never
-/// closes another.
+/// open, and said where it stands the open ones of the words given to its
+/// running turn, waiting or put with someone else too
+/// ([`asks::given_asks`]). Those it closed already are among them, so a
+/// tell told again by a turn its hub lost is known as the same answer. Why
+/// not, said to the helper, when one named is no ask it holds, or it holds
+/// several open and said done naming none, so one answer never closes
+/// another.
 pub(crate) async fn answering(
     store: &dyn BossStore,
     helper: &Conversation,
@@ -685,21 +686,20 @@ pub(crate) async fn answering(
     }
     let own = helper.child.as_ref().and_then(|c| c.helps());
     let given: Vec<Uuid> = match (named, done) {
-        ([], false) => asks::given_open(store, helper, None)
-            .await
-            .map_err(|_| {
-                "Not told: the person's words you were given couldn't be read just now; try again."
-                    .to_string()
-            })?
-            .into_iter()
-            .map(|a| a.id)
-            .collect(),
+        ([], false) => asks::given_asks(store, helper, None).await.map_err(|_| {
+            "Not told: the person's words you were given couldn't be read just now; try again."
+                .to_string()
+        })?,
         _ => Vec::new(),
     };
     Ok(held
         .into_iter()
         .filter(|a| match named {
-            [] => Some(a.id) == own || (done && a.state.is_open()) || given.contains(&a.id),
+            [] => {
+                Some(a.id) == own
+                    || (done && a.state.is_open())
+                    || (given.contains(&a.id) && a.state.is_open())
+            }
             named => named.contains(&a.id),
         })
         .collect())
