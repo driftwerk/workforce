@@ -30,11 +30,12 @@ fn quoted(text: &str) -> String {
 
 /// The shim: `real` run as asked, but for a command spelled as a merge
 /// (`gh pr merge`, `gh api` of a `…/merge` endpoint or a GraphQL
-/// `mergePullRequest`), which is sent to `url` first, never through a
-/// proxy, and runs only when Desk says nothing against it.
-fn script(url: &str, real: &Path) -> String {
+/// `mergePullRequest`), which is sent to Desk first (where the curl config
+/// `address` says, never through a proxy), and runs only when Desk says
+/// nothing against it.
+fn script(address: &Path, real: &Path) -> String {
     let real = quoted(&real.to_string_lossy());
-    let url = quoted(url);
+    let address = quoted(&address.to_string_lossy());
     format!(
         r#"#!/bin/sh
 # Desk's gh for this session: a merge of a pull request is asked of Desk first.
@@ -52,7 +53,7 @@ cmd=gh
 for a in "$@"; do
   cmd="$cmd '$(printf '%s' "$a" | sed "s/'/'\\\\''/g")'"
 done
-said=$(printf '%s' "$cmd" | curl -sS --fail --noproxy '*' --max-time 10 -H 'Content-Type: text/plain' --data-binary @- {url}) || {{
+said=$(printf '%s' "$cmd" | curl -q -sS --fail --max-time 10 -K {address} -H 'Content-Type: text/plain' --data-binary @-) || {{
   echo "gh: Desk couldn't be asked whether this may run, so it doesn't." >&2
   exit 1
 }}
@@ -76,6 +77,8 @@ pub(crate) fn install(dir: &Path, url: &str, path: &str) -> Result<Option<String
         .mode(0o700)
         .create(dir)
         .with_context(|| format!("making {}", dir.display()))?;
+    let address = dir.join(".desk");
+    crate::devin_config::write_private(&address, crate::devin::curl_address(url)?.as_bytes())?;
     let shim = dir.join("gh");
     let written = dir.join(".gh");
     {
@@ -87,7 +90,7 @@ pub(crate) fn install(dir: &Path, url: &str, path: &str) -> Result<Option<String
             .mode(0o700)
             .open(&written)
             .with_context(|| format!("writing {}", written.display()))?;
-        f.write_all(script(url, &real).as_bytes())?;
+        f.write_all(script(&address, &real).as_bytes())?;
     }
     std::fs::rename(&written, &shim).with_context(|| format!("placing {}", shim.display()))?;
     let paths = std::iter::once(dir.to_path_buf()).chain(std::env::split_paths(path));
@@ -241,5 +244,32 @@ mod tests {
             None,
             "no gh, nothing in front of it"
         );
+    }
+
+    /// The shim's `curl` is told where Desk is by a file only this user can
+    /// read: its arguments name the file.
+    #[tokio::test]
+    async fn the_shims_curl_is_told_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = fake_gh(dir.path());
+        let args = dir.path().join("args");
+        let curl = bin.join("curl");
+        workforce_common::executable::write(
+            &curl,
+            format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n", args.display()),
+        )
+        .unwrap();
+        let system = format!("{}:/usr/bin:/bin", bin.display());
+        let shim = dir.path().join("shim");
+        let url = "http://127.0.0.1:9/gh/s/t";
+        let path = install(&shim, url, &system).unwrap().unwrap();
+        assert!(run(&path, &["pr", "merge", "7"]).await.status.success());
+        let args = std::fs::read_to_string(&args).unwrap();
+        let address = shim.join(".desk");
+        assert!(!args.contains("/gh/s/t"), "{args}");
+        assert!(args.contains(&address.display().to_string()), "{args}");
+        assert!(std::fs::read_to_string(&address).unwrap().contains(url));
+        let mode = std::fs::metadata(&address).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 }
