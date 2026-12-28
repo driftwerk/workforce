@@ -237,17 +237,14 @@ pub(super) async fn stop(
         Ok(allowed) => allowed,
         Err(why) => return why.into_response(),
     };
-    let service = crate::desk_crew::for_state(&state)
-        .ok_or(Unreached::Unseen)
-        .and_then(|crew| Reach::new(&state, &crew, &allowed).to(&agent));
-    let service = match service {
+    let Some(crew) = crate::desk_crew::for_state(&state) else {
+        return Unreached::Unseen.into_response();
+    };
+    let service = match Reach::new(&state, &crew, &allowed).to(&agent) {
         Ok(service) => service,
         Err(why) => return why.into_response(),
     };
-    let runs = match crate::desk_crew::for_state(&state) {
-        Some(crew) => crew.phone_runs(phone.id()).await == Ok(true),
-        None => false,
-    };
+    let runs = crew.phone_runs(phone.id()).await == Ok(true);
     let stopped = match service.sessions.find(DESK_CHANNEL, &allowed.person) {
         Ok(Some(dm)) => crate::session_handlers::stop_turn(&state, &service, &dm.id, runs).await,
         Ok(None) => crate::boss::conversation::Stopped {

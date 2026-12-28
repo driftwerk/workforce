@@ -696,22 +696,16 @@ async fn stop_now(
     agent: Option<&str>,
 ) -> Result<(usize, usize, u64), ()> {
     let open = browser::live().await;
-    let crew = crate::desk_crew::for_state(state);
     let mut turns = 0;
     for l in open.iter().filter(|l| agent.is_none_or(|a| a == l.agent)) {
         let (Some(session), Some(service)) = (l.session.as_deref(), state.registry.get(&l.agent))
         else {
             continue;
         };
-        let stopped = crate::boss::conversation::person_stops(
-            crew.as_deref(),
-            state.nats.as_ref(),
-            &service,
-            session,
-            true,
-        )
-        .await;
-        if stopped.live {
+        if crate::boss::conversation::person_stops(state, &service, session, true)
+            .await
+            .live
+        {
             turns += 1;
         }
     }

@@ -345,15 +345,7 @@ pub(crate) async fn stop_turn(
     session_id: &str,
     pauses: bool,
 ) -> crate::boss::conversation::Stopped {
-    let crew = crate::desk_crew::for_state_ref(state);
-    let stopped = crate::boss::conversation::person_stops(
-        crew.as_deref(),
-        state.nats.as_ref(),
-        service,
-        session_id,
-        pauses,
-    )
-    .await;
+    let stopped = crate::boss::conversation::person_stops(state, service, session_id, pauses).await;
     // Stop closes the browser that turn was using, now, and drops what was
     // allowed for it in this conversation.
     #[cfg(feature = "postgres")]

@@ -491,12 +491,13 @@ async fn take_after(
         .is_some_and(|p| p.why == PauseWhy::Channels)
         || super::helpers::is_ended(c)
     {
-        if shown && lets {
-            conversation::person_back(bosses, c.root()).await?;
+        let new = shown || waited.again;
+        if new && lets {
+            conversation::person_back(bosses, c.root(), waited.since).await?;
         }
         let event = super::channels::Event::Wrote;
         super::channels::tell_main(bosses, c, event, &heard.dedupe, text).await?;
-        return Ok(shown || waited.again);
+        return Ok(new);
     }
     let noticed = bosses.store.record(&heard).await?.is_some();
     let new = noticed || shown || waited.again;

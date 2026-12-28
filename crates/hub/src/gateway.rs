@@ -3930,13 +3930,8 @@ async fn handle_ws(
                             // inline, so that message is read only once the
                             // turn has settled.
                             state.progress_forwarders.stop(sid);
-                            let crew = crate::desk_crew::for_state_ref(&state);
                             let settled = crate::boss::conversation::person_stops(
-                                crew.as_deref(),
-                                nats.as_ref(),
-                                &service,
-                                sid,
-                                true,
+                                &state, &service, sid, true,
                             )
                             .await
                             .live;

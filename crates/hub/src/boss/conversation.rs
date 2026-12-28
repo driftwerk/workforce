@@ -17,7 +17,7 @@ use super::store::{Conversation, PauseWhy, Pausing};
 use super::work::import::{self, Classic};
 use super::{BossKey, Bosses};
 use crate::desk_crew::CrewHub;
-use crate::gateway::steer;
+use crate::gateway::{steer, GatewayState};
 use crate::serve::AgentService;
 use crate::session_turn_claim::SessionTurnClaim;
 
@@ -246,7 +246,7 @@ pub(crate) fn set_aside(c: &Conversation) -> bool {
 /// for failing turns, as writing asks it to try now; and `c` is woken for
 /// what waits.
 pub(crate) async fn person_spoke(bosses: &Bosses, c: &Conversation) -> Result<()> {
-    lifted(bosses, c, &[PauseWhy::Stop, PauseWhy::Failing]).await
+    lifted(bosses, c, &[PauseWhy::Stop, PauseWhy::Failing], None).await
 }
 
 /// [`person_spoke`], in words that waited since the hub had them `at`: a
@@ -256,24 +256,35 @@ pub(crate) async fn person_spoke_at(
     c: &Conversation,
     at: DateTime<Utc>,
 ) -> Result<()> {
-    let stopped_since = [&c.pause, &c.beneath]
+    let whys: &[PauseWhy] = match stopped_since(c, at) {
+        true => &[PauseWhy::Failing],
+        false => &[PauseWhy::Stop, PauseWhy::Failing],
+    };
+    lifted(bosses, c, whys, Some(at)).await
+}
+
+/// Whether the person stopped `c` after `at`.
+fn stopped_since(c: &Conversation, at: DateTime<Utc>) -> bool {
+    [&c.pause, &c.beneath]
         .into_iter()
         .flatten()
-        .any(|p| p.why == PauseWhy::Stop && p.at > at);
-    match stopped_since {
-        true => lifted(bosses, c, &[PauseWhy::Failing]).await,
-        false => person_spoke(bosses, c).await,
-    }
+        .any(|p| p.why == PauseWhy::Stop && p.at > at)
 }
 
 /// Lifts `c`'s pauses for `whys`, and wakes it, and its Watch with it; a
-/// child's Stop lifted lifts its main's too ([`person_back`]).
-async fn lifted(bosses: &Bosses, c: &Conversation, whys: &[PauseWhy]) -> Result<()> {
+/// child's Stop lifted lifts its main's too ([`person_back`]), for words
+/// the hub had `since`.
+async fn lifted(
+    bosses: &Bosses,
+    c: &Conversation,
+    whys: &[PauseWhy],
+    since: Option<DateTime<Utc>>,
+) -> Result<()> {
     let lifted = bosses.store.resume(c.id, whys).await?;
     bosses.bus.kick(c.id).await;
     match c.child {
         None => watch_follows(bosses, c.id, lifted.is_some_and(|p| p.why.stops())).await,
-        Some(_) if whys.contains(&PauseWhy::Stop) => person_back(bosses, c.root()).await?,
+        Some(_) if whys.contains(&PauseWhy::Stop) => person_back(bosses, c.root(), since).await?,
         Some(_) => {}
     }
     Ok(())
@@ -293,8 +304,20 @@ pub(crate) async fn lets(crew: Option<&CrewHub>) -> bool {
 /// The person came back to `main`'s family other than by words in its DM,
 /// with an answer on a card or words in a thread of it: their Stop of main
 /// is lifted, as it holds Desk's own work only until they come back, and
-/// Watch goes on with it. For one who may let work go on ([`lets`]).
-pub(crate) async fn person_back(bosses: &Bosses, main: Uuid) -> Result<()> {
+/// Watch goes on with it; one they put on after the hub had what they did
+/// (`since`), when it waited, stays. For one who may let work go on
+/// ([`lets`]).
+pub(crate) async fn person_back(
+    bosses: &Bosses,
+    main: Uuid,
+    since: Option<DateTime<Utc>>,
+) -> Result<()> {
+    if let Some(at) = since {
+        let now = bosses.store.conversation(main).await?;
+        if now.is_none_or(|c| stopped_since(&c, at)) {
+            return Ok(());
+        }
+    }
     let lifted = bosses.store.resume(main, &[PauseWhy::Stop]).await?;
     let stopped = lifted.is_some_and(|p| p.why.stops());
     if stopped {
@@ -358,24 +381,27 @@ pub(crate) struct Stopped {
     pub(crate) paused: bool,
 }
 
-/// The person stops the turn in `session` of `service`, over `nats` when
-/// the hub has a bus. When it is the main conversation `crew` runs as one
-/// for its boss, it is paused first with their Stop when they may let work
-/// go on again (`pauses`), whether or not a turn of its runs ([`stop_main`]),
-/// and its Watch's turn is cut beside main's.
+/// The person stops the turn in `session` of `service`, wherever it runs.
+/// When it is a boss's main conversation, run as one here or for a group's
+/// Desk elsewhere, as their words to it are ([`super::person::given`]), it
+/// is paused first with their Stop when they may let work go on again
+/// (`pauses`, and [`lets`]), whether or not a turn of its runs
+/// ([`stop_main`]), and its Watch's turn is cut beside main's.
 pub(crate) async fn person_stops(
-    crew: Option<&CrewHub>,
-    nats: Option<&async_nats::Client>,
+    state: &GatewayState,
     service: &AgentService,
     session: &str,
     pauses: bool,
 ) -> Stopped {
-    let watch = match (crew, session.parse::<Uuid>()) {
-        (Some(crew), Ok(id)) if pauses => stopped_main(crew, id).await,
+    let crew = crate::desk_crew::for_state_ref(state);
+    let watch = match session.parse::<Uuid>() {
+        Ok(id) if pauses && lets(crew.as_deref()).await => {
+            stopped_main(state, crew.as_deref(), service, id).await
+        }
         _ => None,
     };
     let (applied, ()) = futures::join!(
-        steer(nats, service, session, TurnControl::Cancel),
+        steer(state.nats.as_ref(), service, session, TurnControl::Cancel),
         super::hands::stopped_turns(Some(service), watch.as_deref().unwrap_or_default()),
     );
     Stopped {
@@ -384,17 +410,24 @@ pub(crate) async fn person_stops(
     }
 }
 
-/// [`stop_main`] of `id`, when it is a main conversation `crew` runs as one
-/// for its boss: its Watch, none when it is no such main or the Stop
-/// wasn't kept, which is said.
-async fn stopped_main(crew: &CrewHub, id: Uuid) -> Option<Vec<Conversation>> {
-    let bosses = crew.bosses()?;
-    let store = bosses.store.as_ref();
+/// [`stop_main`] of `id`, when it is a main conversation of `service`'s
+/// boss run as one, by `crew` or for a group: its Watch, none when it is no
+/// such main or the Stop wasn't kept, which is said.
+async fn stopped_main(
+    state: &GatewayState,
+    crew: Option<&CrewHub>,
+    service: &AgentService,
+    id: Uuid,
+) -> Option<Vec<Conversation>> {
+    let store = state.boss.as_ref()?.store.as_ref();
+    let conversing = |c: &Conversation| {
+        c.child.is_none()
+            && (crew.is_some_and(|crew| running(crew, c).is_some())
+                || super::remote::conversing(state, service, c))
+    };
     let stopped = async {
         match store.conversation(id).await? {
-            Some(c) if c.child.is_none() && running(crew, &c).is_some() => {
-                stop_main(store, id).await.map(Some)
-            }
+            Some(c) if conversing(&c) => stop_main(store, id).await.map(Some),
             _ => Ok(None),
         }
     };

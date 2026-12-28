@@ -1569,7 +1569,7 @@ impl CrewHub {
                 .conversation(conversation)
                 .await?
                 .map_or(conversation, |c| c.root());
-            crate::boss::conversation::person_back(bosses, main).await
+            crate::boss::conversation::person_back(bosses, main, None).await
         };
         if let Err(e) = back.await {
             tracing::warn!(%conversation, error = %format!("{e:#}"), "the person's Stop wasn't lifted as they answered");
