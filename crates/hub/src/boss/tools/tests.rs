@@ -51,3 +51,15 @@ pub(crate) fn unknown_options(text: &str, tools: &[(&str, serde_json::Value)]) -
         .map(|c| c[0].to_string())
         .collect()
 }
+
+/// The fields of `gone`, which a tool was not given, that `text` still
+/// speaks of: by a name no plain word has (`digest_id`), or as what
+/// another goes with ("With turns").
+pub(crate) fn gone_fields(text: &str, gone: &[String]) -> Vec<String> {
+    let word = regex::Regex::new(r"(\b[Ww]ith )?\b([a-z]+(?:_[a-z]+)*)\b").unwrap();
+    word.captures_iter(text)
+        .filter(|c| c.get(1).is_some() || c[2].contains('_'))
+        .filter(|c| gone.iter().any(|g| *g == c[2]))
+        .map(|c| c[0].to_string())
+        .collect()
+}

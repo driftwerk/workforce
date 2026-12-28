@@ -125,7 +125,8 @@ fn check_of(a: &Assignment) -> Result<Check, String> {
 /// one (`squash-merge`, `land`, `post-merge`): a pull request may be open
 /// yet, or merged with the work still to do.
 fn like_a_merge(kind: &str) -> bool {
-    kind.split('-').any(|w| {
+    let words: Vec<&str> = kind.split('-').collect();
+    words.iter().enumerate().any(|(i, &w)| {
         // Never by "merg" anywhere in it: an emergency release has that.
         w.starts_with("merg")
             || w.ends_with("merge")
@@ -138,10 +139,13 @@ fn like_a_merge(kind: &str) -> bool {
                     | "mrs"
                     | "land"
                     | "lands"
-                    | "landing"
                     | "squash"
                     | "rebase"
             )
+            // Words of other work too (a landing page, integrating an API):
+            // a merge's when nothing but a branch is what they are done to.
+            || matches!(w, "landing" | "integrate" | "integrates" | "integrating")
+                && matches!(words.get(i + 1), None | Some(&("branch" | "branches")))
     })
 }
 
@@ -324,6 +328,11 @@ impl CrewHub {
                 "ticket {key} was in Done when Desk read it from {there}, and Desk can't tell when it was finished there, so that doesn't show this finished since it was sent"
             ));
         }
+        if moved.is_none() && t.external.is_some() && t.state_at != t.created_at {
+            return Err(format!(
+                "ticket {key} is in Done, but Desk couldn't read yet whether it was moved there here or elsewhere: try again in a moment. If Desk keeps saying this, closing it is the person's"
+            ));
+        }
         let by = moved.map(|e| {
             let at = e.at.with_timezone(&self.desk.timezone());
             format!(
@@ -341,7 +350,8 @@ impl CrewHub {
     /// The move that put ticket `t` in Done, where it is, as its history
     /// says: a boss moves tickets too, so the person sees whose word Done
     /// is. The first move kept from then on, never a later reorder, rename
-    /// or change of board; none when that isn't known.
+    /// or change of board; none when that isn't known, as when its history
+    /// can't be read or doesn't have the move yet.
     async fn moved_to_done(&self, t: &Ticket) -> Option<Event> {
         let page = self.desk.ticket_history(t.id, None, 100).await.ok()?;
         // Newest first: the last one not before it is the move itself.
@@ -354,13 +364,14 @@ impl CrewHub {
 
 /// Where ticket `t`, in Done, was finished when that wasn't here, so that
 /// when it was isn't known: its `state_at` is then only when Desk read it.
-/// `moved` is the move that put it in Done. One that comes from elsewhere
-/// is taken for finished there unless its history says who here moved it.
+/// `moved` is the move that put it in Done, when that is known. One never
+/// moved since it was made was made in Done, by whoever made it.
 fn finished_elsewhere(t: &Ticket, moved: Option<&Event>) -> Option<String> {
     match moved {
         Some(e) if is_remote_party(&e.actor) => Some(one_line(&e.actor.name, 40)),
         Some(_) => None,
-        None => t.external.as_ref().map(|e| e.system.title().to_string()),
+        None => (t.state_at == t.created_at && is_remote_party(&t.created_by))
+            .then(|| one_line(&t.created_by.name, 40)),
     }
 }
 
@@ -466,6 +477,11 @@ mod tests {
             "merging",
             "pull",
             "mr",
+            "landing",
+            "squash-landing",
+            "landing-branch",
+            "integrate",
+            "integrate-branch",
         ] {
             for key in ["#916", "VEL-135"] {
                 for check in [sent(kind, "acme/web", key), handing_out(kind, key)] {
@@ -478,8 +494,15 @@ mod tests {
             }
         }
         // Nor is every word with those letters one.
-        let release = handing_out("emergency-release", "4");
-        assert_eq!(release, Ok(Check::Ticket("ACM-3".into(), None)));
+        for kind in [
+            "emergency-release",
+            "landing-page",
+            "integrate-api",
+            "integration-tests",
+        ] {
+            let work = handing_out(kind, "4");
+            assert_eq!(work, Ok(Check::Ticket("ACM-3".into(), None)), "{kind}");
+        }
     }
 
     #[test]

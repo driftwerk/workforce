@@ -822,7 +822,7 @@ async fn a_ticket_finished_in_jira_closes_nothing_and_one_moved_here_does() {
     with_stores(|pool, store| async move {
         let dir = tempfile::tempdir().unwrap();
         let gh = github().await;
-        let b = boss(dir.path(), pool, store, "act", &gh).await;
+        let b = boss(dir.path(), pool.clone(), store, "act", &gh).await;
         let acm = board(&b.d, "ACM", None).await;
         let jira = By {
             party: workforce_desk::board_sync::remote_party(System::Jira, "VEL"),
@@ -836,14 +836,16 @@ async fn a_ticket_finished_in_jira_closes_nothing_and_one_moved_here_does() {
         let a = holds(&b.d, "desk", "ticket", "VEL-1").await;
         stays_open(&b, &a, "can't tell when it was finished there").await;
 
-        // In Done already as it was imported: no move of it is kept.
-        let imported = ticket(&b.d, acm).await;
+        // In Done already as it was imported: it was never moved.
+        let new = NewTicket {
+            board: acm,
+            title: "Merge it".into(),
+            body: String::new(),
+            state: Some(TicketState::Done),
+            needs: vec![],
+        };
+        let imported = b.d.create_ticket(new, &jira).await.unwrap();
         from_jira(&b.d, &imported, "VEL-2").await;
-        let id = imported.ticket.id;
-        let mut done = b.d.store().ticket(id).await.unwrap().unwrap();
-        done.state = TicketState::Done;
-        done.state_at = chrono::Utc::now();
-        b.d.store().put_ticket(&mut done).await.unwrap();
         let a = holds(&b.d, "desk", "ticket", "VEL-2").await;
         stays_open(&b, &a, "can't tell when it was finished there").await;
 
@@ -852,8 +854,30 @@ async fn a_ticket_finished_in_jira_closes_nothing_and_one_moved_here_does() {
         to_done(&b.d, &here, &By::you()).await;
         move_in_history(&b.d, &here).await;
         let a = holds(&b.d, "desk", "ticket", "VEL-3").await;
+        // Its history can't be read just now: that says nothing of Jira.
+        let away = async |sql: &str| {
+            let client = pool.get().await.unwrap();
+            client.batch_execute(sql).await.unwrap();
+        };
+        away("ALTER TABLE activity RENAME TO activity_away").await;
+        let refused = close(&b, &a, "done").await.unwrap_err();
+        away("ALTER TABLE activity_away RENAME TO activity").await;
+        assert!(refused.contains("try again in a moment"), "{refused}");
+        assert!(!refused.contains("finished there"), "{refused}");
+        assert_eq!(kept(&b, &a).await.state, AssignmentState::Open);
         close(&b, &a, "done").await.unwrap();
         assert_eq!(kept(&b, &a).await.state, AssignmentState::Done);
+
+        // Moved, its history not saying so yet.
+        let just = ticket(&b.d, acm).await;
+        from_jira(&b.d, &just, "VEL-4").await;
+        let id = just.ticket.id;
+        let mut done = b.d.store().ticket(id).await.unwrap().unwrap();
+        done.state = TicketState::Done;
+        done.state_at = chrono::Utc::now();
+        b.d.store().put_ticket(&mut done).await.unwrap();
+        let a = holds(&b.d, "desk", "ticket", "VEL-4").await;
+        stays_open(&b, &a, "try again in a moment").await;
     })
     .await;
 }
@@ -981,6 +1005,57 @@ async fn a_merge_relayed_to_a_machine_closes_by_the_host_its_desk_says() {
         assert_eq!(kept(&b, &sent[0]).await.state, AssignmentState::Done);
         stays_open(&b, &sent[1], "isn't on GitHub").await;
         stays_open(&b, &sent[2], "host Desk doesn't know").await;
+    })
+    .await;
+}
+
+/// A machine that takes what it is asked and never answers, or stops
+/// answering half way, holds an order up no longer than one read of a
+/// machine may take: it goes, its repository's host unknown.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merge_relayed_to_a_machine_that_never_answers_goes_all_the_same() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let gh = github().await;
+        let b = boss(dir.path(), pool, store, "act", &gh).await;
+        let [silent, half] = [Uuid::new_v4(), Uuid::new_v4()];
+        let crew = Arc::clone(&b.crew);
+        let poller = tokio::spawn(async move {
+            loop {
+                for c in crew.relay_take(Duration::from_millis(200)).await {
+                    if c.tool == "desk.sessions" && c.input["ids"] == json!([half]) {
+                        let body = json!([{ "id": half, "cwd": "/work/web" }]);
+                        let status = ServedStatus::Ok;
+                        crew.relay_answer(c.id, RelayAnswer { status, body });
+                    }
+                }
+            }
+        });
+        eventually("Desk relaying", async || b.crew.relaying().then_some(())).await;
+        let send = async |session: Uuid, n: u32| {
+            let input = json!({
+                "session_id": session, "message": format!("Merge #{n}."), "reason": "Green.",
+                "job": { "kind": "merge", "target": "acme/web", "key": format!("#{n}") },
+            });
+            let began = std::time::Instant::now();
+            let relayed = b
+                .crew
+                .assign_relayed("desk", "devbox", session, "crew.nudge", &input)
+                .await
+                .unwrap()
+                .expect("a job");
+            assert!(relayed.held.is_none(), "it goes");
+            let within = super::super::machine_grants::MACHINE_READ_WITHIN;
+            let took = began.elapsed();
+            assert!(took < within + Duration::from_secs(3), "it waited {took:?}");
+            b.crew.assign_relayed_done(relayed.id, true).await;
+            b.d.store().assignment(relayed.id).await.unwrap().unwrap()
+        };
+        let (one, two) = tokio::join!(send(silent, 1), send(half, 2));
+        poller.abort();
+        for a in [one, two] {
+            stays_open(&b, &a, "host Desk doesn't know").await;
+        }
     })
     .await;
 }

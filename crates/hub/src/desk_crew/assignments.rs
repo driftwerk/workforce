@@ -1237,6 +1237,13 @@ impl CrewHub {
             tracing::warn!(error = %format!("{e:#}"), "a relayed assignment couldn't be kept");
             "Not sent: Desk couldn't record who holds this job just now, so it sent nothing. Try again in a moment.".to_string()
         };
+        // Asked only for what a close reads it for, as it is a trip there;
+        // and before the old assignment is read, whose order may go in while
+        // this waits: its holder is told to stand down by what it is then.
+        let origin = match needs_host(&order.job) {
+            true => self.origin_on(boss, machine, id).await,
+            false => None,
+        };
         let old = match order.replaces.as_deref() {
             None => None,
             Some(named) => Some(
@@ -1273,11 +1280,6 @@ impl CrewHub {
         a.urgent = order.urgent;
         a.claims = true;
         a.turn = self.current_turn();
-        // Asked only for what a close reads it for, as it is a trip there.
-        let origin = match needs_host(&order.job) {
-            true => self.origin_on(boss, machine, id).await,
-            false => None,
-        };
         // Relayed, so it carries no line message here: never settled as
         // unsent for that ([`workforce_desk::DeskStore::assignments_reconcile`]).
         let kept = with_named(
