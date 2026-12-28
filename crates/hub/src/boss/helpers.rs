@@ -900,8 +900,10 @@ pub(crate) async fn answered(
     Ok(closed)
 }
 
-/// The asks `handles` names among those of `c`'s family, by their ids: an
-/// answer, said to the boss, when one is no ask of the person's.
+/// The asks `handles` names among the open ones of `c`'s family, by their
+/// ids: an answer, said to the boss, when one is no ask of the person's. A
+/// helper may name one it holds and marked done too, as its answer can come
+/// after ([`answered`]).
 pub(crate) async fn asks_named(
     store: &dyn BossStore,
     c: &Conversation,
@@ -910,9 +912,13 @@ pub(crate) async fn asks_named(
     if handles.is_empty() {
         return Ok(Vec::new());
     }
-    let items = store.items(c.root(), true).await.map_err(|_| {
+    let mut items = store.items(c.root(), false).await.map_err(|_| {
         "Not told: your work list couldn't be read just now; try again.".to_string()
     })?;
+    let marked = |i: &WorkItem| {
+        is_helper(c) && i.held_by == c.holds() && i.state == ItemState::Done && asks::is_ask(i)
+    };
+    items.retain(|i| i.state.is_open() || marked(i));
     handles
         .iter()
         .map(|said| {

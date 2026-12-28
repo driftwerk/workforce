@@ -100,6 +100,19 @@ async fn helper_on(kept: &Kept, c: &Conversation, text: &str) -> Conversation {
     .await
 }
 
+/// What the calls of the boss's and its helpers' turns were answered, each
+/// once.
+async fn tools_said(hub: &Hub) -> std::collections::BTreeSet<String> {
+    hub.sent()
+        .await
+        .iter()
+        .filter_map(|b| serde_json::from_str::<serde_json::Value>(b).ok())
+        .flat_map(|b| b["messages"].as_array().cloned().unwrap_or_default())
+        .filter(|m| m["role"] == "tool")
+        .map(|m| m["content"].to_string())
+        .collect()
+}
+
 /// What the message saying `said` in the person's DM replies to.
 fn replying_to(hub: &Hub, said: &str) -> Option<Uuid> {
     hub.overseer
@@ -580,13 +593,17 @@ async fn a_helper_s_answer_naming_a_request_it_marked_done_is_kept_as_its_answer
         }
         says(&hub, &c, more, true).await;
 
-        eventually("told, and what it closed said to it", async || {
-            hub.sent()
-                .await
-                .iter()
-                .any(|b| b.contains("Closed as answered: ask "))
-                .then_some(())
-        })
+        super::chained::eventually_or(
+            "told, and what it closed said to it",
+            async || {
+                hub.sent()
+                    .await
+                    .iter()
+                    .any(|b| b.contains("Closed as answered: ask "))
+                    .then_some(())
+            },
+            async || format!("; its calls were answered: {:#?}", tools_said(&hub).await),
+        )
         .await;
         let marked = format!("[done] ask {handle}");
         assert!(

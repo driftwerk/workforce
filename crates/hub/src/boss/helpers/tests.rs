@@ -144,8 +144,18 @@ async fn an_answer_names_the_requests_its_helper_holds_closed_or_open() {
         .unwrap();
     let answers = answering(&store, &helper, &[], true).await.unwrap();
     assert_eq!(ids(answers), [done.id], "the same answer, told again");
+    let named = [work::handle(done.id)];
+    assert_eq!(
+        asks_named(&store, &helper, &named).await,
+        Ok(vec![done.id]),
+        "named, though it marked it done"
+    );
 
     store.hand(done.id, main.id).await.unwrap();
+    assert!(
+        asks_named(&store, &helper, &named).await.is_err(),
+        "closed, and main's"
+    );
     assert!(
         answering(&store, &helper, &[], true)
             .await
