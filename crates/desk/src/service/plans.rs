@@ -2841,17 +2841,17 @@ impl Desk {
     }
 
     /// Resumes plan `id` while the person's plan limit pauses it, as Desk:
-    /// whether it did.
-    pub async fn resume_plan_limit(&self, id: Uuid) -> Result<bool, DeskError> {
+    /// as it stands then, `None` when the plan limit doesn't pause it.
+    pub async fn resume_plan_limit(&self, id: Uuid) -> Result<Option<PlanDetail>, DeskError> {
         let _write = self.plan_write().await?;
         let p = self.plan_of(id).await?;
         if p.paused != Some(Paused::PlanLimit) {
-            return Ok(false);
+            return Ok(None);
         }
         let by = By::desk("The person's plan limit no longer holds its boss.");
         self.resume_read(p, &[Paused::PlanLimit], &by)
             .await
-            .map(|_| true)
+            .map(Some)
     }
 
     /// Resumes plan `id` if Desk paused it because its boss was held or the

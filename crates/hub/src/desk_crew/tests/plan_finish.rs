@@ -7,15 +7,16 @@
 //! or their plain reply to its question, a finished one listed on its board
 //! as finished; and one whose finish was refused (a ticket reopened during
 //! its closing turn) is finished on a later pass once settled again; and
-//! no boss turn is spent on a plan paused at a budget, one whose pause
-//! lifted let go before its closing starts, so its boss closes it; and a
-//! boss's question whether to end or remove one is Desk's, done only by the
-//! person's answer on its buttons.
+//! no boss turn is spent on a plan paused at a budget; a plan whose budget
+//! pause has lifted is resumed before its closing turn starts, so its boss
+//! writes the closing summary; and a boss's question whether to end or
+//! remove one is Desk's, done only by the person's answer on its buttons.
 
 use super::*;
 use workforce_desk::board::TicketState;
 use workforce_desk::plan::{Paused, PlanState};
 
+use super::super::plan::UNMET_SUMMARY;
 use super::decides_at_once::said;
 use super::goals::{boss_says, run};
 use super::plans::{boss_held, hub_with, judged, person_says, proposal, proposed, ACTS};
@@ -643,8 +644,9 @@ async fn a_plan_desk_paused_is_let_go_before_its_closing_starts_and_its_boss_clo
     .await;
 }
 
-/// A plan Desk paused at a budget that has lifted, its goal not read met,
-/// gets its boss's turn on a pass, which Desk finishes it after.
+/// A plan whose goal isn't read met, paused by Desk at a budget that has
+/// since lifted, gets its boss's turn on a pass; Desk finishes the plan
+/// once that turn ends.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_goal_not_read_met_whose_budget_pause_lifted_gets_its_bosss_turn_on_a_pass() {
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
@@ -662,7 +664,7 @@ async fn a_goal_not_read_met_whose_budget_pause_lifted_gets_its_bosss_turn_on_a_
                 .await
                 .unwrap()
                 .iter()
-                .any(|r| String::from_utf8_lossy(&r.body).contains("Not read met:"))
+                .any(|r| String::from_utf8_lossy(&r.body).contains(UNMET_SUMMARY))
                 .then_some(())
         })
         .await;
