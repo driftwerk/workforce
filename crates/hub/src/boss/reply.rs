@@ -438,14 +438,16 @@ fn left_at_work(result: &RunResult) -> Vec<String> {
         .iter()
         .filter(|call| goes_on(call))
         .filter_map(|call| {
-            let named = call.output.get("session_id");
+            fn named<'a>(of: &'a Value, key: &str) -> Option<&'a str> {
+                of.get(key).and_then(Value::as_str)
+            }
+            let output = named(&call.output, "session_id");
             match call.tool_name.as_str() {
-                SEND | CONTROL => named.or_else(|| call.input.get("session_id")),
-                super::tools::START => named.or_else(|| call.output.get("id")),
+                SEND | CONTROL => output.or_else(|| named(&call.input, "session_id")),
+                super::tools::START => output.or_else(|| named(&call.output, "id")),
                 _ => None,
             }
         })
-        .filter_map(Value::as_str)
         .map(asks::session_key)
         .filter(|id| !id.is_empty())
         .collect();
@@ -1981,12 +1983,7 @@ mod tests {
 
     #[test]
     fn the_sessions_left_at_work_are_named_as_their_ends_name_them() {
-        let (sent, asked_of, resumed, started) = (
-            Uuid::new_v4(),
-            Uuid::new_v4(),
-            Uuid::new_v4(),
-            Uuid::new_v4(),
-        );
+        let [sent, asked_of, resumed, started, unnamed] = [(); 5].map(|_| Uuid::new_v4());
         let call = |tool: &str, input: Value, output: Value| ToolInvocation {
             output,
             ..tool_call(tool, input, true)
@@ -2001,6 +1998,11 @@ mod tests {
                 SEND,
                 json!({ "session_id": "the build", "kind": "ask", "message": "Which branch?" }),
                 json!({ "session_id": format!("machine/{asked_of}"), "id": "q-1" }),
+            ),
+            call(
+                SEND,
+                json!({ "session_id": unnamed.to_string(), "message": "Go on." }),
+                json!({ "session_id": null }),
             ),
             call(
                 CONTROL,
@@ -2018,7 +2020,7 @@ mod tests {
                 json!({ "id": format!(" {started} ") }),
             ),
         ];
-        let mut named: Vec<String> = [sent, asked_of, resumed, started]
+        let mut named: Vec<String> = [sent, asked_of, resumed, started, unnamed]
             .iter()
             .map(Uuid::to_string)
             .collect();

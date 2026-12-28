@@ -915,8 +915,11 @@ impl Runner {
         timing.begins(&turn);
         let (ended, until) = self.ran(c, &input, &turn, gives, work.clone()).await?;
         timing.ends(how(&ended));
-        if !matches!(ended, Ended::Kept { .. }) && self.retired_now(c).await? {
-            return Ok(true);
+        if !matches!(ended, Ended::Kept { .. }) {
+            self.unrelease(c, &turn).await;
+            if self.retired_now(c).await? {
+                return Ok(true);
+            }
         }
         Ok(match &ended {
             Ended::Kept { closing, .. } => {
@@ -942,8 +945,9 @@ impl Runner {
                 if let Err(e) = super::channels::settle(&self.bosses, c).await {
                     tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the channels whose work closed weren't marked done");
                 }
-                if !stopped {
-                    self.carry_on(c, &turn).await;
+                match stopped {
+                    true => self.unrelease(c, &turn).await,
+                    false => self.carry_on(c, &turn).await,
                 }
                 true
             }
@@ -1199,6 +1203,15 @@ impl Runner {
             Err(e) => {
                 tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the asks waiting on work a turn heard end weren't released");
             }
+        }
+    }
+
+    /// Puts back to wait on their work the asks released for `turn` of `c`,
+    /// which was never kept ([`work::asks::unrelease`]).
+    async fn unrelease(&self, c: &Conversation, turn: &BossTurn) {
+        let released = turn.released_asks();
+        if let Err(e) = work::asks::unrelease(self.bosses.store.as_ref(), &released).await {
+            tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the asks a turn heard the work of end weren't put back to wait on it: they come back when due");
         }
     }
 
@@ -1476,7 +1489,6 @@ impl Runner {
             turn.before(),
         );
         turn.followed_up(&given_as(&give), &batch);
-        self.release(&c, &turn, &batch).await;
         turn.lays_out(Some(&given_as(&give)), words);
         let taken = self.hands.follow_up(&c, text, given_as(&give)).await;
         tracing::info!(
@@ -1489,7 +1501,10 @@ impl Runner {
             "a boss turn was followed up"
         );
         match taken {
-            true => gives.follow_ups.push(give),
+            true => {
+                self.release(&c, &turn, &batch).await;
+                gives.follow_ups.push(give);
+            }
             false => {
                 store.withdraw(id, &give).await?;
             }

@@ -105,8 +105,9 @@ pub(crate) struct BossTurn {
     /// given is to go on from them.
     out_of_rounds: AtomicU32,
     /// The asks whose work it heard end, released for it to answer
-    /// ([`asks::work_ended`]).
-    released: Mutex<Vec<asks::Released>>,
+    /// ([`asks::work_ended`]): shared with the turn given to answer for it,
+    /// whose follow-ups may hear more.
+    released: Arc<Mutex<Vec<asks::Released>>>,
 }
 
 /// The person's words a turn was given, by their notice's key, and the
@@ -239,7 +240,7 @@ impl BossTurn {
             round: AtomicU32::default(),
             most_rounds: OnceLock::new(),
             out_of_rounds: AtomicU32::default(),
-            released: Mutex::default(),
+            released: Arc::default(),
         }
     }
 
@@ -255,6 +256,7 @@ impl BossTurn {
             given_important: AtomicBool::new(unanswered.given_important.load(Ordering::Relaxed)),
             briefed: AtomicBool::new(unanswered.briefed()),
             out_of_rounds: AtomicU32::new(unanswered.out_of_rounds.load(Ordering::Relaxed)),
+            released: Arc::clone(&unanswered.released),
             ..Self::bare(id)
         })
     }
