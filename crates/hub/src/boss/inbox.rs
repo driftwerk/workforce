@@ -7,9 +7,122 @@ use chrono_tz::Tz;
 use uuid::Uuid;
 use workforce_common::session::WordsAt;
 
-use super::store::{Notice, NoticeKind};
+use super::channels::{event_of, Event};
+use super::store::{NewNotice, Notice, NoticeKind};
 use super::work::asks::ask_handle;
 use crate::desk_surface::CHECK_IN;
+
+/// Which conversation of a main family a notice recorded for main is for
+/// (DW-1302 §3.2): main, the person's front, hears only what is theirs;
+/// Watch, Desk's own lane beside it, the rest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Lane {
+    Front,
+    Watch,
+}
+
+/// The lane of a notice of `kind`, a channel's telling of `event`.
+pub(crate) fn lane(kind: NoticeKind, event: Option<Event>) -> Lane {
+    match kind {
+        NoticeKind::Person
+        | NoticeKind::PersonElsewhere
+        | NoticeKind::Preference
+        | NoticeKind::Limit
+        | NoticeKind::Draft
+        | NoticeKind::CarryOn => Lane::Front,
+        NoticeKind::Channel => match event {
+            Some(Event::Wrote) => Lane::Front,
+            Some(
+                Event::Opened
+                | Event::Needs
+                | Event::Told
+                | Event::Closed
+                | Event::Failing
+                | Event::Says
+                | Event::Off
+                | Event::Blocked
+                | Event::Followed
+                | Event::Answered
+                | Event::Notes
+                | Event::Unheard,
+            )
+            | None => Lane::Watch,
+        },
+        NoticeKind::TurnEnd
+        | NoticeKind::Asked
+        | NoticeKind::Request
+        | NoticeKind::Failed
+        | NoticeKind::Delivery
+        | NoticeKind::WatchEnd
+        | NoticeKind::Handed
+        | NoticeKind::Due
+        | NoticeKind::Quiet
+        | NoticeKind::Roundup
+        | NoticeKind::Plan
+        | NoticeKind::Talk => Lane::Watch,
+    }
+}
+
+/// The event `notice` tells of, when it is a channel's.
+fn event_in(notice: &NewNotice) -> Option<Event> {
+    match notice.kind {
+        NoticeKind::Channel => event_of(&notice.dedupe),
+        _ => None,
+    }
+}
+
+/// The lane of `notice`.
+pub(crate) fn lane_of(notice: &NewNotice) -> Lane {
+    lane(notice.kind, event_in(notice))
+}
+
+/// Which of its pending notices a round of a conversation with lanes takes
+/// first (DW-1302 §3.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Heard {
+    /// The person's own words: to it, or to a child that can't answer them.
+    Words,
+    /// Main's whole lane.
+    Front,
+}
+
+impl Heard {
+    /// Whether a notice of `kind`, a channel's telling of `event`, is one.
+    pub(crate) fn hears(self, kind: NoticeKind, event: Option<Event>) -> bool {
+        match self {
+            Self::Words => {
+                NoticeKind::WORDS.contains(&kind)
+                    || (kind == NoticeKind::Channel && event == Some(Event::Wrote))
+            }
+            Self::Front => lane(kind, event) == Lane::Front,
+        }
+    }
+
+    /// Whether `notice` is one.
+    pub(crate) fn of(self, notice: &NewNotice) -> bool {
+        self.hears(notice.kind, event_in(notice))
+    }
+
+    /// The kinds every notice of is one, as kept.
+    pub(crate) fn kinds(self) -> Vec<&'static str> {
+        NoticeKind::TEXTS
+            .iter()
+            .filter_map(|text| NoticeKind::parse(text).ok())
+            .filter(|&kind| self.hears(kind, None))
+            .map(NoticeKind::as_str)
+            .collect()
+    }
+
+    /// The events a channel's notice tells of that are one, as kept.
+    pub(crate) fn events(self) -> Vec<&'static str> {
+        Event::TEXTS
+            .iter()
+            .filter_map(|text| Event::parse(text).ok())
+            .filter(|&event| self.hears(NoticeKind::Channel, Some(event)))
+            .map(Event::as_str)
+            .collect()
+    }
+}
 
 /// The most notices one round is given, and the most of their text: the
 /// rest wait for the next round. A session's turn is its card, so the
@@ -286,6 +399,100 @@ mod tests {
             "only the person's words are asks: {said}"
         );
         assert_eq!(laid_out(None, &[], chrono_tz::UTC).0, CHECK_IN);
+    }
+
+    #[test]
+    fn main_hears_only_the_person_s_lane_and_watch_every_other_notice() {
+        use NoticeKind as K;
+        let kinds = [
+            (K::Person, Lane::Front),
+            (K::PersonElsewhere, Lane::Front),
+            (K::Preference, Lane::Front),
+            (K::Limit, Lane::Front),
+            (K::Draft, Lane::Front),
+            (K::CarryOn, Lane::Front),
+            (K::TurnEnd, Lane::Watch),
+            (K::Asked, Lane::Watch),
+            (K::Request, Lane::Watch),
+            (K::Failed, Lane::Watch),
+            (K::Delivery, Lane::Watch),
+            (K::WatchEnd, Lane::Watch),
+            (K::Handed, Lane::Watch),
+            (K::Due, Lane::Watch),
+            (K::Quiet, Lane::Watch),
+            (K::Roundup, Lane::Watch),
+            (K::Plan, Lane::Watch),
+            (K::Talk, Lane::Watch),
+            (K::Channel, Lane::Watch),
+        ];
+        assert_eq!(
+            kinds.len(),
+            NoticeKind::TEXTS.len(),
+            "every kind has its row"
+        );
+        for (kind, lane_of_it) in kinds {
+            assert_eq!(lane(kind, None), lane_of_it, "{kind:?}");
+        }
+        let events = [
+            (Event::Wrote, Lane::Front),
+            (Event::Opened, Lane::Watch),
+            (Event::Needs, Lane::Watch),
+            (Event::Told, Lane::Watch),
+            (Event::Closed, Lane::Watch),
+            (Event::Failing, Lane::Watch),
+            (Event::Says, Lane::Watch),
+            (Event::Off, Lane::Watch),
+            (Event::Blocked, Lane::Watch),
+            (Event::Followed, Lane::Watch),
+            (Event::Answered, Lane::Watch),
+            (Event::Notes, Lane::Watch),
+            (Event::Unheard, Lane::Watch),
+        ];
+        assert_eq!(events.len(), Event::TEXTS.len(), "every event has its row");
+        for (event, lane_of_it) in events {
+            assert_eq!(lane(K::Channel, Some(event)), lane_of_it, "{event:?}");
+        }
+        assert_eq!(
+            Heard::Front.kinds(),
+            [
+                "person_elsewhere",
+                "limit",
+                "person",
+                "preference",
+                "carry_on",
+                "draft"
+            ]
+        );
+        assert_eq!(Heard::Front.events(), ["wrote"]);
+        assert_eq!(Heard::Words.kinds(), ["person_elsewhere", "person"]);
+        assert_eq!(Heard::Words.events(), ["wrote"]);
+
+        let of = |kind, dedupe: &str| NewNotice {
+            dedupe: dedupe.into(),
+            kind,
+            ..notice(1, K::TurnEnd, "", 0).notice
+        };
+        let child = Uuid::new_v4();
+        assert_eq!(
+            lane_of(&of(K::Channel, &format!("channel:{child}:wrote:dm:m1"))),
+            Lane::Front,
+            "the person's words a child can't answer are main's"
+        );
+        assert_eq!(
+            lane_of(&of(K::Channel, &format!("channel:{child}:tell_main:k"))),
+            Lane::Watch
+        );
+        assert_eq!(lane_of(&of(K::Channel, "channels-retired:x")), Lane::Watch);
+        let wrote = of(K::Channel, &format!("channel:{child}:wrote:dm:m1"));
+        assert!(Heard::Words.of(&wrote) && Heard::Front.of(&wrote));
+        assert!(Heard::Front.of(&of(K::Limit, "limit:1")));
+        assert!(!Heard::Words.of(&of(K::Limit, "limit:1")));
+        assert!(!Heard::Front.of(&of(K::TurnEnd, "t:1")));
+        assert_eq!(
+            lane_of(&of(K::TurnEnd, &format!("channel:{child}:wrote:k"))),
+            Lane::Watch,
+            "only a channel's notice tells of an event"
+        );
     }
 
     #[test]

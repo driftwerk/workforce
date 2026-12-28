@@ -23,7 +23,7 @@ use workforce_desk::{ConversationRead, ConversationUnread};
 use workforce_nats::chat::TurnControl;
 
 use super::{asker, boss_of, failed, refusal, theirs, Asked, Routes, S};
-use crate::boss::channels::{self, ARCHIVE_AFTER};
+use crate::boss::channels::ARCHIVE_AFTER;
 use crate::boss::resume::Resumed;
 use crate::boss::store::{Charge, Child, Conversation, Holder, PauseWhy, WorkItem};
 use crate::boss::{board, slack, work, Bosses};
@@ -276,11 +276,7 @@ async fn shown_channel(
         helps: child.helps(),
         handle: item.map(|i| work::handle(i.id)),
         anchor: child.anchor.clone(),
-        title: match (item, child.watch) {
-            (Some(i), _) => i.title.clone(),
-            (None, true) => channels::WATCH_TITLE.into(),
-            (None, false) => String::new(),
-        },
+        title: item.map_or_else(String::new, |i| i.title.clone()),
         name: ask.map(work::name_of),
         ticket: item.and_then(|i| i.ticket.clone()),
         ticket_title: ticket_title(r, item.and_then(|i| i.ticket.as_deref())).await,
@@ -521,8 +517,8 @@ async fn mine(
     Ok((found, channel))
 }
 
-/// The asker's main conversations as asked, and their helper or Watch
-/// `id`: a work channel is answered 410 Gone.
+/// The asker's main conversations as asked, and their helper `id`: a work
+/// channel or Watch is answered 410 Gone.
 async fn heard(
     r: &Routes,
     h: &HeaderMap,

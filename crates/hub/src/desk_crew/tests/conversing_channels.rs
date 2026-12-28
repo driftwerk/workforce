@@ -96,10 +96,47 @@ async fn said_to(
     panic!("{text:?} was never told")
 }
 
+/// Watch tells main nothing, told to act on what it watches itself, not to
+/// tell Watch; what channels did beyond tell and read is retired for it as
+/// for main and helpers.
+#[tokio::test(flavor = "multi_thread")]
+async fn watch_is_refused_main_s_channel_acts_in_words_of_its_own() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (boss, _crew, _d, _llm) = overseeing_conversing_unswept(
+            dir.path(),
+            pool,
+            &conversing("act", ""),
+            Arc::clone(&store),
+        )
+        .await;
+        let main = main_of(&boss, store.as_ref(), PERSON).await;
+        let watch = store
+            .ensure_watch(Uuid::new_v4(), &main, "watch-row")
+            .await
+            .unwrap();
+        store.begin_turn(watch.id).await.unwrap();
+        let at_watch = |input: Value| call(&boss, watch.id, crate::boss::channels::NAME, input);
+        let refused = at_watch(json!({ "action": "take", "item": Uuid::new_v4().to_string() }))
+            .await
+            .unwrap_err();
+        assert_eq!(refused, crate::boss::channels::RETIRED, "{refused}");
+        let told = at_watch(json!({ "action": "tell", "text": "Ticket 4 merged." }))
+            .await
+            .unwrap_err();
+        assert!(
+            told.starts_with("Not told: main hears only the person")
+                && !told.contains("tell Watch"),
+            "{told}"
+        );
+    })
+    .await;
+}
+
 /// Every action `crew.channel` had beyond tell and read is answered that
 /// channels are retired, from main or a helper, and nothing is written;
-/// main reads a helper and tells it nothing there, and a helper tells main
-/// and reads it.
+/// main reads a helper and tells it nothing there, and a helper tells
+/// Watch, whose lane it is, and reads main.
 #[tokio::test(flavor = "multi_thread")]
 async fn crew_channel_only_tells_main_and_reads_and_answers_the_rest_that_channels_are_retired() {
     with_stores(|pool, store| async move {
@@ -181,7 +218,7 @@ async fn crew_channel_only_tells_main_and_reads_and_answers_the_rest_that_channe
             )
             .await
             .unwrap(),
-            "Told main."
+            "Told Watch."
         );
         let told = said_to(
             store.as_ref(),
@@ -203,8 +240,8 @@ async fn crew_channel_only_tells_main_and_reads_and_answers_the_rest_that_channe
 
 /// A sweep retires the channels an earlier build opened and the plain
 /// threads of the DM, its helpers left be: archived, their work main's
-/// again, main told once of the open work that came back, and a retired
-/// channel told nothing more.
+/// again, main's Watch, whose lane it is, told once of the open work that
+/// came back, and a retired channel told nothing more.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_sweep_retires_main_s_channels_and_tells_main_once_of_the_work_that_came_back() {
     with_stores(|pool, store| async move {
@@ -252,15 +289,19 @@ async fn a_sweep_retires_main_s_channels_and_tells_main_once_of_the_work_that_ca
             None,
             "its work is main's again"
         );
+        let watch = crate::boss::channels::watching(store.as_ref(), main.id)
+            .await
+            .unwrap()
+            .unwrap();
         let came_back: Vec<String> = store
-            .pending(main.id, 100)
+            .pending(watch.id, 100)
             .await
             .unwrap()
             .into_iter()
             .map(|n| n.notice.text)
             .filter(|t| t.starts_with("Work channels are retired"))
             .collect();
-        assert_eq!(came_back.len(), 1, "told once: {came_back:?}");
+        assert_eq!(came_back.len(), 1, "Watch, whose lane it is, told once: {came_back:?}");
         assert!(came_back[0].contains("“Billing export”"), "{came_back:?}");
 
         assert!(call(

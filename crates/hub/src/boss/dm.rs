@@ -197,18 +197,50 @@ pub(crate) async fn last_given(
     conversation: Uuid,
     place: Option<&str>,
 ) -> Result<Option<Notice>> {
+    Ok(last_of(&words_given(store, conversation).await?, place))
+}
+
+/// The person's words, here and elsewhere, pending for conversation
+/// `conversation` or given it lately: what [`last_of`] and
+/// [`answered_on_card`] read.
+pub(crate) async fn words_given(store: &dyn BossStore, conversation: Uuid) -> Result<Vec<Notice>> {
     let since = store.now().await? - GIVEN_WITHIN;
-    Ok(store
-        .person_words(conversation, since)
-        .await?
-        .into_iter()
+    store.person_words(conversation, since).await
+}
+
+/// Of `words` ([`words_given`]), those in the DM given last where `place`
+/// names ([`last_given`]).
+pub(crate) fn last_of(words: &[Notice], place: Option<&str>) -> Option<Notice> {
+    words
+        .iter()
         .filter(|n| n.notice.kind == NoticeKind::Person && n.state == NoticeState::Given)
         .filter(|n| {
             place.is_none_or(|place| {
                 Via::of_dedupe(&n.notice.dedupe).is_some_and(|(via, _)| via.said_in(place))
             })
         })
-        .max_by_key(|n| n.seq))
+        .max_by_key(|n| n.seq)
+        .cloned()
+}
+
+/// What the person's doing on Desk's buttons is kept by: their answer, drop
+/// or Done on an item, or their taking it back, and their accepting or
+/// dismissing a card.
+const CARD_ANSWERS: [&str; 2] = ["item:", "suggestion:"];
+
+/// Whether `c`, a Watch, was given in its running turn, or the turn it
+/// answers for, the person's answer on one of its cards ([`CARD_ANSWERS`])
+/// of `words` ([`words_given`]): what it tells them then answers them, as
+/// their words in the DM are (DW-1302 §3.2). Their doing in a session it
+/// runs is no answer to it, nor is any of theirs elsewhere to main or a
+/// thread, which answer only their words in the DM.
+pub(crate) fn answered_on_card(c: &Conversation, words: &[Notice]) -> bool {
+    c.is_watch()
+        && words.iter().any(|n| {
+            n.notice.kind == NoticeKind::PersonElsewhere
+                && CARD_ANSWERS.iter().any(|p| n.notice.dedupe.starts_with(p))
+                && super::work::asks::in_this_turn(c, n)
+        })
 }
 
 /// Keeps `emoji`, the boss's reaction, on the person's message `c`'s

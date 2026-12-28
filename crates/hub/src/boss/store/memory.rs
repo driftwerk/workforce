@@ -37,6 +37,9 @@ pub struct MemoryBossStore {
     /// Whether work items can't be read, as a store that is down can't.
     #[cfg(test)]
     unread_items: std::sync::atomic::AtomicBool,
+    /// Whether a conversation's watches can't be read.
+    #[cfg(test)]
+    unwatched: std::sync::atomic::AtomicBool,
 }
 
 impl Rows {
@@ -271,6 +274,12 @@ impl MemoryBossStore {
     /// Fails every read of a work item from now on.
     pub(crate) fn fail_item_reads(&self) {
         self.unread_items
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Fails every read of a conversation's watches from now on.
+    pub(crate) fn fail_watch_reads(&self) {
+        self.unwatched
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 }
@@ -1342,6 +1351,50 @@ impl BossStore for MemoryBossStore {
             .collect())
     }
 
+    async fn pending_heard(
+        &self,
+        conversation: Uuid,
+        heard: crate::boss::inbox::Heard,
+        limit: usize,
+    ) -> Result<Vec<Notice>> {
+        Ok(self
+            .rows
+            .lock()
+            .inbox
+            .values()
+            .filter(|n| n.notice.conversation == conversation && n.state == NoticeState::Pending)
+            .filter(|n| heard.of(&n.notice))
+            .take(limit)
+            .cloned()
+            .collect())
+    }
+
+    async fn hand_to_watch(&self, main: Uuid, watch: Uuid) -> Result<u64> {
+        use crate::boss::inbox::{lane_of, Lane};
+        let mut rows = self.rows.lock();
+        rows.conversation(watch)?;
+        let there: HashSet<String> = rows
+            .notices(watch)
+            .map(|n| n.notice.dedupe.clone())
+            .collect();
+        let own = crate::boss::channels::about(watch);
+        let now = Utc::now();
+        let mut handed = 0;
+        for n in rows
+            .notices(main)
+            .filter(|n| n.state == NoticeState::Pending && lane_of(&n.notice) == Lane::Watch)
+        {
+            if n.notice.about.as_deref() == Some(own.as_str()) || there.contains(&n.notice.dedupe) {
+                n.state = NoticeState::Done;
+                n.done_at = Some(now);
+            } else {
+                n.notice.conversation = watch;
+                handed += 1;
+            }
+        }
+        Ok(handed)
+    }
+
     async fn give(&self, conversation: Uuid, seqs: &[i64], turn: &str) -> Result<Vec<i64>> {
         let now = Utc::now();
         Ok(self
@@ -1870,6 +1923,12 @@ impl BossStore for MemoryBossStore {
     }
 
     async fn watches(&self, conversation: Uuid) -> Result<Vec<Watch>> {
+        #[cfg(test)]
+        {
+            if self.unwatched.load(std::sync::atomic::Ordering::SeqCst) {
+                eyre::bail!("the store can't be read");
+            }
+        }
         Ok(self.rows.lock().open_watches(conversation))
     }
 
@@ -2578,7 +2637,16 @@ impl BossStore for MemoryBossStore {
             .values_mut()
             .filter(|h| h.conversation == conversation && h.is_open() && folded.contains(&h.id))
             .for_each(|h| h.roundup = Some(id));
-        rows.notices(conversation)
+        let watch = rows
+            .conversations
+            .values()
+            .find(|c| c.is_watch() && c.root() == conversation)
+            .map(|c| c.id);
+        rows.inbox
+            .values_mut()
+            .filter(|n| {
+                n.notice.conversation == conversation || Some(n.notice.conversation) == watch
+            })
             .filter(|n| n.state == NoticeState::Pending && n.notice.dedupe == dedupe)
             .for_each(|n| {
                 n.state = NoticeState::Done;

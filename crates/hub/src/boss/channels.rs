@@ -15,11 +15,12 @@ use workforce_common::session::{estimate_tokens, MessageRole, SessionMessage, Se
 use workforce_core::text_enum;
 use workforce_desk::crew::Turn;
 
+use super::inbox::{lane, lane_of, Lane};
 use super::notices::quoted_own;
 use super::store::{
     BossStore, ChannelState, Child, Conversation, NewNotice, Notice, NoticeKind, PauseWhy, WorkItem,
 };
-use super::{dm, notices, work, Bosses};
+use super::{notices, work, Bosses};
 use crate::conversation_seed::{render, SeedLine, SeedScope};
 
 /// The feature Desks before helpers read as a boss's threads running turns
@@ -32,29 +33,10 @@ pub(crate) const FEATURE: &str = "boss.work_channels";
 /// on its `/channels` route.
 pub(crate) const RESUME_FEATURE: &str = "boss.channel_resume";
 
-/// What the DM of a person's main conversation keeps once their Desk said,
-/// on its link, that it shows work channels: until then their boss keeps
-/// no Watch beside it.
-const SHOWN: &str = "desk_shows_channels";
-
-/// Keeps, in the person's DM session `dm`, that their Desk shows channels.
-pub(crate) fn shows(sessions: &dyn SessionStore, dm: &str) -> Result<()> {
-    sessions.merge_metadata(
-        dm,
-        serde_json::Map::from_iter([(SHOWN.to_string(), serde_json::Value::Bool(true))]),
-        &[],
-    )
-}
-
-/// Whether `c`'s family keeps a Watch: it is its person's own main family,
-/// and their Desk shows its children. Their `channels` setting has no say.
-pub(crate) fn kept(sessions: &dyn SessionStore, c: &Conversation) -> Result<bool> {
-    if c.key.family() != super::BossKey::MAIN {
-        return Ok(false);
-    }
-    Ok(sessions
-        .get(&c.root().to_string())?
-        .is_some_and(|dm| dm.metadata.get(SHOWN) == Some(&serde_json::Value::Bool(true))))
+/// Whether `c` keeps a Watch beside it (DW-1302 §3.2): it is its person's
+/// own main conversation, whatever their `channels` setting or their Desk.
+pub(crate) fn keeps_watch(c: &Conversation) -> bool {
+    c.child.is_none() && c.key.family() == super::BossKey::MAIN
 }
 
 /// What a channel or thread of main's DM is answered with, retired
@@ -285,9 +267,13 @@ pub(crate) async fn asked(store: &dyn BossStore, c: &Conversation, item: Uuid) -
 }
 
 /// The conversation of `main`'s family that acts on the first of `abouts`
-/// one of it acts on: a session or ask charged to it, or a work item it
-/// holds, while it is open. `main` when none is.
-pub(crate) async fn acting_on(store: &dyn BossStore, main: Uuid, abouts: &[&str]) -> Result<Uuid> {
+/// one of it acts on, and that about: a session or ask charged to it, or a
+/// work item it holds, while it is open. None when main acts on them all.
+async fn acting_by<'a>(
+    store: &dyn BossStore,
+    main: Uuid,
+    abouts: &[&'a str],
+) -> Result<Option<(Uuid, &'a str)>> {
     for &about in abouts {
         let acting = match about.split_once(':') {
             Some(("session", on)) => {
@@ -306,11 +292,11 @@ pub(crate) async fn acting_on(store: &dyn BossStore, main: Uuid, abouts: &[&str]
         };
         if let Some(acting) = acting {
             if open_child(store, main, acting).await? {
-                return Ok(acting);
+                return Ok(Some((acting, about)));
             }
         }
     }
-    Ok(main)
+    Ok(None)
 }
 
 /// Whether `id` is a child of `main`'s that is open: one done or archived
@@ -333,11 +319,25 @@ async fn charged(store: &dyn BossStore, main: Uuid, key: &str) -> Result<Option<
 }
 
 /// `notice`, for a main conversation, for the conversation of its family
-/// that acts on what it is about ([`acting_on`]); of a session none of its
-/// channels acts on, for its family's Watch while it watches; main's own
-/// when that can't be read, which is said.
+/// that acts on what it is about ([`acting_by`]), but the person's words
+/// ([`lane`]) are main's when Watch acts on it, unless they answer what
+/// Watch asked them; of Watch's lane when none acts on it, for its
+/// family's Watch while it watches, unless main has it already; main's
+/// own when that can't be read, which is said.
 pub(crate) async fn routed(store: &dyn BossStore, notice: NewNotice) -> NewNotice {
-    match heard_by(store, &notice).await {
+    let about = notice.about.clone();
+    routed_by(store, notice, about.as_deref().as_slice()).await
+}
+
+/// [`routed`], by the first of `abouts` one of the family acts on, rather
+/// than by `notice`'s own about alone: the person's doing on a card, whose
+/// ask comes before the session it is about.
+pub(crate) async fn routed_by(
+    store: &dyn BossStore,
+    notice: NewNotice,
+    abouts: &[&str],
+) -> NewNotice {
+    match heard_by(store, &notice, abouts).await {
         Ok(conversation) => NewNotice {
             conversation,
             ..notice
@@ -349,42 +349,83 @@ pub(crate) async fn routed(store: &dyn BossStore, notice: NewNotice) -> NewNotic
     }
 }
 
-/// The conversation of `notice`'s family that hears of it ([`routed`]).
-async fn heard_by(store: &dyn BossStore, notice: &NewNotice) -> Result<Uuid> {
+/// The conversation of `notice`'s family that hears of it ([`routed_by`]).
+async fn heard_by(store: &dyn BossStore, notice: &NewNotice, abouts: &[&str]) -> Result<Uuid> {
     let main = notice.conversation;
-    let about = notice.about.as_deref();
-    let acting = acting_on(store, main, about.as_slice()).await?;
-    if acting != main || !about.is_some_and(|a| a.starts_with(SESSION)) {
-        return Ok(acting);
+    let front = lane_of(notice) == Lane::Front;
+    if let Some((acting, about)) = acting_by(store, main, abouts).await? {
+        let actor = store.conversation(acting).await?;
+        let theirs = !front || about.starts_with(ASK) || !actor.is_some_and(|c| c.is_watch());
+        return Ok(if theirs { acting } else { main });
+    }
+    if front || store.noticed(main, &notice.dedupe).await?.is_some() {
+        return Ok(main);
     }
     Ok(watching(store, main).await?.map_or(main, |w| w.id))
 }
 
-/// What a notice about a session is about, before its id.
-const SESSION: &str = "session:";
+/// The notice recorded for `main` known by `dedupe`: in main, or in its
+/// Watch once handed there ([`BossStore::hand_to_watch`]).
+pub(crate) async fn noticed(
+    store: &dyn BossStore,
+    main: Uuid,
+    dedupe: &str,
+) -> Result<Option<Notice>> {
+    if let Some(notice) = store.noticed(main, dedupe).await? {
+        return Ok(Some(notice));
+    }
+    match watch_of(store, main, true).await? {
+        Some(watch) => store.noticed(watch.id, dedupe).await,
+        None => Ok(None),
+    }
+}
+
+/// `main`'s Watch, archived too when `archived`: a family has one at most.
+pub(crate) async fn watch_of(
+    store: &dyn BossStore,
+    main: Uuid,
+    archived: bool,
+) -> Result<Option<Conversation>> {
+    Ok(store
+        .children(main, archived)
+        .await?
+        .into_iter()
+        .find(Conversation::is_watch))
+}
 
 /// `main`'s Watch while it watches: open, and not paused with its
 /// family's channels off.
 pub(crate) async fn watching(store: &dyn BossStore, main: Uuid) -> Result<Option<Conversation>> {
-    Ok(store.children(main, false).await?.into_iter().find(|c| {
-        c.child
-            .as_ref()
-            .is_some_and(|k| k.watch && k.state == ChannelState::Open)
-            && c.pause.as_ref().is_none_or(|p| p.why != PauseWhy::Channels)
+    Ok(watch_of(store, main, false).await?.filter(|c| {
+        c.is_open_watch() && c.pause.as_ref().is_none_or(|p| p.why != PauseWhy::Channels)
     }))
 }
 
-/// The id of the row of main's DM its Watch hangs on.
+/// The id its Watch's thread is kept by, on no row of main's DM.
 fn watch_anchor(main: Uuid) -> String {
     Uuid::new_v5(&main, b"watch").to_string()
 }
 
-/// What main's DM names its Watch's row.
-pub(crate) const WATCH_TITLE: &str = "Watching the sessions outside your helpers";
+/// `main`'s Watch, open: made, or opened again, when it has none
+/// ([`keep_watch`]).
+pub(crate) async fn kept_watch(
+    bosses: &Bosses,
+    sessions: &dyn SessionStore,
+    main: &Conversation,
+) -> Result<Conversation> {
+    let open = watch_of(bosses.store.as_ref(), main.id, false)
+        .await?
+        .filter(Conversation::is_open_watch);
+    match open {
+        Some(watch) => Ok(watch),
+        None => keep_watch(bosses, sessions, main).await,
+    }
+}
 
-/// The Watch of `main`, a main conversation, made the first time: the
-/// thread on its own row of main's DM, told what it is by its system
-/// prompt. Idempotent, so any replica may make it, however many at once.
+/// The Watch of `main`, a main conversation, made the first time: a thread
+/// of its own that hangs on no row of main's DM, so no list shows it, told
+/// what it is by its system prompt. Idempotent, so any replica may make
+/// it, however many at once.
 pub(crate) async fn keep_watch(
     bosses: &Bosses,
     sessions: &dyn SessionStore,
@@ -404,14 +445,15 @@ pub(crate) async fn keep_watch(
     })?;
     let watch = bosses.store.ensure_watch(id, main, &anchor).await?;
     super::conversation::mark(sessions, &watch.id.to_string(), &watch.key)?;
-    dm::keep_once(sessions, main.id, &anchor_row(&anchor, &watch, WATCH_TITLE))?;
     Ok(watch)
 }
 
-/// Tells the person's Desks, on every replica, that `c`, a child, begins a
-/// turn on `batch` they didn't start there: none of it is their words.
+/// Tells the person's Desks, on every replica, that `c`, a child Desk
+/// shows, begins a turn on `batch` they didn't start there: none of it is
+/// their words. Watch's thread no Desk shows.
 pub(crate) async fn turning(c: &Conversation, batch: &[Notice]) {
-    let (Some(anchor), Some(push)) = (c.anchor(), crate::session_push::installed()) else {
+    let shown = c.anchor().filter(|_| !c.is_watch());
+    let (Some(anchor), Some(push)) = (shown, crate::session_push::installed()) else {
         return;
     };
     if batch.iter().any(|n| n.notice.kind == NoticeKind::Person) {
@@ -524,20 +566,26 @@ impl Event {
         }
     }
 
-    /// Whether it waits main's settling time for others like it, so a
-    /// burst of them is one round of main's.
+    /// Whether it waits its hearer's settling time for others like it, so
+    /// a burst of them is one round.
     pub(crate) fn settles(self) -> bool {
         matches!(
             self,
-            Self::Failing | Self::Closed | Self::Says | Self::Blocked | Self::Followed
+            Self::Failing
+                | Self::Closed
+                | Self::Says
+                | Self::Blocked
+                | Self::Followed
+                | Self::Notes
+                | Self::Answered
         )
     }
 }
 
-/// What the dedupes of the pending `channel` notices no sweep wakes main for
-/// are like, in SQL's `LIKE`: those of the routine events, a channel's
-/// opening, what it told the person already, its notes and a helper's
-/// answer, which wait for main's next turn.
+/// What the dedupes of the pending `channel` notices no sweep wakes their
+/// conversation for are like, in SQL's `LIKE`: those of the routine events,
+/// a channel's opening, what it told the person already, its notes and a
+/// helper's answer, which wait for its next turn.
 pub(crate) fn unwoken() -> Vec<String> {
     Event::TEXTS
         .iter()
@@ -568,8 +616,10 @@ pub(crate) fn weight(dedupe: &str) -> Weight {
 }
 
 /// Tells `child`'s main `event`, once for `key`, with what of `text` it
-/// shows, when `child` is a channel or Watch, woken for it when it is
-/// important. A thread, the person's own place, tells main nothing.
+/// shows, when `child` is a channel, a helper or Watch, woken for it when
+/// it is important. A thread, the person's own place, tells main nothing,
+/// and Watch only what is main's lane ([`lane`]): the rest would come back
+/// to it.
 pub(crate) async fn tell_main(
     bosses: &Bosses,
     child: &Conversation,
@@ -588,7 +638,12 @@ pub(crate) async fn tell_main_as(
     key: &str,
     told: impl FnOnce(&str) -> String,
 ) -> Result<()> {
-    if child.child.as_ref().is_none_or(Child::is_thread) {
+    let back = |k: &Child| k.watch && lane(NoticeKind::Channel, Some(event)) == Lane::Watch;
+    if child
+        .child
+        .as_ref()
+        .is_none_or(|k| k.is_thread() || back(k))
+    {
         return Ok(());
     }
     let store = bosses.store.as_ref();
@@ -810,28 +865,33 @@ pub(crate) async fn turn_of(store: &dyn BossStore, c: &Conversation) -> Result<T
     })
 }
 
-/// What a channel refused for what another acts on is told to do instead.
-const ASK_MAIN: &str =
-    "tell main with crew.channel tell and wake: true, so it can tell the one acting on it.";
+/// What a channel refused for what another acts on is told to do instead:
+/// what it tells main is Watch's lane ([`lane`]).
+const ASK_WATCH: &str =
+    "tell Watch with crew.channel tell and wake: true, so it sees to it with the one acting on it.";
 /// What a thread refused so is told to do instead: it tells main nothing.
 const ASK_THERE: &str = "tell the person it is in hand there.";
+/// What Watch refused so is told to do instead: it tells main nothing.
+const LEAVE_IT: &str = "leave it to them; your board shows how it goes.";
 
 /// What the child `c`, refused what another acts on, does instead.
 fn instead(c: &Conversation) -> &'static str {
-    match c.child.as_ref().is_some_and(Child::is_thread) {
-        true => ASK_THERE,
-        false => ASK_MAIN,
+    match c.child.as_ref() {
+        Some(k) if k.is_thread() => ASK_THERE,
+        Some(k) if k.watch => LEAVE_IT,
+        _ => ASK_WATCH,
     }
 }
 
 /// Why `c` may not act on `item`, which another conversation of its family
-/// acts on: main acts on anything.
+/// acts on: main acts on anything, and Watch on what main holds.
 pub(crate) async fn item_held(
     store: &dyn BossStore,
     c: &Conversation,
     item: &WorkItem,
 ) -> Result<Option<String>> {
-    match c.child.is_none() || item.held_by == c.holds() {
+    let watches = c.child.as_ref().is_some_and(|k| k.watch) && item.held_by.is_none();
+    match c.child.is_none() || item.held_by == c.holds() || watches {
         true => Ok(None),
         false => {
             let holder = name_of(store, item.held_by.unwrap_or(c.root())).await?;
@@ -939,7 +999,8 @@ pub(crate) fn said(
 }
 
 /// The system prompt of every turn of `c`, whose boss oversees as `o`: the
-/// boss's own, and for a child what it is.
+/// boss's own, for main that it is the person's front, hearing only them
+/// when it keeps a Watch, and for a child what it is.
 pub(crate) async fn system(
     store: &dyn BossStore,
     o: &Oversight,
@@ -947,10 +1008,14 @@ pub(crate) async fn system(
 ) -> Result<String> {
     let boss = super::prompt::system(o);
     let Some(child) = &c.child else {
-        return Ok(format!("{boss}\n\n{}", super::prompt::FRONT));
+        let heard = match keeps_watch(c) {
+            true => super::prompt::HEARS_THE_PERSON,
+            false => super::prompt::NOTICES,
+        };
+        return Ok(format!("{boss}\n\n{} {heard}", super::prompt::FRONT));
     };
     if child.watch {
-        return Ok(format!("{boss}\n\n{}", super::prompt::WATCH));
+        return Ok(format!("{boss}\n\n{}", super::prompt::watch()));
     }
     if let Some(ask) = child.helps() {
         return Ok(format!(
@@ -1005,7 +1070,7 @@ pub(crate) async fn legacy(
         .unwrap();
     super::conversation::mark(sessions, &session.id, &child.key).unwrap();
     let text = item.map_or_else(String::new, |i| format!("#{}", i.title));
-    dm::keep_once(sessions, main.id, &anchor_row(anchor, &child, &text)).unwrap();
+    super::dm::keep_once(sessions, main.id, &anchor_row(anchor, &child, &text)).unwrap();
     if let Some(item) = item {
         assert!(bosses.store.hand(item.id, child.id).await.unwrap());
     }

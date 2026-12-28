@@ -757,6 +757,12 @@ async fn a_ticket_whose_session_runs_on_a_machine_is_no_orphan() {
             .sessions
             .get_or_create(DESK_CHANNEL, PERSON, "desk")
             .unwrap();
+        // Held, as main's Stop holds Watch too, no turn takes the notices
+        // Watch is told before they are counted.
+        b.store
+            .pause(b.conversation, crate::boss::store::PauseWhy::Stop, None)
+            .await
+            .unwrap();
         crate::boss::notices::install(&b.crew, b.crew.bosses().unwrap());
         let (_, o) = b
             .crew
@@ -778,7 +784,7 @@ async fn a_ticket_whose_session_runs_on_a_machine_is_no_orphan() {
         let pumps = crate::desk_crew::relayed_work::Pumps::default();
         let swept = b.crew.conversation_notices().unwrap();
         let orphans = async || {
-            b.notices()
+            b.heard()
                 .await
                 .into_iter()
                 .filter(|n| n.kind == NoticeKind::Quiet)

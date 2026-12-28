@@ -173,8 +173,25 @@ impl Boss {
     }
 
     pub(super) async fn notices(&self) -> Vec<NewNotice> {
+        self.pending_in(self.conversation).await
+    }
+
+    /// [`Self::notices`], and those pending for its Watch: what of Watch's
+    /// lane the family heard, wherever it waits.
+    pub(super) async fn heard(&self) -> Vec<NewNotice> {
+        let watch = crate::boss::channels::watching(self.store.as_ref(), self.conversation)
+            .await
+            .unwrap();
+        let mut heard = self.notices().await;
+        if let Some(watch) = watch {
+            heard.extend(self.pending_in(watch.id).await);
+        }
+        heard
+    }
+
+    pub(super) async fn pending_in(&self, conversation: Uuid) -> Vec<NewNotice> {
         self.store
-            .pending(self.conversation, 100)
+            .pending(conversation, 100)
             .await
             .unwrap()
             .into_iter()
@@ -2127,6 +2144,112 @@ async fn an_answer_goes_to_main_while_a_thread_runs_beside_it() {
                 .any(|n| n.dedupe.starts_with(&format!("item:{asked}:answered"))),
             "{notices:?}"
         );
+    })
+    .await;
+}
+
+/// DW-1302: an answer, a drop or a Done on Desk's buttons goes to Watch
+/// only when Watch asked it; main's ask about a session Watch drives is
+/// main's to hear.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_goes_to_watch_only_when_watch_asked_it() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Boss::stopped(dir.path(), pool, store, &conversing("full", "nudge = true")).await;
+        let s = new_session(&b.d, dir.path(), "acme-web").await;
+        let ask = |text: &'static str, kind: &'static str| {
+            b.call(
+                "crew.ask_person",
+                json!({ "text": text, "kind": kind, "session_id": s.id }),
+            )
+        };
+        let mains = item_of(&ask("Ship the billing fix today?", "ask").await.unwrap());
+        let watchs = item_of(&ask("Restart the docs session?", "ask").await.unwrap());
+        let todo = item_of(&ask("Plug in the YubiKey.", "todo").await.unwrap());
+        let main = b.store.conversation(b.conversation).await.unwrap().unwrap();
+        let watch = b
+            .store
+            .ensure_watch(Uuid::new_v4(), &main, "watch-row")
+            .await
+            .unwrap();
+        b.store
+            .charge(&s.id.to_string(), watch.id, main.id)
+            .await
+            .unwrap();
+        crate::boss::channels::asked(b.store.as_ref(), &watch, watchs)
+            .await
+            .unwrap();
+
+        b.crew.answer_item(mains, "Yes, ship it").await.unwrap();
+        b.crew.answer_item(watchs, "Yes, restart it").await.unwrap();
+        b.crew.done_item(todo).await.unwrap();
+
+        let of = |notices: &[NewNotice], id: Uuid| {
+            notices
+                .iter()
+                .any(|n| n.dedupe.starts_with(&format!("item:{id}:")))
+        };
+        let in_main = b.notices().await;
+        let in_watch = b.pending_in(watch.id).await;
+        assert!(of(&in_main, mains) && of(&in_main, todo), "{in_main:?}");
+        assert!(of(&in_watch, watchs), "{in_watch:?}");
+        assert!(
+            !of(&in_watch, mains) && !of(&in_watch, todo),
+            "{in_watch:?}"
+        );
+    })
+    .await;
+}
+
+/// DW-1302: Watch's words in the turn given the person's answer on its own
+/// card answer them, as their words in the DM are: they go at once, never
+/// held for the roundup.
+#[tokio::test(flavor = "multi_thread")]
+async fn watch_s_reply_to_an_answer_on_its_own_card_goes_at_once() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Boss::stopped(dir.path(), pool, store, &conversing("full", "nudge = true")).await;
+        b.open_dm();
+        let asked = item_of(
+            &b.call(
+                "crew.ask_person",
+                json!({ "text": "Restart the docs session?", "kind": "ask" }),
+            )
+            .await
+            .unwrap(),
+        );
+        let main = b.store.conversation(b.conversation).await.unwrap().unwrap();
+        let watch = b
+            .store
+            .ensure_watch(Uuid::new_v4(), &main, "watch-row")
+            .await
+            .unwrap();
+        crate::boss::channels::asked(b.store.as_ref(), &watch, asked)
+            .await
+            .unwrap();
+        b.crew.answer_item(asked, "Yes, restart it").await.unwrap();
+        b.store.begin_turn(watch.id).await.unwrap();
+        let watch = b.store.conversation(watch.id).await.unwrap().unwrap();
+        let answer = b.store.pending(watch.id, 10).await.unwrap();
+        let seqs: Vec<i64> = answer.iter().map(|n| n.seq).collect();
+        assert_eq!(seqs.len(), 1, "{answer:?}");
+        b.store
+            .give(watch.id, &seqs, &watch.latest_turn())
+            .await
+            .unwrap();
+
+        let tell = b.overseer.tools.get("crew.tell_person").unwrap();
+        let told = workforce_agent::runner::CURRENT_SESSION_ID
+            .scope(
+                watch.id.to_string(),
+                tell.execute(json!({ "text": "Restarting it now.", "kind": "progress" })),
+            )
+            .await
+            .unwrap();
+        assert!(told.success, "{:?}", told.error);
+        let said = told.output.as_str().unwrap_or_default().to_string();
+        assert!(said.starts_with("Told the person"), "{said}");
+        assert!(b.store.held(watch.id).await.unwrap().is_empty());
     })
     .await;
 }
