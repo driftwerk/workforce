@@ -2336,14 +2336,20 @@ pub(crate) async fn build_enhanced_prompt_with_context(
     {
         meta_lines.push(line);
     }
-    // An overseer asked in its Desk DM acts within its switches from the
-    // first request, not after a suggestion comes back.
+    // Every turn of a boss, in its DM and on a session's line (where its
+    // line and work turns run), is given the same block of what Desk keeps
+    // of its crew and what it told the person lately; one asked in its Desk
+    // DM, how much it may do on its own, so it acts within its switches from
+    // the first request. Read within a bound, never holding the turn.
     #[cfg(feature = "postgres")]
-    if let Some(hint) = session_id
-        .and_then(|sid| service.sessions.get(sid).ok().flatten())
-        .filter(|s| s.channel == workforce_common::channels::DESK_CHANNEL)
-        .and_then(|_| crate::desk_crew::dm_oversight_hint(service))
-    {
+    let told = match session_id.and_then(|sid| service.sessions.get(sid).ok().flatten()) {
+        Some(turn) => {
+            crate::desk_crew::context::crew_within(service, &turn.channel, &turn.owner).await
+        }
+        None => Default::default(),
+    };
+    #[cfg(feature = "postgres")]
+    if let Some(hint) = &told.hint {
         meta_lines.push(format!("- Oversight: {hint}"));
     }
 
@@ -2352,17 +2358,10 @@ pub(crate) async fn build_enhanced_prompt_with_context(
 
     part(&mut parts, "runtime", turn_context.len());
 
-    // Every turn of a boss, in its DM and on a session's line (where its
-    // line and work turns run), is given the same block of what Desk keeps
-    // of its crew and what it told the person lately.
     #[cfg(feature = "postgres")]
-    if let Some(turn) = session_id.and_then(|sid| service.sessions.get(sid).ok().flatten()) {
-        if let Some(block) =
-            crate::desk_crew::context::block(service, &turn.channel, &turn.owner).await
-        {
-            turn_context.push_str("\n\n");
-            turn_context.push_str(&block);
-        }
+    if let Some(block) = &told.block {
+        turn_context.push_str("\n\n");
+        turn_context.push_str(block);
     }
 
     part(&mut parts, "crew", turn_context.len());
@@ -6029,23 +6028,23 @@ pub(crate) async fn stream_admitted(
         &turn_principal_for_task,
     );
     let turn_token_for_task = turn_token.clone();
+    let mut unhanded =
+        records::Unhanded::opened(&service.sessions, &session.id, &turn_token, turn_claim);
 
     // Last checkpoint sits before the scheduler messaging context is set:
     // everything after this either completes or is cleaned up by the
     // spawned task. The record opened above must be closed here —
     // otherwise the restart-resume sweep would re-run a turn the user
     // explicitly stopped. (The user message stays saved — the interrupting
-    // turn should see it.)
+    // turn should see it.) A setup dropped before the spawn closes it too.
     if cancel_token.is_cancelled() {
-        if !crate::shutdown::in_progress() {
-            stop_turn_record(&service.sessions, &session.id, &turn_token);
-        }
-        turn_claim.release().await;
+        unhanded.close().await;
         eyre::bail!("turn cancelled during setup");
     }
 
     // Set messaging context on scheduler so the scheduler tool can auto-capture it
     if let (Some(ref sched), Some(cid)) = (&service.scheduler, channel_id) {
+        unhanded.set_context(sched, channel);
         sched
             .set_messaging_context(channel, cid.to_string(), thread_id.map(|t| t.to_string()))
             .await;
@@ -6180,7 +6179,7 @@ pub(crate) async fn stream_admitted(
     let continuity_for_task = crate::agent_turn::Continuity::of(&session);
     let turn_served = ServedLog::default();
     let served = turn_served.clone();
-    let turn_claim_id = turn_claim.claim_id().to_string();
+    let turn_claim_id = unhanded.claim_id().to_string();
     // Whatever the turn leaves of the follow-ups it took in when its task
     // ends (a stop aborts it before either end path runs) is still the
     // person's: kept, as said, once it is over.
@@ -6217,6 +6216,7 @@ pub(crate) async fn stream_admitted(
     let keepers_for_task = workforce_agent::runner::guard_keepers();
     // The turn's own bank flag: its runs mark it, and what keeps the turn
     // after them asks it.
+    let turn_claim = unhanded.handed();
     let handle = tokio::spawn(crate::boss::hands::within_boss_turn(round_for_task, workforce_agent::personal::scoped(false, workforce_agent::runner::with_guard_keepers(keepers_for_task, workforce_agent::runner::with_content_guard(guard_for_task, workforce_agent::runner::CURRENT_CHAT_ORIGIN.scope(chat_for_task, workforce_agent::runner::CURRENT_MEMORY_FENCE.scope(memory_fence_for_task, workforce_agent::runner::with_desk(desk_scope_for_task, CURRENT_BILLING_IDENTITY.scope(
         billing_identity_for_task.unwrap_or_default(),
         CURRENT_VOICE_CHANNEL.scope(

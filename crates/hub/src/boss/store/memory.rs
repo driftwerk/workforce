@@ -34,6 +34,9 @@ pub struct MemoryBossStore {
     /// Whether the person's words can't be read.
     #[cfg(test)]
     words_unread: std::sync::atomic::AtomicBool,
+    /// Whether work items can't be read, as a store that is down can't.
+    #[cfg(test)]
+    unread_items: std::sync::atomic::AtomicBool,
 }
 
 impl Rows {
@@ -263,6 +266,12 @@ impl MemoryBossStore {
     pub(crate) fn fail_word_reads(&self, on: bool) {
         self.words_unread
             .store(on, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Fails every read of a work item from now on.
+    pub(crate) fn fail_item_reads(&self) {
+        self.unread_items
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -2039,6 +2048,12 @@ impl BossStore for MemoryBossStore {
     }
 
     async fn item(&self, id: Uuid) -> Result<Option<WorkItem>> {
+        #[cfg(test)]
+        {
+            if self.unread_items.load(std::sync::atomic::Ordering::SeqCst) {
+                eyre::bail!("the store can't be read");
+            }
+        }
         Ok(self.rows.lock().items.get(&id).cloned())
     }
 

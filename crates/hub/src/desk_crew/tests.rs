@@ -6863,6 +6863,66 @@ async fn a_dm_turn_is_told_its_level_and_the_switches_that_are_off() {
         assert!(own < 600, "kept short: {hint}");
         assert!(!hint.contains("start it now"), "starts are the person's here: {hint}");
         assert_eq!(super::dm_oversight_hint(&helper), None);
+        let told = super::context::crew_within(&overseer, DESK_CHANNEL, PERSON).await;
+        assert_eq!(told.hint.as_ref(), Some(&hint), "told within the crew read");
+        assert_eq!(
+            super::context::crew_within(&helper, DESK_CHANNEL, PERSON).await,
+            super::context::Told::default(),
+            "an agent that oversees nothing is told nothing"
+        );
+    })
+    .await;
+}
+
+/// DW-1302: a turn's crew is read only for an agent whose config says it
+/// oversees, so one that doesn't is never told its crew is unread, nor
+/// pointed at crew tools it lacks.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_crew_read_is_only_an_overseer_s() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (helper, _llm) = agent(dir.path(), "scout", "ok").await;
+        let (overseer, _crew, _d, _llm) = overseeing(
+            dir.path(),
+            pool,
+            "ok",
+            "[oversight]\nenabled = true\n",
+            std::slice::from_ref(&helper),
+        )
+        .await;
+        eventually("the overseer to be known", async || {
+            super::dm_oversight_hint(&overseer)
+        })
+        .await;
+        assert!(super::context::Reader::of(&overseer, DESK_CHANNEL).is_some());
+        assert!(super::context::Reader::of(&helper, DESK_CHANNEL).is_none());
+    })
+    .await;
+}
+
+/// DW-1302: a turn told its crew is unread is pointed at the tools of the
+/// mode its boss's config runs it in, read as the config is now.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_crew_read_is_in_the_mode_the_boss_s_config_runs() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (overseer, _crew, _d, _llm) =
+            overseeing(dir.path(), pool, "ok", "[oversight]\nenabled = true\n", &[]).await;
+        let conversing = |overseer: &Arc<AgentService>| {
+            super::context::Reader::of(overseer, DESK_CHANNEL).map(|r| r.conversing)
+        };
+        assert!(
+            !eventually("the overseer to be known", async || conversing(&overseer)).await,
+            "classic"
+        );
+        write_config(
+            &overseer,
+            "[oversight]\nenabled = true\nruntime = \"conversation\"\n",
+        );
+        eventually("its runtime to be read", async || {
+            conversing(&overseer).filter(|c| *c).map(|_| ())
+        })
+        .await;
     })
     .await;
 }
