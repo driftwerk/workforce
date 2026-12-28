@@ -1389,19 +1389,9 @@ pub trait BossStore: Send + Sync {
     /// Has the open item come back to the boss to carry on at `at`, unless
     /// it is owed already; whether this call owed it.
     async fn carry(&self, id: Uuid, at: DateTime<Utc>) -> Result<bool>;
-    /// Has the open item the boss holds, waiting on nothing, wait on
-    /// `waits_on`, due at `due_at` should that never come, and owed at no
-    /// time meanwhile; whether it was still so.
-    async fn wait_on_work(&self, id: Uuid, waits_on: &str, due_at: DateTime<Utc>) -> Result<bool>;
-    /// Has the open item waiting on `waits_on` wait on nothing, due at no
-    /// time, and come back to the boss at `carry_at`; whether it still
-    /// waited on it, so one call of any replica's does.
-    async fn back_from_work(
-        &self,
-        id: Uuid,
-        waits_on: &str,
-        carry_at: DateTime<Utc>,
-    ) -> Result<bool>;
+    /// Has the open item come back to the boss to carry on at `at` instead,
+    /// owed already or not; whether it was open.
+    async fn recarry(&self, id: Uuid, at: DateTime<Utc>) -> Result<bool>;
     /// Has the open item the boss holds, owed at `carry_at`, wait on the
     /// person for `waits_on`, come back no times yet and owed at no time:
     /// should it stall again, it comes back afresh. Whether it was still so.
