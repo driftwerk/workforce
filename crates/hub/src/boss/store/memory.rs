@@ -70,10 +70,10 @@ impl Rows {
             at += 1;
         }
         under.retain(|i| from.is_none_or(|from| self.items[i].held_by == from));
-        let sessions: Vec<String> = under
+        let mut sessions: Vec<Uuid> = under
             .iter()
             .filter_map(|i| match self.items[i].holder {
-                Holder::Session(s) => Some(s.to_string()),
+                Holder::Session(s) => Some(s),
                 _ => None,
             })
             .collect();
@@ -82,8 +82,18 @@ impl Rows {
                 i.held_by = (to != root).then_some(to);
             }
         }
+        if let Some(by) = held_by.filter(|_| to == root) {
+            sessions.retain(|s| {
+                !self.items.values().any(|i| {
+                    i.conversation == root
+                        && i.held_by == Some(by)
+                        && i.state.is_open()
+                        && i.holder == Holder::Session(*s)
+                })
+            });
+        }
         let now = Utc::now();
-        for session in sessions {
+        for session in sessions.iter().map(Uuid::to_string) {
             match self.charges.get_mut(&session) {
                 Some(charge) if charge.root != root => {}
                 Some(charge) => {

@@ -257,9 +257,9 @@ async fn handed_in(
         return Ok(false);
     };
     hands_locked(tx, family).await?;
-    let Some(root) = tx
+    let Some((root, by)) = tx
         .query_opt(
-            "SELECT w.conversation FROM work_items w JOIN conversations c \
+            "SELECT w.conversation, w.held_by FROM work_items w JOIN conversations c \
                  ON c.id = $2 AND (c.id = w.conversation \
                      OR (c.parent = w.conversation AND c.channel_state = 'open')) \
              WHERE w.id = $1 AND (NOT $3 OR w.held_by IS NOT DISTINCT FROM $4) \
@@ -267,7 +267,7 @@ async fn handed_in(
             &[&item, &to, &from.is_some(), &from.flatten()],
         )
         .await?
-        .map(|row| row.try_get::<_, Uuid>(0))
+        .map(|row| -> Result<(Uuid, Option<Uuid>)> { Ok((row.try_get(0)?, row.try_get(1)?)) })
         .transpose()?
     else {
         return Ok(false);
@@ -290,13 +290,17 @@ async fn handed_in(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
+    let kept_by = by.filter(|_| to == root);
     tx.execute(
         "INSERT INTO charges (session, conversation, root) \
-         SELECT unnest($1::text[]), $2, $3 \
+         SELECT s.id, $2::uuid, $3::uuid FROM unnest($1::text[]) AS s(id) \
+         WHERE NOT EXISTS (SELECT 1 FROM work_items w \
+             WHERE w.conversation = $3::uuid AND w.held_by = $4::uuid \
+                 AND w.state NOT IN ('done', 'dropped') AND w.holder = 'session:' || s.id) \
          ON CONFLICT (session) DO UPDATE SET conversation = EXCLUDED.conversation, \
              since = now() \
          WHERE charges.root = EXCLUDED.root",
-        &[&sessions, &to, &root],
+        &[&sessions, &to, &root, &kept_by],
     )
     .await?;
     Ok(true)

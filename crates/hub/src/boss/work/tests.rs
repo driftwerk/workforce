@@ -1173,10 +1173,17 @@ pub(super) async fn main_replies_by_name_to_what_a_helper_has_or_left(store: Arc
     assert!(ok, "{said}");
 }
 
-/// Main answered what its helper has itself and marked it done: it is main's
-/// from then on, so nothing of that helper's opens it again. What it only
-/// changes, or drops, stays with the helper.
+/// Main answered what its helper has itself and marked it done, the helper
+/// having marked it so first or not: it is main's from then on, so nothing
+/// of that helper's opens it again. What it only changes stays with the
+/// helper.
 pub(super) async fn what_main_closes_of_a_helper_s_is_main_s(store: Arc<dyn BossStore>) {
+    for helper_first in [false, true] {
+        main_closes_a_helper_s(&store, helper_first).await;
+    }
+}
+
+async fn main_closes_a_helper_s(store: &Arc<dyn BossStore>, helper_first: bool) {
     let main = conversation(store.as_ref()).await;
     let ask = asked(store.as_ref(), &main, "m1", "is the release out?").await;
     let helper = store
@@ -1199,20 +1206,26 @@ pub(super) async fn what_main_closes_of_a_helper_s_is_main_s(store: Arc<dyn Boss
         .unwrap()
         .unwrap();
     let id = handle(ask.id);
+    let done = json!({ "action": "done", "id": id });
+    store.replied(&[ask.id], Utc::now()).await.unwrap();
+    if helper_first {
+        let (ok, said) = call(store, &helper, done.clone()).await;
+        assert!(ok, "{said}");
+    }
     let named = json!({ "action": "update", "id": id, "name": "The release" });
-    let (ok, said) = call(&store, &main, named).await;
+    let (ok, said) = call(store, &main, named).await;
     assert!(ok, "{said}");
     let kept = store.item(ask.id).await.unwrap().unwrap();
     assert_eq!(kept.held_by, Some(helper.id), "its helper's still");
-    store.replied(&[ask.id], Utc::now()).await.unwrap();
 
-    let (ok, said) = call(&store, &main, json!({ "action": "done", "id": id })).await;
+    let (ok, said) = call(store, &main, done).await;
 
     assert!(ok, "{said}");
+    assert_eq!(said.starts_with("Already done"), helper_first, "{said}");
     let closed = store.item(ask.id).await.unwrap().unwrap();
     assert_eq!((closed.state, closed.held_by), (ItemState::Done, None));
     assert!(closed.replied_at.is_some(), "main's reply is kept");
-    let bosses = crate::boss::Bosses::local(Arc::clone(&store));
+    let bosses = crate::boss::Bosses::local(Arc::clone(store));
     crate::boss::helpers::failed(&bosses, &helper, "its model failed")
         .await
         .unwrap();

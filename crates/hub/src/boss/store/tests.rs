@@ -4240,6 +4240,72 @@ async fn started_helper(store: &dyn BossStore, main: &Conversation) -> (Conversa
     (started, ask)
 }
 
+/// Work main takes from a helper brings the session on it along only once
+/// that helper has no other open work on that session, whichever way main
+/// takes it; the helper's end brings every session.
+async fn a_session_stays_where_open_work_it_holds_is(store: &dyn BossStore) {
+    let main = conversation(store, &unique("person"), "main").await;
+    let (helper, _) = started_helper(store, &main).await;
+    let (shared, last) = (Uuid::new_v4(), Uuid::new_v4());
+    let mut added = Vec::new();
+    for (title, session) in [
+        ("Fix the export", shared),
+        ("Fix the import", shared),
+        ("Fix the report", shared),
+        ("Count the rows", last),
+        ("List the tables", last),
+    ] {
+        let on_it = WorkItem {
+            held_by: Some(helper.id),
+            holder: Holder::Session(session),
+            ..item(main.id, title, 1)
+        };
+        added.push(store.add_item(&on_it).await.unwrap());
+    }
+    for session in [shared, last] {
+        store
+            .charge(&session.to_string(), helper.id, main.id)
+            .await
+            .unwrap();
+    }
+    let hears = async |session: Uuid| {
+        let charge = store.charged_to(&session.to_string()).await.unwrap();
+        charge.unwrap().conversation
+    };
+    let done = |i: &WorkItem| WorkItem {
+        state: ItemState::Done,
+        ..i.clone()
+    };
+
+    store.save_item(&done(&added[0])).await.unwrap().unwrap();
+    let handed = store.hand_from(added[0].id, Some(helper.id), main.id).await;
+    assert!(handed.unwrap());
+    assert_eq!(held_by(store, added[0].id).await, None);
+    assert_eq!(hears(shared).await, helper.id, "at work on two more");
+
+    let taken = store.save_taken(&done(&added[1])).await.unwrap().unwrap();
+    assert_eq!((taken.state, taken.held_by), (ItemState::Done, None));
+    assert_eq!(hears(shared).await, helper.id, "at work on one more");
+
+    store.save_taken(&done(&added[2])).await.unwrap().unwrap();
+    assert_eq!(hears(shared).await, main.id, "at work on none of its");
+
+    assert_eq!(hears(last).await, helper.id);
+    store
+        .end_helper(
+            helper.id,
+            1,
+            "ended",
+            &[],
+            claims_lapsed(),
+            &told_main(main.id),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(hears(last).await, main.id, "its end brings all of it");
+}
+
 /// The person's words a helper leaves as it ends, or that come after, are
 /// each an ask of main's, once: one answered or dropped is told main no
 /// more, nor one main took back and closed, and one the helper marked done
@@ -4751,6 +4817,7 @@ mod memory {
         digests,
         work_added_for_an_ended_helper_is_mains,
         words_an_ended_helper_left_are_asks_of_mains,
+        a_session_stays_where_open_work_it_holds_is,
         watch_children,
         helper_children,
         helper_threads,
@@ -5089,6 +5156,7 @@ mod postgres {
         digests,
         work_added_for_an_ended_helper_is_mains,
         words_an_ended_helper_left_are_asks_of_mains,
+        a_session_stays_where_open_work_it_holds_is,
         watch_children,
         helper_children,
         helper_threads,

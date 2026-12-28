@@ -862,7 +862,7 @@ pub(crate) fn answer_id(helper: Uuid, starts: i64, answers: &[WorkItem]) -> Stri
 /// it said it is `done` with them, main told each it answered, once,
 /// without being woken: the handles of those it closed. One it had marked
 /// done before it told them is kept as answered too, unless it named none
-/// and this closes another, which it may be the answer to alone.
+/// and has another they still wait on, which it may be the answer to alone.
 pub(crate) async fn answered(
     bosses: &Bosses,
     helper: &Conversation,
@@ -879,11 +879,16 @@ pub(crate) async fn answered(
         return Ok(Vec::new());
     }
     let closes = |a: &&WorkItem| a.state.is_open() && asks::the_boss_holds(a);
-    let another = answers.iter().any(|a| closes(&a));
+    let owed: Vec<Uuid> = work::held(store, helper)
+        .await?
+        .iter()
+        .filter(|a| asks::is_ask(a) && !asks::no_longer_owed(a, helper.id))
+        .map(|a| a.id)
+        .collect();
     let marked = |a: &WorkItem| {
         a.state == ItemState::Done
             && !asks::answered_whole(a)
-            && (named.contains(&a.id) || !another)
+            && (named.contains(&a.id) || owed.iter().all(|other| *other == a.id))
     };
     let mut closed = Vec::new();
     for ask in answers.iter().filter(|a| closes(a) || marked(a)) {

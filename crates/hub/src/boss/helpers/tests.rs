@@ -6,7 +6,7 @@ use workforce_common::channels::DESK_CHANNEL;
 use workforce_common::session::{InMemorySessionStore, SessionMessage};
 
 use super::*;
-use crate::boss::store::{Child, ItemKind, MemoryBossStore};
+use crate::boss::store::{Child, Holder, ItemKind, MemoryBossStore};
 use crate::boss::BossKey;
 
 fn ask(main: Uuid, dedupe: &str, title: &str, detail: &str) -> WorkItem {
@@ -417,9 +417,7 @@ impl Family {
     async fn told_once_failed(&self, helper: &Conversation, turn: &str) -> Vec<(Event, String)> {
         let store = self.bosses.store.as_ref();
         store.release(helper.id, Some(turn)).await.unwrap();
-        failed(&self.bosses, helper, "its model failed")
-            .await
-            .unwrap();
+        failed(&self.bosses, helper, FAILURE).await.unwrap();
         let now = store.conversation(helper.id).await.unwrap().unwrap();
         assert!(is_ended(&now));
         let told = store.pending(self.main.id, 50).await.unwrap();
@@ -660,7 +658,6 @@ async fn a_request_main_gave_a_helper_that_marked_it_done_unanswered_is_main_s_a
     let [(Event::Failing, said)] = told.as_slice() else {
         panic!("woken once, and told nothing else: {told:?}");
     };
-    assert!(FAILURE.len() > 200);
     assert!(
         said.contains(&format!(
             "ask {}. Answer each, or drop it",
@@ -810,6 +807,44 @@ async fn a_request_answered_after_it_was_marked_done_stays_closed_as_its_helper_
     );
     let kept = store.item(ask.id).await.unwrap().unwrap();
     assert!(asks::answered_whole(&kept), "{kept:?}");
+}
+
+/// An answer that names no request may be to another the helper has, which
+/// it marked done too or a session holds: its own, marked done, isn't kept
+/// as answered, and is main's again as the helper fails.
+#[tokio::test]
+async fn an_unnamed_answer_is_none_to_a_request_marked_done_while_another_is_owed() {
+    for with_a_session in [false, true] {
+        let f = family().await;
+        let store = f.bosses.store.as_ref();
+        let (helper, own, other) = with_two(&f).await;
+        f.on_it_then(&helper, own, ItemState::Done, Some("PR 12 merged"))
+            .await;
+        if with_a_session {
+            let open = store.item(other).await.unwrap().unwrap();
+            let held = WorkItem {
+                holder: Holder::Session(Uuid::new_v4()),
+                ..open
+            };
+            store.save_item(&held).await.unwrap().unwrap();
+        } else {
+            f.on_it_then(&helper, other, ItemState::Done, Some("deployed"))
+                .await;
+        }
+        let answers = answering(store, &helper, &[], true).await.unwrap();
+
+        let closed = answered(&f.bosses, &helper, &answers, &[], true, "It is.")
+            .await
+            .unwrap();
+
+        assert_eq!(closed, Vec::<String>::new(), "session: {with_a_session}");
+        f.told_once_failed(&helper, "turn-2").await;
+        let owed = store.item(own).await.unwrap().unwrap();
+        assert!(
+            asks::unreplied(&owed),
+            "session: {with_a_session}: {owed:?}"
+        );
+    }
 }
 
 /// An answer that names no request and closes an open one says nothing of
