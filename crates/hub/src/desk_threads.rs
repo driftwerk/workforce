@@ -253,18 +253,19 @@ impl Family {
 
     /// The work `child` is for.
     fn item_of(&self, child: &Conversation) -> Option<&WorkItem> {
-        child
-            .child
-            .as_ref()
-            .and_then(|c| c.item)
-            .and_then(|id| self.items.iter().find(|i| i.id == id))
+        self.item(child.child.as_ref()?.item?)
     }
 
-    /// The name of the work the thread on `parent` is for: its own, else
-    /// its title.
+    /// The family's work `id`.
+    fn item(&self, id: Uuid) -> Option<&WorkItem> {
+        self.items.iter().find(|i| i.id == id)
+    }
+
+    /// The name of the work the thread on `parent` is for, or was for before
+    /// it was retired: its own, else its title.
     fn work_name(&self, parent: &str) -> Option<String> {
-        self.child(parent)
-            .and_then(|c| self.item_of(c))
+        let child = self.child(parent)?.child.as_ref()?;
+        self.item(child.item.or(child.retired_item)?)
             .map(|item| clip(&crate::boss::work::name_of(item), THREAD_NAME_CHARS))
     }
 
