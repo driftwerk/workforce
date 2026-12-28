@@ -76,7 +76,7 @@ fn reading<'a>(
 }
 
 fn listed_all(r: &Reading<'_>, page: &ThreadsPage) -> Threads {
-    listed(r, page, |_| false, |_| false).unwrap()
+    listed(r, page, |_| false).unwrap()
 }
 
 /// Every thread of a DM with 600, many with their last replies at the same
@@ -197,10 +197,10 @@ fn a_threads_replies_snippet_and_unread_leave_its_asides_out() {
 }
 
 /// A thread rolled over into a successor is one thread, read through its
-/// chain; one with nothing said yet is listed only while something stands
-/// on its parent or answers in it.
+/// chain; one with nothing said yet is never listed, whatever answers in
+/// it, while one the agent answers in says so.
 #[test]
-fn a_rolled_over_thread_is_listed_once_and_an_empty_one_while_kept() {
+fn a_rolled_over_thread_is_listed_once_and_an_empty_one_never() {
     let store = InMemorySessionStore::new();
     let parents = dm_of(&store, &["first".to_string(), "second".to_string()]);
     let first = thread_on(&store, &parents[0], vec![reply("one", t0())]);
@@ -225,20 +225,151 @@ fn a_rolled_over_thread_is_listed_once_and_an_empty_one_while_kept() {
     assert_eq!(got.threads[0].parent, parents[0]);
     assert_eq!(got.threads[0].last_at, t0() + Duration::seconds(1));
 
-    let kept = listed(&r, &ThreadsPage::default(), |p| p == parents[1], |_| false).unwrap();
+    let answering = listed(&r, &ThreadsPage::default(), |s| s == empty).unwrap();
     assert_eq!(
-        kept.threads
+        answering
+            .threads
             .iter()
             .map(|t| t.parent.as_str())
             .collect::<Vec<_>>(),
-        [parents[1].as_str(), parents[0].as_str()]
+        [parents[0].as_str()],
+        "nothing said in it yet"
     );
-    assert_eq!(kept.threads[0].replies, 0);
-    let answering = listed(&r, &ThreadsPage::default(), |_| false, |s| s == empty).unwrap();
-    assert!(answering
-        .threads
-        .iter()
-        .any(|t| t.parent == parents[1] && t.working));
+    let running = listed(&r, &ThreadsPage::default(), |s| s == successor.id).unwrap();
+    assert!(running.threads[0].working, "the agent answers in it now");
+}
+
+/// Threads hold only conversations between the person and the agent
+/// (DW-1302 §6.2): one of working notes, of copies of what the boss was
+/// given, or of a helper still at work with nothing said yet, is never
+/// listed; one with the helper's answer is, with that one reply, and one
+/// the person wrote in; and a thread on a row pointing only at Desk's own
+/// work, such as an old Watch's, never is, whatever it holds.
+#[test]
+fn only_threads_holding_a_conversation_are_listed() {
+    let store = InMemorySessionStore::new();
+    let asks: Vec<String> = (0..6).map(|i| format!("ask {i}")).collect();
+    let parents = dm_of(&store, &asks);
+    let at = |s| t0() + Duration::seconds(s);
+    let note = |text: &str, s| {
+        marked(
+            text,
+            at(s),
+            DeskMark {
+                note: true,
+                ..DeskMark::default()
+            },
+        )
+    };
+    let copy = |text: &str, s| {
+        marked(
+            text,
+            at(s),
+            DeskMark {
+                noticed: true,
+                ..DeskMark::default()
+            },
+        )
+    };
+    thread_on(
+        &store,
+        &parents[0],
+        vec![note("reading the logs", 1), note("still reading", 2)],
+    );
+    thread_on(
+        &store,
+        &parents[1],
+        vec![
+            copy("You are at work on ask 1", 1),
+            copy("Main: and the docs", 2),
+        ],
+    );
+    let working = thread_on(
+        &store,
+        &parents[2],
+        vec![copy("You are at work on ask 2", 1)],
+    );
+    thread_on(
+        &store,
+        &parents[3],
+        vec![
+            copy("You are at work on ask 3", 1),
+            note("checking", 2),
+            marked(
+                "The export is slow on one index.",
+                at(3),
+                DeskMark {
+                    told: true,
+                    ..DeskMark::default()
+                },
+            ),
+        ],
+    );
+    thread_on(
+        &store,
+        &parents[4],
+        vec![SessionMessage {
+            timestamp: at(4),
+            ..SessionMessage::user("and the docs?", None, None, None)
+        }],
+    );
+    thread_on(
+        &store,
+        &parents[5],
+        vec![note("watching", 1), reply("a session finished", at(5))],
+    );
+    let speaker = scout();
+    let r = Reading {
+        retired: HashMap::from([(parents[5].clone(), DateTime::<Utc>::MAX_UTC)]),
+        ..reading(&store, &speaker, None)
+    };
+
+    let got = listed(&r, &ThreadsPage::default(), |s| s == working).unwrap();
+
+    assert_eq!(
+        got.threads
+            .iter()
+            .map(|t| (t.parent.as_str(), t.replies))
+            .collect::<Vec<_>>(),
+        [(parents[4].as_str(), 1), (parents[3].as_str(), 1)]
+    );
+    let answered = &got.threads[1];
+    assert_eq!(answered.authors, [Author::Agent]);
+    assert_eq!(
+        answered.snippet.as_ref().map(|s| s.text.as_str()),
+        Some("The export is slow on one index.")
+    );
+}
+
+/// An answer is listed however many working notes come after it: its
+/// thread is read back past pages that hold none.
+#[test]
+fn an_answer_beneath_a_page_of_working_notes_is_still_listed() {
+    let store = InMemorySessionStore::new();
+    let parents = dm_of(&store, &["check the export".to_string()]);
+    let at = |s| t0() + Duration::seconds(s);
+    let answer = reply("The export is fixed.", at(0));
+    let notes = (1..=PAGE_MAX as i64 + 5).map(|s| {
+        marked(
+            &format!("still checking {s}"),
+            at(s),
+            DeskMark {
+                note: true,
+                ..DeskMark::default()
+            },
+        )
+    });
+    thread_on(
+        &store,
+        &parents[0],
+        std::iter::once(answer).chain(notes).collect(),
+    );
+    let speaker = scout();
+
+    let got = listed_all(&reading(&store, &speaker, None), &ThreadsPage::default());
+
+    assert_eq!(got.threads.len(), 1);
+    assert_eq!((got.threads[0].replies, got.threads[0].last_at), (1, at(0)));
 }
 
 /// A page from a cursor holds only what is past it, and says where the next
@@ -291,7 +422,7 @@ fn a_page_from_a_cursor_holds_only_older_threads() {
 }
 
 /// Every page of the threads `r` reads, `limit` at a time from the first.
-fn pages(r: &Reading<'_>, limit: usize, kept: impl Fn(&str) -> bool) -> Vec<Threads> {
+fn pages(r: &Reading<'_>, limit: usize) -> Vec<Threads> {
     let mut pages: Vec<Threads> = Vec::new();
     loop {
         let before = match pages.last() {
@@ -301,14 +432,14 @@ fn pages(r: &Reading<'_>, limit: usize, kept: impl Fn(&str) -> bool) -> Vec<Thre
             },
             None => None,
         };
-        pages.push(listed(r, &ThreadsPage { before, limit }, &kept, |_| false).unwrap());
+        pages.push(listed(r, &ThreadsPage { before, limit }, |_| false).unwrap());
     }
     pages
 }
 
 /// The threads on retired rows the person hasn't written in since are on
 /// no page, with every page full, and in no unread count; one with nothing
-/// said in it never comes back for what stands on its row.
+/// said in it is on none either.
 #[test]
 fn a_thread_left_retired_is_on_no_page_and_in_no_count() {
     let store = InMemorySessionStore::new();
@@ -346,11 +477,11 @@ fn a_thread_left_retired_is_on_no_page_and_in_no_count() {
             .collect()
     };
 
-    let all = pages(&reading(&store, &speaker, r.floor), 1, |_| true);
-    assert_eq!(order(&all), [5, 4, 3, 2, 1, 0].map(|i| parents[i].clone()));
+    let all = pages(&reading(&store, &speaker, r.floor), 1);
+    assert_eq!(order(&all), [4, 3, 2, 1, 0].map(|i| parents[i].clone()));
     assert_eq!(unread(&all), 5);
 
-    let left = pages(&r, 1, |_| true);
+    let left = pages(&r, 1);
     assert_eq!(order(&left), [3, 1, 0].map(|i| parents[i].clone()));
     assert_eq!(left.len(), 3);
     assert!(left.iter().all(|p| p.threads.len() == 1));
@@ -360,7 +491,7 @@ fn a_thread_left_retired_is_on_no_page_and_in_no_count() {
     );
     assert_eq!(left.last().unwrap().next, None);
     assert_eq!(unread(&left), 3, "the hidden threads' replies uncounted");
-    assert_eq!(order(&pages(&r, 2, |_| false)), order(&left));
+    assert_eq!(order(&pages(&r, 2)), order(&left));
 }
 
 fn child(state: ChannelState, pause: Option<PauseWhy>) -> Conversation {

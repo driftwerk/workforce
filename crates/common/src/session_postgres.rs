@@ -3287,10 +3287,13 @@ const HIT_COLUMNS: &str = "a.seq, a.message_id, a.role, a.content, a.tool_data, 
 
 /// Whether an archive row's Desk mark makes it an aside, as
 /// [`DeskMark::is_aside`](crate::channels::desk::DeskMark::is_aside) says
-/// (a note, a notice, a reaction), or a notice delivered to the
-/// conversation: what a thread counts as no reply.
+/// (a note, a notice, a reaction), the agent's copy of what a boss was
+/// given ([`DeskMark::is_shown_only`](crate::channels::desk::DeskMark::is_shown_only)),
+/// or a notice delivered to the conversation: no message of the
+/// conversation between the person and the agent.
 const ASIDE: &str = "(COALESCE((desk->>'note')::boolean, false) \
      OR desk->>'notice' IS NOT NULL OR desk->>'reacts_to' IS NOT NULL \
+     OR (role <> 'user' AND COALESCE((desk->>'noticed')::boolean, false)) \
      OR desk->>'delivery' IS NOT DISTINCT FROM 'notice')";
 
 fn archive_row_to_entry(session_id: &str, r: &tokio_postgres::Row) -> TranscriptEntry {
@@ -5789,9 +5792,11 @@ pub(crate) mod tests {
     }
 
     /// A search of a person's threads finds the words in any reply and in
-    /// the messages the threads are on, a sealed session's too, never an
-    /// aside unless asked, a tool row, a failure or the question a thread's
-    /// first turn holds; never another person's or another agent's.
+    /// the messages the threads are on, a sealed session's too, the person's
+    /// own words a boss was given among them; never an aside or a copy the
+    /// agent shows of what it was given unless asked, a tool row, a failure
+    /// or the question a thread's first turn holds; never another person's
+    /// or another agent's.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_thread_search_finds_replies_and_parents_and_nothing_else() {
         use crate::channels::desk::{DeliveryKind, DeskMark};
@@ -5890,6 +5895,30 @@ pub(crate) mod tests {
                 ],
             );
 
+            let p4 = in_dm(s, "u1", "a gravel question");
+            in_thread(
+                s,
+                "u1",
+                &p4,
+                &[
+                    marked(
+                        "quarry copy",
+                        DeskMark {
+                            noticed: true,
+                            ..DeskMark::default()
+                        },
+                    ),
+                    said_as(
+                        MessageRole::User,
+                        "quarry from them",
+                        Some(DeskMark {
+                            noticed: true,
+                            ..DeskMark::default()
+                        }),
+                    ),
+                ],
+            );
+
             let theirs = in_dm(s, "u2", "their quarry");
             in_thread(s, "u2", &theirs, &[user_msg("their quarry reply")]);
             let elsewhere = other_agent
@@ -5925,6 +5954,7 @@ pub(crate) mod tests {
                     ),
                     (p2.clone(), set(&[("quarry rolled back cleanly", false)])),
                     (p3.clone(), set(&[("quarry question started", true)])),
+                    (p4.clone(), set(&[("quarry from them", false)])),
                 ])
             );
             for hit in &hits {
@@ -5954,6 +5984,11 @@ pub(crate) mod tests {
                     || t == "quarry workings"),
                 "a boss's working note is never found: {noted:?}"
             );
+            assert_eq!(
+                noted[&p4],
+                set(&[("quarry copy", false), ("quarry from them", false)]),
+                "the agent's copy of what it was given, found only with asides"
+            );
 
             let by_person = s
                 .search_desk_threads(
@@ -5972,6 +6007,7 @@ pub(crate) mod tests {
                         set(&[("check the quarry deploy", true), ("is quarry fine", false)])
                     ),
                     (p3.clone(), set(&[("quarry question started", true)])),
+                    (p4.clone(), set(&[("quarry from them", false)])),
                 ])
             );
             let one = s

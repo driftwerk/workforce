@@ -26,6 +26,8 @@ use workforce_desk::{
     ThreadsPage, ThreadsSearch,
 };
 
+use crate::boss::inbox::{lane, Lane};
+use crate::boss::store::NoticeKind;
 use crate::desk_phones::caller_of;
 use crate::desk_surface::shown;
 use crate::gateway::{AuthFailure, CallerContext, GatewayState};
@@ -173,6 +175,19 @@ pub(crate) fn shown_as(
     said(entry, agent, Some(&mut HeldFiles::of(store)))
 }
 
+/// Whether `said`, a row of a boss's DM, points only at Desk's own work, so
+/// the DM leaves it out (DW-1302 §6.2): the row a child of its conversation
+/// hangs on ([`is_anchor`](workforce_core::desk::DeskMark::is_anchor)), or
+/// its copy of a notice of Desk's own lane it was given ([`Lane::Watch`]).
+/// The person's words, the boss's answers, its cards and its roundups stay.
+fn inward(said: &Said) -> bool {
+    let of_watch = |kind: &str| NoticeKind::parse(kind).is_ok_and(|k| lane(k, None) == Lane::Watch);
+    said.from == Author::Agent
+        && said.mark.as_ref().is_some_and(|m| {
+            m.is_anchor() || (m.noticed && m.notice.as_deref().is_some_and(of_watch))
+        })
+}
+
 /// The time a page of a conversation covers, which the files that are
 /// messages of their own are placed in: from its first message when older
 /// ones remain before it, else from the start; up to the message after its
@@ -298,6 +313,7 @@ fn read_with(
                 .into_iter()
                 .filter(|e| shown_here(e))
                 .filter_map(|e| said(e, agent, held.as_deref_mut()))
+                .filter(|said| parent.is_some() || !inward(said))
                 .map(|mut said| {
                     if said.from == Author::Agent {
                         said.text = crate::spoken_text::kept_text(&head, &said.text).into_owned();
@@ -511,12 +527,12 @@ pub(crate) fn search(
     Ok(Matches { matches, more })
 }
 
-/// `entry` as a match of `query`, when the conversation shows it: never a
-/// boss's working note. Where what it shows differs from what was kept (a
-/// secret redacted), the words must be in what it shows, so a search can't
-/// find what the page hides.
+/// `entry` as a match of `query`, when the DM shows it: never a boss's
+/// working note, nor a row it leaves out ([`inward`]). Where what it shows
+/// differs from what was kept (a secret redacted), the words must be in
+/// what it shows, so a search can't find what the page hides.
 fn matched(entry: &TranscriptEntry, agent: &Speaker, head: &Session, query: &str) -> Option<Match> {
-    let (said, text) = shown_text(entry, agent, head)?;
+    let (said, text) = shown_text(entry, agent, head).filter(|(said, _)| !inward(said))?;
     let shown = text.to_lowercase();
     let hides = text != entry.content
         && !query
@@ -693,8 +709,8 @@ pub(crate) fn parent_in_dm(
 }
 
 /// The rows of `owner`'s DM with the boss `agent` whose threads are left
-/// out ([`crate::boss::channels::unlisted_rows`]): retired channels' and
-/// Watch's; none when they can't be read.
+/// out ([`crate::boss::channels::unlisted_rows`]): retired channels', and
+/// those pointing only at Desk's own work; none when they can't be read.
 async fn retired_of(
     state: &GatewayState,
     owner: &str,
@@ -1042,12 +1058,9 @@ impl HubConversations {
             floor,
             retired,
         };
-        let mut listed = crate::desk_threads::listed(
-            &reading,
-            &page,
-            |parent| family.as_ref().is_some_and(|f| f.child(parent).is_some()),
-            |session| service.live_turns.running(session),
-        )?;
+        let mut listed = crate::desk_threads::listed(&reading, &page, |session| {
+            service.live_turns.running(session)
+        })?;
         if let Some(family) = &family {
             if let Err(e) = family
                 .shown(&self.0, owner, agent, &mut listed.threads)
@@ -1423,7 +1436,7 @@ mod tests {
             floor: None,
             retired: retired.clone(),
         };
-        crate::desk_threads::listed(&reading, &ThreadsPage::default(), |_| false, running)
+        crate::desk_threads::listed(&reading, &ThreadsPage::default(), running)
     }
 
     #[test]
@@ -3728,5 +3741,109 @@ mod tests {
         searched(&store, false);
         let all = searched_a_page_at_a_time(&store, "question");
         assert_eq!(all.len(), 5);
+    }
+
+    /// The DM leaves out the rows pointing only at Desk's own work
+    /// (DW-1302 §6.2): the rows Watch and a helper on a row of its own hang
+    /// on, and the boss's copies of notices of Desk's own lane, on its page,
+    /// in its unread count and in a search of it; the person's words, the
+    /// boss's answers and its copy of a notice of the person's lane stay.
+    #[test]
+    fn a_dm_leaves_out_the_rows_pointing_at_desk_s_own_work() {
+        use workforce_common::channels::desk::{DeliveryKind, DeskMark};
+        let store = InMemorySessionStore::new();
+        let mut dm = store.get_or_create(DESK_CHANNEL, ME, "scout").unwrap();
+        let asked = dm.add_user_message("quarry: is the export done?", None);
+        let at = Utc::now();
+        let row = |id: &str, text: &str, mark: DeskMark| SessionMessage {
+            id: id.into(),
+            role: MessageRole::Assistant,
+            timestamp: at,
+            desk: Some(mark),
+            ..SessionMessage::user(text, None, None, None)
+        };
+        let anchor = |id: &str, text: &str| {
+            row(
+                id,
+                text,
+                DeskMark {
+                    noticed: true,
+                    channel: Some(uuid::Uuid::new_v4().to_string()),
+                    ..DeskMark::default()
+                },
+            )
+        };
+        let copy = |id: &str, kind: &str| {
+            row(
+                id,
+                &format!("quarry {kind} notice"),
+                DeskMark {
+                    noticed: true,
+                    notice: Some(kind.into()),
+                    delivery: Some(DeliveryKind::Notice),
+                    ..DeskMark::default()
+                },
+            )
+        };
+        dm.messages.extend([
+            anchor(
+                "watch-row",
+                "quarry: watching the sessions outside your helpers",
+            ),
+            anchor("helper-row", "quarry: the helper on the export"),
+            copy("due-copy", "due"),
+            copy("channel-copy", "channel"),
+            copy("preference-copy", "preference"),
+            row(
+                "answer",
+                "quarry: the export is done.",
+                DeskMark {
+                    told: true,
+                    ..DeskMark::default()
+                },
+            ),
+        ]);
+        store.save(&dm).unwrap();
+
+        let shown: Vec<String> = page(&store, &scout(), ME, DESK_CHANNEL, Cursor::Newest, 10)
+            .unwrap()
+            .messages
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(shown, [asked.as_str(), "preference-copy", "answer"]);
+
+        let (_, unread) =
+            crate::desk_reads::dm_unread(&store, "scout", ME, at - chrono::Duration::seconds(1))
+                .unwrap();
+        assert_eq!(
+            (unread.count, unread.for_you),
+            (1, 1),
+            "the answer alone: a row pointing at Desk's own work is no news"
+        );
+
+        let found: HashSet<String> = search(&store, &scout(), ME, "quarry", None, 20)
+            .unwrap()
+            .matches
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(
+            found,
+            HashSet::from([asked.clone(), "preference-copy".into(), "answer".into()])
+        );
+
+        let thread = workforce_core::desk::dm_thread_channel(&asked);
+        let mut there = store.get_or_create(&thread, ME, "scout").unwrap();
+        there.messages.push(copy("handed-copy", "handed"));
+        store.save(&there).unwrap();
+        assert_eq!(
+            page(&store, &scout(), ME, &thread, Cursor::Newest, 10)
+                .unwrap()
+                .messages
+                .len(),
+            1,
+            "a thread's own rows are its own"
+        );
     }
 }

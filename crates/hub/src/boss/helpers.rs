@@ -52,11 +52,23 @@ fn anchor_of(main: Uuid, ask: &WorkItem) -> (String, bool) {
     match asks::words_key(ask).and_then(Via::of_dedupe) {
         Some((Via::Desk, id)) => (person::row_id(main, id), true),
         Some((Via::Thread(parent), _)) => (parent.to_string(), true),
-        _ => (
-            Uuid::new_v5(&main, format!("helper:{}", ask.id).as_bytes()).to_string(),
-            false,
-        ),
+        _ => (row_of_its_own(main, ask.id), false),
     }
+}
+
+/// The row of `main`'s DM its helper for the ask `ask` hangs on when the
+/// person's words of it are no row there.
+pub(crate) fn row_of_its_own(main: Uuid, ask: Uuid) -> String {
+    Uuid::new_v5(&main, format!("helper:{ask}").as_bytes()).to_string()
+}
+
+/// Whether `c` is a helper hanging on a row of its own ([`anchor_of`]),
+/// not on the person's words in the DM: its thread is Desk's own work.
+pub(crate) fn on_a_row_of_its_own(c: &Conversation) -> bool {
+    c.child
+        .as_ref()
+        .and_then(|k| Some((k.parent, k.helps()?, k.anchor.as_str())))
+        .is_some_and(|(main, ask, anchor)| anchor == row_of_its_own(main, ask))
 }
 
 /// How long at most an ask the boss is given up on waits for words of the

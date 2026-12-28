@@ -56,6 +56,34 @@ async fn a_watch_s_row_is_never_among_the_dm_s_threads() {
         .is_empty());
 }
 
+/// A helper on a row of its own, its request's words said elsewhere, hangs
+/// on a row that points only at Desk's own work, so its thread is never
+/// listed; one on the person's own message is theirs (DW-1302 §6.2).
+#[tokio::test]
+async fn a_helper_s_row_of_its_own_is_never_among_the_dm_s_threads() {
+    let store = MemoryBossStore::default();
+    let main = store
+        .ensure(Uuid::new_v4(), &BossKey::main("desk", "the-person"))
+        .await
+        .unwrap();
+    let (elsewhere, theirs) = (Uuid::new_v4(), Uuid::new_v4());
+    let own_row = crate::boss::helpers::row_of_its_own(main.id, elsewhere);
+    let on_own_row = store
+        .ensure_helper(Uuid::new_v4(), &main, elsewhere, &own_row)
+        .await
+        .unwrap();
+    let on_their_words = store
+        .ensure_helper(Uuid::new_v4(), &main, theirs, "their-message")
+        .await
+        .unwrap();
+    assert!(anchor_only(&on_own_row));
+    assert!(!anchor_only(&on_their_words));
+    assert!(!anchor_only(&main));
+    let rows = unlisted_rows(&store, "the-person", "desk").await.unwrap();
+    assert_eq!(rows.get(&own_row), Some(&DateTime::<Utc>::MAX_UTC));
+    assert!(!rows.contains_key("their-message"), "{rows:?}");
+}
+
 #[test]
 fn a_child_is_told_what_it_is_for() {
     assert!(told(Some("Billing export")).contains("the channel for “Billing export”"));

@@ -187,9 +187,9 @@ pub(crate) async fn archive(store: &dyn BossStore) -> Result<u64> {
 }
 
 /// The rows of `person`'s DM with the boss `agent` whose threads no
-/// listing or search of them shows: those [`retired_rows`] gives, and its
-/// Watch's at any time, as Watch is Desk's own lane and hangs on no row of
-/// the DM (DW-1302 §3.2), though a Watch made before then kept one there.
+/// listing or search of them shows: those [`retired_rows`] gives, and at
+/// any time the rows a child hangs on that point only at Desk's own work
+/// ([`anchor_only`]).
 pub(crate) async fn unlisted_rows(
     store: &dyn BossStore,
     person: &str,
@@ -202,13 +202,23 @@ pub(crate) async fn unlisted_rows(
         .iter()
         .filter(|c| c.key.agent == agent && c.child.is_none())
     {
-        for watch in store.children(main.id, true).await? {
-            if let (true, Some(anchor)) = (watch.is_watch(), watch.anchor()) {
+        for child in store.children(main.id, true).await? {
+            if let Some(anchor) = child.anchor().filter(|_| anchor_only(&child)) {
                 rows.insert(anchor.to_string(), DateTime::<Utc>::MAX_UTC);
             }
         }
     }
     Ok(rows)
+}
+
+/// Whether the row of main's DM `child` hangs on points only at Desk's own
+/// work, so its thread holds no conversation of the person's (DW-1302
+/// §6.2): Watch's, as Watch is Desk's own lane and hangs on no row of the
+/// DM (§3.2), though a Watch made before then kept one there; or a helper's
+/// on a row of its own, its request's words said elsewhere
+/// ([`super::helpers::on_a_row_of_its_own`]).
+pub(crate) fn anchor_only(child: &Conversation) -> bool {
+    child.is_watch() || super::helpers::on_a_row_of_its_own(child)
 }
 
 /// The rows of `person`'s DM with the boss `agent` whose threads are work
