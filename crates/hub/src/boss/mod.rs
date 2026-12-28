@@ -159,6 +159,15 @@ impl BossKey {
         }
     }
 
+    /// The key of the helper for the ask `ask` in this conversation's family.
+    pub fn helper_for(&self, ask: Uuid) -> Self {
+        Self {
+            scope: self.family().to_string(),
+            ..self.clone()
+        }
+        .helper(ask)
+    }
+
     /// The scope of its family's main conversation: its own, for a main one.
     pub fn family(&self) -> &str {
         [Self::WORK, Self::THREAD, Self::HELPER]

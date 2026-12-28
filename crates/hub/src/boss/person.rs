@@ -168,8 +168,9 @@ pub(crate) struct Words<'a> {
 }
 
 /// Gives the person's DM message to the conversation `session_id` is: the
-/// boss's main one, or for a thread of its DM the thread's own beside it
-/// ([`super::channels`]), when the boss of `service` runs that DM as one
+/// boss's main one, or for a thread of its DM the helper or Watch it is,
+/// or the helper started on its row ([`beside`], [`super::helpers::on_row`]),
+/// when the boss of `service` runs that DM as one
 /// now and `owner` is its person: the DM
 /// of a boss of this hub's Desk, or the boss conversation of their Desk
 /// group elsewhere that a boss here runs. `None` when it isn't such a DM,
@@ -235,29 +236,31 @@ pub(crate) async fn given(
     if desk.turn.edit.is_some() {
         return Some(Err(NO_EDITS.into()));
     }
-    let c = match words.via {
+    let hears = match words.via {
         Via::Thread(parent) => {
+            let helpers = here.is_some()
+                && !super::remote::is_remote(service, &main)
+                && lets_work(here).await;
             let opened = beside(
                 &bosses,
                 service,
                 &main,
-                session_id,
-                &dm,
+                (session_id, &dm),
                 parent,
-                started.is_some(),
+                (started.is_some(), helpers),
             );
             match opened.await {
-                Ok(Ok(c)) => c,
+                Ok(Ok(hears)) => hears,
                 Ok(Err(refused)) => return Some(Err(refused.into())),
                 Err(e) => {
-                    tracing::warn!(session = session_id, error = %format!("{e:#}"), "the person's thread couldn't be given its own conversation");
+                    tracing::warn!(session = session_id, error = %format!("{e:#}"), "who hears the person's thread couldn't be read");
                     return Some(Err(UNKEPT.into()));
                 }
             }
         }
-        Via::Desk | Via::Slack => main,
+        Via::Desk | Via::Slack => Hears::Now(Box::new(main.clone())),
     };
-    let (files, shown, unopened) = openable(&service.sessions, &c, words.files).await;
+    let (files, shown, unopened) = openable(&service.sessions, &main, words.files).await;
     let words = Words {
         files: &files,
         mark: DeskMark {
@@ -270,7 +273,7 @@ pub(crate) async fn given(
     if let Some(parent) = started {
         let kept = crate::desk_conversations::keep_thread_parent(
             service.sessions.as_ref(),
-            &c.key.agent,
+            &main.key.agent,
             owner,
             &parent,
             words.shown,
@@ -280,49 +283,93 @@ pub(crate) async fn given(
             },
         );
         if let Err(e) = kept {
-            tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the message starting the person's thread wasn't kept in their DM");
+            tracing::warn!(conversation = %main.id, error = %format!("{e:#}"), "the message starting the person's thread wasn't kept in their DM");
             return Some(Err(UNKEPT.into()));
         }
     }
-    Some(spoke(here, &bosses, service.sessions.as_ref(), &c, words).await)
+    let sessions = service.sessions.as_ref();
+    let (c, waited) = match hears {
+        Hears::Now(c) => (*c, Waited::default()),
+        Hears::Helper(thread) => {
+            let tz = here.map_or(chrono_tz::UTC, |crew| crew.desk().timezone());
+            let on = words.via.thread().unwrap_or_default();
+            let shown = row(main.id, words.clone());
+            let found = match heard(sessions, thread, main.id, &words) {
+                Ok(heard) => {
+                    let given = (&heard, &shown);
+                    super::helpers::on_row(&bosses, sessions, &main, (thread, on), given, tz).await
+                }
+                Err(e) => Err(e),
+            };
+            match found {
+                Ok(Some((helper, given))) => (
+                    helper,
+                    Waited {
+                        again: given,
+                        ..Waited::default()
+                    },
+                ),
+                Ok(None) => (main, Waited::default()),
+                Err(e) => {
+                    tracing::warn!(session = session_id, error = %format!("{e:#}"), "the helper on the person's thread couldn't be read or started");
+                    return Some(Err(UNKEPT.into()));
+                }
+            }
+        }
+    };
+    Some(spoke_after(here, &bosses, sessions, &c, words, waited).await)
 }
 
-/// The conversation of the thread of `main`'s DM `dm` on its row `parent`,
-/// kept in the session `session`: the one it has, or one made for it when
-/// the thread was just `started` or is on a row the DM holds, while main has
-/// room beside it. Else why not: it is on no row of the DM, or main is
-/// full.
+/// Who hears the person in a thread of their DM.
+#[derive(Debug)]
+enum Hears {
+    /// This conversation: a helper at work, the Watch, or main.
+    Now(Box<Conversation>),
+    /// The helper on the row the thread kept in this session is on, started
+    /// or started again for them ([`super::helpers::on_row`]).
+    Helper(Uuid),
+}
+
+/// Who hears the person in the thread of `main`'s DM `dm` on its row
+/// `parent`, kept in the session `session`: the helper on that row, found
+/// or started ([`super::helpers::on_row`]), where `helpers` may be started
+/// beside main (DW-1231 §3.1); else its helper's or the Watch's when it is
+/// one's, and main's own for the rest, which answers there. A message
+/// that `started` its thread on itself is a new message of the DM, and
+/// main's. Else why not: it is another's, or on no row of the DM and not
+/// just `started`.
 async fn beside(
     bosses: &Bosses,
     service: &AgentService,
     main: &Conversation,
-    session: &str,
-    dm: &str,
+    (session, dm): (&str, &str),
     parent: &str,
-    started: bool,
-) -> Result<Result<Conversation, &'static str>> {
+    (started, helpers): (bool, bool),
+) -> Result<Result<Hears, &'static str>> {
     let Ok(id) = session.parse::<Uuid>() else {
         return Ok(Err(NO_PARENT));
     };
-    let sessions = service.sessions.as_ref();
     if let Some(c) = bosses.store.conversation(id).await? {
-        let ours = c
+        let hears = c
             .child
             .as_ref()
-            .is_some_and(|child| child.parent == main.id);
-        return Ok(if ours { Ok(c) } else { Err(NO_PARENT) });
+            .filter(|k| k.parent == main.id)
+            .map(|k| k.hears_the_person());
+        return Ok(match (hears, helpers) {
+            (None, _) => Err(NO_PARENT),
+            (Some(_), true) => Ok(Hears::Helper(id)),
+            (Some(true), false) => Ok(Hears::Now(Box::new(c))),
+            (Some(false), false) => Ok(Hears::Now(Box::new(main.clone()))),
+        });
     }
+    let sessions = service.sessions.as_ref();
     let on_a_row =
         started || crate::desk_conversations::parent_in_dm(sessions, dm, &main.key.person, parent)?;
-    if !on_a_row {
-        return Ok(Err(NO_PARENT));
-    }
-    if !super::channels::room(bosses.store.as_ref(), main).await? {
-        return Ok(Err(super::channels::FULL));
-    }
-    super::channels::thread(bosses, sessions, main, id, parent)
-        .await
-        .map(Ok)
+    Ok(match (on_a_row, helpers && !started) {
+        (false, _) => Err(NO_PARENT),
+        (true, true) => Ok(Hears::Helper(id)),
+        (true, false) => Ok(Hears::Now(Box::new(main.clone()))),
+    })
 }
 
 /// Of `files` the person sent `c`, those its boss can open, in order and
@@ -381,32 +428,22 @@ pub(crate) fn unseen(text: &str) -> String {
     crate::desk_crew::own(text, "the hub, of files the person attached")
 }
 
-/// Gives the person's `words` to `c`, which its boss runs as one
-/// conversation ([`take_after`]), their go-on lifting what holds it back the first
-/// time they are kept when its boss is of this hub's Desk (`crew`): else
-/// what they are answered with.
-pub(crate) async fn spoke(
-    crew: Option<&CrewHub>,
-    bosses: &Bosses,
-    sessions: &dyn SessionStore,
-    c: &Conversation,
-    words: Words<'_>,
-) -> Result<(), String> {
-    spoke_after(crew, bosses, sessions, c, words, Waited::default()).await
-}
-
 /// How the person's words waited before they were given.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Waited {
     /// When the hub had them, when they waited: a Stop the person put on
     /// after that isn't lifted by them.
     pub since: Option<DateTime<Utc>>,
-    /// Whether giving them was begun before and may have been cut short:
-    /// what is done the first time they are kept is done again.
+    /// Whether giving them was begun before and may have been cut short,
+    /// or a helper started with them was given them as it started: what is
+    /// done the first time they are kept is done again.
     pub again: bool,
 }
 
-/// [`spoke`], of words that `waited`.
+/// Gives the person's `words`, which `waited`, to `c`, which its boss runs
+/// as one conversation ([`take_after`]), their go-on lifting what holds it
+/// back the first time they are kept when its boss is of this hub's Desk
+/// (`crew`): else what they are answered with.
 pub(crate) async fn spoke_after(
     crew: Option<&CrewHub>,
     bosses: &Bosses,
@@ -419,13 +456,7 @@ pub(crate) async fn spoke_after(
         crew.dm_sent(&c.key.agent);
     }
     let said = words.text;
-    // Lifting what holds a boss back runs work: a phone's word does only
-    // while that phone may.
-    let lets = match (speaker(), crew) {
-        (None, _) => true,
-        (Some(phone), Some(crew)) => crew.phone_runs(phone).await == Ok(true),
-        (Some(_), None) => false,
-    };
+    let lets = lets_work(crew).await;
     let new = take_after(bosses, sessions, c, words, waited, lets).await.map_err(|e| {
         tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the person's message to their boss wasn't kept");
         UNKEPT.to_string()
@@ -443,6 +474,17 @@ pub(crate) async fn spoke_after(
         }
     }
     Ok(())
+}
+
+/// Whether the person's words may let work go on, lifting what holds a
+/// boss back or starting a helper: a phone's do only while that phone may
+/// run things, when its boss is of this hub's Desk (`crew`).
+async fn lets_work(crew: Option<&CrewHub>) -> bool {
+    match (speaker(), crew) {
+        (None, _) => true,
+        (Some(phone), Some(crew)) => crew.phone_runs(phone).await == Ok(true),
+        (Some(_), None) => false,
+    }
 }
 
 /// [`take_after`], of words given at once.
@@ -472,21 +514,18 @@ async fn take_after(
     waited: Waited,
     lets: bool,
 ) -> Result<bool> {
-    let on = match words.via {
-        Via::Thread(parent) if parent != words.id => {
-            crate::desk_surface::message_in_chain(sessions, &c.root().to_string(), parent)?
-                .map(|(_, entry)| quoted_on(&entry))
-        }
-        _ => None,
-    };
-    let heard = notice(c.id, &words, on.as_deref());
+    let heard = heard(sessions, c.id, c.root(), &words)?;
     let (via, text) = (words.via, words.text);
-    let shown = super::dm::keep_once_where(sessions, c, via, &row(c.id, words))?.1;
-    if c.pause
+    let shown = super::dm::keep_once_where(sessions, c, via, &row(c.root(), words))?.1;
+    let unheard = c
+        .pause
         .as_ref()
         .is_some_and(|p| p.why == PauseWhy::Channels)
-        || super::helpers::is_ended(c)
-    {
+        || super::helpers::is_ended(c);
+    if unheard && bosses.store.noticed(c.id, &heard.dedupe).await?.is_some() {
+        return Ok(shown || waited.again);
+    }
+    if unheard {
         let event = super::channels::Event::Wrote;
         super::channels::tell_main(bosses, c, event, &heard.dedupe, text).await?;
         return Ok(shown || waited.again);
@@ -503,9 +542,29 @@ async fn take_after(
     Ok(new)
 }
 
-/// The DM's row of `words` in conversation `conversation`, with their
-/// files: its id the same each time Desk sends them, so a save that races
-/// another keeps one.
+/// The `person` notice of `words` given the conversation `to` of the family
+/// whose main is `root` ([`notice`]), quoting the message of main's DM
+/// their thread is on when they wrote in one on another.
+fn heard(
+    sessions: &dyn SessionStore,
+    to: Uuid,
+    root: Uuid,
+    words: &Words<'_>,
+) -> Result<NewNotice> {
+    let on = match words.via {
+        Via::Thread(parent) if parent != words.id => {
+            crate::desk_surface::message_in_chain(sessions, &root.to_string(), parent)?
+                .map(|(_, entry)| quoted_on(&entry))
+        }
+        _ => None,
+    };
+    Ok(notice(to, words, on.as_deref()))
+}
+
+/// The DM's row of `words` in the family whose main is `conversation`,
+/// with their files: its id the same each time Desk sends them, and
+/// whichever of the family hears them, so a save that races another keeps
+/// one.
 fn row(conversation: Uuid, words: Words<'_>) -> SessionMessage {
     let files = (!words.files.is_empty()).then(|| words.files.to_vec());
     SessionMessage {
@@ -531,7 +590,7 @@ pub(crate) fn kept(
     c: &Conversation,
     id: &str,
 ) -> Option<Vec<SessionAttachment>> {
-    let row = row_id(c.id, id);
+    let row = row_id(c.root(), id);
     sessions
         .get(&c.id.to_string())
         .ok()

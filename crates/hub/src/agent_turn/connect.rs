@@ -372,6 +372,7 @@ fn reruns(registry: &AgentRegistry, flow: &DeviceFlow) -> Vec<Waiting> {
                 .is_none_or(|agent_id| agent_id == waiting.waiter.agent_id)
         })
         .filter(|waiting| crate::slack_manager::delivery_for(&waiting.session).is_some())
+        .filter(|waiting| !workforce_agent::talk::is_channel(&waiting.session.channel))
         .collect()
 }
 

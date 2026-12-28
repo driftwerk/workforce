@@ -37,7 +37,7 @@ use workforce_desk::crew::By;
 use workforce_desk::crew::{self, Card, Extras, ItemRefused, MentionedApproval};
 use workforce_desk::line::{Asked, Delivery, LineKind, LineMessage};
 use workforce_desk::model::{DeskEvent, SessionState};
-use workforce_desk::needs_you::approvals::{decided_only, DECIDED_ONLY};
+use workforce_desk::needs_you::approvals::{decided_only, Decided, DECIDED_ONLY};
 use workforce_desk::needs_you::{follows, NeedsKind, SourceSetting};
 use workforce_desk::open_item::{
     self, ClosedBy, NewItem, OpenItem, OpenKind, OpenState, DONE_WHY, DROPPED_WHY, FIRST_RESTATE,
@@ -244,6 +244,9 @@ pub(crate) fn needs_you(i: &OpenItem) -> String {
 /// How the person answers item `i` on its card, its boss at Act fully
 /// (`full`) or not: by the buttons it shows them.
 fn answered_with(i: &OpenItem, full: bool) -> String {
+    if matches!(Decided::of(&i.dedupe_key), Some(Decided::Talk(_))) {
+        return "with No here, or by opening the request, whose own card allows it".into();
+    }
     let m = i.mention_at(full);
     match (m.for_you, m.options.as_slice()) {
         (true, _) => "with its Done button".into(),
@@ -1678,7 +1681,7 @@ impl CrewHub {
         let done = match does {
             Does::Limits { .. } => self.plan_limit_answer(&closed, answer).await,
             Does::GoesOn => self.go_on_answer(&closed, answer).await,
-            Does::Moves => self.move_answer(&closed, answer).await,
+            Does::Moves => self.move_answer(&closed, answer),
             Does::Runaway { .. } => self.runaway_answer(&closed, answer).map(Ok),
             Does::Ends { .. } => self.ending_answer(&closed, answer).await,
             // "You undid … Should I change that preference?": keeping or

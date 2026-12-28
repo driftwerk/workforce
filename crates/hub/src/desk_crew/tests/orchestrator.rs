@@ -538,16 +538,25 @@ async fn a_notices_turn_that_runs_too_long_is_cut_off_and_its_notices_given_agai
             super::one_picture::Answer::Tool("crew_watches", json!({})),
         )
         .await;
+        // The second comes while the first's turn runs, before its cut: that
+        // turn waits for the boss's mind, held here until both are in.
+        let free = Arc::new(tokio::sync::Notify::new());
+        let busy = {
+            let (crew, free) = (Arc::clone(&crew), Arc::clone(&free));
+            tokio::spawn(async move { crew.with_mind("desk", "a test", free.notified()).await })
+        };
+        eventually("the mind busy", async || {
+            (!crew.mind_free("desk")).then_some(())
+        })
+        .await;
         crew.notify("desk", PERSON, Notice::new("FIRST-NOTICE"));
-        eventually("the first turn", async || {
-            notices_turns(&llm)
-                .await
-                .iter()
-                .any(|t| t.contains("FIRST-NOTICE"))
-                .then_some(())
+        eventually("the first turn waiting for the mind", async || {
+            crew.mind_waited_for("desk").then_some(())
         })
         .await;
         crew.notify("desk", PERSON, Notice::new("SECOND-NOTICE"));
+        free.notify_one();
+        busy.await.unwrap();
         let again = eventually("the turn that tries them again", async || {
             notices_turns(&llm)
                 .await
@@ -559,7 +568,7 @@ async fn a_notices_turn_that_runs_too_long_is_cut_off_and_its_notices_given_agai
         let (first, second) = (given.find("FIRST-NOTICE"), given.find("SECOND-NOTICE"));
         assert!(
             first.is_some() && first < second,
-            "the cut-off turn's notice comes first, then the one that came meanwhile"
+            "the cut-off turn's notice comes first, then the one that came meanwhile: {given}"
         );
     })
     .await;

@@ -18,6 +18,7 @@ pub mod runner;
 pub mod security;
 pub mod spill;
 pub mod spreadsheet;
+pub mod talk;
 pub mod tools;
 pub mod trace;
 pub mod transcription;

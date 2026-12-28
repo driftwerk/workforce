@@ -134,7 +134,7 @@ impl IntoResponse for DeskError {
     fn into_response(self) -> Response {
         let status = match &self {
             DeskError::NotFound => StatusCode::NOT_FOUND,
-            DeskError::Conflict(_) => StatusCode::CONFLICT,
+            DeskError::Conflict(_) | DeskError::Running { .. } => StatusCode::CONFLICT,
             DeskError::AskedAnew => return PhoneRefused::AskedAnew.into_response(),
             DeskError::CrossesBoss => {
                 return (
@@ -2734,7 +2734,16 @@ pub fn router(
             desk.clone(),
             Arc::clone(&auth),
         ))
-        .merge(crate::crew_api::crew_router(desk, Arc::clone(&auth), crew))
+        .merge(crate::crew_api::crew_router(
+            desk.clone(),
+            Arc::clone(&auth),
+            crew,
+        ))
+        .merge(crate::voices::router(
+            desk.clone(),
+            Arc::clone(&auth),
+            Arc::clone(&speech),
+        ))
         .merge(voice_router(Arc::clone(&auth), realtime, speech))
         .merge(providers_router(auth, accounts))
 }
@@ -2921,10 +2930,12 @@ impl IntoResponse for SpeakError {
                 .into_response();
         }
         let status = match &self {
-            SpeakError::Invalid(_) | SpeakError::Refused(_) => StatusCode::BAD_REQUEST,
+            SpeakError::Invalid(_) | SpeakError::NothingToSay | SpeakError::Refused(_) => {
+                StatusCode::BAD_REQUEST
+            }
             SpeakError::NoKey(_) => StatusCode::SERVICE_UNAVAILABLE,
-            SpeakError::Upstream(e) => {
-                tracing::warn!(error = %e, "desk speech synthesis failed");
+            SpeakError::Upstream { said, .. } => {
+                tracing::warn!(error = %said, "desk speech synthesis failed");
                 StatusCode::BAD_GATEWAY
             }
         };
