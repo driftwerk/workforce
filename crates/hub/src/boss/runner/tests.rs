@@ -2984,6 +2984,7 @@ async fn the_answering_run_s_settling_has_its_own_time() {
     memory.fail_settles(24);
     let answering = fake.began.notified();
     fake.open();
+    tokio::time::sleep(Duration::from_secs(1)).await;
     fake.hold();
     answering.await;
     memory.fail_settles(8);

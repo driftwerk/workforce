@@ -251,8 +251,9 @@ pub(crate) async fn release_claim(
 }
 
 /// Releases `claim_id` on `session_id`, tried again while it fails in a way
-/// that may pass, until the process begins shutting down: its bulk release
-/// of every claim the process holds then has the last word.
+/// that may pass; once the process begins shutting down, tried no more after
+/// a failure, the drain's release of every claim the process holds having
+/// the last word.
 async fn released(sessions: Arc<dyn SessionStore>, session_id: String, claim_id: String) {
     let release = {
         let session_id = session_id.clone();
@@ -282,13 +283,13 @@ enum Tried {
     /// It failed in a way that won't pass, or still failed once its time
     /// was spent, or its try came apart.
     Failed(eyre::Report),
-    /// `stop` came before it landed.
+    /// `stop` came, or the runtime went, before it landed.
     Stopped,
 }
 
 /// Tries `write` from the blocking pool until it lands, fails in a way that
 /// won't pass, `budget` is spent waiting `first` and then twice as long each
-/// time, or `stop` comes; none is begun once it has.
+/// time, or `stop` comes: always once, and none again once it has.
 async fn tried(
     write: impl Fn() -> Result<()> + Clone + Send + 'static,
     budget: Duration,
@@ -299,14 +300,11 @@ async fn tried(
     let mut wait = first;
     tokio::pin!(stop);
     loop {
-        let error = tokio::select! {
-            biased;
-            () = &mut stop => return Tried::Stopped,
-            tried = tokio::task::spawn_blocking(write.clone()) => match tried {
-                Ok(Ok(())) => return Tried::Done,
-                Ok(Err(e)) => e,
-                Err(e) => return Tried::Failed(e.into()),
-            },
+        let error = match tokio::task::spawn_blocking(write.clone()).await {
+            Ok(Ok(())) => return Tried::Done,
+            Ok(Err(e)) => e,
+            Err(e) if e.is_cancelled() => return Tried::Stopped,
+            Err(e) => return Tried::Failed(e.into()),
         };
         if !workforce_postgres::passes(&error) || tokio::time::Instant::now() + wait > until {
             return Tried::Failed(error);
@@ -369,7 +367,7 @@ mod tests {
     }
 
     /// DW-1302: a shutdown ends a release being tried again, cleanly, and
-    /// none begins once it has.
+    /// one asked once it has is still tried, once.
     #[tokio::test]
     async fn a_shutdown_ends_a_release_being_tried_again() {
         let stop = tokio_util::sync::CancellationToken::new();
@@ -388,8 +386,13 @@ mod tests {
         assert!(tries.load(Ordering::SeqCst) >= 1);
 
         let (tries, write) = counted(|_| None);
+        let landed = tried(write, BUDGET, FIRST, std::future::ready(())).await;
+        assert!(matches!(landed, Tried::Done));
+        assert_eq!(tries.load(Ordering::SeqCst), 1);
+
+        let (tries, write) = counted(|_| Some(PostgresError::Starved("no slot".into())));
         let stopped = tried(write, BUDGET, FIRST, std::future::ready(())).await;
         assert!(matches!(stopped, Tried::Stopped));
-        assert_eq!(tries.load(Ordering::SeqCst), 0);
+        assert_eq!(tries.load(Ordering::SeqCst), 1);
     }
 }
