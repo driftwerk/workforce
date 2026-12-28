@@ -2312,7 +2312,7 @@ async fn watch_s_reply_to_an_answer_on_its_own_card_goes_at_once() {
             .await
             .unwrap();
         assert!(told.success, "{:?}", told.error);
-        let said = told.output.as_str().unwrap_or_default().to_string();
+        let said = told.output["told"].as_str().unwrap_or_default().to_string();
         assert!(said.starts_with("Told the person"), "{said}");
         assert!(b.store.held(watch.id).await.unwrap().is_empty());
     })
