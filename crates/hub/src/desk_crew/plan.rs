@@ -2379,11 +2379,20 @@ impl CrewHub {
             Ok(paused) => {
                 self.forget_asked(paused.iter().map(|s| &s.plan));
                 for s in paused {
-                    if self.runs_plan(&s.plan).await {
-                        self.close_if_finished(&s).await;
-                    }
                     if self.boss_of_plan(&s.plan).is_some() || !self.follow_group(&s.plan).await {
                         self.lift_hold(&s.plan).await;
+                    }
+                    // Closed as it stands once its hold had the chance to
+                    // lift: one let go is its boss's to close, not Desk's.
+                    let now = match self.desk.plan(s.plan.id).await {
+                        Ok(now) => now.summary,
+                        Err(e) => {
+                            tracing::info!(plan = %s.plan.id, error = %e, "a paused plan wasn't read again");
+                            continue;
+                        }
+                    };
+                    if self.runs_plan(&now.plan).await {
+                        self.close_if_finished(&now).await;
                     }
                 }
             }
