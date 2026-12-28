@@ -188,7 +188,7 @@ pub(crate) async fn archive(store: &dyn BossStore) -> Result<u64> {
 
 /// The rows of `person`'s DM with the boss `agent` whose threads no
 /// listing or search of them shows, each with when from: those
-/// [`retired_rows`] gives, and those [`inward_rows`] gives, the later of
+/// [`retired`] gives, and those [`inward_rows`] gives, the later of
 /// the two where a row is both.
 pub(crate) async fn unlisted_rows(
     store: &dyn BossStore,
@@ -231,7 +231,7 @@ fn inward(children: &[Conversation], items: &[WorkItem]) -> HashMap<String, Date
 /// Every child, closed ones too, of each main conversation of `person`'s
 /// with the boss `agent`, and every item of theirs: read once for all the
 /// rows a read of their DM leaves out.
-async fn family(
+pub(crate) async fn family(
     store: &dyn BossStore,
     person: &str,
     agent: &str,
@@ -271,20 +271,11 @@ pub(crate) fn anchor_only(child: &Conversation, items: &[WorkItem]) -> bool {
             })
 }
 
-/// The rows of `person`'s DM with the boss `agent` whose threads are work
-/// channels retired with no helper on them since, each with when it was
-/// retired: kept, but left out of the DM's threads. A row another child
-/// stands on is that child's.
-pub(crate) async fn retired_rows(
-    store: &dyn BossStore,
-    person: &str,
-    agent: &str,
-) -> Result<HashMap<String, DateTime<Utc>>> {
-    Ok(retired(&family(store, person, agent).await?.0))
-}
-
-/// [`retired_rows`] of the family's `children`.
-fn retired(children: &[Conversation]) -> HashMap<String, DateTime<Utc>> {
+/// The rows of the DM whose threads are work channels of the family's
+/// `children` ([`family`]) retired with no helper on them since, each with
+/// when it was retired: kept, but left out of the DM's threads. A row
+/// another child stands on is that child's.
+pub(crate) fn retired(children: &[Conversation]) -> HashMap<String, DateTime<Utc>> {
     let (retired, standing): (Vec<&Child>, Vec<&Child>) = children
         .iter()
         .filter_map(|c| c.child.as_ref())

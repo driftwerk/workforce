@@ -2874,9 +2874,10 @@ pub(super) async fn retirements(store: &dyn BossStore) {
         );
     }
     let retired_rows = async || {
-        crate::boss::channels::retired_rows(store, &main.key.person, &main.key.agent)
+        let (children, _) = crate::boss::channels::family(store, &main.key.person, &main.key.agent)
             .await
-            .unwrap()
+            .unwrap();
+        crate::boss::channels::retired(&children)
             .into_keys()
             .collect::<HashSet<_>>()
     };
@@ -2885,12 +2886,10 @@ pub(super) async fn retirements(store: &dyn BossStore) {
         HashSet::from(["row-goal", "row-old"].map(String::from)),
         "the retired work channels' rows, never a plain thread's, the Watch's or a helper's"
     );
-    assert!(
-        crate::boss::channels::retired_rows(store, &main.key.person, "another-boss")
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    let (others, _) = crate::boss::channels::family(store, &main.key.person, "another-boss")
+        .await
+        .unwrap();
+    assert!(crate::boss::channels::retired(&others).is_empty());
     for i in [goal.id, task.id, extra.id, shipped.id, follow_up.id] {
         assert_eq!(
             store.item(i).await.unwrap().unwrap().held_by,
