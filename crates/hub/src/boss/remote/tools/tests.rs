@@ -235,6 +235,7 @@ fn a_remote_bosss_prompt_speaks_of_nothing_it_doesnt_have() {
     }
     // The rest of it is as a local boss has it.
     for kept in [
+        "you hear how that goes only when that session says so",
         "tell them you can't from here",
         "with due_at that time",
         "answer them first, before you act on any other notice",
@@ -337,7 +338,8 @@ fn a_remote_boss_waits_on_a_time_alone() {
     let run = json!({"repo": "driftwerk/workforce", "run_id": 7, "note": "n"});
     let branch = json!({"repo": "driftwerk/workforce", "branch": "b", "note": "n"});
     for input in [&pr, &run, &branch] {
-        assert!(time_only("crew.watch", input).is_err(), "{input}");
+        let why = time_only("crew.watch", input).unwrap_err();
+        assert!(why.contains("only when its session says so"), "{why}");
     }
     assert!(time_only("crew.watch", &json!({"minutes": 30, "note": "n"})).is_ok());
     assert!(time_only("crew.watches", &json!({"end": "w"})).is_ok());

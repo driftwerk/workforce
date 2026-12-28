@@ -202,7 +202,7 @@ pub(crate) fn system(group: &str) -> String {
 const SAID_THERE: [(&str, &str); 8] = [
     (
         "start a watch with crew.watch, with a note of what you will do when it ends.",
-        "its engine tells you how that goes. To look again at a time, start a wait with \
+        "you hear how that goes only when that session says so. To look again, start a wait with \
          crew.watch (minutes), with a note of what you will do then.",
     ),
     (", the run's conclusion, the ticket's column.", ", the run's conclusion."),

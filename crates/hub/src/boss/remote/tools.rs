@@ -524,9 +524,9 @@ fn time_only(tool: &str, input: &Value) -> Result<(), String> {
     use crate::boss::{store::WatchKind, watch};
     match tool == watch::WATCH && watch::asked(input).is_ok_and(|a| a.kind != WatchKind::Time) {
         true => Err(
-            "Nothing was done: a boss of a Desk elsewhere waits only on a time \
-                     (minutes); the group's engines tell it how their sessions' pull requests \
-                     and runs go."
+            "Nothing was done: a boss of a Desk elsewhere waits only on a time. \
+                     You hear how a pull request or a run goes only when its session \
+                     says so: to look again, start a wait with crew.watch (minutes)."
                 .into(),
         ),
         false => Ok(()),
