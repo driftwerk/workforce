@@ -31,6 +31,9 @@ pub struct MemoryBossStore {
     /// down can't.
     #[cfg(test)]
     unread: std::sync::atomic::AtomicBool,
+    /// How many settles from now on fail.
+    #[cfg(test)]
+    unsettled: std::sync::atomic::AtomicUsize,
 }
 
 impl Rows {
@@ -218,6 +221,16 @@ impl Rows {
     }
 }
 
+/// Fails a write while `failing` counts any down, one each time.
+#[cfg(test)]
+fn spend(failing: &std::sync::atomic::AtomicUsize) -> Result<()> {
+    use std::sync::atomic::Ordering;
+    match failing.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)) {
+        Ok(_) => eyre::bail!("the store can't be written to"),
+        Err(_) => Ok(()),
+    }
+}
+
 #[cfg(test)]
 impl MemoryBossStore {
     /// Owes `conversation` `what`, as a migration owes those made before
@@ -232,6 +245,11 @@ impl MemoryBossStore {
     /// Fails the next `n` records.
     pub(crate) fn fail_records(&self, n: usize) {
         self.failing.store(n, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Fails the next `n` settles.
+    pub(crate) fn fail_settles(&self, n: usize) {
+        self.unsettled.store(n, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Fails every read of a person's conversations from now on.
@@ -1173,15 +1191,7 @@ impl BossStore for MemoryBossStore {
 
     async fn record(&self, notice: &NewNotice) -> Result<Option<i64>> {
         #[cfg(test)]
-        {
-            use std::sync::atomic::Ordering;
-            let failing = self
-                .failing
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
-            if failing.is_ok() {
-                eyre::bail!("the store can't be written to");
-            }
-        }
+        spend(&self.failing)?;
         self.rows.lock().record(notice)
     }
 
@@ -1262,6 +1272,8 @@ impl BossStore for MemoryBossStore {
     }
 
     async fn settle(&self, conversation: Uuid, turn: &str) -> Result<u64> {
+        #[cfg(test)]
+        spend(&self.unsettled)?;
         let now = Utc::now();
         Ok(count(
             self.rows

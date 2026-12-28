@@ -2865,3 +2865,22 @@ async fn the_newest_open_watches_are_given_again_and_the_rest_counted() {
         "{owed}"
     );
 }
+
+/// DW-1302: a turn that replied, whose settle the store failed, is
+/// settled on a later try: the person's words are never answered twice.
+#[tokio::test]
+async fn a_settle_failing_after_a_reply_lands_later_and_the_words_are_not_given_again() {
+    let memory = Arc::new(MemoryBossStore::default());
+    let store = Arc::clone(&memory) as Arc<dyn BossStore>;
+    let fake = Fake::new(&Fleet::default(), true, []);
+    let r = runner(&store, &fake);
+    let c = conversation(store.as_ref()).await;
+    person(store.as_ref(), &c, UNSAID, "how is it going?").await;
+    memory.fail_settles(1);
+    r.woken(c.id).await.unwrap();
+    assert!(store.pending(c.id, 10).await.unwrap().is_empty());
+
+    r.swept(Duration::ZERO).await.unwrap();
+    r.woken(c.id).await.unwrap();
+    assert_eq!(fake.inputs().len(), 1, "{:?}", fake.inputs());
+}

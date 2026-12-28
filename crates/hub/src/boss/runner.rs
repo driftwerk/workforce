@@ -71,6 +71,10 @@ const MOST_BACKOFF: Duration = Duration::from_secs(15 * 60);
 const NOTE_SHOWN: usize = 300;
 /// What a stalled turn is logged and counted as failing with.
 const STALLED: &str = "it went silent too long, so it was cut";
+/// The first and the longest wait between tries of a write that settles
+/// what a turn ran on.
+const LANDING_FIRST: Duration = Duration::from_millis(250);
+const LANDING_MOST: Duration = Duration::from_secs(30);
 
 /// The hub's side of a conversation's turns: who its boss is now, the
 /// claim that keeps its turns one at a time across the fleet, and the
@@ -863,18 +867,46 @@ impl Runner {
         for id in std::iter::once(turn.id()).chain(gives.follow_ups.iter().map(String::as_str)) {
             match &ended {
                 Ended::Kept { took, .. } if id == turn.id() || took.contains(&given_as(id)) => {
-                    store.settle(c.id, id).await?
+                    self.landed("settle", move || store.settle(c.id, id))
+                        .await?
                 }
                 Ended::Kept { .. } | Ended::Unrun => {
-                    work::asks::untaken(store, c, &turn.given_in(&given_as(id))).await?;
-                    store.withdraw(c.id, id).await?
+                    let untaken = &turn.given_in(&given_as(id));
+                    self.landed("withdraw", move || async move {
+                        work::asks::untaken(store, c, untaken).await?;
+                        store.withdraw(c.id, id).await
+                    })
+                    .await?
                 }
                 Ended::Stopped | Ended::Cut | Ended::Stalled | Ended::Failed(_) => {
-                    store.release(c.id, Some(id)).await?
+                    self.landed("release", move || store.release(c.id, Some(id)))
+                        .await?
                 }
             };
         }
         Ok(ended)
+    }
+
+    /// Tries `write` until it lands or the hub stops, waiting longer each
+    /// time: once a turn has run, what it ran on is settled however long
+    /// the store is away, never left to be given again.
+    async fn landed<T, W>(&self, what: &'static str, write: impl Fn() -> W) -> Result<T>
+    where
+        W: std::future::Future<Output = Result<T>>,
+    {
+        let mut wait = LANDING_FIRST;
+        loop {
+            let error = match write().await {
+                Ok(done) => return Ok(done),
+                Err(e) => e,
+            };
+            tracing::warn!(write = what, error = %format!("{error:#}"), retry_in = ?wait, "a write settling a boss turn didn't land: it is tried again");
+            tokio::select! {
+                () = self.cancel.cancelled() => return Err(error),
+                () = tokio::time::sleep(wait) => {}
+            }
+            wait = (wait * 2).min(LANDING_MOST);
+        }
     }
 
     /// Keeps for `c`'s next turn that `turn` ran out of rounds, before what
@@ -888,7 +920,11 @@ impl Runner {
         let phones = turn.phones();
         let limited = self.hands.limited(phones.clone()).await;
         let phone = limited.iter().chain(&phones).next().copied();
-        workforce_desk::phone::speaking(phone, self.bosses.store.record(&notice)).await?;
+        let (store, notice) = (self.bosses.store.as_ref(), &notice);
+        self.landed("go on", move || {
+            workforce_desk::phone::speaking(phone, store.record(notice))
+        })
+        .await?;
         Ok(())
     }
 
@@ -914,12 +950,14 @@ impl Runner {
             turn,
             owed.clone(),
         );
-        let answering = super::newer_word::answering(again.id());
-        store.regive(c.id, turn.id(), &answering).await?;
+        let answering = &super::newer_word::answering(again.id());
+        self.landed("regive", move || store.regive(c.id, turn.id(), answering))
+            .await?;
         let ended = self
             .ran(c, &super::closing::unanswered(c, owed), &again, gives, work)
             .await;
-        store.settle(c.id, &answering).await?;
+        self.landed("settle", move || store.settle(c.id, answering))
+            .await?;
         match ended? {
             Ended::Kept {
                 closing: Closing::Unanswered(_),
