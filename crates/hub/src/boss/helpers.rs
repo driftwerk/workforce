@@ -616,12 +616,20 @@ async fn finished(bosses: &Bosses, helper: &Conversation, ask: &WorkItem) -> Res
 }
 
 /// `helper`, whose turn failed with `error`: ended as answered when its ask
-/// is closed, else ended, its request main's again, and main woken to tell
-/// the person and start it again if it should. Left be when it was started
-/// again meanwhile.
+/// is closed, main told only of the person's words when ending it opens the
+/// ask again, as it was never answered; else ended, its request main's
+/// again, and main woken to tell the person and start it again if it
+/// should. Left be when it was started again meanwhile.
 pub(crate) async fn failed(bosses: &Bosses, helper: &Conversation, error: &str) -> Result<()> {
-    let own = ask_of(bosses.store.as_ref(), helper).await?;
+    let store = bosses.store.as_ref();
+    let own = ask_of(store, helper).await?;
     if let Some(answered) = own.as_ref().filter(|a| !a.state.is_open()) {
+        if asks::opens_again(store, answered, helper.id).await? {
+            if ended(bosses, helper).await? {
+                logged(helper.root(), helper, answered, "helper failed");
+            }
+            return Ok(());
+        }
         return finished(bosses, helper, answered).await;
     }
     if !ended(bosses, helper).await? {

@@ -503,6 +503,49 @@ async fn words_a_helper_marked_done_and_never_answered_are_main_s_to_answer() {
     assert_eq!(owed.held_by, None, "main's");
 }
 
+/// The request a helper was started on is said to main one way as it fails:
+/// done when it answered it, and only as the person's words to answer when
+/// it marked it done and never did.
+#[tokio::test]
+async fn main_hears_a_failed_helper_s_own_request_is_done_or_owed_never_both() {
+    for (shown, hears) in [
+        (asks::HELPER_ANSWERED, Event::Answered),
+        ("PR 12 merged", Event::Wrote),
+    ] {
+        let f = family().await;
+        let store = f.bosses.store.as_ref();
+        let helper = f
+            .reply("row-1", "m1", "Is PR 12 merged yet?")
+            .await
+            .unwrap();
+        let own = ask_of(store, &helper).await.unwrap().unwrap();
+        assert_eq!(own.id, f.ask_of("row-1", "m1"), "started on it");
+        store.replied(&[own.id], Utc::now()).await.unwrap();
+        store
+            .save_item(&WorkItem {
+                state: ItemState::Done,
+                evidence: Some(shown.into()),
+                done_at: Some(Utc::now()),
+                ..own
+            })
+            .await
+            .unwrap()
+            .unwrap();
+
+        failed(&f.bosses, &helper, "its model failed")
+            .await
+            .unwrap();
+
+        let told = store.pending(f.main.id, 50).await.unwrap();
+        let told: Vec<&str> = told
+            .iter()
+            .filter_map(|n| channels::event_of(&n.notice.dedupe))
+            .map(|event| event.as_str())
+            .collect();
+        assert_eq!(told, [hears.as_str()], "said once: {shown}");
+    }
+}
+
 #[tokio::test]
 async fn a_thread_reply_s_ask_is_kept_as_main_keeps_the_person_s_words() {
     let f = family().await;

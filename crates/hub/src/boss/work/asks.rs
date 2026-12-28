@@ -181,6 +181,21 @@ pub(crate) fn no_longer_owed(ask: &WorkItem, id: Uuid) -> bool {
     }
 }
 
+/// Whether the end of the child `id` opens `ask`, closed, again
+/// ([`BossStore::end_helper`]): it is of the person's words to `id`, not
+/// done with yet, and still owed them ([`no_longer_owed`]).
+pub(crate) async fn opens_again(store: &dyn BossStore, ask: &WorkItem, id: Uuid) -> Result<bool> {
+    let Some(key) = words_key(ask).filter(|key| ask.id == ask_id(id, key)) else {
+        return Ok(false);
+    };
+    Ok(!ask.state.is_open()
+        && !no_longer_owed(ask, id)
+        && store
+            .noticed(id, key)
+            .await?
+            .is_some_and(|n| n.state != NoticeState::Done))
+}
+
 /// What the boss is told when it closes an ask it never replied to.
 pub const UNREPLIED: &str = "Not closed: you haven't replied to the person since they asked \
      this. Tell them your answer with crew.tell_person (done: true closes it as you tell them), \
