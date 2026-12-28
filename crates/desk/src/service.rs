@@ -10289,8 +10289,8 @@ async fn persist_loop(
 /// it ends however it ends: started, failed, or given up on while it waits.
 struct StartSteps {
     id: Uuid,
-    begun: std::time::Instant,
-    reached: Vec<(&'static str, std::time::Instant)>,
+    begun: DateTime<Utc>,
+    reached: workforce_common::marks::Marks,
     started: bool,
 }
 
@@ -10298,14 +10298,14 @@ impl StartSteps {
     fn new(id: Uuid) -> Self {
         Self {
             id,
-            begun: std::time::Instant::now(),
-            reached: Vec::new(),
+            begun: Utc::now(),
+            reached: workforce_common::marks::Marks::default(),
             started: false,
         }
     }
 
     fn reached(&mut self, step: &'static str) {
-        self.reached.push((step, std::time::Instant::now()));
+        self.reached.reached(step);
     }
 
     fn started(mut self) {
@@ -10314,14 +10314,7 @@ impl StartSteps {
 
     /// Each step as `step=ms`, from the one before it.
     fn taken(&self) -> String {
-        self.reached
-            .iter()
-            .scan(self.begun, |last, (step, at)| {
-                let ms = at.duration_since(std::mem::replace(last, *at)).as_millis();
-                Some(format!("{step}={ms}"))
-            })
-            .collect::<Vec<_>>()
-            .join(",")
+        self.reached.taken(self.begun)
     }
 }
 
@@ -10331,7 +10324,7 @@ impl Drop for StartSteps {
             target: crate::STARTS,
             session = %self.id,
             started = self.started,
-            took_ms = u64::try_from(self.begun.elapsed().as_millis()).unwrap_or(u64::MAX),
+            took_ms = (Utc::now() - self.begun).num_milliseconds().max(0),
             steps = %self.taken(),
             "a session's start ended"
         );
@@ -10341,19 +10334,20 @@ impl Drop for StartSteps {
 #[cfg(test)]
 mod start_steps_tests {
     use super::StartSteps;
-    use std::time::Duration;
+    use chrono::Duration;
     use uuid::Uuid;
+    use workforce_common::marks::Marks;
 
     /// Each step is timed from the one before it, the first from the start.
     #[test]
     fn each_step_is_timed_from_the_one_before() {
         let mut steps = StartSteps::new(Uuid::new_v4());
         let begun = steps.begun;
-        steps.reached = vec![
-            ("worktree", begun + Duration::from_millis(120)),
-            ("hold", begun + Duration::from_millis(170)),
-            ("launched", begun + Duration::from_millis(1170)),
-        ];
+        steps.reached = Marks::of([
+            ("worktree", begun + Duration::milliseconds(120)),
+            ("hold", begun + Duration::milliseconds(170)),
+            ("launched", begun + Duration::milliseconds(1170)),
+        ]);
         assert_eq!(steps.taken(), "worktree=120,hold=50,launched=1000");
         steps.started();
     }

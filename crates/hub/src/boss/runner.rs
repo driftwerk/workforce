@@ -17,6 +17,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+use workforce_common::marks::Marks;
 use workforce_common::oversight::Cadence;
 use workforce_common::session::BOARD_HEAD;
 use workforce_desk::update::MentionedUpdate;
@@ -1425,42 +1426,6 @@ fn how(ended: &Ended) -> &'static str {
         Ended::Unrun => "unrun",
         Ended::Stalled => "stalled",
         Ended::Failed(_) => "failed",
-    }
-}
-
-/// The steps something reached, each as it was reached.
-#[derive(Debug, Default)]
-pub(super) struct Marks(Vec<(&'static str, DateTime<Utc>)>);
-
-impl Marks {
-    pub(super) fn reached(&mut self, step: &'static str) {
-        self.0.push((step, Utc::now()));
-    }
-
-    /// Those reached by `at`, and those after it: all of them while `at`
-    /// hasn't come.
-    pub(super) fn parted(&self, at: Option<DateTime<Utc>>) -> [Self; 2] {
-        let (by, after) = self
-            .0
-            .iter()
-            .copied()
-            .partition(|(_, reached)| at.is_none_or(|at| *reached <= at));
-        [Self(by), Self(after)]
-    }
-
-    /// How long each took, each from the one before it and the first from
-    /// `from`, as `step=ms`.
-    pub(super) fn taken(&self, from: DateTime<Utc>) -> String {
-        self.0
-            .iter()
-            .scan(from, |last, (step, at)| {
-                let ms = (*at - std::mem::replace(last, *at))
-                    .num_milliseconds()
-                    .max(0);
-                Some(format!("{step}={ms}"))
-            })
-            .collect::<Vec<_>>()
-            .join(",")
     }
 }
 

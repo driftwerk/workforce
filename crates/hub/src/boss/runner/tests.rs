@@ -2885,24 +2885,6 @@ async fn a_settle_failing_after_a_reply_lands_later_and_the_words_are_not_given_
     assert_eq!(fake.inputs().len(), 1, "{:?}", fake.inputs());
 }
 
-#[test]
-fn each_step_is_timed_from_the_one_before_it_and_parted_where_asked() {
-    let at = |ms| DateTime::UNIX_EPOCH + chrono::Duration::milliseconds(ms);
-    let marks = Marks(vec![
-        ("live", at(120)),
-        ("prompt", at(920)),
-        ("tools", at(900)),
-    ]);
-    assert_eq!(marks.taken(at(0)), "live=120,prompt=800,tools=0");
-    assert_eq!(Marks::default().taken(at(0)), "");
-    let [by, after] = marks.parted(Some(at(900)));
-    assert_eq!(by.taken(at(0)), "live=120,tools=780");
-    assert_eq!(after.taken(at(900)), "prompt=20");
-    let [all, none] = marks.parted(None);
-    assert_eq!(all.taken(at(0)), marks.taken(at(0)));
-    assert_eq!(none.taken(at(0)), "");
-}
-
 /// DW-1302: a turn that ends before it runs is timed too, step by step
 /// from its claim, as one that runs is.
 #[tokio::test]
