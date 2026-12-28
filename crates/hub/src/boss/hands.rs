@@ -1102,7 +1102,7 @@ async fn attempt(
         Ending::Finished(Ok(result)) => {
             let session = service.sessions.get(&session_id);
             (
-                finished_kept(store, c, turn, result, &session).await,
+                !turn.stalled() || finished_kept(store, c, turn, result, &session).await,
                 session.ok().flatten(),
             )
         }
@@ -1234,9 +1234,9 @@ async fn set_up_watched<T: Send + 'static>(
     (set_up, watching)
 }
 
-/// Whether `turn` of `c`, its run finished with `result`, is kept: unless
-/// it was cut for stalling having answered nothing, neither saying anything
-/// in `session` nor replying to the person's asks (`store`). A session that
+/// Whether `turn` of `c`, cut for stalling and its run finished with
+/// `result` all the same, is kept: once it answered, saying something in
+/// `session` or replying to the person's asks (`store`). A session that
 /// couldn't be read keeps it.
 async fn finished_kept(
     store: &dyn BossStore,
@@ -1246,7 +1246,6 @@ async fn finished_kept(
     session: &Result<Option<Session>>,
 ) -> bool {
     match session {
-        _ if !turn.stalled() => true,
         Ok(Some(session)) if super::closing::wrote_in(session, turn) => true,
         Ok(_) => turn.replied(store, c, result).await,
         Err(e) => {
@@ -1510,8 +1509,6 @@ mod tests {
             kept(Ok(None)).await,
             "told the person elsewhere, its end saying nothing"
         );
-        let never_cut = BossTurn::new("c:2".into(), &[]);
-        assert!(finished_kept(store.as_ref(), &c, &never_cut, &ended, &Ok(None)).await);
     }
 
     /// DW-1302: the closing row every round saves, empty when the run said
