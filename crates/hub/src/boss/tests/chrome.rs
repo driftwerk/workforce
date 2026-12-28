@@ -132,7 +132,7 @@ async fn a_boss_acting_fully_uses_the_persons_chrome_in_its_watch_and_helpers_ne
             hub.sent()
                 .await
                 .iter()
-                .any(|b| b.contains(crate::boss::front::REFUSED))
+                .any(|b| b.contains(crate::boss::front::NOT_RUN))
                 .then_some(())
         })
         .await;

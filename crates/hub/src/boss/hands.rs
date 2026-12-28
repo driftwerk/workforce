@@ -865,7 +865,11 @@ impl Turns {
         text: String,
         external_id: String,
     ) -> bool {
-        injected(&self.live, service, c, text, external_id).await
+        let given = injected(&self.live, service, c, text, external_id.clone()).await;
+        if given {
+            super::front::followed(c.id, &external_id);
+        }
+        given
     }
 }
 
@@ -961,8 +965,8 @@ async fn attempt(
         super::conversation::mark(service.sessions.as_ref(), sid, &c.key)?;
     }
     let ours = Own::mark(&turns.live, c.id);
-    let _front =
-        (c.child.is_none() && seat.front_soft.is_some()).then(|| super::front::Front::mark(c.id));
+    let _front = (c.child.is_none() && seat.front_soft.is_some())
+        .then(|| super::front::Front::mark(&turns.bosses.store, c, turn));
     let _long = running_long(&turns.live, service, c, seat.front_soft);
     turn.live(Utc::now());
     let shown = Shown::of(&seat.broadcast, service, sid);
@@ -1054,6 +1058,7 @@ async fn attempt(
         }
     };
     turn.ran_from(Utc::now());
+    super::front::runs(c.id);
     let session_id = progress.session_id.clone();
     let alive = shown.alive(&session_id, {
         let turn = Arc::clone(turn);

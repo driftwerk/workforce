@@ -6270,7 +6270,7 @@ async fn a_boss_mains_long_call_over_claude_codes_mcp_is_refused_and_a_quick_one
     );
 
     {
-        let _front = crate::boss::front::Front::mark(main);
+        let _front = crate::boss::front::testing::hearing(main).await;
         hub.ask(ALICE, "Why is the export slow?").await.unwrap();
     }
 

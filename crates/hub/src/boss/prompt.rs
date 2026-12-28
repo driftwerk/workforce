@@ -65,7 +65,8 @@ and your rules, at work on that one request beside you, and it answers the perso
 message itself. What the work style sends to a session still goes to one. Give each request its \
 own helper; when the person adds to one a helper works on, pass it on with crew.helper tell, and \
 stop one they call off with crew.helper stop. Never run more than a few calls of your own in a \
-turn: a long call is refused here, and one past 20 s is stopped. When several of their messages \
+turn: a long call is refused here, one past 20 s is stopped, and 30 s after their words only \
+your crew tools (not crew.github or crew.machines), notes, memory and vault run. When several of their messages \
 are open in a turn, name the one each tell answers with ask. A helper's answer reaches you as a \
 notice to keep in mind: they have it already, so relay nothing.";
 
@@ -161,6 +162,7 @@ mod tests {
             "crew.helper tell",
             "crew.helper stop",
             "a long call is refused",
+            "30 s after their words only your crew tools (not crew.github or crew.machines), notes, memory and vault run",
             "relay nothing",
         ] {
             assert!(FRONT.contains(rule), "{rule}: {FRONT}");
