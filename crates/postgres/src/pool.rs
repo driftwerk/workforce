@@ -709,7 +709,7 @@ mod wait_tests {
         let borrowed = tokio::time::timeout(Duration::from_secs(5), pool.get())
             .await
             .expect("given up within the connect wait");
-        let error = borrowed.err().expect("no connection from a silent server");
+        let error = borrowed.expect_err("no connection from a silent server");
         assert!(
             error.to_string().contains("Timeout"),
             "told it timed out: {error}"
@@ -858,9 +858,7 @@ mod wait_pg_tests {
             let borrowed = tokio::time::timeout(BOUND, pool.get())
                 .await
                 .expect("given up within the connect wait");
-            let error = borrowed
-                .err()
-                .expect("no connection whose setup never ends");
+            let error = borrowed.expect_err("no connection whose setup never ends");
             assert!(
                 error.to_string().contains("didn't answer"),
                 "told its setup didn't answer: {error}"
