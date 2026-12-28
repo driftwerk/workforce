@@ -287,6 +287,34 @@ pub(super) fn body_parts(
     Some(merged)
 }
 
+/// How long a turn's setup waits for [`block`] before it goes on without it.
+const BLOCK_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// [`block`], or none once [`BLOCK_WITHIN`] has passed: a turn never waits
+/// long on what Desk keeps of its crew, the person's words least of all.
+pub(crate) async fn block_within(
+    service: &AgentService,
+    channel: &str,
+    owner: &str,
+) -> Option<String> {
+    within(BLOCK_WITHIN, block(service, channel, owner)).await
+}
+
+/// What `read` comes to within `limit`, or none, said once, after it.
+async fn within<T>(
+    limit: std::time::Duration,
+    read: impl std::future::Future<Output = Option<T>>,
+) -> Option<T> {
+    let began = std::time::Instant::now();
+    tokio::time::timeout(limit, read).await.unwrap_or_else(|_| {
+        tracing::warn!(
+            elapsed_ms = began.elapsed().as_millis(),
+            "what Desk keeps of a boss's crew wasn't read in time: its turn goes on without it"
+        );
+        None
+    })
+}
+
 /// The block for a turn of `service` on `channel` (its DM, or a session's
 /// line, where its line and work turns run), when it is a boss. None off
 /// those, for an agent that oversees nothing, or with nothing to say.
@@ -496,6 +524,18 @@ fn recent_posts(boss: &AgentService, owner: &str) -> Vec<Post> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// DW-1302: a read of the crew that hangs never holds the turn: it goes
+    /// on without the block once the limit has passed.
+    #[tokio::test(start_paused = true)]
+    async fn a_crew_read_that_hangs_lets_the_turn_go_on_within_the_limit() {
+        let limit = std::time::Duration::from_secs(5);
+        let hung = within(limit, std::future::pending::<Option<String>>());
+        let read = tokio::time::timeout(limit * 2, hung).await;
+        assert_eq!(read, Ok(None), "given up at the limit");
+        let came = within(limit, async { Some("the crew".to_string()) }).await;
+        assert_eq!(came.as_deref(), Some("the crew"));
+    }
 
     fn entry(name: &str, state: SessionState, purpose: &str) -> Entry {
         let id = Uuid::new_v4();

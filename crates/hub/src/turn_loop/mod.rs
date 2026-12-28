@@ -2357,7 +2357,7 @@ pub(crate) async fn build_enhanced_prompt_with_context(
     #[cfg(feature = "postgres")]
     if let Some(turn) = session_id.and_then(|sid| service.sessions.get(sid).ok().flatten()) {
         if let Some(block) =
-            crate::desk_crew::context::block(service, &turn.channel, &turn.owner).await
+            crate::desk_crew::context::block_within(service, &turn.channel, &turn.owner).await
         {
             turn_context.push_str("\n\n");
             turn_context.push_str(&block);
