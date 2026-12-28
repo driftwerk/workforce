@@ -177,7 +177,7 @@ fn crew_calls(tool: &str) -> Vec<&'static str> {
         "crew.send" => vec!["crew.nudge"],
         "crew.tickets" => vec![tickets::READ, find::NAME],
         crate::boss::tools::ASK_PERSON => vec![items::ASK, items::OPEN, items::CLOSE],
-        "crew.preferences" => vec![
+        preferences::PREFERENCES => vec![
             preferences::PREFER,
             preferences::PREFERENCES,
             directives::NAME,
@@ -310,7 +310,7 @@ pub(crate) fn route(tool: &str, input: &Value) -> Result<Call, String> {
                 .to_string(),
             thread: text(input, "thread").map(str::to_string),
         },
-        "crew.preferences" => preference_call(input)?,
+        preferences::PREFERENCES => preference_call(input)?,
         _ => return Err(format!("{tool} isn't one of your tools.")),
     })
 }
@@ -711,7 +711,7 @@ fn own_fields(tool: &str) -> Vec<(&'static str, Value)> {
                 json!({ "type": "string", "description": "The model its sessions run, only when the person named one. propose: for every ticket that doesn't say. update: for new tickets only" }),
             ),
         ],
-        "crew.preferences" => vec![(
+        preferences::PREFERENCES => vec![(
             "of",
             json!({ "type": "string", "enum": ["preferences", "directives", "updates", "approvals"], "description": "preferences (default), directives, how and when you update them, or where an agent's approval requests from its jobs and monitors open" }),
         )],

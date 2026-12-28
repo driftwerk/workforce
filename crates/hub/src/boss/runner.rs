@@ -736,6 +736,7 @@ impl Runner {
         let regiven = (!regiven.is_empty()).then(|| regiven.join("\n\n"));
         let (input, words) = laid_out(regiven.as_deref(), &batch, self.hands.timezone());
         let turn = BossTurn::new(turn, &batch);
+        turn.began_at(store.now().await?);
         turn.lays_out(None, words);
         turn.regives(owed_whole.map(|o| o.words).unwrap_or_default());
         if let Some(len) = boarded {
@@ -908,6 +909,7 @@ impl Runner {
             turn,
             owed.clone(),
         );
+        again.began_at(store.now().await?);
         let answering = super::newer_word::answering(again.id());
         store.regive(c.id, turn.id(), &answering).await?;
         let ended = self

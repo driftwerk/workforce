@@ -2336,14 +2336,20 @@ pub(crate) async fn build_enhanced_prompt_with_context(
     {
         meta_lines.push(line);
     }
-    // An overseer asked in its Desk DM acts within its switches from the
-    // first request, not after a suggestion comes back.
+    // Every turn of a boss, in its DM and on a session's line (where its
+    // line and work turns run), is given the same block of what Desk keeps
+    // of its crew and what it told the person lately; one asked in its Desk
+    // DM, how much it may do on its own, so it acts within its switches from
+    // the first request. Read within a bound, never holding the turn.
     #[cfg(feature = "postgres")]
-    if let Some(hint) = session_id
-        .and_then(|sid| service.sessions.get(sid).ok().flatten())
-        .filter(|s| s.channel == workforce_common::channels::DESK_CHANNEL)
-        .and_then(|_| crate::desk_crew::dm_oversight_hint(service))
-    {
+    let told = match session_id.and_then(|sid| service.sessions.get(sid).ok().flatten()) {
+        Some(turn) => {
+            crate::desk_crew::context::crew_within(service, &turn.channel, &turn.owner).await
+        }
+        None => Default::default(),
+    };
+    #[cfg(feature = "postgres")]
+    if let Some(hint) = &told.hint {
         meta_lines.push(format!("- Oversight: {hint}"));
     }
 
@@ -2352,17 +2358,10 @@ pub(crate) async fn build_enhanced_prompt_with_context(
 
     part(&mut parts, "runtime", turn_context.len());
 
-    // Every turn of a boss, in its DM and on a session's line (where its
-    // line and work turns run), is given the same block of what Desk keeps
-    // of its crew and what it told the person lately.
     #[cfg(feature = "postgres")]
-    if let Some(turn) = session_id.and_then(|sid| service.sessions.get(sid).ok().flatten()) {
-        if let Some(block) =
-            crate::desk_crew::context::block_within(service, &turn.channel, &turn.owner).await
-        {
-            turn_context.push_str("\n\n");
-            turn_context.push_str(&block);
-        }
+    if let Some(block) = &told.block {
+        turn_context.push_str("\n\n");
+        turn_context.push_str(block);
     }
 
     part(&mut parts, "crew", turn_context.len());

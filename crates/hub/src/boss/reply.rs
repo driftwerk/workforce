@@ -91,6 +91,7 @@ pub(crate) struct Reply {
 /// before any of its calls.
 struct Owed {
     key: String,
+    id: Uuid,
     ask: Option<WorkItem>,
     opened_on: bool,
 }
@@ -105,13 +106,6 @@ impl Owed {
     /// The thread of the DM its words were said in, if any.
     fn thread(&self) -> Option<String> {
         person::thread_of(&self.key)
-    }
-
-    /// The id of its ask, in `c`.
-    fn id(&self, c: &Conversation) -> Uuid {
-        self.ask
-            .as_ref()
-            .map_or_else(|| asks::ask_id(c.id, &self.key), |a| a.id)
     }
 }
 
@@ -150,14 +144,14 @@ pub(crate) async fn reply(
         .filter(|notice| !notice.is_empty());
     let owed = owed(store, c, turn, result).await;
     let main = c.holds().is_none();
-    let heard: Vec<Uuid> = owed.iter().map(|o| o.id(c)).collect();
+    let heard: Vec<Uuid> = owed.iter().map(|o| o.id).collect();
     let posted = |last: &Owed, text: &str, answering: &[&Owed], finished| Reply {
         place: match main {
             true => Some(last.thread().unwrap_or_else(|| person::DM.to_string())),
             false => None,
         },
         id: reply_id(c, &heard, text),
-        answers: answering.iter().map(|o| o.id(c)).collect(),
+        answers: answering.iter().map(|o| o.id).collect(),
         heard: Uuid::new_v5(&c.id, heard_of(c, &heard).as_bytes()).to_string(),
         regiven: turn.given_again(),
         text: text.to_string(),
@@ -380,17 +374,16 @@ async fn owed(
     result: &RunResult,
 ) -> Vec<Owed> {
     let opened_on = turn.opened_on();
+    let helps = c.child.as_ref().and_then(|k| k.helps());
     turn.asks(store, c, result)
         .await
         .into_iter()
-        .map(|(key, ask)| (key, ask.ok().flatten()))
-        .filter(|(_, ask)| ask.as_ref().is_none_or(|a| a.held_by == c.holds()))
-        .map(|(key, ask)| Owed {
-            opened_on: opened_on.contains(&key)
-                || ask
-                    .as_ref()
-                    .is_some_and(|a| c.child.as_ref().and_then(|k| k.helps()) == Some(a.id)),
+        .map(|a| (a.key, a.id, a.ask.ok().flatten()))
+        .filter(|(_, _, ask)| ask.as_ref().is_none_or(|a| a.held_by == c.holds()))
+        .map(|(key, id, ask)| Owed {
+            opened_on: opened_on.contains(&key) || helps == Some(id),
             key,
+            id,
             ask,
         })
         .collect()
@@ -1925,6 +1918,45 @@ mod tests {
         );
         let item = store.item(ask).await.unwrap().unwrap();
         assert!(item.state.is_open(), "a reply alone closes nothing");
+    }
+
+    /// DW-1302: the ask a helper's turn was briefed on that can't be read
+    /// is held as its own: the turn replied to it, never giving its words
+    /// again, and its reply is owed it, so it is never lost.
+    #[tokio::test]
+    async fn a_helper_s_ask_that_cant_be_read_is_owed_its_reply() {
+        let memory = Arc::new(crate::boss::store::MemoryBossStore::default());
+        let store: Arc<dyn BossStore> = memory.clone();
+        let main = store
+            .ensure(Uuid::new_v4(), &crate::boss::BossKey::main("desk", "ann"))
+            .await
+            .unwrap();
+        asks::track(store.as_ref(), &main, &[said_in("dm:m1")])
+            .await
+            .unwrap();
+        let ask = ask_of(&main, "dm:m1");
+        let helper = store
+            .ensure_helper(Uuid::new_v4(), &main, ask, "row-1")
+            .await
+            .unwrap();
+        assert!(store.hand(ask, helper.id).await.unwrap());
+        let helper = store.conversation(helper.id).await.unwrap().unwrap();
+        let brief = Notice {
+            notice: NewNotice {
+                kind: NoticeKind::Handed,
+                dedupe: format!("{}1", crate::boss::inbox::BRIEF),
+                ..said_in("unused").notice
+            },
+            ..said_in("unused")
+        };
+        let turn = BossTurn::new("t:1".into(), &[brief]);
+        let left = closing(DIAGRAM, Vec::new());
+        memory.fail_item_reads();
+        assert!(turn.replied(store.as_ref(), &helper, &left).await);
+        let replied = reply(store.as_ref(), &helper, &turn, &left)
+            .await
+            .expect("owed its reply");
+        assert_eq!(replied.answers, [ask]);
     }
 
     #[test]
