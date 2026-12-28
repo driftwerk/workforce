@@ -1406,7 +1406,7 @@ impl Runner {
 /// quick.
 struct Timing {
     conversation: Uuid,
-    role: Option<&'static str>,
+    lane: Option<&'static str>,
     from: DateTime<Utc>,
     marks: Marks,
     owed: bool,
@@ -1427,7 +1427,7 @@ impl Timing {
     fn starting(conversation: Uuid, from: DateTime<Utc>) -> Self {
         Self {
             conversation,
-            role: None,
+            lane: None,
             from,
             marks: Marks::default(),
             owed: false,
@@ -1438,7 +1438,7 @@ impl Timing {
     }
 
     fn read(&mut self, c: &Conversation) {
-        self.role = Some(role_of(c));
+        self.lane = Some(role_of(c));
         self.reached("read");
     }
 
@@ -1493,8 +1493,8 @@ impl Drop for Timing {
         tracing::info!(
             target: super::TIMING,
             conversation = %self.conversation,
-            main = self.role == Some("main"),
-            role = self.role.unwrap_or("unread"),
+            main = self.lane == Some("main"),
+            lane = self.lane.unwrap_or("unread"),
             notices = given.map_or(0, |g| g.notices),
             kinds = given.map_or("", |g| g.kinds.as_str()),
             person = given.map_or(0, |g| g.person),
