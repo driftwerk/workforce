@@ -21,7 +21,7 @@ const TURN_CLAIM_TTL_SECS: u64 = 900;
 /// How long a caller waits on a claim's release: the store goes on trying a
 /// release a busy pool held up after its caller moved on, so a turn's end is
 /// held up no longer than a write is.
-pub(crate) const RELEASE_AWAITED: Duration = Duration::from_secs(30);
+const RELEASE_AWAITED: Duration = Duration::from_secs(30);
 
 use crate::hub_core::live_turns::TURN_STILL_RUNNING;
 

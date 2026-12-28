@@ -81,11 +81,9 @@ const DEFAULT_TENANT: &str = "default";
 
 /// How long a turn's end waits for a connection while the pool is busy,
 /// where the pool's own borrow wait would give it up: its save given up
-/// loses the turn's answer from its conversation. Any other save is held to
-/// the pool's own waits. Held, with the writes the turn waits on after it,
-/// under the hub's stall cut, so a turn ending on a busy pool is not cut as
-/// stalled meanwhile.
-pub const TURN_END_WAIT: Duration = Duration::from_secs(45);
+/// fails the turn after its answer went out, and the turn is answered
+/// again. Any other save is held to the pool's own waits.
+const TURN_END_WAIT: Duration = Duration::from_secs(2 * 60);
 
 /// How long a turn claim's release waits for a connection while the pool is
 /// busy: given up, the claim holds the session from every replica until its
