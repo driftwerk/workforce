@@ -148,7 +148,7 @@ impl Applied {
 /// How a driven turn ended.
 #[derive(Debug)]
 pub enum Ending {
-    Finished(eyre::Result<RunResult>),
+    Finished(eyre::Result<Box<RunResult>>),
     /// Stopped by the person before its answer settled.
     Stopped,
     /// The turn's task panicked, or was aborted by something other than a stop.
@@ -807,7 +807,7 @@ impl Drop for LiveTurn {
 
 fn ending(joined: Result<eyre::Result<RunResult>, JoinError>, stopped: bool) -> Ending {
     match joined {
-        Ok(Ok(result)) => Ending::Finished(Ok(result)),
+        Ok(Ok(result)) => Ending::Finished(Ok(Box::new(result))),
         Ok(Err(_)) if stopped => Ending::Stopped,
         Ok(Err(e)) => Ending::Finished(Err(e)),
         Err(e) if e.is_cancelled() && stopped => Ending::Stopped,

@@ -103,6 +103,31 @@ pub(super) fn with_held(
     Err(input)
 }
 
+/// What a boss is told when its allow went to `machine` without the jobs
+/// its sessions hold, too many to send with it, and was refused as `why`.
+pub(super) fn unheld(machine: &str, why: &str) -> String {
+    format!(
+        "{why} Your sessions hold too many jobs that can't be undone to send with it, so {machine} couldn't check it against them. It's the person's to answer."
+    )
+}
+
+/// Whether `pending` looks like it can't be taken back: one R5 compares
+/// with the jobs other sessions hold ([`CrewHub::request_conflict`]). Its
+/// command is read whole, a line at a time: what Desk shows of it is its
+/// first line, cut short, and what follows runs too.
+pub(super) fn cant_be_undone(pending: &workforce_desk::model::PendingApproval) -> bool {
+    let command = pending.request.as_ref().map(|r| match &r.input["command"] {
+        Value::Array(words) => words
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(" "),
+        c => c.as_str().unwrap_or_default().to_string(),
+    });
+    assignment::irreversible(&format!("{} {}", pending.tool, pending.detail))
+        || command.is_some_and(|c| c.replace("\\\n", " ").lines().any(assignment::irreversible))
+}
+
 /// What a boss's order says of the job it hands out: the job it declares,
 /// never one read from its words.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1039,9 +1064,9 @@ impl CrewHub {
     }
 
     /// The reserved order `r` was sent (`line`, its line message; `started`,
-    /// the session it started) or wasn't. Kept again once if it couldn't
-    /// be; otherwise it stays being sent, and the crew minute's look
-    /// settles it from the line.
+    /// the session it started, which has the job though it was refused its
+    /// ticket) or wasn't. Kept again once if it couldn't be; otherwise it
+    /// stays being sent, and the crew minute's look settles it from the line.
     pub(super) async fn assign_after(
         &self,
         r: &Reservation,
@@ -1282,6 +1307,38 @@ impl CrewHub {
             })
     }
 
+    /// `input`, `agent`'s call of `tool` to `machine`'s sessions under
+    /// `grant`, as every route relays it: an allow with the jobs kept here
+    /// that can't be undone ([`HELD_JOBS`]), which the machine compares the
+    /// request with (R5). And whether they were left out, too many to send
+    /// with it: the machine then refuses what can't be undone. `Err` when
+    /// they couldn't be read: nothing is relayed.
+    pub(super) async fn with_jobs_held(
+        &self,
+        agent: &str,
+        machine: &str,
+        grant: &str,
+        tool: &str,
+        input: Value,
+        ceiling: &super::served::Ceiling,
+    ) -> Result<(Value, bool), String> {
+        if tool != "crew.approve" {
+            return Ok((input, false));
+        }
+        let held = self.held_irreversible(agent).await.map_err(|why| {
+            format!(
+                "Not allowed: {why}, so this can't be checked against them. It's the person's to answer."
+            )
+        })?;
+        let sent = with_held(input, HELD_JOBS, &held, machine, |v| {
+            super::relay::carries(machine, grant, tool, v, agent, ceiling)
+        });
+        Ok(match sent {
+            Ok(sent) => (sent, false),
+            Err(sent) => (sent, true),
+        })
+    }
+
     /// Why `boss` may not allow the request `pending` of `session` itself,
     /// if it may not: it looks irreversible, and another session holds an
     /// irreversible job in the same repository (R5), or which repository
@@ -1290,6 +1347,12 @@ impl CrewHub {
     /// `boss`'s: two bosses never release one repository at once.
     /// `elsewhere`: the home's, for a boss relayed from it; None when they
     /// should have come with it and didn't, which is the person's too.
+    ///
+    /// A merge of one pull request beside the merge of another is no
+    /// conflict, when that merge is all the other job's order asks for that
+    /// can't be undone ([`assignment::merges_only`], said by its home of one
+    /// held there; one not said to be is a conflict), and the session's is
+    /// its own and its checks passed ([`Self::own_checked_merge`]).
     pub(super) async fn request_conflict(
         &self,
         boss: &str,
@@ -1297,8 +1360,7 @@ impl CrewHub {
         pending: &workforce_desk::model::PendingApproval,
         elsewhere: Option<&[Assignment]>,
     ) -> Option<String> {
-        let asked = format!("{} {}", pending.tool, pending.detail);
-        if !assignment::irreversible(&asked) {
+        if !cant_be_undone(pending) {
             return None;
         }
         let Some(elsewhere) = elsewhere else {
@@ -1308,8 +1370,9 @@ impl CrewHub {
                     .into(),
             );
         };
-        let live = match self.desk.store().assignments_live().await {
-            Ok(l) => l,
+        let live: Vec<Assignment> = match self.desk.store().assignments_live().await {
+            // As a home's come: what each asks for read from its whole text.
+            Ok(l) => l.into_iter().map(Assignment::compared).collect(),
             Err(e) => {
                 tracing::warn!(error = %format!("{e:#}"), "which jobs a boss's sessions hold couldn't be read for a request");
                 return Some(
@@ -1324,23 +1387,104 @@ impl CrewHub {
             .0
             .and_then(|r| Job::new("release", &r, "0"))
             .map(|j| j.target);
-        let theirs = live.iter().chain(elsewhere.iter()).find(|a| {
-            a.irreversible
-                && a.state.live()
-                && a.session != session
-                && match (a.job_key.as_deref().and_then(Job::of_key), &repo) {
-                    (Some(j), Some(r)) => j.target == *r,
-                    // Where one of them acts isn't known: the person's.
-                    _ => true,
-                }
+        let job = |a: &Assignment| a.job_key.as_deref().and_then(Job::of_key);
+        let beside: Vec<&Assignment> = live
+            .iter()
+            .chain(elsewhere)
+            .filter(|a| {
+                a.irreversible
+                    && a.state.live()
+                    && a.session != session
+                    && match (job(a), &repo) {
+                        (Some(j), Some(r)) => j.target == *r,
+                        // Where one of them acts isn't known: the person's.
+                        _ => true,
+                    }
+            })
+            .collect();
+        if beside.is_empty() {
+            return None;
+        }
+        let mine: Vec<Job> = live
+            .iter()
+            .chain(elsewhere)
+            // One still held for its old holder isn't given to it yet.
+            .filter(|a| matches!(a.state, AssignmentState::Sending | AssignmentState::Open))
+            .filter(|a| a.session == session)
+            .filter_map(job)
+            .collect();
+        // By its job and by its order's words, both: a job is moved with its
+        // key to an order that asks for something else, and `r4` keys a
+        // merge as `4`.
+        let merges = |a: &Assignment| {
+            let j = job(a)?;
+            let n = j.merges().filter(|n| a.merges_only == Some(*n))?;
+            Some((j.target, n))
+        };
+        // Read only once it could matter: when a merge is beside it.
+        let merging = match beside.iter().any(|a| merges(a).is_some()) {
+            true => Some(self.own_checked_merge(session, pending, &mine).await),
+            false => None,
+        };
+        let theirs = beside.into_iter().find(|a| {
+            !matches!(
+                (merges(a), &merging),
+                (Some((target, n)), Some(Ok((t, own)))) if target == *t && n != *own
+            )
         })?;
+        // Why merging another pull request beside theirs is no way past it.
+        let unproven = match (merges(theirs), &merging) {
+            (Some(_), Some(Err(why))) => format!(
+                "; were it known to be another pull request's merge, its own and with its checks passed, it could go, but {}",
+                why.trim_end_matches('.')
+            ),
+            _ => String::new(),
+        };
         tracing::info!(%session, %boss, holder = %theirs.id, "a request beside a job another session holds goes to the person");
         Some(format!(
-            "{} holds {} ({}), which can't be undone, so allowing this here could run it twice",
+            "{} holds {} ({}), which can't be undone, so allowing this here could run it twice{unproven}",
             self.holder_name(theirs),
             theirs.about(),
             short(theirs.id)
         ))
+    }
+
+    /// The repository and number of the pull request `pending` merges, when
+    /// that is all it does, its checks were read and passed at the head it
+    /// is pinned to ([`workforce_desk::Desk::merge_checked`]), and it is
+    /// `session`'s own: a merge it was given (`mine`, its live jobs), the
+    /// one it was started for, or the branch its folder has checked out.
+    /// Else why not.
+    async fn own_checked_merge(
+        &self,
+        session: Uuid,
+        pending: &workforce_desk::model::PendingApproval,
+        mine: &[Job],
+    ) -> Result<(String, i64), String> {
+        let merge = self.desk.merge_checked(session, pending).await?;
+        let (target, number) = (
+            format!("{}/{}", merge.pr.owner, merge.pr.repo),
+            merge.pr.number,
+        );
+        let own = merge.checked_out
+            || mine
+                .iter()
+                .any(|j| j.target == target && j.merges() == Some(number))
+            || self
+                .desk
+                .store()
+                .session_pull_of(session)
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|pr| pr == merge.pr);
+        match own {
+            true => Ok((target, number)),
+            false => Err(format!(
+                "nothing shows {} is this session's own: give it the job (kind merge, target {target}, key {number})",
+                merge.pr
+            )),
+        }
     }
 
     /// Sends the held assignment `id` in the background: see
@@ -1371,6 +1515,7 @@ impl CrewHub {
             self.wake_for(
                 &boss,
                 session,
+                id,
                 format!(
                     "{} for {name} wasn't sent after its old holder stood down: {why}",
                     short(id)
@@ -1443,6 +1588,7 @@ impl CrewHub {
                 self.wake_for(
                     &a.boss,
                     a.session,
+                    id,
                     format!(
                         "{} for {} was held until its old holder stood down, and wasn't sent then: {why}",
                         short(id),
@@ -1452,35 +1598,15 @@ impl CrewHub {
             }
         }
     }
-    /// Wakes `boss` with `line` about `session`'s assignment.
-    fn wake_for(self: &Arc<Self>, boss: &str, session: Uuid, line: String) {
-        self.wake_about(boss, session, format!("assignment:{session}"), line);
+    /// Wakes `boss` with `line` about `session`'s assignment `id`.
+    fn wake_for(&self, boss: &str, session: Uuid, id: Uuid, line: String) {
+        self.wake_about(boss, session, format!("assignment:{id}"), line);
     }
 
     /// Wakes `boss` with `line` about `session`, raised as `about`.
-    fn wake_about(self: &Arc<Self>, boss: &str, session: Uuid, about: String, line: String) {
-        let Some((service, o)) = self.overseer_named(boss) else {
-            tracing::info!(%boss, line, "an assignment's news has no boss here to wake");
-            return;
-        };
-        let group = self
-            .desk
-            .view(session)
-            .ok()
-            .and_then(|v| v.group.map(|g| g.id));
-        let t = super::watcher::Trigger {
-            line,
-            approvals: Vec::new(),
-            hop: 0,
-            about: Some(about),
-            group,
-            handed: None,
-            routine: false,
-        };
-        let crew = Arc::clone(self);
-        tokio::spawn(async move {
-            crew.wake(service, o, vec![t]).await;
-        });
+    pub(super) fn wake_about(&self, boss: &str, session: Uuid, about: String, line: String) {
+        let t = self.news_about(boss, session, about, line);
+        self.wake_on_its_own(boss, "a check-in", t);
     }
 
     /// `m` came on a line: what it says of the assignments it carries or
@@ -1873,7 +1999,7 @@ impl CrewHub {
         )
         .await;
         tracing::info!(assignment = %a.id, "a held assignment's stand-down went unanswered: it is the person's");
-        self.wake_for(&a.boss, a.session, line);
+        self.wake_for(&a.boss, a.session, a.id, line);
     }
 
     /// What `a`'s session's account (`account`, else read) says it did of
@@ -2334,6 +2460,44 @@ pub(super) fn assignments_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_command_is_read_whole_for_what_cant_be_taken_back() {
+        let asks = |command: &str| {
+            let input = json!({ "command": command });
+            // What Desk shows of it: its first line, cut short.
+            let first = command.lines().next().unwrap_or_default();
+            let detail: String = first.chars().take(159).collect();
+            let tool = format!("Bash({detail})");
+            cant_be_undone(&workforce_desk::model::PendingApproval {
+                id: Uuid::new_v4(),
+                tool,
+                detail,
+                since: Utc::now(),
+                answerable: true,
+                choices: Vec::new(),
+                why: None,
+                options: None,
+                request: Some(workforce_desk::model::Request {
+                    tool: "Bash".into(),
+                    input,
+                    cwd: None,
+                    read_only: false,
+                }),
+                call: None,
+                agent: None,
+                cli_session: None,
+            })
+        };
+        assert!(asks("gh pr merge 7 --squash"));
+        assert!(asks("cd /work/web\ngh pr merge 7 --squash"));
+        assert!(asks("cd /work/web && \\\n  gh pr \\\n  merge 7 --squash"));
+        assert!(asks(&format!(
+            "cd /work/{} && gh pr merge 7",
+            "a".repeat(200)
+        )));
+        assert!(!asks("cargo test\ngit status"));
+    }
 
     #[test]
     fn the_jobs_held_go_with_a_call_to_a_machine_only_when_they_fit() {

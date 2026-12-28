@@ -75,18 +75,25 @@ struct Telling<'a> {
 }
 
 /// The boss answers the notice `t.marker` by telling the person `t.text`,
-/// and the turn it does so in is done.
+/// and the turn it does so in is done; or how things stood, with the hub's
+/// log, when it never is.
 async fn tells(hub: &Hub, kept: &Kept, c: &Conversation, t: Telling<'_>) {
+    use super::chained::{eventually_or, logged};
+    logged();
     let args = match t.kind {
         Some(kind) => json!({ "text": t.text, "kind": kind }),
         None => json!({ "text": t.text }),
     };
     hub.calls(t.marker, "crew.tell_person", args).await;
     hub.tell(c, t.notice, t.marker).await;
-    eventually("its turn is done", async || {
-        let rows = kept.inbox(c.id).await;
-        rows.iter().all(|r| r.state == "done").then_some(())
-    })
+    eventually_or(
+        &format!("the turn told {:?} is done", t.marker),
+        async || {
+            let rows = kept.inbox(c.id).await;
+            rows.iter().all(|r| r.state == "done").then_some(())
+        },
+        async || hub.standing(c.id, kept, t.marker).await,
+    )
     .await;
 }
 
