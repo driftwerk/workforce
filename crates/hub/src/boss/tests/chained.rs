@@ -19,7 +19,7 @@ pub(super) fn logged() {
 
 /// [`eventually`], over the same wait, a failure saying `state` too: how
 /// things stood then.
-async fn eventually_or(
+pub(super) async fn eventually_or(
     what: &str,
     mut check: impl AsyncFnMut() -> Option<()>,
     state: impl AsyncFnOnce() -> String,
@@ -59,7 +59,7 @@ impl Hub {
     /// of the last requests its model was sent and which carried `marker`,
     /// where a refused call or one whose answer was dropped shows; its
     /// notices; and its turns, pause and last failure.
-    async fn standing(&self, c: Uuid, kept: &Kept, marker: &str) -> String {
+    pub(super) async fn standing(&self, c: Uuid, kept: &Kept, marker: &str) -> String {
         const REQUESTS: usize = 8;
         const WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
         let clip = |text: String| text.chars().take(2000).collect::<String>();
