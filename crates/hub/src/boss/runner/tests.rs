@@ -3979,3 +3979,132 @@ async fn the_newest_open_watches_are_given_again_and_the_rest_counted() {
         "{owed}"
     );
 }
+
+/// DW-1302: a turn that replied, whose settle the store failed, is
+/// settled on a later try: the person's words are never answered twice.
+#[tokio::test]
+async fn a_settle_failing_after_a_reply_lands_later_and_the_words_are_not_given_again() {
+    let memory = Arc::new(MemoryBossStore::default());
+    let store = Arc::clone(&memory) as Arc<dyn BossStore>;
+    let fake = Fake::new(&Fleet::default(), true, []);
+    let r = runner(&store, &fake);
+    let c = conversation(store.as_ref()).await;
+    person(store.as_ref(), &c, UNSAID, "how is it going?").await;
+    memory.fail_settles(1);
+    r.woken(c.id).await.unwrap();
+    assert!(store.pending(c.id, 10).await.unwrap().is_empty());
+
+    r.swept(Duration::ZERO).await.unwrap();
+    r.woken(c.id).await.unwrap();
+    assert_eq!(fake.inputs().len(), 1, "{:?}", fake.inputs());
+}
+
+/// DW-1302: a turn that ends before it runs is timed too, step by step
+/// from its claim, as one that runs is.
+#[tokio::test]
+async fn a_turn_ending_before_it_runs_is_timed_from_its_claim() {
+    let (lines, _logging, _others) = crate::log_testing::Lines::capture();
+    let store: Arc<dyn BossStore> = Arc::new(MemoryBossStore::default());
+    let fake = Fake::new(&Fleet::default(), true, []);
+    *fake.unshowable.lock() = true;
+    let r = runner(&store, &fake);
+    let c = conversation(store.as_ref()).await;
+    notice(store.as_ref(), &c, "Ticket 1 finished.").await;
+    r.woken(c.id).await.unwrap();
+    assert!(fake.inputs().is_empty());
+
+    let timed = lines.at("INFO", "a boss turn ended");
+    let line = timed.first().expect("the turn was timed");
+    assert!(line.contains("unshown"), "{line}");
+    let steps = [
+        "read=",
+        "claimed=",
+        "released=",
+        "weighed=",
+        "pending=",
+        "given=",
+    ];
+    let at = |step: &str| line.find(step).unwrap_or_else(|| panic!("{step}: {line}"));
+    assert!(steps.windows(2).all(|w| at(w[0]) < at(w[1])), "{line}");
+    assert!(!line.contains("shown="), "{line}");
+}
+
+/// DW-1302: a settling write is tried again only while the store is away
+/// for a moment; one the store refuses fails at once.
+#[tokio::test]
+async fn only_a_write_the_store_was_away_for_is_tried_again() {
+    let store: Arc<dyn BossStore> = Arc::new(MemoryBossStore::default());
+    let r = runner(&store, &Fake::new(&Fleet::default(), true, []));
+    let until = tokio::time::Instant::now() + Duration::from_secs(5);
+    let tries = std::sync::atomic::AtomicUsize::new(0);
+    let tried = &|| tries.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+
+    let refused = r
+        .landed(until, "refused", move || async move {
+            tried();
+            Err::<(), _>(eyre::eyre!("violates a check"))
+        })
+        .await;
+    assert!(refused.is_err());
+    assert_eq!(tries.swap(0, std::sync::atomic::Ordering::SeqCst), 1);
+
+    let landed = r
+        .landed(until, "away", move || async move {
+            match tried() {
+                1 | 2 => Err(workforce_postgres::PostgresError::Starved("no slot".into()).into()),
+                n => Ok(n),
+            }
+        })
+        .await;
+    assert_eq!(landed.unwrap(), 3);
+}
+
+/// DW-1302: a store away for longer than a turn's settling deadline is
+/// given up on by it, not tried for ever.
+#[tokio::test]
+async fn a_write_the_store_stays_away_for_is_given_up_at_the_deadline() {
+    let store: Arc<dyn BossStore> = Arc::new(MemoryBossStore::default());
+    let r = runner(&store, &Fake::new(&Fleet::default(), true, []));
+    let began = tokio::time::Instant::now();
+    let away = r
+        .landed(began + Duration::from_millis(600), "away", || async {
+            Err::<(), _>(workforce_postgres::PostgresError::Starved("no slot".into()).into())
+        })
+        .await;
+    assert!(away.is_err());
+    assert!(
+        began.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        began.elapsed()
+    );
+}
+
+/// DW-1302: the run that answers what a turn left unanswered has its own
+/// time to settle from its end, however long the turn's own settling took.
+#[tokio::test(start_paused = true)]
+async fn the_answering_run_s_settling_has_its_own_time() {
+    let memory = Arc::new(MemoryBossStore::default());
+    let store = Arc::clone(&memory) as Arc<dyn BossStore>;
+    let fake = Fake::new(&Fleet::default(), true, [Turn::Unsaid, Turn::Kept]);
+    let r = runner(&store, &fake);
+    let c = conversation(store.as_ref()).await;
+    person(store.as_ref(), &c, UNSAID, "how is it going?").await;
+    fake.hold();
+    let task = begun(&r, &fake, &c).await;
+
+    // Twenty-four failures take the turn's settle some nine minutes of its
+    // ten; eight more take the answering run's a minute, past what the
+    // turn's own time leaves it.
+    memory.fail_settles(24);
+    let answering = fake.began.notified();
+    fake.open();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    fake.hold();
+    answering.await;
+    memory.fail_settles(8);
+    fake.open();
+    task.await.unwrap();
+
+    assert_eq!(fake.inputs().len(), 2, "{:?}", fake.inputs());
+    assert!(store.pending(c.id, 10).await.unwrap().is_empty());
+}

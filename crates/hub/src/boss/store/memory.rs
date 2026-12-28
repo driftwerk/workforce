@@ -40,6 +40,9 @@ pub struct MemoryBossStore {
     /// Whether a conversation's watches can't be read.
     #[cfg(test)]
     unwatched: std::sync::atomic::AtomicBool,
+    /// How many settles from now on fail.
+    #[cfg(test)]
+    unsettled: std::sync::atomic::AtomicUsize,
 }
 
 impl Rows {
@@ -231,16 +234,21 @@ impl MemoryBossStore {
     /// Fails a record while [`Self::fail_records`] has some to fail.
     fn recordable(&self) -> Result<()> {
         #[cfg(test)]
-        {
-            use std::sync::atomic::Ordering;
-            let failing = self
-                .failing
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
-            if failing.is_ok() {
-                eyre::bail!("the store can't be written to");
-            }
-        }
+        spend(&self.failing)?;
         Ok(())
+    }
+}
+
+/// Fails a write while `failing` counts any down, one each time.
+#[cfg(test)]
+fn spend(failing: &std::sync::atomic::AtomicUsize) -> Result<()> {
+    use std::sync::atomic::Ordering;
+    match failing.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)) {
+        Ok(_) => Err(workforce_postgres::PostgresError::Starved(
+            "the store can't be written to".into(),
+        )
+        .into()),
+        Err(_) => Ok(()),
     }
 }
 
@@ -258,6 +266,11 @@ impl MemoryBossStore {
     /// Fails the next `n` records.
     pub(crate) fn fail_records(&self, n: usize) {
         self.failing.store(n, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Fails the next `n` settles.
+    pub(crate) fn fail_settles(&self, n: usize) {
+        self.unsettled.store(n, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Fails every read of a person's conversations from now on.
@@ -1428,6 +1441,8 @@ impl BossStore for MemoryBossStore {
     }
 
     async fn settle(&self, conversation: Uuid, turn: &str) -> Result<u64> {
+        #[cfg(test)]
+        spend(&self.unsettled)?;
         let now = Utc::now();
         Ok(count(
             self.rows

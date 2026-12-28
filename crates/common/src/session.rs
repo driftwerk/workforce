@@ -3722,6 +3722,13 @@ pub trait SessionStore: Send + Sync {
         self.save_refreshing(session)
     }
 
+    /// [`Self::save_refreshing_owning`] of a turn's end, which keeps what the
+    /// turn did: a store whose saves give up on a busy connection pool waits
+    /// longer for this one. The default is plain `save_refreshing_owning`.
+    fn save_turn_end(&self, session: &mut Session, owned: &[&str]) -> eyre::Result<()> {
+        self.save_refreshing_owning(session, owned)
+    }
+
     /// Saves `session` only when nothing was written to it since it was read
     /// (its revision is still the stored one), its metadata the stored
     /// metadata but for the keys `owned`, which it has as `session` has
