@@ -3540,5 +3540,22 @@ mod proof_gap {
         a_reply_that_gets_an_ask_done_has_its_stall_never_told,
         a_reply_a_failed_helper_leaves_main_is_heard_before_the_ask_is_told,
         a_reply_a_helper_beside_it_is_to_hear_puts_off_telling_of_mains_ask,
+        a_reply_as_a_stall_is_told_keeps_the_ask_the_bosss_until_it_is_heard,
     );
+
+    #[test]
+    fn an_ask_given_up_on_isnt_told_while_the_persons_words_cant_be_read() {
+        work::asks::GAP_ALONE.store(true, std::sync::atomic::Ordering::SeqCst);
+        super::an_ask_given_up_on_isnt_told_while_the_persons_words_cant_be_read();
+    }
+
+    /// On #906 as it was at 60537e999.
+    #[tokio::test]
+    async fn a_reply_a_helper_beside_it_hears_already_puts_off_telling_of_mains_ask() {
+        work::asks::BESIDE_ALONE.store(true, std::sync::atomic::Ordering::SeqCst);
+        super::a_reply_a_helper_beside_it_hears_already_puts_off_telling_of_mains_ask(Arc::new(
+            MemoryBossStore::default(),
+        ))
+        .await;
+    }
 }

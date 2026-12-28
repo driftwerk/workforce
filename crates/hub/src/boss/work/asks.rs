@@ -32,6 +32,10 @@ const SOURCE: &str = "asked:";
 /// only its check for the person's waiting words taken out.
 pub(crate) static GAP_ALONE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+/// Throwaway: the same, on #906 as it was at 60537e999, which missed a reply
+/// a helper was hearing already.
+pub(crate) static BESIDE_ALONE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// How many times an ask comes back to the boss before the person is told.
 pub const CARRIES_MAX: i32 = 3;
@@ -497,7 +501,10 @@ pub async fn after_turn(store: &dyn BossStore, c: &Conversation) -> Result<Vec<W
     for item in super::stale::archived(&items, c.imported_at, now) {
         store.save_item(&item).await?;
     }
-    if GAP_ALONE.load(std::sync::atomic::Ordering::SeqCst) {
+    if [&GAP_ALONE, &BESIDE_ALONE]
+        .iter()
+        .any(|alone| alone.load(std::sync::atomic::Ordering::SeqCst))
+    {
         for ask in items.iter().filter(|i| stalled(i) && i.carry_at.is_none()) {
             let at = match ask.carries >= CARRIES_MAX {
                 true => now,

@@ -87,9 +87,14 @@ pub(crate) async fn words_wait(store: &dyn BossStore, ask: &WorkItem) -> Result<
         .filter(|c| c.id != acting && is_helper(c) && c.anchor() == Some(row.as_str()))
         .map(|c| c.id)
         .collect();
+    // Throwaway: at 60537e999 a helper's words were read as main's are.
+    let read_from = match asks::BESIDE_ALONE.load(std::sync::atomic::Ordering::SeqCst) {
+        true => since,
+        false => DateTime::UNIX_EPOCH,
+    };
     for helper in beside {
         // Its turns are its own: it may have begun on them before `since`.
-        let theirs = store.person_words(helper, DateTime::UNIX_EPOCH).await?;
+        let theirs = store.person_words(helper, read_from).await?;
         words.extend(
             theirs.into_iter().filter(|n| {
                 n.state != NoticeState::Done || n.given_at.is_some_and(|at| at > since)
