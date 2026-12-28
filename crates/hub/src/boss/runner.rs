@@ -1397,21 +1397,32 @@ impl Runner {
         let Some(c) = store.conversation(id).await? else {
             return Ok(());
         };
+        // The turn answering for one that left the person's words
+        // unanswered is given only theirs, so its closing words stay their
+        // reply.
+        let alone = |pending: &[Notice]| {
+            turn.answers_for_another() && pending.iter().any(super::inbox::beside)
+        };
         let (pending, held, alone) = match self.lanes(&c).await {
-            Lanes::Main => (
-                store.pending_heard(id, Heard::Words, ROUND_NOTICES).await?,
-                false,
-                false,
-            ),
+            Lanes::Main => {
+                let pending = store.pending_heard(id, Heard::Words, ROUND_NOTICES).await?;
+                match alone(&pending) {
+                    true => (
+                        store
+                            .pending_of(id, Some(&[NoticeKind::Person]), ROUND_NOTICES)
+                            .await?,
+                        false,
+                        true,
+                    ),
+                    false => (pending, false, false),
+                }
+            }
             Lanes::Off | Lanes::Watch => {
                 let pending = store.pending(id, ROUND_NOTICES).await?;
                 let waited_on = NoticeKind::WAITED_ON;
                 let held = turn.winds_down()
                     && pending.iter().any(|n| !waited_on.contains(&n.notice.kind));
-                // The turn answering for one that left the person's words
-                // unanswered is given only theirs, so its closing words stay
-                // their reply.
-                let alone = turn.answers_for_another() && pending.iter().any(super::inbox::beside);
+                let alone = alone(&pending);
                 let pending = match (alone, held) {
                     (true, _) => {
                         store
