@@ -88,6 +88,30 @@ pub struct PostgresConfig {
     /// own default when not set.
     #[serde(skip)]
     pub unacknowledged_within: Option<std::time::Duration>,
+
+    /// How long the pool's borrowers wait before they are told it failed.
+    #[serde(skip)]
+    pub waits: PoolWaits,
+}
+
+/// How long a pool's borrowers wait before they are told it failed: never
+/// for ever, so one held or silent connection slows what needs it and stops
+/// nothing else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PoolWaits {
+    /// For a connection the pool holds to be given back.
+    pub borrow: std::time::Duration,
+    /// For a new connection to be opened, signed in and set up.
+    pub connect: std::time::Duration,
+}
+
+impl Default for PoolWaits {
+    fn default() -> Self {
+        Self {
+            borrow: std::time::Duration::from_secs(30),
+            connect: std::time::Duration::from_secs(15),
+        }
+    }
 }
 
 fn default_pool_size() -> usize {
@@ -133,6 +157,7 @@ impl Default for PostgresConfig {
             sslmode: SslMode::Disable,
             connect_timeout_secs: default_backend_connect_timeout_secs(),
             unacknowledged_within: None,
+            waits: PoolWaits::default(),
         }
     }
 }

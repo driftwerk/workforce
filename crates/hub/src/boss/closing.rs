@@ -813,7 +813,7 @@ fn acts(tool: &str, input: &serde_json::Value) -> bool {
 
 /// How long each of `marks` took, each from the one before it and the
 /// first from `from`, as `step=ms`.
-fn taken(from: DateTime<Utc>, marks: &[(&str, DateTime<Utc>)]) -> String {
+pub(super) fn taken(from: DateTime<Utc>, marks: &[(&str, DateTime<Utc>)]) -> String {
     marks
         .iter()
         .scan(from, |last, (step, at)| {

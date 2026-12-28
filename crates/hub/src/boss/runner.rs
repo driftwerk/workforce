@@ -653,8 +653,11 @@ impl Runner {
     ) -> Result<bool> {
         let store = self.bosses.store.as_ref();
         let building = Utc::now();
+        let mut built = Vec::new();
         let mark = self.hands.context(c).await?;
+        built.push(("context", Utc::now()));
         let kept = Held::of(self.hands.kept_context(c).await?);
+        built.push(("kept", Utc::now()));
         let owed = c.reseed || kept.context.as_ref() != Some(&mark);
         let given = match owed {
             true => BTreeMap::new(),
@@ -664,14 +667,18 @@ impl Runner {
             true => Some(owed_again(store, c, None, self.hands.timezone()).await?),
             false => None,
         };
+        built.push(("owed", Utc::now()));
         let turn = super::newer_word::turn_id(c.id, store.begin_turn(c.id).await?);
+        built.push(("numbered", Utc::now()));
         let first = pending
             .iter()
             .find(|n| super::channels::wakes(&n.notice))
             .or(pending.first());
         let oldest = super::inbox::phones(first.map(std::slice::from_ref).unwrap_or_default());
         let pending = self.alike(pending, oldest).await;
+        built.push(("limited", Utc::now()));
         let batch = self.give(c, &pending, &turn).await?;
+        built.push(("given", Utc::now()));
         if batch.is_empty() {
             return Ok(true);
         }
@@ -683,7 +690,9 @@ impl Runner {
             .await?;
             return Ok(false);
         }
+        built.push(("shown", Utc::now()));
         super::channels::turning(c, &batch).await;
+        built.push(("turning", Utc::now()));
         let board = super::board::of(
             store,
             c,
@@ -692,12 +701,14 @@ impl Runner {
             self.hands.timezone(),
         )
         .await?;
+        built.push(("board", Utc::now()));
         let promised = promised(
             crate::notices::installed().as_deref(),
             c,
             self.hands.timezone(),
         )
         .await;
+        built.push(("promised", Utc::now()));
         let (changed, given) = regive(
             [
                 Regiven {
@@ -738,7 +749,7 @@ impl Runner {
         }
         let begun = Utc::now();
         let ended = self.ran(c, &input, &turn, gives, work.clone()).await?;
-        timed(c, &batch, [building, begun], &ended, &turn);
+        timed(c, &batch, [building, begun], &built, &ended, &turn);
         if !matches!(ended, Ended::Kept { .. }) && self.retired_now(c).await? {
             return Ok(true);
         }
@@ -1165,13 +1176,15 @@ impl Runner {
 
 /// Logs, under [`super::TIMING`], how long the turn of `c` given `batch`,
 /// its round built from `building` and begun at `begun`, took to end as
-/// `ended`: how long the person's words in it waited for it, for its run to
-/// be set up, step by step, for its model's first reply and for the first
-/// words sent them.
+/// `ended`: how long the person's words in it waited for it, for its round
+/// to be built and its run to be set up, each step by step (`built`, each
+/// step and when it was done), for its model's first reply and for the
+/// first words sent them.
 fn timed(
     c: &Conversation,
     batch: &[Notice],
     [building, begun]: [DateTime<Utc>; 2],
+    built: &[(&str, DateTime<Utc>)],
     ended: &Ended,
     turn: &BossTurn,
 ) {
@@ -1201,6 +1214,7 @@ fn timed(
         person = person.count(),
         waited_ms = since(heard, Some(begun)),
         built_ms = since(Some(building), Some(begun)),
+        built_steps = %super::closing::taken(building, built),
         set_up_ms = since(Some(begun), set_up),
         set_up_steps = %set_up_steps,
         first_call_ms = since(Some(begun), first_call),

@@ -32,7 +32,9 @@
 //! without creating a cycle. Hence: a separate, dependency-free crate.
 
 mod config;
-pub use config::{default_backend_connect_timeout_secs, PostgresConfig, SslMode, SMALL_POOL_SIZE};
+pub use config::{
+    default_backend_connect_timeout_secs, PoolWaits, PostgresConfig, SslMode, SMALL_POOL_SIZE,
+};
 
 #[cfg(feature = "postgres")]
 mod error;
