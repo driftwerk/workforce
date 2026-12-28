@@ -788,19 +788,14 @@ impl Runner {
             turn.carries_board(len);
         }
         timing.begins(&turn);
-        let mut until = tokio::time::Instant::now() + LANDING_FOR;
-        let ended = self
-            .ran(c, &input, &turn, gives, work.clone(), &mut until)
-            .await?;
+        let (ended, until) = self.ran(c, &input, &turn, gives, work.clone()).await?;
         timing.ends(how(&ended));
         if !matches!(ended, Ended::Kept { .. }) && self.retired_now(c).await? {
             return Ok(true);
         }
         Ok(match &ended {
             Ended::Kept { closing, .. } => {
-                let stopped = self
-                    .closed(c, &turn, closing, gives, work, &mut until)
-                    .await?;
+                let stopped = self.closed(c, &turn, closing, gives, work, until).await?;
                 let after = self.hands.context(c).await?;
                 self.hands
                     .keep_context(c, &Held::kept(&after, given))
@@ -882,8 +877,9 @@ impl Runner {
     }
 
     /// Runs `turn` of `c` on `input` within `work`, given what comes for `c`
-    /// meanwhile, and settles what it was given as it ended, by `until`, set
-    /// as its run ends so every run's settling has the same time.
+    /// meanwhile, and settles what it was given as it ended; how it ended,
+    /// and by when what settles it is tried, [`LANDING_FOR`] from its run's
+    /// end, so every run's settling has the same time.
     async fn ran(
         &self,
         c: &Conversation,
@@ -891,16 +887,14 @@ impl Runner {
         turn: &Arc<BossTurn>,
         gives: &tokio::sync::Mutex<Gives>,
         work: Work,
-        until: &mut tokio::time::Instant,
-    ) -> Result<Ended> {
+    ) -> Result<(Ended, tokio::time::Instant)> {
         let store = self.bosses.store.as_ref();
         *gives.lock().await = Gives {
             turn: Some(Arc::clone(turn)),
             follow_ups: Vec::new(),
         };
         let ended = self.hands.run(c, input, turn, work).await;
-        *until = tokio::time::Instant::now() + LANDING_FOR;
-        let until = *until;
+        let until = tokio::time::Instant::now() + LANDING_FOR;
         let gives = std::mem::take(&mut *gives.lock().await);
         if let Ended::Kept {
             out_of_rounds: true,
@@ -929,7 +923,7 @@ impl Runner {
                 }
             };
         }
-        Ok(ended)
+        Ok((ended, until))
     }
 
     /// Tries `write` until it lands, waiting longer each time, until
@@ -951,7 +945,7 @@ impl Runner {
                 Ok(done) => return Ok(done),
                 Err(e) => e,
             };
-            if !passing(&error) || tokio::time::Instant::now() + wait > until {
+            if !workforce_postgres::passes(&error) || tokio::time::Instant::now() + wait > until {
                 return Err(error);
             }
             tracing::warn!(write = what, error = %format!("{error:#}"), retry_in = ?wait, "a write settling a boss turn didn't land: it is tried again");
@@ -999,14 +993,14 @@ impl Runner {
         closing: &Closing,
         gives: &tokio::sync::Mutex<Gives>,
         work: Work,
-        until: &mut tokio::time::Instant,
+        until: tokio::time::Instant,
     ) -> Result<bool> {
         let Closing::Unanswered(owed) = closing else {
             return Ok(false);
         };
         let store = self.bosses.store.as_ref();
         let numbered = self
-            .landed(*until, "number", move || store.begin_turn(c.id))
+            .landed(until, "number", move || store.begin_turn(c.id))
             .await?;
         let again = BossTurn::answering_for(
             super::newer_word::turn_id(c.id, numbered),
@@ -1014,23 +1008,17 @@ impl Runner {
             owed.clone(),
         );
         let answering = &super::newer_word::answering(again.id());
-        self.landed(*until, "regive", move || {
+        self.landed(until, "regive", move || {
             store.regive(c.id, turn.id(), answering)
         })
         .await?;
-        let ended = self
-            .ran(
-                c,
-                &super::closing::unanswered(c, owed),
-                &again,
-                gives,
-                work,
-                until,
-            )
+        let ran = self
+            .ran(c, &super::closing::unanswered(c, owed), &again, gives, work)
             .await;
-        self.landed(*until, "settle", move || store.settle(c.id, answering))
+        let until = ran.as_ref().map_or(until, |(_, until)| *until);
+        self.landed(until, "settle", move || store.settle(c.id, answering))
             .await?;
-        match ended? {
+        match ran?.0 {
             Ended::Kept {
                 closing: Closing::Unanswered(_),
                 ..
@@ -1396,20 +1384,6 @@ impl Drop for Timing {
             "a boss turn ended"
         );
     }
-}
-
-/// Whether `error` may pass if what failed is tried again: the store was
-/// away for a moment, not refusing it.
-#[cfg(any(feature = "postgres", test))]
-fn passing(error: &eyre::Report) -> bool {
-    error.chain().any(workforce_postgres::is_transient)
-}
-
-/// Whether `error` may pass if what failed is tried again: never, where
-/// the only store is the process's own.
-#[cfg(not(any(feature = "postgres", test)))]
-fn passing(_: &eyre::Report) -> bool {
-    false
 }
 
 /// How `ended` is said in a turn's timing.

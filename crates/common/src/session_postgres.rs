@@ -81,16 +81,9 @@ const DEFAULT_TENANT: &str = "default";
 
 /// How long a turn's end waits for a connection while the pool is busy,
 /// where the pool's own borrow wait would give it up: its save given up
-/// loses the turn's answer from its conversation. Any other save is held to
-/// the pool's own waits. Held, with the writes the turn waits on after it,
-/// under the hub's stall cut, so a turn ending on a busy pool is not cut as
-/// stalled meanwhile.
-pub const TURN_END_WAIT: Duration = Duration::from_secs(45);
-
-/// How long a turn claim's release waits for a connection while the pool is
-/// busy: given up, the claim holds the session from every replica until its
-/// TTL, so it is tried for most of that.
-const CLAIM_RELEASE_WAIT: Duration = Duration::from_secs(10 * 60);
+/// fails the turn after its answer went out, and the turn is answered
+/// again. Any other save is held to the pool's own waits.
+const TURN_END_WAIT: Duration = Duration::from_secs(2 * 60);
 
 /// Postgres backend for the conversation session store. Shared across all
 /// agents on one pool; every query is scoped by `tenant_id` and `agent_id`.
@@ -1160,7 +1153,7 @@ impl SessionStore for PostgresSessionStore {
 
     fn release_turn_claim(&self, session_id: &str, claim_id: &str) -> Result<()> {
         self.block_on(async move {
-            let mut conn = self.pool.get_within(CLAIM_RELEASE_WAIT).await?;
+            let mut conn = self.pool.get().await?;
             let scoped = self.scope(&mut conn).await?;
             scoped
                 .execute(
@@ -3141,6 +3134,7 @@ pub(crate) mod tests {
             started.elapsed()
         );
     }
+
     use workforce_postgres::test_support::{now_micros, with_test_pool};
 
     pub(crate) async fn with_embedded_pg_pool<F, Fut>(test: F)
@@ -4396,29 +4390,6 @@ pub(crate) mod tests {
             .expect("build the busy pool");
             let store = PostgresSessionStore::with_shared_pool(pool.clone(), "agent-a");
             Box::pin(test(store, pool)).await;
-        })
-        .await;
-    }
-
-    /// DW-1302: a turn's claim is released though the pool is held busy past
-    /// its borrow wait, so no replica waits out the claim's TTL.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_turns_claim_is_released_through_a_busy_pool() {
-        with_a_busy_store(|s, pool| async move {
-            let id = s.get_or_create("cli", "u", "agent-a").unwrap().id;
-            assert!(s.try_claim_turn(&id, "c1", 900).unwrap());
-            let held = pool.get().await.unwrap();
-            let releasing = tokio::task::spawn_blocking({
-                let (s, id) = (Arc::clone(&s), id.clone());
-                move || s.release_turn_claim(&id, "c1")
-            });
-            tokio::time::sleep(SHORT * 3).await;
-            drop(held);
-            releasing
-                .await
-                .unwrap()
-                .expect("the claim's release landed");
-            assert_eq!(s.turn_claim_holder(&id).unwrap(), None);
         })
         .await;
     }

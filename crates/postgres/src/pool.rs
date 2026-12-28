@@ -268,7 +268,7 @@ impl PostgresPool {
 
 /// What a new connection's session setup that didn't answer in time is told
 /// as.
-const UNSET_UP: &str = "session init didn't answer in time";
+pub(crate) const UNSET_UP: &str = "session init didn't answer in time";
 
 /// How long a pool must give every borrower a connection in time before its
 /// spell of giving none is over.
@@ -277,7 +277,7 @@ const SPELL_ENDS: Duration = Duration::from_secs(60);
 /// What kept a borrower from a connection, when time did: waiting for one
 /// to be given back, or opening or setting up one. A pool checks what is
 /// given back without a wait of its own, so that never times out.
-fn starved_by(error: &PoolError) -> Option<&'static str> {
+pub(crate) fn starved_by(error: &PoolError) -> Option<&'static str> {
     match error {
         PoolError::Timeout(TimeoutType::Wait) => {
             Some("none of its connections was given back in time")
@@ -783,7 +783,7 @@ mod wait_pg_tests {
             assert!(waited
                 .err()
                 .and_then(|e| match e {
-                    PostgresError::Pool(said) => Some(said),
+                    PostgresError::Starved(said) => Some(said),
                     _ => None,
                 })
                 .is_some_and(|said| said.contains("waiting for a slot")));

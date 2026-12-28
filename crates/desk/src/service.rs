@@ -10289,8 +10289,8 @@ async fn persist_loop(
 /// it ends however it ends: started, failed, or given up on while it waits.
 struct StartSteps {
     id: Uuid,
-    begun: DateTime<Utc>,
-    reached: workforce_common::marks::Marks,
+    begun: std::time::Instant,
+    reached: workforce_common::marks::Marks<std::time::Instant>,
     started: bool,
 }
 
@@ -10298,7 +10298,7 @@ impl StartSteps {
     fn new(id: Uuid) -> Self {
         Self {
             id,
-            begun: Utc::now(),
+            begun: std::time::Instant::now(),
             reached: workforce_common::marks::Marks::default(),
             started: false,
         }
@@ -10324,7 +10324,7 @@ impl Drop for StartSteps {
             target: crate::STARTS,
             session = %self.id,
             started = self.started,
-            took_ms = (Utc::now() - self.begun).num_milliseconds().max(0),
+            took_ms = u64::try_from(self.begun.elapsed().as_millis()).unwrap_or(u64::MAX),
             steps = %self.taken(),
             "a session's start ended"
         );
@@ -10334,7 +10334,7 @@ impl Drop for StartSteps {
 #[cfg(test)]
 mod start_steps_tests {
     use super::StartSteps;
-    use chrono::Duration;
+    use std::time::Duration;
     use uuid::Uuid;
     use workforce_common::marks::Marks;
 
@@ -10344,9 +10344,9 @@ mod start_steps_tests {
         let mut steps = StartSteps::new(Uuid::new_v4());
         let begun = steps.begun;
         steps.reached = Marks::of([
-            ("worktree", begun + Duration::milliseconds(120)),
-            ("hold", begun + Duration::milliseconds(170)),
-            ("launched", begun + Duration::milliseconds(1170)),
+            ("worktree", begun + Duration::from_millis(120)),
+            ("hold", begun + Duration::from_millis(170)),
+            ("launched", begun + Duration::from_millis(1170)),
         ]);
         assert_eq!(steps.taken(), "worktree=120,hold=50,launched=1000");
         steps.started();

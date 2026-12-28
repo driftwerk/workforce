@@ -95,6 +95,48 @@ pub fn save_turn(
     })
 }
 
+/// Archives `answered`, in order, once its turn is saved: given up at the
+/// first failure that may pass, so a store that is busy or away holds the
+/// turn's end for one wait rather than one for each message. Whether the
+/// store was there throughout, for what the turn would write after.
+pub fn archive_answered(
+    sessions: &dyn workforce_common::session::SessionStore,
+    session_id: &str,
+    answered: &[workforce_common::session::SessionMessage],
+) -> bool {
+    let appended =
+        appended_until_failing(answered, |msg| sessions.append_to_archive(session_id, msg));
+    appended
+        .map_err(|(left, e)| {
+            tracing::warn!(
+                error = %format!("{e:#}"),
+                unarchived = left,
+                "Archiving the turn's messages was given up while the store fails"
+            );
+        })
+        .is_ok()
+}
+
+/// Appends each of `messages` with `append`, saying any that fails in a way
+/// that won't pass, until one fails in a way that may: how many were left
+/// then, that one included, and why.
+fn appended_until_failing<M>(
+    messages: &[M],
+    mut append: impl FnMut(&M) -> eyre::Result<()>,
+) -> Result<(), (usize, eyre::Report)> {
+    messages
+        .iter()
+        .enumerate()
+        .try_for_each(|(at, msg)| match append(msg) {
+            Err(e) if workforce_postgres::passes(&e) => Err((messages.len() - at, e)),
+            Err(e) => {
+                tracing::warn!(error = %e, "Failed to append to session archive");
+                Ok(())
+            }
+            Ok(()) => Ok(()),
+        })
+}
+
 /// [`save_turn`] of what isn't a turn's end: no metadata of its own.
 pub fn save_refreshing_archiving(
     sessions: &Arc<dyn workforce_common::session::SessionStore>,
@@ -5196,5 +5238,26 @@ pub mod tests {
         assert_eq!(prompt_visibility(&internal, Some("D999")), Private);
         assert_eq!(prompt_visibility(&dm, Some("D999")), Private);
         assert_eq!(prompt_visibility(&dm, None), Private);
+    }
+
+    /// DW-1302: a turn's archiving gives up at the first failure that may
+    /// pass, the store busy or away, and goes on past one that won't.
+    #[test]
+    fn a_turn_s_archiving_stops_at_a_store_that_is_away() {
+        use workforce_postgres::PostgresError;
+        let mut tried = Vec::new();
+        let appended = appended_until_failing(&[1, 2, 3, 4, 5], |n| {
+            tried.push(*n);
+            match n {
+                2 => Err(PostgresError::Query("too long".into()).into()),
+                3 => Err(PostgresError::Starved("no slot".into()).into()),
+                _ => Ok(()),
+            }
+        });
+        assert_eq!(tried, [1, 2, 3]);
+        assert!(matches!(appended, Err((3, _))));
+
+        let all = appended_until_failing(&[1, 2], |_| Ok(()));
+        assert!(all.is_ok());
     }
 }

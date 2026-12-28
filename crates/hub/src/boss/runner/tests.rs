@@ -2937,7 +2937,7 @@ async fn only_a_write_the_store_was_away_for_is_tried_again() {
     let landed = r
         .landed(until, "away", move || async move {
             match tried() {
-                1 | 2 => Err(workforce_postgres::PostgresError::Pool("no slot".into()).into()),
+                1 | 2 => Err(workforce_postgres::PostgresError::Starved("no slot".into()).into()),
                 n => Ok(n),
             }
         })
@@ -2954,7 +2954,7 @@ async fn a_write_the_store_stays_away_for_is_given_up_at_the_deadline() {
     let began = tokio::time::Instant::now();
     let away = r
         .landed(began + Duration::from_millis(600), "away", || async {
-            Err::<(), _>(workforce_postgres::PostgresError::Pool("no slot".into()).into())
+            Err::<(), _>(workforce_postgres::PostgresError::Starved("no slot".into()).into())
         })
         .await;
     assert!(away.is_err());
@@ -2965,21 +2965,32 @@ async fn a_write_the_store_stays_away_for_is_given_up_at_the_deadline() {
     );
 }
 
-/// DW-1302: a run's settling has its own time from the run's end, however
-/// long the run before it took to settle.
-#[tokio::test]
-async fn a_run_s_settling_is_timed_from_its_own_end() {
+/// DW-1302: the run that answers what a turn left unanswered has its own
+/// time to settle from its end, however long the turn's own settling took.
+#[tokio::test(start_paused = true)]
+async fn the_answering_run_s_settling_has_its_own_time() {
     let memory = Arc::new(MemoryBossStore::default());
     let store = Arc::clone(&memory) as Arc<dyn BossStore>;
-    let fake = Fake::new(&Fleet::default(), true, []);
+    let fake = Fake::new(&Fleet::default(), true, [Turn::Unsaid, Turn::Kept]);
     let r = runner(&store, &fake);
     let c = conversation(store.as_ref()).await;
-    let turn = BossTurn::new("t".into(), &[]);
-    let gives = tokio::sync::Mutex::new(Gives::default());
-    let work = Work::coordination(&c.key.agent, &c.key.person, "Desk");
-    let mut until = tokio::time::Instant::now();
-    memory.fail_settles(1);
-    let ended = r.ran(&c, "go", &turn, &gives, work, &mut until).await;
-    assert!(matches!(ended, Ok(Ended::Kept { .. })));
-    assert!(until > tokio::time::Instant::now());
+    person(store.as_ref(), &c, UNSAID, "how is it going?").await;
+    fake.hold();
+    let task = begun(&r, &fake, &c).await;
+
+    // Twenty-four failures take the turn's settle some nine minutes of its
+    // ten; eight more take the answering run's a minute, past what the
+    // turn's own time leaves it.
+    memory.fail_settles(24);
+    let answering = fake.began.notified();
+    fake.open();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    fake.hold();
+    answering.await;
+    memory.fail_settles(8);
+    fake.open();
+    task.await.unwrap();
+
+    assert_eq!(fake.inputs().len(), 2, "{:?}", fake.inputs());
+    assert!(store.pending(c.id, 10).await.unwrap().is_empty());
 }
