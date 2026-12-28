@@ -1128,90 +1128,11 @@ pub(super) async fn heard(
     given
 }
 
-/// A turn given the person's words that answers them only in its own
-/// words leaves them unanswered: its closing words are a working note,
-/// never told, and its turn ends naming that row.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_turn_that_answered_the_person_only_in_its_words_left_them_unanswered() {
-    use crate::boss::closing::{BossTurn, Closing};
-    use crate::boss::runner::{Ended, Hands as _};
-    with_stores(|pool, store| async move {
-        let dir = tempfile::tempdir().unwrap();
-        let (overseer, crew, _d, llm) = overseeing_conversing(
-            dir.path(),
-            pool,
-            &conversing("act", "nudge = true"),
-            Arc::clone(&store),
-        )
-        .await;
-        let dm = overseer
-            .sessions
-            .get_or_create(DESK_CHANNEL, PERSON, "desk")
-            .unwrap();
-        overseer.sessions.save(&dm).unwrap();
-        let hands = crate::boss::hands::HubHands::new(
-            &crew,
-            crate::boss::Bosses::local(Arc::clone(&store)),
-        );
-        hands.ready().await;
-        let c = store
-            .find(&BossKey::main("desk", PERSON))
-            .await
-            .unwrap()
-            .expect("made when readied");
-        let given = heard(&store, &c, "dm:m1", "Categorise the todo tickets.").await;
-        answers_once(
-            &llm,
-            "Categorise the todo tickets.",
-            true,
-            json!({ "role": "assistant", "content": "Grouped by theme: 3 billing, 2 auth." }),
-            "stop",
-        )
-        .await;
-        let crate::boss::limit::Round::Run(work) = hands.before_round(&c).await.unwrap() else {
-            panic!("nothing holds it");
-        };
-        let mut frames = crew.broadcast_tx().subscribe();
-        let round = format!(
-            "{} the person wrote to you:\nCategorise the todo tickets.",
-            crate::desk_surface::CHECK_IN
-        );
-        let turn = BossTurn::new(c.latest_turn(), &given);
-        let ended = hands.run(&c, &round, &turn, work).await;
-
-        let Ended::Kept { closing, .. } = ended else {
-            panic!("{ended:?}");
-        };
-        assert_eq!(closing, Closing::Unanswered(vec!["dm:m1".into()]));
-        let sid = c.id.to_string();
-        let messages = overseer.sessions.get(&sid).unwrap().unwrap().messages;
-        let kept: Vec<_> = messages
-            .iter()
-            .filter(|m| m.content == "Grouped by theme: 3 billing, 2 auth.")
-            .collect();
-        assert_eq!(kept.len(), 1, "one row");
-        let mark = kept[0].desk.clone().expect("marked");
-        assert!(
-            mark.note && !mark.told,
-            "a working note, never told: {mark:?}"
-        );
-        assert_eq!(mark.turn, Some(c.latest_turn()));
-        let end = std::iter::from_fn(|| frames.try_recv().ok())
-            .filter(|f| f.session_id == sid)
-            .last()
-            .expect("its frames");
-        assert_eq!(
-            (end.msg_type.as_str(), end.id.as_deref()),
-            ("turn_end", Some(kept[0].id.as_str()))
-        );
-    })
-    .await;
-}
-
 /// The 19 Dec shape: the person asks for a diagram and the turn goes on
 /// after it has it. Its tell reaches them the moment it is called, while
 /// its turn goes on, and is kept as its reply to their ask; what it closes
-/// on is a working note.
+/// on, saying more than the tell did, reaches them too, once: its closing
+/// note is taken out.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reply_told_while_its_turn_goes_on_reaches_the_person_at_once() {
     use crate::boss::closing::{BossTurn, Closing};
@@ -1242,6 +1163,7 @@ async fn a_reply_told_while_its_turn_goes_on_reaches_the_person_at_once() {
             .await
             .unwrap()
             .expect("made when readied");
+        const MORE: &str = "PR #12 is merged too, and its ticket is Done.";
         let given = heard(&store, &c, "dm:m1", "Draw me the work by status.").await;
         calls_tool_once(
             &llm,
@@ -1255,11 +1177,8 @@ async fn a_reply_told_while_its_turn_goes_on_reaches_the_person_at_once() {
             .and(wiremock::matchers::path("/v1/chat/completions"))
             .and(wiremock::matchers::body_string_contains("Told the person."))
             .respond_with(
-                streamed_message(
-                    json!({ "role": "assistant", "content": "Working note: PR #12 merged; its ticket is Done." }),
-                    "stop",
-                )
-                .set_delay(working),
+                streamed_message(json!({ "role": "assistant", "content": MORE }), "stop")
+                    .set_delay(working),
             )
             .up_to_n_times(1)
             .with_priority(1)
@@ -1292,14 +1211,30 @@ async fn a_reply_told_while_its_turn_goes_on_reaches_the_person_at_once() {
             .find(|m| m.content == DIAGRAM)
             .expect("told in its DM");
         assert!(told.desk.as_ref().is_some_and(|mark| mark.told));
-        let note = messages.last().unwrap();
-        let mark = note.desk.clone().unwrap();
-        assert!(mark.note && !mark.told, "{mark:?}");
+        let toldall: Vec<&str> = messages
+            .iter()
+            .filter(|m| m.desk.as_ref().is_some_and(|mark| mark.told))
+            .map(|m| m.content.as_str())
+            .collect();
+        assert_eq!(
+            toldall,
+            [DIAGRAM, MORE],
+            "closing words the tell didn't say are its reply too"
+        );
+        assert_eq!(
+            messages.iter().filter(|m| m.content == MORE).count(),
+            1,
+            "its closing note is taken out once its words are told"
+        );
+        let reply = messages
+            .iter()
+            .find(|m| m.content == MORE)
+            .expect("its reply");
         assert!(
-            note.timestamp - told.timestamp >= chrono::Duration::from_std(working).unwrap(),
+            reply.timestamp - told.timestamp >= chrono::Duration::from_std(working).unwrap(),
             "told the moment it was called, while its turn went on: {} then {}",
             told.timestamp,
-            note.timestamp
+            reply.timestamp
         );
     })
     .await;
