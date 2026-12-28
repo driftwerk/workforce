@@ -246,18 +246,22 @@ fn inward(
         .collect()
 }
 
+/// How many of an old Watch's newest rows [`watch_said`] reads.
+const WATCH_SAID_PAGE: usize = 100;
+
 /// When `watch`, a Watch made before Watch hung on no row of the DM, last
-/// answered anything in the thread it kept there: its answers there before
-/// then were to the person's words, so only theirs after its last are new,
-/// for main to answer. Its working notes, which it still writes there, and
-/// any row its own turn didn't say are no answer of its; none when the
-/// thread can't be read.
+/// answered anything in the thread it kept there, of its newest
+/// [`WATCH_SAID_PAGE`] rows: its answers there before then were to the
+/// person's words, so only theirs after its last are new, for main to
+/// answer. Its working notes, which it still writes there, and any row its
+/// own turn didn't say are no answer of its; none when the thread can't be
+/// read, or its newest rows hold none, which lists more of the person's
+/// words, never fewer.
 fn watch_said(sessions: &dyn SessionStore, watch: &Conversation) -> Option<DateTime<Utc>> {
     let own = format!("{}:", watch.id);
     sessions
-        .get(&watch.id.to_string())
-        .ok()
-        .flatten()?
+        .read_archive_page(&watch.id.to_string(), None, WATCH_SAID_PAGE)
+        .ok()?
         .messages
         .iter()
         .filter(|m| m.role != MessageRole::User)

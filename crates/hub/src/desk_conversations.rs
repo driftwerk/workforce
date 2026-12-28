@@ -3423,10 +3423,27 @@ mod tests {
         )
         .unwrap();
         assert_eq!(around.messages[1].text, "question 4");
-        let refused = search(store, &scout(), ME, "question", Some("not-a-message"), 2);
+        let refused = search(
+            store,
+            &scout(),
+            ME,
+            "question",
+            Some("not-a-message"),
+            2,
+            &HashSet::new(),
+        );
         assert!(matches!(refused, Err(ConversationError::Invalid(_))));
         assert_eq!(
-            search(store, &scout(), "identity-3", "question", None, 2).unwrap(),
+            search(
+                store,
+                &scout(),
+                "identity-3",
+                "question",
+                None,
+                2,
+                &HashSet::new()
+            )
+            .unwrap(),
             Matches::default(),
             "no DM, nothing found"
         );
@@ -3492,7 +3509,7 @@ mod tests {
         )
         .unwrap();
         exchange(&store, 1);
-        let found = search(&store, &scout(), ME, "question", None, 50).unwrap();
+        let found = search(&store, &scout(), ME, "question", None, 50, &HashSet::new()).unwrap();
         assert_eq!(
             found
                 .matches
@@ -3532,7 +3549,7 @@ mod tests {
         let mut session = store.get_or_create(DESK_CHANNEL, ME, "scout").unwrap();
         session.add_assistant_message("the key is AKIAIOSFODNN7EXAMPLE for the bucket", 5);
         store.save(&session).unwrap();
-        let found = search(&store, &scout(), ME, "bucket", None, 10).unwrap();
+        let found = search(&store, &scout(), ME, "bucket", None, 10, &HashSet::new()).unwrap();
         assert_eq!(found.matches.len(), 1);
         for probe in [
             "AKIAIOSFODNN7EXAMPLE",
@@ -3540,7 +3557,7 @@ mod tests {
             "key AKIAIOSFODNN7EXAMPLE",
         ] {
             assert_eq!(
-                search(&store, &scout(), ME, probe, None, 10).unwrap(),
+                search(&store, &scout(), ME, probe, None, 10, &HashSet::new()).unwrap(),
                 Matches::default(),
                 "a redacted secret is not found: {probe}"
             );
@@ -3717,7 +3734,16 @@ mod tests {
         let mut all: Vec<Match> = Vec::new();
         loop {
             let before = all.last().map(|m| m.id.clone());
-            let page = search(store, &scout(), ME, query, before.as_deref(), 1).unwrap();
+            let page = search(
+                store,
+                &scout(),
+                ME,
+                query,
+                before.as_deref(),
+                1,
+                &HashSet::new(),
+            )
+            .unwrap();
             assert!(
                 page.matches.len() == 1 || !page.more,
                 "more always has a match to go on from"
@@ -3754,7 +3780,16 @@ mod tests {
             all.iter().map(|m| m.excerpt.as_str()).collect::<Vec<_>>(),
             ["question 3", "question 2", "question 1", "question 0"]
         );
-        let older = search(store, &scout(), ME, "question", Some(&carried.id), 10).unwrap();
+        let older = search(
+            store,
+            &scout(),
+            ME,
+            "question",
+            Some(&carried.id),
+            10,
+            &HashSet::new(),
+        )
+        .unwrap();
         assert_eq!(
             older
                 .matches
@@ -3798,7 +3833,15 @@ mod tests {
         let mut session = store.get(&head.id).unwrap().unwrap();
         let late = session.add_user_message("question late", None);
         store.save(&session).unwrap();
-        let refused = search(store, &scout(), ME, "question", Some(&late), 10);
+        let refused = search(
+            store,
+            &scout(),
+            ME,
+            "question",
+            Some(&late),
+            10,
+            &HashSet::new(),
+        );
         assert!(
             matches!(refused, Err(ConversationError::Invalid(_))),
             "{refused:?}"
