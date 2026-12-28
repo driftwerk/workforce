@@ -851,8 +851,8 @@ async fn on_claude_code_main_is_refused_a_long_call_its_helper_makes() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn on_claude_code_main_is_refused_a_wait_its_helper_makes() {
-    refused_in_main_made_by_its_helper("time.sleep").await;
+async fn on_claude_code_main_is_refused_a_tool_it_has_no_weight_for_and_its_helper_makes_it() {
+    refused_in_main_made_by_its_helper("email.read").await;
 }
 
 /// Main's turn on Claude Code is refused its call of `tool`, hands it to a

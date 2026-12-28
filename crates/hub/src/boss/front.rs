@@ -49,22 +49,29 @@ pub(crate) enum Weight {
     Long,
 }
 
-/// The families of main's bookkeeping: the crew's tools, and its own notes,
-/// memory, preferences and notifications.
-const BOOKKEEPING: [&str; 5] = ["crew", "memory", "notes", "notify", "remember_preference"];
+/// The families of main's bookkeeping: the crew's tools; its own notes,
+/// memory, preferences and notifications; and its own calls' answers read
+/// back where they were staged.
+const BOOKKEEPING: [&str; 7] = [
+    "crew",
+    "memory",
+    "notes",
+    "notify",
+    "remember_preference",
+    "tool.retrieve",
+    "data",
+];
 
 /// The families of main's quick calls beside GitHub's reads: the crew's
 /// read of GitHub, a command, a fetch or search of the web, a single read
-/// of a ticket, its own spilled output read back, and a recall of its
-/// sessions.
-const QUICK: [&str; 8] = [
+/// of a ticket, and a recall of its sessions.
+const QUICK: [&str; 7] = [
     "crew.github",
     "exec",
     "web.fetch",
     "web.search",
     "linear.issue_get",
     "jira.get_issue",
-    "tool.retrieve",
     "sessions",
 ];
 
@@ -217,6 +224,8 @@ mod tests {
             ("notes", Weight::Bookkeeping),
             ("notify", Weight::Bookkeeping),
             ("remember_preference", Weight::Bookkeeping),
+            ("tool.retrieve", Weight::Bookkeeping),
+            ("data.inspect", Weight::Bookkeeping),
             ("crew.github", Weight::Quick),
             ("github.get_pull", Weight::Quick),
             ("github.get_issue", Weight::Quick),
@@ -227,7 +236,6 @@ mod tests {
             ("exec.run", Weight::Quick),
             ("web.fetch", Weight::Quick),
             ("web.search", Weight::Quick),
-            ("tool.retrieve", Weight::Quick),
             ("sessions", Weight::Quick),
             ("browser.navigate", Weight::Long),
             ("browser.wait", Weight::Long),
@@ -244,6 +252,7 @@ mod tests {
             ("github.pr_merge", Weight::Long),
             ("crewmate.ask", Weight::Long),
             ("memorystore", Weight::Long),
+            ("database.query", Weight::Long),
             ("an.unknown_tool", Weight::Long),
         ] {
             assert_eq!(weigh(tool, Duration::ZERO), weight, "{tool} at once");
