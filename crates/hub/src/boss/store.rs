@@ -1018,7 +1018,8 @@ pub trait BossStore: Send + Sync {
     /// it; each notice of its not done that `told` words for its main
     /// recorded there, oldest first, each watch's end as well as it ended,
     /// and the person's words among them an ask of main's unless they have
-    /// one, so they are owed until they are answered;
+    /// one, so they are owed until they are answered, those whose ask is
+    /// closed told main no more;
     /// what it holds handed back to main with the sessions on it, and every
     /// notice of its not done left done with `note`. The helper as it is now
     /// and whether main was told or asked anything, or `None` when it was
@@ -1069,7 +1070,8 @@ pub trait BossStore: Send + Sync {
     /// and the child retired again once that claim lapses; each notice of
     /// its not done that `told` words for main recorded there, oldest
     /// first, from the phone it came from, the person's words an ask of
-    /// main's unless they have one, and left done with `note`; and,
+    /// main's unless they have one, those whose ask is closed told main no
+    /// more, and left done with `note`; and,
     /// retired for the first time, not archived already, with a Slack
     /// thread, owed [`CLOSING_LINE`]. What came back open from a child the
     /// person stopped ([`Conversation::stopped_by_person`]) is left waiting

@@ -413,6 +413,52 @@ async fn a_reply_to_an_ended_helper_starts_it_again_on_the_same_thread() {
     assert_eq!(f.helpers().await.len(), 1);
 }
 
+/// A helper told the person one of their messages was done, and then its
+/// turn failed: main is told the words it still owes, and never those it
+/// answered, which main would answer again.
+#[tokio::test]
+async fn words_a_helper_answered_before_its_turn_failed_are_not_told_main() {
+    let f = family().await;
+    let store = f.bosses.store.as_ref();
+    let helper = f
+        .reply("row-1", "m1", "Why is the export slow?")
+        .await
+        .unwrap();
+    let next = f.heard("row-1", "m2", "And the import?");
+    store.record(&next).await.unwrap().unwrap();
+    let given = store.pending(helper.id, 10).await.unwrap();
+    let seqs: Vec<i64> = given.iter().map(|n| n.seq).collect();
+    assert_eq!(
+        store.give(helper.id, &seqs, "turn-1").await.unwrap().len(),
+        seqs.len()
+    );
+    asks::track(store, &helper, &given).await.unwrap();
+    let theirs = store.item(f.ask_of("row-1", "m2")).await.unwrap().unwrap();
+    let closed = answered(&f.bosses, &helper, &[theirs], true, "It is fine.").await;
+    assert_eq!(closed.unwrap().len(), 1);
+
+    store.release(helper.id, Some("turn-1")).await.unwrap();
+    failed(&f.bosses, &helper, "its model failed")
+        .await
+        .unwrap();
+
+    let ended_now = store.conversation(helper.id).await.unwrap().unwrap();
+    assert!(is_ended(&ended_now));
+    let wrote: Vec<String> = store
+        .pending(f.main.id, 50)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|n| n.notice.dedupe)
+        .filter(|d| channels::event_of(d) == Some(Event::Wrote))
+        .collect();
+    assert_eq!(wrote.len(), 1, "{wrote:?}");
+    assert!(
+        wrote[0].ends_with("thread:row-1:m1"),
+        "only what is still owed: {wrote:?}"
+    );
+}
+
 #[tokio::test]
 async fn a_thread_reply_s_ask_is_kept_as_main_keeps_the_person_s_words() {
     let f = family().await;

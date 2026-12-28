@@ -291,11 +291,23 @@ async fn asked_in(tx: &Transaction<'_>, left: &Notice, root: Uuid) -> Result<()>
     Ok(())
 }
 
+/// Whether `left` is the person's words whose ask is closed: they were
+/// answered, or are no longer owed, so main has nothing to do for them.
+async fn closed_in(tx: &Transaction<'_>, left: &Notice) -> Result<bool> {
+    if left.notice.kind != NoticeKind::Person {
+        return Ok(false);
+    }
+    let ask = asks::ask_id(left.notice.conversation, &left.notice.dedupe);
+    let closed = format!("SELECT 1 FROM work_items WHERE id = $1 AND NOT ({OPEN_ITEM})");
+    Ok(tx.query_opt(&closed, &[&ask]).await?.is_some())
+}
+
 /// Leaves every notice of `id`'s not done done with `note`, recording
 /// first, oldest first, each one `told` words for its main, from the phone
-/// it came from, the person's words an ask of main's ([`asked_in`]):
-/// whether any was. Under the family's [`hands_locked`] the caller holds,
-/// as a turn there puts the same asks on the list under it.
+/// it came from, the person's words an ask of main's ([`asked_in`]), but
+/// for those whose ask is closed ([`closed_in`]): whether any was. Under
+/// the family's [`hands_locked`] the caller holds, as a turn there puts the
+/// same asks on the list under it.
 async fn left_in(
     tx: &Transaction<'_>,
     id: Uuid,
@@ -320,6 +332,9 @@ async fn left_in(
         .iter()
         .filter_map(|n| told(n).map(|notice| (notice, n)))
     {
+        if closed_in(tx, n).await? {
+            continue;
+        }
         let recorded = record_ended_in(tx, &notice, n.ended_well);
         said |= workforce_desk::phone::speaking(n.phone, recorded)
             .await?

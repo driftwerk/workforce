@@ -1149,6 +1149,67 @@ pub(super) async fn main_replies_by_name_to_what_a_helper_has_or_left(store: Arc
     assert!(ok, "{said}");
 }
 
+/// Main answered what a helper gave back without naming it, so no reply is
+/// kept on it: when it comes back, it is told how to close it without
+/// telling the person again. One with a reply kept is marked done.
+pub(super) async fn an_ask_answered_unnamed_closes_without_another_tell(store: Arc<dyn BossStore>) {
+    let main = conversation(store.as_ref()).await;
+    let words = NewNotice {
+        conversation: Uuid::new_v4(),
+        kind: NoticeKind::Person,
+        source: "desk".into(),
+        about: None,
+        dedupe: "dm:m1".into(),
+        text: "why is the export slow?".into(),
+        at: Utc::now().trunc_subsecs(6),
+        digest: None,
+    };
+    let left = asks::asked(words.conversation, main.id, &words, Utc::now()).unwrap();
+    let left = store.add_item(&left).await.unwrap();
+    let own = asked(store.as_ref(), &main, "m2", "and the import?").await;
+    let dm = Some(crate::boss::person::DM);
+    let told = "Told the person.".to_string();
+    asks::told_with(store.as_ref(), &main, told, false, dm).await;
+
+    let past = Utc::now().trunc_subsecs(6) - Duration::seconds(1);
+    for ask in [&left, &own] {
+        store.carry(ask.id, past).await.unwrap();
+    }
+    told_carried(&store).await;
+    let back = store.pending(main.id, 40).await.unwrap();
+    let back = |ask: &WorkItem| {
+        let about = Some(format!("item:{}", ask.id));
+        let carried = back.iter().find(|n| n.notice.about == about);
+        carried.expect("it came back").notice.text.clone()
+    };
+    let done = |ask: &WorkItem| json!({ "action": "done", "id": handle(ask.id) });
+
+    let said = back(&left);
+    assert!(
+        said.contains("already, drop it with crew.work, saying so in why"),
+        "{said}"
+    );
+    let (ok, refused) = call(&store, &main, done(&left)).await;
+    assert!(!ok && refused == asks::UNREPLIED, "{refused}");
+    let why = "I told them the whole answer already";
+    let drop = json!({ "action": "drop", "id": handle(left.id), "why": why });
+    let (ok, said) = call(&store, &main, drop).await;
+    assert!(ok, "closed with no other tell: {said}");
+    let closed = store.item(left.id).await.unwrap().unwrap();
+    assert_eq!(
+        (closed.state, closed.evidence.as_deref()),
+        (ItemState::Dropped, Some(why))
+    );
+
+    let said = back(&own);
+    assert!(
+        said.contains("already, mark it done with crew.work and tell them nothing more"),
+        "{said}"
+    );
+    let (ok, said) = call(&store, &main, done(&own)).await;
+    assert!(ok, "{said}");
+}
+
 /// The asks one sweep brings back, skipping nothing.
 async fn told_carried(store: &Arc<dyn BossStore>) -> Vec<(Uuid, i64)> {
     asks::tell_carried(store.as_ref(), 10, &HashSet::new())
@@ -1658,6 +1719,7 @@ mod memory {
         the_turn_answering_for_an_unanswered_one_closes_its_asks,
         an_ask_closes_only_once_a_reply_reached_the_person,
         main_replies_by_name_to_what_a_helper_has_or_left,
+        an_ask_answered_unnamed_closes_without_another_tell,
         a_full_imported_list_never_blocks_an_ask
     );
 }
@@ -1725,6 +1787,7 @@ mod postgres {
             the_turn_answering_for_an_unanswered_one_closes_its_asks(Arc::clone(&store)).await;
             an_ask_closes_only_once_a_reply_reached_the_person(Arc::clone(&store)).await;
             main_replies_by_name_to_what_a_helper_has_or_left(Arc::clone(&store)).await;
+            an_ask_answered_unnamed_closes_without_another_tell(Arc::clone(&store)).await;
             a_full_imported_list_never_blocks_an_ask(store).await;
             reached.store(true, Ordering::SeqCst);
         })

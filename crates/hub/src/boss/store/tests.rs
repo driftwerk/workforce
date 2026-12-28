@@ -4257,6 +4257,14 @@ async fn words_an_ended_helper_left_are_asks_of_mains(store: &dyn BossStore) {
     assert_eq!(left.replied_at, None);
     let kept = store.item(ask_of("dm:taken")).await.unwrap().unwrap();
     assert_eq!(kept.state, ItemState::Done, "answered already");
+    for (dedupe, is_told) in [("dm:taken", false), ("dm:left", true)] {
+        let to_main = store.noticed(main.id, &format!("wrote:{dedupe}")).await;
+        assert_eq!(
+            to_main.unwrap().is_some(),
+            is_told,
+            "main is told only of words still owed: {dedupe}"
+        );
+    }
 
     seq("dm:late").await;
     end().await.unwrap().unwrap();

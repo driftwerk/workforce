@@ -478,6 +478,15 @@ fn carry_wait(carries: i32) -> chrono::Duration {
 /// The `carry_on` notice of `item`, owed at `at`: one per time it comes back.
 fn carry_notice(item: &WorkItem, at: DateTime<Utc>) -> NewNotice {
     let time = item.carries + 1;
+    // Done is refused while no tell is kept as a reply to it ([`UNREPLIED`]),
+    // so an answer that never named it would have to be told them again.
+    let told_already = match unreplied(item) {
+        true => {
+            "drop it with crew.work, saying so in why (it can't be marked done, as no tell of \
+             yours is kept as its reply), and tell them nothing more"
+        }
+        false => "mark it done with crew.work and tell them nothing more",
+    };
     NewNotice {
         conversation: item.acting(),
         kind: NoticeKind::CarryOn,
@@ -489,10 +498,9 @@ fn carry_notice(item: &WorkItem, at: DateTime<Utc>) -> NewNotice {
              nothing it waits on. Carry it on to its end now: do it, or hand it to a session, and \
              mark it done with crew.work once it is; if it waits on something, update it to \
              waiting with what it waits on, and a watch or a due time. If you told the person the \
-             whole answer with crew.tell_person already, mark it done with crew.work and tell them \
-             nothing more. The words you end this turn with reach no one: tell them what you \
-             found with crew.tell_person (done: true closes it). \
-             Time {time} of \
+             whole answer with crew.tell_person already, {told_already}. The words you end \
+             this turn with reach no one: tell them what you found with crew.tell_person (done: \
+             true closes it). Time {time} of \
              {CARRIES_MAX} it comes back: after that the person is told you stalled on it.\n{}",
             fenced(
                 &std::iter::once(line(item))

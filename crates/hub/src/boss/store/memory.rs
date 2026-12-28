@@ -108,7 +108,8 @@ impl Rows {
     /// Leaves every notice of `id`'s not done done with `note` at `now`,
     /// recording first, oldest first, each one `told` words for its main,
     /// from the phone it came from, the person's words an ask of main's
-    /// unless they have one: whether any was.
+    /// unless they have one, but for those whose ask is closed: whether any
+    /// was.
     fn left(
         &mut self,
         id: Uuid,
@@ -123,7 +124,12 @@ impl Rows {
             .values()
             .filter(|n| n.notice.conversation == id && n.state != NoticeState::Done)
         {
-            if let Some(notice) = told(n) {
+            let closed = n.notice.kind == NoticeKind::Person
+                && self
+                    .items
+                    .get(&asks::ask_id(id, &n.notice.dedupe))
+                    .is_some_and(|ask| !ask.state.is_open());
+            if let Some(notice) = told(n).filter(|_| !closed) {
                 asked.extend(asks::asked(id, notice.conversation, &n.notice, now));
                 left.push((notice, n.ended_well, n.phone));
             }
