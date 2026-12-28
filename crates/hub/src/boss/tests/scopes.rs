@@ -2,11 +2,15 @@
 //! scope and comes back. Each switch on brings what the classic boss held
 //! for a minute; each scope has a conversation and a DM of its own.
 
+use workforce_common::channels::desk::dm_thread_channel;
 use workforce_desk::open_item::{NewItem, OpenKind};
 
 use super::*;
-use crate::boss::conversation;
 use crate::boss::store::{ItemKind, PauseWhy};
+use crate::boss::{channels, conversation};
+
+/// The scope of a boss that oversees the group `acme`.
+const ACME: &str = "group = \"acme\"\n";
 
 /// The person's conversation with the boss over `scope`.
 async fn of_scope(store: &dyn BossStore, scope: &str) -> Option<Conversation> {
@@ -159,40 +163,175 @@ async fn a_boss_that_leaves_its_scope_and_comes_back_has_a_conversation_and_dm_e
     .await;
 }
 
-/// A boss that leaves its scope sets main aside with its threads beside
-/// it: each thread moves with main once, never set aside on its own.
+/// A boss that oversees `acme`, on a hub started over what it left behind
+/// in the scope before: main, on its DM, with a thread of its own session on
+/// `row-1`, retired when `retired`. No sweep of this hub ever runs that
+/// main, so none retires its thread or lifts its pause as a test goes
+/// (VEL-153). The hub, main and the thread, the boss's scope just left.
+async fn left_behind(
+    dir: &Path,
+    pool: PostgresPool,
+    kept: &Kept,
+    retired: bool,
+) -> (Hub, Conversation, Conversation) {
+    let (overseer, llm) = agent(dir, BOSS, "ok").await;
+    write_config(&overseer, &conversing(ACME));
+    let sessions = overseer.sessions.as_ref();
+    let dm = sessions.get_or_create(DESK_CHANNEL, PERSON, BOSS).unwrap();
+    sessions.save(&dm).unwrap();
+    let bosses = Bosses::local(Arc::clone(&kept.store));
+    let main = kept
+        .store
+        .ensure(dm.id.parse().unwrap(), &BossKey::main(BOSS, PERSON))
+        .await
+        .unwrap();
+    let thread = channels::legacy(&bosses, sessions, &main, None, "row-1").await;
+    if retired {
+        let now = channels::retire(&bosses, main.id).await.unwrap();
+        assert_eq!(now.iter().map(|c| c.id).collect::<Vec<_>>(), [thread.id]);
+    }
+
+    let hub = Hub::over(dir, pool, kept, overseer, Arc::new(llm), FAST).await;
+    hub.d
+        .change_layout(|l| l.create("acme", "Acme", &[], None))
+        .await
+        .unwrap();
+    hub.ready().await;
+    (hub, main, thread)
+}
+
+/// Main set aside takes its open thread with it: moved once, never set
+/// aside on its own, and paused.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_boss_that_leaves_its_scope_sets_main_aside_with_its_threads_once() {
+async fn main_set_aside_takes_its_open_thread_with_it_once() {
+    on_postgres(|pool, kept| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (hub, main, thread) = left_behind(dir.path(), pool, &kept, false).await;
+        let store = kept.store.as_ref();
+
+        // And again, as every sweep after hands it back.
+        for _ in 0..2 {
+            let left = store.conversation(main.id).await.unwrap().unwrap();
+            assert!(conversation::set_aside(&left), "{}", left.key.scope);
+            assert_eq!(left.pause.as_ref().map(|p| p.why), Some(PauseWhy::Config));
+            let moved = moved_once(&left, store, thread.id).await;
+            assert!(moved.child.is_some_and(|k| !k.is_retired()));
+            assert_eq!(moved.pause.map(|p| p.why), Some(PauseWhy::Config));
+            hub.ready().await;
+        }
+    })
+    .await;
+}
+
+/// A thread retired before its boss leaves its scope moves with main once,
+/// and what reaches it after is given to no turn, while the boss is away or
+/// once it is back, though the thread isn't paused. The same kind of notice
+/// is given to a thread that isn't retired: a helper's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retired_thread_moves_with_main_as_its_boss_leaves_its_scope_and_takes_no_turn() {
+    on_postgres(|pool, kept| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (hub, main, thread) = left_behind(dir.path(), pool, &kept, true).await;
+        let store = kept.store.as_ref();
+        let left = store.conversation(main.id).await.unwrap().unwrap();
+        assert!(conversation::set_aside(&left), "{}", left.key.scope);
+        assert_eq!(left.pause.as_ref().map(|p| p.why), Some(PauseWhy::Config));
+
+        let late = "Ticket 7 finished late.";
+        hub.record(&thread, NoticeKind::TurnEnd, late).await;
+        for scope in [ACME, ""] {
+            write_config(&hub.overseer, &conversing(scope));
+            hub.ready().await;
+            hub.replica().woken(thread.id).await.unwrap();
+            let given = kept.inbox(thread.id).await[0].gives;
+            assert_eq!(given, 0, "{scope:?}: given to no turn");
+            let moved = moved_once(&left, store, thread.id).await;
+            assert!(moved.child.is_some_and(|k| k.is_retired()));
+            assert_eq!(moved.pause, None);
+        }
+
+        // A helper's thread, as no sweep retires one under the test.
+        let back = hub.conversation().await;
+        let sessions = hub.overseer.sessions.as_ref();
+        let session = sessions
+            .get_or_create(&dm_thread_channel("row-2"), PERSON, BOSS)
+            .unwrap();
+        let helper = store
+            .ensure_helper(session.id.parse().unwrap(), &back, Uuid::new_v4(), "row-2")
+            .await
+            .unwrap();
+        let control = "Ticket 8 finished late.";
+        hub.record(&helper, NoticeKind::TurnEnd, control).await;
+        hub.replica().woken(helper.id).await.unwrap();
+        assert_eq!(kept.inbox(helper.id).await[0].gives, 1, "given to its turn");
+        let sent = hub.sent().await;
+        assert!(sent.iter().any(|round| round.contains(control)), "{sent:?}");
+        assert!(!sent.iter().any(|round| round.contains(late)), "{sent:?}");
+    })
+    .await;
+}
+
+/// A thread is its boss's to run only under the scope it oversees now: one
+/// set aside with its main never is. None here is retired or paused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_thread_is_run_only_under_the_scope_its_boss_oversees_now() {
     on_postgres(|pool, kept| async move {
         let dir = tempfile::tempdir().unwrap();
         let hub = Hub::start(dir.path(), pool, &kept, &conversing("")).await;
-        let store = kept.store.as_ref();
+        let hands = HubHands::new(&hub.crew, hub.bosses.clone());
         let main = hub.conversation().await;
-        let thread = store
+        let child = kept
+            .store
             .ensure_child(Uuid::new_v4(), &main, None, "row-1")
             .await
             .unwrap();
+        assert_eq!(child.pause, None);
+        assert!(child.child.as_ref().is_some_and(|k| !k.is_retired()));
+        let aside = BossKey {
+            scope: format!(
+                "{}{}{}",
+                main.key.scope,
+                conversation::SET_ASIDE,
+                main.id.simple()
+            ),
+            ..main.key.clone()
+        };
+        let thread = |of: &BossKey| Conversation {
+            key: of.child(None, "row-1"),
+            ..child.clone()
+        };
+
+        let acme = BossKey {
+            scope: "acme".into(),
+            ..main.key.clone()
+        };
+        assert!(hands.conversing(&thread(&main.key)));
+        assert!(!hands.conversing(&thread(&aside)), "set aside");
 
         hub.d
             .change_layout(|l| l.create("acme", "Acme", &[], None))
             .await
             .unwrap();
-        write_config(&hub.overseer, &conversing("group = \"acme\"\n"));
-        hub.ready().await;
-
-        let left = store.conversation(main.id).await.unwrap().unwrap();
-        assert!(conversation::set_aside(&left), "{}", left.key.scope);
-        let moved = store.conversation(thread.id).await.unwrap().unwrap();
-        assert_eq!(moved.key, left.key.child(None, "row-1"));
-        assert_eq!(
-            moved.key.scope.matches(conversation::SET_ASIDE).count(),
-            1,
-            "{}",
-            moved.key.scope
-        );
-        assert_eq!(moved.pause.map(|p| p.why), Some(PauseWhy::Config));
+        write_config(&hub.overseer, &conversing(ACME));
+        assert!(hands.conversing(&thread(&acme)));
+        assert!(!hands.conversing(&thread(&main.key)), "of the scope left");
+        assert!(!hands.conversing(&thread(&aside)), "set aside");
     })
     .await;
+}
+
+/// The thread `id` is on `row-1` of `left`, its main set aside, moved with
+/// it once: as it reads now.
+async fn moved_once(left: &Conversation, store: &dyn BossStore, id: Uuid) -> Conversation {
+    let moved = store.conversation(id).await.unwrap().unwrap();
+    assert_eq!(moved.key, left.key.child(None, "row-1"));
+    assert_eq!(
+        moved.key.scope.matches(conversation::SET_ASIDE).count(),
+        1,
+        "{}",
+        moved.key.scope
+    );
+    moved
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -192,8 +192,9 @@ pub(crate) enum Ended {
     /// Cut off by the hub shutting down: tried again, on any replica.
     Cut,
     /// Never begun: the DM stayed busy with the person's own turn, the
-    /// conversation was paused, or the hub began shutting down first. What
-    /// it was given is as never given.
+    /// conversation was paused or retired, or the hub began shutting down
+    /// first. What it was given is as never given, but for what retiring it
+    /// settled already.
     Unrun,
     /// Cut for going silent too long: started again.
     Stalled,

@@ -931,10 +931,10 @@ impl Drop for Own {
 }
 
 /// One turn of `c` on `input` in its session, its progress shown where its
-/// person sees the conversation. Unrun when `c` was paused before it went
-/// live: a stop made since finds it live, to cut it, or this sees it. A
-/// child's session is marked its boss conversation first, as one opened
-/// before children were marked isn't.
+/// person sees the conversation. Unrun when `c` was paused or retired before
+/// it went live, as while it waited for its session: a stop made since finds
+/// it live, to cut it, or this sees it. A child's session is marked its boss
+/// conversation first, as one opened before children were marked isn't.
 async fn attempt(
     turns: &Turns,
     service: &Arc<AgentService>,
@@ -953,7 +953,7 @@ async fn attempt(
         .store
         .conversation(c.id)
         .await?
-        .is_none_or(|now| now.pause.is_some())
+        .is_none_or(|now| now.pause.is_some() || now.child.is_some_and(|k| k.is_retired()))
     {
         return Ok(Ended::Unrun);
     }
