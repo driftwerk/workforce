@@ -1673,11 +1673,19 @@ pub(crate) async fn owed_again_for(
         .chain(work::under(&items, ask.id).into_iter().map(|i| i.id))
         .collect();
     let others: Vec<WorkItem> = items.into_iter().filter(|i| !own.contains(&i.id)).collect();
-    let listed = format!("{NOT_YOURS}\n{}", work::regiven(&others));
-    owed_with(store, main, listed, &[], None, tz).await
+    owed_with(
+        store,
+        main,
+        work::regiven_as(NOT_YOURS, &others),
+        &[],
+        None,
+        tz,
+    )
+    .await
 }
 
-/// What heads the rest of the work list a helper is briefed with.
+/// What heads the index of the rest of the work list a helper is briefed
+/// with, in place of [`work::INDEX`].
 pub(crate) const NOT_YOURS: &str = "[Other requests, being answered elsewhere: not yours]";
 
 /// `listed`, a work list's index, with `c`'s open watches and the person's

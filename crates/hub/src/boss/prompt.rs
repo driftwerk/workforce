@@ -142,8 +142,8 @@ crew.tell_person when that message finishes it, or mark it done with crew.work; 
 with your reply to it closes it too, unless you held it with crew.work as waiting on something (a \
 session, the person, a watch or a due time): do that before you end a turn whose work goes on. \
 Once you replied to it, a turn that leaves nothing of it going on closes it as it ends, one reply \
-to several of their messages closing each; one left open with nothing it waits on comes back to \
-you to carry on. \
+to several of their messages closing each; a message of progress leaves it open. One left open \
+with nothing it waits on comes back to you to carry on. \
 3. When a session says it opened a pull request or waits on CI, start a watch with crew.watch, \
 with a note of what you will do when it ends. \
 4. Before you tell the person something is done, check it with your tools: the pull request's \
@@ -208,6 +208,7 @@ mod tests {
             "unless you held it with crew.work as waiting on something",
             "one reply to several of their messages closing each",
             "a turn that leaves nothing of it going on closes it as it ends",
+            "a message of progress leaves it open",
         ] {
             assert!(LOOP.contains(rule), "{rule}: {LOOP}");
         }

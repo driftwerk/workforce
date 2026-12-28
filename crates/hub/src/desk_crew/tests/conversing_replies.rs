@@ -1058,40 +1058,141 @@ async fn one_reply_to_two_messages_reaches_the_person_once_and_neither_comes_bac
     .await;
 }
 
+/// A successful call of the tool `tool` given `input`.
+fn called(tool: &str, input: serde_json::Value) -> workforce_agent::runner::ToolInvocation {
+    workforce_agent::runner::ToolInvocation {
+        tool_name: tool.into(),
+        input,
+        output: json!({}),
+        success: true,
+        policy_decision: "allow".into(),
+        duration_ms: 1,
+        denial_reason: None,
+        error: None,
+    }
+}
+
+/// A message given while a turn answering another runs is answered by its
+/// closing words with the first: each reaches the person once, in one
+/// reply, and both are closed as replied (DW-1302 §7.3).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_given_while_a_turn_runs_is_answered_with_it_once() {
+    use crate::boss::closing::tests::result;
+    use crate::boss::reply::{close_replied, delivered, Teller};
+    use crate::boss::work::asks;
+    with_stores(|pool, store| async move {
+        let main = Main::readied(pool, &store).await;
+        let c = &main.c;
+        let first = heard(&store, c, "dm:m1", BUILD).await;
+        let turn = BossTurn::new(c.latest_turn(), &first);
+        let follow_up = format!("boss:{}:1", turn.id());
+        turn.followed_up(&follow_up, &heard(&store, c, "dm:m2", DOCS).await);
+        let left = result(BOTH, &[follow_up.as_str()]);
+        let teller = Teller::Crew(Arc::downgrade(&main.crew));
+
+        let reply = delivered(&teller, store.as_ref(), c, &turn, &left)
+            .await
+            .unwrap();
+        let bosses = crate::boss::Bosses::local(Arc::clone(&store));
+        close_replied(&bosses, c, &turn, &left, &reply.answers, &[]).await;
+
+        assert_eq!(told(&main.rows(c)), [BOTH], "told once");
+        for key in ["dm:m1", "dm:m2"] {
+            let ask = store.item(asks::ask_id(c.id, key)).await.unwrap().unwrap();
+            assert_eq!(
+                (ask.state, ask.evidence.as_deref()),
+                (ItemState::Done, Some(asks::REPLIED)),
+                "{key}"
+            );
+        }
+    })
+    .await;
+}
+
+/// A turn closes only the messages it answered, however a word of it
+/// marked all of them replied to: not one a tell naming another finished,
+/// nor one it only said where it stands on; each still comes back to the
+/// boss to be answered (DW-1302 §7.2).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_closes_only_the_messages_it_answered() {
+    use crate::boss::closing::tests::result;
+    use crate::boss::reply::close_replied;
+    use crate::boss::work::asks;
+    with_stores(|pool, store| async move {
+        let main = Main::readied(pool, &store).await;
+        let c = &main.c;
+        let bosses = crate::boss::Bosses::local(Arc::clone(&store));
+        let ask = |key: &str| {
+            let store = Arc::clone(&store);
+            let id = asks::ask_id(c.id, key);
+            async move { store.item(id).await.unwrap().unwrap() }
+        };
+        let tell = |input| called("crew.tell_person", input);
+
+        let mut given = heard(&store, c, "dm:m1", BUILD).await;
+        given.extend(heard(&store, c, "dm:m2", DOCS).await);
+        let turn = BossTurn::new(c.latest_turn(), &given);
+        asks::replied(store.as_ref(), c, None).await.unwrap();
+        let named = workforce_agent::runner::RunResult {
+            tool_invocations: vec![tell(json!({
+                "text": "The docs are up.",
+                "ask": asks::ask_id(c.id, "dm:m2").to_string(),
+                "done": true,
+            }))],
+            ..result("", &[])
+        };
+        close_replied(&bosses, c, &turn, &named, &[], &[]).await;
+        assert!(
+            ask("dm:m1").await.state.is_open(),
+            "the tell named the other"
+        );
+        assert_eq!(ask("dm:m2").await.state, ItemState::Done);
+
+        let more = heard(&store, c, "dm:m3", "And the release notes?").await;
+        let turn = BossTurn::new(c.latest_turn(), &more);
+        asks::replied(store.as_ref(), c, None).await.unwrap();
+        let progress = workforce_agent::runner::RunResult {
+            tool_invocations: vec![tell(json!({
+                "text": "Looking at the release notes now.",
+                "kind": "progress",
+            }))],
+            ..result("", &[])
+        };
+        close_replied(&bosses, c, &turn, &progress, &[], &[]).await;
+        assert!(ask("dm:m3").await.state.is_open(), "a word of progress");
+    })
+    .await;
+}
+
 /// One reply to two messages from a turn that left their work going on
 /// closes neither: each still comes back to the boss until it is finished.
 #[tokio::test(flavor = "multi_thread")]
 async fn one_reply_to_two_messages_while_their_work_goes_on_closes_neither() {
     use crate::boss::closing::tests::result;
-    use crate::boss::reply::{close_replied, deliver, Teller};
+    use crate::boss::reply::{close_replied, delivered, Teller};
     use crate::boss::work::asks;
     with_stores(|pool, store| async move {
         let main = Main::readied(pool, &store).await;
         let c = &main.c;
         let mut given = heard(&store, c, "dm:m1", BUILD).await;
         given.extend(heard(&store, c, "dm:m2", DOCS).await);
-        let sent = workforce_agent::runner::ToolInvocation {
-            tool_name: "crew.send".into(),
-            input: json!({ "session_id": "s-1", "message": "Rebuild and publish the docs." }),
-            output: serde_json::Value::Null,
-            success: true,
-            policy_decision: "allow".into(),
-            duration_ms: 1,
-            denial_reason: None,
-            error: None,
-        };
         let left = workforce_agent::runner::RunResult {
-            tool_invocations: vec![sent],
+            tool_invocations: vec![called(
+                "crew.send",
+                json!({ "session_id": "s-1", "message": "Rebuild and publish the docs." }),
+            )],
             ..result(BOTH, &[])
         };
         let turn = BossTurn::new(c.latest_turn(), &given);
         let teller = Teller::Crew(Arc::downgrade(&main.crew));
-        assert!(deliver(&teller, store.as_ref(), c, &turn, &left)
+        let answers = delivered(&teller, store.as_ref(), c, &turn, &left)
             .await
-            .is_some());
+            .unwrap()
+            .answers;
+        assert_eq!(answers.len(), 2);
 
         let bosses = crate::boss::Bosses::local(Arc::clone(&store));
-        close_replied(&bosses, c, &turn, &left, &[]).await;
+        close_replied(&bosses, c, &turn, &left, &answers, &[]).await;
         asks::after_turn(store.as_ref(), c).await.unwrap();
 
         for key in ["dm:m1", "dm:m2"] {
@@ -1104,7 +1205,15 @@ async fn one_reply_to_two_messages_while_their_work_goes_on_closes_neither() {
             tool_invocations: Vec::new(),
             ..left
         };
-        close_replied(&bosses, c, &turn, &replied, &["dm:m2".to_string()]).await;
+        close_replied(
+            &bosses,
+            c,
+            &turn,
+            &replied,
+            &answers,
+            &["dm:m2".to_string()],
+        )
+        .await;
         let ask = |key: &str| {
             let store = Arc::clone(&store);
             let id = asks::ask_id(c.id, key);

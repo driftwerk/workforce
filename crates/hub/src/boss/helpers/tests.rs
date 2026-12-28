@@ -236,6 +236,10 @@ async fn a_helper_is_briefed_with_its_own_request_and_told_the_others_are_not_it
         !brief.contains(super::super::runner::OWN_AGAIN_HEAD),
         "none of the person's words of the day: {brief}"
     );
+    assert!(
+        !brief.contains(work::INDEX),
+        "no list of its own to keep: {brief}"
+    );
     let listed = &brief[brief.find(super::super::runner::NOT_YOURS).unwrap()..];
     assert!(
         !listed.contains(&work::handle(own.id)),

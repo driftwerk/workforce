@@ -706,6 +706,11 @@ fn fenced(text: &str) -> String {
 /// [`INDEX_CHARS`] characters, kept by [`urgency`] and shown as a tree of
 /// what is kept.
 pub fn regiven(items: &[WorkItem]) -> String {
+    regiven_as(INDEX, items)
+}
+
+/// [`regiven`]'s index of `items` headed `head`.
+pub(crate) fn regiven_as(head: &str, items: &[WorkItem]) -> String {
     let open: Vec<&WorkItem> = items.iter().filter(|i| i.state.is_open()).collect();
     let open_ids: HashSet<Uuid> = open.iter().map(|i| i.id).collect();
     let closed_under = items
@@ -759,7 +764,7 @@ pub fn regiven(items: &[WorkItem]) -> String {
         .chain(space(own_open(items)))
         .collect::<Vec<_>>()
         .join("\n");
-    format!("{INDEX}\n{INDEX_READS}\n{}", fenced(&body))
+    format!("{head}\n{INDEX_READS}\n{}", fenced(&body))
 }
 
 /// How soon `item` is to be seen again, the least first: the person's

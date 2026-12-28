@@ -1142,7 +1142,7 @@ async fn attempt(
     };
     let told = match &conducted.ending {
         Ending::Finished(Ok(result)) if kept => {
-            super::reply::deliver(&seat.teller, store, c, turn, result).await
+            super::reply::delivered(&seat.teller, store, c, turn, result).await
         }
         _ => None,
     };
@@ -1156,7 +1156,10 @@ async fn attempt(
                 }
                 super::closing::Closing::Answered => &[],
             };
-            super::reply::close_replied(&turns.bosses, c, turn, result, still).await;
+            let replied = told
+                .as_ref()
+                .map_or(&[][..], |reply| reply.answers.as_slice());
+            super::reply::close_replied(&turns.bosses, c, turn, result, replied, still).await;
             (
                 Ended::Kept {
                     took: result
@@ -1171,7 +1174,7 @@ async fn attempt(
                     service.sessions.as_ref(),
                     &session_id,
                     turn,
-                    told.as_deref(),
+                    told.as_ref().map(|reply| reply.id.as_str()),
                 ),
             )
         }

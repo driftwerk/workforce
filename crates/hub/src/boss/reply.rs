@@ -329,15 +329,18 @@ fn finishes(turn: &BossTurn, result: &RunResult) -> bool {
 /// Closes as replied ([`asks::REPLIED`]) the asks of the person's words
 /// the turn of `c` that left `result` heard, but those of `still` it left
 /// unanswered, when it left nothing going on ([`finishes`]): each `c`
-/// holds open with nothing it waits on, and a word of the turn's reached
-/// them on since they asked it, so it never comes back to be answered
-/// again, one reply to several of their words closing each. Main is told
-/// of each a helper closed, as of one it said it finished.
+/// holds open with nothing it waits on that the turn answered, its closing
+/// words told as their reply (`replied`, [`Reply::answers`]) or a tell of
+/// it reaching them that was no word of progress ([`Said::reached`]), on
+/// since they asked it, so it never comes back to be answered again, one
+/// reply to several of their words closing each. Main is told of each a
+/// helper closed, as of one it said it finished.
 pub(crate) async fn close_replied(
     bosses: &super::Bosses,
     c: &Conversation,
     turn: &BossTurn,
     result: &RunResult,
+    replied: &[Uuid],
     still: &[String],
 ) {
     if !finishes(turn, result) {
@@ -346,13 +349,19 @@ pub(crate) async fn close_replied(
     let store = bosses.store.as_ref();
     let closed = async {
         let now = store.now().await?;
-        let replied = owed(store, c, turn, result)
-            .await
-            .into_iter()
-            .filter(|o| !still.contains(&o.key))
-            .filter_map(|o| o.ask)
-            .filter(|ask| asks::closed_by_reply(c, ask) && asks::replied_since(ask));
-        for ask in replied {
+        let owed = owed(store, c, turn, result).await;
+        let main = c.holds().is_none();
+        let items: Vec<WorkItem> = owed.iter().filter_map(|o| o.ask.clone()).collect();
+        let said = said_of(result);
+        let answered =
+            |o: &Owed| replied.contains(&o.id) || said.iter().any(|s| s.reached(o, &items, main));
+        let closing: Vec<WorkItem> = owed
+            .iter()
+            .filter(|o| !still.contains(&o.key) && answered(o))
+            .filter_map(|o| o.ask.clone())
+            .filter(|ask| asks::closed_by_reply(c, ask) && asks::replied_since(ask))
+            .collect();
+        for ask in closing {
             let (id, name) = (ask.id, work::name_of(&ask));
             if asks::close(store, ask, asks::REPLIED, now).await? && super::helpers::is_helper(c) {
                 super::channels::tell_main(
@@ -448,11 +457,8 @@ async fn owed(
 
 /// Delivers the reply of `turn` of `c`, which left `result`, to the person
 /// ([`reply`]) as `teller` tells them: kept as its reply on their asks,
-/// closing the one it finished. The id it was told as, when it was. Tried
-/// [`TRIES`] times; past
-/// them the asks it answers are left unreplied, so the turn closes
-/// unanswered and the person is told, as the runner sees to for any turn
-/// that does.
+/// closing the one it finished. The id it was told as, when it was
+/// ([`delivered`]).
 pub(crate) async fn deliver(
     teller: &Teller,
     store: &dyn BossStore,
@@ -460,11 +466,26 @@ pub(crate) async fn deliver(
     turn: &BossTurn,
     result: &RunResult,
 ) -> Option<String> {
+    delivered(teller, store, c, turn, result)
+        .await
+        .map(|reply| reply.id)
+}
+
+/// [`deliver`]'s reply, when it was told. Tried [`TRIES`] times; past them
+/// the asks it answers are left unreplied, so the turn closes unanswered
+/// and the person is told, as the runner sees to for any turn that does.
+pub(crate) async fn delivered(
+    teller: &Teller,
+    store: &dyn BossStore,
+    c: &Conversation,
+    turn: &BossTurn,
+    result: &RunResult,
+) -> Option<Reply> {
     let reply = reply(store, c, turn, result).await?;
     let mut wait = RETRY;
     for tried in 1..=TRIES {
         match told(teller, store, c, &reply).await {
-            Ok(()) => return Some(reply.id),
+            Ok(()) => return Some(reply),
             Err(why) if tried < TRIES => {
                 tracing::info!(conversation = %c.id, turn = turn.id(), %why, tried, "a boss turn's reply wasn't delivered yet: trying again");
                 tokio::time::sleep(wait).await;
