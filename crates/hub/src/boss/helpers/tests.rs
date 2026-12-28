@@ -1,8 +1,13 @@
+use std::sync::Arc;
+
 use chrono::Utc;
 use uuid::Uuid;
+use workforce_common::channels::DESK_CHANNEL;
+use workforce_common::session::{InMemorySessionStore, SessionMessage};
 
 use super::*;
-use crate::boss::store::ItemKind;
+use crate::boss::store::{Child, ItemKind, MemoryBossStore};
+use crate::boss::BossKey;
 
 fn ask(main: Uuid, dedupe: &str, title: &str, detail: &str) -> WorkItem {
     let now = Utc::now();
@@ -25,7 +30,7 @@ fn a_helper_hangs_on_the_persons_own_row_when_they_wrote_in_the_dm() {
 #[test]
 fn a_helper_on_words_from_elsewhere_hangs_on_a_row_of_its_own() {
     let main = Uuid::new_v4();
-    for dedupe in ["slack:1700000000.0001", "thread:t1:m2", "hub"] {
+    for dedupe in ["slack:1700000000.0001", "hub"] {
         let elsewhere = ask(main, dedupe, "Why is the export slow?", "");
         let (row, own) = anchor_of(main, &elsewhere);
         assert!(!own, "{dedupe}");
@@ -39,6 +44,13 @@ fn a_helper_on_words_from_elsewhere_hangs_on_a_row_of_its_own() {
             "each main its own"
         );
     }
+}
+
+#[test]
+fn a_helper_on_words_in_a_thread_hangs_on_the_row_that_thread_is_on() {
+    let main = Uuid::new_v4();
+    let replied = ask(main, "thread:t1:m2", "And the import?", "");
+    assert_eq!(anchor_of(main, &replied), ("t1".to_string(), true));
 }
 
 #[test]
@@ -58,6 +70,11 @@ fn a_helper_is_named_by_its_request_clipped() {
     assert_eq!(named, "the helper on “Why is the export slow?”");
     let long = name(&ask(main, "dm:m2", &"x".repeat(200), ""));
     assert!(long.chars().count() < 100, "{long}");
+    let named = WorkItem {
+        name: Some("Slow export".into()),
+        ..ask(main, "dm:m3", "Why is the export slow?", "")
+    };
+    assert_eq!(name(&named), "the helper on “Slow export”");
 }
 
 #[test]
@@ -108,7 +125,7 @@ async fn an_answer_names_the_requests_its_helper_holds_closed_or_open() {
         digest: None,
     };
     let helper = store
-        .start_helper(helper.id, 0, asked.id, &brief)
+        .start_helper(helper.id, 0, asked.id, std::slice::from_ref(&brief))
         .await
         .unwrap()
         .unwrap();
@@ -135,5 +152,504 @@ async fn an_answer_names_the_requests_its_helper_holds_closed_or_open() {
             .unwrap()
             .is_empty(),
         "a later answer is an answer of its own, never taken for the one before"
+    );
+}
+
+/// `c`, its child as `child` makes it.
+fn child_of(c: &Conversation, child: impl FnOnce(Child) -> Child) -> Conversation {
+    Conversation {
+        child: c.child.clone().map(child),
+        ..c.clone()
+    }
+}
+
+#[tokio::test]
+async fn a_reply_in_a_thread_is_heard_by_its_helper_at_work_or_the_watch_else_starts_one() {
+    let f = family().await;
+    let ask = f
+        .bosses
+        .store
+        .add_item(&ask(f.main.id, "dm:m1", "Why is the export slow?", ""))
+        .await
+        .unwrap();
+    let open = f
+        .bosses
+        .store
+        .ensure_helper(Uuid::new_v4(), &f.main, ask.id, "row-1")
+        .await
+        .unwrap();
+    let main = f.main.id;
+    let table = [
+        (Some(open.clone()), main, Row::Heard, "a helper at work"),
+        (
+            Some(child_of(&open, |k| Child {
+                watch: true,
+                helper: false,
+                item: None,
+                ..k
+            })),
+            main,
+            Row::Heard,
+            "the Watch",
+        ),
+        (
+            Some(child_of(&open, |k| Child {
+                state: ChannelState::Archived,
+                ..k
+            })),
+            main,
+            Row::Start,
+            "an ended helper",
+        ),
+        (
+            Some(child_of(&open, |k| Child {
+                helper: false,
+                item: None,
+                retired_at: Some(Utc::now()),
+                state: ChannelState::Archived,
+                ..k
+            })),
+            main,
+            Row::Start,
+            "a retired thread",
+        ),
+        (None, main, Row::Start, "no helper"),
+        (
+            Some(child_of(&open, |k| Child { helper: false, ..k })),
+            main,
+            Row::Main,
+            "a channel no sweep retired",
+        ),
+        (
+            Some(child_of(&open, |k| Child {
+                helper: false,
+                item: None,
+                ..k
+            })),
+            main,
+            Row::Main,
+            "a thread no sweep retired",
+        ),
+        (Some(open), Uuid::new_v4(), Row::Main, "another main's"),
+    ];
+    for (there, of, row, what) in table {
+        assert_eq!(row_of(there.as_ref(), of), row, "{what}");
+    }
+}
+
+/// A main conversation, its DM kept, beside nothing yet.
+struct Family {
+    bosses: Bosses,
+    sessions: InMemorySessionStore,
+    main: Conversation,
+}
+
+async fn family() -> Family {
+    let bosses = Bosses::local(Arc::new(MemoryBossStore::default()));
+    let sessions = InMemorySessionStore::new();
+    let dm = sessions.get_or_create(DESK_CHANNEL, "ann", "desk").unwrap();
+    let main = bosses
+        .store
+        .ensure(dm.id.parse().unwrap(), &BossKey::main("desk", "ann"))
+        .await
+        .unwrap();
+    Family {
+        bosses,
+        sessions,
+        main,
+    }
+}
+
+impl Family {
+    /// The thread on the row `parent` of main's DM.
+    fn thread(&self, parent: &str) -> Uuid {
+        self.sessions
+            .get_or_create(
+                &dm_thread_channel(parent),
+                &self.main.key.person,
+                &self.main.key.agent,
+            )
+            .unwrap()
+            .id
+            .parse()
+            .unwrap()
+    }
+
+    /// The person's words `text`, their message `id` in the thread on the
+    /// row `parent`.
+    fn heard(&self, parent: &str, id: &str, text: &str) -> NewNotice {
+        NewNotice {
+            conversation: self.thread(parent),
+            kind: NoticeKind::Person,
+            source: "desk".into(),
+            about: None,
+            dedupe: format!("thread:{parent}:{id}"),
+            text: text.into(),
+            at: Utc::now(),
+            digest: None,
+        }
+    }
+
+    /// Who hears the person's message `id`, `text`, in the thread on the
+    /// row `parent`.
+    async fn reply(&self, parent: &str, id: &str, text: &str) -> Option<Conversation> {
+        self.given(parent, id, text).await.map(|(c, _)| c)
+    }
+
+    /// [`on_row`] of the person's message `id`, `text`, in the thread on
+    /// the row `parent`.
+    async fn given(&self, parent: &str, id: &str, text: &str) -> Option<(Conversation, bool)> {
+        let heard = self.heard(parent, id, text);
+        let shown = SessionMessage::user(text, Some(id), None, None);
+        let at = (self.thread(parent), parent);
+        on_row(
+            &self.bosses,
+            &self.sessions,
+            &self.main,
+            at,
+            (&heard, &shown),
+            chrono_tz::UTC,
+        )
+        .await
+        .unwrap()
+    }
+
+    /// Main's helpers, archived or not.
+    async fn helpers(&self) -> Vec<Conversation> {
+        self.bosses
+            .store
+            .children(self.main.id, true)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(is_helper)
+            .collect()
+    }
+
+    /// The ask a reply of the person's, their message `id` in the thread on
+    /// the row `parent`, is.
+    fn ask_of(&self, parent: &str, id: &str) -> Uuid {
+        asks::ask_id(self.thread(parent), &format!("thread:{parent}:{id}"))
+    }
+}
+
+#[tokio::test]
+async fn a_first_reply_starts_the_helper_on_its_thread_given_their_words_and_a_later_one_tells_it()
+{
+    let f = family().await;
+    let store = f.bosses.store.as_ref();
+    let (helper, given) = f
+        .given("row-1", "m1", "Why is the export slow?")
+        .await
+        .unwrap();
+    assert_eq!(helper.id, f.thread("row-1"), "the thread is the helper");
+    assert!(given, "given their words as it started");
+    let ask = f.ask_of("row-1", "m1");
+    let kept = store.item(ask).await.unwrap().unwrap();
+    assert_eq!(
+        (kept.title.as_str(), kept.held_by),
+        ("Why is the export slow?", Some(helper.id))
+    );
+    assert_eq!(helper.child.as_ref().and_then(|k| k.helps()), Some(ask));
+    assert!(store
+        .noticed(helper.id, "thread:row-1:m1")
+        .await
+        .unwrap()
+        .is_some_and(|n| n.notice.kind == NoticeKind::Person));
+
+    let again = f
+        .given("row-1", "m1", "Why is the export slow?")
+        .await
+        .unwrap();
+    assert_eq!(
+        (again.0.id, again.1),
+        (helper.id, false),
+        "sent again, it is told again"
+    );
+    let later = f.given("row-1", "m2", "And the import?").await.unwrap();
+    assert_eq!(
+        (later.0.id, later.1),
+        (helper.id, false),
+        "at work, it hears the next one"
+    );
+    assert_eq!(
+        store.item(f.ask_of("row-1", "m2")).await.unwrap(),
+        None,
+        "its own turn makes the ask of words it hears"
+    );
+    let helpers = f.helpers().await;
+    assert_eq!(helpers.len(), 1, "{helpers:?}");
+    assert_eq!(helpers[0].child.as_ref().map(|k| k.starts), Some(1));
+}
+
+#[tokio::test]
+async fn a_reply_to_an_ended_helper_starts_it_again_on_the_same_thread() {
+    let f = family().await;
+    let helper = f
+        .reply("row-1", "m1", "Why is the export slow?")
+        .await
+        .unwrap();
+    assert!(ended(&f.bosses, &helper).await.unwrap());
+    let ended_now = f
+        .bosses
+        .store
+        .conversation(helper.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(is_ended(&ended_now));
+
+    let again = f.reply("row-1", "m2", "And the import?").await.unwrap();
+    assert_eq!(again.id, helper.id);
+    let k = again.child.unwrap();
+    assert_eq!((k.state, k.starts), (ChannelState::Open, 2));
+    assert!(f
+        .bosses
+        .store
+        .noticed(helper.id, "thread:row-1:m2")
+        .await
+        .unwrap()
+        .is_some());
+    assert_eq!(f.helpers().await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_thread_reply_s_ask_is_kept_as_main_keeps_the_person_s_words() {
+    let f = family().await;
+    let store = f.bosses.store.as_ref();
+    let words = "Pay GB82WEST12345698765432 today.\nUse the usual reference.";
+    let helper = f.reply("row-1", "m1", words).await.unwrap();
+    let kept = store.item(f.ask_of("row-1", "m1")).await.unwrap().unwrap();
+    let masked = workforce_common::financial::masked_text(words);
+    assert_ne!(masked, words);
+    assert_eq!(kept.held_by, Some(helper.id));
+    assert_eq!(
+        (kept.title.as_str(), kept.detail.as_str()),
+        (masked.lines().next().unwrap(), masked.as_str()),
+        "as the inbox keeps their words"
+    );
+}
+
+#[tokio::test]
+async fn a_reply_after_its_helper_answered_starts_it_again_on_the_reply_s_own_ask() {
+    let f = family().await;
+    let store = f.bosses.store.as_ref();
+    let helper = f
+        .reply("row-1", "m1", "Why is the export slow?")
+        .await
+        .unwrap();
+    let first = store.item(f.ask_of("row-1", "m1")).await.unwrap().unwrap();
+    store
+        .save_item(&WorkItem {
+            state: ItemState::Done,
+            ..first
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(ended(&f.bosses, &helper).await.unwrap());
+
+    let again = f.reply("row-1", "m2", "And the import?").await.unwrap();
+    let next = f.ask_of("row-1", "m2");
+    assert_eq!(again.id, helper.id, "the same thread");
+    assert_eq!(again.child.as_ref().and_then(|k| k.helps()), Some(next));
+    assert_eq!(again.key, f.main.key.helper(next));
+    assert_eq!(
+        store.conversation(helper.id).await.unwrap().unwrap(),
+        again,
+        "kept so"
+    );
+    assert_eq!(
+        asks::named_for_start(store, &again, None).await,
+        Err(asks::UNNAMED.to_string()),
+        "the reply's request is unnamed"
+    );
+}
+
+#[tokio::test]
+async fn a_reply_on_the_row_of_an_open_ask_starts_the_helper_for_that_ask() {
+    let f = family().await;
+    let store = f.bosses.store.as_ref();
+    let parent = person::row_id(f.main.id, "m1");
+    let theirs = store
+        .add_item(&ask(f.main.id, "dm:m1", "Why is the export slow?", ""))
+        .await
+        .unwrap();
+    let helper = f.reply(&parent, "m2", "It took an hour.").await.unwrap();
+    assert_eq!(
+        helper.child.as_ref().and_then(|k| k.helps()),
+        Some(theirs.id)
+    );
+    assert_eq!(store.item(f.ask_of(&parent, "m2")).await.unwrap(), None);
+}
+
+/// What a helper is at the end of a reply main handed it the ask of.
+#[derive(Debug, Clone, Copy)]
+enum Then {
+    /// It answered the reply and ended.
+    Answered,
+    /// It ended before it acted on the reply.
+    Ended,
+}
+
+/// A reply under an ask main handed the helper on another thread reaches
+/// that helper; sent again once that helper answered it or ended without
+/// acting on it (`then`), it starts no helper of its own.
+async fn a_reply_under_an_ask_main_handed_another_helper_reaches_that_helper_once(then: Then) {
+    let f = family().await;
+    let store = f.bosses.store.as_ref();
+    let first = store
+        .add_item(&ask(f.main.id, "dm:m1", "Why is the export slow?", ""))
+        .await
+        .unwrap();
+    let second = store
+        .add_item(&ask(f.main.id, "dm:m2", "And the import?", ""))
+        .await
+        .unwrap();
+    let (helper, _) = start(
+        &f.bosses,
+        &f.sessions,
+        &f.main,
+        &first,
+        "",
+        None,
+        chrono_tz::UTC,
+    )
+    .await
+    .unwrap();
+    assert!(
+        tell(&f.bosses, &f.main, &helper, "Take this too.", Some(&second))
+            .await
+            .unwrap()
+    );
+
+    let parent = person::row_id(f.main.id, "m2");
+    let words = "Use the staging data.";
+    let (heard, given) = f.given(&parent, "m3", words).await.unwrap();
+    assert_eq!(
+        (heard.id, given),
+        (helper.id, false),
+        "the helper holding the ask under it hears it"
+    );
+    assert_eq!(f.helpers().await.len(), 1, "no helper is started for it");
+    assert_eq!(store.item(f.ask_of(&parent, "m3")).await.unwrap(), None);
+    assert_eq!(
+        store.item(second.id).await.unwrap().unwrap().held_by,
+        Some(helper.id)
+    );
+
+    let reply = store
+        .record(&NewNotice {
+            conversation: helper.id,
+            ..f.heard(&parent, "m3", words)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    if let Then::Answered = then {
+        store.give(helper.id, &[reply], "turn-1").await.unwrap();
+        store.settle(helper.id, "turn-1").await.unwrap();
+        for done in [&first, &second] {
+            let now = store.item(done.id).await.unwrap().unwrap();
+            store
+                .save_item(&WorkItem {
+                    state: ItemState::Done,
+                    ..now
+                })
+                .await
+                .unwrap()
+                .unwrap();
+        }
+    }
+    assert!(ended(&f.bosses, &helper).await.unwrap());
+
+    let (again, _) = f.given(&parent, "m3", words).await.unwrap();
+    assert_eq!(again.id, helper.id, "sent again, it is where it was heard");
+    assert_eq!(
+        f.helpers().await.len(),
+        1,
+        "{then:?}: no helper is started for it"
+    );
+    assert_eq!(store.item(f.ask_of(&parent, "m3")).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn a_reply_a_helper_answered_starts_no_helper_sent_again() {
+    a_reply_under_an_ask_main_handed_another_helper_reaches_that_helper_once(Then::Answered).await;
+}
+
+#[tokio::test]
+async fn a_reply_a_helper_ended_on_starts_no_helper_sent_again() {
+    a_reply_under_an_ask_main_handed_another_helper_reaches_that_helper_once(Then::Ended).await;
+}
+
+#[tokio::test]
+async fn a_reply_in_a_retired_thread_makes_it_a_helper() {
+    let f = family().await;
+    let retired = channels::legacy(&f.bosses, &f.sessions, &f.main, None, "row-1").await;
+    channels::retire(&f.bosses, f.main.id).await.unwrap();
+    let helper = f.reply("row-1", "m1", "Is the release out?").await.unwrap();
+    assert_eq!(helper.id, retired.id, "adopted");
+    assert_eq!(
+        helper.child.as_ref().and_then(|k| k.helps()),
+        Some(f.ask_of("row-1", "m1"))
+    );
+}
+
+#[tokio::test]
+async fn a_reply_main_hears_starts_no_helper() {
+    let f = family().await;
+    let store = f.bosses.store.as_ref();
+    channels::legacy(&f.bosses, &f.sessions, &f.main, None, "row-1").await;
+    assert_eq!(f.reply("row-1", "m1", "Is the release out?").await, None);
+    assert_eq!(store.item(f.ask_of("row-1", "m1")).await.unwrap(), None);
+
+    let mut said = f.heard("row-2", "m2", "And the docs?");
+    said.conversation = f.main.id;
+    store.record(&said).await.unwrap();
+    assert_eq!(
+        f.reply("row-2", "m2", "And the docs?").await,
+        None,
+        "heard by main already, it stays main's"
+    );
+    assert!(f.helpers().await.is_empty());
+}
+
+#[tokio::test]
+async fn with_no_room_beside_main_a_reply_is_mains() {
+    let f = family().await;
+    let store = f.bosses.store.as_ref();
+    for n in 0..channels::MAX_OPEN {
+        store
+            .ensure_helper(Uuid::new_v4(), &f.main, Uuid::new_v4(), &format!("row-{n}"))
+            .await
+            .unwrap();
+    }
+    assert_eq!(f.reply("row-new", "m1", "And the docs?").await, None);
+    assert_eq!(store.item(f.ask_of("row-new", "m1")).await.unwrap(), None);
+    assert_eq!(f.helpers().await.len(), channels::MAX_OPEN);
+}
+
+#[tokio::test]
+async fn replicas_racing_first_replies_in_a_thread_make_one_helper() {
+    let f = family().await;
+    let (one, two) = tokio::join!(
+        f.reply("row-1", "m1", "Why is the export slow?"),
+        f.reply("row-1", "m1", "Why is the export slow?"),
+    );
+    assert_eq!(one.map(|c| c.id), Some(f.thread("row-1")));
+    assert_eq!(two.map(|c| c.id), Some(f.thread("row-1")));
+    assert_eq!(f.helpers().await.len(), 1, "the same reply");
+
+    let (one, two) = tokio::join!(
+        f.reply("row-2", "m2", "And the import?"),
+        f.reply("row-2", "m3", "And the docs?"),
+    );
+    assert_eq!(one.map(|c| c.id), Some(f.thread("row-2")));
+    assert_eq!(two.map(|c| c.id), Some(f.thread("row-2")));
+    assert_eq!(
+        f.helpers().await.len(),
+        2,
+        "two replies, one helper on their thread"
     );
 }

@@ -116,7 +116,7 @@ async fn a_helper_answers_under_its_request_and_main_hears_of_it_unwoken() {
         hub.calls(
             asked,
             "crew.helper",
-            json!({ "action": "start", "ask": handle, "brief": "Look at its queries." }),
+            json!({ "action": "start", "name": "Their request", "ask": handle, "brief": "Look at its queries." }),
         )
         .await;
         let said = "The export scans every row: an index on its date fixes it.";
@@ -137,6 +137,12 @@ async fn a_helper_answers_under_its_request_and_main_hears_of_it_unwoken() {
             replying_to(&hub, said),
             Some(row_of(&c, asked)),
             "under the request it answers"
+        );
+        let named = store.item(ask_of(&c, asked)).await.unwrap().unwrap();
+        assert_eq!(
+            (named.name.as_deref(), named.title.as_str()),
+            (Some("Their request"), asked),
+            "named as it started, their words its title"
         );
         done(store, ask_of(&c, asked)).await;
         let helper = helper_on(&kept, &c, asked).await;
@@ -189,7 +195,7 @@ async fn main_answers_at_once_while_a_helper_works_and_another_answers_beside_it
         hub.calls(
             slow,
             "crew.helper",
-            json!({ "action": "start", "ask": slow_handle, "brief": "Read each one." }),
+            json!({ "action": "start", "name": "Their request", "ask": slow_handle, "brief": "Read each one." }),
         )
         .await;
         hub.stalls(&brief_of(&slow_handle)).await;
@@ -209,7 +215,7 @@ async fn main_answers_at_once_while_a_helper_works_and_another_answers_beside_it
         hub.calls(
             other,
             "crew.helper",
-            json!({ "action": "start", "ask": other_handle }),
+            json!({ "action": "start", "name": "Their request", "ask": other_handle }),
         )
         .await;
         let built = "The nightly build is green.";
@@ -339,8 +345,8 @@ async fn two_replicas_starting_a_helper_on_one_request_make_one_briefed_once() {
         hub.stalls(&brief_of(&work::handle(ask.id))).await;
 
         let (one, two) = tokio::join!(
-            crate::boss::helpers::start(&hub.bosses, sessions, &c, &ask, "", chrono_tz::UTC),
-            crate::boss::helpers::start(&replica, sessions, &c, &ask, "", chrono_tz::UTC),
+            crate::boss::helpers::start(&hub.bosses, sessions, &c, &ask, "", None, chrono_tz::UTC),
+            crate::boss::helpers::start(&replica, sessions, &c, &ask, "", None, chrono_tz::UTC),
         );
         let ((one, _), (two, _)) = (one.unwrap(), two.unwrap());
 
@@ -353,7 +359,7 @@ async fn two_replicas_starting_a_helper_on_one_request_make_one_briefed_once() {
 
         let held = kept.store.item(ask.id).await.unwrap().unwrap();
         let (again, briefed) =
-            crate::boss::helpers::start(&hub.bosses, sessions, &c, &held, "", chrono_tz::UTC)
+            crate::boss::helpers::start(&hub.bosses, sessions, &c, &held, "", None, chrono_tz::UTC)
                 .await
                 .unwrap();
         assert_eq!(again.id, one.id);
@@ -409,7 +415,7 @@ async fn an_answer_posted_before_its_hub_went_is_posted_once_and_closes_its_requ
         sessions.save(&dm).unwrap();
 
         let (started, _) =
-            crate::boss::helpers::start(&hub.bosses, sessions, &c, &ask, "", chrono_tz::UTC)
+            crate::boss::helpers::start(&hub.bosses, sessions, &c, &ask, "", None, chrono_tz::UTC)
                 .await
                 .unwrap();
         assert_eq!(started.id, helper);
@@ -441,7 +447,7 @@ async fn a_helper_holding_two_requests_names_the_one_its_done_answers() {
         hub.calls(
             asked,
             "crew.helper",
-            json!({ "action": "start", "ask": handle }),
+            json!({ "action": "start", "name": "Their request", "ask": handle }),
         )
         .await;
         says(&hub, &c, asked, true).await;
@@ -581,7 +587,7 @@ async fn helpers_past_their_pool_wait_their_turn_while_main_stays_free() {
         hub.calls(
             first,
             "crew.helper",
-            json!({ "action": "start", "ask": first_handle }),
+            json!({ "action": "start", "name": "Their request", "ask": first_handle }),
         )
         .await;
         hub.stalls(&brief_of(&first_handle)).await;
@@ -597,7 +603,7 @@ async fn helpers_past_their_pool_wait_their_turn_while_main_stays_free() {
         hub.calls(
             second,
             "crew.helper",
-            json!({ "action": "start", "ask": second_handle }),
+            json!({ "action": "start", "name": "Their request", "ask": second_handle }),
         )
         .await;
         says(&hub, &c, second, true).await;
@@ -700,7 +706,7 @@ fn front_door(
             mcp_call(
                 2,
                 "crew_helper",
-                &json!({ "action": "start", "ask": handle }),
+                &json!({ "action": "start", "name": "Their request", "ask": handle }),
                 &format!("start{i}")
             ),
         ));
@@ -900,7 +906,7 @@ async fn a_helper_whose_turn_fails_hands_its_request_back_and_wakes_main() {
         hub.calls(
             asked,
             "crew.helper",
-            json!({ "action": "start", "ask": handle }),
+            json!({ "action": "start", "name": "Their request", "ask": handle }),
         )
         .await;
         Mock::given(method("POST"))
@@ -1013,7 +1019,7 @@ async fn a_helper_lost_with_its_hub_mid_turn_goes_on_after_the_restart_and_answe
         hub.calls(
             asked,
             "crew.helper",
-            json!({ "action": "start", "ask": handle }),
+            json!({ "action": "start", "name": "Their request", "ask": handle }),
         )
         .await;
         hub.stalls(&brief_of(&handle)).await;
@@ -1086,7 +1092,7 @@ async fn an_answer_told_again_by_a_turn_lost_after_it_closed_its_request_is_post
         hub.calls(
             asked,
             "crew.helper",
-            json!({ "action": "start", "ask": handle }),
+            json!({ "action": "start", "name": "Their request", "ask": handle }),
         )
         .await;
         hub.calls(
@@ -1167,7 +1173,7 @@ async fn a_helper_stopped_and_started_again_is_briefed_again_and_runs() {
         let ask = store.item(ask_of(&c, asked)).await.unwrap().unwrap();
         let sessions = hub.overseer.sessions.as_ref();
         let start = async || {
-            crate::boss::helpers::start(&hub.bosses, sessions, &c, &ask, "", chrono_tz::UTC)
+            crate::boss::helpers::start(&hub.bosses, sessions, &c, &ask, "", None, chrono_tz::UTC)
                 .await
                 .unwrap()
         };
@@ -1264,7 +1270,7 @@ async fn a_helper_an_older_build_paused_or_closed_as_a_channel_goes_on_or_ends()
         hub.calls(
             asked,
             "crew.helper",
-            json!({ "action": "start", "ask": handle }),
+            json!({ "action": "start", "name": "Their request", "ask": handle }),
         )
         .await;
         says(&hub, &c, asked, true).await;

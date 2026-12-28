@@ -1921,6 +1921,20 @@ this push to the default branch by them.";
 pub const MERGE_INSTEAD: &str = "Wait for every check to pass at your pull request's head, \
 fixing any that fail, then merge it.";
 
+/// Why a boss's word doesn't let a request run that seems to merge a pull
+/// request, when Desk can't tell which.
+pub const MERGE_UNCLEAR: &str =
+    "Desk can't tell which pull request it merges, or at which head, so it can't read its checks.";
+
+/// What a session does instead of one refused as [`MERGE_UNCLEAR`].
+pub const MERGE_PLAINLY: &str = "Run the merge as a command of its own that names it: \
+gh pr merge <number> -R <owner>/<repo>. If it merges nothing: put text that only mentions a \
+merge in a file, and write a GraphQL query out in the command itself.";
+
+/// What to do about a merge refused because Desk couldn't read its checks:
+/// for the boss who allowed it, and for its session.
+pub const MERGE_AGAIN: &str = "It isn't allowed until they can be read: try again in a minute.";
+
 /// Why a session's merge is refused (`why`), as a refused call says it,
 /// with [`MERGE_INSTEAD`].
 pub fn merge_refused(why: &str) -> String {
@@ -1994,7 +2008,7 @@ pub fn merge_target(
 
 /// `owner/name` of `said` (`owner/name`, `github.com/owner/name`, or a
 /// GitHub address) on GitHub.
-fn repo_on_github(said: &str) -> Option<String> {
+pub(crate) fn repo_on_github(said: &str) -> Option<String> {
     crate::charge::repo_name(said)
         .filter(|r| r.host.as_deref().is_none_or(|h| h == "github.com"))
         .map(|r| r.path)

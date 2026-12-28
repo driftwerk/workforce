@@ -1573,7 +1573,7 @@ async fn helper_on(store: &dyn BossStore, main: &Conversation, ask: Uuid) -> Con
         digest: None,
     };
     store
-        .start_helper(helper.id, 0, ask, &brief)
+        .start_helper(helper.id, 0, ask, std::slice::from_ref(&brief))
         .await
         .unwrap()
         .expect("started")

@@ -60,6 +60,11 @@ const AMBIGUOUS_SHOWN: usize = 10;
 /// The most tasks one goal is added with.
 const TASKS_MAX: usize = 50;
 pub(super) const TITLE_MAX: usize = 200;
+/// The most characters a piece of work's name takes.
+pub(crate) const NAME_MAX: usize = 60;
+/// How many characters of its title a piece of work with no name is shown
+/// by.
+const UNNAMED_SHOWN: usize = 48;
 /// A ticket's key, a PR, an id or a time.
 const REF_MAX: usize = 100;
 const WAITS_MAX: usize = 500;
@@ -98,6 +103,7 @@ struct Change {
 struct Fields {
     kind: Option<ItemKind>,
     title: Option<String>,
+    name: Option<Option<String>>,
     detail: Option<String>,
     parent: Option<Option<Uuid>>,
     position: Option<i32>,
@@ -114,6 +120,7 @@ impl Fields {
     fn is_empty(&self) -> bool {
         self.kind.is_none()
             && self.title.is_none()
+            && self.name.is_none()
             && self.detail.is_none()
             && self.parent.is_none()
             && self.position.is_none()
@@ -136,9 +143,12 @@ impl Fields {
                 .transpose()?,
             title: text(input, "title", TITLE_MAX)?
                 .map(|t| {
-                    t.map(|t| t.split_whitespace().collect::<Vec<_>>().join(" "))
+                    t.map(|t| one_line(&t))
                         .ok_or_else(|| "A title can't be empty.".to_string())
                 })
+                .transpose()?,
+            name: text(input, "name", TEXT_MAX)?
+                .map(|n| n.as_deref().map(work_name).transpose())
                 .transpose()?,
             detail: text(input, "detail", TEXT_MAX)?.map(Option::unwrap_or_default),
             parent: item_id(input, "parent", items)?,
@@ -176,6 +186,7 @@ impl Fields {
         WorkItem {
             kind: self.kind.unwrap_or(item.kind),
             title: self.title.unwrap_or(item.title),
+            name: self.name.unwrap_or(item.name),
             detail: self.detail.unwrap_or(item.detail),
             parent: self.parent.unwrap_or(item.parent),
             position: self.position.unwrap_or(item.position),
@@ -191,6 +202,30 @@ impl Fields {
             ..item
         }
     }
+}
+
+/// `text` on one line, its runs of white space one space each.
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The name `said` gives a piece of work, on one line, or why it can't be
+/// one: it is empty or longer than [`NAME_MAX`] characters.
+pub(crate) fn work_name(said: &str) -> Result<String, String> {
+    let name = one_line(said);
+    match name.chars().count() {
+        0 => Err("name it in a few words (name).".into()),
+        n if n > NAME_MAX => Err(format!("name is at most {NAME_MAX} characters.")),
+        _ => Ok(name),
+    }
+}
+
+/// How a piece of work is shown by name: its name, else the start of its
+/// title.
+pub(crate) fn name_of(item: &WorkItem) -> String {
+    item.name
+        .clone()
+        .unwrap_or_else(|| clip(&item.title, UNNAMED_SHOWN))
 }
 
 /// The string at `key`, trimmed: absent, or said, to nothing when empty.
@@ -343,6 +378,7 @@ pub(crate) fn blank(
         position: 0,
         kind: ItemKind::Task,
         title: String::new(),
+        name: None,
         detail: String::new(),
         state: ItemState::Open,
         holder: Holder::Boss,
@@ -426,6 +462,7 @@ fn line_within(item: &WorkItem, max: usize) -> String {
             item.kind.as_str(),
             handle(item.id)
         )),
+        item.name.as_ref().map(|n| format!("named {n}")),
         Some(format!("held by {}", holder_words(&item.holder))),
         item.ticket.as_ref().map(|t| format!("ticket {t}")),
         item.pr.as_ref().map(|p| format!("PR {p}")),
@@ -484,15 +521,8 @@ fn render(items: &[WorkItem], max: usize) -> Vec<String> {
         .into_iter()
         .map(|(depth, item)| {
             let indent = "  ".repeat(depth);
-            let detail = (!item.detail.is_empty()).then(|| {
-                format!(
-                    "\n{indent}  {}",
-                    clip(
-                        &item.detail.split_whitespace().collect::<Vec<_>>().join(" "),
-                        max
-                    )
-                )
-            });
+            let detail = (!item.detail.is_empty())
+                .then(|| format!("\n{indent}  {}", clip(&one_line(&item.detail), max)));
             format!(
                 "{indent}- {}{}",
                 line_within(item, max),
@@ -757,10 +787,7 @@ fn indexed(depth: usize, item: &WorkItem, closed: Option<usize>) -> String {
         Holder::Outside(who) => clip(who, INDEX_WHO),
         holder => holder_words(holder),
     };
-    let title = clip(
-        &item.title.split_whitespace().collect::<Vec<_>>().join(" "),
-        INDEX_TITLE,
-    );
+    let title = clip(&one_line(&item.title), INDEX_TITLE);
     let closed = closed.map(|n| format!(" · {n} closed")).unwrap_or_default();
     format!(
         "{}- {} [{}] {title} · {holder}{closed}",
@@ -1257,6 +1284,7 @@ impl Tool for WorkTool {
         let item = json!({
             "kind": { "type": "string", "enum": ["goal", "task", "ask", "promise"], "description": "add: task unless said; an ask is one of the person's to you, or yours of them" },
             "title": { "type": "string", "description": "What it is, in a few words" },
+            "name": { "type": ["string", "null"], "description": "Its short name in plain words, at most 60 characters, shown wherever the piece of work is listed; an ask's title stays the person's words" },
             "detail": { "type": "string" },
             "parent": { "type": ["string", "null"], "description": "The item it is under, by handle or id: a goal's task" },
             "position": { "type": "integer", "minimum": 0, "description": "Its place among its parent's items; after them unless said" },

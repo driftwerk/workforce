@@ -275,6 +275,14 @@ const ROUTES: &[Route] = &[
         "/api/desk/conversations/{agent}/channels/{conversation}/stop",
     ),
     never("POST", "/api/desk/conversations/{agent}/close"),
+    never(
+        "POST",
+        "/api/desk/conversations/{agent}/helpers/{conversation}/resume",
+    ),
+    never(
+        "POST",
+        "/api/desk/conversations/{agent}/helpers/{conversation}/stop",
+    ),
     never("POST", "/api/desk/conversations/{agent}/messages"),
     never(
         "DELETE",
