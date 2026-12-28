@@ -1557,6 +1557,10 @@ pub(crate) mod tests {
             assert!(on_it.contains(said), "{said}: {on_it}");
         }
         assert!(!on_it.contains("ended without a reply"), "{on_it}");
+        assert!(
+            crate::desk_surface::hub_note(on_it.trim()),
+            "what they were told, quoted to the boss, is never shown them again: {on_it}"
+        );
         turn.noted_told(Some("x".repeat(TOLD_SHOWN + 50)));
         let long = unanswered(&c, &owed, turn.told_them().as_deref());
         assert!(

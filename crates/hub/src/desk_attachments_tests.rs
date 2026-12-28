@@ -1482,7 +1482,8 @@ async fn a_helper_holds_the_files_of_its_dm_s_threads_and_no_other_s() {
         scout.sessions.save(&session).unwrap();
         session
     };
-    let mut helper = thread("alice", "scout", "the first ask", "first.txt");
+    let first = thread("alice", "scout", "the first ask", "first.txt");
+    let mut helper = scout.sessions.get(&first.id).unwrap().unwrap();
     helper.metadata = json!({ (BOSS_KEY): { "runtime": "conversation" } });
     scout.sessions.save(&helper).unwrap();
     let replied = thread("alice", "scout", "use the staging data", "staging.txt");
