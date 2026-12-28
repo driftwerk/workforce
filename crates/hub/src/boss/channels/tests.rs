@@ -49,27 +49,31 @@ async fn a_watch_s_row_is_never_among_the_dm_s_threads() {
         .await
         .unwrap();
     assert!(watch.is_watch());
-    let rows = unlisted_rows(&store, "the-person", "desk").await.unwrap();
-    assert_eq!(rows.get("watch-row"), Some(&watch.created_at));
-    assert!(unlisted_rows(&store, "the-person", "another-boss")
+    let rows = unlisted_rows(&store, &InMemorySessionStore::new(), "the-person", "desk")
         .await
-        .unwrap()
-        .is_empty());
+        .unwrap();
+    assert_eq!(rows.get("watch-row"), Some(&watch.created_at));
+    assert!(unlisted_rows(
+        &store,
+        &InMemorySessionStore::new(),
+        "the-person",
+        "another-boss"
+    )
+    .await
+    .unwrap()
+    .is_empty());
 }
 
-/// An old Watch's thread, left out since Watch was made, is listed again
-/// once the person writes in it: its row is kept out from when Watch was
-/// made, never from what was said in it since.
+/// An old Watch's thread, left out since Watch was made, stays left out
+/// while what the person wrote there before Watch's own last row in it,
+/// which Watch answered, is all they wrote; once they write after it, the
+/// words main answers now, it is listed again.
 #[tokio::test]
-async fn an_old_watch_s_thread_the_person_writes_in_is_listed_again() {
+async fn an_old_watch_s_thread_is_listed_again_once_the_person_writes_after_its_last_row() {
     let store = MemoryBossStore::default();
     let sessions = InMemorySessionStore::new();
     let main = store
         .ensure(Uuid::new_v4(), &BossKey::main("desk", "the-person"))
-        .await
-        .unwrap();
-    store
-        .ensure_watch(Uuid::new_v4(), &main, "watch-row")
         .await
         .unwrap();
     let mut thread = sessions
@@ -79,19 +83,38 @@ async fn an_old_watch_s_thread_the_person_writes_in_is_listed_again() {
             "desk",
         )
         .unwrap();
-    thread.add_assistant_message("Two sessions finished.", 4);
-    sessions.save(&thread).unwrap();
-    let rows = unlisted_rows(&store, "the-person", "desk").await.unwrap();
-    let left = |sessions: &InMemorySessionStore| {
-        crate::desk_threads::retired_left(sessions, "the-person", &rows).unwrap()
+    let watch = store
+        .ensure_watch(thread.id.parse().unwrap(), &main, "watch-row")
+        .await
+        .unwrap();
+    let at = |s| Utc::now() + chrono::Duration::seconds(s);
+    let theirs = |text: &str, when| SessionMessage {
+        timestamp: when,
+        ..SessionMessage::user(text, None, None, None)
     };
-    assert_eq!(left(&sessions), ["watch-row"]);
-
     thread
         .messages
-        .push(SessionMessage::user("Which two?", None, None, None));
+        .push(theirs("Which sessions finished?", at(10)));
+    thread.add_assistant_message("Sessions 2 and 4.", 4);
+    let answer = thread.messages.last_mut().unwrap();
+    answer.timestamp = at(20);
+    answer.desk = Some(workforce_common::channels::desk::DeskMark {
+        turn: Some(watch.latest_turn()),
+        ..Default::default()
+    });
     sessions.save(&thread).unwrap();
-    assert!(left(&sessions).is_empty(), "listed again");
+    let (boss, kept) = (&store, &sessions);
+    let left = || async move {
+        let rows = unlisted_rows(boss, kept, "the-person", "desk")
+            .await
+            .unwrap();
+        crate::desk_threads::retired_left(kept, "the-person", &rows).unwrap()
+    };
+    assert_eq!(left().await, ["watch-row"], "what Watch answered already");
+
+    thread.messages.push(theirs("And session 5?", at(30)));
+    sessions.save(&thread).unwrap();
+    assert!(left().await.is_empty(), "listed again");
 }
 
 /// A helper at work on what isn't the person's words, nor under them,
@@ -134,13 +157,17 @@ async fn only_a_helper_on_work_that_isn_t_the_person_s_words_is_left_out() {
     let items = store.items(main.id, false).await.unwrap();
     assert!(!anchor_only(&main, &items));
 
-    let inward = inward_rows(&store, "the-person", "desk").await.unwrap();
+    let inward = inward_rows(&store, &InMemorySessionStore::new(), "the-person", "desk")
+        .await
+        .unwrap();
     assert_eq!(
         inward.keys().collect::<Vec<_>>(),
         ["work-row"],
         "a part of their request is theirs too"
     );
-    let rows = unlisted_rows(&store, "the-person", "desk").await.unwrap();
+    let rows = unlisted_rows(&store, &InMemorySessionStore::new(), "the-person", "desk")
+        .await
+        .unwrap();
     assert_eq!(rows.get("work-row"), inward.get("work-row"));
     for theirs in ["slack-row", "dm-row", "part-row"] {
         assert!(!rows.contains_key(theirs), "{theirs}: {rows:?}");

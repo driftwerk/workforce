@@ -188,44 +188,84 @@ pub(crate) async fn archive(store: &dyn BossStore) -> Result<u64> {
 
 /// The rows of `person`'s DM with the boss `agent` whose threads no
 /// listing or search of them shows, each with when from: those
-/// [`retired`] gives, and those [`inward_rows`] gives, the later of
-/// the two where a row is both.
+/// [`retired`] gives, and those [`inward_rows`] gives, as `sessions` keep
+/// their threads, the later of the two where a row is both.
 pub(crate) async fn unlisted_rows(
     store: &dyn BossStore,
+    sessions: &dyn SessionStore,
     person: &str,
     agent: &str,
 ) -> Result<HashMap<String, DateTime<Utc>>> {
     let (children, items) = family(store, person, agent).await?;
-    Ok(inward(&children, &items)
-        .into_iter()
-        .fold(retired(&children), |mut rows, (row, at)| {
+    Ok(inward(&children, &items, sessions).into_iter().fold(
+        retired(&children),
+        |mut rows, (row, at)| {
             rows.entry(row)
                 .and_modify(|since| *since = (*since).max(at))
                 .or_insert(at);
             rows
-        }))
+        },
+    ))
 }
 
 /// The rows of `person`'s DM with the boss `agent` a child hangs on that
-/// point only at Desk's own work ([`anchor_only`]), each with when the
-/// child was made: their threads are left out, and the DM shows no row of
-/// them, until the person writes in one since.
+/// point only at Desk's own work ([`anchor_only`]), each with when from:
+/// a helper's from when it was made, an old Watch's from its own last row
+/// in its thread as `sessions` keep it ([`watch_said`]). Their threads are
+/// left out, and the DM shows no row of them, until the person writes in
+/// one since.
 pub(crate) async fn inward_rows(
     store: &dyn BossStore,
+    sessions: &dyn SessionStore,
     person: &str,
     agent: &str,
 ) -> Result<HashMap<String, DateTime<Utc>>> {
     let (children, items) = family(store, person, agent).await?;
-    Ok(inward(&children, &items))
+    Ok(inward(&children, &items, sessions))
 }
 
 /// [`inward_rows`] of the family's `children`, at work on its `items`.
-fn inward(children: &[Conversation], items: &[WorkItem]) -> HashMap<String, DateTime<Utc>> {
+fn inward(
+    children: &[Conversation],
+    items: &[WorkItem],
+    sessions: &dyn SessionStore,
+) -> HashMap<String, DateTime<Utc>> {
     children
         .iter()
         .filter(|child| anchor_only(child, items))
-        .filter_map(|child| Some((child.anchor()?.to_string(), child.created_at)))
+        .filter_map(|child| {
+            let since = match child.is_watch() {
+                true => watch_said(sessions, child)
+                    .map_or(child.created_at, |said| said.max(child.created_at)),
+                false => child.created_at,
+            };
+            Some((child.anchor()?.to_string(), since))
+        })
         .collect()
+}
+
+/// When `watch`, a Watch made before Watch hung on no row of the DM, last
+/// said anything in the thread it kept there: its words there before then
+/// answered the person's, so only theirs after its last are new, for main
+/// to answer. A row of the thread no turn names is taken for Watch's; none
+/// when the thread can't be read.
+fn watch_said(sessions: &dyn SessionStore, watch: &Conversation) -> Option<DateTime<Utc>> {
+    let own = format!("{}:", watch.id);
+    sessions
+        .get(&watch.id.to_string())
+        .ok()
+        .flatten()?
+        .messages
+        .iter()
+        .filter(|m| m.role != MessageRole::User)
+        .filter(|m| {
+            m.desk
+                .as_ref()
+                .and_then(|d| d.turn.as_deref())
+                .is_none_or(|turn| turn.starts_with(&own))
+        })
+        .map(|m| m.timestamp)
+        .max()
 }
 
 /// Every child, closed ones too, of each main conversation of `person`'s
