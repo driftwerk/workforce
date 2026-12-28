@@ -33,8 +33,9 @@ use crate::serve::TurnSteps;
 #[derive(Debug)]
 pub(crate) struct BossTurn {
     id: String,
-    /// When it began.
-    begun: DateTime<Utc>,
+    /// When it began, by the store's clock once it is told
+    /// ([`Self::began_at`]).
+    begun: Mutex<DateTime<Utc>>,
     /// The turn it was given to answer the person's words of, which that
     /// one left unanswered, and the keys of those words.
     answers_for: Option<(String, Vec<String>)>,
@@ -191,7 +192,7 @@ impl BossTurn {
     fn bare(id: String) -> Self {
         Self {
             id,
-            begun: Utc::now(),
+            begun: Mutex::new(Utc::now()),
             answers_for: None,
             heard: Mutex::default(),
             thread: Mutex::default(),
@@ -683,12 +684,18 @@ impl BossTurn {
         false
     }
 
+    /// Notes that it began at `at`, by the clock of the store that keeps
+    /// the person's asks, as their replies are.
+    pub(crate) fn began_at(&self, at: DateTime<Utc>) {
+        *self.begun.lock() = at;
+    }
+
     /// Whether it replied to `ask`, or closed it: either since it began.
     fn answered(&self, ask: &WorkItem) -> bool {
         ask.replied_at
             .into_iter()
             .chain(ask.done_at)
-            .any(|at| at >= self.begun)
+            .any(|at| at >= *self.begun.lock())
     }
 
     /// What the turn said between its calls, the words it was saying when
@@ -732,26 +739,24 @@ pub(crate) fn closing_row(session: &Session, turn: &BossTurn) -> Option<String> 
         .messages
         .iter()
         .rev()
-        .find(|m| {
-            m.role == MessageRole::Assistant
-                && !m.content.trim().is_empty()
-                && m.desk.as_ref().is_some_and(|mark| {
-                    mark.delivery.is_none() && mark.turn.as_deref() == Some(turn.id())
-                })
-        })
-        .map(|m| m.id.clone())
+        .filter_map(|m| said(m, turn))
+        .find(|(_, mark)| mark.delivery.is_none())
+        .map(|(m, _)| m.id.clone())
 }
 
 /// Whether `session` holds words `turn` said, to the person or as its own:
 /// what a run saves once it has an answer.
 pub(crate) fn wrote_in(session: &Session, turn: &BossTurn) -> bool {
-    session.messages.iter().any(|m| {
-        m.role == MessageRole::Assistant
-            && !m.content.trim().is_empty()
-            && m.desk
-                .as_ref()
-                .is_some_and(|mark| mark.turn.as_deref() == Some(turn.id()))
-    })
+    session.messages.iter().any(|m| said(m, turn).is_some())
+}
+
+/// `m`, with its Desk mark, when it holds words `turn` said.
+fn said<'a>(m: &'a SessionMessage, turn: &BossTurn) -> Option<(&'a SessionMessage, &'a DeskMark)> {
+    let mark = m.desk.as_ref()?;
+    (m.role == MessageRole::Assistant
+        && !m.content.trim().is_empty()
+        && mark.turn.as_deref() == Some(turn.id()))
+    .then_some((m, mark))
 }
 
 /// What a turn of `c` is given when the one before it heard the person and
