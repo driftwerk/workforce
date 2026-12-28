@@ -245,10 +245,12 @@ async fn what_a_turn_told_the_person_is_posted_once_though_the_next_turn_is_told
         let c = hub.conversation().await;
         hub.calls(ASKED, "crew.tell_person", json!({ "text": SAID }))
             .await;
+        // Main hears only the person (DW-1302 §3.2): their words in a
+        // session it runs are what comes beside their words to it.
         hub.record(
             &c,
-            NoticeKind::TurnEnd,
-            "Ticket B's session finished its turn.",
+            NoticeKind::PersonElsewhere,
+            "The person wrote into ticket B's session, which you run.",
         )
         .await;
         hub.tell(&c, NoticeKind::Person, ASKED).await;
