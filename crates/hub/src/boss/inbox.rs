@@ -63,33 +63,65 @@ pub(crate) fn lane(kind: NoticeKind, event: Option<Event>) -> Lane {
     }
 }
 
-/// The lane of `notice`.
-pub(crate) fn lane_of(notice: &NewNotice) -> Lane {
-    let event = match notice.kind {
+/// The event `notice` tells of, when it is a channel's.
+fn event_in(notice: &NewNotice) -> Option<Event> {
+    match notice.kind {
         NoticeKind::Channel => event_of(&notice.dedupe),
         _ => None,
-    };
-    lane(notice.kind, event)
+    }
 }
 
-/// The kinds every notice of is main's, as kept.
-pub(crate) fn front_kinds() -> Vec<&'static str> {
-    NoticeKind::TEXTS
-        .iter()
-        .filter_map(|text| NoticeKind::parse(text).ok())
-        .filter(|&kind| lane(kind, None) == Lane::Front)
-        .map(NoticeKind::as_str)
-        .collect()
+/// The lane of `notice`.
+pub(crate) fn lane_of(notice: &NewNotice) -> Lane {
+    lane(notice.kind, event_in(notice))
 }
 
-/// The events a channel's notice tells of that are main's, as kept.
-pub(crate) fn front_events() -> Vec<&'static str> {
-    Event::TEXTS
-        .iter()
-        .filter_map(|text| Event::parse(text).ok())
-        .filter(|&event| lane(NoticeKind::Channel, Some(event)) == Lane::Front)
-        .map(Event::as_str)
-        .collect()
+/// Which of its pending notices a round of a conversation with lanes takes
+/// first (DW-1302 §3.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Heard {
+    /// The person's own words: to it, or to a child that can't answer them.
+    Words,
+    /// Main's whole lane.
+    Front,
+}
+
+impl Heard {
+    /// Whether a notice of `kind`, a channel's telling of `event`, is one.
+    pub(crate) fn hears(self, kind: NoticeKind, event: Option<Event>) -> bool {
+        match self {
+            Self::Words => {
+                NoticeKind::WORDS.contains(&kind)
+                    || (kind == NoticeKind::Channel && event == Some(Event::Wrote))
+            }
+            Self::Front => lane(kind, event) == Lane::Front,
+        }
+    }
+
+    /// Whether `notice` is one.
+    pub(crate) fn of(self, notice: &NewNotice) -> bool {
+        self.hears(notice.kind, event_in(notice))
+    }
+
+    /// The kinds every notice of is one, as kept.
+    pub(crate) fn kinds(self) -> Vec<&'static str> {
+        NoticeKind::TEXTS
+            .iter()
+            .filter_map(|text| NoticeKind::parse(text).ok())
+            .filter(|&kind| self.hears(kind, None))
+            .map(NoticeKind::as_str)
+            .collect()
+    }
+
+    /// The events a channel's notice tells of that are one, as kept.
+    pub(crate) fn events(self) -> Vec<&'static str> {
+        Event::TEXTS
+            .iter()
+            .filter_map(|text| Event::parse(text).ok())
+            .filter(|&event| self.hears(NoticeKind::Channel, Some(event)))
+            .map(Event::as_str)
+            .collect()
+    }
 }
 
 /// The most notices one round is given, and the most of their text: the
@@ -361,7 +393,7 @@ mod tests {
             assert_eq!(lane(K::Channel, Some(event)), lane_of_it, "{event:?}");
         }
         assert_eq!(
-            front_kinds(),
+            Heard::Front.kinds(),
             [
                 "person_elsewhere",
                 "limit",
@@ -371,7 +403,9 @@ mod tests {
                 "draft"
             ]
         );
-        assert_eq!(front_events(), ["wrote"]);
+        assert_eq!(Heard::Front.events(), ["wrote"]);
+        assert_eq!(Heard::Words.kinds(), ["person_elsewhere", "person"]);
+        assert_eq!(Heard::Words.events(), ["wrote"]);
 
         let of = |kind, dedupe: &str| NewNotice {
             dedupe: dedupe.into(),
@@ -389,6 +423,11 @@ mod tests {
             Lane::Watch
         );
         assert_eq!(lane_of(&of(K::Channel, "channels-retired:x")), Lane::Watch);
+        let wrote = of(K::Channel, &format!("channel:{child}:wrote:dm:m1"));
+        assert!(Heard::Words.of(&wrote) && Heard::Front.of(&wrote));
+        assert!(Heard::Front.of(&of(K::Limit, "limit:1")));
+        assert!(!Heard::Words.of(&of(K::Limit, "limit:1")));
+        assert!(!Heard::Front.of(&of(K::TurnEnd, "t:1")));
         assert_eq!(
             lane_of(&of(K::TurnEnd, &format!("channel:{child}:wrote:k"))),
             Lane::Watch,

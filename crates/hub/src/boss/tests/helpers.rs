@@ -1247,6 +1247,28 @@ async fn a_helper_stopped_and_started_again_is_briefed_again_and_runs() {
                 .is_some(),
             "the same words in the same turn reach it once it is started again"
         );
+        let watch = hub.watch().await;
+        assert!(crate::boss::helpers::tell(
+            &hub.bosses,
+            &watch,
+            &again,
+            "Check the indexes too.",
+            None
+        )
+        .await
+        .unwrap());
+        let watch_said = Uuid::new_v5(&helper.id, b"Watch: Check the indexes too.");
+        assert!(
+            store
+                .noticed(
+                    helper.id,
+                    &format!("main:{}:{starts}:{watch_said}", watch.latest_turn())
+                )
+                .await
+                .unwrap()
+                .is_some(),
+            "Watch's words are said as its own, kept by its own turn"
+        );
         assert_eq!(
             store.item(ask.id).await.unwrap().unwrap().held_by,
             Some(helper.id)

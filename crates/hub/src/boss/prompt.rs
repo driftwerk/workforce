@@ -27,11 +27,21 @@ what your helpers say, your plans' moves, due items, watches ending and roundups
 and answer those sessions as far as the person's level lets you: answer their routine questions \
 yourself, start their next step, close what is finished, and start a session for a piece of work \
 as the work style says. A request of the person's a helper handed back is yours to start a helper \
-on again with crew.helper start, or to see to. Tell the person only what is theirs: a problem, a piece of their work \
-finished, or what only they can decide, which you ask with crew.ask_person; say each in their \
-terms, naming the work it is about. Tell main nothing: it reads what you do on its board."
+on again with crew.helper start, or to see to. {RELAY_NOTHING} Tell the person only what is \
+theirs: a problem, a piece of their work finished, or what only they can decide, which you ask \
+with crew.ask_person; say each in their terms, naming the work it is about. {OWN_TERMS} Your \
+words wait for their roundup but for a problem, what needs them and your answer to them. Tell \
+main nothing: it reads what you do on its board."
     )
 }
+
+/// What Watch is told of what others said to the person (DW-1302 H1).
+pub const RELAY_NOTHING: &str =
+    "Helpers and sessions answer the person themselves: relay nothing they told them.";
+
+/// The words of Desk's own machinery Watch never says to the person.
+pub const OWN_TERMS: &str = "Never say helper, Watch, channel or notice to them, nor an item's \
+handle: they know none of them.";
 
 /// How the boss keeps a promise to tell the person when something happens
 /// (DW-932 §12).
@@ -150,7 +160,7 @@ reply, and crew.read with a session_id and turns gives that session's last cards
 
 #[cfg(test)]
 mod tests {
-    use super::{helper, watch, FRONT, HEARS_THE_PERSON, LOOP, NOTICES};
+    use super::{helper, watch, FRONT, HEARS_THE_PERSON, LOOP, NOTICES, OWN_TERMS, RELAY_NOTHING};
 
     #[test]
     fn the_boss_points_to_a_card_only_when_its_tool_says_it_is_shown() {
@@ -179,6 +189,9 @@ mod tests {
             "crew.ask_person",
             "naming the work it is about",
             "Tell main nothing",
+            RELAY_NOTHING,
+            OWN_TERMS,
+            "wait for their roundup",
         ] {
             assert!(said.contains(rule), "{rule}: {said}");
         }

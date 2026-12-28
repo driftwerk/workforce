@@ -118,7 +118,7 @@ async fn three_chained_tickets_are_driven_to_done_and_nothing_is_given_twice() {
     logged();
     on_postgres(|pool, kept| async move {
         let dir = tempfile::tempdir().unwrap();
-        let hub = Hub::start(dir.path(), pool, &kept, &as_it_happens()).await;
+        let hub = Hub::start(dir.path(), pool, &kept, &conversing("")).await;
         let store = kept.store.as_ref();
         let c = hub.conversation().await;
         let watch = hub.watch().await;
@@ -189,7 +189,7 @@ async fn three_chained_tickets_are_driven_to_done_and_nothing_is_given_twice() {
             item_in(store, c.id, &task.title, ItemState::Done).await;
             eventually_or(
                 &format!("the person told of ticket {ticket}"),
-                async || (hub.posted(&said) == 1).then_some(()),
+                async || (hub.told(&c, &said).await == 1).then_some(()),
                 async || hub.standing(c.id, &kept, told).await,
             )
             .await;
@@ -218,7 +218,11 @@ async fn three_chained_tickets_are_driven_to_done_and_nothing_is_given_twice() {
         assert!(!sent.iter().any(|b| b.contains(AGAIN)), "nothing was lost");
         for (ticket, number) in [("A", 10), ("B", 11), ("C", 12)] {
             assert_eq!(
-                hub.posted(&format!("Ticket {ticket} is merged (PR #{number}) and done.")),
+                hub.told(
+                    &c,
+                    &format!("Ticket {ticket} is merged (PR #{number}) and done.")
+                )
+                .await,
                 1
             );
         }

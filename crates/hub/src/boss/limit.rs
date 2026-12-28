@@ -572,6 +572,7 @@ impl Limits {
                 .record_unless(&crossed, &crossings_of(held), &told)
                 .await?;
             if recorded.is_some() {
+                self.watch_told(&main, &crossed).await?;
                 let watches = self.store.watches(main.id).await?.len();
                 let items = super::work::held(self.store.as_ref(), &main).await?;
                 let text = crossed_words(held, r.running, watches, next_up(&items), now, tz);
@@ -584,11 +585,26 @@ impl Limits {
         if let Some(budget) = &r.budget {
             let crossed = budget_crossing(main.id, budget, now, tz);
             if self.store.record(&crossed).await?.is_some() {
+                self.watch_told(&main, &crossed).await?;
                 self.say(&main, budget_words(budget, now, tz), crossed.dedupe)
                     .await;
             }
         }
         Ok(Round::Run(r.work))
+    }
+
+    /// Keeps `crossed`, recorded for `main`, for its Watch too, which
+    /// drives the sessions a crossing holds back (DW-1302 §3.2).
+    async fn watch_told(&self, main: &Conversation, crossed: &NewNotice) -> Result<()> {
+        if let Some(watch) = super::channels::watching(self.store.as_ref(), main.id).await? {
+            self.store
+                .record(&NewNotice {
+                    conversation: watch.id,
+                    ..crossed.clone()
+                })
+                .await?;
+        }
+        Ok(())
     }
 
     /// `c`'s main: itself, or the one it runs beside.

@@ -14,7 +14,9 @@ use crate::boss::store::{ChannelState, Conversation, PauseWhy};
 use crate::boss::Bosses;
 
 /// Keeps up `main`'s Watch, made or opened again when it keeps one
-/// ([`super::keeps_watch`]), its helpers an earlier build left as channels,
+/// ([`super::keeps_watch`]) and handed what of main's pending notices is
+/// its lane, however main stands, so a paused main never holds it back;
+/// its helpers an earlier build left as channels,
 /// and its ended helpers that hold a question still open, ended again so
 /// it is asked of main ([`crate::boss::BossStore::helpers_left`]).
 pub(crate) async fn kept_up(
@@ -37,13 +39,15 @@ pub(crate) async fn kept_up(
     for helper in bosses.store.helpers_left(main.id, lapsed).await? {
         crate::boss::helpers::ended(bosses, &helper).await?;
     }
-    let watching = children.iter().any(|c| {
-        c.child
-            .as_ref()
-            .is_some_and(|k| k.watch && k.state == ChannelState::Open)
-    });
-    if super::keeps_watch(main) && !watching {
-        super::keep_watch(bosses, sessions, main).await?;
+    if !super::keeps_watch(main) {
+        return Ok(());
+    }
+    let watch = match children.iter().find(|c| c.is_open_watch()) {
+        Some(watch) => watch.id,
+        None => super::keep_watch(bosses, sessions, main).await?.id,
+    };
+    if bosses.store.hand_to_watch(main.id, watch).await? > 0 {
+        bosses.bus.kick(watch).await;
     }
     Ok(())
 }

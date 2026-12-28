@@ -23,7 +23,7 @@ use workforce_desk::update::MentionedUpdate;
 use workforce_desk::update_cadence::Saying;
 use workforce_desk::update_write::SessionLink;
 
-use super::inbox::{given_as, laid_out, lane_of, next_batch, Lane, ROUND_NOTICES};
+use super::inbox::{given_as, laid_out, next_batch, Heard, ROUND_NOTICES};
 use workforce_common::work_use::Work;
 
 use super::channels::Event;
@@ -163,6 +163,17 @@ pub(crate) trait Hands: Send + Sync {
     /// now.
     fn settle(&self, c: &Conversation) -> Duration;
     fn timezone(&self) -> Tz;
+}
+
+/// How a conversation's family keeps its lanes (DW-1302 §3.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lanes {
+    /// It has none: every notice its rounds take is its own.
+    Off,
+    /// It is a main with a Watch, hearing only its own lane.
+    Main,
+    /// It is a main's Watch, Desk's own lane.
+    Watch,
 }
 
 /// What a conversation is owed of its notices pending.
@@ -504,56 +515,55 @@ impl Runner {
     /// pending.
     async fn owed(&self, id: Uuid) -> Result<Owed> {
         let store = self.bosses.store.as_ref();
-        match store.conversation(id).await? {
-            Some(c) if c.pause.is_none() && !super::helpers::is_ended(&c) => {
-                let pending = self.pending(&c).await?;
-                self.due(&c, &pending).await
-            }
-            _ => Ok(Owed::Nothing),
+        let Some(c) = store.conversation(id).await? else {
+            return Ok(Owed::Nothing);
+        };
+        let lanes = self.lanes(&c).await;
+        if c.pause.is_some() || super::helpers::is_ended(&c) {
+            return Ok(Owed::Nothing);
         }
+        let pending = self.pending(&c, lanes).await?;
+        self.due(&c, &pending).await
     }
 
     /// What `c`'s next round may be given of its pending notices, oldest
-    /// first. A main with a Watch hands it Watch's lane first ([`Self::lanes`]),
-    /// and is given the person's words alone while any wait, else the rest
-    /// of its own lane: a round of main's never mixes them.
-    async fn pending(&self, c: &Conversation) -> Result<Vec<Notice>> {
+    /// first, its family's lanes being `lanes`: the person's words alone
+    /// while any wait, in main or its Watch, else the rest of its own lane,
+    /// so a round of main's never mixes them and Watch's answers them first.
+    async fn pending(&self, c: &Conversation, lanes: Lanes) -> Result<Vec<Notice>> {
         let store = self.bosses.store.as_ref();
-        if !self.lanes(c).await {
+        if lanes == Lanes::Off {
             return store.pending(c.id, ROUND_NOTICES).await;
         }
         let words = store
-            .pending_of(c.id, Some(&NoticeKind::WORDS), ROUND_NOTICES)
+            .pending_heard(c.id, Heard::Words, ROUND_NOTICES)
             .await?;
         if !words.is_empty() {
             return Ok(words);
         }
-        Ok(store
-            .pending(c.id, ROUND_NOTICES)
-            .await?
-            .into_iter()
-            .filter(|n| lane_of(&n.notice) == Lane::Front)
-            .collect())
+        match lanes {
+            Lanes::Main => store.pending_heard(c.id, Heard::Front, ROUND_NOTICES).await,
+            Lanes::Off | Lanes::Watch => store.pending(c.id, ROUND_NOTICES).await,
+        }
     }
 
-    /// Hands what of main's pending notices is Watch's lane to its Watch,
-    /// `c` being main or its Watch, Watch woken for them when they came by
-    /// main: whether `c` is a main with a Watch, its rounds its own lane
-    /// alone. One whose Watch can't be had now keeps its lane apart all
-    /// the same, the rest waiting for the next hand-over, so the person's
-    /// words never wait on it.
-    async fn lanes(&self, c: &Conversation) -> bool {
-        let (main, watch) = match &c.child {
+    /// The lanes of `c`'s family, what of main's pending notices is Watch's
+    /// lane handed to its Watch first, whatever either's pause, Watch woken
+    /// for them when they came by main. A main whose Watch can't be had now
+    /// keeps its lane apart all the same, the rest waiting for the next
+    /// hand-over, so the person's words never wait on it.
+    async fn lanes(&self, c: &Conversation) -> Lanes {
+        let (main, watch, lanes) = match &c.child {
             None => match self.hands.watch(c).await {
-                Ok(Some(watch)) => (c.id, watch.id),
-                Ok(None) => return false,
+                Ok(Some(watch)) => (c.id, watch.id, Lanes::Main),
+                Ok(None) => return Lanes::Off,
                 Err(e) => {
                     tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "main's Watch couldn't be kept: what is its lane waits in main");
-                    return true;
+                    return Lanes::Main;
                 }
             },
-            Some(child) if child.watch => (child.parent, c.id),
-            Some(_) => return false,
+            Some(child) if child.watch => (child.parent, c.id, Lanes::Watch),
+            Some(_) => return Lanes::Off,
         };
         match self.bosses.store.hand_to_watch(main, watch).await {
             Ok(handed) if handed > 0 && watch != c.id => {
@@ -565,7 +575,7 @@ impl Runner {
                 tracing::warn!(conversation = %main, error = %format!("{e:#}"), "main's notices of Watch's lane weren't handed to it: the next round tries again");
             }
         }
-        c.child.is_none()
+        lanes
     }
 
     /// When a fresh round of `c` is owed on `pending`, oldest first: never
@@ -668,6 +678,7 @@ impl Runner {
                 self.hands.stop_retired(&retired).await;
                 return Ok(true);
             }
+            let lanes = self.lanes(&c).await;
             if c.pause.is_some() {
                 return Ok(true);
             }
@@ -682,7 +693,7 @@ impl Runner {
                     return Ok(false);
                 }
             };
-            let pending = self.pending(&c).await?;
+            let pending = self.pending(&c, lanes).await?;
             if !matches!(self.due(&c, &pending).await?, Owed::Now) {
                 self.compact(c);
                 return Ok(true);
@@ -1185,13 +1196,11 @@ impl Runner {
             return Ok(());
         };
         let (pending, held) = match self.lanes(&c).await {
-            true => (
-                store
-                    .pending_of(id, Some(&NoticeKind::WORDS), ROUND_NOTICES)
-                    .await?,
+            Lanes::Main => (
+                store.pending_heard(id, Heard::Words, ROUND_NOTICES).await?,
                 false,
             ),
-            false => {
+            Lanes::Off | Lanes::Watch => {
                 let pending = store.pending(id, ROUND_NOTICES).await?;
                 let waited_on = NoticeKind::WAITED_ON;
                 let held = turn.winds_down()

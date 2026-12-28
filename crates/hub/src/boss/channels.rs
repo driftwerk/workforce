@@ -313,10 +313,11 @@ async fn charged(store: &dyn BossStore, main: Uuid, key: &str) -> Result<Option<
 }
 
 /// `notice`, for a main conversation, for the conversation of its family
-/// that acts on what it is about ([`acting_on`]); of Watch's lane
-/// ([`lane`]) when none acts on it, for its family's Watch while it
-/// watches, the person's words main's whatever they are about; main's own
-/// when that can't be read, which is said.
+/// that acts on what it is about ([`acting_on`]), but the person's words
+/// ([`lane`]) are main's when Watch acts on it, unless they answer what
+/// Watch asked them; of Watch's lane when none acts on it, for its
+/// family's Watch while it watches, unless main has it already; main's
+/// own when that can't be read, which is said.
 pub(crate) async fn routed(store: &dyn BossStore, notice: NewNotice) -> NewNotice {
     match heard_by(store, &notice).await {
         Ok(conversation) => NewNotice {
@@ -333,9 +334,17 @@ pub(crate) async fn routed(store: &dyn BossStore, notice: NewNotice) -> NewNotic
 /// The conversation of `notice`'s family that hears of it ([`routed`]).
 async fn heard_by(store: &dyn BossStore, notice: &NewNotice) -> Result<Uuid> {
     let main = notice.conversation;
-    let acting = acting_on(store, main, notice.about.as_deref().as_slice()).await?;
-    if acting != main || lane_of(notice) == Lane::Front {
-        return Ok(acting);
+    let about = notice.about.as_deref();
+    let acting = acting_on(store, main, about.as_slice()).await?;
+    let front = lane_of(notice) == Lane::Front;
+    if acting != main {
+        let asked = about.is_some_and(|a| a.starts_with(ASK));
+        let actor = store.conversation(acting).await?;
+        let theirs = !front || asked || !actor.is_some_and(|c| c.is_watch());
+        return Ok(if theirs { acting } else { main });
+    }
+    if front || store.noticed(main, &notice.dedupe).await?.is_some() {
+        return Ok(main);
     }
     Ok(watching(store, main).await?.map_or(main, |w| w.id))
 }
@@ -350,25 +359,26 @@ pub(crate) async fn noticed(
     if let Some(notice) = store.noticed(main, dedupe).await? {
         return Ok(Some(notice));
     }
-    let watch = store
-        .children(main, true)
-        .await?
-        .into_iter()
-        .find(|c| c.child.as_ref().is_some_and(|k| k.watch));
-    match watch {
+    match watch_of(store, main).await? {
         Some(watch) => store.noticed(watch.id, dedupe).await,
         None => Ok(None),
     }
 }
 
+/// `main`'s Watch, however it stands: a family has one at most.
+pub(crate) async fn watch_of(store: &dyn BossStore, main: Uuid) -> Result<Option<Conversation>> {
+    Ok(store
+        .children(main, true)
+        .await?
+        .into_iter()
+        .find(Conversation::is_watch))
+}
+
 /// `main`'s Watch while it watches: open, and not paused with its
 /// family's channels off.
 pub(crate) async fn watching(store: &dyn BossStore, main: Uuid) -> Result<Option<Conversation>> {
-    Ok(store.children(main, false).await?.into_iter().find(|c| {
-        c.child
-            .as_ref()
-            .is_some_and(|k| k.watch && k.state == ChannelState::Open)
-            && c.pause.as_ref().is_none_or(|p| p.why != PauseWhy::Channels)
+    Ok(watch_of(store, main).await?.filter(|c| {
+        c.is_open_watch() && c.pause.as_ref().is_none_or(|p| p.why != PauseWhy::Channels)
     }))
 }
 
@@ -377,9 +387,6 @@ fn watch_anchor(main: Uuid) -> String {
     Uuid::new_v5(&main, b"watch").to_string()
 }
 
-/// What Desk's list of a family's children names its Watch.
-pub(crate) const WATCH_TITLE: &str = "Watching the sessions outside your channels";
-
 /// `main`'s Watch, open: made, or opened again, when it has none
 /// ([`keep_watch`]).
 pub(crate) async fn kept_watch(
@@ -387,16 +394,9 @@ pub(crate) async fn kept_watch(
     sessions: &dyn SessionStore,
     main: &Conversation,
 ) -> Result<Conversation> {
-    let open = bosses
-        .store
-        .children(main.id, false)
+    let open = watch_of(bosses.store.as_ref(), main.id)
         .await?
-        .into_iter()
-        .find(|c| {
-            c.child
-                .as_ref()
-                .is_some_and(|k| k.watch && k.state == ChannelState::Open)
-        });
+        .filter(Conversation::is_open_watch);
     match open {
         Some(watch) => Ok(watch),
         None => keep_watch(bosses, sessions, main).await,
@@ -429,10 +429,12 @@ pub(crate) async fn keep_watch(
     Ok(watch)
 }
 
-/// Tells the person's Desks, on every replica, that `c`, a child, begins a
-/// turn on `batch` they didn't start there: none of it is their words.
+/// Tells the person's Desks, on every replica, that `c`, a child Desk
+/// shows, begins a turn on `batch` they didn't start there: none of it is
+/// their words. Watch's thread no Desk shows.
 pub(crate) async fn turning(c: &Conversation, batch: &[Notice]) {
-    let (Some(anchor), Some(push)) = (c.anchor(), crate::session_push::installed()) else {
+    let shown = c.anchor().filter(|_| !c.is_watch());
+    let (Some(anchor), Some(push)) = (shown, crate::session_push::installed()) else {
         return;
     };
     if batch.iter().any(|n| n.notice.kind == NoticeKind::Person) {
@@ -903,9 +905,10 @@ pub(crate) async fn turn_of(store: &dyn BossStore, c: &Conversation) -> Result<T
     })
 }
 
-/// What a channel refused for what another acts on is told to do instead.
-const ASK_MAIN: &str =
-    "tell main with crew.channel tell and wake: true, so it can hand it to you or tell the one acting on it.";
+/// What a channel refused for what another acts on is told to do instead:
+/// what it tells main is Watch's lane ([`lane`]).
+const ASK_WATCH: &str =
+    "tell Watch with crew.channel tell and wake: true, so it sees to it with the one acting on it.";
 /// What a thread refused so is told to do instead: it tells main nothing.
 const ASK_THERE: &str = "tell the person it is in hand there.";
 /// What Watch refused so is told to do instead: it tells main nothing.
@@ -916,7 +919,7 @@ fn instead(c: &Conversation) -> &'static str {
     match c.child.as_ref() {
         Some(k) if k.is_thread() => ASK_THERE,
         Some(k) if k.watch => LEAVE_IT,
-        _ => ASK_MAIN,
+        _ => ASK_WATCH,
     }
 }
 

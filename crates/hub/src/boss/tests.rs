@@ -81,12 +81,6 @@ fn all_day(c: Cadence) -> Cadence {
     }
 }
 
-/// [`conversing`] over the person's own scope, all day as it happens:
-/// each word of its boss's to the person posted as it is said.
-fn as_it_happens() -> String {
-    written(&all_day(Cadence::preset("as_it_happens").unwrap()))
-}
-
 /// A scenario's Postgres: Desk's pool, and the boss store on the same
 /// database, with what reaches its rows.
 async fn on_postgres<F, Fut>(test: F)
@@ -417,6 +411,13 @@ impl Hub {
             self.overseer.sessions.find(DESK_CHANNEL, PERSON).unwrap(),
             said,
         )
+    }
+
+    /// How often `said` was told `c`'s person: posted in their DM, or held
+    /// or kept for them, as Watch's words but the urgent are (DW-1302 H1).
+    async fn told(&self, c: &Conversation, said: &str) -> usize {
+        let held = self.bosses.store.held(c.root()).await.unwrap();
+        self.posted(said) + held.iter().filter(|h| h.text.contains(said)).count()
     }
 
     /// The rows saying `said` in `c`'s own session: main's DM, or the
