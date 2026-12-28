@@ -2885,24 +2885,6 @@ async fn a_settle_failing_after_a_reply_lands_later_and_the_words_are_not_given_
     assert_eq!(fake.inputs().len(), 1, "{:?}", fake.inputs());
 }
 
-#[test]
-fn each_step_is_timed_from_the_one_before_it_and_parted_where_asked() {
-    let at = |ms| DateTime::UNIX_EPOCH + chrono::Duration::milliseconds(ms);
-    let marks = Marks(vec![
-        ("live", at(120)),
-        ("prompt", at(920)),
-        ("tools", at(900)),
-    ]);
-    assert_eq!(marks.taken(at(0)), "live=120,prompt=800,tools=0");
-    assert_eq!(Marks::default().taken(at(0)), "");
-    let [by, after] = marks.parted(Some(at(900)));
-    assert_eq!(by.taken(at(0)), "live=120,tools=780");
-    assert_eq!(after.taken(at(900)), "prompt=20");
-    let [all, none] = marks.parted(None);
-    assert_eq!(all.taken(at(0)), marks.taken(at(0)));
-    assert_eq!(none.taken(at(0)), "");
-}
-
 /// DW-1302: a turn that ends before it runs is timed too, step by step
 /// from its claim, as one that runs is.
 #[tokio::test]
@@ -2931,4 +2913,73 @@ async fn a_turn_ending_before_it_runs_is_timed_from_its_claim() {
     let at = |step: &str| line.find(step).unwrap_or_else(|| panic!("{step}: {line}"));
     assert!(steps.windows(2).all(|w| at(w[0]) < at(w[1])), "{line}");
     assert!(!line.contains("shown="), "{line}");
+}
+
+/// DW-1302: a settling write is tried again only while the store is away
+/// for a moment; one the store refuses fails at once.
+#[tokio::test]
+async fn only_a_write_the_store_was_away_for_is_tried_again() {
+    let store: Arc<dyn BossStore> = Arc::new(MemoryBossStore::default());
+    let r = runner(&store, &Fake::new(&Fleet::default(), true, []));
+    let until = tokio::time::Instant::now() + Duration::from_secs(5);
+    let tries = std::sync::atomic::AtomicUsize::new(0);
+    let tried = &|| tries.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+
+    let refused = r
+        .landed(until, "refused", move || async move {
+            tried();
+            Err::<(), _>(eyre::eyre!("violates a check"))
+        })
+        .await;
+    assert!(refused.is_err());
+    assert_eq!(tries.swap(0, std::sync::atomic::Ordering::SeqCst), 1);
+
+    let landed = r
+        .landed(until, "away", move || async move {
+            match tried() {
+                1 | 2 => Err(workforce_postgres::PostgresError::Pool("no slot".into()).into()),
+                n => Ok(n),
+            }
+        })
+        .await;
+    assert_eq!(landed.unwrap(), 3);
+}
+
+/// DW-1302: a store away for longer than a turn's settling deadline is
+/// given up on by it, not tried for ever.
+#[tokio::test]
+async fn a_write_the_store_stays_away_for_is_given_up_at_the_deadline() {
+    let store: Arc<dyn BossStore> = Arc::new(MemoryBossStore::default());
+    let r = runner(&store, &Fake::new(&Fleet::default(), true, []));
+    let began = tokio::time::Instant::now();
+    let away = r
+        .landed(began + Duration::from_millis(600), "away", || async {
+            Err::<(), _>(workforce_postgres::PostgresError::Pool("no slot".into()).into())
+        })
+        .await;
+    assert!(away.is_err());
+    assert!(
+        began.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        began.elapsed()
+    );
+}
+
+/// DW-1302: a run's settling has its own time from the run's end, however
+/// long the run before it took to settle.
+#[tokio::test]
+async fn a_run_s_settling_is_timed_from_its_own_end() {
+    let memory = Arc::new(MemoryBossStore::default());
+    let store = Arc::clone(&memory) as Arc<dyn BossStore>;
+    let fake = Fake::new(&Fleet::default(), true, []);
+    let r = runner(&store, &fake);
+    let c = conversation(store.as_ref()).await;
+    let turn = BossTurn::new("t".into(), &[]);
+    let gives = tokio::sync::Mutex::new(Gives::default());
+    let work = Work::coordination(&c.key.agent, &c.key.person, "Desk");
+    let mut until = tokio::time::Instant::now();
+    memory.fail_settles(1);
+    let ended = r.ran(&c, "go", &turn, &gives, work, &mut until).await;
+    assert!(matches!(ended, Ok(Ended::Kept { .. })));
+    assert!(until > tokio::time::Instant::now());
 }

@@ -225,7 +225,8 @@ impl PostgresConfig {
         cfg.keepalives_idle(Duration::from_secs(30));
         cfg.keepalives_interval(Duration::from_secs(10));
         cfg.keepalives_retries(3);
-        if let Some(within) = self.unacknowledged_within {
+        let unset = cfg.get_tcp_user_timeout().is_none();
+        if let Some(within) = self.unacknowledged_within.filter(|_| unset) {
             cfg.tcp_user_timeout(within);
         }
 
@@ -318,6 +319,18 @@ mod tests {
                 default_unacknowledged_within().as_ref()
             );
         }
+        let own = PostgresConfig {
+            enabled: true,
+            url: Some("postgres://wf@db.internal/workforce?tcp_user_timeout=5".to_string()),
+            ..PostgresConfig::default()
+        };
+        assert_eq!(
+            own.to_tokio_postgres_config()
+                .unwrap()
+                .get_tcp_user_timeout(),
+            Some(&std::time::Duration::from_secs(5)),
+            "a url's own is kept"
+        );
     }
 
     #[test]

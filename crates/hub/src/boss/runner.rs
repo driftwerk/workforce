@@ -17,6 +17,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+use workforce_common::marks::Marks;
 use workforce_common::oversight::Cadence;
 use workforce_common::session::BOARD_HEAD;
 use workforce_desk::update::MentionedUpdate;
@@ -72,8 +73,9 @@ const NOTE_SHOWN: usize = 300;
 /// What a stalled turn is logged and counted as failing with.
 const STALLED: &str = "it went silent too long, so it was cut";
 /// The first and the longest wait between tries of a write that settles
-/// what a turn ran on, and how long it is tried for: through a store away
-/// for a while, never for ever at one that refuses it.
+/// what a turn ran on, and how long after each run ends all of them are
+/// tried for: through a store away for a while, and within the turn's
+/// claim.
 const LANDING_FIRST: Duration = Duration::from_millis(250);
 const LANDING_MOST: Duration = Duration::from_secs(30);
 const LANDING_FOR: Duration = Duration::from_secs(10 * 60);
@@ -786,14 +788,19 @@ impl Runner {
             turn.carries_board(len);
         }
         timing.begins(&turn);
-        let ended = self.ran(c, &input, &turn, gives, work.clone()).await?;
+        let mut until = tokio::time::Instant::now() + LANDING_FOR;
+        let ended = self
+            .ran(c, &input, &turn, gives, work.clone(), &mut until)
+            .await?;
         timing.ends(how(&ended));
         if !matches!(ended, Ended::Kept { .. }) && self.retired_now(c).await? {
             return Ok(true);
         }
         Ok(match &ended {
             Ended::Kept { closing, .. } => {
-                let stopped = self.closed(c, &turn, closing, gives, work).await?;
+                let stopped = self
+                    .closed(c, &turn, closing, gives, work, &mut until)
+                    .await?;
                 let after = self.hands.context(c).await?;
                 self.hands
                     .keep_context(c, &Held::kept(&after, given))
@@ -875,7 +882,8 @@ impl Runner {
     }
 
     /// Runs `turn` of `c` on `input` within `work`, given what comes for `c`
-    /// meanwhile, and settles what it was given as it ended.
+    /// meanwhile, and settles what it was given as it ended, by `until`, set
+    /// as its run ends so every run's settling has the same time.
     async fn ran(
         &self,
         c: &Conversation,
@@ -883,6 +891,7 @@ impl Runner {
         turn: &Arc<BossTurn>,
         gives: &tokio::sync::Mutex<Gives>,
         work: Work,
+        until: &mut tokio::time::Instant,
     ) -> Result<Ended> {
         let store = self.bosses.store.as_ref();
         *gives.lock().await = Gives {
@@ -890,30 +899,32 @@ impl Runner {
             follow_ups: Vec::new(),
         };
         let ended = self.hands.run(c, input, turn, work).await;
+        *until = tokio::time::Instant::now() + LANDING_FOR;
+        let until = *until;
         let gives = std::mem::take(&mut *gives.lock().await);
         if let Ended::Kept {
             out_of_rounds: true,
             ..
         } = &ended
         {
-            self.goes_on(c, turn).await?;
+            self.goes_on(c, turn, until).await?;
         }
         for id in std::iter::once(turn.id()).chain(gives.follow_ups.iter().map(String::as_str)) {
             match &ended {
                 Ended::Kept { took, .. } if id == turn.id() || took.contains(&given_as(id)) => {
-                    self.landed("settle", move || store.settle(c.id, id))
+                    self.landed(until, "settle", move || store.settle(c.id, id))
                         .await?
                 }
                 Ended::Kept { .. } | Ended::Unrun => {
                     let untaken = &turn.given_in(&given_as(id));
-                    self.landed("withdraw", move || async move {
+                    self.landed(until, "withdraw", move || async move {
                         work::asks::untaken(store, c, untaken).await?;
                         store.withdraw(c.id, id).await
                     })
                     .await?
                 }
                 Ended::Stopped | Ended::Cut | Ended::Stalled | Ended::Failed(_) => {
-                    self.landed("release", move || store.release(c.id, Some(id)))
+                    self.landed(until, "release", move || store.release(c.id, Some(id)))
                         .await?
                 }
             };
@@ -921,22 +932,26 @@ impl Runner {
         Ok(ended)
     }
 
-    /// Tries `write` until it lands, waiting longer each time, for
-    /// [`LANDING_FOR`] or until the hub stops: once a turn has run, what it
-    /// ran on is settled through a store away for a while, never left to be
-    /// given again.
-    async fn landed<T, W>(&self, what: &'static str, write: impl Fn() -> W) -> Result<T>
+    /// Tries `write` until it lands, waiting longer each time, until
+    /// `until` or the hub stops: once a turn has run, what it ran on is
+    /// settled through a store away for a while, never left to be given
+    /// again. A write the store refuses fails at once.
+    async fn landed<T, W>(
+        &self,
+        until: tokio::time::Instant,
+        what: &'static str,
+        write: impl Fn() -> W,
+    ) -> Result<T>
     where
         W: std::future::Future<Output = Result<T>>,
     {
-        let until = tokio::time::Instant::now() + LANDING_FOR;
         let mut wait = LANDING_FIRST;
         loop {
             let error = match write().await {
                 Ok(done) => return Ok(done),
                 Err(e) => e,
             };
-            if tokio::time::Instant::now() + wait > until {
+            if !passing(&error) || tokio::time::Instant::now() + wait > until {
                 return Err(error);
             }
             tracing::warn!(write = what, error = %format!("{error:#}"), retry_in = ?wait, "a write settling a boss turn didn't land: it is tried again");
@@ -951,7 +966,12 @@ impl Runner {
     /// Keeps for `c`'s next turn that `turn` ran out of rounds, before what
     /// it was given is done with: as from the phone `turn` was held to, if
     /// one's, so what goes on may do no more than it might.
-    async fn goes_on(&self, c: &Conversation, turn: &BossTurn) -> Result<()> {
+    async fn goes_on(
+        &self,
+        c: &Conversation,
+        turn: &BossTurn,
+        until: tokio::time::Instant,
+    ) -> Result<()> {
         let Some(notice) = turn.goes_on(c.id) else {
             tracing::warn!(conversation = %c.id, turn = turn.id(), "a boss's turns keep running out of rounds: no further one goes on");
             return Ok(());
@@ -960,7 +980,7 @@ impl Runner {
         let limited = self.hands.limited(phones.clone()).await;
         let phone = limited.iter().chain(&phones).next().copied();
         let (store, notice) = (self.bosses.store.as_ref(), &notice);
-        self.landed("go on", move || {
+        self.landed(until, "go on", move || {
             workforce_desk::phone::speaking(phone, store.record(notice))
         })
         .await?;
@@ -979,13 +999,14 @@ impl Runner {
         closing: &Closing,
         gives: &tokio::sync::Mutex<Gives>,
         work: Work,
+        until: &mut tokio::time::Instant,
     ) -> Result<bool> {
         let Closing::Unanswered(owed) = closing else {
             return Ok(false);
         };
         let store = self.bosses.store.as_ref();
         let numbered = self
-            .landed("number", move || store.begin_turn(c.id))
+            .landed(*until, "number", move || store.begin_turn(c.id))
             .await?;
         let again = BossTurn::answering_for(
             super::newer_word::turn_id(c.id, numbered),
@@ -993,12 +1014,21 @@ impl Runner {
             owed.clone(),
         );
         let answering = &super::newer_word::answering(again.id());
-        self.landed("regive", move || store.regive(c.id, turn.id(), answering))
-            .await?;
+        self.landed(*until, "regive", move || {
+            store.regive(c.id, turn.id(), answering)
+        })
+        .await?;
         let ended = self
-            .ran(c, &super::closing::unanswered(c, owed), &again, gives, work)
+            .ran(
+                c,
+                &super::closing::unanswered(c, owed),
+                &again,
+                gives,
+                work,
+                until,
+            )
             .await;
-        self.landed("settle", move || store.settle(c.id, answering))
+        self.landed(*until, "settle", move || store.settle(c.id, answering))
             .await?;
         match ended? {
             Ended::Kept {
@@ -1368,6 +1398,20 @@ impl Drop for Timing {
     }
 }
 
+/// Whether `error` may pass if what failed is tried again: the store was
+/// away for a moment, not refusing it.
+#[cfg(any(feature = "postgres", test))]
+fn passing(error: &eyre::Report) -> bool {
+    error.chain().any(workforce_postgres::is_transient)
+}
+
+/// Whether `error` may pass if what failed is tried again: never, where
+/// the only store is the process's own.
+#[cfg(not(any(feature = "postgres", test)))]
+fn passing(_: &eyre::Report) -> bool {
+    false
+}
+
 /// How `ended` is said in a turn's timing.
 fn how(ended: &Ended) -> &'static str {
     match ended {
@@ -1377,42 +1421,6 @@ fn how(ended: &Ended) -> &'static str {
         Ended::Unrun => "unrun",
         Ended::Stalled => "stalled",
         Ended::Failed(_) => "failed",
-    }
-}
-
-/// The steps something reached, each as it was reached.
-#[derive(Debug, Default)]
-pub(super) struct Marks(Vec<(&'static str, DateTime<Utc>)>);
-
-impl Marks {
-    pub(super) fn reached(&mut self, step: &'static str) {
-        self.0.push((step, Utc::now()));
-    }
-
-    /// Those reached by `at`, and those after it: all of them while `at`
-    /// hasn't come.
-    pub(super) fn parted(&self, at: Option<DateTime<Utc>>) -> [Self; 2] {
-        let (by, after) = self
-            .0
-            .iter()
-            .copied()
-            .partition(|(_, reached)| at.is_none_or(|at| *reached <= at));
-        [Self(by), Self(after)]
-    }
-
-    /// How long each took, each from the one before it and the first from
-    /// `from`, as `step=ms`.
-    pub(super) fn taken(&self, from: DateTime<Utc>) -> String {
-        self.0
-            .iter()
-            .scan(from, |last, (step, at)| {
-                let ms = (*at - std::mem::replace(last, *at))
-                    .num_milliseconds()
-                    .max(0);
-                Some(format!("{step}={ms}"))
-            })
-            .collect::<Vec<_>>()
-            .join(",")
     }
 }
 

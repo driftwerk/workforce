@@ -18,10 +18,10 @@ use uuid::Uuid;
 use workforce_agent::runner::{ProgressEvent, RunResult, StreamDiscardReason, ToolInvocation};
 use workforce_agent::security::monitor::keeps_its_own;
 use workforce_common::channels::desk::{DeskMark, Weight};
+use workforce_common::marks::Marks;
 use workforce_common::session::{estimate_tokens, MessageRole, Session, SessionMessage, WordsAt};
 
 use super::liveness::Liveness;
-use super::runner::Marks;
 use super::store::{BossStore, Conversation, NewNotice, Notice, NoticeKind};
 use super::work::asks;
 use crate::desk_crew::conversing::{route, Call};

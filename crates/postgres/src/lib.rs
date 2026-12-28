@@ -46,7 +46,7 @@ mod migrations;
 mod pool;
 
 #[cfg(feature = "postgres")]
-pub use error::PostgresError;
+pub use error::{is_transient, PostgresError};
 #[cfg(feature = "postgres")]
 pub use held::HeldTransaction;
 #[cfg(feature = "postgres")]
