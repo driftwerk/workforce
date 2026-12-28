@@ -1162,7 +1162,10 @@ impl Conversations for HubConversations {
             channel,
             cursor,
             limit,
-            &inward_of(&self.0, &owner, agent).await,
+            &match workforce_core::desk::dm_thread_parent(channel) {
+                Some(_) => HashSet::new(),
+                None => inward_of(&self.0, &owner, agent).await,
+            },
         )?;
         if let Some(crew) = crate::desk_crew::for_state(&self.0) {
             with_extras(crew.desk(), &mut page).await;

@@ -455,10 +455,8 @@ async fn owed(
         .collect()
 }
 
-/// Delivers the reply of `turn` of `c`, which left `result`, to the person
-/// ([`reply`]) as `teller` tells them: kept as its reply on their asks,
-/// closing the one it finished. The id it was told as, when it was
-/// ([`delivered`]).
+/// The id [`delivered`]'s reply was told as, when it was.
+#[cfg(test)]
 pub(crate) async fn deliver(
     teller: &Teller,
     store: &dyn BossStore,
@@ -471,9 +469,12 @@ pub(crate) async fn deliver(
         .map(|reply| reply.id)
 }
 
-/// [`deliver`]'s reply, when it was told. Tried [`TRIES`] times; past them
-/// the asks it answers are left unreplied, so the turn closes unanswered
-/// and the person is told, as the runner sees to for any turn that does.
+/// Delivers the reply of `turn` of `c`, which left `result`, to the person
+/// ([`reply`]) as `teller` tells them: kept as its reply on their asks,
+/// closing the one it finished. The reply, when it was told. Tried
+/// [`TRIES`] times; past them the asks it answers are left unreplied, so
+/// the turn closes unanswered and the person is told, as the runner sees
+/// to for any turn that does.
 pub(crate) async fn delivered(
     teller: &Teller,
     store: &dyn BossStore,
