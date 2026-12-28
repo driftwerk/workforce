@@ -123,9 +123,7 @@ impl CrewHub {
         let (Some(bosses), Some(c)) = (self.bosses(), self.conversation_of_plan(p).await) else {
             return false;
         };
-        bosses
-            .store
-            .noticed(c.id, &settled_dedupe(p))
+        crate::boss::channels::noticed(bosses.store.as_ref(), c.id, &settled_dedupe(p))
             .await
             .inspect_err(|e| tracing::warn!(plan = %p.id, error = %format!("{e:#}"), "whether a settled plan's boss was told wasn't read"))
             .map_or(true, |told| told.is_some())

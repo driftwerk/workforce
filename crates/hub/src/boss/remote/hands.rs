@@ -205,6 +205,10 @@ impl Hands for RemoteHands {
         crate::boss::dm::show(self.session(c)?.0.sessions.as_ref(), c.id, given)
     }
 
+    async fn watch(&self, _: &Conversation) -> Result<Option<Conversation>> {
+        Ok(None)
+    }
+
     async fn run(&self, c: &Conversation, input: &str, turn: &Arc<BossTurn>, work: Work) -> Ended {
         let Some((state, service, session)) = self.boss(c) else {
             return Ended::Failed(format!("the group's boss conversation {} is gone", c.id));
@@ -318,12 +322,12 @@ impl Hands for RemoteHands {
     /// helpers of its own here: nothing to keep up after its turns.
     async fn keep_up(&self, _: &Conversation) {}
 
-    async fn stop_retired(&self, retired: &[Conversation]) {
-        let service = retired
+    async fn stop_turns(&self, children: &[Conversation]) {
+        let service = children
             .first()
             .zip(self.state.upgrade())
             .and_then(|(c, state)| state.registry.get(&c.key.agent));
-        hands::stopped_retired(service.as_deref(), retired).await;
+        hands::stopped_turns(service.as_deref(), children).await;
     }
 
     fn timezone(&self) -> Tz {

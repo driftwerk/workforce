@@ -110,7 +110,8 @@ impl ChannelTool {
             (Act::List, _) => list(&r, input).await,
             (Act::Tell, true) => tell_main_of(&r, input).await,
             (Act::Read, true) => read(&r, r.main.id, SeedScope::Main, input),
-            (_, true) => Err("Only your main conversation does that: tell it what you need with crew.channel tell and wake: true.".into()),
+            (_, true) if r.c.is_watch() => Err(WATCH_ACTS_ITSELF.into()),
+            (_, true) => Err("Only your main conversation does that: tell Watch what you need with crew.channel tell and wake: true.".into()),
             (Act::Open | Act::Hand | Act::Promote | Act::Move, false) => Err(RETIRED.into()),
             (Act::Take, false) => taken(&r, input).await,
             (Act::Tell, false) => told(&r, input).await,
@@ -176,11 +177,15 @@ async fn told(r: &Reached<'_>, input: &Value) -> Result<String, String> {
     Ok(format!("Told {name}."))
 }
 
-/// A channel's words for main; a thread, the person's own place, tells it
-/// nothing.
+/// A channel's or a helper's words for its family, which Watch hears
+/// ([`crate::boss::inbox::lane`]); a thread, the person's own place, and Watch itself
+/// tell it nothing.
 async fn tell_main_of(r: &Reached<'_>, input: &Value) -> Result<String, String> {
     if r.c.child.as_ref().is_some_and(Child::is_thread) {
         return Err("Not told: a thread of your DM is the person's own place and tells main nothing; answer the person here.".into());
+    }
+    if r.c.child.as_ref().is_some_and(|k| k.watch) {
+        return Err(WATCH_TELLS_NOTHING.into());
     }
     let text = words(input)?;
     let key = format!("{}:{}", r.c.latest_turn(), said_once(&r.c, text));
@@ -191,8 +196,15 @@ async fn tell_main_of(r: &Reached<'_>, input: &Value) -> Result<String, String> 
     tell_main(r.bosses, &r.c, event, &key, text)
         .await
         .map_err(unkept)?;
-    Ok("Told main.".into())
+    Ok("Told Watch.".into())
 }
+
+/// What Watch is answered when it would do one of main's acts on its
+/// channels: take, close, open, hand, promote or move.
+const WATCH_ACTS_ITSELF: &str = "Not done: that is main's, and main hears only the person. Act on what you watch yourself: start and steer helpers with crew.helper.";
+
+/// What Watch is answered when it would tell main something.
+const WATCH_TELLS_NOTHING: &str = "Not told: main hears only the person, and its board shows what you do. Act on it yourself, and tell the person only what is theirs.";
 
 /// What was said lately in the conversation `id`, since the `since` given.
 fn read(r: &Reached<'_>, id: Uuid, scope: SeedScope, input: &Value) -> Result<String, String> {

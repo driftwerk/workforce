@@ -5,7 +5,7 @@
 //! request beside main and the rest, durable as every child is: its inbox
 //! and transcript are kept, any replica runs its turns, one at a time, in
 //! a pool of slots of its own. It answers the person under their message,
-//! and main hears it did without being woken.
+//! and Watch hears it did without being woken.
 
 mod tool;
 
@@ -163,14 +163,14 @@ fn logged(main: Uuid, helper: &Conversation, ask: &WorkItem, what: &str) {
     );
 }
 
-/// Gives `helper` the words `text` of `main`'s running turn, and the ask
-/// `ask` when it names one, to act on now: given to its running turn as a
-/// follow-up, or to its next; once however often the same turn says them
-/// to it as started. Whether it was told: not once it has ended, one that
+/// Gives `helper` the words `text` of `by`'s running turn, main's or its
+/// Watch's, said as theirs, and the ask `ask` when it names one, to act on
+/// now: given to its running turn as a follow-up, or to its next; once
+/// however often the same turn says them to it as started. Whether it was told: not once it has ended, one that
 /// ended meanwhile ended again unless it was started again since.
 pub(crate) async fn tell(
     bosses: &Bosses,
-    main: &Conversation,
+    by: &Conversation,
     helper: &Conversation,
     text: &str,
     ask: Option<&WorkItem>,
@@ -189,21 +189,25 @@ pub(crate) async fn tell(
             return Ok(false);
         }
     }
+    let from = match by.is_watch() {
+        true => channels::WATCH_NAME,
+        false => "Main",
+    };
     let words = match ask {
         Some(ask) => format!(
-            "Main: {text}\nIt hands you ask {} too, which the person wrote:\n{}",
+            "{from}: {text}\nIt hands you ask {} too, which the person wrote:\n{}",
             work::handle(ask.id),
             quoted_own(words_of(ask), "the person")
         ),
-        None => format!("Main: {text}"),
+        None => format!("{from}: {text}"),
     };
     let said = Uuid::new_v5(&helper.id, words.as_bytes());
     let notice = NewNotice {
         conversation: helper.id,
         kind: NoticeKind::Handed,
         source: "boss".into(),
-        about: Some(channels::about(main.id)),
-        dedupe: format!("{FROM_MAIN}{}:{starts}:{said}", main.latest_turn()),
+        about: Some(channels::about(by.id)),
+        dedupe: format!("{FROM_MAIN}{}:{starts}:{said}", by.latest_turn()),
         text: words,
         at: store.now().await?,
         digest: None,
@@ -342,8 +346,8 @@ async fn finished(bosses: &Bosses, helper: &Conversation, ask: &WorkItem) -> Res
 }
 
 /// `helper`, whose turn failed with `error`: ended as answered when its ask
-/// is closed, else ended, its request main's again, and main woken to tell
-/// the person and start it again if it should. Left be when it was started
+/// is closed, else ended, its request main's again, and its family woken
+/// to tell the person and start it again if it should. Left be when it was started
 /// again meanwhile.
 pub(crate) async fn failed(bosses: &Bosses, helper: &Conversation, error: &str) -> Result<()> {
     let own = ask_of(bosses.store.as_ref(), helper).await?;

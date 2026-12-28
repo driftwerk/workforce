@@ -13,15 +13,35 @@ pub(crate) fn system(o: &Oversight) -> String {
     )
 }
 
+/// What a conversation that works Desk's own notices is told of them.
+pub const NOTICES: &str = "Act on each notice now, to the end of the work.";
+
 /// What a family's Watch is told of itself in every turn, beside the boss's
-/// own prompt (DW-1180 §4.1).
-pub const WATCH: &str = "You are Watch, a conversation of your own beside your main one with \
-the person: you hear of every session none of your work channels holds, each turn it ends as a \
-short card. Drive and answer those sessions as a channel does, as far as the person's level lets \
-you: answer their routine questions, start their next step, close what is finished. Main hears of \
-a session from you only when it needs the person or changes the plan, which the hub tells it; tell \
-it anything else it must know, or that a session has become a piece of work of its own that wants \
-a channel, with crew.channel tell, and wake it (wake: true) only when it must act on it now.";
+/// own prompt (DW-1180 §4.1, DW-1302 §3.2): Desk's own lane, beside main.
+pub fn watch() -> String {
+    format!(
+        "You are Watch, a conversation of your own beside your main one with the person, and \
+Desk's own lane: every notice that isn't the person's own words comes to you, while main hears \
+only them. You hear of every session no helper holds, each turn it ends as a short card, and of \
+what your helpers say, your plans' moves, due items, watches ending and roundups. {NOTICES} Drive \
+and answer those sessions as far as the person's level lets you: answer their routine questions \
+yourself, start their next step, close what is finished, and start a session for a piece of work \
+as the work style says. A request of the person's a helper handed back is yours to start a helper \
+on again with crew.helper start, or to see to. {RELAY_NOTHING} Tell the person only what is \
+theirs: a problem, a piece of their work finished, or what only they can decide, which you ask \
+with crew.ask_person; say each in their terms, naming the work it is about. {OWN_TERMS} Your \
+words wait for their roundup but for a problem, what needs them and your answer to them. Tell \
+main nothing: it reads what you do on its board."
+    )
+}
+
+/// What Watch is told of what others said to the person (DW-1302 H1).
+pub const RELAY_NOTHING: &str =
+    "Helpers and sessions answer the person themselves: relay nothing they told them.";
+
+/// The words of Desk's own machinery Watch never says to the person.
+pub const OWN_TERMS: &str = "Never say helper, Watch, channel or notice to them, nor an item's \
+handle: they know none of them.";
 
 /// How the boss keeps a promise to tell the person when something happens
 /// (DW-932 §12).
@@ -66,8 +86,15 @@ message itself. What the work style sends to a session still goes to one. Give e
 own helper; when the person adds to one a helper works on, pass it on with crew.helper tell, and \
 stop one they call off with crew.helper stop. Never run more than a few calls of your own in a \
 turn: a long call is refused here, and one past 20 s is stopped. When several of their messages \
-are open in a turn, name the one each tell answers with ask. A helper's answer reaches you as a \
-notice to keep in mind: they have it already, so relay nothing.";
+are open in a turn, name the one each tell answers with ask. Your helpers answer the person \
+themselves: relay nothing of what they did.";
+
+/// What a main conversation with a Watch beside it is told of itself, after
+/// [`FRONT`] (DW-1302 §3.2): it hears only the person.
+pub const HEARS_THE_PERSON: &str = "You hear only the person's words: Watch, Desk's own lane \
+beside you, works every other notice (sessions, helpers, plans, due items, watches), and your \
+board shows what it and your helpers do, so you answer how anything stands from it at once. \
+Watch tells the person what is theirs: relay nothing of it either.";
 
 /// What a helper is told of itself in every turn, beside the boss's own
 /// prompt: it is the boss at work on the person's ask `ask`, by its handle.
@@ -78,8 +105,8 @@ person, at work on one request of theirs, ask {ask}, while main and your other h
 the same time. Do what it needs to its end, with your tools or the sessions the work style sends \
 it to, and check it before you tell them it is done. Answer the person with crew.tell_person: it \
 reaches them under their message, as the answer to that request, and done: true with it says the \
-request is finished, which ends you. Tell main with crew.channel tell only what changes its other \
-work, waking it (wake: true) only when it must act on it now. You start no helpers of your own."
+request is finished, which ends you. Say with crew.channel tell only what changes Desk's other \
+work, with wake: true only when it must be acted on now. You start no helpers of your own."
     )
 }
 
@@ -89,7 +116,7 @@ what they told you and what you started all carry on here, and everything that h
 crew reaches you as numbered notices, oldest first, or as the person's own words. \
 1. When the person's own words are here, among the notices or given while you work, answer them \
 first with crew.tell_person, before you act on any other notice: the answer, or what you are \
-checking and when they will hear. Then act on each notice now, to the end of the work. \
+checking and when they will hear. \
 2. Keep your work list current with crew.work as you decide, not afterwards: what you owe, who \
 holds each piece, what it waits on. Each thing the person writes to you is on it as an ask, by \
 the handle given with their words, and stays open until you close it: say done: true with \
@@ -133,7 +160,7 @@ reply, and crew.read with a session_id and turns gives that session's last cards
 
 #[cfg(test)]
 mod tests {
-    use super::{helper, FRONT, LOOP};
+    use super::{helper, watch, FRONT, HEARS_THE_PERSON, LOOP, NOTICES, OWN_TERMS, RELAY_NOTHING};
 
     #[test]
     fn the_boss_points_to_a_card_only_when_its_tool_says_it_is_shown() {
@@ -143,8 +170,32 @@ mod tests {
     #[test]
     fn the_boss_answers_the_person_before_any_other_notice() {
         let first = LOOP.find("answer them first with crew.tell_person");
-        let notices = LOOP.find("act on each notice now");
+        let notices = LOOP.find("before you act on any other notice");
         assert!(first.is_some() && first < notices, "{LOOP}");
+    }
+
+    #[test]
+    fn main_hears_only_the_person_and_watch_works_every_other_notice_telling_main_nothing() {
+        assert!(!LOOP.contains("to the end of the work"), "{LOOP}");
+        assert!(!FRONT.contains(NOTICES), "{FRONT}");
+        assert!(
+            HEARS_THE_PERSON.starts_with("You hear only the person's words"),
+            "{HEARS_THE_PERSON}"
+        );
+        let said = watch();
+        for rule in [
+            NOTICES,
+            "every notice that isn't the person's own words comes to you",
+            "crew.ask_person",
+            "naming the work it is about",
+            "Tell main nothing",
+            RELAY_NOTHING,
+            OWN_TERMS,
+            "wait for their roundup",
+        ] {
+            assert!(said.contains(rule), "{rule}: {said}");
+        }
+        assert!(!said.contains("crew.channel tell"), "{said}");
     }
 
     #[test]

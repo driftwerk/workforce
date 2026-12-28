@@ -2,8 +2,9 @@
 //! whole reply and the facts read from it by rule in the change's own
 //! transaction; the light model makes its card off the person's path, on
 //! any replica ([`Digester`]). A round shows the card in place of the
-//! reply, the whole a `crew.read` away, and a channel or Watch tells main
-//! of it only when it needs the person or changes the plan ([`escalation`]).
+//! reply, the whole a `crew.read` away, and a channel tells main of it only
+//! when it needs the person or changes the plan ([`escalation`]); Watch
+//! acts on it itself.
 
 use std::collections::HashMap;
 use std::sync::LazyLock;
@@ -236,8 +237,8 @@ pub(crate) const CARDS: &str = "cards:v1";
 /// The line [`CARDS`] says.
 pub(crate) fn cards_said(_: &Cadence) -> String {
     "Desk now keeps each session's turn as a short card. The sessions your channels hold report \
-there, the rest to Watch beside you, and you hear of one here only when it needs the person or \
-changes the plan. crew.read with a turn's digest_id gives its whole reply."
+there, the rest to Watch beside you, which acts on them itself: your board shows how each \
+stands. crew.read with a turn's digest_id gives its whole reply."
         .into()
 }
 

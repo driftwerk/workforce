@@ -65,18 +65,18 @@ async fn plan_cards(b: &Boss, id: uuid::Uuid) -> usize {
 }
 
 /// The notice the boss's conversation was given known by `dedupe`, whether
-/// or not a turn took it since.
+/// or not a turn took it since, or its Watch was handed it.
 async fn told(b: &Boss, dedupe: &str) -> Option<crate::boss::store::NewNotice> {
-    b.store
-        .noticed(b.conversation, dedupe)
+    crate::boss::channels::noticed(b.store.as_ref(), b.conversation, dedupe)
         .await
         .unwrap()
         .map(|n| n.notice)
 }
 
-/// The `plan` notices waiting for the boss's conversation that say `said`.
+/// The `plan` notices waiting for the boss's conversation or its Watch
+/// that say `said`.
 async fn plan_notices(b: &Boss, said: &str) -> Vec<crate::boss::store::NewNotice> {
-    b.notices()
+    b.heard()
         .await
         .into_iter()
         .filter(|n| n.kind == NoticeKind::Plan && n.text.contains(said))

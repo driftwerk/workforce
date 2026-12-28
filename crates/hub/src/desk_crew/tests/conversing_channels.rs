@@ -93,6 +93,43 @@ async fn said_to(
     panic!("{text:?} was never told")
 }
 
+/// Watch tells main nothing and does none of main's: it is told to act on
+/// what it watches itself, not to tell Watch.
+#[tokio::test(flavor = "multi_thread")]
+async fn watch_is_refused_main_s_channel_acts_in_words_of_its_own() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (boss, _crew, _d, _llm) = overseeing_conversing_unswept(
+            dir.path(),
+            pool,
+            &conversing("act", ""),
+            Arc::clone(&store),
+        )
+        .await;
+        let main = main_of(&boss, store.as_ref(), PERSON).await;
+        let watch = store
+            .ensure_watch(Uuid::new_v4(), &main, "watch-row")
+            .await
+            .unwrap();
+        store.begin_turn(watch.id).await.unwrap();
+        let at_watch = |input: Value| call(&boss, watch.id, crate::boss::channels::NAME, input);
+        let refused = at_watch(json!({ "action": "take", "item": Uuid::new_v4().to_string() }))
+            .await
+            .unwrap_err();
+        assert!(
+            refused.starts_with("Not done: that is main's") && !refused.contains("tell Watch"),
+            "{refused}"
+        );
+        assert!(
+            at_watch(json!({ "action": "tell", "text": "Ticket 4 merged." }))
+                .await
+                .unwrap_err()
+                .starts_with("Not told: main hears only the person")
+        );
+    })
+    .await;
+}
+
 /// Main opens, hands work to, promotes and moves words to no channel, and
 /// nothing changes for asking; a channel an earlier build opened is still
 /// listed, told, read, taken back from and closed, and tells main back.

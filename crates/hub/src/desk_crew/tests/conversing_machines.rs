@@ -778,7 +778,7 @@ async fn a_ticket_whose_session_runs_on_a_machine_is_no_orphan() {
         let pumps = crate::desk_crew::relayed_work::Pumps::default();
         let swept = b.crew.conversation_notices().unwrap();
         let orphans = async || {
-            b.notices()
+            b.heard()
                 .await
                 .into_iter()
                 .filter(|n| n.kind == NoticeKind::Quiet)
