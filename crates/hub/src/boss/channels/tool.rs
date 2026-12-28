@@ -160,7 +160,7 @@ fn read(r: &Reached<'_>, id: Uuid, scope: SeedScope, input: &Value) -> Result<St
         ),
         None => None,
     };
-    Ok(said(r.sessions, id, since, scope)
+    Ok(said(r.sessions, id, since, scope, |_| false)
         .map_err(unread)?
         .unwrap_or_else(|| "Nothing was said there since.".into()))
 }
@@ -180,7 +180,7 @@ async fn beside(r: &Reached<'_>, input: &Value) -> Result<Conversation, String> 
         .filter(|c| {
             c.child
                 .as_ref()
-                .is_some_and(|k| k.parent == r.main.id && k.hears_the_person())
+                .is_some_and(|k| k.parent == r.main.id && (k.hears_the_person() || k.watch))
         })
         .ok_or_else(|| SAY.into())
 }

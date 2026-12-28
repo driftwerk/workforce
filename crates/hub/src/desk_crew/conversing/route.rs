@@ -669,7 +669,7 @@ fn own_fields(tool: &str) -> Vec<(&'static str, Value)> {
             ),
             (
                 "about",
-                json!({ "type": "string", "description": "What it is about when it isn't your answer to what they wrote: the work item's handle, or the session's id (machine/id on a machine). Needed then: the hub names it to them as their work and session. Say it in their terms: never helper, Watch, channel, notice or a handle" }),
+                json!({ "type": "string", "description": "What it is about when it isn't your answer to what they wrote: the work item's handle, or the session's id (machine/id on a machine); one of their requests makes it your answer to it. Needed then, but for a problem, what needs them or what stopped that is about nothing to name: the hub names it to them as their work and session. Say it in their terms: never helper, Watch, notice or a handle" }),
             ),
             (
                 "done",

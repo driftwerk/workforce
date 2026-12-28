@@ -157,7 +157,8 @@ async fn an_answer_names_the_requests_its_helper_holds_closed_or_open() {
 
 /// A helper is briefed with its own request's words alone: the others the
 /// person made are listed as being answered elsewhere, by their handles,
-/// and none of their words is given it, so it answers only its own.
+/// and none of their words is given it, not even in main's conversation it
+/// is shown, so it answers only its own.
 #[tokio::test]
 async fn a_helper_is_briefed_with_its_own_request_and_told_the_others_are_not_its_own() {
     let f = family().await;
@@ -192,6 +193,24 @@ async fn a_helper_is_briefed_with_its_own_request_and_told_the_others_are_not_it
         .await
         .unwrap();
     asks::track(store, &f.main, &given).await.unwrap();
+    let mut dm = f.sessions.get(&f.main.id.to_string()).unwrap().unwrap();
+    dm.messages.push(SessionMessage::user(
+        "Why is the export slow?\nIt took an hour last night.",
+        Some("m1"),
+        None,
+        None,
+    ));
+    dm.messages.push(SessionMessage {
+        id: person::row_id(f.main.id, "m2"),
+        ..SessionMessage::user(
+            "Rename the billing job.\nCall it invoices-nightly.",
+            None,
+            None,
+            None,
+        )
+    });
+    dm.add_assistant_message("Looking into both now.", 4);
+    f.sessions.save(&dm).unwrap();
     let own = store
         .item(asks::ask_id(f.main.id, "dm:m1"))
         .await
@@ -233,6 +252,10 @@ async fn a_helper_is_briefed_with_its_own_request_and_told_the_others_are_not_it
         "none of the other request's words: {brief}"
     );
     assert!(
+        brief.contains("Looking into both now."),
+        "main's conversation all the same: {brief}"
+    );
+    assert!(
         !brief.contains(super::super::runner::OWN_AGAIN_HEAD),
         "none of the person's words of the day: {brief}"
     );
@@ -256,7 +279,7 @@ fn child_of(c: &Conversation, child: impl FnOnce(Child) -> Child) -> Conversatio
 }
 
 #[tokio::test]
-async fn a_reply_in_a_thread_is_heard_by_its_helper_at_work_or_the_watch_else_starts_one() {
+async fn a_reply_in_a_thread_is_heard_by_its_helper_at_work_main_on_watch_s_else_starts_one() {
     let f = family().await;
     let ask = f
         .bosses
@@ -281,8 +304,8 @@ async fn a_reply_in_a_thread_is_heard_by_its_helper_at_work_or_the_watch_else_st
                 ..k
             })),
             main,
-            Row::Heard,
-            "the Watch",
+            Row::Main,
+            "the Watch's, which hears only notices",
         ),
         (
             Some(child_of(&open, |k| Child {

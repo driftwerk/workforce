@@ -187,49 +187,66 @@ pub(crate) async fn archive(store: &dyn BossStore) -> Result<u64> {
 }
 
 /// The rows of `person`'s DM with the boss `agent` whose threads no
-/// listing or search of them shows: those [`retired_rows`] gives, and at
-/// any time those [`inward_rows`] gives.
+/// listing or search of them shows, each with when from: those
+/// [`retired_rows`] gives, and those [`inward_rows`] gives, the later of
+/// the two where a row is both.
 pub(crate) async fn unlisted_rows(
     store: &dyn BossStore,
     person: &str,
     agent: &str,
 ) -> Result<HashMap<String, DateTime<Utc>>> {
-    let mut rows = retired_rows(store, person, agent).await?;
-    rows.extend(
-        inward_rows(store, person, agent)
-            .await?
-            .into_iter()
-            .map(|row| (row, DateTime::<Utc>::MAX_UTC)),
-    );
-    Ok(rows)
+    let (children, items) = family(store, person, agent).await?;
+    Ok(inward(&children, &items)
+        .into_iter()
+        .fold(retired(&children), |mut rows, (row, at)| {
+            rows.entry(row)
+                .and_modify(|since| *since = (*since).max(at))
+                .or_insert(at);
+            rows
+        }))
 }
 
 /// The rows of `person`'s DM with the boss `agent` a child hangs on that
-/// point only at Desk's own work ([`anchor_only`]): neither the DM nor its
-/// threads show them.
+/// point only at Desk's own work ([`anchor_only`]), each with when the
+/// child was made: their threads are left out, and the DM shows no row of
+/// them, until the person writes in one since.
 pub(crate) async fn inward_rows(
     store: &dyn BossStore,
     person: &str,
     agent: &str,
-) -> Result<HashSet<String>> {
-    let mut rows = HashSet::new();
+) -> Result<HashMap<String, DateTime<Utc>>> {
+    let (children, items) = family(store, person, agent).await?;
+    Ok(inward(&children, &items))
+}
+
+/// [`inward_rows`] of the family's `children`, at work on its `items`.
+fn inward(children: &[Conversation], items: &[WorkItem]) -> HashMap<String, DateTime<Utc>> {
+    children
+        .iter()
+        .filter(|child| anchor_only(child, items))
+        .filter_map(|child| Some((child.anchor()?.to_string(), child.created_at)))
+        .collect()
+}
+
+/// Every child, closed ones too, of each main conversation of `person`'s
+/// with the boss `agent`, and every item of theirs: read once for all the
+/// rows a read of their DM leaves out.
+async fn family(
+    store: &dyn BossStore,
+    person: &str,
+    agent: &str,
+) -> Result<(Vec<Conversation>, Vec<WorkItem>)> {
+    let (mut children, mut items) = (Vec::new(), Vec::new());
     for main in store
         .of_person(person)
         .await?
         .iter()
         .filter(|c| c.key.agent == agent && c.child.is_none())
     {
-        let items = store.items(main.id, false).await?;
-        rows.extend(
-            store
-                .children(main.id, true)
-                .await?
-                .iter()
-                .filter(|child| anchor_only(child, &items))
-                .filter_map(|child| child.anchor().map(str::to_string)),
-        );
+        children.extend(store.children(main.id, true).await?);
+        items.extend(store.items(main.id, false).await?);
     }
-    Ok(rows)
+    Ok((children, items))
 }
 
 /// Whether the row of main's DM `child` hangs on points only at Desk's own
@@ -237,16 +254,21 @@ pub(crate) async fn inward_rows(
 /// §6.2): Watch's, as Watch is Desk's own lane and hangs on no row of the
 /// DM (§3.2), though a Watch made before then kept one there; or that of a
 /// helper at work on one of main's `items` that is no request of the
-/// person's words ([`work::asks::words_key`]). A helper on their words,
-/// wherever they said them, is theirs.
+/// person's words, nor under one ([`work::asks::words_key`]). A helper on
+/// their words, wherever they said them, is theirs.
 pub(crate) fn anchor_only(child: &Conversation, items: &[WorkItem]) -> bool {
+    let item = |id: Uuid| items.iter().find(|item| item.id == id);
     child.is_watch()
         || child
             .child
             .as_ref()
             .and_then(Child::helps)
-            .and_then(|helped| items.iter().find(|item| item.id == helped))
-            .is_some_and(|item| work::asks::words_key(item).is_none())
+            .and_then(item)
+            .is_some_and(|helped| {
+                !std::iter::successors(Some(helped), |i| i.parent.and_then(item))
+                    .take(items.len())
+                    .any(|i| work::asks::words_key(i).is_some())
+            })
 }
 
 /// The rows of `person`'s DM with the boss `agent` whose threads are work
@@ -258,25 +280,21 @@ pub(crate) async fn retired_rows(
     person: &str,
     agent: &str,
 ) -> Result<HashMap<String, DateTime<Utc>>> {
-    let mut children = Vec::new();
-    for main in store
-        .of_person(person)
-        .await?
+    Ok(retired(&family(store, person, agent).await?.0))
+}
+
+/// [`retired_rows`] of the family's `children`.
+fn retired(children: &[Conversation]) -> HashMap<String, DateTime<Utc>> {
+    let (retired, standing): (Vec<&Child>, Vec<&Child>) = children
         .iter()
-        .filter(|c| c.key.agent == agent)
-    {
-        children.extend(store.children(main.id, true).await?);
-    }
-    let (retired, standing): (Vec<Child>, Vec<Child>) = children
-        .into_iter()
-        .filter_map(|c| c.child)
-        .partition(Child::is_retired_channel);
+        .filter_map(|c| c.child.as_ref())
+        .partition(|k| k.is_retired_channel());
     let standing: HashSet<&str> = standing.iter().map(|k| k.anchor.as_str()).collect();
-    Ok(retired
+    retired
         .iter()
         .filter(|k| !standing.contains(k.anchor.as_str()))
         .filter_map(|k| Some((k.anchor.clone(), k.retired_at?)))
-        .collect())
+        .collect()
 }
 
 /// How many children a family keeps open at once.
@@ -1031,13 +1049,15 @@ pub(super) fn anchor_row(anchor: &str, child: &Conversation, text: &str) -> Sess
 }
 
 /// What the person and the boss said lately in the conversation kept in
-/// `session`, since `since` when given, as a block headed as `scope` says:
-/// what a child is briefed with of main, and what `crew.channel read` gives.
+/// `session`, since `since` when given, but the rows `left_out`, as a block
+/// headed as `scope` says: what a child is briefed with of main, and what
+/// `crew.channel read` gives.
 pub(crate) fn said(
     sessions: &dyn SessionStore,
     session: Uuid,
     since: Option<DateTime<Utc>>,
     scope: SeedScope,
+    left_out: impl Fn(&SessionMessage) -> bool,
 ) -> Result<Option<String>> {
     let Some(dm) = sessions.get(&session.to_string())? else {
         return Ok(None);
@@ -1052,6 +1072,7 @@ pub(crate) fn said(
         })
         .filter(|m| matches!(m.role, MessageRole::User | MessageRole::Assistant))
         .filter(|m| since.is_none_or(|since| m.timestamp > since))
+        .filter(|m| !left_out(m))
         .collect();
     let last = &said[said.len().saturating_sub(CONTEXT_LINES)..];
     Ok(render(

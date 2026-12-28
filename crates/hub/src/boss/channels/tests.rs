@@ -34,8 +34,9 @@ async fn main_of(bosses: &Bosses, sessions: &dyn SessionStore) -> Conversation {
 }
 
 /// Watch's row, which a Watch made before it hung on none kept in the DM,
-/// is left out of every listing and search of the DM's threads, whatever
-/// is written there, and only for its own boss.
+/// is left out of every listing and search of the DM's threads from when
+/// Watch was made, so until the person writes in its thread, and only for
+/// its own boss.
 #[tokio::test]
 async fn a_watch_s_row_is_never_among_the_dm_s_threads() {
     let store = MemoryBossStore::default();
@@ -49,15 +50,53 @@ async fn a_watch_s_row_is_never_among_the_dm_s_threads() {
         .unwrap();
     assert!(watch.is_watch());
     let rows = unlisted_rows(&store, "the-person", "desk").await.unwrap();
-    assert_eq!(rows.get("watch-row"), Some(&DateTime::<Utc>::MAX_UTC));
+    assert_eq!(rows.get("watch-row"), Some(&watch.created_at));
     assert!(unlisted_rows(&store, "the-person", "another-boss")
         .await
         .unwrap()
         .is_empty());
 }
 
-/// A helper at work on what isn't the person's words hangs on a row that
-/// points only at Desk's own work, so its thread is never listed nor its
+/// An old Watch's thread, left out since Watch was made, is listed again
+/// once the person writes in it: its row is kept out from when Watch was
+/// made, never from what was said in it since.
+#[tokio::test]
+async fn an_old_watch_s_thread_the_person_writes_in_is_listed_again() {
+    let store = MemoryBossStore::default();
+    let sessions = InMemorySessionStore::new();
+    let main = store
+        .ensure(Uuid::new_v4(), &BossKey::main("desk", "the-person"))
+        .await
+        .unwrap();
+    store
+        .ensure_watch(Uuid::new_v4(), &main, "watch-row")
+        .await
+        .unwrap();
+    let mut thread = sessions
+        .get_or_create(
+            &workforce_common::channels::desk::dm_thread_channel("watch-row"),
+            "the-person",
+            "desk",
+        )
+        .unwrap();
+    thread.add_assistant_message("Two sessions finished.", 4);
+    sessions.save(&thread).unwrap();
+    let rows = unlisted_rows(&store, "the-person", "desk").await.unwrap();
+    let left = |sessions: &InMemorySessionStore| {
+        crate::desk_threads::retired_left(sessions, "the-person", &rows).unwrap()
+    };
+    assert_eq!(left(&sessions), ["watch-row"]);
+
+    thread
+        .messages
+        .push(SessionMessage::user("Which two?", None, None, None));
+    sessions.save(&thread).unwrap();
+    assert!(left(&sessions).is_empty(), "listed again");
+}
+
+/// A helper at work on what isn't the person's words, nor under them,
+/// hangs on a row that points only at Desk's own work, so its thread isn't
+/// listed nor its
 /// row shown in the DM; one on their words is theirs, whether they said
 /// them in the DM or in Slack (DW-1302 §6.2).
 #[tokio::test]
@@ -68,20 +107,23 @@ async fn only_a_helper_on_work_that_isn_t_the_person_s_words_is_left_out() {
         .await
         .unwrap();
     let now = Utc::now();
-    let item = async |source: Option<&str>| {
+    let item = async |source: Option<&str>, parent: Option<Uuid>| {
         store
             .add_item(&WorkItem {
                 source: source.map(str::to_string),
+                parent,
                 ..crate::boss::work::blank(Uuid::new_v4(), main.id, now, now)
             })
             .await
             .unwrap()
             .id
     };
+    let slack = item(Some("asked:slack:1700000000.0001"), None).await;
     let helping = [
-        ("work-row", item(None).await),
-        ("slack-row", item(Some("asked:slack:1700000000.0001")).await),
-        ("dm-row", item(Some("asked:dm:m1")).await),
+        ("work-row", item(None, None).await),
+        ("slack-row", slack),
+        ("dm-row", item(Some("asked:dm:m1"), None).await),
+        ("part-row", item(None, Some(slack)).await),
     ];
     for (row, ask) in helping {
         store
@@ -92,13 +134,15 @@ async fn only_a_helper_on_work_that_isn_t_the_person_s_words_is_left_out() {
     let items = store.items(main.id, false).await.unwrap();
     assert!(!anchor_only(&main, &items));
 
+    let inward = inward_rows(&store, "the-person", "desk").await.unwrap();
     assert_eq!(
-        inward_rows(&store, "the-person", "desk").await.unwrap(),
-        HashSet::from(["work-row".to_string()])
+        inward.keys().collect::<Vec<_>>(),
+        ["work-row"],
+        "a part of their request is theirs too"
     );
     let rows = unlisted_rows(&store, "the-person", "desk").await.unwrap();
-    assert_eq!(rows.get("work-row"), Some(&DateTime::<Utc>::MAX_UTC));
-    for theirs in ["slack-row", "dm-row"] {
+    assert_eq!(rows.get("work-row"), inward.get("work-row"));
+    for theirs in ["slack-row", "dm-row", "part-row"] {
         assert!(!rows.contains_key(theirs), "{theirs}: {rows:?}");
     }
 }

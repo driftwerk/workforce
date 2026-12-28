@@ -66,7 +66,8 @@ pub(crate) struct Reply {
     /// said in, else their DM, or for a helper its own thread.
     pub place: Option<String>,
     /// The ask it finishes: the one ask it answers where it goes, when that
-    /// waits on nothing and the turn left no work going on; none when it
+    /// waits on nothing, the turn left no work going on and it doesn't only
+    /// hold them off ([`crate::quick_reply::holds_off`]); none when it
     /// answers several there, which the turn's end closes once each had a
     /// reply ([`close_replied`]).
     pub finished: Option<Uuid>,
@@ -208,7 +209,9 @@ pub(crate) async fn reply(
         [one] => one
             .ask
             .as_ref()
-            .filter(|ask| finishes && asks::closed_by_reply(c, ask))
+            .filter(|ask| {
+                finishes && asks::closed_by_reply(c, ask) && !crate::quick_reply::holds_off(text)
+            })
             .map(|ask| ask.id),
         _ => None,
     };
@@ -1868,6 +1871,18 @@ mod tests {
         let replied = reply(store.as_ref(), &c, &turn, &wrapped).await.unwrap();
         assert_eq!(replied.text, half);
         assert!(replied.finished.is_none(), "it goes on: {replied:?}");
+    }
+
+    #[tokio::test]
+    async fn closing_words_that_only_hold_the_person_off_finish_nothing() {
+        let (store, c, turn) = heard(&["dm:m1"]).await;
+        let holding = closing("Checking now, then I'll let you know.", Vec::new());
+        let held = reply(store.as_ref(), &c, &turn, &holding).await.unwrap();
+        assert_eq!(held.finished, None);
+        let answered = reply(store.as_ref(), &c, &turn, &closing(DIAGRAM, Vec::new()))
+            .await
+            .unwrap();
+        assert_eq!(answered.finished, Some(ask_of(&c, "dm:m1")));
     }
 
     #[tokio::test]
