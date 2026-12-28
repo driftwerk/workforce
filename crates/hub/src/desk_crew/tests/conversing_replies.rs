@@ -660,6 +660,51 @@ async fn a_helper_s_tell_lands_in_main_s_dm() {
     .await;
 }
 
+/// DW-1302 §8.2: a helper's word that only says it is on it, after a
+/// quick reply told the person so, reaches no one; its answer reaches them.
+#[tokio::test(flavor = "multi_thread")]
+async fn after_a_quick_reply_a_helper_s_holding_words_reach_no_one_and_its_answer_once() {
+    const ANSWER: &str = "The release flow is build, then ship.";
+    with_stores(|pool, store| async move {
+        let main = Main::readied(pool, &store).await;
+        let (helper, ask) = main.helped(&store, "Draw me the release flow.").await;
+        main.replied_quickly(&main.c, QUICK);
+        let (_, oversight) = main.crew.overseer_named(&helper.key.agent).unwrap();
+        let bound = main
+            .crew
+            .conversing_bound(&helper.key.agent, &oversight.scope)
+            .unwrap();
+        let tell = |text: &'static str, done: bool| crate::desk_crew::conversing::Telling {
+            text,
+            place: None,
+            kind: None,
+            done,
+            asks: &[],
+            answer: None,
+            about: None,
+        };
+
+        let refused = main
+            .crew
+            .tell_person(&bound, &helper, tell(AGAIN, false))
+            .await
+            .unwrap_err();
+        assert!(
+            refused.contains("told already that you are on it"),
+            "{refused}"
+        );
+        assert!(told(&main.rows(&main.c)).is_empty());
+        main.crew
+            .tell_person(&bound, &helper, tell(ANSWER, true))
+            .await
+            .unwrap();
+        assert_eq!(told(&main.rows(&main.c)), [ANSWER], "only its answer");
+        let ask = store.item(ask.id).await.unwrap().unwrap();
+        assert_eq!(ask.state, ItemState::Done, "its answer finished it");
+    })
+    .await;
+}
+
 /// A helper's word of where it stands, naming no message, answers the
 /// person's words given to its turn as well as the request it helps with:
 /// none of them is left for a turn after it to answer again.

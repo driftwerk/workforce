@@ -359,9 +359,9 @@ fn is_handle(word: &str) -> bool {
 
 /// Whether each of the person's words `words`, keyed by their notice's
 /// dedupe and said at, was acknowledged already: a quick reply came after
-/// them in `session`, `c`'s DM, where they were said there, or a word of
-/// the boss's was kept as its reply on their ask. None were when
-/// there are none, and one that can't be read wasn't.
+/// them in `session`, the DM of `c`'s family, where they were said there,
+/// or a word of the boss's was kept as its reply on their ask. None were
+/// when there are none, and one that can't be read wasn't.
 pub(crate) async fn acknowledged(
     store: &dyn BossStore,
     session: Option<&Session>,
@@ -411,10 +411,48 @@ async fn answering(
     }
     let mut words = Vec::with_capacity(named.len());
     for id in named {
-        let ask = store.item(*id).await.ok().flatten()?;
-        words.push((asks::words_key(&ask)?.to_string(), ask.created_at));
+        words.push(words_of(&store.item(*id).await.ok().flatten()?)?);
     }
     Some(words)
+}
+
+/// The person's words `ask` is the ask of, keyed and said at as
+/// [`acknowledged`] weighs them.
+fn words_of(ask: &WorkItem) -> Option<(String, DateTime<Utc>)> {
+    Some((asks::words_key(ask)?.to_string(), ask.created_at))
+}
+
+/// Whether `text`, a word of a helper of `main` to the person of `kind`
+/// answering their `asks`, goes, as [`for_person`] weighs its answer: not
+/// when it only holds them off once those were acknowledged, as `sessions`
+/// and `store` keep them. Why not, when it doesn't.
+pub(crate) async fn helper_passing(
+    store: &dyn BossStore,
+    sessions: &dyn SessionStore,
+    main: &Conversation,
+    (text, kind): (&str, Option<EventKind>),
+    asks: &[WorkItem],
+) -> std::result::Result<(), String> {
+    let acknowledged = match crate::quick_reply::holds_off(text) {
+        true => match asks.iter().map(words_of).collect::<Option<Vec<_>>>() {
+            Some(words) => {
+                let session = sessions.get(&main.id.to_string()).ok().flatten();
+                acknowledged(store, session.as_ref(), main, &words).await
+            }
+            None => false,
+        },
+        false => false,
+    };
+    let tell = Tell {
+        text,
+        kind,
+        answers: true,
+        acknowledged,
+    };
+    match for_person(&tell, None) {
+        Passed::Refused(why) => Err(why.to_string()),
+        Passed::Now | Passed::Roundup => Ok(()),
+    }
 }
 
 /// A word of the boss's to the person as [`passing`] lets it go: said
@@ -448,7 +486,7 @@ pub(crate) async fn passing(
     let acknowledged = match answers && crate::quick_reply::holds_off(text) {
         true => match answering(store, given, named).await {
             Some(words) => {
-                let session = sessions.get(&c.id.to_string()).ok().flatten();
+                let session = sessions.get(&c.root().to_string()).ok().flatten();
                 acknowledged(store, session.as_ref(), c, &words).await
             }
             None => false,

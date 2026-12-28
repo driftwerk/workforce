@@ -1212,6 +1212,16 @@ impl CrewHub {
                 .map_err(unread)?,
             None => false,
         };
+        if !posted {
+            deliver::helper_passing(
+                store,
+                b.service.sessions.as_ref(),
+                &main,
+                (text, kind),
+                &answers,
+            )
+            .await?;
+        }
         let said = match posted {
             true => "Told the person already, under their message.".to_string(),
             false => {
