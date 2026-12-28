@@ -44,8 +44,8 @@ pub const RELAY_NOTHING: &str =
     "Helpers and sessions answer the person themselves: relay nothing they told them.";
 
 /// The words of Desk's own machinery Watch never says to the person.
-pub const OWN_TERMS: &str = "Never say helper, Watch, channel or notice to them, nor an item's \
-handle: they know none of them.";
+pub const OWN_TERMS: &str = "Never say helper, Watch or notice to them, nor an item's handle: \
+they know none of them.";
 
 /// How the boss keeps a promise to tell the person when something happens
 /// (DW-932 §12).

@@ -246,7 +246,7 @@ async fn the_boss_tells_the_person_in_one_slack_thread_it_opens_once() {
         )
         .await;
 
-        let told = s.tell("Ticket 3 is merged <!here>.").await;
+        let told = s.tell("Ticket 3 is merged <!channel>.").await;
         assert_eq!(
             told,
             "Told the person. It is in your Slack thread with them too."
@@ -263,7 +263,7 @@ async fn the_boss_tells_the_person_in_one_slack_thread_it_opens_once() {
             text.starts_with("Tickets: Ticket 3 is merged &lt;!"),
             "{text}"
         );
-        assert!(!text.contains("<!here"), "{text}");
+        assert!(!text.contains("<!channel"), "{text}");
 
         s.tell("Ticket 4 started.").await;
         let sent = s.slack.sent();

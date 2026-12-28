@@ -160,10 +160,18 @@ pub(crate) fn telling(answers: bool, kind: Option<EventKind>) -> Saying {
     }
 }
 
-/// The words of Desk's own machinery a word to the person never says, as
-/// [`OWN_TERMS`](super::prompt::OWN_TERMS) tells the boss: each as a whole
-/// word, Watch only as its name.
-const MACHINERY: [&str; 4] = ["helper", "Watch", "channel", "notice"];
+/// Whose a helper is when it is one of Desk's own.
+const HELPERS_OF: [&str; 3] = ["my", "our", "your"];
+/// What a helper of Desk's is said to be or do, after "the helper" or "a
+/// helper": the helper alone ends its sentence.
+const HELPER_DOES: [&str; 11] = [
+    "on", "beside", "is", "was", "says", "said", "tells", "told", "found", "finished", "started",
+];
+/// What follows a notice of Desk's own: where it came from or what it is
+/// about.
+const NOTICE_OF: [&str; 2] = ["from", "about"];
+/// What ends a sentence, so the word after it starts one.
+const SENTENCE_END: [char; 5] = ['.', '!', '?', ':', '\n'];
 
 /// What a word of the boss's that only holds the person off is answered
 /// with once their words were acknowledged.
@@ -284,20 +292,59 @@ pub(crate) fn for_person(t: &Tell<'_>, about: Option<&Subject>) -> Passed {
     }
 }
 
-/// Whether `text` names Desk's own machinery ([`MACHINERY`]) or one of its
-/// handles.
+/// A word of a text as [`names_machinery`] reads it: its letters and
+/// digits, and whether a sentence starts with it.
+#[derive(Debug, Clone, Copy)]
+struct Read<'a> {
+    word: &'a str,
+    starts: bool,
+}
+
+/// The words of `text`, in order.
+fn read(text: &str) -> Vec<Read<'_>> {
+    let mut rest = text;
+    let mut first = true;
+    std::iter::from_fn(|| {
+        let at = rest.find(char::is_alphanumeric)?;
+        let starts = std::mem::take(&mut first) || rest[..at].contains(SENTENCE_END);
+        let tail = &rest[at..];
+        let end = tail
+            .find(|c: char| !c.is_alphanumeric())
+            .unwrap_or(tail.len());
+        rest = &tail[end..];
+        Some(Read {
+            word: &tail[..end],
+            starts,
+        })
+    })
+    .collect()
+}
+
+/// Whether `text` names Desk's own machinery as the person would read it:
+/// one of its helpers (my helper, the helper on it), Watch by its name (the
+/// Watch, or Watch past a sentence's start), one of its notices (a notice
+/// from, notices about) or one of its handles. The same words in their
+/// ordinary sense pass.
 fn names_machinery(text: &str) -> bool {
-    text.split(|c: char| !c.is_alphanumeric()).any(|word| {
-        is_handle(word)
-            || MACHINERY
-                .iter()
-                .any(|term| match term.starts_with(char::is_uppercase) {
-                    true => word == *term,
-                    false => word
-                        .strip_suffix('s')
-                        .unwrap_or(word)
-                        .eq_ignore_ascii_case(term),
-                })
+    let words = read(text);
+    let is = |w: Option<&Read<'_>>, among: &[&str]| {
+        w.is_some_and(|w| among.iter().any(|a| w.word.eq_ignore_ascii_case(a)))
+    };
+    (0..words.len()).any(|i| {
+        let (word, before, after) = (
+            &words[i],
+            i.checked_sub(1).map(|b| &words[b]),
+            words.get(i + 1),
+        );
+        let before = before.filter(|_| !word.starts);
+        let ends = after.is_none_or(|a| a.starts);
+        is_handle(word.word)
+            || (word.word == "Watch" && (!word.starts || is(before, &["the"])))
+            || (is(Some(word), &["helper", "helpers"])
+                && (is(before, &HELPERS_OF)
+                    || (is(before, &["the"]) && ends)
+                    || (is(before, &["the", "a"]) && is(after, &HELPER_DOES))))
+            || (is(Some(word), &["notice", "notices"]) && is(after, &NOTICE_OF))
     })
 }
 
@@ -1490,17 +1537,12 @@ mod tests {
                 Passed::Refused(IN_THEIR_TERMS),
             ),
             (
-                tell("Watch saw CI go red.", problem, false, false),
+                tell("The Watch saw CI go red.", problem, false, false),
                 Some(&about),
                 Passed::Refused(IN_THEIR_TERMS),
             ),
             (
-                tell("Two channels are done.", finished, false, false),
-                Some(&about),
-                Passed::Refused(IN_THEIR_TERMS),
-            ),
-            (
-                tell("A notice came in.", progress, false, false),
+                tell("A notice from the build came in.", problem, false, false),
                 Some(&about),
                 Passed::Refused(IN_THEIR_TERMS),
             ),
@@ -1525,10 +1567,43 @@ mod tests {
         }
     }
 
+    /// Desk's machinery is refused as the person would read it, and the
+    /// same words in their ordinary sense pass.
+    #[test]
+    fn only_desk_s_own_machinery_is_named_as_such() {
+        for (text, named) in [
+            ("My helper found the slow query.", true),
+            ("Two of our helpers are on it.", true),
+            ("The helper on the export finished.", true),
+            ("A helper is checking the docs.", true),
+            ("I asked the helper.", true),
+            ("The Watch saw CI go red.", true),
+            ("CI went red, Watch saw.", true),
+            ("A notice from the build came in.", true),
+            ("Two notices about ticket 3 waited.", true),
+            ("Ask 0a1b2c3d is done.", true),
+            ("Fixed the channel picker.", false),
+            ("Ticket 3 is merged <!channel>.", false),
+            ("The helper function now trims names.", false),
+            ("Added a helper for dates to the export.", false),
+            ("Moved the date code into a helper.", false),
+            ("Its helpers trim every name.", false),
+            ("Watch the build: it is green now.", false),
+            ("I'll watch CI.", false),
+            (
+                "Noticed 20261228 builds; the notice period is a week.",
+                false,
+            ),
+            ("The banner shows a notice to every user.", false),
+        ] {
+            assert_eq!(names_machinery(text), named, "{text}");
+        }
+    }
+
     /// The words the gate refuses are those the boss is told never to say.
     #[test]
     fn the_machinery_refused_is_what_the_boss_is_told_never_to_say() {
-        for term in MACHINERY {
+        for term in ["helper", "Watch", "notice"] {
             assert!(super::super::prompt::OWN_TERMS.contains(term), "{term}");
         }
     }
