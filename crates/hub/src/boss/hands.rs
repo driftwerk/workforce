@@ -897,9 +897,9 @@ async fn injected(
         == Applied::Injected
 }
 
-/// Tells main's turn `c`, live here, once it has run `after` and when it
-/// carries the person's words, to hand what is left to a helper: told
-/// once, never cut. Nothing for a child.
+/// Tells main's turn `c`, live here, once it has run `after` on the
+/// person's words, as its front's clock counts it, to hand what is left to
+/// a helper: told once, never cut. Nothing for a child.
 fn running_long(
     live: &Arc<Mutex<HashSet<Uuid>>>,
     service: &Arc<AgentService>,
@@ -910,11 +910,9 @@ fn running_long(
     let (live, service, c) = (Arc::clone(live), Arc::clone(service), c.clone());
     Some(tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
         async move {
-            tokio::time::sleep(after).await;
+            super::front::ran_past(c.id, after).await;
             let id = format!("front-soft:{}", c.latest_turn());
-            if super::front::hears(c.id)
-                && injected(&live, &service, &c, super::front::RUNNING_LONG.into(), id).await
-            {
+            if injected(&live, &service, &c, super::front::RUNNING_LONG.into(), id).await {
                 tracing::info!(target: super::HELPERS, main = %c.id, "main told it runs long");
             }
         },

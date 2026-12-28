@@ -35,9 +35,23 @@ pub(crate) const FRONT_TURN: Duration = Duration::from_secs(30);
 /// to a helper.
 pub(crate) const FRONT_SOFT: Duration = Duration::from_secs(45);
 
-/// What main is told, once, when its turn on the person's words runs past
-/// [`FRONT_SOFT`].
-pub(crate) const RUNNING_LONG: &str = "You have been on this turn 45 s, and 30 s after the person's words your front runs only your crew tools but crew.github and crew.machines, your notes, memory, preferences, notifications and vault, and your staged answers. Hand what is left to a helper with crew.helper start and end the turn.";
+/// What main's front runs [`FRONT_TURN`] after the person's words: its
+/// bookkeeping ([`Weight::Bookkeeping`]), as main is told it here and in
+/// its prompt ([`FRONT`](super::prompt::FRONT)).
+macro_rules! past_budget {
+    () => {
+        "your crew tools but crew.github and crew.machines, your notes, memory, remember_preference, notify, vault, tool.retrieve, session.set_label and context tools"
+    };
+}
+pub(crate) use past_budget;
+
+/// What main is told, once, when its turn has run [`FRONT_SOFT`] on the
+/// person's words.
+pub(crate) const RUNNING_LONG: &str = concat!(
+    "You have been on this turn 45 s since the person's words, and 30 s after them your front runs only ",
+    past_budget!(),
+    ". Hand what is left to a helper with crew.helper start and end the turn."
+);
 
 /// How a call of main's is held.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,34 +64,36 @@ pub(crate) enum Weight {
     Long,
 }
 
-/// The families of main's bookkeeping: the crew's tools; its own notes,
-/// memory, preferences, notifications and vault; and its own calls'
-/// answers read back where they were staged.
-const BOOKKEEPING: [&str; 8] = [
-    "crew",
+/// The families of main's bookkeeping beside the crew's tools and the
+/// runner's own of its conversation: its notes, memory, preferences,
+/// notifications, vault and session's label, and its own calls' answers
+/// read back where they were spilled.
+const BOOKKEEPING: [&str; 7] = [
     "memory",
     "notes",
     "notify",
     "remember_preference",
     "vault",
     "tool.retrieve",
-    "data",
+    "session.set_label",
 ];
 
-/// The families of main's quick calls beside GitHub's reads: the crew's
-/// reads of GitHub and checks on a machine, a command, a fetch or search
-/// of the web, a single read of a ticket, a file the person shared, a
-/// recall of its sessions, a reminder or schedule, and who it is.
-const QUICK: [&str; 13] = [
-    "crew.github",
-    "crew.machines",
-    "crew.machine_run",
+/// The crew's tools main is offered ([`super::tools::NAMES`]) that read
+/// beyond Desk: GitHub, and the person's machines.
+const CREW_QUICK: [&str; 2] = ["crew.github", "crew.machines"];
+
+/// The families of main's quick calls beside GitHub's reads and
+/// [`CREW_QUICK`]: a command, a fetch or search of the web, a single read
+/// of a ticket, a file the person shared, its staged tables, a recall of
+/// its sessions, a reminder or schedule, and who it is.
+const QUICK: [&str; 11] = [
     "exec",
     "web.fetch",
     "web.search",
     "linear.issue_get",
     "jira.get_issue",
     "view_attachment",
+    "data",
     "sessions",
     "reminder",
     "scheduler",
@@ -94,13 +110,16 @@ fn of(tool: &str, family: &str) -> bool {
 /// it took the person's words: an allow-list, so a tool it doesn't name is
 /// long work.
 pub(crate) fn weigh(tool: &str, ran: Duration) -> Weight {
-    let quick = github::READ_TOOLS.contains(&tool) || QUICK.iter().any(|f| of(tool, f));
-    if !quick && BOOKKEEPING.iter().any(|f| of(tool, f)) {
-        Weight::Bookkeeping
-    } else if quick && ran < FRONT_TURN {
-        Weight::Quick
-    } else {
-        Weight::Long
+    let quick = CREW_QUICK.contains(&tool)
+        || github::READ_TOOLS.contains(&tool)
+        || QUICK.iter().any(|f| of(tool, f));
+    let bookkeeping = super::tools::NAMES.contains(&tool)
+        || crate::mcp_turn::RUNNER_ONLY_TOOLS.contains(&tool)
+        || BOOKKEEPING.iter().any(|f| of(tool, f));
+    match (quick, bookkeeping) {
+        (true, _) if ran < FRONT_TURN => Weight::Quick,
+        (false, true) => Weight::Bookkeeping,
+        _ => Weight::Long,
     }
 }
 
@@ -167,6 +186,13 @@ struct Live {
     main: Conversation,
     store: Arc<dyn BossStore>,
     from: Option<Instant>,
+}
+
+impl Live {
+    /// How long it has run since its clock started: none before.
+    fn ran(&self) -> Duration {
+        self.from.map_or(Duration::ZERO, |from| from.elapsed())
+    }
 }
 
 /// The main turns running here, by their conversation.
@@ -250,10 +276,31 @@ fn carries_words(live: &Live) -> bool {
     live.turn.heard_at().is_some()
 }
 
-/// Whether main's turn of `main` running here carries the person's words,
-/// so its front holds it.
-pub(crate) fn hears(main: Uuid) -> bool {
-    FRONTS.lock().get(&main).is_some_and(carries_words)
+/// How long main's turn of `main` running here has run since its clock
+/// started, none before, while it carries the person's words.
+fn ran(main: Uuid) -> Option<Duration> {
+    FRONTS
+        .lock()
+        .get(&main)
+        .filter(|live| carries_words(live))
+        .map(Live::ran)
+}
+
+/// How long [`ran_past`] waits to look again at a turn not yet on the
+/// person's words, at the least.
+const LOOK_AGAIN: Duration = Duration::from_secs(1);
+
+/// Until main's turn of `main` running here has run `after` on its clock
+/// while it carries the person's words, its clock started again as their
+/// words come; never for a turn that hears none of them.
+pub(crate) async fn ran_past(main: Uuid, after: Duration) {
+    loop {
+        match ran(main) {
+            Some(ran) if ran >= after => return,
+            Some(ran) => tokio::time::sleep(after - ran).await,
+            None => tokio::time::sleep(after.max(LOOK_AGAIN)).await,
+        }
+    }
 }
 
 /// A main turn running here that carries the person's words.
@@ -278,7 +325,7 @@ fn in_front() -> Option<InFront> {
         .map(|live| InFront {
             main: live.main.clone(),
             store: Arc::clone(&live.store),
-            ran: live.from.map_or(Duration::ZERO, |from| from.elapsed()),
+            ran: live.ran(),
         })
 }
 
@@ -465,6 +512,11 @@ mod tests {
             ("crew.ask_person", Weight::Bookkeeping),
             ("crew.tell_person", Weight::Bookkeeping),
             ("crew.work", Weight::Bookkeeping),
+            ("crew.channel", Weight::Bookkeeping),
+            ("context.status", Weight::Bookkeeping),
+            ("context.suggest", Weight::Bookkeeping),
+            ("context.drop", Weight::Bookkeeping),
+            ("session.set_label", Weight::Bookkeeping),
             ("memory", Weight::Bookkeeping),
             ("memory.recall", Weight::Bookkeeping),
             ("notes", Weight::Bookkeeping),
@@ -474,10 +526,10 @@ mod tests {
             ("vault.set", Weight::Bookkeeping),
             ("vault.list", Weight::Bookkeeping),
             ("tool.retrieve", Weight::Bookkeeping),
-            ("data.inspect", Weight::Bookkeeping),
             ("crew.github", Weight::Quick),
             ("crew.machines", Weight::Quick),
-            ("crew.machine_run", Weight::Quick),
+            ("data.query", Weight::Quick),
+            ("data.inspect", Weight::Quick),
             ("github.get_pull", Weight::Quick),
             ("github.get_issue", Weight::Quick),
             ("github.list_pulls", Weight::Quick),
@@ -506,6 +558,15 @@ mod tests {
             ("github.clone", Weight::Long),
             ("github.pr_merge", Weight::Long),
             ("identity.lifecycle", Weight::Long),
+            ("crew.github_pr", Weight::Long),
+            ("crew.github_ci", Weight::Long),
+            ("crew.github_branch", Weight::Long),
+            ("crew.machine_folders", Weight::Long),
+            ("crew.machine_make_folder", Weight::Long),
+            ("crew.machine_run", Weight::Long),
+            ("crew.inside", Weight::Long),
+            ("context.fuse", Weight::Long),
+            ("session.delete", Weight::Long),
             ("crewmate.ask", Weight::Long),
             ("memorystore", Weight::Long),
             ("database.query", Weight::Long),
@@ -519,6 +580,36 @@ mod tests {
             };
             assert_eq!(weigh(tool, FRONT_TURN), past, "{tool} past its turn");
         }
+    }
+
+    #[test]
+    fn every_crew_tool_main_is_offered_is_its_bookkeeping_but_those_reading_beyond_desk() {
+        for tool in super::super::tools::NAMES {
+            let weight = match CREW_QUICK.contains(&tool) {
+                true => Weight::Quick,
+                false => Weight::Bookkeeping,
+            };
+            assert_eq!(weigh(tool, Duration::ZERO), weight, "{tool}");
+        }
+        for tool in CREW_QUICK {
+            assert!(
+                super::super::tools::NAMES.contains(&tool),
+                "{tool} is offered"
+            );
+        }
+    }
+
+    #[test]
+    fn what_runs_past_the_budget_is_said_as_it_is_weighed() {
+        let said = past_budget!();
+        for named in BOOKKEEPING.iter().chain(&CREW_QUICK) {
+            assert!(said.contains(named), "{named}: {said}");
+        }
+        assert!(
+            said.contains("crew tools") && said.contains("context tools"),
+            "{said}"
+        );
+        assert!(RUNNING_LONG.contains(said), "{RUNNING_LONG}");
     }
 
     #[test]
@@ -628,7 +719,7 @@ mod tests {
         let (turn, _front) = main.running(&given);
         let id = main.main.id;
         assert!(super::is_front(&id.to_string()));
-        assert!(!hears(id));
+        assert_eq!(super::ran(id), None);
         for tool in ["browser.navigate", "github.pr_merge", "time.sleep"] {
             assert!(ran(id, tool).await.success, "{tool}");
         }
@@ -636,7 +727,7 @@ mod tests {
         let words = main.given(NoticeKind::Person, &["dm:later"], true).await;
         turn.followed_up("f-1", &words);
         followed(id, "f-1");
-        assert!(hears(id), "once given the person's words");
+        assert!(super::ran(id).is_some(), "once given the person's words");
         assert!(!ran(id, "browser.navigate").await.success);
     }
 
@@ -717,7 +808,7 @@ mod tests {
         tokio::time::advance(FRONT_TURN).await;
         assert!(!ran(id, "web.fetch").await.success);
 
-        assert!(hears(id));
+        assert!(super::ran(id).is_some());
         let ended = main.given(NoticeKind::TurnEnd, &["ended"], false).await;
         turn.followed_up("f-1", &ended);
         followed(id, "f-1");
@@ -730,6 +821,36 @@ mod tests {
         assert!(ran(id, "web.fetch").await.success, "their words again");
         tokio::time::advance(FRONT_TURN).await;
         assert!(!ran(id, "web.fetch").await.success);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_running_long_note_waits_on_the_front_s_own_clock() {
+        let past = |id| tokio::time::timeout(FRONT_SOFT * 3, ran_past(id, FRONT_SOFT));
+        let notices = Main::new(Uuid::new_v4()).await;
+        let given = notices.given(NoticeKind::TurnEnd, &["ended"], false).await;
+        let (_, _notices) = notices.running(&given);
+        assert!(
+            past(notices.main.id).await.is_err(),
+            "never on notices alone"
+        );
+
+        let main = Main::new(Uuid::new_v4()).await;
+        let given = main.given(NoticeKind::Person, &["dm:asked"], true).await;
+        let (turn, _front) = main.running(&given);
+        let id = main.main.id;
+        tokio::time::advance(FRONT_TURN).await;
+        let more = main.given(NoticeKind::Person, &["dm:more"], true).await;
+        turn.followed_up("f-1", &more);
+        followed(id, "f-1");
+        let early = FRONT_SOFT - Duration::from_millis(1);
+        assert!(
+            tokio::time::timeout(early, ran_past(id, FRONT_SOFT))
+                .await
+                .is_err(),
+            "counted from their latest words"
+        );
+        assert!(past(id).await.is_ok());
+        assert!(super::ran(id).is_some_and(|ran| ran >= FRONT_SOFT));
     }
 
     #[tokio::test]
