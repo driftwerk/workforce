@@ -591,7 +591,7 @@ async fn a_job_whose_holder_has_gone_moves_at_once() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_bosss_turns_read_its_open_assignments_and_it_closes_them() {
+async fn the_bosss_turns_read_its_open_assignments_and_its_word_alone_closes_none() {
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
         let (overseer, crew, d, _llm) = overseeing(dir.path(), pool, "ok", ACT, &[]).await;
@@ -614,7 +614,7 @@ async fn the_bosss_turns_read_its_open_assignments_and_it_closes_them() {
         assert!(block.contains(&line), "{block}");
         assert!(block.contains("can't be undone"), "{block}");
 
-        // Its tools: the list, and closing one, which frees the job.
+        // Its tools: the list, and closing one once its work is finished.
         let call = async |name: &str, input: Value| {
             let tool = super::super::tools::CrewTool::for_level(&crew, "desk", &Default::default(), false)
                 .into_iter()
@@ -630,7 +630,18 @@ async fn the_bosss_turns_read_its_open_assignments_and_it_closes_them() {
             json!({ "id": short(a.id), "state": "done", "note": "Release 4 is live in production." }),
         )
         .await;
-        assert!(closed.contains("closed a:"), "{closed}");
+        // Its word that it is done closes nothing: a release names nothing
+        // Desk can check, so the person closes it.
+        assert!(
+            closed.contains("stays open") && closed.contains("nothing Desk can check it by"),
+            "{closed}"
+        );
+        assert!(crew.assignments_block("desk").await.is_some());
+        d.store()
+            .assignment_close(a.id, AssignmentState::Done, "person", "It is live.")
+            .await
+            .unwrap()
+            .unwrap();
         assert!(crew.assignments_block("desk").await.is_none());
         let other = session_in(&d, dir.path(), "harbor", "harbor-auth-reset").await;
         crew.perform_with(&nudge(other.id, URGENT_4), by(), &release("4"))

@@ -68,6 +68,7 @@ mod hold;
 mod idle;
 mod inside;
 mod items;
+mod job_finished;
 pub(crate) mod left;
 mod line;
 mod logins;

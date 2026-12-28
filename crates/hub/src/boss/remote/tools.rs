@@ -519,6 +519,10 @@ fn input_schema(name: &str, engines: &[String]) -> Value {
                 props.remove(key);
             }
         }
+        // It has no list of its assignments: a refusal names the one it means.
+        if let Some(replaces) = props.get_mut("replaces") {
+            replaces["description"] = json!("The assignment (a:…, as a refusal names it) this takes over, with its job: its holder is told to stand down first, and this waits until it answers when it may have started");
+        }
         for key in ["session_id", "subject_id"] {
             if props.contains_key(key) {
                 props.insert(key.into(), session.clone());

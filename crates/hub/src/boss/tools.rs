@@ -1,4 +1,4 @@
-//! The tools of a boss that runs as one conversation (DW-868 §5.1): nineteen,
+//! The tools of a boss that runs as one conversation (DW-868 §5.1): twenty,
 //! registered for the boss alone and bound to its scope. Each is written
 //! once over the crew; what it may do is weighed at each call by the level
 //! table ([`allowed`]), and every answer is said in its result, so nothing
@@ -21,7 +21,7 @@ use workforce_desk::crew::Turn;
 use super::store::{BossStore, Conversation};
 use super::work::WorkTool;
 use super::BossKey;
-use crate::desk_crew::conversing::{all_in_its_words, in_its_words, route, schema, Call, PLANNED};
+use crate::desk_crew::conversing::{all_in_its_words, in_its_words, route, schema, Call, REWORDED};
 use crate::desk_crew::CrewHub;
 
 /// The key a suggestion card keeps its boss's conversation under, so its
@@ -31,8 +31,8 @@ pub(crate) const CONVERSATION: &str = "conversation";
 /// The tool that starts a session.
 const START: &str = "crew.start";
 
-/// The nineteen tools' names.
-pub const NAMES: [&str; 19] = [
+/// The twenty tools' names.
+pub const NAMES: [&str; 20] = [
     "crew.sessions",
     "crew.read",
     START,
@@ -43,6 +43,7 @@ pub const NAMES: [&str; 19] = [
     "crew.ticket_edit",
     "crew.plan",
     "crew.watch",
+    "crew.assignments",
     super::work::NAME,
     super::channels::NAME,
     super::helpers::NAME,
@@ -233,15 +234,14 @@ impl Tool for BossTool {
     async fn execute(&self, input: Value) -> Result<ToolResult> {
         let started = Instant::now();
         let ran = self.run(&input).await;
-        let ran = match PLANNED.contains(&self.name) {
-            true => ran
-                .map(|mut said| {
+        let ran = ran
+            .map(|mut said| {
+                if REWORDED.contains(&self.name) {
                     all_in_its_words(&mut said);
-                    said
-                })
-                .map_err(|e| in_its_words(&e).into_owned()),
-            false => ran,
-        };
+                }
+                said
+            })
+            .map_err(|e| in_its_words(&e).into_owned());
         let ms = started.elapsed().as_millis() as u64;
         Ok(match ran {
             Ok(v) => ToolResult::success(v, ms),
@@ -277,6 +277,7 @@ fn describe(name: &str) -> &'static str {
         "crew.ticket_edit" => "Change the person's boards: create, edit, move, assign (to a session, an agent or a new session), comment, link or delete a ticket, or create_board. Each with reason. A ticket of an open Desk plan changes through its plan.",
         "crew.plan" => "Desk plans: a goal the person gave you, as tickets on a board, each a piece of work a real session does in a project folder, with what it needs done first (needs: places, from 0, of earlier tickets). propose makes one (goal, result: how done is measured, tickets; adopt: a key from crew.tickets runs a ticket already on a board, a synced Linear or Jira issue too, as it is). It is a draft: the person reviews it on the board and approves it, and nothing runs before. Then Desk starts its ready tickets for you, up to your limit at once, holding each session for you, and tells you here as the plan moves on. Asked for a plan, make it and say it is ready for review; start it now (start_now, their words quoted) only when their own words ask you to run it. update keeps one current (plan_id, revision, why); a change of scope waits for their approval. read lists your plans, or one's tickets with briefs. finish ends one whose tickets are all settled while its goal isn't read met, or one from before your conversation began with nothing left to do, with your closing summary.",
         "crew.watch" => "Your background waits: start one on a pull request, a run, a branch or a time (with note: why, and what you'll do), list them, or end one (watch_id). Its end comes back to you as a notice.",
+        "crew.assignments" => "The jobs your sessions hold: every order of yours that declared a job, until it is closed. action list gives your live ones, each with its id (a:…), who holds it, its job and key, its state, when it was sent and whether it can't be undone; all: true the last day's closed ones too. One that can't be undone can leave another session's merge, release or deploy in the same repository to the person for as long as it is open, so close it once its work is finished: action close with id, state done and note (why, in a sentence the person reads). Desk checks first and never closes one on your word alone: a merge must be merged on GitHub, and a job named by a ticket, or a ticket you handed out, must have that ticket in Done. When it isn't finished or that can't be checked, it stays open and the result says why; the person can close it. state release lets a held one go to its new holder once you know its old holder didn't start it.",
         "crew.ask_person" => "Ask the person something as a card in Desk, with options: their answer comes back to you as a notice. For what only they can decide. Once they answered it any other way (here, in Slack, in a session) or it no longer applies, settle it (action settle, item_id, with answer or why): action open lists what you asked that is still open.",
         "crew.tell_person" => "Tell the person something in your Desk conversation with them, in your own words (text): your answer to what they wrote, what finished, what you decided, what waits on them. It reaches them the moment you call it, and it is the only way your words do: anything you write outside it, between your calls or ending your turn, is a working note they may never see. Words they wrote in a thread of it are answered there. done: true when it finishes what they asked in this turn where it is told, which closes their asks given in it there as answered; leave it out for progress, and the asks stay open.",
         "crew.react" => "React with one emoji (like 👍) on what the person wrote in this turn: the whole answer to words that need none (thanks, ok, got it), with nothing else said.",
@@ -288,4 +289,4 @@ fn describe(name: &str) -> &'static str {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

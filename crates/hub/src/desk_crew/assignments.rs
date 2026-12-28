@@ -41,6 +41,7 @@ use serde_json::{json, Value};
 use tokio::sync::broadcast::error::RecvError;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+use workforce_common::oversight::Level;
 use workforce_desk::assignment::{self, short, Assignment, AssignmentState, Job, Rule, Target};
 use workforce_desk::assignment_store::{Reserved, Restored, NEVER_WENT_IN};
 use workforce_desk::crew::{self, By, Event, Kind, Party, PartyKind};
@@ -59,7 +60,7 @@ pub(crate) const CLOSE: &str = "crew.assignment";
 /// The boss's tool that lists them.
 pub(crate) const LIST: &str = "crew.assignments";
 
-pub(crate) const CLOSE_DESCRIPTION: &str = "Close one of your assignments (id, as a:… from crew.assignments): state done when its session did it, or cancelled when it no longer should; note says why, in a sentence the person reads. Closing it lets you give that job to another session. state release lets a held one go to its new holder once you know its old holder didn't start it.";
+pub(crate) const CLOSE_DESCRIPTION: &str = "Close one of your assignments (id, as a:… from crew.assignments) once its work is finished: state done; note says why, in a sentence the person reads. Desk checks first, and never closes one on your word alone: a merge by its pull request, merged on GitHub; a job named by a ticket, or a ticket you handed out, by that ticket being in Done. When it isn't finished or that can't be checked, it stays open and you are told why: the person can close it. state release lets a held one go to its new holder once you know its old holder didn't start it.";
 pub(crate) const LIST_DESCRIPTION: &str = "Your assignments: every job you gave a session (each order that declared its job), with who holds it, when it was sent, delivered and answered, and whether it can be undone. With all, the last day's closed ones too. A job one session holds isn't given to another: move it with crew.nudge's replaces.";
 
 /// How long a held assignment waits for its old holder to answer its
@@ -677,7 +678,7 @@ impl CrewHub {
                 h.delivered_at.map_or_else(|| "already".into(), at)
             ),
             Rule::Held => format!(
-                "Not sent: {name} already waits to be given this job ({id}): it goes to it once its old holder answers its stand-down. To change what it is given, close {id} (crew.assignment) and send again."
+                "Not sent: {name} already waits to be given this job ({id}): it goes to it once its old holder answers its stand-down. To change what it is given, wait until it went and send with replaces: \"{id}\"."
             ),
             Rule::SameJob if self.holder_gone(h) => format!(
                 "Not sent: {name} held this job ({id}, {}), and its session has gone. Send again with replaces: \"{id}\" to move it at once; check first that it hadn't started it.",
@@ -2080,7 +2081,15 @@ impl CrewHub {
     async fn assignment_said(&self, a: &Assignment, looked: &Looked) -> (String, bool) {
         let mut quotes = false;
         let tz = self.desk.timezone();
-        let at = |t: DateTime<Utc>| t.with_timezone(&tz).format("%H:%M").to_string();
+        // One from another day says which: it may be weeks old.
+        let today = Utc::now().with_timezone(&tz).date_naive();
+        let at = |t: DateTime<Utc>| {
+            let t = t.with_timezone(&tz);
+            match t.date_naive() == today {
+                true => t.format("%H:%M").to_string(),
+                false => t.format("%-d %b %Y %H:%M").to_string(),
+            }
+        };
         let mut times = vec![format!("sent {}", at(a.sent_at))];
         if let Some(d) = a.delivered_at {
             times.push(format!("delivered {}", at(d)));
@@ -2179,7 +2188,16 @@ impl CrewHub {
                     quotes |= a.closed_by.as_deref() != Some("desk");
                 }
             }
-            let row = json!({ "line": row, "text": crew::clip(&a.text, 600) });
+            let session = match &a.machine {
+                Some(m) => format!("{m}/{}", a.session),
+                None => a.session.to_string(),
+            };
+            let row = json!({
+                "line": row,
+                "job": a.job_key,
+                "session_id": session,
+                "text": crew::clip(&a.text, 600),
+            });
             match !quotes && self.ordered_clean(a).await {
                 true => mine.push(row),
                 false => rest.push(row),
@@ -2201,8 +2219,9 @@ impl CrewHub {
         Ok(json!({ "assignments": parts.join("\n") }))
     }
 
-    /// `crew.assignment`: the boss closes one of its own, or lets a held
-    /// one go once it knows its old holder didn't start it, through the
+    /// `crew.assignment`: the boss closes one of its own, once Desk has
+    /// checked that its work is finished ([`Self::job_finished`]), or lets a
+    /// held one go once it knows its old holder didn't start it, through the
     /// same gate as a message to its session.
     pub(super) async fn assignment_tool(
         &self,
@@ -2210,12 +2229,17 @@ impl CrewHub {
         input: &Value,
     ) -> Result<Value, String> {
         let boss = b.service.agent_id.as_str();
-        let state = match input["state"].as_str().map(str::trim) {
-            Some("done") => Some(AssignmentState::Done),
-            Some("cancelled" | "canceled") => Some(AssignmentState::Cancelled),
-            Some("release") => None,
-            _ => return Err("Say state: done, cancelled, or release (a held one).".into()),
+        let closes = match input["state"].as_str().map(str::trim) {
+            Some("done") => true,
+            Some("release") => false,
+            Some("cancelled" | "canceled") => {
+                return Err("Not closed: you close an assignment only once its work is finished (state done), which Desk checks. To give its job to another session, send the order there with replaces; if nobody should do it any more, ask the person to close it.".into())
+            }
+            _ => return Err("Say state: done, or release (a held one).".into()),
         };
+        if self.level_now(boss, &b.oversight).0 == Level::Watch {
+            return Err("You only watch the crew: tell the person instead.".into());
+        }
         let note = input["note"]
             .as_str()
             .or(input["reason"].as_str())
@@ -2233,6 +2257,11 @@ impl CrewHub {
                 format!("{named} isn't one of your open assignments; crew.assignments lists them.")
             })?;
         let id = a.id;
+        let by = self.by_bound(b, note);
+        let subject = self.desk.view(a.session).ok().map(|v| Party::session(&v));
+        if closes {
+            return self.close_finished(b, &a, note, &by, subject).await;
+        }
         let as_message = Action::Nudge {
             to: To::Session(a.session),
             message: note.to_string(),
@@ -2249,49 +2278,70 @@ impl CrewHub {
                 }
             }
         }
-        let by = self.by_bound(b, note);
-        let Some(state) = state else {
-            if a.state != AssignmentState::Held {
-                return Err(format!("{} isn't held: it went already.", short(id)));
-            }
-            let let_go = self
-                .desk
-                .store()
-                .assignment_let_go(id, note)
-                .await
-                .map_err(|_| "It couldn't be let go just now.".to_string())?;
-            if !let_go {
-                return Err(format!("{} isn't held any more.", short(id)));
-            }
-            self.note_assignment(
-                Kind::AssignmentClosed,
-                &by.party,
-                &a,
-                format!("let {} go: {note}", short(id)),
-            );
-            return Ok(
-                json!({ "done": format!("let {} go: Desk sends it within a minute, checked as any order", short(id)) }),
-            );
-        };
+        if a.state != AssignmentState::Held {
+            return Err(format!("{} isn't held: it went already.", short(id)));
+        }
+        let let_go = self
+            .desk
+            .store()
+            .assignment_let_go(id, note)
+            .await
+            .map_err(|_| "It couldn't be let go just now.".to_string())?;
+        if !let_go {
+            return Err(format!("{} isn't held any more.", short(id)));
+        }
+        self.desk.note(by.event(
+            Kind::AssignmentClosed,
+            subject,
+            format!("let {} go: {note}", short(id)),
+        ));
+        Ok(
+            json!({ "done": format!("let {} go: Desk sends it within a minute, checked as any order", short(id)) }),
+        )
+    }
+
+    /// Closes `a`, one of the boss `b`'s, as done, when Desk finds its work
+    /// finished; else it stays open, and the boss is told why. Who closed
+    /// it (`by`, about `subject`), when, why (`note`) and what the check
+    /// found are kept with it and in Activity, where the person reads them.
+    async fn close_finished(
+        &self,
+        b: &super::tools::Bound,
+        a: &Assignment,
+        note: &str,
+        by: &By,
+        subject: Option<Party>,
+    ) -> Result<Value, String> {
+        let id = short(a.id);
+        let found = self.job_finished(b, a).await.map_err(|why| {
+            tracing::info!(assignment = %a.id, boss = %a.boss, %why, "a boss's close was refused: its work isn't known to be finished");
+            format!(
+                "Not closed: {id} ({}) stays open. Desk closes one only once it finds its work finished, and {}. If you know it is, ask the person to close it.",
+                a.about(),
+                why.trim_end_matches('.')
+            )
+        })?;
+        let state = AssignmentState::Done;
+        let why = format!("{note} (Desk checked: {found})");
         let closed = self
             .desk
             .store()
-            .assignment_close(id, state, "boss", note)
+            .assignment_close(a.id, state, "boss", &why)
             .await
-            .map_err(|_| "It couldn't be closed just now.".to_string())?
+            .map_err(|e| {
+                tracing::warn!(assignment = %a.id, error = %format!("{e:#}"), "a boss's assignment couldn't be closed");
+                "It couldn't be closed just now.".to_string()
+            })?
             .ok_or("That assignment is closed already.")?;
-        self.note_assignment(
-            Kind::AssignmentClosed,
-            &by.party,
-            &closed,
-            format!(
-                "closed {} ({}) as {}",
-                short(id),
-                closed.about(),
-                state.as_str()
-            ),
+        tracing::info!(assignment = %a.id, boss = %a.boss, %found, "a boss closed its assignment");
+        let said = format!(
+            "closed {id} ({}) as {}; Desk checked: {found}",
+            closed.about(),
+            state.as_str()
         );
-        Ok(json!({ "done": format!("closed {} as {}", short(id), state.as_str()) }))
+        self.desk
+            .note(by.event(Kind::AssignmentClosed, subject, said.clone()));
+        Ok(json!({ "done": said }))
     }
 }
 

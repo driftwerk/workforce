@@ -110,6 +110,29 @@ fn a_remote_boss_is_offered_only_what_an_engine_serves_with_sessions_named_by_en
     }
 }
 
+/// It has fewer tools than a boss here: a field it shares with one never
+/// sends it to a tool it doesn't have (VEL-135).
+#[test]
+fn no_text_of_a_remote_bosss_tools_names_one_it_doesnt_have() {
+    let store: Arc<dyn BossStore> = Arc::new(crate::boss::store::MemoryBossStore::default());
+    let work = WorkTool::new(store, "allan");
+    let wrong: Vec<(&str, Vec<String>)> = NAMES
+        .into_iter()
+        .map(|name| {
+            let text = match name {
+                work::NAME => format!("{} {}", work.description(), work.input_schema()),
+                _ => format!("{} {}", describe(name), input_schema(name, &[])),
+            };
+            (
+                name,
+                crate::boss::tools::tests::unknown_tools(&text, &NAMES),
+            )
+        })
+        .filter(|(_, unknown)| !unknown.is_empty())
+        .collect();
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
 #[test]
 fn an_engine_not_reached_is_said_in_plain_words() {
     assert_eq!(

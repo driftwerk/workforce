@@ -1212,7 +1212,7 @@ async fn overseeing_until(
 }
 
 /// [`overseeing`], its boss's conversations kept in `store`: one that
-/// runs as one conversation acts with the boss's nineteen tools; and its
+/// runs as one conversation acts with the boss's twenty tools; and its
 /// model.
 pub(crate) async fn overseeing_conversing(
     dir: &Path,
@@ -2509,6 +2509,7 @@ mod default_allow;
 mod standing;
 
 mod answers_questions;
+mod assignment_closes;
 mod assignments;
 
 mod terminal_asks;
