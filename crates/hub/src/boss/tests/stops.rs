@@ -8,6 +8,7 @@ use super::*;
 use crate::boss::channels;
 use crate::boss::closing::BossTurn;
 use crate::boss::conversation::stop_all;
+use crate::boss::hands::stopped_retired;
 use crate::boss::limit::Round;
 use crate::boss::runner::Ended;
 use crate::boss::store::PauseWhy;
@@ -128,8 +129,8 @@ async fn a_turn_its_runner_began_before_the_stop_never_goes_live_after_it() {
     .await;
 }
 
-/// The stop a thread's retiring sends finds no turn to cut while that turn
-/// still waits for the session another holds (VEL-153).
+/// The stop a thread's retiring sends reaches the turn that holds its
+/// session, never the thread's own still waiting for it (VEL-153).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_turn_whose_thread_is_retired_while_it_waits_for_its_session_never_goes_live() {
     on_postgres(|pool, kept| async move {
@@ -152,10 +153,16 @@ async fn a_turn_whose_thread_is_retired_while_it_waits_for_its_session_never_goe
         let turn = BossTurn::new(thread.latest_turn(), &[]);
         let retired = async {
             channels::retire(&hub.bosses, main.id).await.unwrap();
+            let stop = busy.cancel_token();
+            let holder = async {
+                stop.cancelled().await;
+                drop(busy);
+            };
             let now = kept.store.conversation(thread.id).await.unwrap().unwrap();
             assert!(now.child.is_some_and(|k| k.is_retired()));
             assert_eq!(now.pause, None, "retired, never paused");
-            drop(busy);
+            let sent = stopped_retired(Some(&hub.overseer), std::slice::from_ref(&thread));
+            tokio::join!(sent, holder);
         };
         let (ended, ()) = tokio::join!(
             hands.run(&thread, "Deploy the export.", &turn, work),

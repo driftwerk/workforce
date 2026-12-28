@@ -5,6 +5,7 @@ use tokio::sync::Notify;
 
 use super::*;
 use crate::boss::bus::LocalBus;
+use crate::boss::channels;
 use crate::boss::closing::{GO_ON, OUT_OF_ROUNDS_MOST};
 use crate::boss::limit::tests::{read, Install};
 use crate::boss::limit::Limits;
@@ -95,6 +96,8 @@ struct Fake {
     phones: Mutex<Vec<HashSet<Uuid>>>,
     /// The retired children whose turns it stopped.
     stopped: Mutex<Vec<Uuid>>,
+    /// Its boss runs none of its conversations now.
+    away: Mutex<bool>,
 }
 
 impl Fake {
@@ -127,6 +130,7 @@ impl Fake {
             rounds: Mutex::default(),
             phones: Mutex::default(),
             stopped: Mutex::default(),
+            away: Mutex::default(),
         })
     }
 
@@ -173,7 +177,7 @@ impl Hands for Fake {
     async fn look(&self) {}
 
     fn conversing(&self, _: &Conversation) -> bool {
-        true
+        !*self.away.lock()
     }
 
     fn claim(&self, c: &Conversation, _: u32) -> Result<Option<Box<dyn Send + Sync>>> {
@@ -1919,9 +1923,32 @@ pub(super) async fn an_answer_the_person_stopped_or_the_hub_cut_says_nothing_mor
     }
 }
 
+/// A child whose boss doesn't run it now, as one of a scope the boss left,
+/// is given no turn, though neither paused nor retired; run again, it is.
+pub(super) async fn a_child_its_boss_doesn_t_run_now_is_given_no_turn(store: Arc<dyn BossStore>) {
+    let fake = Fake::new(&Fleet::default(), true, []);
+    let r = runner(&store, &fake);
+    let main = conversation(store.as_ref()).await;
+    let child = store
+        .ensure_child(Uuid::new_v4(), &main, None, "row-1")
+        .await
+        .unwrap();
+    notice(store.as_ref(), &child, "Ticket 1 finished.").await;
+
+    *fake.away.lock() = true;
+    r.woken(child.id).await.unwrap();
+    assert!(fake.inputs().is_empty(), "{:?}", fake.inputs());
+    assert_eq!(store.tally(child.id).await.unwrap().pending, 1, "it waits");
+
+    *fake.away.lock() = false;
+    r.woken(child.id).await.unwrap();
+    assert_eq!(fake.inputs().len(), 1);
+}
+
 /// A child retired while its turn runs, or waits to: the turn, stopped or
-/// never run, ends there, what it was given reaches main, and it takes no
-/// turn again.
+/// never run, ends there, and it takes no turn again. What it was given,
+/// what reaches it before that turn ends and what reaches it after are each
+/// told to main once.
 pub(super) async fn a_child_retired_mid_turn_takes_no_more_and_what_it_was_given_reaches_main(
     store: Arc<dyn BossStore>,
 ) {
@@ -1942,20 +1969,24 @@ pub(super) async fn a_child_retired_mid_turn_takes_no_more_and_what_it_was_given
         .await;
         fake.hold();
         let task = begun(&r, &fake, &child).await;
-        let retired = crate::boss::channels::retire(&r.bosses, main.id)
-            .await
-            .unwrap();
+        let retired = channels::retire(&r.bosses, main.id).await.unwrap();
         assert_eq!(retired.iter().map(|c| c.id).collect::<Vec<_>>(), [child.id]);
+        person(store.as_ref(), &child, "thread:row-1:m2", "And the docs?").await;
         fake.open();
         task.await.unwrap();
+        assert_eq!(
+            store.tally(child.id).await.unwrap().pending,
+            0,
+            "told to main as that turn ends, waiting for no sweep"
+        );
 
-        person(store.as_ref(), &child, "thread:row-1:m2", "And the docs?").await;
+        person(store.as_ref(), &child, "thread:row-1:m3", "And the tests?").await;
         r.woken(child.id).await.unwrap();
         assert_eq!(fake.inputs().len(), 1, "no turn after it was retired");
         assert_eq!(
             *fake.stopped.lock(),
-            [child.id],
-            "retired again for what reached it, its turn stopped"
+            [child.id, child.id],
+            "retired again each time something reached it, its turn stopped"
         );
         let now = store.conversation(child.id).await.unwrap().unwrap();
         assert!(now.pause.is_none(), "its stop pauses nothing");
@@ -1965,18 +1996,18 @@ pub(super) async fn a_child_retired_mid_turn_takes_no_more_and_what_it_was_given
             .await
             .unwrap()
             .into_iter()
+            .filter(|n| channels::event_of(&n.notice.dedupe) == Some(channels::Event::Wrote))
             .map(|n| n.notice.text)
             .collect();
-        for words in ["Is the deploy out?", "And the docs?"] {
-            assert!(
-                told.iter().any(|t| t.contains(words)),
-                "{words} reaches main: {told:?}"
-            );
+        for words in ["Is the deploy out?", "And the docs?", "And the tests?"] {
+            let times = told.iter().filter(|t| t.contains(words)).count();
+            assert_eq!(times, 1, "{words} is told to main once: {told:?}");
         }
     }
 }
 
 contract!(
+    a_child_its_boss_doesn_t_run_now_is_given_no_turn,
     a_child_retired_mid_turn_takes_no_more_and_what_it_was_given_reaches_main,
     a_turn_that_replied_to_the_person_is_given_no_more,
     a_turn_answering_for_another_is_the_persons_as_that_one_was,

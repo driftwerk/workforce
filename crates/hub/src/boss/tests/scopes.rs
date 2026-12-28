@@ -2,6 +2,7 @@
 //! scope and comes back. Each switch on brings what the classic boss held
 //! for a minute; each scope has a conversation and a DM of its own.
 
+use workforce_common::channels::desk::dm_thread_channel;
 use workforce_desk::open_item::{NewItem, OpenKind};
 
 use super::*;
@@ -225,7 +226,7 @@ async fn main_set_aside_takes_its_open_thread_with_it_once() {
 /// A thread retired before its boss leaves its scope moves with main once,
 /// and what reaches it after is given to no turn, while the boss is away or
 /// once it is back, though the thread isn't paused. The same kind of notice
-/// is given to an open thread of the boss's.
+/// is given to a thread that isn't retired: a helper's.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_retired_thread_moves_with_main_as_its_boss_leaves_its_scope_and_takes_no_turn() {
     on_postgres(|pool, kept| async move {
@@ -249,20 +250,22 @@ async fn a_retired_thread_moves_with_main_as_its_boss_leaves_its_scope_and_takes
             assert_eq!(moved.pause, None);
         }
 
-        // On a row of its own each time: a sweep may retire it first.
+        // A helper's thread, as no sweep retires one under the test.
         let back = hub.conversation().await;
+        let sessions = hub.overseer.sessions.as_ref();
+        let session = sessions
+            .get_or_create(&dm_thread_channel("row-2"), PERSON, BOSS)
+            .unwrap();
+        let helper = store
+            .ensure_helper(session.id.parse().unwrap(), &back, Uuid::new_v4(), "row-2")
+            .await
+            .unwrap();
         let control = "Ticket 8 finished late.";
-        eventually("an open thread given what reaches it", async || {
-            let row = Uuid::new_v4().to_string();
-            let sessions = hub.overseer.sessions.as_ref();
-            let open = channels::legacy(&hub.bosses, sessions, &back, None, &row).await;
-            hub.record(&open, NoticeKind::TurnEnd, control).await;
-            hub.replica().woken(open.id).await.unwrap();
-            let asked = hub.sent().await.iter().any(|round| round.contains(control));
-            (kept.inbox(open.id).await[0].gives == 1 && asked).then_some(())
-        })
-        .await;
+        hub.record(&helper, NoticeKind::TurnEnd, control).await;
+        hub.replica().woken(helper.id).await.unwrap();
+        assert_eq!(kept.inbox(helper.id).await[0].gives, 1, "given to its turn");
         let sent = hub.sent().await;
+        assert!(sent.iter().any(|round| round.contains(control)), "{sent:?}");
         assert!(!sent.iter().any(|round| round.contains(late)), "{sent:?}");
     })
     .await;
