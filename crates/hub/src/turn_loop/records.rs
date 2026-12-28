@@ -88,8 +88,9 @@ impl Unhanded {
     /// Gives them up now, as a setup that stops itself does ([`Self::given_up`]),
     /// waiting on it; dropped meanwhile, it goes on as a dropped one does.
     pub(crate) async fn close(mut self) {
-        if let Some((scheduler, key)) = self.context.take() {
+        if let Some((scheduler, key)) = self.context.clone() {
             scheduler.clear_messaging_context(&key).await;
+            self.context = None;
         }
         let given_up = self.given_up();
         if let Err(e) = tokio::task::spawn_blocking(given_up).await {
@@ -950,11 +951,28 @@ mod tests {
     }
 
     /// A store keeping what was done to its turns, in order: each turn
-    /// record ended and turn claim released.
+    /// record ended, which takes it `slow`, and turn claim released.
     #[derive(Default)]
     struct Ordered {
         inner: InMemorySessionStore,
+        slow: std::time::Duration,
+        ending: std::sync::atomic::AtomicBool,
         done: parking_lot::Mutex<Vec<&'static str>>,
+    }
+
+    impl Ordered {
+        /// Until both were done, the order they were.
+        async fn both_done(&self) -> Vec<&'static str> {
+            let both = async {
+                while self.done.lock().len() < 2 {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(5), both)
+                .await
+                .expect("given up on the blocking pool");
+            self.done.lock().clone()
+        }
     }
 
     macro_rules! delegated {
@@ -967,8 +985,11 @@ mod tests {
 
     impl SessionStore for Ordered {
         fn end_turn(&self, session_id: &str, token: &str) -> eyre::Result<bool> {
+            self.ending.store(true, std::sync::atomic::Ordering::SeqCst);
+            std::thread::sleep(self.slow);
+            let ended = self.inner.end_turn(session_id, token);
             self.done.lock().push("record ended");
-            self.inner.end_turn(session_id, token)
+            ended
         }
 
         fn release_turn_claim(&self, session_id: &str, claim_id: &str) -> eyre::Result<()> {
@@ -1014,33 +1035,49 @@ mod tests {
         }
     }
 
+    const BOTH: [&str; 2] = ["record ended", "claim released"];
+
+    /// A session saved in `store`, and the store as the hub has it.
+    fn saved(store: &Arc<Ordered>) -> (Arc<dyn SessionStore>, Session) {
+        let sessions: Arc<dyn SessionStore> = store.clone();
+        let session = Session::new("desk", "ann", "robin");
+        sessions.save(&session).unwrap();
+        (sessions, session)
+    }
+
     /// DW-1302: a setup given up, dropped or stopping itself, lets its
     /// claim go only once its record is closed, so another hub's turn
     /// never takes the session while it still looks taken.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_setup_given_up_closes_its_record_before_it_lets_its_claim_go() {
         let ordered = Arc::new(Ordered::default());
-        let sessions: Arc<dyn SessionStore> = ordered.clone();
-        let session = Session::new("desk", "ann", "robin");
-        sessions.save(&session).unwrap();
-        let both = ["record ended", "claim released"];
-
+        let (sessions, session) = saved(&ordered);
         let (stopped, _) = opened(&sessions, &session);
         stopped.close().await;
-        assert_eq!(*ordered.done.lock(), both);
+        assert_eq!(*ordered.done.lock(), BOTH);
 
         ordered.done.lock().clear();
         let (dropped, _) = opened(&sessions, &session);
         drop(dropped);
-        let released = async {
-            while ordered.done.lock().len() < both.len() {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        };
-        tokio::time::timeout(std::time::Duration::from_secs(5), released)
-            .await
-            .expect("given up on the blocking pool");
-        assert_eq!(*ordered.done.lock(), both);
+        assert_eq!(ordered.both_done().await, BOTH);
+    }
+
+    /// DW-1302: one stopping itself, dropped while it closes its record, as
+    /// a turn cut then is, still lets its claim go only after.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_setup_dropped_while_it_stops_lets_its_claim_go_after_its_record() {
+        let ordered = Arc::new(Ordered {
+            slow: std::time::Duration::from_millis(300),
+            ..Default::default()
+        });
+        let (sessions, session) = saved(&ordered);
+        let (stopping, _) = opened(&sessions, &session);
+        let closing = tokio::spawn(stopping.close());
+        while !ordered.ending.load(std::sync::atomic::Ordering::SeqCst) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        closing.abort();
+        assert_eq!(ordered.both_done().await, BOTH);
     }
 
     /// Whether `session`'s turn record `token` is still open, read without
