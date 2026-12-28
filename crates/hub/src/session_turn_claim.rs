@@ -134,12 +134,19 @@ impl SessionTurnClaim {
         }
     }
 
-    /// [`Self::release`] from blocking code: the claim let go, and the store
-    /// waited on, now.
-    pub(crate) fn release_blocking(mut self) {
-        self.renewer.abort();
-        release_blocking(self.sessions.as_ref(), &self.session_id, &self.claim_id);
-        self.claim_id.clear();
+    /// [`Self::release`] from blocking code off a runtime's workers: the
+    /// claim let go, and the store waited on, now; tried once with no
+    /// runtime.
+    pub(crate) fn release_blocking(self) {
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => runtime.block_on(self.release()),
+            Err(_) => {
+                self.renewer.abort();
+                self.released
+                    .store(true, std::sync::atomic::Ordering::Release);
+                release_blocking(self.sessions.as_ref(), &self.session_id, &self.claim_id);
+            }
+        }
     }
 
     /// Fail a turn still in setup once `cancel` is set, releasing the claim
@@ -210,7 +217,7 @@ impl SessionTurnClaim {
 impl Drop for SessionTurnClaim {
     fn drop(&mut self) {
         self.renewer.abort();
-        if self.claim_id.is_empty() || *self.released.get_mut() {
+        if *self.released.get_mut() {
             return;
         }
         let sessions = Arc::clone(&self.sessions);
