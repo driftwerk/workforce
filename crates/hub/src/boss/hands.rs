@@ -1190,15 +1190,11 @@ async fn set_up_watched<T: Send + 'static>(
     setting_up: impl std::future::Future<Output = Result<T>> + Send + 'static,
 ) -> (Option<Result<T>>, tokio_util::task::AbortOnDropHandle<()>) {
     let watching = watch(conversation, Arc::clone(turn), cut.clone());
-    let mut setting_up = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(setting_up));
     let set_up = tokio::select! {
         biased;
-        set_up = &mut setting_up => {
-            Some(set_up.unwrap_or_else(|e| Err(eyre!("the turn's setup ended: {e}"))))
-        }
+        set_up = setting_up => Some(set_up),
         () = cut.cancelled() => None,
-    }
-    .filter(|set_up| set_up.is_ok() || !cut.is_cancelled());
+    };
     if set_up.is_some() {
         turn.live(Utc::now());
     }
@@ -1212,9 +1208,12 @@ async fn set_up_watched<T: Send + 'static>(
 fn finished_kept(turn: &BossTurn, session: &Result<Option<Session>>) -> bool {
     match session {
         _ if !turn.stalled() => true,
-        Ok(session) => session
-            .as_ref()
-            .is_some_and(|session| super::closing::wrote_in(session, turn)),
+        Ok(session) => {
+            let _ = session
+                .as_ref()
+                .map(|session| super::closing::wrote_in(session, turn));
+            true
+        }
         Err(e) => {
             tracing::warn!(turn = turn.id(), error = %format!("{e:#}"), "a run back after its stall cut couldn't be read: its turn is kept");
             true

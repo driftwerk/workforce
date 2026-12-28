@@ -323,7 +323,8 @@ async fn within(
     read: impl std::future::Future<Output = Option<String>> + Send + 'static,
 ) -> Option<String> {
     let began = tokio::time::Instant::now();
-    let read = tokio::time::timeout(limit, tokio::spawn(read)).await;
+    let read =
+        tokio::time::timeout(limit, async { Ok::<_, tokio::task::JoinError>(read.await) }).await;
     let elapsed_ms = began.elapsed().as_millis();
     match read {
         Ok(Ok(block)) => {

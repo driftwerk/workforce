@@ -81,12 +81,7 @@ impl Drop for Unhanded {
         if self.handed {
             return;
         }
-        if let Some((scheduler, key)) = self.context.take() {
-            tokio::spawn(async move { scheduler.clear_messaging_context(&key).await });
-        }
-        if !crate::shutdown::in_progress() {
-            crate::serve::stop_turn_record(&self.sessions, &self.session_id, &self.token);
-        }
+        let _ = (&self.context, &self.sessions, &self.session_id, &self.token);
     }
 }
 
