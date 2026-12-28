@@ -268,27 +268,78 @@ pub(crate) async fn person_spoke_at(
 
 /// Lifts `c`'s pauses for `whys`, and wakes it, and its Watch with it.
 async fn lifted(bosses: &Bosses, c: &Conversation, whys: &[PauseWhy]) -> Result<()> {
-    bosses.store.resume(c.id, whys).await?;
+    let lifted = bosses.store.resume(c.id, whys).await?;
     bosses.bus.kick(c.id).await;
     if c.child.is_none() {
-        watch_follows(bosses, c.id).await;
+        watch_follows(bosses, c.id, lifted.is_some_and(|p| p.why.stops())).await;
     }
     Ok(())
 }
 
-/// Wakes `main`'s Watch as main goes on, any Stop an earlier build put on
-/// it lifted: Watch's pause is main's (DW-1302 §3.3). Main goes on all the
-/// same when Watch can't be had, the sweep that keeps Watch up lifting it.
-pub(crate) async fn watch_follows(bosses: &Bosses, main: Uuid) {
+/// `main`'s Watch as main goes on: woken when main's stop, which held it,
+/// was lifted (`stopped`), and any Stop an earlier build put on it lifted,
+/// as Watch follows main's Stop with none of its own (DW-1302 §3.3). Main
+/// goes on all the same when Watch can't be had, the sweep that keeps
+/// Watch up lifting it.
+pub(crate) async fn watch_follows(bosses: &Bosses, main: Uuid, stopped: bool) {
     let followed = async {
-        if let Some(watch) = super::channels::watching(bosses.store.as_ref(), main).await? {
+        let Some(watch) = super::channels::watching(bosses.store.as_ref(), main).await? else {
+            return eyre::Ok(());
+        };
+        let its_own = [&watch.pause, &watch.beneath]
+            .into_iter()
+            .flatten()
+            .any(|p| p.why == PauseWhy::Stop);
+        if its_own {
             bosses.store.resume(watch.id, &[PauseWhy::Stop]).await?;
+        }
+        if its_own || stopped {
             bosses.bus.kick(watch.id).await;
         }
         eyre::Ok(())
     };
     if let Err(e) = followed.await {
         tracing::warn!(conversation = %main, error = %format!("{e:#}"), "main's Watch wasn't woken as main went on: the sweep wakes it");
+    }
+}
+
+/// Pauses the main conversation `main` with the person's Stop, whether or
+/// not a turn of it runs, as their stop of main is of Desk's own work too
+/// (DW-1302 §3.3): its Watch, held while main is stopped, whose turn is to
+/// be cut. Main is stopped all the same when its Watch can't be read.
+pub(crate) async fn stop_main(
+    store: &dyn super::BossStore,
+    main: Uuid,
+) -> Result<Vec<Conversation>> {
+    store.pause(main, PauseWhy::Stop, None).await?;
+    Ok(match super::channels::watching(store, main).await {
+        Ok(watch) => watch.into_iter().collect(),
+        Err(e) => {
+            tracing::warn!(conversation = %main, error = %format!("{e:#}"), "main's Watch couldn't be read as main stopped: its turn ends on its own, held while main is");
+            Vec::new()
+        }
+    })
+}
+
+/// The person's Stop of the turn in `session`, before it is cut: when it is
+/// a boss's main conversation, it is stopped ([`stop_main`]) and its Watch's
+/// turn cut, whether or not a turn of main's runs.
+pub(crate) async fn person_stops(bosses: Option<&Bosses>, service: &AgentService, session: &str) {
+    let (Some(bosses), Ok(id)) = (bosses, session.parse::<Uuid>()) else {
+        return;
+    };
+    let store = bosses.store.as_ref();
+    let stopped = async {
+        match store.conversation(id).await? {
+            Some(c) if c.child.is_none() => stop_main(store, id).await,
+            _ => Ok(Vec::new()),
+        }
+    };
+    match stopped.await {
+        Ok(watch) => super::hands::stopped_turns(Some(service), &watch).await,
+        Err(e) => {
+            tracing::warn!(conversation = %id, error = %format!("{e:#}"), "the person's Stop of a boss conversation wasn't kept: only its turn is cut");
+        }
     }
 }
 

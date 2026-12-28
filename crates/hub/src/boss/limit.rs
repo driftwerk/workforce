@@ -572,8 +572,19 @@ impl Limits {
                 .record_unless(&crossed, &crossings_of(held), &told)
                 .await?;
             if recorded.is_some() {
-                let watches = self.store.watches(main.id).await?.len();
-                let items = super::work::held(self.store.as_ref(), &main).await?;
+                let unread = |e: &eyre::Report| {
+                    tracing::warn!(conversation = %main.id, error = %format!("{e:#}"), "what the limit holds back couldn't be read: the person is told of it without");
+                };
+                let watches = self
+                    .store
+                    .watches(main.id)
+                    .await
+                    .inspect_err(unread)
+                    .map_or(0, |w| w.len());
+                let items = super::work::held(self.store.as_ref(), &main)
+                    .await
+                    .inspect_err(unread)
+                    .unwrap_or_default();
                 let text = crossed_words(held, r.running, watches, next_up(&items), now, tz);
                 let what = held.until.timestamp().to_string();
                 self.ask_go_on(&main, card_key(main.id, &what), text.clone())
@@ -608,7 +619,7 @@ impl Limits {
                     })
                     .await?;
             }
-            Ok::<_, eyre::Report>(())
+            eyre::Ok(())
         };
         if let Err(e) = kept.await {
             tracing::warn!(conversation = %main, dedupe = %told.dedupe, error = %format!("{e:#}"), "Watch wasn't told of the person's limit, which they were told");
@@ -681,21 +692,23 @@ impl Limits {
             .ok_or_else(|| eyre!("the boss {} is gone", c.key.agent))?;
         let (now, tz) = (Utc::now(), self.hub.timezone());
         let until = r.held.as_ref().map(|h| h.until);
-        let mut told = None;
-        if let Some(until) = until {
-            self.store.go_on(id, Some(until)).await?;
-            let said = notice(
-                id,
-                format!("limit-go-on:{}", until.timestamp()),
-                format!(
-                    "The person said go on: start new sessions past their plan limit until {}.",
-                    at_time(until, now, tz)
-                ),
-                now,
-            );
-            self.store.record(&said).await?;
-            told = Some(said);
-        }
+        let told = match until {
+            Some(until) => {
+                self.store.go_on(id, Some(until)).await?;
+                let said = notice(
+                    id,
+                    format!("limit-go-on:{}", until.timestamp()),
+                    format!(
+                        "The person said go on: start new sessions past their plan limit until {}.",
+                        at_time(until, now, tz)
+                    ),
+                    now,
+                );
+                self.store.record(&said).await?;
+                Some(said)
+            }
+            None => None,
+        };
         if c.pause.as_ref().is_some_and(|p| p.why == PauseWhy::Runaway) {
             self.hub.release(&c, &r.work);
         }

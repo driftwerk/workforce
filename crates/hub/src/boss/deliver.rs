@@ -307,8 +307,7 @@ fn braked(c: &Conversation, saying: Saying) -> Option<HeldKind> {
         | Saying::Stopped
         | Saying::Report(EventKind::Problem | EventKind::NeedsYou | EventKind::Stopped) => None,
         Saying::Report(EventKind::Finished | EventKind::Progress | EventKind::Routine)
-        | Saying::Decision { important: false } => kind_of(saying),
-        Saying::Decision { important: true } => kind_of(saying),
+        | Saying::Decision { .. } => kind_of(saying),
     }
 }
 

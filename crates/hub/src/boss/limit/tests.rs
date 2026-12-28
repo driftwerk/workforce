@@ -637,6 +637,26 @@ async fn the_person_hears_the_limit_crossed_though_watch_can_t_be_told() {
     );
 }
 
+/// What the limit holds back failing to be read never leaves a crossing
+/// kept but untold: the person is told of it without.
+#[tokio::test]
+async fn a_limit_crossed_is_told_though_what_it_holds_back_can_t_be_read() {
+    let store = Arc::new(MemoryBossStore::default());
+    let install = Install::new(store.clone(), None);
+    let (a, limits) = install.replica();
+    let c = install.conversation().await;
+    read(&a, 96.0);
+    store.fail_watch_reads();
+    assert!(matches!(
+        limits.before_round(&c).await.unwrap(),
+        Round::Run(_)
+    ));
+    let said = install.told.said();
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("0 watches"), "{}", said[0]);
+    assert_eq!(install.told.cards.lock().len(), 1, "a go-on card");
+}
+
 #[tokio::test]
 async fn going_on_lifts_the_start_refusal_and_a_limit_pause() {
     let install = Install::new(memory(), Some((95.0, Some(false))));

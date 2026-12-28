@@ -5051,8 +5051,8 @@ mod postgres {
         .await;
     }
 
-    /// A notice recorded for Watch while main's is handed to it fails the
-    /// hand on the unique dedupe: it is handed again, once, and settles.
+    /// A hand to Watch that fails on the unique dedupe is handed again,
+    /// once: the failure forced, the retry alone is what this shows.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_hand_to_watch_raced_by_watch_s_own_record_is_handed_again() {
         on_postgres(|store, _, pool, _| async move {
@@ -5098,6 +5098,80 @@ mod postgres {
             let handed = store.pending(watch.id, 10).await.unwrap();
             assert_eq!(handed.len(), 1, "{handed:?}");
             assert_eq!(handed[0].notice.dedupe, "ended");
+        })
+        .await;
+    }
+
+    /// Watch's own record of a notice, committed while main's is being
+    /// handed to it, fails that hand on the unique dedupe: handed again, it
+    /// settles, main's done and Watch's the one it hears.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_hand_to_watch_raced_by_a_committed_record_of_watch_s_settles() {
+        on_postgres(|store, _, pool, _| async move {
+            let main = conversation(&*store, &unique("the-person"), "main").await;
+            let watch = store
+                .ensure_watch(Uuid::new_v4(), &main, "watch-row")
+                .await
+                .unwrap();
+            store
+                .record(&notice(main.id, NoticeKind::TurnEnd, "ended"))
+                .await
+                .unwrap();
+            let gate = pool.get().await.unwrap();
+            gate.batch_execute(
+                "CREATE SEQUENCE boss.raced; \
+                 CREATE FUNCTION boss.raced() RETURNS trigger LANGUAGE plpgsql AS $$ \
+                 BEGIN \
+                     IF nextval('boss.raced') = 1 THEN \
+                         PERFORM pg_advisory_lock(4242); \
+                         PERFORM pg_advisory_unlock(4242); \
+                     END IF; \
+                     RETURN NEW; \
+                 END $$; \
+                 CREATE TRIGGER raced BEFORE UPDATE ON boss.inbox FOR EACH ROW \
+                 WHEN (OLD.conversation <> NEW.conversation) EXECUTE FUNCTION boss.raced(); \
+                 SELECT pg_advisory_lock(4242);",
+            )
+            .await
+            .unwrap();
+
+            let handing = tokio::spawn({
+                let store = Arc::clone(&store);
+                async move { store.hand_to_watch(main.id, watch.id).await }
+            });
+            let waiting = async {
+                loop {
+                    let waits: bool = gate
+                        .query_one(
+                            "SELECT EXISTS (SELECT 1 FROM pg_locks \
+                             WHERE locktype = 'advisory' AND NOT granted)",
+                            &[],
+                        )
+                        .await
+                        .unwrap()
+                        .get(0);
+                    if waits {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(30), waiting)
+                .await
+                .expect("the hand reached the row it moves");
+            store
+                .record(&notice(watch.id, NoticeKind::TurnEnd, "ended"))
+                .await
+                .unwrap();
+            gate.batch_execute("SELECT pg_advisory_unlock(4242)")
+                .await
+                .unwrap();
+
+            assert_eq!(handing.await.unwrap().unwrap(), 0, "Watch had it");
+            assert!(store.pending(main.id, 10).await.unwrap().is_empty());
+            let heard = store.pending(watch.id, 10).await.unwrap();
+            assert_eq!(heard.len(), 1, "{heard:?}");
+            assert_eq!(heard[0].notice.dedupe, "ended");
         })
         .await;
     }
