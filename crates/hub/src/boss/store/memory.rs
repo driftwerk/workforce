@@ -2181,6 +2181,49 @@ impl BossStore for MemoryBossStore {
             .is_some())
     }
 
+    async fn wait_on_work(&self, id: Uuid, waits_on: &str, due_at: DateTime<Utc>) -> Result<bool> {
+        Ok(self
+            .rows
+            .lock()
+            .items
+            .get_mut(&id)
+            .filter(|i| {
+                i.state.is_open()
+                    && i.holder == Holder::Boss
+                    && i.waits_on.is_none()
+                    && i.due_at.is_none()
+                    && i.watch.is_none()
+            })
+            .map(|i| {
+                i.waits_on = Some(waits_on.to_string());
+                i.due_at = Some(due_at);
+                i.due_told_at = None;
+                i.carry_at = None;
+            })
+            .is_some())
+    }
+
+    async fn back_from_work(
+        &self,
+        id: Uuid,
+        waits_on: &str,
+        carry_at: DateTime<Utc>,
+    ) -> Result<bool> {
+        Ok(self
+            .rows
+            .lock()
+            .items
+            .get_mut(&id)
+            .filter(|i| i.state.is_open() && i.waits_on.as_deref() == Some(waits_on))
+            .map(|i| {
+                i.waits_on = None;
+                i.due_at = None;
+                i.due_told_at = None;
+                i.carry_at = Some(carry_at);
+            })
+            .is_some())
+    }
+
     async fn leave_to_person(
         &self,
         id: Uuid,

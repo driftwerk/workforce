@@ -393,6 +393,64 @@ pub(crate) async fn close_replied(
     }
 }
 
+/// Leaves the person's asks `c` holds open that `turn`, which left
+/// `result`, replied to waiting on the sessions it left at work
+/// ([`left_at_work`]), so none comes back to be answered again while that
+/// work goes on ([`asks::wait_on_work`]).
+pub(crate) async fn left_waiting(
+    store: &dyn BossStore,
+    c: &Conversation,
+    turn: &BossTurn,
+    result: &RunResult,
+) {
+    let sessions = left_at_work(result);
+    if sessions.is_empty() {
+        return;
+    }
+    let begun = turn.begun();
+    let waiting = match work::held(store, c).await {
+        Ok(held) => held
+            .into_iter()
+            .filter(|ask| {
+                asks::is_ask(ask)
+                    && ask.state.is_open()
+                    && asks::replied_since(ask)
+                    && ask.replied_at.is_some_and(|at| at >= begun)
+            })
+            .collect::<Vec<_>>(),
+        Err(e) => {
+            tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the asks a turn replied to while its work goes on couldn't be read");
+            return;
+        }
+    };
+    if let Err(e) = asks::wait_on_work(store, &waiting, &sessions).await {
+        tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the asks a turn replied to weren't left waiting on its work");
+    }
+}
+
+/// The sessions `result`'s calls left at work past its turn: work sent to
+/// one, one resumed or restarted, one started.
+fn left_at_work(result: &RunResult) -> Vec<String> {
+    let sessions: BTreeSet<String> = result
+        .tool_invocations
+        .iter()
+        .filter(|call| goes_on(call))
+        .filter_map(|call| match call.tool_name.as_str() {
+            SEND | CONTROL => call.input.get("session_id"),
+            super::tools::START => call
+                .output
+                .get("session_id")
+                .or_else(|| call.output.get("id")),
+            _ => None,
+        })
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+        .collect();
+    sessions.into_iter().collect()
+}
+
 /// Whether `call` left work going on past its turn: a card put to the
 /// person, a session started, resumed or restarted, a plan started, work
 /// passed to a session it runs or a question it answers once its turn
@@ -1883,6 +1941,41 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(answered.finished, Some(ask_of(&c, "dm:m1")));
+    }
+
+    /// A turn that replied to the person and left a session at work leaves
+    /// their ask waiting on it, so it isn't given back while it runs; one
+    /// that left none at work leaves it as it was.
+    #[tokio::test]
+    async fn a_reply_that_left_a_session_at_work_leaves_its_ask_waiting_on_it() {
+        let (store, c, turn) = heard(&["dm:m1"]).await;
+        asks::replied(store.as_ref(), &c, None).await.unwrap();
+        let (kept, id) = (&store, ask_of(&c, "dm:m1"));
+        let ask = move || async move { kept.item(id).await.unwrap().unwrap() };
+        left_waiting(store.as_ref(), &c, &turn, &closing("On it.", Vec::new())).await;
+        assert_eq!(ask().await.waits_on, None, "nothing left at work");
+
+        let sent = tool_call(
+            SEND,
+            json!({ "session_id": "s-1", "message": "Rerun the nightly build." }),
+            true,
+        );
+        left_waiting(
+            store.as_ref(),
+            &c,
+            &turn,
+            &closing("Rerunning it now.", vec![sent]),
+        )
+        .await;
+        let waiting = ask().await;
+        assert!(
+            waiting
+                .waits_on
+                .as_deref()
+                .is_some_and(|w| w.ends_with("s-1")),
+            "{waiting:?}"
+        );
+        assert!(waiting.due_at.is_some() && waiting.carry_at.is_none());
     }
 
     #[tokio::test]

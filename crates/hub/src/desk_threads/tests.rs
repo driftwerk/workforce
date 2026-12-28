@@ -863,8 +863,8 @@ fn search(query: &str, limit: usize) -> ThreadsSearch {
 }
 
 /// A search leaves out the retired rows the listing leaves out: those whose
-/// threads the person hasn't written in since, never one they have, nor one
-/// with no thread.
+/// threads the person hasn't written in since, and one with no thread yet,
+/// never one they have written in.
 #[test]
 fn a_search_leaves_out_the_retired_threads_the_listing_does() {
     let store = InMemorySessionStore::new();
@@ -888,7 +888,9 @@ fn a_search_leaves_out_the_retired_threads_the_listing_does() {
         .into_iter()
         .map(|row| (row.clone(), at))
         .collect();
-    assert_eq!(retired_left(&store, ME, &retired).unwrap(), [left]);
+    let mut got = retired_left(&store, ME, &retired).unwrap();
+    got.sort();
+    assert_eq!(got, [left, threadless]);
 }
 
 /// A boss's working note is no match: a thread holding nothing else is

@@ -641,18 +641,34 @@ const ASKING: &[&str] = &[
     "what", "which", "how", "why", "whether", "if", "where", "who", "when",
 ];
 
+/// Words that open a thing named, so a past word after one names it ("the
+/// failed run") rather than says what it did.
+const DETERMINERS: &[&str] = &[
+    "the", "a", "an", "this", "that", "these", "those", "its", "their", "your", "my", "our",
+];
+
 /// Whether `rest`, lowercased, what the agent says it checks, tells what
-/// it found: a finding's verb ([`FINDINGS`]) or a past one ("failed",
-/// "merged") before any question of its own ([`ASKING`]). Unsure, it does.
+/// it found: a finding's verb ([`FINDINGS`]) or a past one said of what
+/// comes before it ("all three merged"), not one naming a thing ("the
+/// failed run", "shared drives"), before any question of its own
+/// ([`ASKING`]). Unsure, it does.
 fn says(rest: &str) -> bool {
-    rest.split_whitespace()
+    let words: Vec<String> = rest
+        .split_whitespace()
         .map(|word| {
             word.chars()
                 .filter(|c| c.is_alphanumeric())
                 .collect::<String>()
         })
         .take_while(|word| !ASKING.contains(&word.as_str()))
-        .any(|word| FINDINGS.contains(&word.as_str()) || (word.len() > 4 && word.ends_with("ed")))
+        .collect();
+    words.iter().enumerate().any(|(i, word)| {
+        FINDINGS.contains(&word.as_str())
+            || (word.len() > 4
+                && word.ends_with("ed")
+                && i.checked_sub(1)
+                    .is_some_and(|before| !DETERMINERS.contains(&words[before].as_str())))
+    })
 }
 
 /// How a line that holds the person off may open beyond an
@@ -1486,6 +1502,8 @@ mod tests {
             "I'm checking the update now, and I'll send you the list here.",
             "I'm checking what went into the latest Desk update across every repository and will send you the full list here.",
             "Checking now, then I'll let you know.",
+            "On it: checking the failed CI run now.",
+            "Checking the shared drive",
         ];
         let news = [
             "Checking now: CI is red.",

@@ -1157,6 +1157,7 @@ async fn attempt(
                 super::closing::Closing::Answered => &[],
             };
             super::reply::close_replied(&turns.bosses, c, turn, result, told.as_ref(), still).await;
+            super::reply::left_waiting(store, c, turn, result).await;
             (
                 Ended::Kept {
                     took: result
@@ -1387,7 +1388,7 @@ mod tests {
         let closing = format!("Fixed the parser.\n\n{notice}");
         for (reply, kept) in [(closing.clone(), false), (notice.to_string(), true)] {
             let sessions = workforce_common::session::InMemorySessionStore::new();
-            let mut session = sessions.get_or_create("desk", "kingsley", "desk").unwrap();
+            let mut session = sessions.get_or_create("desk", "person", "desk").unwrap();
             let note = session.add_assistant_message(&closing, 4);
             session.messages.last_mut().unwrap().desk = Some(DeskMark {
                 note: true,
@@ -1417,7 +1418,7 @@ mod tests {
         use workforce_common::channels::desk::DeskMark;
 
         let sessions = workforce_common::session::InMemorySessionStore::new();
-        let mut session = sessions.get_or_create("desk", "kingsley", "desk").unwrap();
+        let mut session = sessions.get_or_create("desk", "person", "desk").unwrap();
         let note = session.add_assistant_message("Checking now, then I'll let you know.", 4);
         session.messages.last_mut().unwrap().desk = Some(DeskMark {
             note: true,
@@ -1436,7 +1437,7 @@ mod tests {
     async fn main_compacts_within_its_front_budget_whatever_its_window_and_children_as_set() {
         let store = MemoryBossStore::default();
         let main = store
-            .ensure(Uuid::new_v4(), &BossKey::main("desk", "kingsley"))
+            .ensure(Uuid::new_v4(), &BossKey::main("desk", "person"))
             .await
             .unwrap();
         let child = store
@@ -1454,7 +1455,7 @@ mod tests {
         let sessions: Arc<dyn SessionStore> =
             Arc::new(workforce_common::session::InMemorySessionStore::new());
         let family = store
-            .ensure(Uuid::new_v4(), &BossKey::main("desk", "kingsley"))
+            .ensure(Uuid::new_v4(), &BossKey::main("desk", "person"))
             .await
             .unwrap();
         let other = store
@@ -1774,7 +1775,7 @@ mod tests {
 
     #[test]
     fn every_compaction_of_the_session_starts_its_context_over_on_any_engine() {
-        let mut session = Session::new("desk", "kingsley", "desk");
+        let mut session = Session::new("desk", "person", "desk");
         session.set_engine_slot(CliKind::ClaudeCode.slot_key(), &EngineSlot::fresh());
         let mut marks = vec![context_mark(&session)];
         for n in 0..2 {

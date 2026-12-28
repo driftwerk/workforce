@@ -455,7 +455,8 @@ pub(crate) struct Searched {
 /// Of the `retired` rows, those whose threads in `owner`'s DM in `store`
 /// are left out of the listing
 /// ([`left_retired`](crate::desk_conversations::left_retired)), so a
-/// search finds none of them either.
+/// search finds none of them either, and those with no thread yet, which
+/// the person never wrote in: the DM shows no row of either.
 pub(crate) fn retired_left(
     store: &dyn SessionStore,
     owner: &str,
@@ -466,6 +467,7 @@ pub(crate) fn retired_left(
     for row in retired.keys() {
         let channel = dm_thread_channel(row);
         let Some(head) = store.find(&channel, owner).map_err(internal)? else {
+            left.push(row.clone());
             continue;
         };
         if crate::desk_conversations::left_retired(

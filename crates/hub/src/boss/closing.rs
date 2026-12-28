@@ -814,6 +814,11 @@ impl BossTurn {
         *self.begun.lock() = at;
     }
 
+    /// When it began, as [`Self::began_at`] noted it.
+    pub(crate) fn begun(&self) -> DateTime<Utc> {
+        *self.begun.lock()
+    }
+
     /// Whether it replied to `ask`, or closed it: either since it began.
     fn answered(&self, ask: &WorkItem) -> bool {
         ask.replied_at

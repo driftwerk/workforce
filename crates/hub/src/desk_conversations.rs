@@ -756,13 +756,14 @@ pub(crate) fn parent_in_dm(
 /// those a child of Desk's own hangs on; none when they can't be read.
 async fn retired_of(
     state: &GatewayState,
+    sessions: &dyn SessionStore,
     owner: &str,
     agent: &str,
 ) -> HashMap<String, DateTime<Utc>> {
     let Some(bosses) = state.boss.as_ref() else {
         return HashMap::new();
     };
-    crate::boss::channels::unlisted_rows(bosses.store.as_ref(), owner, agent)
+    crate::boss::channels::unlisted_rows(bosses.store.as_ref(), sessions, owner, agent)
         .await
         .unwrap_or_else(|e| {
             tracing::warn!(agent, error = %format!("{e:#}"), "reading a boss's retired threads failed");
@@ -783,7 +784,7 @@ async fn inward_of(
     let Some(bosses) = state.boss.as_ref() else {
         return HashSet::new();
     };
-    let rows = crate::boss::channels::inward_rows(bosses.store.as_ref(), owner, agent)
+    let rows = crate::boss::channels::inward_rows(bosses.store.as_ref(), store, owner, agent)
         .await
         .map_err(|e| format!("{e:#}"))
         .and_then(|rows| {
@@ -823,7 +824,7 @@ async fn threads_found(
         let retired = crate::desk_threads::retired_left(
             store.as_ref(),
             owner,
-            &retired_of(state, owner, agent).await,
+            &retired_of(state, store.as_ref(), owner, agent).await,
         )?;
         searched.push(crate::desk_threads::Searched {
             speaker,
@@ -1116,8 +1117,8 @@ impl HubConversations {
                 tracing::warn!(agent, error = %format!("{e:#}"), "reading a boss's family for its threads failed");
                 None
             });
-        let retired = retired_of(&self.0, owner, agent).await;
         let store = service.sessions.as_ref();
+        let retired = retired_of(&self.0, store, owner, agent).await;
         let floor = store.desk_read_floor(owner).unwrap_or_else(|e| {
             tracing::warn!(agent, error = %e, "reading where a person's reads begin failed");
             None
