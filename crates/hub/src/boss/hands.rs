@@ -1009,52 +1009,74 @@ async fn attempt(
         }
     }
     let quickly = crate::quick_reply::watch(quick, sid.to_string(), live.untaken());
-    let person = c.key.person.as_str();
-    let setting_up = Box::pin(workforce_agent::runner::with_desk(
-        seat.desk.clone(),
-        service.process_message_with_progress(
-            &seat.channel,
-            person,
-            None,
-            input,
-            None,
-            Some(sid),
-            None,
-            Some(&seat.system),
-            None,
-            None,
-            Some(inbox),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
+    let setting_up = {
+        let (service, desk, carried) = (
+            Arc::clone(service),
+            seat.desk.clone(),
+            workforce_agent::runner::SessionContext::capture(),
+        );
+        let (channel, person, input, sid, system, trust, cancel) = (
+            seat.channel.clone(),
+            c.key.person.clone(),
+            input.to_string(),
+            sid.to_string(),
+            seat.system.clone(),
             seat.trust,
-            Some(live.cancel_token()),
-            None,
-            None,
-        ),
-    ));
-    let (set_up, watching) = set_up_watched(c.id, turn, live.cancel_token(), setting_up).await;
-    let Some(set_up) = set_up else {
-        shown
-            .say(sid, ChatProgress::TurnEnd(unanswered_end()))
-            .await;
-        return Ok(cut_before_run(turn.stalled()));
+            live.cancel_token(),
+        );
+        within_boss_turn(
+            Some(Arc::clone(turn)),
+            carried.scope(work_use::within_if_present(
+                work_use::current(),
+                workforce_agent::runner::with_desk(desk, async move {
+                    service
+                        .process_message_with_progress(
+                            &channel,
+                            &person,
+                            None,
+                            &input,
+                            None,
+                            Some(sid.as_str()),
+                            None,
+                            Some(system.as_str()),
+                            None,
+                            None,
+                            Some(inbox),
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            trust,
+                            Some(cancel),
+                            None,
+                            None,
+                        )
+                        .await
+                }),
+            )),
+        )
     };
+    let (set_up, watching) = set_up_watched(c.id, turn, live.cancel_token(), setting_up).await;
     let progress = match set_up {
-        Ok(progress) => progress,
-        Err(e) => {
+        Some(Ok(progress)) => progress,
+        Some(Err(e)) => {
             if !crate::session_turn_claim::held(&e) {
                 shown
                     .say(sid, ChatProgress::TurnEnd(unanswered_end()))
                     .await;
             }
             return Err(e);
+        }
+        None => {
+            shown
+                .say(sid, ChatProgress::TurnEnd(unanswered_end()))
+                .await;
+            return Ok(cut_before_run(turn.stalled()));
         }
     };
     turn.ran_from(Utc::now());
@@ -1076,8 +1098,9 @@ async fn attempt(
     drop(watching);
     alive.abort();
     let _ = alive.await;
+    let session = service.sessions.get(&session_id);
     let (ended, reply_id) = match &conducted.ending {
-        Ending::Finished(Ok(result)) => (
+        Ending::Finished(Ok(result)) if finished_kept(turn, &session) => (
             Ended::Kept {
                 took: result
                     .injected_user_messages
@@ -1087,14 +1110,13 @@ async fn attempt(
                 closing: turn.closing(turns.bosses.store.as_ref(), c, result).await,
                 out_of_rounds: result.hit_round_cap,
             },
-            service
-                .sessions
-                .get(&session_id)
+            session
                 .ok()
                 .flatten()
                 .and_then(|session| super::closing::closing_row(&session, turn)),
         ),
         _ if crate::shutdown::in_progress() => (Ended::Cut, None),
+        Ending::Finished(Ok(_)) => (Ended::Stalled, None),
         Ending::Finished(Err(e)) => (Ended::Failed(format!("{e:#}")), None),
         Ending::Stopped => (stopped(turn.stalled()), None),
         Ending::Failed(e) => (Ended::Failed(e.clone()), None),
@@ -1155,25 +1177,49 @@ fn stopped(stalled: bool) -> Ended {
 }
 
 /// Watches `turn` of `conversation` for stalling from now, as [`watch`]
-/// does through `cut`, while its run is set up through `setting_up`: what
-/// that comes to, `None` when it is cut first, by the person's Stop or as a
-/// setup that hangs stalls; and the watch, which watches its run on. A run
-/// set up is given its whole time from then.
-async fn set_up_watched<T>(
+/// does through `cut`, while its run is set up by `setting_up` on a task of
+/// its own, so a setup blocking its thread holds the turn no longer than one
+/// waiting: what that comes to, `None` once it is cut first, by the person's
+/// Stop or as a setup that hangs stalls, or failed once cut; and the
+/// watch, which watches its run on. A run set up is given its whole time
+/// from then.
+async fn set_up_watched<T: Send + 'static>(
     conversation: Uuid,
     turn: &Arc<BossTurn>,
     cut: tokio_util::sync::CancellationToken,
-    setting_up: impl std::future::Future<Output = T>,
-) -> (Option<T>, tokio_util::task::AbortOnDropHandle<()>) {
+    setting_up: impl std::future::Future<Output = Result<T>> + Send + 'static,
+) -> (Option<Result<T>>, tokio_util::task::AbortOnDropHandle<()>) {
     let watching = watch(conversation, Arc::clone(turn), cut.clone());
+    let mut setting_up = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(setting_up));
     let set_up = tokio::select! {
-        set_up = setting_up => Some(set_up),
+        biased;
+        set_up = &mut setting_up => {
+            Some(set_up.unwrap_or_else(|e| Err(eyre!("the turn's setup ended: {e}"))))
+        }
         () = cut.cancelled() => None,
-    };
+    }
+    .filter(|set_up| set_up.is_ok() || !cut.is_cancelled());
     if set_up.is_some() {
         turn.live(Utc::now());
     }
     (set_up, watching)
+}
+
+/// Whether a run of `turn` that finished is kept, as its session reads now:
+/// unless it was cut for stalling and the session, read, holds nothing it
+/// said. One that couldn't be read keeps it, said once, as what it
+/// answered is never given again.
+fn finished_kept(turn: &BossTurn, session: &Result<Option<Session>>) -> bool {
+    match session {
+        _ if !turn.stalled() => true,
+        Ok(session) => session
+            .as_ref()
+            .is_some_and(|session| super::closing::wrote_in(session, turn)),
+        Err(e) => {
+            tracing::warn!(turn = turn.id(), error = %format!("{e:#}"), "a run back after its stall cut couldn't be read: its turn is kept");
+            true
+        }
+    }
 }
 
 /// How a turn cut before its run was set up ended: cut by the hub shutting
@@ -1280,13 +1326,17 @@ mod tests {
         assert_eq!(cut_before_run(false), Ended::Stopped);
     }
 
+    fn stalled_since(id: &str, ago: std::time::Duration) -> Arc<BossTurn> {
+        let turn = BossTurn::new(id.into(), &[]);
+        turn.live(Utc::now() - chrono::TimeDelta::from_std(ago).unwrap());
+        turn
+    }
+
     /// DW-1302: a setup that hangs is cut once the turn has stalled, so the
     /// turn on the person's words ends stalled and is started again.
     #[tokio::test]
     async fn a_setup_that_hangs_is_cut_as_a_stalled_turn() {
-        use crate::boss::liveness::STALL;
-        let turn = BossTurn::new("c:1".into(), &[]);
-        turn.live(Utc::now() - chrono::TimeDelta::from_std(STALL).unwrap());
+        let turn = stalled_since("c:1", crate::boss::liveness::STALL);
         let token = tokio_util::sync::CancellationToken::new();
         let (set_up, _watching) = tokio::time::timeout(
             WATCH * 3,
@@ -1294,35 +1344,105 @@ mod tests {
                 Uuid::nil(),
                 &turn,
                 token.clone(),
-                std::future::pending::<()>(),
+                std::future::pending::<Result<()>>(),
             ),
         )
         .await
         .expect("a hung setup is cut, never waited on");
-        assert_eq!(set_up, None);
+        assert!(set_up.is_none());
         assert!(token.is_cancelled() && turn.stalled());
         assert_eq!(cut_before_run(turn.stalled()), Ended::Stalled);
     }
 
+    /// DW-1302: a setup blocking its thread, as a store read made
+    /// synchronously does, is cut as one waiting is: it runs on a task of
+    /// its own.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_setup_that_blocks_its_thread_is_cut_as_a_stalled_turn() {
+        let turn = stalled_since("c:1", crate::boss::liveness::STALL);
+        let token = tokio_util::sync::CancellationToken::new();
+        let began = std::time::Instant::now();
+        let (set_up, _watching) = set_up_watched(Uuid::nil(), &turn, token.clone(), async {
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            Ok(())
+        })
+        .await;
+        assert!(set_up.is_none());
+        assert!(began.elapsed() < std::time::Duration::from_secs(2));
+        assert!(turn.stalled());
+    }
+
+    /// DW-1302: a setup that fails for the cut, as one that sees its token
+    /// cancelled does, ends as the cut, never as a failing turn.
+    #[tokio::test]
+    async fn a_setup_failing_for_its_cut_ends_as_the_cut() {
+        let turn = stalled_since("c:1", std::time::Duration::ZERO);
+        let token = tokio_util::sync::CancellationToken::new();
+        let cut = token.clone();
+        let (set_up, _watching) = set_up_watched(Uuid::nil(), &turn, token, async move {
+            cut.cancel();
+            Err::<(), _>(eyre!("turn cancelled during setup"))
+        })
+        .await;
+        assert!(set_up.is_none());
+        assert_eq!(cut_before_run(turn.stalled()), Ended::Stopped);
+    }
+
     /// DW-1302: a setup that took long but came gives the run its whole
-    /// time from then: it isn't cut as the run begins.
+    /// time from then: it isn't cut as the run begins. One still at work,
+    /// reaching its steps, is heard as it goes.
     #[tokio::test]
     async fn a_slow_setup_that_comes_gives_its_run_the_whole_time() {
         use crate::boss::liveness::STALL;
-        let begun = Utc::now() - chrono::TimeDelta::from_std(STALL).unwrap()
-            + chrono::TimeDelta::seconds(30);
-        let turn = BossTurn::new("c:2".into(), &[]);
-        turn.live(begun);
+        let turn = stalled_since("c:2", STALL - std::time::Duration::from_secs(30));
         let token = tokio_util::sync::CancellationToken::new();
         let (set_up, _watching) =
-            set_up_watched(Uuid::nil(), &turn, token.clone(), async { 7 }).await;
-        assert_eq!(set_up, Some(7));
+            set_up_watched(Uuid::nil(), &turn, token.clone(), async { Ok(7) }).await;
+        assert_eq!(set_up.map(Result::unwrap), Some(7));
         let soon = Utc::now() + chrono::TimeDelta::seconds(60);
         assert!(
             !watched(&turn, &token, soon),
             "its run's time starts once set up"
         );
         assert!(!token.is_cancelled());
+
+        let working = stalled_since("c:3", STALL);
+        working.reached("crew");
+        assert!(!working.silent(Utc::now()), "a step reached is heard");
+    }
+
+    /// DW-1302: a run that came back once it was cut is kept when it had
+    /// said anything, as a turn whose answer was whole before the cut has:
+    /// what it answered is done, never given to the next turn. Only one
+    /// that said nothing is the cut's, and stalled.
+    #[test]
+    fn a_run_finished_after_its_cut_is_kept_once_it_said_anything() {
+        let turn = BossTurn::new("c:1".into(), &[]);
+        let mut session = Session::new("desk", "ann", "desk");
+        let read = |session: &Session| Ok(Some(session.clone()));
+        assert!(finished_kept(&turn, &read(&session)), "never cut");
+        let token = tokio_util::sync::CancellationToken::new();
+        let later = Utc::now() + chrono::TimeDelta::from_std(crate::boss::liveness::STALL).unwrap();
+        assert!(watched(&turn, &token, later));
+        assert!(
+            !finished_kept(&turn, &read(&session)),
+            "cut, it said nothing"
+        );
+        assert!(!finished_kept(&turn, &Ok(None)));
+        assert!(
+            finished_kept(&turn, &Err(eyre!("the store is down"))),
+            "unread, never given again"
+        );
+        session.add_assistant_message("Here is the form.", 4);
+        session.messages.last_mut().unwrap().desk =
+            Some(workforce_common::channels::desk::DeskMark {
+                turn: Some("c:1".into()),
+                ..Default::default()
+            });
+        assert!(
+            finished_kept(&turn, &read(&session)),
+            "its answer was whole before the cut"
+        );
     }
 
     #[test]
