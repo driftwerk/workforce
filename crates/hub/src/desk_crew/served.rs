@@ -655,6 +655,15 @@ impl CrewHub {
                 None => {}
             }
         }
+        // Its home's word lapsed, and nothing else: its allow isn't judged as
+        // one within Desk, which would call the request the person's.
+        if tool == "crew.approve" && o.level == Level::Full && !self.desk.boss_unbound(&boss) {
+            let session = call.input["session_id"].as_str();
+            let session = session.and_then(|s| s.trim().parse::<Uuid>().ok());
+            if session.is_some_and(|id| self.held_back(&boss, id).is_some()) {
+                return refused(super::relayed_decide::NOT_HEARD);
+            }
+        }
         let result = if SERVED_READ.contains(&tool) {
             self.served_read(tool, &call.input, &grant, &boss)
                 .await

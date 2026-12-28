@@ -406,6 +406,12 @@ pub(super) fn decide_loop(
                     };
                     if !crew.still_decides(view, &by.party.id) {
                         taken.push(*approval);
+                        // Only its home's word is missing: asked of it anew
+                        // once that is back, as what it decided is old then.
+                        if crew.word_lapsed(view, &by.party.id) {
+                            again_at.insert(*approval, tokio::time::Instant::now());
+                            continue;
+                        }
                         crew.left_by_served(&by.party.id, view.id, *approval);
                         crew.leave(
                             &by.party.id,
@@ -429,7 +435,12 @@ pub(super) fn decide_loop(
                 }
             }
             // A relayed boss bound while what it failed to decide waits to be
-            // decided again: the person's.
+            // decided again: the person's, unless only its home's word is
+            // missing: then it waits for that, however long.
+            let unheard = match swept && !again_at.is_empty() {
+                true => crew.word_lapsed_of(&again_at),
+                false => HashSet::new(),
+            };
             if swept && !again_at.is_empty() {
                 for (view, p, boss) in crew.retries_lapsed(&again_at) {
                     again_at.remove(&p.id);
@@ -443,7 +454,7 @@ pub(super) fn decide_loop(
             if swept {
                 let now = tokio::time::Instant::now();
                 again_at.retain(|a, at| {
-                    let due = *at <= now;
+                    let due = *at <= now && !unheard.contains(a);
                     if due {
                         asked.remove(a);
                     }
@@ -841,11 +852,50 @@ impl CrewHub {
             .filter_map(|v| {
                 let p = v.pending.clone().filter(|p| again_at.contains_key(&p.id))?;
                 let boss = self.boss_over(&v).filter(|b| {
-                    super::relayed_decide::relayed_party(b) && !self.desk.boss_unbound(b)
+                    super::relayed_decide::relayed_party(b)
+                        && !self.desk.boss_unbound(b)
+                        && !self.word_lapsed(&v, b)
                 })?;
                 Some((v, p, boss))
             })
             .collect()
+    }
+
+    /// Whether `boss`, relayed from its home, is over `view` and lacks only
+    /// its home's word to decide its request ([`Self::held_back`]), or had
+    /// it back a moment ago: the request stays its own and is asked of it
+    /// again, never allowed meanwhile and never the person's for that alone.
+    fn word_lapsed(&self, view: &SessionView, boss: &str) -> bool {
+        self.boss_over(view).as_deref() == Some(boss) && self.held_back(boss, view.id).is_some()
+    }
+
+    /// The requests of `again_at` whose boss doesn't act fully now for want
+    /// of its home's word alone ([`Self::word_lapsed`]).
+    fn word_lapsed_of(&self, again_at: &HashMap<Uuid, tokio::time::Instant>) -> HashSet<Uuid> {
+        self.desk
+            .list()
+            .into_iter()
+            .filter_map(|v| {
+                let p = v
+                    .pending
+                    .as_ref()
+                    .filter(|p| again_at.contains_key(&p.id))?;
+                let boss = self.boss_over(&v)?;
+                (!self.desk.boss_unbound(&boss) && self.word_lapsed(&v, &boss)).then_some(p.id)
+            })
+            .collect()
+    }
+
+    /// Request `p` is asked of its boss again once its home is heard from
+    /// ([`Self::word_lapsed`]).
+    fn asked_when_heard(&self, view: &SessionView, p: &PendingApproval, boss: &str) -> Outcome {
+        self.failed_again(p.id);
+        let failed = super::relayed_decide::not_heard().said();
+        tracing::warn!(session = %view.id, request = %p.id, %boss, failed, "a boss's decision wasn't done: asked of it again");
+        Outcome::Retry {
+            why: slow("its session goes on without it and you're told why"),
+            failed,
+        }
     }
 
     /// Leaves `view`'s request `p` to the person: Act fully isn't in force
@@ -1100,6 +1150,9 @@ impl CrewHub {
             // session as this began: tried again, each wait longer, both its
             // boss and the person told, then the person's.
             if super::relayed_decide::relayed_party(boss) {
+                if self.word_lapsed(view, boss) {
+                    return self.asked_when_heard(view, p, boss);
+                }
                 let failed = super::relayed_decide::not_in_force().said();
                 if self.failed_again(p.id) < RETRIES {
                     tracing::warn!(session = %view.id, request = %p.id, %boss, "a request's boss lapsed as it was to be decided: tried again");
@@ -1368,6 +1421,10 @@ impl CrewHub {
             {
                 return Outcome::Handed;
             }
+            // Only its home's word lapsed since: not done, and asked again.
+            if now.as_ref().is_some_and(|v| self.word_lapsed(v, boss)) {
+                return self.asked_when_heard(view, p, boss);
+            }
             self.desk.let_go(view.id, p.id);
             return Outcome::Waits(
                 "Act fully isn't in force for it now, so I didn't do what I decided; it's yours to answer"
@@ -1427,6 +1484,10 @@ impl CrewHub {
                 Outcome::Done
             }
             Err(_) if !still() => Outcome::NotOurs,
+            // Its home's word lapsed as it was done: refused, and asked again.
+            Err(_) if !self.still_decides(view, boss) && self.word_lapsed(view, boss) => {
+                self.asked_when_heard(view, p, boss)
+            }
             // Desk is only starting: decided again, each wait longer, as
             // when its decision call fails, and only after the last try is
             // it refused as below, for the person.

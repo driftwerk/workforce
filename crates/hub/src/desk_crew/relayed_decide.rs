@@ -133,6 +133,15 @@ const HERE_WITHIN: Duration = super::decide::WITHIN.saturating_sub(Duration::fro
 /// ([`super::shared_budget`]) lets the Mac say Act fully is in force there.
 const CONFIRMED_FOR: Duration = Duration::from_secs(10);
 
+/// Why a decision waits at home: nobody turned Act fully off there.
+const SPEND_UNREAD: &str = "its home hasn't read today's spend just now";
+
+/// What a boss's own allow or deny is told when its home's word lapsed.
+pub(super) const NOT_HEARD: &str =
+    "Nothing was done: your home wasn't heard from here in time, so \
+    Desk can't tell that Act fully is on. That alone doesn't make the request the person's: try \
+    again in a moment.";
+
 /// Why the Mac decides no more for a machine: Act fully lapsed for its
 /// boss at home.
 const NOT_AT_HOME: &str = "Act fully isn't in force for it at home";
@@ -498,6 +507,7 @@ impl Outbox {
         self.wake.notify_waiters();
         self.homes.remove(key);
         self.queued.remove(key);
+        let why = self.lapsed(key);
         let ids: Vec<Uuid> = self
             .waiting
             .iter()
@@ -507,7 +517,7 @@ impl Outbox {
         for id in ids {
             self.taken.remove(&id);
             if let Some(w) = self.waiting.remove(&id) {
-                let _ = w.tx.send(Err(not_in_force()));
+                let _ = w.tx.send(Err(why.clone()));
             }
         }
     }
@@ -546,6 +556,15 @@ impl Outbox {
         }
     }
 
+    /// Why `key`'s home decides nothing here while its word isn't fresh:
+    /// Act fully is off there, or it only wasn't heard from, which passes.
+    fn lapsed(&self, key: &Key) -> Failed {
+        match self.word(key) {
+            Word::Off => not_in_force(),
+            Word::Fresh | Word::Missing(_) => not_heard(),
+        }
+    }
+
     /// The call `key` waits on for request `approval`, left waiting.
     fn waits_on(&self, key: &Key, approval: Uuid) -> Option<Uuid> {
         self.waiting
@@ -561,6 +580,15 @@ impl Outbox {
         let w = self.waiting.remove(&id);
         self.forget(id);
         w
+    }
+}
+
+/// Its home's word isn't here, and it didn't say Act fully is off: decided
+/// again once it is heard, never the person's for that.
+pub(super) fn not_heard() -> Failed {
+    Failed {
+        why: "its home wasn't heard from in time".into(),
+        code: Some(Code::Link),
     }
 }
 
@@ -755,7 +783,7 @@ impl CrewHub {
         {
             let mut out = self.relayed.lock();
             if out.homes.get(&key).is_none_or(|h| h.at.elapsed() >= FRESH) {
-                return Err(not_in_force());
+                return Err(out.lapsed(&key));
             }
             let q = out.queued.entry(key.clone()).or_default();
             if q.len() >= MOST_WAITING {
@@ -1041,12 +1069,16 @@ impl CrewHub {
             // Its home not heard from within FRESH: what it decided isn't
             // taken as said now.
             let fresh = out.homes.get(&key).is_some_and(|h| h.at.elapsed() < FRESH);
+            let answer = match fresh {
+                true => answer,
+                false => Err(out.lapsed(&key)),
+            };
             out.taken.remove(&id);
-            out.waiting.remove(&id).map(|w| (w.tx, fresh))
+            out.waiting.remove(&id).map(|w| (w.tx, answer))
         });
         let outcome = match taken {
-            Some((tx, fresh)) => {
-                let _ = tx.send(if fresh { answer } else { Err(not_in_force()) });
+            Some((tx, answer)) => {
+                let _ = tx.send(answer);
                 "ok"
             }
             None => "refused",
@@ -1104,7 +1136,7 @@ impl CrewHub {
                 v.pending
                     .is_some_and(|p| p.id == approval && super::assignments::cant_be_undone(&p))
             });
-        let (waiting, fresh) = {
+        let (waiting, lapsed) = {
             let mut out = self.relayed.lock();
             if unsaid && out.waits_on(&key, approval).is_some() {
                 tracing::warn!(boss = %key.0, request = %approval, "a boss's own allow came without its home's jobs: refused, and its decision call waits on");
@@ -1114,29 +1146,31 @@ impl CrewHub {
                 ));
             }
             let fresh = out.homes.get(&key).is_some_and(|h| h.at.elapsed() < FRESH);
-            (out.waiting_on(&key, approval)?, fresh)
+            let lapsed = (!fresh).then(|| out.lapsed(&key));
+            (out.waiting_on(&key, approval)?, lapsed)
         };
         let word = if allow { "ALLOW" } else { "DENY" };
         let verdict = format!(
             "{word}: {}",
             workforce_desk::crew::one_line(reason, MAX_ANSWER)
         );
-        let _ = waiting.tx.send(if fresh {
-            Ok(Called {
+        let off = lapsed.as_ref().is_some_and(|f| *f == not_in_force());
+        let _ = waiting.tx.send(match &lapsed {
+            None => Ok(Called {
                 jobs,
                 ..Called::from(verdict)
-            })
-        } else {
-            Err(not_in_force())
+            }),
+            Some(f) => Err(f.clone()),
         });
-        Some(match fresh {
+        Some(match lapsed.is_none() {
             true => (
                 ServedStatus::Ok,
                 json!({"said": "Taken as your decision: Desk here checks it and does it as it does your decision call's. If it merges a pull request whose checks have failed, are unfinished or can't be read by then, or that Desk can't tell, it is denied and only its session is told why: neither you nor the person is. The person hears if Desk holds it for them."}),
             ),
-            false => refused(
+            false if off => refused(
                 "Act fully isn't in force for you here just now, so the request is the person's.",
             ),
+            false => refused(NOT_HEARD),
         })
     }
 }
@@ -1986,6 +2020,7 @@ async fn decide_one(
     let decided = match checked {
         Err((code, why)) => refuse(code, why),
         Ok(_) if slot.is_none() => refuse(Code::Paced, "its home decides no more for it just now"),
+        Ok(_) if crew.only_unread(&agent, &o) => refuse(Code::Paced, SPEND_UNREAD),
         Ok(_) if !crew.relay_in_force(&agent, &o) => refuse(Code::NotInForce, NOT_AT_HOME),
         Ok(call) => match tokio::time::timeout(
             HERE_WITHIN,
@@ -2011,6 +2046,7 @@ async fn decide_one(
     // Stopped, held or spent at home while its model answered: what it
     // decided isn't sent.
     let decided = match decided {
+        Ok(_) if crew.only_unread(&agent, &o) => refuse(Code::Paced, SPEND_UNREAD),
         Ok(_) if !crew.relay_in_force(&agent, &o) => refuse(Code::NotInForce, NOT_AT_HOME),
         d => d,
     };

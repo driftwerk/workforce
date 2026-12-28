@@ -19,7 +19,7 @@ use workforce_desk::grant::BossRef;
 use workforce_desk::hold_store::{Hold, Until};
 use workforce_desk::model::Decision;
 
-use super::super::relayed_decide::{DECIDED, TAKE};
+use super::super::relayed_decide::{DECIDED, FRESH, TAKE};
 use super::super::served::{ServedCall, ServedStatus};
 use super::act_fully::git;
 use super::decides_at_once::behavior;
@@ -1369,6 +1369,110 @@ async fn once_act_fully_lapses_her_allow_is_refused_and_the_request_waits() {
         // No job held anywhere: only the lapse refuses it.
         let out = b.allow(a, json!([])).await;
         assert_ne!(out["status"], "ok", "{out}");
+        assert!(b.still_waits(a) && !asked.is_finished());
+        b.d.decide(b.session, a, Decision::Deny, None).unwrap();
+        answered(asked).await;
+    })
+    .await;
+}
+
+impl Devbox {
+    /// Her home isn't heard from for longer than its word holds.
+    async fn lapse(&self) {
+        tokio::time::sleep(FRESH + Duration::from_millis(200)).await;
+        assert!(!self.d.boss_unbound(SARAH), "its word lapsed");
+    }
+
+    /// Request `approval` waits to be asked of Sarah again, its decision
+    /// call having failed `times`: not allowed, and not the person's.
+    async fn asked_again(&self, approval: uuid::Uuid, times: u32) {
+        eventually("to be asked again", async || {
+            let failed = self.crew.undecided.lock().get(&approval).copied();
+            (failed? >= times).then_some(())
+        })
+        .await;
+        // Past a sweep, which would leave it to the person.
+        tokio::time::sleep(Duration::from_millis(2_500)).await;
+        assert!(self.still_waits(approval));
+        assert!(!self.left_to_person(approval).await);
+    }
+
+    /// Whether `approval` was recorded as left to the person.
+    async fn left_to_person(&self, approval: uuid::Uuid) -> bool {
+        let since = chrono::DateTime::UNIX_EPOCH;
+        let kept = self.d.store().decisions_since(SARAH, since, 50).await;
+        let of = Some(approval.to_string());
+        kept.unwrap().iter().any(|r| r.need_ref == of)
+    }
+}
+
+/// Her home's word lapses while a request waits on it, and comes back: what
+/// was decided meanwhile isn't done, by her call or in her turn, and the
+/// request is asked of her again, never left to the person.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_whose_homes_word_lapsed_is_asked_of_its_boss_again_once_it_is_back() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Devbox::start(dir.path(), pool).await;
+        let asked = ask(&b.url, &b.merge());
+        let a = pending(&b.d, b.session, &b.merge()).await;
+        let first = b.handed().await;
+
+        // Her allow, in a turn of hers and then by her call, comes while
+        // her home isn't heard from.
+        b.lapse().await;
+        let out = b.allow(a, json!([])).await;
+        assert_eq!(out["status"], "refused", "{out}");
+        assert!(out.to_string().contains("try again in a moment"), "{out}");
+        b.decided(
+            &first["decideId"],
+            "ALLOW: its checks passed",
+            Some(json!([])),
+        )
+        .await;
+        b.asked_again(a, 1).await;
+        assert!(!asked.is_finished(), "nothing was allowed");
+
+        // Heard again: asked of her anew, and done as she decides it.
+        let again = b.handed().await;
+        assert_ne!(again["decideId"], first["decideId"]);
+        assert_eq!(again["asking"]["approval"], json!(a), "{again}");
+        b.decided(
+            &again["decideId"],
+            "ALLOW: its checks passed",
+            Some(json!([])),
+        )
+        .await;
+        assert_eq!(behavior(&answered(asked).await), "allow");
+    })
+    .await;
+}
+
+/// The same, but Act fully turned out to be off at home: once it says so,
+/// the request is the person's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_whose_homes_word_lapsed_is_the_persons_once_act_fully_is_off() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Devbox::start(dir.path(), pool).await;
+        let asked = ask(&b.url, &b.merge());
+        let a = pending(&b.d, b.session, &b.merge()).await;
+        let given = b.handed().await;
+        b.lapse().await;
+        b.decided(
+            &given["decideId"],
+            "ALLOW: its checks passed",
+            Some(json!([])),
+        )
+        .await;
+        b.asked_again(a, 1).await;
+
+        b.take(false).await;
+        waits_on_person(&b.d, b.session).await;
+        eventually("left to the person", async || {
+            b.left_to_person(a).await.then_some(())
+        })
+        .await;
         assert!(b.still_waits(a) && !asked.is_finished());
         b.d.decide(b.session, a, Decision::Deny, None).unwrap();
         answered(asked).await;
