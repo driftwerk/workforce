@@ -95,6 +95,8 @@ struct Fake {
     phones: Mutex<Vec<HashSet<Uuid>>>,
     /// The retired children whose turns it stopped.
     stopped: Mutex<Vec<Uuid>>,
+    /// The store a main's Watch is kept in, when its mains keep one.
+    watched: Mutex<Option<Arc<dyn BossStore>>>,
 }
 
 impl Fake {
@@ -127,6 +129,7 @@ impl Fake {
             rounds: Mutex::default(),
             phones: Mutex::default(),
             stopped: Mutex::default(),
+            watched: Mutex::default(),
         })
     }
 
@@ -139,6 +142,11 @@ impl Fake {
         let mut fake = Arc::into_inner(Self::new(fleet, true, script)).unwrap();
         fake.limits = Some(limits);
         Arc::new(fake)
+    }
+
+    /// Its mains keep their Watch in `store` from now on.
+    fn watches(&self, store: &Arc<dyn BossStore>) {
+        *self.watched.lock() = Some(Arc::clone(store));
     }
 
     /// Turns from now on wait at the gate until [`Fake::open`].
@@ -231,6 +239,18 @@ impl Hands for Fake {
             .lock()
             .push(given.iter().map(|n| n.seq).collect());
         Ok(())
+    }
+
+    async fn watch(&self, c: &Conversation) -> Result<Option<Conversation>> {
+        let store = self.watched.lock().clone();
+        match store.filter(|_| crate::boss::channels::keeps_watch(c)) {
+            Some(store) => Ok(Some(
+                store
+                    .ensure_watch(Uuid::new_v5(&c.id, b"watch"), c, "watch")
+                    .await?,
+            )),
+            None => Ok(None),
+        }
     }
 
     async fn run(&self, c: &Conversation, input: &str, turn: &Arc<BossTurn>, work: Work) -> Ended {
@@ -1973,7 +1993,140 @@ pub(super) async fn a_child_retired_mid_turn_takes_no_more_and_what_it_was_given
     }
 }
 
+/// `main`'s Watch, as [`Fake::watch`] keeps it.
+async fn watch_of(store: &dyn BossStore, main: &Conversation) -> Conversation {
+    store
+        .conversation(Uuid::new_v5(&main.id, b"watch"))
+        .await
+        .unwrap()
+        .expect("its Watch was kept")
+}
+
+/// What is pending for `c`, by its text.
+async fn pending_texts(store: &dyn BossStore, c: Uuid) -> Vec<String> {
+    store
+        .pending(c, 100)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|n| n.notice.text)
+        .collect()
+}
+
+/// DW-1302 §3.2: a burst of due items, a helper's word and a plan's move
+/// are Watch's, in one round of its own; main takes no turn for them.
+pub(super) async fn what_is_watch_s_lane_goes_to_watch_and_main_takes_no_turn_for_it(
+    store: Arc<dyn BossStore>,
+) {
+    let fake = Fake::new(&Fleet::default(), true, []);
+    fake.watches(&store);
+    let r = runner(&store, &fake);
+    let main = conversation(store.as_ref()).await;
+    for n in 0..3 {
+        kind_of(store.as_ref(), &main, NoticeKind::Due, &format!("Due {n}.")).await;
+    }
+    told_main(
+        store.as_ref(),
+        &main,
+        Event::Says,
+        "The helper says CI moved.",
+    )
+    .await;
+    kind_of(store.as_ref(), &main, NoticeKind::Plan, "Ticket 2 started.").await;
+    r.woken(main.id).await.unwrap();
+
+    assert!(fake.inputs_of(main.id).is_empty(), "{:?}", fake.inputs());
+    assert!(store.pending(main.id, 10).await.unwrap().is_empty());
+    let watch = watch_of(store.as_ref(), &main).await;
+    assert_eq!(pending_texts(store.as_ref(), watch.id).await.len(), 5);
+    r.woken(watch.id).await.unwrap();
+    let [round] = fake.inputs_of(watch.id).try_into().unwrap();
+    for said in ["Due 0.", "Due 2.", "CI moved.", "Ticket 2 started."] {
+        assert!(round.contains(said), "{said}: {round}");
+    }
+    assert!(store.pending(watch.id, 10).await.unwrap().is_empty());
+}
+
+/// DW-1302 §3.2: the person's words beside thirty notices are a round of
+/// main's alone, answered there; the notices are Watch's. A main that
+/// keeps no Watch hears them all together, as ever.
+pub(super) async fn the_person_s_words_beside_thirty_notices_are_a_round_of_their_own(
+    store: Arc<dyn BossStore>,
+) {
+    let fake = Fake::new(&Fleet::default(), true, []);
+    fake.watches(&store);
+    let r = runner(&store, &fake);
+    let main = conversation(store.as_ref()).await;
+    for n in 0..30 {
+        notice(store.as_ref(), &main, &format!("Session {n} finished.")).await;
+    }
+    person(store.as_ref(), &main, "dm:m1", "Where is the export?").await;
+    r.woken(main.id).await.unwrap();
+    let [round] = fake.inputs_of(main.id).try_into().unwrap();
+    assert!(round.contains("Where is the export?"), "{round}");
+    assert!(!round.contains("finished."), "{round}");
+    let watch = watch_of(store.as_ref(), &main).await;
+    assert_eq!(pending_texts(store.as_ref(), watch.id).await.len(), 30);
+    assert!(store.pending(main.id, 10).await.unwrap().is_empty());
+
+    let group = store
+        .ensure(
+            Uuid::new_v4(),
+            &BossKey {
+                scope: "team-billing".into(),
+                ..BossKey::main("desk", Uuid::new_v4().to_string())
+            },
+        )
+        .await
+        .unwrap();
+    notice(store.as_ref(), &group, "Billing finished.").await;
+    person(store.as_ref(), &group, "dm:m1", "And billing?").await;
+    r.woken(group.id).await.unwrap();
+    let [round] = fake.inputs_of(group.id).try_into().unwrap();
+    assert!(
+        round.contains("And billing?") && round.contains("Billing finished."),
+        "a main with no Watch hears everything: {round}"
+    );
+}
+
+/// DW-1302 §3.2: what comes while main's turn on the person's words runs
+/// reaches Watch at once; the turn is given only their next words.
+pub(super) async fn a_turn_of_main_is_followed_up_with_the_person_s_words_alone(
+    store: Arc<dyn BossStore>,
+) {
+    let fake = Fake::new(&Fleet::default(), true, []);
+    fake.watches(&store);
+    let r = runner(&store, &fake);
+    let main = conversation(store.as_ref()).await;
+    person(store.as_ref(), &main, "dm:m1", "Ship the export.").await;
+    fake.hold();
+    let task = begun(&r, &fake, &main).await;
+    notice(store.as_ref(), &main, "PR #618 is green.").await;
+    r.woken(main.id).await.unwrap();
+    assert!(fake.followed.lock().is_empty(), "nothing for main");
+    let watch = watch_of(store.as_ref(), &main).await;
+    assert_eq!(
+        pending_texts(store.as_ref(), watch.id).await,
+        ["PR #618 is green."]
+    );
+    person(store.as_ref(), &main, "dm:m2", "And the docs.").await;
+    notice(store.as_ref(), &main, "Ticket 3 finished.").await;
+    r.woken(main.id).await.unwrap();
+    let [followed] = fake.followed.lock().clone().try_into().unwrap();
+    assert!(followed.contains("And the docs."), "{followed}");
+    assert!(!followed.contains("finished."), "{followed}");
+    fake.open();
+    task.await.unwrap();
+
+    assert_eq!(fake.inputs_of(main.id).len(), 1);
+    assert!(store.pending(main.id, 10).await.unwrap().is_empty());
+    assert_eq!(pending_texts(store.as_ref(), watch.id).await.len(), 2);
+}
+
 contract!(
+    what_is_watch_s_lane_goes_to_watch_and_main_takes_no_turn_for_it,
+    the_person_s_words_beside_thirty_notices_are_a_round_of_their_own,
+    a_turn_of_main_is_followed_up_with_the_person_s_words_alone,
     a_child_retired_mid_turn_takes_no_more_and_what_it_was_given_reaches_main,
     a_turn_that_replied_to_the_person_is_given_no_more,
     a_turn_answering_for_another_is_the_persons_as_that_one_was,
@@ -2021,7 +2174,7 @@ contract!(
 );
 
 #[test]
-fn only_turn_ends_stops_and_a_channel_s_bursts_settle() {
+fn only_turn_ends_stops_and_a_child_s_bursts_settle() {
     let of = |kind, dedupe: &str| NewNotice {
         conversation: Uuid::nil(),
         kind,
@@ -2044,16 +2197,12 @@ fn only_turn_ends_stops_and_a_channel_s_bursts_settle() {
         Event::Says,
         Event::Blocked,
         Event::Followed,
+        Event::Notes,
+        Event::Answered,
     ] {
         assert!(settles(NoticeKind::Channel, &channel(event)), "{event:?}");
     }
-    for event in [
-        Event::Needs,
-        Event::Wrote,
-        Event::Off,
-        Event::Told,
-        Event::Notes,
-    ] {
+    for event in [Event::Needs, Event::Wrote, Event::Off, Event::Told] {
         assert!(!settles(NoticeKind::Channel, &channel(event)), "{event:?}");
     }
     for kind in [

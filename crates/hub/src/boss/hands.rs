@@ -119,11 +119,7 @@ impl HubHands {
     async fn kept_up(&self, service: &AgentService, c: &Conversation) {
         retire(&self.bosses, service, c.id).await;
         let sessions = service.sessions.as_ref();
-        let kept = async {
-            let shown = super::channels::kept(sessions, c)?;
-            super::channels::kept_up(&self.bosses, sessions, c, shown).await
-        };
-        if let Err(e) = kept.await {
+        if let Err(e) = super::channels::kept_up(&self.bosses, sessions, c).await {
             tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "a boss's Watch and helpers couldn't be kept up");
         }
     }
@@ -510,6 +506,17 @@ impl Hands for HubHands {
             .boss(c)
             .ok_or_else(|| eyre!("the boss {} is gone", c.key.agent))?;
         super::dm::show(service.sessions.as_ref(), c.id, given)
+    }
+
+    async fn watch(&self, c: &Conversation) -> Result<Option<Conversation>> {
+        match self.boss(c).filter(|_| super::channels::keeps_watch(c)) {
+            Some((_, service, _)) => {
+                super::channels::kept_watch(&self.bosses, service.sessions.as_ref(), c)
+                    .await
+                    .map(Some)
+            }
+            None => Ok(None),
+        }
     }
 
     async fn run(&self, c: &Conversation, input: &str, turn: &Arc<BossTurn>, work: Work) -> Ended {

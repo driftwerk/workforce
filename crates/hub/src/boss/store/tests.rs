@@ -3691,6 +3691,106 @@ async fn watch_children(store: &dyn BossStore) {
         .contains(&watch));
 }
 
+async fn watch_lanes(store: &dyn BossStore) {
+    let main = conversation(store, &unique("kingsley"), "main").await;
+    let watch = store
+        .ensure_watch(Uuid::new_v4(), &main, "watch-row")
+        .await
+        .unwrap();
+    let helper = Uuid::new_v4();
+    store
+        .record(&notice(watch.id, NoticeKind::TurnEnd, "twice"))
+        .await
+        .unwrap();
+    let given = store
+        .record(&notice(main.id, NoticeKind::TurnEnd, "given"))
+        .await
+        .unwrap()
+        .unwrap();
+    store.give(main.id, &[given], "turn-1").await.unwrap();
+    let for_watch = [
+        notice(main.id, NoticeKind::TurnEnd, "ended"),
+        notice(main.id, NoticeKind::Due, "due"),
+        notice(main.id, NoticeKind::Plan, "plan"),
+        notice(
+            main.id,
+            NoticeKind::Channel,
+            &format!("channel:{helper}:tell_main:k"),
+        ),
+    ];
+    let for_main = [
+        notice(main.id, NoticeKind::Person, "dm:m1"),
+        notice(main.id, NoticeKind::Preference, "preference"),
+        notice(
+            main.id,
+            NoticeKind::Channel,
+            &format!("channel:{helper}:wrote:dm:m2"),
+        ),
+    ];
+    let settled = [
+        notice(main.id, NoticeKind::TurnEnd, "twice"),
+        NewNotice {
+            about: Some(crate::boss::channels::about(watch.id)),
+            ..notice(
+                main.id,
+                NoticeKind::Channel,
+                &format!("channel:{}:needs:a", watch.id),
+            )
+        },
+    ];
+    for n in for_watch.iter().chain(&for_main).chain(&settled) {
+        store.record(n).await.unwrap().unwrap();
+    }
+
+    assert_eq!(store.hand_to_watch(main.id, watch.id).await.unwrap(), 4);
+    let dedupes = |of: Uuid| async move {
+        store
+            .pending(of, 50)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|n| n.notice.dedupe)
+            .collect::<HashSet<String>>()
+    };
+    assert_eq!(
+        dedupes(main.id).await,
+        for_main.iter().map(|n| n.dedupe.clone()).collect(),
+        "the person's lane stays"
+    );
+    assert_eq!(
+        dedupes(watch.id).await,
+        for_watch
+            .iter()
+            .map(|n| n.dedupe.clone())
+            .chain(["twice".to_string()])
+            .collect(),
+        "Watch's lane is Watch's, beside what it had"
+    );
+    for n in &settled {
+        let left = store.noticed(main.id, &n.dedupe).await.unwrap().unwrap();
+        assert_eq!(
+            left.state,
+            NoticeState::Done,
+            "{}: Watch has it, or said it itself",
+            n.dedupe
+        );
+    }
+    let kept = store.noticed(main.id, "given").await.unwrap().unwrap();
+    assert_eq!(
+        (kept.state, kept.given_turn.as_deref()),
+        (NoticeState::Given, Some("turn-1")),
+        "what a turn has in hand stays with it"
+    );
+    let ended = store.noticed(watch.id, "ended").await.unwrap().unwrap();
+    assert_eq!(ended.notice.conversation, watch.id);
+    assert_eq!(
+        store.hand_to_watch(main.id, watch.id).await.unwrap(),
+        0,
+        "handed once"
+    );
+    assert_eq!(dedupes(watch.id).await.len(), for_watch.len() + 1);
+}
+
 async fn helper_children(store: &dyn BossStore) {
     let main = conversation(store, &unique("kingsley"), "main").await;
     let (ask, other) = (Uuid::new_v4(), Uuid::new_v4());
@@ -4399,6 +4499,7 @@ mod memory {
         charges,
         digests,
         watch_children,
+        watch_lanes,
         helper_children,
         helper_starts_and_ends,
         helper_starts_and_ends_racing
@@ -4521,6 +4622,7 @@ mod postgres {
         charges,
         digests,
         watch_children,
+        watch_lanes,
         helper_children,
         helper_starts_and_ends,
         helper_starts_and_ends_racing

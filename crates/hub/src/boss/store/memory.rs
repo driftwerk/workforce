@@ -1229,6 +1229,39 @@ impl BossStore for MemoryBossStore {
             .collect())
     }
 
+    async fn hand_to_watch(&self, main: Uuid, watch: Uuid) -> Result<u64> {
+        use crate::boss::inbox::{lane_of, Lane};
+        let mut rows = self.rows.lock();
+        rows.conversation(watch)?;
+        let there: HashSet<String> = rows
+            .notices(watch)
+            .map(|n| n.notice.dedupe.clone())
+            .collect();
+        let own = crate::boss::channels::about(watch);
+        let now = Utc::now();
+        Ok(count(
+            rows.notices(main)
+                .filter(|n| n.state == NoticeState::Pending && lane_of(&n.notice) == Lane::Watch)
+                .map(|n| {
+                    match n.notice.about.as_deref() == Some(own.as_str())
+                        || there.contains(&n.notice.dedupe)
+                    {
+                        true => {
+                            n.state = NoticeState::Done;
+                            n.done_at = Some(now);
+                            false
+                        }
+                        false => {
+                            n.notice.conversation = watch;
+                            true
+                        }
+                    }
+                })
+                .filter(|handed| *handed)
+                .count(),
+        ))
+    }
+
     async fn give(&self, conversation: Uuid, seqs: &[i64], turn: &str) -> Result<Vec<i64>> {
         let now = Utc::now();
         Ok(self

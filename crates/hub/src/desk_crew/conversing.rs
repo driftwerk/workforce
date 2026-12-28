@@ -1482,14 +1482,14 @@ impl CrewHub {
         Some(asking)
     }
 
-    /// Tells the main of `c`, when it is a channel, what it just `said` to
-    /// the person, and points main's DM to it as the person's settings let
-    /// it (DW-927 §6).
+    /// Tells the main of `c`, when it is a channel or a helper, what it just
+    /// `said` to the person, and points main's DM to it as the person's
+    /// settings let it (DW-927 §6). Watch's words are in the DM itself.
     async fn told_main(&self, c: &Conversation, said: &Said<'_>) {
         let Some(bosses) = self.state.boss.as_ref() else {
             return;
         };
-        if c.child.is_none() {
+        if c.child.as_ref().is_none_or(|k| k.watch) {
             return;
         }
         let store = bosses.store.as_ref();

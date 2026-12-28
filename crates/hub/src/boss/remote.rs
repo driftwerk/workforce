@@ -177,8 +177,9 @@ pub(crate) fn system(group: &str) -> String {
          and each engine decides every call you make under what the person lets you see and do \
          there: a refusal says why, and is theirs to change, never yours. Name a session as \
          <engine>/<id>, as crew.sessions names it. Your other tools ask the person first, call by \
-         call.\n\n{} {}",
+         call.\n\n{} {} {}",
         super::prompt::LOOP,
+        super::prompt::NOTICES,
         super::prompt::UPDATES
     )
 }

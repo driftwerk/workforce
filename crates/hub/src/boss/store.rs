@@ -385,6 +385,9 @@ impl NoticeKind {
     /// what a session stands still for until its boss answers.
     pub const WAITED_ON: [Self; 3] = [Self::Person, Self::Asked, Self::Request];
 
+    /// The person's own words, wherever they wrote them.
+    pub const WORDS: [Self; 2] = [Self::Person, Self::PersonElsewhere];
+
     /// What the sessions a boss runs did: each is in the next roundup.
     pub const ACTIVITY: [Self; 6] = [
         Self::TurnEnd,
@@ -1173,6 +1176,11 @@ pub trait BossStore: Send + Sync {
         kinds: Option<&[NoticeKind]>,
         limit: usize,
     ) -> Result<Vec<Notice>>;
+    /// Hands `watch` the notices pending for `main` whose lane is Watch's
+    /// ([`super::inbox::lane`]), in one step any replica may take however
+    /// often: one already there by its `dedupe`, or that `watch` told main
+    /// itself, is done instead. How many it handed.
+    async fn hand_to_watch(&self, main: Uuid, watch: Uuid) -> Result<u64>;
     /// Marks those of `seqs` still pending as given to `turn`; those it marked.
     async fn give(&self, conversation: Uuid, seqs: &[i64], turn: &str) -> Result<Vec<i64>>;
     /// The phones whose words its running turn was given.

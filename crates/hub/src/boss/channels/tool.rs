@@ -176,11 +176,14 @@ async fn told(r: &Reached<'_>, input: &Value) -> Result<String, String> {
     Ok(format!("Told {name}."))
 }
 
-/// A channel's words for main; a thread, the person's own place, tells it
-/// nothing.
+/// A channel's or a helper's words for main; a thread, the person's own
+/// place, and Watch, whose words main never hears, tell it nothing.
 async fn tell_main_of(r: &Reached<'_>, input: &Value) -> Result<String, String> {
     if r.c.child.as_ref().is_some_and(Child::is_thread) {
         return Err("Not told: a thread of your DM is the person's own place and tells main nothing; answer the person here.".into());
+    }
+    if r.c.child.as_ref().is_some_and(|k| k.watch) {
+        return Err(WATCH_TELLS_NOTHING.into());
     }
     let text = words(input)?;
     let key = format!("{}:{}", r.c.latest_turn(), said_once(&r.c, text));
@@ -193,6 +196,9 @@ async fn tell_main_of(r: &Reached<'_>, input: &Value) -> Result<String, String> 
         .map_err(unkept)?;
     Ok("Told main.".into())
 }
+
+/// What Watch is answered when it would tell main something.
+const WATCH_TELLS_NOTHING: &str = "Not told: main hears only the person, and its board shows what you do. Act on it yourself, and tell the person only what is theirs.";
 
 /// What was said lately in the conversation `id`, since the `since` given.
 fn read(r: &Reached<'_>, id: Uuid, scope: SeedScope, input: &Value) -> Result<String, String> {

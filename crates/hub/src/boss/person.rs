@@ -127,9 +127,17 @@ pub(crate) fn told_target(thread: Option<String>) -> DeskTarget {
 }
 
 /// Where the words of `c`'s boss go in Desk: `thread` of its main DM, by
-/// default the one `c` is when it is a child.
+/// default its own thread ([`own_thread`]).
 pub(crate) fn told_in(c: &Conversation, thread: Option<String>) -> DeskTarget {
-    told_target(thread.or_else(|| c.anchor().map(str::to_string)))
+    told_target(thread.or_else(|| own_thread(c).map(str::to_string)))
+}
+
+/// The thread of its main DM `c`'s words go to by default: the one a child
+/// is, but Watch's, which hangs on no row there, so its words reach the DM
+/// itself (DW-1302 §3.2).
+pub(crate) fn own_thread(c: &Conversation) -> Option<&str> {
+    c.anchor()
+        .filter(|_| c.child.as_ref().is_some_and(|k| !k.watch))
 }
 
 /// What a boss names its DM by where it may name one of its threads.

@@ -1,9 +1,9 @@
 //! A family's standing children kept up whatever the person's `channels`
 //! setting says (DW-1231 §3.5): the setting no longer switches anything.
-//! The Watch stands while their Desk shows children, opened again when it
-//! was closed and back from a pause an earlier build put on with channels
-//! off; a helper an earlier build paused or closed as a channel is taken up
-//! again. Every step is read from the store on each pass and taken by one
+//! The Watch always stands beside a person's own main conversation
+//! (DW-1302 §3.2), opened again when it was closed and back from a pause
+//! an earlier build put on with channels off; a helper an earlier build
+//! paused or closed as a channel is taken up again. Every step is read from the store on each pass and taken by one
 //! caller, so any replica, any number of times, leaves the family the same.
 
 use eyre::Result;
@@ -12,15 +12,14 @@ use workforce_common::session::SessionStore;
 use crate::boss::store::{ChannelState, Conversation, PauseWhy};
 use crate::boss::Bosses;
 
-/// Keeps up `main`'s Watch, made or opened again while its Desk shows
-/// children (`shown`), its helpers an earlier build left as channels, and
-/// its ended helpers that hold a question still open, ended again so it is
-/// asked of main ([`crate::boss::BossStore::helpers_left`]).
+/// Keeps up `main`'s Watch, made or opened again when it keeps one
+/// ([`super::keeps_watch`]), its helpers an earlier build left as channels,
+/// and its ended helpers that hold a question still open, ended again so
+/// it is asked of main ([`crate::boss::BossStore::helpers_left`]).
 pub(crate) async fn kept_up(
     bosses: &Bosses,
     sessions: &dyn SessionStore,
     main: &Conversation,
-    shown: bool,
 ) -> Result<()> {
     if main.child.is_some() {
         return Ok(());
@@ -42,7 +41,7 @@ pub(crate) async fn kept_up(
             .as_ref()
             .is_some_and(|k| k.watch && k.state == ChannelState::Open)
     });
-    if shown && !watching {
+    if super::keeps_watch(main) && !watching {
         super::keep_watch(bosses, sessions, main).await?;
     }
     Ok(())
