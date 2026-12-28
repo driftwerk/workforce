@@ -734,9 +734,13 @@ fn left_told(
 
 /// Marks done each open channel of `c`'s whose work is closed, its work
 /// and sessions handed back to main: `c`'s own when it is one, main told;
-/// else each of `c`'s, closed by main itself.
+/// else each of `c`'s, closed by main itself. A helper whose turn was kept
+/// hands main every request it closed ([`super::helpers::hands_back`]).
 pub(crate) async fn settle(bosses: &Bosses, c: &Conversation) -> Result<()> {
     let store = bosses.store.as_ref();
+    if super::helpers::is_helper(c) {
+        super::helpers::hands_back(store, c).await?;
+    }
     let family = match c.child {
         Some(_) => vec![c.clone()],
         None => store.children(c.id, false).await?,

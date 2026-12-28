@@ -197,6 +197,46 @@ async fn added_as(tx: &Transaction<'_>, item: &WorkItem) -> Result<WorkItem> {
     })
 }
 
+/// [`BossStore::save_item`], by `client`.
+async fn saved_in(
+    client: &(impl GenericClient + Sync),
+    item: &WorkItem,
+) -> Result<Option<WorkItem>> {
+    client
+        .query_opt(
+            "UPDATE work_items SET parent = $3, position = $4, kind = $5, title = $6, \
+                 detail = $7, state = $8, holder = $9, ticket = $10, pr = $11, watch = $12, \
+                 waits_on = $13, due_at = $14, evidence = $15, done_at = $16, name = $18, \
+                 updated_at = now() \
+             WHERE id = $1 AND conversation = $2 AND held_by IS NOT DISTINCT FROM $17 \
+             RETURNING *",
+            &[
+                &item.id,
+                &item.conversation,
+                &item.parent,
+                &item.position,
+                &item.kind.as_str(),
+                &item.title,
+                &item.detail,
+                &item.state.as_str(),
+                &item.holder.to_string(),
+                &item.ticket,
+                &item.pr,
+                &item.watch,
+                &item.waits_on,
+                &item.due_at,
+                &item.evidence,
+                &item.done_at,
+                &item.held_by,
+                &item.name,
+            ],
+        )
+        .await?
+        .as_ref()
+        .map(item_of)
+        .transpose()
+}
+
 /// [`PostgresBossStore::handed`], inside the caller's transaction `tx`,
 /// under its family's [`hands_locked`].
 async fn handed_in(
@@ -2429,38 +2469,24 @@ impl BossStore for PostgresBossStore {
     }
 
     async fn save_item(&self, item: &WorkItem) -> Result<Option<WorkItem>> {
-        Ok(self
-            .many(
-                "UPDATE work_items SET parent = $3, position = $4, kind = $5, title = $6, \
-                     detail = $7, state = $8, holder = $9, ticket = $10, pr = $11, watch = $12, \
-                     waits_on = $13, due_at = $14, evidence = $15, done_at = $16, name = $18, \
-                     updated_at = now() \
-                 WHERE id = $1 AND conversation = $2 AND held_by IS NOT DISTINCT FROM $17 \
-                 RETURNING *",
-                &[
-                    &item.id,
-                    &item.conversation,
-                    &item.parent,
-                    &item.position,
-                    &item.kind.as_str(),
-                    &item.title,
-                    &item.detail,
-                    &item.state.as_str(),
-                    &item.holder.to_string(),
-                    &item.ticket,
-                    &item.pr,
-                    &item.watch,
-                    &item.waits_on,
-                    &item.due_at,
-                    &item.evidence,
-                    &item.done_at,
-                    &item.held_by,
-                    &item.name,
-                ],
-                item_of,
-            )
-            .await?
-            .pop())
+        let client = self.pool.get().await?;
+        saved_in(&**client, item).await
+    }
+
+    async fn save_taken(&self, item: &WorkItem) -> Result<Option<WorkItem>> {
+        let mut client = self.pool.get().await?;
+        let tx = client.transaction().await?;
+        // Before the item is locked, as every hand of the family locks it.
+        hands_locked(&tx, item.conversation).await?;
+        let Some(saved) = saved_in(&*tx, item).await? else {
+            return Ok(None);
+        };
+        handed_in(&tx, item.id, Some(item.held_by), item.conversation).await?;
+        tx.commit().await?;
+        Ok(Some(WorkItem {
+            held_by: None,
+            ..saved
+        }))
     }
 
     async fn name_item(

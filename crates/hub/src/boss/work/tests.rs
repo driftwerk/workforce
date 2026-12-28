@@ -1173,6 +1173,54 @@ pub(super) async fn main_replies_by_name_to_what_a_helper_has_or_left(store: Arc
     assert!(ok, "{said}");
 }
 
+/// Main answered what its helper has itself and marked it done: it is main's
+/// from then on, so nothing of that helper's opens it again. What it only
+/// changes, or drops, stays with the helper.
+pub(super) async fn what_main_closes_of_a_helper_s_is_main_s(store: Arc<dyn BossStore>) {
+    let main = conversation(store.as_ref()).await;
+    let ask = asked(store.as_ref(), &main, "m1", "is the release out?").await;
+    let helper = store
+        .ensure_helper(Uuid::new_v4(), &main, ask.id, "row-1")
+        .await
+        .unwrap();
+    let brief = NewNotice {
+        conversation: helper.id,
+        kind: NoticeKind::Handed,
+        source: "desk".into(),
+        about: None,
+        dedupe: "helper:brief:1".into(),
+        text: "Find out.".into(),
+        at: Utc::now().trunc_subsecs(6),
+        digest: None,
+    };
+    let helper = store
+        .start_helper(helper.id, 0, ask.id, std::slice::from_ref(&brief))
+        .await
+        .unwrap()
+        .unwrap();
+    let id = handle(ask.id);
+    let named = json!({ "action": "update", "id": id, "name": "The release" });
+    let (ok, said) = call(&store, &main, named).await;
+    assert!(ok, "{said}");
+    let kept = store.item(ask.id).await.unwrap().unwrap();
+    assert_eq!(kept.held_by, Some(helper.id), "its helper's still");
+    store.replied(&[ask.id], Utc::now()).await.unwrap();
+
+    let (ok, said) = call(&store, &main, json!({ "action": "done", "id": id })).await;
+
+    assert!(ok, "{said}");
+    let closed = store.item(ask.id).await.unwrap().unwrap();
+    assert_eq!((closed.state, closed.held_by), (ItemState::Done, None));
+    assert!(closed.replied_at.is_some(), "main's reply is kept");
+    let bosses = crate::boss::Bosses::local(Arc::clone(&store));
+    crate::boss::helpers::failed(&bosses, &helper, "its model failed")
+        .await
+        .unwrap();
+    let after = store.item(ask.id).await.unwrap().unwrap();
+    assert_eq!((after.state, after.held_by), (ItemState::Done, None));
+    assert!(after.replied_at.is_some());
+}
+
 /// Main answered what a helper gave back without naming it, so no reply is
 /// kept on it: when it comes back, it is told how to close it without
 /// telling the person again. One with a reply kept is marked done.
@@ -1745,6 +1793,7 @@ mod memory {
         an_ask_closes_only_once_a_reply_reached_the_person,
         main_replies_by_name_to_what_a_helper_has_or_left,
         an_ask_answered_unnamed_closes_without_another_tell,
+        what_main_closes_of_a_helper_s_is_main_s,
         a_full_imported_list_never_blocks_an_ask
     );
 }
@@ -1813,6 +1862,7 @@ mod postgres {
             an_ask_closes_only_once_a_reply_reached_the_person(Arc::clone(&store)).await;
             main_replies_by_name_to_what_a_helper_has_or_left(Arc::clone(&store)).await;
             an_ask_answered_unnamed_closes_without_another_tell(Arc::clone(&store)).await;
+            what_main_closes_of_a_helper_s_is_main_s(Arc::clone(&store)).await;
             a_full_imported_list_never_blocks_an_ask(store).await;
             reached.store(true, Ordering::SeqCst);
         })

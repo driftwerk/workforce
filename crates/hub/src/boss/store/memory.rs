@@ -163,6 +163,37 @@ impl Rows {
         Ok(said)
     }
 
+    /// [`BossStore::save_item`].
+    fn saved(&mut self, item: &WorkItem) -> Result<Option<WorkItem>> {
+        if self
+            .items
+            .get(&item.id)
+            .is_none_or(|i| i.conversation != item.conversation)
+        {
+            return Ok(None);
+        }
+        self.parent_kept(item)?;
+        let Some(kept) = self
+            .items
+            .get_mut(&item.id)
+            .filter(|i| i.conversation == item.conversation && i.held_by == item.held_by)
+        else {
+            return Ok(None);
+        };
+        *kept = WorkItem {
+            due_told_at: kept.due_told_at,
+            source: kept.source.clone(),
+            carries: kept.carries,
+            carry_at: kept.carry_at,
+            replied_at: kept.replied_at,
+            created_at: kept.created_at,
+            updated_at: Utc::now(),
+            held_by: kept.held_by,
+            ..item.clone()
+        };
+        Ok(Some(kept.clone()))
+    }
+
     /// Records each of `copies`, the watch it tells of having ended as
     /// said, from the phone it came from: whether any was.
     fn copied(&mut self, copies: &[(NewNotice, Option<bool>, Option<Uuid>)]) -> Result<bool> {
@@ -1996,34 +2027,16 @@ impl BossStore for MemoryBossStore {
     }
 
     async fn save_item(&self, item: &WorkItem) -> Result<Option<WorkItem>> {
+        self.rows.lock().saved(item)
+    }
+
+    async fn save_taken(&self, item: &WorkItem) -> Result<Option<WorkItem>> {
         let mut rows = self.rows.lock();
-        if rows
-            .items
-            .get(&item.id)
-            .is_none_or(|i| i.conversation != item.conversation)
-        {
+        if rows.saved(item)?.is_none() {
             return Ok(None);
         }
-        rows.parent_kept(item)?;
-        let Some(kept) = rows
-            .items
-            .get_mut(&item.id)
-            .filter(|i| i.conversation == item.conversation && i.held_by == item.held_by)
-        else {
-            return Ok(None);
-        };
-        *kept = WorkItem {
-            due_told_at: kept.due_told_at,
-            source: kept.source.clone(),
-            carries: kept.carries,
-            carry_at: kept.carry_at,
-            replied_at: kept.replied_at,
-            created_at: kept.created_at,
-            updated_at: Utc::now(),
-            held_by: kept.held_by,
-            ..item.clone()
-        };
-        Ok(Some(kept.clone()))
+        rows.handed(item.id, Some(item.held_by), item.conversation);
+        Ok(rows.items.get(&item.id).cloned())
     }
 
     async fn name_item(

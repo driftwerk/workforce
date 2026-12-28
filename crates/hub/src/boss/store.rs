@@ -1335,6 +1335,11 @@ pub trait BossStore: Send + Sync {
     /// the one it says; `None` when there is no such item, or another
     /// conversation of its family took it meanwhile.
     async fn save_item(&self, item: &WorkItem) -> Result<Option<WorkItem>>;
+    /// [`save_item`](Self::save_item), the root of its family taking it in
+    /// the same step from the child that acts on it, with what of
+    /// everything under it that child acts on and the sessions holding any
+    /// of them: the item as it is now.
+    async fn save_taken(&self, item: &WorkItem) -> Result<Option<WorkItem>>;
     /// Names the item `id` of `conversation`'s list `name`, whoever acts on
     /// it, its title left as it is: the item as it is now, or `None` when
     /// there is no such item.

@@ -1234,7 +1234,18 @@ impl WorkTool {
             self.store.add_item(&held).await.map_err(unkept)?;
         }
         for item in &change.save {
-            if self.store.save_item(item).await.map_err(unkept)?.is_none() {
+            // What main closes of a helper's is main's from then on, or that
+            // helper's failure would take it for one it closed unanswered.
+            let takes = conversation.child.is_none()
+                && item.held_by.is_some()
+                && item.state == ItemState::Done
+                && asks::is_ask(item)
+                && items.iter().any(|i| i.id == item.id && i.state.is_open());
+            let saved = match takes {
+                true => self.store.save_taken(item).await,
+                false => self.store.save_item(item).await,
+            };
+            if saved.map_err(unkept)?.is_none() {
                 return Err(self.unsaved(&conversation, item).await);
             }
         }

@@ -1233,7 +1233,7 @@ impl CrewHub {
                 slack::said_with("Told the person, under their message.", slack)
             }
         };
-        let said = match helpers::answered(bosses, &c, &answers, done, text).await {
+        let said = match helpers::answered(bosses, &c, &answers, named, done, text).await {
             Ok(closed) if !closed.is_empty() => {
                 format!("{said} Closed as answered: ask {}.", closed.join(", "))
             }

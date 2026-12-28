@@ -675,41 +675,100 @@ async fn finished(bosses: &Bosses, helper: &Conversation, ask: &WorkItem) -> Res
     Ok(())
 }
 
+/// Hands main each of the person's requests `helper` closed, its turn kept:
+/// what it closed in a turn that was is no longer its, so one it closed and
+/// has still was closed in a turn that wasn't, or in one that left the
+/// person's words unanswered and whose turn to answer them failed, which
+/// comes before this ([`failed`]).
+pub(crate) async fn hands_back(store: &dyn BossStore, helper: &Conversation) -> Result<()> {
+    for ask in work::held(store, helper).await? {
+        if asks::is_ask(&ask) && !ask.state.is_open() {
+            store
+                .hand_from(ask.id, Some(helper.id), helper.root())
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+/// Opens again each of the person's requests `helper`, its turn failed, has
+/// still and marked done without answering them ([`asks::no_longer_owed`]):
+/// those it opened, but for the ones its end opens as it leaves main their
+/// words ([`asks::opens_again`]).
+async fn left_unanswered(store: &dyn BossStore, helper: &Conversation) -> Result<Vec<WorkItem>> {
+    let mut opened = Vec::new();
+    for ask in work::held(store, helper).await? {
+        if asks::is_ask(&ask)
+            && !ask.state.is_open()
+            && !asks::no_longer_owed(&ask, helper.id)
+            && !asks::opens_again(store, &ask, helper.id).await?
+            && asks::reopened(store, &ask).await?
+        {
+            opened.push(ask);
+        }
+    }
+    Ok(opened)
+}
+
+/// How many requests [`open_again`] names.
+const NAMED_MAX: usize = 3;
+
+/// What main is told first of the requests `opened` again as their helper
+/// failed: short, as it is shown the start of what is said alone.
+fn open_again(opened: &[WorkItem]) -> String {
+    if opened.is_empty() {
+        return String::new();
+    }
+    let named = opened
+        .iter()
+        .take(NAMED_MAX)
+        .map(|a| work::handle(a.id))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let more = match opened.len().saturating_sub(NAMED_MAX) {
+        0 => String::new(),
+        n => format!(" and {n} more"),
+    };
+    format!("Open again, marked done but maybe never answered: ask {named}{more}. Answer each, or drop it if you know the person has its answer. ")
+}
+
 /// `helper`, whose turn failed with `error`: ended as answered when its ask
 /// is closed, main told only of the person's words when ending it opens the
 /// ask again, as it was never answered; else ended, its request main's
 /// again, and main woken to tell the person and start it again if it
-/// should. An ask it marked done and never answered, of words it wasn't
+/// should. Each request it marked done and never answered, of words it isn't
 /// left with, as main heard them or an earlier turn of its did, is opened
-/// again first, so main is woken for it too: a turn that is kept hands main
-/// what it closed ([`channels::settle`]), so one it has still was closed in
-/// a turn that wasn't. Left be when it was started again meanwhile.
+/// again first ([`left_unanswered`]), and main woken for those too. Left be
+/// when it was started again meanwhile.
 pub(crate) async fn failed(bosses: &Bosses, helper: &Conversation, error: &str) -> Result<()> {
     let store = bosses.store.as_ref();
+    // Opened before the helper ends: a hub that stops between the two leaves
+    // it at work on an open ask, never one closed unanswered.
+    let opened = left_unanswered(store, helper).await?;
     let own = ask_of(store, helper).await?;
-    let mut unanswered = "";
-    if let Some(answered) = own.as_ref().filter(|a| !a.state.is_open()) {
-        if asks::opens_again(store, answered, helper.id).await? {
-            if ended(bosses, helper).await? {
-                logged(helper.root(), helper, answered, "helper failed");
-            }
-            return Ok(());
-        }
-        // Opened before the helper ends: a hub that stops between the two
-        // leaves it at work on an open ask, never one closed unanswered.
-        if asks::no_longer_owed(answered, helper.id) || !asks::reopened(store, answered).await? {
+    let closed = own.as_ref().filter(|a| !a.state.is_open());
+    if let Some(answered) = closed {
+        let words_left = asks::opens_again(store, answered, helper.id).await?;
+        if opened.is_empty() && !words_left {
             return finished(bosses, helper, answered).await;
         }
-        unanswered = " It was marked done, but nothing shows the person was told the answer: \
-             if they were told all of it, drop it, saying so in why.";
+        if !words_left {
+            told_main(bosses, helper, answered).await?;
+        }
     }
     if !ended(bosses, helper).await? {
         return Ok(());
     }
-    let said = format!(
-        "{error}. Its request is yours again: tell the person, and start a helper on it again with {NAME} start if it should go on.{unanswered}"
-    );
-    channels::tell_main(bosses, helper, Event::Failing, &helper.latest_turn(), &said).await?;
+    if closed.is_none() || !opened.is_empty() {
+        let first = open_again(&opened);
+        let said = match closed {
+            Some(_) => format!("{first}{error}."),
+            None => format!(
+                "{first}{error}. Its request is yours again: tell the person, and start a helper on it again with {NAME} start if it should go on."
+            ),
+        };
+        channels::tell_main(bosses, helper, Event::Failing, &helper.latest_turn(), &said).await?;
+    }
     if let Some(ask) = own {
         logged(helper.root(), helper, &ask, "helper failed");
     }
@@ -798,14 +857,17 @@ pub(crate) fn answer_id(helper: Uuid, starts: i64, answers: &[WorkItem]) -> Stri
     .to_string()
 }
 
-/// `helper`'s tell `text` to the person told, answering `answers`: kept as
-/// replied to now, and those still open closed when it said it is `done`
-/// with them, main told each it answered, once, without being woken: the
-/// handles of those it closed.
+/// `helper`'s tell `text` to the person told, answering `answers`, those it
+/// `named` if any: kept as replied to now, and those still open closed when
+/// it said it is `done` with them, main told each it answered, once,
+/// without being woken: the handles of those it closed. One it had marked
+/// done before it told them is kept as answered too, unless it named none
+/// and this closes another, which it may be the answer to alone.
 pub(crate) async fn answered(
     bosses: &Bosses,
     helper: &Conversation,
     answers: &[WorkItem],
+    named: &[Uuid],
     done: bool,
     text: &str,
 ) -> Result<Vec<String>> {
@@ -816,11 +878,15 @@ pub(crate) async fn answered(
     if !done {
         return Ok(Vec::new());
     }
+    let closes = |a: &&WorkItem| a.state.is_open() && asks::the_boss_holds(a);
+    let another = answers.iter().any(|a| closes(&a));
+    let marked = |a: &WorkItem| {
+        a.state == ItemState::Done
+            && !asks::answered_whole(a)
+            && (named.contains(&a.id) || !another)
+    };
     let mut closed = Vec::new();
-    for ask in answers
-        .iter()
-        .filter(|a| a.state.is_open() && asks::the_boss_holds(a))
-    {
+    for ask in answers.iter().filter(|a| closes(a) || marked(a)) {
         if asks::close(store, ask.clone(), asks::HELPER_ANSWERED, now).await? {
             channels::tell_main(bosses, helper, Event::Answered, &ask.id.to_string(), text).await?;
             closed.push(work::handle(ask.id));
