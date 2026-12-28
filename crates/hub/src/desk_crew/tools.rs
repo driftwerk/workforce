@@ -26,10 +26,13 @@ use super::actions::{Action, Gate, Target};
 use super::watcher::reported;
 use super::{apart, CrewHub};
 
+/// The live picture of a boss's sessions.
+pub const OVERVIEW: &str = "crew.overview";
+
 /// Every `crew.*` tool: the ones it has at every level first (its reads,
 /// and what it asks of the person, which is never gated).
 pub const READ: [&str; 32] = [
-    "crew.overview",
+    OVERVIEW,
     LOGINS,
     "crew.activity",
     "crew.account",

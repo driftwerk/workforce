@@ -28,9 +28,15 @@ use crate::desk_crew::CrewHub;
 /// answer is told back there.
 pub(crate) const CONVERSATION: &str = "conversation";
 
+/// The conversing boss's read of its sessions.
+pub const SESSIONS: &str = "crew.sessions";
+
+/// The conversing boss's asks of the person, and what of them is open.
+pub const ASK_PERSON: &str = "crew.ask_person";
+
 /// The nineteen tools' names.
 pub const NAMES: [&str; 19] = [
-    "crew.sessions",
+    SESSIONS,
     "crew.read",
     "crew.start",
     "crew.send",
@@ -43,7 +49,7 @@ pub const NAMES: [&str; 19] = [
     super::work::NAME,
     super::channels::NAME,
     super::helpers::NAME,
-    "crew.ask_person",
+    ASK_PERSON,
     "crew.tell_person",
     "crew.react",
     "crew.github",
