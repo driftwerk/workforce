@@ -13,7 +13,7 @@ use crate::broadcast::BroadcastMessage;
 
 /// The conversation of `main`'s family that acts on the first of `abouts`
 /// one of it acts on ([`acting_by`]): `main` when none is.
-async fn acting_on(store: &dyn BossStore, main: Uuid, abouts: &[&str]) -> Result<Uuid> {
+pub(crate) async fn acting_on(store: &dyn BossStore, main: Uuid, abouts: &[&str]) -> Result<Uuid> {
     Ok(acting_by(store, main, abouts)
         .await?
         .map_or(main, |(acting, _)| acting))

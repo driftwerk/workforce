@@ -1142,7 +1142,7 @@ mod moving;
 mod pointer;
 mod switch;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 mod tool;
 
 pub(crate) use pointer::{point, pointed, roundup_lines, Said};

@@ -731,7 +731,7 @@ async fn a_retired_channels_question_stays_in_needs_you_and_its_answer_goes_to_m
     assert!(said.success, "{:?}", said.error);
     let asked = super::conversing::item_of(&said.output);
     let acting = async || {
-        crate::boss::channels::acting_on(
+        crate::boss::channels::tests::acting_on(
             store.as_ref(),
             main.id,
             &[crate::boss::channels::ask_key(asked).as_str()],
