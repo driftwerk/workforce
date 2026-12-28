@@ -1677,6 +1677,192 @@ pub(super) async fn two_hubs_giving_up_on_an_ask_at_once_tell_the_person_once(
     assert_eq!(fake.said.lock().len(), 1, "told once in all");
 }
 
+/// An ask of the person's words `dedupe` that a new conversation's boss was
+/// given up on, its person not told yet as the DM couldn't be written, on
+/// `fake`, which can again: the conversation and the ask. Nothing of it runs
+/// on.
+async fn given_up_untold(
+    store: &Arc<dyn BossStore>,
+    fake: &Arc<Fake>,
+    dedupe: &str,
+) -> (Conversation, Uuid) {
+    let r = runner(store, fake);
+    let c = conversation(store.as_ref()).await;
+    person(store.as_ref(), &c, dedupe, "sweep the Backlog").await;
+    r.woken(c.id).await.unwrap();
+    *fake.unsayable.lock() = true;
+    for _ in 0..work::asks::CARRIES_MAX {
+        time_comes(store.as_ref(), &c, dedupe).await;
+        work::asks::tell_carried(store.as_ref(), DUE_PER_SWEEP, &HashSet::new())
+            .await
+            .unwrap();
+        r.woken(c.id).await.unwrap();
+    }
+    *fake.unsayable.lock() = false;
+    let id = work::asks::ask_id(c.id, dedupe);
+    let ask = store.item(id).await.unwrap().unwrap();
+    assert_eq!(ask.carries, work::asks::CARRIES_MAX, "given up on");
+    untold(store.as_ref(), fake, id, "the DM can't be written").await;
+    (c, id)
+}
+
+/// How many times `fake`'s person was told the boss stalled on an ask.
+fn stalls_said(fake: &Fake) -> usize {
+    let said = fake.said.lock();
+    said.iter()
+        .filter(|s| s.contains("so I've stopped"))
+        .count()
+}
+
+/// Checks that the ask `id` is the boss's still, `fake`'s person not told of
+/// it, `when`.
+async fn untold(store: &dyn BossStore, fake: &Fake, id: Uuid, when: &str) {
+    let ask = store.item(id).await.unwrap().unwrap();
+    assert_eq!(
+        (stalls_said(fake), ask.state, ask.holder),
+        (0, ItemState::Open, Holder::Boss),
+        "{when}: neither told nor left to the person"
+    );
+}
+
+/// The person's reply that comes before they were told the boss stopped on
+/// an ask, to the helper it starts when `helped`, else in the DM: heard
+/// before they are told, though the hub `stops` as it is, and told after
+/// that turn, once, unless it leaves the ask `done`.
+async fn replied_before_told(store: Arc<dyn BossStore>, (helped, stops, done): (bool, bool, bool)) {
+    let fleet = Fleet::default();
+    let mut fake = Fake::new(&fleet, true, []);
+    let (c, id) = given_up_untold(&store, &fake, "dm:m1").await;
+    let hears = match helped {
+        true => helper_on(store.as_ref(), &c, id).await,
+        false => c.clone(),
+    };
+    person(store.as_ref(), &hears, "dm:m2", "Carry on with it.").await;
+    let mut before = 0;
+    if stops {
+        fake.hold();
+        let turn = begun(&runner(&store, &fake), &fake, &hears).await;
+        turn.abort();
+        assert!(turn.await.unwrap_err().is_cancelled());
+        before = stalls_said(&fake);
+        fake = Fake::new(&fleet, true, []);
+    }
+    fake.hold();
+    let turn = begun(&runner(&store, &fake), &fake, &hears).await;
+    untold(store.as_ref(), &fake, id, "the boss is hearing them").await;
+    let input = fake.inputs_of(hears.id).pop().unwrap();
+    assert!(input.contains("Carry on with it."), "{input}");
+    if done {
+        let ask = store.item(id).await.unwrap().unwrap();
+        store
+            .save_item(&WorkItem {
+                state: ItemState::Done,
+                evidence: Some("Swept".into()),
+                done_at: Some(Utc::now()),
+                ..ask
+            })
+            .await
+            .unwrap();
+    }
+    fake.open();
+    turn.await.unwrap();
+    let r = runner(&store, &fake);
+    r.woken(hears.id).await.unwrap();
+    r.woken(c.id).await.unwrap();
+    let ask = store.item(id).await.unwrap().unwrap();
+    let ends = match done {
+        true => (0, ItemState::Done),
+        false => (1, ItemState::Waiting),
+    };
+    assert_eq!(
+        (before + stalls_said(&fake), ask.state),
+        ends,
+        "told in all, after their turn"
+    );
+}
+
+/// VEL-150: words that come before the person was told of an ask given up on
+/// are heard first; left open after, they are told once.
+pub(super) async fn a_reply_in_the_dm_before_a_stall_is_told_is_heard_first(
+    store: Arc<dyn BossStore>,
+) {
+    replied_before_told(store, (false, false, false)).await;
+}
+
+/// VEL-150: the same of a reply that starts a helper on the ask.
+pub(super) async fn a_reply_that_starts_a_helper_before_a_stall_is_told_is_heard_first(
+    store: Arc<dyn BossStore>,
+) {
+    replied_before_told(store, (true, false, false)).await;
+}
+
+/// VEL-150: the same when the hub stops as the helper hears it.
+pub(super) async fn a_reply_heard_as_the_hub_stops_is_heard_again_before_a_stall_is_told(
+    store: Arc<dyn BossStore>,
+) {
+    replied_before_told(store, (true, true, false)).await;
+}
+
+/// VEL-150: a reply that gets the ask done has its person never told it
+/// stalled.
+pub(super) async fn a_reply_that_gets_an_ask_done_has_its_stall_never_told(
+    store: Arc<dyn BossStore>,
+) {
+    replied_before_told(store, (true, false, true)).await;
+}
+
+/// VEL-150: the same reply, when the helper it started fails before it
+/// heard it: main, whose ask it is again, hears it before the person is
+/// told.
+pub(super) async fn a_reply_a_failed_helper_leaves_main_is_heard_before_the_ask_is_told(
+    store: Arc<dyn BossStore>,
+) {
+    let fleet = Fleet::default();
+    let fake = Fake::new(&fleet, true, []);
+    let (c, id) = given_up_untold(&store, &fake, "dm:m1").await;
+    let helper = helper_on(store.as_ref(), &c, id).await;
+    person(store.as_ref(), &helper, "dm:m2", "Carry on with it.").await;
+    fake.script.lock().push_back(Turn::Failed);
+    runner(&store, &fake).woken(helper.id).await.unwrap();
+    let ask = store.item(id).await.unwrap().unwrap();
+    assert_eq!(ask.acting(), c.id, "main's again");
+
+    fake.hold();
+    let turn = begun(&runner(&store, &fake), &fake, &c).await;
+    untold(store.as_ref(), &fake, id, "main hears it").await;
+    let input = fake.inputs_of(c.id).pop().unwrap();
+    assert!(input.contains("Carry on with it."), "{input}");
+    fake.open();
+    turn.await.unwrap();
+    let ask = store.item(id).await.unwrap().unwrap();
+    assert_eq!((stalls_said(&fake), ask.holder), (1, Holder::Person));
+}
+
+/// VEL-150: an ask of main's waits for the reply to it that a helper at
+/// work on its row is still to hear.
+pub(super) async fn a_reply_a_helper_beside_it_is_to_hear_puts_off_telling_of_mains_ask(
+    store: Arc<dyn BossStore>,
+) {
+    let fleet = Fleet::default();
+    let fake = Fake::new(&fleet, true, []);
+    let (c, id) = given_up_untold(&store, &fake, "thread:row-1:m1").await;
+    let r = runner(&store, &fake);
+    *fake.unsayable.lock() = true;
+    person(store.as_ref(), &c, "dm:m2", "and the Todo board").await;
+    r.woken(c.id).await.unwrap();
+    *fake.unsayable.lock() = false;
+    let other = work::asks::ask_id(c.id, "dm:m2");
+    let helper = helper_on(store.as_ref(), &c, other).await;
+    person(store.as_ref(), &helper, "thread:row-1:m3", "Carry on.").await;
+
+    r.woken(c.id).await.unwrap();
+    untold(store.as_ref(), &fake, id, "the helper is to hear them").await;
+    r.woken(helper.id).await.unwrap();
+    r.woken(c.id).await.unwrap();
+    let ask = store.item(id).await.unwrap().unwrap();
+    assert_eq!((stalls_said(&fake), ask.holder), (1, Holder::Person));
+}
+
 macro_rules! contract {
     ($($name:ident),+ $(,)?) => {
         mod memory {
@@ -2337,6 +2523,12 @@ contract!(
     an_ask_given_up_on_is_told_once_the_person_can_be,
     an_ask_a_helper_gave_up_on_is_told_once_when_main_has_it_again,
     two_hubs_giving_up_on_an_ask_at_once_tell_the_person_once,
+    a_reply_in_the_dm_before_a_stall_is_told_is_heard_first,
+    a_reply_that_starts_a_helper_before_a_stall_is_told_is_heard_first,
+    a_reply_heard_as_the_hub_stops_is_heard_again_before_a_stall_is_told,
+    a_reply_that_gets_an_ask_done_has_its_stall_never_told,
+    a_reply_a_failed_helper_leaves_main_is_heard_before_the_ask_is_told,
+    a_reply_a_helper_beside_it_is_to_hear_puts_off_telling_of_mains_ask,
 );
 
 #[test]
