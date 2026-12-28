@@ -546,7 +546,9 @@ async fn a_notices_turn_that_runs_too_long_is_cut_off_and_its_notices_given_agai
             tokio::spawn(async move { crew.with_mind("desk", "a test", free.notified()).await })
         };
         eventually("the mind busy", async || {
-            (!crew.mind_free("desk")).then_some(())
+            crew.mind_holder("desk")
+                .is_some_and(|h| h.what == "a test")
+                .then_some(())
         })
         .await;
         crew.notify("desk", PERSON, Notice::new("FIRST-NOTICE"));
@@ -692,6 +694,159 @@ async fn a_promise_closed_while_its_notice_waits_is_not_told() {
         assert_eq!(row.get::<_, i64>(0), 0, "a turn on nothing");
     })
     .await;
+}
+
+/// The person's Stop on the turn that runs in the boss's check-in channel.
+async fn stop_its_turn(overseer: &AgentService, crew: &CrewHub) {
+    let own = overseer
+        .sessions
+        .find(&check_in_channel("desk"), PERSON)
+        .unwrap()
+        .expect("its check-in channel");
+    assert!(crate::session_handlers::stop_turn(&crew.state, overseer, &own.id).await);
+}
+
+/// News told as Act fully ends, too late to be a notice, is a check-in: the
+/// person's Stop on that is a Stop, and it isn't told again.
+#[tokio::test(flavor = "multi_thread")]
+async fn news_stopped_in_a_check_in_as_act_fully_ends_is_not_told_again() {
+    use super::updates::check_ins_with;
+    use workforce_postgres::{PostgresConfig, PostgresPool};
+    const NEWS: &str = "a held assignment wasn't sent";
+    // Room for what else waits for the table held below.
+    let build_pool = |c: &PostgresConfig| {
+        let c = PostgresConfig {
+            pool_size: 16,
+            ..c.clone()
+        };
+        PostgresPool::from_config_with_session_init(&c, &["SET search_path TO desk, public"])
+    };
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let gh = github(0).await;
+        let (overseer, crew, _d, llm) = hub_on(dir.path(), pool.clone(), &gh, FAST).await;
+        super::answers_after(&llm, NEWS, Duration::from_secs(60)).await;
+        // Whether the news still holds is asked once it is to be a notice,
+        // and waits for the test.
+        let (held, looks) = (pool.get().await.unwrap(), pool.get().await.unwrap());
+        held.batch_execute("BEGIN; LOCK TABLE boss_assignments IN ACCESS EXCLUSIVE MODE")
+            .await
+            .unwrap();
+        let about = format!("assignment:{}", uuid::Uuid::new_v4());
+        crew.wake_about("desk", uuid::Uuid::nil(), about, NEWS.into());
+        eventually("the news asked after", async || {
+            let sql = "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                       WHERE datname = current_database() AND wait_event_type = 'Lock' \
+                       AND strpos(query, 'FROM boss_assignments a') > 0 \
+                       AND query LIKE '%WHERE a.id = $1')";
+            let waits: bool = looks.query_one(sql, &[]).await.unwrap().get(0);
+            waits.then_some(())
+        })
+        .await;
+        crew.focused_turn_ends();
+        held.batch_execute("COMMIT").await.unwrap();
+        eventually("its turn asks the model", async || {
+            let asked = llm.received_requests().await.unwrap_or_default();
+            let mut asked = asked.iter().map(|r| String::from_utf8_lossy(&r.body));
+            asked.any(|b| b.contains(NEWS)).then_some(())
+        })
+        .await;
+        let sql = "SELECT count(*) FROM check_ins \
+                   WHERE strpos(prompt, $1) > 0 AND strpos(prompt, $2) > 0";
+        let row = looks.query_one(sql, &[&NEWS, &NOTICES]).await.unwrap();
+        assert_eq!(row.get::<_, i64>(0), 0, "a notice after all");
+        stop_its_turn(&overseer, &crew).await;
+        // Past when it would have been told again.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(check_ins_with(&pool, NEWS, false).await, 1, "told again");
+    })
+    .await;
+}
+
+/// A promise's notice, held by the person's Stop for over a day, isn't told
+/// as due once the promise is closed, though other news came meanwhile:
+/// while it was still held, or, `taken`, once a turn had it that waited for
+/// the boss.
+async fn held_over_a_day_then_closed(taken: bool) {
+    use super::updates::check_ins_with;
+    use workforce_desk::open_item::{ClosedBy, NewItem, OpenKind};
+    use workforce_desk::open_item_store::Opened;
+    const DUE: &str = "a promise is due and not kept";
+    const NEXT: &str = "a held assignment wasn't sent";
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let gh = github(0).await;
+        let (overseer, crew, d, llm) = hub_on(dir.path(), pool.clone(), &gh, FAST).await;
+        super::answers_after(&llm, DUE, Duration::from_secs(60)).await;
+        let store = d.store();
+        let promise = NewItem::ask("desk", OpenKind::Promise, None, "Report the release");
+        let Opened::New(promise) = store.item_open(&promise).await.unwrap() else {
+            panic!("a new promise");
+        };
+        let about = format!("owed:{}", promise.id);
+        crew.wake_on(
+            "desk",
+            uuid::Uuid::nil(),
+            DUE.into(),
+            about.clone(),
+            "a promise due",
+        );
+        eventually("its turn asks the model", async || {
+            let turns = notices_turns(&llm).await;
+            turns.iter().any(|t| t.contains(DUE)).then_some(())
+        })
+        .await;
+        stop_its_turn(&overseer, &crew).await;
+        eventually("its notice held", async || {
+            crew.notices_queued("desk").contains(&about).then_some(())
+        })
+        .await;
+        crew.news_aged("desk", chrono::Duration::hours(25));
+
+        // The boss is busy, so a turn that takes the notice waits.
+        let (free, busy) = tokio::sync::oneshot::channel::<()>();
+        let mind = {
+            let crew = Arc::clone(&crew);
+            tokio::spawn(async move { crew.with_mind("desk", "a test", busy).await })
+        };
+        eventually("its mind busy", async || {
+            crew.mind_holder("desk")
+                .is_some_and(|h| h.what == "a test")
+                .then_some(())
+        })
+        .await;
+        if taken {
+            crew.notify("desk", PERSON, Notice::new("LIFTS-THE-STOP"));
+            eventually("a turn with the notice", async || {
+                (!crew.notices_queued("desk").contains(&about)).then_some(())
+            })
+            .await;
+        }
+        let closed = store.item_close(promise.id, ClosedBy::Boss, "brought in the DM");
+        assert!(closed.await.unwrap().is_some());
+        let other = format!("assignment:{}", uuid::Uuid::new_v4());
+        crew.wake_about("desk", uuid::Uuid::nil(), other, NEXT.into());
+        free.send(()).unwrap();
+        mind.await.unwrap().unwrap();
+        let next = if taken { "LIFTS-THE-STOP" } else { NEXT };
+        eventually("the next told", async || {
+            (check_ins_with(&pool, next, false).await > 0).then_some(())
+        })
+        .await;
+        let told = check_ins_with(&pool, DUE, false).await;
+        assert_eq!(told, 1, "told as due after it was closed");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_promise_closed_after_its_notice_was_held_for_a_day_is_not_told() {
+    held_over_a_day_then_closed(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_promise_closed_as_a_turn_takes_its_day_old_notice_is_not_told() {
+    held_over_a_day_then_closed(true).await;
 }
 
 /// Notices given again say whether the turn they were in began: one that

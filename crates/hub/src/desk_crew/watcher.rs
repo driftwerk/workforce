@@ -1286,9 +1286,8 @@ impl CrewHub {
         }
     }
 
-    /// Wakes the overseer `service` with `triggers`, as one check-in: each
-    /// in its scope, as it was routed.
-    /// Whether its turn ran.
+    /// Whether the turn [`Self::woken`] began ran, for tests.
+    #[cfg(test)]
     pub(super) async fn wake(
         &self,
         service: Arc<AgentService>,
@@ -1298,7 +1297,9 @@ impl CrewHub {
         self.woken(service, o, triggers).await.is_ok()
     }
 
-    /// [`Self::wake`], and why its turn gave no answer.
+    /// Wakes the overseer `service` with `triggers`, as one check-in: each
+    /// in its scope, as it was routed. Why its turn gave no answer, if it
+    /// gave none.
     pub(super) async fn woken(
         &self,
         service: Arc<AgentService>,
@@ -1439,20 +1440,17 @@ impl CrewHub {
         let crew = self.me();
         let boss = boss.to_string();
         tokio::spawn(async move {
-            if crew.orchestrates(&boss) {
-                if !crew.wake(service, o, vec![t.clone()]).await {
-                    crew.news_failed(&boss, vec![t], Unanswered::NotRun);
-                }
-                return;
+            // A notice waits for nothing: its own turn does. Act fully may
+            // end before it is one: it is a check-in then, answered as any.
+            let notice = crew.orchestrates(&boss);
+            if !notice {
+                crew.yield_to_person(&boss).await;
             }
-            crew.yield_to_person(&boss).await;
-            let woken = crew
-                .with_mind(
-                    &boss,
-                    what,
-                    crew.woken(Arc::clone(&service), o, vec![t.clone()]),
-                )
-                .await;
+            let telling = crew.woken(Arc::clone(&service), o, vec![t.clone()]);
+            let woken = match notice {
+                true => telling.await,
+                false => crew.with_mind(&boss, what, telling).await,
+            };
             match woken {
                 Ok(()) | Err(Unanswered::Stopped) => {}
                 Err(Unanswered::Held) => {

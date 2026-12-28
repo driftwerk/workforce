@@ -59,7 +59,7 @@ struct Latest {
     replaced: HashSet<String>,
     /// The turns it was told in that began and then failed.
     failed: u32,
-    /// When it was last told, or kept to be.
+    /// When it was last told, or kept to be, or a notices turn took it.
     used: DateTime<Utc>,
 }
 
@@ -96,15 +96,19 @@ impl News {
             .is_some_and(|l| l.replaced.contains(first_told(t)))
     }
 
-    /// `t` is the latest about what it is about, from `now` on.
-    fn begun(&mut self, t: &Trigger, now: DateTime<Utc>) {
+    /// `t` is the latest about what it is about, from `now` on. What was said
+    /// of anything else is let go after [`KEPT_FOR`], unless it still waits,
+    /// here or as a notice (what those are about, `queued`).
+    fn begun(&mut self, t: &Trigger, now: DateTime<Utc>, queued: &HashSet<String>) {
         let Some(about) = t.about.clone() else {
             return;
         };
         self.waiting.retain(|w| w.about.as_ref() != Some(&about));
         let waiting = &self.waiting;
         self.latest.retain(|about, l| {
-            now - l.used < KEPT_FOR || waiting.iter().any(|w| w.about.as_ref() == Some(about))
+            now - l.used < KEPT_FOR
+                || queued.contains(about)
+                || waiting.iter().any(|w| w.about.as_ref() == Some(about))
         });
         let line = first_told(t).to_string();
         let mut replaced = HashSet::new();
@@ -134,10 +138,27 @@ fn first_told(t: &Trigger) -> &str {
 impl CrewHub {
     /// `t` is news for `boss` from now on ([`Self::is_news`]).
     pub(super) fn news_begun(&self, boss: &str, t: &Trigger) {
+        // Read first: the notices' lock is never taken under the news'.
+        let queued = self.notices_queued(boss);
         let mut all = self.news.lock();
         all.entry(boss.to_string())
             .or_default()
-            .begun(t, Utc::now());
+            .begun(t, Utc::now(), &queued);
+    }
+
+    /// A notices turn of `boss`'s takes what is `about` these: what was said
+    /// of them is kept from now on, however long they waited for it.
+    pub(super) fn news_taken<'a>(&self, boss: &str, about: impl Iterator<Item = &'a str>) {
+        let mut all = self.news.lock();
+        let Some(news) = all.get_mut(boss) else {
+            return;
+        };
+        let now = Utc::now();
+        for about in about {
+            if let Some(latest) = news.latest.get_mut(about) {
+                latest.used = now;
+            }
+        }
     }
 
     /// Takes out of `triggers` for `boss` the news that newer news replaced.
@@ -341,6 +362,16 @@ impl CrewHub {
         (due, told)
     }
 
+    /// All that was said to `boss` was said `by` longer ago, for tests.
+    #[cfg(test)]
+    pub(super) fn news_aged(&self, boss: &str, by: chrono::Duration) {
+        if let Some(news) = self.news.lock().get_mut(boss) {
+            for latest in news.latest.values_mut() {
+                latest.used -= by;
+            }
+        }
+    }
+
     /// Whether no news waits here for `boss`, nor is being told it from
     /// here, for tests.
     #[cfg(test)]
@@ -437,11 +468,12 @@ mod tests {
             about("unreceived:1", "found"),
         );
         let mut news = News::default();
-        news.begun(&older, Utc::now());
+        let none = HashSet::new();
+        news.begun(&older, Utc::now(), &none);
         news.waiting.push(older.clone());
         assert!(!news.replaced(&older));
 
-        news.begun(&newer, Utc::now());
+        news.begun(&newer, Utc::now(), &none);
         assert!(news.replaced(&older));
         assert!(news.of(&older).is_none(), "its failure isn't the newer's");
         assert!(news.waiting.is_empty(), "nor does it wait on");
@@ -455,8 +487,28 @@ mod tests {
         assert!(!news.replaced(&Trigger::line("lost".into())));
 
         // The same news once more is the newest.
-        news.begun(&older, Utc::now());
+        news.begun(&older, Utc::now(), &none);
         assert!(!news.replaced(&older));
         assert!(news.replaced(&newer));
+    }
+
+    #[test]
+    fn what_was_said_is_let_go_after_a_day_unless_it_still_waits() {
+        let [told, here, notice, next] =
+            ["told", "here", "notice", "next"].map(|of| about(of, "a line"));
+        let (none, queued) = (HashSet::new(), HashSet::from(["notice".to_string()]));
+        let mut news = News::default();
+        let then = Utc::now();
+        for t in [&told, &here, &notice] {
+            news.begun(t, then, &none);
+        }
+        news.waiting.push(here.clone());
+
+        news.begun(&next, then + KEPT_FOR / 2, &none);
+        assert!(news.of(&told).is_some(), "within the day");
+        news.begun(&next, then + KEPT_FOR, &queued);
+        assert!(news.of(&told).is_none(), "nothing waits on it");
+        assert!(news.of(&here).is_some(), "it waits here");
+        assert!(news.of(&notice).is_some(), "a notice of it waits");
     }
 }

@@ -272,6 +272,16 @@ impl CrewHub {
         })
     }
 
+    /// What `boss`'s notices that still wait, held or not, are about.
+    pub(super) fn notices_queued(&self, boss: &str) -> HashSet<String> {
+        let all = self.notices.0.lock();
+        all.iter()
+            .filter(|((b, _), _)| b == boss)
+            .flat_map(|(_, q)| q.pending.iter())
+            .filter_map(|n| n.about.clone())
+            .collect()
+    }
+
     /// Tells `boss`'s oversight conversation with `person` of `notice`; its
     /// turn starts now unless one runs, or it is held.
     pub(super) fn notify(self: &Arc<Self>, boss: &str, person: &str, notice: Notice) {
@@ -373,8 +383,11 @@ impl CrewHub {
                     q.running = false;
                     return;
                 }
+                let batch: Vec<Notice> = q.pending.drain(..).collect();
+                // Before they are out of the queue for anyone else.
+                self.news_taken(boss, batch.iter().filter_map(|n| n.about.as_deref()));
                 (
-                    q.pending.drain(..).collect::<Vec<_>>(),
+                    batch,
                     std::mem::take(&mut q.folded),
                     q.last_turn.map(|(_, at)| at),
                 )
