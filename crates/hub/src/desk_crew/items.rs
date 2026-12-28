@@ -697,8 +697,6 @@ impl CrewHub {
                 .as_ref()
                 .map(|(machine, id)| (*id, Some(machine.as_str())))
         });
-        // Its line stays the question asked ([`OpenItem::headline`]); what
-        // the session is opens its text, behind "more".
         if let Some((id, machine)) = about {
             new.text = self.opening_on(id, machine, &new.text).await;
         }
