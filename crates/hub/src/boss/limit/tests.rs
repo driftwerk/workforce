@@ -653,7 +653,11 @@ async fn a_limit_crossed_is_told_though_what_it_holds_back_can_t_be_read() {
     ));
     let said = install.told.said();
     assert_eq!(said.len(), 1, "{said:?}");
-    assert!(said[0].contains("0 watches"), "{}", said[0]);
+    assert!(
+        said[0].contains("(3 sessions)") && !said[0].contains("watch"),
+        "{}",
+        said[0]
+    );
     assert_eq!(install.told.cards.lock().len(), 1, "a go-on card");
 }
 

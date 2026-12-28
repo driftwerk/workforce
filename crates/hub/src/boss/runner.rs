@@ -145,10 +145,9 @@ pub(crate) trait Hands: Send + Sync {
     /// Whether what `about` names still needs `c`'s person: an item still
     /// open, a card still unanswered.
     async fn still_needs(&self, c: &Conversation, about: &str) -> bool;
-    /// Stops the turn of each of `children`, wherever it runs, and tells
-    /// their person's Desks: children just retired
-    /// ([`super::channels::retire`]), or the Watch of a main the person
-    /// stopped.
+    /// Stops the turn of each of `children`, children just retired
+    /// ([`super::channels::retire`]), wherever it runs, and tells their
+    /// person's Desks.
     async fn stop_turns(&self, children: &[Conversation]);
     /// Retires the channels of `c`, a main conversation, once its turn is
     /// over ([`super::channels::retire`]), then keeps up its Watch and
@@ -1080,26 +1079,21 @@ impl Runner {
         tokio::spawn(async move { compacting.0.hands.compact(&c).await });
     }
 
-    /// `c`'s turn stopped: paused until it is resumed, unless it is a
-    /// helper main stopped, which has ended, or one started again since,
-    /// or Watch, whose pause is main's ([`Self::held`]); a main's Watch's
-    /// turn is stopped with it. Paused first, as a
-    /// start lifts the pause in its own step, so a start between the two is
-    /// never left paused.
+    /// `c`'s turn stopped: a child is paused until it is resumed, unless it
+    /// is a helper main stopped, which has ended, or one started again
+    /// since. A main or its Watch is paused by nothing here: the person's
+    /// Stop paused main before its turn was cut, and their words since lift
+    /// it ([`super::conversation::person_stops`]), so a message sent right
+    /// after the Stop is never stopped again by the turn it cut; a cut that
+    /// isn't theirs to pause, as a phone's that may not run things, pauses
+    /// nothing. Paused first, as a start lifts the pause in its own step, so
+    /// a start between the two is never left paused.
     async fn stopped(&self, c: &Conversation) -> Result<()> {
-        if c.is_watch() {
+        if c.child.is_none() || c.is_watch() {
             return Ok(());
         }
         let store = self.bosses.store.as_ref();
-        match c.child {
-            None => {
-                let watch = super::conversation::stop_main(store, c.id).await?;
-                self.hands.stop_turns(&watch).await;
-            }
-            Some(_) => {
-                store.pause(c.id, PauseWhy::Stop, None).await?;
-            }
-        }
+        store.pause(c.id, PauseWhy::Stop, None).await?;
         let starts = |c: &Conversation| c.child.as_ref().map(|k| k.starts);
         let gone_on = super::helpers::is_helper(c)
             && store

@@ -1532,8 +1532,10 @@ impl CrewHub {
             .await
     }
 
-    /// Records `notice`, and wakes its conversation for it: whether it was
-    /// kept.
+    /// Records `notice`, the person's doing elsewhere, and wakes its
+    /// conversation for it, the person's Stop of its main lifted the first
+    /// time when they may let work go on, as they are back
+    /// ([`crate::boss::conversation::person_back`]): whether it was kept.
     async fn keep_notice(&self, notice: &crate::boss::store::NewNotice) -> bool {
         let Some(bosses) = self.state.boss.as_ref() else {
             return false;
@@ -1542,6 +1544,7 @@ impl CrewHub {
         match bosses.store.record(notice).await {
             Ok(recorded) => {
                 if recorded.is_some() {
+                    self.back_to(bosses, conversation).await;
                     bosses.bus.kick(conversation).await;
                 }
                 true
@@ -1550,6 +1553,26 @@ impl CrewHub {
                 tracing::warn!(%conversation, error = %format!("{e:#}"), "the person's answer wasn't kept for their boss");
                 false
             }
+        }
+    }
+
+    /// Lifts the person's Stop of the main of `conversation`, as they are
+    /// back, when they may let work go on: a failure is said, their doing
+    /// kept all the same.
+    async fn back_to(&self, bosses: &crate::boss::Bosses, conversation: Uuid) {
+        if !crate::boss::conversation::lets(Some(self)).await {
+            return;
+        }
+        let back = async {
+            let main = bosses
+                .store
+                .conversation(conversation)
+                .await?
+                .map_or(conversation, |c| c.root());
+            crate::boss::conversation::person_back(bosses, main).await
+        };
+        if let Err(e) = back.await {
+            tracing::warn!(%conversation, error = %format!("{e:#}"), "the person's Stop wasn't lifted as they answered");
         }
     }
 }

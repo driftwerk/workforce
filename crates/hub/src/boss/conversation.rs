@@ -266,13 +266,41 @@ pub(crate) async fn person_spoke_at(
     }
 }
 
-/// Lifts `c`'s pauses for `whys`, and wakes it, and its Watch with it.
+/// Lifts `c`'s pauses for `whys`, and wakes it, and its Watch with it; a
+/// child's Stop lifted lifts its main's too ([`person_back`]).
 async fn lifted(bosses: &Bosses, c: &Conversation, whys: &[PauseWhy]) -> Result<()> {
     let lifted = bosses.store.resume(c.id, whys).await?;
     bosses.bus.kick(c.id).await;
-    if c.child.is_none() {
-        watch_follows(bosses, c.id, lifted.is_some_and(|p| p.why.stops())).await;
+    match c.child {
+        None => watch_follows(bosses, c.id, lifted.is_some_and(|p| p.why.stops())).await,
+        Some(_) if whys.contains(&PauseWhy::Stop) => person_back(bosses, c.root()).await?,
+        Some(_) => {}
     }
+    Ok(())
+}
+
+/// Whether what the person does now lets their work go on, and so lifts
+/// what holds it: anything of theirs, but a phone's only while that phone
+/// may run things.
+pub(crate) async fn lets(crew: Option<&CrewHub>) -> bool {
+    match (workforce_desk::phone::speaker(), crew) {
+        (None, _) => true,
+        (Some(phone), Some(crew)) => crew.phone_runs(phone).await == Ok(true),
+        (Some(_), None) => false,
+    }
+}
+
+/// The person came back to `main`'s family other than by words in its DM,
+/// with an answer on a card or words in a thread of it: their Stop of main
+/// is lifted, as it holds Desk's own work only until they come back, and
+/// Watch goes on with it. For one who may let work go on ([`lets`]).
+pub(crate) async fn person_back(bosses: &Bosses, main: Uuid) -> Result<()> {
+    let lifted = bosses.store.resume(main, &[PauseWhy::Stop]).await?;
+    let stopped = lifted.is_some_and(|p| p.why.stops());
+    if stopped {
+        bosses.bus.kick(main).await;
+    }
+    watch_follows(bosses, main, stopped).await;
     Ok(())
 }
 
@@ -321,26 +349,59 @@ pub(crate) async fn stop_main(
     })
 }
 
-/// The person's Stop of the turn in `session`, before it is cut: when it is
-/// a boss's main conversation, it is stopped ([`stop_main`]) and its Watch's
-/// turn cut, whether or not a turn of main's runs.
-pub(crate) async fn person_stops(bosses: Option<&Bosses>, service: &AgentService, session: &str) {
-    let (Some(bosses), Ok(id)) = (bosses, session.parse::<Uuid>()) else {
-        return;
+/// What the person's Stop of the turn in a session did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Stopped {
+    /// Whether a turn ran there to be cut.
+    pub(crate) live: bool,
+    /// Whether it was a boss's main conversation, paused with their Stop.
+    pub(crate) paused: bool,
+}
+
+/// The person stops the turn in `session` of `service`, over `nats` when
+/// the hub has a bus. When it is the main conversation `crew` runs as one
+/// for its boss, it is paused first with their Stop when they may let work
+/// go on again (`pauses`), whether or not a turn of its runs ([`stop_main`]),
+/// and its Watch's turn is cut beside main's.
+pub(crate) async fn person_stops(
+    crew: Option<&CrewHub>,
+    nats: Option<&async_nats::Client>,
+    service: &AgentService,
+    session: &str,
+    pauses: bool,
+) -> Stopped {
+    let watch = match (crew, session.parse::<Uuid>()) {
+        (Some(crew), Ok(id)) if pauses => stopped_main(crew, id).await,
+        _ => None,
     };
+    let (applied, ()) = futures::join!(
+        steer(nats, service, session, TurnControl::Cancel),
+        super::hands::stopped_turns(Some(service), watch.as_deref().unwrap_or_default()),
+    );
+    Stopped {
+        live: applied.applied(),
+        paused: watch.is_some(),
+    }
+}
+
+/// [`stop_main`] of `id`, when it is a main conversation `crew` runs as one
+/// for its boss: its Watch, none when it is no such main or the Stop
+/// wasn't kept, which is said.
+async fn stopped_main(crew: &CrewHub, id: Uuid) -> Option<Vec<Conversation>> {
+    let bosses = crew.bosses()?;
     let store = bosses.store.as_ref();
     let stopped = async {
         match store.conversation(id).await? {
-            Some(c) if c.child.is_none() => stop_main(store, id).await,
-            _ => Ok(Vec::new()),
+            Some(c) if c.child.is_none() && running(crew, &c).is_some() => {
+                stop_main(store, id).await.map(Some)
+            }
+            _ => Ok(None),
         }
     };
-    match stopped.await {
-        Ok(watch) => super::hands::stopped_turns(Some(service), &watch).await,
-        Err(e) => {
-            tracing::warn!(conversation = %id, error = %format!("{e:#}"), "the person's Stop of a boss conversation wasn't kept: only its turn is cut");
-        }
-    }
+    stopped.await.unwrap_or_else(|e| {
+        tracing::warn!(conversation = %id, error = %format!("{e:#}"), "the person's Stop of a boss conversation wasn't kept: only its turn is cut");
+        None
+    })
 }
 
 /// Stops all of `person`'s bosses' conversations, cutting each turn that

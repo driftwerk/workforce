@@ -205,22 +205,25 @@ fn next_up(items: &[super::store::WorkItem]) -> Option<&str> {
 }
 
 /// What the person is told as the plan crosses their limit and the boss
-/// keeps coordinating.
+/// keeps coordinating: its watches counted when they could be read.
 fn crossed_words(
     held: &Held,
     running: usize,
-    watches: usize,
+    watches: Option<usize>,
     next: Option<&str>,
     now: DateTime<Utc>,
     tz: Tz,
 ) -> String {
     let next = next.map_or_else(String::new, |n| format!(" Next up: {n}."));
+    let sessions = count(running, "session", "sessions");
+    let running = match watches {
+        Some(watches) => format!("{sessions}, {}", count(watches, "watch", "watches")),
+        None => sessions,
+    };
     format!(
-        "{} (your limit is {}). I'm still coordinating what's running ({}, {}) but won't start new work.{next} Raise the limit or say \"go on\" to continue; the plan resets {}.",
+        "{} (your limit is {}). I'm still coordinating what's running ({running}) but won't start new work.{next} Raise the limit or say \"go on\" to continue; the plan resets {}.",
         plan_now(held),
         points(held.threshold),
-        count(running, "session", "sessions"),
-        count(watches, "watch", "watches"),
         at_time(held.until, now, tz)
     )
 }
@@ -580,7 +583,8 @@ impl Limits {
                     .watches(main.id)
                     .await
                     .inspect_err(unread)
-                    .map_or(0, |w| w.len());
+                    .ok()
+                    .map(|w| w.len());
                 let items = super::work::held(self.store.as_ref(), &main)
                     .await
                     .inspect_err(unread)

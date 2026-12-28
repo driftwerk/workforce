@@ -5117,7 +5117,9 @@ mod postgres {
                 .record(&notice(main.id, NoticeKind::TurnEnd, "ended"))
                 .await
                 .unwrap();
-            let gate = pool.get().await.unwrap();
+            // Its own connection, out of the pool: dropped, as when the test
+            // fails, it closes, and the lock the hand waits on goes with it.
+            let gate = deadpool_postgres::Object::take(pool.get().await.unwrap());
             gate.batch_execute(
                 "CREATE SEQUENCE boss.raced; \
                  CREATE FUNCTION boss.raced() RETURNS trigger LANGUAGE plpgsql AS $$ \
@@ -5144,7 +5146,9 @@ mod postgres {
                     let waits: bool = gate
                         .query_one(
                             "SELECT EXISTS (SELECT 1 FROM pg_locks \
-                             WHERE locktype = 'advisory' AND NOT granted)",
+                             WHERE locktype = 'advisory' AND objid = 4242 AND NOT granted \
+                             AND database = (SELECT oid FROM pg_database \
+                                 WHERE datname = current_database()))",
                             &[],
                         )
                         .await
@@ -5167,7 +5171,18 @@ mod postgres {
                 .await
                 .unwrap();
 
-            assert_eq!(handing.await.unwrap().unwrap(), 0, "Watch had it");
+            let handed = tokio::time::timeout(std::time::Duration::from_secs(30), handing)
+                .await
+                .expect("the hand ends once let go")
+                .unwrap()
+                .unwrap();
+            assert_eq!(handed, 0, "Watch had it");
+            let raced: bool = gate
+                .query_one("SELECT is_called FROM boss.raced", &[])
+                .await
+                .unwrap()
+                .get(0);
+            assert!(raced, "the hand reached the trigger");
             assert!(store.pending(main.id, 10).await.unwrap().is_empty());
             let heard = store.pending(watch.id, 10).await.unwrap();
             assert_eq!(heard.len(), 1, "{heard:?}");
