@@ -61,8 +61,8 @@ use crate::session::{
     DeletedMessage, InterruptedTurn, JournalEntry, MessageRole, Reassigned, RedactionStats,
     Session, SessionAttachment, SessionContextType, SessionContextUsage, SessionExport,
     SessionKind, SessionMessage, SessionSearchResult, SessionStats, SessionStore, SetAside,
-    SetAsideRows, SetAsideStale, ToolCallRecord, TranscriptEntry, TurnPrincipal, UnknownCursor,
-    CARRYING_KEY,
+    SetAsideRows, SetAsideStale, ThreadHit, ThreadHitCursor, ThreadSearch, ToolCallRecord,
+    TranscriptEntry, TurnPrincipal, UnknownCursor, CARRYING_KEY, THREAD_HITS_MAX,
 };
 
 mod embedded {
@@ -2292,6 +2292,87 @@ impl SessionStore for PostgresSessionStore {
         })
     }
 
+    /// One query through the archive's full-text index, scoped to this
+    /// agent, `owner` and the store's tenant. A thread's first row, which
+    /// repeats the DM message it is on, is found as that message alone.
+    fn search_desk_threads(&self, owner: &str, search: &ThreadSearch) -> Result<Vec<ThreadHit>> {
+        let owner = owner.to_string();
+        let search = search.clone();
+        self.block_on(async move {
+            let mut conn = self.pool.get().await?;
+            let scoped = self.scope(&mut conn).await?;
+            let thread = search
+                .thread
+                .as_deref()
+                .map(crate::channels::desk::dm_thread_channel);
+            let left_out: Vec<String> = search
+                .left_out
+                .iter()
+                .map(String::as_str)
+                .map(crate::channels::desk::dm_thread_channel)
+                .collect();
+            let by = search.by.map(|by| role_to_str(&by.role()));
+            let from = search.from;
+            let rows = scoped
+                .query(
+                    &thread_search_sql(),
+                    &[
+                        &self.agent_id,
+                        &owner,
+                        &self.tenant_id(),
+                        &search.query,
+                        &by,
+                        &thread,
+                        &search.before,
+                        &search.after,
+                        &left_out,
+                        &search.notes,
+                        &from.map(|c| c.rank),
+                        &from.map(|c| c.at),
+                        &from.map(|c| c.seq),
+                        &(search.threads as i64 + 1),
+                        &(THREAD_HITS_MAX as i64),
+                    ],
+                )
+                .await?;
+            scoped.finish().await?;
+            Ok(rows
+                .iter()
+                .map(|r| ThreadHit {
+                    parent: r.get(10),
+                    anchor: r.get(11),
+                    entry: archive_row_to_entry(&r.get::<_, Uuid>(9).to_string(), r),
+                    best: ThreadHitCursor {
+                        rank: r.get(12),
+                        at: r.get(13),
+                        seq: r.get(14),
+                    },
+                })
+                .collect())
+        })
+    }
+
+    fn full_text_marked(
+        &self,
+        query: &str,
+        texts: &[String],
+        (start, stop): (char, char),
+    ) -> Result<Vec<Option<String>>> {
+        let query = query.to_string();
+        let texts: Vec<String> = texts
+            .iter()
+            .map(|t| t.replace(&[start, stop][..], ""))
+            .collect();
+        let options = format!("HighlightAll=true, StartSel={start}, StopSel={stop}");
+        self.block_on(async move {
+            let conn = self.pool.get().await?;
+            let rows = conn
+                .query(FULL_TEXT_MARKED, &[&query, &texts, &options])
+                .await?;
+            Ok(rows.iter().map(|r| r.get(0)).collect())
+        })
+    }
+
     /// Each word of `query` matches as the default matches it, a substring
     /// whatever case, or through the archive's full-text index, which also
     /// finds a word by its start or its stem: only among the chain's own rows
@@ -3080,6 +3161,113 @@ fn archive_values(
     Ok((content, tool_data, desk))
 }
 
+/// The query [`PostgresSessionStore::search_desk_threads`] runs: `$1` the
+/// agent, `$2` the owner, `$3` the tenant, `$4` the words, `$5` the role
+/// said by, `$6` the one thread's channel, `$7`/`$8` before and after, `$9`
+/// the channels left out, `$10` asides too, `$11`-`$13` the cursor, `$14`
+/// the threads and `$15` the matches of each.
+fn thread_search_sql() -> String {
+    format!(
+        "WITH threads AS (
+             SELECT DISTINCT channel,
+                    substr(channel, length('{THREAD}') + 1) AS parent
+             FROM sessions
+             WHERE agent_id = $1 AND owner = $2 AND tenant_id = $3
+               AND starts_with(channel, '{THREAD}')
+               AND ($6::text IS NULL OR channel = $6)
+               AND NOT channel = ANY($9::text[])
+         ),
+         said AS (
+             SELECT {HIT_COLUMNS}, t.parent, false AS anchor
+             FROM threads t
+             JOIN sessions s ON s.channel = t.channel AND s.agent_id = $1
+                  AND s.owner = $2 AND s.tenant_id = $3
+             JOIN session_archive a ON a.session_id = s.id
+                  AND a.tenant_id = s.tenant_id
+             WHERE a.content_tsv @@ websearch_to_tsquery('english', $4)
+               AND (a.role <> 'user' OR a.external_id IS DISTINCT FROM t.parent)
+             UNION ALL
+             SELECT {HIT_COLUMNS}, t.parent, true AS anchor
+             FROM threads t
+             JOIN sessions s ON s.channel = '{DM}' AND s.agent_id = $1
+                  AND s.owner = $2 AND s.tenant_id = $3
+             JOIN session_archive a ON a.session_id = s.id
+                  AND a.tenant_id = s.tenant_id
+                  AND a.message_id = t.parent
+             WHERE a.content_tsv @@ websearch_to_tsquery('english', $4)
+         ),
+         kept AS (
+             SELECT DISTINCT ON (parent, message_id) * FROM said
+             WHERE role IN ('user', 'assistant') AND tool_data IS NULL
+               AND NOT COALESCE((desk->>'failed')::boolean, false)
+               AND NOT {WORKING_NOTE}
+               AND ($10 OR NOT {ASIDE})
+               AND ($5::text IS NULL OR role = $5)
+               AND ($7::timestamptz IS NULL OR ts < $7)
+               AND ($8::timestamptz IS NULL OR ts > $8)
+             ORDER BY parent, message_id, seq
+         ),
+         ranked AS (
+             SELECT *, row_number() OVER (
+                 PARTITION BY parent ORDER BY rank DESC, ts DESC, seq DESC
+             ) AS nth
+             FROM kept
+         ),
+         best AS (
+             SELECT parent, rank AS best_rank, ts AS best_ts, seq AS best_seq
+             FROM ranked r
+             WHERE nth = 1
+               AND ($11::real IS NULL
+                    OR (rank, ts, seq) < ($11::real, $12::timestamptz, $13::int8))
+               AND EXISTS (
+                   SELECT 1 FROM sessions d
+                   JOIN session_archive p ON p.session_id = d.id
+                        AND p.tenant_id = d.tenant_id AND p.message_id = r.parent
+                   WHERE d.channel = '{DM}' AND d.agent_id = $1 AND d.owner = $2
+                     AND d.tenant_id = $3)
+             ORDER BY rank DESC, ts DESC, seq DESC
+             LIMIT $14
+         )
+         SELECT r.seq, r.message_id, r.role, r.content, r.tool_data, r.ts,
+                r.tokens, r.desk, r.external_id, r.session_id, r.parent,
+                r.anchor, b.best_rank, b.best_ts, b.best_seq
+         FROM ranked r JOIN best b ON b.parent = r.parent
+         WHERE r.nth <= $15
+         ORDER BY b.best_rank DESC, b.best_ts DESC, b.best_seq DESC, r.nth",
+        THREAD = crate::channels::desk::DESK_THREAD_PREFIX,
+        DM = crate::channels::desk::DESK_CHANNEL,
+    )
+}
+
+/// A boss's working note, as [`DeskMark::is_working_note`](crate::channels::desk::DeskMark::is_working_note)
+/// reads an archive row's `desk`: no search finds one, asides asked for or
+/// not.
+const WORKING_NOTE: &str = "(COALESCE((desk->>'note')::boolean, false) \
+     AND NOT COALESCE((desk->>'told')::boolean, false) \
+     AND desk->>'card' IS NULL AND desk->>'request_id' IS NULL)";
+
+/// What [`PostgresSessionStore::full_text_marked`] runs: `$1` the words,
+/// `$2` the texts and `$3` how `ts_headline` marks a match.
+const FULL_TEXT_MARKED: &str = "SELECT CASE WHEN to_tsvector('english', x.t) @@ q.q \
+         THEN ts_headline('english', x.t, q.q, $3) END \
+     FROM websearch_to_tsquery('english', $1) AS q(q), \
+          unnest($2::text[]) WITH ORDINALITY AS x(t, n) \
+     ORDER BY x.n";
+
+/// What a search of Desk threads reads of an archive row `a`, in the order
+/// [`archive_row_to_entry`] reads it, then its session and its rank.
+const HIT_COLUMNS: &str = "a.seq, a.message_id, a.role, a.content, a.tool_data, a.ts, a.tokens, \
+     a.desk, a.external_id, a.session_id, \
+     ts_rank(a.content_tsv, websearch_to_tsquery('english', $4)) AS rank";
+
+/// Whether an archive row's Desk mark makes it an aside, as
+/// [`DeskMark::is_aside`](crate::channels::desk::DeskMark::is_aside) says
+/// (a note, a notice, a reaction), or a notice delivered to the
+/// conversation: what a thread counts as no reply.
+const ASIDE: &str = "(COALESCE((desk->>'note')::boolean, false) \
+     OR desk->>'notice' IS NOT NULL OR desk->>'reacts_to' IS NOT NULL \
+     OR desk->>'delivery' IS NOT DISTINCT FROM 'notice')";
+
 fn archive_row_to_entry(session_id: &str, r: &tokio_postgres::Row) -> TranscriptEntry {
     TranscriptEntry {
         seq: Some(r.get(0)),
@@ -3155,7 +3343,12 @@ pub(crate) mod tests {
             started.elapsed()
         );
     }
+    use std::collections::{BTreeMap, BTreeSet};
+
     use workforce_postgres::test_support::{now_micros, with_test_pool};
+
+    use crate::channels::desk::{dm_thread_channel, DESK_CHANNEL};
+    use crate::session::SaidBy;
 
     pub(crate) async fn with_embedded_pg_pool<F, Fut>(test: F)
     where
@@ -5427,6 +5620,603 @@ pub(crate) mod tests {
             assert_eq!(allan.desk_read("sarah-2", "desk").unwrap(), Some(point(5)));
             assert!(allan.forget_desk_reads("sarah-2").unwrap() >= 1);
             assert!(allan.desk_read("sarah-2", "desk").unwrap().is_none());
+        })
+        .await;
+    }
+
+    fn search_for(query: &str) -> ThreadSearch {
+        ThreadSearch {
+            query: query.into(),
+            by: None,
+            thread: None,
+            before: None,
+            after: None,
+            left_out: Vec::new(),
+            notes: false,
+            threads: 50,
+            from: None,
+        }
+    }
+
+    fn said_as(
+        role: MessageRole,
+        text: &str,
+        mark: Option<crate::channels::desk::DeskMark>,
+    ) -> SessionMessage {
+        SessionMessage {
+            role,
+            desk: mark,
+            ..user_msg(text)
+        }
+    }
+
+    fn marked(text: &str, mark: crate::channels::desk::DeskMark) -> SessionMessage {
+        said_as(MessageRole::Assistant, text, Some(mark))
+    }
+
+    /// A message kept in `owner`'s DM with the store's agent, its id.
+    fn in_dm(s: &dyn SessionStore, owner: &str, text: &str) -> String {
+        let dm = s.get_or_create(DESK_CHANNEL, owner, "agent-a").unwrap();
+        let said = user_msg(text);
+        s.append_to_archive(&dm.id, &said).unwrap();
+        said.id
+    }
+
+    /// Keeps `messages` in the thread on `parent`, in its live session.
+    fn in_thread(
+        s: &dyn SessionStore,
+        owner: &str,
+        parent: &str,
+        messages: &[SessionMessage],
+    ) -> String {
+        let thread = s
+            .get_or_create(&dm_thread_channel(parent), owner, "agent-a")
+            .unwrap();
+        for m in messages {
+            s.append_to_archive(&thread.id, m).unwrap();
+        }
+        thread.id
+    }
+
+    /// The hits' parents in the order they come, each once, and per parent
+    /// what each of its hits says and whether it is the parent.
+    fn grouped(hits: &[ThreadHit]) -> Vec<(String, BTreeSet<(String, bool)>)> {
+        let mut groups: Vec<(String, BTreeSet<(String, bool)>)> = Vec::new();
+        for hit in hits {
+            match groups.last_mut() {
+                Some((parent, said)) if *parent == hit.parent => {
+                    said.insert((hit.entry.content.clone(), hit.anchor));
+                }
+                _ => {
+                    assert!(
+                        groups.iter().all(|(p, _)| *p != hit.parent),
+                        "a thread's hits come together"
+                    );
+                    groups.push((
+                        hit.parent.clone(),
+                        BTreeSet::from([(hit.entry.content.clone(), hit.anchor)]),
+                    ));
+                }
+            }
+        }
+        groups
+    }
+
+    fn holding(
+        groups: &[(String, BTreeSet<(String, bool)>)],
+    ) -> BTreeMap<String, BTreeSet<(String, bool)>> {
+        groups.iter().cloned().collect()
+    }
+
+    fn set(said: &[(&str, bool)]) -> BTreeSet<(String, bool)> {
+        said.iter().map(|(t, a)| (t.to_string(), *a)).collect()
+    }
+
+    /// A search of a person's threads finds the words in any reply and in
+    /// the messages the threads are on, a sealed session's too, never an
+    /// aside unless asked, a tool row, a failure or the question a thread's
+    /// first turn holds; never another person's or another agent's.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_thread_search_finds_replies_and_parents_and_nothing_else() {
+        use crate::channels::desk::{DeliveryKind, DeskMark};
+        with_embedded_pg_pool(|pool| async move {
+            let s: Arc<dyn SessionStore> = PostgresSessionStore::with_pool(pool.clone(), "agent-a")
+                .await
+                .expect("store");
+            let other_agent: Arc<dyn SessionStore> =
+                PostgresSessionStore::with_shared_pool(pool, "agent-b");
+            let s = s.as_ref();
+
+            let p1 = in_dm(s, "u1", "check the quarry deploy");
+            in_thread(
+                s,
+                "u1",
+                &p1,
+                &[
+                    said_as(MessageRole::Assistant, "the quarry deploy is green", None),
+                    said_as(MessageRole::User, "is quarry fine", None),
+                    marked(
+                        "quarry note",
+                        DeskMark {
+                            note: true,
+                            told: true,
+                            ..DeskMark::default()
+                        },
+                    ),
+                    marked(
+                        "quarry workings",
+                        DeskMark {
+                            note: true,
+                            ..DeskMark::default()
+                        },
+                    ),
+                    marked(
+                        "quarry notice",
+                        DeskMark {
+                            notice: Some("turn_end".into()),
+                            ..DeskMark::default()
+                        },
+                    ),
+                    marked(
+                        "quarry delivery",
+                        DeskMark {
+                            delivery: Some(DeliveryKind::Notice),
+                            ..DeskMark::default()
+                        },
+                    ),
+                    marked(
+                        "quarry failed",
+                        DeskMark {
+                            failed: true,
+                            ..DeskMark::default()
+                        },
+                    ),
+                    SessionMessage {
+                        tool_data: Some(serde_json::json!({ "ok": true })),
+                        ..said_as(MessageRole::Assistant, "quarry tool output", None)
+                    },
+                ],
+            );
+
+            let p2 = in_dm(s, "u1", "an unrelated question");
+            let sealed = in_thread(
+                s,
+                "u1",
+                &p2,
+                &[said_as(
+                    MessageRole::Assistant,
+                    "quarry rolled back cleanly",
+                    None,
+                )],
+            );
+            let mut rolled = s.get(&sealed).unwrap().unwrap();
+            rolled.seal();
+            s.save(&rolled).unwrap();
+            let successor = in_thread(
+                s,
+                "u1",
+                &p2,
+                &[said_as(MessageRole::Assistant, "nothing to see", None)],
+            );
+            assert_ne!(successor, sealed);
+
+            let p3 = in_dm(s, "u1", "quarry question started");
+            in_thread(
+                s,
+                "u1",
+                &p3,
+                &[
+                    SessionMessage {
+                        external_id: Some(p3.clone()),
+                        ..user_msg("quarry question started")
+                    },
+                    said_as(MessageRole::Assistant, "answered", None),
+                ],
+            );
+
+            let theirs = in_dm(s, "u2", "their quarry");
+            in_thread(s, "u2", &theirs, &[user_msg("their quarry reply")]);
+            let elsewhere = other_agent
+                .get_or_create(&dm_thread_channel(&p1), "u1", "agent-b")
+                .unwrap();
+            other_agent
+                .append_to_archive(&elsewhere.id, &user_msg("quarry on another agent"))
+                .unwrap();
+            in_dm(s, "u1", "quarry in the DM on no thread");
+            in_thread(
+                s,
+                "u1",
+                &Uuid::new_v4().to_string(),
+                &[said_as(
+                    MessageRole::Assistant,
+                    "quarry under a parent the DM no longer holds",
+                    None,
+                )],
+            );
+
+            let hits = s.search_desk_threads("u1", &search_for("quarry")).unwrap();
+            let groups = grouped(&hits);
+            assert_eq!(
+                holding(&groups),
+                BTreeMap::from([
+                    (
+                        p1.clone(),
+                        set(&[
+                            ("check the quarry deploy", true),
+                            ("the quarry deploy is green", false),
+                            ("is quarry fine", false),
+                        ])
+                    ),
+                    (p2.clone(), set(&[("quarry rolled back cleanly", false)])),
+                    (p3.clone(), set(&[("quarry question started", true)])),
+                ])
+            );
+            for hit in &hits {
+                let first = hits.iter().find(|h| h.parent == hit.parent).unwrap();
+                assert_eq!(hit.best, first.best, "a thread is placed by its best match");
+            }
+
+            let with_notes = s
+                .search_desk_threads(
+                    "u1",
+                    &ThreadSearch {
+                        notes: true,
+                        ..search_for("quarry")
+                    },
+                )
+                .unwrap();
+            let noted = holding(&grouped(&with_notes));
+            assert!(
+                ["quarry note", "quarry notice", "quarry delivery"]
+                    .iter()
+                    .all(|t| noted[&p1].contains(&(t.to_string(), false))),
+                "{noted:?}"
+            );
+            assert!(
+                !noted[&p1].iter().any(|(t, _)| t == "quarry failed"
+                    || t == "quarry tool output"
+                    || t == "quarry workings"),
+                "a boss's working note is never found: {noted:?}"
+            );
+
+            let by_person = s
+                .search_desk_threads(
+                    "u1",
+                    &ThreadSearch {
+                        by: Some(SaidBy::Person),
+                        ..search_for("quarry")
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                holding(&grouped(&by_person)),
+                BTreeMap::from([
+                    (
+                        p1.clone(),
+                        set(&[("check the quarry deploy", true), ("is quarry fine", false)])
+                    ),
+                    (p3.clone(), set(&[("quarry question started", true)])),
+                ])
+            );
+            let one = s
+                .search_desk_threads(
+                    "u1",
+                    &ThreadSearch {
+                        thread: Some(p2.clone()),
+                        ..search_for("quarry")
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                grouped(&one)
+                    .into_iter()
+                    .map(|(p, _)| p)
+                    .collect::<Vec<_>>(),
+                std::slice::from_ref(&p2)
+            );
+            let without = s
+                .search_desk_threads(
+                    "u1",
+                    &ThreadSearch {
+                        left_out: vec![p1.clone()],
+                        ..search_for("quarry")
+                    },
+                )
+                .unwrap();
+            assert!(without.iter().all(|h| h.parent != p1));
+            let later = s
+                .search_desk_threads(
+                    "u1",
+                    &ThreadSearch {
+                        after: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+                        ..search_for("quarry")
+                    },
+                )
+                .unwrap();
+            assert!(later.is_empty());
+            let earlier = s
+                .search_desk_threads(
+                    "u1",
+                    &ThreadSearch {
+                        before: Some(chrono::Utc::now() - chrono::Duration::hours(1)),
+                        ..search_for("quarry")
+                    },
+                )
+                .unwrap();
+            assert!(earlier.is_empty());
+            assert!(s
+                .search_desk_threads("u1", &search_for("\"quarry deploy\" -green"))
+                .unwrap()
+                .iter()
+                .all(|h| h.entry.content == "check the quarry deploy"));
+            assert_eq!(
+                grouped(&s.search_desk_threads("u2", &search_for("quarry")).unwrap())
+                    .into_iter()
+                    .map(|(p, _)| p)
+                    .collect::<Vec<_>>(),
+                [theirs]
+            );
+        })
+        .await;
+    }
+
+    /// Texts are marked as the archive's index matches them: by stem, the
+    /// stop words and what is excluded never marked, a text it misses none.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn full_text_marks_are_what_the_index_matches() {
+        with_store(|store| async move {
+            let marks = ('\u{E000}', '\u{E001}');
+            let texts = [
+                "the deploys are slow".to_string(),
+                "nothing here".to_string(),
+                "a forged \u{E000}mark\u{E001} and the deploy".to_string(),
+            ];
+            assert_eq!(
+                store
+                    .full_text_marked("what is the deploying", &texts, marks)
+                    .unwrap(),
+                [
+                    Some("the \u{E000}deploys\u{E001} are slow".to_string()),
+                    None,
+                    Some("a forged mark and the \u{E000}deploy\u{E001}".to_string()),
+                ]
+            );
+            assert_eq!(
+                store
+                    .full_text_marked("deploy -slow", &texts[..1], marks)
+                    .unwrap(),
+                [None]
+            );
+            assert!(store
+                .full_text_marked("deploy", &[], marks)
+                .unwrap()
+                .is_empty());
+        })
+        .await;
+    }
+
+    /// Pages of threads, each from where the last ended, hold every thread
+    /// once.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pages_of_a_thread_search_hold_each_thread_once() {
+        with_store(|store| async move {
+            let s: &dyn SessionStore = store.as_ref();
+            let mut parents = BTreeSet::new();
+            for n in 0..12 {
+                let parent = in_dm(s, "u1", &format!("question {n}"));
+                let harbor = "harbor ".repeat(n % 3 + 1);
+                in_thread(
+                    s,
+                    "u1",
+                    &parent,
+                    &[said_as(
+                        MessageRole::Assistant,
+                        &format!("{harbor}answer {n}"),
+                        None,
+                    )],
+                );
+                parents.insert(parent);
+            }
+            let mut seen = Vec::new();
+            let mut from = None;
+            loop {
+                let hits = s
+                    .search_desk_threads(
+                        "u1",
+                        &ThreadSearch {
+                            threads: 5,
+                            from,
+                            ..search_for("harbor")
+                        },
+                    )
+                    .unwrap();
+                let groups = grouped(&hits);
+                assert!(groups.len() <= 6);
+                let page: Vec<&String> = groups.iter().take(5).map(|(p, _)| p).collect();
+                seen.extend(page.iter().map(|p| p.to_string()));
+                if groups.len() <= 5 {
+                    break;
+                }
+                let last = page.last().unwrap();
+                from = hits.iter().find(|h| &&h.parent == last).map(|h| h.best);
+                let cursor = from.unwrap();
+                assert_eq!(
+                    cursor.to_string().parse::<ThreadHitCursor>().unwrap(),
+                    cursor
+                );
+            }
+            assert_eq!(seen.len(), 12, "{seen:?}");
+            assert_eq!(seen.into_iter().collect::<BTreeSet<_>>(), parents);
+        })
+        .await;
+    }
+
+    /// A boss's working notes are never matches, asides asked for too: notes
+    /// that outrank a real answer neither take its thread's place among its
+    /// best nor a thread's place on a page.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_thread_search_finds_answers_beneath_working_notes() {
+        use crate::channels::desk::DeskMark;
+        with_embedded_pg_pool(|pool| async move {
+            let s: Arc<dyn SessionStore> = PostgresSessionStore::with_pool(pool, "agent-a")
+                .await
+                .expect("store");
+            let s = s.as_ref();
+            let workings = |n: usize| -> Vec<SessionMessage> {
+                (0..n)
+                    .map(|i| {
+                        marked(
+                            &format!("quarry quarry quarry workings {i}"),
+                            DeskMark {
+                                note: true,
+                                ..DeskMark::default()
+                            },
+                        )
+                    })
+                    .collect()
+            };
+            let noted = in_dm(s, "u1", "first question");
+            in_thread(s, "u1", &noted, &workings(THREAD_HITS_MAX + 1));
+            let answered = in_dm(s, "u1", "second question");
+            let mut beneath = workings(THREAD_HITS_MAX);
+            beneath.push(said_as(MessageRole::Assistant, "the quarry is open", None));
+            in_thread(s, "u1", &answered, &beneath);
+            let other = in_dm(s, "u1", "third question");
+            in_thread(
+                s,
+                "u1",
+                &other,
+                &[said_as(MessageRole::Assistant, "a quarry answer", None)],
+            );
+
+            let hits = s
+                .search_desk_threads(
+                    "u1",
+                    &ThreadSearch {
+                        notes: true,
+                        threads: 1,
+                        ..search_for("quarry")
+                    },
+                )
+                .unwrap();
+            let found = holding(&grouped(&hits));
+            assert_eq!(
+                found,
+                BTreeMap::from([
+                    (answered, set(&[("the quarry is open", false)])),
+                    (other, set(&[("a quarry answer", false)])),
+                ]),
+                "a page and the one past it, notes on neither"
+            );
+        })
+        .await;
+    }
+
+    /// A tenant's thread search never reads another tenant's rows, however
+    /// alike their agent, owner and words.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_thread_search_reads_its_own_tenant_alone() {
+        with_embedded_pg_pool(|pool| async move {
+            PostgresSessionStore::with_pool(pool.clone(), "agent-a")
+                .await
+                .expect("run migrations");
+            pool.get()
+                .await
+                .expect("conn")
+                .batch_execute(
+                    "DROP INDEX sessions_active_uniq;
+                     DROP INDEX session_archive_message_uniq;
+                     ALTER TABLE turn_claims
+                         DROP CONSTRAINT turn_claims_pkey,
+                         ADD CONSTRAINT turn_claims_pkey
+                             PRIMARY KEY (tenant_id, agent_id, session_id)",
+                )
+                .await
+                .expect("retire the single-tenant targets as a tenanted set does");
+            let a: Arc<dyn SessionStore> =
+                PostgresSessionStore::with_shared_pool_in_tenant(pool.clone(), "a", "agent-a");
+            let b: Arc<dyn SessionStore> =
+                PostgresSessionStore::with_shared_pool_in_tenant(pool, "b", "agent-a");
+            let parent = in_dm(a.as_ref(), "u1", "the lagoon question");
+            in_thread(a.as_ref(), "u1", &parent, &[user_msg("lagoon reply")]);
+            in_dm(b.as_ref(), "u1", "something else");
+            assert_eq!(
+                a.search_desk_threads("u1", &search_for("lagoon"))
+                    .unwrap()
+                    .len(),
+                2
+            );
+            assert!(b
+                .search_desk_threads("u1", &search_for("lagoon"))
+                .unwrap()
+                .is_empty());
+        })
+        .await;
+    }
+
+    /// The search filters through the archive's full-text index, however
+    /// many rows the person's threads hold.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_thread_search_reads_through_the_full_text_index() {
+        with_embedded_pg_pool(|pool| async move {
+            let s = PostgresSessionStore::with_pool(pool.clone(), "agent-a")
+                .await
+                .expect("store");
+            for n in 0..50 {
+                let parent = in_dm(s.as_ref(), "u1", &format!("question {n}"));
+                in_thread(s.as_ref(), "u1", &parent, &[user_msg("a first reply")]);
+            }
+            let client = pool.get().await.expect("conn");
+            client
+                .batch_execute(
+                    "INSERT INTO session_archive (session_id, message_id, role, content, ts)
+                     SELECT s.id, md5(s.id::text || g::text), 'assistant',
+                            'routine words for row ' || g, now()
+                     FROM sessions s, generate_series(1, 400) g
+                     WHERE s.owner = 'u1';
+                     SELECT gin_clean_pending_list('session_archive_tsv');
+                     ANALYZE session_archive;
+                     ANALYZE sessions;",
+                )
+                .await
+                .expect("seed");
+            let parent = in_dm(s.as_ref(), "u1", "the zanzibar question");
+            in_thread(s.as_ref(), "u1", &parent, &[user_msg("zanzibar reply")]);
+            let search = search_for("zanzibar");
+            let none: Option<String> = None;
+            let no_time: Option<chrono::DateTime<chrono::Utc>> = None;
+            let no_rank: Option<f32> = None;
+            let no_seq: Option<i64> = None;
+            let left_out: Vec<String> = Vec::new();
+            let plan: Vec<String> = client
+                .query(
+                    &format!("EXPLAIN {}", thread_search_sql()),
+                    &[
+                        &"agent-a",
+                        &"u1",
+                        &DEFAULT_TENANT,
+                        &search.query,
+                        &none,
+                        &none,
+                        &no_time,
+                        &no_time,
+                        &left_out,
+                        &false,
+                        &no_rank,
+                        &no_time,
+                        &no_seq,
+                        &51_i64,
+                        &(THREAD_HITS_MAX as i64),
+                    ],
+                )
+                .await
+                .expect("explain")
+                .iter()
+                .map(|r| r.get(0))
+                .collect();
+            let plan = plan.join("\n");
+            assert!(plan.contains("session_archive_tsv"), "{plan}");
+            assert_eq!(s.search_desk_threads("u1", &search).unwrap().len(), 2);
         })
         .await;
     }

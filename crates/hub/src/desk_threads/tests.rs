@@ -1,0 +1,948 @@
+use std::collections::HashSet;
+
+use chrono::Duration;
+use workforce_common::session::{InMemorySessionStore, MessageRole, SessionMessage};
+use workforce_core::desk::{dm_thread_channel, DeliveryKind, DeskMark};
+use workforce_desk::needs_you::{NeedsKind, NeedsState};
+use workforce_desk::{Author, ThreadsCursor};
+
+use super::*;
+use crate::boss::store::{Child, ItemKind, ItemState, Pause, PauseWhy};
+use crate::boss::BossKey;
+
+const ME: &str = "identity-1";
+
+/// A day back, to the second: every reply was said before its thread's
+/// session was last kept, as it always is.
+fn t0() -> DateTime<Utc> {
+    static T0: std::sync::LazyLock<DateTime<Utc>> =
+        std::sync::LazyLock::new(|| (Utc::now() - Duration::days(1)).trunc_subsecs(0));
+    *T0
+}
+
+fn scout() -> Speaker {
+    Speaker::agent("scout", "Scout")
+}
+
+/// A DM of `ME`'s with one message per name in `asks`, and the ids they
+/// were kept under.
+fn dm_of(store: &dyn SessionStore, asks: &[String]) -> Vec<String> {
+    let mut dm = store.get_or_create(DESK_CHANNEL, ME, "scout").unwrap();
+    let ids = asks
+        .iter()
+        .map(|ask| dm.add_user_message(ask, None))
+        .collect();
+    store.save(&dm).unwrap();
+    ids
+}
+
+/// Keeps `messages` in the thread on `parent`, each said at its time.
+fn thread_on(store: &dyn SessionStore, parent: &str, messages: Vec<SessionMessage>) -> String {
+    let mut thread = store
+        .get_or_create(&dm_thread_channel(parent), ME, "scout")
+        .unwrap();
+    thread.messages.extend(messages);
+    store.save(&thread).unwrap();
+    thread.id
+}
+
+fn reply(text: &str, at: DateTime<Utc>) -> SessionMessage {
+    SessionMessage {
+        role: MessageRole::Assistant,
+        timestamp: at,
+        ..SessionMessage::user(text, None, None, None)
+    }
+}
+
+fn marked(text: &str, at: DateTime<Utc>, mark: DeskMark) -> SessionMessage {
+    SessionMessage {
+        desk: Some(mark),
+        ..reply(text, at)
+    }
+}
+
+fn reading<'a>(
+    store: &'a dyn SessionStore,
+    speaker: &'a Speaker,
+    floor: Option<DateTime<Utc>>,
+) -> Reading<'a> {
+    Reading {
+        store,
+        speaker,
+        owner: ME,
+        floor,
+        retired: HashMap::new(),
+    }
+}
+
+fn listed_all(r: &Reading<'_>, page: &ThreadsPage) -> Threads {
+    listed(r, page, |_| false, |_| false).unwrap()
+}
+
+/// Every thread of a DM with 600, many with their last replies at the same
+/// moment, is on one page of 50, once, newest reply first.
+#[test]
+fn pages_of_fifty_hold_every_one_of_six_hundred_threads_once() {
+    let store = InMemorySessionStore::new();
+    let asks: Vec<String> = (0..600).map(|i| format!("ask {i}")).collect();
+    let parents = dm_of(&store, &asks);
+    for (i, parent) in parents.iter().enumerate() {
+        let at = t0() + Duration::seconds((i % 40) as i64) + Duration::nanoseconds(250);
+        thread_on(&store, parent, vec![reply(&format!("answer {i}"), at)]);
+    }
+    let speaker = scout();
+    let r = reading(&store, &speaker, None);
+    let mut page = ThreadsPage {
+        before: None,
+        limit: 50,
+    };
+    let mut seen = Vec::new();
+    loop {
+        let got = listed_all(&r, &page);
+        assert!(got.threads.len() <= 50);
+        seen.extend(got.threads.iter().map(|t| (t.key().0, t.parent.clone())));
+        match got.next {
+            Some(next) => page.before = Some(next.parse().unwrap()),
+            None => break,
+        }
+    }
+    assert_eq!(seen.len(), 600);
+    assert_eq!(
+        seen.iter().map(|(_, p)| p).collect::<HashSet<_>>().len(),
+        600
+    );
+    assert!(seen.windows(2).all(|w| w[0] > w[1]), "newest first");
+    let whole = listed_all(&r, &ThreadsPage::default());
+    assert_eq!((whole.threads.len(), whole.more), (200, true));
+}
+
+/// A thread's replies are what was said to the person and by them: notes,
+/// notices, reactions and failures neither count nor are its latest reply,
+/// nor unread.
+#[test]
+fn a_threads_replies_snippet_and_unread_leave_its_asides_out() {
+    let store = InMemorySessionStore::new();
+    let parents = dm_of(&store, &["check quarry prod".to_string()]);
+    let at = |s| t0() + Duration::seconds(s);
+    let long = "the deploy went out cleanly and both replicas answer; ".repeat(5);
+    thread_on(
+        &store,
+        &parents[0],
+        vec![
+            SessionMessage {
+                timestamp: at(1),
+                ..SessionMessage::user("and the logs?", None, None, None)
+            },
+            reply(&long, at(2)),
+            marked(
+                "reading the logs",
+                at(3),
+                DeskMark {
+                    note: true,
+                    ..DeskMark::default()
+                },
+            ),
+            marked(
+                "turn ended",
+                at(4),
+                DeskMark {
+                    notice: Some("turn_end".into()),
+                    ..DeskMark::default()
+                },
+            ),
+            marked(
+                "a session finished",
+                at(5),
+                DeskMark {
+                    delivery: Some(DeliveryKind::Notice),
+                    ..DeskMark::default()
+                },
+            ),
+            marked(
+                "it failed",
+                at(6),
+                DeskMark {
+                    failed: true,
+                    ..DeskMark::default()
+                },
+            ),
+        ],
+    );
+    let speaker = scout();
+    let got = listed_all(
+        &reading(&store, &speaker, Some(at(0))),
+        &ThreadsPage::default(),
+    );
+    let one = &got.threads[0];
+    assert_eq!(one.replies, 2);
+    assert_eq!(one.last_at, at(2));
+    assert_eq!(one.authors, [Author::User, Author::Agent]);
+    assert_eq!(one.name.as_deref(), Some("check quarry prod"));
+    assert_eq!(one.origin, ThreadOrigin::Dm);
+    assert_eq!(one.mark, None);
+    let snippet = one.snippet.as_ref().unwrap();
+    assert_eq!((snippet.who.clone(), snippet.at), (speaker.clone(), at(2)));
+    assert_eq!(snippet.text.chars().count(), SNIPPET_CHARS);
+    assert!(snippet.text.ends_with('…'));
+    let unread = one.unread.as_ref().unwrap();
+    assert_eq!(unread.for_you, 2, "the reply and the failure, never a note");
+    assert!(unread.count >= unread.for_you);
+    let read_through = listed_all(
+        &reading(&store, &speaker, Some(at(6))),
+        &ThreadsPage::default(),
+    );
+    assert_eq!(read_through.threads[0].unread.as_ref().unwrap().for_you, 0);
+    let unkept = listed_all(&reading(&store, &speaker, None), &ThreadsPage::default());
+    assert_eq!(unkept.threads[0].unread, None, "a hub that keeps no reads");
+}
+
+/// A thread rolled over into a successor is one thread, read through its
+/// chain; one with nothing said yet is listed only while something stands
+/// on its parent or answers in it.
+#[test]
+fn a_rolled_over_thread_is_listed_once_and_an_empty_one_while_kept() {
+    let store = InMemorySessionStore::new();
+    let parents = dm_of(&store, &["first".to_string(), "second".to_string()]);
+    let first = thread_on(&store, &parents[0], vec![reply("one", t0())]);
+    let mut sealed = store.get(&first).unwrap().unwrap();
+    sealed.seal();
+    store.save(&sealed).unwrap();
+    let mut successor = store
+        .get_or_create(&dm_thread_channel(&parents[0]), ME, "scout")
+        .unwrap();
+    assert_ne!(successor.id, first);
+    successor.set_prev_session_id(&first);
+    successor
+        .messages
+        .push(reply("two", t0() + Duration::seconds(1)));
+    store.save(&successor).unwrap();
+    let empty = thread_on(&store, &parents[1], Vec::new());
+
+    let speaker = scout();
+    let r = reading(&store, &speaker, None);
+    let got = listed_all(&r, &ThreadsPage::default());
+    assert_eq!(got.threads.len(), 1);
+    assert_eq!(got.threads[0].parent, parents[0]);
+    assert_eq!(got.threads[0].last_at, t0() + Duration::seconds(1));
+
+    let kept = listed(&r, &ThreadsPage::default(), |p| p == parents[1], |_| false).unwrap();
+    assert_eq!(
+        kept.threads
+            .iter()
+            .map(|t| t.parent.as_str())
+            .collect::<Vec<_>>(),
+        [parents[1].as_str(), parents[0].as_str()]
+    );
+    assert_eq!(kept.threads[0].replies, 0);
+    let answering = listed(&r, &ThreadsPage::default(), |_| false, |s| s == empty).unwrap();
+    assert!(answering
+        .threads
+        .iter()
+        .any(|t| t.parent == parents[1] && t.working));
+}
+
+/// A page from a cursor holds only what is past it, and says where the next
+/// starts only while more remain.
+#[test]
+fn a_page_from_a_cursor_holds_only_older_threads() {
+    let store = InMemorySessionStore::new();
+    let asks: Vec<String> = (0..5).map(|i| format!("ask {i}")).collect();
+    let parents = dm_of(&store, &asks);
+    for (i, parent) in parents.iter().enumerate() {
+        thread_on(
+            &store,
+            parent,
+            vec![reply("r", t0() + Duration::seconds(i as i64))],
+        );
+    }
+    let speaker = scout();
+    let r = reading(&store, &speaker, None);
+    let page = ThreadsPage {
+        before: Some(ThreadsCursor {
+            at: t0() + Duration::seconds(3),
+            parent: None,
+        }),
+        limit: 2,
+    };
+    let got = listed_all(&r, &page);
+    assert_eq!(
+        got.threads
+            .iter()
+            .map(|t| t.parent.as_str())
+            .collect::<Vec<_>>(),
+        [parents[2].as_str(), parents[1].as_str()]
+    );
+    assert!(got.more);
+    let last = listed_all(
+        &r,
+        &ThreadsPage {
+            before: got.next.map(|n| n.parse().unwrap()),
+            limit: 2,
+        },
+    );
+    assert_eq!(
+        last.threads
+            .iter()
+            .map(|t| t.parent.as_str())
+            .collect::<Vec<_>>(),
+        [parents[0].as_str()]
+    );
+    assert_eq!((last.more, last.next), (false, None));
+}
+
+/// Every page of the threads `r` reads, `limit` at a time from the first.
+fn pages(r: &Reading<'_>, limit: usize, kept: impl Fn(&str) -> bool) -> Vec<Threads> {
+    let mut pages: Vec<Threads> = Vec::new();
+    loop {
+        let before = match pages.last() {
+            Some(last) => match &last.next {
+                Some(next) => Some(next.parse().unwrap()),
+                None => break,
+            },
+            None => None,
+        };
+        pages.push(listed(r, &ThreadsPage { before, limit }, &kept, |_| false).unwrap());
+    }
+    pages
+}
+
+/// The threads on retired rows the person hasn't written in since are on
+/// no page, with every page full, and in no unread count; one with nothing
+/// said in it never comes back for what stands on its row.
+#[test]
+fn a_thread_left_retired_is_on_no_page_and_in_no_count() {
+    let store = InMemorySessionStore::new();
+    let asks: Vec<String> = (0..6).map(|i| format!("ask {i}")).collect();
+    let parents = dm_of(&store, &asks);
+    for (i, parent) in parents[..5].iter().enumerate() {
+        thread_on(
+            &store,
+            parent,
+            vec![reply("r", t0() + Duration::seconds(i as i64))],
+        );
+    }
+    thread_on(&store, &parents[5], Vec::new());
+    let speaker = scout();
+    let since = Utc::now();
+    let r = Reading {
+        retired: [4, 2, 5]
+            .into_iter()
+            .map(|i| (parents[i].clone(), since))
+            .collect(),
+        ..reading(&store, &speaker, Some(t0() - Duration::seconds(1)))
+    };
+    let unread = |pages: &[Threads]| -> i64 {
+        pages
+            .iter()
+            .flat_map(|p| &p.threads)
+            .filter_map(|t| t.unread.as_ref())
+            .map(|u| u.for_you)
+            .sum()
+    };
+    let order = |pages: &[Threads]| -> Vec<String> {
+        pages
+            .iter()
+            .flat_map(|p| p.threads.iter().map(|t| t.parent.clone()))
+            .collect()
+    };
+
+    let all = pages(&reading(&store, &speaker, r.floor), 1, |_| true);
+    assert_eq!(order(&all), [5, 4, 3, 2, 1, 0].map(|i| parents[i].clone()));
+    assert_eq!(unread(&all), 5);
+
+    let left = pages(&r, 1, |_| true);
+    assert_eq!(order(&left), [3, 1, 0].map(|i| parents[i].clone()));
+    assert_eq!(left.len(), 3);
+    assert!(left.iter().all(|p| p.threads.len() == 1));
+    assert_eq!(
+        left.iter().map(|p| p.more).collect::<Vec<_>>(),
+        [true, true, false]
+    );
+    assert_eq!(left.last().unwrap().next, None);
+    assert_eq!(unread(&left), 3, "the hidden threads' replies uncounted");
+    assert_eq!(order(&pages(&r, 2, |_| false)), order(&left));
+}
+
+fn child(state: ChannelState, pause: Option<PauseWhy>) -> Conversation {
+    let main = Uuid::from_u128(1);
+    Conversation {
+        id: Uuid::from_u128(2),
+        key: BossKey::main("desk", ME).child(None, "row-1"),
+        created_at: t0(),
+        turns: 0,
+        pause: pause.map(|why| Pause {
+            why,
+            at: t0(),
+            until: None,
+        }),
+        beneath: None,
+        go_on_until: None,
+        failures: 0,
+        last_failure: None,
+        reseed: false,
+        imported_at: None,
+        child: Some(Child {
+            parent: main,
+            item: Some(Uuid::from_u128(3)),
+            anchor: "row-1".into(),
+            state,
+            done_at: None,
+            archived_at: None,
+            watch: false,
+            helper: false,
+            starts: 0,
+            retired_at: None,
+            retired_item: None,
+        }),
+    }
+}
+
+/// A row is finished by the child standing on it: a helper that took up a
+/// retired channel's row keeps its thread unfinished while it is open.
+#[test]
+fn a_row_is_finished_by_the_child_standing_on_it() {
+    let archived = child(ChannelState::Archived, None);
+    let retired = Conversation {
+        child: archived.child.clone().map(|c| Child {
+            item: None,
+            retired_at: Some(t0()),
+            retired_item: c.item,
+            ..c
+        }),
+        ..archived
+    };
+    let open = child(ChannelState::Open, None);
+    let helper = Conversation {
+        id: Uuid::from_u128(4),
+        child: open.child.clone().map(|c| Child {
+            item: Some(Uuid::from_u128(5)),
+            helper: true,
+            ..c
+        }),
+        ..open
+    };
+    let alone = Family {
+        children: vec![retired.clone()],
+        items: Vec::new(),
+    };
+    assert_eq!(alone.finished(), ["row-1"]);
+    let shared = Family {
+        children: vec![retired, helper],
+        items: Vec::new(),
+    };
+    assert!(shared.finished().is_empty(), "the helper's");
+}
+
+fn item(id: u128, parent: Option<u128>, state: ItemState, holder: Holder) -> WorkItem {
+    WorkItem {
+        id: Uuid::from_u128(id),
+        conversation: Uuid::from_u128(1),
+        parent: parent.map(Uuid::from_u128),
+        position: 0,
+        kind: ItemKind::Goal,
+        title: "Larkspur PRs".into(),
+        name: None,
+        detail: String::new(),
+        state,
+        holder,
+        ticket: None,
+        pr: None,
+        watch: None,
+        waits_on: None,
+        due_at: None,
+        due_told_at: None,
+        evidence: None,
+        source: None,
+        carries: 0,
+        carry_at: None,
+        replied_at: None,
+        created_at: t0(),
+        updated_at: t0(),
+        done_at: None,
+        held_by: None,
+    }
+}
+
+fn tally(given: u64, pending: u64) -> Tally {
+    Tally {
+        pending,
+        given,
+        open_work: 0,
+        open_watches: 0,
+    }
+}
+
+/// Each mark, from every combination of what could set it: the most
+/// pressing one wins.
+#[test]
+fn a_threads_mark_is_the_most_pressing_of_what_stands_on_it() {
+    use ThreadMark::*;
+    let open = item(3, None, ItemState::Doing, Holder::Boss);
+    let closed = item(3, None, ItemState::Done, Holder::Boss);
+    for needs in [false, true] {
+        for given in [0, 1] {
+            for pending in [0, 1] {
+                for busy in [false, true] {
+                    for paused in [false, true] {
+                        for done in [false, true] {
+                            let c = child(ChannelState::Open, paused.then_some(PauseWhy::Stop));
+                            let states = [match busy {
+                                true => SessionState::Working,
+                                false => SessionState::Idle,
+                            }];
+                            let it = if done { &closed } else { &open };
+                            let got = mark(&c, Some(it), &tally(given, pending), &states, needs);
+                            let running = given > 0 || (pending > 0 && !paused) || busy;
+                            let expected = if needs {
+                                Some(Needs)
+                            } else if running {
+                                Some(Running)
+                            } else if paused {
+                                Some(Stopped)
+                            } else if done {
+                                Some(Done)
+                            } else {
+                                None
+                            };
+                            assert_eq!(
+                                got, expected,
+                                "needs {needs} given {given} pending {pending} busy {busy} paused {paused} done {done}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for state in [ChannelState::Done, ChannelState::Archived] {
+        assert_eq!(
+            mark(&child(state, None), None, &tally(0, 0), &[], false),
+            Some(Done)
+        );
+    }
+    assert_eq!(
+        mark(
+            &child(ChannelState::Open, None),
+            None,
+            &tally(0, 0),
+            &[],
+            false
+        ),
+        None,
+        "nothing attached"
+    );
+    let queued_but_stopped = child(ChannelState::Open, Some(PauseWhy::Failing));
+    assert_eq!(
+        mark(&queued_but_stopped, Some(&open), &tally(0, 3), &[], false),
+        Some(Stopped)
+    );
+}
+
+/// The sessions of a thread are those holding its work or any piece of it.
+#[test]
+fn a_threads_sessions_hold_its_work_or_a_piece_of_it() {
+    let s1 = Uuid::from_u128(11);
+    let s2 = Uuid::from_u128(12);
+    let items = [
+        item(3, None, ItemState::Doing, Holder::Session(s1)),
+        item(4, Some(3), ItemState::Doing, Holder::Session(s2)),
+        item(5, Some(4), ItemState::Open, Holder::Person),
+        item(
+            6,
+            None,
+            ItemState::Doing,
+            Holder::Session(Uuid::from_u128(13)),
+        ),
+    ];
+    assert_eq!(sessions_of(&items, &items[0]), [s1, s2]);
+}
+
+fn needs(state: NeedsState, anchor: Option<&str>, session: Option<Uuid>) -> NeedsItem {
+    NeedsItem {
+        id: Uuid::new_v4(),
+        boss: "desk".into(),
+        kind: NeedsKind::Decision,
+        state,
+        blocking: false,
+        title: "Merge it?".into(),
+        what: "Merge it?".into(),
+        why: None,
+        holding_up: None,
+        source: None,
+        since: t0(),
+        choices: Vec::new(),
+        for_you: false,
+        snoozed_until: None,
+        settled_at: None,
+        result: None,
+        undo: false,
+        anchor: anchor.map(str::to_string),
+        channel: "desk".into(),
+        revision: "r1".into(),
+        approval: None,
+        plan: None,
+        talk: None,
+        draft: None,
+        session,
+    }
+}
+
+/// One Needs you list, as `/api/desk/needs-you` lists it, marks a thread
+/// when an open item of it is its row's card or about one of its sessions;
+/// a snoozed, answered or other thread's item never does.
+#[test]
+fn the_needs_you_list_marks_the_threads_it_is_about_and_no_other() {
+    let s1 = Uuid::from_u128(11);
+    let list = [
+        needs(NeedsState::Open, Some("row-1"), None),
+        needs(NeedsState::Open, None, Some(s1)),
+        needs(NeedsState::Snoozed, Some("row-3"), None),
+        needs(NeedsState::Answered, Some("row-4"), None),
+    ];
+    assert!(waits_on_person(&list, "row-1", &[]));
+    assert!(waits_on_person(&list, "row-2", &[s1]));
+    assert!(!waits_on_person(&list, "row-2", &[Uuid::from_u128(12)]));
+    assert!(!waits_on_person(&list, "row-3", &[]));
+    assert!(!waits_on_person(&list, "row-4", &[]));
+    assert!(!waits_on_person(&[], "row-1", &[s1]));
+}
+
+/// A match is excerpted around the first word its search marked, and its
+/// marks stay where the search put them: never on a word that only holds
+/// what was matched.
+#[test]
+fn a_match_is_excerpted_around_its_marks_and_keeps_them_in_place() {
+    let (s, e) = (MATCH_START, MATCH_END);
+    assert_eq!(
+        excerpted(&format!("a brunch,  then a {s}run{e}\nand {s}runs{e}")),
+        (
+            "a brunch, then a run and runs".to_string(),
+            format!("a brunch, then a {s}run{e} and {s}runs{e}")
+        )
+    );
+    let (plain, marked) = excerpted(&format!(
+        "{} {s}harbor{e}{}",
+        "lead ".repeat(60),
+        " tail".repeat(60)
+    ));
+    assert!(plain.starts_with('…') && plain.ends_with('…'), "{plain}");
+    assert_eq!(marked.replace(&[s, e][..], ""), plain);
+    assert!(marked.contains(&format!("{s}harbor{e}")), "{marked}");
+    let (plain, marked) = excerpted(&format!("{s}first{e}{}", " filler".repeat(30)));
+    assert_eq!(
+        marked,
+        format!("{s}first{e}{}…", &plain[5..plain.len() - '…'.len_utf8()])
+    );
+    let (plain, marked) = excerpted(&format!("{}{s}last{e}", "x".repeat(20)));
+    assert_eq!(marked, format!("{}{s}last{e}", "x".repeat(20)));
+    assert_eq!(plain, format!("{}last", "x".repeat(20)));
+    assert_eq!(
+        excerpted("nothing marked"),
+        ("nothing marked".to_string(), "nothing marked".to_string())
+    );
+}
+
+/// A kept message of `ME`'s, said by `role` under the id `id`.
+fn kept(id: &str, role: MessageRole, text: &str) -> SessionMessage {
+    SessionMessage {
+        id: id.into(),
+        role,
+        ..SessionMessage::user(text, None, None, None)
+    }
+}
+
+/// The DM row `parent` of `agent`'s, and its thread holding `replies`.
+fn kept_thread(store: &dyn SessionStore, agent: &str, parent: &str, replies: &[&str]) {
+    let dm = store.get_or_create(DESK_CHANNEL, ME, agent).unwrap();
+    store
+        .append_to_archive(
+            &dm.id,
+            &kept(parent, MessageRole::User, &format!("{parent} question")),
+        )
+        .unwrap();
+    let thread = store
+        .get_or_create(&dm_thread_channel(parent), ME, agent)
+        .unwrap();
+    for (n, text) in replies.iter().enumerate() {
+        store
+            .append_to_archive(
+                &thread.id,
+                &kept(&format!("{parent}-{n}"), MessageRole::Assistant, text),
+            )
+            .unwrap();
+    }
+}
+
+fn search(query: &str, limit: usize) -> ThreadsSearch {
+    ThreadsSearch {
+        query: query.into(),
+        agent: None,
+        by: None,
+        thread: None,
+        before: None,
+        after: None,
+        finished: true,
+        notes: false,
+        limit,
+        cursor: None,
+    }
+}
+
+/// A search leaves out the retired rows the listing leaves out: those whose
+/// threads the person hasn't written in since, never one they have, nor one
+/// with no thread.
+#[test]
+fn a_search_leaves_out_the_retired_threads_the_listing_does() {
+    let store = InMemorySessionStore::new();
+    let said = |row: &str, person: bool| {
+        let mut thread = store
+            .get_or_create(&dm_thread_channel(row), ME, "scout")
+            .unwrap();
+        match person {
+            true => thread.add_user_message("is it out?", None),
+            false => thread.add_assistant_message("on it", 1),
+        };
+        store.save(&thread).unwrap();
+    };
+    let [left, written_in, threadless] = [1, 2, 3].map(|n| Uuid::from_u128(n).to_string());
+    said(&left, false);
+    said(&written_in, false);
+    let at = Utc::now();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    said(&written_in, true);
+    let retired: HashMap<String, DateTime<Utc>> = [&left, &written_in, &threadless]
+        .into_iter()
+        .map(|row| (row.clone(), at))
+        .collect();
+    assert_eq!(retired_left(&store, ME, &retired).unwrap(), [left]);
+}
+
+/// A boss's working note is no match: a thread holding nothing else is
+/// found by no search, as a DM's search finds none.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_search_of_threads_finds_no_working_note() {
+    use workforce_common::session_postgres::PostgresSessionStore;
+    workforce_postgres::test_support::with_test_pool(
+        PostgresSessionStore::build_pool,
+        |pool| async move {
+            let store: Arc<dyn SessionStore> = PostgresSessionStore::with_pool(pool, "scout")
+                .await
+                .expect("store");
+            kept_thread(
+                store.as_ref(),
+                "scout",
+                "row-1",
+                &["the quarry deploy held"],
+            );
+            kept_thread(store.as_ref(), "scout", "row-2", &[]);
+            let thread = store
+                .find(&dm_thread_channel("row-2"), ME)
+                .unwrap()
+                .unwrap();
+            let note = SessionMessage {
+                desk: Some(DeskMark {
+                    note: true,
+                    ..DeskMark::default()
+                }),
+                ..kept("row-2-note", MessageRole::Assistant, "the quarry workings")
+            };
+            assert!(note.desk.as_ref().unwrap().is_working_note());
+            store.append_to_archive(&thread.id, &note).unwrap();
+            let agents = [Searched {
+                speaker: scout(),
+                store,
+                family: None,
+                retired: Vec::new(),
+            }];
+
+            let found = searched(ME, &agents, &search("quarry", 10)).unwrap();
+            assert_eq!(
+                found
+                    .threads
+                    .iter()
+                    .map(|t| t.parent.as_str())
+                    .collect::<Vec<_>>(),
+                ["row-1"]
+            );
+            let [Searched { speaker, store, .. }] = agents;
+            let retired = [Searched {
+                speaker,
+                store,
+                family: None,
+                retired: vec!["row-1".into()],
+            }];
+            assert!(
+                searched(ME, &retired, &search("quarry", 10))
+                    .unwrap()
+                    .threads
+                    .is_empty(),
+                "a retired channel's thread is found by no search, finished ones asked for too"
+            );
+        },
+    )
+    .await;
+}
+
+/// A search runs across every agent's threads as one list: pages hold each
+/// thread once, named by its work or its parent, each match as the thread
+/// shows it, and finished threads left out when asked.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_search_of_threads_pages_every_agents_threads_as_one() {
+    use workforce_common::session_postgres::PostgresSessionStore;
+    workforce_postgres::test_support::with_test_pool(
+        PostgresSessionStore::build_pool,
+        |pool| async move {
+            let scout_store: Arc<dyn SessionStore> =
+                PostgresSessionStore::with_pool(pool.clone(), "scout")
+                    .await
+                    .expect("store");
+            let finch_store: Arc<dyn SessionStore> =
+                PostgresSessionStore::with_shared_pool(pool, "finch");
+            kept_thread(
+                scout_store.as_ref(),
+                "scout",
+                "row-1",
+                &["the quarry deploy held"],
+            );
+            kept_thread(
+                scout_store.as_ref(),
+                "scout",
+                "row-2",
+                &["quarry quarry quarry rollout", "nothing else"],
+            );
+            kept_thread(
+                finch_store.as_ref(),
+                "finch",
+                "row-3",
+                &["a quarry note", "the deploys are slow"],
+            );
+            kept_thread(finch_store.as_ref(), "finch", "row-4", &["unrelated"]);
+            let family = Family {
+                children: vec![child(ChannelState::Done, None)],
+                items: vec![item(3, None, ItemState::Done, Holder::Boss)],
+            };
+            let agents = [
+                Searched {
+                    speaker: scout(),
+                    store: scout_store,
+                    family: Some(family),
+                    retired: Vec::new(),
+                },
+                Searched {
+                    speaker: Speaker::agent("finch", "Finch"),
+                    store: finch_store,
+                    family: None,
+                    retired: Vec::new(),
+                },
+            ];
+
+            let all = searched(ME, &agents, &search("quarry", 10)).unwrap();
+            assert!(!all.more && all.next.is_none());
+            let mut found: Vec<(&str, &str, Option<&str>)> = all
+                .threads
+                .iter()
+                .map(|t| (t.agent.as_str(), t.parent.as_str(), t.name.as_deref()))
+                .collect();
+            found.sort();
+            assert_eq!(
+                found,
+                [
+                    ("finch", "row-3", Some("row-3 question")),
+                    ("scout", "row-1", Some("Larkspur PRs")),
+                    ("scout", "row-2", Some("row-2 question")),
+                ]
+            );
+            let row_2 = all.threads.iter().find(|t| t.parent == "row-2").unwrap();
+            assert_eq!(row_2.matches.len(), 1);
+            assert_eq!(row_2.matches[0].kind, MatchKind::Reply);
+            assert_eq!(row_2.matches[0].who, scout());
+            assert!(row_2.matches[0].excerpt.contains("quarry"));
+
+            let parents = |found: &FoundThreads| {
+                let mut parents: Vec<String> =
+                    found.threads.iter().map(|t| t.parent.clone()).collect();
+                parents.sort();
+                parents
+            };
+            let stemmed = searched(ME, &agents, &search("deploying", 10)).unwrap();
+            assert_eq!(
+                parents(&stemmed),
+                ["row-1", "row-3"],
+                "a word is found by its stem"
+            );
+            let marks: Vec<&str> = stemmed
+                .threads
+                .iter()
+                .flat_map(|t| &t.matches)
+                .map(|m| m.mark.as_str())
+                .collect();
+            for marked in [
+                format!("the {MATCH_START}deploys{MATCH_END} are slow"),
+                format!("the quarry {MATCH_START}deploy{MATCH_END} held"),
+            ] {
+                assert!(marks.contains(&marked.as_str()), "{marks:?}");
+            }
+            assert_eq!(
+                parents(&searched(ME, &agents, &search("rollout or slow", 10)).unwrap()),
+                ["row-2", "row-3"],
+                "either side of an or"
+            );
+            assert!(all
+                .threads
+                .windows(2)
+                .all(|pair| pair[0].rank >= pair[1].rank));
+            let mut paged = Vec::new();
+            let mut cursor = None;
+            loop {
+                let page = searched(
+                    ME,
+                    &agents,
+                    &ThreadsSearch {
+                        cursor: cursor.clone(),
+                        ..search("quarry", 1)
+                    },
+                )
+                .unwrap();
+                assert_eq!(page.threads.len(), 1);
+                paged.push(page.threads[0].clone());
+                match page.next {
+                    Some(next) => cursor = Some(next),
+                    None => break,
+                }
+            }
+            assert_eq!(
+                paged, all.threads,
+                "pages, one after another, are the whole list"
+            );
+
+            let open = searched(
+                ME,
+                &agents,
+                &ThreadsSearch {
+                    finished: false,
+                    ..search("quarry", 10)
+                },
+            )
+            .unwrap();
+            assert!(open.threads.iter().all(|t| t.parent != "row-1"));
+            assert_eq!(open.threads.len(), 2);
+
+            assert!(matches!(
+                searched(
+                    ME,
+                    &agents,
+                    &ThreadsSearch {
+                        cursor: Some("nowhere".into()),
+                        ..search("quarry", 10)
+                    },
+                ),
+                Err(ConversationError::Invalid(_))
+            ));
+            assert!(searched("someone-else", &agents, &search("quarry", 10))
+                .unwrap()
+                .threads
+                .is_empty());
+        },
+    )
+    .await;
+}
