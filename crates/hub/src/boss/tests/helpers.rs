@@ -847,12 +847,22 @@ async fn on_claude_code_a_flood_of_requests_is_each_acknowledged_at_once_and_ans
 
 #[tokio::test(flavor = "multi_thread")]
 async fn on_claude_code_main_is_refused_a_long_call_its_helper_makes() {
+    refused_in_main_made_by_its_helper("investigate").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn on_claude_code_main_is_refused_a_wait_its_helper_makes() {
+    refused_in_main_made_by_its_helper("time.sleep").await;
+}
+
+/// Main's turn on Claude Code is refused its call of `tool`, hands it to a
+/// helper, and the helper's call of it runs.
+async fn refused_in_main_made_by_its_helper(tool: &'static str) {
     super::chained::logged();
     on_postgres(|pool, kept| async move {
         let dir = tempfile::tempdir().unwrap();
         let claude = crate::agent_turn::tests::hub(crate::agent_turn::tests::claude_first).await;
-        let long =
-            crate::agent_turn::tests::Canned::new("investigate", json!({ "found": true }), false);
+        let long = crate::agent_turn::tests::Canned::new(tool, json!({ "found": true }), false);
         claude
             .service
             .tools
@@ -860,7 +870,8 @@ async fn on_claude_code_main_is_refused_a_long_call_its_helper_makes() {
         let hub = Hub::on_claude(dir.path(), pool, &kept, &conversing(""), &claude).await;
         let c = hub.conversation().await;
         let asked = "Why is the export slow?";
-        let call = ("investigate", json!({ "question": asked }));
+        let served = tool.replace('.', "_");
+        let call = (served.as_str(), json!({ "question": asked }));
         claude.claude.script(
             None,
             &front_door(&c, &[asked], "What time is it?", Some(call)),
