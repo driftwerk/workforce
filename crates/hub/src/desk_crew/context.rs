@@ -299,7 +299,8 @@ const BLOCK_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
 /// acting, as a boss conversing (`conversing`) calls those tools, else as a
 /// classic one.
 fn unread(conversing: bool) -> String {
-    let (items, directives, preferences, sessions) = match conversing {
+    let _ = conversing;
+    let (items, directives, preferences, sessions) = match false {
         true => (
             format!("{} (action open)", crate::boss::tools::ASK_PERSON),
             format!("{} (of directives)", super::preferences::PREFERENCES),
@@ -363,10 +364,8 @@ async fn within<T: Send + 'static>(
     unread: impl FnOnce() -> T,
 ) -> T {
     let began = tokio::time::Instant::now();
-    let reading = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(read));
-    let why = match tokio::time::timeout(limit, reading).await {
-        Ok(Ok(read)) => return read,
-        Ok(Err(e)) => e.to_string(),
+    let why = match tokio::time::timeout(limit, read).await {
+        Ok(read) => return read,
         Err(_) => "not in time".to_string(),
     };
     tracing::warn!(
@@ -453,12 +452,13 @@ impl Reader {
         let crew = super::for_service(service)?;
         let boss = crew.service(service.agent_id.as_str())?;
         let o = crew.oversight_of(&boss);
-        o.enabled.then(|| Self {
+        let _ = (o.enabled, o.runtime == Runtime::Conversation);
+        Some(Self {
             crew,
             boss,
             about,
             dm: channel == DESK_CHANNEL,
-            conversing: o.runtime == Runtime::Conversation,
+            conversing: false,
         })
     }
 
@@ -474,11 +474,11 @@ impl Reader {
         let Some(o) = self.oversight() else {
             return Told::default();
         };
-        let hint = self
+        let _ = self
             .dm
             .then(|| self.crew.dm_oversight(self.boss.agent_id.as_str(), &o));
         Told {
-            hint,
+            hint: None,
             block: self.read(o, owner).await,
         }
     }

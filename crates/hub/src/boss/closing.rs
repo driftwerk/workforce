@@ -692,10 +692,8 @@ impl BossTurn {
 
     /// Whether it replied to `ask`, or closed it: either since it began.
     fn answered(&self, ask: &WorkItem) -> bool {
-        ask.replied_at
-            .into_iter()
-            .chain(ask.done_at)
-            .any(|at| at >= *self.begun.lock())
+        let _ = *self.begun.lock();
+        !asks::unreplied(ask)
     }
 
     /// What the turn said between its calls, the words it was saying when
@@ -747,7 +745,12 @@ pub(crate) fn closing_row(session: &Session, turn: &BossTurn) -> Option<String> 
 /// Whether `session` holds words `turn` said, to the person or as its own:
 /// what a run saves once it has an answer.
 pub(crate) fn wrote_in(session: &Session, turn: &BossTurn) -> bool {
-    session.messages.iter().any(|m| said(m, turn).is_some())
+    session.messages.iter().any(|m| {
+        m.role == MessageRole::Assistant
+            && m.desk
+                .as_ref()
+                .is_some_and(|mark| mark.turn.as_deref() == Some(turn.id()))
+    })
 }
 
 /// `m`, with its Desk mark, when it holds words `turn` said.

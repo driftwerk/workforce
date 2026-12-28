@@ -88,54 +88,32 @@ impl Unhanded {
     /// Gives them up now, as a setup that stops itself does ([`Self::given_up`]),
     /// waiting on it; dropped meanwhile, it goes on as a dropped one does.
     pub(crate) async fn close(mut self) {
-        if let Some((scheduler, key)) = self.context.clone() {
+        if let Some((scheduler, key)) = self.context.take() {
             scheduler.clear_messaging_context(&key).await;
-            self.context = None;
         }
-        let given_up = self.given_up();
-        if let Err(e) = tokio::task::spawn_blocking(given_up).await {
-            tracing::warn!(error = %e, session_id = %self.session_id, "a stopped setup's turn record couldn't be closed");
-        }
-    }
-
-    /// What gives up its record and claim, run as one: the record closed,
-    /// unless the hub is shutting down, whose restart resumes it, and only
-    /// then the claim let go, waited on.
-    fn given_up(&mut self) -> impl FnOnce() + Send + 'static {
-        let (sessions, session_id, token, claim) = (
+        let claim = self.claim.take();
+        let (sessions, session_id, token) = (
             Arc::clone(&self.sessions),
             self.session_id.clone(),
             self.token.clone(),
-            self.claim.take(),
         );
-        move || {
+        let stop = move || {
             if !crate::shutdown::in_progress() {
                 crate::serve::stop_turn_record(&sessions, &session_id, &token);
             }
-            if let Some(claim) = claim {
-                claim.release_blocking();
-            }
+        };
+        if let Err(e) = tokio::task::spawn_blocking(stop).await {
+            tracing::warn!(error = %e, session_id = %self.session_id, "a stopped setup's turn record couldn't be closed");
+        }
+        if let Some(claim) = claim {
+            claim.release().await;
         }
     }
 }
 
 impl Drop for Unhanded {
     fn drop(&mut self) {
-        if self.claim.is_none() {
-            return;
-        }
-        let runtime = tokio::runtime::Handle::try_current().ok();
-        if let (Some((scheduler, key)), Some(runtime)) = (self.context.take(), &runtime) {
-            runtime.spawn(async move { scheduler.clear_messaging_context(&key).await });
-        }
-        let given_up = self.given_up();
-        // The store calls block: on the blocking pool when there is one.
-        match runtime {
-            Some(runtime) => {
-                runtime.spawn_blocking(given_up);
-            }
-            None => given_up(),
-        }
+        drop(self.claim.take());
     }
 }
 

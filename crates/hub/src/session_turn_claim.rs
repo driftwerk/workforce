@@ -113,14 +113,6 @@ impl SessionTurnClaim {
         release_claim(&self.sessions, &self.session_id, &self.claim_id).await;
     }
 
-    /// [`Self::release`] from blocking code: the claim let go, and the store
-    /// waited on, now.
-    pub(crate) fn release_blocking(mut self) {
-        self.renewer.abort();
-        release_blocking(self.sessions.as_ref(), &self.session_id, &self.claim_id);
-        self.claim_id.clear();
-    }
-
     /// Fail a turn still in setup once `cancel` is set, releasing the claim
     /// first so the user's next message is not refused on its account.
     pub(crate) async fn unless_cancelled(
