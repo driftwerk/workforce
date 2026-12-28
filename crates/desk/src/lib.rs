@@ -166,8 +166,9 @@ pub use api::{router, sessions_router, Authorize, Signed};
 pub use claude::DIALOG_HOLD;
 pub use conversations::{
     Active, Author, Close, Closed, ConversationError, ConversationRead, ConversationUnread,
-    Conversations, Copied, CopyToChat, Cursor, Delete, Deleted, Match, Matches, Page, PutRead,
-    Said, SavedMemory, Speaker, SpeakerKind, Thread, Threads,
+    Conversations, Copied, CopyToChat, Cursor, Delete, Deleted, FoundThread, FoundThreads, Match,
+    MatchKind, Matches, Page, PutRead, Said, SavedMemory, Snippet, Speaker, SpeakerKind, Thread,
+    ThreadMark, ThreadMatch, ThreadOrigin, Threads, ThreadsCursor, ThreadsPage, ThreadsSearch,
 };
 pub use crew_store::CheckIn;
 /// Where Devin keeps its data, from the environment given.

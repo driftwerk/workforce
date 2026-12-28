@@ -181,6 +181,11 @@ async fn an_ask_is_one_item_posted_at_once_and_survives_a_rollover() {
             .expect("a block");
         assert!(block.contains("What you owe the person now"), "{block}");
         assert!(block.contains("merge #14 with CI red"), "{block}");
+        let within = super::super::context::crew_within(&overseer, DESK_CHANNEL, PERSON)
+            .await
+            .block
+            .expect("a block");
+        assert!(within.contains("merge #14 with CI red"), "read on its own task: {within}");
         let listed = call(&crew, super::super::items::OPEN, json!({})).await;
         assert!(listed.output.to_string().contains("Questions you asked"), "{}", listed.output);
     })

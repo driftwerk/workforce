@@ -56,6 +56,12 @@ impl Liveness {
         *self = Self::new(now);
     }
 
+    /// Hears the turn at `now` from beside its run, as its setup reaching a
+    /// step.
+    pub(crate) fn stirred(&mut self, now: DateTime<Utc>) {
+        self.heard = self.heard.max(now);
+    }
+
     /// Hears `event` of the turn at `now`. A model call follows its tools'
     /// results and any compaction, so it ends every tool a round left
     /// running, and the compaction.
