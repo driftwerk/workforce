@@ -20,7 +20,6 @@ use workforce_common::session::{
 };
 use workforce_common::trust::TrustLevel;
 use workforce_desk::attachments::MAX_PER_MESSAGE;
-use workforce_desk::phone::speaker;
 
 use super::store::{Conversation, NewNotice, NoticeKind, PauseWhy};
 use super::{conversation, notices, Bosses};
@@ -429,11 +428,7 @@ pub(crate) async fn spoke_after(
     let said = words.text;
     // Lifting what holds a boss back runs work: a phone's word does only
     // while that phone may.
-    let lets = match (speaker(), crew) {
-        (None, _) => true,
-        (Some(phone), Some(crew)) => crew.phone_runs(phone).await == Ok(true),
-        (Some(_), None) => false,
-    };
+    let lets = conversation::lets(crew).await;
     let new = take_after(bosses, sessions, c, words, waited, lets).await.map_err(|e| {
         tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the person's message to their boss wasn't kept");
         UNKEPT.to_string()
@@ -470,7 +465,8 @@ pub(crate) async fn take(
 /// first time either is new, their Stop is lifted when they may let work go
 /// on (`lets`). Given again, nothing is kept twice, and a Stop put on since
 /// stays. Main is told them instead when `c` is a channel paused with
-/// channels off or a helper that ended. Whether they were new, or were
+/// channels off or a helper that ended, their Stop of main lifted the first
+/// time they are shown ([`conversation::person_back`]). Whether they were new, or were
 /// being given before (`waited`).
 async fn take_after(
     bosses: &Bosses,
@@ -495,9 +491,13 @@ async fn take_after(
         .is_some_and(|p| p.why == PauseWhy::Channels)
         || super::helpers::is_ended(c)
     {
+        let new = shown || waited.again;
+        if new && lets {
+            conversation::person_back(bosses, c.root(), waited.since).await?;
+        }
         let event = super::channels::Event::Wrote;
         super::channels::tell_main(bosses, c, event, &heard.dedupe, text).await?;
-        return Ok(shown || waited.again);
+        return Ok(new);
     }
     let noticed = bosses.store.record(&heard).await?.is_some();
     let new = noticed || shown || waited.again;

@@ -702,14 +702,9 @@ async fn stop_now(
         else {
             continue;
         };
-        if crate::gateway::steer(
-            state.nats.as_ref(),
-            &service,
-            session,
-            workforce_nats::chat::TurnControl::Cancel,
-        )
-        .await
-        .applied()
+        if crate::boss::conversation::person_stops(state, &service, session, true)
+            .await
+            .live
         {
             turns += 1;
         }

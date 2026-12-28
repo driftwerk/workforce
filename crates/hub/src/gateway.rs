@@ -3930,15 +3930,11 @@ async fn handle_ws(
                             // inline, so that message is read only once the
                             // turn has settled.
                             state.progress_forwarders.stop(sid);
-                            crate::boss::conversation::person_stops(
-                                state.boss.as_ref(),
-                                &service,
-                                sid,
+                            let settled = crate::boss::conversation::person_stops(
+                                &state, &service, sid, true,
                             )
-                            .await;
-                            let settled = steer(nats.as_ref(), &service, sid, TurnControl::Cancel)
-                                .await
-                                .applied();
+                            .await
+                            .live;
                             info!(session_id = %sid, settled, "Cancelling active turn");
                         }
                         "node_invoke_result" => {

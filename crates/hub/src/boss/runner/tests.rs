@@ -99,6 +99,9 @@ struct Fake {
     watched: Mutex<Option<Arc<dyn BossStore>>>,
     /// Whether a main's Watch can't be had.
     watch_away: Mutex<bool>,
+    /// The store the person's Stop of a main pauses it in before its turn
+    /// is cut, as Desk's Stop does ([`super::super::conversation::person_stops`]).
+    stops: Mutex<Option<Arc<dyn BossStore>>>,
 }
 
 impl Fake {
@@ -133,6 +136,7 @@ impl Fake {
             stopped: Mutex::default(),
             watched: Mutex::default(),
             watch_away: Mutex::new(false),
+            stops: Mutex::default(),
         })
     }
 
@@ -145,6 +149,12 @@ impl Fake {
         let mut fake = Arc::into_inner(Self::new(fleet, true, script)).unwrap();
         fake.limits = Some(limits);
         Arc::new(fake)
+    }
+
+    /// Its turns that stop are stopped by the person, who pauses a main in
+    /// `store` first, its Watch's turn cut beside it.
+    fn person_stops_in(&self, store: &Arc<dyn BossStore>) {
+        *self.stops.lock() = Some(Arc::clone(store));
     }
 
     /// Its mains keep their Watch in `store` from now on.
@@ -277,7 +287,8 @@ impl Hands for Fake {
             closing,
             out_of_rounds: false,
         };
-        match self.script.lock().pop_front().unwrap_or(Turn::Kept) {
+        let next = self.script.lock().pop_front().unwrap_or(Turn::Kept);
+        match next {
             Turn::Kept => kept(Closing::Answered),
             Turn::Unsaid => kept(Closing::Unanswered(vec![UNSAID.into()])),
             Turn::Compacted => {
@@ -298,7 +309,16 @@ impl Hands for Fake {
                 }
             }
             Turn::Failed => Ended::Failed("the plan's limit was reached".into()),
-            Turn::Stopped => Ended::Stopped,
+            Turn::Stopped => {
+                let stops = self.stops.lock().clone().filter(|_| c.child.is_none());
+                if let Some(store) = stops {
+                    let watch = super::super::conversation::stop_main(store.as_ref(), c.id)
+                        .await
+                        .unwrap();
+                    self.stopped.lock().extend(watch.iter().map(|w| w.id));
+                }
+                Ended::Stopped
+            }
             Turn::Cut => Ended::Cut,
             Turn::Unrun => Ended::Unrun,
             Turn::Stalled => {
@@ -902,6 +922,7 @@ pub(super) async fn stop_pauses_and_keeps_the_notices_until_the_person_speaks(
 ) {
     let fleet = Fleet::default();
     let fake = Fake::new(&fleet, true, [Turn::Stopped]);
+    fake.person_stops_in(&store);
     let r = runner(&store, &fake);
     let c = conversation(store.as_ref()).await;
     notice(store.as_ref(), &c, "Ticket 1 finished.").await;
@@ -1923,6 +1944,7 @@ pub(super) async fn an_answer_the_person_stopped_or_the_hub_cut_says_nothing_mor
     ] {
         let fleet = Fleet::default();
         let fake = Fake::new(&fleet, true, [Turn::Unsaid, second]);
+        fake.person_stops_in(&store);
         let r = runner(&store, &fake);
         let c = conversation(store.as_ref()).await;
         person(store.as_ref(), &c, "dm:m1", "Categorise the todo tickets.").await;
@@ -2264,6 +2286,7 @@ pub(super) async fn stopping_main_stops_watch_and_the_person_s_words_lift_both(
 ) {
     let fake = Fake::new(&Fleet::default(), true, [Turn::Stopped]);
     fake.watches(&store);
+    fake.person_stops_in(&store);
     let r = runner(&store, &fake);
     let main = conversation(store.as_ref()).await;
     let watch = fake.watch(&main).await.unwrap().unwrap();
@@ -2316,6 +2339,42 @@ pub(super) async fn a_failing_main_leaves_watch_working_and_a_stopped_one_holds_
         fake.inputs_of(watch.id).len(),
         1,
         "held while main is stopped"
+    );
+}
+
+/// DW-1302: words the person sends right after their Stop lift it, and
+/// the turn it cut, ending after, stops nothing again: they are answered.
+pub(super) async fn words_sent_right_after_the_stop_are_answered_once_the_cut_turn_ends(
+    store: Arc<dyn BossStore>,
+) {
+    let fake = Fake::new(&Fleet::default(), true, [Turn::Stopped]);
+    let r = runner(&store, &fake);
+    let c = conversation(store.as_ref()).await;
+    person(store.as_ref(), &c, "dm:m1", "Ship the export.").await;
+    fake.hold();
+    let task = begun(&r, &fake, &c).await;
+    super::super::conversation::stop_main(store.as_ref(), c.id)
+        .await
+        .unwrap();
+    person(store.as_ref(), &c, "dm:m2", "Actually, just the docs.").await;
+    super::super::conversation::person_spoke(&r.bosses, &c)
+        .await
+        .unwrap();
+    fake.open();
+    task.await.unwrap();
+    assert_eq!(
+        pauses(store.as_ref(), c.id).await,
+        (None, None),
+        "the cut turn stops nothing again"
+    );
+
+    r.woken(c.id).await.unwrap();
+    let inputs = fake.inputs();
+    assert_eq!(inputs.len(), 2, "{inputs:?}");
+    assert!(
+        inputs[1].contains("Actually, just the docs."),
+        "{}",
+        inputs[1]
     );
 }
 
@@ -2405,6 +2464,7 @@ pub(super) async fn a_stop_left_on_watch_is_lifted_as_main_goes_on(store: Arc<dy
 }
 
 contract!(
+    words_sent_right_after_the_stop_are_answered_once_the_cut_turn_ends,
     an_idle_main_stopped_holds_watch_until_the_person_writes,
     resuming_a_stopped_main_wakes_its_watch_for_what_waited,
     a_failing_main_leaves_watch_working_and_a_stopped_one_holds_it,

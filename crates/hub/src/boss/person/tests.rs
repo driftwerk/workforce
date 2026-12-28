@@ -294,6 +294,65 @@ async fn the_persons_message_lifts_their_stop_once_and_no_other_pause() {
     );
 }
 
+/// DW-1302: words in the thread of a helper that ended are the person
+/// back: their Stop of main is lifted, Watch woken with it, and main told
+/// the words.
+#[tokio::test]
+async fn words_in_an_ended_helper_s_thread_lift_the_persons_stop_of_main() {
+    let sessions = InMemorySessionStore::new();
+    let (bosses, main) = dm(&sessions).await;
+    let store = bosses.store.as_ref();
+    let mut head = sessions.get(&main.id.to_string()).unwrap().unwrap();
+    let parent = head.add_assistant_message("The docs helper is done.", 0);
+    sessions.save(&head).unwrap();
+    let helper = store
+        .ensure_helper(Uuid::new_v4(), &main, Uuid::new_v4(), &parent)
+        .await
+        .unwrap();
+    let starts = helper.child.as_ref().unwrap().starts;
+    store
+        .end_helper(helper.id, starts, "ended", &[], Utc::now(), &|_| None)
+        .await
+        .unwrap();
+    let helper = store.conversation(helper.id).await.unwrap().unwrap();
+    assert!(crate::boss::helpers::is_ended(&helper));
+    let watch = store
+        .ensure_watch(Uuid::new_v4(), &main, "watch-row")
+        .await
+        .unwrap();
+    conversation::stop_main(store, main.id).await.unwrap();
+    let mut kicks = bosses.bus.kicks().await.unwrap();
+
+    take(
+        &bosses,
+        &sessions,
+        &helper,
+        in_thread(&parent, "m-1", "Ship the docs too."),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        store.conversation(main.id).await.unwrap().unwrap().pause,
+        None,
+        "they are back"
+    );
+    let woken = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while let Some(id) = kicks.next().await {
+            if id == watch.id {
+                return;
+            }
+        }
+    })
+    .await;
+    assert!(woken.is_ok(), "Watch goes on with main");
+    assert!(store
+        .pending(main.id, 10)
+        .await
+        .unwrap()
+        .iter()
+        .any(|n| n.notice.text.contains("Ship the docs too.")));
+}
+
 /// The person writes while a turn of the boss runs: the turn saves the
 /// session it read before their message, and the message stays, once,
 /// with the turn's reply after it, however often Desk sends it.
