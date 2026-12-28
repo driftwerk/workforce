@@ -43,6 +43,7 @@
 //!   store lock" contract.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use deadpool_postgres::{Object, Transaction};
@@ -78,10 +79,10 @@ pub const HEARTBEAT_STALE_SECS: u64 = 90;
 /// hub has no tenants, so all of its rows carry this value.
 const DEFAULT_TENANT: &str = "default";
 
-/// How long a write that keeps what a turn did waits for a connection while
-/// the pool is busy: a save given up loses the turn's answer from its
-/// conversation, so it outwaits the pool's own borrow wait.
-const MUST_LAND: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+/// How long a turn's end waits for a connection while the pool is busy: a
+/// save given up loses the turn's answer from its conversation, so it
+/// outwaits the pool's own borrow wait. Any other save tries once.
+const TURN_END_WAIT: Duration = Duration::from_secs(2 * 60);
 
 /// Postgres backend for the conversation session store. Shared across all
 /// agents on one pool; every query is scoped by `tenant_id` and `agent_id`.
@@ -706,7 +707,8 @@ impl SessionStore for PostgresSessionStore {
     }
 
     fn save(&self, session: &Session) -> Result<()> {
-        self.save_returning_revision(session, &[]).map(drop)
+        self.save_returning_revision(session, &[], Duration::ZERO)
+            .map(drop)
     }
 
     fn save_refreshing(&self, session: &mut Session) -> Result<()> {
@@ -714,9 +716,11 @@ impl SessionStore for PostgresSessionStore {
     }
 
     fn save_refreshing_owning(&self, session: &mut Session, owned: &[&str]) -> Result<()> {
-        let (revision, merged) = self.save_returning_revision(session, owned)?;
-        session.refreshed(revision, merged);
-        Ok(())
+        self.saved_refreshing(session, owned, Duration::ZERO)
+    }
+
+    fn save_turn_end(&self, session: &mut Session, owned: &[&str]) -> Result<()> {
+        self.saved_refreshing(session, owned, TURN_END_WAIT)
     }
 
     fn save_if_current(&self, session: &Session, owned: &[&str]) -> Result<bool> {
@@ -841,7 +845,7 @@ impl SessionStore for PostgresSessionStore {
     fn journal_append(&self, session_id: &str, entry: &JournalEntry) -> Result<()> {
         let body = serde_json::to_value(entry)?;
         self.block_on(async move {
-            let mut conn = self.pool.get_within(MUST_LAND).await?;
+            let mut conn = self.pool.get().await?;
             let scoped = self.scope(&mut conn).await?;
             scoped
                 .execute(
@@ -2449,7 +2453,7 @@ impl SessionStore for PostgresSessionStore {
         let id = parse_uuid(session_id)?;
         let message = message.clone();
         self.block_on(async move {
-            let mut conn = self.pool.get_within(MUST_LAND).await?;
+            let mut conn = self.pool.get().await?;
             let scoped = self.scope(&mut conn).await?;
             let (content, tool_data, desk) = archive_values(&message)?;
             scoped
@@ -2706,17 +2710,32 @@ impl PostgresSessionStore {
         })
     }
 
-    /// The shared body of `save`/`save_refreshing`: persist the session and
-    /// return the row's post-write revision so callers can refresh their CAS
-    /// baseline without a follow-up read.
+    /// `session` saved, keeping its metadata keys `owned`, waiting `within`
+    /// for a connection, and refreshed from what is stored.
+    fn saved_refreshing(
+        &self,
+        session: &mut Session,
+        owned: &[&str],
+        within: Duration,
+    ) -> Result<()> {
+        let (revision, merged) = self.save_returning_revision(session, owned, within)?;
+        session.refreshed(revision, merged);
+        Ok(())
+    }
+
+    /// The shared body of `save`/`save_refreshing`: persist the session,
+    /// waiting `within` for a connection, and return the row's post-write
+    /// revision so callers can refresh their CAS baseline without a
+    /// follow-up read.
     fn save_returning_revision(
         &self,
         session: &Session,
         owned: &[&str],
+        within: Duration,
     ) -> Result<(i64, Option<Session>)> {
         let session = session.clone();
         self.block_on(async move {
-            let mut conn = self.pool.get_within(MUST_LAND).await?;
+            let mut conn = self.pool.get_within(within).await?;
             let tx = conn.transaction().await?;
             self.bind_tenant(&tx).await?;
             let row = SessionRow::from_session(&session)?;
@@ -4342,6 +4361,44 @@ pub(crate) mod tests {
             let second = turn.add_assistant_message("second", 2);
             s.save(&turn).unwrap();
             assert_eq!(ids(&turn.id), [kept.as_str(), &first, &second]);
+        })
+        .await;
+    }
+
+    /// DW-1302: a turn's end outwaits a pool held busy past its borrow wait,
+    /// and so keeps the turn's answer; any other save is given up within it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_turns_end_outwaits_a_busy_pool_where_another_save_gives_up() {
+        const SHORT: Duration = Duration::from_millis(200);
+        workforce_postgres::test_support::with_test_database(|config| async move {
+            let migrated = PostgresSessionStore::build_pool(&config).expect("build pool");
+            run_session_migrations(&migrated).await.expect("migrate");
+            let pool = PostgresSessionStore::build_pool(&PostgresConfig {
+                pool_size: 1,
+                waits: workforce_postgres::PoolWaits {
+                    borrow: SHORT,
+                    ..workforce_postgres::PoolWaits::default()
+                },
+                ..config
+            })
+            .expect("build the busy pool");
+            let s: Arc<dyn SessionStore> =
+                PostgresSessionStore::with_shared_pool(pool.clone(), "agent-a");
+            let mut turn = s.get_or_create("cli", "u", "agent-a").unwrap();
+            let held = pool.get().await.unwrap();
+            turn.add_user_message("asked", None);
+            assert!(s.save(&turn).is_err(), "given up within the borrow wait");
+
+            let answered = turn.add_assistant_message("answered", 2);
+            let saving = tokio::task::spawn_blocking({
+                let s = Arc::clone(&s);
+                move || s.save_turn_end(&mut turn, &[]).map(|()| turn)
+            });
+            tokio::time::sleep(SHORT * 3).await;
+            drop(held);
+            let turn = saving.await.unwrap().expect("the turn's end landed");
+            let stored = s.get(&turn.id).unwrap().unwrap();
+            assert!(stored.messages.iter().any(|m| m.id == answered));
         })
         .await;
     }

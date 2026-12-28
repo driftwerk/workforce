@@ -91,7 +91,7 @@ pub fn save_turn(
     archive: impl std::ops::RangeBounds<usize>,
 ) -> eyre::Result<Vec<workforce_common::session::SessionMessage>> {
     saved_with(session, archive, |session| {
-        sessions.save_refreshing_owning(session, &TURN_OWNED_METADATA)
+        sessions.save_turn_end(session, &TURN_OWNED_METADATA)
     })
 }
 
