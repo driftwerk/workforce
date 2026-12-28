@@ -1049,13 +1049,15 @@ pub(super) fn anchor_row(anchor: &str, child: &Conversation, text: &str) -> Sess
 }
 
 /// What the person and the boss said lately in the conversation kept in
-/// `session`, since `since` when given, as a block headed as `scope` says:
-/// what a child is briefed with of main, and what `crew.channel read` gives.
+/// `session`, since `since` when given, but the rows `left_out`, as a block
+/// headed as `scope` says: what a child is briefed with of main, and what
+/// `crew.channel read` gives.
 pub(crate) fn said(
     sessions: &dyn SessionStore,
     session: Uuid,
     since: Option<DateTime<Utc>>,
     scope: SeedScope,
+    left_out: impl Fn(&SessionMessage) -> bool,
 ) -> Result<Option<String>> {
     let Some(dm) = sessions.get(&session.to_string())? else {
         return Ok(None);
@@ -1070,6 +1072,7 @@ pub(crate) fn said(
         })
         .filter(|m| matches!(m.role, MessageRole::User | MessageRole::Assistant))
         .filter(|m| since.is_none_or(|since| m.timestamp > since))
+        .filter(|m| !left_out(m))
         .collect();
     let last = &said[said.len().saturating_sub(CONTEXT_LINES)..];
     Ok(render(

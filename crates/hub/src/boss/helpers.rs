@@ -9,12 +9,14 @@
 
 mod tool;
 
+use std::collections::HashSet;
+
 use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
 use eyre::{eyre, Result};
 use uuid::Uuid;
 use workforce_common::channels::desk::{dm_thread_channel, DeskTarget};
-use workforce_common::session::{SessionMessage, SessionStore};
+use workforce_common::session::{MessageRole, SessionMessage, SessionStore};
 use workforce_nats::chat::TurnControl;
 
 use super::channels::{self, Event};
@@ -126,7 +128,8 @@ pub(crate) fn is_helper(c: &Conversation) -> bool {
 /// started when it has none and started again when it was closed: the
 /// thread under the person's message, the ask handed to it, briefed with
 /// the ask's words, `brief` (main's own words of what to do), main's
-/// recent conversation, and the family's other work and main's watches but
+/// recent conversation but the person's words of its other open requests
+/// ([`others_words`]), and the family's other work and main's watches but
 /// none of the person's other words ([`super::runner::owed_again_for`]),
 /// their times read in `tz`, and woken, with `heard`, the person's
 /// words that start it, when it is started for them. Each step is
@@ -175,7 +178,13 @@ pub(crate) async fn start(
         )),
         (!brief.trim().is_empty())
             .then(|| format!("What main asks of you:\n{}", quoted_own(brief, "main"))),
-        channels::said(sessions, main.id, None, SeedScope::Main)?,
+        channels::said(
+            sessions,
+            main.id,
+            None,
+            SeedScope::Main,
+            others_words(store, main, ask).await?,
+        )?,
         Some(
             super::runner::owed_again_for(store, main, ask, tz)
                 .await?
@@ -207,6 +216,34 @@ pub(crate) async fn start(
             (helper, true)
         }
         None => (there, false),
+    })
+}
+
+/// Whether a row of `main`'s DM holds the person's words of one of its
+/// open requests but `ask`, kept as their row or under their own id: a
+/// helper on `ask` is briefed with none of them as its own.
+async fn others_words(
+    store: &dyn BossStore,
+    main: &Conversation,
+    ask: &WorkItem,
+) -> Result<impl Fn(&SessionMessage) -> bool> {
+    let words: HashSet<String> = store
+        .items(main.root(), true)
+        .await?
+        .iter()
+        .filter(|other| other.id != ask.id)
+        .filter_map(
+            |other| match asks::words_key(other).and_then(Via::of_dedupe) {
+                Some((Via::Desk, id)) => Some(id.to_string()),
+                _ => None,
+            },
+        )
+        .collect();
+    let root = main.root();
+    Ok(move |m: &SessionMessage| {
+        m.role == MessageRole::User
+            && (m.external_id.as_ref().is_some_and(|id| words.contains(id))
+                || words.iter().any(|id| person::row_id(root, id) == m.id))
     })
 }
 
