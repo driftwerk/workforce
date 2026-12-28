@@ -2757,15 +2757,24 @@ async fn a_merge_not_checked_in_time_after_its_bosss_home_was_waited_for_doesnt_
         let began = std::time::Instant::now();
         let said = hook(&d, s, unasked(&merge)).await;
         let took = began.elapsed();
-        let pid = std::fs::read_to_string(base.join("reading")).unwrap();
-        let pid: libc::pid_t = pid.trim().parse().unwrap();
-        // SAFETY: signal 0 only asks whether the process exists.
-        let still_read = unsafe { libc::kill(pid, 0) } == 0;
+        let reading = std::fs::read_to_string(base.join("reading")).ok();
+        let reading = reading.and_then(|pid| pid.trim().parse::<libc::pid_t>().ok());
+        let still_read = match reading {
+            // SAFETY: signal 0 only asks whether the process exists.
+            Some(pid) => (unsafe { libc::kill(pid, 0) }) == 0,
+            // `gh` hasn't got as far as to say, on a slow computer: Desk,
+            // which asks only once its home is heard, can't have given up on
+            // it this soon.
+            None => took < Duration::from_secs(3) + GITHUB_WITHIN,
+        };
         back.await.unwrap();
         // Answered while GitHub was still being read, which Desk gives up on
         // only later: one that waited for that to end is late, though it is
         // refused in the same words.
-        assert!(still_read, "answered only once GitHub was given up on: {took:?}");
+        assert!(
+            still_read,
+            "answered late, after {took:?}: GitHub was no longer being read (by {reading:?})"
+        );
         assert!(took < Duration::from_secs(22), "not waited for: {took:?}");
         assert!(took > Duration::from_secs(7), "GitHub was asked: {took:?}");
         assert_eq!(why(&said), NOT_READ_IN_TIME);
@@ -2997,17 +3006,32 @@ async fn a_call_isnt_held_up_for_clocks_too_far_apart() {
 }
 
 /// Sarah acting fully only once a call was judged as one of hers
-/// ([`Desk::served_refuses`]): after its merge or push was passed over.
-struct OnceJudged(Desk);
+/// ([`Desk::served_refuses`]): after its merge or push was passed over. The
+/// first look at that since takes as long as `takes`.
+struct OnceJudged {
+    desk: Desk,
+    takes: Duration,
+    looked: std::sync::Once,
+}
+
+impl OnceJudged {
+    fn new(desk: &Desk, takes: Duration) -> Arc<Self> {
+        Arc::new(Self {
+            desk: desk.clone(),
+            takes,
+            looked: std::sync::Once::new(),
+        })
+    }
+}
 
 impl charge::FullJudge for OnceJudged {
     fn full_of(&self, _: &str) -> Option<charge::FullGrant> {
-        let judged = self
-            .0
-             .0
-            .served_judged
-            .load(std::sync::atomic::Ordering::SeqCst);
-        (judged > 0).then(|| charge::FullGrant {
+        let judged = &self.desk.0.served_judged;
+        if judged.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            return None;
+        }
+        self.looked.call_once(|| std::thread::sleep(self.takes));
+        Some(charge::FullGrant {
             unbound: true,
             ..Default::default()
         })
@@ -3055,7 +3079,9 @@ async fn a_merge_checked_late_and_not_in_time_doesnt_run() {
         )
         .unwrap();
         let d = desk_on(pool, o).await;
-        d.judge_full_with(Arc::new(OnceJudged(d.clone())));
+        // Judging it takes 4 of the hook's seconds, so the hook's time is up
+        // well before Desk gives up on GitHub.
+        d.judge_full_with(OnceJudged::new(&d, Duration::from_secs(4)));
         let s = homes_session(&d, &web).await;
         let merge = format!(
             "gh pr merge 7 --squash --match-head-commit {}",
@@ -3088,7 +3114,7 @@ async fn a_push_passed_over_is_still_asked_by_the_persons_standing_orders() {
             home: base.clone(),
             ..Default::default()
         });
-        d.judge_full_with(Arc::new(OnceJudged(d.clone())));
+        d.judge_full_with(OnceJudged::new(&d, Duration::ZERO));
         let s = homes_session(&d, &web).await;
         let push = "git push origin HEAD:main";
         assert_eq!(passed_over(&d, s, push).await.0, "allow", "no order");

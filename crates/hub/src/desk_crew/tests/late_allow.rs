@@ -1729,7 +1729,11 @@ async fn off_from_a_clock_ahead_stands_over_what_was_sent_before_it() {
             let out = b.post(TAKE, counted(off)).await;
             assert_eq!(out["body"]["offKept"], true, "{out}");
         }
-        let waits = json!({"inForce": false, "why": "unconfirmed", "sentAt": t0 + 500});
+        // Sent after either off came, by this clock, so that it isn't passed
+        // over as older than they are; and before the first, by its home's.
+        // Not so far ahead that its clock counts as wrong.
+        let sent = (chrono::Utc::now().timestamp_millis() + 900).min(t0 + 3_400);
+        let waits = json!({"inForce": false, "why": "unconfirmed", "sentAt": sent});
         b.post(TAKE, counted(waits)).await;
         assert!(b.told().await.0.contains("needs the person"), "a count");
 
