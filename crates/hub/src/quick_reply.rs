@@ -622,9 +622,37 @@ fn acknowledges(text: &str) -> bool {
             !rest.contains(CLAUSES)
                 && !BREAKS.iter().any(|b| rest.contains(b))
                 && !rest.split_whitespace().any(negates)
+                && !says(rest)
         })
         && line.split_whitespace().count() <= ACKNOWLEDGEMENT_WORDS
         && !workforce_common::security_scanner::contains_credentials(text)
+}
+
+/// Words that tell what was found, as what the agent checks never does:
+/// a finite verb ("Checking the PRs shows all three merged").
+const FINDINGS: &[&str] = &[
+    "is", "are", "was", "were", "isnt", "arent", "wasnt", "werent", "has", "have", "had", "shows",
+    "show", "showed", "says", "said", "looks", "seems", "works", "fails", "passes", "goes", "went",
+    "broke", "ran", "runs", "gives", "gave", "returns", "landed",
+];
+/// Words that open what the agent checks as a question of its own ("what
+/// went into release 12"), whose verbs tell nothing found.
+const ASKING: &[&str] = &[
+    "what", "which", "how", "why", "whether", "if", "where", "who", "when",
+];
+
+/// Whether `rest`, lowercased, what the agent says it checks, tells what
+/// it found: a finding's verb ([`FINDINGS`]) or a past one ("failed",
+/// "merged") before any question of its own ([`ASKING`]). Unsure, it does.
+fn says(rest: &str) -> bool {
+    rest.split_whitespace()
+        .map(|word| {
+            word.chars()
+                .filter(|c| c.is_alphanumeric())
+                .collect::<String>()
+        })
+        .take_while(|word| !ASKING.contains(&word.as_str()))
+        .any(|word| FINDINGS.contains(&word.as_str()) || (word.len() > 4 && word.ends_with("ed")))
 }
 
 /// How a line that holds the person off may open beyond an
@@ -645,6 +673,38 @@ const PROMISES: &[&str] = &[
     "you'll hear",
     "you'll have",
 ];
+/// Words that say when the answer comes, which is news to the person
+/// ("You'll have it in about an hour", "I'll send it tomorrow morning").
+const WHEN: &[&str] = &[
+    "today",
+    "tonight",
+    "tomorrow",
+    "morning",
+    "afternoon",
+    "evening",
+    "minute",
+    "minutes",
+    "hour",
+    "hours",
+    "day",
+    "days",
+    "week",
+    "weeks",
+    "am",
+    "pm",
+    "noon",
+    "midnight",
+    "monday",
+    "tuesday",
+    "wednesday",
+    "thursday",
+    "friday",
+    "saturday",
+    "sunday",
+];
+/// What a word to the person may say alone that answers them ("Sure.",
+/// "OK."), never holding them off by itself.
+const ANSWERING_LEADS: &[&str] = &["okay", "ok", "got it", "sure"];
 /// What ends a sentence or a clause of a word to the person.
 const CLAUSE_ENDS: &[&str] = &[". ", "! ", "; ", ", ", " and ", "\n", "\u{2026} "];
 /// How a clause may open on the one before it, lowercased.
@@ -653,7 +713,8 @@ const JOINS: [&str; 2] = ["and ", "then "];
 /// Whether `text`, a word to the person, only holds them off: each of its
 /// clauses a lead-in, an acknowledgement ([`acknowledges`]) or a promise
 /// of their answer, so it tells them nothing they weren't told by being
-/// acknowledged. Anything it can't read so is news.
+/// acknowledged. One that only says okay or sure ([`ANSWERING_LEADS`])
+/// may answer them, so it is news, as is anything it can't read so.
 pub(crate) fn holds_off(text: &str) -> bool {
     let line = unwrapped(text.trim())
         .replace('\u{2019}', "'")
@@ -668,7 +729,9 @@ pub(crate) fn holds_off(text: &str) -> bool {
         .map(|s| JOINS.iter().find_map(|j| s.strip_prefix(j)).unwrap_or(s))
         .filter(|s| !s.is_empty())
         .collect();
-    !clauses.is_empty() && clauses.into_iter().all(holding)
+    !clauses.is_empty()
+        && !clauses.iter().all(|c| ANSWERING_LEADS.contains(c))
+        && clauses.into_iter().all(holding)
 }
 
 /// Whether `sentence`, a clause lowercased, is a lead-in alone, an
@@ -694,7 +757,8 @@ fn led(sentence: &str) -> &str {
 }
 
 /// Whether `line`, lowercased, is one short clause promising the person
-/// their answer, denying and hedging nothing.
+/// their answer, denying and hedging nothing, and saying no time it comes
+/// ([`WHEN`]), which would be news.
 fn promises(line: &str) -> bool {
     PROMISES
         .iter()
@@ -703,6 +767,10 @@ fn promises(line: &str) -> bool {
             !rest.contains(CLAUSES)
                 && !BREAKS.iter().any(|b| rest.contains(b))
                 && !rest.split_whitespace().any(negates)
+                && !rest.split_whitespace().any(|word| {
+                    let bare: String = word.chars().filter(|c| c.is_alphanumeric()).collect();
+                    WHEN.contains(&bare.as_str()) || bare.chars().any(|c| c.is_ascii_digit())
+                })
         })
         && line.split_whitespace().count() <= ACKNOWLEDGEMENT_WORDS
 }
@@ -1430,6 +1498,14 @@ mod tests {
             "Okay, the PR is green.",
             "I'm checking the build and the docs.",
             "I'll check, then send you the list.",
+            "Checking the PRs shows all three merged.",
+            "Looking at the logs the deploy failed at step 3",
+            "You'll have it in about an hour.",
+            "I'll send it tomorrow morning.",
+            "I'll send it by 5.",
+            "Sure.",
+            "OK.",
+            "Got it.",
             "",
         ];
         for text in holding {
