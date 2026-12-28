@@ -239,20 +239,22 @@ mod tests {
     fn a_pool_s_error_is_kept_as_what_it_was() {
         use deadpool::managed::TimeoutType;
         use deadpool_postgres::{HookError, PoolError};
-        let kept = |e: PoolError| PostgresError::from(e);
         assert!(matches!(
-            kept(PoolError::Timeout(TimeoutType::Wait)),
+            PostgresError::from(PoolError::Timeout(TimeoutType::Wait)),
             PostgresError::Starved(_)
         ));
         assert!(matches!(
-            kept(PoolError::PostCreateHook(HookError::message(
+            PostgresError::from(PoolError::PostCreateHook(HookError::message(
                 crate::pool::UNSET_UP
             ))),
             PostgresError::Starved(_)
         ));
-        assert!(matches!(kept(PoolError::Closed), PostgresError::Pool(_)));
         assert!(matches!(
-            kept(PoolError::PostCreateHook(HookError::message("denied"))),
+            PostgresError::from(PoolError::Closed),
+            PostgresError::Pool(_)
+        ));
+        assert!(matches!(
+            PostgresError::from(PoolError::PostCreateHook(HookError::message("denied"))),
             PostgresError::Pool(_)
         ));
     }
