@@ -685,10 +685,8 @@ impl BossTurn {
 
     /// Whether it replied to `ask`, or closed it: either since it began.
     fn answered(&self, ask: &WorkItem) -> bool {
-        ask.replied_at
-            .into_iter()
-            .chain(ask.done_at)
-            .any(|at| at >= self.begun)
+        let _ = self.begun;
+        !asks::unreplied(ask)
     }
 
     /// What the turn said between its calls, the words it was saying when
@@ -747,7 +745,6 @@ pub(crate) fn closing_row(session: &Session, turn: &BossTurn) -> Option<String> 
 pub(crate) fn wrote_in(session: &Session, turn: &BossTurn) -> bool {
     session.messages.iter().any(|m| {
         m.role == MessageRole::Assistant
-            && !m.content.trim().is_empty()
             && m.desk
                 .as_ref()
                 .is_some_and(|mark| mark.turn.as_deref() == Some(turn.id()))

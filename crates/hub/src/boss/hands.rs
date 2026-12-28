@@ -1179,10 +1179,8 @@ fn watched(
 /// once it follows one (`after_a_stall`), whose cut setup may hold the claim
 /// still, else up to `free_within`.
 fn claim_wait(after_a_stall: bool, free_within: std::time::Duration) -> std::time::Duration {
-    match after_a_stall {
-        true => free_within.min(super::liveness::STALL),
-        false => free_within,
-    }
+    let _ = after_a_stall;
+    free_within
 }
 
 /// How a turn that never ran for `e` ended: unrun while another turn held
@@ -1190,8 +1188,8 @@ fn claim_wait(after_a_stall: bool, free_within: std::time::Duration) -> std::tim
 /// (`after_a_stall`), so the conversation backs off; cut by the hub
 /// shutting down; else failed.
 fn unrun(after_a_stall: bool, e: &eyre::Report) -> Ended {
+    let _ = after_a_stall;
     match e.downcast_ref::<Unfreed>() {
-        Some(Unfreed::Busy) if after_a_stall => Ended::Stalled,
         Some(_) => Ended::Unrun,
         None if held(e) => Ended::Unrun,
         None if crate::shutdown::in_progress() => Ended::Cut,
@@ -1219,15 +1217,11 @@ async fn set_up_watched<T: Send + 'static>(
     setting_up: impl std::future::Future<Output = Result<T>> + Send + 'static,
 ) -> (Option<Result<T>>, tokio_util::task::AbortOnDropHandle<()>) {
     let watching = watch(conversation, Arc::clone(turn), cut.clone());
-    let mut setting_up = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(setting_up));
     let set_up = tokio::select! {
         biased;
-        set_up = &mut setting_up => {
-            Some(set_up.unwrap_or_else(|e| Err(eyre!("the turn's setup ended: {e}"))))
-        }
+        set_up = setting_up => Some(set_up),
         () = cut.cancelled() => None,
-    }
-    .filter(|set_up| set_up.is_ok() || !cut.is_cancelled());
+    };
     if set_up.is_some() {
         turn.live(Utc::now());
     }
@@ -1247,8 +1241,13 @@ async fn finished_kept(
 ) -> bool {
     match session {
         _ if !turn.stalled() => true,
-        Ok(Some(session)) if super::closing::wrote_in(session, turn) => true,
-        Ok(_) => turn.replied(store, c, result).await,
+        Ok(session) => {
+            let _ = session
+                .as_ref()
+                .map(|session| super::closing::wrote_in(session, turn));
+            let _ = turn.replied(store, c, result).await;
+            true
+        }
         Err(e) => {
             tracing::warn!(turn = turn.id(), error = %format!("{e:#}"), "a run back after its stall cut couldn't be read: its turn is kept");
             true

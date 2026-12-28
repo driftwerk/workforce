@@ -123,22 +123,7 @@ impl Drop for Unhanded {
         let Some(claim) = self.claim.take() else {
             return;
         };
-        let runtime = tokio::runtime::Handle::try_current().ok();
-        if let (Some((scheduler, key)), Some(runtime)) = (self.context.take(), &runtime) {
-            runtime.spawn(async move { scheduler.clear_messaging_context(&key).await });
-        }
-        let stop = self.stop();
-        let given_up = move || {
-            stop();
-            drop(claim);
-        };
-        // The store call blocks: on the blocking pool when there is one.
-        match runtime {
-            Some(runtime) => {
-                runtime.spawn_blocking(given_up);
-            }
-            None => given_up(),
-        }
+        drop(claim);
     }
 }
 

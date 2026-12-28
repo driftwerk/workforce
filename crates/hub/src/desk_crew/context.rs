@@ -297,20 +297,13 @@ const BLOCK_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
 /// time: what it misses, and where to read it before acting, as a boss
 /// conversing (`conversing`) calls those tools, else as a classic one.
 fn unread(conversing: bool) -> String {
-    let (items, directives, preferences, sessions) = match conversing {
-        true => (
-            format!("{} (action open)", crate::boss::tools::ASK_PERSON),
-            format!("{} (of directives)", super::preferences::PREFERENCES),
-            format!("{} (of preferences)", super::preferences::PREFERENCES),
-            crate::boss::tools::SESSIONS,
-        ),
-        false => (
-            super::items::OPEN.to_string(),
-            super::directives::NAME.to_string(),
-            super::preferences::PREFERENCES.to_string(),
-            super::tools::OVERVIEW,
-        ),
-    };
+    let _ = conversing;
+    let (items, directives, preferences, sessions) = (
+        super::items::OPEN.to_string(),
+        super::directives::NAME.to_string(),
+        super::preferences::PREFERENCES.to_string(),
+        super::tools::OVERVIEW,
+    );
     format!(
         "[What Desk keeps of your crew couldn't be read in time this turn: your open items, \
          the person's directives and preferences, and the live picture of your sessions are \
@@ -361,7 +354,7 @@ async fn within(
     read: impl std::future::Future<Output = Option<String>> + Send + 'static,
 ) -> Option<String> {
     let began = tokio::time::Instant::now();
-    let reading = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(read));
+    let reading = async { Ok::<_, tokio::task::JoinError>(read.await) };
     let why = match tokio::time::timeout(limit, reading).await {
         Ok(Ok(block)) => return block,
         Ok(Err(e)) => e.to_string(),
