@@ -173,6 +173,18 @@ impl Main {
             .unwrap_or_default()
     }
 
+    /// The light model's quick reply `said` to the person in `c`'s DM, now.
+    fn replied_quickly(&self, c: &Conversation, said: &str) {
+        let sessions = &self.overseer.sessions;
+        let mut dm = sessions.get(&c.id.to_string()).unwrap().unwrap();
+        dm.add_assistant_message(said, 1);
+        dm.messages.last_mut().unwrap().desk = Some(DeskMark {
+            delivery: Some(workforce_common::channels::desk::DeliveryKind::QuickReply),
+            ..DeskMark::default()
+        });
+        sessions.save(&dm).unwrap();
+    }
+
     /// The rows of `c`'s session.
     fn rows(&self, c: &Conversation) -> Vec<SessionMessage> {
         self.overseer
@@ -321,6 +333,104 @@ async fn the_answer_after_saying_it_is_on_it_reaches_the_person() {
 
         assert_eq!(closing, Closing::Answered);
         assert_eq!(told(&main.rows(c)), ["On it.", TABLE]);
+    })
+    .await;
+}
+
+/// The person's words, the quick reply that told them they are in hand,
+/// and a word of main's that only says so again.
+const IN_RELEASE: &str = "What is in the release?";
+const QUICK: &str = "On it: checking the release now.";
+const AGAIN: &str = "I'm checking what is in the release and will send you the list here.";
+
+/// DW-1302 §8.2: once a quick reply told the person their words are in
+/// hand, main's word that only says so again reaches no one and leaves
+/// their ask open; its answer reaches them and finishes it.
+#[tokio::test(flavor = "multi_thread")]
+async fn after_a_quick_reply_only_the_answer_reaches_the_person() {
+    const ANSWER: &str = "The release carries the new sign-in and the export fix.";
+    with_stores(|pool, store| async move {
+        let main = Main::readied(pool, &store).await;
+        let c = &main.c;
+        let given = heard(&store, c, "dm:m1", IN_RELEASE).await;
+        main.replied_quickly(c, QUICK);
+        calls_tool_once(
+            &main.llm,
+            IN_RELEASE,
+            "crew_tell_person",
+            json!({ "text": AGAIN }),
+        )
+        .await;
+        calls_tool_once(
+            &main.llm,
+            "told already that you are on it",
+            "crew_tell_person",
+            json!({ "text": ANSWER, "done": true }),
+        )
+        .await;
+        says_once(&main.llm, "Told the person.", "That is all of it.").await;
+
+        let closing = main.turn(c, &given, IN_RELEASE).await;
+
+        assert_eq!(closing, Closing::Answered);
+        assert_eq!(
+            told(&main.rows(c)),
+            [ANSWER],
+            "said once, and only the answer"
+        );
+        assert!(
+            !main.rows(c).iter().any(|m| m.content == AGAIN),
+            "its holding word reached no one"
+        );
+        let sent: Vec<String> = main
+            .llm
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+            .collect();
+        assert!(
+            sent.iter()
+                .any(|b| b.contains("told already that you are on it")),
+            "the boss was told why"
+        );
+        let ask = store
+            .item(crate::boss::work::asks::ask_id(c.id, "dm:m1"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(ask.replied_at.is_some(), "kept as its reply");
+        assert_eq!(ask.state, ItemState::Done, "the answer finished it");
+    })
+    .await;
+}
+
+/// DW-1302 §8.2: a turn whose closing words only say again that it is on
+/// it, after a quick reply did, replies with nothing, so its ask is still
+/// owed its answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn after_a_quick_reply_closing_words_that_only_hold_the_person_off_reach_no_one() {
+    with_stores(|pool, store| async move {
+        let main = Main::readied(pool, &store).await;
+        let c = &main.c;
+        let given = heard(&store, c, "dm:m1", IN_RELEASE).await;
+        main.replied_quickly(c, QUICK);
+        says_once(&main.llm, IN_RELEASE, AGAIN).await;
+
+        let closing = main.turn(c, &given, IN_RELEASE).await;
+
+        assert_eq!(closing, Closing::Unanswered(vec!["dm:m1".into()]));
+        assert!(told(&main.rows(c)).is_empty(), "{:?}", told(&main.rows(c)));
+        let ask = store
+            .item(crate::boss::work::asks::ask_id(c.id, "dm:m1"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            ask.replied_at.is_none() && ask.state.is_open(),
+            "still owed: {ask:?}"
+        );
     })
     .await;
 }
