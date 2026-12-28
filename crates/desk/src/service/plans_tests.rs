@@ -3221,7 +3221,7 @@ async fn a_plan_the_plan_limit_pauses_says_until_when_and_carries_only_its_own_a
         );
         assert_eq!(carried.options, ["Raise to 95%", "Keep"]);
 
-        assert!(d.resume_plan_limit(id).await.unwrap());
+        assert!(d.resume_plan_limit(id).await.unwrap().is_some());
         let read = d.plan(id).await.unwrap().summary;
         assert_eq!(
             (
@@ -3237,14 +3237,17 @@ async fn a_plan_the_plan_limit_pauses_says_until_when_and_carries_only_its_own_a
             read.ask.is_none(),
             "only a plan the limit pauses carries it"
         );
-        assert!(!d.resume_plan_limit(id).await.unwrap(), "not paused so");
+        assert!(
+            d.resume_plan_limit(id).await.unwrap().is_none(),
+            "not paused so"
+        );
         let (again, new) = d.pause_plan_limit(id, at_88, until).await.unwrap();
         assert!(new);
         assert!(
             again.summary.plan.limit_key().is_some_and(|k| k != pause),
             "a pause of its own, in the same window"
         );
-        assert!(d.resume_plan_limit(id).await.unwrap());
+        assert!(d.resume_plan_limit(id).await.unwrap().is_some());
 
         d.pause_plan(id, Paused::Person, &By::you()).await.unwrap();
         let (_, new) = d.pause_plan_limit(id, at_88, until).await.unwrap();
