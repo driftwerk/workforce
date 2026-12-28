@@ -555,8 +555,23 @@ async fn a_notices_turn_that_runs_too_long_is_cut_off_and_its_notices_given_agai
         })
         .await;
         crew.notify("desk", PERSON, Notice::new("SECOND-NOTICE"));
+        // Next for the mind once the first turn ends, so its notices can't be
+        // tried again, which clears why it failed, before that is read.
+        let why = crew.with_mind("desk", "a test", async {
+            eventually("why the first turn ended", async || {
+                let failing = crew.turns_failing.lock();
+                failing.get("desk").map(|(_, why, _)| why.clone())
+            })
+            .await
+        });
+        let mut why = std::pin::pin!(why);
+        assert!(
+            futures::poll!(why.as_mut()).is_pending(),
+            "the mind is held"
+        );
         free.notify_one();
         busy.await.unwrap();
+        assert_eq!(why.await, "it ran past its time and was stopped");
         let again = eventually("the turn that tries them again", async || {
             notices_turns(&llm)
                 .await
