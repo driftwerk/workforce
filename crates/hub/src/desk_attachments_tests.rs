@@ -1463,45 +1463,41 @@ async fn a_boss_conversation_holds_the_files_of_its_dm_s_threads() {
 /// agent's, stay closed to it, listed or read by name.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_helper_holds_the_files_of_its_dm_s_threads_and_no_other_s() {
+    use crate::serve::AgentService;
     use workforce_common::session::BOSS_KEY;
     use workforce_skills::adapters::image_view::{ConversationFile, ConversationFiles as _};
     let dir = tempfile::tempdir().unwrap();
     let (scout, _llm) = agent(dir.path(), "scout", "ok", Duration::ZERO).await;
-    let thread = |owner: &str, agent: &str, text: &str, file: &str| {
-        let parent = uuid::Uuid::new_v4().to_string();
-        let mut session = scout
+    let (atlas, _atlas_llm) = agent(dir.path(), "atlas", "ok", Duration::ZERO).await;
+    let said = |on: &AgentService, channel: &str, owner: &str, text: &str, file: &str| {
+        let mut session = on
             .sessions
-            .get_or_create(
-                &workforce_core::desk::dm_thread_channel(&parent),
-                owner,
-                agent,
-            )
+            .get_or_create(channel, owner, on.agent_id.as_str())
             .unwrap();
         let attached = SessionAttachment::from_bytes(file, "text/plain", text.as_bytes());
         session.add_user_message_with_attachments(text, None, Some(vec![attached]));
-        scout.sessions.save(&session).unwrap();
+        on.sessions.save(&session).unwrap();
         session
     };
-    let first = thread("alice", "scout", "the first ask", "first.txt");
+    let thread = |on: &AgentService, owner: &str, text: &str, file: &str| {
+        let parent = uuid::Uuid::new_v4().to_string();
+        let channel = workforce_core::desk::dm_thread_channel(&parent);
+        said(on, &channel, owner, text, file)
+    };
+    let first = thread(&scout, "alice", "the first ask", "first.txt");
     let mut helper = scout.sessions.get(&first.id).unwrap().unwrap();
     helper.metadata = json!({ (BOSS_KEY): { "runtime": "conversation" } });
     scout.sessions.save(&helper).unwrap();
-    let replied = thread("alice", "scout", "use the staging data", "staging.txt");
-    let others = thread("bob", "scout", "bob's words", "bob.txt");
-    let elsewhere = thread("alice", "atlas", "another agent's", "atlas.txt");
-    let dm = |owner: &str, agent: &str, text: &str, file: &str| {
-        let mut session = scout
-            .sessions
-            .get_or_create(DESK_CHANNEL, owner, agent)
-            .unwrap();
-        let attached = SessionAttachment::from_bytes(file, "text/plain", text.as_bytes());
-        session.add_user_message_with_attachments(text, None, Some(vec![attached]));
-        scout.sessions.save(&session).unwrap();
-        session
+    let replied = thread(&scout, "alice", "use the staging data", "staging.txt");
+    let others = thread(&scout, "bob", "bob's words", "bob.txt");
+    let elsewhere = thread(&atlas, "alice", "another agent's", "atlas.txt");
+    let dm = |on: &AgentService, owner: &str, text: &str, file: &str| {
+        said(on, DESK_CHANNEL, owner, text, file)
     };
-    let handed = dm("alice", "scout", "draw the flow", "flow.txt");
-    let others_dm = dm("bob", "scout", "bob's DM", "bob-dm.txt");
-    let elsewhere_dm = dm("alice", "atlas", "another agent's DM", "atlas-dm.txt");
+    let handed = dm(&scout, "alice", "draw the flow", "flow.txt");
+    let others_dm = dm(&scout, "bob", "bob's DM", "bob-dm.txt");
+    let elsewhere_dm = dm(&atlas, "alice", "another agent's DM", "atlas-dm.txt");
+    assert_ne!(handed.id, elsewhere_dm.id, "each agent's DM its own");
     let files = SessionFiles::new("scout", Arc::clone(&scout.sessions));
 
     let listed = files.files(&helper.id).await.unwrap();
