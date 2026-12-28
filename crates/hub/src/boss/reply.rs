@@ -1196,11 +1196,12 @@ mod tests {
             ),
         ] {
             let (store, c, turn) = heard(&["dm:m1"]).await;
-            let left = closing("On it.", vec![tool_call(tool, input.clone(), true)]);
+            let answer = "The login test is fixed and the suite is green.";
+            let left = closing(answer, vec![tool_call(tool, input.clone(), true)]);
             let replied = reply(store.as_ref(), &c, &turn, &left).await.unwrap();
-            assert_eq!(replied.text, "On it.");
+            assert_eq!(replied.text, answer);
             assert!(replied.finished.is_none(), "{tool}: {replied:?}");
-            let refused = closing("On it.", vec![tool_call(tool, input, false)]);
+            let refused = closing(answer, vec![tool_call(tool, input, false)]);
             let replied = reply(store.as_ref(), &c, &turn, &refused).await.unwrap();
             assert_eq!(
                 replied.finished,
