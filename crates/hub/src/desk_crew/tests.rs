@@ -6862,6 +6862,24 @@ async fn a_dm_turn_is_told_its_level_and_the_switches_that_are_off() {
         assert!(own < 600, "kept short: {hint}");
         assert!(!hint.contains("start it now"), "starts are the person's here: {hint}");
         assert_eq!(super::dm_oversight_hint(&helper), None);
+        let told = super::context::crew_within(&overseer, DESK_CHANNEL, PERSON).await;
+        assert_eq!(told.hint.as_ref(), Some(&hint), "told within the crew read");
+        assert_eq!(
+            super::context::crew_within(&helper, DESK_CHANNEL, PERSON).await,
+            super::context::Told::default(),
+            "an agent that oversees nothing is told nothing"
+        );
+        let reader = |service: &AgentService| super::context::Reader::of(service, DESK_CHANNEL);
+        assert!(reader(&helper).is_none());
+        assert!(!reader(&overseer).expect("its reader").conversing, "classic");
+        write_config(
+            &overseer,
+            "[oversight]\nenabled = true\nlevel = \"act\"\nruntime = \"conversation\"\n",
+        );
+        eventually("its runtime to be read", async || {
+            reader(&overseer).filter(|r| r.conversing).map(|_| ())
+        })
+        .await;
     })
     .await;
 }
