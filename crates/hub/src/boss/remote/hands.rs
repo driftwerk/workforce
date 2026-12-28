@@ -327,7 +327,7 @@ impl Hands for RemoteHands {
             .first()
             .zip(self.state.upgrade())
             .and_then(|(c, state)| state.registry.get(&c.key.agent));
-        hands::stopped_retired(service.as_deref(), children).await;
+        hands::stopped_turns(service.as_deref(), children).await;
     }
 
     fn timezone(&self) -> Tz {

@@ -341,6 +341,7 @@ pub(crate) async fn stop_turn(
     service: &AgentService,
     session_id: &str,
 ) -> bool {
+    crate::boss::conversation::person_stops(state.boss.as_ref(), service, session_id).await;
     let stopped = crate::gateway::steer(
         state.nats.as_ref(),
         service,

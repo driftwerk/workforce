@@ -1026,12 +1026,13 @@ impl CrewHub {
         if crate::boss::helpers::is_helper(c) {
             return self.helper_tells(b, c, text, kind, done, &named).await;
         }
-        let given = crate::boss::dm::last_given(store, c.id, place)
+        let words = crate::boss::dm::words_given(store, c.id)
             .await
             .map_err(|e| {
                 tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "where a boss answers the person couldn't be read");
                 UNTOLD.to_string()
             })?;
+        let given = crate::boss::dm::last_of(&words, place);
         if let (None, Some(named)) = (&given, place.filter(|p| *p != person::DM)) {
             return Err(format!("Not told: {}", person::unwritten(named)));
         }
@@ -1042,15 +1043,10 @@ impl CrewHub {
         if done && named.is_empty() {
             crate::boss::helpers::one_answer(store, c, &answered).await?;
         }
-        let answers = match &given {
-            Some(n) if crate::boss::work::asks::given_this_turn(c, n) => true,
-            _ => crate::boss::dm::answered_elsewhere(store, c)
-                .await
-                .map_err(|e| {
-                    tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "whether a boss answers the person couldn't be read");
-                    UNTOLD.to_string()
-                })?,
-        };
+        let answers = given
+            .as_ref()
+            .is_some_and(|n| crate::boss::work::asks::given_this_turn(c, n))
+            || crate::boss::dm::answered_on_card(c, &words);
         let word = Word {
             text: text.to_string(),
             thread: thread.clone(),

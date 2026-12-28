@@ -31,6 +31,9 @@ pub struct MemoryBossStore {
     /// down can't.
     #[cfg(test)]
     unread: std::sync::atomic::AtomicBool,
+    /// Whether a conversation's watches can't be read.
+    #[cfg(test)]
+    unwatched: std::sync::atomic::AtomicBool,
 }
 
 impl Rows {
@@ -237,6 +240,12 @@ impl MemoryBossStore {
     /// Fails every read of a person's conversations from now on.
     pub(crate) fn fail_people_reads(&self) {
         self.unread.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Fails every read of a conversation's watches from now on.
+    pub(crate) fn fail_watch_reads(&self) {
+        self.unwatched
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -1795,6 +1804,12 @@ impl BossStore for MemoryBossStore {
     }
 
     async fn watches(&self, conversation: Uuid) -> Result<Vec<Watch>> {
+        #[cfg(test)]
+        {
+            if self.unwatched.load(std::sync::atomic::Ordering::SeqCst) {
+                eyre::bail!("the store can't be read");
+            }
+        }
         Ok(self.rows.lock().open_watches(conversation))
     }
 

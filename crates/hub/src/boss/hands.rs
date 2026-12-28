@@ -145,21 +145,21 @@ impl HubHands {
 
 /// Retires `main`'s channels ([`super::channels::retire`]), a main
 /// conversation of `service`'s boss, each one's turn stopped
-/// ([`stopped_retired`]): left for the next sweep when they can't be.
+/// ([`stopped_turns`]): left for the next sweep when they can't be.
 pub(crate) async fn retire(bosses: &Bosses, service: &AgentService, main: Uuid) {
     match super::channels::retire(bosses, main).await {
-        Ok(retired) => stopped_retired(Some(service), &retired).await,
+        Ok(retired) => stopped_turns(Some(service), &retired).await,
         Err(e) => {
             tracing::warn!(conversation = %main, error = %format!("{e:#}"), "a boss's channels couldn't be retired: the next sweep tries again");
         }
     }
 }
 
-/// Stops the turn of each of `retired`, children just retired, wherever it
-/// runs for `service`, all at once, and tells their person's Desks their
-/// threads changed.
-pub(crate) async fn stopped_retired(service: Option<&AgentService>, retired: &[Conversation]) {
-    futures::future::join_all(retired.iter().map(|child| async move {
+/// Stops the turn of each of `children`, wherever it runs for `service`,
+/// all at once, and tells their person's Desks their threads changed:
+/// children just retired, or the Watch of a main the person stopped.
+pub(crate) async fn stopped_turns(service: Option<&AgentService>, children: &[Conversation]) {
+    futures::future::join_all(children.iter().map(|child| async move {
         if let Some(service) = service {
             crate::gateway::steer(
                 service.nats().as_ref(),
@@ -684,7 +684,7 @@ impl Hands for HubHands {
             .first()
             .zip(self.crew.upgrade())
             .and_then(|(c, crew)| crew.service(&c.key.agent));
-        stopped_retired(service.as_deref(), children).await;
+        stopped_turns(service.as_deref(), children).await;
     }
 
     async fn say(&self, c: &Conversation, word: Word) {

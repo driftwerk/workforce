@@ -199,9 +199,11 @@ async fn tell_main_of(r: &Reached<'_>, input: &Value) -> Result<String, String> 
     Ok("Told Watch.".into())
 }
 
-/// What Watch is answered when it would tell main something.
+/// What Watch is answered when it would do one of main's acts on its
+/// channels: take, close, open, hand, promote or move.
 const WATCH_ACTS_ITSELF: &str = "Not done: that is main's, and main hears only the person. Act on what you watch yourself: start and steer helpers with crew.helper.";
 
+/// What Watch is answered when it would tell main something.
 const WATCH_TELLS_NOTHING: &str = "Not told: main hears only the person, and its board shows what you do. Act on it yourself, and tell the person only what is theirs.";
 
 /// What was said lately in the conversation `id`, since the `since` given.
