@@ -1358,7 +1358,7 @@ fn how(ended: &Ended) -> &'static str {
 }
 
 /// The steps something reached, each as it was reached.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(super) struct Marks(Vec<(&'static str, DateTime<Utc>)>);
 
 impl Marks {
