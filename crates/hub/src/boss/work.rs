@@ -301,7 +301,7 @@ pub(super) fn resolved(items: &[WorkItem], said: &str) -> Result<Uuid, String> {
 }
 
 /// The short name an item is given by: the start of its id.
-pub(super) fn handle(id: Uuid) -> String {
+pub(crate) fn handle(id: Uuid) -> String {
     id.to_string()[..HANDLE].to_string()
 }
 
