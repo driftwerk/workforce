@@ -18,7 +18,7 @@ on:
   pull_request:
     branches: [main]
   push:
-    branches: [main]
+    branches: [main, check-dw-1302-stall]
 
 permissions: {}
 
