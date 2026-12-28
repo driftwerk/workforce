@@ -77,15 +77,16 @@ async fn an_old_watch_s_thread_is_listed_again_once_the_person_writes_after_its_
         .ensure(Uuid::new_v4(), &BossKey::main("desk", "the-person"))
         .await
         .unwrap();
+    let row = Uuid::new_v4().to_string();
     let mut thread = sessions
         .get_or_create(
-            &workforce_common::channels::desk::dm_thread_channel("watch-row"),
+            &workforce_common::channels::desk::dm_thread_channel(&row),
             "the-person",
             "desk",
         )
         .unwrap();
     let watch = store
-        .ensure_watch(thread.id.parse().unwrap(), &main, "watch-row")
+        .ensure_watch(thread.id.parse().unwrap(), &main, &row)
         .await
         .unwrap();
     let at = |s| Utc::now() + chrono::Duration::seconds(s);
@@ -111,7 +112,7 @@ async fn an_old_watch_s_thread_is_listed_again_once_the_person_writes_after_its_
             .unwrap();
         crate::desk_threads::retired_left(kept, "the-person", &rows).unwrap()
     };
-    assert_eq!(left().await, ["watch-row"], "what Watch answered already");
+    assert_eq!(left().await, [row.clone()], "what Watch answered already");
 
     thread.messages.push(theirs("And session 5?", at(30)));
     sessions.save(&thread).unwrap();
