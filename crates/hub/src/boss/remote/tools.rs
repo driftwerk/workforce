@@ -429,9 +429,10 @@ impl RemoteTool {
 
 /// What a boss of a Desk elsewhere tells its person: `text`, of `kind`
 /// when it isn't their answer, finishing what they asked this turn when
-/// `done`, those of their asks `named` when it names any. A turn's reply is
-/// their `answer`, posted as the id it names once however often it is
-/// told, never held by their settings.
+/// `done`, those of their asks `named` when it names any, else the open one
+/// it is `about` when its turn heard none ([`deliver::asked_about`]). A
+/// turn's reply is their `answer`, posted as the id it names once however
+/// often it is told, never held by their settings.
 pub(crate) struct Telling<'a> {
     pub text: String,
     pub kind: Option<workforce_desk::update_write::EventKind>,
@@ -477,11 +478,21 @@ pub(crate) async fn tell(
             .await
             .map_err(unposted)?,
     };
-    let answers = answer.is_some()
-        || !named.is_empty()
-        || given
-            .as_ref()
-            .is_some_and(|n| crate::boss::work::asks::given_this_turn(c, n));
+    let heard = given
+        .as_ref()
+        .is_some_and(|n| crate::boss::work::asks::given_this_turn(c, n));
+    let about_ask: Vec<Uuid> = match (heard, named.is_empty(), answer) {
+        (false, true, None) => deliver::asked_about(store, c, about)
+            .await?
+            .into_iter()
+            .collect(),
+        _ => Vec::new(),
+    };
+    let named = match about_ask.is_empty() {
+        true => named,
+        false => about_ask.as_slice(),
+    };
+    let answers = heard || answer.is_some() || !named.is_empty();
     let passing = match posted {
         true => deliver::Passing {
             text,
