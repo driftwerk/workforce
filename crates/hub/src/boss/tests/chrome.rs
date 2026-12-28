@@ -1,6 +1,8 @@
 //! DW-964: a boss's rounds in the person's own Desk (its DM, a thread of
 //! it, a work channel) are the person's to use their Chrome in, though no
-//! card can be put to them there.
+//! card can be put to them there. Main's own rounds use it when they
+//! aren't answering the person's words, whose front hands such work to a
+//! helper (DW-1302 §4).
 
 use std::sync::Mutex as StdMutex;
 
@@ -126,7 +128,7 @@ async fn a_boss_acting_fully_uses_the_persons_chrome_in_main_its_watch_and_helpe
         .unwrap();
 
         for (c, kind, marker) in [
-            (&main, NoticeKind::Person, "Open the mockup from main"),
+            (&main, NoticeKind::CarryOn, "Open the mockup from main"),
             (
                 &watch,
                 NoticeKind::TurnEnd,

@@ -1839,7 +1839,8 @@ mod tests {
     /// full, the work channels the person's boss retired: the newest thread,
     /// written in since by the boss alone, the oldest, one with nothing said
     /// in it and one of a main set aside. It lists one a helper took up
-    /// beside its retired channel as the helper's, one the person wrote in
+    /// beside its retired channel, on the person's words in its thread, as
+    /// the helper's, one the person wrote in
     /// since, a retired plain thread and a thread with no child at all. What
     /// it read with, the rows, and the folder the sessions are in, gone once
     /// that is dropped.
@@ -1938,7 +1939,15 @@ mod tests {
                 .unwrap()
                 .is_empty());
         }
-        let ask = work(&main, "Ship the importer".to_string()).await;
+        let ask = store
+            .add_item(&WorkItem {
+                title: "Ship the importer".into(),
+                source: Some(format!("asked:thread:{}:importer", rows[6])),
+                ..crate::boss::work::blank(uuid::Uuid::new_v4(), main.id, now, now)
+            })
+            .await
+            .unwrap()
+            .id;
         store
             .name_item(ask, main.id, "Importer")
             .await
