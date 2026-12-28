@@ -1194,6 +1194,15 @@ impl CrewHub {
         )
     }
 
+    /// What a turn of the overseer `agent` in its Desk DM is told of how
+    /// much it may do on its own under `o` ([`Self::dm_hint`]): its level
+    /// now, and whether it runs unbound.
+    pub(super) fn dm_oversight(&self, agent: &str, o: &Oversight) -> String {
+        let (level, _) = self.level_now(agent, o);
+        let unbound = o.level != Level::Watch && self.unbound_given(agent, o);
+        Self::dm_hint(level, o, unbound)
+    }
+
     /// The short line a turn the person asks the overseer in its Desk DM
     /// carries: its level now and, where it acts, the switches that are off,
     /// so it acts within them from the first request.
