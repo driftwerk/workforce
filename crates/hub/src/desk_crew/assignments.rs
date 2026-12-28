@@ -103,6 +103,31 @@ pub(super) fn with_held(
     Err(input)
 }
 
+/// What a boss is told when its allow went to `machine` without the jobs
+/// its sessions hold, too many to send with it, and was refused as `why`.
+pub(super) fn unheld(machine: &str, why: &str) -> String {
+    format!(
+        "{why} Your sessions hold too many jobs that can't be undone to send with it, so {machine} couldn't check it against them. It's the person's to answer."
+    )
+}
+
+/// Whether `pending` looks like it can't be taken back: one R5 compares
+/// with the jobs other sessions hold ([`CrewHub::request_conflict`]). Its
+/// command is read whole, a line at a time: what Desk shows of it is its
+/// first line, cut short, and what follows runs too.
+pub(super) fn cant_be_undone(pending: &workforce_desk::model::PendingApproval) -> bool {
+    let command = pending.request.as_ref().map(|r| match &r.input["command"] {
+        Value::Array(words) => words
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(" "),
+        c => c.as_str().unwrap_or_default().to_string(),
+    });
+    assignment::irreversible(&format!("{} {}", pending.tool, pending.detail))
+        || command.is_some_and(|c| c.replace("\\\n", " ").lines().any(assignment::irreversible))
+}
+
 /// What a boss's order says of the job it hands out: the job it declares,
 /// never one read from its words.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1282,6 +1307,38 @@ impl CrewHub {
             })
     }
 
+    /// `input`, `agent`'s call of `tool` to `machine`'s sessions under
+    /// `grant`, as every route relays it: an allow with the jobs kept here
+    /// that can't be undone ([`HELD_JOBS`]), which the machine compares the
+    /// request with (R5). And whether they were left out, too many to send
+    /// with it: the machine then refuses what can't be undone. `Err` when
+    /// they couldn't be read: nothing is relayed.
+    pub(super) async fn with_jobs_held(
+        &self,
+        agent: &str,
+        machine: &str,
+        grant: &str,
+        tool: &str,
+        input: Value,
+        ceiling: &super::served::Ceiling,
+    ) -> Result<(Value, bool), String> {
+        if tool != "crew.approve" {
+            return Ok((input, false));
+        }
+        let held = self.held_irreversible(agent).await.map_err(|why| {
+            format!(
+                "Not allowed: {why}, so this can't be checked against them. It's the person's to answer."
+            )
+        })?;
+        let sent = with_held(input, HELD_JOBS, &held, machine, |v| {
+            super::relay::carries(machine, grant, tool, v, agent, ceiling)
+        });
+        Ok(match sent {
+            Ok(sent) => (sent, false),
+            Err(sent) => (sent, true),
+        })
+    }
+
     /// Why `boss` may not allow the request `pending` of `session` itself,
     /// if it may not: it looks irreversible, and another session holds an
     /// irreversible job in the same repository (R5), or which repository
@@ -1297,8 +1354,7 @@ impl CrewHub {
         pending: &workforce_desk::model::PendingApproval,
         elsewhere: Option<&[Assignment]>,
     ) -> Option<String> {
-        let asked = format!("{} {}", pending.tool, pending.detail);
-        if !assignment::irreversible(&asked) {
+        if !cant_be_undone(pending) {
             return None;
         }
         let Some(elsewhere) = elsewhere else {
@@ -2316,6 +2372,44 @@ pub(super) fn assignments_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_command_is_read_whole_for_what_cant_be_taken_back() {
+        let asks = |command: &str| {
+            let input = json!({ "command": command });
+            // What Desk shows of it: its first line, cut short.
+            let first = command.lines().next().unwrap_or_default();
+            let detail: String = first.chars().take(159).collect();
+            let tool = format!("Bash({detail})");
+            cant_be_undone(&workforce_desk::model::PendingApproval {
+                id: Uuid::new_v4(),
+                tool,
+                detail,
+                since: Utc::now(),
+                answerable: true,
+                choices: Vec::new(),
+                why: None,
+                options: None,
+                request: Some(workforce_desk::model::Request {
+                    tool: "Bash".into(),
+                    input,
+                    cwd: None,
+                    read_only: false,
+                }),
+                call: None,
+                agent: None,
+                cli_session: None,
+            })
+        };
+        assert!(asks("gh pr merge 7 --squash"));
+        assert!(asks("cd /work/web\ngh pr merge 7 --squash"));
+        assert!(asks("cd /work/web && \\\n  gh pr \\\n  merge 7 --squash"));
+        assert!(asks(&format!(
+            "cd /work/{} && gh pr merge 7",
+            "a".repeat(200)
+        )));
+        assert!(!asks("cargo test\ngit status"));
+    }
 
     #[test]
     fn the_jobs_held_go_with_a_call_to_a_machine_only_when_they_fit() {

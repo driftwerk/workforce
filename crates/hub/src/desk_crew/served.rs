@@ -23,7 +23,10 @@
 //! At Act fully in force ([`CrewHub::served_full`]) what its sessions ask
 //! doesn't come here: each request is decided by the boss's own decision
 //! call, made on its hub ([`super::remote_decide`]), and `crew.approve` is
-//! refused here.
+//! refused here. But the home's own boss of a machine's sessions answers
+//! the call that waits on its request, or, when none does (it asked the
+//! person, failed, or left it), allows it itself, held to what a decision
+//! call is ([`CrewHub::late_allow_refused`]).
 //!
 //! The boss here is a value the grant gives, `<hub>/<agent>`, never looked
 //! up by its scope or as one of this hub's agents, so a local overseer of
@@ -563,7 +566,40 @@ impl CrewHub {
             Ok(r) => r,
             Err(why) => return Some(refused(why)),
         };
-        self.relayed_decided_in_turn(&call.boss, group, approval, tool == "crew.approve", reason)
+        self.relayed_decided_in_turn(
+            &call.boss,
+            group,
+            approval,
+            tool == "crew.approve",
+            reason,
+            &call.input,
+        )
+    }
+
+    /// Why `call`, an allow from the home's own `boss` with no decision call
+    /// waiting on its request, isn't done
+    /// ([`CrewHub::late_allow_refused`]). A call that doesn't name a request
+    /// its session waits on now, or one that isn't the boss's to decide, is
+    /// refused too: nothing is allowed unchecked.
+    async fn late_allow_held(&self, call: &ServedCall, boss: &str) -> Option<String> {
+        const NOT_ITS: &str = "that isn't a request of a session you decide for now";
+        let id = |k: &str| call.input[k].as_str()?.trim().parse::<Uuid>().ok();
+        let (Some(session), Some(approval)) = (id("session_id"), id("approval_id")) else {
+            return Some(NOT_ITS.into());
+        };
+        let Some(view) = self
+            .desk
+            .view(session)
+            .ok()
+            .filter(|v| self.still_decides(v, boss))
+        else {
+            return Some(NOT_ITS.into());
+        };
+        let Some(p) = view.pending.as_ref().filter(|p| p.id == approval) else {
+            return Some("its session doesn't wait on that request now".into());
+        };
+        let why = self.late_allow_refused(&view, p, boss).await?;
+        Some(why.trim_end_matches('.').to_string())
     }
 
     async fn decide_served(
@@ -605,6 +641,11 @@ impl CrewHub {
         if matches!(tool, "crew.approve" | "crew.deny") && self.desk.boss_unbound(&boss) {
             match self.decided_in_turn(tool, call, group) {
                 Some(decided) => return decided,
+                None if tool == "crew.approve" && grant::is_home(&boss) => {
+                    if let Some(why) = self.late_allow_held(call, &boss).await {
+                        return refused(format!("Not allowed: {why}."));
+                    }
+                }
                 None if tool == "crew.approve" => {
                     return refused(
                         "At Act fully each request is decided by your decision call the moment \
