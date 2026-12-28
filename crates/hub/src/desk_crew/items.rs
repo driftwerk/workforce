@@ -697,6 +697,8 @@ impl CrewHub {
                 .as_ref()
                 .map(|(machine, id)| (*id, Some(machine.as_str())))
         });
+        // Its line stays the question asked ([`OpenItem::headline`]); what
+        // the session is opens its text, behind "more".
         if let Some((id, machine)) = about {
             new.text = self.opening_on(id, machine, &new.text).await;
         }
@@ -793,6 +795,7 @@ impl CrewHub {
         new.cant_decide = cant_decide;
         new.layout = open_item::AskLayout {
             question: some("question")
+                .or_else(|| about.map(|_| text.to_string()))
                 .map(|q| crew::one_line(&q, workforce_desk::update::QUESTION_CHARS)),
             points,
             recommended,
