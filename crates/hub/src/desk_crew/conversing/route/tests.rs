@@ -450,6 +450,10 @@ fn a_crew_calls_name_is_said_as_the_tool_and_word_that_make_it_once() {
         in_its_words("close it with crew.assignment, from crew.assignments or crew.logins"),
         "close it with crew.assignments (action close), from crew.assignments or crew.sessions (logins true)"
     );
+    assert_eq!(
+        in_its_words("its id, from crew.directives"),
+        "its id, from crew.preferences (of directives)"
+    );
 }
 
 /// A close Desk checks is the boss's own bookkeeping; a held order let go

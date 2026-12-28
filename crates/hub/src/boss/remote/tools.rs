@@ -28,7 +28,7 @@ use crate::boss::{newer_word, BossKey};
 use crate::boss_links::conversation::BossConversation;
 use crate::boss_links::route::{LinkCall, Unreached};
 use crate::boss_links::{links, merge, tools as classic};
-use crate::desk_crew::conversing::{all_in_its_words, plainly, route, schema, Call};
+use crate::desk_crew::conversing::{all_in_its_words, plainly, route, schema_served, Call};
 use crate::desk_crew::served::{SERVED_ACT, SERVED_READ};
 use crate::desk_crew::{asks_in_tool, cadence_tool};
 use crate::gateway::GatewayState;
@@ -56,8 +56,9 @@ const PICKS: [&str; 3] = ["action", "decision", "kind"];
 /// The fields of a local boss's tools that reach what a Desk elsewhere
 /// keeps for itself: another agent, the person's logins, tickets, Desk
 /// plans, a session handed between engines, a thread of its DM, the
-/// person's notifications.
-const LOCAL_ONLY: [&str; 12] = [
+/// person's notifications, several sessions closed at once, and a hold,
+/// which names one of the person's directives: it can list none.
+const LOCAL_ONLY: [&str; 16] = [
     "agent_id",
     "logins",
     "ticket",
@@ -70,6 +71,10 @@ const LOCAL_ONLY: [&str; 12] = [
     "thread",
     "notifications",
     "older_than",
+    "session_ids",
+    "directive_id",
+    "until",
+    "hold_met",
 ];
 
 /// The fields of a local boss's waits a boss of a Desk elsewhere isn't
@@ -127,6 +132,14 @@ fn call_of(name: &str, input: &Value) -> Result<Call, String> {
         "crew.ask_person" => Ok(Call::Act("crew.escalate", input.clone())),
         _ => route(name, input),
     }
+}
+
+/// Whether an engine serves the crew call named `call`; the rich blocks its
+/// own chat draws are read here.
+fn call_served(call: &str) -> bool {
+    call == crate::desk_crew::rich::NAME
+        || SERVED_READ.contains(&call)
+        || SERVED_ACT.contains(&call)
 }
 
 /// Whether an engine serves the crew call `call` is, or it is the boss's
@@ -556,7 +569,7 @@ fn input_schema(name: &str, engines: &[String]) -> Value {
         s["required"] = json!(["of"]);
         return s;
     }
-    let mut s = schema(name, workforce_desk::engine::startable);
+    let mut s = schema_served(name, workforce_desk::engine::startable, call_served);
     let session = json!({ "type": "string", "description": "A session as crew.sessions names it: <engine>/<id>" });
     if let Some(props) = s["properties"].as_object_mut() {
         for key in LOCAL_ONLY {
@@ -570,6 +583,10 @@ fn input_schema(name: &str, engines: &[String]) -> Value {
         // It has no list of its assignments: a refusal names the one it means.
         if let Some(replaces) = props.get_mut("replaces") {
             replaces["description"] = json!("The assignment (a:…, as a refusal names it) this takes over, with its job: its holder is told to stand down first, and this waits until it answers when it may have started");
+        }
+        // It closes none: what the field says a local boss may do then.
+        if let Some(done) = props.get_mut("done").filter(|_| name == "crew.control") {
+            done["description"] = json!("release: true only when the session's work is finished");
         }
         for key in ["session_id", "subject_id"] {
             if props.contains_key(key) {

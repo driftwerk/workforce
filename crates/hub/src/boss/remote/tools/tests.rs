@@ -1,4 +1,5 @@
 use super::*;
+use crate::boss::tools::tests::{unknown_options, unknown_tools};
 
 fn enum_of(schema: &Value, key: &str) -> Vec<String> {
     serde_json::from_value(schema["properties"][key]["enum"].clone()).unwrap_or_default()
@@ -110,23 +111,57 @@ fn a_remote_boss_is_offered_only_what_an_engine_serves_with_sessions_named_by_en
     }
 }
 
-/// It has fewer tools than a boss here: a field it shares with one never
-/// sends it to a tool it doesn't have (VEL-135).
+/// A field of a call no engine serves is one it could do nothing with:
+/// its tools take only what the calls they make do (VEL-135).
+#[test]
+fn a_remote_boss_is_offered_no_field_of_a_call_it_cant_make() {
+    let fields = |name| input_schema(name, &[])["properties"].clone();
+    let control = fields("crew.control");
+    for gone in ["login", "mode", "session_ids", "person_asked"] {
+        assert!(control.get(gone).is_none(), "control: {gone}");
+    }
+    for kept in ["action", "session_id", "prompt", "reason", "done", "job"] {
+        assert!(control.get(kept).is_some(), "control: {kept}");
+    }
+    let done = control["done"]["description"].as_str().unwrap();
+    assert!(!done.contains("close"), "{done}");
+    let send = fields("crew.send");
+    for gone in ["directive_id", "until", "hold_met"] {
+        assert!(send.get(gone).is_none(), "send: {gone}");
+    }
+    let read = fields("crew.read");
+    for gone in ["digest_id", "offset", "turns"] {
+        assert!(read.get(gone).is_none(), "read: {gone}");
+    }
+    for kept in ["session_id", "facet", "message_id", "rich_output"] {
+        assert!(read.get(kept).is_some(), "read: {kept}");
+    }
+    assert!(fields("crew.watch").get("minutes").is_some());
+    let start = input_schema("crew.start", &[]);
+    assert_eq!(start["required"], json!(["reason", "on"]));
+}
+
+/// It has fewer tools than a boss here, and fewer options: a field it
+/// shares with one never sends it to one it doesn't have (VEL-135).
 #[test]
 fn no_text_of_a_remote_bosss_tools_names_one_it_doesnt_have() {
     let store: Arc<dyn BossStore> = Arc::new(crate::boss::store::MemoryBossStore::default());
     let work = WorkTool::new(store, "allan");
-    let wrong: Vec<(&str, Vec<String>)> = NAMES
-        .into_iter()
-        .map(|name| {
-            let text = match name {
-                work::NAME => format!("{} {}", work.description(), work.input_schema()),
-                _ => format!("{} {}", describe(name), input_schema(name, &[])),
+    let tools = NAMES.map(|name| match name {
+        work::NAME => (name, work.input_schema()),
+        _ => (name, input_schema(name, &[])),
+    });
+    let wrong: Vec<(&str, Vec<String>)> = tools
+        .iter()
+        .map(|(name, input)| {
+            let said = match *name {
+                work::NAME => work.description(),
+                name => describe(name),
             };
-            (
-                name,
-                crate::boss::tools::tests::unknown_tools(&text, &NAMES),
-            )
+            let text = format!("{said} {input}");
+            let mut unknown = unknown_tools(&text, &NAMES);
+            unknown.extend(unknown_options(&text, &tools));
+            (*name, unknown)
         })
         .filter(|(_, unknown)| !unknown.is_empty())
         .collect();

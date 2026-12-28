@@ -44,6 +44,7 @@ use uuid::Uuid;
 use workforce_common::oversight::{Level, Runtime};
 use workforce_desk::assignment::{self, short, Assignment, AssignmentState, Job, Rule, Target};
 use workforce_desk::assignment_store::{Reserved, Restored, NEVER_WENT_IN};
+use workforce_desk::charge::{repo_name, RepoName};
 use workforce_desk::crew::{self, By, Event, Kind, Party, PartyKind};
 use workforce_desk::line::{Delivery, LineKind, LineMessage};
 use workforce_desk::model::{DeskEvent, SessionState};
@@ -51,7 +52,7 @@ use workforce_desk::open_item::{NewItem, OpenKind};
 use workforce_desk::update_cadence::Saying;
 
 use super::actions::{Action, Handout, Target as To, STATUS_QUESTION};
-use super::job_finished::{checkable, named_as, with_named, Finished};
+use super::job_finished::{checkable, named_as, needs_host, with_named, Finished};
 use super::picture::Deciding;
 use super::refusal::{Refusal, Refused};
 use super::CrewHub;
@@ -61,7 +62,7 @@ pub(crate) const CLOSE: &str = "crew.assignment";
 /// The boss's tool that lists them.
 pub(crate) const LIST: &str = "crew.assignments";
 
-pub(crate) const CLOSE_DESCRIPTION: &str = "Close one of your assignments (id, as a:… from crew.assignments) once its work is finished: state done; note says why, in a sentence the person reads. Desk checks first, and never closes one on your word alone: a merge by its pull request, named by number, merged on GitHub; a ticket's job, or other work whose order handed out a ticket, by that ticket having moved to Done since it was sent. Its session isn't told. When it isn't finished or that can't be checked, it stays open and you are told why: the person can close it. state release lets a held one go to its new holder once you know its old holder didn't start it.";
+pub(crate) const CLOSE_DESCRIPTION: &str = "Close one of your assignments (id, as a:… from crew.assignments) once its work is finished: state done; note says why, in a sentence the person reads. Desk checks first, and never closes one on your word alone: a merge its order asked for alone, by its pull request, named by number, merged on GitHub; a ticket's job, or other work whose order handed out a ticket, by that ticket having been moved to Done in Desk since it was sent, not in Jira, Linear or GitHub. Its session isn't told. When it isn't finished or that can't be checked, it stays open and you are told why: the person can close it. state release lets a held one go to its new holder once you know its old holder didn't start it.";
 pub(crate) const LIST_DESCRIPTION: &str = "Your assignments: every job you gave a session (each order that declared its job), with who holds it, when it was sent, delivered and answered, and whether it can be undone. With all, the last day's closed ones too. A job one session holds isn't given to another: move it with crew.nudge's replaces.";
 
 /// How long a held assignment waits for its old holder to answer its
@@ -626,10 +627,47 @@ impl CrewHub {
         (repo, place)
     }
 
-    /// The repository `session` works in, with the host its origin names.
-    async fn origin_of(&self, session: Option<Uuid>) -> Option<workforce_desk::charge::RepoName> {
-        let (desk, session) = (self.desk.clone(), session?);
-        tokio::task::spawn_blocking(move || desk.origin_of_session(session))
+    /// The repository `action`'s order is done in, with the host its origin
+    /// names: its session's (`session`), or that of the folder it starts
+    /// one in.
+    async fn origin_of(&self, action: &Action, session: Option<Uuid>) -> Option<RepoName> {
+        let folder = match action {
+            Action::StartSession { folder, .. }
+            | Action::AssignTicket {
+                to: Handout::NewSession { folder, .. },
+                ..
+            } => Some(folder.clone()),
+            _ => None,
+        };
+        let desk = self.desk.clone();
+        tokio::task::spawn_blocking(move || match (session, folder) {
+            (Some(s), _) => desk.origin_of_session(s),
+            (None, Some(f)) => workforce_desk::Desk::origin_of_folder(&f),
+            (None, None) => None,
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    /// The repository `machine`'s session `id` works in, with the host its
+    /// remote names, as Desk there says it to the boss `boss`. None when it
+    /// doesn't say in a short while: its order goes all the same.
+    async fn origin_on(&self, boss: &str, machine: &str, id: Uuid) -> Option<RepoName> {
+        let read = async {
+            let listed = self
+                .machine_sessions_within(machine, None, boss, json!({ "ids": [id] }))
+                .await
+                .ok()?;
+            let sessions: Vec<crew::MachineSession> = serde_json::from_value(listed).ok()?;
+            let at = sessions.into_iter().find(|s| s.id == id)?.cwd;
+            let folder = self
+                .machine_ask(machine, boss, "desk.folders", json!({ "path": at }))
+                .await
+                .ok()?;
+            repo_name(folder["remote"].as_str()?)
+        };
+        tokio::time::timeout(super::machine_grants::MACHINE_READ_WITHIN, read)
             .await
             .ok()
             .flatten()
@@ -826,7 +864,11 @@ impl CrewHub {
         a.urgent = order.urgent;
         a.claims = true;
         a.turn = self.current_turn();
-        let named = named_as(&order.job, self.origin_of(s).await.as_ref(), old.as_ref());
+        let named = named_as(
+            &order.job,
+            self.origin_of(action, s).await.as_ref(),
+            old.as_ref(),
+        );
         a.action = Some(with_named(sent_as(action), named.as_ref()));
         let mut guard = None;
         let mut moving = None;
@@ -1231,11 +1273,16 @@ impl CrewHub {
         a.urgent = order.urgent;
         a.claims = true;
         a.turn = self.current_turn();
+        // Asked only for what a close reads it for, as it is a trip there.
+        let origin = match needs_host(&order.job) {
+            true => self.origin_on(boss, machine, id).await,
+            false => None,
+        };
         // Relayed, so it carries no line message here: never settled as
         // unsent for that ([`workforce_desk::DeskStore::assignments_reconcile`]).
         let kept = with_named(
             json!({ "tool": tool, "input": relayed_input(input, None), "machine": machine }),
-            named_as(&order.job, None, old.as_ref()).as_ref(),
+            named_as(&order.job, origin.as_ref(), old.as_ref()).as_ref(),
         );
         a.action = Some(kept.clone());
         if let Some(o) = &old {

@@ -246,16 +246,21 @@ async fn a_conversation_boss_has_its_twenty_tools_and_none_of_the_classic_ones()
 /// boss can't do what it is told to (VEL-135).
 #[tokio::test(flavor = "multi_thread")]
 async fn no_text_of_a_conversation_bosss_tools_names_one_it_doesnt_have() {
-    use crate::boss::tools::{tests::unknown_tools, NAMES};
+    use crate::boss::tools::tests::{unknown_options, unknown_tools};
+    use crate::boss::tools::NAMES;
     with_stores(|pool, store| async move {
         let dir = tempfile::tempdir().unwrap();
         let b = Boss::new(dir.path(), pool, store, &conversing("act", "nudge = true")).await;
-        let wrong: Vec<(&str, Vec<String>)> = NAMES
-            .into_iter()
-            .map(|name| {
+        let input = |name| b.overseer.tools.get(name).unwrap().input_schema();
+        let tools = NAMES.map(|name| (name, input(name)));
+        let wrong: Vec<(&str, Vec<String>)> = tools
+            .iter()
+            .map(|(name, input)| {
                 let t = b.overseer.tools.get(name).unwrap();
-                let text = format!("{} {}", t.description(), t.input_schema());
-                (name, unknown_tools(&text, &NAMES))
+                let text = format!("{} {input}", t.description());
+                let mut unknown = unknown_tools(&text, &NAMES);
+                unknown.extend(unknown_options(&text, &tools));
+                (*name, unknown)
             })
             .filter(|(_, unknown)| !unknown.is_empty())
             .collect();

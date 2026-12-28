@@ -501,7 +501,9 @@ impl Desk {
         Self::origin_of_folder(&self.view(id).ok()?.cwd)
     }
 
-    fn origin_of_folder(folder: &str) -> Option<charge::RepoName> {
+    /// The repository `folder` here is a checkout of, with the host its
+    /// `origin` names.
+    pub fn origin_of_folder(folder: &str) -> Option<charge::RepoName> {
         let own = charge::own_folder(std::path::Path::new(folder));
         git_line_within(
             &own,

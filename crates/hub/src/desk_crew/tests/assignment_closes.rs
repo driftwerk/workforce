@@ -10,11 +10,15 @@ use workforce_agent::runner::CURRENT_USER_ID;
 use workforce_desk::account;
 use workforce_desk::assignment::{short, Assignment, AssignmentState, Job};
 use workforce_desk::assignment_store::Reserved;
-use workforce_desk::board::TicketState;
+use workforce_desk::board::{System, TicketState};
 use workforce_desk::model::PendingApproval;
 use workforce_desk::{Move, NewBoard, NewTicket, TicketView};
 use workforce_postgres::PostgresPool;
 
+use super::super::actions::{Action, Target};
+use super::super::assignments::{Declared, Order};
+use super::super::relay::RelayAnswer;
+use super::super::served::ServedStatus;
 use super::assignments::{moved_and_held, session_in, told};
 use super::conversing::{conversing, with_stores, Boss};
 use super::conversing_machines::acme_boss_running;
@@ -159,7 +163,11 @@ async fn keep(d: &Desk, a: &Assignment) {
 /// order keeps it.
 fn job_of(agent: &str, kind: &str, key: &str, mut action: Value) -> Assignment {
     action["job"] = json!({ "key": key, "host": "github.com" });
-    let mut a = Assignment::new(agent, Uuid::new_v4(), "See it through.");
+    let words = match kind {
+        "merge" => format!("Merge {key}. Watch it through."),
+        _ => "See it through.".into(),
+    };
+    let mut a = Assignment::new(agent, Uuid::new_v4(), &words);
     let job = Job::new(kind, "acme/web", key).unwrap();
     a.job = Some(job.said());
     a.job_key = Some(job.as_key());
@@ -201,6 +209,29 @@ async fn to_done(d: &Desk, t: &TicketView, by: &By) {
         after: None,
     };
     d.move_ticket(t.ticket.id, done, by).await.unwrap();
+}
+
+/// Waits until `t`'s history has a move of it.
+async fn move_in_history(d: &Desk, t: &TicketView) {
+    eventually("the move in its history", async || {
+        let page = d.ticket_history(t.ticket.id, None, 100).await.unwrap();
+        page.events
+            .iter()
+            .any(|e| e.kind == Kind::TicketMoved)
+            .then_some(())
+    })
+    .await;
+}
+
+/// `t`, as the issue `key` pulled from Jira.
+async fn from_jira(d: &Desk, t: &TicketView, key: &str) {
+    let mut t = d.store().ticket(t.ticket.id).await.unwrap().unwrap();
+    t.external = serde_json::from_value(json!({
+        "system": "jira", "key": key, "url": format!("https://acme.example/{key}"),
+        "remoteUpdatedAt": chrono::Utc::now(), "synced": true, "link": Uuid::new_v4()
+    }))
+    .unwrap();
+    d.store().put_ticket(&mut t).await.unwrap();
 }
 
 /// How an order that handed out `t` is kept.
@@ -423,6 +454,12 @@ async fn a_merge_closes_only_when_github_says_it_merged() {
         assert_eq!(kept(&b, &merged).await.state, AssignmentState::Done);
         let again = close(&b, &merged, "done").await.unwrap_err();
         assert!(again.contains("isn't one of your open"), "{again}");
+
+        // The same merge, with a release to dispatch after it.
+        let mut more = job_of("desk", "merge", "#1", json!({ "tool": "crew.resume" }));
+        more.text = "Merge #1, then dispatch release 4.".into();
+        keep(&b.d, &more).await;
+        stays_open(&b, &more, "merge of #1 and nothing else").await;
     })
     .await;
 }
@@ -525,6 +562,11 @@ async fn a_done_ticket_closes_what_handed_it_out_but_never_a_merge() {
         for a in &merges {
             stays_open(&b, a, "doesn't name its pull request by number").await;
         }
+        // Nor what is only like a merge, its pull request open or merged.
+        for (kind, key) in [("land", "#2"), ("squash", "#2"), ("post-merge", "#1")] {
+            let a = holds_by(&b.d, "desk", kind, key, handing_out(&t)).await;
+            stays_open(&b, &a, "isn't plainly the merge of a pull request").await;
+        }
         close(&b, &release, "done").await.unwrap();
         assert_eq!(kept(&b, &release).await.state, AssignmentState::Done);
     })
@@ -554,15 +596,14 @@ async fn a_done_ticket_that_doesnt_show_the_job_finished_closes_nothing() {
 
         // Another board's ticket is the issue VEL-1 too.
         let twin = ticket(&b.d, board(&b.d, "WEB", None).await).await;
-        let mut twin = b.d.store().ticket(twin.ticket.id).await.unwrap().unwrap();
-        twin.external = serde_json::from_value(json!({
-            "system": "jira", "key": "VEL-1", "url": "https://acme.example/VEL-1",
-            "remoteUpdatedAt": chrono::Utc::now(), "synced": true, "link": Uuid::new_v4()
-        }))
-        .unwrap();
-        b.d.store().put_ticket(&mut twin).await.unwrap();
+        from_jira(&b.d, &twin, "VEL-1").await;
         let named = holds(&b.d, "desk", "ticket", "VEL-1").await;
         stays_open(&b, &named, "more than one ticket has the key VEL-1").await;
+        // The one it handed out is known by its id, whatever others share
+        // its key.
+        let handed = holds_by(&b.d, "desk", "release", "4", handing_out(&t)).await;
+        close(&b, &handed, "done").await.unwrap();
+        assert_eq!(kept(&b, &handed).await.state, AssignmentState::Done);
 
         // Put in Done with no move of it kept, then reordered by the
         // person: they aren't who moved it.
@@ -671,6 +712,17 @@ async fn at_suggest_or_with_messages_off_it_closes_none() {
             a.session = live.id;
             keep(&b.d, &a).await;
             stays_open(&b, &a, "Tell the person instead").await;
+            // Letting a held one go sends it, so it takes the same.
+            let mut held = job_of("desk", "release", "4", json!({ "tool": "crew.nudge" }));
+            held.session = live.id;
+            held.state = AssignmentState::Held;
+            // Held for a holder still there: Desk doesn't send it itself.
+            held.replaces = Some(a.id);
+            held.sent_at = chrono::Utc::now();
+            keep(&b.d, &held).await;
+            let refused = close(&b, &held, "release").await.unwrap_err();
+            assert!(refused.starts_with("Not done: "), "{refused}");
+            assert_eq!(kept(&b, &held).await.state, AssignmentState::Held);
             if level == "suggest" {
                 let gone = holds(&b.d, "desk", "merge", "#3").await;
                 stays_open(&b, &gone, "you suggest; the person decides").await;
@@ -759,6 +811,176 @@ async fn its_list_says_only_what_it_can_do() {
             let text = format!("{} {}", t.description(), t.input_schema());
             assert!(!text.contains("replaces"), "{name}: {text}");
         }
+    })
+    .await;
+}
+
+/// A ticket pulled from Jira is in Done from when Desk read it there, which
+/// says nothing of when it was finished: only a move made here does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_ticket_finished_in_jira_closes_nothing_and_one_moved_here_does() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let gh = github().await;
+        let b = boss(dir.path(), pool, store, "act", &gh).await;
+        let acm = board(&b.d, "ACM", None).await;
+        let jira = By {
+            party: workforce_desk::board_sync::remote_party(System::Jira, "VEL"),
+            ..By::you()
+        };
+
+        let pulled = ticket(&b.d, acm).await;
+        from_jira(&b.d, &pulled, "VEL-1").await;
+        to_done(&b.d, &pulled, &jira).await;
+        move_in_history(&b.d, &pulled).await;
+        let a = holds(&b.d, "desk", "ticket", "VEL-1").await;
+        stays_open(&b, &a, "can't tell when it was finished there").await;
+
+        // In Done already as it was imported: no move of it is kept.
+        let imported = ticket(&b.d, acm).await;
+        from_jira(&b.d, &imported, "VEL-2").await;
+        let id = imported.ticket.id;
+        let mut done = b.d.store().ticket(id).await.unwrap().unwrap();
+        done.state = TicketState::Done;
+        done.state_at = chrono::Utc::now();
+        b.d.store().put_ticket(&mut done).await.unwrap();
+        let a = holds(&b.d, "desk", "ticket", "VEL-2").await;
+        stays_open(&b, &a, "can't tell when it was finished there").await;
+
+        let here = ticket(&b.d, acm).await;
+        from_jira(&b.d, &here, "VEL-3").await;
+        to_done(&b.d, &here, &By::you()).await;
+        move_in_history(&b.d, &here).await;
+        let a = holds(&b.d, "desk", "ticket", "VEL-3").await;
+        close(&b, &a, "done").await.unwrap();
+        assert_eq!(kept(&b, &a).await.state, AssignmentState::Done);
+    })
+    .await;
+}
+
+/// An order declaring the merge of `key` in `target`.
+fn merging(target: &str, key: &str) -> Order {
+    Order {
+        job: Declared::Job {
+            kind: "merge".into(),
+            target: Some(target.into()),
+            key: key.into(),
+        },
+        ..Default::default()
+    }
+}
+
+/// The boss's live job `key`, as its order was kept.
+async fn job_kept(b: &Boss, key: &str) -> Assignment {
+    let live = b.d.store().assignments_of("desk", true).await.unwrap();
+    live.into_iter()
+        .find(|a| a.job_key.as_deref() == Some(key))
+        .unwrap_or_else(|| panic!("{key} isn't kept"))
+}
+
+/// A merge as its order is really sent keeps how its pull request and its
+/// repository's host were named, which its close is checked by: the
+/// session's own repository's host, or that of the folder one starts in.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merge_sent_to_a_session_here_closes_by_what_its_order_kept() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let gh = github().await;
+        let b = boss(dir.path(), pool, store, "act", &gh).await;
+        b.open_dm();
+        let web = dir.path().join("web");
+        super::act_fully::repo(&web, "git@github.com:acme/web.git");
+        let by = || b.crew.by_overseer("It is green.").unwrap();
+        for (target, n) in [("acme/web", 1), ("acme/api", 2)] {
+            let s = session_in(&b.d, dir.path(), "web", &format!("web-{n}")).await;
+            let nudge = Action::Nudge {
+                to: Target::Session(s.id),
+                message: format!("Merge #{n}."),
+                reply_to: None,
+            };
+            let order = merging(target, &format!("#{n}"));
+            b.crew.perform_with(&nudge, by(), &order).await.unwrap();
+        }
+        let ours = job_kept(&b, "acme/web/merge/1").await;
+        close(&b, &ours, "done").await.unwrap();
+        assert_eq!(kept(&b, &ours).await.state, AssignmentState::Done);
+        // Another repository than its session's, its host said by nobody.
+        let other = job_kept(&b, "acme/api/merge/2").await;
+        let refused = close(&b, &other, "done").await.unwrap_err();
+        assert!(refused.contains("host Desk doesn't know"), "{refused}");
+
+        // One started for it, reserved as it would be.
+        let start = Action::StartSession {
+            folder: web.to_string_lossy().into_owned(),
+            goal: "Merge #3.".into(),
+            name: None,
+            engine: None,
+            model: None,
+            view: None,
+            worktree: None,
+            fresh: true,
+            review_of: None,
+            pull: None,
+        };
+        let order = merging("acme/web", "#3");
+        let reserved = b.crew.assign_before(&start, &by(), &order).await;
+        assert!(reserved.is_ok());
+        let new = job_kept(&b, "acme/web/merge/3").await;
+        assert_eq!(new.action.unwrap()["job"]["host"], "github.com");
+    })
+    .await;
+}
+
+/// One relayed to a machine keeps the host its Desk says the session's
+/// repository is on; what it doesn't say isn't taken for GitHub.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merge_relayed_to_a_machine_closes_by_the_host_its_desk_says() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let gh = github().await;
+        let b = boss(dir.path(), pool, store, "act", &gh).await;
+        let [web, lab, mute] = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
+        let crew = Arc::clone(&b.crew);
+        let poller = tokio::spawn(async move {
+            loop {
+                for c in crew.relay_take(Duration::from_millis(200)).await {
+                    let body = match (c.tool.as_str(), c.input["path"].as_str()) {
+                        ("desk.sessions", _) => json!([
+                            { "id": web, "cwd": "/work/web" },
+                            { "id": lab, "cwd": "/work/lab" },
+                        ]),
+                        ("desk.folders", Some("/work/web")) => {
+                            json!({ "remote": "github.com/acme/web" })
+                        }
+                        ("desk.folders", _) => json!({ "remote": "gitlab.com/acme/web" }),
+                        _ => json!({ "done": "done" }),
+                    };
+                    let status = ServedStatus::Ok;
+                    crew.relay_answer(c.id, RelayAnswer { status, body });
+                }
+            }
+        });
+        eventually("Desk relaying", async || b.crew.relaying().then_some(())).await;
+        let mut sent = Vec::new();
+        for (session, n) in [(web, 1), (lab, 2), (mute, 3)] {
+            let input = json!({
+                "session_id": session, "message": format!("Merge #{n}."), "reason": "Green.",
+                "job": { "kind": "merge", "target": "acme/web", "key": format!("#{n}") },
+            });
+            let relayed = b
+                .crew
+                .assign_relayed("desk", "devbox", session, "crew.nudge", &input)
+                .await
+                .unwrap()
+                .expect("a job");
+            b.crew.assign_relayed_done(relayed.id, true).await;
+            sent.push(b.d.store().assignment(relayed.id).await.unwrap().unwrap());
+        }
+        poller.abort();
+        close(&b, &sent[0], "done").await.unwrap();
+        assert_eq!(kept(&b, &sent[0]).await.state, AssignmentState::Done);
+        stays_open(&b, &sent[1], "isn't on GitHub").await;
+        stays_open(&b, &sent[2], "host Desk doesn't know").await;
     })
     .await;
 }

@@ -470,8 +470,28 @@ pub(crate) fn plainly(call: &str) -> &'static str {
 /// The input `tool` takes: the word that picks its crew call, and every
 /// field the calls it picks between take.
 pub(crate) fn schema(tool: &str, engines: impl Fn() -> Vec<&'static str>) -> Value {
+    schema_served(tool, engines, |_| true)
+}
+
+/// [`schema`], with the fields only of the crew calls `served` serves, and
+/// of the boss's own bookkeeping: a field of any other would be one its
+/// boss can do nothing with.
+pub(crate) fn schema_served(
+    tool: &str,
+    engines: impl Fn() -> Vec<&'static str>,
+    served: impl Fn(&str) -> bool,
+) -> Value {
+    let own = |call: &str| {
+        routes(tool).is_some_and(|r| {
+            r.calls
+                .iter()
+                .any(|(_, c, k)| *c == call && *k == Kind::Own)
+        })
+    };
+    let one = crew_calls(tool).len() == 1;
     let calls: Vec<Value> = crew_calls(tool)
         .into_iter()
+        .filter(|call| own(call) || served(call))
         .map(|call| match call {
             watches::WATCH | watches::WATCHES => crate::boss::watch::schema(call),
             _ => tools::schema(call, &engines),
@@ -499,8 +519,8 @@ pub(crate) fn schema(tool: &str, engines: impl Fn() -> Vec<&'static str>) -> Val
                 .map(Value::from)
                 .collect()
         }
-        (None, [one]) if tool != "crew.sessions" => {
-            one["required"].as_array().cloned().unwrap_or_default()
+        (None, [call]) if one && tool != "crew.sessions" => {
+            call["required"].as_array().cloned().unwrap_or_default()
         }
         (None, _) => required_of(tool).iter().map(|f| Value::from(*f)).collect(),
     };
@@ -571,6 +591,7 @@ fn its_name(call: &str) -> Option<String> {
     // Made by a tool that picks its call by more than one word.
     match call {
         tools::LOGINS => return Some("crew.sessions (logins true)".into()),
+        directives::NAME => return Some("crew.preferences (of directives)".into()),
         "crew.ask_session" => return Some("crew.send (kind ask)".into()),
         "crew.account" | "crew.activity" => return Some("crew.read".into()),
         _ => {}

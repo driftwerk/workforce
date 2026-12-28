@@ -29,3 +29,25 @@ pub(crate) fn unknown_tools(text: &str, names: &[&str]) -> Vec<String> {
         .map(str::to_string)
         .collect()
 }
+
+/// The options `text` points to, as `crew.sessions (logins true)` does,
+/// that the tool it names doesn't take: `tools`, each with its input.
+pub(crate) fn unknown_options(text: &str, tools: &[(&str, serde_json::Value)]) -> Vec<String> {
+    let pointed = regex::Regex::new(r"\b(crew\.[a-z_]+) \(([a-z_]+) ([a-z_]+)\)").unwrap();
+    pointed
+        .captures_iter(text)
+        // "crew.machines (like devbox)" names no option.
+        .filter(|c| &c[2] != "like")
+        .filter(|c| {
+            let Some((_, input)) = tools.iter().find(|(name, _)| *name == &c[1]) else {
+                return true;
+            };
+            let option = &input["properties"][&c[2]];
+            !match option["enum"].as_array() {
+                Some(values) => values.iter().any(|v| *v == c[3]),
+                None => option["type"] == "boolean" && matches!(&c[3], "true" | "false"),
+            }
+        })
+        .map(|c| c[0].to_string())
+        .collect()
+}

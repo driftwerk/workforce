@@ -40,7 +40,8 @@ use crate::boss::tools::allowed::{allowed, Acting, Allowed, Control, Recipient, 
 use crate::boss::{newer_word, person, slack};
 
 pub(crate) use route::{
-    all_in_its_words, cleans_up, in_its_words, plainly, route, schema, Call, REWORDED,
+    all_in_its_words, cleans_up, in_its_words, plainly, route, schema, schema_served, Call,
+    REWORDED,
 };
 
 /// What the boss tells the person with `crew.tell_person`: `text`, in the
