@@ -1141,7 +1141,8 @@ impl Desk {
             tokio::time::sleep(HOME_WAIT_EVERY).await;
             waiting = unheard();
         }
-        tracing::info!(%id, tool, waited_ms = came.elapsed().as_millis() as u64, heard = !waiting, "a session's call waited for its boss's home to be heard from");
+        let heard = self.full_of(&boss).unbound;
+        tracing::info!(%id, tool, waited_ms = came.elapsed().as_millis() as u64, heard, "a session's call waited for its boss's home to be heard from");
         Some((until, judged.filter(|_| waiting)))
     }
 
@@ -1192,20 +1193,20 @@ impl Desk {
     /// didn't act fully when it was looked at ([`Shipped::NotFully`]), once
     /// it would run all the same: that boss may act fully by now, or have
     /// since. So it is read as for one that does, whatever is so now: its
-    /// checks are never left unread for two looks that said otherwise.
-    /// `until` as for [`Self::ship_check_by`].
+    /// checks are never left unread for two looks that said otherwise. One
+    /// whose checks aren't read by `until` doesn't run.
     pub(crate) async fn ship_check_late(
         &self,
         id: Uuid,
         tool: &str,
         input: &serde_json::Value,
         boss: &str,
-        until: Option<tokio::time::Instant>,
+        until: tokio::time::Instant,
     ) -> Option<ServedCheck> {
         let command = ships(tool, input)?;
         let group = self.full_of(boss).group;
         let gate = self.ship_gate(id, command, boss, group.as_deref());
-        read_by(id, until, gate).await.unwrap_or_else(Some)
+        read_by(id, Some(until), gate).await.unwrap_or_else(Some)
     }
 
     /// What becomes of `id`'s call of `tool` with `input` before it runs,
@@ -1225,13 +1226,7 @@ impl Desk {
     ) -> Option<ServedCheck> {
         match self.shipped(id, tool, input).await {
             Shipped::Checked(checked) => checked,
-            // Not heard from its home just now: its calls that ran may still
-            // be running, and one of them merges.
-            Shipped::NotFully(boss) => {
-                let judge = self.0.full_judge.lock().clone();
-                judge.and_then(|j| j.held_back(&boss, id))?;
-                self.ship_check_late(id, tool, input, &boss, None).await
-            }
+            Shipped::NotFully(_) => None,
         }
     }
 
@@ -1890,7 +1885,7 @@ async fn read_by<T>(
         return Ok(reading.await);
     };
     tokio::time::timeout_at(until, reading).await.map_err(|_| {
-        tracing::warn!(%id, "a merge or push wasn't checked in time after its boss's home was waited for: it doesn't run");
+        tracing::warn!(%id, "a merge or push wasn't checked in time: it doesn't run");
         ServedCheck::Wait(NOT_READ_IN_TIME.into())
     })
 }
@@ -1907,11 +1902,11 @@ const HOME_WAIT: std::time::Duration = std::time::Duration::from_secs(4);
 /// How long after its hook came all that is read for a call that may have
 /// waited so is read, the wait and GitHub's answers together: within the
 /// pre-tool hook's 10 s, so the session hears why it didn't run.
-const HOOK_BY: std::time::Duration = std::time::Duration::from_secs(9);
+pub(super) const HOOK_BY: std::time::Duration = std::time::Duration::from_secs(9);
 /// What a call not checked by then is told.
-const NOT_READ_IN_TIME: &str = "Not run: Desk couldn't finish checking this call in time, after it \
-     waited to hear from the computer its boss runs on. Nobody refused it, and there is nothing for \
-     the person to answer. Wait about 30 seconds, then try the same call again.";
+const NOT_READ_IN_TIME: &str = "Not run: Desk couldn't finish checking this call in time. Nobody \
+     refused it, and there is nothing for the person to answer. Wait about 30 seconds, then try \
+     the same call again.";
 /// How often whether it is heard is looked at meanwhile.
 const HOME_WAIT_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
 

@@ -2887,17 +2887,6 @@ async fn a_merge_whose_check_failed_never_runs_whenever_act_fully_changes() {
             }
         }
 
-        // The same of a merge a script of its runs, by the `gh` it finds,
-        // while its home isn't heard from.
-        looks.follow(Script {
-            at: u32::MAX,
-            lapses: false,
-            back: Some(charge::HeldBack::LinkDown),
-        });
-        let token = d.0.state.lock().live[&s].token.clone();
-        let said = d.gh_asked(s, &token, &merge).await.unwrap();
-        assert!(said.is_some_and(|why| why.contains("Checks failed")));
-
         // Its check passed, and it acts fully throughout: it runs, so what
         // refused it above was its check.
         std::fs::write(base.join("says"), "success").unwrap();
@@ -2942,7 +2931,8 @@ impl charge::FullJudge for HeardAsAsked {
 }
 
 /// A home heard from just as the wait for it ends lets no merge run whose
-/// check failed.
+/// check failed. A guard: what shows that such a merge is checked is
+/// [`a_merge_whose_check_failed_never_runs_whenever_act_fully_changes`].
 #[tokio::test(flavor = "multi_thread")]
 async fn a_home_heard_as_the_wait_for_it_ends_lets_no_failed_merge_run() {
     with_test_pool(build_pool, |pool| async move {
@@ -2992,6 +2982,119 @@ async fn a_call_isnt_held_up_for_clocks_too_far_apart() {
         let why = said["permissionDecisionReason"].as_str().unwrap();
         assert!(why.contains("the clocks of this machine"), "{why}");
         assert!(took < HOME_WAIT - Duration::from_secs(1), "{took:?}");
+    })
+    .await;
+}
+
+/// Sarah acting fully only once a call was judged as one of hers
+/// ([`Desk::served_refuses`]): after its merge or push was passed over.
+struct OnceJudged(Desk);
+
+impl charge::FullJudge for OnceJudged {
+    fn full_of(&self, _: &str) -> Option<charge::FullGrant> {
+        let judged = self
+            .0
+             .0
+            .served_judged
+            .load(std::sync::atomic::Ordering::SeqCst);
+        (judged > 0).then(|| charge::FullGrant {
+            unbound: true,
+            ..Default::default()
+        })
+    }
+    fn holds(&self, _: &str, _: Uuid) -> bool {
+        true
+    }
+    fn held_back(&self, _: &str, _: Uuid) -> Option<charge::HeldBack> {
+        None
+    }
+    fn unbound_now(&self, _: &str) -> bool {
+        true
+    }
+    fn acts_on_its_own_now(&self, _: &str) -> bool {
+        false
+    }
+}
+
+/// What the hook says of `command`, Act fully turned on only after it was
+/// passed over: its decision (allowed when it says none) and why.
+async fn passed_over(d: &Desk, s: Uuid, command: &str) -> (String, String) {
+    d.0.served_judged
+        .store(0, std::sync::atomic::Ordering::SeqCst);
+    let said = hook(d, s, unasked(command)).await;
+    let said = |k: &str| said["hookSpecificOutput"][k].as_str().map(str::to_string);
+    (
+        said("permissionDecision").unwrap_or("allow".into()),
+        said("permissionDecisionReason").unwrap_or_default(),
+    )
+}
+
+/// A merge passed over, then checked, is answered within the hook's time
+/// though its boss's home wasn't waited for: not read by then, it doesn't
+/// run.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merge_checked_late_and_not_in_time_doesnt_run() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let web = pushing_repo(&base, "web", "git@github.com:acme/web.git", Some("main"));
+        let o = quick_gh(&base);
+        workforce_common::executable::write(
+            &base.join("tools").join("gh"),
+            "#!/bin/sh\nsleep 25\necho '{\"check_runs\":[],\"statuses\":[]}'\n",
+        )
+        .unwrap();
+        let d = desk_on(pool, o).await;
+        d.judge_full_with(Arc::new(OnceJudged(d.clone())));
+        let s = homes_session(&d, &web).await;
+        let merge = format!(
+            "gh pr merge 7 --squash --match-head-commit {}",
+            "1".repeat(40)
+        );
+        let began = std::time::Instant::now();
+        let said = passed_over(&d, s, &merge).await;
+        let took = began.elapsed();
+        assert_eq!(said, ("deny".into(), NOT_READ_IN_TIME.into()));
+        assert!(took < Duration::from_secs(22), "not waited for: {took:?}");
+    })
+    .await;
+}
+
+/// A push straight to a protected default branch, passed over the same way,
+/// is still its boss's to decide by the person's standing orders.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_push_passed_over_is_still_asked_by_the_persons_standing_orders() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let web = pushing_repo(&base, "web", "git@github.com:acme/web.git", Some("main"));
+        let rules = r#"[{"type":"pull_request","parameters":{}}]"#;
+        let tools = gh_answering(&base, &[("repos/acme/web/rules/branches/main", rules)]);
+        let mut o = options(&base);
+        o.env
+            .insert("PATH".into(), format!("{}:/usr/bin:/bin", tools.display()));
+        let d = desk_on(pool, o).await;
+        d.boss_bounds_with(crate::charge::Bounds {
+            home: base.clone(),
+            ..Default::default()
+        });
+        d.judge_full_with(Arc::new(OnceJudged(d.clone())));
+        let s = homes_session(&d, &web).await;
+        let push = "git push origin HEAD:main";
+        assert_eq!(passed_over(&d, s, push).await.0, "allow", "no order");
+        d.store()
+            .item_open(&crate::open_item::NewItem::ask(
+                "home/sarah",
+                crate::open_item::OpenKind::Order,
+                None,
+                "Push nothing to main until I say so.",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            passed_over(&d, s, push).await,
+            ("ask".into(), crate::plan::PUSH_DIRECTED.into())
+        );
     })
     .await;
 }

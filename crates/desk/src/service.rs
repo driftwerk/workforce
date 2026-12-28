@@ -7800,15 +7800,16 @@ impl Desk {
         };
         // A served boss's merge or push passed over above, as that boss
         // didn't act fully just then, and about to run all the same: checked
-        // now. One the person allowed is theirs, unless it acts fully now.
+        // now, within the hook's time. One the person allowed is theirs to
+        // run unchecked, unless its boss acts fully now.
         let late = match (&hook, unread) {
             (Hook::ToolStart { call, input, .. }, Some(boss))
                 if served.is_none()
                     && crate::grant::is_served(&boss)
                     && (!allowed || self.acts_fully(&boss)) =>
             {
-                self.ship_check_late(id, &call.tool, input, &boss, until)
-                    .await
+                let by = came + charge::HOOK_BY;
+                self.ship_check_late(id, &call.tool, input, &boss, by).await
             }
             _ => None,
         };

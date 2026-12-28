@@ -1620,6 +1620,127 @@ async fn a_take_held_up_while_off_was_heard_late_never_puts_act_fully_back() {
     .await;
 }
 
+/// Her home said off, on and off again, and devbox's hub restarted: that it
+/// was on, come only now, waits for what was kept, which is the last off,
+/// and doesn't put Act fully back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_take_sent_before_off_doesnt_count_after_the_machines_hub_restarts() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let kept = pool.clone();
+        let mut b = Devbox::start(dir.path(), pool).await;
+        b.lapse().await;
+        let mut client = kept.get().await.unwrap();
+        let sent = chrono::Utc::now().timestamp_millis();
+        for sent in [sent - 200, sent] {
+            let off = json!({"inForce": false, "sentAt": sent});
+            let out = b.post(TAKE, counted(off)).await;
+            assert_eq!(out["body"]["offKept"], true, "{out}");
+        }
+
+        // What was kept can't be read yet.
+        let held = client.transaction().await.unwrap();
+        held.batch_execute("LOCK TABLE settings IN ACCESS EXCLUSIVE MODE")
+            .await
+            .unwrap();
+        b.rebuilt();
+        let on = counted(json!({"inForce": true, "sentAt": sent - 1}));
+        let mut call = relayed(TAKE, on, &format!("local:{}", b.agent), "full");
+        call["act"] = grant(2, "full", &b.base)["act"].clone();
+        let on = tokio::spawn({
+            let (app, token) = (b.app.clone(), b.token.clone());
+            async move { post(&app, &token, call).await }
+        });
+        for _ in 0..15 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(!b.crew.home_holds_full(SARAH, "acme"), "not judged yet");
+        }
+        held.rollback().await.unwrap();
+        let out = on.await.unwrap();
+        assert_eq!(out["body"]["full"], false, "{out}");
+        assert!(!b.crew.home_holds_full(SARAH, "acme"), "still off");
+        assert!(b.told().await.0.contains("needs the person"));
+        let kept = b.d.store().setting("relayed_off:home/sarah:acme").await;
+        assert!(kept.unwrap().is_some(), "still kept");
+
+        b.take(true).await;
+        assert!(b.d.boss_unbound(SARAH), "on again");
+    })
+    .await;
+}
+
+/// Her home's clock is ahead as it says off, and put right soon after: what
+/// it sent before, by that clock, doesn't undo it, a take that only waits for
+/// a count neither, whichever comes last and past a restart.
+#[tokio::test(flavor = "multi_thread")]
+async fn off_from_a_clock_ahead_stands_over_what_was_sent_before_it() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut b = Devbox::start(dir.path(), pool).await;
+        let t0 = chrono::Utc::now().timestamp_millis();
+        let until = async |ms: i64| {
+            let left = t0 + ms - chrono::Utc::now().timestamp_millis();
+            tokio::time::sleep(Duration::from_millis(left.max(0) as u64)).await;
+        };
+        // The later sent comes first.
+        for ahead in [3_500, 1_800] {
+            let off = json!({"inForce": false, "sentAt": t0 + ahead});
+            let out = b.post(TAKE, counted(off)).await;
+            assert_eq!(out["body"]["offKept"], true, "{out}");
+        }
+        let waits = json!({"inForce": false, "why": "unconfirmed", "sentAt": t0 + 500});
+        b.post(TAKE, counted(waits)).await;
+        assert!(b.told().await.0.contains("needs the person"), "a count");
+
+        let on = json!({"inForce": true, "sentAt": t0 + 2_200});
+        until(1_500).await;
+        let out = b.post(TAKE, counted(on)).await;
+        assert_eq!(out["body"]["full"], false, "{out}");
+        assert!(!b.crew.home_holds_full(SARAH, "acme"), "on, by that clock");
+
+        b.rebuilt();
+        let on = json!({"inForce": true, "sentAt": t0 + 3_000});
+        until(2_300).await;
+        let out = b.post(TAKE, counted(on)).await;
+        assert_eq!(out["body"]["full"], false, "{out}");
+        assert!(!b.crew.home_holds_full(SARAH, "acme"), "after a restart");
+        assert!(b.told().await.0.contains("needs the person"));
+    })
+    .await;
+}
+
+/// A take under a grant devbox doesn't have for her says so; one whose grant
+/// only doesn't serve her just now is refused with no such word.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_take_under_no_grant_is_told_from_one_whose_grant_is_paused() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Devbox::start(dir.path(), pool).await;
+        let take = async |boss: &str| {
+            let off = json!({"inForce": false, "sentAt": chrono::Utc::now().timestamp_millis()});
+            let call = relayed(TAKE, counted(off), boss, "full");
+            let out = post(&b.app, &b.token, call).await;
+            assert_eq!(
+                out["status"],
+                if boss == "local:sarah" && !b.d.bosses_paused() {
+                    "ok"
+                } else {
+                    "refused"
+                },
+                "{out}"
+            );
+            out["body"]["code"].clone()
+        };
+        assert_eq!(take("local:sarah").await, Value::Null);
+        assert_eq!(take("local:another").await, "no_grant");
+        let (code, out) = native(&b.d, "POST", "/api/desk/bosses/stop", json!({})).await;
+        assert_eq!(code, StatusCode::OK, "{out}");
+        assert_eq!(take("local:sarah").await, Value::Null, "it has one");
+        assert_eq!(take("local:another").await, Value::Null, "not while paused");
+    })
+    .await;
+}
+
 /// Clocks too far apart are said to be that, never a link that is down, and
 /// give no word: a take from the future, by devbox alone; one too old, once
 /// her home says its takes don't take that long.
@@ -1835,6 +1956,24 @@ async fn at_both_ends<F: std::future::Future<Output = ()>>(test: impl FnOnce(End
 async fn a_boss_turned_off_at_home_is_said_to_be_off_on_devbox() {
     at_both_ends(|e| async move {
         write_config(&e.boss.overseer, "[oversight]\nenabled = false\n");
+        eventually("kept on devbox that it is off", async || {
+            let kept = e.b.d.store().setting("relayed_off:home/desk:acme").await;
+            kept.unwrap()
+        })
+        .await;
+        let (why, _) = e.b.told().await;
+        assert!(why.contains("needs the person"), "{why}");
+    })
+    .await;
+}
+
+/// The boss's group names devbox's session no more, Act fully being on:
+/// devbox is told that it is off all the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_group_that_no_longer_names_devbox_is_said_to_be_off_there() {
+    at_both_ends(|e| async move {
+        let item = format!("session:devbox/{}", e.b.session);
+        e.boss.d.change_layout(|l| l.remove(&item)).await.unwrap();
         eventually("kept on devbox that it is off", async || {
             let kept = e.b.d.store().setting("relayed_off:home/desk:acme").await;
             kept.unwrap()

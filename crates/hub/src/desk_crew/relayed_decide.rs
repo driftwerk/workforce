@@ -119,6 +119,14 @@ const MOST_IDLE: Duration = Duration::from_secs(300);
 /// How lately before a take was refused the machine answered any call, for
 /// the refusal to be its own, not that it couldn't be reached.
 const UP_FOR: Duration = Duration::from_secs(30);
+/// How long no overseer here takes from a machine's grant before the grant
+/// is given up here: one is left out for a moment as its settings are saved,
+/// or its group is changed.
+const GIVEN_UP_IN: Duration = Duration::from_secs(5);
+/// What a machine's refusal of a take says beside why (`code`) when it has no
+/// such grant for that boss: nothing there acts under it, so there is
+/// nothing to tell it.
+const NO_GRANT: &str = "no_grant";
 /// The takes in a row that may fail before a machine is no longer taken
 /// from for what it left the person, until Act fully is in force again.
 const GIVEN_UP_AFTER: u32 = 6;
@@ -247,6 +255,12 @@ fn clocks_apart(sent: i64, came: i64, round: Duration) -> bool {
     let round = i64::try_from(round.as_millis()).unwrap_or(i64::MAX);
     gap < -ahead || (gap >= TAKE_AGE.as_millis() as i64 && gap.saturating_sub(round) >= ahead)
 }
+
+/// What a machine keeps of `key`'s home having said Act fully is off, while
+/// that is its last word: when that word was sent, as [`Last`] has it, and
+/// what [`SaidOff`] has: the latest sent by the home's clock, and the latest
+/// by one that was ahead.
+pub(super) type KeptOff = Option<(i64, Option<i64>, Option<i64>)>;
 
 /// The setting a machine keeps that `key`'s home said Act fully is off
 /// under.
@@ -416,8 +430,9 @@ pub(crate) struct Outbox {
 struct SaidOff {
     /// The latest it was sent, by the home's clock.
     sent: Option<i64>,
-    /// When the last one came that doesn't say when it was sent in a way
-    /// to go by, and what it says: nothing, or a time still to come here.
+    /// When the last one was heard that doesn't say when it was sent in a
+    /// way to go by, and the latest such a one said lately: nothing, or a
+    /// time still to come here.
     undated: Option<(Option<i64>, Instant)>,
 }
 
@@ -584,7 +599,13 @@ impl Outbox {
         let off = self.offs.entry(key.clone()).or_default();
         match sent.filter(|_| !ahead) {
             Some(at) => off.sent = off.sent.max(Some(at)),
-            None => off.undated = Some((sent, Instant::now())),
+            None => {
+                let lately = off
+                    .undated
+                    .filter(|(_, heard)| heard.elapsed() < ON_ITS_WAY)
+                    .and_then(|(at, _)| at);
+                off.undated = Some((sent.max(lately), Instant::now()));
+            }
         }
     }
 
@@ -599,7 +620,8 @@ impl Outbox {
                 // take may be on its way: for longer, one put right since
                 // would count for nothing until it caught up.
                 || off.undated.is_some_and(|(at, heard)| {
-                    came <= heard || (heard.elapsed() < ON_ITS_WAY && at.is_some_and(before))
+                    came <= heard
+                        || (came.duration_since(heard) < ON_ITS_WAY && at.is_some_and(before))
                 })
         })
     }
@@ -945,6 +967,10 @@ impl CrewHub {
             .and_then(chrono::DateTime::from_timestamp_millis)
             .filter(|f| *f <= now + chrono::Duration::seconds(5))
             .filter(|f| now - *f <= chrono::Duration::days(32));
+        // What was kept of its home's last word before this hub restarted
+        // is read first: a take is judged by it, though still by the time
+        // it came.
+        let known = ours && self.read_off(&key).await;
         let here = match (ours, from) {
             (true, Some(f)) => self.group_spent(group, f).await,
             _ => None,
@@ -965,7 +991,9 @@ impl CrewHub {
             && sent_at.is_some_and(|at| {
                 now.timestamp_millis().saturating_sub(at) >= TAKE_AGE.as_millis() as i64
             });
-        let in_force = ours && on && age.is_some() && here.is_some() && elsewhere.is_some();
+        let in_force = known && on && age.is_some() && here.is_some() && elsewhere.is_some();
+        // Only waiting for a count at home.
+        let unconfirmed = input["why"].as_str() == Some(UNCONFIRMED);
         let takes: HashSet<Call> = input["takes"]
             .as_array()
             .into_iter()
@@ -998,10 +1026,11 @@ impl CrewHub {
             // clock that jumps back makes its takes look late for as long:
             // Act fully there lapses within FRESH, which fails safe.
             let latest = out.latest.get(&key).copied();
-            // One that says it is on is also stale once its home said, after
-            // it, that it is off, though that came too late to be the latest.
+            // One that says it is on, or only waits for a count, is also
+            // stale once its home said, after it, that it is off, though that
+            // came too late to be the latest.
             let stale = sent_at.is_some_and(|at| latest.is_some_and(|l| at < l))
-                || (on && out.off_since(&key, sent_at, came));
+                || ((on || unconfirmed) && out.off_since(&key, sent_at, came));
             // Only a take sent lately counts as the latest: one from the future
             // would hold off every take after it.
             if let Some(at) = sent_at.filter(|_| !stale && age.is_some()) {
@@ -1018,10 +1047,11 @@ impl CrewHub {
                 tracing::debug!(boss = %key.0, group = %key.1, "a take came too late to say Act fully is on");
                 Vec::new()
             } else if !in_force {
-                // On there but for a count is no word that it is off. An
-                // older home doesn't say which: taken as off.
-                let unsettled = input["why"].as_str() == Some(UNCONFIRMED)
-                    || (on && from.is_some() && here.is_none());
+                // On there but for a count, or for what was kept here, is no
+                // word that it is off. An older home doesn't say which: taken
+                // as off.
+                let unsettled =
+                    unconfirmed || (on && !known) || (on && from.is_some() && here.is_none());
                 // From the future, its time is none to go by.
                 let ahead = age.is_none() && sent_at.is_some_and(|at| at > now.timestamp_millis());
                 if ours && !unsettled && (age.is_some() || !on) {
@@ -1103,7 +1133,11 @@ impl CrewHub {
             _ => (decisions, here),
         };
         if !ours {
-            return refused(&workforce_desk::scope::not_ours(None));
+            let (status, mut body) = refused(&workforce_desk::scope::not_ours(None));
+            if self.no_grant_for(boss, group) {
+                body["code"] = json!(NO_GRANT);
+            }
+            return (status, body);
         }
         let said: HashSet<Uuid> = input["notesTaken"]
             .as_array()
@@ -1136,29 +1170,49 @@ impl CrewHub {
         (ServedStatus::Ok, body)
     }
 
+    /// Whether no grant here names `boss` for `group`: never said while the
+    /// grants couldn't be read, nor of one that only doesn't serve it now.
+    fn no_grant_for(&self, boss: &BossRef, group: &str) -> bool {
+        let named =
+            |g: &workforce_desk::grant::Grant| g.group == group && g.boss.as_ref() == Some(boss);
+        !self.desk.bosses_paused() && !self.desk.grants_bossed().iter().any(|(g, _)| named(g))
+    }
+
     /// Keeps in the store whether `key`'s home's last word is that Act
-    /// fully is off, when that changed: whether it is, and is kept. One
-    /// that couldn't be kept is said not to be, so its home says it again.
+    /// fully is off, and when it was sent, whenever either changed: whether
+    /// it is, and is kept. One that couldn't be kept is said not to be, so
+    /// its home says it again.
     async fn keep_off(&self, key: &Key) -> bool {
         let mut kept = self.relayed_off_kept.lock().await;
-        let off = {
+        // What is there wasn't read ([`Self::read_off`]): not written over.
+        let Some(was) = kept.get(key).copied() else {
+            return false;
+        };
+        let (off, value) = {
             let out = self.relayed.lock();
             let last = out.last.get(key).filter(|l| l.said == Said::Off);
-            last.map(|l| l.sent)
+            let said = out.offs.get(key).copied().unwrap_or_default();
+            let ahead = said.undated.and_then(|(at, heard)| Some((at?, heard)));
+            let off: KeptOff = last.map(|l| (l.sent, said.sent, ahead.map(|(at, _)| at)));
+            let heard_ms = ahead.map(|(_, heard)| {
+                chrono::Utc::now().timestamp_millis() - heard.elapsed().as_millis() as i64
+            });
+            let value = off.map(|(sent, latest, ahead)| {
+                json!({ "sentAt": sent, "latest": latest, "ahead": ahead, "aheadHeardAt": heard_ms })
+            });
+            (off, value)
         };
-        if kept.get(key) == Some(&off.is_some()) {
+        if was == off {
             return off.is_some();
         }
-        let setting = off_setting(key);
-        let value = off.map(|sent| json!({ "sentAt": sent }));
         match self
             .desk
             .store()
-            .put_settings(&[(setting.as_str(), value)])
+            .put_settings(&[(off_setting(key).as_str(), value)])
             .await
         {
             Ok(()) => {
-                kept.insert(key.clone(), off.is_some());
+                kept.insert(key.clone(), off);
                 off.is_some()
             }
             Err(e) => {
@@ -1169,44 +1223,63 @@ impl CrewHub {
         }
     }
 
-    /// Reads back which homes last said Act fully is off, as kept before
-    /// this hub restarted ([`Self::keep_off`]): only where nothing was heard
-    /// since. Each grant's is read once (`read`), whenever the grant is
-    /// first seen, and again only if it couldn't be.
-    async fn load_off(&self, read: &mut HashSet<Key>) {
-        let keys: Vec<Key> = self
-            .desk
-            .grants_bossed()
-            .into_iter()
-            .filter_map(|(g, _)| key_of(g.boss.as_ref()?, &g.group))
-            .filter(|key| !read.contains(key))
-            .collect();
-        if keys.is_empty() {
-            return;
-        }
-        // Held throughout: a take heard meanwhile is kept after this.
+    /// Reads back what was kept of `key`'s home having said Act fully is off
+    /// before this hub restarted ([`Self::keep_off`]), once: whether that is
+    /// known now. Its last word unless one sent later was heard since.
+    async fn read_off(&self, key: &Key) -> bool {
+        // Held throughout: a word heard meanwhile is kept after this.
         let mut kept = self.relayed_off_kept.lock().await;
-        for key in keys {
-            let value = match self.desk.store().setting(&off_setting(&key)).await {
-                Ok(v) => v,
-                Err(e) => {
-                    tracing::warn!(boss = %key.0, group = %key.1, error = %format!("{e:#}"), "whether a relayed boss's home said Act fully is off wasn't read: tried again");
-                    return;
-                }
-            };
-            read.insert(key.clone());
-            let Some(value) = value else { continue };
-            let sent = value["sentAt"].as_i64().unwrap_or(0);
-            let mut out = self.relayed.lock();
-            out.said_off(&key, Some(sent), false);
-            out.last.entry(key.clone()).or_insert_with(|| Last {
-                sent,
-                came: Instant::now(),
-                said: Said::Off,
-                home: None,
+        if kept.contains_key(key) {
+            return true;
+        }
+        let value = match self.desk.store().setting(&off_setting(key)).await {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!(boss = %key.0, group = %key.1, error = %format!("{e:#}"), "whether a relayed boss's home said Act fully is off wasn't read: tried again");
+                return false;
+            }
+        };
+        let off = value.map(|v| {
+            let sent = v["sentAt"].as_i64().unwrap_or(0);
+            let (latest, ahead) = (v["latest"].as_i64(), v["ahead"].as_i64());
+            let ago = v["aheadHeardAt"].as_i64().map(|at| {
+                chrono::Utc::now()
+                    .timestamp_millis()
+                    .saturating_sub(at)
+                    .max(0) as u64
             });
-            drop(out);
-            kept.insert(key, true);
+            // One heard before this computer started was heard long ago.
+            let heard = ago.and_then(|ms| Instant::now().checked_sub(Duration::from_millis(ms)));
+            let mut out = self.relayed.lock();
+            if latest.is_some() {
+                out.said_off(key, latest, false);
+            }
+            if let (Some(at), Some(heard)) = (ahead, heard) {
+                let off = out.offs.entry(key.clone()).or_default();
+                off.undated = Some(off.undated.map_or((Some(at), heard), |(since, later)| {
+                    (since.max(Some(at)), later.max(heard))
+                }));
+            }
+            if out.last.get(key).is_none_or(|l| l.sent <= sent) {
+                out.keep(key, sent, Said::Off);
+            }
+            (sent, latest, ahead)
+        });
+        kept.insert(key.clone(), off);
+        true
+    }
+
+    /// [`Self::read_off`] for each grant here, whenever it is first seen, and
+    /// again only if it couldn't be: its sessions are told right though its
+    /// home, with nothing new to say, says nothing.
+    async fn load_off(&self) {
+        for (g, _) in self.desk.grants_bossed() {
+            let Some(key) = g.boss.as_ref().and_then(|b| key_of(b, &g.group)) else {
+                continue;
+            };
+            if !self.read_off(&key).await {
+                return;
+            }
         }
     }
 
@@ -1388,7 +1461,6 @@ pub(super) fn refused(why: &str) -> (ServedStatus, Value) {
 /// itself, so nothing else would say so.
 pub(crate) async fn word_loop(crew: Arc<CrewHub>, cancel: CancellationToken) {
     let mut acts: HashMap<String, (bool, Instant)> = HashMap::new();
-    let mut read = HashSet::new();
     let mut tick = tokio::time::interval(LOOK_EVERY);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -1396,7 +1468,7 @@ pub(crate) async fn word_loop(crew: Arc<CrewHub>, cancel: CancellationToken) {
             () = cancel.cancelled() => return,
             _ = tick.tick() => {}
         }
-        crew.load_off(&mut read).await;
+        crew.load_off().await;
         let bosses: HashSet<String> = crew
             .desk
             .grants_bossed()
@@ -1484,6 +1556,8 @@ struct Pump {
     /// When the machine last answered any grant's call, as last looked at
     /// ([`Self::reached`]).
     up: Option<Instant>,
+    /// Since when no overseer here takes from it.
+    unseen: Option<Instant>,
     /// The machine may think Act fully is on: a take was begun, and none
     /// since that said it is off was kept there. Owed until one is, however
     /// long, each try waiting longer ([`idle_after`]).
@@ -1506,6 +1580,8 @@ struct Ended {
     answer: Option<(ServedStatus, Option<bool>)>,
     /// It handed notices for the person.
     notes: bool,
+    /// The machine has no such grant for the boss ([`NO_GRANT`]).
+    gone: bool,
 }
 
 /// How a take came back, for when to take next ([`Pump::next_after`]).
@@ -1729,6 +1805,9 @@ impl Pump {
                     ServedStatus::Refused => {
                         self.refused = self.refused.saturating_add(1);
                         self.unreached = Some(t.started);
+                        if t.gone {
+                            self.owes_off = false;
+                        }
                     }
                     _ => {
                         self.refused = 0;
@@ -1790,6 +1869,16 @@ impl Pump {
             self.next = self.next.min(now);
         }
     }
+
+    /// Whether no overseer here takes from it any more, `seen` among those
+    /// they take from now or not ([`GIVEN_UP_IN`]).
+    fn given_up(&mut self, seen: bool, now: Instant) -> bool {
+        if seen {
+            self.unseen = None;
+            return false;
+        }
+        now.duration_since(*self.unseen.get_or_insert(now)) >= GIVEN_UP_IN
+    }
 }
 
 impl Default for Pump {
@@ -1813,6 +1902,7 @@ impl Default for Pump {
             unkept: 0,
             idled: None,
             up: None,
+            unseen: None,
             owes_off: false,
             apart: false,
         }
@@ -2026,15 +2116,23 @@ pub(crate) async fn pump_loop(crew: Arc<CrewHub>, cancel: CancellationToken) {
                 from.push((Arc::clone(&service), o.clone(), k, in_force));
             }
         }
-        // A machine's grant no overseer here takes from now (it was turned
-        // off, or its group names the machine no more): dropped, once the
-        // machine was told that Act fully is off there, by the one that last
-        // took from it, which no longer acts fully whatever it did then.
+        // A machine's grant no overseer here takes from any more (it was
+        // turned off, or its group names the machine no more): dropped, once
+        // the machine was told that Act fully is off there, by the one that
+        // last took from it, which no longer acts fully whatever it did then.
         {
             let mut pumps = pumps.lock();
-            pumps.retain(|k, p| seen.contains(k) || p.busy || p.owes_off);
+            let now = Instant::now();
+            let mut given_up = Vec::new();
+            pumps.retain(|k, p| {
+                if !p.given_up(seen.contains(k), now) {
+                    return true;
+                }
+                given_up.push(k.clone());
+                p.busy || p.owes_off
+            });
             took.retain(|k, _| pumps.contains_key(k));
-            for k in pumps.keys().filter(|k| !seen.contains(*k)) {
+            for k in &given_up {
                 let Some((service, o)) = took.get(k) else {
                     continue;
                 };
@@ -2231,6 +2329,9 @@ async fn take(
                     .ok()
                     .map(|a| (a.status, a.body["offKept"].as_bool())),
                 notes: !notes.is_empty(),
+                gone: got.as_ref().is_ok_and(|a| {
+                    a.status == ServedStatus::Refused && a.body["code"].as_str() == Some(NO_GRANT)
+                }),
             };
             p.ended(&ended, Instant::now());
             if let Some(apart) = apart {
@@ -2630,6 +2731,7 @@ mod tests {
             off: !in_force,
             answer,
             notes: false,
+            gone: false,
         };
         p.ended(&ended, at);
         let taken = match answer {
@@ -2688,6 +2790,7 @@ mod tests {
             off: false,
             answer: OK,
             notes: false,
+            gone: false,
         };
         p.ended(&unconfirmed, at);
         assert!(p.owes_off);
@@ -2826,6 +2929,43 @@ mod tests {
         let back = down + TAKE_EVERY * 5;
         refused.reached(back, back);
         assert!(refused.due(false, back));
+    }
+
+    #[test]
+    fn a_grant_its_machine_doesnt_have_is_owed_nothing() {
+        let at = Instant::now();
+        for gone in [false, true] {
+            let mut p = Pump {
+                next: at,
+                ..Pump::default()
+            };
+            takes(&mut p, at, true, Some((ServedStatus::Ok, Some(true))));
+            p.begin(at, false, false);
+            let ended = Ended {
+                started: at,
+                in_force: false,
+                says: false,
+                off: true,
+                answer: Some((ServedStatus::Refused, None)),
+                notes: false,
+                gone,
+            };
+            p.ended(&ended, at);
+            assert_eq!(p.owes_off, !gone);
+            p.next = p.next_after(at, Taken::Refused, false, false);
+            assert_eq!(p.due(false, at + NOTED_FOR), !gone);
+        }
+    }
+
+    #[test]
+    fn a_grant_left_out_for_a_moment_isnt_given_up() {
+        let t0 = Instant::now();
+        let mut p = Pump::default();
+        assert!(!p.given_up(false, t0));
+        assert!(!p.given_up(false, t0 + GIVEN_UP_IN / 2));
+        assert!(!p.given_up(true, t0 + GIVEN_UP_IN), "back");
+        assert!(!p.given_up(false, t0 + GIVEN_UP_IN * 2), "counted anew");
+        assert!(p.given_up(false, t0 + GIVEN_UP_IN * 3));
     }
 
     #[test]
@@ -2977,8 +3117,15 @@ mod tests {
         std::thread::sleep(Duration::from_millis(5));
         assert!(out.off_since(&key, Some(4_000), Instant::now()));
         assert!(!out.off_since(&key, Some(6_000), Instant::now()));
+        // One sent later still stands, though one sent before it came last.
+        out.said_off(&key, Some(3_000), true);
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(out.off_since(&key, Some(4_000), Instant::now()));
         out.offs.get_mut(&key).unwrap().undated = Some((Some(5_000), came - ON_ITS_WAY));
         assert!(!out.off_since(&key, Some(4_000), Instant::now()));
+        // As long as it was on its way, not as long as it then took to judge.
+        let in_time = came - Duration::from_secs(1);
+        assert!(out.off_since(&key, Some(4_000), in_time));
     }
 
     #[test]

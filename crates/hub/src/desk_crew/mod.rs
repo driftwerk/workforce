@@ -472,9 +472,10 @@ pub struct CrewHub {
     /// whether that was said.
     unread_since: Mutex<HashMap<String, (std::time::Instant, bool)>>,
     machine_read: Mutex<HashMap<String, std::time::Instant>>,
-    /// Whether each relayed boss's home having said Act fully is off is in
-    /// the store ([`relayed_decide`]), held while that is written.
-    relayed_off_kept: tokio::sync::Mutex<HashMap<(String, String), bool>>,
+    /// What the store holds of each relayed boss's home having said Act
+    /// fully is off ([`relayed_decide`]), once read or written; held while
+    /// either is done.
+    relayed_off_kept: tokio::sync::Mutex<HashMap<(String, String), relayed_decide::KeptOff>>,
     /// When each machine last answered a call, of any kind, that wasn't
     /// refused: Desk's native side refuses those it couldn't send.
     machine_reached: Mutex<HashMap<String, std::time::Instant>>,
