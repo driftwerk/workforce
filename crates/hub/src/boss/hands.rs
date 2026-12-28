@@ -1193,7 +1193,8 @@ async fn attempt(
 /// `told` in that session, the reply, its closing note taken out when the
 /// reply says the same, else kept for the model and weighed routine; once
 /// told elsewhere, none, its closing note kept and weighed routine; else
-/// its closing note.
+/// none, as its closing words reached no one (held by the gate, or no
+/// reply at all) and its closing note is the model's alone.
 fn answered_by(
     sessions: &dyn SessionStore,
     session_id: &str,
@@ -1225,7 +1226,7 @@ fn answered_by(
             }
             None
         }
-        (None, row) => row,
+        (None, _) => None,
     }
 }
 
@@ -1406,6 +1407,29 @@ mod tests {
                 assert_eq!(note.desk.as_ref().unwrap().weight, Some(Weight::Routine));
             }
         }
+    }
+
+    /// A turn whose closing words were told to no one, held by the gate or
+    /// owed to no one, is answered by no row: its closing note, kept for
+    /// the model, is never shown as its reply.
+    #[test]
+    fn a_turn_told_nothing_is_answered_by_no_row_and_keeps_its_note() {
+        use workforce_common::channels::desk::DeskMark;
+
+        let sessions = workforce_common::session::InMemorySessionStore::new();
+        let mut session = sessions.get_or_create("desk", "kingsley", "desk").unwrap();
+        let note = session.add_assistant_message("Checking now, then I'll let you know.", 4);
+        session.messages.last_mut().unwrap().desk = Some(DeskMark {
+            note: true,
+            turn: Some("c:1".into()),
+            ..DeskMark::default()
+        });
+        sessions.save(&session).unwrap();
+        let turn = BossTurn::new("c:1".into(), &[said_in("dm:m1")]);
+
+        assert_eq!(answered_by(&sessions, &session.id, &turn, None), None);
+        let left = sessions.get(&session.id).unwrap().unwrap();
+        assert!(left.messages.iter().any(|m| m.id == note), "kept");
     }
 
     #[tokio::test]
