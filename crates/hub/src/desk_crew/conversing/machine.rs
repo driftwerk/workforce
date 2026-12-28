@@ -161,15 +161,17 @@ impl CrewHub {
                 .as_str()
                 .unwrap_or("Its boss suggested it")
         ));
+        let ceiling = accepted(o.act, o.work.take_on);
+        // An allow the person accepted is compared with the same jobs.
+        let (input, unheld) = match self
+            .with_jobs_held(&s.agent_id, c.machine, c.grant, c.tool, input, &ceiling)
+            .await
+        {
+            Ok(sent) => sent,
+            Err(why) => return Some(Err(why)),
+        };
         let answer = self
-            .relay(
-                c.machine,
-                c.grant,
-                c.tool,
-                input,
-                &s.agent_id,
-                &accepted(o.act, o.work.take_on),
-            )
+            .relay(c.machine, c.grant, c.tool, input, &s.agent_id, &ceiling)
             .await;
         Some(match answer {
             Ok(a) if a.status == ServedStatus::Ok => Ok(()),
@@ -179,11 +181,15 @@ impl CrewHub {
             )),
             Ok(a) => Err(
                 super::super::relay::older(c.machine, c.tool, &a).unwrap_or_else(|| {
-                    format!(
+                    let why = format!(
                         "{} didn't do it: {}",
                         c.machine,
                         a.body["error"].as_str().unwrap_or("it refused")
-                    )
+                    );
+                    match unheld {
+                        true => super::super::assignments::unheld(c.machine, &why),
+                        false => why,
+                    }
                 }),
             ),
             Err(why) => Err(why),

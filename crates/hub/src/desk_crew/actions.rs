@@ -781,14 +781,28 @@ fn still_starting(session: uuid::Uuid) -> String {
 /// What a boss is told when Desk takes no answer to a request because it
 /// was answered already, or because Claude Code's own dialog asks it now:
 /// what is true and what to do, never a wait to pass on to the person.
-/// `Err` gives the error back for the usual words.
-fn answer_refused(e: workforce_desk::DeskError) -> Result<String, workforce_desk::DeskError> {
+/// `boss`, relayed from its home, clears such a dialog itself. `Err` gives
+/// the error back for the usual words.
+fn answer_refused(
+    e: workforce_desk::DeskError,
+    boss: &str,
+) -> Result<String, workforce_desk::DeskError> {
     match &e {
         workforce_desk::DeskError::Conflict(why) if why == workforce_desk::ALREADY_ANSWERED => Ok(
             "Already answered (by your own decision, or by the person): nothing waits on it \
              now, so there is nothing to tell the person."
                 .into(),
         ),
+        workforce_desk::DeskError::Conflict(why)
+            if why == workforce_desk::ASKED_IN_TERMINAL
+                && super::relayed_decide::relayed_party(boss) =>
+        {
+            Ok(format!(
+                "Not done: only its terminal's own dialog asks this one now, where no answer from \
+                 Desk reaches it. To decide it still, {}.",
+                super::left::CLEARS_IT
+            ))
+        }
         workforce_desk::DeskError::Conflict(why) if why == workforce_desk::ASKED_IN_TERMINAL => Ok(
             "Claude Code's own dialog in the session's terminal asks this one now, where no \
              answer from Desk reaches it. At Act fully, while the person isn't in control of the \
@@ -2466,9 +2480,10 @@ impl CrewHub {
                     _ => Decision::Allow,
                 };
                 let judged = self.phone_judged(&by.party.id, *session, *approval)?;
+                let boss = by.party.id.clone();
                 let v = d
                     .decide_judged(*session, *approval, decision, Some(by), judged.as_ref())
-                    .map_err(|e| answer_refused(e).unwrap_or_else(plain))?;
+                    .map_err(|e| answer_refused(e, &boss).unwrap_or_else(plain))?;
                 Ok(match (order.always, offered) {
                     (true, true) => format!("allowed {} and what is like it for the rest of the session", v.label()),
                     (true, false) => format!("allowed {} this once: its engine doesn't offer allowing what is like it for the rest of the session", v.label()),
@@ -2489,9 +2504,10 @@ impl CrewHub {
                     true => Decision::Deny,
                     false => Decision::Cancel,
                 };
+                let boss = by.party.id.clone();
                 let v = d
                     .decide(*session, *approval, decision, Some(by))
-                    .map_err(|e| answer_refused(e).unwrap_or_else(plain))?;
+                    .map_err(|e| answer_refused(e, &boss).unwrap_or_else(plain))?;
                 Ok(format!("denied {}", v.label()))
             }
             Action::Stop { session } => {

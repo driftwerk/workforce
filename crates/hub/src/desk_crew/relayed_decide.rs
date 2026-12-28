@@ -49,6 +49,7 @@ use workforce_desk::crew::MachineRefused;
 use workforce_desk::grant::BossRef;
 use workforce_desk::update_cadence::Saying;
 
+use super::decide::Called;
 use super::left::Left;
 use super::remote_decide::Failed;
 use super::served::{Ceiling, ServedStatus};
@@ -296,12 +297,6 @@ pub(crate) struct Outbox {
     taken: HashSet<Uuid>,
     /// When the Mac sent the latest take heard for each (its `sentAt`).
     latest: HashMap<Key, i64>,
-    /// The irreversible jobs the home said its boss holds, with its latest
-    /// answer for each (none when it didn't say): what a request here is
-    /// compared with before it is allowed (R5). Each decision the home
-    /// sends for the boss and group replaces it, whichever request it was
-    /// for: each is the home's newest reading of the same record.
-    held: HashMap<Key, Option<Vec<workforce_desk::assignment::Assignment>>>,
     /// Wakes the takes held here when something is for their homes.
     wake: Arc<tokio::sync::Notify>,
 }
@@ -311,7 +306,7 @@ pub(crate) struct Outbox {
 struct Waiting {
     key: Key,
     approval: Option<Uuid>,
-    tx: oneshot::Sender<Result<String, Failed>>,
+    tx: oneshot::Sender<Result<Called, Failed>>,
 }
 
 /// A notice kept for a take, as it is handed out.
@@ -324,9 +319,23 @@ impl Outbox {
     /// Keeps `left` for `party`'s home to take. Once [`MOST_NOTES`] wait,
     /// the oldest never handed makes room (or `left` itself, when each was
     /// handed and waits to be said taken), and is counted, never lost
-    /// unsaid.
+    /// unsaid. A request has one notice waiting to be handed: a newer one
+    /// joins it ([`Left::over`]).
     fn leave(&mut self, party: &str, left: Left) {
         self.wake.notify_waiters();
+        let same = left.of().map(|of| of.approval);
+        if let Some((older, _)) =
+            self.notes
+                .get_mut(party)
+                .into_iter()
+                .flatten()
+                .find(|(n, handed)| {
+                    !handed && same.is_some() && n.left.of().map(|of| of.approval) == same
+                })
+        {
+            older.left = left.over(older.left.clone());
+            return;
+        }
         let note = Note {
             id: Uuid::new_v4(),
             left,
@@ -448,14 +457,18 @@ impl Outbox {
         }
     }
 
+    /// The call `key` waits on for request `approval`, left waiting.
+    fn waits_on(&self, key: &Key, approval: Uuid) -> Option<Uuid> {
+        self.waiting
+            .iter()
+            .find(|(_, w)| w.key == *key && w.approval == Some(approval))
+            .map(|(id, _)| *id)
+    }
+
     /// Takes the call `key` waits on for request `approval`, handed out
     /// or not: none when none does.
     fn waiting_on(&mut self, key: &Key, approval: Uuid) -> Option<Waiting> {
-        let id = self
-            .waiting
-            .iter()
-            .find(|(_, w)| w.key == *key && w.approval == Some(approval))
-            .map(|(id, _)| *id)?;
+        let id = self.waits_on(key, approval)?;
         let w = self.waiting.remove(&id);
         self.forget(id);
         w
@@ -481,6 +494,12 @@ impl Drop for Forget<'_> {
     }
 }
 
+/// The jobs `input` says its boss's home holds, under `field`: none when it
+/// doesn't say, or what it says can't be read.
+fn jobs_in(input: &Value, field: &str) -> Option<Vec<workforce_desk::assignment::Assignment>> {
+    serde_json::from_value(input.get(field)?.clone()).ok()
+}
+
 pub(super) fn key_of(boss: &BossRef, group: &str) -> Option<Key> {
     matches!(boss, BossRef::Local { .. }).then(|| (boss.party_id(), group.to_string()))
 }
@@ -488,22 +507,6 @@ pub(super) fn key_of(boss: &BossRef, group: &str) -> Option<Key> {
 // ── The machine's side ──────────────────────────────────────────────────
 
 impl CrewHub {
-    /// The irreversible jobs the home said, with its latest answer, that
-    /// `party` (`home/<agent>`) holds, for `group`'s requests: none when it
-    /// didn't say.
-    pub(crate) fn relayed_held(
-        &self,
-        party: &str,
-        group: &str,
-    ) -> Option<Vec<workforce_desk::assignment::Assignment>> {
-        self.relayed
-            .lock()
-            .held
-            .get(&(party.to_string(), group.to_string()))
-            .cloned()
-            .flatten()
-    }
-
     /// Whether the home said, lately, that Act fully is in force for
     /// `party` (`home/<agent>`) in `group`, and that it takes `call`.
     pub(crate) fn home_takes(&self, party: &str, group: &str, call: Call) -> bool {
@@ -597,8 +600,9 @@ impl CrewHub {
     /// One decision call by `boss` (`home/<agent>`), relayed from the home,
     /// for a session of `group`, on `prompt`, for `call` (`asking`, when
     /// it is a request): the text its model answered at home, or why there
-    /// is none. Its secrets are hidden before it leaves. The caller bounds
-    /// how long it waits.
+    /// is none; and the jobs its home said with it that its boss holds
+    /// ([`Called::jobs`]). Its secrets are hidden before it leaves. The
+    /// caller bounds how long it waits.
     pub(crate) async fn relayed_decision_call(
         &self,
         boss: &str,
@@ -606,7 +610,7 @@ impl CrewHub {
         prompt: &str,
         call: Call,
         asking: Option<&Asking>,
-    ) -> Result<String, Failed> {
+    ) -> Result<Called, Failed> {
         let prompt = crate::redact::hide_secrets(prompt);
         if prompt.chars().count() > MAX_PROMPT {
             return Err(Failed {
@@ -867,12 +871,12 @@ impl CrewHub {
             Ok(t) => workforce_desk::sees::capped(t, 500),
             Err(f) => f.why.clone(),
         };
-        let held = input
-            .get("heldJobs")
-            .and_then(|v| serde_json::from_value(v.clone()).ok());
+        let answer = answer.map(|text| Called {
+            jobs: jobs_in(input, "heldJobs"),
+            ..Called::from(text)
+        });
         let taken = id.and_then(|id| {
             let mut out = self.relayed.lock();
-            out.held.insert(key.clone(), held);
             let ours =
                 out.waiting.get(&id).is_some_and(|w| w.key == key) && out.taken.contains(&id);
             if !ours {
@@ -922,7 +926,9 @@ impl CrewHub {
     /// `boss`'s own call on request `approval` of a session of `group`,
     /// relayed from one of its turns at home (`crew.decide`): taken by the
     /// decision call waiting on it here as its home's answer, so it is
-    /// judged and done as that answer is. None when no call waits on it.
+    /// judged and done as that answer is, by the jobs `input`, the call's,
+    /// carries. An allow of what can't be taken back that carries none is
+    /// refused, and the call waits on. None when no call waits on it.
     pub(crate) fn relayed_decided_in_turn(
         &self,
         boss: &BossRef,
@@ -930,10 +936,27 @@ impl CrewHub {
         approval: Uuid,
         allow: bool,
         reason: &str,
+        input: &Value,
     ) -> Option<(ServedStatus, Value)> {
         let key = key_of(boss, group)?;
+        // The jobs its home holds come with an allow, as with its answer to
+        // a decision (R5): the request is compared with these.
+        let jobs = jobs_in(input, super::assignments::HELD_JOBS);
+        let unsaid = allow
+            && jobs.is_none()
+            && self.desk.list().into_iter().any(|v| {
+                v.pending
+                    .is_some_and(|p| p.id == approval && super::assignments::cant_be_undone(&p))
+            });
         let (waiting, fresh) = {
             let mut out = self.relayed.lock();
+            if unsaid && out.waits_on(&key, approval).is_some() {
+                tracing::warn!(boss = %key.0, request = %approval, "a boss's own allow came without its home's jobs: refused, and its decision call waits on");
+                return Some(refused(
+                    "Not allowed: its home didn't say which jobs its sessions hold, and this looks \
+                     like it can't be taken back. Nothing was done: your decision call still has it.",
+                ));
+            }
             let fresh = out.homes.get(&key).is_some_and(|h| h.at.elapsed() < FRESH);
             (out.waiting_on(&key, approval)?, fresh)
         };
@@ -943,14 +966,17 @@ impl CrewHub {
             workforce_desk::crew::one_line(reason, MAX_ANSWER)
         );
         let _ = waiting.tx.send(if fresh {
-            Ok(verdict)
+            Ok(Called {
+                jobs,
+                ..Called::from(verdict)
+            })
         } else {
             Err(not_in_force())
         });
         Some(match fresh {
             true => (
                 ServedStatus::Ok,
-                json!({"said": "Taken as your decision: Desk here checks it and does it as it does your decision call's, and the person hears if it holds it."}),
+                json!({"said": "Taken as your decision: Desk here checks it and does it as it does your decision call's. If it merges a pull request whose checks have failed, are unfinished or can't be read by then, or that Desk can't tell, it is denied and only its session is told why: neither you nor the person is. The person hears if Desk holds it for them."}),
             ),
             false => refused(
                 "Act fully isn't in force for you here just now, so the request is the person's.",
@@ -1033,9 +1059,21 @@ struct Told {
     said: HashMap<Uuid, Instant>,
     /// When each boss's DM was last said one in.
     at: HashMap<String, VecDeque<Instant>>,
+    /// Those its boss couldn't be told itself yet, since when.
+    unheard: HashMap<Uuid, Instant>,
 }
 
 impl Told {
+    /// Whether `note`, which its boss couldn't be told just now, is let go
+    /// of: after half as long as one said is known by ([`NOTE_KEPT`]), so
+    /// the person is never told it twice.
+    fn gives_up(&mut self, note: Uuid, now: Instant) -> bool {
+        self.unheard
+            .retain(|_, since| now.duration_since(*since) < NOTE_KEPT);
+        let since = *self.unheard.entry(note).or_insert(now);
+        now.duration_since(since) >= NOTE_KEPT / 2
+    }
+
     /// Whether `note` is to be said in `agent`'s DM now: not said already,
     /// and within [`NOTES_PER_MINUTE`]. One that is, is counted said.
     fn says(&mut self, agent: &str, note: Uuid, now: Instant) -> bool {
@@ -1451,23 +1489,70 @@ async fn take(
         p.notes_taken.retain(|id| !notes_taken.contains(id));
     }
     for note in notes {
-        let (say, said) = {
-            let mut t = told.lock();
-            let say = t.says(&agent, note.id, Instant::now());
-            (say, say || t.said(note.id))
+        // A boss that runs as one conversation is told itself, too, of a
+        // request no decision call is deciding: what is said in its DM never
+        // wakes it (any other boss's work turn is given such a request,
+        // [`super::relayed_work`]). One that couldn't be kept is handed
+        // again, the person told meanwhile all the same.
+        let heard = match o.runtime {
+            workforce_common::oversight::Runtime::Conversation => {
+                crate::boss::notices::machine::left(
+                    machine,
+                    note.id,
+                    &tidied(note.left.clone()),
+                    chrono::Utc::now(),
+                )
+            }
+            _ => None,
         };
-        if say {
-            let words = tidied(note.left).words();
-            crew.tell_dm(&agent, &format!("On {machine}: {words}"), Saying::NeedsYou)
-                .await;
-        }
-        if said {
+        let mut dropped = false;
+        let kept = match heard {
+            None => true,
+            Some(h) => match crate::boss::notices::machine::record(&crew, &service, &o, &[h]).await
+            {
+                Ok(kept) if !kept.is_empty() => true,
+                // No conversation yet, or it couldn't be kept.
+                unkept => {
+                    let why = unkept
+                        .err()
+                        .map_or("it has no conversation yet".to_string(), |e| {
+                            format!("{e:#}")
+                        });
+                    let given_up = told.lock().gives_up(note.id, Instant::now());
+                    tracing::warn!(%machine, note = %note.id, why, given_up, "what a machine left of a request wasn't kept for its boss");
+                    dropped = given_up;
+                    given_up
+                }
+            },
+        };
+        let taken = || {
             pumps
                 .lock()
                 .entry(k.clone())
                 .or_default()
                 .notes_taken
                 .push(note.id);
+        };
+        // The person was told the same of another request: not again, unless
+        // its boss never heard of this one.
+        if !dropped && note.left.of().is_some_and(|of| of.told) {
+            if kept {
+                taken();
+            }
+            continue;
+        }
+        let (say, said) = {
+            let mut t = told.lock();
+            let say = t.says(&agent, note.id, Instant::now());
+            (say, say || t.said(note.id))
+        };
+        if say {
+            let words = tidied(note.left.clone()).words();
+            crew.tell_dm(&agent, &format!("On {machine}: {words}"), Saying::NeedsYou)
+                .await;
+        }
+        if said && kept {
+            taken();
         }
     }
     // Left to a boss that runs as one conversation: told it as a notice,
@@ -1826,6 +1911,80 @@ mod tests {
         let said: HashSet<Uuid> = left.iter().map(|n| n.id).collect();
         assert!(out.notes_of(SARAH, &said).is_empty());
         assert!(out.notes.is_empty() && out.crowded.is_empty());
+    }
+
+    #[test]
+    fn a_request_has_one_notice_waiting_that_keeps_why_it_was_left() {
+        use super::super::left::{Of, GONE};
+        let approval = Uuid::new_v4();
+        let of = |told: bool, terminal: bool, failed: Option<&str>| {
+            Some(Of {
+                session: Uuid::nil(),
+                approval,
+                failed: failed.map(str::to_string),
+                told,
+                terminal,
+            })
+        };
+        let waits = |why: &str, of: Option<Of>| Left::Waits {
+            session: "VEL-9".into(),
+            ask: "`gh pr merge 7`".into(),
+            why: why.into(),
+            of,
+        };
+        let slow = || Left::Slow {
+            session: "VEL-9".into(),
+            ask: "`gh pr merge 7`".into(),
+            why: "my decision call failed".into(),
+            given_up: false,
+            of: of(true, false, Some("529 Overloaded")),
+        };
+        let one = |lefts: Vec<Left>| {
+            let mut out = Outbox::default();
+            for l in lefts {
+                out.leave(SARAH, l);
+            }
+            let notes = out.notes_of(SARAH, &HashSet::new());
+            let [note] = &notes[..] else {
+                panic!("{notes:?}")
+            };
+            note.left.clone()
+        };
+        // The newest, the person having heard neither.
+        let left = one(vec![
+            waits("first", of(false, false, None)),
+            waits("second", of(true, false, None)),
+        ]);
+        assert_eq!(left, waits("second", of(false, false, None)));
+        // Why it was left stays, whichever came first, and that only its
+        // terminal asks it now.
+        let real = || waits("its home didn't say which jobs", of(false, false, None));
+        let gone = || waits(GONE, of(false, true, None));
+        let both = waits("its home didn't say which jobs", of(false, true, None));
+        assert_eq!(one(vec![real(), gone()]), both);
+        assert_eq!(one(vec![gone(), real()]), both);
+        // No try is to come once its terminal asks: why the last failed is
+        // still said.
+        let failed = waits(GONE, of(false, true, Some("529 Overloaded")));
+        assert_eq!(one(vec![slow(), gone()]), failed);
+        assert_eq!(one(vec![gone(), slow()]), failed);
+        // One handed is left as it was handed.
+        let mut out = Outbox::default();
+        out.leave(SARAH, real());
+        let handed = out.notes_of(SARAH, &HashSet::new());
+        out.leave(SARAH, gone());
+        let notes = out.notes_of(SARAH, &HashSet::new());
+        assert_eq!((notes.len(), &notes[0]), (2, &handed[0]));
+    }
+
+    #[test]
+    fn a_notice_its_boss_cant_be_told_is_let_go_of_before_the_person_hears_it_twice() {
+        let (mut told, note, now) = (Told::default(), Uuid::new_v4(), Instant::now());
+        assert!(told.says("sarah", note, now));
+        assert!(!told.gives_up(note, now));
+        let later = now + NOTE_KEPT / 2;
+        assert!(told.gives_up(note, later));
+        assert!(!told.says("sarah", note, later) && told.said(note));
     }
 
     const SARAH: &str = "home/sarah";
