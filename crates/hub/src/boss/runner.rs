@@ -72,9 +72,11 @@ const NOTE_SHOWN: usize = 300;
 /// What a stalled turn is logged and counted as failing with.
 const STALLED: &str = "it went silent too long, so it was cut";
 /// The first and the longest wait between tries of a write that settles
-/// what a turn ran on.
+/// what a turn ran on, and how long it is tried for: through a store away
+/// for a while, never for ever at one that refuses it.
 const LANDING_FIRST: Duration = Duration::from_millis(250);
 const LANDING_MOST: Duration = Duration::from_secs(30);
+const LANDING_FOR: Duration = Duration::from_secs(10 * 60);
 /// How long a round that owed no turn must take for its timing to be
 /// logged.
 const SLOW_ROUND: chrono::Duration = chrono::Duration::seconds(5);
@@ -569,10 +571,12 @@ impl Runner {
         let store = self.bosses.store.as_ref();
         let mut timing = Timing::starting(id, Utc::now());
         let Some(c) = store.conversation(id).await? else {
+            timing.ends("gone");
             return Ok(false);
         };
         timing.read(&c);
         if !self.hands.conversing(&c) {
+            timing.ends("elsewhere");
             return Ok(false);
         }
         let slots = match &c.child {
@@ -584,6 +588,7 @@ impl Runner {
                 .slots(child.helper),
         };
         let Some(claim) = self.hands.claim(&c, slots)? else {
+            timing.ends("unclaimed");
             return Ok(false);
         };
         timing.reached("claimed");
@@ -609,29 +614,39 @@ impl Runner {
         let mut between = false;
         loop {
             let Some(c) = store.conversation(id).await? else {
+                timing.ends("gone");
                 return Ok(true);
             };
             timing.read(&c);
             if super::helpers::is_ended(&c) {
                 match super::helpers::ended(&self.bosses, &c).await? {
-                    true => return Ok(true),
+                    true => {
+                        timing.ends("ended");
+                        return Ok(true);
+                    }
                     false => continue,
                 }
             }
             if let Some(main) = retired(&c) {
                 let retired = super::channels::retire(&self.bosses, main).await?;
                 self.hands.stop_retired(&retired).await;
+                timing.ends("retired");
                 return Ok(true);
             }
             if c.pause.is_some() {
+                timing.ends("paused");
                 return Ok(true);
             }
             // Weighed first: what a crossing of the limit tells the boss is
             // in this round.
             let work = match self.hands.before_round(&c).await {
                 Ok(Round::Run(work)) => work,
-                Ok(Round::Held) => return Ok(true),
+                Ok(Round::Held) => {
+                    timing.ends("held");
+                    return Ok(true);
+                }
                 Err(e) => {
+                    timing.ends("unweighed");
                     self.failed(&c, &format!("its plan limit couldn't be read: {e:#}"))
                         .await?;
                     return Ok(false);
@@ -641,11 +656,13 @@ impl Runner {
             let pending = store.pending(id, ROUND_NOTICES).await?;
             timing.reached("pending");
             if !matches!(self.due(&c, &pending).await?, Owed::Now) {
+                timing.ends("unowed");
                 self.compact(c);
                 return Ok(true);
             }
             timing.owes();
             if self.cancel.is_cancelled() {
+                timing.ends("stopping");
                 return Ok(false);
             }
             if between {
@@ -904,19 +921,24 @@ impl Runner {
         Ok(ended)
     }
 
-    /// Tries `write` until it lands or the hub stops, waiting longer each
-    /// time: once a turn has run, what it ran on is settled however long
-    /// the store is away, never left to be given again.
+    /// Tries `write` until it lands, waiting longer each time, for
+    /// [`LANDING_FOR`] or until the hub stops: once a turn has run, what it
+    /// ran on is settled through a store away for a while, never left to be
+    /// given again.
     async fn landed<T, W>(&self, what: &'static str, write: impl Fn() -> W) -> Result<T>
     where
         W: std::future::Future<Output = Result<T>>,
     {
+        let until = tokio::time::Instant::now() + LANDING_FOR;
         let mut wait = LANDING_FIRST;
         loop {
             let error = match write().await {
                 Ok(done) => return Ok(done),
                 Err(e) => e,
             };
+            if tokio::time::Instant::now() + wait > until {
+                return Err(error);
+            }
             tracing::warn!(write = what, error = %format!("{error:#}"), retry_in = ?wait, "a write settling a boss turn didn't land: it is tried again");
             tokio::select! {
                 () = self.cancel.cancelled() => return Err(error),
@@ -962,8 +984,11 @@ impl Runner {
             return Ok(false);
         };
         let store = self.bosses.store.as_ref();
+        let numbered = self
+            .landed("number", move || store.begin_turn(c.id))
+            .await?;
         let again = BossTurn::answering_for(
-            super::newer_word::turn_id(c.id, store.begin_turn(c.id).await?),
+            super::newer_word::turn_id(c.id, numbered),
             turn,
             owed.clone(),
         );
@@ -1231,8 +1256,9 @@ impl Runner {
 
 /// A round of a conversation's turns as it is timed, from its claim or
 /// the round before: each step it reached and, of the turn it ran, what
-/// it was given and how it ended. Logged however the round ends, unless
-/// it owed no turn and was quick.
+/// it was given and how it ended, "unfinished" when it failed or was
+/// dropped. Logged however the round ends, unless it owed no turn and was
+/// quick.
 struct Timing {
     conversation: Uuid,
     role: Option<&'static str>,
@@ -1308,10 +1334,7 @@ impl Drop for Timing {
             from.zip(to)
                 .map(|(from, to)| (to - from).num_milliseconds().max(0))
         };
-        let (how, ended) = self.ended.unwrap_or(match self.owed {
-            true => ("unfinished", now),
-            false => ("unowed", now),
-        });
+        let (how, ended) = self.ended.unwrap_or(("unfinished", now));
         let begun = self.run.as_ref().map(|(at, _)| *at);
         let turn = self.run.as_ref().map(|(_, turn)| turn);
         let (set_up, first_call) = turn.map(|t| t.under_way()).unwrap_or_default();
