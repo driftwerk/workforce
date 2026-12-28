@@ -931,7 +931,12 @@ fn archive_row(
 mod tests {
     use super::*;
     use crate::session_turn_claim::SessionTurnClaim;
-    use workforce_common::session::{InMemorySessionStore, SessionStore};
+    use std::collections::{BTreeMap, HashMap};
+    use workforce_common::session::{
+        ArchivePage, DeletedMessage, InMemorySessionStore, InterruptedTurn, JournalEntry,
+        RedactionStats, SessionContextUsage, SessionExport, SessionSearchResult, SessionStats,
+        SessionStore, SetAside, SetAsideRows, ToolCallRecord, TranscriptEntry,
+    };
 
     fn opened(sessions: &Arc<dyn SessionStore>, session: &Session) -> (Unhanded, String) {
         let token = sessions
@@ -942,6 +947,100 @@ mod tests {
             Unhanded::opened(sessions, &session.id, &token, claim),
             token,
         )
+    }
+
+    /// A store keeping what was done to its turns, in order: each turn
+    /// record ended and turn claim released.
+    #[derive(Default)]
+    struct Ordered {
+        inner: InMemorySessionStore,
+        done: parking_lot::Mutex<Vec<&'static str>>,
+    }
+
+    macro_rules! delegated {
+        ($($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty;)*) => {
+            $(fn $name(&self, $($arg: $ty),*) -> $ret {
+                self.inner.$name($($arg),*)
+            })*
+        };
+    }
+
+    impl SessionStore for Ordered {
+        fn end_turn(&self, session_id: &str, token: &str) -> eyre::Result<bool> {
+            self.done.lock().push("record ended");
+            self.inner.end_turn(session_id, token)
+        }
+
+        fn release_turn_claim(&self, session_id: &str, claim_id: &str) -> eyre::Result<()> {
+            self.done.lock().push("claim released");
+            self.inner.release_turn_claim(session_id, claim_id)
+        }
+
+        delegated! {
+        find(channel: &str, owner: &str) -> eyre::Result<Option<Session>>;
+        get_or_create(channel: &str, owner: &str, agent_id: &str) -> eyre::Result<Session>;
+        save(session: &Session) -> eyre::Result<()>;
+        begin_turn(session_id: &str, message_id: Option<&str>, principal: &TurnPrincipal) -> eyre::Result<String>;
+        live_turns(session_ids: &[String]) -> eyre::Result<HashMap<String, String>>;
+        journal_append(session_id: &str, entry: &JournalEntry) -> eyre::Result<()>;
+        journal(session_id: &str) -> eyre::Result<Vec<JournalEntry>>;
+        journal_clear(session_id: &str) -> eyre::Result<()>;
+        journals(prefix: &str) -> eyre::Result<Vec<String>>;
+        merge_metadata(session_id: &str, patch: serde_json::Map<String, serde_json::Value>, remove: &[&str]) -> eyre::Result<()>;
+        take_pass(session_id: &str, passes: u32) -> eyre::Result<bool>;
+        interrupted_turns() -> eyre::Result<Vec<InterruptedTurn>>;
+        get(session_id: &str) -> eyre::Result<Option<Session>>;
+        list(channel: Option<&str>, limit: usize) -> eyre::Result<Vec<Session>>;
+        owners() -> eyre::Result<BTreeMap<String, usize>>;
+        delete(session_id: &str) -> eyre::Result<()>;
+        read_transcript(session_id: &str) -> eyre::Result<Vec<TranscriptEntry>>;
+        export_session(session_id: &str) -> eyre::Result<SessionExport>;
+        session_stats(session_id: &str) -> eyre::Result<SessionStats>;
+        reset_session(session_id: &str) -> eyre::Result<()>;
+        set_session_model(session_id: &str, model: Option<String>) -> eyre::Result<()>;
+        set_session_label(session_id: &str, label: Option<String>) -> eyre::Result<()>;
+        set_session_owner(session_id: &str, owner: &str, label: Option<String>) -> eyre::Result<()>;
+        get_context_usage(session_id: &str) -> eyre::Result<SessionContextUsage>;
+        get_session_tool_calls(session_id: &str) -> eyre::Result<Vec<ToolCallRecord>>;
+        delete_message(session_id: &str, message_id: &str) -> eyre::Result<()>;
+        search_sessions(query: &str, limit: usize) -> eyre::Result<Vec<SessionSearchResult>>;
+        truncate_from_message(session_id: &str, message_id: &str) -> eyre::Result<()>;
+        delete_person_message(session_id: &str, message_id: &str) -> eyre::Result<DeletedMessage>;
+        set_aside_from(session_id: &str, aside: &SetAside<'_>) -> eyre::Result<SetAsideRows>;
+        scrub_session(session_id: &str, dry_run: bool) -> eyre::Result<RedactionStats>;
+        append_to_archive(session_id: &str, message: &SessionMessage) -> eyre::Result<()>;
+        read_archive_page(session_id: &str, before_id: Option<&str>, limit: usize) -> eyre::Result<ArchivePage>;
+        read_archive_message(session_id: &str, message_id: &str) -> eyre::Result<Option<TranscriptEntry>>;
+        }
+    }
+
+    /// DW-1302: a setup given up, dropped or stopping itself, lets its
+    /// claim go only once its record is closed, so another hub's turn
+    /// never takes the session while it still looks taken.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_setup_given_up_closes_its_record_before_it_lets_its_claim_go() {
+        let ordered = Arc::new(Ordered::default());
+        let sessions: Arc<dyn SessionStore> = ordered.clone();
+        let session = Session::new("desk", "ann", "robin");
+        sessions.save(&session).unwrap();
+        let both = ["record ended", "claim released"];
+
+        let (stopped, _) = opened(&sessions, &session);
+        stopped.close().await;
+        assert_eq!(*ordered.done.lock(), both);
+
+        ordered.done.lock().clear();
+        let (dropped, _) = opened(&sessions, &session);
+        drop(dropped);
+        let released = async {
+            while ordered.done.lock().len() < both.len() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), released)
+            .await
+            .expect("given up on the blocking pool");
+        assert_eq!(*ordered.done.lock(), both);
     }
 
     /// Whether `session`'s turn record `token` is still open, read without
