@@ -46,13 +46,16 @@ pub(crate) use route::{
 /// What the boss tells the person with `crew.tell_person`: `text`, in the
 /// thread of its DM `place` names, or the DM; of `kind` when it isn't their
 /// answer; finishing what they asked when `done`, those of their messages
-/// `asks` names by their handles when it names any.
+/// `asks` names by their handles when it names any. A turn's reply is
+/// their `answer`, naming its asks itself, posted once however often it is
+/// told ([`crate::desk_surface::posted`]), never held by their settings.
 pub(crate) struct Telling<'a> {
     pub text: &'a str,
     pub place: Option<&'a str>,
     pub kind: Option<EventKind>,
     pub done: bool,
     pub asks: &'a [String],
+    pub answer: Option<crate::desk_surface::Once<'a>>,
 }
 
 /// What a tell Desk couldn't post just now is answered with.
@@ -1015,19 +1018,23 @@ impl CrewHub {
         c: &Conversation,
         told: Telling<'_>,
     ) -> Result<Value, String> {
+        let bosses = self.bosses().ok_or("Not told: Desk is not running.")?;
+        let store = bosses.store.as_ref();
+        let named = match told.answer {
+            Some(reply) => reply.asks.to_vec(),
+            None => crate::boss::helpers::asks_named(store, c, told.asks).await?,
+        };
+        if crate::boss::helpers::is_helper(c) {
+            return self.helper_tells(b, c, told, &named).await;
+        }
         let Telling {
             text,
             place,
             kind,
             done,
-            asks,
+            answer,
+            ..
         } = told;
-        let bosses = self.bosses().ok_or("Not told: Desk is not running.")?;
-        let store = bosses.store.as_ref();
-        let named = crate::boss::helpers::asks_named(store, c, asks).await?;
-        if crate::boss::helpers::is_helper(c) {
-            return self.helper_tells(b, c, text, kind, done, &named).await;
-        }
         let given = crate::boss::dm::last_given(store, c.id, place)
             .await
             .map_err(|e| {
@@ -1050,34 +1057,51 @@ impl CrewHub {
         let word = Word {
             text: text.to_string(),
             thread: thread.clone(),
-            saying: deliver::telling(answers, kind),
+            saying: match answer {
+                Some(_) => Saying::Answer,
+                None => deliver::telling(answers, kind),
+            },
             event: c.latest_turn(),
         };
         let tz = self.desk().timezone();
-        let delivered = deliver::deliver(
-            store,
-            c,
-            &b.oversight.updates.cadence,
-            tz,
-            &word,
-            |stamp| async {
-                let delivery =
-                    crate::desk_surface::Delivery::told(text, Some(c.latest_turn())).stamped(stamp);
-                crate::desk_surface::deliver(
-                    &b.service,
-                    &c.key.person,
-                    &person::told_in(c, thread.clone()),
-                    delivery,
-                )
-                .await
-                .map(drop)
-            },
-        )
-        .await
-        .map_err(|e| {
-            tracing::warn!(error = %format!("{e:#}"), "a boss's post to the person failed");
-            UNTOLD.to_string()
-        })?;
+        let target = person::told_in(c, thread.clone());
+        let posted = match answer {
+            Some(once) => crate::desk_surface::posted(&b.service, &c.key.person, &target, once)
+                .map_err(|e| {
+                    tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "whether a boss's answer was posted couldn't be read");
+                    UNTOLD.to_string()
+                })?,
+            None => false,
+        };
+        let delivered = match posted {
+            true => deliver::Delivered::Now,
+            false => deliver::deliver(
+                store,
+                c,
+                &b.oversight.updates.cadence,
+                tz,
+                &word,
+                |stamp| async {
+                    let delivery = crate::desk_surface::Delivery::told(text, Some(c.latest_turn()))
+                        .stamped(stamp)
+                        .once(answer);
+                    crate::desk_surface::deliver_as(
+                        &b.service,
+                        &c.key.person,
+                        &target,
+                        delivery,
+                        crate::desk_surface::post_id(answer.map(|o| o.id)),
+                    )
+                    .await
+                    .map(drop)
+                },
+            )
+            .await
+            .map_err(|e| {
+                tracing::warn!(error = %format!("{e:#}"), "a boss's post to the person failed");
+                UNTOLD.to_string()
+            })?,
+        };
         if let Some(unsent) = delivered.unsent(tz) {
             return Ok(deliver::unsent_answer(unsent));
         }
@@ -1101,33 +1125,40 @@ impl CrewHub {
             };
             self.told_main(c, &said).await;
         }
-        let slack = slack::post(self, c, slack::Post::Text(text)).await;
-        let said = slack::said_with(told, slack);
-        Ok(json!(
+        let said = match posted {
+            true => "Told the person already.".to_string(),
+            false => slack::said_with(told, slack::post(self, c, slack::Post::Text(text)).await),
+        };
+        let said =
             crate::boss::work::asks::told_naming(store, c, said, done, Some(&answered), &named)
-                .await
-        ))
+                .await;
+        Ok(json!({ "told": said, (person::LANDED): answered }))
     }
 
-    /// Posts `text`, the helper `c`'s answer unless it is a report of
-    /// `kind` that finishes nothing, to the person under their message it
-    /// answers, in main's DM, as their update settings let it; then in
-    /// main's Slack thread when they have it there. It answers the asks it
-    /// holds that [`helpers::answering`] gives for `named`, closing those
-    /// still open when `done` says it finishes them, posted once however
-    /// often a turn lost with its hub says it, and main hears it answered
-    /// without being woken.
+    /// Posts the words of `told`, the helper `c`'s answer unless it is a
+    /// report of its kind that finishes nothing, to the person under their
+    /// message it answers, in main's DM, as their update settings let it;
+    /// then in main's Slack thread when they have it there. It answers the
+    /// asks it holds that [`helpers::answering`] gives for `named`, closing
+    /// those still open when `told` says it finishes them, posted once
+    /// however often a turn lost with its hub says it, and main hears it
+    /// answered without being woken.
     /// Nothing is told by a helper stopped or ended meanwhile.
     async fn helper_tells(
         &self,
         b: &Bound,
         c: &Conversation,
-        text: &str,
-        kind: Option<EventKind>,
-        done: bool,
+        told: Telling<'_>,
         named: &[Uuid],
     ) -> Result<Value, String> {
         use crate::boss::helpers;
+        let Telling {
+            text,
+            kind,
+            done,
+            answer,
+            ..
+        } = told;
         const ENDED: &str =
             "Not told: you have ended, and what you held is main's again; end your turn.";
         let bosses = self.bosses().ok_or("Not told: Desk is not running.")?;
@@ -1140,22 +1171,18 @@ impl CrewHub {
         let main = read(c.root()).await.ok_or(UNTOLD)?;
         let answers = helpers::answering(store, &c, named, done).await?;
         let (target, row) = helpers::told_at(&c);
-        let sessions = b.service.sessions.as_ref();
         let unread = |e: eyre::Report| {
             tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "whether a helper's answer was posted couldn't be read");
             UNTOLD
         };
-        let once = (done && !answers.is_empty()).then(|| {
+        let own = (answer.is_none() && done && !answers.is_empty()).then(|| {
             let starts = c.child.as_ref().map_or(0, |k| k.starts);
             helpers::answer_id(c.id, starts, &answers)
         });
-        let posted = match &once {
-            Some(id) => sessions
-                .get_or_create(&target.channel, &c.key.person, &c.key.agent)
-                .map_err(unread)?
-                .messages
-                .iter()
-                .any(|m| m.id == *id),
+        let once = answer.or_else(|| own.as_deref().map(crate::desk_surface::Once::of));
+        let posted = match once {
+            Some(once) => crate::desk_surface::posted(&b.service, &c.key.person, &target, once)
+                .map_err(unread)?,
             None => false,
         };
         let said = match posted {
@@ -1164,7 +1191,10 @@ impl CrewHub {
                 let word = Word {
                     text: text.to_string(),
                     thread: None,
-                    saying: deliver::telling(done || kind.is_none(), kind),
+                    saying: match answer {
+                        Some(_) => Saying::Answer,
+                        None => deliver::telling(done || kind.is_none(), kind),
+                    },
                     event: c.latest_turn(),
                 };
                 let tz = self.desk().timezone();
@@ -1178,14 +1208,14 @@ impl CrewHub {
                         let delivery =
                             crate::desk_surface::Delivery::told(text, Some(c.latest_turn()))
                                 .stamped(stamp)
-                                .replying_to(row);
-                        let id = once.clone().unwrap_or_else(|| Uuid::new_v4().to_string());
+                                .replying_to(row)
+                                .once(once);
                         crate::desk_surface::deliver_as(
                             &b.service,
                             &c.key.person,
                             &target,
                             delivery,
-                            id,
+                            crate::desk_surface::post_id(once.map(|o| o.id)),
                         )
                         .await
                         .map(drop)
@@ -1203,18 +1233,17 @@ impl CrewHub {
                 slack::said_with("Told the person, under their message.", slack)
             }
         };
-        Ok(json!(
-            match helpers::answered(bosses, &c, &answers, done, text).await {
-                Ok(closed) if !closed.is_empty() => {
-                    format!("{said} Closed as answered: ask {}.", closed.join(", "))
-                }
-                Ok(_) => said,
-                Err(e) => {
-                    tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the asks a helper answered couldn't be kept");
-                    format!("{said} What it answered wasn't kept: don't tell them again; close it with crew.work done.")
-                }
+        let said = match helpers::answered(bosses, &c, &answers, done, text).await {
+            Ok(closed) if !closed.is_empty() => {
+                format!("{said} Closed as answered: ask {}.", closed.join(", "))
             }
-        ))
+            Ok(_) => said,
+            Err(e) => {
+                tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the asks a helper answered couldn't be kept");
+                format!("{said} What it answered wasn't kept: don't tell them again; close it with crew.work done.")
+            }
+        };
+        Ok(json!({ "told": said, (person::LANDED): person::DM }))
     }
 
     /// Reacts with `emoji` on the person's message the boss `b`'s

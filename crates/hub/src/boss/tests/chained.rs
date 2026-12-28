@@ -19,7 +19,7 @@ pub(super) fn logged() {
 
 /// [`eventually`], over the same wait, a failure saying `state` too: how
 /// things stood then.
-async fn eventually_or(
+pub(super) async fn eventually_or(
     what: &str,
     mut check: impl AsyncFnMut() -> Option<()>,
     state: impl AsyncFnOnce() -> String,
@@ -59,7 +59,7 @@ impl Hub {
     /// of the last requests its model was sent and which carried `marker`,
     /// where a refused call or one whose answer was dropped shows; its
     /// notices; and its turns, pause and last failure.
-    async fn standing(&self, c: Uuid, kept: &Kept, marker: &str) -> String {
+    pub(super) async fn standing(&self, c: Uuid, kept: &Kept, marker: &str) -> String {
         const REQUESTS: usize = 8;
         const WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
         let clip = |text: String| text.chars().take(2000).collect::<String>();
@@ -213,6 +213,51 @@ async fn three_chained_tickets_are_driven_to_done_and_nothing_is_given_twice() {
                 1
             );
         }
+    })
+    .await;
+}
+
+/// A turn given the person's words beside another notice, which told them
+/// where it stood and so left their words unanswered, its closing words
+/// reaching no one, has the turn after it told what it told them, in a
+/// note of the hub's in their DM that they never see: what reached them is
+/// there once, though the note says it too.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_turn_told_the_person_is_posted_once_though_the_next_turn_is_told_it() {
+    const ASKED: &str = "How is ticket A going?";
+    const SAID: &str = "Ticket A is waiting on its checks.";
+    on_postgres(|pool, kept| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::start(dir.path(), pool, &kept, &conversing("")).await;
+        let c = hub.conversation().await;
+        hub.calls(ASKED, "crew.tell_person", json!({ "text": SAID }))
+            .await;
+        hub.record(
+            &c,
+            NoticeKind::TurnEnd,
+            "Ticket B's session finished its turn.",
+        )
+        .await;
+        hub.tell(&c, NoticeKind::Person, ASKED).await;
+        let saying = |hidden: bool| {
+            hub.overseer
+                .sessions
+                .find(DESK_CHANNEL, PERSON)
+                .unwrap()
+                .map_or(0, |dm| {
+                    dm.messages
+                        .iter()
+                        .filter(|m| m.content.contains(SAID))
+                        .filter(|m| crate::desk_surface::hub_note(m.content.trim()) == hidden)
+                        .count()
+                })
+        };
+        eventually("the next turn told what this one told them", async || {
+            (saying(true) == 1).then_some(())
+        })
+        .await;
+        assert_eq!(saying(false), 1, "told them once");
+        assert_eq!(hub.posted(SAID), 1);
     })
     .await;
 }

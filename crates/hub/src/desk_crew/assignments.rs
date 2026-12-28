@@ -1347,6 +1347,12 @@ impl CrewHub {
     /// `boss`'s: two bosses never release one repository at once.
     /// `elsewhere`: the home's, for a boss relayed from it; None when they
     /// should have come with it and didn't, which is the person's too.
+    ///
+    /// A merge of one pull request beside the merge of another is no
+    /// conflict, when that merge is all the other job's order asks for that
+    /// can't be undone ([`assignment::merges_only`], said by its home of one
+    /// held there; one not said to be is a conflict), and the session's is
+    /// its own and its checks passed ([`Self::own_checked_merge`]).
     pub(super) async fn request_conflict(
         &self,
         boss: &str,
@@ -1364,8 +1370,9 @@ impl CrewHub {
                     .into(),
             );
         };
-        let live = match self.desk.store().assignments_live().await {
-            Ok(l) => l,
+        let live: Vec<Assignment> = match self.desk.store().assignments_live().await {
+            // As a home's come: what each asks for read from its whole text.
+            Ok(l) => l.into_iter().map(Assignment::compared).collect(),
             Err(e) => {
                 tracing::warn!(error = %format!("{e:#}"), "which jobs a boss's sessions hold couldn't be read for a request");
                 return Some(
@@ -1380,23 +1387,104 @@ impl CrewHub {
             .0
             .and_then(|r| Job::new("release", &r, "0"))
             .map(|j| j.target);
-        let theirs = live.iter().chain(elsewhere.iter()).find(|a| {
-            a.irreversible
-                && a.state.live()
-                && a.session != session
-                && match (a.job_key.as_deref().and_then(Job::of_key), &repo) {
-                    (Some(j), Some(r)) => j.target == *r,
-                    // Where one of them acts isn't known: the person's.
-                    _ => true,
-                }
+        let job = |a: &Assignment| a.job_key.as_deref().and_then(Job::of_key);
+        let beside: Vec<&Assignment> = live
+            .iter()
+            .chain(elsewhere)
+            .filter(|a| {
+                a.irreversible
+                    && a.state.live()
+                    && a.session != session
+                    && match (job(a), &repo) {
+                        (Some(j), Some(r)) => j.target == *r,
+                        // Where one of them acts isn't known: the person's.
+                        _ => true,
+                    }
+            })
+            .collect();
+        if beside.is_empty() {
+            return None;
+        }
+        let mine: Vec<Job> = live
+            .iter()
+            .chain(elsewhere)
+            // One still held for its old holder isn't given to it yet.
+            .filter(|a| matches!(a.state, AssignmentState::Sending | AssignmentState::Open))
+            .filter(|a| a.session == session)
+            .filter_map(job)
+            .collect();
+        // By its job and by its order's words, both: a job is moved with its
+        // key to an order that asks for something else, and `r4` keys a
+        // merge as `4`.
+        let merges = |a: &Assignment| {
+            let j = job(a)?;
+            let n = j.merges().filter(|n| a.merges_only == Some(*n))?;
+            Some((j.target, n))
+        };
+        // Read only once it could matter: when a merge is beside it.
+        let merging = match beside.iter().any(|a| merges(a).is_some()) {
+            true => Some(self.own_checked_merge(session, pending, &mine).await),
+            false => None,
+        };
+        let theirs = beside.into_iter().find(|a| {
+            !matches!(
+                (merges(a), &merging),
+                (Some((target, n)), Some(Ok((t, own)))) if target == *t && n != *own
+            )
         })?;
+        // Why merging another pull request beside theirs is no way past it.
+        let unproven = match (merges(theirs), &merging) {
+            (Some(_), Some(Err(why))) => format!(
+                "; were it known to be another pull request's merge, its own and with its checks passed, it could go, but {}",
+                why.trim_end_matches('.')
+            ),
+            _ => String::new(),
+        };
         tracing::info!(%session, %boss, holder = %theirs.id, "a request beside a job another session holds goes to the person");
         Some(format!(
-            "{} holds {} ({}), which can't be undone, so allowing this here could run it twice",
+            "{} holds {} ({}), which can't be undone, so allowing this here could run it twice{unproven}",
             self.holder_name(theirs),
             theirs.about(),
             short(theirs.id)
         ))
+    }
+
+    /// The repository and number of the pull request `pending` merges, when
+    /// that is all it does, its checks were read and passed at the head it
+    /// is pinned to ([`workforce_desk::Desk::merge_checked`]), and it is
+    /// `session`'s own: a merge it was given (`mine`, its live jobs), the
+    /// one it was started for, or the branch its folder has checked out.
+    /// Else why not.
+    async fn own_checked_merge(
+        &self,
+        session: Uuid,
+        pending: &workforce_desk::model::PendingApproval,
+        mine: &[Job],
+    ) -> Result<(String, i64), String> {
+        let merge = self.desk.merge_checked(session, pending).await?;
+        let (target, number) = (
+            format!("{}/{}", merge.pr.owner, merge.pr.repo),
+            merge.pr.number,
+        );
+        let own = merge.checked_out
+            || mine
+                .iter()
+                .any(|j| j.target == target && j.merges() == Some(number))
+            || self
+                .desk
+                .store()
+                .session_pull_of(session)
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|pr| pr == merge.pr);
+        match own {
+            true => Ok((target, number)),
+            false => Err(format!(
+                "nothing shows {} is this session's own: give it the job (kind merge, target {target}, key {number})",
+                merge.pr
+            )),
+        }
     }
 
     /// Sends the held assignment `id` in the background: see

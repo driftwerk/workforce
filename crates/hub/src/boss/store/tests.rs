@@ -4275,11 +4275,10 @@ async fn helper_starts_and_ends(store: &dyn BossStore) {
         );
     }
     assert!(store.noticed(id, "brief:again").await.unwrap().is_none());
-    store
-        .record(&notice(id, NoticeKind::Person, "dm:m1"))
-        .await
-        .unwrap()
-        .unwrap();
+    let words = notice(id, NoticeKind::Person, "dm:m1");
+    for (new, why) in [(true, "given it at work"), (false, "and once")] {
+        assert_eq!(store.record_open(&words).await.unwrap(), Some(new), "{why}");
+    }
     store
         .record(&notice(id, NoticeKind::Handed, "main:t1"))
         .await
@@ -4353,6 +4352,12 @@ async fn helper_starts_and_ends(store: &dyn BossStore) {
             "{why}"
         );
     }
+    let late = notice(id, NoticeKind::Person, "dm:late");
+    assert_eq!(store.record_open(&late).await.unwrap(), None);
+    assert!(
+        store.noticed(id, "dm:late").await.unwrap().is_none(),
+        "an ended helper is given nothing"
+    );
     assert!(store.pending(id, 10).await.unwrap().is_empty());
     let (_, again) = store
         .end_helper(id, 1, "ended", &[], claims_lapsed(), &told)
@@ -4453,6 +4458,64 @@ async fn helper_starts_and_ends(store: &dyn BossStore) {
     );
 }
 
+/// The person's words recorded for one helper are given no other of its
+/// family, nor start one that never started, which is put by for no ask.
+async fn words_heard_beside_reach_no_other_helper(store: &dyn BossStore) {
+    let main = conversation(store, &unique("kingsley"), "main").await;
+    let theirs = store
+        .add_item(&item(main.id, "Audit the migrations", 0))
+        .await
+        .unwrap();
+    let helper = store
+        .ensure_helper(Uuid::new_v4(), &main, theirs.id, "row-1")
+        .await
+        .unwrap();
+    store
+        .start_helper(helper.id, 0, theirs.id, &[])
+        .await
+        .unwrap()
+        .unwrap();
+    let words = |to| notice(to, NoticeKind::Person, "thread:row-2:m3");
+    assert_eq!(
+        store.record_open(&words(helper.id)).await.unwrap(),
+        Some(true)
+    );
+
+    let reply = store
+        .add_item(&item(main.id, "Use the staging data", 1))
+        .await
+        .unwrap();
+    let other = store
+        .ensure_helper(Uuid::new_v4(), &main, reply.id, "row-2")
+        .await
+        .unwrap();
+    assert_eq!(
+        store.record_open(&words(other.id)).await.unwrap(),
+        None,
+        "given no other helper"
+    );
+    assert!(
+        store
+            .start_helper(other.id, 0, reply.id, &[words(other.id)])
+            .await
+            .unwrap()
+            .is_none(),
+        "nor start one"
+    );
+    let put_by = store.conversation(other.id).await.unwrap().unwrap();
+    let child = put_by.child.unwrap();
+    assert_eq!((child.state, child.item), (ChannelState::Archived, None));
+    assert!(store
+        .noticed(other.id, "thread:row-2:m3")
+        .await
+        .unwrap()
+        .is_none());
+    assert!(
+        store.forget_unheld(reply.id).await.unwrap(),
+        "the ask it was for is forgotten while nothing holds it"
+    );
+}
+
 async fn helper_starts_and_ends_racing(store: &dyn BossStore) {
     let main = conversation(store, &unique("kingsley"), "main").await;
     let ask = store
@@ -4548,6 +4611,7 @@ mod memory {
         unheld_items_forgotten,
         helper_starts_and_ends,
         helper_starts_and_ends_racing,
+        words_heard_beside_reach_no_other_helper,
         work_names
     );
 
@@ -4633,6 +4697,119 @@ mod postgres {
                 on_postgres(|store, _, _, _| async move { super::$name(&*store).await }).await;
             }
         )+};
+    }
+
+    /// Two replicas taking at once the person's reply sent again, once the
+    /// helper on another thread it was given to ended, start no helper for
+    /// it, nor leave an ask of it on main's list (DW-1231 §3.1).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn replicas_racing_a_reply_sent_again_start_no_helper_for_it() {
+        use workforce_common::channels::desk::dm_thread_channel;
+        use workforce_common::session::{InMemorySessionStore, SessionMessage, SessionStore};
+
+        use crate::boss::work::{asks, blank};
+        use crate::boss::{helpers, person, Bosses};
+
+        on_postgres(|a, b, _, _| async move {
+            let sessions = InMemorySessionStore::new();
+            let main = conversation(&*a, &unique("person"), "main").await;
+            let replicas = [
+                Bosses::local(a.clone() as Arc<dyn BossStore>),
+                Bosses::local(b.clone() as Arc<dyn BossStore>),
+            ];
+            let asked = |id: &str, title: &str| {
+                let (dedupe, now) = (format!("dm:{id}"), Utc::now());
+                WorkItem {
+                    kind: ItemKind::Ask,
+                    title: title.into(),
+                    source: Some(format!("asked:{dedupe}")),
+                    ..blank(asks::ask_id(main.id, &dedupe), main.id, now, now)
+                }
+            };
+            let first = a
+                .add_item(&asked("m1", "Why is the export slow?"))
+                .await
+                .unwrap();
+            let second = a.add_item(&asked("m2", "And the import?")).await.unwrap();
+            let (helper, _) = helpers::start(
+                &replicas[0],
+                &sessions,
+                &main,
+                &first,
+                "",
+                None,
+                chrono_tz::UTC,
+            )
+            .await
+            .unwrap();
+            assert!(helpers::tell(
+                &replicas[0],
+                &main,
+                &helper,
+                "Take this too.",
+                Some(&second)
+            )
+            .await
+            .unwrap());
+
+            let parent = person::row_id(main.id, "m2");
+            let thread: Uuid = sessions
+                .get_or_create(
+                    &dm_thread_channel(&parent),
+                    &main.key.person,
+                    &main.key.agent,
+                )
+                .unwrap()
+                .id
+                .parse()
+                .unwrap();
+            let text = "Use the staging data.";
+            let heard = NewNotice {
+                conversation: thread,
+                kind: NoticeKind::Person,
+                source: "desk".into(),
+                about: None,
+                dedupe: format!("thread:{parent}:m3"),
+                text: text.into(),
+                at: Utc::now(),
+                digest: None,
+            };
+            let shown = SessionMessage::user(text, Some("m3"), None, None);
+            let on_row = |replica: usize| {
+                helpers::on_row(
+                    &replicas[replica],
+                    &sessions,
+                    &main,
+                    (thread, &parent),
+                    (&heard, &shown),
+                    chrono_tz::UTC,
+                )
+            };
+            let (given, _) = on_row(0).await.unwrap().unwrap();
+            assert_eq!(
+                given.id, helper.id,
+                "the helper holding its ask is given it"
+            );
+            assert!(helpers::ended(&replicas[1], &helper).await.unwrap());
+
+            let (one, two) = tokio::join!(on_row(0), on_row(1));
+            let heard_by = [one, two].map(|r| r.unwrap().map(|(c, _)| c.id));
+            assert_eq!(heard_by, [Some(helper.id); 2], "where it was heard");
+            let started: Vec<Conversation> = a
+                .children(main.id, true)
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(helpers::is_helper)
+                .collect();
+            assert_eq!(started.len(), 1, "no helper started for it: {started:?}");
+            assert_eq!(
+                a.item(asks::ask_id(thread, &heard.dedupe)).await.unwrap(),
+                None,
+                "no ask of it is left on main's list"
+            );
+        })
+        .await;
     }
 
     /// Two replicas taking the person's replies in a new thread at once,
@@ -4770,6 +4947,7 @@ mod postgres {
         unheld_items_forgotten,
         helper_starts_and_ends,
         helper_starts_and_ends_racing,
+        words_heard_beside_reach_no_other_helper,
         work_names
     );
 

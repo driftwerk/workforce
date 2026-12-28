@@ -800,6 +800,13 @@ pub(super) async fn an_ask_left_open_comes_back_until_the_person_is_told(
             (NoticeKind::CarryOn, Some(format!("item:{}", ask.id)))
         );
         assert!(
+            back.notice
+                .text
+                .contains("The words you end this turn with reach no one"),
+            "a turn a notice starts is told its closing words reach no one: {}",
+            back.notice.text
+        );
+        assert!(
             back.notice.text.contains("ok cancel ACM-464")
                 && back.notice.text.contains("close duplicates")
                 && back.notice.text.contains(&format!("Time {times_back} of")),
@@ -1033,6 +1040,10 @@ pub(super) async fn an_ask_closes_only_once_a_reply_reached_the_person(store: Ar
     let done = |ask: &WorkItem| json!({ "action": "done", "id": handle(ask.id) });
     let (ok, said) = call(&store, &c, done(&ask)).await;
     assert!(!ok && said == asks::UNREPLIED, "{said}");
+    assert!(
+        said.contains("with crew.tell_person") && said.contains("Only in a turn given their words"),
+        "a turn without their words is never told its closing words reach them: {said}"
+    );
     assert!(store.item(ask.id).await.unwrap().unwrap().state.is_open());
 
     asks::replied(store.as_ref(), &c, Some("p-1"))
@@ -2164,4 +2175,29 @@ fn a_handle_names_the_one_item_whose_id_it_starts() {
             && said.matches("“item ").count() == AMBIGUOUS_SHOWN,
         "{said}"
     );
+}
+
+#[test]
+fn an_ask_is_answered_whole_only_by_a_finishing_tell_its_helper_s_or_a_reaction() {
+    let closed = |evidence: &str| WorkItem {
+        state: ItemState::Done,
+        evidence: Some(evidence.into()),
+        ..item(Uuid::nil(), "Draw the release flow", None, 0)
+    };
+    for evidence in [
+        asks::ANSWERED.to_string(),
+        asks::HELPER_ANSWERED.to_string(),
+        asks::reacted("👍"),
+    ] {
+        assert!(asks::answered_whole(&closed(&evidence)), "{evidence}");
+    }
+    assert!(
+        !asks::answered_whole(&closed("PR 12 merged")),
+        "marked done with crew.work, it told them nothing"
+    );
+    let dropped = WorkItem {
+        state: ItemState::Dropped,
+        ..closed(asks::ANSWERED)
+    };
+    assert!(!asks::answered_whole(&dropped));
 }
