@@ -4216,7 +4216,8 @@ async fn started_helper(store: &dyn BossStore, main: &Conversation) -> (Conversa
 }
 
 /// The person's words a helper leaves as it ends, or that come after, are
-/// each an ask of main's, once; those that have one keep it as it is.
+/// each an ask of main's, once: one answered or dropped is told main no
+/// more, and one marked done with no answer that reached them is open again.
 async fn words_an_ended_helper_left_are_asks_of_mains(store: &dyn BossStore) {
     let main = conversation(store, &unique("person"), "main").await;
     let (helper, _) = started_helper(store, &main).await;
@@ -4228,19 +4229,29 @@ async fn words_an_ended_helper_left_are_asks_of_mains(store: &dyn BossStore) {
             .unwrap()
             .unwrap()
     };
-    let taken = seq("dm:taken").await;
-    store.give(helper.id, &[taken], "turn-1").await.unwrap();
-    let given = store.noticed(helper.id, "dm:taken").await.unwrap().unwrap();
-    asks::track(store, &helper, &[given]).await.unwrap();
-    let answered = store.item(ask_of("dm:taken")).await.unwrap().unwrap();
-    store
-        .save_item(&WorkItem {
-            state: ItemState::Done,
-            ..answered
-        })
-        .await
-        .unwrap()
-        .unwrap();
+    for (dedupe, state, shown) in [
+        ("dm:taken", ItemState::Done, asks::ANSWERED),
+        ("dm:worked", ItemState::Done, "PR 12 merged"),
+        ("dm:dropped", ItemState::Dropped, "they took it back"),
+    ] {
+        let taken = seq(dedupe).await;
+        store.give(helper.id, &[taken], "turn-1").await.unwrap();
+        let given = store.noticed(helper.id, dedupe).await.unwrap().unwrap();
+        asks::track(store, &helper, &[given]).await.unwrap();
+        let ask = ask_of(dedupe);
+        store.replied(&[ask], Utc::now()).await.unwrap();
+        let open = store.item(ask).await.unwrap().unwrap();
+        store
+            .save_item(&WorkItem {
+                state,
+                evidence: Some(shown.into()),
+                done_at: Some(exact(Utc::now())),
+                ..open
+            })
+            .await
+            .unwrap()
+            .unwrap();
+    }
     seq("dm:left").await;
 
     let told = told_main(main.id);
@@ -4257,7 +4268,20 @@ async fn words_an_ended_helper_left_are_asks_of_mains(store: &dyn BossStore) {
     assert_eq!(left.replied_at, None);
     let kept = store.item(ask_of("dm:taken")).await.unwrap().unwrap();
     assert_eq!(kept.state, ItemState::Done, "answered already");
-    for (dedupe, is_told) in [("dm:taken", false), ("dm:left", true)] {
+    let dropped = store.item(ask_of("dm:dropped")).await.unwrap().unwrap();
+    assert_eq!(dropped.state, ItemState::Dropped, "closed on purpose");
+    let worked = store.item(ask_of("dm:worked")).await.unwrap().unwrap();
+    assert!(asks::unreplied(&worked), "owed its answer: {worked:?}");
+    assert_eq!(
+        (worked.held_by, worked.evidence, worked.done_at),
+        (None, None, None)
+    );
+    for (dedupe, is_told) in [
+        ("dm:taken", false),
+        ("dm:dropped", false),
+        ("dm:worked", true),
+        ("dm:left", true),
+    ] {
         let to_main = store.noticed(main.id, &format!("wrote:{dedupe}")).await;
         assert_eq!(
             to_main.unwrap().is_some(),
@@ -4275,7 +4299,8 @@ async fn words_an_ended_helper_left_are_asks_of_mains(store: &dyn BossStore) {
         .filter(|i| asks::is_ask(i))
         .map(|i| i.id)
         .collect();
-    assert_eq!(open, HashSet::from([ask_of("dm:left"), ask_of("dm:late")]));
+    let owed = ["dm:worked", "dm:left", "dm:late"].map(ask_of);
+    assert_eq!(open, HashSet::from(owed));
 }
 
 /// A turn that runs on past the end of its helper leaves the work it adds

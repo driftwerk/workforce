@@ -291,22 +291,56 @@ async fn asked_in(tx: &Transaction<'_>, left: &Notice, root: Uuid) -> Result<()>
     Ok(())
 }
 
-/// Whether `left` is the person's words whose ask is closed: they were
-/// answered, or are no longer owed, so main has nothing to do for them.
-async fn closed_in(tx: &Transaction<'_>, left: &Notice) -> Result<bool> {
-    if left.notice.kind != NoticeKind::Person {
-        return Ok(false);
+/// The asks of the person's words among `left`, notices of the child `id`
+/// told to its main, that are no longer owed ([`asks::no_longer_owed`]).
+/// One marked done with no answer that reached them is opened again,
+/// unreplied, for main to answer. What `id` holds is locked with them, by
+/// id, so none is closed as it ends and a reply on several never deadlocks.
+async fn settled_in(
+    tx: &Transaction<'_>,
+    id: Uuid,
+    left: &[(NewNotice, &Notice)],
+) -> Result<HashSet<Uuid>> {
+    let words: Vec<Uuid> = left
+        .iter()
+        .filter(|(_, n)| n.notice.kind == NoticeKind::Person)
+        .map(|(_, n)| asks::ask_id(id, &n.notice.dedupe))
+        .collect();
+    if words.is_empty() {
+        return Ok(HashSet::new());
     }
-    let ask = asks::ask_id(left.notice.conversation, &left.notice.dedupe);
-    let closed = format!("SELECT 1 FROM work_items WHERE id = $1 AND NOT ({OPEN_ITEM})");
-    Ok(tx.query_opt(&closed, &[&ask]).await?.is_some())
+    let (settled, owed): (Vec<WorkItem>, Vec<WorkItem>) = tx
+        .query(
+            "SELECT * FROM work_items WHERE id = ANY($1) OR held_by = $2 \
+             ORDER BY id FOR NO KEY UPDATE",
+            &[&words, &id],
+        )
+        .await?
+        .iter()
+        .map(item_of)
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .filter(|i| words.contains(&i.id))
+        .partition(asks::no_longer_owed);
+    let unanswered: Vec<Uuid> = owed
+        .iter()
+        .filter(|ask| !ask.state.is_open())
+        .map(|ask| ask.id)
+        .collect();
+    tx.execute(
+        "UPDATE work_items SET state = 'open', evidence = NULL, done_at = NULL, \
+             replied_at = NULL, updated_at = now() WHERE id = ANY($1)",
+        &[&unanswered],
+    )
+    .await?;
+    Ok(settled.into_iter().map(|ask| ask.id).collect())
 }
 
 /// Leaves every notice of `id`'s not done done with `note`, recording
 /// first, oldest first, each one `told` words for its main, from the phone
 /// it came from, the person's words an ask of main's ([`asked_in`]), but
-/// for those whose ask is closed ([`closed_in`]): whether any was. Under
-/// the family's [`hands_locked`] the caller holds, as a turn there puts the
+/// for those no longer owed ([`settled_in`]): whether any was. Under the
+/// family's [`hands_locked`] the caller holds, as a turn there puts the
 /// same asks on the list under it.
 async fn left_in(
     tx: &Transaction<'_>,
@@ -327,12 +361,16 @@ async fn left_in(
         .map(notice_of)
         .collect::<Result<Vec<_>>>()?;
     left.sort_by_key(|n| n.seq);
-    let mut said = false;
-    for (notice, n) in left
+    let left: Vec<(NewNotice, &Notice)> = left
         .iter()
         .filter_map(|n| told(n).map(|notice| (notice, n)))
-    {
-        if closed_in(tx, n).await? {
+        .collect();
+    let settled = settled_in(tx, id, &left).await?;
+    let mut said = false;
+    for (notice, n) in left {
+        if n.notice.kind == NoticeKind::Person
+            && settled.contains(&asks::ask_id(id, &n.notice.dedupe))
+        {
             continue;
         }
         let recorded = record_ended_in(tx, &notice, n.ended_well);

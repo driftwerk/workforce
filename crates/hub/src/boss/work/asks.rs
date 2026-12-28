@@ -169,10 +169,18 @@ pub(crate) fn answered_whole(ask: &WorkItem) -> bool {
             .is_some_and(|e| e == ANSWERED || e == HELPER_ANSWERED || e.starts_with(REACTED))
 }
 
+/// Whether nothing more is owed the person on `ask`: it was dropped, on
+/// purpose, or closed by what answered them ([`answered_whole`]). One
+/// marked done with `crew.work` may wait on its answer yet.
+pub(crate) fn no_longer_owed(ask: &WorkItem) -> bool {
+    ask.state == ItemState::Dropped || answered_whole(ask)
+}
+
 /// What the boss is told when it closes an ask it never replied to.
 pub const UNREPLIED: &str = "Not closed: you haven't replied to the person since they asked \
      this. Tell them your answer with crew.tell_person (done: true closes it as you tell them), \
-     naming it with ask when they wrote it to a helper or a channel, or one has it. \
+     naming it with ask when they wrote it to a helper or a channel, or one has it. If you told \
+     them the whole answer with crew.tell_person already, drop it instead, saying so in why. \
      Only in a turn given their words alone does ending it with your answer reach them, closing \
      it unless it waits on something.";
 

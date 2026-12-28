@@ -108,8 +108,9 @@ impl Rows {
     /// Leaves every notice of `id`'s not done done with `note` at `now`,
     /// recording first, oldest first, each one `told` words for its main,
     /// from the phone it came from, the person's words an ask of main's
-    /// unless they have one, but for those whose ask is closed: whether any
-    /// was.
+    /// unless they have one, but for those no longer owed
+    /// ([`asks::no_longer_owed`]): whether any was. An ask of theirs marked
+    /// done with no answer that reached them is opened again, unreplied.
     fn left(
         &mut self,
         id: Uuid,
@@ -118,23 +119,29 @@ impl Rows {
         told: impl Fn(&Notice) -> Option<NewNotice>,
     ) -> Result<bool> {
         let mut left: Vec<(NewNotice, Option<bool>, Option<Uuid>)> = Vec::new();
-        let mut asked: Vec<WorkItem> = Vec::new();
+        let (mut asked, mut unanswered) = (Vec::<WorkItem>::new(), Vec::new());
         for n in self
             .inbox
             .values()
             .filter(|n| n.notice.conversation == id && n.state != NoticeState::Done)
         {
-            let closed = n.notice.kind == NoticeKind::Person
-                && self
-                    .items
-                    .get(&asks::ask_id(id, &n.notice.dedupe))
-                    .is_some_and(|ask| !ask.state.is_open());
-            if let Some(notice) = told(n).filter(|_| !closed) {
+            let ask = (n.notice.kind == NoticeKind::Person)
+                .then(|| self.items.get(&asks::ask_id(id, &n.notice.dedupe)))
+                .flatten();
+            if let Some(notice) = told(n).filter(|_| !ask.is_some_and(asks::no_longer_owed)) {
+                unanswered.extend(ask.filter(|a| !a.state.is_open()).map(|a| a.id));
                 asked.extend(asks::asked(id, notice.conversation, &n.notice, now));
                 left.push((notice, n.ended_well, n.phone));
             }
         }
         let said = self.copied(&left)?;
+        for id in unanswered {
+            if let Some(ask) = self.items.get_mut(&id) {
+                ask.state = ItemState::Open;
+                (ask.evidence, ask.done_at, ask.replied_at) = (None, None, None);
+                ask.updated_at = now;
+            }
+        }
         for ask in asked {
             let there = self.items.values().any(|i| {
                 i.id == ask.id || (i.conversation == ask.conversation && i.source == ask.source)

@@ -314,6 +314,23 @@ impl Family {
         .unwrap()
     }
 
+    /// The keys of the person's words main is told of once `helper`'s
+    /// `turn-1` was lost and it failed.
+    async fn wrote_once_failed(&self, helper: &Conversation) -> Vec<String> {
+        let store = self.bosses.store.as_ref();
+        store.release(helper.id, Some("turn-1")).await.unwrap();
+        failed(&self.bosses, helper, "its model failed")
+            .await
+            .unwrap();
+        let now = store.conversation(helper.id).await.unwrap().unwrap();
+        assert!(is_ended(&now));
+        let told = store.pending(self.main.id, 50).await.unwrap();
+        told.into_iter()
+            .map(|n| n.notice.dedupe)
+            .filter(|d| channels::event_of(d) == Some(Event::Wrote))
+            .collect()
+    }
+
     /// Main's helpers, archived or not.
     async fn helpers(&self) -> Vec<Conversation> {
         self.bosses
@@ -437,26 +454,53 @@ async fn words_a_helper_answered_before_its_turn_failed_are_not_told_main() {
     let closed = answered(&f.bosses, &helper, &[theirs], true, "It is fine.").await;
     assert_eq!(closed.unwrap().len(), 1);
 
-    store.release(helper.id, Some("turn-1")).await.unwrap();
-    failed(&f.bosses, &helper, "its model failed")
-        .await
-        .unwrap();
-
-    let ended_now = store.conversation(helper.id).await.unwrap().unwrap();
-    assert!(is_ended(&ended_now));
-    let wrote: Vec<String> = store
-        .pending(f.main.id, 50)
-        .await
-        .unwrap()
-        .into_iter()
-        .map(|n| n.notice.dedupe)
-        .filter(|d| channels::event_of(d) == Some(Event::Wrote))
-        .collect();
+    let wrote = f.wrote_once_failed(&helper).await;
     assert_eq!(wrote.len(), 1, "{wrote:?}");
     assert!(
         wrote[0].ends_with("thread:row-1:m1"),
         "only what is still owed: {wrote:?}"
     );
+}
+
+/// A helper said it was on it, marked the ask done with `crew.work`, and
+/// its turn failed before it told the person the answer: they still wait on
+/// it, so main is told their words, and their ask is open, unreplied.
+#[tokio::test]
+async fn words_a_helper_marked_done_and_never_answered_are_main_s_to_answer() {
+    let f = family().await;
+    let store = f.bosses.store.as_ref();
+    let helper = f
+        .reply("row-1", "m1", "Is PR 12 merged yet?")
+        .await
+        .unwrap();
+    let given = store.pending(helper.id, 10).await.unwrap();
+    let seqs: Vec<i64> = given.iter().map(|n| n.seq).collect();
+    store.give(helper.id, &seqs, "turn-1").await.unwrap();
+    asks::track(store, &helper, &given).await.unwrap();
+    let ask = f.ask_of("row-1", "m1");
+    let theirs = store.item(ask).await.unwrap().unwrap();
+    answered(&f.bosses, &helper, &[theirs], false, "On it.")
+        .await
+        .unwrap();
+    let open = store.item(ask).await.unwrap().unwrap();
+    assert!(open.state.is_open() && open.replied_at.is_some());
+    store
+        .save_item(&WorkItem {
+            state: ItemState::Done,
+            evidence: Some("PR 12 merged".into()),
+            done_at: Some(Utc::now()),
+            ..open
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+    let wrote = f.wrote_once_failed(&helper).await;
+    assert_eq!(wrote.len(), 1, "{wrote:?}");
+    assert!(wrote[0].ends_with("thread:row-1:m1"), "{wrote:?}");
+    let owed = store.item(ask).await.unwrap().unwrap();
+    assert!(asks::unreplied(&owed), "{owed:?}");
+    assert_eq!(owed.held_by, None, "main's");
 }
 
 #[tokio::test]
@@ -488,6 +532,7 @@ async fn a_reply_after_its_helper_answered_starts_it_again_on_the_reply_s_own_as
     store
         .save_item(&WorkItem {
             state: ItemState::Done,
+            evidence: Some(asks::HELPER_ANSWERED.into()),
             ..first
         })
         .await

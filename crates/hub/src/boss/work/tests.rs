@@ -1191,6 +1191,7 @@ pub(super) async fn an_ask_answered_unnamed_closes_without_another_tell(store: A
     );
     let (ok, refused) = call(&store, &main, done(&left)).await;
     assert!(!ok && refused == asks::UNREPLIED, "{refused}");
+    assert!(refused.contains("already, drop it instead"), "{refused}");
     let why = "I told them the whole answer already";
     let drop = json!({ "action": "drop", "id": handle(left.id), "why": why });
     let (ok, said) = call(&store, &main, drop).await;
