@@ -2932,3 +2932,53 @@ async fn a_turn_ending_before_it_runs_is_timed_from_its_claim() {
     assert!(steps.windows(2).all(|w| at(w[0]) < at(w[1])), "{line}");
     assert!(!line.contains("shown="), "{line}");
 }
+
+/// DW-1302: a settling write is tried again only while the store is away
+/// for a moment; one the store refuses fails at once.
+#[tokio::test]
+async fn only_a_write_the_store_was_away_for_is_tried_again() {
+    let store: Arc<dyn BossStore> = Arc::new(MemoryBossStore::default());
+    let r = runner(&store, &Fake::new(&Fleet::default(), true, []));
+    let until = tokio::time::Instant::now() + Duration::from_secs(5);
+    let tries = std::sync::atomic::AtomicUsize::new(0);
+    let tried = &|| tries.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+
+    let refused = r
+        .landed(until, "refused", move || async move {
+            tried();
+            Err::<(), _>(eyre::eyre!("violates a check"))
+        })
+        .await;
+    assert!(refused.is_err());
+    assert_eq!(tries.swap(0, std::sync::atomic::Ordering::SeqCst), 1);
+
+    let landed = r
+        .landed(until, "away", move || async move {
+            match tried() {
+                1 | 2 => Err(workforce_postgres::PostgresError::Pool("no slot".into()).into()),
+                n => Ok(n),
+            }
+        })
+        .await;
+    assert_eq!(landed.unwrap(), 3);
+}
+
+/// DW-1302: a store away for longer than a turn's settling deadline is
+/// given up on by it, not tried for ever.
+#[tokio::test]
+async fn a_write_the_store_stays_away_for_is_given_up_at_the_deadline() {
+    let store: Arc<dyn BossStore> = Arc::new(MemoryBossStore::default());
+    let r = runner(&store, &Fake::new(&Fleet::default(), true, []));
+    let began = tokio::time::Instant::now();
+    let away = r
+        .landed(began + Duration::from_millis(600), "away", || async {
+            Err::<(), _>(workforce_postgres::PostgresError::Pool("no slot".into()).into())
+        })
+        .await;
+    assert!(away.is_err());
+    assert!(
+        began.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        began.elapsed()
+    );
+}
