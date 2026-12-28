@@ -245,7 +245,7 @@ fn every_act_fully_text_carries_the_one_rule() {
     }
     for words in [
         "pushing the session's own branch",
-        "a session merging its own pull request once its checks pass",
+        "a session merging its own pull request, as below",
         super::super::watcher::who_merges!(),
         "A gate exists only if a directive states it: never invent one",
         "ask them at once with crew.ask_person, naming the directive",
