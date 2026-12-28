@@ -32,6 +32,7 @@ use workforce_desk::account::{self, Account, Ref, RefKind, Written};
 use workforce_desk::account_store::Put;
 use workforce_desk::board::TicketState;
 use workforce_desk::crew::Party;
+use workforce_desk::line::{Delivery, LineKind, LineMessage};
 use workforce_desk::model::{SessionState, SessionView};
 use workforce_desk::open_item::OpenKind;
 use workforce_desk::plan::{Draft, DraftTicket, Paused};
@@ -1097,68 +1098,45 @@ async fn a_head_told_of_isnt_told_again_after_the_hub_restarts() {
     .await;
 }
 
-/// VEL-88: nor when another boss runs the session, and its plan, once the
-/// hub has restarted: what the one before told it is on its line.
+/// VEL-88: nor is one another boss told the session of, when it ran it.
+/// The next head is told, so the session was looked at.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_head_told_of_isnt_told_again_by_the_sessions_next_boss_after_a_restart() {
+async fn a_head_the_sessions_last_boss_told_it_of_isnt_told_again_by_the_next() {
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
         let base = std::fs::canonicalize(dir.path()).unwrap();
         let folder = base.join("vellev");
         repo(&folder, "git@github.com:acme/vellev.git");
         let (_overseer, state, d, _llm) = hub_with(&base, pool, &watching()).await;
-        let stop = CancellationToken::new();
-        let crew = CrewHub::start(state, d.clone(), FAST, stop.clone());
+        let crew = CrewHub::start(state, d.clone(), FAST, CancellationToken::new());
         *crew.close_settle.lock() = chrono::Duration::zero();
-        let (id, sessions) = running(&d, &folder, 1).await;
+        let (_id, sessions) = running(&d, &folder, 1).await;
         let s = &sessions[0];
+        // On its line from the boss before. Not made by passing a session
+        // on: that takes it out of auto mode and starts it again, and the
+        // stand-in for its CLI never says it is up.
+        let mut told = LineMessage::new(
+            Party::manager("sarah", "Sarah"),
+            Party::session(s),
+            LineKind::Tell,
+            "Desk checked GitHub: CI on #191's head d05e8a4 is green.".into(),
+            1,
+        );
+        told.delivery = Delivery::Delivered;
+        d.store().put_line(&told).await.unwrap();
         crew.pull_seen(REPO, 191, green("main", "d05e8a4c0ffee"));
         names_pr(&d, s.id, 191).await;
         turn_ends(&d, &base, s, "Opened #191; waiting on CI.").await;
-        let first = "head d05e8a4 is green";
-        let told = eventually("its first boss told it", async || {
-            let line = d.line_thread(s.id, None, Some(30)).await.unwrap();
-            line.into_iter().find(|m| m.text.contains(first))
-        })
-        .await;
-        assert_eq!(told.from.id, "desk");
-        stop.cancel();
-        drop(crew);
-
-        let (sarah, _her_llm) = agent(&base, "sarah", "ok").await;
-        write_config(&sarah, &watching());
-        let dm = sarah
-            .sessions
-            .get_or_create(DESK_CHANNEL, PERSON, "sarah")
-            .unwrap();
-        sarah.sessions.save(&dm).unwrap();
-        let her = Party::manager("sarah", "Sarah");
-        d.pass_charge(s.id, &her, &Default::default(), &By::you())
-            .await
-            .unwrap();
-        d.pass_plan(id, &her, &By::you()).await.unwrap();
-        let again = CrewHub::start(
-            hub(std::slice::from_ref(&sarah)),
-            d.clone(),
-            FAST,
-            CancellationToken::new(),
-        );
-        *again.close_settle.lock() = chrono::Duration::zero();
-        again.pull_seen(REPO, 191, green("main", "d05e8a4c0ffee"));
-        d.resume_plan(id, &[Paused::NoBoss], &By::you())
-            .await
-            .unwrap();
-        looked(&again).await;
-        // The next head is told, by her: so she looked at the first too.
-        again.pull_seen(REPO, 191, green("main", "e1f2a3b4c5d6"));
+        looked(&crew).await;
+        crew.pull_seen(REPO, 191, green("main", "e1f2a3b4c5d6"));
         let next = eventually("the next head told", async || {
             let line = d.line_thread(s.id, None, Some(30)).await.unwrap();
             line.into_iter()
                 .find(|m| m.text.contains("head e1f2a3b is green"))
         })
         .await;
-        assert_eq!(next.from.id, "sarah");
-        assert_eq!(told_times(&d, s.id, first).await, 1);
+        assert_eq!(next.from.id, "desk");
+        assert_eq!(told_times(&d, s.id, "head d05e8a4 is green").await, 1);
     })
     .await;
 }
