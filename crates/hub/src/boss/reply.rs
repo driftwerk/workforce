@@ -383,6 +383,7 @@ async fn owed(
     turn.asks(store, c, result)
         .await
         .into_iter()
+        .map(|(key, ask)| (key, ask.ok().flatten()))
         .filter(|(_, ask)| ask.as_ref().is_none_or(|a| a.held_by == c.holds()))
         .map(|(key, ask)| Owed {
             opened_on: opened_on.contains(&key)

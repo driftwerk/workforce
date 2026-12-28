@@ -176,7 +176,7 @@ fn crew_calls(tool: &str) -> Vec<&'static str> {
         ],
         "crew.send" => vec!["crew.nudge"],
         "crew.tickets" => vec![tickets::READ, find::NAME],
-        "crew.ask_person" => vec![items::ASK, items::OPEN, items::CLOSE],
+        crate::boss::tools::ASK_PERSON => vec![items::ASK, items::OPEN, items::CLOSE],
         "crew.preferences" => vec![
             preferences::PREFER,
             preferences::PREFERENCES,
@@ -285,7 +285,7 @@ pub(crate) fn route(tool: &str, input: &Value) -> Result<Call, String> {
             Some(_) => Call::Read(tickets::READ, input.clone()),
             None => Call::Read(find::NAME, input.clone()),
         },
-        "crew.ask_person" => match text(input, "action") {
+        crate::boss::tools::ASK_PERSON => match text(input, "action") {
             None | Some("ask") => Call::Own(items::ASK, input.clone()),
             Some("open") => Call::Own(items::OPEN, input.clone()),
             Some("settle") => Call::Own(items::CLOSE, input.clone()),

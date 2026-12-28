@@ -855,10 +855,7 @@ impl Turns {
         .await
         {
             Ok(ended) => ended,
-            Err(e) if after_a_stall && waited_out(&e) => Ended::Stalled,
-            Err(e) if held(&e) || e.downcast_ref::<Unfreed>().is_some() => Ended::Unrun,
-            Err(_) if crate::shutdown::in_progress() => Ended::Cut,
-            Err(e) => Ended::Failed(format!("{e:#}")),
+            Err(e) => unrun(after_a_stall, &e),
         }
     }
 
@@ -1105,6 +1102,7 @@ async fn attempt(
     let _ = alive.await;
     let store = turns.bosses.store.as_ref();
     let kept = match &conducted.ending {
+        Ending::Finished(Ok(_)) if !turn.stalled() => true,
         Ending::Finished(Ok(result)) => {
             let session = service.sessions.get(&session_id);
             finished_kept(store, c, turn, result, &session).await
@@ -1243,9 +1241,18 @@ fn claim_wait(after_a_stall: bool, free_within: std::time::Duration) -> std::tim
     }
 }
 
-/// Whether `e` is a wait for the session's claim that ran out.
-fn waited_out(e: &eyre::Report) -> bool {
-    held(e) || e.downcast_ref::<Unfreed>() == Some(&Unfreed::Busy)
+/// How a turn that never ran for `e` ended: unrun while another turn held
+/// its session, or stalled once that outlasted a turn after a stall
+/// (`after_a_stall`), so the conversation backs off; cut by the hub
+/// shutting down; else failed.
+fn unrun(after_a_stall: bool, e: &eyre::Report) -> Ended {
+    match e.downcast_ref::<Unfreed>() {
+        Some(Unfreed::Busy) if after_a_stall => Ended::Stalled,
+        Some(_) => Ended::Unrun,
+        None if held(e) => Ended::Unrun,
+        None if crate::shutdown::in_progress() => Ended::Cut,
+        None => Ended::Failed(format!("{e:#}")),
+    }
 }
 
 /// How a turn that was stopped ended: cut for stalling when it was, else
@@ -1540,6 +1547,10 @@ mod tests {
         let turn = BossTurn::new("c:1".into(), &given);
         let ended = result("", &[]);
         let mut session = Session::new("desk", "ann", "desk");
+        session.metadata = serde_json::json!({
+            (workforce_common::session::BOSS_KEY): { "runtime": "conversation" }
+        });
+        session.add_user_message(crate::desk_surface::CHECK_IN, None);
         let kept = |session: Result<Option<Session>>| {
             let (store, c, turn, ended) = (Arc::clone(&store), c.clone(), &turn, &ended);
             async move { finished_kept(store.as_ref(), &c, turn, ended, &session).await }
@@ -1556,6 +1567,23 @@ mod tests {
         assert!(
             kept(Err(eyre!("the store is down"))).await,
             "unread, never given again"
+        );
+        let mut session = within_boss_turn(Some(Arc::clone(&turn)), async move {
+            crate::turn_loop::records::add_redacted_assistant_message(&mut session, "", None);
+            session
+        })
+        .await;
+        assert_eq!(
+            session
+                .messages
+                .last()
+                .and_then(|m| m.desk.as_ref()?.turn.clone()),
+            Some("c:1".to_string()),
+            "its closing row, saved as any round's"
+        );
+        assert!(
+            !kept(Ok(Some(session.clone()))).await,
+            "an empty closing row is no answer"
         );
 
         session.add_assistant_message("Here is the form.", 4);
@@ -1600,14 +1628,22 @@ mod tests {
         let c = store.conversation(c.id).await.unwrap().unwrap();
         assert!(super::super::runner::follows_a_stall(&c));
         assert_eq!(claim_wait(true, free_within), STALL);
-        assert!(waited_out(&eyre::Report::new(Unfreed::Busy)));
-        assert!(waited_out(&eyre::Report::new(
-            crate::session_turn_claim::TurnClaimHeld {
-                holder: Some("hub-2".into()),
-                expires_in_secs: Some(30),
-            }
-        )));
-        assert!(!waited_out(&eyre::Report::new(Unfreed::Stopped)));
+        let busy = || eyre::Report::new(Unfreed::Busy);
+        assert_eq!(unrun(true, &busy()), Ended::Stalled, "backs off");
+        assert_eq!(unrun(false, &busy()), Ended::Unrun);
+        assert_eq!(
+            unrun(true, &eyre::Report::new(Unfreed::Stopped)),
+            Ended::Unrun
+        );
+        let held_by = eyre::Report::new(crate::session_turn_claim::TurnClaimHeld {
+            holder: Some("hub-2".into()),
+            expires_in_secs: Some(30),
+        });
+        assert_eq!(unrun(true, &held_by), Ended::Unrun);
+        assert!(matches!(
+            unrun(true, &eyre!("the model refused")),
+            Ended::Failed(_)
+        ));
     }
 
     #[test]

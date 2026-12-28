@@ -36,6 +36,8 @@ use crate::serve::TurnSteps;
 #[derive(Debug)]
 pub(crate) struct BossTurn {
     id: String,
+    /// When it began.
+    begun: DateTime<Utc>,
     /// The turn it was given to answer the person's words of, which that
     /// one left unanswered, and the keys of those words.
     answers_for: Option<(String, Vec<String>)>,
@@ -204,6 +206,7 @@ impl BossTurn {
     fn bare(id: String) -> Self {
         Self {
             id,
+            begun: Utc::now(),
             answers_for: None,
             heard: Mutex::default(),
             thread: Mutex::default(),
@@ -723,9 +726,12 @@ impl BossTurn {
             .await
             .into_iter()
             .filter(|(key, ask)| {
-                ask.as_ref().is_some_and(|ask| {
-                    ask.held_by == c.holds() && (asks::unreplied(ask) || untold.contains(key))
-                })
+                ask.as_ref()
+                    .ok()
+                    .and_then(Option::as_ref)
+                    .is_some_and(|ask| {
+                        ask.held_by == c.holds() && (asks::unreplied(ask) || untold.contains(key))
+                    })
             })
             .map(|(key, _)| key)
             .collect();
@@ -736,7 +742,9 @@ impl BossTurn {
     }
 
     /// Whether the turn of `c` that left `result` replied to an ask of words
-    /// it heard ([`Self::asks`]), by telling the person or closing it.
+    /// it heard ([`Self::asks`]), by telling the person or closing it since
+    /// it began: what a turn before it did is that one's. One that can't be
+    /// read counts, so its words are never given again.
     pub(crate) async fn replied(
         &self,
         store: &dyn BossStore,
@@ -746,31 +754,35 @@ impl BossTurn {
         self.asks(store, c, result)
             .await
             .iter()
-            .any(|(_, ask)| ask.as_ref().is_some_and(|ask| !asks::unreplied(ask)))
+            .any(|(_, ask)| match ask {
+                Ok(ask) => ask.as_ref().is_some_and(|ask| self.answered(ask)),
+                Err(_) => true,
+            })
     }
 
     /// The person's words the turn of `c` that left `result` heard, by their
     /// keys, each with its ask as `store` has it, and when it is a helper's
     /// turn briefed on the ask it helps with, that ask's words: `None` for
-    /// an ask that is gone or couldn't be read.
+    /// an ask that is gone, an error for one that couldn't be read.
     pub(crate) async fn asks(
         &self,
         store: &dyn BossStore,
         c: &Conversation,
         result: &RunResult,
-    ) -> Vec<(String, Option<WorkItem>)> {
+    ) -> Vec<(String, eyre::Result<Option<WorkItem>>)> {
         let read = |id: Uuid| async move {
-            store.item(id).await.unwrap_or_else(|e| {
+            store.item(id).await.inspect_err(|e| {
                 tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the person's ask couldn't be read");
-                None
             })
         };
         let helped = match c.child.as_ref().and_then(|k| k.helps()) {
             Some(id) if self.briefed() => read(id).await,
-            _ => None,
+            _ => Ok(None),
         };
         let helped_key = helped
             .as_ref()
+            .ok()
+            .and_then(Option::as_ref)
             .and_then(asks::words_key)
             .map(str::to_string);
         let mut found = Vec::new();
@@ -799,6 +811,14 @@ impl BossTurn {
                     .flat_map(|(_, owed)| owed.iter().cloned()),
             )
             .collect()
+    }
+
+    /// Whether it replied to `ask`, or closed it: either since it began.
+    fn answered(&self, ask: &WorkItem) -> bool {
+        ask.replied_at
+            .into_iter()
+            .chain(ask.done_at)
+            .any(|at| at >= self.begun)
     }
 
     /// What the turn said between its calls, the words it was saying when
@@ -857,6 +877,7 @@ pub(crate) fn closing_row(session: &Session, turn: &BossTurn) -> Option<String> 
 pub(crate) fn wrote_in(session: &Session, turn: &BossTurn) -> bool {
     session.messages.iter().any(|m| {
         m.role == MessageRole::Assistant
+            && !m.content.trim().is_empty()
             && m.desk
                 .as_ref()
                 .is_some_and(|mark| mark.turn.as_deref() == Some(turn.id()))
@@ -1112,7 +1133,7 @@ pub(crate) mod tests {
     use uuid::Uuid;
 
     use crate::boss::store::MemoryBossStore;
-    use crate::boss::store::{ItemState, NoticeState, WorkItem};
+    use crate::boss::store::{ItemState, NoticeState};
     use crate::boss::BossKey;
 
     fn notice(kind: NoticeKind) -> Notice {
@@ -1277,6 +1298,24 @@ pub(crate) mod tests {
             .unwrap();
         asks::track(store.as_ref(), &c, given).await.unwrap();
         (store, c)
+    }
+
+    /// DW-1302: a turn replied to the person's words only by what it did
+    /// since it began: a reply an earlier turn gave them is that one's.
+    #[tokio::test]
+    async fn a_turn_replied_only_by_what_it_did_since_it_began() {
+        let given = [said_in("dm:m1")];
+        let (store, c) = asked(&given).await;
+        asks::replied(store.as_ref(), &c, None).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        let turn = BossTurn::new("c:2".into(), &given);
+        let ended = result("", &[]);
+        assert!(
+            !turn.replied(store.as_ref(), &c, &ended).await,
+            "replied by a turn before it"
+        );
+        asks::replied(store.as_ref(), &c, None).await.unwrap();
+        assert!(turn.replied(store.as_ref(), &c, &ended).await);
     }
 
     const DIAGRAM: &str = "Here is the build, by status:\n\n```mermaid\nflowchart LR\n  A[Done] --> B[In progress]\n```";

@@ -212,14 +212,13 @@ where
     }
 }
 
-/// Says, under the boss's timing, that a turn waits on `held`, the turn
-/// holding its session, `began` waiting up to `within`.
+/// Says that a turn waits on `held`, the turn holding its session,
+/// `began` waiting up to `within`.
 fn waits(held: &eyre::Report, began: tokio::time::Instant, within: Duration) {
     let claim = held
         .chain()
         .find_map(|c| c.downcast_ref::<crate::session_turn_claim::TurnClaimHeld>());
     tracing::info!(
-        target: crate::boss::TIMING,
         holder = claim.and_then(|c| c.holder.as_deref()),
         expires_in_secs = claim.and_then(|c| c.expires_in_secs),
         waited_ms = began.elapsed().as_millis(),

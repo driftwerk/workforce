@@ -34,16 +34,19 @@ pub(crate) fn begin_turn_record(
     }
 }
 
-/// A turn's record, and the scheduler's messaging context once it is set,
-/// opened by a setup whose run's task hasn't taken them over: given up when
-/// the setup is dropped first, as a turn cut while it sets up is, so no
-/// sweep runs it again and no later job is stamped with its place.
+/// A turn's record, its session's claim, and the scheduler's messaging
+/// context once it is set, held by a setup whose run's task hasn't taken
+/// them over: given up when the setup is dropped first, as a turn cut while
+/// it sets up is, so no sweep runs it again and no later job is stamped
+/// with its place. The claim is let go only once the record is closed, so
+/// no turn after it begins on the session while the record is open.
 pub(crate) struct Unhanded {
     sessions: Arc<dyn workforce_common::session::SessionStore>,
     session_id: String,
     token: String,
+    claim_id: String,
+    claim: Option<crate::session_turn_claim::SessionTurnClaim>,
     context: Option<(Arc<dyn crate::hosts::SchedulerHost>, String)>,
-    handed: bool,
 }
 
 impl Unhanded {
@@ -51,14 +54,21 @@ impl Unhanded {
         sessions: &Arc<dyn workforce_common::session::SessionStore>,
         session_id: &str,
         token: &str,
+        claim: crate::session_turn_claim::SessionTurnClaim,
     ) -> Self {
         Self {
             sessions: Arc::clone(sessions),
             session_id: session_id.to_string(),
             token: token.to_string(),
+            claim_id: claim.claim_id().to_string(),
+            claim: Some(claim),
             context: None,
-            handed: false,
         }
+    }
+
+    /// The id of the session's claim it holds.
+    pub(crate) fn claim_id(&self) -> &str {
+        &self.claim_id
     }
 
     /// Notes that `scheduler`'s messaging context was set for `key`.
@@ -70,36 +80,64 @@ impl Unhanded {
         self.context = Some((Arc::clone(scheduler), key.to_string()));
     }
 
-    /// The run's task has taken them over.
-    pub(crate) fn handed(mut self) {
-        self.handed = true;
+    /// The run's task takes them over: the claim, for it to hold.
+    pub(crate) fn handed(mut self) -> Option<crate::session_turn_claim::SessionTurnClaim> {
+        self.context = None;
+        self.claim.take()
+    }
+
+    /// Gives them up now, as a setup that stops itself does: the claim let
+    /// go, and confirmed, once the record is closed.
+    pub(crate) async fn close(mut self) {
+        if let Some((scheduler, key)) = self.context.take() {
+            scheduler.clear_messaging_context(&key).await;
+        }
+        let claim = self.claim.take();
+        let stop = self.stop();
+        if let Err(e) = tokio::task::spawn_blocking(stop).await {
+            tracing::warn!(error = %e, session_id = %self.session_id, "a stopped setup's turn record couldn't be closed");
+        }
+        if let Some(claim) = claim {
+            claim.release().await;
+        }
+    }
+
+    /// Closes the record, unless the hub is shutting down, whose restart
+    /// resumes it.
+    fn stop(&self) -> impl FnOnce() + Send + 'static {
+        let (sessions, session_id, token) = (
+            Arc::clone(&self.sessions),
+            self.session_id.clone(),
+            self.token.clone(),
+        );
+        move || {
+            if !crate::shutdown::in_progress() {
+                crate::serve::stop_turn_record(&sessions, &session_id, &token);
+            }
+        }
     }
 }
 
 impl Drop for Unhanded {
     fn drop(&mut self) {
-        if self.handed {
+        let Some(claim) = self.claim.take() else {
             return;
-        }
+        };
         let runtime = tokio::runtime::Handle::try_current().ok();
         if let (Some((scheduler, key)), Some(runtime)) = (self.context.take(), &runtime) {
             runtime.spawn(async move { scheduler.clear_messaging_context(&key).await });
         }
-        if crate::shutdown::in_progress() {
-            return;
-        }
-        let (sessions, session_id, token) = (
-            Arc::clone(&self.sessions),
-            std::mem::take(&mut self.session_id),
-            std::mem::take(&mut self.token),
-        );
-        let stop = move || crate::serve::stop_turn_record(&sessions, &session_id, &token);
+        let stop = self.stop();
+        let given_up = move || {
+            stop();
+            drop(claim);
+        };
         // The store call blocks: on the blocking pool when there is one.
         match runtime {
             Some(runtime) => {
-                runtime.spawn_blocking(stop);
+                runtime.spawn_blocking(given_up);
             }
-            None => stop(),
+            None => given_up(),
         }
     }
 }
@@ -896,30 +934,52 @@ fn archive_row(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session_turn_claim::SessionTurnClaim;
     use workforce_common::session::{InMemorySessionStore, SessionStore};
 
+    fn opened(sessions: &Arc<dyn SessionStore>, session: &Session) -> (Unhanded, String) {
+        let token = sessions
+            .begin_turn(&session.id, None, &TurnPrincipal::default())
+            .unwrap();
+        let claim = SessionTurnClaim::acquire_or_held(sessions, &session.id).unwrap();
+        (
+            Unhanded::opened(sessions, &session.id, &token, claim),
+            token,
+        )
+    }
+
     /// DW-1302: a setup dropped before its run's task took its record over,
-    /// as a turn cut while it sets up is, closes the record; one handed
-    /// over leaves it to the run.
-    #[test]
-    fn a_setup_dropped_before_its_run_closes_its_record_and_one_handed_over_leaves_it() {
+    /// as a turn cut while it sets up is, closes the record on the blocking
+    /// pool; one that stops itself closes it before it lets the claim go;
+    /// one handed over leaves both to the run.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_setup_given_up_before_its_run_closes_its_record_and_one_handed_over_leaves_it() {
         let sessions: Arc<dyn SessionStore> = Arc::new(InMemorySessionStore::new());
         let session = Session::new("desk", "ann", "robin");
         sessions.save(&session).unwrap();
-        let open = || {
-            sessions
-                .begin_turn(&session.id, None, &TurnPrincipal::default())
-                .unwrap()
+
+        let (dropped, token) = opened(&sessions, &session);
+        drop(dropped);
+        let closed = async {
+            while sessions.end_turn(&session.id, &token).unwrap() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
         };
+        tokio::time::timeout(std::time::Duration::from_secs(5), closed)
+            .await
+            .expect("closed on the blocking pool");
 
-        let dropped = open();
-        drop(Unhanded::opened(&sessions, &session.id, &dropped));
-        assert!(!sessions.end_turn(&session.id, &dropped).unwrap(), "closed");
-
-        let handed = open();
-        Unhanded::opened(&sessions, &session.id, &handed).handed();
+        let (stopped, token) = opened(&sessions, &session);
+        stopped.close().await;
         assert!(
-            sessions.end_turn(&session.id, &handed).unwrap(),
+            !sessions.end_turn(&session.id, &token).unwrap(),
+            "closed first"
+        );
+
+        let (handed, token) = opened(&sessions, &session);
+        assert!(handed.handed().is_some(), "the claim is the run's");
+        assert!(
+            sessions.end_turn(&session.id, &token).unwrap(),
             "the run's to close"
         );
     }

@@ -7,10 +7,13 @@
 //! what the turn is about. Capped at about 3k tokens: past that, quiet
 //! sessions drop to one short line first.
 
+use std::sync::Arc;
+
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 use workforce_common::channels::desk::DeskMark;
 use workforce_common::channels::DESK_CHANNEL;
+use workforce_common::oversight::{Oversight, Runtime};
 use workforce_desk::account::{Account, Staleness};
 use workforce_desk::model::SessionState;
 
@@ -316,21 +319,34 @@ fn unread(conversing: bool) -> String {
     )
 }
 
-/// [`block`], read on a task of its own, in the turn's context, so nothing
-/// it blocks on holds the turn: past [`BLOCK_WITHIN`] the read is dropped
-/// and the turn goes on told so ([`unread`]).
+/// The block for a turn of `service` on `channel` ([`Reader::of`]), read
+/// on a task of its own in the turn's context, so nothing it blocks on, its
+/// boss's oversight included, holds the turn: past [`BLOCK_WITHIN`] the read
+/// is dropped and the turn goes on told so ([`unread`]), in the words of the
+/// boss's runtime once its oversight was read, else of the turn in scope.
 pub(crate) async fn block_within(
     service: &AgentService,
     channel: &str,
     owner: &str,
 ) -> Option<String> {
     let reader = Reader::of(service, channel)?;
-    let owner = owner.to_string();
-    let read = workforce_agent::runner::SessionContext::capture()
-        .scope(async move { reader.read(&owner).await });
+    let conversing = Arc::new(std::sync::OnceLock::new());
+    let read = {
+        let (conversing, owner) = (Arc::clone(&conversing), owner.to_string());
+        workforce_agent::runner::SessionContext::capture().scope(async move {
+            let o = reader.oversight()?;
+            let _ = conversing.set(o.runtime == Runtime::Conversation);
+            reader.read(o, &owner).await
+        })
+    };
     within(
         BLOCK_WITHIN,
-        crate::boss::hands::in_round(),
+        move || {
+            conversing
+                .get()
+                .copied()
+                .unwrap_or_else(crate::boss::hands::in_round)
+        },
         crate::boss::hands::within_boss_turn(crate::boss::hands::boss_turn(), read),
     )
     .await
@@ -341,59 +357,22 @@ pub(crate) async fn block_within(
 /// ([`unread`]) as `conversing` says.
 async fn within(
     limit: std::time::Duration,
-    conversing: bool,
+    conversing: impl FnOnce() -> bool,
     read: impl std::future::Future<Output = Option<String>> + Send + 'static,
 ) -> Option<String> {
     let began = tokio::time::Instant::now();
     let reading = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(read));
-    let unread_because = |why: String| {
-        tracing::warn!(
-            elapsed_ms = began.elapsed().as_millis(),
-            %why,
-            "what Desk keeps of a boss's crew wasn't read: its turn goes on told so"
-        );
-        Some(unread(conversing))
+    let why = match tokio::time::timeout(limit, reading).await {
+        Ok(Ok(block)) => return block,
+        Ok(Err(e)) => e.to_string(),
+        Err(_) => "not in time".to_string(),
     };
-    match tokio::time::timeout(limit, reading).await {
-        Ok(Ok(block)) => block,
-        Ok(Err(e)) => unread_because(e.to_string()),
-        Err(_) => unread_because("not in time".to_string()),
-    }
-}
-
-/// Who a [`block`] is read for: the boss a turn of `service` is, on the
-/// channel it runs on, while it oversees.
-struct Reader {
-    crew: std::sync::Arc<super::CrewHub>,
-    boss: std::sync::Arc<AgentService>,
-    oversight: workforce_common::oversight::Oversight,
-    about: Option<Uuid>,
-}
-
-impl Reader {
-    /// The reader of a turn of `service` on `channel` (its DM, or a
-    /// session's line, where its line and work turns run), when it is a
-    /// boss; none off those, or for an agent that oversees nothing.
-    fn of(service: &AgentService, channel: &str) -> Option<Self> {
-        let about = match channel {
-            DESK_CHANNEL => None,
-            c if c.starts_with(&format!("{DESK_CHANNEL}:checkin:")) => None,
-            c => Some(
-                c.strip_prefix(DESK_CHANNEL)?
-                    .strip_prefix(":line:")?
-                    .parse::<Uuid>()
-                    .ok()?,
-            ),
-        };
-        let crew = super::for_service(service)?;
-        let (boss, oversight) = crew.overseer_named(service.agent_id.as_str())?;
-        Some(Self {
-            crew,
-            boss,
-            oversight,
-            about,
-        })
-    }
+    tracing::warn!(
+        elapsed_ms = began.elapsed().as_millis(),
+        %why,
+        "what Desk keeps of a boss's crew wasn't read: its turn goes on told so"
+    );
+    Some(unread(conversing()))
 }
 
 /// When each part of a [`block`] was read: said under the boss's timing
@@ -434,21 +413,53 @@ impl Drop for Parts {
     }
 }
 
-/// The block for a turn of `service` on `channel` ([`Reader::of`]), when
-/// it is a boss's. None off those, or with nothing to say.
+/// The block for a turn of `service` on `channel`, read where it is asked.
+#[cfg(test)]
 pub(crate) async fn block(service: &AgentService, channel: &str, owner: &str) -> Option<String> {
-    Reader::of(service, channel)?.read(owner).await
+    let reader = Reader::of(service, channel)?;
+    let o = reader.oversight()?;
+    reader.read(o, owner).await
+}
+
+/// Who a turn's crew block is read for: the boss a turn of `service` is, on the
+/// channel it runs on.
+struct Reader {
+    crew: Arc<super::CrewHub>,
+    boss: Arc<AgentService>,
+    about: Option<Uuid>,
 }
 
 impl Reader {
-    /// The block for its turn, for `owner`; none with nothing to say.
-    async fn read(self, owner: &str) -> Option<String> {
-        let Self {
-            crew,
-            boss,
-            oversight: o,
-            about,
-        } = self;
+    /// The reader of a turn of `service` on `channel` (its DM, or a
+    /// session's line, where its line and work turns run), when it is the
+    /// crew's agent; none off those.
+    fn of(service: &AgentService, channel: &str) -> Option<Self> {
+        let about = match channel {
+            DESK_CHANNEL => None,
+            c if c.starts_with(&format!("{DESK_CHANNEL}:checkin:")) => None,
+            c => Some(
+                c.strip_prefix(DESK_CHANNEL)?
+                    .strip_prefix(":line:")?
+                    .parse::<Uuid>()
+                    .ok()?,
+            ),
+        };
+        let crew = super::for_service(service)?;
+        let boss = crew.service(service.agent_id.as_str())?;
+        Some(Self { crew, boss, about })
+    }
+
+    /// Its boss's oversight, while it oversees.
+    fn oversight(&self) -> Option<Oversight> {
+        self.crew
+            .overseer_named(self.boss.agent_id.as_str())
+            .map(|(_, o)| o)
+    }
+
+    /// The block for its turn under `o`, for `owner`; none with nothing to
+    /// say.
+    async fn read(self, o: Oversight, owner: &str) -> Option<String> {
+        let Self { crew, boss, about } = self;
         let mut parts = Parts::begin();
         let seen = crew.desk.seen_by(&o.scope);
         // The cheap tests first: the hub-internal one reads Desk's state.
@@ -655,14 +666,39 @@ fn recent_posts(boss: &AgentService, owner: &str) -> Vec<Post> {
 mod tests {
     use super::*;
 
+    /// Notes it was dropped.
+    struct Dropped(Arc<std::sync::atomic::AtomicBool>);
+
+    impl Drop for Dropped {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
     /// DW-1302: a read of the crew that hangs never holds the turn: it goes
-    /// on at the limit, told the block is unread.
+    /// on at the limit, told the block is unread, and the read is dropped,
+    /// so a hung store never piles reads up.
     #[tokio::test(start_paused = true)]
     async fn a_crew_read_that_hangs_lets_the_turn_go_on_within_the_limit() {
-        let hung = within(BLOCK_WITHIN, false, std::future::pending());
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let guard = Dropped(Arc::clone(&dropped));
+        let hung = within(BLOCK_WITHIN, || false, async move {
+            let _guard = guard;
+            std::future::pending::<Option<String>>().await
+        });
         let read = tokio::time::timeout(BLOCK_WITHIN * 2, hung).await;
         assert_eq!(read.unwrap(), Some(unread(false)), "given up at the limit");
-        let came = within(BLOCK_WITHIN, false, async { Some("the crew".to_string()) }).await;
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            dropped.load(std::sync::atomic::Ordering::Acquire),
+            "the read is dropped"
+        );
+        let came = within(BLOCK_WITHIN, || false, async {
+            Some("the crew".to_string())
+        })
+        .await;
         assert_eq!(came.as_deref(), Some("the crew"));
     }
 
@@ -672,7 +708,7 @@ mod tests {
     async fn a_crew_read_that_blocks_its_thread_lets_the_turn_go_on_within_the_limit() {
         let limit = std::time::Duration::from_millis(200);
         let began = std::time::Instant::now();
-        let blocked = within(limit, true, async {
+        let blocked = within(limit, || true, async {
             std::thread::sleep(std::time::Duration::from_secs(2));
             Some("late".to_string())
         })
