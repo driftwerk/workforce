@@ -2181,17 +2181,6 @@ impl BossStore for MemoryBossStore {
             .is_some())
     }
 
-    async fn recarry(&self, id: Uuid, at: DateTime<Utc>) -> Result<bool> {
-        Ok(self
-            .rows
-            .lock()
-            .items
-            .get_mut(&id)
-            .filter(|i| i.state.is_open())
-            .map(|i| i.carry_at = Some(at))
-            .is_some())
-    }
-
     async fn leave_to_person(
         &self,
         id: Uuid,

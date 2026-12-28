@@ -734,9 +734,7 @@ pub(super) async fn an_ask_left_open_comes_back_until_the_person_is_told(
 
     let mut times_back = 0;
     loop {
-        let stuck = asks::after_turn(store.as_ref(), &c, &asks::Ran::default())
-            .await
-            .unwrap();
+        let stuck = asks::after_turn(store.as_ref(), &c).await.unwrap();
         let ask = store.item(ask.id).await.unwrap().unwrap();
         if times_back == asks::CARRIES_MAX {
             assert_eq!(stuck, std::slice::from_ref(&ask));
@@ -755,9 +753,7 @@ pub(super) async fn an_ask_left_open_comes_back_until_the_person_is_told(
                 .unwrap();
             assert!(swept.told.is_empty(), "the boss is given it no more");
             assert_eq!(swept.given_up, [(c.id, ask.id)]);
-            let again = asks::after_turn(store.as_ref(), &c, &asks::Ran::default())
-                .await
-                .unwrap();
+            let again = asks::after_turn(store.as_ref(), &c).await.unwrap();
             assert_eq!(
                 asks::stuck_event(&again[0]),
                 asks::stuck_event(&ask),
@@ -781,7 +777,7 @@ pub(super) async fn an_ask_left_open_comes_back_until_the_person_is_told(
             "further apart each time: {wait}"
         );
         assert!(
-            asks::after_turn(store.as_ref(), &c, &asks::Ran::default())
+            asks::after_turn(store.as_ref(), &c)
                 .await
                 .unwrap()
                 .is_empty()
@@ -819,7 +815,7 @@ pub(super) async fn an_ask_left_open_comes_back_until_the_person_is_told(
         );
     }
     assert!(
-        asks::after_turn(store.as_ref(), &c, &asks::Ran::default())
+        asks::after_turn(store.as_ref(), &c)
             .await
             .unwrap()
             .is_empty(),
@@ -833,7 +829,7 @@ pub(super) async fn an_ask_left_open_comes_back_until_the_person_is_told(
     .await;
     assert!(ok, "{said}");
     assert!(
-        asks::after_turn(store.as_ref(), &c, &asks::Ran::default())
+        asks::after_turn(store.as_ref(), &c)
             .await
             .unwrap()
             .is_empty(),
@@ -919,9 +915,7 @@ pub(super) async fn an_ask_left_open_comes_back_until_the_person_is_told(
             .extend(held.as_object().unwrap().clone());
         let (ok, said) = call(&store, &c, input).await;
         assert!(ok, "{said}");
-        asks::after_turn(store.as_ref(), &c, &asks::Ran::default())
-            .await
-            .unwrap();
+        asks::after_turn(store.as_ref(), &c).await.unwrap();
         assert_eq!(
             store.item(ask.id).await.unwrap().unwrap().carry_at,
             None,
@@ -989,7 +983,7 @@ pub(super) async fn an_ask_is_closed_only_when_the_boss_says_it_is_done(store: A
         "Told the person.",
         "progress closes nothing"
     );
-    assert!(asks::after_turn(store.as_ref(), &c, &asks::Ran::default())
+    assert!(asks::after_turn(store.as_ref(), &c)
         .await
         .unwrap()
         .is_empty());
@@ -1114,107 +1108,6 @@ async fn told_carried(store: &Arc<dyn BossStore>) -> Vec<(Uuid, i64)> {
         .await
         .unwrap()
         .told
-}
-
-/// DW-1302 §7.2: answered stays answered. A request replied to while the
-/// work its reply started goes on isn't given back to the boss, but after
-/// the longest wait; once that work ends with no word to the person since,
-/// it comes back once; and one with no reply comes back in its time as
-/// ever. All of it is read from the store.
-pub(super) async fn a_replied_ask_comes_back_only_once_its_work_ends_unanswered(
-    store: Arc<dyn BossStore>,
-) {
-    let c = conversation(store.as_ref()).await;
-    let replied = asked(store.as_ref(), &c, "m1", "is the nightly build green?").await;
-    let unreplied = asked(store.as_ref(), &c, "m2", "and are the docs up?").await;
-    let owed_in = |id: Uuid| {
-        let store = Arc::clone(&store);
-        async move {
-            let owed = store.item(id).await.unwrap().unwrap().carry_at;
-            owed.expect("owed back to the boss") - store.now().await.unwrap()
-        }
-    };
-
-    let began = store.now().await.unwrap();
-    store
-        .replied(&[replied.id], store.now().await.unwrap())
-        .await
-        .unwrap();
-    let turn = asks::Ran {
-        began: Some(began),
-        given: &[],
-    };
-    asks::after_turn(store.as_ref(), &c, &turn).await.unwrap();
-    assert!(
-        owed_in(replied.id).await > Duration::minutes(60),
-        "its session still runs: it isn't given back"
-    );
-    assert!(
-        owed_in(unreplied.id).await < Duration::minutes(2),
-        "one with no reply comes back as ever"
-    );
-    assert!(told_carried(&store).await.is_empty());
-
-    let seq = store
-        .record(&NewNotice {
-            conversation: c.id,
-            kind: NoticeKind::TurnEnd,
-            source: "crew".into(),
-            about: None,
-            dedupe: "turn_end:s-1:1".into(),
-            text: "Session 1 finished: the nightly build is green.".into(),
-            at: store.now().await.unwrap(),
-            digest: None,
-        })
-        .await
-        .unwrap()
-        .unwrap();
-    let ended: Vec<Notice> = store
-        .pending(c.id, 40)
-        .await
-        .unwrap()
-        .into_iter()
-        .filter(|n| n.seq == seq)
-        .collect();
-    let heard_the_end = asks::Ran {
-        began: Some(store.now().await.unwrap()),
-        given: &ended,
-    };
-    asks::after_turn(store.as_ref(), &c, &heard_the_end)
-        .await
-        .unwrap();
-    assert!(
-        owed_in(replied.id).await < Duration::minutes(2),
-        "its work ended with no word to them since: it comes back"
-    );
-
-    let owed = store
-        .item(replied.id)
-        .await
-        .unwrap()
-        .unwrap()
-        .carry_at
-        .unwrap();
-    store.fire_carry(replied.id, owed, None).await.unwrap();
-    store
-        .carry(
-            replied.id,
-            Utc::now().trunc_subsecs(6) - Duration::seconds(1),
-        )
-        .await
-        .unwrap();
-    assert_eq!(told_carried(&store).await.len(), 1, "given back once");
-    let carried_on = asks::Ran {
-        began: Some(store.now().await.unwrap()),
-        given: &[],
-    };
-    asks::after_turn(store.as_ref(), &c, &carried_on)
-        .await
-        .unwrap();
-    assert!(
-        owed_in(replied.id).await > Duration::minutes(60),
-        "not again soon: once"
-    );
 }
 
 /// The turn given to answer the person's words a turn heard and left
@@ -1717,7 +1610,6 @@ mod memory {
         an_ask_is_closed_only_when_the_boss_says_it_is_done,
         the_turn_answering_for_an_unanswered_one_closes_its_asks,
         an_ask_closes_only_once_a_reply_reached_the_person,
-        a_replied_ask_comes_back_only_once_its_work_ends_unanswered,
         a_full_imported_list_never_blocks_an_ask
     );
 }
@@ -1784,7 +1676,6 @@ mod postgres {
             an_ask_is_closed_only_when_the_boss_says_it_is_done(Arc::clone(&store)).await;
             the_turn_answering_for_an_unanswered_one_closes_its_asks(Arc::clone(&store)).await;
             an_ask_closes_only_once_a_reply_reached_the_person(Arc::clone(&store)).await;
-            a_replied_ask_comes_back_only_once_its_work_ends_unanswered(Arc::clone(&store)).await;
             a_full_imported_list_never_blocks_an_ask(store).await;
             reached.store(true, Ordering::SeqCst);
         })

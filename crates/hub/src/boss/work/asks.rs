@@ -2,9 +2,7 @@
 //! as an ask the hub keeps, not the model, tied to their words by their
 //! notice's key wherever they wrote them. An ask the boss leaves open with
 //! nothing it waits on when its turn ends comes back to it to carry on, at
-//! most [`CARRIES_MAX`] times and further apart each time, but one replied
-//! to only once the work its reply left going on ends unanswered, or after
-//! the longest of those waits ([`after_turn`]); past that the
+//! most [`CARRIES_MAX`] times and further apart each time; past that the
 //! person is told the boss stalled on it, and only once they were does it
 //! wait on them ([`given_up`]); words of theirs still to be heard come first,
 //! for a day at most (`helpers::words_wait`). An ask is closed only once
@@ -548,103 +546,24 @@ pub async fn tell_carried(
     Ok(told)
 }
 
-/// What a kept turn ran on: when it began, by the store's clock, and the
-/// notices it was given.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct Ran<'a> {
-    pub began: Option<DateTime<Utc>>,
-    pub given: &'a [Notice],
-}
-
-/// The notices that say work the boss left going on ended: a session's turn
-/// ended or failed, or a wait ended.
-const ENDS_WORK: [NoticeKind; 3] = [
-    NoticeKind::TurnEnd,
-    NoticeKind::Failed,
-    NoticeKind::WatchEnd,
-];
-
-/// What a kept turn of `c`, that `ran`, leaves its work list owing: stale
-/// items brought from the classic boss archived, each stalled ask owed back
-/// to the boss in its time ([`owed_back`]), and one that came back its most
-/// times given up on; those, to tell the person of ([`given_up`]).
-pub async fn after_turn(
-    store: &dyn BossStore,
-    c: &Conversation,
-    ran: &Ran<'_>,
-) -> Result<Vec<WorkItem>> {
+/// What a kept turn of `c` leaves its work list owing: stale items brought
+/// from the classic boss archived, each stalled ask owed back to the boss
+/// in its time, and one that came back its most times given up on; those,
+/// to tell the person of ([`given_up`]).
+pub async fn after_turn(store: &dyn BossStore, c: &Conversation) -> Result<Vec<WorkItem>> {
     let items = super::held(store, c).await?;
     let now = store.now().await?;
     for item in super::stale::archived(&items, c.imported_at, now) {
         store.save_item(&item).await?;
     }
-    let ended = ran
-        .given
-        .iter()
-        .filter(|n| ENDS_WORK.contains(&n.notice.kind))
-        .map(|n| n.notice.at)
-        .max();
-    for ask in items.iter().filter(|i| stalled(i)) {
-        match owed_back(ask, ran.began, ended, now) {
-            Back::Owed(at) => {
-                store.carry(ask.id, at).await?;
-            }
-            Back::Again(at) => {
-                store.recarry(ask.id, at).await?;
-            }
-            Back::Kept => {}
-        }
+    for ask in items.iter().filter(|i| stalled(i) && i.carry_at.is_none()) {
+        let at = match ask.carries >= CARRIES_MAX {
+            true => now,
+            false => now + carry_wait(ask.carries),
+        };
+        store.carry(ask.id, at).await?;
     }
     given_up(store, c).await
-}
-
-/// When an ask comes back to the boss, as [`owed_back`] has it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Back {
-    /// At this time, unless it is owed already.
-    Owed(DateTime<Utc>),
-    /// At this time, owed already or not.
-    Again(DateTime<Utc>),
-    /// When it is owed already, or never.
-    Kept,
-}
-
-/// When `ask`, stalled after a turn that `began` and heard work end at
-/// `ended`, comes back to the boss, at `now` (DW-1302 §7.2). Unreplied, in
-/// its time, further apart each time. Replied to since the person asked
-/// it, answered stays answered while the work its reply left going on goes
-/// on: it comes back only once that work ends with no word to them since,
-/// or after the longest wait between its times back ([`carry_wait`]) from
-/// its last word, put off again by each word to them.
-fn owed_back(
-    ask: &WorkItem,
-    began: Option<DateTime<Utc>>,
-    ended: Option<DateTime<Utc>>,
-    now: DateTime<Utc>,
-) -> Back {
-    let wait = |carries| match carries >= CARRIES_MAX {
-        true => now,
-        false => now + carry_wait(carries),
-    };
-    let Some(replied) = ask.replied_at.filter(|_| replied_since(ask)) else {
-        return match ask.carry_at {
-            None => Back::Owed(wait(ask.carries)),
-            Some(_) => Back::Kept,
-        };
-    };
-    let waited = replied + carry_wait(CARRIES_MAX);
-    match (
-        began.is_some_and(|b| replied >= b),
-        ended.filter(|e| replied < *e),
-    ) {
-        (true, _) => Back::Again(waited),
-        (false, Some(_)) => {
-            let soon = wait(ask.carries);
-            Back::Again(ask.carry_at.map_or(soon, |at| at.min(soon)))
-        }
-        (false, None) if ask.carry_at.is_none() => Back::Owed(waited),
-        (false, None) => Back::Kept,
-    }
 }
 
 /// The asks of `c` the boss is given up on, whose person is still to be

@@ -2537,15 +2537,6 @@ impl BossStore for PostgresBossStore {
         .map(|n| n > 0)
     }
 
-    async fn recarry(&self, id: Uuid, at: DateTime<Utc>) -> Result<bool> {
-        self.changed(
-            &format!("UPDATE work_items SET carry_at = $2 WHERE id = $1 AND {OPEN_ITEM}"),
-            &[&id, &at],
-        )
-        .await
-        .map(|n| n > 0)
-    }
-
     async fn leave_to_person(
         &self,
         id: Uuid,
