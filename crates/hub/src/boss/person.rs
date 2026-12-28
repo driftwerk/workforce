@@ -135,6 +135,10 @@ pub(crate) fn told_in(c: &Conversation, thread: Option<String>) -> DeskTarget {
 /// What a boss names its DM by where it may name one of its threads.
 pub(crate) const DM: &str = "dm";
 
+/// The field of what a boss is told of its words to the person that says
+/// where they reached them: a thread of their DM by its id, or [`DM`].
+pub(crate) const LANDED: &str = "landed";
+
 /// What a boss is told when `place`, where it would answer the person, is
 /// no thread their words this turn came from.
 pub(crate) fn unwritten(place: &str) -> String {

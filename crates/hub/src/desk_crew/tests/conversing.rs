@@ -909,6 +909,72 @@ async fn past_the_plan_limit_a_new_session_is_refused_in_words_and_recorded() {
     .await;
 }
 
+/// A session a boss starts for a ticket it is then refused is still its
+/// conversation's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_refused_its_ticket_is_charged_to_the_conversation_that_started_it() {
+    use workforce_desk::board::TicketState;
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Boss::stopped(
+            dir.path(),
+            pool.clone(),
+            Arc::clone(&store),
+            &conversing("act", "hand_out_work = true"),
+        )
+        .await;
+        let (d, conversation) = (b.d.clone(), b.conversation);
+        let board = d
+            .create_board(workforce_desk::NewBoard {
+                name: "Acme".into(),
+                group: None,
+                prefix: None,
+            })
+            .await
+            .unwrap();
+        let t = d
+            .create_ticket(
+                workforce_desk::NewTicket {
+                    board: board.id,
+                    title: "Fix the login".into(),
+                    body: String::new(),
+                    state: Some(TicketState::Todo),
+                    needs: vec![],
+                },
+                &By::you(),
+            )
+            .await
+            .unwrap();
+        let input = json!({
+            "ticket": t.key.unwrap(), "folder": dir.path(), "reason": "It is next."
+        });
+
+        let mut client = pool.get().await.unwrap();
+        let tx = client.transaction().await.unwrap();
+        tx.execute(
+            "UPDATE tickets SET state = 'done', version = version + 1 WHERE id = $1",
+            &[&t.ticket.id],
+        )
+        .await
+        .unwrap();
+        let handed = workforce_postgres::test_support::once_waited_on(tx, async move {
+            b.call("crew.start", input).await
+        })
+        .await;
+
+        let started: Vec<_> = d.list().into_iter().map(|s| s.id).collect();
+        assert_eq!(started.len(), 1, "{handed:?}");
+        let why = handed.unwrap_err();
+        assert!(
+            why.contains(&format!("({}) did start for", started[0])),
+            "{why}"
+        );
+        let charge = store.charged_to(&started[0].to_string()).await.unwrap();
+        assert_eq!(charge.map(|c| c.conversation), Some(conversation));
+    })
+    .await;
+}
+
 /// A turn its runner runs is its conversation's: the boss's acting call in
 /// it passes the turn check and is done.
 #[tokio::test(flavor = "multi_thread")]
@@ -1040,90 +1106,11 @@ pub(super) async fn heard(
     given
 }
 
-/// A turn given the person's words that answers them only in its own
-/// words leaves them unanswered: its closing words are a working note,
-/// never told, and its turn ends naming that row.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_turn_that_answered_the_person_only_in_its_words_left_them_unanswered() {
-    use crate::boss::closing::{BossTurn, Closing};
-    use crate::boss::runner::{Ended, Hands as _};
-    with_stores(|pool, store| async move {
-        let dir = tempfile::tempdir().unwrap();
-        let (overseer, crew, _d, llm) = overseeing_conversing(
-            dir.path(),
-            pool,
-            &conversing("act", "nudge = true"),
-            Arc::clone(&store),
-        )
-        .await;
-        let dm = overseer
-            .sessions
-            .get_or_create(DESK_CHANNEL, PERSON, "desk")
-            .unwrap();
-        overseer.sessions.save(&dm).unwrap();
-        let hands = crate::boss::hands::HubHands::new(
-            &crew,
-            crate::boss::Bosses::local(Arc::clone(&store)),
-        );
-        hands.ready().await;
-        let c = store
-            .find(&BossKey::main("desk", PERSON))
-            .await
-            .unwrap()
-            .expect("made when readied");
-        let given = heard(&store, &c, "dm:m1", "Categorise the todo tickets.").await;
-        answers_once(
-            &llm,
-            "Categorise the todo tickets.",
-            true,
-            json!({ "role": "assistant", "content": "Grouped by theme: 3 billing, 2 auth." }),
-            "stop",
-        )
-        .await;
-        let crate::boss::limit::Round::Run(work) = hands.before_round(&c).await.unwrap() else {
-            panic!("nothing holds it");
-        };
-        let mut frames = crew.broadcast_tx().subscribe();
-        let round = format!(
-            "{} the person wrote to you:\nCategorise the todo tickets.",
-            crate::desk_surface::CHECK_IN
-        );
-        let turn = BossTurn::new(c.latest_turn(), &given);
-        let ended = hands.run(&c, &round, &turn, work).await;
-
-        let Ended::Kept { closing, .. } = ended else {
-            panic!("{ended:?}");
-        };
-        assert_eq!(closing, Closing::Unanswered(vec!["dm:m1".into()]));
-        let sid = c.id.to_string();
-        let messages = overseer.sessions.get(&sid).unwrap().unwrap().messages;
-        let kept: Vec<_> = messages
-            .iter()
-            .filter(|m| m.content == "Grouped by theme: 3 billing, 2 auth.")
-            .collect();
-        assert_eq!(kept.len(), 1, "one row");
-        let mark = kept[0].desk.clone().expect("marked");
-        assert!(
-            mark.note && !mark.told,
-            "a working note, never told: {mark:?}"
-        );
-        assert_eq!(mark.turn, Some(c.latest_turn()));
-        let end = std::iter::from_fn(|| frames.try_recv().ok())
-            .filter(|f| f.session_id == sid)
-            .last()
-            .expect("its frames");
-        assert_eq!(
-            (end.msg_type.as_str(), end.id.as_deref()),
-            ("turn_end", Some(kept[0].id.as_str()))
-        );
-    })
-    .await;
-}
-
 /// The 19 Dec shape: the person asks for a diagram and the turn goes on
 /// after it has it. Its tell reaches them the moment it is called, while
 /// its turn goes on, and is kept as its reply to their ask; what it closes
-/// on is a working note.
+/// on, saying more than the tell did, reaches them too, once: its closing
+/// note is taken out.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reply_told_while_its_turn_goes_on_reaches_the_person_at_once() {
     use crate::boss::closing::{BossTurn, Closing};
@@ -1154,6 +1141,7 @@ async fn a_reply_told_while_its_turn_goes_on_reaches_the_person_at_once() {
             .await
             .unwrap()
             .expect("made when readied");
+        const MORE: &str = "PR #12 is merged too, and its ticket is Done.";
         let given = heard(&store, &c, "dm:m1", "Draw me the work by status.").await;
         calls_tool_once(
             &llm,
@@ -1167,11 +1155,8 @@ async fn a_reply_told_while_its_turn_goes_on_reaches_the_person_at_once() {
             .and(wiremock::matchers::path("/v1/chat/completions"))
             .and(wiremock::matchers::body_string_contains("Told the person."))
             .respond_with(
-                streamed_message(
-                    json!({ "role": "assistant", "content": "Working note: PR #12 merged; its ticket is Done." }),
-                    "stop",
-                )
-                .set_delay(working),
+                streamed_message(json!({ "role": "assistant", "content": MORE }), "stop")
+                    .set_delay(working),
             )
             .up_to_n_times(1)
             .with_priority(1)
@@ -1204,14 +1189,30 @@ async fn a_reply_told_while_its_turn_goes_on_reaches_the_person_at_once() {
             .find(|m| m.content == DIAGRAM)
             .expect("told in its DM");
         assert!(told.desk.as_ref().is_some_and(|mark| mark.told));
-        let note = messages.last().unwrap();
-        let mark = note.desk.clone().unwrap();
-        assert!(mark.note && !mark.told, "{mark:?}");
+        let toldall: Vec<&str> = messages
+            .iter()
+            .filter(|m| m.desk.as_ref().is_some_and(|mark| mark.told))
+            .map(|m| m.content.as_str())
+            .collect();
+        assert_eq!(
+            toldall,
+            [DIAGRAM, MORE],
+            "closing words the tell didn't say are its reply too"
+        );
+        assert_eq!(
+            messages.iter().filter(|m| m.content == MORE).count(),
+            1,
+            "its closing note is taken out once its words are told"
+        );
+        let reply = messages
+            .iter()
+            .find(|m| m.content == MORE)
+            .expect("its reply");
         assert!(
-            note.timestamp - told.timestamp >= chrono::Duration::from_std(working).unwrap(),
+            reply.timestamp - told.timestamp >= chrono::Duration::from_std(working).unwrap(),
             "told the moment it was called, while its turn went on: {} then {}",
             told.timestamp,
-            note.timestamp
+            reply.timestamp
         );
     })
     .await;

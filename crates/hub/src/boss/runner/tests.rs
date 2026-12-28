@@ -1795,6 +1795,14 @@ pub(super) async fn a_turn_that_left_the_person_unanswered_is_given_one_more_to_
     );
     assert!(inputs[1].contains("[Unanswered]"), "{}", inputs[1]);
     assert!(
+        inputs[1].contains(&format!(
+            "naming its thread, or {} for the DM",
+            crate::boss::person::DM
+        )),
+        "names how the DM is named: {}",
+        inputs[1]
+    );
+    assert!(
         inputs[1].contains(&work::handle(work::asks::ask_id(c.id, UNSAID))),
         "names the ask it owes a reply: {}",
         inputs[1]
@@ -1839,6 +1847,63 @@ pub(super) async fn a_turn_answering_for_another_is_the_persons_as_that_one_was(
         task.await.unwrap();
         assert!(store.pending(c.id, 10).await.unwrap().is_empty());
     }
+}
+
+/// The turn that answers for one that left the person unanswered takes in
+/// only their words mid-run, so its closing words stay their reply; other
+/// notices wait for the turn after it.
+pub(super) async fn a_turn_answering_for_another_takes_in_only_the_persons_words(
+    store: Arc<dyn BossStore>,
+) {
+    let fleet = Fleet::default();
+    let fake = Fake::new(&fleet, true, [Turn::Unsaid, Turn::Kept]);
+    let r = runner(&store, &fake);
+    let c = conversation(store.as_ref()).await;
+    person(store.as_ref(), &c, UNSAID, "Categorise the todo tickets.").await;
+    fake.hold();
+    let task = begun(&r, &fake, &c).await;
+    let answering = fake.began.notified();
+    fake.gate.notify_waiters();
+    answering.await;
+    notice(store.as_ref(), &c, "Ticket 1 finished.").await;
+    person(store.as_ref(), &c, "dm:m2", "And the done ones?").await;
+    r.woken(c.id).await.unwrap();
+    let followed = fake.followed.lock().clone();
+    assert_eq!(followed.len(), 1, "{followed:?}");
+    assert!(
+        followed[0].contains("And the done ones?") && !followed[0].contains("Ticket 1 finished."),
+        "{followed:?}"
+    );
+    assert!(
+        followed[0].contains(crate::boss::inbox::REPLYING),
+        "{followed:?}"
+    );
+    fake.open();
+    task.await.unwrap();
+    let inputs = fake.inputs();
+    assert!(
+        inputs.last().unwrap().contains("Ticket 1 finished."),
+        "given the turn after it: {inputs:?}"
+    );
+}
+
+/// A follow-up is laid out for the running turn as a whole: the person's
+/// words into a turn begun on other notices are answered with a tell.
+pub(super) async fn the_persons_words_followed_up_into_a_turn_of_notices_are_answered_with_a_tell(
+    store: Arc<dyn BossStore>,
+) {
+    let (fake, r, c, task) = held_in(&store, 1).await;
+    person(store.as_ref(), &c, "dm:m1", "how is it going?").await;
+    r.woken(c.id).await.unwrap();
+    let followed = fake.followed.lock().clone();
+    assert_eq!(followed.len(), 1, "{followed:?}");
+    assert!(
+        followed[0].contains(crate::boss::inbox::TELLING)
+            && !followed[0].contains(crate::boss::inbox::REPLYING),
+        "{followed:?}"
+    );
+    fake.open();
+    task.await.unwrap();
 }
 
 pub(super) async fn a_person_left_unanswered_twice_is_told_plainly_it_didn_t_finish(
@@ -1977,6 +2042,8 @@ contract!(
     a_child_retired_mid_turn_takes_no_more_and_what_it_was_given_reaches_main,
     a_turn_that_replied_to_the_person_is_given_no_more,
     a_turn_answering_for_another_is_the_persons_as_that_one_was,
+    a_turn_answering_for_another_takes_in_only_the_persons_words,
+    the_persons_words_followed_up_into_a_turn_of_notices_are_answered_with_a_tell,
     a_turn_that_left_the_person_unanswered_is_given_one_more_to_answer_them,
     a_person_left_unanswered_twice_is_told_plainly_it_didn_t_finish,
     an_answer_the_person_stopped_or_the_hub_cut_says_nothing_more,
