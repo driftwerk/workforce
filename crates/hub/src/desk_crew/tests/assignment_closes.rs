@@ -759,6 +759,20 @@ async fn a_held_job_it_lets_go_goes_out() {
     .await;
 }
 
+/// Takes out of a tool's `input` the one `replaces` that moves no job: the
+/// fact of its own that a fact it reports corrects, there and in those words
+/// alone. Whether it had it.
+fn without_a_fact_s_replaces(input: &mut Value) -> bool {
+    let fact = input.pointer_mut("/properties/facts/items/properties");
+    let Some(fact) = fact.and_then(Value::as_object_mut) else {
+        return false;
+    };
+    let corrects = json!({
+        "type": "string", "description": "The id of a fact of yours it corrects"
+    });
+    fact.get("replaces") == Some(&corrects) && fact.remove("replaces").is_some()
+}
+
 /// The list sends it only where it can go: a job that looks done is one to
 /// close when Desk can check it, else the person's; and none is moved with
 /// `replaces`, which its orders don't take.
@@ -808,7 +822,10 @@ async fn its_list_says_only_what_it_can_do() {
         assert!(!refused.contains("replaces"), "{refused}");
         for name in crate::boss::tools::NAMES {
             let t = b.overseer.tools.get(name).unwrap();
-            let text = format!("{} {}", t.description(), t.input_schema());
+            let mut input = t.input_schema();
+            let corrects = without_a_fact_s_replaces(&mut input);
+            assert_eq!(corrects, name == "crew.plan", "{name}: {input}");
+            let text = format!("{} {input}", t.description());
             assert!(!text.contains("replaces"), "{name}: {text}");
         }
     })
