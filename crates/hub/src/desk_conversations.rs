@@ -425,17 +425,26 @@ fn around(
         .1;
     // The question a thread's parent asked is shown in the DM, not here.
     let parent = workforce_core::desk::dm_thread_parent(channel);
-    let inward = held.as_ref().map(|h| h.inward).filter(|_| parent.is_none());
-    if (entry.role == MessageRole::User
-        && parent.is_some_and(|p| entry.external_id.as_deref() == Some(p)))
-        || inward.is_some_and(|rows| left_out(&entry, rows))
+    if entry.role == MessageRole::User
+        && parent.is_some_and(|p| entry.external_id.as_deref() == Some(p))
     {
         return Err(unknown());
     }
-    let mut middle = said(&entry, agent, held.as_deref_mut()).ok_or_else(unknown)?;
-    if middle.from == Author::Agent {
-        middle.text = crate::spoken_text::kept_text(head, &middle.text).into_owned();
-    }
+    // A row the person's view leaves out is no message of the page: it
+    // opens where that row was, between those shown around it.
+    let inward = held.as_ref().map(|h| h.inward).filter(|_| parent.is_none());
+    let middle = match inward.is_some_and(|rows| left_out(&entry, rows)) {
+        true => None,
+        false => {
+            let mut middle = said(&entry, agent, held.as_deref_mut()).ok_or_else(unknown)?;
+            if middle.from == Author::Agent {
+                middle.text = crate::spoken_text::kept_text(head, &middle.text).into_owned();
+            }
+            Some(middle)
+        }
+    };
+    let at = entry.timestamp;
+    let taken = usize::from(middle.is_some());
     let mut side = |cursor, limit| {
         read_with(
             store,
@@ -450,20 +459,18 @@ fn around(
     let (mut older, mut older_span) = side(Cursor::Before(id), limit / 2)?;
     let (newer, newer_span) = side(
         Cursor::After(id),
-        limit.saturating_sub(older.messages.len() + 1),
+        limit.saturating_sub(older.messages.len() + taken),
     )?;
-    let room = limit.saturating_sub(newer.messages.len() + 1);
+    let room = limit.saturating_sub(newer.messages.len() + taken);
     if !newer.more && older.more && older.messages.len() < room {
         (older, older_span) = side(Cursor::Before(id), room)?;
     }
     let span = Span {
-        after: older_span.after.or_else(|| older.more.then_some(middle.at)),
-        before: newer_span
-            .before
-            .or_else(|| newer.more.then_some(middle.at)),
+        after: older_span.after.or_else(|| older.more.then_some(at)),
+        before: newer_span.before.or_else(|| newer.more.then_some(at)),
     };
     let mut messages = older.messages;
-    messages.push(middle);
+    messages.extend(middle);
     messages.extend(newer.messages);
     let mut seen = HashSet::new();
     messages.retain(|said| seen.insert(said.id.clone()));
@@ -762,19 +769,32 @@ async fn retired_of(
         })
 }
 
-/// The rows of `owner`'s DM with the boss `agent` a child of Desk's own
-/// hangs on ([`crate::boss::channels::inward_rows`]); none when they can't
-/// be read.
-async fn inward_of(state: &GatewayState, owner: &str, agent: &str) -> HashSet<String> {
+/// The rows of `owner`'s DM with the boss `agent` in `store` a child of
+/// Desk's own hangs on ([`crate::boss::channels::inward_rows`]) whose
+/// threads the person hasn't written in since ([`left_retired`]): those
+/// the DM shows no row of. None when they can't be read.
+async fn inward_of(
+    state: &GatewayState,
+    store: &dyn SessionStore,
+    owner: &str,
+    agent: &str,
+) -> HashSet<String> {
     let Some(bosses) = state.boss.as_ref() else {
         return HashSet::new();
     };
-    crate::boss::channels::inward_rows(bosses.store.as_ref(), owner, agent)
+    let rows = crate::boss::channels::inward_rows(bosses.store.as_ref(), owner, agent)
         .await
-        .unwrap_or_else(|e| {
-            tracing::warn!(agent, error = %format!("{e:#}"), "reading the rows a boss's own children hang on failed");
+        .map_err(|e| format!("{e:#}"))
+        .and_then(|rows| {
+            crate::desk_threads::retired_left(store, owner, &rows).map_err(|e| e.to_string())
+        });
+    match rows {
+        Ok(rows) => rows.into_iter().collect(),
+        Err(error) => {
+            tracing::warn!(agent, %error, "reading the rows a boss's own children hang on failed");
             HashSet::new()
-        })
+        }
+    }
 }
 
 /// The matches of `search` in `owner`'s threads with each of `agents`, who
@@ -1164,7 +1184,7 @@ impl Conversations for HubConversations {
             limit,
             &match workforce_core::desk::dm_thread_parent(channel) {
                 Some(_) => HashSet::new(),
-                None => inward_of(&self.0, &owner, agent).await,
+                None => inward_of(&self.0, service.sessions.as_ref(), &owner, agent).await,
             },
         )?;
         if let Some(crew) = crate::desk_crew::for_state(&self.0) {
@@ -1259,7 +1279,7 @@ impl Conversations for HubConversations {
             query,
             before,
             limit,
-            &inward_of(&self.0, &owner, agent).await,
+            &inward_of(&self.0, service.sessions.as_ref(), &owner, agent).await,
         )
     }
 
@@ -3911,7 +3931,11 @@ mod tests {
                 &inward,
             )
         };
-        assert!(around("helper-row").is_err());
+        assert_eq!(
+            ids(around("helper-row").unwrap().0),
+            kept,
+            "opened where the row left out was"
+        );
         assert_eq!(ids(around("answer").unwrap().0), kept);
         assert_eq!(
             page(&store, &scout(), ME, DESK_CHANNEL, Cursor::Newest, 10)

@@ -341,6 +341,48 @@ fn only_threads_holding_a_conversation_are_listed() {
     );
 }
 
+/// A thread on a row pointing only at Desk's own work, left out from when
+/// its child was made, is listed again once the person writes in it, with
+/// what its agent says there (DW-1302 §6.2).
+#[test]
+fn a_thread_the_person_wrote_in_under_a_row_left_out_is_listed() {
+    let store = InMemorySessionStore::new();
+    let parents = dm_of(&store, &["watching".to_string(), "a helper".to_string()]);
+    let at = |s| t0() + Duration::seconds(s);
+    thread_on(
+        &store,
+        &parents[0],
+        vec![reply("Two sessions finished.", at(5))],
+    );
+    thread_on(
+        &store,
+        &parents[1],
+        vec![
+            reply("The export is fixed.", at(5)),
+            SessionMessage {
+                timestamp: at(6),
+                ..SessionMessage::user("and the import?", None, None, None)
+            },
+            reply("The import is fine.", at(7)),
+        ],
+    );
+    let speaker = scout();
+    let r = Reading {
+        retired: parents.iter().map(|p| (p.clone(), at(1))).collect(),
+        ..reading(&store, &speaker, None)
+    };
+
+    let got = listed_all(&r, &ThreadsPage::default());
+
+    assert_eq!(
+        got.threads
+            .iter()
+            .map(|t| (t.parent.as_str(), t.replies))
+            .collect::<Vec<_>>(),
+        [(parents[1].as_str(), 3)]
+    );
+}
+
 /// An answer is listed however many working notes come after it: its
 /// thread is read back past pages that hold none.
 #[test]
