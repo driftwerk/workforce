@@ -215,12 +215,14 @@ impl Drop for SessionTurnClaim {
             Ok(runtime) => {
                 runtime.spawn(released(sessions, session_id, claim_id));
             }
-            Err(_) => {
-                if let Err(e) = sessions.release_turn_claim(&session_id, &claim_id) {
-                    warn!(error = %e, session_id = %session_id, "Releasing session turn claim failed");
-                }
-            }
+            Err(_) => release_blocking(sessions.as_ref(), &session_id, &claim_id),
         }
+    }
+}
+
+fn release_blocking(sessions: &dyn SessionStore, session_id: &str, claim_id: &str) {
+    if let Err(e) = sessions.release_turn_claim(session_id, claim_id) {
+        warn!(error = %e, session_id = %session_id, "Releasing session turn claim failed");
     }
 }
 
