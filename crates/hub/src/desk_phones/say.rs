@@ -237,20 +237,16 @@ pub(super) async fn stop(
         Ok(allowed) => allowed,
         Err(why) => return why.into_response(),
     };
-    let Some(crew) = crate::desk_crew::for_state(&state) else {
-        return Unreached::Unseen.into_response();
-    };
-    let service = match Reach::new(&state, &crew, &allowed).to(&agent) {
+    let service = crate::desk_crew::for_state(&state)
+        .ok_or(Unreached::Unseen)
+        .and_then(|crew| Reach::new(&state, &crew, &allowed).to(&agent));
+    let service = match service {
         Ok(service) => service,
         Err(why) => return why.into_response(),
     };
-    let runs = crew.phone_runs(phone.id()).await == Ok(true);
     let stopped = match service.sessions.find(DESK_CHANNEL, &allowed.person) {
-        Ok(Some(dm)) => crate::session_handlers::stop_turn(&state, &service, &dm.id, runs).await,
-        Ok(None) => crate::boss::conversation::Stopped {
-            live: false,
-            paused: false,
-        },
+        Ok(Some(dm)) => crate::session_handlers::stop_turn(&state, &service, &dm.id).await,
+        Ok(None) => false,
         Err(e) => {
             tracing::warn!(%agent, error = %format!("{e:#}"), "an agent's DM couldn't be read to stop its turn");
             return refused(
@@ -259,5 +255,5 @@ pub(super) async fn stop(
             );
         }
     };
-    Json(json!({ "stopped": stopped.live, "paused": stopped.paused })).into_response()
+    Json(json!({ "stopped": stopped })).into_response()
 }

@@ -830,7 +830,7 @@ async fn any_phone_stops_its_persons_boss() {
             let path = format!("/api/desk/dm/{boss}/stop");
             ask(&app, "POST", &path, json!({})).await
         };
-        let none = (StatusCode::OK, json!({ "stopped": false, "paused": false }));
+        let none = (StatusCode::OK, json!({ "stopped": false }));
         assert_eq!(stop("scout").await, none);
         assert_eq!(stop("ghost").await.0, StatusCode::NOT_FOUND);
 
@@ -858,7 +858,7 @@ async fn any_phone_stops_its_persons_boss() {
         let (_, ended) = running(&hub.person).await;
         assert_eq!(
             stop("scout").await,
-            (StatusCode::OK, json!({ "stopped": true, "paused": false }))
+            (StatusCode::OK, json!({ "stopped": true }))
         );
         ended.await.unwrap();
         assert_eq!(stop("scout").await, none);
@@ -1110,7 +1110,7 @@ async fn an_agent_that_is_no_boss_takes_messages_from_a_phone_that_may_run_thing
             let _held = (turn, inbox);
             cancelled.cancelled().await;
         });
-        let stopped = (StatusCode::OK, json!({ "stopped": true, "paused": false }));
+        let stopped = (StatusCode::OK, json!({ "stopped": true }));
         assert_eq!(ask(&app, "POST", STOP, json!({})).await, stopped);
         ended.await.unwrap();
     })
