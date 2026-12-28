@@ -169,11 +169,16 @@ pub(crate) fn answered_whole(ask: &WorkItem) -> bool {
             .is_some_and(|e| e == ANSWERED || e == HELPER_ANSWERED || e.starts_with(REACTED))
 }
 
-/// Whether nothing more is owed the person on `ask`: it was dropped, on
-/// purpose, or closed by what answered them ([`answered_whole`]). One
-/// marked done with `crew.work` may wait on its answer yet.
-pub(crate) fn no_longer_owed(ask: &WorkItem) -> bool {
-    ask.state == ItemState::Dropped || answered_whole(ask)
+/// Whether nothing more is owed the person on `ask`, of their words to the
+/// child `id`, as it ends: it was dropped, on purpose, closed by what
+/// answered them ([`answered_whole`]), or closed by another that had it
+/// then. One `id` marked done with `crew.work` may wait on its answer yet.
+pub(crate) fn no_longer_owed(ask: &WorkItem, id: Uuid) -> bool {
+    match ask.state {
+        ItemState::Dropped => true,
+        ItemState::Done => answered_whole(ask) || ask.held_by != Some(id),
+        _ => false,
+    }
 }
 
 /// What the boss is told when it closes an ask it never replied to.

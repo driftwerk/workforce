@@ -293,7 +293,7 @@ async fn asked_in(tx: &Transaction<'_>, left: &Notice, root: Uuid) -> Result<()>
 
 /// The asks of the person's words among `left`, notices of the child `id`
 /// told to its main, that are no longer owed ([`asks::no_longer_owed`]).
-/// One marked done with no answer that reached them is opened again,
+/// One `id` marked done and never answered whole is opened again,
 /// unreplied, for main to answer. What `id` holds is locked with them, by
 /// id, so none is closed as it ends and a reply on several never deadlocks.
 async fn settled_in(
@@ -321,7 +321,7 @@ async fn settled_in(
         .collect::<Result<Vec<_>>>()?
         .into_iter()
         .filter(|i| words.contains(&i.id))
-        .partition(asks::no_longer_owed);
+        .partition(|ask| asks::no_longer_owed(ask, id));
     let unanswered: Vec<Uuid> = owed
         .iter()
         .filter(|ask| !ask.state.is_open())

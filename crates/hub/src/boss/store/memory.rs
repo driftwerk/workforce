@@ -109,8 +109,8 @@ impl Rows {
     /// recording first, oldest first, each one `told` words for its main,
     /// from the phone it came from, the person's words an ask of main's
     /// unless they have one, but for those no longer owed
-    /// ([`asks::no_longer_owed`]): whether any was. An ask of theirs marked
-    /// done with no answer that reached them is opened again, unreplied.
+    /// ([`asks::no_longer_owed`]): whether any was. An ask of theirs `id`
+    /// marked done and never answered whole is opened again, unreplied.
     fn left(
         &mut self,
         id: Uuid,
@@ -128,7 +128,9 @@ impl Rows {
             let ask = (n.notice.kind == NoticeKind::Person)
                 .then(|| self.items.get(&asks::ask_id(id, &n.notice.dedupe)))
                 .flatten();
-            if let Some(notice) = told(n).filter(|_| !ask.is_some_and(asks::no_longer_owed)) {
+            if let Some(notice) =
+                told(n).filter(|_| !ask.is_some_and(|a| asks::no_longer_owed(a, id)))
+            {
                 unanswered.extend(ask.filter(|a| !a.state.is_open()).map(|a| a.id));
                 asked.extend(asks::asked(id, notice.conversation, &n.notice, now));
                 left.push((notice, n.ended_well, n.phone));

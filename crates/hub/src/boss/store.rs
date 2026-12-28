@@ -1019,8 +1019,9 @@ pub trait BossStore: Send + Sync {
     /// recorded there, oldest first, each watch's end as well as it ended,
     /// and the person's words among them an ask of main's unless they have
     /// one, so they are owed until they are answered: one dropped, or
-    /// closed by what answered them, is told main no more, and one marked
-    /// done any other way is opened again, unreplied;
+    /// closed by what answered them or by another that had it, is told main
+    /// no more, and one it marked done any other way is opened again,
+    /// unreplied;
     /// what it holds handed back to main with the sessions on it, and every
     /// notice of its not done left done with `note`. The helper as it is now
     /// and whether main was told or asked anything, or `None` when it was

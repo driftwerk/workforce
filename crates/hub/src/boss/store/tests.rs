@@ -4217,7 +4217,8 @@ async fn started_helper(store: &dyn BossStore, main: &Conversation) -> (Conversa
 
 /// The person's words a helper leaves as it ends, or that come after, are
 /// each an ask of main's, once: one answered or dropped is told main no
-/// more, and one marked done with no answer that reached them is open again.
+/// more, nor one main took back and closed, and one the helper marked done
+/// with no answer that reached them is open again.
 async fn words_an_ended_helper_left_are_asks_of_mains(store: &dyn BossStore) {
     let main = conversation(store, &unique("person"), "main").await;
     let (helper, _) = started_helper(store, &main).await;
@@ -4233,6 +4234,7 @@ async fn words_an_ended_helper_left_are_asks_of_mains(store: &dyn BossStore) {
         ("dm:taken", ItemState::Done, asks::ANSWERED),
         ("dm:worked", ItemState::Done, "PR 12 merged"),
         ("dm:dropped", ItemState::Dropped, "they took it back"),
+        ("dm:moved", ItemState::Done, "PR 12 merged"),
     ] {
         let taken = seq(dedupe).await;
         store.give(helper.id, &[taken], "turn-1").await.unwrap();
@@ -4240,6 +4242,9 @@ async fn words_an_ended_helper_left_are_asks_of_mains(store: &dyn BossStore) {
         asks::track(store, &helper, &[given]).await.unwrap();
         let ask = ask_of(dedupe);
         store.replied(&[ask], Utc::now()).await.unwrap();
+        if dedupe == "dm:moved" {
+            assert!(store.hand(ask, main.id).await.unwrap(), "main took it back");
+        }
         let open = store.item(ask).await.unwrap().unwrap();
         store
             .save_item(&WorkItem {
@@ -4270,6 +4275,8 @@ async fn words_an_ended_helper_left_are_asks_of_mains(store: &dyn BossStore) {
     assert_eq!(kept.state, ItemState::Done, "answered already");
     let dropped = store.item(ask_of("dm:dropped")).await.unwrap().unwrap();
     assert_eq!(dropped.state, ItemState::Dropped, "closed on purpose");
+    let moved = store.item(ask_of("dm:moved")).await.unwrap().unwrap();
+    assert_eq!(moved.state, ItemState::Done, "main closed it itself");
     let worked = store.item(ask_of("dm:worked")).await.unwrap().unwrap();
     assert!(asks::unreplied(&worked), "owed its answer: {worked:?}");
     assert_eq!(
@@ -4279,6 +4286,7 @@ async fn words_an_ended_helper_left_are_asks_of_mains(store: &dyn BossStore) {
     for (dedupe, is_told) in [
         ("dm:taken", false),
         ("dm:dropped", false),
+        ("dm:moved", false),
         ("dm:worked", true),
         ("dm:left", true),
     ] {
