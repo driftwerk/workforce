@@ -110,9 +110,11 @@ impl Devbox {
                             Some(_) => ServedStatus::Refused,
                             None => ServedStatus::Ok,
                         };
-                        let hold = match body["held"] == true {
-                            true => c.input["holdMs"].as_u64().map(Duration::from_millis),
-                            false => None,
+                        let held = body["held"] == true;
+                        let hold = match proof_907::answers_after(&c, holds, held) {
+                            Some(after) => Some(after),
+                            None if held => c.input["holdMs"].as_u64().map(Duration::from_millis),
+                            None => None,
                         };
                         let crew = Arc::clone(&crew);
                         tokio::spawn(async move {
@@ -849,4 +851,227 @@ async fn a_group_bosss_close_the_person_asked_for_stays_inside_its_group() {
             .is_ok_and(|v| v.state != workforce_desk::model::SessionState::Closed));
     })
     .await;
+}
+
+/// Proof only, never to be merged: #907's test, the one it replaces and
+/// itself before its review, with how soon devbox answers takes set per
+/// test. Each test is a process of its own, as nextest runs them.
+mod proof_907 {
+    use std::sync::OnceLock;
+
+    use super::*;
+
+    static TIMING: OnceLock<Timing> = OnceLock::new();
+
+    #[derive(Debug, Clone, Copy)]
+    enum Timing {
+        /// A machine that doesn't hold is slow to answer: polled about each
+        /// 1.5 s.
+        Slow,
+        /// As slow to answer as one that holds: polled as rarely.
+        TooRarely,
+        /// It answers its first take asked to be held at once, and those
+        /// after as [`Self::TooRarely`].
+        SoonOnce,
+        /// A machine that holds lets each take go after a second: polled
+        /// about as often as one that doesn't.
+        TooOften,
+    }
+
+    fn set(timing: Timing) {
+        TIMING.set(timing).expect("a process for each test");
+    }
+
+    /// How long devbox, which `holds` or not, takes to answer the take `c`,
+    /// `held` or not, when the test sets it.
+    pub(super) fn answers_after(c: &RelayCall, holds: bool, held: bool) -> Option<Duration> {
+        static SOON: AtomicBool = AtomicBool::new(false);
+        let timing = TIMING.get().filter(|_| c.tool == TAKE)?;
+        match timing {
+            Timing::Slow => (!holds).then_some(Duration::from_millis(1_300)),
+            Timing::TooRarely => (!holds).then_some(HOLD),
+            Timing::SoonOnce => {
+                let asked = !holds && c.input.get("holdMs").is_some();
+                (asked && SOON.swap(true, Ordering::SeqCst)).then_some(HOLD)
+            }
+            Timing::TooOften => held.then_some(Duration::from_secs(1)),
+        }
+    }
+
+    /// #907's test, run as it is.
+    mod new_test {
+        use super::*;
+
+        fn the_test() {
+            a_machine_that_holds_its_take_is_taken_from_about_every_hold_not_every_second();
+        }
+
+        #[test]
+        fn meant_to_pass_with_slow_polls() {
+            set(Timing::Slow);
+            the_test();
+        }
+
+        #[test]
+        fn meant_to_fail_polled_too_rarely() {
+            set(Timing::TooRarely);
+            the_test();
+        }
+
+        #[test]
+        fn meant_to_fail_polled_soon_once_then_too_rarely() {
+            set(Timing::SoonOnce);
+            the_test();
+        }
+
+        #[test]
+        fn meant_to_fail_polled_too_often() {
+            set(Timing::TooOften);
+            the_test();
+        }
+
+        #[test]
+        fn meant_to_pass_unchanged_1() {
+            the_test();
+        }
+
+        #[test]
+        fn meant_to_pass_unchanged_2() {
+            the_test();
+        }
+
+        #[test]
+        fn meant_to_pass_unchanged_3() {
+            the_test();
+        }
+
+        #[test]
+        fn meant_to_pass_unchanged_4() {
+            the_test();
+        }
+
+        #[test]
+        fn meant_to_pass_unchanged_5() {
+            the_test();
+        }
+    }
+
+    /// The test as it was at bf75747ad, before its review.
+    mod before_review {
+        use super::*;
+
+        /// The takes the Mac sends devbox at Act fully, holding them or not as
+        /// `holds` says, from the first it asks it to hold, once the times between
+        /// them are `enough`; and those times, by when the Mac sent each.
+        async fn takes_at_act_fully(
+            holds: bool,
+            enough: fn(&[Duration]) -> bool,
+        ) -> (Vec<Duration>, Vec<RelayCall>) {
+            let taken = Arc::new(parking_lot::Mutex::new(None));
+            let kept = Arc::clone(&taken);
+            with_stores(|pool, store| async move {
+                let dir = tempfile::tempdir().unwrap();
+                let (b, devbox) = acme_on(dir.path(), pool, store, "full", "", holds).await;
+                b.crew.read_spent_today(&b.crew.overseers()).await;
+                let took = eventually("the takes", async || {
+                    let takes: Vec<RelayCall> = devbox
+                        .sent(TAKE)
+                        .into_iter()
+                        .skip_while(|c| c.input.get("holdMs").is_none())
+                        .collect();
+                    let sent: Vec<u64> = takes
+                        .iter()
+                        .map(|c| c.input["sentAt"].as_u64().unwrap())
+                        .collect();
+                    let apart: Vec<Duration> = sent
+                        .windows(2)
+                        .map(|w| Duration::from_millis(w[1].saturating_sub(w[0])))
+                        .collect();
+                    enough(&apart).then_some((apart, takes))
+                })
+                .await;
+                *kept.lock() = Some(took);
+            })
+            .await;
+            let taken = taken.lock().take();
+            taken.expect("taken")
+        }
+
+        /// Judged by the time between takes, never by how many come in a while: a
+        /// busy machine makes a take late, never early. One that isn't held is due
+        /// a second after the last, and a held one a `HOLD` after: `BETWEEN` is
+        /// between the two.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn meant_to_pass_polled_soon_once_then_too_rarely() {
+            set(Timing::SoonOnce);
+            const BETWEEN: Duration = Duration::from_secs(2);
+            const _: () = assert!(BETWEEN.as_millis() < HOLD.as_millis());
+            // Four together: a first take late to be sent shortens only the first.
+            let (apart, takes) = takes_at_act_fully(true, |apart| apart.len() >= 4).await;
+            let held: Duration = apart.iter().sum();
+            assert!(
+                held >= BETWEEN * apart.len() as u32,
+                "taken from at {apart:?}"
+            );
+            assert!(
+                takes
+                    .iter()
+                    .all(|c| c.input["inForce"] == true && c.input.get("holdMs").is_some()),
+                "each still says Act fully is in force, and asks to be held"
+            );
+            // Taken from as rarely as one that holds, it would have no two so close.
+            takes_at_act_fully(false, |apart| apart.iter().any(|a| *a < BETWEEN)).await;
+        }
+    }
+
+    /// The test #907 replaces, as on main.
+    mod old_test {
+        use super::*;
+
+        /// How many takes the Mac sends devbox, holding them or not as `holds`
+        /// says, over 5 s at Act fully once it asks devbox to hold one.
+        async fn takes_at_act_fully(holds: bool) -> (usize, Vec<RelayCall>) {
+            let window = Duration::from_secs(5);
+            let counted = Arc::new(parking_lot::Mutex::new(None));
+            let kept = Arc::clone(&counted);
+            with_stores(|pool, store| async move {
+                let dir = tempfile::tempdir().unwrap();
+                let (b, devbox) = acme_on(dir.path(), pool, store, "full", "", holds).await;
+                b.crew.read_spent_today(&b.crew.overseers()).await;
+                eventually("a take asked to be held", async || {
+                    devbox
+                        .sent(TAKE)
+                        .iter()
+                        .any(|c| c.input.get("holdMs").is_some())
+                        .then_some(())
+                })
+                .await;
+                let before = devbox.sent(TAKE).len();
+                tokio::time::sleep(window).await;
+                let takes = devbox.sent(TAKE);
+                *kept.lock() = Some((takes.len() - before, takes[before..].to_vec()));
+            })
+            .await;
+            let counted = counted.lock().take();
+            counted.expect("counted")
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn meant_to_fail_with_slow_polls() {
+            set(Timing::Slow);
+            let (held, takes) = takes_at_act_fully(true).await;
+            assert!((1..=3).contains(&held), "{held} takes in 5 s");
+            assert!(
+                takes
+                    .iter()
+                    .all(|c| c.input["inForce"] == true && c.input.get("holdMs").is_some()),
+                "each still says Act fully is in force, and asks to be held"
+            );
+            let (polled, _) = takes_at_act_fully(false).await;
+            assert!(
+                polled >= 4,
+                "{polled} takes in 5 s from a machine that doesn't hold"
+            );
+        }
+    }
 }
