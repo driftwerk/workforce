@@ -67,7 +67,8 @@ const HEARD_WITHIN: chrono::Duration = chrono::Duration::days(1);
 /// Whether words of the person's wait where `ask`, given up on, may be what
 /// they are of, so they aren't to be told yet that the boss stopped: in the
 /// conversation that acts on it, those a helper left main as it ended too,
-/// or in the helper's at work on the row it hangs on. Never for longer than
+/// or with a helper at work on the row it hangs on, one hearing them since
+/// before the boss was given up on too. Never for longer than
 /// [`HEARD_WITHIN`] ([`still_to_hear`]).
 pub(crate) async fn words_wait(store: &dyn BossStore, ask: &WorkItem) -> Result<bool> {
     // Throwaway: as before the check was there.
@@ -87,7 +88,13 @@ pub(crate) async fn words_wait(store: &dyn BossStore, ask: &WorkItem) -> Result<
         .map(|c| c.id)
         .collect();
     for helper in beside {
-        words.extend(store.person_words(helper, since).await?);
+        // Its turns are its own: it may have begun on them before `since`.
+        let theirs = store.person_words(helper, DateTime::UNIX_EPOCH).await?;
+        words.extend(
+            theirs.into_iter().filter(|n| {
+                n.state != NoticeState::Done || n.given_at.is_some_and(|at| at > since)
+            }),
+        );
     }
     let left = store
         .pending_of(acting, Some(&[NoticeKind::Channel]), LEFT_READ)

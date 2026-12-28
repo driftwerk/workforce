@@ -31,6 +31,9 @@ pub struct MemoryBossStore {
     /// down can't.
     #[cfg(test)]
     unread: std::sync::atomic::AtomicBool,
+    /// Whether the person's words can't be read.
+    #[cfg(test)]
+    words_unread: std::sync::atomic::AtomicBool,
 }
 
 impl Rows {
@@ -237,6 +240,12 @@ impl MemoryBossStore {
     /// Fails every read of a person's conversations from now on.
     pub(crate) fn fail_people_reads(&self) {
         self.unread.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Has every read of the person's words fail while `on`.
+    pub(crate) fn fail_word_reads(&self, on: bool) {
+        self.words_unread
+            .store(on, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -1398,6 +1407,12 @@ impl BossStore for MemoryBossStore {
     }
 
     async fn person_words(&self, conversation: Uuid, since: DateTime<Utc>) -> Result<Vec<Notice>> {
+        #[cfg(test)]
+        {
+            if self.words_unread.load(std::sync::atomic::Ordering::SeqCst) {
+                eyre::bail!("the person's words can't be read");
+            }
+        }
         Ok(self
             .rows
             .lock()
