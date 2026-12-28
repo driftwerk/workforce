@@ -13,7 +13,7 @@ use eyre::{eyre, Result};
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 use uuid::Uuid;
-use workforce_agent::runner::InjectedMessage;
+use workforce_agent::runner::{InjectedMessage, RunResult};
 use workforce_agent::tools::approval::SelfServe;
 use workforce_common::channels::desk::{DeskScope, DeskTarget};
 use workforce_common::channels::DESK_CHANNEL;
@@ -35,7 +35,7 @@ use super::deliver::{Carded, Word};
 use super::limit::Round;
 use super::roundup::Beside;
 use super::runner::{Ended, Hands};
-use super::store::{Conversation, Notice};
+use super::store::{BossStore, Conversation, Notice};
 use super::transcript::KeptTranscripts;
 use super::{conversation, BossKey, Bosses};
 use crate::agent_turn::AgentTurnRig;
@@ -828,10 +828,11 @@ impl Turns {
         seat: Seat,
     ) -> Ended {
         let sid = c.id.to_string();
+        let after_a_stall = super::runner::follows_a_stall(c);
         match crate::live_turns::when_free(
             service,
             || Some(sid.clone()),
-            seat.free_within,
+            claim_wait(after_a_stall, seat.free_within),
             crate::shutdown::begun(),
             || {
                 let attempted = BOSS_TURN.scope(
@@ -854,6 +855,7 @@ impl Turns {
         .await
         {
             Ok(ended) => ended,
+            Err(e) if after_a_stall && waited_out(&e) => Ended::Stalled,
             Err(e) if held(&e) || e.downcast_ref::<Unfreed>().is_some() => Ended::Unrun,
             Err(_) if crate::shutdown::in_progress() => Ended::Cut,
             Err(e) => Ended::Failed(format!("{e:#}")),
@@ -1101,16 +1103,22 @@ async fn attempt(
     drop(watching);
     alive.abort();
     let _ = alive.await;
-    let kept = finished_kept(turn, &service.sessions.get(&session_id));
+    let store = turns.bosses.store.as_ref();
+    let kept = match &conducted.ending {
+        Ending::Finished(Ok(result)) => {
+            let session = service.sessions.get(&session_id);
+            finished_kept(store, c, turn, result, &session).await
+        }
+        _ => false,
+    };
     let told = match &conducted.ending {
         Ending::Finished(Ok(result)) if kept => {
-            super::reply::deliver(&seat.teller, turns.bosses.store.as_ref(), c, turn, result).await
+            super::reply::deliver(&seat.teller, store, c, turn, result).await
         }
         _ => None,
     };
     let (ended, reply_id) = match &conducted.ending {
         Ending::Finished(Ok(result)) if kept => {
-            let store = turns.bosses.store.as_ref();
             let closing = turn.closing(store, c, result).await;
             if let super::closing::Closing::Unanswered(still) = &closing {
                 turn.noted_told(super::reply::stood(store, c, turn, result, still).await);
@@ -1225,6 +1233,21 @@ fn watched(
     stalls
 }
 
+/// How long a turn waits for its session's claim: no longer than a stall
+/// once it follows one (`after_a_stall`), whose cut setup may hold the claim
+/// still, else up to `free_within`.
+fn claim_wait(after_a_stall: bool, free_within: std::time::Duration) -> std::time::Duration {
+    match after_a_stall {
+        true => free_within.min(super::liveness::STALL),
+        false => free_within,
+    }
+}
+
+/// Whether `e` is a wait for the session's claim that ran out.
+fn waited_out(e: &eyre::Report) -> bool {
+    held(e) || e.downcast_ref::<Unfreed>() == Some(&Unfreed::Busy)
+}
+
 /// How a turn that was stopped ended: cut for stalling when it was, else
 /// stopped by the person.
 fn stopped(stalled: bool) -> Ended {
@@ -1234,13 +1257,10 @@ fn stopped(stalled: bool) -> Ended {
     }
 }
 
-/// Watches `turn` of `conversation` for stalling from now, as [`watch`]
-/// does through `cut`, while its run is set up by `setting_up` on a task of
-/// its own, so a setup blocking its thread holds the turn no longer than one
-/// waiting: what that comes to, `None` once it is cut first, by the person's
-/// Stop or as a setup that hangs stalls, or failed once cut; and the
-/// watch, which watches its run on. A run set up is given its whole time
-/// from then.
+/// Sets up `turn`'s run with `setting_up` on a task of its own, watched
+/// for stalling through `cut` from now: what it comes to, or `None` once it
+/// is cut, before it comes or failing after. The watch goes on with the
+/// run, which has its whole time from its setup.
 async fn set_up_watched<T: Send + 'static>(
     conversation: Uuid,
     turn: &Arc<BossTurn>,
@@ -1263,16 +1283,21 @@ async fn set_up_watched<T: Send + 'static>(
     (set_up, watching)
 }
 
-/// Whether a run of `turn` that finished is kept, as its session reads now:
-/// unless it was cut for stalling and the session, read, holds nothing it
-/// said. One that couldn't be read keeps it, said once, as what it
-/// answered is never given again.
-fn finished_kept(turn: &BossTurn, session: &Result<Option<Session>>) -> bool {
+/// Whether `turn` of `c`, its run finished with `result`, is kept: unless
+/// it was cut for stalling having answered nothing, neither saying anything
+/// in `session` nor replying to the person's asks (`store`). A session that
+/// couldn't be read keeps it.
+async fn finished_kept(
+    store: &dyn BossStore,
+    c: &Conversation,
+    turn: &BossTurn,
+    result: &RunResult,
+    session: &Result<Option<Session>>,
+) -> bool {
     match session {
         _ if !turn.stalled() => true,
-        Ok(session) => session
-            .as_ref()
-            .is_some_and(|session| super::closing::wrote_in(session, turn)),
+        Ok(Some(session)) if super::closing::wrote_in(session, turn) => true,
+        Ok(_) => turn.replied(store, c, result).await,
         Err(e) => {
             tracing::warn!(turn = turn.id(), error = %format!("{e:#}"), "a run back after its stall cut couldn't be read: its turn is kept");
             true
@@ -1503,27 +1528,36 @@ mod tests {
     }
 
     /// DW-1302: a run that came back once it was cut is kept when it had
-    /// said anything, as a turn whose answer was whole before the cut has:
-    /// what it answered is done, never given to the next turn. Only one
-    /// that said nothing is the cut's, and stalled.
-    #[test]
-    fn a_run_finished_after_its_cut_is_kept_once_it_said_anything() {
-        let turn = BossTurn::new("c:1".into(), &[]);
+    /// answered, as a turn whose answer was whole before the cut has: by
+    /// what it said, or by a word told the person elsewhere with nothing
+    /// said at its end. What it answered is done, never given to the next
+    /// turn. Only one that answered nothing is the cut's, and stalled.
+    #[tokio::test]
+    async fn a_run_finished_after_its_cut_is_kept_once_it_answered() {
+        use crate::boss::closing::tests::{asked, result};
+        let given = [said_in("dm:m1")];
+        let (store, c) = asked(&given).await;
+        let turn = BossTurn::new("c:1".into(), &given);
+        let ended = result("", &[]);
         let mut session = Session::new("desk", "ann", "desk");
-        let read = |session: &Session| Ok(Some(session.clone()));
-        assert!(finished_kept(&turn, &read(&session)), "never cut");
+        let kept = |session: Result<Option<Session>>| {
+            let (store, c, turn, ended) = (Arc::clone(&store), c.clone(), &turn, &ended);
+            async move { finished_kept(store.as_ref(), &c, turn, ended, &session).await }
+        };
+        assert!(kept(Ok(Some(session.clone()))).await, "never cut");
         let token = tokio_util::sync::CancellationToken::new();
         let later = Utc::now() + chrono::TimeDelta::from_std(crate::boss::liveness::STALL).unwrap();
         assert!(watched(&turn, &token, later));
         assert!(
-            !finished_kept(&turn, &read(&session)),
-            "cut, it said nothing"
+            !kept(Ok(Some(session.clone()))).await,
+            "cut, it answered nothing"
         );
-        assert!(!finished_kept(&turn, &Ok(None)));
+        assert!(!kept(Ok(None)).await);
         assert!(
-            finished_kept(&turn, &Err(eyre!("the store is down"))),
+            kept(Err(eyre!("the store is down"))).await,
             "unread, never given again"
         );
+
         session.add_assistant_message("Here is the form.", 4);
         session.messages.last_mut().unwrap().desk =
             Some(workforce_common::channels::desk::DeskMark {
@@ -1531,9 +1565,49 @@ mod tests {
                 ..Default::default()
             });
         assert!(
-            finished_kept(&turn, &read(&session)),
+            kept(Ok(Some(session))).await,
             "its answer was whole before the cut"
         );
+
+        crate::boss::work::asks::replied(store.as_ref(), &c, Some(crate::boss::person::DM))
+            .await
+            .unwrap();
+        assert!(
+            kept(Ok(None)).await,
+            "told the person elsewhere, its end saying nothing"
+        );
+    }
+
+    /// DW-1302: a turn started again after a stall, whose cut setup may
+    /// hold the session's claim still, waits for it no longer than a stall,
+    /// then ends stalled, so the conversation backs off saying when it
+    /// tries again; any other turn waits as long as it may.
+    #[tokio::test]
+    async fn a_held_claim_after_a_stall_cut_is_waited_on_no_longer_than_a_stall() {
+        use crate::boss::liveness::STALL;
+        let free_within = std::time::Duration::from_secs(600);
+        let store = MemoryBossStore::default();
+        let c = store
+            .ensure(Uuid::new_v4(), &BossKey::main("desk", "ann"))
+            .await
+            .unwrap();
+        assert!(!super::super::runner::follows_a_stall(&c));
+        assert_eq!(claim_wait(false, free_within), free_within);
+        store
+            .failed(c.id, super::super::runner::STALLED)
+            .await
+            .unwrap();
+        let c = store.conversation(c.id).await.unwrap().unwrap();
+        assert!(super::super::runner::follows_a_stall(&c));
+        assert_eq!(claim_wait(true, free_within), STALL);
+        assert!(waited_out(&eyre::Report::new(Unfreed::Busy)));
+        assert!(waited_out(&eyre::Report::new(
+            crate::session_turn_claim::TurnClaimHeld {
+                holder: Some("hub-2".into()),
+                expires_in_secs: Some(30),
+            }
+        )));
+        assert!(!waited_out(&eyre::Report::new(Unfreed::Stopped)));
     }
 
     #[test]

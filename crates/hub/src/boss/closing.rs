@@ -735,6 +735,20 @@ impl BossTurn {
         }
     }
 
+    /// Whether the turn of `c` that left `result` replied to an ask of words
+    /// it heard ([`Self::asks`]), by telling the person or closing it.
+    pub(crate) async fn replied(
+        &self,
+        store: &dyn BossStore,
+        c: &Conversation,
+        result: &RunResult,
+    ) -> bool {
+        self.asks(store, c, result)
+            .await
+            .iter()
+            .any(|(_, ask)| ask.as_ref().is_some_and(|ask| !asks::unreplied(ask)))
+    }
+
     /// The person's words the turn of `c` that left `result` heard, by their
     /// keys, each with its ask as `store` has it, and when it is a helper's
     /// turn briefed on the ask it helps with, that ask's words: `None` for

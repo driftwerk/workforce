@@ -70,7 +70,12 @@ const MOST_BACKOFF: Duration = Duration::from_secs(15 * 60);
 /// reads it whole.
 const NOTE_SHOWN: usize = 300;
 /// What a stalled turn is logged and counted as failing with.
-const STALLED: &str = "it went silent too long, so it was cut";
+pub(super) const STALLED: &str = "it went silent too long, so it was cut";
+
+/// Whether `c`'s last turn was cut for going silent, with none kept since.
+pub(super) fn follows_a_stall(c: &Conversation) -> bool {
+    c.last_failure.as_deref() == Some(STALLED)
+}
 
 /// The hub's side of a conversation's turns: who its boss is now, the
 /// claim that keeps its turns one at a time across the fleet, and the
