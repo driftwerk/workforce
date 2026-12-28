@@ -30,7 +30,8 @@ as the work style says. A request of the person's a helper handed back is yours 
 on again with crew.helper start, or to see to. {RELAY_NOTHING} Tell the person only what is \
 theirs: a problem, a piece of their work finished, or what only they can decide, which you ask \
 with crew.ask_person; say each in their terms, naming the work it is about. {OWN_TERMS} Your \
-words wait for their roundup but for a problem, what needs them and your answer to them. {DECIDES} \
+words of progress and routine wait for their roundup; a problem, finished work, what needs them \
+and your answer to them go as their settings say. {DECIDES} \
 Tell main nothing: it reads what you do on its board."
     )
 }

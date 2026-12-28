@@ -727,9 +727,10 @@ pub(crate) fn needs_you(cadence: &Cadence, now: DateTime<Utc>, tz: &Tz) -> Stamp
 }
 
 /// What of `saying` Watch, Desk's own lane, never puts before the person
-/// at once (DW-1302 §3.2): all but its answer to them, a problem, what
-/// needs them and its having stopped waits for the roundup where their
-/// settings would post it now, so its work never crowds their chat. Its
+/// at once (DW-1302 §3.2, §8.2): its progress and routine wait for the
+/// roundup where their settings would post them now, so its work never
+/// crowds their chat; its answer to them, a problem, finished work, what
+/// needs them and its having stopped go as their settings say. Its
 /// decisions are its own work, an important one too: what of one needs
 /// the person is a card, which goes at once.
 fn braked(c: &Conversation, saying: Saying) -> Option<HeldKind> {
@@ -738,9 +739,12 @@ fn braked(c: &Conversation, saying: Saying) -> Option<HeldKind> {
         Saying::Answer
         | Saying::NeedsYou
         | Saying::Stopped
-        | Saying::Report(EventKind::Problem | EventKind::NeedsYou | EventKind::Stopped) => None,
-        Saying::Report(EventKind::Finished | EventKind::Progress | EventKind::Routine)
-        | Saying::Decision { .. } => kind_of(saying),
+        | Saying::Report(
+            EventKind::Problem | EventKind::Finished | EventKind::NeedsYou | EventKind::Stopped,
+        ) => None,
+        Saying::Report(EventKind::Progress | EventKind::Routine) | Saying::Decision { .. } => {
+            kind_of(saying)
+        }
     }
 }
 
@@ -1182,12 +1186,13 @@ mod tests {
         assert_eq!(so_far().await, (1, 2), "nothing while it can't be read");
     }
 
-    /// DW-1302 H1: Watch's words wait for the roundup even when the
-    /// person hears everything as it happens, but its problems, what needs
-    /// the person, its having stopped and its answer to them; main's go as their settings say,
-    /// and what those keep Watch's keeps as they do.
+    /// DW-1302 H1, §8.2: Watch's progress and decisions wait for the
+    /// roundup even when the person hears everything as it happens; its
+    /// problems, finished work, what needs the person, its having stopped
+    /// and its answer to them go as main's do, as their settings say, and
+    /// what those keep Watch's keeps as they do.
     #[tokio::test]
-    async fn watch_puts_only_problems_needs_and_answers_before_the_person_at_once() {
+    async fn watch_holds_only_its_progress_and_decisions_for_the_roundup() {
         let store = MemoryBossStore::default();
         let main = conversation(&store).await;
         let watch = store
@@ -1204,7 +1209,6 @@ mod tests {
             Delivered::Now
         );
         for saying in [
-            Saying::Report(EventKind::Finished),
             Saying::Report(EventKind::Progress),
             Saying::Decision { important: true },
         ] {
@@ -1218,6 +1222,7 @@ mod tests {
             Saying::NeedsYou,
             Saying::Stopped,
             Saying::Report(EventKind::Problem),
+            Saying::Report(EventKind::Finished),
             Saying::Report(EventKind::NeedsYou),
             Saying::Report(EventKind::Stopped),
         ] {
@@ -1236,8 +1241,9 @@ mod tests {
             roundup: RoundupEvery::Never,
             ..all
         };
+        let progress = word(Saying::Report(EventKind::Progress), "CI is running.");
         assert_eq!(
-            delivered(&store, &watch, &never, &finished).await.0,
+            delivered(&store, &watch, &never, &progress).await.0,
             Delivered::Kept,
             "kept for when they ask with no roundup to come"
         );
