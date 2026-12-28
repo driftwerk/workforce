@@ -11,11 +11,12 @@ use workforce_agent::attachments::build_task_content;
 use workforce_agent::llm::provider::{with_reasoning_suppressed, with_thinking_budget_override};
 use workforce_agent::llm::types::{ContentBlock, LlmMessage};
 use workforce_agent::runner::{
-    spawn_in_session_context, with_served_log, ProgressEvent, RunResult, RunnerConfig, ServedLog,
-    SessionContext, ToolInvocation, ACTIVE_ENVIRONMENT, ACTIVE_MCP_ENVS, ACTIVE_SKILL_INSTANCES,
-    CURRENT_AGENT_ID, CURRENT_BILLING_IDENTITY, CURRENT_CHANNEL_ID, CURRENT_PLATFORM_USER_ID,
-    CURRENT_SESSION_ID, CURRENT_SESSION_KEY, CURRENT_THREAD_ID, CURRENT_USER_ID,
-    CURRENT_VOICE_CHANNEL, CURRENT_WORKSPACE_ID, PRECURATED_TOOLSET, SESSION_TOOLS,
+    spawn_in_session_context, with_intake, with_served_log, ProgressEvent, RunResult, RunnerConfig,
+    ServedLog, SessionContext, ToolInvocation, ACTIVE_ENVIRONMENT, ACTIVE_MCP_ENVS,
+    ACTIVE_SKILL_INSTANCES, CURRENT_AGENT_ID, CURRENT_BILLING_IDENTITY, CURRENT_CHANNEL_ID,
+    CURRENT_PLATFORM_USER_ID, CURRENT_SESSION_ID, CURRENT_SESSION_KEY, CURRENT_THREAD_ID,
+    CURRENT_USER_ID, CURRENT_VOICE_CHANNEL, CURRENT_WORKSPACE_ID, PRECURATED_TOOLSET,
+    SESSION_TOOLS,
 };
 use workforce_common::cost::{CostEntry, TokenCounts};
 use workforce_common::session::{estimate_tokens, Session, SessionAttachment, TurnPrincipal};
@@ -27,6 +28,7 @@ pub(crate) mod citations;
 pub(crate) mod extraction;
 pub(crate) mod grounding;
 pub(crate) mod held;
+pub(crate) mod kept_if;
 pub(crate) mod next_turn;
 pub(crate) mod prompt;
 pub(crate) mod recall;
@@ -67,6 +69,7 @@ pub(crate) use worker::{
 
 use workforce_agent::runner::AgentRunner;
 
+use crate::desk_crew::phone_intake::PhoneIntake;
 use crate::hosts::TurnHost;
 use crate::serve::{
     answer_is_code_shaped, build_prior_messages_reading, data_claim_grounding_skip,
@@ -5395,6 +5398,11 @@ pub(crate) async fn stream_admitted(
         voice_channel,
         desk,
     } = turn;
+    // Of what is offered to the turn from a phone, what it has.
+    let intake = inbox.as_ref().map(|inbox| {
+        let heard = inbox.heard.clone().unwrap_or_default();
+        PhoneIntake::of(service, heard)
+    });
     let (inject_rx, self_serve, heard) = inbox.map_or((None, Default::default(), None), |inbox| {
         (Some(inbox.rx), inbox.self_serve, inbox.heard)
     });
@@ -5986,6 +5994,11 @@ pub(crate) async fn stream_admitted(
     if session.is_shared_conversation() {
         session.attribute_messages_from(archive_base, user);
     }
+    // The last look, just before the save.
+    if let Err(refused) = kept_if::looked().await {
+        turn_claim.release().await;
+        return Err(refused);
+    }
     // Refresh the CAS baseline so the spawned task's post-turn save of this
     // same value is not demoted to an append-merge, which would strand the
     // turn's own metadata (lessons, round-cap continuation) at the stored
@@ -6184,11 +6197,12 @@ pub(crate) async fn stream_admitted(
     // ends (a stop aborts it before either end path runs) is still the
     // person's: kept, as said, once it is over.
     let turn_over = tokio_util::sync::CancellationToken::new();
-    if let Some(log) = heard_for_task.clone() {
-        log.arm();
+    let intake_for_task = intake.clone();
+    if let Some(left) = intake.filter(|_| heard_for_task.is_some()) {
+        left.heard().arm();
         tokio::spawn(records::keep_heard_left(
             turn_over.clone(),
-            log,
+            left,
             Arc::clone(&service.sessions),
             current_session_id.clone(),
             trust_level,
@@ -6260,7 +6274,7 @@ pub(crate) async fn stream_admitted(
                             turn_thinking_budget,
                             PRECURATED_TOOLSET.scope(
                                 precurated_for_task,
-                                turn_served.clone().scope(Box::pin(chain.run(
+                                turn_served.clone().scope(Box::pin(with_intake(intake_for_task.as_ref().map(PhoneIntake::hook), chain.run(
                                     &me,
                                     crate::agent_turn::TurnRun {
                                         config,
@@ -6278,7 +6292,7 @@ pub(crate) async fn stream_admitted(
                                                         ),
                                         continuity: continuity_for_task,
                                     },
-                                ))),
+                                )))),
                             ),
                         ),
                     )
@@ -6313,13 +6327,17 @@ pub(crate) async fn stream_admitted(
                         }
                         tracing::error!(error = %e, "Agent run failed");
                         let shared = session.is_shared_conversation();
+                        let left = match &intake_for_task {
+                            Some(intake) => intake.left().await,
+                            None => Vec::new(),
+                        };
                         records::keep_failed_turn(
                             &sessions,
                             &mut session,
                             records::FailedTurn {
                                 archive_base: archive_base_for_task,
                                 archived_upto,
-                                heard: heard_for_task.as_ref().map(crate::hub_core::live_turns::HeardLog::take).unwrap_or_default(),
+                                heard: left,
                                 trust_level,
                                 desk: desk_for_task.as_ref(),
                                 asker: shared.then_some(user_id_for_attr.as_str()),
@@ -6353,8 +6371,8 @@ pub(crate) async fn stream_admitted(
                 let (mut result, route) = match outcome {
                     crate::agent_turn::ChainOutcome::Served { result, route } => (*result, route),
                     crate::agent_turn::ChainOutcome::Notice { text } => {
-                        if let Some(log) = heard_for_task.as_ref() {
-                            records::keep_heard(&mut session, log.take(), trust_level, desk_for_task.as_ref());
+                        if let Some(intake) = &intake_for_task {
+                            records::keep_heard(&mut session, intake.left().await, trust_level, desk_for_task.as_ref());
                         }
                         let saved = save_notice_turn(&me, &mut session, archive_base_for_task, archived_upto, &user_id_for_attr, &text, desk_for_task.as_ref());
                         turn_journal.clear();

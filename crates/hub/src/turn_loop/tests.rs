@@ -2726,6 +2726,102 @@ async fn a_follow_up_left_behind_a_rollover_is_not_run() {
     );
 }
 
+/// A follow-up whose look refuses it as its turn begins is not answered.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_follow_up_its_look_refuses_is_not_answered() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (service, server) = crate::serve::testing::service_on_mock_llm_with(tmp.path(), |config| {
+        config.desk.enabled = true;
+    })
+    .await;
+    let (asked, steered) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+    let session = left_with_follow_up(&service, asked, steered);
+    let asked_before = completions(&server).await;
+
+    let refuses: crate::turn_loop::kept_if::Look = std::sync::Arc::new(|| {
+        futures::FutureExt::boxed(std::future::ready(Err(eyre::eyre!("not now"))))
+    });
+    let answers = crate::turn_loop::next_turn::answer_left(
+        std::sync::Arc::clone(&service),
+        next_for(&session.id, asked, steered),
+    );
+    crate::turn_loop::kept_if::kept_if(Some(refuses), answers).await;
+
+    let after = service.sessions.get(&session.id).unwrap().unwrap();
+    assert_eq!(after.messages.len(), session.messages.len());
+    assert_eq!(completions(&server).await, asked_before);
+}
+
+/// What a refused turn leaves is kept only once the turn another copy of the
+/// hub has in the DM lets it go, after that turn's answer, and no copy has a
+/// turn there until it is kept.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_refused_turn_leaves_is_kept_after_another_copys_answer() {
+    use crate::session_turn_claim::SessionTurnClaim;
+    use crate::turn_loop::next_turn::{keep_left, LeftInDm};
+    use std::sync::Arc;
+    use workforce_common::channels::desk::DESK_CHANNEL;
+    use workforce_common::session::SessionStore;
+    use workforce_common::session_postgres::PostgresSessionStore;
+    workforce_postgres::test_support::with_test_pool(
+        PostgresSessionStore::build_pool,
+        |pool| async move {
+            PostgresSessionStore::with_pool(pool.clone(), "scout")
+                .await
+                .expect("store");
+            let copy = |name: &str| -> Arc<dyn SessionStore> {
+                PostgresSessionStore::with_shared_pool_as(pool.clone(), "scout", name)
+            };
+            let (here, there) = (copy("hub-1"), copy("hub-2"));
+            let mut dm = there
+                .get_or_create(DESK_CHANNEL, "identity-1", "scout")
+                .unwrap();
+            there.save(&dm).unwrap();
+            let claim = SessionTurnClaim::acquire_or_held(&there, &dm.id).unwrap();
+
+            let (asked, typed) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4().to_string());
+            let left = LeftInDm {
+                agent: "scout".into(),
+                owner: "identity-1".into(),
+                after: vec![heard_now("and the docs?", Some(&typed))],
+                trust_level: None,
+                desk: Some(dm_turn(asked)),
+            };
+            let free = Arc::new(parking_lot::Mutex::new(Vec::new()));
+            let look: crate::turn_loop::kept_if::Look = {
+                let (there, id, free) = (Arc::clone(&there), dm.id.clone(), Arc::clone(&free));
+                Arc::new(move || {
+                    let claimed = there.try_claim_turn(&id, "another", 60).unwrap();
+                    free.lock().push(claimed);
+                    futures::FutureExt::boxed(std::future::ready(Ok(())))
+                })
+            };
+            let mut keeps = Box::pin(keep_left(&here, left, &look));
+            // Polled once, it has tried for the DM.
+            assert!(futures::poll!(keeps.as_mut()).is_pending());
+            assert!(free.lock().is_empty(), "not looked at while the DM is held");
+
+            dm.add_user_message("what of the build?", Some(&asked.to_string()));
+            dm.add_assistant_message("It is green.", 3);
+            there.save(&dm).unwrap();
+            claim.release().await;
+            let kept_in = keeps.await.unwrap();
+
+            assert_eq!(kept_in, dm.id);
+            assert_eq!(*free.lock(), [false], "held while it is looked at and kept");
+            let now = there.get(&dm.id).unwrap().unwrap();
+            let said: Vec<&str> = now.messages.iter().map(|m| m.content.as_str()).collect();
+            assert_eq!(
+                said,
+                ["what of the build?", "It is green.", "and the docs?"]
+            );
+            assert_eq!(crate::turn_loop::unanswered_question(&now, &typed), Some(2));
+            assert!(there.try_claim_turn(&dm.id, "next", 60).unwrap(), "let go");
+        },
+    )
+    .await;
+}
+
 /// A follow-up left while the session stays held, however long, is
 /// answered once the turn holding it ends.
 #[tokio::test(flavor = "multi_thread")]

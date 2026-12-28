@@ -21,6 +21,7 @@ use workforce_common::cost::{CostEntry, TokenCounts};
 use workforce_common::session::{MessageRole, Session, SessionMessage};
 use workforce_common::subscription::Origin;
 
+use crate::desk_crew::phone_intake::PhoneIntake;
 use crate::desk_surface::{Delivery, Stamp};
 use crate::hub_core::live_turns::{Control, Heard, Untaken};
 use crate::serve::{AgentService, Route};
@@ -428,6 +429,13 @@ fn conversed(service: Arc<AgentService>) -> Context {
     Arc::new(move |session_id, words| {
         let service = Arc::clone(&service);
         Box::pin(async move {
+            // What waits from a phone is read only while that phone may
+            // speak into the turn.
+            let heard = service.live_turns.heard(&session_id).unwrap_or_default();
+            let words = PhoneIntake::of(&service, heard).readable(words).await;
+            if words.is_empty() {
+                return None;
+            }
             service
                 .sessions
                 .get(&session_id)

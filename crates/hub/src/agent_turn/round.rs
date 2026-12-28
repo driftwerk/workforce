@@ -13,7 +13,9 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use workforce_agent::llm::provider::thinking_budget_override;
 use workforce_agent::llm::types::{ContentBlock, ImageSource, LlmMessage, Role, TokenUsage};
-use workforce_agent::runner::{InjectedMessage, InjectedUserMessage, ProgressEvent, FOLLOW_UP};
+use workforce_agent::runner::{
+    takes_in, InjectedMessage, InjectedUserMessage, ProgressEvent, FOLLOW_UP,
+};
 
 use super::cli::{raster_extension, CliTurn, Instructions, Placed};
 use super::conversation::{Reading, Transcript};
@@ -200,6 +202,10 @@ impl Round<'_> {
                     }
                     InjectedMessage::UserMessage { text, user, external_id } => {
                         let message = InjectedUserMessage { user, text, external_id };
+                        // One held back is looked at as the next round takes it.
+                        if feed.is_some() && !taken_in(&message).await {
+                            continue;
+                        }
                         match feed.as_ref().is_some_and(|feed| self.write(feed, &message)) {
                             true => written.push(message),
                             false => pending.push(message),
@@ -564,6 +570,22 @@ pub(super) fn drain(
             InjectedMessage::ApprovalResponse { .. } => (follow_ups, stop),
         },
     )
+}
+
+async fn taken_in(message: &InjectedUserMessage) -> bool {
+    takes_in(message.external_id.as_deref(), &message.text).await
+}
+
+/// Of `follow_ups`, about to go into a round's input, those the turn takes
+/// in now.
+pub(super) async fn let_in(follow_ups: Vec<InjectedUserMessage>) -> Vec<InjectedUserMessage> {
+    let mut let_in = Vec::with_capacity(follow_ups.len());
+    for message in follow_ups {
+        if taken_in(&message).await {
+            let_in.push(message);
+        }
+    }
+    let_in
 }
 
 /// The follow-ups a round takes, as a block of its input.

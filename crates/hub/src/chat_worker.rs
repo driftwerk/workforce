@@ -217,6 +217,7 @@ async fn run_chat_turn(
         Err(busy) => {
             let refused = ChatProgress::Error {
                 message: busy.to_string(),
+                about: None,
             };
             return (requested, vec![refused], None);
         }
@@ -274,12 +275,14 @@ async fn run_chat_turn(
         {
             let refused = ChatProgress::Error {
                 message: crate::desk_surface::edit::ONLY_THE_LATEST.to_string(),
+                about: None,
             };
             return (requested, vec![refused], Some(live));
         }
         Err(e) => {
             let failed = ChatProgress::Error {
                 message: format!("Failed to process message: {e}"),
+                about: None,
             };
             return (requested, vec![failed], Some(live));
         }
@@ -678,6 +681,7 @@ mod after_answer_tests {
     fn every_turn_closes_with_done() {
         let refused = vec![ChatProgress::Error {
             message: crate::hub_core::live_turns::TURN_STILL_RUNNING.into(),
+            about: None,
         }];
         assert_eq!(
             kinds(closing(refused, None, "s-1".into())),
@@ -947,7 +951,7 @@ mod live_control_tests {
         loop {
             match next_progress(&mut progress).await {
                 ChatProgress::StreamDelta { text } => answer.push_str(&text),
-                ChatProgress::Error { message } => {
+                ChatProgress::Error { message, .. } => {
                     panic!("the next message was refused: {message}")
                 }
                 ChatProgress::Done { .. } => break,
