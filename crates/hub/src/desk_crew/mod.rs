@@ -96,7 +96,7 @@ mod plan;
 mod plan_conversing;
 pub(crate) mod plan_limit;
 mod plan_watch;
-mod preferences;
+pub(crate) mod preferences;
 mod read_only;
 mod reading;
 mod refusal;

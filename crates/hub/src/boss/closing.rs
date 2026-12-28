@@ -21,7 +21,7 @@ use workforce_common::channels::desk::{DeskMark, Weight};
 use workforce_common::session::{estimate_tokens, MessageRole, Session, SessionMessage, WordsAt};
 
 use super::liveness::Liveness;
-use super::store::{BossStore, Conversation, NewNotice, Notice, NoticeKind};
+use super::store::{BossStore, Conversation, NewNotice, Notice, NoticeKind, WorkItem};
 use super::work::asks;
 use crate::desk_crew::conversing::{route, Call};
 use crate::hub_core::live_turns::Heard as LiveHeard;
@@ -33,6 +33,8 @@ use crate::serve::TurnSteps;
 #[derive(Debug)]
 pub(crate) struct BossTurn {
     id: String,
+    /// When it began.
+    begun: DateTime<Utc>,
     /// The turn it was given to answer the person's words of, which that
     /// one left unanswered, and the keys of those words.
     answers_for: Option<(String, Vec<String>)>,
@@ -189,6 +191,7 @@ impl BossTurn {
     fn bare(id: String) -> Self {
         Self {
             id,
+            begun: Utc::now(),
             answers_for: None,
             heard: Mutex::default(),
             thread: Mutex::default(),
@@ -658,8 +661,9 @@ impl BossTurn {
     }
 
     /// Whether the turn of `c` that left `result` replied to an ask of words
-    /// it heard, as `store` keeps them, by telling the person or closing it.
-    /// One that can't be read counts, so its words are never given again.
+    /// it heard, as `store` keeps them, by telling the person or closing it
+    /// since it began: what a turn before it did is that one's. One that
+    /// can't be read counts, so its words are never given again.
     pub(crate) async fn replied(
         &self,
         store: &dyn BossStore,
@@ -668,7 +672,7 @@ impl BossTurn {
     ) -> bool {
         for dedupe in self.heard(result) {
             match store.item(asks::ask_id(c.id, &dedupe)).await {
-                Ok(Some(ask)) if !asks::unreplied(&ask) => return true,
+                Ok(Some(ask)) if self.answered(&ask) => return true,
                 Ok(_) => {}
                 Err(e) => {
                     tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "whether a boss replied to the person couldn't be read");
@@ -677,6 +681,14 @@ impl BossTurn {
             }
         }
         false
+    }
+
+    /// Whether it replied to `ask`, or closed it: either since it began.
+    fn answered(&self, ask: &WorkItem) -> bool {
+        ask.replied_at
+            .into_iter()
+            .chain(ask.done_at)
+            .any(|at| at >= self.begun)
     }
 
     /// What the turn said between its calls, the words it was saying when
@@ -735,6 +747,7 @@ pub(crate) fn closing_row(session: &Session, turn: &BossTurn) -> Option<String> 
 pub(crate) fn wrote_in(session: &Session, turn: &BossTurn) -> bool {
     session.messages.iter().any(|m| {
         m.role == MessageRole::Assistant
+            && !m.content.trim().is_empty()
             && m.desk
                 .as_ref()
                 .is_some_and(|mark| mark.turn.as_deref() == Some(turn.id()))
@@ -871,7 +884,7 @@ pub(crate) mod tests {
     use uuid::Uuid;
 
     use crate::boss::store::MemoryBossStore;
-    use crate::boss::store::{ItemState, NoticeState, WorkItem};
+    use crate::boss::store::{ItemState, NoticeState};
     use crate::boss::BossKey;
 
     fn notice(kind: NoticeKind) -> Notice {
@@ -1034,6 +1047,24 @@ pub(crate) mod tests {
             .unwrap();
         asks::track(store.as_ref(), &c, given).await.unwrap();
         (store, c)
+    }
+
+    /// DW-1302: a turn replied to the person's words only by what it did
+    /// since it began: a reply an earlier turn gave them is that one's.
+    #[tokio::test]
+    async fn a_turn_replied_only_by_what_it_did_since_it_began() {
+        let given = [said_in("dm:m1")];
+        let (store, c) = asked(&given).await;
+        asks::replied(store.as_ref(), &c, None).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        let turn = BossTurn::new("c:2".into(), &given);
+        let ended = result("", &[]);
+        assert!(
+            !turn.replied(store.as_ref(), &c, &ended).await,
+            "replied by a turn before it"
+        );
+        asks::replied(store.as_ref(), &c, None).await.unwrap();
+        assert!(turn.replied(store.as_ref(), &c, &ended).await);
     }
 
     const DIAGRAM: &str = "Here is the build, by status:\n\n```mermaid\nflowchart LR\n  A[Done] --> B[In progress]\n```";
