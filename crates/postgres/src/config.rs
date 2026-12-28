@@ -84,10 +84,48 @@ pub struct PostgresConfig {
     pub connect_timeout_secs: u64,
 
     /// How long the server may leave what was sent it unacknowledged before
-    /// the connection is given up, where the system can tell. The system's
-    /// own default when not set.
-    #[serde(skip)]
+    /// the connection is given up, where the system can tell (Linux): a
+    /// server gone silent mid-question is given up then, not after the
+    /// system's own retries, a quarter of an hour or more. `None` leaves it
+    /// to the system.
+    #[serde(skip, default = "default_unacknowledged_within")]
     pub unacknowledged_within: Option<std::time::Duration>,
+
+    /// How long the pool's borrowers wait for a connection before they are
+    /// told there was none.
+    #[serde(skip)]
+    pub waits: PoolWaits,
+}
+
+/// How long a pool's borrowers wait for a connection before they are told
+/// there was none: never for ever, so one held connection or a server that
+/// doesn't answer slows what needs it and stops nothing else. What is asked
+/// of a connection once borrowed isn't bounded by these: a server gone
+/// silent is given up by the connection's keepalives and
+/// [`PostgresConfig::unacknowledged_within`], a slow statement only by a
+/// store's own `statement_timeout`, where it sets one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PoolWaits {
+    /// For a connection the pool holds to be given back.
+    pub borrow: std::time::Duration,
+    /// For a new connection to be opened and signed in, and again for its
+    /// session to be set up: a new connection is given at most twice this.
+    pub connect: std::time::Duration,
+}
+
+/// What a connection's [`PostgresConfig::unacknowledged_within`] is unless
+/// a store sets its own.
+fn default_unacknowledged_within() -> Option<std::time::Duration> {
+    Some(std::time::Duration::from_secs(30))
+}
+
+impl Default for PoolWaits {
+    fn default() -> Self {
+        Self {
+            borrow: std::time::Duration::from_secs(30),
+            connect: std::time::Duration::from_secs(15),
+        }
+    }
 }
 
 fn default_pool_size() -> usize {
@@ -132,7 +170,8 @@ impl Default for PostgresConfig {
             application_name: None,
             sslmode: SslMode::Disable,
             connect_timeout_secs: default_backend_connect_timeout_secs(),
-            unacknowledged_within: None,
+            unacknowledged_within: default_unacknowledged_within(),
+            waits: PoolWaits::default(),
         }
     }
 }
@@ -186,7 +225,8 @@ impl PostgresConfig {
         cfg.keepalives_idle(Duration::from_secs(30));
         cfg.keepalives_interval(Duration::from_secs(10));
         cfg.keepalives_retries(3);
-        if let Some(within) = self.unacknowledged_within {
+        let unset = cfg.get_tcp_user_timeout().is_none();
+        if let Some(within) = self.unacknowledged_within.filter(|_| unset) {
             cfg.tcp_user_timeout(within);
         }
 
@@ -255,6 +295,42 @@ mod tests {
         assert_eq!(cfg.database.as_deref(), Some("workforce"));
         assert_eq!(cfg.user.as_deref(), Some("wf"));
         assert_eq!(cfg.password.as_deref(), Some("secret"));
+    }
+
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn a_connection_gives_up_a_silent_server_however_its_settings_were_made() {
+        let read: PostgresConfig =
+            toml::from_str("enabled = true\nurl = \"postgres://wf@db.internal/workforce\"")
+                .unwrap();
+        let made = PostgresConfig {
+            enabled: true,
+            host: Some("db.internal".to_string()),
+            database: Some("workforce".to_string()),
+            user: Some("wf".to_string()),
+            ..PostgresConfig::default()
+        };
+        for config in [read, made] {
+            assert_eq!(
+                config
+                    .to_tokio_postgres_config()
+                    .unwrap()
+                    .get_tcp_user_timeout(),
+                default_unacknowledged_within().as_ref()
+            );
+        }
+        let own = PostgresConfig {
+            enabled: true,
+            url: Some("postgres://wf@db.internal/workforce?tcp_user_timeout=5".to_string()),
+            ..PostgresConfig::default()
+        };
+        assert_eq!(
+            own.to_tokio_postgres_config()
+                .unwrap()
+                .get_tcp_user_timeout(),
+            Some(&std::time::Duration::from_secs(5)),
+            "a url's own is kept"
+        );
     }
 
     #[test]

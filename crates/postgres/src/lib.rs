@@ -32,7 +32,9 @@
 //! without creating a cycle. Hence: a separate, dependency-free crate.
 
 mod config;
-pub use config::{default_backend_connect_timeout_secs, PostgresConfig, SslMode, SMALL_POOL_SIZE};
+pub use config::{
+    default_backend_connect_timeout_secs, PoolWaits, PostgresConfig, SslMode, SMALL_POOL_SIZE,
+};
 
 #[cfg(feature = "postgres")]
 mod error;
@@ -44,7 +46,37 @@ mod migrations;
 mod pool;
 
 #[cfg(feature = "postgres")]
-pub use error::PostgresError;
+pub use error::{is_transient, PostgresError};
+
+/// Whether `error`, or what caused it, may pass if what failed is tried
+/// again ([`is_transient`]).
+#[cfg(feature = "postgres")]
+pub fn passes(error: &eyre::Report) -> bool {
+    error.chain().any(is_transient)
+}
+
+/// Whether `error` may pass if what failed is tried again: only a Postgres
+/// store's failures do.
+#[cfg(not(feature = "postgres"))]
+pub fn passes(_error: &eyre::Report) -> bool {
+    false
+}
+
+/// Whether `error`, or what caused it, is a pool giving no connection in
+/// time.
+#[cfg(feature = "postgres")]
+pub fn starved(error: &eyre::Report) -> bool {
+    error
+        .chain()
+        .any(|cause| matches!(cause.downcast_ref(), Some(PostgresError::Starved(_))))
+}
+
+/// Whether `error` is a pool giving no connection in time: only a Postgres
+/// store has one.
+#[cfg(not(feature = "postgres"))]
+pub fn starved(_error: &eyre::Report) -> bool {
+    false
+}
 #[cfg(feature = "postgres")]
 pub use held::HeldTransaction;
 #[cfg(feature = "postgres")]

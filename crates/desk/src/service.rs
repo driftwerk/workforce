@@ -4215,6 +4215,7 @@ impl Desk {
             Some(id) => id,
             None => Uuid::new_v4(),
         };
+        let mut steps = StartSteps::new(id);
         self.breaker_refuses_start(by.as_ref())?;
         let group = new
             .group
@@ -4344,6 +4345,7 @@ impl Desk {
             ),
             (None, _) => (cwd, None),
         };
+        steps.reached("worktree");
         // A review reads a worktree beside the session that works in it.
         let held =
             worktree_hold::held_folder(&cwd, branch.is_some()).filter(|_| new.review_of.is_none());
@@ -4351,6 +4353,7 @@ impl Desk {
             Some(folder) => Some(self.worktree_hold(folder).await),
             None => None,
         };
+        steps.reached("hold");
         let ready = match deps {
             true => {
                 let at = deps::canonical(&cwd).await;
@@ -4358,6 +4361,7 @@ impl Desk {
             }
             false => None,
         };
+        steps.reached("deps");
         let own = new.prompt.clone().unwrap_or_default();
         let prompt = match (new.prompt, &ready) {
             (Some(p), Some((_, f))) => {
@@ -4421,6 +4425,7 @@ impl Desk {
         // Where it belongs, before it can do or spend anything.
         let mut placed = self.start_placed(id, group.as_deref(), boss).await;
         drop(placing);
+        steps.reached("placed");
         // A session named before it starts (a plan's) is written down
         // before its process is: after a stop between the two, its id is
         // known, and the process the holder kept for it is adopted rather
@@ -4453,9 +4458,11 @@ impl Desk {
         let given = prompt
             .as_deref()
             .map(|p| Given::around("", &own, &p[own.len()..], Giver::of(by.as_ref())));
+        steps.reached("recorded");
         if placed.is_ok() {
             placed = self.give(id, given.as_ref()).await;
         }
+        steps.reached("given");
         // A Claude Code session a boss that acts on its own starts opens in
         // auto, kept while it runs it and still acts on its own.
         if let (Ok(()), Some(b), Engine::Claude) = (&placed, boss, new.engine) {
@@ -4463,10 +4470,12 @@ impl Desk {
                 placed = self.start_in_auto(id, &b.id).await;
             }
         }
+        steps.reached("auto");
         let launched = match placed {
             Ok(()) => self.launch(&record, false, prompt.as_deref()).await,
             Err(e) => Err(e),
         };
+        steps.reached("launched");
         if let Err(e) = launched {
             if let Some(r) = &new.review_of {
                 if let Err(e) = self.0.store.pr_review_unlink(id).await {
@@ -4498,6 +4507,7 @@ impl Desk {
         if let Some(boss) = boss {
             self.started_note(&view, boss).await;
         }
+        steps.started();
         Ok(view)
     }
 
@@ -10272,6 +10282,74 @@ async fn persist_loop(
             // session") never says why.
             tracing::error!(error = format!("{e:#}"), "desk registry write failed");
         }
+    }
+}
+
+/// The steps a session's start reached, and how long each took, said once
+/// it ends however it ends: started, failed, or given up on while it waits.
+struct StartSteps {
+    id: Uuid,
+    begun: std::time::Instant,
+    reached: workforce_common::marks::Marks<std::time::Instant>,
+    started: bool,
+}
+
+impl StartSteps {
+    fn new(id: Uuid) -> Self {
+        Self {
+            id,
+            begun: std::time::Instant::now(),
+            reached: workforce_common::marks::Marks::default(),
+            started: false,
+        }
+    }
+
+    fn reached(&mut self, step: &'static str) {
+        self.reached.reached(step);
+    }
+
+    fn started(mut self) {
+        self.started = true;
+    }
+
+    /// Each step as `step=ms`, from the one before it.
+    fn taken(&self) -> String {
+        self.reached.taken(self.begun)
+    }
+}
+
+impl Drop for StartSteps {
+    fn drop(&mut self) {
+        tracing::info!(
+            target: crate::STARTS,
+            session = %self.id,
+            started = self.started,
+            took_ms = u64::try_from(self.begun.elapsed().as_millis()).unwrap_or(u64::MAX),
+            steps = %self.taken(),
+            "a session's start ended"
+        );
+    }
+}
+
+#[cfg(test)]
+mod start_steps_tests {
+    use super::StartSteps;
+    use std::time::Duration;
+    use uuid::Uuid;
+    use workforce_common::marks::Marks;
+
+    /// Each step is timed from the one before it, the first from the start.
+    #[test]
+    fn each_step_is_timed_from_the_one_before() {
+        let mut steps = StartSteps::new(Uuid::new_v4());
+        let begun = steps.begun;
+        steps.reached = Marks::of([
+            ("worktree", begun + Duration::from_millis(120)),
+            ("hold", begun + Duration::from_millis(170)),
+            ("launched", begun + Duration::from_millis(1170)),
+        ]);
+        assert_eq!(steps.taken(), "worktree=120,hold=50,launched=1000");
+        steps.started();
     }
 }
 
