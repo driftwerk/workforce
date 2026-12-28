@@ -151,7 +151,7 @@ impl PostgresPool {
                     tokio::time::timeout(within, client.simple_query(&combined))
                         .await
                         .map_err(|_| HookError::message(UNSET_UP))?
-                        .map_err(|e| HookError::message(format!("session init failed: {e}")))?;
+                        .map_err(HookError::Backend)?;
                     Ok(())
                 })
             }));

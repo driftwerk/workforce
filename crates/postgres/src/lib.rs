@@ -61,6 +61,22 @@ pub fn passes(error: &eyre::Report) -> bool {
 pub fn passes(_error: &eyre::Report) -> bool {
     false
 }
+
+/// Whether `error`, or what caused it, is a pool giving no connection in
+/// time.
+#[cfg(feature = "postgres")]
+pub fn starved(error: &eyre::Report) -> bool {
+    error
+        .chain()
+        .any(|cause| matches!(cause.downcast_ref(), Some(PostgresError::Starved(_))))
+}
+
+/// Whether `error` is a pool giving no connection in time: only a Postgres
+/// store has one.
+#[cfg(not(feature = "postgres"))]
+pub fn starved(_error: &eyre::Report) -> bool {
+    false
+}
 #[cfg(feature = "postgres")]
 pub use held::HeldTransaction;
 #[cfg(feature = "postgres")]

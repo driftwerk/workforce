@@ -161,14 +161,15 @@ fn lost(err: &tokio_postgres::Error) -> bool {
 }
 
 /// Of a pool's error, whether it gave no connection in time (`true`) or
-/// couldn't make or keep one (`false`); `None` for one that fails the same
-/// way again: a sign-in refused, a database missing, the pool closed.
+/// couldn't make or keep one, the server's restarting or being full
+/// included (`false`); `None` for one that fails the same way again: a
+/// sign-in refused, a database missing, the pool closed.
 fn pool_lost(err: &deadpool_postgres::PoolError) -> Option<bool> {
     match err {
         _ if crate::pool::starved_by(err).is_some() => Some(true),
         deadpool_postgres::PoolError::Backend(e)
         | deadpool_postgres::PoolError::PostCreateHook(deadpool_postgres::HookError::Backend(e))
-            if lost(e) =>
+            if lost(e) || e.code().is_some_and(passing) =>
         {
             Some(false)
         }
@@ -312,5 +313,30 @@ mod tests {
             .expect_err("the server went before it answered");
         assert!(is_transient(&cut), "{cut}");
         assert!(PostgresError::from(cut).is_transient());
+    }
+
+    /// DW-1302: a server restarting or full as a connection is made is
+    /// tried again, as any connection that couldn't be made.
+    #[tokio::test]
+    async fn a_server_restarting_as_it_is_connected_to_may_pass() {
+        use tokio::io::AsyncWriteExt;
+        let fields: &[u8] = b"SFATAL\0C57P03\0Mthe database system is starting up\0\0";
+        let length = i32::try_from(fields.len() + 4).unwrap().to_be_bytes();
+        let (ours, mut theirs) = tokio::io::duplex(4096);
+        theirs
+            .write_all(&[&b"E"[..], &length[..], fields].concat())
+            .await
+            .unwrap();
+        let refused = tokio_postgres::Config::new()
+            .user("nobody")
+            .connect_raw(ours, tokio_postgres::NoTls)
+            .await
+            .map(|_| ())
+            .expect_err("the server is starting up");
+        assert!(refused.as_db_error().is_some(), "{refused}");
+        assert!(matches!(
+            PostgresError::from(deadpool_postgres::PoolError::Backend(refused)),
+            PostgresError::Connection(_)
+        ));
     }
 }
