@@ -288,9 +288,10 @@ fn read_with(
     let parent = workforce_core::desk::dm_thread_parent(channel);
     let inward = held.as_ref().map(|h| h.inward).filter(|_| parent.is_none());
     let shown_here = |e: &TranscriptEntry| {
-        !(e.role == MessageRole::User
-            && parent.is_some_and(|p| e.external_id.as_deref() == Some(p)))
-            && !inward.is_some_and(|rows| left_out(e, rows))
+        let the_question = e.role == MessageRole::User
+            && parent.is_some_and(|p| e.external_id.as_deref() == Some(p));
+        let desks_own = inward.is_some_and(|rows| left_out(e, rows));
+        !(the_question || desks_own)
     };
     let (mut read_from, after, mut cursor_at) = match cursor {
         Cursor::Newest => (None, None, None),
