@@ -291,58 +291,108 @@ pub(super) fn body_parts(
 const BLOCK_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// What a turn is given in place of [`block`] when it couldn't be read in
-/// time: what it misses, and where to read it before acting.
-const UNREAD: &str = "[What Desk keeps of your crew couldn't be read in time this turn: \
-     your open items, the person's directives and preferences, and the live picture of your \
-     sessions are missing here. Read them with crew.open_items, crew.directives, \
-     crew.preferences and crew.account before you act on anything.]";
+/// time: what it misses, and where to read it before acting, as a boss
+/// conversing (`conversing`) calls those tools, else as a classic one.
+fn unread(conversing: bool) -> String {
+    let (items, directives, preferences, sessions) = match conversing {
+        true => (
+            format!("{} (action open)", crate::boss::tools::ASK_PERSON),
+            format!("{} (of directives)", super::preferences::PREFERENCES),
+            format!("{} (of preferences)", super::preferences::PREFERENCES),
+            crate::boss::tools::SESSIONS,
+        ),
+        false => (
+            super::items::OPEN.to_string(),
+            super::directives::NAME.to_string(),
+            super::preferences::PREFERENCES.to_string(),
+            super::tools::OVERVIEW,
+        ),
+    };
+    format!(
+        "[What Desk keeps of your crew couldn't be read in time this turn: your open items, \
+         the person's directives and preferences, and the live picture of your sessions are \
+         missing here. Read them with {items}, {directives}, {preferences} and {sessions} \
+         before you act on anything.]"
+    )
+}
 
 /// [`block`], read on a task of its own, in the turn's context, so nothing
-/// it blocks on holds the turn: once [`BLOCK_WITHIN`] has passed, the turn goes on told it is
-/// unread ([`UNREAD`]), and the read finishes apart, its parts' times said.
+/// it blocks on holds the turn: past [`BLOCK_WITHIN`] the read is dropped
+/// and the turn goes on told so ([`unread`]).
 pub(crate) async fn block_within(
     service: &AgentService,
     channel: &str,
     owner: &str,
 ) -> Option<String> {
-    let service = super::for_service(service)?.service(service.agent_id.as_str())?;
-    let (channel, owner) = (channel.to_string(), owner.to_string());
+    let reader = Reader::of(service, channel)?;
+    let owner = owner.to_string();
     let read = workforce_agent::runner::SessionContext::capture()
-        .scope(async move { block(&service, &channel, &owner).await });
+        .scope(async move { reader.read(&owner).await });
     within(
         BLOCK_WITHIN,
+        crate::boss::hands::in_round(),
         crate::boss::hands::within_boss_turn(crate::boss::hands::boss_turn(), read),
     )
     .await
 }
 
-/// What `read`, run on a task of its own, comes to within `limit`, else
-/// [`UNREAD`]; one that took its limit or longer, or failed, is said once.
+/// What `read`, run on a task of its own, comes to within `limit`; past it,
+/// or failed, the read is dropped, said once, and the turn is told so
+/// ([`unread`]) as `conversing` says.
 async fn within(
     limit: std::time::Duration,
+    conversing: bool,
     read: impl std::future::Future<Output = Option<String>> + Send + 'static,
 ) -> Option<String> {
     let began = tokio::time::Instant::now();
-    let read = tokio::time::timeout(limit, tokio::spawn(read)).await;
-    let elapsed_ms = began.elapsed().as_millis();
-    match read {
-        Ok(Ok(block)) => {
-            if began.elapsed() >= limit {
-                tracing::warn!(elapsed_ms, "what Desk keeps of a boss's crew was read late");
-            }
-            block
-        }
-        Ok(Err(e)) => {
-            tracing::warn!(error = %e, elapsed_ms, "what Desk keeps of a boss's crew couldn't be read: its turn goes on told so");
-            Some(UNREAD.to_string())
-        }
-        Err(_) => {
-            tracing::warn!(
-                elapsed_ms,
-                "what Desk keeps of a boss's crew wasn't read in time: its turn goes on told so"
-            );
-            Some(UNREAD.to_string())
-        }
+    let reading = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(read));
+    let unread_because = |why: String| {
+        tracing::warn!(
+            elapsed_ms = began.elapsed().as_millis(),
+            %why,
+            "what Desk keeps of a boss's crew wasn't read: its turn goes on told so"
+        );
+        Some(unread(conversing))
+    };
+    match tokio::time::timeout(limit, reading).await {
+        Ok(Ok(block)) => block,
+        Ok(Err(e)) => unread_because(e.to_string()),
+        Err(_) => unread_because("not in time".to_string()),
+    }
+}
+
+/// Who a [`block`] is read for: the boss a turn of `service` is, on the
+/// channel it runs on, while it oversees.
+struct Reader {
+    crew: std::sync::Arc<super::CrewHub>,
+    boss: std::sync::Arc<AgentService>,
+    oversight: workforce_common::oversight::Oversight,
+    about: Option<Uuid>,
+}
+
+impl Reader {
+    /// The reader of a turn of `service` on `channel` (its DM, or a
+    /// session's line, where its line and work turns run), when it is a
+    /// boss; none off those, or for an agent that oversees nothing.
+    fn of(service: &AgentService, channel: &str) -> Option<Self> {
+        let about = match channel {
+            DESK_CHANNEL => None,
+            c if c.starts_with(&format!("{DESK_CHANNEL}:checkin:")) => None,
+            c => Some(
+                c.strip_prefix(DESK_CHANNEL)?
+                    .strip_prefix(":line:")?
+                    .parse::<Uuid>()
+                    .ok()?,
+            ),
+        };
+        let crew = super::for_service(service)?;
+        let (boss, oversight) = crew.overseer_named(service.agent_id.as_str())?;
+        Some(Self {
+            crew,
+            boss,
+            oversight,
+            about,
+        })
     }
 }
 
@@ -384,139 +434,140 @@ impl Drop for Parts {
     }
 }
 
-/// The block for a turn of `service` on `channel` (its DM, or a session's
-/// line, where its line and work turns run), when it is a boss. None off
-/// those, for an agent that oversees nothing, or with nothing to say.
+/// The block for a turn of `service` on `channel` ([`Reader::of`]), when
+/// it is a boss's. None off those, or with nothing to say.
 pub(crate) async fn block(service: &AgentService, channel: &str, owner: &str) -> Option<String> {
-    let about = match channel {
-        DESK_CHANNEL => None,
-        c if c.starts_with(&format!("{DESK_CHANNEL}:checkin:")) => None,
-        c => Some(
-            c.strip_prefix(DESK_CHANNEL)?
-                .strip_prefix(":line:")?
-                .parse::<Uuid>()
-                .ok()?,
-        ),
-    };
-    let crew = super::for_service(service)?;
-    let (boss, o) = crew.overseer_named(service.agent_id.as_str())?;
-    let mut parts = Parts::begin();
-    let seen = crew.desk.seen_by(&o.scope);
-    // The cheap tests first: the hub-internal one reads Desk's state.
-    let views: Vec<_> = crew
-        .desk
-        .list()
-        .into_iter()
-        .filter(|v| v.state != SessionState::Closed)
-        .filter(|v| seen.sees(v.group.as_ref().map(|g| g.id.as_str())))
-        .filter(|v| !workforce_desk::ledger::agent_turn(&v.cwd, &v.name))
-        .filter(|v| !crew.desk.hub_internal(v.id))
-        .collect();
-    parts.read("views");
-    let ids: Vec<Uuid> = views.iter().map(|v| v.id).collect();
-    let accounts = match crew.desk.session_accounts_of(&ids).await {
-        Ok(a) => a,
-        Err(e) => {
-            tracing::info!(error = %e, "the sessions' accounts couldn't be read for a boss's turn");
-            Vec::new()
+    Reader::of(service, channel)?.read(owner).await
+}
+
+impl Reader {
+    /// The block for its turn, for `owner`; none with nothing to say.
+    async fn read(self, owner: &str) -> Option<String> {
+        let Self {
+            crew,
+            boss,
+            oversight: o,
+            about,
+        } = self;
+        let mut parts = Parts::begin();
+        let seen = crew.desk.seen_by(&o.scope);
+        // The cheap tests first: the hub-internal one reads Desk's state.
+        let views: Vec<_> = crew
+            .desk
+            .list()
+            .into_iter()
+            .filter(|v| v.state != SessionState::Closed)
+            .filter(|v| seen.sees(v.group.as_ref().map(|g| g.id.as_str())))
+            .filter(|v| !workforce_desk::ledger::agent_turn(&v.cwd, &v.name))
+            .filter(|v| !crew.desk.hub_internal(v.id))
+            .collect();
+        parts.read("views");
+        let ids: Vec<Uuid> = views.iter().map(|v| v.id).collect();
+        let accounts = match crew.desk.session_accounts_of(&ids).await {
+            Ok(a) => a,
+            Err(e) => {
+                tracing::info!(error = %e, "the sessions' accounts couldn't be read for a boss's turn");
+                Vec::new()
+            }
+        };
+        let working = |s: SessionState| {
+            matches!(
+                s,
+                SessionState::Working | SessionState::Blocked | SessionState::Asking
+            )
+        };
+        let read: Vec<(&Account, bool)> = accounts
+            .iter()
+            .filter_map(|a| {
+                let v = views.iter().find(|v| v.id == a.session)?;
+                Some((a, working(v.state)))
+            })
+            .collect();
+        parts.read("accounts");
+        let stale = crew.desk.accounts_staleness(&read);
+        let entries: Vec<Entry> = views
+            .iter()
+            .map(|v| {
+                let account = accounts.iter().find(|a| a.session == v.id).cloned();
+                entry_of(v, account, stale.get(&v.id).copied())
+            })
+            .collect();
+        parts.read("staleness");
+        let posts = recent_posts(&boss, owner);
+        parts.read("posts");
+        // What it owes the person and what holds, part by part: each fenced by
+        // where its words came from ([`Owed`]).
+        let mut owed = Owed::default();
+        owed.parts(Box::pin(crew.items_parts(boss.agent_id.as_str())).await);
+        parts.read("items");
+        // The person's preferences that cover what the turn is about: like
+        // what it owes them, never dropped for room.
+        let prefs = Box::pin(crew.preferences_context(
+            &workforce_desk::preference::boss_scope_of(o.scope.group()),
+            about,
+            crew.unbound_given(boss.agent_id.as_str(), &o),
+        ))
+        .await;
+        parts.read("preferences");
+        let (prefs, how) = match prefs {
+            Some(p) => (p.parts, Some(p.how)),
+            None => (Vec::new(), None),
+        };
+        // The person's own rules; those a turn of the boss's kept after
+        // reading outside content, as its words.
+        owed.parts(prefs);
+        // The live picture: what every turn of the boss's stands on, never
+        // dropped for room (`super::picture`).
+        let named: Vec<(Uuid, String)> = entries.iter().map(|e| (e.id, e.name.clone())).collect();
+        owed.parts(crew.picture_parts(boss.agent_id.as_str(), about, &named));
+        parts.read("picture");
+        // Who holds which job it gave out: never dropped for room either.
+        owed.parts(Box::pin(crew.assignments_parts(boss.agent_id.as_str())).await);
+        parts.read("assignments");
+        // Its goals and the work it sent with none saved: given whole, outside
+        // the notes, on every turn.
+        let goals: Vec<String> = Box::pin(crew.goals_block(boss.agent_id.as_str()))
+            .await
+            .into_iter()
+            .chain(
+                Box::pin(crew.unsaved_lines(&boss))
+                    .await
+                    .into_iter()
+                    .map(|(_, line)| line),
+            )
+            .chain(crew.plan_limit_line(&boss))
+            .collect();
+        parts.read("goals");
+        let goals = goals.join("\n\n");
+        // Desk's notes on its sessions, and what it told the person.
+        let mut notes = Owed::default();
+        notes.parts(
+            body_parts(&entries, about, &posts, None, crew.desk.timezone()).unwrap_or_default(),
+        );
+        let fenced = owed
+            .fenced(OWED)
+            .into_iter()
+            .chain(notes.fenced(NOTES))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        if fenced.is_empty() {
+            return (!goals.is_empty()).then_some(goals);
         }
-    };
-    let working = |s: SessionState| {
-        matches!(
-            s,
-            SessionState::Working | SessionState::Blocked | SessionState::Asking
-        )
-    };
-    let read: Vec<(&Account, bool)> = accounts
-        .iter()
-        .filter_map(|a| {
-            let v = views.iter().find(|v| v.id == a.session)?;
-            Some((a, working(v.state)))
-        })
-        .collect();
-    parts.read("accounts");
-    let stale = crew.desk.accounts_staleness(&read);
-    let entries: Vec<Entry> = views
-        .iter()
-        .map(|v| {
-            let account = accounts.iter().find(|a| a.session == v.id).cloned();
-            entry_of(v, account, stale.get(&v.id).copied())
-        })
-        .collect();
-    parts.read("staleness");
-    let posts = recent_posts(&boss, owner);
-    parts.read("posts");
-    // What it owes the person and what holds, part by part: each fenced by
-    // where its words came from ([`Owed`]).
-    let mut owed = Owed::default();
-    owed.parts(Box::pin(crew.items_parts(boss.agent_id.as_str())).await);
-    parts.read("items");
-    // The person's preferences that cover what the turn is about: like
-    // what it owes them, never dropped for room.
-    let prefs = Box::pin(crew.preferences_context(
-        &workforce_desk::preference::boss_scope_of(o.scope.group()),
-        about,
-        crew.unbound_given(boss.agent_id.as_str(), &o),
-    ))
-    .await;
-    parts.read("preferences");
-    let (prefs, how) = match prefs {
-        Some(p) => (p.parts, Some(p.how)),
-        None => (Vec::new(), None),
-    };
-    // The person's own rules; those a turn of the boss's kept after
-    // reading outside content, as its words.
-    owed.parts(prefs);
-    // The live picture: what every turn of the boss's stands on, never
-    // dropped for room (`super::picture`).
-    let named: Vec<(Uuid, String)> = entries.iter().map(|e| (e.id, e.name.clone())).collect();
-    owed.parts(crew.picture_parts(boss.agent_id.as_str(), about, &named));
-    parts.read("picture");
-    // Who holds which job it gave out: never dropped for room either.
-    owed.parts(Box::pin(crew.assignments_parts(boss.agent_id.as_str())).await);
-    parts.read("assignments");
-    // Its goals and the work it sent with none saved: given whole, outside
-    // the notes, on every turn.
-    let goals: Vec<String> = Box::pin(crew.goals_block(boss.agent_id.as_str()))
-        .await
-        .into_iter()
-        .chain(
-            Box::pin(crew.unsaved_lines(&boss))
-                .await
-                .into_iter()
-                .map(|(_, line)| line),
-        )
-        .chain(crew.plan_limit_line(&boss))
-        .collect();
-    parts.read("goals");
-    let goals = goals.join("\n\n");
-    // Desk's notes on its sessions, and what it told the person.
-    let mut notes = Owed::default();
-    notes
-        .parts(body_parts(&entries, about, &posts, None, crew.desk.timezone()).unwrap_or_default());
-    let fenced = owed
-        .fenced(OWED)
-        .into_iter()
-        .chain(notes.fenced(NOTES))
-        .collect::<Vec<_>>()
-        .join("\n\n");
-    if fenced.is_empty() {
-        return (!goals.is_empty()).then_some(goals);
-    }
-    let goals = match goals.is_empty() {
-        true => goals,
-        false => format!("\n\n{goals}"),
-    };
-    let how = how.map(|h| format!("\n\n{h}")).unwrap_or_default();
-    // Summaries said plainly read like fresh ones: the block opens with it.
-    let spent = match crew.desk.cheap_ceiling_hit_today() {
-        true => format!("\n{}", super::picture::NOTES_SPENT),
-        false => String::new(),
-    };
-    Some(format!(
+        let goals = match goals.is_empty() {
+            true => goals,
+            false => format!("\n\n{goals}"),
+        };
+        let how = how.map(|h| format!("\n\n{h}")).unwrap_or_default();
+        // Summaries said plainly read like fresh ones: the block opens with it.
+        let spent = match crew.desk.cheap_ceiling_hit_today() {
+            true => format!("\n{}", super::picture::NOTES_SPENT),
+            false => String::new(),
+        };
+        Some(format!(
         "What Desk keeps of your crew now, the same in every turn of yours (read crew.account \
          before you say anything specific of one session). {CHECK_FIRST}{spent}\n{fenced}{how}{goals}"
     ))
+    }
 }
 
 /// What a boss owes the person and what holds for it, part by part, each
@@ -608,14 +659,10 @@ mod tests {
     /// on at the limit, told the block is unread.
     #[tokio::test(start_paused = true)]
     async fn a_crew_read_that_hangs_lets_the_turn_go_on_within_the_limit() {
-        let hung = within(BLOCK_WITHIN, std::future::pending());
+        let hung = within(BLOCK_WITHIN, false, std::future::pending());
         let read = tokio::time::timeout(BLOCK_WITHIN * 2, hung).await;
-        assert_eq!(
-            read.unwrap().as_deref(),
-            Some(UNREAD),
-            "given up at the limit"
-        );
-        let came = within(BLOCK_WITHIN, async { Some("the crew".to_string()) }).await;
+        assert_eq!(read.unwrap(), Some(unread(false)), "given up at the limit");
+        let came = within(BLOCK_WITHIN, false, async { Some("the crew".to_string()) }).await;
         assert_eq!(came.as_deref(), Some("the crew"));
     }
 
@@ -625,13 +672,42 @@ mod tests {
     async fn a_crew_read_that_blocks_its_thread_lets_the_turn_go_on_within_the_limit() {
         let limit = std::time::Duration::from_millis(200);
         let began = std::time::Instant::now();
-        let blocked = within(limit, async {
+        let blocked = within(limit, true, async {
             std::thread::sleep(std::time::Duration::from_secs(2));
             Some("late".to_string())
         })
         .await;
-        assert_eq!(blocked.as_deref(), Some(UNREAD));
+        assert_eq!(blocked, Some(unread(true)));
         assert!(began.elapsed() < std::time::Duration::from_secs(1));
+    }
+
+    /// DW-1302: a turn told its crew is unread is pointed at the tools it
+    /// has: a conversing boss's own, else the classic crew tools.
+    #[test]
+    fn an_unread_crew_names_the_tools_of_the_boss_s_mode() {
+        let names = |text: &str| -> Vec<String> {
+            text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == '_'))
+                .filter(|w| w.starts_with("crew."))
+                .map(|w| w.trim_end_matches('.').to_string())
+                .collect()
+        };
+        let conversing = names(&unread(true));
+        assert_eq!(conversing.len(), 4, "{conversing:?}");
+        assert!(
+            conversing
+                .iter()
+                .all(|n| crate::boss::tools::NAMES.contains(&n.as_str())),
+            "{conversing:?}"
+        );
+        assert!(unread(true).contains("(action open)") && unread(true).contains("(of directives)"));
+        let classic = names(&unread(false));
+        assert_eq!(classic.len(), 4, "{classic:?}");
+        assert!(
+            classic
+                .iter()
+                .all(|n| super::super::tools::READ.contains(&n.as_str())),
+            "{classic:?}"
+        );
     }
 
     fn entry(name: &str, state: SessionState, purpose: &str) -> Entry {

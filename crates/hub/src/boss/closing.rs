@@ -657,6 +657,28 @@ impl BossTurn {
         }
     }
 
+    /// Whether the turn of `c` that left `result` replied to an ask of words
+    /// it heard, as `store` keeps them, by telling the person or closing it.
+    /// One that can't be read counts, so its words are never given again.
+    pub(crate) async fn replied(
+        &self,
+        store: &dyn BossStore,
+        c: &Conversation,
+        result: &RunResult,
+    ) -> bool {
+        for dedupe in self.heard(result) {
+            match store.item(asks::ask_id(c.id, &dedupe)).await {
+                Ok(Some(ask)) if !asks::unreplied(&ask) => return true,
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "whether a boss replied to the person couldn't be read");
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// What the turn said between its calls, the words it was saying when
     /// it was cut off last, as its working notes: what the turn given its
     /// notices again sees of it.
@@ -978,7 +1000,7 @@ pub(crate) mod tests {
 
     /// What a turn left, closing on `response` and taking the follow-ups
     /// known as `took`.
-    fn result(response: &str, took: &[&str]) -> RunResult {
+    pub(crate) fn result(response: &str, took: &[&str]) -> RunResult {
         RunResult {
             response: response.into(),
             total_usage: Default::default(),
@@ -1004,7 +1026,7 @@ pub(crate) mod tests {
     }
 
     /// A conversation in a store of its own, with the asks of `given`.
-    async fn asked(given: &[Notice]) -> (Arc<dyn BossStore>, Conversation) {
+    pub(crate) async fn asked(given: &[Notice]) -> (Arc<dyn BossStore>, Conversation) {
         let store: Arc<dyn BossStore> = Arc::new(MemoryBossStore::default());
         let c = store
             .ensure(Uuid::new_v4(), &BossKey::main("desk", "kingsley"))
