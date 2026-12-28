@@ -544,8 +544,9 @@ fn logged(main: Uuid, helper: &Conversation, ask: &WorkItem, what: &str) {
 /// Gives `helper` the words `text` of `by`'s running turn, main's or its
 /// Watch's, said as theirs, and the ask `ask` when it names one, to act on
 /// now: given to its running turn as a follow-up, or to its next; once
-/// however often the same turn says them to it as started. Whether it was told: not once it has ended, one that
-/// ended meanwhile ended again unless it was started again since.
+/// however often the same turn says them to it as started. Whether it was
+/// told: not once it has ended, one that ended meanwhile ended again unless
+/// it was started again since.
 pub(crate) async fn tell(
     bosses: &Bosses,
     by: &Conversation,
