@@ -53,6 +53,7 @@ fn assignment(r: &Row) -> Result<Assignment> {
         repo: r.try_get(8)?,
         targets: r.try_get(9)?,
         irreversible: r.try_get(10)?,
+        merges_only: None,
         urgent: r.try_get(11)?,
         claims: r.try_get(12)?,
         state: AssignmentState::parse(&state)?,
