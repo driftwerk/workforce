@@ -538,6 +538,7 @@ async fn a_plan_said_left_again_once_watch_has_its_notice_adds_nothing_to_main()
     with_stores(|pool, store| async move {
         let dir = tempfile::tempdir().unwrap();
         let b = Boss::stopped(dir.path(), pool, store, &conversing("act", ACTS)).await;
+        b.open_dm();
         let id = proposed(&b.d, dir.path(), 2).await.summary.plan.id;
         let plan = b.d.plan(id).await.unwrap().summary.plan;
         let main = b.store.conversation(b.conversation).await.unwrap().unwrap();
@@ -581,13 +582,13 @@ async fn a_plan_from_before_its_conversation_is_said_left_once_and_runs_once_the
             crate::boss::BossKey::MAIN,
         )
         .await;
-        b.open_dm();
         // Held, as main's Stop holds Watch too, no turn takes its notices
         // before they are counted.
         b.store
             .pause(b.conversation, crate::boss::store::PauseWhy::Stop, None)
             .await
             .unwrap();
+        b.open_dm();
         let plan = async || b.d.plan(old).await.unwrap().summary.plan;
         let runs = async || b.crew.runs_plan(&plan().await).await;
         assert!(!runs().await, "the classic boss's plan is left");
