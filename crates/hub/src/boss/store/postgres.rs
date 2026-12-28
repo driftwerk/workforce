@@ -151,6 +151,43 @@ impl PostgresBossStore {
     async fn changed(&self, sql: &str, params: &[&(dyn ToSql + Sync)]) -> Result<u64> {
         Ok(self.pool.get().await?.execute(sql, params).await?)
     }
+
+    /// [`BossStore::hand_to_watch`] once: it fails when a notice it moves
+    /// is recorded for Watch meanwhile, which once more settles.
+    async fn handed_to_watch(&self, main: Uuid, watch: Uuid) -> Result<u64> {
+        let handed: Vec<bool> = self
+            .many(
+                "UPDATE inbox i SET \
+                 conversation = CASE WHEN h.there THEN i.conversation ELSE $2 END, \
+                 state = CASE WHEN h.there THEN 'done' ELSE i.state END, \
+                 done_at = CASE WHEN h.there THEN now() ELSE i.done_at END \
+                 FROM (SELECT m.seq, COALESCE(m.about = $5, false) OR EXISTS (SELECT 1 \
+                         FROM inbox w WHERE w.conversation = $2 AND w.dedupe = m.dedupe) AS there \
+                     FROM inbox m WHERE m.conversation = $1 AND m.state = 'pending' \
+                     AND m.kind <> ALL($3) \
+                     AND NOT (m.kind = 'channel' AND starts_with(m.dedupe, 'channel:') \
+                         AND split_part(m.dedupe, ':', 3) = ANY($4)) \
+                     ORDER BY m.seq FOR UPDATE) h \
+                 WHERE i.seq = h.seq RETURNING NOT h.there",
+                &[
+                    &main,
+                    &watch,
+                    &crate::boss::inbox::Heard::Front.kinds(),
+                    &crate::boss::inbox::Heard::Front.events(),
+                    &crate::boss::channels::about(watch),
+                ],
+                |row| Ok(row.try_get(0)?),
+            )
+            .await?;
+        Ok(u64::try_from(handed.into_iter().filter(|h| *h).count())?)
+    }
+}
+
+/// Whether `e` is a row a unique index already had.
+fn unique_violation(e: &eyre::Report) -> bool {
+    e.downcast_ref::<tokio_postgres::Error>()
+        .and_then(tokio_postgres::Error::code)
+        == Some(&tokio_postgres::error::SqlState::UNIQUE_VIOLATION)
 }
 
 /// The hands in `family`, main's work, locked for the rest of `tx`: one at
@@ -1640,32 +1677,33 @@ impl BossStore for PostgresBossStore {
         .await
     }
 
+    async fn pending_heard(
+        &self,
+        conversation: Uuid,
+        heard: crate::boss::inbox::Heard,
+        limit: usize,
+    ) -> Result<Vec<Notice>> {
+        self.many(
+            "SELECT * FROM inbox WHERE conversation = $1 AND state = 'pending' \
+             AND (kind = ANY($3) OR (kind = 'channel' AND starts_with(dedupe, 'channel:') \
+                 AND split_part(dedupe, ':', 3) = ANY($4))) \
+             ORDER BY seq LIMIT $2",
+            &[
+                &conversation,
+                &self::limit(limit),
+                &heard.kinds(),
+                &heard.events(),
+            ],
+            notice_of,
+        )
+        .await
+    }
+
     async fn hand_to_watch(&self, main: Uuid, watch: Uuid) -> Result<u64> {
-        let handed: Vec<bool> = self
-            .many(
-                "UPDATE inbox i SET \
-                 conversation = CASE WHEN h.there THEN i.conversation ELSE $2 END, \
-                 state = CASE WHEN h.there THEN 'done' ELSE i.state END, \
-                 done_at = CASE WHEN h.there THEN now() ELSE i.done_at END \
-                 FROM (SELECT m.seq, COALESCE(m.about = $5, false) OR EXISTS (SELECT 1 \
-                         FROM inbox w WHERE w.conversation = $2 AND w.dedupe = m.dedupe) AS there \
-                     FROM inbox m WHERE m.conversation = $1 AND m.state = 'pending' \
-                     AND m.kind <> ALL($3) \
-                     AND NOT (m.kind = 'channel' AND starts_with(m.dedupe, 'channel:') \
-                         AND split_part(m.dedupe, ':', 3) = ANY($4)) \
-                     ORDER BY m.seq FOR UPDATE) h \
-                 WHERE i.seq = h.seq RETURNING NOT h.there",
-                &[
-                    &main,
-                    &watch,
-                    &crate::boss::inbox::front_kinds(),
-                    &crate::boss::inbox::front_events(),
-                    &crate::boss::channels::about(watch),
-                ],
-                |row| Ok(row.try_get(0)?),
-            )
-            .await?;
-        Ok(u64::try_from(handed.into_iter().filter(|h| *h).count())?)
+        match self.handed_to_watch(main, watch).await {
+            Err(e) if unique_violation(&e) => self.handed_to_watch(main, watch).await,
+            handed => handed,
+        }
     }
 
     async fn give(&self, conversation: Uuid, seqs: &[i64], turn: &str) -> Result<Vec<i64>> {

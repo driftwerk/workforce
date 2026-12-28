@@ -70,7 +70,7 @@ async fn a_child_acts_only_on_its_own_work_and_sessions_and_main_on_any() {
     );
     assert_eq!(
         item_held(store, &channel, &docs).await.unwrap(),
-        Some(format!("Not changed: main acts on “Docs”; {ASK_MAIN}"))
+        Some(format!("Not changed: main acts on “Docs”; {ASK_WATCH}"))
     );
 
     let session = session.to_string();
@@ -86,7 +86,7 @@ async fn a_child_acts_only_on_its_own_work_and_sessions_and_main_on_any() {
         session_held(store, &channel, &Uuid::new_v4().to_string())
             .await
             .unwrap(),
-        Some(format!("Not done: main acts on that session; {ASK_MAIN}")),
+        Some(format!("Not done: main acts on that session; {ASK_WATCH}")),
         "a session with no charge is main's"
     );
     assert_eq!(
@@ -791,17 +791,58 @@ async fn watch_stands_beside_main_on_no_row_hears_what_no_channel_holds_and_is_k
         assert_eq!(
             routed(store, theirs).await.conversation,
             main.id,
-            "the person's words are main's, whatever they are about"
+            "the person's words are main's, whatever session they are about"
         );
     }
     let ticket = NewNotice {
         about: Some("ticket:DW-1".into()),
         ..told(loose)
     };
+    let had = NewNotice {
+        dedupe: "t:had".into(),
+        ..ticket.clone()
+    };
     assert_eq!(
         routed(store, ticket).await.conversation,
         watch.id,
         "what none acts on of Watch's lane is Watch's"
+    );
+    store.record(&had).await.unwrap().unwrap();
+    assert_eq!(
+        routed(store, had).await.conversation,
+        main.id,
+        "what main has already is main's, kept once"
+    );
+    let driven = Uuid::new_v4();
+    store
+        .charge(&driven.to_string(), watch.id, main.id)
+        .await
+        .unwrap();
+    assert_eq!(routed(store, told(driven)).await.conversation, watch.id);
+    let theirs = NewNotice {
+        kind: NoticeKind::PersonElsewhere,
+        ..told(driven)
+    };
+    assert_eq!(
+        routed(store, theirs).await.conversation,
+        main.id,
+        "the person's words in a session Watch drives are main's"
+    );
+    let item = Uuid::new_v4();
+    asked(store, &watch, item).await.unwrap();
+    let answer = NewNotice {
+        kind: NoticeKind::Person,
+        about: Some(ask_key(item)),
+        ..told(driven)
+    };
+    assert_eq!(
+        routed(store, answer).await.conversation,
+        watch.id,
+        "their answer to what Watch asked is Watch's"
+    );
+    assert!(
+        !k.hears_the_person(),
+        "Desk lists no thread of Watch's, and words there are main's"
     );
     assert_eq!(
         session_held(store, &watch, &loose.to_string())

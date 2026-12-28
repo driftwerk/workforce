@@ -296,8 +296,8 @@ pub(crate) async fn given(
 }
 
 /// The conversation that hears the person in the thread of `main`'s DM
-/// `dm` on its row `parent`, kept in the session `session`: its helper's or
-/// the Watch's when it is one's, else main itself, which answers there; a
+/// `dm` on its row `parent`, kept in the session `session`: its helper's
+/// when it is one's, else main itself, which answers there; a
 /// retired channel or thread is read-only (DW-1231 §3.5). Else why not: it
 /// is another's, or on no row of the DM and not just `started`.
 async fn beside(

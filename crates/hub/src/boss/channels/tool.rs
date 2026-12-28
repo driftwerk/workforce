@@ -110,7 +110,7 @@ impl ChannelTool {
             (Act::List, _) => list(&r, input).await,
             (Act::Tell, true) => tell_main_of(&r, input).await,
             (Act::Read, true) => read(&r, r.main.id, SeedScope::Main, input),
-            (_, true) => Err("Only your main conversation does that: tell it what you need with crew.channel tell and wake: true.".into()),
+            (_, true) => Err("Only your main conversation does that: tell Watch what you need with crew.channel tell and wake: true.".into()),
             (Act::Open | Act::Hand | Act::Promote | Act::Move, false) => Err(RETIRED.into()),
             (Act::Take, false) => taken(&r, input).await,
             (Act::Tell, false) => told(&r, input).await,
@@ -176,8 +176,9 @@ async fn told(r: &Reached<'_>, input: &Value) -> Result<String, String> {
     Ok(format!("Told {name}."))
 }
 
-/// A channel's or a helper's words for main; a thread, the person's own
-/// place, and Watch, whose words main never hears, tell it nothing.
+/// A channel's or a helper's words for its family, which Watch hears
+/// ([`crate::boss::inbox::lane`]); a thread, the person's own place, and Watch itself
+/// tell it nothing.
 async fn tell_main_of(r: &Reached<'_>, input: &Value) -> Result<String, String> {
     if r.c.child.as_ref().is_some_and(Child::is_thread) {
         return Err("Not told: a thread of your DM is the person's own place and tells main nothing; answer the person here.".into());
@@ -194,7 +195,7 @@ async fn tell_main_of(r: &Reached<'_>, input: &Value) -> Result<String, String> 
     tell_main(r.bosses, &r.c, event, &key, text)
         .await
         .map_err(unkept)?;
-    Ok("Told main.".into())
+    Ok("Told Watch.".into())
 }
 
 /// What Watch is answered when it would tell main something.

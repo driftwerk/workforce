@@ -293,6 +293,33 @@ pub(crate) fn needs_you(cadence: &Cadence, now: DateTime<Utc>, tz: &Tz) -> Stamp
     })
 }
 
+/// What of `saying` Watch, Desk's own lane, never puts before the person
+/// at once (DW-1302 §3.2): all but its answer to them, a problem, what
+/// needs them and its having stopped waits for the roundup where their
+/// settings would post it now, so its work never crowds their chat.
+fn braked(c: &Conversation, saying: Saying) -> Option<HeldKind> {
+    let at_once = matches!(
+        saying,
+        Saying::Answer
+            | Saying::NeedsYou
+            | Saying::Stopped
+            | Saying::Report(EventKind::Problem | EventKind::NeedsYou | EventKind::Stopped)
+    );
+    c.child
+        .as_ref()
+        .filter(|k| k.watch && !at_once)
+        .and_then(|_| kind_of(saying))
+}
+
+/// How a word braked at `now` is kept: for the next roundup of `cadence`,
+/// or for when the person asks when none is to come.
+fn keeping_till(cadence: &Cadence, now: DateTime<Utc>, tz: &Tz) -> Keeping {
+    match next_roundup(cadence, now, tz) {
+        Some(_) => Keeping::Hold,
+        None => Keeping::Keep,
+    }
+}
+
 /// What a word or card kept as `keeping` at `now` became.
 fn unsent(keeping: Keeping, cadence: &Cadence, now: DateTime<Utc>, tz: &Tz) -> Delivered {
     match keeping {
@@ -370,6 +397,7 @@ pub(crate) async fn notice(
 
 /// Delivers `word` to `c`'s person as `cadence` lets it, its times in
 /// `tz`: posted by `post` with how it was weighed, or kept in `store`.
+/// Watch's goes now only when it is braked by none ([`braked`]).
 pub(crate) async fn deliver<F, Fut>(
     store: &dyn BossStore,
     c: &Conversation,
@@ -383,7 +411,14 @@ where
     Fut: Future<Output = Result<()>>,
 {
     let now = Utc::now();
-    match weighed(word.saying, cadence, now, &tz) {
+    let gated = match (
+        weighed(word.saying, cadence, now, &tz),
+        braked(c, word.saying),
+    ) {
+        (Ok(_), Some(kind)) => Err((kind, keeping_till(cadence, now, &tz))),
+        (gated, _) => gated,
+    };
+    match gated {
         Ok(stamp) => {
             post(stamp).await?;
             Ok(Delivered::Now)
@@ -477,7 +512,7 @@ mod tests {
     use super::*;
     use crate::boss::store::MemoryBossStore;
     use crate::boss::BossKey;
-    use workforce_common::oversight::{Route, WorkingNotes};
+    use workforce_common::oversight::{RoundupEvery, Route, WorkingNotes};
 
     fn word(saying: Saying, text: &str) -> Word {
         Word {
@@ -548,6 +583,65 @@ mod tests {
         .await
         .unwrap();
         (d, posted.into_inner())
+    }
+
+    /// DW-1302 H1: Watch's words wait for the roundup even when the
+    /// person hears everything as it happens, but its problems, what needs
+    /// the person, its having stopped and its answer to them; main's go as their settings say,
+    /// and what those keep Watch's keeps as they do.
+    #[tokio::test]
+    async fn watch_puts_only_problems_needs_and_answers_before_the_person_at_once() {
+        let store = MemoryBossStore::default();
+        let main = conversation(&store).await;
+        let watch = store
+            .ensure_watch(Uuid::new_v4(), &main, "watch-row")
+            .await
+            .unwrap();
+        let all = Cadence {
+            roundup: RoundupEvery::Minutes(60),
+            ..quiet_hours_off(Cadence::preset("as_it_happens").unwrap())
+        };
+        let finished = word(Saying::Report(EventKind::Finished), "PR #620 merged.");
+        assert_eq!(
+            delivered(&store, &main, &all, &finished).await.0,
+            Delivered::Now
+        );
+        for saying in [
+            Saying::Report(EventKind::Finished),
+            Saying::Report(EventKind::Progress),
+        ] {
+            let (d, stamp) =
+                delivered(&store, &watch, &all, &word(saying, "PR #620 merged.")).await;
+            assert!(matches!(d, Delivered::Held(Some(_))), "{saying:?}: {d:?}");
+            assert_eq!(stamp, None, "{saying:?}");
+        }
+        for saying in [
+            Saying::Answer,
+            Saying::NeedsYou,
+            Saying::Stopped,
+            Saying::Report(EventKind::Problem),
+            Saying::Report(EventKind::NeedsYou),
+        ] {
+            let (d, _) = delivered(&store, &watch, &all, &word(saying, "CI is red.")).await;
+            assert_eq!(d, Delivered::Now, "{saying:?}");
+        }
+        let routine = word(
+            Saying::Report(EventKind::Routine),
+            "Nudged the docs session.",
+        );
+        assert_eq!(
+            delivered(&store, &watch, &all, &routine).await.0,
+            Delivered::Kept
+        );
+        let never = Cadence {
+            roundup: RoundupEvery::Never,
+            ..all
+        };
+        assert_eq!(
+            delivered(&store, &watch, &never, &finished).await.0,
+            Delivered::Kept,
+            "kept for when they ask with no roundup to come"
+        );
     }
 
     #[tokio::test]

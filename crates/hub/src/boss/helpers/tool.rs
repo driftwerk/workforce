@@ -55,6 +55,8 @@ struct Reached<'a> {
     crew: &'a Arc<CrewHub>,
     bosses: &'a Bosses,
     main: Conversation,
+    /// The conversation whose turn this is: main, or Watch beside it.
+    by: Conversation,
 }
 
 impl HelperTool {
@@ -79,7 +81,7 @@ impl HelperTool {
                 "Helpers are started beside your boss conversation, and this turn isn't one of it.",
             )?;
         let main = match caller.child.as_ref().map(|k| (k.watch, k.parent)) {
-            None => caller,
+            None => caller.clone(),
             Some((true, main)) => self
                 .store
                 .conversation(main)
@@ -90,7 +92,7 @@ impl HelperTool {
                 return Err("You are a helper: do this request's work here; only main starts or steers helpers.".into());
             }
             Some(_) => {
-                return Err("Only your main conversation starts and steers helpers: tell it what you need with crew.channel tell and wake: true.".into());
+                return Err("Only your main conversation and Watch start and steer helpers: tell Watch what you need with crew.channel tell and wake: true.".into());
             }
         };
         let service = crew.service(&self.agent).ok_or(NOT_RUNNING)?;
@@ -101,6 +103,7 @@ impl HelperTool {
             crew: &crew,
             bosses,
             main,
+            by: caller,
         };
         match act {
             Act::Start => started(&r, input).await,
@@ -176,7 +179,7 @@ async fn told(r: &Reached<'_>, input: &Value) -> Result<Value, String> {
         }
         None => None,
     };
-    match super::tell(r.bosses, &r.main, &helper, said, handed.as_ref())
+    match super::tell(r.bosses, &r.by, &helper, said, handed.as_ref())
         .await
         .map_err(unkept)?
     {

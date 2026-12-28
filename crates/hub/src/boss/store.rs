@@ -191,6 +191,18 @@ impl Conversation {
         self.child.as_ref().map_or(self.id, |c| c.parent)
     }
 
+    /// Whether it is its family's Watch.
+    pub fn is_watch(&self) -> bool {
+        self.child.as_ref().is_some_and(|c| c.watch)
+    }
+
+    /// Whether it is its family's Watch, open.
+    pub fn is_open_watch(&self) -> bool {
+        self.child
+            .as_ref()
+            .is_some_and(|c| c.watch && c.state == ChannelState::Open)
+    }
+
     /// Whether the person stopped it themselves ([`PauseWhy::Stop`]), under
     /// their stop of everything too.
     pub fn stopped_by_person(&self) -> bool {
@@ -290,10 +302,11 @@ impl Child {
         self.item.filter(|_| self.helper)
     }
 
-    /// Whether the person's words in its thread reach it: a helper's and
-    /// the Watch's do, a channel's or a plain thread's reach main.
+    /// Whether the person's words in its thread reach it, and Desk lists
+    /// it: a helper's do; Watch's, a channel's or a plain thread's reach
+    /// main, as Watch hears only Desk's own lane (DW-1302 §3.2).
     pub fn hears_the_person(&self) -> bool {
-        self.helper || self.watch
+        self.helper
     }
 
     /// Whether it was retired.
@@ -1174,6 +1187,14 @@ pub trait BossStore: Send + Sync {
         &self,
         conversation: Uuid,
         kinds: Option<&[NoticeKind]>,
+        limit: usize,
+    ) -> Result<Vec<Notice>>;
+    /// [`BossStore::pending`], those `heard` takes alone
+    /// ([`super::inbox::Heard`]).
+    async fn pending_heard(
+        &self,
+        conversation: Uuid,
+        heard: super::inbox::Heard,
         limit: usize,
     ) -> Result<Vec<Notice>>;
     /// Hands `watch` the notices pending for `main` whose lane is Watch's

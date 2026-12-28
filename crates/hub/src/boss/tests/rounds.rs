@@ -15,7 +15,7 @@ use crate::desk_crew::tests::{answers_after, hold_session};
 async fn a_turn_lost_with_its_replica_comes_back_on_another_said_so() {
     on_postgres(|pool, kept| async move {
         let dir = tempfile::tempdir().unwrap();
-        let hub = Hub::start(dir.path(), pool, &kept, &as_it_happens()).await;
+        let hub = Hub::start(dir.path(), pool, &kept, &conversing("")).await;
         let store = kept.store.as_ref();
         let c = hub.watch().await;
         let seq = hub
@@ -54,7 +54,7 @@ async fn a_turn_lost_with_its_replica_comes_back_on_another_said_so() {
             .expect("given again");
         assert!(given.contains(AGAIN), "{given}");
         eventually("one turn told the person", async || {
-            (hub.posted(said) == 1).then_some(())
+            (hub.told(&c, said).await == 1).then_some(())
         })
         .await;
     })
@@ -106,7 +106,7 @@ async fn a_busy_session_leaves_what_waited_unmarked_and_it_is_given_once_free() 
 async fn a_call_dropped_as_a_turn_ran_out_of_rounds_is_made_by_the_next() {
     on_postgres(|pool, kept| async move {
         let dir = tempfile::tempdir().unwrap();
-        let hub = Hub::start(dir.path(), pool, &kept, &as_it_happens()).await;
+        let hub = Hub::start(dir.path(), pool, &kept, &conversing("")).await;
         *hub.overseer.active_max_rounds.write() = Some(2);
         let c = hub.watch().await;
         let (one, two) = ("Ticket 1 is done.", "Ticket 2 is done.");
@@ -117,7 +117,7 @@ async fn a_call_dropped_as_a_turn_ran_out_of_rounds_is_made_by_the_next() {
         hub.tell(&c, NoticeKind::TurnEnd, "Both finished.").await;
 
         eventually("the person told of both", async || {
-            (hub.posted(one) == 1 && hub.posted(two) == 1).then_some(())
+            (hub.told(&c, one).await == 1 && hub.told(&c, two).await == 1).then_some(())
         })
         .await;
         let rows = eventually("every notice kept", async || {

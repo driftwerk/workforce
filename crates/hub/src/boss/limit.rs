@@ -572,6 +572,7 @@ impl Limits {
                 .record_unless(&crossed, &crossings_of(held), &told)
                 .await?;
             if recorded.is_some() {
+                self.watch_told(&main, &crossed).await?;
                 let watches = self.store.watches(main.id).await?.len();
                 let items = super::work::held(self.store.as_ref(), &main).await?;
                 let text = crossed_words(held, r.running, watches, next_up(&items), now, tz);
@@ -584,11 +585,27 @@ impl Limits {
         if let Some(budget) = &r.budget {
             let crossed = budget_crossing(main.id, budget, now, tz);
             if self.store.record(&crossed).await?.is_some() {
+                self.watch_told(&main, &crossed).await?;
                 self.say(&main, budget_words(budget, now, tz), crossed.dedupe)
                     .await;
             }
         }
         Ok(Round::Run(r.work))
+    }
+
+    /// Keeps `told`, of the person's limit and recorded for their family,
+    /// for `main`'s Watch too, which drives the sessions the limit holds
+    /// back (DW-1302 §3.2): once, however often told.
+    async fn watch_told(&self, main: &Conversation, told: &NewNotice) -> Result<()> {
+        if let Some(watch) = super::channels::watching(self.store.as_ref(), main.id).await? {
+            self.store
+                .record(&NewNotice {
+                    conversation: watch.id,
+                    ..told.clone()
+                })
+                .await?;
+        }
+        Ok(())
     }
 
     /// `c`'s main: itself, or the one it runs beside.
@@ -659,17 +676,17 @@ impl Limits {
         let until = r.held.as_ref().map(|h| h.until);
         if let Some(until) = until {
             self.store.go_on(id, Some(until)).await?;
-            self.store
-                .record(&notice(
-                    id,
-                    format!("limit-go-on:{}", until.timestamp()),
-                    format!(
-                        "The person said go on: start new sessions past their plan limit until {}.",
-                        at_time(until, now, tz)
-                    ),
-                    now,
-                ))
-                .await?;
+            let said = notice(
+                id,
+                format!("limit-go-on:{}", until.timestamp()),
+                format!(
+                    "The person said go on: start new sessions past their plan limit until {}.",
+                    at_time(until, now, tz)
+                ),
+                now,
+            );
+            self.store.record(&said).await?;
+            self.watch_told(&self.main_of(&c).await?, &said).await?;
         }
         if c.pause.as_ref().is_some_and(|p| p.why == PauseWhy::Runaway) {
             self.hub.release(&c, &r.work);

@@ -97,6 +97,8 @@ struct Fake {
     stopped: Mutex<Vec<Uuid>>,
     /// The store a main's Watch is kept in, when its mains keep one.
     watched: Mutex<Option<Arc<dyn BossStore>>>,
+    /// Whether a main's Watch can't be had.
+    watch_away: Mutex<bool>,
 }
 
 impl Fake {
@@ -130,6 +132,7 @@ impl Fake {
             phones: Mutex::default(),
             stopped: Mutex::default(),
             watched: Mutex::default(),
+            watch_away: Mutex::new(false),
         })
     }
 
@@ -242,6 +245,9 @@ impl Hands for Fake {
     }
 
     async fn watch(&self, c: &Conversation) -> Result<Option<Conversation>> {
+        if *self.watch_away.lock() {
+            return Err(eyre::eyre!("the Watch is away"));
+        }
         let store = self.watched.lock().clone();
         match store.filter(|_| crate::boss::channels::keeps_watch(c)) {
             Some(store) => Ok(Some(
@@ -2013,14 +2019,30 @@ async fn pending_texts(store: &dyn BossStore, c: Uuid) -> Vec<String> {
         .collect()
 }
 
+/// Waits, a little at most, for a kick of `id` among `kicks`.
+async fn kicked(kicks: &mut futures::stream::BoxStream<'static, Uuid>, id: Uuid) {
+    use futures::StreamExt;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(kicked) = kicks.next().await {
+            if kicked == id {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("kicked");
+}
+
 /// DW-1302 §3.2: a burst of due items, a helper's word and a plan's move
-/// are Watch's, in one round of its own; main takes no turn for them.
+/// are Watch's, in one round of its own, Watch kicked for them; main takes
+/// no turn for them.
 pub(super) async fn what_is_watch_s_lane_goes_to_watch_and_main_takes_no_turn_for_it(
     store: Arc<dyn BossStore>,
 ) {
     let fake = Fake::new(&Fleet::default(), true, []);
     fake.watches(&store);
     let r = runner(&store, &fake);
+    let mut kicks = r.bosses.bus.kicks().await.unwrap();
     let main = conversation(store.as_ref()).await;
     for n in 0..3 {
         kind_of(store.as_ref(), &main, NoticeKind::Due, &format!("Due {n}.")).await;
@@ -2038,6 +2060,7 @@ pub(super) async fn what_is_watch_s_lane_goes_to_watch_and_main_takes_no_turn_fo
     assert!(fake.inputs_of(main.id).is_empty(), "{:?}", fake.inputs());
     assert!(store.pending(main.id, 10).await.unwrap().is_empty());
     let watch = watch_of(store.as_ref(), &main).await;
+    kicked(&mut kicks, watch.id).await;
     assert_eq!(pending_texts(store.as_ref(), watch.id).await.len(), 5);
     r.woken(watch.id).await.unwrap();
     let [round] = fake.inputs_of(watch.id).try_into().unwrap();
@@ -2123,7 +2146,85 @@ pub(super) async fn a_turn_of_main_is_followed_up_with_the_person_s_words_alone(
     assert_eq!(pending_texts(store.as_ref(), watch.id).await.len(), 2);
 }
 
+/// DW-1302 M2: what came for main while it is paused is handed to Watch
+/// all the same, Watch kicked for it, main taking no turn.
+pub(super) async fn a_paused_main_holds_back_none_of_watch_s_lane(store: Arc<dyn BossStore>) {
+    let fake = Fake::new(&Fleet::default(), true, []);
+    fake.watches(&store);
+    let r = runner(&store, &fake);
+    let mut kicks = r.bosses.bus.kicks().await.unwrap();
+    let main = conversation(store.as_ref()).await;
+    store.pause(main.id, PauseWhy::Stop, None).await.unwrap();
+    kind_of(store.as_ref(), &main, NoticeKind::Due, "Renew the domain.").await;
+    r.woken(main.id).await.unwrap();
+
+    let watch = watch_of(store.as_ref(), &main).await;
+    kicked(&mut kicks, watch.id).await;
+    assert_eq!(
+        pending_texts(store.as_ref(), watch.id).await,
+        ["Renew the domain."]
+    );
+    assert!(store.pending(main.id, 10).await.unwrap().is_empty());
+    assert!(fake.inputs().is_empty(), "{:?}", fake.inputs());
+}
+
+/// DW-1302 M3: a main whose Watch can't be had keeps its lane apart all
+/// the same: a round's worth of Watch's notices hides none of the person's
+/// words, a child's of theirs among them, nor the rest of main's lane, each
+/// a round of its own; Watch's wait in main for the next hand-over.
+pub(super) async fn a_main_whose_watch_is_away_still_hears_its_own_lane_first(
+    store: Arc<dyn BossStore>,
+) {
+    let fake = Fake::new(&Fleet::default(), true, []);
+    fake.watches(&store);
+    *fake.watch_away.lock() = true;
+    let r = runner(&store, &fake);
+    let main = conversation(store.as_ref()).await;
+    for n in 0..ROUND_NOTICES {
+        kind_of(store.as_ref(), &main, NoticeKind::Due, &format!("Due {n}.")).await;
+    }
+    kind_of(store.as_ref(), &main, NoticeKind::Preference, "Prefer CSV.").await;
+    told_main(store.as_ref(), &main, Event::Wrote, "Is the export out?").await;
+    r.woken(main.id).await.unwrap();
+
+    let [words, front] = fake.inputs_of(main.id).try_into().unwrap();
+    assert!(words.contains("Is the export out?"), "{words}");
+    assert!(
+        !words.contains("Prefer CSV.") && !words.contains("Due 0."),
+        "{words}"
+    );
+    assert!(front.contains("Prefer CSV."), "{front}");
+    assert!(!front.contains("Due 0."), "{front}");
+    assert_eq!(
+        pending_texts(store.as_ref(), main.id).await.len(),
+        ROUND_NOTICES
+    );
+}
+
+/// DW-1302 M1: Watch, too, answers the person's words first: their answer
+/// to what it asked is a round of its own, before what else waits.
+pub(super) async fn watch_answers_the_person_s_words_before_its_notices(store: Arc<dyn BossStore>) {
+    let fake = Fake::new(&Fleet::default(), true, []);
+    fake.watches(&store);
+    let r = runner(&store, &fake);
+    let main = conversation(store.as_ref()).await;
+    let watch = fake.watch(&main).await.unwrap().unwrap();
+    notice(store.as_ref(), &watch, "Session 4 finished.").await;
+    person(store.as_ref(), &watch, "card:1", "Yes, ship it.").await;
+    r.woken(watch.id).await.unwrap();
+
+    let [words, rest] = fake.inputs_of(watch.id).try_into().unwrap();
+    assert!(
+        words.contains("Yes, ship it.") && !words.contains("finished."),
+        "{words}"
+    );
+    assert!(rest.contains("Session 4 finished."), "{rest}");
+}
+
 contract!(
+    a_paused_main_holds_back_none_of_watch_s_lane,
+    a_main_whose_watch_is_away_still_hears_its_own_lane_first,
+    watch_answers_the_person_s_words_before_its_notices,
     what_is_watch_s_lane_goes_to_watch_and_main_takes_no_turn_for_it,
     the_person_s_words_beside_thirty_notices_are_a_round_of_their_own,
     a_turn_of_main_is_followed_up_with_the_person_s_words_alone,

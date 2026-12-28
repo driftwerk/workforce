@@ -1229,6 +1229,24 @@ impl BossStore for MemoryBossStore {
             .collect())
     }
 
+    async fn pending_heard(
+        &self,
+        conversation: Uuid,
+        heard: crate::boss::inbox::Heard,
+        limit: usize,
+    ) -> Result<Vec<Notice>> {
+        Ok(self
+            .rows
+            .lock()
+            .inbox
+            .values()
+            .filter(|n| n.notice.conversation == conversation && n.state == NoticeState::Pending)
+            .filter(|n| heard.of(&n.notice))
+            .take(limit)
+            .cloned()
+            .collect())
+    }
+
     async fn hand_to_watch(&self, main: Uuid, watch: Uuid) -> Result<u64> {
         use crate::boss::inbox::{lane_of, Lane};
         let mut rows = self.rows.lock();
@@ -1239,27 +1257,20 @@ impl BossStore for MemoryBossStore {
             .collect();
         let own = crate::boss::channels::about(watch);
         let now = Utc::now();
-        Ok(count(
-            rows.notices(main)
-                .filter(|n| n.state == NoticeState::Pending && lane_of(&n.notice) == Lane::Watch)
-                .map(|n| {
-                    match n.notice.about.as_deref() == Some(own.as_str())
-                        || there.contains(&n.notice.dedupe)
-                    {
-                        true => {
-                            n.state = NoticeState::Done;
-                            n.done_at = Some(now);
-                            false
-                        }
-                        false => {
-                            n.notice.conversation = watch;
-                            true
-                        }
-                    }
-                })
-                .filter(|handed| *handed)
-                .count(),
-        ))
+        let mut handed = 0;
+        for n in rows
+            .notices(main)
+            .filter(|n| n.state == NoticeState::Pending && lane_of(&n.notice) == Lane::Watch)
+        {
+            if n.notice.about.as_deref() == Some(own.as_str()) || there.contains(&n.notice.dedupe) {
+                n.state = NoticeState::Done;
+                n.done_at = Some(now);
+            } else {
+                n.notice.conversation = watch;
+                handed += 1;
+            }
+        }
+        Ok(handed)
     }
 
     async fn give(&self, conversation: Uuid, seqs: &[i64], turn: &str) -> Result<Vec<i64>> {
@@ -2436,11 +2447,7 @@ impl BossStore for MemoryBossStore {
         let watch = rows
             .conversations
             .values()
-            .find(|c| {
-                c.child
-                    .as_ref()
-                    .is_some_and(|k| k.watch && k.parent == conversation)
-            })
+            .find(|c| c.is_watch() && c.root() == conversation)
             .map(|c| c.id);
         rows.inbox
             .values_mut()
