@@ -77,6 +77,16 @@ const KEPT_FOR: chrono::Duration = chrono::Duration::days(1);
 /// whether it happened: [`TOOL_WAIT`], and a while for the close itself.
 const LOOKED_AFTER: std::time::Duration = std::time::Duration::from_secs(7 * 60);
 
+/// What news about the closes of the sessions `ids` on `machine` is about:
+/// those sessions, in whatever order they come, so news of others there
+/// never takes its place.
+fn closes_about(machine: &str, ids: &[String]) -> String {
+    let mut ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    format!("close-asked:{machine}/{}", ids.join(","))
+}
+
 /// Why a cleanup with no names leaves `v` open, if it does: it could cut
 /// off the person, or it asks something only they can answer. One
 /// mid-turn closes once its turn ends.
@@ -370,7 +380,7 @@ impl CrewHub {
                     })
                     .collect(),
                 Err(e) => vec![(
-                    format!("close-asked:{machine}"),
+                    closes_about(&machine, &ids),
                     format!(
                         "Whether {} closed on {machine} as the person asked couldn't be read ({e}). Tell the person in plain words, so they can look.",
                         ids.iter()
@@ -434,5 +444,18 @@ mod tests {
         ] {
             assert!(!mid_turn(at_rest), "{at_rest:?}");
         }
+    }
+
+    #[test]
+    fn news_of_closes_on_a_machine_is_about_its_sessions_in_any_order() {
+        let ids = |of: &[&str]| of.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            closes_about("mac", &ids(&["b", "a", "b"])),
+            closes_about("mac", &ids(&["a", "b"]))
+        );
+        assert_ne!(
+            closes_about("mac", &ids(&["a"])),
+            closes_about("mac", &ids(&["b"]))
+        );
     }
 }

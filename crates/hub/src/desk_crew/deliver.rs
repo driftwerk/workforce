@@ -52,6 +52,24 @@ pub(super) fn stopped(e: &eyre::Report) -> bool {
     e.chain().any(|c| c.is::<TurnStopped>())
 }
 
+/// What a crew turn that began and then failed fails with: why, in words.
+/// What it did before that stands.
+#[derive(Debug)]
+struct TurnFailed(String);
+
+impl std::fmt::Display for TurnFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for TurnFailed {}
+
+/// Whether `e` is a crew turn that began and then failed.
+pub(super) fn failed(e: &eyre::Report) -> bool {
+    e.chain().any(|c| c.is::<TurnFailed>())
+}
+
 /// What a crew turn the plan guard held fails with: why, as it says.
 #[derive(Debug)]
 struct HeldByPlan(String);
@@ -411,9 +429,17 @@ impl CrewHub {
         };
         let answer = match &conducted.ending {
             Ending::Finished(Ok(result)) => Ok(result.response.clone()),
-            Ending::Finished(Err(e)) => Err(eyre::eyre!("{e:#}")),
+            Ending::Finished(Err(e)) => Err(
+                match e
+                    .chain()
+                    .find_map(|c| c.downcast_ref::<crate::session_turn_claim::TurnClaimHeld>())
+                {
+                    Some(held) => eyre::Report::new(held.clone()),
+                    None => eyre::Report::new(TurnFailed(format!("{e:#}"))),
+                },
+            ),
             Ending::Stopped => Err(eyre::Report::new(TurnStopped)),
-            Ending::Failed(e) => Err(eyre::eyre!("{e}")),
+            Ending::Failed(e) => Err(eyre::Report::new(TurnFailed(e.clone()))),
         };
         for message in conducted
             .closing(service)
