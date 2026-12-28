@@ -97,21 +97,24 @@ pub fn save_turn(
 
 /// Archives `answered`, in order, once its turn is saved: given up at the
 /// first failure that may pass, so a store that is busy or away holds the
-/// turn's end for one wait rather than one for each message.
+/// turn's end for one wait rather than one for each message. Whether the
+/// store was there throughout, for what the turn would write after.
 pub fn archive_answered(
     sessions: &dyn workforce_common::session::SessionStore,
     session_id: &str,
     answered: &[workforce_common::session::SessionMessage],
-) {
+) -> bool {
     let appended =
         appended_until_failing(answered, |msg| sessions.append_to_archive(session_id, msg));
-    if let Err((left, e)) = appended {
-        tracing::warn!(
-            error = %format!("{e:#}"),
-            unarchived = left,
-            "Archiving the turn's messages was given up while the store fails"
-        );
-    }
+    appended
+        .map_err(|(left, e)| {
+            tracing::warn!(
+                error = %format!("{e:#}"),
+                unarchived = left,
+                "Archiving the turn's messages was given up while the store fails"
+            );
+        })
+        .is_ok()
 }
 
 /// Appends each of `messages` with `append`, saying any that fails in a way

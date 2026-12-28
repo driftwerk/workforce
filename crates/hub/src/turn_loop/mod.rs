@@ -4547,7 +4547,7 @@ pub(crate) async fn process_admitted(
         TurnPrincipal::run_as(Some(principal.to_string())),
     );
 
-    archive_answered(service.sessions.as_ref(), &session.id, &answered);
+    let store_there = archive_answered(service.sessions.as_ref(), &session.id, &answered);
 
     // Fire-and-forget post-turn extraction (passive memory + DM-only
     // relationship capture). Shared with `process_message_with_progress` via
@@ -4594,7 +4594,7 @@ pub(crate) async fn process_admitted(
                 extract_model: lesson_extract_model(service),
                 extract_prompt: service.effective_memory().lesson_extract_prompt.clone(),
                 cost_tracker: &service.cost_tracker,
-                sessions: &service.sessions,
+                sessions: store_there.then_some(&service.sessions),
             },
             &mut session,
             &answered,
@@ -6530,7 +6530,7 @@ pub(crate) async fn stream_admitted(
                 );
 
                 // Everything after the question, which went before the run.
-                archive_answered(sessions.as_ref(), &session.id, &answered);
+                let store_there = archive_answered(sessions.as_ref(), &session.id, &answered);
                 if let Some((desk, prompt)) = heard_in
                     .as_ref()
                     .and_then(|desk| next_turn::next_of(desk, &next_up))
@@ -6642,7 +6642,7 @@ pub(crate) async fn stream_admitted(
                             extract_model: ls_extract_model,
                             extract_prompt: ls_extract_prompt,
                             cost_tracker: &ls_cost_tracker,
-                            sessions: &ls_sessions,
+                            sessions: store_there.then_some(&ls_sessions),
                         },
                         &mut session,
                         &turn,
