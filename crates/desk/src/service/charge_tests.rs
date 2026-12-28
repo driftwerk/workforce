@@ -2717,12 +2717,16 @@ async fn a_merge_not_checked_in_time_after_its_bosss_home_was_waited_for_doesnt_
         let web = pushing_repo(&base, "web", "git@github.com:acme/web.git", Some("main"));
         let tools = base.join("tools");
         std::fs::create_dir_all(&tools).unwrap();
-        // GitHub takes 7 s, then says a check failed.
+        // GitHub takes as long as `takes` says, then says a check failed.
+        let takes = |secs: u32| std::fs::write(base.join("takes"), secs.to_string()).unwrap();
         workforce_common::executable::write(
             &tools.join("gh"),
-            "#!/bin/sh\nsleep 7\ncase \"$2\" in\n\
-             *check-runs*) echo '{\"check_runs\":[{\"name\":\"test\",\"status\":\"completed\",\"conclusion\":\"failure\"}]}' ;;\n\
-             *) echo '{\"statuses\":[]}' ;;\nesac\n",
+            &format!(
+                "#!/bin/sh\nsleep \"$(cat '{}/takes')\"\ncase \"$2\" in\n\
+                 *check-runs*) echo '{{\"check_runs\":[{{\"name\":\"test\",\"status\":\"completed\",\"conclusion\":\"failure\"}}]}}' ;;\n\
+                 *) echo '{{\"statuses\":[]}}' ;;\nesac\n",
+                base.display()
+            ),
         )
         .unwrap();
         let mut o = options(&base);
@@ -2744,17 +2748,250 @@ async fn a_merge_not_checked_in_time_after_its_bosss_home_was_waited_for_doesnt_
             tokio::time::sleep(Duration::from_millis(3_500)).await;
             says.say(true);
         });
+        // Cut off by the time it says, within the hook's 10 s, and not by
+        // GitHub's answer, which is far off however busy this computer is.
+        assert!(HOOK_BY < Duration::from_secs(10));
+        takes(25);
         let began = std::time::Instant::now();
         let said = hook(&d, s, unasked(&merge)).await;
         let took = began.elapsed();
         back.await.unwrap();
-        assert!(took < Duration::from_secs(10), "within the hook: {took:?}");
+        assert!(took < Duration::from_secs(22), "not waited for: {took:?}");
         assert!(took > Duration::from_secs(7), "GitHub was asked: {took:?}");
         assert_eq!(why(&said), NOT_READ_IN_TIME);
 
         // Its home heard from the start: GitHub has its whole time.
+        takes(7);
         let said = hook(&d, s, unasked(&merge)).await;
         assert!(why(&said).contains("Checks failed on acme/web#7"), "{said}");
+    })
+    .await;
+}
+
+/// Sarah acting fully or not as each look at it finds, by a script: every
+/// look is counted.
+#[derive(Default)]
+struct Looks {
+    seen: std::sync::atomic::AtomicU32,
+    script: parking_lot::Mutex<Script>,
+}
+
+#[derive(Default, Clone, Copy)]
+struct Script {
+    /// The look at which it changes: from then on it acts fully, or, when it
+    /// `lapses`, it doesn't at that one look alone.
+    at: u32,
+    lapses: bool,
+    back: Option<charge::HeldBack>,
+}
+
+impl Looks {
+    fn follow(&self, script: Script) {
+        *self.script.lock() = script;
+        self.seen.store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn seen(&self) -> u32 {
+        self.seen.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl charge::FullJudge for Looks {
+    fn full_of(&self, _: &str) -> Option<charge::FullGrant> {
+        let look = self.seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        let script = *self.script.lock();
+        let on = match script.lapses {
+            true => look != script.at,
+            false => look >= script.at,
+        };
+        on.then(|| charge::FullGrant {
+            unbound: true,
+            ..Default::default()
+        })
+    }
+    fn holds(&self, _: &str, _: Uuid) -> bool {
+        true
+    }
+    fn held_back(&self, _: &str, _: Uuid) -> Option<charge::HeldBack> {
+        self.script.lock().back
+    }
+    fn unbound_now(&self, _: &str) -> bool {
+        true
+    }
+    fn acts_on_its_own_now(&self, _: &str) -> bool {
+        false
+    }
+}
+
+/// A `gh` in `base` that says at once, of any head, the one check there
+/// concluded as the file `says` holds; the environment to start with it.
+fn quick_gh(base: &std::path::Path) -> crate::Options {
+    let tools = base.join("tools");
+    std::fs::create_dir_all(&tools).unwrap();
+    workforce_common::executable::write(
+        &tools.join("gh"),
+        &format!(
+            "#!/bin/sh\ncase \"$2\" in\n\
+             *check-runs*) printf '{{\"check_runs\":[{{\"name\":\"test\",\"status\":\"completed\",\"conclusion\":\"%s\"}}]}}' \"$(cat '{}/says')\" ;;\n\
+             *) echo '{{\"statuses\":[]}}' ;;\nesac\n",
+            base.display()
+        ),
+    )
+    .unwrap();
+    let mut o = options(base);
+    o.env
+        .insert("PATH".into(), format!("{}:/usr/bin:/bin", tools.display()));
+    o
+}
+
+/// Whether a boss acts fully is looked at several times while one call is
+/// judged. Whichever of them it changes at, turned on or lapsing for a
+/// moment, a merge whose check failed doesn't run.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merge_whose_check_failed_never_runs_whenever_act_fully_changes() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let web = pushing_repo(&base, "web", "git@github.com:acme/web.git", Some("main"));
+        let d = desk_on(pool, quick_gh(&base)).await;
+        let looks = Arc::new(Looks::default());
+        d.judge_full_with(looks.clone());
+        let s = homes_session(&d, &web).await;
+        let merge = format!(
+            "gh pr merge 7 --squash --match-head-commit {}",
+            "1".repeat(40)
+        );
+        let denied = |said: &Value| said["hookSpecificOutput"]["permissionDecision"] == "deny";
+
+        std::fs::write(base.join("says"), "failure").unwrap();
+        for back in [None, Some(charge::HeldBack::LinkDown)] {
+            for lapses in [false, true] {
+                let mut at = 1;
+                loop {
+                    looks.follow(Script { at, lapses, back });
+                    let said = hook(&d, s, unasked(&merge)).await;
+                    assert!(
+                        denied(&said),
+                        "look {at} of {}, lapses {lapses}, {back:?}: {said}",
+                        looks.seen()
+                    );
+                    // By what is so of the merge, not for asking again.
+                    assert!(!said.to_string().contains("breaker"), "{said}");
+                    // Past the last look: it changed at none of them.
+                    if looks.seen() < at {
+                        break;
+                    }
+                    at += if at < 10 { 1 } else { 4 };
+                }
+                assert!(at > 2, "it is looked at more than once");
+            }
+        }
+
+        // The same of a merge a script of its runs, by the `gh` it finds,
+        // while its home isn't heard from.
+        looks.follow(Script {
+            at: u32::MAX,
+            lapses: false,
+            back: Some(charge::HeldBack::LinkDown),
+        });
+        let token = d.0.state.lock().live[&s].token.clone();
+        let said = d.gh_asked(s, &token, &merge).await.unwrap();
+        assert!(said.is_some_and(|why| why.contains("Checks failed")));
+
+        // Its check passed, and it acts fully throughout: it runs, so what
+        // refused it above was its check.
+        std::fs::write(base.join("says"), "success").unwrap();
+        looks.follow(Script::default());
+        let said = hook(&d, s, unasked(&merge)).await;
+        assert!(!denied(&said), "{said}");
+    })
+    .await;
+}
+
+/// Sarah's home, heard from again only as it is asked, once `after`, why she
+/// doesn't act fully: that once still says it isn't.
+struct HeardAsAsked {
+    began: std::time::Instant,
+    after: Duration,
+    heard: std::sync::atomic::AtomicBool,
+}
+
+impl charge::FullJudge for HeardAsAsked {
+    fn full_of(&self, _: &str) -> Option<charge::FullGrant> {
+        let heard = self.heard.load(std::sync::atomic::Ordering::SeqCst);
+        heard.then(|| charge::FullGrant {
+            unbound: true,
+            ..Default::default()
+        })
+    }
+    fn holds(&self, _: &str, _: Uuid) -> bool {
+        true
+    }
+    fn held_back(&self, _: &str, _: Uuid) -> Option<charge::HeldBack> {
+        if self.began.elapsed() >= self.after {
+            self.heard.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        Some(charge::HeldBack::LinkDown)
+    }
+    fn unbound_now(&self, _: &str) -> bool {
+        true
+    }
+    fn acts_on_its_own_now(&self, _: &str) -> bool {
+        false
+    }
+}
+
+/// A home heard from just as the wait for it ends lets no merge run whose
+/// check failed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_home_heard_as_the_wait_for_it_ends_lets_no_failed_merge_run() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let web = pushing_repo(&base, "web", "git@github.com:acme/web.git", Some("main"));
+        let d = desk_on(pool, quick_gh(&base)).await;
+        std::fs::write(base.join("says"), "failure").unwrap();
+        d.judge_full_with(Arc::new(HomesWord::default()));
+        let s = homes_session(&d, &web).await;
+        d.judge_full_with(Arc::new(HeardAsAsked {
+            began: std::time::Instant::now(),
+            after: HOME_WAIT,
+            heard: Default::default(),
+        }));
+        let merge = format!(
+            "gh pr merge 7 --squash --match-head-commit {}",
+            "1".repeat(40)
+        );
+        let said = hook(&d, s, unasked(&merge)).await;
+        let said = &said["hookSpecificOutput"];
+        assert_eq!(said["permissionDecision"], "deny", "{said}");
+    })
+    .await;
+}
+
+/// Clocks too far apart don't come right while a call waits: it is told of
+/// them at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_isnt_held_up_for_clocks_too_far_apart() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk(pool, dir.path()).await;
+        let looks = Arc::new(Looks::default());
+        d.judge_full_with(looks.clone());
+        let s = homes_session(&d, dir.path()).await;
+        looks.follow(Script {
+            at: u32::MAX,
+            lapses: false,
+            back: Some(charge::HeldBack::ClocksApart),
+        });
+        let began = std::time::Instant::now();
+        let said = hook(&d, s, unasked("make deploy")).await;
+        let took = began.elapsed();
+        let said = &said["hookSpecificOutput"];
+        assert_eq!(said["permissionDecision"], "deny", "{said}");
+        let why = said["permissionDecisionReason"].as_str().unwrap();
+        assert!(why.contains("the clocks of this machine"), "{why}");
+        assert!(took < HOME_WAIT - Duration::from_secs(1), "{took:?}");
     })
     .await;
 }

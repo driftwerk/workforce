@@ -1119,9 +1119,14 @@ impl Desk {
         if !crate::grant::is_home(&boss) {
             return None;
         }
+        // Clocks too far apart don't come right in a few seconds: not waited
+        // for.
         let unheard = || {
             let judge = self.0.full_judge.lock().clone();
-            !self.full_of(&boss).unbound && judge.is_some_and(|j| j.held_back(&boss, id).is_some())
+            !self.full_of(&boss).unbound
+                && judge
+                    .and_then(|j| j.held_back(&boss, id))
+                    .is_some_and(|back| back != charge::HeldBack::ClocksApart)
         };
         if !unheard() {
             return None;
@@ -1168,8 +1173,8 @@ impl Desk {
 }
 
 impl Desk {
-    /// [`Self::ship_check`]. With `until`, a call whose checks aren't read
-    /// by then doesn't run ([`ServedCheck::Wait`]): being cut short is never
+    /// [`Self::shipped`]. With `until`, a call whose checks aren't read by
+    /// then doesn't run ([`ServedCheck::Wait`]): being cut short is never
     /// taken as GitHub having nothing against it.
     pub(crate) async fn ship_check_by(
         &self,
@@ -1177,18 +1182,30 @@ impl Desk {
         tool: &str,
         input: &serde_json::Value,
         until: Option<tokio::time::Instant>,
+    ) -> Shipped {
+        read_by(id, until, self.shipped(id, tool, input))
+            .await
+            .unwrap_or_else(|late| Shipped::Checked(Some(late)))
+    }
+
+    /// What becomes of `id`'s merge or push, passed over as its boss `boss`
+    /// didn't act fully when it was looked at ([`Shipped::NotFully`]), once
+    /// it would run all the same: that boss may act fully by now, or have
+    /// since. So it is read as for one that does, whatever is so now: its
+    /// checks are never left unread for two looks that said otherwise.
+    /// `until` as for [`Self::ship_check_by`].
+    pub(crate) async fn ship_check_late(
+        &self,
+        id: Uuid,
+        tool: &str,
+        input: &serde_json::Value,
+        boss: &str,
+        until: Option<tokio::time::Instant>,
     ) -> Option<ServedCheck> {
-        let checking = self.ship_check(id, tool, input);
-        let Some(until) = until else {
-            return checking.await;
-        };
-        match tokio::time::timeout_at(until, checking).await {
-            Ok(checked) => checked,
-            Err(_) => {
-                tracing::warn!(%id, "a merge or push wasn't checked in time after its boss's home was waited for: it doesn't run");
-                Some(ServedCheck::Wait(NOT_READ_IN_TIME.into()))
-            }
-        }
+        let command = ships(tool, input)?;
+        let group = self.full_of(boss).group;
+        let gate = self.ship_gate(id, command, boss, group.as_deref());
+        read_by(id, until, gate).await.unwrap_or_else(Some)
     }
 
     /// What becomes of `id`'s call of `tool` with `input` before it runs,
@@ -1206,13 +1223,44 @@ impl Desk {
         tool: &str,
         input: &serde_json::Value,
     ) -> Option<ServedCheck> {
-        use crate::computer::boss::{may_push, merges_a_pull};
-        let command = input["command"].as_str().filter(|_| tool == "Bash")?;
-        let merges = merges_a_pull(command);
-        if !merges && !may_push(command) {
-            return None;
+        match self.shipped(id, tool, input).await {
+            Shipped::Checked(checked) => checked,
+            // Not heard from its home just now: its calls that ran may still
+            // be running, and one of them merges.
+            Shipped::NotFully(boss) => {
+                let judge = self.0.full_judge.lock().clone();
+                judge.and_then(|j| j.held_back(&boss, id))?;
+                self.ship_check_late(id, tool, input, &boss, None).await
+            }
         }
-        let boss = self.acting_fully_alone(id)?;
+    }
+
+    /// [`Self::ship_check`], and whether it was passed over only because its
+    /// boss doesn't act fully, by one look at that.
+    async fn shipped(&self, id: Uuid, tool: &str, input: &serde_json::Value) -> Shipped {
+        let Some(command) = ships(tool, input) else {
+            return Shipped::Checked(None);
+        };
+        match self.boss_alone(id) {
+            None => Shipped::Checked(None),
+            Some((boss, None)) => Shipped::NotFully(boss),
+            Some((boss, Some(full))) => {
+                let gate = self.ship_gate(id, command, &boss, full.group.as_deref());
+                Shipped::Checked(gate.await)
+            }
+        }
+    }
+
+    /// What GitHub, and the person's directives for `boss` in `group`, say
+    /// of `id`'s `command`, a merge or a push ([`Self::ship_check`]).
+    async fn ship_gate(
+        &self,
+        id: Uuid,
+        command: &str,
+        boss: &str,
+        group: Option<&str>,
+    ) -> Option<ServedCheck> {
+        let merges = crate::computer::boss::merges_a_pull(command);
         let pending = crate::model::PendingApproval {
             id: Uuid::new_v4(),
             tool: "Bash".into(),
@@ -1237,7 +1285,7 @@ impl Desk {
                 return Some(ServedCheck::Deny(crate::plan::merge_refused(&why)));
             }
             return self
-                .directed(&boss)
+                .directed_in(boss, group)
                 .await
                 .then(|| ServedCheck::Ask(crate::plan::MERGE_DIRECTED.into()));
         }
@@ -1245,7 +1293,7 @@ impl Desk {
         let pushes = tokio::task::spawn_blocking(move || desk.pushes_a_default(id, &pending))
             .await
             .unwrap_or(false);
-        (pushes && self.directed(&boss).await)
+        (pushes && self.directed_in(boss, group).await)
             .then(|| ServedCheck::Ask(crate::plan::PUSH_DIRECTED.into()))
     }
 
@@ -1253,8 +1301,14 @@ impl Desk {
     /// scope it acts fully in: one they answered or wrote, or an order
     /// still open. When they can't be read, it is taken that they have.
     pub async fn directed(&self, boss: &str) -> bool {
+        let group = self.full_of(boss).group;
+        self.directed_in(boss, group.as_deref()).await
+    }
+
+    /// [`Self::directed`], `boss` acting fully in `group`.
+    async fn directed_in(&self, boss: &str, group: Option<&str>) -> bool {
         let store = self.store();
-        let scope = crate::preference::boss_scope_of(self.full_of(boss).group.as_deref());
+        let scope = crate::preference::boss_scope_of(group);
         let (Ok((view, named)), Ok(items)) = (
             store.directive_view(crate::rooms::YOU, &scope).await,
             store.items_not_closed(Some(boss)).await,
@@ -1671,14 +1725,15 @@ impl Desk {
             .collect()
     }
 
-    /// The boss acting fully that has `id` while the person isn't in it.
-    fn acting_fully_alone(&self, id: Uuid) -> Option<String> {
+    /// The boss that has `id` while the person isn't in it, and where it acts
+    /// fully, if it does: looked at once.
+    fn boss_alone(&self, id: Uuid) -> Option<(String, Option<charge::FullGrant>)> {
         let boss = self.charge_of(id).filter(Charge::live)?.boss;
-        let fully = self.acts_fully(&boss);
+        let full = self.full_grant(&boss);
         let now = Utc::now() - chrono::Duration::minutes(charge::PERSON_NOW_MINUTES);
         let person_in = self.last_input_of(id).is_some_and(|at| at > now)
             || self.wheel_of(id).is_some_and(Wheel::person);
-        (fully && !person_in).then_some(boss)
+        (!person_in).then_some((boss, full))
     }
 
     /// The command `id`'s request `pending` runs, and where: as Desk reads
@@ -1806,6 +1861,38 @@ impl Desk {
                 .clone()
                 .is_some_and(|j| j.holds(boss, id))
     }
+}
+
+/// What was found of a call that may merge or push ([`Desk::ship_check_by`]).
+pub(crate) enum Shipped {
+    /// What becomes of it: nothing against it for none, or it is neither.
+    Checked(Option<ServedCheck>),
+    /// It merges or pushes, and nothing of it was read, as the boss that has
+    /// its session (this one) didn't act fully.
+    NotFully(String),
+}
+
+/// The command `tool` runs with `input`, when it may merge or push.
+fn ships<'a>(tool: &str, input: &'a serde_json::Value) -> Option<&'a str> {
+    use crate::computer::boss::{may_push, merges_a_pull};
+    let command = input["command"].as_str().filter(|_| tool == "Bash")?;
+    (merges_a_pull(command) || may_push(command)).then_some(command)
+}
+
+/// What `reading` finds of `id`'s merge or push, by `until` when it is given;
+/// else that it doesn't run.
+async fn read_by<T>(
+    id: Uuid,
+    until: Option<tokio::time::Instant>,
+    reading: impl std::future::Future<Output = T>,
+) -> Result<T, ServedCheck> {
+    let Some(until) = until else {
+        return Ok(reading.await);
+    };
+    tokio::time::timeout_at(until, reading).await.map_err(|_| {
+        tracing::warn!(%id, "a merge or push wasn't checked in time after its boss's home was waited for: it doesn't run");
+        ServedCheck::Wait(NOT_READ_IN_TIME.into())
+    })
 }
 
 /// Whether an asked call waits for an answer in `mode`.

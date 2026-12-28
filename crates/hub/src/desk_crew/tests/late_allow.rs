@@ -1576,6 +1576,50 @@ async fn act_fully_said_to_be_off_is_still_off_after_the_machines_hub_restarts()
     .await;
 }
 
+/// Her home says Act fully is on, then off. Reading what devbox spent holds
+/// the first up until the second was heard, too late to be its latest word:
+/// Act fully stays off, until her home says it is on again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_take_held_up_while_off_was_heard_late_never_puts_act_fully_back() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = pool.clone();
+        let b = Devbox::start(dir.path(), pool).await;
+        b.lapse().await;
+
+        let mut client = ledger.get().await.unwrap();
+        let held = client.transaction().await.unwrap();
+        held.batch_execute("LOCK TABLE ledger_billings_seen IN ACCESS EXCLUSIVE MODE")
+            .await
+            .unwrap();
+        let sent = chrono::Utc::now().timestamp_millis();
+        let on = counted(json!({"inForce": true, "sentAt": sent}));
+        let mut call = relayed(TAKE, on, &format!("local:{}", b.agent), "full");
+        call["act"] = grant(2, "full", &b.base)["act"].clone();
+        let on = tokio::spawn({
+            let (app, token) = (b.app.clone(), b.token.clone());
+            async move { post(&app, &token, call).await }
+        });
+        // Sent just after it, and over 2.5 s on its way. It names no count,
+        // so nothing is read for it.
+        tokio::time::sleep(Duration::from_millis(2_600)).await;
+        let off = json!({"inForce": false, "sentAt": sent + 1});
+        let out = b.post(TAKE, off).await;
+        assert_eq!(out["body"]["offKept"], true, "{out}");
+        assert!(!on.is_finished(), "its spend is still being read");
+        held.rollback().await.unwrap();
+
+        let out = on.await.unwrap();
+        assert_eq!(out["body"]["full"], false, "{out}");
+        assert!(!b.d.boss_unbound(SARAH), "still off");
+        assert!(b.told().await.0.contains("needs the person"));
+
+        b.take(true).await;
+        assert!(b.d.boss_unbound(SARAH), "on again");
+    })
+    .await;
+}
+
 /// Clocks too far apart are said to be that, never a link that is down, and
 /// give no word: a take from the future, by devbox alone; one too old, once
 /// her home says its takes don't take that long.
@@ -1607,6 +1651,13 @@ async fn clocks_too_far_apart_are_said_to_be_that_and_never_count() {
             assert!(!why.contains("needs the person"), "{why}");
             assert!(!why.contains("down or slow"), "{why}");
         }
+        // The same after her home said it is off, then on by such a clock:
+        // the person has nothing to answer, and nothing runs.
+        b.take(false).await;
+        assert!(b.told().await.0.contains("needs the person"));
+        take(2_000, false).await;
+        let (why, _) = b.told().await;
+        assert!(why.contains("the clocks of this machine"), "{why}");
         // Set right: it counts at once.
         b.take(true).await;
         assert!(b.d.boss_unbound(SARAH));
@@ -1774,6 +1825,23 @@ async fn at_both_ends<F: std::future::Future<Output = ()>>(test: impl FnOnce(End
             .await;
         })
         .await;
+    })
+    .await;
+}
+
+/// The person turns the boss itself off at home, Act fully being on: devbox
+/// is still told that it is off, and keeps it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_boss_turned_off_at_home_is_said_to_be_off_on_devbox() {
+    at_both_ends(|e| async move {
+        write_config(&e.boss.overseer, "[oversight]\nenabled = false\n");
+        eventually("kept on devbox that it is off", async || {
+            let kept = e.b.d.store().setting("relayed_off:home/desk:acme").await;
+            kept.unwrap()
+        })
+        .await;
+        let (why, _) = e.b.told().await;
+        assert!(why.contains("needs the person"), "{why}");
     })
     .await;
 }

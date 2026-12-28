@@ -38,8 +38,10 @@
 //!   boss starts or stops acting fully here, and why.
 //! - **Off is never lost.** The Mac owes a machine it told Act fully may be
 //!   on a take that says it is off, until the machine says it kept it
-//!   (`offKept`), however long that takes ([`Pump::owes_off`]). The machine
-//!   keeps it past its hub's restart ([`CrewHub::keep_off`]).
+//!   (`offKept`), however long that takes ([`Pump::owes_off`]), its overseer
+//!   turned off meanwhile or not. The machine keeps it past its hub's restart
+//!   ([`CrewHub::keep_off`]), and no take sent before it says Act fully is on
+//!   again, whichever came first ([`Outbox::off_since`]).
 //! - **Clocks.** How old a take is, is told by two computers' clocks. When
 //!   those are too far apart to tell, no word counts, and it is said to be
 //!   the clocks: the machine can tell a take from the future by itself, and
@@ -114,6 +116,9 @@ const NOTED_FOR: Duration = Duration::from_secs(60);
 /// that fails in a row waiting twice as long as the last, from
 /// [`IDLE_EVERY`].
 const MOST_IDLE: Duration = Duration::from_secs(300);
+/// How lately before a take was refused the machine answered any call, for
+/// the refusal to be its own, not that it couldn't be reached.
+const UP_FOR: Duration = Duration::from_secs(30);
 /// The takes in a row that may fail before a machine is no longer taken
 /// from for what it left the person, until Act fully is in force again.
 const GIVEN_UP_AFTER: u32 = 6;
@@ -135,6 +140,9 @@ const MAX_ANSWER: usize = 4_000;
 /// within a second or so (both keep network time); a Mac clock behind the
 /// machine's only binds the boss sooner.
 const TAKE_AGE: Duration = Duration::from_millis(2_500);
+/// The longest a take may be on its way to the machine, its Mac having given
+/// up on it by then ([`TAKE_WITHIN`]).
+const ON_ITS_WAY: Duration = TAKE_WITHIN.saturating_add(Duration::from_secs(2));
 /// How far ahead of the machine's clock a take's time may be.
 const AHEAD: Duration = Duration::from_millis(1_000);
 /// How long after the last take that showed the two clocks too far apart a
@@ -230,11 +238,14 @@ pub(super) enum Word {
 /// Whether the two computers' clocks alone keep a take from counting: sent
 /// at `sent` by the Mac's, come at `came` by the machine's (both in
 /// milliseconds), its answer back `round` after it was sent. Ahead of the
-/// machine by more than [`AHEAD`]; or too old by its clock ([`TAKE_AGE`])
-/// though the whole way there and back took less.
+/// machine by more than [`AHEAD`]; or too old by its clock ([`TAKE_AGE`]),
+/// and behind it by as much even had the take been on its way there for all
+/// of `round`.
 fn clocks_apart(sent: i64, came: i64, round: Duration) -> bool {
+    let ahead = AHEAD.as_millis() as i64;
     let gap = came.saturating_sub(sent);
-    gap < -(AHEAD.as_millis() as i64) || (gap >= TAKE_AGE.as_millis() as i64 && round < TAKE_AGE)
+    let round = i64::try_from(round.as_millis()).unwrap_or(i64::MAX);
+    gap < -ahead || (gap >= TAKE_AGE.as_millis() as i64 && gap.saturating_sub(round) >= ahead)
 }
 
 /// The setting a machine keeps that `key`'s home said Act fully is off
@@ -393,8 +404,21 @@ pub(crate) struct Outbox {
     taken: HashSet<Uuid>,
     /// When the Mac sent the latest take heard for each (its `sentAt`).
     latest: HashMap<Key, i64>,
+    /// What each home last said of Act fully being off, whatever it said
+    /// since: a take it sent before then never says that it is on.
+    offs: HashMap<Key, SaidOff>,
     /// Wakes the takes held here when something is for their homes.
     wake: Arc<tokio::sync::Notify>,
+}
+
+/// When a home last said Act fully is off.
+#[derive(Debug, Clone, Copy, Default)]
+struct SaidOff {
+    /// The latest it was sent, by the home's clock.
+    sent: Option<i64>,
+    /// When the last one came that doesn't say when it was sent in a way
+    /// to go by, and what it says: nothing, or a time still to come here.
+    undated: Option<(Option<i64>, Instant)>,
 }
 
 /// A decision call waiting for its home's answer: whose it is, and the
@@ -552,6 +576,41 @@ impl Outbox {
                 let _ = w.tx.send(Err(why.clone()));
             }
         }
+    }
+
+    /// `key`'s home said Act fully is off, in a take sent at `sent`, by a
+    /// clock that is ahead of this computer's or not.
+    fn said_off(&mut self, key: &Key, sent: Option<i64>, ahead: bool) {
+        let off = self.offs.entry(key.clone()).or_default();
+        match sent.filter(|_| !ahead) {
+            Some(at) => off.sent = off.sent.max(Some(at)),
+            None => off.undated = Some((sent, Instant::now())),
+        }
+    }
+
+    /// Whether `key`'s home said Act fully is off after it sent a take at
+    /// `sent`, which came at `came`: however late that was heard, and
+    /// whatever was heard since, the take doesn't say it is on.
+    fn off_since(&self, key: &Key, sent: Option<i64>, came: Instant) -> bool {
+        self.offs.get(key).is_some_and(|off| {
+            let before = |at: i64| sent.is_none_or(|s| s <= at);
+            off.sent.is_some_and(before)
+                // Its own clock still tells the two apart, for as long as a
+                // take may be on its way: for longer, one put right since
+                // would count for nothing until it caught up.
+                || off.undated.is_some_and(|(at, heard)| {
+                    came <= heard || (heard.elapsed() < ON_ITS_WAY && at.is_some_and(before))
+                })
+        })
+    }
+
+    /// What `key`'s sessions here spent couldn't be read: its home's word
+    /// ends. One that Act fully is off, heard meanwhile, stays that.
+    fn unread(&mut self, key: &Key) {
+        if let Some(l) = self.last.get_mut(key).filter(|l| l.said != Said::Off) {
+            l.said = Said::Unsettled;
+        }
+        self.end(key);
     }
 
     /// Keeps what `key`'s home `said` in a take it sent at `sent`, unless a
@@ -778,12 +837,7 @@ impl CrewHub {
                         }
                     }
                 }
-                None => {
-                    if let Some(l) = out.last.get_mut(&key) {
-                        l.said = Said::Unsettled;
-                    }
-                    out.end(&key);
-                }
+                None => out.unread(&key),
             }
         }
     }
@@ -944,7 +998,10 @@ impl CrewHub {
             // clock that jumps back makes its takes look late for as long:
             // Act fully there lapses within FRESH, which fails safe.
             let latest = out.latest.get(&key).copied();
-            let stale = sent_at.is_some_and(|at| latest.is_some_and(|l| at < l));
+            // One that says it is on is also stale once its home said, after
+            // it, that it is off, though that came too late to be the latest.
+            let stale = sent_at.is_some_and(|at| latest.is_some_and(|l| at < l))
+                || (on && out.off_since(&key, sent_at, came));
             // Only a take sent lately counts as the latest: one from the future
             // would hold off every take after it.
             if let Some(at) = sent_at.filter(|_| !stale && age.is_some()) {
@@ -965,7 +1022,17 @@ impl CrewHub {
                 // older home doesn't say which: taken as off.
                 let unsettled = input["why"].as_str() == Some(UNCONFIRMED)
                     || (on && from.is_some() && here.is_none());
-                if let Some(at) = sent_at.filter(|_| ours && age.is_some()) {
+                // From the future, its time is none to go by.
+                let ahead = age.is_none() && sent_at.is_some_and(|at| at > now.timestamp_millis());
+                if ours && !unsettled && (age.is_some() || !on) {
+                    out.said_off(&key, sent_at, ahead);
+                }
+                if ours && on && ahead {
+                    // On there, by a clock too far ahead for it to count: an
+                    // earlier word that it is off no longer holds, and it is
+                    // the clocks that nothing counts for ([`Outbox::word`]).
+                    out.keep(&key, now.timestamp_millis(), Said::Full);
+                } else if let Some(at) = sent_at.filter(|_| ours && age.is_some()) {
                     let said = match unsettled {
                         true => Said::Unsettled,
                         false => Said::Off,
@@ -1129,9 +1196,11 @@ impl CrewHub {
             };
             read.insert(key.clone());
             let Some(value) = value else { continue };
+            let sent = value["sentAt"].as_i64().unwrap_or(0);
             let mut out = self.relayed.lock();
+            out.said_off(&key, Some(sent), false);
             out.last.entry(key.clone()).or_insert_with(|| Last {
-                sent: value["sentAt"].as_i64().unwrap_or(0),
+                sent,
                 came: Instant::now(),
                 said: Said::Off,
                 home: None,
@@ -1406,6 +1475,15 @@ struct Pump {
     unreached: Option<Instant>,
     /// The takes in a row that were refused ([`Taken::Refused`]).
     refused: u32,
+    /// The takes in a row that said Act fully is off, and were answered with
+    /// nothing of it being kept: an older machine's Desk holds that in memory
+    /// alone. Told now and then until it is updated, and keeps it.
+    unkept: u32,
+    /// When the last take was begun, if Act fully wasn't in force for it.
+    idled: Option<Instant>,
+    /// When the machine last answered any grant's call, as last looked at
+    /// ([`Self::reached`]).
+    up: Option<Instant>,
     /// The machine may think Act fully is on: a take was begun, and none
     /// since that said it is off was kept there. Owed until one is, however
     /// long, each try waiting longer ([`idle_after`]).
@@ -1423,9 +1501,9 @@ struct Ended {
     says: bool,
     /// It said Act fully is off, not only that it isn't confirmed.
     off: bool,
-    /// Its answer's status, and whether the machine kept that it is off;
-    /// none when no answer came.
-    answer: Option<(ServedStatus, bool)>,
+    /// Its answer's status, and whether the machine kept that it is off, if
+    /// it says (an older one doesn't); none when no answer came.
+    answer: Option<(ServedStatus, Option<bool>)>,
     /// It handed notices for the person.
     notes: bool,
 }
@@ -1604,12 +1682,20 @@ impl Pump {
             || self.owes_off
             || self.noting.is_some_and(|until| now < until)
             || (left && self.failed < GIVEN_UP_AFTER);
+        // Once it is in force, the first take isn't put off for longer than
+        // [`IDLE_EVERY`] after the last take before it, however long that
+        // one had the next wait (it was refused, or its machine is an older
+        // one).
+        let put_off = in_force
+            && self
+                .idled
+                .is_some_and(|began| now.saturating_duration_since(began) >= IDLE_EVERY);
         match self.busy {
             true => {
                 (lapsed && self.holding.is_some())
                     || (in_force && self.overdue.is_some_and(|at| now >= at))
             }
-            false => lapsed || (wanted && now >= self.next),
+            false => lapsed || (wanted && (now >= self.next || put_off)),
         }
     }
 
@@ -1618,6 +1704,7 @@ impl Pump {
         self.busy = true;
         self.holding = hold.then_some(now + OVERDUE);
         self.overdue = in_force.then_some(now + OVERDUE);
+        self.idled = (!in_force).then_some(now);
         self.owes_off = true;
         self.took += 1;
         self.took
@@ -1648,8 +1735,12 @@ impl Pump {
                         self.unreached = None;
                     }
                 }
-                if t.off && status == ServedStatus::Ok && off_kept {
-                    self.owes_off = false;
+                if t.off && status == ServedStatus::Ok {
+                    self.owes_off = off_kept != Some(true);
+                    self.unkept = match off_kept {
+                        Some(_) => 0,
+                        None => self.unkept.saturating_add(1),
+                    };
                 }
             }
             None => {
@@ -1673,15 +1764,26 @@ impl Pump {
             Taken::Refused if in_force => started + refused_after(self.refused),
             Taken::Unreached if in_force => started + TAKE_EVERY * 3,
             Taken::Reported | Taken::Unreached | Taken::Answered | Taken::Refused => {
-                started + idle_after(self.failed.max(self.refused))
+                // What it left the person isn't waited longer for.
+                let noted = self.notes_waiting || self.noting.is_some_and(|until| started < until);
+                let unkept = if noted { 0 } else { self.unkept };
+                started + idle_after(self.failed.max(self.refused).max(unkept))
             }
         }
     }
 
     /// The machine answered a call `at`, a take or any other: one that
     /// couldn't be reached since is taken from again now, given up on or not.
+    /// Not where it answered other calls all along ([`UP_FOR`]) and refused
+    /// this grant's takes: that is its answer to them.
     fn reached(&mut self, at: Instant, now: Instant) {
-        if self.unreached.is_some_and(|u| at > u) {
+        let up = self.up.replace(at);
+        let refuses = self.refused > 0
+            && self
+                .unreached
+                .zip(up)
+                .is_some_and(|(u, up)| u.saturating_duration_since(up) < UP_FOR);
+        if !refuses && self.unreached.is_some_and(|u| at > u) {
             self.failed = 0;
             self.refused = 0;
             self.unreached = None;
@@ -1708,6 +1810,9 @@ impl Default for Pump {
             failed: 0,
             unreached: None,
             refused: 0,
+            unkept: 0,
+            idled: None,
+            up: None,
             owes_off: false,
             apart: false,
         }
@@ -1867,6 +1972,8 @@ pub(crate) async fn pump_loop(crew: Arc<CrewHub>, cancel: CancellationToken) {
     let told: Arc<Mutex<Told>> = Arc::default();
     let lost: Arc<Mutex<Unanswered>> = Arc::default();
     let links: Links = Arc::default();
+    // Who last took from each machine's grant.
+    let mut took: HashMap<(String, String), (Arc<AgentService>, Oversight)> = HashMap::new();
     let mut tick = tokio::time::interval(TAKE_EVERY / 4);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -1906,6 +2013,7 @@ pub(crate) async fn pump_loop(crew: Arc<CrewHub>, cancel: CancellationToken) {
             continue;
         }
         let mut seen = HashSet::new();
+        let mut from = Vec::new();
         for (service, o) in crew.overseers() {
             let agent = service.agent_id.as_str().to_string();
             let grants = crew.machine_grants_of(&agent, &o);
@@ -1915,41 +2023,59 @@ pub(crate) async fn pump_loop(crew: Arc<CrewHub>, cancel: CancellationToken) {
             let in_force = crew.relay_in_force(&agent, &o);
             for k in grants {
                 seen.insert(k.clone());
-                let (hold, seq) = {
-                    let now = Instant::now();
-                    let mut pumps = pumps.lock();
-                    // One take held per machine, so the courier's turns
-                    // there stay free for its other calls.
-                    let other_holds = pumps
-                        .iter()
-                        .any(|(other, p)| other.0 == k.0 && *other != k && p.holding.is_some());
-                    let p = pumps.entry(k.clone()).or_default();
-                    if let Some(at) = crew.machine_reached(&k.0) {
-                        p.reached(at, now);
-                    }
-                    if !p.due(in_force, now) {
-                        continue;
-                    }
-                    let hold = in_force && !other_holds;
-                    (hold, p.begin(now, in_force, hold))
-                };
-                tokio::spawn(take(
-                    Arc::clone(&crew),
-                    Arc::clone(&service),
-                    o.clone(),
-                    k,
-                    in_force,
-                    (hold, seq),
-                    Arc::clone(&pumps),
-                    Arc::clone(&told),
-                    Arc::clone(&lost),
-                    Arc::clone(&links),
-                ));
+                from.push((Arc::clone(&service), o.clone(), k, in_force));
             }
         }
-        // A machine's grant no overseer here takes from now: dropped. Its
-        // machine stops holding it within [`FRESH`].
-        pumps.lock().retain(|k, p| seen.contains(k) || p.busy);
+        // A machine's grant no overseer here takes from now (it was turned
+        // off, or its group names the machine no more): dropped, once the
+        // machine was told that Act fully is off there, by the one that last
+        // took from it, which no longer acts fully whatever it did then.
+        {
+            let mut pumps = pumps.lock();
+            pumps.retain(|k, p| seen.contains(k) || p.busy || p.owes_off);
+            took.retain(|k, _| pumps.contains_key(k));
+            for k in pumps.keys().filter(|k| !seen.contains(*k)) {
+                let Some((service, o)) = took.get(k) else {
+                    continue;
+                };
+                let mut o: Oversight = o.clone();
+                o.level = Level::Act;
+                from.push((Arc::clone(service), o, k.clone(), false));
+            }
+        }
+        for (service, o, k, in_force) in from {
+            let (hold, seq) = {
+                let now = Instant::now();
+                let mut pumps = pumps.lock();
+                // One take held per machine, so the courier's turns there
+                // stay free for its other calls.
+                let other_holds = pumps
+                    .iter()
+                    .any(|(other, p)| other.0 == k.0 && *other != k && p.holding.is_some());
+                let p = pumps.entry(k.clone()).or_default();
+                if let Some(at) = crew.machine_reached(&k.0) {
+                    p.reached(at, now);
+                }
+                if !p.due(in_force, now) {
+                    continue;
+                }
+                let hold = in_force && !other_holds;
+                (hold, p.begin(now, in_force, hold))
+            };
+            took.insert(k.clone(), (Arc::clone(&service), o.clone()));
+            tokio::spawn(take(
+                Arc::clone(&crew),
+                service,
+                o,
+                k,
+                in_force,
+                (hold, seq),
+                Arc::clone(&pumps),
+                Arc::clone(&told),
+                Arc::clone(&lost),
+                Arc::clone(&links),
+            ));
+        }
     }
 }
 
@@ -2100,11 +2226,10 @@ async fn take(
                 in_force,
                 says,
                 off: !says && !unconfirmed,
-                // An older machine doesn't say whether it kept it.
                 answer: got
                     .as_ref()
                     .ok()
-                    .map(|a| (a.status, a.body["offKept"].as_bool() != Some(false))),
+                    .map(|a| (a.status, a.body["offKept"].as_bool())),
                 notes: !notes.is_empty(),
             };
             p.ended(&ended, Instant::now());
@@ -2490,7 +2615,12 @@ mod tests {
     }
 
     /// One take of `p` begun at `at` and ended as `answer` says.
-    fn takes(p: &mut Pump, at: Instant, in_force: bool, answer: Option<(ServedStatus, bool)>) {
+    fn takes(
+        p: &mut Pump,
+        at: Instant,
+        in_force: bool,
+        answer: Option<(ServedStatus, Option<bool>)>,
+    ) {
         assert!(p.due(in_force, at), "a take is due");
         p.begin(at, in_force, false);
         let ended = Ended {
@@ -2513,7 +2643,7 @@ mod tests {
 
     #[test]
     fn off_is_owed_to_a_machine_until_it_keeps_it_however_long_it_isnt_reached() {
-        const OK: Option<(ServedStatus, bool)> = Some((ServedStatus::Ok, true));
+        const OK: Option<(ServedStatus, Option<bool>)> = Some((ServedStatus::Ok, Some(true)));
         let t0 = Instant::now();
         let mut p = Pump {
             next: t0,
@@ -2537,9 +2667,14 @@ mod tests {
         // Reached again: due at once, and until it says it kept it.
         let back = at + TAKE_EVERY;
         p.reached(back, back);
-        takes(&mut p, back, false, Some((ServedStatus::Refused, true)));
+        takes(
+            &mut p,
+            back,
+            false,
+            Some((ServedStatus::Refused, Some(true))),
+        );
         at = p.next;
-        takes(&mut p, at, false, Some((ServedStatus::Ok, false)));
+        takes(&mut p, at, false, Some((ServedStatus::Ok, Some(false))));
         at = p.next;
         takes(&mut p, at, false, OK);
         assert!(!p.owes_off);
@@ -2560,7 +2695,8 @@ mod tests {
 
     #[test]
     fn a_machine_that_refuses_takes_is_taken_from_less_and_less_often() {
-        const REFUSED: Option<(ServedStatus, bool)> = Some((ServedStatus::Refused, true));
+        const REFUSED: Option<(ServedStatus, Option<bool>)> =
+            Some((ServedStatus::Refused, Some(true)));
         let mut at = Instant::now();
         let mut p = Pump {
             next: at,
@@ -2575,14 +2711,121 @@ mod tests {
         assert_eq!(waits, [2, 2, 4, 8, 10, 10, 10]);
         // Its own refusal isn't it being reached; any call it does is.
         let next = p.next;
-        p.reached(at - Duration::from_secs(11), at - Duration::from_secs(1));
+        p.reached(at - UP_FOR * 2, at - Duration::from_secs(1));
         assert_eq!(p.next, next);
         p.reached(at - Duration::from_secs(1), at - Duration::from_secs(1));
         assert_eq!((p.refused, p.next), (0, at - Duration::from_secs(1)));
         // One answered starts the count again.
         p.refused = 5;
-        takes(&mut p, at, true, Some((ServedStatus::Ok, true)));
+        takes(&mut p, at, true, Some((ServedStatus::Ok, Some(true))));
         assert_eq!(p.refused, 0);
+    }
+
+    #[test]
+    fn an_older_machine_that_keeps_nothing_is_told_off_now_and_then() {
+        // What a Desk there that doesn't say it kept it answers.
+        const OLDER: Option<(ServedStatus, Option<bool>)> = Some((ServedStatus::Ok, None));
+        let mut at = Instant::now();
+        let mut p = Pump {
+            next: at,
+            ..Pump::default()
+        };
+        takes(&mut p, at, true, OLDER);
+        let mut waits = Vec::new();
+        at = p.next;
+        for _ in 0..12 {
+            takes(&mut p, at, false, OLDER);
+            assert!(p.owes_off, "it may lose it");
+            waits.push(p.next - at);
+            at = p.next;
+        }
+        assert!(waits.windows(2).all(|w| w[0] <= w[1]), "{waits:?}");
+        assert_eq!(waits.last(), Some(&MOST_IDLE), "slowly");
+        // Turned on meanwhile: that isn't waited for as long.
+        let last = at - MOST_IDLE;
+        assert!(!p.due(false, last + IDLE_EVERY));
+        assert!(p.due(true, last + IDLE_EVERY));
+        // One that says it couldn't keep it is told again soon.
+        takes(&mut p, at, false, Some((ServedStatus::Ok, Some(false))));
+        assert!(p.owes_off);
+        assert_eq!(p.next, at + IDLE_EVERY);
+        at = p.next;
+        // Updated: kept, and no more.
+        takes(&mut p, at, false, Some((ServedStatus::Ok, Some(true))));
+        assert!(!p.owes_off);
+        assert!(!p.due(false, at + MOST_IDLE * 2));
+    }
+
+    #[test]
+    fn act_fully_turned_on_is_said_soon_however_long_takes_were_put_off() {
+        let mut at = Instant::now();
+        let mut p = Pump {
+            next: at,
+            ..Pump::default()
+        };
+        takes(&mut p, at, true, Some((ServedStatus::Ok, Some(true))));
+        at = p.next;
+        let mut last = at;
+        for _ in 0..6 {
+            takes(
+                &mut p,
+                at,
+                false,
+                Some((ServedStatus::Refused, Some(false))),
+            );
+            last = at;
+            at = p.next;
+        }
+        assert_eq!(p.next, last + MOST_IDLE, "put off");
+        assert!(!p.due(false, last + IDLE_EVERY));
+        assert!(p.due(true, last + IDLE_EVERY));
+        assert!(!p.due(true, last + TAKE_EVERY), "not over and over");
+    }
+
+    #[test]
+    fn another_grants_answers_dont_have_one_the_machine_refuses_ask_over_and_over() {
+        const REFUSED: Option<(ServedStatus, Option<bool>)> =
+            Some((ServedStatus::Refused, Some(true)));
+        let t0 = Instant::now();
+        let new = || Pump {
+            next: t0,
+            ..Pump::default()
+        };
+        // Both on one machine: it answers one's takes, and refuses the
+        // other's, for ten minutes.
+        let (mut answered, mut refused) = (new(), new());
+        let mut up = None;
+        let mut asked = 0;
+        for s in 0..600 {
+            let now = t0 + TAKE_EVERY * s;
+            for p in [&mut answered, &mut refused] {
+                if let Some(at) = up {
+                    p.reached(at, now);
+                }
+            }
+            if answered.due(true, now) {
+                takes(
+                    &mut answered,
+                    now,
+                    true,
+                    Some((ServedStatus::Ok, Some(true))),
+                );
+                up = Some(now);
+            }
+            if refused.due(false, now) {
+                takes(&mut refused, now, false, REFUSED);
+                asked += 1;
+            }
+        }
+        assert_eq!(refused.refused, asked);
+        assert!((2..8).contains(&asked), "{asked} times");
+        // The link was down, so it was Desk that refused both: once the
+        // machine answers either, the other is taken from at once.
+        let down = t0 + TAKE_EVERY * 600 + MOST_IDLE;
+        takes(&mut refused, down, false, REFUSED);
+        let back = down + TAKE_EVERY * 5;
+        refused.reached(back, back);
+        assert!(refused.due(false, back));
     }
 
     #[test]
@@ -2593,6 +2836,8 @@ mod tests {
         assert!(clocks_apart(2_000, 0, quick));
         // The same take on a link that took that long: the link.
         assert!(!clocks_apart(0, 3_000, Duration::from_secs(3)));
+        // Slow both ways, the clocks 0.2 s apart: the link too.
+        assert!(!clocks_apart(0, 2_600, Duration::from_millis(2_450)));
         // Near enough, either way.
         assert!(!clocks_apart(0, 2_499, quick));
         assert!(!clocks_apart(1_000, 0, quick));
@@ -2703,6 +2948,50 @@ mod tests {
         out.last.get_mut(&key).unwrap().came -= FRESH;
         assert_eq!(out.word(&key), missing, "and nothing since");
         assert!(out.last[&key].home.is_some(), "what it counted is kept");
+    }
+
+    #[test]
+    fn a_take_sent_before_off_was_said_never_says_it_is_on() {
+        let key = (SARAH.to_string(), "acme".to_string());
+        let mut out = Outbox::default();
+        let came = Instant::now();
+        assert!(!out.off_since(&key, Some(10), came), "never said off");
+        out.said_off(&key, Some(20), false);
+        out.keep(&key, 20, Said::Off);
+        // Something later heard meanwhile, or an earlier off heard late,
+        // makes no difference to it.
+        out.keep(&key, 30, Said::Full);
+        out.said_off(&key, Some(5), false);
+        assert!(out.off_since(&key, Some(10), came));
+        assert!(out.off_since(&key, Some(20), came), "at once: off");
+        assert!(!out.off_since(&key, Some(21), came), "on again since");
+        // One whose time is none to go by: by when each came.
+        std::thread::sleep(Duration::from_millis(5));
+        out.said_off(&key, None, false);
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(out.off_since(&key, Some(40), came));
+        assert!(!out.off_since(&key, Some(40), Instant::now()));
+        // Or, for a while, by the clock it was sent by, though that is ahead:
+        // a take sent before it may come after it.
+        out.said_off(&key, Some(5_000), true);
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(out.off_since(&key, Some(4_000), Instant::now()));
+        assert!(!out.off_since(&key, Some(6_000), Instant::now()));
+        out.offs.get_mut(&key).unwrap().undated = Some((Some(5_000), came - ON_ITS_WAY));
+        assert!(!out.off_since(&key, Some(4_000), Instant::now()));
+    }
+
+    #[test]
+    fn off_stays_off_when_what_was_spent_cant_be_read() {
+        let key = (SARAH.to_string(), "acme".to_string());
+        let mut out = Outbox::default();
+        out.homes.insert(key.clone(), home(3.0, 4.0, &[]));
+        out.keep(&key, 10, Said::Full);
+        out.unread(&key);
+        assert_eq!(out.word(&key), Word::Missing(HeldBack::Settling));
+        out.keep(&key, 20, Said::Off);
+        out.unread(&key);
+        assert_eq!(out.word(&key), Word::Off);
     }
 
     #[test]

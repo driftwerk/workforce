@@ -7763,13 +7763,20 @@ impl Desk {
         // said, and so does a merge or push a boss acting fully holds
         // ([`Self::ship_check`]), or asks its boss of it; otherwise the call
         // is watched (when loops are).
+        let mut unread = None;
         let shipped = match &hook {
             Hook::ToolStart {
                 tool, call, input, ..
             } => match self.breaker_tool(id, tool) {
                 Some(why) => Some(charge::ServedCheck::Deny(why)),
                 None if unheard.is_some() => unheard,
-                None => self.ship_check_by(id, &call.tool, input, until).await,
+                None => match self.ship_check_by(id, &call.tool, input, until).await {
+                    charge::Shipped::Checked(checked) => checked,
+                    charge::Shipped::NotFully(boss) => {
+                        unread = Some(boss);
+                        None
+                    }
+                },
             },
             _ => None,
         };
@@ -7790,6 +7797,27 @@ impl Desk {
                 self.served_check(id, &call.tool, input, until).await
             }
             _ => None,
+        };
+        // A served boss's merge or push passed over above, as that boss
+        // didn't act fully just then, and about to run all the same: checked
+        // now. One the person allowed is theirs, unless it acts fully now.
+        let late = match (&hook, unread) {
+            (Hook::ToolStart { call, input, .. }, Some(boss))
+                if served.is_none()
+                    && crate::grant::is_served(&boss)
+                    && (!allowed || self.acts_fully(&boss)) =>
+            {
+                self.ship_check_late(id, &call.tool, input, &boss, until)
+                    .await
+            }
+            _ => None,
+        };
+        let (held, asked) = match late {
+            Some(charge::ServedCheck::Deny(why) | charge::ServedCheck::Wait(why)) => {
+                (Some(why), None)
+            }
+            Some(charge::ServedCheck::Ask(why)) => (None, Some(why)),
+            None => (held, asked),
         };
         let answer = move || match (held, asked, allowed, served) {
             (Some(why), ..) => claude::deny_call(&why),
