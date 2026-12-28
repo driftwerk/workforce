@@ -281,4 +281,36 @@ mod tests {
             assert!(!passing(&state), "{}", state.code());
         }
     }
+
+    /// DW-1302: a connection refused, or lost before the server answered,
+    /// is kept as lost and may pass.
+    #[tokio::test]
+    async fn a_connection_refused_or_lost_is_kept_as_lost() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let refused = tokio_postgres::connect(
+            &format!("host=127.0.0.1 port={port} user=nobody connect_timeout=5"),
+            tokio_postgres::NoTls,
+        )
+        .await
+        .map(|_| ())
+        .expect_err("nothing listens there");
+        assert!(lost(&refused), "{refused}");
+        assert!(matches!(
+            PostgresError::from(refused),
+            PostgresError::Connection(_)
+        ));
+
+        let (ours, theirs) = tokio::io::duplex(64);
+        drop(theirs);
+        let cut = tokio_postgres::Config::new()
+            .user("nobody")
+            .connect_raw(ours, tokio_postgres::NoTls)
+            .await
+            .map(|_| ())
+            .expect_err("the server went before it answered");
+        assert!(is_transient(&cut), "{cut}");
+        assert!(PostgresError::from(cut).is_transient());
+    }
 }
