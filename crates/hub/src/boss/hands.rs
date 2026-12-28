@@ -48,7 +48,7 @@ use crate::hub_core::subscriptions::CliKind;
 use crate::live_turns::{Ending, Shown, Unfreed};
 use crate::quick_reply::QuickTo;
 use crate::serve::AgentService;
-use crate::session_turn_claim::{held, SessionTurnClaim};
+use crate::session_turn_claim::SessionTurnClaim;
 use crate::turn_loop::{Compactor, Pass};
 
 /// The session metadata key of where the conversation's context stood when
