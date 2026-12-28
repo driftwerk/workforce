@@ -3692,7 +3692,7 @@ async fn watch_children(store: &dyn BossStore) {
 }
 
 async fn watch_lanes(store: &dyn BossStore) {
-    let main = conversation(store, &unique("kingsley"), "main").await;
+    let main = conversation(store, &unique("the-person"), "main").await;
     let watch = store
         .ensure_watch(Uuid::new_v4(), &main, "watch-row")
         .await
@@ -5047,6 +5047,57 @@ mod postgres {
                     );
                 }
             }
+        })
+        .await;
+    }
+
+    /// A notice recorded for Watch while main's is handed to it fails the
+    /// hand on the unique dedupe: it is handed again, once, and settles.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_hand_to_watch_raced_by_watch_s_own_record_is_handed_again() {
+        on_postgres(|store, _, pool, _| async move {
+            let main = conversation(&*store, &unique("the-person"), "main").await;
+            let watch = store
+                .ensure_watch(Uuid::new_v4(), &main, "watch-row")
+                .await
+                .unwrap();
+            store
+                .record(&notice(main.id, NoticeKind::TurnEnd, "ended"))
+                .await
+                .unwrap();
+            pool.get()
+                .await
+                .unwrap()
+                .batch_execute(
+                    "CREATE SEQUENCE boss.raced; \
+                     CREATE FUNCTION boss.raced() RETURNS trigger LANGUAGE plpgsql AS $$ \
+                     BEGIN \
+                         IF nextval('boss.raced') = 1 THEN \
+                             INSERT INTO boss.inbox (conversation, kind, source, about, dedupe, text, at) \
+                             VALUES (NEW.conversation, NEW.kind, NEW.source, NEW.about, NEW.dedupe, NEW.text, NEW.at); \
+                         END IF; \
+                         RETURN NEW; \
+                     END $$; \
+                     CREATE TRIGGER raced BEFORE UPDATE ON boss.inbox FOR EACH ROW \
+                     WHEN (OLD.conversation <> NEW.conversation) EXECUTE FUNCTION boss.raced();",
+                )
+                .await
+                .unwrap();
+
+            assert_eq!(store.hand_to_watch(main.id, watch.id).await.unwrap(), 1);
+            let raced: i64 = pool
+                .get()
+                .await
+                .unwrap()
+                .query_one("SELECT last_value FROM boss.raced", &[])
+                .await
+                .unwrap()
+                .get(0);
+            assert_eq!(raced, 2, "raced once, then handed again");
+            assert!(store.pending(main.id, 10).await.unwrap().is_empty());
+            let handed = store.pending(watch.id, 10).await.unwrap();
+            assert_eq!(handed.len(), 1, "{handed:?}");
+            assert_eq!(handed[0].notice.dedupe, "ended");
         })
         .await;
     }

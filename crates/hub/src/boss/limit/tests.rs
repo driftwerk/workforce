@@ -608,6 +608,35 @@ async fn watch_hears_the_limit_crossed_and_the_go_on_beside_main() {
         .any(|t| t.starts_with("The person said go on")));
 }
 
+/// Watch's copy of a limit crossed failing keeps nothing from the person:
+/// they are told, and asked whether it goes on, all the same.
+#[tokio::test]
+async fn the_person_hears_the_limit_crossed_though_watch_can_t_be_told() {
+    let store = Arc::new(MemoryBossStore::default());
+    let install = Install::new(store.clone(), None);
+    let (a, limits) = install.replica();
+    let c = install.conversation().await;
+    let watch = install
+        .store()
+        .ensure_watch(Uuid::new_v4(), &c, "watch-row")
+        .await
+        .unwrap();
+    read(&a, 96.0);
+    store.fail_records(1);
+    assert!(matches!(
+        limits.before_round(&c).await.unwrap(),
+        Round::Run(_)
+    ));
+    let said = install.told.said();
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert_eq!(install.told.cards.lock().len(), 1, "a go-on card");
+    assert_eq!(install.limit_notices(c.id).await.len(), 1);
+    assert!(
+        install.limit_notices(watch.id).await.is_empty(),
+        "Watch's copy was what failed"
+    );
+}
+
 #[tokio::test]
 async fn going_on_lifts_the_start_refusal_and_a_limit_pause() {
     let install = Install::new(memory(), Some((95.0, Some(false))));

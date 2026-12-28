@@ -52,19 +52,15 @@ pub(crate) async fn kept_up(
     Ok(())
 }
 
-/// Lifts `watch`'s pause for channels off, and wakes it for what waited.
+/// Lifts `watch`'s pause for channels off, or a Stop of its own, as its
+/// pause is main's (DW-1302 §3.3), and wakes it for what waited.
 async fn watch_back(bosses: &Bosses, watch: &Conversation) -> Result<()> {
-    let paused = watch
-        .pause
-        .as_ref()
-        .is_some_and(|p| p.why == PauseWhy::Channels);
-    if paused
-        && bosses
-            .store
-            .resume(watch.id, &[PauseWhy::Channels])
-            .await?
-            .is_some()
-    {
+    const ITS_OWN: [PauseWhy; 2] = [PauseWhy::Channels, PauseWhy::Stop];
+    let paused = [&watch.pause, &watch.beneath]
+        .into_iter()
+        .flatten()
+        .any(|p| ITS_OWN.contains(&p.why));
+    if paused && bosses.store.resume(watch.id, &ITS_OWN).await?.is_some() {
         bosses.bus.kick(watch.id).await;
     }
     Ok(())

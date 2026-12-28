@@ -572,22 +572,22 @@ impl Limits {
                 .record_unless(&crossed, &crossings_of(held), &told)
                 .await?;
             if recorded.is_some() {
-                self.watch_told(&main, &crossed).await?;
                 let watches = self.store.watches(main.id).await?.len();
                 let items = super::work::held(self.store.as_ref(), &main).await?;
                 let text = crossed_words(held, r.running, watches, next_up(&items), now, tz);
                 let what = held.until.timestamp().to_string();
                 self.ask_go_on(&main, card_key(main.id, &what), text.clone())
                     .await;
-                self.say(&main, text, crossed.dedupe).await;
+                self.say(&main, text, crossed.dedupe.clone()).await;
+                self.watch_told(main.id, &crossed).await;
             }
         }
         if let Some(budget) = &r.budget {
             let crossed = budget_crossing(main.id, budget, now, tz);
             if self.store.record(&crossed).await?.is_some() {
-                self.watch_told(&main, &crossed).await?;
-                self.say(&main, budget_words(budget, now, tz), crossed.dedupe)
+                self.say(&main, budget_words(budget, now, tz), crossed.dedupe.clone())
                     .await;
+                self.watch_told(main.id, &crossed).await;
             }
         }
         Ok(Round::Run(r.work))
@@ -595,17 +595,24 @@ impl Limits {
 
     /// Keeps `told`, of the person's limit and recorded for their family,
     /// for `main`'s Watch too, which drives the sessions the limit holds
-    /// back (DW-1302 §3.2): once, however often told.
-    async fn watch_told(&self, main: &Conversation, told: &NewNotice) -> Result<()> {
-        if let Some(watch) = super::channels::watching(self.store.as_ref(), main.id).await? {
-            self.store
-                .record(&NewNotice {
-                    conversation: watch.id,
-                    ..told.clone()
-                })
-                .await?;
+    /// back (DW-1302 §3.2): once, however often told. After the person is
+    /// told, as what Watch misses of it is said rather than kept from them.
+    async fn watch_told(&self, main: Uuid, told: &NewNotice) {
+        let store = self.store.as_ref();
+        let kept = async {
+            if let Some(watch) = super::channels::watching(store, main).await? {
+                store
+                    .record(&NewNotice {
+                        conversation: watch.id,
+                        ..told.clone()
+                    })
+                    .await?;
+            }
+            Ok::<_, eyre::Report>(())
+        };
+        if let Err(e) = kept.await {
+            tracing::warn!(conversation = %main, dedupe = %told.dedupe, error = %format!("{e:#}"), "Watch wasn't told of the person's limit: it hears of it next time");
         }
-        Ok(())
     }
 
     /// `c`'s main: itself, or the one it runs beside.
@@ -674,6 +681,7 @@ impl Limits {
             .ok_or_else(|| eyre!("the boss {} is gone", c.key.agent))?;
         let (now, tz) = (Utc::now(), self.hub.timezone());
         let until = r.held.as_ref().map(|h| h.until);
+        let mut told = None;
         if let Some(until) = until {
             self.store.go_on(id, Some(until)).await?;
             let said = notice(
@@ -686,7 +694,7 @@ impl Limits {
                 now,
             );
             self.store.record(&said).await?;
-            self.watch_told(&self.main_of(&c).await?, &said).await?;
+            told = Some(said);
         }
         if c.pause.as_ref().is_some_and(|p| p.why == PauseWhy::Runaway) {
             self.hub.release(&c, &r.work);
@@ -706,6 +714,9 @@ impl Limits {
                 self.hub.release(&other, &r.work);
             }
             self.lift_by(&other, &going, LiftedBy::GoOn).await?;
+        }
+        if let Some(said) = &told {
+            self.watch_told(c.root(), said).await;
         }
         let going = until.map(|u| {
             format!(

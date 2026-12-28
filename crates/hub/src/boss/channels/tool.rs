@@ -110,6 +110,7 @@ impl ChannelTool {
             (Act::List, _) => list(&r, input).await,
             (Act::Tell, true) => tell_main_of(&r, input).await,
             (Act::Read, true) => read(&r, r.main.id, SeedScope::Main, input),
+            (_, true) if r.c.is_watch() => Err(WATCH_ACTS_ITSELF.into()),
             (_, true) => Err("Only your main conversation does that: tell Watch what you need with crew.channel tell and wake: true.".into()),
             (Act::Open | Act::Hand | Act::Promote | Act::Move, false) => Err(RETIRED.into()),
             (Act::Take, false) => taken(&r, input).await,
@@ -199,6 +200,8 @@ async fn tell_main_of(r: &Reached<'_>, input: &Value) -> Result<String, String> 
 }
 
 /// What Watch is answered when it would tell main something.
+const WATCH_ACTS_ITSELF: &str = "Not done: that is main's, and main hears only the person. Act on what you watch yourself: start and steer helpers with crew.helper.";
+
 const WATCH_TELLS_NOTHING: &str = "Not told: main hears only the person, and its board shows what you do. Act on it yourself, and tell the person only what is theirs.";
 
 /// What was said lately in the conversation `id`, since the `since` given.

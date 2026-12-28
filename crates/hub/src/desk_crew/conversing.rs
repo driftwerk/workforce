@@ -1042,9 +1042,15 @@ impl CrewHub {
         if done && named.is_empty() {
             crate::boss::helpers::one_answer(store, c, &answered).await?;
         }
-        let answers = given
-            .as_ref()
-            .is_some_and(|n| crate::boss::work::asks::given_this_turn(c, n));
+        let answers = match &given {
+            Some(n) if crate::boss::work::asks::given_this_turn(c, n) => true,
+            _ => crate::boss::dm::answered_elsewhere(store, c)
+                .await
+                .map_err(|e| {
+                    tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "whether a boss answers the person couldn't be read");
+                    UNTOLD.to_string()
+                })?,
+        };
         let word = Word {
             text: text.to_string(),
             thread: thread.clone(),
@@ -1345,13 +1351,14 @@ impl CrewHub {
                     .map(String::as_str)
                     .chain(about.as_deref())
                     .collect();
-                let to = crate::boss::channels::acting_on(bosses.store.as_ref(), c.id, &abouts)
-                    .await
-                    .unwrap_or_else(|e| {
-                        tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "who asked couldn't be read: main is told");
-                        c.id
-                    });
-                match self.notice(to, about, dedupe, text).await {
+                let notice = crate::boss::channels::routed_by(
+                    bosses.store.as_ref(),
+                    elsewhere(c.id, about.clone(), dedupe, text),
+                    &abouts,
+                )
+                .await;
+                let to = notice.conversation;
+                match self.kept(&notice).await {
                     true => Ok(to),
                     false => Err(Untold::Unreached),
                 }
@@ -1525,20 +1532,18 @@ impl CrewHub {
         dedupe: String,
         text: String,
     ) -> bool {
+        self.kept(&elsewhere(conversation, about, dedupe, text))
+            .await
+    }
+
+    /// Records `notice`, and wakes its conversation for it: whether it was
+    /// kept.
+    async fn kept(&self, notice: &crate::boss::store::NewNotice) -> bool {
         let Some(bosses) = self.state.boss.as_ref() else {
             return false;
         };
-        let notice = crate::boss::store::NewNotice {
-            conversation,
-            kind: crate::boss::store::NoticeKind::PersonElsewhere,
-            source: "desk".into(),
-            about,
-            dedupe,
-            text,
-            at: chrono::Utc::now(),
-            digest: None,
-        };
-        match bosses.store.record(&notice).await {
+        let conversation = notice.conversation;
+        match bosses.store.record(notice).await {
             Ok(recorded) => {
                 if recorded.is_some() {
                     bosses.bus.kick(conversation).await;
@@ -1550,6 +1555,25 @@ impl CrewHub {
                 false
             }
         }
+    }
+}
+
+/// The person's doing elsewhere, as a notice for `conversation`.
+fn elsewhere(
+    conversation: Uuid,
+    about: Option<String>,
+    dedupe: String,
+    text: String,
+) -> crate::boss::store::NewNotice {
+    crate::boss::store::NewNotice {
+        conversation,
+        kind: crate::boss::store::NoticeKind::PersonElsewhere,
+        source: "desk".into(),
+        about,
+        dedupe,
+        text,
+        at: chrono::Utc::now(),
+        digest: None,
     }
 }
 

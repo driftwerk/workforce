@@ -145,10 +145,11 @@ pub(crate) trait Hands: Send + Sync {
     /// Whether what `about` names still needs `c`'s person: an item still
     /// open, a card still unanswered.
     async fn still_needs(&self, c: &Conversation, about: &str) -> bool;
-    /// Stops the turn of each of `retired`, children just retired
-    /// ([`super::channels::retire`]), wherever it runs, and tells their
-    /// person's Desks.
-    async fn stop_retired(&self, retired: &[Conversation]);
+    /// Stops the turn of each of `children`, wherever it runs, and tells
+    /// their person's Desks: children just retired
+    /// ([`super::channels::retire`]), or the Watch of a main the person
+    /// stopped.
+    async fn stop_turns(&self, children: &[Conversation]);
     /// Retires the channels of `c`, a main conversation, once its turn is
     /// over ([`super::channels::retire`]), then keeps up its Watch and
     /// helpers, as a sweep does ([`super::channels::kept_up`]): a helper an
@@ -519,11 +520,29 @@ impl Runner {
             return Ok(Owed::Nothing);
         };
         let lanes = self.lanes(&c).await;
-        if c.pause.is_some() || super::helpers::is_ended(&c) {
+        if self.held(&c).await? || super::helpers::is_ended(&c) {
             return Ok(Owed::Nothing);
         }
         let pending = self.pending(&c, lanes).await?;
         self.due(&c, &pending).await
+    }
+
+    /// Whether `c` runs no round now: it is paused, or it is a Watch whose
+    /// main is, as Watch's pause is main's (DW-1302 §3.3) and the person
+    /// sees, stops and resumes main alone.
+    async fn held(&self, c: &Conversation) -> Result<bool> {
+        if c.pause.is_some() {
+            return Ok(true);
+        }
+        if !c.is_watch() {
+            return Ok(false);
+        }
+        Ok(self
+            .bosses
+            .store
+            .conversation(c.root())
+            .await?
+            .is_none_or(|main| main.pause.is_some()))
     }
 
     /// What `c`'s next round may be given of its pending notices, oldest
@@ -675,11 +694,11 @@ impl Runner {
             }
             if let Some(main) = retired(&c) {
                 let retired = super::channels::retire(&self.bosses, main).await?;
-                self.hands.stop_retired(&retired).await;
+                self.hands.stop_turns(&retired).await;
                 return Ok(true);
             }
             let lanes = self.lanes(&c).await;
-            if c.pause.is_some() {
+            if self.held(&c).await? {
                 return Ok(true);
             }
             // Weighed first: what a crossing of the limit tells the boss is
@@ -1058,12 +1077,21 @@ impl Runner {
     }
 
     /// `c`'s turn stopped: paused until it is resumed, unless it is a
-    /// helper main stopped, which has ended, or one started again since.
-    /// Paused first, as a start lifts the pause in its own step, so a start
-    /// between the two is never left paused.
+    /// helper main stopped, which has ended, or one started again since,
+    /// or Watch, whose pause is main's ([`Self::held`]); a main's Watch's
+    /// turn is stopped with it. Paused first, as a
+    /// start lifts the pause in its own step, so a start between the two is
+    /// never left paused.
     async fn stopped(&self, c: &Conversation) -> Result<()> {
+        if c.is_watch() {
+            return Ok(());
+        }
         let store = self.bosses.store.as_ref();
         store.pause(c.id, PauseWhy::Stop, None).await?;
+        if c.child.is_none() {
+            let watch = super::channels::watching(store, c.id).await?;
+            self.hands.stop_turns(watch.as_slice()).await;
+        }
         let starts = |c: &Conversation| c.child.as_ref().map(|k| k.starts);
         let gone_on = super::helpers::is_helper(c)
             && store

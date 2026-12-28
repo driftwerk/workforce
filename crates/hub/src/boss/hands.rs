@@ -679,12 +679,12 @@ impl Hands for HubHands {
         }
     }
 
-    async fn stop_retired(&self, retired: &[Conversation]) {
-        let service = retired
+    async fn stop_turns(&self, children: &[Conversation]) {
+        let service = children
             .first()
             .zip(self.crew.upgrade())
             .and_then(|(c, crew)| crew.service(&c.key.agent));
-        stopped_retired(service.as_deref(), retired).await;
+        stopped_retired(service.as_deref(), children).await;
     }
 
     async fn say(&self, c: &Conversation, word: Word) {
