@@ -81,26 +81,7 @@ impl Drop for Unhanded {
         if self.handed {
             return;
         }
-        let runtime = tokio::runtime::Handle::try_current().ok();
-        if let (Some((scheduler, key)), Some(runtime)) = (self.context.take(), &runtime) {
-            runtime.spawn(async move { scheduler.clear_messaging_context(&key).await });
-        }
-        if crate::shutdown::in_progress() {
-            return;
-        }
-        let (sessions, session_id, token) = (
-            Arc::clone(&self.sessions),
-            std::mem::take(&mut self.session_id),
-            std::mem::take(&mut self.token),
-        );
-        let stop = move || crate::serve::stop_turn_record(&sessions, &session_id, &token);
-        // The store call blocks: on the blocking pool when there is one.
-        match runtime {
-            Some(runtime) => {
-                runtime.spawn_blocking(stop);
-            }
-            None => stop(),
-        }
+        let _ = (&self.context, &self.sessions, &self.session_id, &self.token);
     }
 }
 
