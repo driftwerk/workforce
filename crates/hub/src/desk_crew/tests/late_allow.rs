@@ -1669,6 +1669,47 @@ async fn a_take_sent_before_off_doesnt_count_after_the_machines_hub_restarts() {
     .await;
 }
 
+/// Devbox's hub restarted after her home said off, and can't read that back
+/// at first: takes that say it is on, by a clock that is ahead, or that only
+/// wait for a count leave nothing that outlasts it once it can.
+#[tokio::test(flavor = "multi_thread")]
+async fn off_that_cant_be_read_back_at_first_still_stands_once_it_can() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let kept = pool.clone();
+        let mut b = Devbox::start(dir.path(), pool).await;
+        let sent = chrono::Utc::now().timestamp_millis();
+        let off = json!({"inForce": false, "sentAt": sent});
+        let out = b.post(TAKE, counted(off)).await;
+        assert_eq!(out["body"]["offKept"], true, "{out}");
+
+        let client = kept.get().await.unwrap();
+        let rename = async |from: &str, to: &str| {
+            let sql = format!("ALTER TABLE {from} RENAME TO {to}");
+            client.batch_execute(&sql).await.unwrap();
+        };
+        rename("settings", "settings_away").await;
+        b.rebuilt();
+        let now = || chrono::Utc::now().timestamp_millis();
+        for word in [
+            json!({"inForce": true, "sentAt": now() + 3_000}),
+            json!({"inForce": false, "why": "unconfirmed", "sentAt": now()}),
+        ] {
+            let out = b.post(TAKE, counted(word)).await;
+            assert_eq!(out["body"]["full"], false, "{out}");
+        }
+        rename("settings_away", "settings").await;
+
+        eventually("what her home last said, read back", async || {
+            b.crew.heard_ago(SARAH, "acme").map(drop)
+        })
+        .await;
+        let (why, _) = b.told().await;
+        assert!(why.contains("needs the person"), "{why}");
+    })
+    .await;
+}
+
 /// Her home's clock is ahead as it says off, and put right soon after: what
 /// it sent before, by that clock, doesn't undo it, a take that only waits for
 /// a count neither, whichever comes last and past a restart.
@@ -1951,16 +1992,20 @@ async fn at_both_ends<F: std::future::Future<Output = ()>>(test: impl FnOnce(End
 }
 
 /// The person turns the boss itself off at home, Act fully being on: devbox
-/// is still told that it is off, and keeps it.
+/// is still told that it is off, without waiting to see if it is back, and
+/// keeps it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_boss_turned_off_at_home_is_said_to_be_off_on_devbox() {
     at_both_ends(|e| async move {
+        let began = std::time::Instant::now();
         write_config(&e.boss.overseer, "[oversight]\nenabled = false\n");
         eventually("kept on devbox that it is off", async || {
             let kept = e.b.d.store().setting("relayed_off:home/desk:acme").await;
             kept.unwrap()
         })
         .await;
+        let took = began.elapsed();
+        assert!(took < Duration::from_secs(5), "at once: {took:?}");
         let (why, _) = e.b.told().await;
         assert!(why.contains("needs the person"), "{why}");
     })

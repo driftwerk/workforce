@@ -1031,14 +1031,20 @@ impl CrewHub {
             // came too late to be the latest.
             let stale = sent_at.is_some_and(|at| latest.is_some_and(|l| at < l))
                 || ((on || unconfirmed) && out.off_since(&key, sent_at, came));
+            // What was kept here couldn't be read: nothing that would outlast
+            // an off found there later is kept of one that isn't off.
+            let unread = ours && !known && (on || unconfirmed);
             // Only a take sent lately counts as the latest: one from the future
             // would hold off every take after it.
-            if let Some(at) = sent_at.filter(|_| !stale && age.is_some()) {
+            if let Some(at) = sent_at.filter(|_| !stale && !unread && age.is_some()) {
                 if out.latest.insert(key.clone(), at) != Some(at) {
                     out.wake.notify_waiters();
                 }
             }
             if stale {
+                Vec::new()
+            } else if unread {
+                out.end(&key);
                 Vec::new()
             } else if late {
                 if let Some(at) = sent_at.filter(|_| ours) {
@@ -1047,11 +1053,9 @@ impl CrewHub {
                 tracing::debug!(boss = %key.0, group = %key.1, "a take came too late to say Act fully is on");
                 Vec::new()
             } else if !in_force {
-                // On there but for a count, or for what was kept here, is no
-                // word that it is off. An older home doesn't say which: taken
-                // as off.
-                let unsettled =
-                    unconfirmed || (on && !known) || (on && from.is_some() && here.is_none());
+                // On there but for a count is no word that it is off. An
+                // older home doesn't say which: taken as off.
+                let unsettled = unconfirmed || (on && from.is_some() && here.is_none());
                 // From the future, its time is none to go by.
                 let ahead = age.is_none() && sent_at.is_some_and(|at| at > now.timestamp_millis());
                 if ours && !unsettled && (age.is_some() || !on) {
@@ -1871,13 +1875,14 @@ impl Pump {
     }
 
     /// Whether no overseer here takes from it any more, `seen` among those
-    /// they take from now or not ([`GIVEN_UP_IN`]).
-    fn given_up(&mut self, seen: bool, now: Instant) -> bool {
+    /// they take from now or not: at once when the one that did is `off`,
+    /// else in [`GIVEN_UP_IN`].
+    fn given_up(&mut self, seen: bool, off: bool, now: Instant) -> bool {
         if seen {
             self.unseen = None;
             return false;
         }
-        now.duration_since(*self.unseen.get_or_insert(now)) >= GIVEN_UP_IN
+        off || now.duration_since(*self.unseen.get_or_insert(now)) >= GIVEN_UP_IN
     }
 }
 
@@ -2043,6 +2048,11 @@ impl CrewHub {
             && self.desk.agent_held(agent).is_none()
     }
 
+    /// Whether `service`'s settings were read and say it doesn't oversee.
+    fn said_off(&self, service: &AgentService) -> bool {
+        !self.oversight_of(service).enabled && self.reads.read(service.agent_id.as_str())
+    }
+
     /// Whether all that keeps Act fully from being in force for the overseer
     /// `agent` here is that today's spend isn't read.
     fn only_unread(&self, agent: &str, o: &Oversight) -> bool {
@@ -2125,7 +2135,9 @@ pub(crate) async fn pump_loop(crew: Arc<CrewHub>, cancel: CancellationToken) {
             let now = Instant::now();
             let mut given_up = Vec::new();
             pumps.retain(|k, p| {
-                if !p.given_up(seen.contains(k), now) {
+                let seen = seen.contains(k);
+                let off = !seen && took.get(k).is_some_and(|(s, _)| crew.said_off(s));
+                if !p.given_up(seen, off, now) {
                     return true;
                 }
                 given_up.push(k.clone());
@@ -2961,11 +2973,12 @@ mod tests {
     fn a_grant_left_out_for_a_moment_isnt_given_up() {
         let t0 = Instant::now();
         let mut p = Pump::default();
-        assert!(!p.given_up(false, t0));
-        assert!(!p.given_up(false, t0 + GIVEN_UP_IN / 2));
-        assert!(!p.given_up(true, t0 + GIVEN_UP_IN), "back");
-        assert!(!p.given_up(false, t0 + GIVEN_UP_IN * 2), "counted anew");
-        assert!(p.given_up(false, t0 + GIVEN_UP_IN * 3));
+        assert!(!p.given_up(false, false, t0));
+        assert!(!p.given_up(false, false, t0 + GIVEN_UP_IN / 2));
+        assert!(!p.given_up(true, false, t0 + GIVEN_UP_IN), "back");
+        assert!(!p.given_up(false, false, t0 + GIVEN_UP_IN * 2), "anew");
+        assert!(p.given_up(false, true, t0 + GIVEN_UP_IN * 2), "turned off");
+        assert!(p.given_up(false, false, t0 + GIVEN_UP_IN * 3));
     }
 
     #[test]
