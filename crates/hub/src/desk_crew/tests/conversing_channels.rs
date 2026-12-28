@@ -801,7 +801,13 @@ async fn a_retired_channels_question_stays_in_needs_you_and_its_answer_goes_to_m
         "Answered."
     );
     let answered = store
-        .noticed(main.id, &format!("item:{asked}:answered:Yes, ship it"))
+        .noticed(
+            main.id,
+            &format!(
+                "item:{asked}:answered:{}",
+                workforce_desk::needs_you::digest(&json!("Yes, ship it"))
+            ),
+        )
         .await
         .unwrap()
         .expect("main is told the answer");

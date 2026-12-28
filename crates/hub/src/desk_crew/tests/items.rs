@@ -1331,6 +1331,12 @@ async fn at_act_fully_a_classic_bosss_form_carries_its_questions_options() {
         let r = call(&crew, super::super::items::ASK, form.clone()).await;
         assert!(!r.success, "no reason it can't decide");
         form["cant_decide"] = json!("Only the person knows where the data may live.");
+        let r = call(&crew, super::super::items::ASK, form.clone()).await;
+        assert!(!r.success, "checked against their orders first");
+        assert!(
+            r.error.unwrap_or_default().starts_with("Not asked yet"),
+            "told to check it against their orders"
+        );
         let r = call(&crew, super::super::items::ASK, form).await;
         assert!(r.success, "{:?}", r.error);
         let post = eventually("the form's post", async || {
