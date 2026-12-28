@@ -6027,7 +6027,8 @@ pub(crate) async fn stream_admitted(
         &turn_principal_for_task,
     );
     let turn_token_for_task = turn_token.clone();
-    let mut unhanded = records::Unhanded::opened(&service.sessions, &session.id, &turn_token);
+    let mut unhanded =
+        records::Unhanded::opened(&service.sessions, &session.id, &turn_token, turn_claim);
 
     // Last checkpoint sits before the scheduler messaging context is set:
     // everything after this either completes or is cleaned up by the
@@ -6036,8 +6037,7 @@ pub(crate) async fn stream_admitted(
     // explicitly stopped. (The user message stays saved — the interrupting
     // turn should see it.) A setup dropped before the spawn closes it too.
     if cancel_token.is_cancelled() {
-        drop(unhanded);
-        turn_claim.release().await;
+        unhanded.close().await;
         eyre::bail!("turn cancelled during setup");
     }
 
@@ -6178,7 +6178,7 @@ pub(crate) async fn stream_admitted(
     let continuity_for_task = crate::agent_turn::Continuity::of(&session);
     let turn_served = ServedLog::default();
     let served = turn_served.clone();
-    let turn_claim_id = turn_claim.claim_id().to_string();
+    let turn_claim_id = unhanded.claim_id().to_string();
     // Whatever the turn leaves of the follow-ups it took in when its task
     // ends (a stop aborts it before either end path runs) is still the
     // person's: kept, as said, once it is over.
@@ -6215,7 +6215,7 @@ pub(crate) async fn stream_admitted(
     let keepers_for_task = workforce_agent::runner::guard_keepers();
     // The turn's own bank flag: its runs mark it, and what keeps the turn
     // after them asks it.
-    unhanded.handed();
+    let turn_claim = unhanded.handed();
     let handle = tokio::spawn(crate::boss::hands::within_boss_turn(round_for_task, workforce_agent::personal::scoped(false, workforce_agent::runner::with_guard_keepers(keepers_for_task, workforce_agent::runner::with_content_guard(guard_for_task, workforce_agent::runner::CURRENT_CHAT_ORIGIN.scope(chat_for_task, workforce_agent::runner::CURRENT_MEMORY_FENCE.scope(memory_fence_for_task, workforce_agent::runner::with_desk(desk_scope_for_task, CURRENT_BILLING_IDENTITY.scope(
         billing_identity_for_task.unwrap_or_default(),
         CURRENT_VOICE_CHANNEL.scope(

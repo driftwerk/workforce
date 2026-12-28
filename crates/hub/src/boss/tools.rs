@@ -54,7 +54,7 @@ pub const NAMES: [&str; 19] = [
     "crew.react",
     "crew.github",
     "crew.machines",
-    "crew.preferences",
+    crate::desk_crew::preferences::PREFERENCES,
 ];
 
 /// The tools of the boss `agent` overseeing `scope` as one conversation
