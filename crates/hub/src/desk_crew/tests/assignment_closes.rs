@@ -9,6 +9,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 use workforce_agent::runner::CURRENT_USER_ID;
 use workforce_desk::account;
 use workforce_desk::assignment::{short, Assignment, AssignmentState, Job};
+use workforce_desk::assignment_store::Reserved;
 use workforce_desk::board::TicketState;
 use workforce_desk::model::PendingApproval;
 use workforce_desk::{Move, NewBoard, NewTicket, TicketView};
@@ -144,8 +145,14 @@ async fn holds(d: &Desk, agent: &str, kind: &str, key: &str) -> Assignment {
 /// [`holds`], its order kept as `action`.
 async fn holds_by(d: &Desk, agent: &str, kind: &str, key: &str, action: Value) -> Assignment {
     let a = job_of(agent, kind, key, action);
-    d.store().assignment_reserve(&a, None).await.unwrap();
+    keep(d, &a).await;
     a
+}
+
+/// Keeps `a`, which no other live job of its boss's stands in the way of.
+async fn keep(d: &Desk, a: &Assignment) {
+    let reserved = d.store().assignment_reserve(a, None).await.unwrap();
+    assert!(matches!(reserved, Reserved::Kept { .. }), "{reserved:?}");
 }
 
 /// [`holds_by`]'s job, not kept yet: how it was named goes with it, as an
@@ -357,6 +364,40 @@ async fn it_lists_its_jobs_and_closes_one_whose_ticket_is_done() {
     .await;
 }
 
+/// The record that kept merges from this boss: a ticket's job, sent weeks
+/// ago by a Desk that didn't keep how its order named it, its holder gone
+/// or on another machine.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_old_ticket_job_closes_with_its_holder_gone_or_on_another_machine() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let gh = github().await;
+        let b = boss(dir.path(), pool, store, "act", &gh).await;
+        let vel = board(&b.d, "VEL", None).await;
+        let old = json!({ "tool": "crew.nudge", "input": {} });
+        for (machine, action) in [
+            (None, Some(old.clone())),
+            (None, None),
+            (Some("devbox"), Some(old)),
+        ] {
+            let t = ticket(&b.d, vel).await;
+            let mut a = job_of("desk", "ticket", t.key.as_deref().unwrap(), json!({}));
+            a.machine = machine.map(str::to_string);
+            a.action = action;
+            keep(&b.d, &a).await;
+            let listed = call(&b, json!({ "action": "list" })).await.unwrap();
+            assert!(listed.to_string().contains(&short(a.id)), "{listed}");
+            assert_eq!(compared(&b).await, [a.id]);
+            stays_open(&b, &a, "is in Doing, not Done").await;
+            to_done(&b.d, &t, &By::you()).await;
+            close(&b, &a, "done").await.unwrap();
+            assert_eq!(kept(&b, &a).await.state, AssignmentState::Done);
+            assert!(compared(&b).await.is_empty());
+        }
+    })
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_merge_closes_only_when_github_says_it_merged() {
     with_stores(|pool, store| async move {
@@ -502,8 +543,14 @@ async fn a_done_ticket_that_doesnt_show_the_job_finished_closes_nothing() {
         to_done(&b.d, &t, &By::you()).await;
         let mut after = job_of("desk", "ticket", "VEL-1", json!({ "tool": "crew.nudge" }));
         after.sent_at = chrono::Utc::now();
-        b.d.store().assignment_reserve(&after, None).await.unwrap();
+        keep(&b.d, &after).await;
         stays_open(&b, &after, "was in Done already when this was sent").await;
+        // Out of the way: one live job of a boss's holds a ticket.
+        b.d.store()
+            .assignment_close(after.id, AssignmentState::Cancelled, "person", "Moot.")
+            .await
+            .unwrap()
+            .unwrap();
 
         // Another board's ticket is the issue VEL-1 too.
         let twin = ticket(&b.d, board(&b.d, "WEB", None).await).await;
@@ -564,7 +611,7 @@ async fn a_groups_boss_checks_only_its_own_tickets_and_names_a_machines_holder()
         let mut away = job_of("desk", "ticket", "ACM-1", json!({ "tool": "crew.nudge" }));
         away.machine = Some("devbox".into());
         away.session = session;
-        b.d.store().assignment_reserve(&away, None).await.unwrap();
+        keep(&b.d, &away).await;
         let closed = close(&b, &away, "done").await.unwrap().to_string();
         let whose = format!(
             "devbox's session {} held it, and wasn't told",
@@ -622,10 +669,10 @@ async fn at_suggest_or_with_messages_off_it_closes_none() {
             let live = new_session(&b.d, dir.path(), "acme-web").await;
             let mut a = job_of("desk", "merge", "#1", json!({ "tool": "crew.nudge" }));
             a.session = live.id;
-            b.d.store().assignment_reserve(&a, None).await.unwrap();
+            keep(&b.d, &a).await;
             stays_open(&b, &a, "Tell the person instead").await;
             if level == "suggest" {
-                let gone = holds(&b.d, "desk", "merge", "#1").await;
+                let gone = holds(&b.d, "desk", "merge", "#3").await;
                 stays_open(&b, &gone, "you suggest; the person decides").await;
             }
         })
@@ -674,7 +721,7 @@ async fn its_list_says_only_what_it_can_do() {
             let s = session_in(&b.d, dir.path(), folder, folder).await;
             let mut a = job_of("desk", "merge", key, json!({ "tool": "crew.nudge" }));
             a.session = s.id;
-            b.d.store().assignment_reserve(&a, None).await.unwrap();
+            keep(&b.d, &a).await;
             let mut said = account::Account::new(s.id, "", chrono::Utc::now());
             said.done.push(account::Done {
                 text: format!("Merged PR {key}"),
@@ -690,16 +737,17 @@ async fn its_list_says_only_what_it_can_do() {
         }
         let listed = call(&b, json!({ "action": "list" })).await.unwrap();
         let listed = listed["assignments"].as_str().unwrap();
+        // Each row's line comes before its session's id.
         let line = |of: &str| {
-            let found = listed.lines().find(|l| l.contains(of));
+            let found = listed.split("\"session_id\"").find(|l| l.contains(of));
             found.unwrap_or_else(|| panic!("{of}: {listed}"))
         };
         assert!(
-            line("→ web").contains("close it, and Desk checks"),
+            line("→ web ·").contains("close it, and Desk checks"),
             "{listed}"
         );
         assert!(
-            line("→ api").contains("so the person closes it"),
+            line("→ api ·").contains("so the person closes it"),
             "{listed}"
         );
         assert!(line(&short(gone.id)).contains("holder gone"), "{listed}");
