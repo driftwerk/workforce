@@ -105,6 +105,12 @@ impl PauseWhy {
         }
     }
 
+    /// Whether `self` is the person's stop: of one conversation, or of
+    /// everything. A main's holds its Watch too (DW-1302 §3.3).
+    pub fn stops(self) -> bool {
+        matches!(self, Self::Stop | Self::GlobalStop)
+    }
+
     /// What pausing for `self` does to a conversation paused for `current`.
     pub fn over(self, current: Option<Self>) -> Pausing {
         match current {

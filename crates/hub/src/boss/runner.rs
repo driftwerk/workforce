@@ -358,7 +358,9 @@ impl Runner {
             self.wake(conversation);
         }
         for c in store.waiting(waiting).await? {
-            self.wake(c.id);
+            if !matches!(self.held(&c).await, Ok(true)) {
+                self.wake(c.id);
+            }
         }
         for id in roundup::sweep(store, self.hands.as_ref()).await? {
             self.wake(id);
@@ -528,8 +530,10 @@ impl Runner {
     }
 
     /// Whether `c` runs no round now: it is paused, or it is a Watch whose
-    /// main is, as Watch's pause is main's (DW-1302 §3.3) and the person
-    /// sees, stops and resumes main alone.
+    /// main the person stopped, as their stop is of main's whole family
+    /// (DW-1302 §3.3) and they see, stop and resume main alone. Main's
+    /// other pauses hold no Watch: one for failing turns would halt all of
+    /// Desk's own work, and a limit reaches Watch itself.
     async fn held(&self, c: &Conversation) -> Result<bool> {
         if c.pause.is_some() {
             return Ok(true);
@@ -542,7 +546,7 @@ impl Runner {
             .store
             .conversation(c.root())
             .await?
-            .is_none_or(|main| main.pause.is_some()))
+            .is_none_or(|main| main.pause.is_some_and(|p| p.why.stops())))
     }
 
     /// What `c`'s next round may be given of its pending notices, oldest

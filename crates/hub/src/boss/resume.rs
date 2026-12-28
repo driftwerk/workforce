@@ -72,7 +72,7 @@ pub(crate) async fn resume(
     for id in &lifted {
         bosses.bus.kick(*id).await;
     }
-    if c.child.is_none() && !lifted.is_empty() {
+    if c.child.is_none() && why.stops() && !lifted.is_empty() {
         super::conversation::watch_follows(bosses, c.id).await;
     }
     // Lifted by nobody here: another replica lifted it first, or it is paused

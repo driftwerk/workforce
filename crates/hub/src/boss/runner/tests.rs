@@ -2289,6 +2289,36 @@ pub(super) async fn stopping_main_stops_watch_and_the_person_s_words_lift_both(
     assert!(watched.contains("Session 4 finished."), "{watched}");
 }
 
+/// DW-1302 H1: only the person's stop of main holds Watch: a main backing
+/// off its failing turns leaves Watch working its lane.
+pub(super) async fn a_failing_main_leaves_watch_working_and_a_stopped_one_holds_it(
+    store: Arc<dyn BossStore>,
+) {
+    let fake = Fake::new(&Fleet::default(), true, []);
+    fake.watches(&store);
+    let r = runner(&store, &fake);
+    let main = conversation(store.as_ref()).await;
+    let watch = fake.watch(&main).await.unwrap().unwrap();
+    store.pause(main.id, PauseWhy::Failing, None).await.unwrap();
+    notice(store.as_ref(), &watch, "Session 4 finished.").await;
+    r.woken(watch.id).await.unwrap();
+    assert_eq!(
+        fake.inputs_of(watch.id).len(),
+        1,
+        "it runs beside a failing main"
+    );
+
+    store.resume(main.id, &[PauseWhy::Failing]).await.unwrap();
+    store.pause(main.id, PauseWhy::Stop, None).await.unwrap();
+    notice(store.as_ref(), &watch, "Session 5 finished.").await;
+    r.woken(watch.id).await.unwrap();
+    assert_eq!(
+        fake.inputs_of(watch.id).len(),
+        1,
+        "held while main is stopped"
+    );
+}
+
 /// DW-1302 H1: a Stop an earlier build put on Watch for its own cut turn
 /// is lifted as main goes on, and by the sweep that keeps it up.
 pub(super) async fn a_stop_left_on_watch_is_lifted_as_main_goes_on(store: Arc<dyn BossStore>) {
@@ -2312,6 +2342,7 @@ pub(super) async fn a_stop_left_on_watch_is_lifted_as_main_goes_on(store: Arc<dy
 }
 
 contract!(
+    a_failing_main_leaves_watch_working_and_a_stopped_one_holds_it,
     watch_runs_again_once_everything_stopped_mid_turn_goes_on,
     stopping_main_stops_watch_and_the_person_s_words_lift_both,
     a_stop_left_on_watch_is_lifted_as_main_goes_on,
