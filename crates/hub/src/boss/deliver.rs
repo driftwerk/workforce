@@ -396,7 +396,7 @@ async fn replied_to(store: &dyn BossStore, c: &Conversation, dedupe: &str) -> bo
 /// The person's words a word of the boss's answers, keyed and said at as
 /// [`acknowledged`] weighs them: those of the asks it `named`, else the
 /// last it was `given`. None when an ask named can't be read.
-async fn answering(
+async fn answered_words(
     store: &dyn BossStore,
     given: Option<&Notice>,
     named: &[Uuid],
@@ -484,7 +484,7 @@ pub(crate) async fn passing(
         None => None,
     };
     let acknowledged = match answers && crate::quick_reply::holds_off(text) {
-        true => match answering(store, given, named).await {
+        true => match answered_words(store, given, named).await {
             Some(words) => {
                 let session = sessions.get(&c.root().to_string()).ok().flatten();
                 acknowledged(store, session.as_ref(), c, &words).await
@@ -1784,18 +1784,18 @@ mod tests {
 
         let named = [asks::ask_id(c.id, "dm:m1")];
         assert_eq!(
-            answering(&store, None, &named).await,
+            answered_words(&store, None, &named).await,
             Some(vec![("dm:m1".to_string(), at)]),
             "the asks named, as their words were said"
         );
         let newer = said_in("dm:m9");
         assert_eq!(
-            answering(&store, Some(&newer), &[]).await,
+            answered_words(&store, Some(&newer), &[]).await,
             Some(vec![("dm:m9".to_string(), newer.notice.at)]),
             "else the last words given"
         );
         assert_eq!(
-            answering(&store, Some(&newer), &[Uuid::new_v4()]).await,
+            answered_words(&store, Some(&newer), &[Uuid::new_v4()]).await,
             None
         );
     }
