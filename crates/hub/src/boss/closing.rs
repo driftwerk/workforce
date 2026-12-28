@@ -306,10 +306,12 @@ impl BossTurn {
     }
 
     /// Notes that its setting up reached `step`, until its engine first
-    /// calls its model.
+    /// calls its model: heard then, as a setup at work is no stalled one.
     pub(crate) fn reached(&self, step: &'static str) {
         if self.first_call.get().is_none() {
-            self.reached.lock().push((step, Utc::now()));
+            let now = Utc::now();
+            self.reached.lock().push((step, now));
+            self.liveness.lock().stirred(now);
         }
     }
 
@@ -834,6 +836,17 @@ pub(crate) fn closing_row(session: &Session, turn: &BossTurn) -> Option<String> 
                 })
         })
         .map(|m| m.id.clone())
+}
+
+/// Whether `session` holds words `turn` said, to the person or as its own:
+/// what a run saves once it has an answer.
+pub(crate) fn wrote_in(session: &Session, turn: &BossTurn) -> bool {
+    session.messages.iter().any(|m| {
+        m.role == MessageRole::Assistant
+            && m.desk
+                .as_ref()
+                .is_some_and(|mark| mark.turn.as_deref() == Some(turn.id()))
+    })
 }
 
 /// How often the closing note of a turn whose reply was told is weighed

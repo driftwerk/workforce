@@ -287,6 +287,103 @@ pub(super) fn body_parts(
     Some(merged)
 }
 
+/// How long a turn's setup waits for [`block`] before it goes on without it.
+const BLOCK_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// What a turn is given in place of [`block`] when it couldn't be read in
+/// time: what it misses, and where to read it before acting.
+const UNREAD: &str = "[What Desk keeps of your crew couldn't be read in time this turn: \
+     your open items, the person's directives and preferences, and the live picture of your \
+     sessions are missing here. Read them with crew.open_items, crew.directives, \
+     crew.preferences and crew.account before you act on anything.]";
+
+/// [`block`], read on a task of its own, in the turn's context, so nothing
+/// it blocks on holds the turn: once [`BLOCK_WITHIN`] has passed, the turn goes on told it is
+/// unread ([`UNREAD`]), and the read finishes apart, its parts' times said.
+pub(crate) async fn block_within(
+    service: &AgentService,
+    channel: &str,
+    owner: &str,
+) -> Option<String> {
+    let service = super::for_service(service)?.service(service.agent_id.as_str())?;
+    let (channel, owner) = (channel.to_string(), owner.to_string());
+    let read = workforce_agent::runner::SessionContext::capture()
+        .scope(async move { block(&service, &channel, &owner).await });
+    within(
+        BLOCK_WITHIN,
+        crate::boss::hands::within_boss_turn(crate::boss::hands::boss_turn(), read),
+    )
+    .await
+}
+
+/// What `read`, run on a task of its own, comes to within `limit`, else
+/// [`UNREAD`]; one that took its limit or longer, or failed, is said once.
+async fn within(
+    limit: std::time::Duration,
+    read: impl std::future::Future<Output = Option<String>> + Send + 'static,
+) -> Option<String> {
+    let began = tokio::time::Instant::now();
+    let read = tokio::time::timeout(limit, tokio::spawn(read)).await;
+    let elapsed_ms = began.elapsed().as_millis();
+    match read {
+        Ok(Ok(block)) => {
+            if began.elapsed() >= limit {
+                tracing::warn!(elapsed_ms, "what Desk keeps of a boss's crew was read late");
+            }
+            block
+        }
+        Ok(Err(e)) => {
+            tracing::warn!(error = %e, elapsed_ms, "what Desk keeps of a boss's crew couldn't be read: its turn goes on told so");
+            Some(UNREAD.to_string())
+        }
+        Err(_) => {
+            tracing::warn!(
+                elapsed_ms,
+                "what Desk keeps of a boss's crew wasn't read in time: its turn goes on told so"
+            );
+            Some(UNREAD.to_string())
+        }
+    }
+}
+
+/// When each part of a [`block`] was read: said under the boss's timing
+/// once it is done, however it ends, so a slow part is named.
+struct Parts {
+    began: std::time::Instant,
+    read: Vec<(&'static str, std::time::Instant)>,
+}
+
+impl Parts {
+    fn begin() -> Self {
+        Self {
+            began: std::time::Instant::now(),
+            read: Vec::new(),
+        }
+    }
+
+    fn read(&mut self, part: &'static str) {
+        self.read.push((part, std::time::Instant::now()));
+    }
+}
+
+impl Drop for Parts {
+    fn drop(&mut self) {
+        let (_, parts) =
+            self.read
+                .iter()
+                .fold((self.began, Vec::new()), |(from, mut parts), (part, at)| {
+                    parts.push(format!("{part}={}", at.duration_since(from).as_millis()));
+                    (*at, parts)
+                });
+        tracing::info!(
+            target: crate::boss::TIMING,
+            took_ms = self.began.elapsed().as_millis(),
+            parts = %parts.join(","),
+            "a boss turn's crew block was read"
+        );
+    }
+}
+
 /// The block for a turn of `service` on `channel` (its DM, or a session's
 /// line, where its line and work turns run), when it is a boss. None off
 /// those, for an agent that oversees nothing, or with nothing to say.
@@ -303,6 +400,7 @@ pub(crate) async fn block(service: &AgentService, channel: &str, owner: &str) ->
     };
     let crew = super::for_service(service)?;
     let (boss, o) = crew.overseer_named(service.agent_id.as_str())?;
+    let mut parts = Parts::begin();
     let seen = crew.desk.seen_by(&o.scope);
     // The cheap tests first: the hub-internal one reads Desk's state.
     let views: Vec<_> = crew
@@ -314,6 +412,7 @@ pub(crate) async fn block(service: &AgentService, channel: &str, owner: &str) ->
         .filter(|v| !workforce_desk::ledger::agent_turn(&v.cwd, &v.name))
         .filter(|v| !crew.desk.hub_internal(v.id))
         .collect();
+    parts.read("views");
     let ids: Vec<Uuid> = views.iter().map(|v| v.id).collect();
     let accounts = match crew.desk.session_accounts_of(&ids).await {
         Ok(a) => a,
@@ -335,6 +434,7 @@ pub(crate) async fn block(service: &AgentService, channel: &str, owner: &str) ->
             Some((a, working(v.state)))
         })
         .collect();
+    parts.read("accounts");
     let stale = crew.desk.accounts_staleness(&read);
     let entries: Vec<Entry> = views
         .iter()
@@ -343,11 +443,14 @@ pub(crate) async fn block(service: &AgentService, channel: &str, owner: &str) ->
             entry_of(v, account, stale.get(&v.id).copied())
         })
         .collect();
+    parts.read("staleness");
     let posts = recent_posts(&boss, owner);
+    parts.read("posts");
     // What it owes the person and what holds, part by part: each fenced by
     // where its words came from ([`Owed`]).
     let mut owed = Owed::default();
     owed.parts(Box::pin(crew.items_parts(boss.agent_id.as_str())).await);
+    parts.read("items");
     // The person's preferences that cover what the turn is about: like
     // what it owes them, never dropped for room.
     let prefs = Box::pin(crew.preferences_context(
@@ -356,19 +459,22 @@ pub(crate) async fn block(service: &AgentService, channel: &str, owner: &str) ->
         crew.unbound_given(boss.agent_id.as_str(), &o),
     ))
     .await;
-    let (parts, how) = match prefs {
+    parts.read("preferences");
+    let (prefs, how) = match prefs {
         Some(p) => (p.parts, Some(p.how)),
         None => (Vec::new(), None),
     };
     // The person's own rules; those a turn of the boss's kept after
     // reading outside content, as its words.
-    owed.parts(parts);
+    owed.parts(prefs);
     // The live picture: what every turn of the boss's stands on, never
     // dropped for room (`super::picture`).
     let named: Vec<(Uuid, String)> = entries.iter().map(|e| (e.id, e.name.clone())).collect();
     owed.parts(crew.picture_parts(boss.agent_id.as_str(), about, &named));
+    parts.read("picture");
     // Who holds which job it gave out: never dropped for room either.
     owed.parts(Box::pin(crew.assignments_parts(boss.agent_id.as_str())).await);
+    parts.read("assignments");
     // Its goals and the work it sent with none saved: given whole, outside
     // the notes, on every turn.
     let goals: Vec<String> = Box::pin(crew.goals_block(boss.agent_id.as_str()))
@@ -382,6 +488,7 @@ pub(crate) async fn block(service: &AgentService, channel: &str, owner: &str) ->
         )
         .chain(crew.plan_limit_line(&boss))
         .collect();
+    parts.read("goals");
     let goals = goals.join("\n\n");
     // Desk's notes on its sessions, and what it told the person.
     let mut notes = Owed::default();
@@ -496,6 +603,36 @@ fn recent_posts(boss: &AgentService, owner: &str) -> Vec<Post> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// DW-1302: a read of the crew that hangs never holds the turn: it goes
+    /// on at the limit, told the block is unread.
+    #[tokio::test(start_paused = true)]
+    async fn a_crew_read_that_hangs_lets_the_turn_go_on_within_the_limit() {
+        let hung = within(BLOCK_WITHIN, std::future::pending());
+        let read = tokio::time::timeout(BLOCK_WITHIN * 2, hung).await;
+        assert_eq!(
+            read.unwrap().as_deref(),
+            Some(UNREAD),
+            "given up at the limit"
+        );
+        let came = within(BLOCK_WITHIN, async { Some("the crew".to_string()) }).await;
+        assert_eq!(came.as_deref(), Some("the crew"));
+    }
+
+    /// DW-1302: one blocking its thread, as a store read made synchronously
+    /// does, holds the turn no longer: the read is on a task of its own.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_crew_read_that_blocks_its_thread_lets_the_turn_go_on_within_the_limit() {
+        let limit = std::time::Duration::from_millis(200);
+        let began = std::time::Instant::now();
+        let blocked = within(limit, async {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            Some("late".to_string())
+        })
+        .await;
+        assert_eq!(blocked.as_deref(), Some(UNREAD));
+        assert!(began.elapsed() < std::time::Duration::from_secs(1));
+    }
 
     fn entry(name: &str, state: SessionState, purpose: &str) -> Entry {
         let id = Uuid::new_v4();
