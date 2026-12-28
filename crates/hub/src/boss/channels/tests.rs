@@ -58,7 +58,8 @@ async fn a_watch_s_row_is_never_among_the_dm_s_threads() {
 
 /// A helper on a row of its own, its request's words said elsewhere, hangs
 /// on a row that points only at Desk's own work, so its thread is never
-/// listed; one on the person's own message is theirs (DW-1302 §6.2).
+/// listed nor its row shown in the DM; one on the person's own message is
+/// theirs (DW-1302 §6.2).
 #[tokio::test]
 async fn a_helper_s_row_of_its_own_is_never_among_the_dm_s_threads() {
     let store = MemoryBossStore::default();
@@ -79,6 +80,10 @@ async fn a_helper_s_row_of_its_own_is_never_among_the_dm_s_threads() {
     assert!(anchor_only(&on_own_row));
     assert!(!anchor_only(&on_their_words));
     assert!(!anchor_only(&main));
+    assert_eq!(
+        inward_rows(&store, "the-person", "desk").await.unwrap(),
+        HashSet::from([own_row.clone()])
+    );
     let rows = unlisted_rows(&store, "the-person", "desk").await.unwrap();
     assert_eq!(rows.get(&own_row), Some(&DateTime::<Utc>::MAX_UTC));
     assert!(!rows.contains_key("their-message"), "{rows:?}");

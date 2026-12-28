@@ -14,6 +14,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use axum::http::HeaderMap;
 use chrono::{DateTime, Utc};
+use workforce_common::channels::desk::DeskMark;
 use workforce_common::channels::{is_desk_boss_channel, is_desk_conversation, DESK_CHANNEL};
 use workforce_common::session::{
     MessageRole, Session, SessionAttachment, SessionStore, TranscriptEntry, UnknownCursor,
@@ -50,14 +51,18 @@ struct HeldFiles<'a> {
     sessions: HashMap<String, HashMap<String, Vec<SessionAttachment>>>,
     /// The ids of those taken from here: only their clients have named them.
     named: HashSet<String>,
+    /// The rows of a boss's DM a child of Desk's own hangs on, which the
+    /// person isn't shown ([`left_out`]).
+    inward: &'a HashSet<String>,
 }
 
 impl<'a> HeldFiles<'a> {
-    fn of(store: &'a dyn SessionStore) -> Self {
+    fn of(store: &'a dyn SessionStore, inward: &'a HashSet<String>) -> Self {
         Self {
             store,
             sessions: HashMap::new(),
             named: HashSet::new(),
+            inward,
         }
     }
 
@@ -172,20 +177,42 @@ pub(crate) fn shown_as(
     entry: &TranscriptEntry,
     agent: &Speaker,
 ) -> Option<Said> {
-    said(entry, agent, Some(&mut HeldFiles::of(store)))
+    said(
+        entry,
+        agent,
+        Some(&mut HeldFiles::of(store, &HashSet::new())),
+    )
 }
 
-/// Whether `said`, a row of a boss's DM, points only at Desk's own work, so
-/// the DM leaves it out (DW-1302 §6.2): the row a child of its conversation
-/// hangs on ([`is_anchor`](workforce_core::desk::DeskMark::is_anchor)), or
-/// its copy of a notice of Desk's own lane it was given ([`Lane::Watch`]).
-/// The person's words, the boss's answers, its cards and its roundups stay.
-fn inward(said: &Said) -> bool {
-    let of_watch = |kind: &str| NoticeKind::parse(kind).is_ok_and(|k| lane(k, None) == Lane::Watch);
-    said.from == Author::Agent
-        && said.mark.as_ref().is_some_and(|m| {
-            m.is_anchor() || (m.noticed && m.notice.as_deref().is_some_and(of_watch))
-        })
+/// Whether a person's view of a boss's DM leaves out `entry`, a row of it
+/// pointing only at Desk's own work (DW-1302 §6.2): one of `inward`, the
+/// rows a child of Desk's own hangs on
+/// ([`inward_rows`](crate::boss::channels::inward_rows)), or the boss's copy
+/// of a notice of Desk's own lane ([`watch_copy`]). The person's words, the
+/// boss's answers, its cards, its roundups and its lines pointing to a
+/// channel stay.
+fn left_out(entry: &TranscriptEntry, inward: &HashSet<String>) -> bool {
+    entry.role == MessageRole::Assistant
+        && entry
+            .desk
+            .as_ref()
+            .is_some_and(|m| watch_copy(m) || (m.is_anchor() && inward.contains(&entry.id)))
+}
+
+/// Whether `mark`, a boss's row, is its copy of a notice of Desk's own lane
+/// it was given ([`Lane::Watch`]): never a roundup, which is for the person,
+/// nor a channel's, whose kind alone can't say whether it passes on the
+/// person's words.
+fn watch_copy(mark: &DeskMark) -> bool {
+    mark.noticed
+        && mark
+            .notice
+            .as_deref()
+            .and_then(|kind| NoticeKind::parse(kind).ok())
+            .is_some_and(|kind| {
+                !matches!(kind, NoticeKind::Channel | NoticeKind::Roundup)
+                    && lane(kind, None) == Lane::Watch
+            })
 }
 
 /// The time a page of a conversation covers, which the files that are
@@ -203,7 +230,9 @@ pub(crate) struct Span {
 /// is shown. Looks those up once per session of the chain, which [`read`]
 /// spares the reads that run on every listing. Also the ids of those files,
 /// which only their clients have named so far (see
-/// [`described`](crate::desk_attachments::described)).
+/// [`described`](crate::desk_attachments::described)). A boss's DM leaves out
+/// what points only at Desk's own work, `inward` its rows children hang on
+/// ([`left_out`]).
 pub(crate) fn read_shown(
     store: &dyn SessionStore,
     agent: &Speaker,
@@ -211,8 +240,9 @@ pub(crate) fn read_shown(
     channel: &str,
     cursor: Cursor<'_>,
     limit: usize,
+    inward: &HashSet<String>,
 ) -> Result<(Page, Span, HashSet<String>), ConversationError> {
-    let mut held = HeldFiles::of(store);
+    let mut held = HeldFiles::of(store, inward);
     let (page, span) = read_with(store, agent, owner, channel, cursor, limit, Some(&mut held))?;
     Ok((page, span, held.named))
 }
@@ -256,9 +286,11 @@ fn read_with(
     // A thread started by its parent holds the person's message as the
     // question its first turn answered; it is shown once, in the DM.
     let parent = workforce_core::desk::dm_thread_parent(channel);
+    let inward = held.as_ref().map(|h| h.inward).filter(|_| parent.is_none());
     let shown_here = |e: &TranscriptEntry| {
         !(e.role == MessageRole::User
             && parent.is_some_and(|p| e.external_id.as_deref() == Some(p)))
+            && !inward.is_some_and(|rows| left_out(e, rows))
     };
     let (mut read_from, after, mut cursor_at) = match cursor {
         Cursor::Newest => (None, None, None),
@@ -313,7 +345,6 @@ fn read_with(
                 .into_iter()
                 .filter(|e| shown_here(e))
                 .filter_map(|e| said(e, agent, held.as_deref_mut()))
-                .filter(|said| parent.is_some() || !inward(said))
                 .map(|mut said| {
                     if said.from == Author::Agent {
                         said.text = crate::spoken_text::kept_text(&head, &said.text).into_owned();
@@ -394,8 +425,10 @@ fn around(
         .1;
     // The question a thread's parent asked is shown in the DM, not here.
     let parent = workforce_core::desk::dm_thread_parent(channel);
-    if entry.role == MessageRole::User
-        && parent.is_some_and(|p| entry.external_id.as_deref() == Some(p))
+    let inward = held.as_ref().map(|h| h.inward).filter(|_| parent.is_none());
+    if (entry.role == MessageRole::User
+        && parent.is_some_and(|p| entry.external_id.as_deref() == Some(p)))
+        || inward.is_some_and(|rows| left_out(&entry, rows))
     {
         return Err(unknown());
     }
@@ -473,7 +506,8 @@ fn chain_of(store: &dyn SessionStore, head: &Session) -> eyre::Result<Vec<String
 /// `before` when it is named. Only what the conversation shows is a match,
 /// and its excerpt is cut from the text it shows. It reads on until the page
 /// is full or the chain is, so `more` always has the last match to go on
-/// from.
+/// from. What the DM leaves out ([`left_out`]), `inward` its rows children
+/// of Desk's own hang on, is never a match.
 pub(crate) fn search(
     store: &dyn SessionStore,
     agent: &Speaker,
@@ -481,6 +515,7 @@ pub(crate) fn search(
     query: &str,
     before: Option<&str>,
     limit: usize,
+    inward: &HashSet<String>,
 ) -> Result<Matches, ConversationError> {
     let internal = |e: eyre::Report| ConversationError::Internal(format!("{e:#}"));
     let Some(head) = store.find(DESK_CHANNEL, owner).map_err(internal)? else {
@@ -507,7 +542,7 @@ pub(crate) fn search(
             .map_err(refused)?;
         let ended = found.len() < fetch;
         for entry in &found {
-            if seen.insert(entry.id.clone()) {
+            if seen.insert(entry.id.clone()) && !left_out(entry, inward) {
                 matches.extend(matched(entry, agent, &head, query));
             }
         }
@@ -527,12 +562,12 @@ pub(crate) fn search(
     Ok(Matches { matches, more })
 }
 
-/// `entry` as a match of `query`, when the DM shows it: never a boss's
-/// working note, nor a row it leaves out ([`inward`]). Where what it shows
-/// differs from what was kept (a secret redacted), the words must be in
-/// what it shows, so a search can't find what the page hides.
+/// `entry` as a match of `query`, when the conversation shows it: never a
+/// boss's working note. Where what it shows differs from what was kept (a
+/// secret redacted), the words must be in what it shows, so a search can't
+/// find what the page hides.
 fn matched(entry: &TranscriptEntry, agent: &Speaker, head: &Session, query: &str) -> Option<Match> {
-    let (said, text) = shown_text(entry, agent, head).filter(|(said, _)| !inward(said))?;
+    let (said, text) = shown_text(entry, agent, head)?;
     let shown = text.to_lowercase();
     let hides = text != entry.content
         && !query
@@ -710,7 +745,7 @@ pub(crate) fn parent_in_dm(
 
 /// The rows of `owner`'s DM with the boss `agent` whose threads are left
 /// out ([`crate::boss::channels::unlisted_rows`]): retired channels', and
-/// those pointing only at Desk's own work; none when they can't be read.
+/// those a child of Desk's own hangs on; none when they can't be read.
 async fn retired_of(
     state: &GatewayState,
     owner: &str,
@@ -724,6 +759,21 @@ async fn retired_of(
         .unwrap_or_else(|e| {
             tracing::warn!(agent, error = %format!("{e:#}"), "reading a boss's retired threads failed");
             HashMap::new()
+        })
+}
+
+/// The rows of `owner`'s DM with the boss `agent` a child of Desk's own
+/// hangs on ([`crate::boss::channels::inward_rows`]); none when they can't
+/// be read.
+async fn inward_of(state: &GatewayState, owner: &str, agent: &str) -> HashSet<String> {
+    let Some(bosses) = state.boss.as_ref() else {
+        return HashSet::new();
+    };
+    crate::boss::channels::inward_rows(bosses.store.as_ref(), owner, agent)
+        .await
+        .unwrap_or_else(|e| {
+            tracing::warn!(agent, error = %format!("{e:#}"), "reading the rows a boss's own children hang on failed");
+            HashSet::new()
         })
 }
 
@@ -1112,6 +1162,7 @@ impl Conversations for HubConversations {
             channel,
             cursor,
             limit,
+            &inward_of(&self.0, &owner, agent).await,
         )?;
         if let Some(crew) = crate::desk_crew::for_state(&self.0) {
             with_extras(crew.desk(), &mut page).await;
@@ -1205,6 +1256,7 @@ impl Conversations for HubConversations {
             query,
             before,
             limit,
+            &inward_of(&self.0, &owner, agent).await,
         )
     }
 
@@ -2742,9 +2794,17 @@ mod tests {
 
     /// The page a person is shown, newest first.
     fn shown_page(store: &dyn SessionStore, limit: usize) -> Page {
-        read_shown(store, &scout(), ME, DESK_CHANNEL, Cursor::Newest, limit)
-            .unwrap()
-            .0
+        read_shown(
+            store,
+            &scout(),
+            ME,
+            DESK_CHANNEL,
+            Cursor::Newest,
+            limit,
+            &HashSet::new(),
+        )
+        .unwrap()
+        .0
     }
 
     /// The read a listing runs on every poll for every agent asks nothing of
@@ -2902,8 +2962,16 @@ mod tests {
         });
         store.save(&session).unwrap();
 
-        let (read, _, named) =
-            read_shown(&store, &scout(), ME, DESK_CHANNEL, Cursor::Newest, 50).unwrap();
+        let (read, _, named) = read_shown(
+            &store,
+            &scout(),
+            ME,
+            DESK_CHANNEL,
+            Cursor::Newest,
+            50,
+            &HashSet::new(),
+        )
+        .unwrap();
         assert_eq!(shape(&read)[0], ("words", vec!["art_a", "art_b"]));
         assert_eq!(read.messages[0].attachments[0].size, 9);
         assert_eq!(named, HashSet::from(["art_b".to_string()]));
@@ -3288,7 +3356,7 @@ mod tests {
 
     fn a_search_finds_the_dm_alone_newest_first_a_page_at_a_time(store: &dyn SessionStore) {
         let look = |query: &str, before: Option<&str>, limit| {
-            search(store, &scout(), ME, query, before, limit).unwrap()
+            search(store, &scout(), ME, query, before, limit, &HashSet::new()).unwrap()
         };
         assert_eq!(
             look("question 9", None, 50),
@@ -3743,11 +3811,14 @@ mod tests {
         assert_eq!(all.len(), 5);
     }
 
-    /// The DM leaves out the rows pointing only at Desk's own work
-    /// (DW-1302 §6.2): the rows Watch and a helper on a row of its own hang
-    /// on, and the boss's copies of notices of Desk's own lane, on its page,
-    /// in its unread count and in a search of it; the person's words, the
-    /// boss's answers and its copy of a notice of the person's lane stay.
+    /// What the person is shown of the DM leaves out the rows pointing only
+    /// at Desk's own work (DW-1302 §6.2): the rows Watch and a helper on a
+    /// row of its own hang on, and the boss's copies of notices of Desk's
+    /// own lane, on its page and in a search of it; the person's words, the
+    /// boss's answers, its copies of the person's lane's notices and of a
+    /// channel's, and an old channel's row a helper took up stay. No copy of
+    /// a notice, nor any row a child hangs on, is news. The agent's own
+    /// read, and a thread's page, show every row.
     #[test]
     fn a_dm_leaves_out_the_rows_pointing_at_desk_s_own_work() {
         use workforce_common::channels::desk::{DeliveryKind, DeskMark};
@@ -3791,6 +3862,7 @@ mod tests {
                 "quarry: watching the sessions outside your helpers",
             ),
             anchor("helper-row", "quarry: the helper on the export"),
+            anchor("taken-up-row", "quarry #export"),
             copy("due-copy", "due"),
             copy("channel-copy", "channel"),
             copy("preference-copy", "preference"),
@@ -3805,33 +3877,60 @@ mod tests {
         ]);
         store.save(&dm).unwrap();
 
-        let shown: Vec<String> = page(&store, &scout(), ME, DESK_CHANNEL, Cursor::Newest, 10)
-            .unwrap()
-            .messages
-            .into_iter()
-            .map(|m| m.id)
-            .collect();
-        assert_eq!(shown, [asked.as_str(), "preference-copy", "answer"]);
+        let inward = HashSet::from(["watch-row".to_string(), "helper-row".to_string()]);
+        let ids = |page: Page| page.messages.into_iter().map(|m| m.id).collect::<Vec<_>>();
+        let kept = [
+            asked.as_str(),
+            "taken-up-row",
+            "channel-copy",
+            "preference-copy",
+            "answer",
+        ];
+        let (shown, _, _) = read_shown(
+            &store,
+            &scout(),
+            ME,
+            DESK_CHANNEL,
+            Cursor::Newest,
+            10,
+            &inward,
+        )
+        .unwrap();
+        assert_eq!(ids(shown), kept);
+        let around = |id: &str| {
+            read_shown(
+                &store,
+                &scout(),
+                ME,
+                DESK_CHANNEL,
+                Cursor::Around(id),
+                10,
+                &inward,
+            )
+        };
+        assert!(around("helper-row").is_err());
+        assert_eq!(ids(around("answer").unwrap().0), kept);
+        assert_eq!(
+            page(&store, &scout(), ME, DESK_CHANNEL, Cursor::Newest, 10)
+                .unwrap()
+                .messages
+                .len(),
+            8,
+            "the agent reads every row"
+        );
 
         let (_, unread) =
             crate::desk_reads::dm_unread(&store, "scout", ME, at - chrono::Duration::seconds(1))
                 .unwrap();
-        assert_eq!(
-            (unread.count, unread.for_you),
-            (1, 1),
-            "the answer alone: a row pointing at Desk's own work is no news"
-        );
+        assert_eq!((unread.count, unread.for_you), (1, 1), "the answer alone");
 
-        let found: HashSet<String> = search(&store, &scout(), ME, "quarry", None, 20)
+        let found: HashSet<String> = search(&store, &scout(), ME, "quarry", None, 20, &inward)
             .unwrap()
             .matches
             .into_iter()
             .map(|m| m.id)
             .collect();
-        assert_eq!(
-            found,
-            HashSet::from([asked.clone(), "preference-copy".into(), "answer".into()])
-        );
+        assert_eq!(found, kept.map(str::to_string).into_iter().collect());
 
         let thread = workforce_core::desk::dm_thread_channel(&asked);
         let mut there = store.get_or_create(&thread, ME, "scout").unwrap();

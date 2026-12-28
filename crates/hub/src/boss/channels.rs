@@ -188,25 +188,45 @@ pub(crate) async fn archive(store: &dyn BossStore) -> Result<u64> {
 
 /// The rows of `person`'s DM with the boss `agent` whose threads no
 /// listing or search of them shows: those [`retired_rows`] gives, and at
-/// any time the rows a child hangs on that point only at Desk's own work
-/// ([`anchor_only`]).
+/// any time those [`inward_rows`] gives.
 pub(crate) async fn unlisted_rows(
     store: &dyn BossStore,
     person: &str,
     agent: &str,
 ) -> Result<HashMap<String, DateTime<Utc>>> {
     let mut rows = retired_rows(store, person, agent).await?;
+    rows.extend(
+        inward_rows(store, person, agent)
+            .await?
+            .into_iter()
+            .map(|row| (row, DateTime::<Utc>::MAX_UTC)),
+    );
+    Ok(rows)
+}
+
+/// The rows of `person`'s DM with the boss `agent` a child hangs on that
+/// point only at Desk's own work ([`anchor_only`]): neither the DM nor its
+/// threads show them.
+pub(crate) async fn inward_rows(
+    store: &dyn BossStore,
+    person: &str,
+    agent: &str,
+) -> Result<HashSet<String>> {
+    let mut rows = HashSet::new();
     for main in store
         .of_person(person)
         .await?
         .iter()
         .filter(|c| c.key.agent == agent && c.child.is_none())
     {
-        for child in store.children(main.id, true).await? {
-            if let Some(anchor) = child.anchor().filter(|_| anchor_only(&child)) {
-                rows.insert(anchor.to_string(), DateTime::<Utc>::MAX_UTC);
-            }
-        }
+        rows.extend(
+            store
+                .children(main.id, true)
+                .await?
+                .iter()
+                .filter(|child| anchor_only(child))
+                .filter_map(|child| child.anchor().map(str::to_string)),
+        );
     }
     Ok(rows)
 }
