@@ -174,18 +174,33 @@ fn may_change_account(caller: &crate::authz::Principal, who: &Identity) -> bool 
 
 const SYSTEM_ADMINS_ACCOUNT: &str = "Only a System Admin may change a System Admin's account";
 
-/// A sign-in, a Slack account or a device is one person's: refuse a link that
-/// `after` has and `before` didn't if another account has its id, whatever
-/// kind it is linked as there.
+/// Whether two accounts' links, each a key and an id, give both a name in
+/// common: a linked id is a name by itself and as `key:id`. An id nobody is
+/// found by, a Jira team's say, may be several accounts'.
+fn share_a_name((key, id): (&str, &str), (held_key, held): (&str, &str)) -> bool {
+    let finds = crate::device_link::finds_a_person;
+    if id.eq_ignore_ascii_case(held) {
+        return finds(key) || finds(held_key);
+    }
+    let (named, held_named) = (format!("{key}:{id}"), format!("{held_key}:{held}"));
+    id.eq_ignore_ascii_case(&held_named)
+        || named.eq_ignore_ascii_case(held)
+        || named.eq_ignore_ascii_case(&held_named)
+}
+
+/// What an account goes by is its own: refuse a link that `after` has and
+/// `before` didn't if it gives them another account's id, or a sign-in, a
+/// Slack account or a device linked there, whatever kind it is linked as.
 fn ensure_links_are_free(
     store: &dyn IdentityStore,
     before: &Identity,
     after: &Identity,
 ) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
-    let given: Vec<_> = after
+    let given: Vec<(&str, &str)> = after
         .linked_ids
         .iter()
-        .filter(|(key, id)| before.linked_ids.get(*key) != Some(*id))
+        .filter(|(key, id)| !id.trim().is_empty() && before.linked_ids.get(*key) != Some(*id))
+        .map(|(key, id)| (key.as_str(), id.as_str()))
         .collect();
     if given.is_empty() {
         return Ok(());
@@ -198,18 +213,20 @@ fn ensure_links_are_free(
     let people = store
         .list(&everyone)
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
-    let finds = crate::device_link::finds_a_person;
     let is_taken = people.iter().filter(|who| who.id != after.id).any(|who| {
-        who.linked_ids.iter().any(|(held_key, held)| {
-            given
-                .iter()
-                .any(|(key, id)| held.eq_ignore_ascii_case(id) && (finds(key) || finds(held_key)))
+        let account = who.id.to_string();
+        given.iter().any(|&link| {
+            link.1.eq_ignore_ascii_case(&account)
+                || who
+                    .linked_ids
+                    .iter()
+                    .any(|(key, id)| share_a_name(link, (key, id)))
         })
     });
     if is_taken {
         return Err(err(
             StatusCode::CONFLICT,
-            "That sign-in link or device belongs to another account. Remove it there first.",
+            "That link belongs to another account. Remove it there first, or ask a System Admin to.",
         ));
     }
     Ok(())

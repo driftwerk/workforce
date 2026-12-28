@@ -1170,15 +1170,23 @@ async fn a_device_is_one_persons_whatever_its_kind() {
         json!({ "desk": "mac" }),
         json!({ "Desktop_Device:MAC": "MAC" }),
         json!({ "tablet:mac": "mac" }),
+        json!({ "desktop_device": "mac:mac" }),
     ] {
         give_what_another_has(&paired, change).await;
     }
-    give_what_another_has(&[("desk", "mac")], json!({ "ios_device:mac": "mac" })).await;
+    for held in [("desk", "mac"), ("tablet:mac", "mac")] {
+        give_what_another_has(&[held], json!({ "ios_device:mac": "mac" })).await;
+    }
 }
 
 #[tokio::test]
 async fn a_slack_account_is_one_persons() {
-    give_what_another_has(&[("slack", "U1")], serde_json::json!({ "slack": "U1" })).await;
+    use serde_json::json;
+
+    let named = ("note", "slack:U1");
+    give_what_another_has(&[("slack", "U1")], json!({ "slack": "U1" })).await;
+    give_what_another_has(&[("slack", "U1")], json!({ "note": "slack:U1" })).await;
+    give_what_another_has(&[named], json!({ "slack": "U1" })).await;
 }
 
 #[tokio::test]
@@ -1186,8 +1194,45 @@ async fn a_sign_in_is_one_persons() {
     give_what_another_has(&[("oidc", "sub-1")], serde_json::json!({ "oidc": "sub-1" })).await;
 }
 
-/// Links an account has already, and ids nobody is found by, are no other
-/// account's to hold back.
+#[tokio::test]
+async fn an_accounts_id_is_its_own() {
+    let _cells = lock_global_cap_cells().await;
+    wire_fresh_capability_store();
+    let (state, fx) = state_with_fixtures();
+    let admin = fx.token(&fx.admin);
+    let manager = account_manager(&state, &admin).await;
+    let path = format!("/api/identities/{}", fx.member.id);
+    let id = fx.manager.id.to_string();
+    for (token, id) in [(&manager, id.to_uppercase()), (&admin, id)] {
+        let body = serde_json::json!({ "linked_ids": { "note": id } });
+        let answer = status(state.clone(), "PUT", &path, Some(token), Some(body)).await;
+        assert_eq!(answer, StatusCode::CONFLICT, "{id}");
+    }
+
+    workforce_hub::authz::set_capability_matrix(workforce_hub::authz::CapabilityMatrix::default());
+}
+
+/// However many accounts came after the one that has it.
+#[tokio::test]
+async fn a_link_is_looked_for_in_every_account() {
+    let (state, fx) = state_with_fixtures();
+    let admin = fx.token(&fx.admin);
+    let store = state.identity_store.clone().unwrap();
+    let mut kim = Identity::new("Kim", IdentityRole::Member).with_linked_id("slack", "U1");
+    kim.created_at -= chrono::Duration::days(1);
+    store.create(&kim).unwrap();
+    for n in 0..100 {
+        let who = Identity::new(format!("Person {n}"), IdentityRole::Member);
+        store.create(&who).unwrap();
+    }
+    let path = format!("/api/identities/{}", fx.member.id);
+    let body = serde_json::json!({ "linked_ids": { "slack": "U1" } });
+    let answer = status(state, "PUT", &path, Some(&admin), Some(body)).await;
+    assert_eq!(answer, StatusCode::CONFLICT);
+}
+
+/// Links an account has already, ids nobody is found by and blank ones are no
+/// other account's to hold back.
 #[tokio::test]
 async fn an_edit_keeps_the_links_an_account_has() {
     use serde_json::json;
@@ -1199,6 +1244,7 @@ async fn an_edit_keeps_the_links_an_account_has() {
         Identity::new(name, IdentityRole::Member)
             .with_linked_id("slack", "U1")
             .with_linked_id("jira", "team")
+            .with_linked_id("oidc", "")
     };
     let (kim, sam) = (person("Kim"), person("Sam"));
     store.create(&kim).unwrap();
@@ -1210,7 +1256,10 @@ async fn an_edit_keeps_the_links_an_account_has() {
             json!({ "slack": "U1", "jira": "team", "github": "kim" }),
         ),
         (&kim, json!({ "jira": "team" })),
-        (&fx.member, json!({ "jira": "team", "slack": "U2" })),
+        (
+            &fx.member,
+            json!({ "jira": "team", "slack": "U2", "oidc": "" }),
+        ),
     ] {
         let body = json!({ "linked_ids": links });
         let answer = status(state.clone(), "PUT", &path(who), Some(&admin), Some(body)).await;
