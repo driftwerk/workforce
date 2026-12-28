@@ -87,8 +87,9 @@ impl CrewHub {
             at: Utc::now(),
             digest: None,
         };
+        let notice = crate::boss::channels::routed(bosses.store.as_ref(), notice).await;
         match bosses.store.record(&notice).await {
-            Ok(Some(_)) => bosses.bus.kick(c.id).await,
+            Ok(Some(_)) => bosses.bus.kick(notice.conversation).await,
             Ok(None) => {}
             Err(e) => {
                 self.plans_left.lock().remove(&id);
@@ -196,12 +197,13 @@ impl CrewHub {
             at: chrono::Utc::now(),
             digest: None,
         };
+        let notice = crate::boss::channels::routed(bosses.store.as_ref(), notice).await;
         let kept = bosses.store.record(&notice).await;
         // Nothing waits on a closing turn: the boss's own call, the goal
         // read met, or the person's answer moves a settled plan on.
         self.closing_over(id);
         match kept {
-            Ok(Some(_)) => bosses.bus.kick(c.id).await,
+            Ok(Some(_)) => bosses.bus.kick(notice.conversation).await,
             Ok(None) => {}
             Err(e) => {
                 tracing::warn!(plan = %id, error = %format!("{e:#}"), "a plan's notice wasn't kept for its boss");
