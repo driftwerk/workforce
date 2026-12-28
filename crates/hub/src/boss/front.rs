@@ -585,9 +585,10 @@ mod tests {
     #[test]
     fn every_crew_tool_main_is_offered_is_its_bookkeeping_but_those_reading_beyond_desk() {
         for tool in super::super::tools::NAMES {
-            let weight = match CREW_QUICK.contains(&tool) {
-                true => Weight::Quick,
-                false => Weight::Bookkeeping,
+            let weight = if CREW_QUICK.contains(&tool) {
+                Weight::Quick
+            } else {
+                Weight::Bookkeeping
             };
             assert_eq!(weigh(tool, Duration::ZERO), weight, "{tool}");
         }
