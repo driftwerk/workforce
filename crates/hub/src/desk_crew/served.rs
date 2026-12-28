@@ -656,8 +656,14 @@ impl CrewHub {
             }
         }
         // Its home's word lapsed, and nothing else: its allow isn't judged as
-        // one within Desk, which would call the request the person's.
-        if tool == "crew.approve" && o.level == Level::Full && !self.desk.boss_unbound(&boss) {
+        // one within Desk, which would call the request the person's. Before
+        // its home was ever heard from here there is no word to lapse, and
+        // it acts within Desk as at Act.
+        if tool == "crew.approve"
+            && o.level == Level::Full
+            && !self.desk.boss_unbound(&boss)
+            && self.heard_ago(&boss, group).is_some()
+        {
             let session = call.input["session_id"].as_str();
             let session = session.and_then(|s| s.trim().parse::<Uuid>().ok());
             if session.is_some_and(|id| self.held_back(&boss, id).is_some()) {

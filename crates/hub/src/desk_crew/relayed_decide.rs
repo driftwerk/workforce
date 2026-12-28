@@ -668,7 +668,7 @@ impl CrewHub {
     }
 
     /// How long ago the home's last word on `party` in `group` came.
-    fn heard_ago(&self, party: &str, group: &str) -> Option<Duration> {
+    pub(super) fn heard_ago(&self, party: &str, group: &str) -> Option<Duration> {
         let key = (party.to_string(), group.to_string());
         let out = self.relayed.lock();
         out.last.get(&key).map(|l| l.came.elapsed())
