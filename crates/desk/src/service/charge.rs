@@ -1039,6 +1039,10 @@ impl Desk {
         if !crate::grant::is_served(&boss) {
             return None;
         }
+        #[cfg(test)]
+        self.0
+            .served_judged
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let own_machine = crate::grant::is_home(&boss) && self.full_of(&boss).unbound;
         let pending = crate::model::PendingApproval {
             id: Uuid::nil(),
@@ -1093,32 +1097,100 @@ impl Desk {
         })
     }
 
-    /// Holds `id`'s call of `tool` with `input` while all it lacks is its
-    /// boss's home being heard from ([`ServedCheck::Wait`]), for up to
-    /// [`HOME_WAIT`]: a link that pauses for a moment then stops no
-    /// session. Nothing is decided here: the call is judged afresh after.
-    pub(crate) async fn wait_for_home(&self, id: Uuid, tool: &str, input: &serde_json::Value) {
-        let waits = || {
-            let mode = self.0.state.lock().modes_seen.get(&id).copied();
-            matches!(
-                self.served_refuses(id, tool, input, None, mode),
-                Some(ServedCheck::Wait(_))
-            )
+    /// Holds `id`'s call of `tool` with `input`, whose hook came at `came`,
+    /// while all it lacks is its boss's home being heard from
+    /// ([`ServedCheck::Wait`]), until [`HOME_WAIT`] after it came: a link
+    /// that pauses for a moment then stops no session. Nothing is decided
+    /// here: the call is judged once to see whether it waits at all, then
+    /// only whether its home is heard is looked at, and the call is judged
+    /// afresh after. When it may have waited, by when all that is still to
+    /// be read for it must be ([`HOOK_BY`]); and, its home still not heard
+    /// from, that it doesn't run, which is then its answer: judged again, a
+    /// word come just now could let it by checks passed over without it
+    /// ([`Self::ship_check`]).
+    pub(crate) async fn wait_for_home(
+        &self,
+        id: Uuid,
+        tool: &str,
+        input: &serde_json::Value,
+        came: tokio::time::Instant,
+    ) -> Option<(tokio::time::Instant, Option<ServedCheck>)> {
+        let boss = self.charge_of(id).filter(Charge::live)?.boss;
+        if !crate::grant::is_home(&boss) {
+            return None;
+        }
+        let unheard = || {
+            let judge = self.0.full_judge.lock().clone();
+            !self.full_of(&boss).unbound && judge.is_some_and(|j| j.held_back(&boss, id).is_some())
         };
-        if !waits() {
-            return;
+        if !unheard() {
+            return None;
         }
-        let began = tokio::time::Instant::now();
-        let mut waiting = true;
-        while waiting && began.elapsed() < HOME_WAIT {
+        let until = came + HOOK_BY;
+        let judged = self.served_check(id, tool, input, Some(until)).await;
+        if !matches!(judged, Some(ServedCheck::Wait(_))) {
+            return Some((until, None));
+        }
+        let mut waiting = unheard();
+        while waiting && came.elapsed() < HOME_WAIT {
             tokio::time::sleep(HOME_WAIT_EVERY).await;
-            waiting = waits();
+            waiting = unheard();
         }
-        tracing::info!(%id, tool, waited_ms = began.elapsed().as_millis() as u64, heard = !waiting, "a session's call waited for its boss's home to be heard from");
+        tracing::info!(%id, tool, waited_ms = came.elapsed().as_millis() as u64, heard = !waiting, "a session's call waited for its boss's home to be heard from");
+        Some((until, judged.filter(|_| waiting)))
+    }
+
+    /// [`Self::served_refuses`] of `id`'s call in the mode it runs in now.
+    /// With `until`, one not judged by then doesn't run
+    /// ([`ServedCheck::Wait`]).
+    pub(crate) async fn served_check(
+        &self,
+        id: Uuid,
+        tool: &str,
+        input: &serde_json::Value,
+        until: Option<tokio::time::Instant>,
+    ) -> Option<ServedCheck> {
+        let mode = self.0.state.lock().modes_seen.get(&id).copied();
+        let Some(until) = until else {
+            return self.served_refuses(id, tool, input, None, mode);
+        };
+        let (desk, tool, input) = (self.clone(), tool.to_string(), input.clone());
+        let judging =
+            tokio::task::spawn_blocking(move || desk.served_refuses(id, &tool, &input, None, mode));
+        match tokio::time::timeout_at(until, judging).await {
+            Ok(Ok(judged)) => judged,
+            _ => {
+                tracing::warn!(%id, "a session's call wasn't judged in time after its boss's home was waited for: it doesn't run");
+                Some(ServedCheck::Wait(NOT_READ_IN_TIME.into()))
+            }
+        }
     }
 }
 
 impl Desk {
+    /// [`Self::ship_check`]. With `until`, a call whose checks aren't read
+    /// by then doesn't run ([`ServedCheck::Wait`]): being cut short is never
+    /// taken as GitHub having nothing against it.
+    pub(crate) async fn ship_check_by(
+        &self,
+        id: Uuid,
+        tool: &str,
+        input: &serde_json::Value,
+        until: Option<tokio::time::Instant>,
+    ) -> Option<ServedCheck> {
+        let checking = self.ship_check(id, tool, input);
+        let Some(until) = until else {
+            return checking.await;
+        };
+        match tokio::time::timeout_at(until, checking).await {
+            Ok(checked) => checked,
+            Err(_) => {
+                tracing::warn!(%id, "a merge or push wasn't checked in time after its boss's home was waited for: it doesn't run");
+                Some(ServedCheck::Wait(NOT_READ_IN_TIME.into()))
+            }
+        }
+    }
+
     /// What becomes of `id`'s call of `tool` with `input` before it runs,
     /// whatever its mode or its own allow rules say, while a boss acting
     /// fully has it and the person isn't in it: refused, a merge of a pull
@@ -1742,11 +1814,18 @@ fn asks_in(mode: Option<crate::mode::Mode>) -> bool {
     matches!(mode, Some(Mode::Default | Mode::Plan | Mode::Auto))
 }
 
-/// How long a call waits for its boss's home to be heard from
-/// ([`Desk::wait_for_home`]): well within the pre-tool hook's 10 s, after
-/// which it is refused unanswered.
+/// How long after its hook came a call waits for its boss's home to be
+/// heard from ([`Desk::wait_for_home`]).
 const HOME_WAIT: std::time::Duration = std::time::Duration::from_secs(4);
-/// How often it is judged again meanwhile.
+/// How long after its hook came all that is read for a call that may have
+/// waited so is read, the wait and GitHub's answers together: within the
+/// pre-tool hook's 10 s, so the session hears why it didn't run.
+const HOOK_BY: std::time::Duration = std::time::Duration::from_secs(9);
+/// What a call not checked by then is told.
+const NOT_READ_IN_TIME: &str = "Not run: Desk couldn't finish checking this call in time, after it \
+     waited to hear from the computer its boss runs on. Nobody refused it, and there is nothing for \
+     the person to answer. Wait about 30 seconds, then try the same call again.";
+/// How often whether it is heard is looked at meanwhile.
 const HOME_WAIT_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// Whether `tool` is a vault or secrets tool of an MCP server: reading

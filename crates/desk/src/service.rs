@@ -1438,6 +1438,10 @@ struct Inner {
     /// Judges where a boss acts fully, each time it is asked: the hub's
     /// crew ([`crate::charge::FullJudge`]).
     full_judge: Mutex<Option<Arc<dyn crate::charge::FullJudge>>>,
+    /// How many calls of sessions served bosses run were judged
+    /// ([`Desk::served_refuses`]).
+    #[cfg(test)]
+    served_judged: std::sync::atomic::AtomicU32,
     /// The person's timezone, which budgets' periods are in.
     budget_tz: Mutex<Option<chrono_tz::Tz>>,
     /// Held while a session's line messages are delivered: one typed in
@@ -2308,6 +2312,8 @@ impl Desk {
             breakers: Mutex::new(breaker::BreakerRun::default()),
             agent_spend: Mutex::new(None),
             full_judge: Mutex::new(None),
+            #[cfg(test)]
+            served_judged: std::sync::atomic::AtomicU32::new(0),
             budget_tz: Mutex::new(None),
             line_pump: tokio::sync::Mutex::new(()),
             rush: Default::default(),
@@ -7662,6 +7668,7 @@ impl Desk {
     /// a sub-agent's tool calls while the session's own turn is done are
     /// its background work, not the session working.
     async fn apply_hook(&self, id: Uuid, hook: Hook, inside: Option<String>) -> Value {
+        let came = tokio::time::Instant::now();
         let empty = || Value::Object(Default::default());
         // The calls each thread has running, whatever comes of its hook
         // below: what a permission it then asks for is matched to, and
@@ -7739,11 +7746,19 @@ impl Desk {
             _ => false,
         };
         // Its boss's home not heard from: waited for, briefly, before
-        // anything below is judged.
-        if let (Hook::ToolStart { call, input, .. }, false) = (&hook, person_allowed()) {
-            self.wait_for_home(id, &call.tool, input).await;
-        }
+        // anything below is judged, and what is left of the hook's time then
+        // bounds all of it.
+        let waited = match (&hook, person_allowed()) {
+            (Hook::ToolStart { call, input, .. }, false) => {
+                self.wait_for_home(id, &call.tool, input, came).await
+            }
+            _ => None,
+        };
         let allowed = person_allowed();
+        let (until, unheard) = match waited {
+            Some((until, unheard)) => (Some(until), unheard.filter(|_| !allowed)),
+            None => (None, None),
+        };
         // Desk's breaker holding it from this turn refuses the call, why
         // said, and so does a merge or push a boss acting fully holds
         // ([`Self::ship_check`]), or asks its boss of it; otherwise the call
@@ -7753,7 +7768,8 @@ impl Desk {
                 tool, call, input, ..
             } => match self.breaker_tool(id, tool) {
                 Some(why) => Some(charge::ServedCheck::Deny(why)),
-                None => self.ship_check(id, &call.tool, input).await,
+                None if unheard.is_some() => unheard,
+                None => self.ship_check_by(id, &call.tool, input, until).await,
             },
             _ => None,
         };
@@ -7771,8 +7787,7 @@ impl Desk {
         // Sub-agents' calls too.
         let served = match (&hook, held.is_some() || asked.is_some() || allowed) {
             (Hook::ToolStart { call, input, .. }, false) => {
-                let mode = self.0.state.lock().modes_seen.get(&id).copied();
-                self.served_refuses(id, &call.tool, input, None, mode)
+                self.served_check(id, &call.tool, input, until).await
             }
             _ => None,
         };

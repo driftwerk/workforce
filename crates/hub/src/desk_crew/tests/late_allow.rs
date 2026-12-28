@@ -23,7 +23,9 @@ use super::super::relayed_decide::{DECIDED, FRESH, TAKE};
 use super::super::served::{ServedCall, ServedStatus};
 use super::act_fully::git;
 use super::decides_at_once::behavior;
-use super::relayed_decide::{ask, counted, grant, pending, post, relayed, waits_on_person, SARAH};
+use super::relayed_decide::{
+    ask, counted, grant, pending, post, pre, relayed, waits_on_person, SARAH,
+};
 use super::served::native;
 use super::ships::{checks_say, head_of, pull_request};
 use super::*;
@@ -1388,7 +1390,7 @@ impl Devbox {
     async fn asked_again(&self, approval: uuid::Uuid, times: u32) {
         eventually("to be asked again", async || {
             let failed = self.crew.undecided.lock().get(&approval).copied();
-            (failed? >= times).then_some(())
+            (failed? == times).then_some(())
         })
         .await;
         // Past a sweep, which would leave it to the person.
@@ -1430,7 +1432,7 @@ async fn a_request_whose_homes_word_lapsed_is_asked_of_its_boss_again_once_it_is
             Some(json!([])),
         )
         .await;
-        b.asked_again(a, 1).await;
+        b.asked_again(a, 0).await;
         assert!(!asked.is_finished(), "nothing was allowed");
 
         // Heard again: asked of her anew, and done as she decides it.
@@ -1465,7 +1467,7 @@ async fn a_request_whose_homes_word_lapsed_is_the_persons_once_act_fully_is_off(
             Some(json!([])),
         )
         .await;
-        b.asked_again(a, 1).await;
+        b.asked_again(a, 0).await;
 
         b.take(false).await;
         waits_on_person(&b.d, b.session).await;
@@ -1476,6 +1478,138 @@ async fn a_request_whose_homes_word_lapsed_is_the_persons_once_act_fully_is_off(
         assert!(b.still_waits(a) && !asked.is_finished());
         b.d.decide(b.session, a, Decision::Deny, None).unwrap();
         answered(asked).await;
+    })
+    .await;
+}
+
+/// Her home's word lapsing time after time uses up none of the tries a
+/// request's failing decision calls have: one failure after five lapses is
+/// tried again as a first one is.
+#[tokio::test(flavor = "multi_thread")]
+async fn lapses_of_her_homes_word_use_up_none_of_a_requests_tries() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Devbox::start(dir.path(), pool).await;
+        let asked = ask(&b.url, &b.merge());
+        let a = pending(&b.d, b.session, &b.merge()).await;
+        for _ in 0..super::super::decide::RETRIES {
+            b.handed().await;
+            // Its word ends at once, on there but for a count.
+            let unread = json!({"inForce": false, "why": "unconfirmed",
+                                "sentAt": chrono::Utc::now().timestamp_millis()});
+            b.post(TAKE, counted(unread)).await;
+            b.asked_again(a, 0).await;
+        }
+        // Its model fails, both times it is asked in one round.
+        for _ in 0..2 {
+            let given = b.handed().await;
+            b.post(
+                DECIDED,
+                json!({"decideId": given["decideId"], "error": "its model failed",
+                       "code": "model_failed", "heldJobs": []}),
+            )
+            .await;
+        }
+        b.asked_again(a, 1).await;
+        assert!(!asked.is_finished(), "not given up");
+        let again = b.handed().await;
+        b.decided(
+            &again["decideId"],
+            "ALLOW: its checks passed",
+            Some(json!([])),
+        )
+        .await;
+        assert_eq!(behavior(&answered(asked).await), "allow");
+    })
+    .await;
+}
+
+impl Devbox {
+    /// What a call of its session's that isn't safe on its own is told, and
+    /// how long that took: never run.
+    async fn told(&self) -> (String, Duration) {
+        let began = std::time::Instant::now();
+        let said = hook(&self.url, pre("git -C /src/acme-api log")).await;
+        let said = &said["hookSpecificOutput"];
+        assert_eq!(said["permissionDecision"], "deny", "{said}");
+        let why = said["permissionDecisionReason"].as_str().unwrap();
+        (why.to_string(), began.elapsed())
+    }
+
+    /// Its hub restarted on the same store: nothing in memory is left.
+    fn rebuilt(&mut self) {
+        let state = Arc::clone(&self.crew.state);
+        self.crew = CrewHub::start(state, self.d.clone(), FAST, CancellationToken::new());
+        self.app =
+            super::super::relay::routes(Arc::clone(&self.crew.state), Arc::clone(&self.crew));
+    }
+}
+
+/// Her home said Act fully is off, and devbox's hub restarted since: its
+/// sessions' calls still need the person, though her home, with nothing new
+/// to say, says nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn act_fully_said_to_be_off_is_still_off_after_the_machines_hub_restarts() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut b = Devbox::start(dir.path(), pool).await;
+        let off = json!({"inForce": false, "sentAt": chrono::Utc::now().timestamp_millis()});
+        let out = b.post(TAKE, counted(off)).await;
+        assert_eq!(out["body"]["offKept"], true, "{out}");
+        assert!(b.told().await.0.contains("needs the person"));
+
+        b.rebuilt();
+        eventually("what her home last said, read back", async || {
+            b.crew.heard_ago(SARAH, "acme").map(drop)
+        })
+        .await;
+        let (why, took) = b.told().await;
+        assert!(why.contains("needs the person"), "{why}");
+        assert!(took < Duration::from_secs(3), "not waited for: {took:?}");
+
+        // On again: that is forgotten, so a later restart doesn't say off.
+        b.take(true).await;
+        assert!(b.d.boss_unbound(SARAH));
+        let kept = b.d.store().setting("relayed_off:home/sarah:acme").await;
+        assert_eq!(kept.unwrap(), None);
+    })
+    .await;
+}
+
+/// Clocks too far apart are said to be that, never a link that is down, and
+/// give no word: a take from the future, by devbox alone; one too old, once
+/// her home says its takes don't take that long.
+#[tokio::test(flavor = "multi_thread")]
+async fn clocks_too_far_apart_are_said_to_be_that_and_never_count() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Devbox::start(dir.path(), pool).await;
+        b.lapse().await;
+        // A home whose clock is `off_ms` ahead of devbox's.
+        let take = async |off_ms: i64, clocks: bool| {
+            let sent = chrono::Utc::now().timestamp_millis() + off_ms;
+            let mut input = counted(json!({"inForce": true, "sentAt": sent}));
+            if clocks {
+                input["clocksApart"] = json!(true);
+            }
+            let out = b.post(TAKE, input).await;
+            assert_eq!(out["body"]["full"], false, "{out}");
+            assert!(!b.d.boss_unbound(SARAH), "it gives no word");
+            out["body"]["cameAt"].as_i64().unwrap() - sent
+        };
+        assert!(take(-3_000, false).await >= 3_000, "its home can tell");
+        let (why, _) = b.told().await;
+        assert!(why.contains("is down or slow"), "it may be the link: {why}");
+        for (off_ms, clocks) in [(-3_000, true), (2_000, false)] {
+            take(off_ms, clocks).await;
+            let (why, _) = b.told().await;
+            assert!(why.contains("the clocks of this machine"), "{why}");
+            assert!(!why.contains("needs the person"), "{why}");
+            assert!(!why.contains("down or slow"), "{why}");
+        }
+        // Set right: it counts at once.
+        b.take(true).await;
+        assert!(b.d.boss_unbound(SARAH));
     })
     .await;
 }

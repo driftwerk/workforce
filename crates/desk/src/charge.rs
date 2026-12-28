@@ -318,12 +318,23 @@ pub enum HeldBack {
     Settling,
     /// Its home hasn't been heard from in time.
     LinkDown,
+    /// Its home is heard, but the two computers' clocks are too far apart to
+    /// tell how old what it says is.
+    ClocksApart,
 }
 
 impl HeldBack {
     /// What the session is told of a call that didn't run for it.
     pub fn why(self) -> String {
         let what = match self {
+            // Trying again changes nothing until the clocks agree.
+            Self::ClocksApart => {
+                return "Not run: the clocks of this machine and of the computer its boss runs on \
+                        are too far apart, so Desk couldn't check this call with it. Nobody \
+                        refused it. It will be refused the same way until both computers set \
+                        their time automatically: say so, and go on with other work."
+                    .into()
+            }
             Self::LinkDown => {
                 "the link to the computer its boss runs on is down or slow, so Desk couldn't \
                  check this call with it"

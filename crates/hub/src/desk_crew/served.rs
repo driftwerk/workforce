@@ -1082,6 +1082,9 @@ impl CrewHub {
             let why = match self.word_missing(boss, &g) {
                 Ok(None) => continue,
                 Ok(Some(HeldBack::LinkDown)) => "its home wasn't heard from in time".into(),
+                Ok(Some(HeldBack::ClocksApart)) => {
+                    "its home's clock and this machine's are too far apart".into()
+                }
                 Ok(Some(HeldBack::Settling)) => "its home's word isn't settled yet".into(),
                 Err(why) => why,
             };

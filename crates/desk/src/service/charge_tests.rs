@@ -2612,3 +2612,149 @@ fn only_a_refusal_saying_desk_is_starting_is_one_to_try_again() {
     assert!(!still_starting("its breaker holds it"));
     assert!(!still_starting(crate::ASKED_IN_TERMINAL));
 }
+
+/// The home's word for its boss Sarah on this machine, as the test says it,
+/// everything else in place for her to act fully.
+#[derive(Default)]
+struct HomesWord(std::sync::atomic::AtomicBool);
+
+impl HomesWord {
+    fn heard(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn say(&self, heard: bool) {
+        self.0.store(heard, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl charge::FullJudge for HomesWord {
+    fn full_of(&self, _: &str) -> Option<charge::FullGrant> {
+        self.heard().then(|| charge::FullGrant {
+            unbound: true,
+            ..Default::default()
+        })
+    }
+    fn holds(&self, _: &str, _: Uuid) -> bool {
+        true
+    }
+    // As the hub's: while it is heard too, all else being in place.
+    fn held_back(&self, _: &str, _: Uuid) -> Option<charge::HeldBack> {
+        Some(match self.heard() {
+            true => charge::HeldBack::Settling,
+            false => charge::HeldBack::LinkDown,
+        })
+    }
+    fn unbound_now(&self, _: &str) -> bool {
+        true
+    }
+    fn acts_on_its_own_now(&self, _: &str) -> bool {
+        false
+    }
+}
+
+/// A session in `folder` that Sarah, relayed from the person's home, started
+/// and runs: each of its calls fails closed.
+async fn homes_session(d: &Desk, folder: &std::path::Path) -> Uuid {
+    let sarah = Party::manager("home/sarah", "Sarah");
+    let by = By::manager("home/sarah", "Sarah", "Next up.");
+    let s = d
+        .create_for(start_in(folder, None), &sarah, by)
+        .await
+        .unwrap();
+    idle(d, s.id).await;
+    s.id
+}
+
+/// A call of a session's in a mode that asks nothing.
+fn unasked(command: &str) -> Value {
+    json!({"hook_event_name": "PreToolUse", "permission_mode": "bypassPermissions",
+        "tool_name": "Bash", "tool_use_id": "toolu_1", "tool_input": {"command": command}})
+}
+
+/// A call that waits for its boss's home is judged once to see that it
+/// waits, and once more when its home is heard, however long it waits: never
+/// each time whether the home is heard is looked at. Not heard, that it
+/// doesn't run stands, whatever is heard after.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_waiting_for_its_bosss_home_isnt_judged_each_time_its_home_is_looked_for() {
+    with_test_pool(build_pool, |pool| async move {
+        use std::sync::atomic::Ordering;
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk(pool, dir.path()).await;
+        let word = Arc::new(HomesWord::default());
+        d.judge_full_with(word.clone());
+        let s = homes_session(&d, dir.path()).await;
+        for heard in [false, true] {
+            word.say(false);
+            d.0.served_judged.store(0, Ordering::SeqCst);
+            let began = std::time::Instant::now();
+            let says = word.clone();
+            let back = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                says.say(heard);
+            });
+            let said = hook(&d, s, unasked("make deploy")).await;
+            back.await.unwrap();
+            assert!(began.elapsed() >= Duration::from_secs(2), "it waited");
+            let judged = 1 + u32::from(heard);
+            assert_eq!(d.0.served_judged.load(Ordering::SeqCst), judged, "{said}");
+            let ran = said["hookSpecificOutput"]["permissionDecision"] != "deny";
+            assert_eq!(ran, heard, "it runs only once its home is heard: {said}");
+        }
+    })
+    .await;
+}
+
+/// The wait for a boss's home and GitHub's answers share the hook's time: a
+/// merge whose checks aren't read in what is left of it is answered within
+/// the hook, and doesn't run.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merge_not_checked_in_time_after_its_bosss_home_was_waited_for_doesnt_run() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let web = pushing_repo(&base, "web", "git@github.com:acme/web.git", Some("main"));
+        let tools = base.join("tools");
+        std::fs::create_dir_all(&tools).unwrap();
+        // GitHub takes 7 s, then says a check failed.
+        workforce_common::executable::write(
+            &tools.join("gh"),
+            "#!/bin/sh\nsleep 7\ncase \"$2\" in\n\
+             *check-runs*) echo '{\"check_runs\":[{\"name\":\"test\",\"status\":\"completed\",\"conclusion\":\"failure\"}]}' ;;\n\
+             *) echo '{\"statuses\":[]}' ;;\nesac\n",
+        )
+        .unwrap();
+        let mut o = options(&base);
+        o.env
+            .insert("PATH".into(), format!("{}:/usr/bin:/bin", tools.display()));
+        let d = desk_on(pool, o).await;
+        let word = Arc::new(HomesWord::default());
+        d.judge_full_with(word.clone());
+        let s = homes_session(&d, &web).await;
+        let merge = format!("gh pr merge 7 --squash --match-head-commit {}", "1".repeat(40));
+        let why = |said: &Value| {
+            let said = &said["hookSpecificOutput"];
+            assert_eq!(said["permissionDecision"], "deny", "never run: {said}");
+            said["permissionDecisionReason"].as_str().unwrap().to_string()
+        };
+
+        let says = word.clone();
+        let back = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(3_500)).await;
+            says.say(true);
+        });
+        let began = std::time::Instant::now();
+        let said = hook(&d, s, unasked(&merge)).await;
+        let took = began.elapsed();
+        back.await.unwrap();
+        assert!(took < Duration::from_secs(10), "within the hook: {took:?}");
+        assert!(took > Duration::from_secs(7), "GitHub was asked: {took:?}");
+        assert_eq!(why(&said), NOT_READ_IN_TIME);
+
+        // Its home heard from the start: GitHub has its whole time.
+        let said = hook(&d, s, unasked(&merge)).await;
+        assert!(why(&said).contains("Checks failed on acme/web#7"), "{said}");
+    })
+    .await;
+}

@@ -185,7 +185,13 @@ pub(crate) enum Outcome {
     Waits(String),
     /// Its decision call failed: it is decided again soon, said once, and
     /// how it failed.
-    Retry { why: String, failed: String },
+    Retry {
+        why: String,
+        failed: String,
+        /// Only its home's word lapsed: no failure, and asked again soon
+        /// after it is back.
+        lapsed: bool,
+    },
     /// The boss decided it but Desk refused it for now (its breaker, its
     /// hold, its own settings): why, and the decision, done again each
     /// sweep until Desk takes it or the person answers.
@@ -207,6 +213,8 @@ struct Said {
     answerable: bool,
     /// Its decision call failed: it is decided again soon.
     retry: bool,
+    /// Its home's word lapsed, which is none of its failures.
+    lapsed: bool,
 }
 
 /// When each session's prompts that only its terminal answered were
@@ -342,7 +350,10 @@ pub(super) fn decide_loop(
                     // Its decision call failed: decided again, each wait
                     // longer, the person told once.
                     if s.retry {
-                        let failures = crew.undecided.lock().get(&s.approval).copied().unwrap_or(1);
+                        let failures = match s.lapsed {
+                            true => 1,
+                            false => crew.undecided.lock().get(&s.approval).copied().unwrap_or(1),
+                        };
                         again_at.insert(s.approval, tokio::time::Instant::now() + crew.retry_after(failures));
                     }
                     let refused = match s.again.take() {
@@ -660,6 +671,7 @@ impl CrewHub {
                 again: None,
                 answerable: p.answerable,
                 retry: false,
+                lapsed: false,
             });
             Outcome::Waits(why)
         };
@@ -790,9 +802,10 @@ impl CrewHub {
         if !matches!(decided, Outcome::Retry { .. }) {
             self.undecided.lock().remove(&p.id);
         }
+        let lapsed = matches!(decided, Outcome::Retry { lapsed: true, .. });
         let (why, again, failed) = match decided {
             Outcome::Waits(why) => (why, None, None),
-            Outcome::Retry { why, failed } => (why, None, Some(failed)),
+            Outcome::Retry { why, failed, .. } => (why, None, Some(failed)),
             Outcome::Refused(why, again) => (why, Some(*again), None),
             Outcome::Handed => {
                 let _ = tx.send(Said {
@@ -804,6 +817,7 @@ impl CrewHub {
                     again: None,
                     answerable: p.answerable,
                     retry: false,
+                    lapsed: false,
                 });
                 return;
             }
@@ -837,6 +851,7 @@ impl CrewHub {
             again,
             answerable: p.answerable,
             retry,
+            lapsed,
         });
     }
 
@@ -887,14 +902,16 @@ impl CrewHub {
     }
 
     /// Request `p` is asked of its boss again once its home is heard from
-    /// ([`Self::word_lapsed`]).
+    /// ([`Self::word_lapsed`]): still its decision call's, and none of the
+    /// failures it is given up after ([`RETRIES`]).
     fn asked_when_heard(&self, view: &SessionView, p: &PendingApproval, boss: &str) -> Outcome {
-        self.failed_again(p.id);
+        self.undecided.lock().entry(p.id).or_default();
         let failed = super::relayed_decide::not_heard().said();
         tracing::warn!(session = %view.id, request = %p.id, %boss, failed, "a boss's decision wasn't done: asked of it again");
         Outcome::Retry {
             why: slow("its session goes on without it and you're told why"),
             failed,
+            lapsed: true,
         }
     }
 
@@ -1159,6 +1176,7 @@ impl CrewHub {
                     return Outcome::Retry {
                         why: slow("it's yours to answer"),
                         failed,
+                        lapsed: false,
                     };
                 }
                 return self.left_not_in_force(boss, view, p, &failed).await;
@@ -1264,6 +1282,8 @@ impl CrewHub {
         let mut called = None;
         // The jobs its home said with the answer that decided it.
         let mut jobs = None;
+        // Whether the last try failed only for want of its home's word.
+        let mut unheard = false;
         // Asked at most twice.
         for prompt in std::iter::repeat_n(prompt.as_deref(), 2).flatten() {
             match tokio::time::timeout(WITHIN, self.decide_by(&decider, prompt, Some(&asking)))
@@ -1277,6 +1297,7 @@ impl CrewHub {
                         break;
                     }
                     None => {
+                        unheard = false;
                         failed = format!(
                             "its answer was none of allow, deny or ask (“{}”)",
                             workforce_desk::crew::one_line(&c.text, 120)
@@ -1287,12 +1308,17 @@ impl CrewHub {
                 // pace, its budget), as its code says: asking again at once
                 // changes nothing.
                 Ok(Err(e)) if !e.again() => {
+                    unheard = false;
                     failed = e.said();
                     undecided = e.undecided();
                     break;
                 }
-                Ok(Err(e)) => failed = e.said(),
+                Ok(Err(e)) => {
+                    unheard = e.code == Some(crate::boss_links::decide::Code::Link);
+                    failed = e.said();
+                }
                 Err(_) => {
+                    unheard = !self.desk.boss_unbound(boss) && self.word_lapsed(view, boss);
                     failed = format!(
                         "its model didn't answer within {} seconds",
                         WITHIN.as_secs()
@@ -1316,6 +1342,9 @@ impl CrewHub {
         let verdict = match decided {
             Some(v) => v,
             None if !still() => return Outcome::NotOurs,
+            None if unheard && super::relayed_decide::relayed_party(boss) => {
+                return self.asked_when_heard(view, p, boss);
+            }
             None => {
                 // A boss whose calls already keep failing, or that is down,
                 // isn't waited on again for each new request: one round,
@@ -1340,6 +1369,7 @@ impl CrewHub {
                             false => "its session goes on without it and you're told why",
                         }),
                         failed,
+                        lapsed: false,
                     };
                 }
                 if undecided == Undecided::NotInForce || remote {
@@ -1496,6 +1526,7 @@ impl CrewHub {
                 Outcome::Retry {
                     why: slow("its session goes on without it and you're told why"),
                     failed: refused,
+                    lapsed: false,
                 }
             }
             Err(refused) => {

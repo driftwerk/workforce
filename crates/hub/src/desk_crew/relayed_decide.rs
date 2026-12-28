@@ -36,6 +36,15 @@
 //!   are told the link is down and to try again, never that a call needs
 //!   the person ([`CrewHub::held_back`]). [`word_loop`] logs each time a
 //!   boss starts or stops acting fully here, and why.
+//! - **Off is never lost.** The Mac owes a machine it told Act fully may be
+//!   on a take that says it is off, until the machine says it kept it
+//!   (`offKept`), however long that takes ([`Pump::owes_off`]). The machine
+//!   keeps it past its hub's restart ([`CrewHub::keep_off`]).
+//! - **Clocks.** How old a take is, is told by two computers' clocks. When
+//!   those are too far apart to tell, no word counts, and it is said to be
+//!   the clocks: the machine can tell a take from the future by itself, and
+//!   the Mac tells it of the other way (`clocksApart`), as only the Mac knows
+//!   how long the take really took ([`clocks_apart`]).
 //!
 //! Both tools are the Mac hub's own: no crew tool sends them, and the
 //! machine takes them only on its native relay route, from `local:<agent>`.
@@ -126,6 +135,11 @@ const MAX_ANSWER: usize = 4_000;
 /// within a second or so (both keep network time); a Mac clock behind the
 /// machine's only binds the boss sooner.
 const TAKE_AGE: Duration = Duration::from_millis(2_500);
+/// How far ahead of the machine's clock a take's time may be.
+const AHEAD: Duration = Duration::from_millis(1_000);
+/// How long after the last take that showed the two clocks too far apart a
+/// machine says so.
+const APART_FOR: Duration = FRESH.saturating_mul(2);
 /// How long the overseer's model may take: 5 s under the machine's wait.
 const HERE_WITHIN: Duration = super::decide::WITHIN.saturating_sub(Duration::from_secs(5));
 
@@ -211,6 +225,22 @@ pub(super) enum Word {
     Missing(HeldBack),
     /// The home's last word is that it isn't in force.
     Off,
+}
+
+/// Whether the two computers' clocks alone keep a take from counting: sent
+/// at `sent` by the Mac's, come at `came` by the machine's (both in
+/// milliseconds), its answer back `round` after it was sent. Ahead of the
+/// machine by more than [`AHEAD`]; or too old by its clock ([`TAKE_AGE`])
+/// though the whole way there and back took less.
+fn clocks_apart(sent: i64, came: i64, round: Duration) -> bool {
+    let gap = came.saturating_sub(sent);
+    gap < -(AHEAD.as_millis() as i64) || (gap >= TAKE_AGE.as_millis() as i64 && round < TAKE_AGE)
+}
+
+/// The setting a machine keeps that `key`'s home said Act fully is off
+/// under.
+fn off_setting(key: &Key) -> String {
+    format!("relayed_off:{}:{}", key.0, key.1)
 }
 
 /// The most any of a boss's fresh words, by grant, counts as spent: its
@@ -345,6 +375,8 @@ pub(crate) struct Outbox {
     homes: HashMap<Key, Home>,
     /// What each home last said, whether it still holds or not.
     last: HashMap<Key, Last>,
+    /// When a take of each last showed the two clocks too far apart.
+    apart: HashMap<Key, Instant>,
     /// What waits to be taken, oldest first, with the request each is for.
     queued: HashMap<Key, VecDeque<(Uuid, String, Call, Option<Asking>)>>,
     /// What each boss (`home/<agent>`) leaves to the person, oldest first,
@@ -549,6 +581,13 @@ impl Outbox {
         }
         match self.last.get(key) {
             Some(l) if l.said == Said::Off => Word::Off,
+            _ if self
+                .apart
+                .get(key)
+                .is_some_and(|at| at.elapsed() < APART_FOR) =>
+            {
+                Word::Missing(HeldBack::ClocksApart)
+            }
             Some(l) if l.said == Said::Unsettled && l.came.elapsed() < FRESH => {
                 Word::Missing(HeldBack::Settling)
             }
@@ -842,7 +881,7 @@ impl CrewHub {
         let age = input["sentAt"]
             .as_i64()
             .map(|at| chrono::Utc::now().timestamp_millis() - at)
-            .filter(|ms| (-1_000..TAKE_AGE.as_millis() as i64).contains(ms))
+            .filter(|ms| (-(AHEAD.as_millis() as i64)..TAKE_AGE.as_millis() as i64).contains(ms))
             .map(|ms| Duration::from_millis(ms.max(0) as u64));
         // Where the home counts today from: not ahead of the clock, and not
         // over a month back.
@@ -886,6 +925,20 @@ impl CrewHub {
             let mut out = self.relayed.lock();
             // Homes not heard from within FRESH: forgotten.
             out.homes.retain(|_, h| h.at.elapsed() < FRESH);
+            // Too old by the clocks alone only when its home, which knows
+            // how long its takes really take, says so: a slow link looks the
+            // same from here.
+            let gap = sent_at.map(|at| now.timestamp_millis().saturating_sub(at));
+            let apart = gap.is_some_and(|ms| {
+                ms < -(AHEAD.as_millis() as i64)
+                    || (ms >= TAKE_AGE.as_millis() as i64
+                        && input["clocksApart"].as_bool() == Some(true))
+            });
+            if ours && apart {
+                out.apart.insert(key.clone(), Instant::now());
+            } else if age.is_some() {
+                out.apart.remove(&key);
+            }
             // A take the Mac sent before one already heard (held up on its
             // way, or while its spend was read) says nothing of now. A Mac
             // clock that jumps back makes its takes look late for as long:
@@ -919,8 +972,9 @@ impl CrewHub {
                     };
                     out.keep(&key, at, said);
                 } else if let Some(at) = sent_at.filter(|_| ours && !on && !unsettled) {
-                    // Late, it is still off there.
-                    out.keep(&key, at, Said::Off);
+                    // Late, it is still off there. One from the future is
+                    // kept as said now, or it would outlast later words.
+                    out.keep(&key, at.min(now.timestamp_millis()), Said::Off);
                 }
                 out.end(&key);
                 Vec::new()
@@ -945,6 +999,8 @@ impl CrewHub {
                 out.hand(&key, most)
             }
         };
+        // Off is kept past this hub's restart before its home hears it was.
+        let off_kept = ours && self.keep_off(&key).await;
         // Nothing for its home yet: held, if it asks to be, until something
         // is or its time is up: from when it was sent, as long again as it
         // took to come kept for its answer to go back. Not held for less
@@ -999,11 +1055,90 @@ impl CrewHub {
         if hold.is_some() {
             body["held"] = json!(held);
         }
+        if !on {
+            body["offKept"] = json!(off_kept);
+        }
+        // When it came by this machine's clock, for its home to compare.
+        if sent_at.is_some() {
+            body["cameAt"] = json!(now.timestamp_millis());
+        }
         if let (Some(f), Some(usd)) = (from, here) {
             body["countFrom"] = json!(f.timestamp_millis());
             body["spentUsd"] = json!(usd);
         }
         (ServedStatus::Ok, body)
+    }
+
+    /// Keeps in the store whether `key`'s home's last word is that Act
+    /// fully is off, when that changed: whether it is, and is kept. One
+    /// that couldn't be kept is said not to be, so its home says it again.
+    async fn keep_off(&self, key: &Key) -> bool {
+        let mut kept = self.relayed_off_kept.lock().await;
+        let off = {
+            let out = self.relayed.lock();
+            let last = out.last.get(key).filter(|l| l.said == Said::Off);
+            last.map(|l| l.sent)
+        };
+        if kept.get(key) == Some(&off.is_some()) {
+            return off.is_some();
+        }
+        let setting = off_setting(key);
+        let value = off.map(|sent| json!({ "sentAt": sent }));
+        match self
+            .desk
+            .store()
+            .put_settings(&[(setting.as_str(), value)])
+            .await
+        {
+            Ok(()) => {
+                kept.insert(key.clone(), off.is_some());
+                off.is_some()
+            }
+            Err(e) => {
+                kept.remove(key);
+                tracing::warn!(boss = %key.0, group = %key.1, error = %format!("{e:#}"), "whether a relayed boss's home said Act fully is off wasn't kept");
+                false
+            }
+        }
+    }
+
+    /// Reads back which homes last said Act fully is off, as kept before
+    /// this hub restarted ([`Self::keep_off`]): only where nothing was heard
+    /// since. Each grant's is read once (`read`), whenever the grant is
+    /// first seen, and again only if it couldn't be.
+    async fn load_off(&self, read: &mut HashSet<Key>) {
+        let keys: Vec<Key> = self
+            .desk
+            .grants_bossed()
+            .into_iter()
+            .filter_map(|(g, _)| key_of(g.boss.as_ref()?, &g.group))
+            .filter(|key| !read.contains(key))
+            .collect();
+        if keys.is_empty() {
+            return;
+        }
+        // Held throughout: a take heard meanwhile is kept after this.
+        let mut kept = self.relayed_off_kept.lock().await;
+        for key in keys {
+            let value = match self.desk.store().setting(&off_setting(&key)).await {
+                Ok(v) => v,
+                Err(e) => {
+                    tracing::warn!(boss = %key.0, group = %key.1, error = %format!("{e:#}"), "whether a relayed boss's home said Act fully is off wasn't read: tried again");
+                    return;
+                }
+            };
+            read.insert(key.clone());
+            let Some(value) = value else { continue };
+            let mut out = self.relayed.lock();
+            out.last.entry(key.clone()).or_insert_with(|| Last {
+                sent: value["sentAt"].as_i64().unwrap_or(0),
+                came: Instant::now(),
+                said: Said::Off,
+                home: None,
+            });
+            drop(out);
+            kept.insert(key, true);
+        }
     }
 
     /// Holds the take for `key` sent at `sent` until something is for its
@@ -1184,6 +1319,7 @@ pub(super) fn refused(why: &str) -> (ServedStatus, Value) {
 /// itself, so nothing else would say so.
 pub(crate) async fn word_loop(crew: Arc<CrewHub>, cancel: CancellationToken) {
     let mut acts: HashMap<String, (bool, Instant)> = HashMap::new();
+    let mut read = HashSet::new();
     let mut tick = tokio::time::interval(LOOK_EVERY);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -1191,6 +1327,7 @@ pub(crate) async fn word_loop(crew: Arc<CrewHub>, cancel: CancellationToken) {
             () = cancel.cancelled() => return,
             _ = tick.tick() => {}
         }
+        crew.load_off(&mut read).await;
         let bosses: HashSet<String> = crew
             .desk
             .grants_bossed()
@@ -1267,6 +1404,30 @@ struct Pump {
     /// of them began.
     failed: u32,
     unreached: Option<Instant>,
+    /// The takes in a row that were refused ([`Taken::Refused`]).
+    refused: u32,
+    /// The machine may think Act fully is on: a take was begun, and none
+    /// since that said it is off was kept there. Owed until one is, however
+    /// long, each try waiting longer ([`idle_after`]).
+    owes_off: bool,
+    /// The last take's answer showed the two clocks too far apart
+    /// ([`clocks_apart`]), which the next tells the machine.
+    apart: bool,
+}
+
+/// How a take ended, for its pump ([`Pump::ended`]).
+struct Ended {
+    started: Instant,
+    /// Whether Act fully was in force here, and whether the take said so.
+    in_force: bool,
+    says: bool,
+    /// It said Act fully is off, not only that it isn't confirmed.
+    off: bool,
+    /// Its answer's status, and whether the machine kept that it is off;
+    /// none when no answer came.
+    answer: Option<(ServedStatus, bool)>,
+    /// It handed notices for the person.
+    notes: bool,
 }
 
 /// How a take came back, for when to take next ([`Pump::next_after`]).
@@ -1294,6 +1455,15 @@ fn idle_after(failed: u32) -> Duration {
             .saturating_mul(1 << (n - 1).min(8))
             .min(MOST_IDLE),
     }
+}
+
+/// How long after a take a machine is taken from again while Act fully is in
+/// force and `refused` takes in a row were refused: soon at first, as one
+/// refused for waiting too long is followed by one that needn't.
+fn refused_after(refused: u32) -> Duration {
+    (TAKE_EVERY * 2)
+        .saturating_mul(1 << refused.saturating_sub(2).min(4))
+        .min(IDLE_EVERY)
 }
 
 /// The notices for the person the Mac said lately, from every machine.
@@ -1431,6 +1601,7 @@ impl Pump {
         let lapsed = !in_force && self.said;
         let left = self.notes_waiting || !self.notes_taken.is_empty();
         let wanted = in_force
+            || self.owes_off
             || self.noting.is_some_and(|until| now < until)
             || (left && self.failed < GIVEN_UP_AFTER);
         match self.busy {
@@ -1439,6 +1610,53 @@ impl Pump {
                     || (in_force && self.overdue.is_some_and(|at| now >= at))
             }
             false => lapsed || (wanted && now >= self.next),
+        }
+    }
+
+    /// Begins a take now: which it is.
+    fn begin(&mut self, now: Instant, in_force: bool, hold: bool) -> u64 {
+        self.busy = true;
+        self.holding = hold.then_some(now + OVERDUE);
+        self.overdue = in_force.then_some(now + OVERDUE);
+        self.owes_off = true;
+        self.took += 1;
+        self.took
+    }
+
+    /// The latest take begun ended as `t` says.
+    fn ended(&mut self, t: &Ended, now: Instant) {
+        self.busy = false;
+        self.holding = None;
+        self.overdue = None;
+        self.noting = match (t.in_force, self.said || t.notes) {
+            (true, _) => None,
+            (false, true) => Some(now + NOTED_FOR),
+            (false, false) => self.noting,
+        };
+        self.said = t.says && t.answer.is_some();
+        match t.answer {
+            Some((status, off_kept)) => {
+                self.failed = 0;
+                self.notes_waiting = status == ServedStatus::Ok && t.notes;
+                match status {
+                    ServedStatus::Refused => {
+                        self.refused = self.refused.saturating_add(1);
+                        self.unreached = Some(t.started);
+                    }
+                    _ => {
+                        self.refused = 0;
+                        self.unreached = None;
+                    }
+                }
+                if t.off && status == ServedStatus::Ok && off_kept {
+                    self.owes_off = false;
+                }
+            }
+            None => {
+                self.failed = self.failed.saturating_add(1);
+                self.refused = 0;
+                self.unreached = Some(t.started);
+            }
         }
     }
 
@@ -1452,10 +1670,10 @@ impl Pump {
             Taken::Reported if in_force => started + TAKE_EVERY,
             // At once when it was refused for waiting too long: the next is
             // due before the home's word lapses.
-            Taken::Refused if in_force => started + TAKE_EVERY * 2,
+            Taken::Refused if in_force => started + refused_after(self.refused),
             Taken::Unreached if in_force => started + TAKE_EVERY * 3,
             Taken::Reported | Taken::Unreached | Taken::Answered | Taken::Refused => {
-                started + idle_after(self.failed)
+                started + idle_after(self.failed.max(self.refused))
             }
         }
     }
@@ -1465,6 +1683,7 @@ impl Pump {
     fn reached(&mut self, at: Instant, now: Instant) {
         if self.unreached.is_some_and(|u| at > u) {
             self.failed = 0;
+            self.refused = 0;
             self.unreached = None;
             self.next = self.next.min(now);
         }
@@ -1488,6 +1707,9 @@ impl Default for Pump {
             notes_waiting: true,
             failed: 0,
             unreached: None,
+            refused: 0,
+            owes_off: false,
+            apart: false,
         }
     }
 }
@@ -1512,6 +1734,15 @@ struct Link {
     /// hear that it no longer is.
     said: Option<Instant>,
     tells_back: bool,
+    /// The last take doesn't show how fast it answers: it was refused, or
+    /// didn't reach it, or Act fully is off.
+    unsure: bool,
+    /// Its clock and this computer's are too far apart for Act fully to
+    /// count there, whether the person was told so of this time, and when
+    /// they last were.
+    apart: bool,
+    apart_told: bool,
+    apart_said: Option<Instant>,
 }
 
 type Links = Arc<Mutex<HashMap<(String, String), Link>>>;
@@ -1521,6 +1752,7 @@ type Links = Arc<Mutex<HashMap<(String, String), Link>>>;
 enum Turn {
     Slow,
     Back,
+    ClocksApart,
 }
 
 impl Turn {
@@ -1528,6 +1760,9 @@ impl Turn {
         match self {
             Self::Slow => format!(
                 "{machine} is slow to answer Desk on this computer, so Act fully keeps pausing there. A session's command waits a few seconds, then is told to try again; none runs unchecked, and there is nothing for you to answer. The link to {machine} may be slow, or this computer very busy."
+            ),
+            Self::ClocksApart => format!(
+                "The clocks of {machine} and of this computer are too far apart, so Act fully can't count there. The link is fine. Set both computers to set their time automatically; until then what a session there needs its boss for doesn't run."
             ),
             Self::Back => format!("{machine} answers in time again: Act fully counts there as before."),
         }
@@ -1545,9 +1780,23 @@ impl Link {
         }
     }
 
-    /// Whether it turned slow, or in time again, and the person is told so
-    /// now: once each time.
+    /// Whether a take showed the clocks too far apart, or not.
+    fn clocks(&mut self, apart: bool) {
+        self.apart = apart;
+        self.apart_told &= apart;
+    }
+
+    /// Whether it turned slow, or in time again, or its clock is too far
+    /// from this computer's, and the person is told so now: once each time.
     fn turns(&mut self, now: Instant) -> Option<Turn> {
+        if self.apart && !self.apart_told {
+            self.apart_told = true;
+            let recent = |at: Instant| now.duration_since(at) < SLOW_SAID_EVERY;
+            if !self.apart_said.is_some_and(recent) {
+                self.apart_said = Some(now);
+                return Some(Turn::ClocksApart);
+            }
+        }
         self.late.retain(|l| now.duration_since(*l) < SLOW_IN);
         match (self.slow, self.late.len()) {
             (false, n) if n >= SLOW_TIMES => {
@@ -1560,7 +1809,8 @@ impl Link {
                 self.tells_back = true;
                 Some(Turn::Slow)
             }
-            (true, 0) => {
+            // Only once it answers a take in time, never for want of any.
+            (true, 0) if !self.unsure => {
                 self.slow = false;
                 std::mem::take(&mut self.tells_back).then_some(Turn::Back)
             }
@@ -1634,13 +1884,16 @@ pub(crate) async fn pump_loop(crew: Arc<CrewHub>, cancel: CancellationToken) {
         let turned: Vec<_> = {
             let now = Instant::now();
             let mut links = links.lock();
+            if !crew.relaying() {
+                links.values_mut().for_each(|l| l.unsure = true);
+            }
             links
                 .iter_mut()
                 .filter_map(|(k, l)| Some((k.clone(), l.turns(now)?)))
                 .collect()
         };
         for ((agent, machine), turn) in turned {
-            tracing::warn!(%agent, %machine, slow = turn == Turn::Slow, "how fast a machine answers its boss's takes changed");
+            tracing::warn!(%agent, %machine, ?turn, "how a machine answers its boss's takes changed");
             let crew = Arc::clone(&crew);
             tokio::spawn(async move {
                 crew.tell_dm(&agent, &turn.words(&machine), Saying::Stopped)
@@ -1678,11 +1931,7 @@ pub(crate) async fn pump_loop(crew: Arc<CrewHub>, cancel: CancellationToken) {
                         continue;
                     }
                     let hold = in_force && !other_holds;
-                    p.busy = true;
-                    p.holding = hold.then_some(now + OVERDUE);
-                    p.overdue = in_force.then_some(now + OVERDUE);
-                    p.took += 1;
-                    (hold, p.took)
+                    (hold, p.begin(now, in_force, hold))
                 };
                 tokio::spawn(take(
                     Arc::clone(&crew),
@@ -1731,7 +1980,7 @@ async fn take(
     // As many as there is room to decide now: none is refused for pace.
     // In force there only once the machine said it counts this budget, so
     // an engine that counts only its own spend never acts fully.
-    let (most, says, notes_taken) = {
+    let (most, says, notes_taken, apart) = {
         let mut p = pumps.lock();
         let p = p.entry(k.clone()).or_default();
         let counts = p
@@ -1742,11 +1991,12 @@ async fn take(
         if !says && p.took == seq {
             p.holding = None;
         }
-        (p.room(started), says, p.notes_taken.clone())
+        (p.room(started), says, p.notes_taken.clone(), p.apart)
     };
+    let sent = chrono::Utc::now().timestamp_millis();
     let mut input = json!({
         "inForce": says,
-        "sentAt": chrono::Utc::now().timestamp_millis(),
+        "sentAt": sent,
         "most": most,
         "takes": Call::BEYOND.map(Call::said),
         "notesTaken": notes_taken,
@@ -1762,8 +2012,12 @@ async fn take(
     }
     // Off by nobody's word: it waits for this machine's count, or for this
     // computer's own spend to be read.
-    if (in_force && !says) || (!in_force && crew.only_unread(&agent, &o)) {
+    let unconfirmed = (in_force && !says) || (!in_force && crew.only_unread(&agent, &o));
+    if unconfirmed {
         input["why"] = json!(UNCONFIRMED);
+    }
+    if apart {
+        input["clocksApart"] = json!(true);
     }
     // Held there while nothing is for it: a machine that doesn't hold
     // takes answers at once, and is taken from as often as before.
@@ -1773,20 +2027,16 @@ async fn take(
     let got = crew
         .relay_within(machine, group, TAKE, input, (&agent, &ceiling), TAKE_WITHIN)
         .await;
-    if in_force {
-        let most = match hold && says {
-            true => FRESH,
-            false => TAKE_AGE,
-        };
-        let now = Instant::now();
-        if now.duration_since(started) > most {
-            let mut links = links.lock();
-            links
-                .entry((agent.clone(), machine.clone()))
-                .or_default()
-                .slow_at(now);
-        }
-    }
+    let back = Instant::now();
+    let round = back.duration_since(started);
+    // What its clock says of when the take came: none from a machine that
+    // doesn't say, or didn't answer.
+    let apart = match &got {
+        Ok(a) if a.status == ServedStatus::Ok => a.body["cameAt"]
+            .as_i64()
+            .map(|came| clocks_apart(sent, came, round)),
+        _ => None,
+    };
     let (full, decisions) = match &got {
         Ok(a) if a.status == ServedStatus::Ok => (
             says && a.body["full"].as_bool() == Some(true),
@@ -1794,6 +2044,26 @@ async fn take(
         ),
         _ => (false, Vec::new()),
     };
+    {
+        let most = match hold && says {
+            true => FRESH,
+            false => TAKE_AGE,
+        };
+        let slow = in_force && round > most;
+        let mut links = links.lock();
+        let link = (agent.clone(), machine.clone());
+        // Kept only for a machine there is something to say of.
+        if slow || (in_force && apart == Some(true)) || links.contains_key(&link) {
+            let l = links.entry(link).or_default();
+            if slow {
+                l.slow_at(back);
+            }
+            l.unsure = !full || slow;
+            if let Some(apart) = apart {
+                l.clocks(in_force && apart);
+            }
+        }
+    }
     // What the machine said it spent, for the count this take named.
     let reported = match (&got, from) {
         (Ok(a), Some(f)) if a.status == ServedStatus::Ok => {
@@ -1825,25 +2095,21 @@ async fn take(
         }
         // A later take began while this one was out: the pump is its.
         if p.took == seq {
-            p.busy = false;
-            p.holding = None;
-            p.overdue = None;
-            p.noting = match (in_force, p.said || !notes.is_empty()) {
-                (true, _) => None,
-                (false, true) => Some(Instant::now() + NOTED_FOR),
-                (false, false) => p.noting,
+            let ended = Ended {
+                started,
+                in_force,
+                says,
+                off: !says && !unconfirmed,
+                // An older machine doesn't say whether it kept it.
+                answer: got
+                    .as_ref()
+                    .ok()
+                    .map(|a| (a.status, a.body["offKept"].as_bool() != Some(false))),
+                notes: !notes.is_empty(),
             };
-            p.said = says && got.is_ok();
-            match &got {
-                Ok(a) => {
-                    p.failed = 0;
-                    p.unreached = None;
-                    p.notes_waiting = a.status == ServedStatus::Ok && !notes.is_empty();
-                }
-                Err(_) => {
-                    p.failed = p.failed.saturating_add(1);
-                    p.unreached = Some(started);
-                }
+            p.ended(&ended, Instant::now());
+            if let Some(apart) = apart {
+                p.apart = apart;
             }
             // From when it began, so a slow round trip doesn't let Act fully
             // lapse between takes; one that failed is tried again soon. A
@@ -2221,6 +2487,143 @@ mod tests {
         assert_eq!((p.failed, p.unreached), (0, None));
         p.notes_waiting = false;
         assert!(!p.due(false, later), "and no more once none waits");
+    }
+
+    /// One take of `p` begun at `at` and ended as `answer` says.
+    fn takes(p: &mut Pump, at: Instant, in_force: bool, answer: Option<(ServedStatus, bool)>) {
+        assert!(p.due(in_force, at), "a take is due");
+        p.begin(at, in_force, false);
+        let ended = Ended {
+            started: at,
+            in_force,
+            says: in_force,
+            off: !in_force,
+            answer,
+            notes: false,
+        };
+        p.ended(&ended, at);
+        let taken = match answer {
+            None => Taken::Unreached,
+            Some((ServedStatus::Refused, _)) => Taken::Refused,
+            Some(_) if in_force => Taken::Full,
+            Some(_) => Taken::Reported,
+        };
+        p.next = p.next_after(at, taken, in_force, false);
+    }
+
+    #[test]
+    fn off_is_owed_to_a_machine_until_it_keeps_it_however_long_it_isnt_reached() {
+        const OK: Option<(ServedStatus, bool)> = Some((ServedStatus::Ok, true));
+        let t0 = Instant::now();
+        let mut p = Pump {
+            next: t0,
+            ..Pump::default()
+        };
+        takes(&mut p, t0, true, OK);
+        // The last take that said it is on fails, then it goes off, and the
+        // machine isn't reached for hours: less and less often, never given up.
+        let mut at = p.next;
+        takes(&mut p, at, true, None);
+        let mut waits = Vec::new();
+        for _ in 0..3 * GIVEN_UP_AFTER {
+            at = p.next;
+            takes(&mut p, at, false, None);
+            waits.push(p.next - at);
+            assert!(!p.due(false, at), "backed off");
+        }
+        assert!(at - t0 > NOTED_FOR);
+        assert!(waits.windows(2).all(|w| w[0] <= w[1]), "{waits:?}");
+        assert_eq!(waits.last(), Some(&MOST_IDLE));
+        // Reached again: due at once, and until it says it kept it.
+        let back = at + TAKE_EVERY;
+        p.reached(back, back);
+        takes(&mut p, back, false, Some((ServedStatus::Refused, true)));
+        at = p.next;
+        takes(&mut p, at, false, Some((ServedStatus::Ok, false)));
+        at = p.next;
+        takes(&mut p, at, false, OK);
+        assert!(!p.owes_off);
+        assert!(!p.due(false, at + MOST_IDLE), "kept there: no more");
+        // Only that it isn't confirmed is no word that it is off.
+        p.begin(at, false, false);
+        let unconfirmed = Ended {
+            started: at,
+            in_force: false,
+            says: false,
+            off: false,
+            answer: OK,
+            notes: false,
+        };
+        p.ended(&unconfirmed, at);
+        assert!(p.owes_off);
+    }
+
+    #[test]
+    fn a_machine_that_refuses_takes_is_taken_from_less_and_less_often() {
+        const REFUSED: Option<(ServedStatus, bool)> = Some((ServedStatus::Refused, true));
+        let mut at = Instant::now();
+        let mut p = Pump {
+            next: at,
+            ..Pump::default()
+        };
+        let mut waits = Vec::new();
+        for _ in 0..7 {
+            takes(&mut p, at, true, REFUSED);
+            waits.push((p.next - at).as_secs());
+            at = p.next;
+        }
+        assert_eq!(waits, [2, 2, 4, 8, 10, 10, 10]);
+        // Its own refusal isn't it being reached; any call it does is.
+        let next = p.next;
+        p.reached(at - Duration::from_secs(11), at - Duration::from_secs(1));
+        assert_eq!(p.next, next);
+        p.reached(at - Duration::from_secs(1), at - Duration::from_secs(1));
+        assert_eq!((p.refused, p.next), (0, at - Duration::from_secs(1)));
+        // One answered starts the count again.
+        p.refused = 5;
+        takes(&mut p, at, true, Some((ServedStatus::Ok, true)));
+        assert_eq!(p.refused, 0);
+    }
+
+    #[test]
+    fn clocks_too_far_apart_are_told_from_a_slow_link() {
+        let quick = Duration::from_millis(200);
+        // 3 s behind the machine's, or 2 s ahead, on a quick link.
+        assert!(clocks_apart(0, 3_000, quick));
+        assert!(clocks_apart(2_000, 0, quick));
+        // The same take on a link that took that long: the link.
+        assert!(!clocks_apart(0, 3_000, Duration::from_secs(3)));
+        // Near enough, either way.
+        assert!(!clocks_apart(0, 2_499, quick));
+        assert!(!clocks_apart(1_000, 0, quick));
+
+        let t0 = Instant::now();
+        let mut l = Link::default();
+        l.clocks(true);
+        assert_eq!(l.turns(t0), Some(Turn::ClocksApart));
+        l.clocks(true);
+        assert_eq!(l.turns(t0), None, "said once");
+        let words = Turn::ClocksApart.words("devbox");
+        assert!(words.contains("clocks of devbox") && words.contains("The link is fine"));
+        l.clocks(false);
+        l.clocks(true);
+        assert_eq!(l.turns(t0), None, "soon after: not over and over");
+    }
+
+    #[test]
+    fn a_slow_machine_is_said_to_be_back_only_once_it_answers_in_time() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut l = Link::default();
+        for s in [0, 10, 20] {
+            l.slow_at(at(s));
+        }
+        assert_eq!(l.turns(at(20)), Some(Turn::Slow));
+        // Refused at once since, or Act fully off: that shows nothing.
+        l.unsure = true;
+        assert_eq!(l.turns(at(400)), None);
+        l.unsure = false;
+        assert_eq!(l.turns(at(401)), Some(Turn::Back));
     }
 
     #[test]

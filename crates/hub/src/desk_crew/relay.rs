@@ -340,9 +340,13 @@ impl CrewHub {
         }
         match self.relay.send(call, wait).await {
             Ok(answer) => {
-                self.machine_reached
-                    .lock()
-                    .insert(machine.to_string(), std::time::Instant::now());
+                // A refusal may be Desk's native side's own, of a call that
+                // never reached the machine.
+                if answer.status != super::served::ServedStatus::Refused {
+                    self.machine_reached
+                        .lock()
+                        .insert(machine.to_string(), std::time::Instant::now());
+                }
                 Ok(answer)
             }
             // Desk took it: it may have been done there. Not to be sent
@@ -357,7 +361,7 @@ impl CrewHub {
         }
     }
 
-    /// When `machine` last answered a call, of any kind.
+    /// When `machine` last answered a call, of any kind, that wasn't refused.
     pub(crate) fn machine_reached(&self, machine: &str) -> Option<std::time::Instant> {
         self.machine_reached.lock().get(machine).copied()
     }

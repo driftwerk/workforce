@@ -71,7 +71,7 @@ pub(super) fn ask(url: &str, command: &str) -> tokio::task::JoinHandle<Value> {
     tokio::spawn(async move { hook(&url, body).await })
 }
 
-fn pre(command: &str) -> Value {
+pub(super) fn pre(command: &str) -> Value {
     json!({"hook_event_name": "PreToolUse", "tool_name": "Bash", "permission_mode": "default",
         "tool_use_id": uuid::Uuid::new_v4().to_string(),
         "tool_input": {"command": command}})
