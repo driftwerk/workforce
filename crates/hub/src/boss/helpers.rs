@@ -70,6 +70,10 @@ const HEARD_WITHIN: chrono::Duration = chrono::Duration::days(1);
 /// or in the helper's at work on the row it hangs on. Never for longer than
 /// [`HEARD_WITHIN`] ([`still_to_hear`]).
 pub(crate) async fn words_wait(store: &dyn BossStore, ask: &WorkItem) -> Result<bool> {
+    // Throwaway: as before the check was there.
+    if asks::GAP_ALONE.load(std::sync::atomic::Ordering::SeqCst) {
+        return Ok(false);
+    }
     let Some(since) = ask.carry_at else {
         return Ok(false);
     };

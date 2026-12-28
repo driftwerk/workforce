@@ -28,6 +28,11 @@ use crate::desk_crew::deliver::phone_of;
 
 /// What an ask's `source` starts with, before its notice's key.
 const SOURCE: &str = "asked:";
+/// Throwaway: set by a test of its own process that is to run on #906 with
+/// only its check for the person's waiting words taken out.
+pub(crate) static GAP_ALONE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// How many times an ask comes back to the boss before the person is told.
 pub const CARRIES_MAX: i32 = 3;
 /// How long an ask waits before it first comes back; each time after waits
@@ -491,6 +496,16 @@ pub async fn after_turn(store: &dyn BossStore, c: &Conversation) -> Result<Vec<W
     let now = store.now().await?;
     for item in super::stale::archived(&items, c.imported_at, now) {
         store.save_item(&item).await?;
+    }
+    if GAP_ALONE.load(std::sync::atomic::Ordering::SeqCst) {
+        for ask in items.iter().filter(|i| stalled(i) && i.carry_at.is_none()) {
+            let at = match ask.carries >= CARRIES_MAX {
+                true => now,
+                false => now + carry_wait(ask.carries),
+            };
+            store.carry(ask.id, at).await?;
+        }
+        return given_up(store, c).await;
     }
     // As main does: the person's first, and told after.
     let mut stuck = Vec::new();

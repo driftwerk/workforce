@@ -3410,3 +3410,31 @@ async fn the_newest_open_watches_are_given_again_and_the_rest_counted() {
         "{owed}"
     );
 }
+
+/// Throwaway: #906's tests of a reply in the gap, on #906 with only its
+/// check for the person's waiting words taken out. Each runs in a process
+/// of its own (nextest), so the switch reaches no other test.
+mod proof_gap {
+    use super::*;
+
+    macro_rules! meant_to_fail {
+        ($($name:ident),+ $(,)?) => {
+            $(
+                #[tokio::test]
+                async fn $name() {
+                    work::asks::GAP_ALONE.store(true, std::sync::atomic::Ordering::SeqCst);
+                    super::$name(Arc::new(MemoryBossStore::default())).await;
+                }
+            )+
+        };
+    }
+
+    meant_to_fail!(
+        a_reply_in_the_dm_before_a_stall_is_told_is_heard_first,
+        a_reply_that_starts_a_helper_before_a_stall_is_told_is_heard_first,
+        a_reply_heard_as_the_hub_stops_is_heard_again_before_a_stall_is_told,
+        a_reply_that_gets_an_ask_done_has_its_stall_never_told,
+        a_reply_a_failed_helper_leaves_main_is_heard_before_the_ask_is_told,
+        a_reply_a_helper_beside_it_is_to_hear_puts_off_telling_of_mains_ask,
+    );
+}
