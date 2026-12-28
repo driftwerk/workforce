@@ -9,6 +9,7 @@
 
 mod tool;
 
+use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
 use eyre::{eyre, Result};
 use uuid::Uuid;
@@ -20,7 +21,8 @@ use super::channels::{self, Event};
 use super::notices::quoted_own;
 use super::person::{self, Via};
 use super::store::{
-    BossStore, ChannelState, Conversation, ItemState, NewNotice, NoticeKind, PauseWhy, WorkItem,
+    BossStore, ChannelState, Conversation, ItemState, NewNotice, Notice, NoticeKind, NoticeState,
+    PauseWhy, WorkItem,
 };
 use super::work::{self, asks};
 use super::{Bosses, HELPERS};
@@ -55,6 +57,57 @@ fn anchor_of(main: Uuid, ask: &WorkItem) -> (String, bool) {
             false,
         ),
     }
+}
+
+/// How long at most an ask the boss is given up on waits for words of the
+/// person's to be heard before they are told of it all the same: long
+/// enough for a hub that was off overnight to hear them first.
+const HEARD_WITHIN: chrono::Duration = chrono::Duration::days(1);
+
+/// Whether words of the person's wait where `ask`, given up on, may be what
+/// they are of, so they aren't to be told yet that the boss stopped: in the
+/// conversation that acts on it, those a helper left main as it ended too,
+/// or in the helper's at work on the row it hangs on. Never for longer than
+/// [`HEARD_WITHIN`] ([`still_to_hear`]).
+pub(crate) async fn words_wait(store: &dyn BossStore, ask: &WorkItem) -> Result<bool> {
+    let Some(since) = ask.carry_at else {
+        return Ok(false);
+    };
+    let (acting, row) = (ask.acting(), anchor_of(ask.conversation, ask).0);
+    let mut words = store.person_words(acting, since).await?;
+    let beside: Vec<Uuid> = store
+        .children(ask.conversation, false)
+        .await?
+        .iter()
+        .filter(|c| c.id != acting && is_helper(c) && c.anchor() == Some(row.as_str()))
+        .map(|c| c.id)
+        .collect();
+    for helper in beside {
+        words.extend(store.person_words(helper, since).await?);
+    }
+    let left = store
+        .pending_of(acting, Some(&[NoticeKind::Channel]), LEFT_READ)
+        .await?
+        .iter()
+        .any(|n| matches!(channels::event_of(&n.notice.dedupe), Some(Event::Wrote)));
+    Ok(still_to_hear(&words, left, since, store.now().await?))
+}
+
+/// How many of main's pending notices of its children are read for the
+/// person's words.
+const LEFT_READ: usize = 1000;
+
+/// Whether, at `now`, the boss is still to hear the person before they are
+/// told of an ask given up on at `since`: one of `words`, theirs not done or
+/// given since then, isn't done, and the first of them came within
+/// [`HEARD_WITHIN`], so neither words that keep coming nor words never heard
+/// put it off for ever; or an ended helper `left` main some, within as long
+/// of `since`, as those say nothing of the ones before them.
+fn still_to_hear(words: &[Notice], left: bool, since: DateTime<Utc>, now: DateTime<Utc>) -> bool {
+    let within = |at: DateTime<Utc>| now - at < HEARD_WITHIN;
+    let waits = words.iter().any(|n| n.state != NoticeState::Done);
+    let first = words.iter().map(|n| n.recorded_at).min();
+    (waits && first.is_some_and(within)) || (left && within(since))
 }
 
 /// Whether `c` is a helper.

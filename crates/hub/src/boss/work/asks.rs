@@ -4,7 +4,8 @@
 //! nothing it waits on when its turn ends comes back to it to carry on, at
 //! most [`CARRIES_MAX`] times and further apart each time; past that the
 //! person is told the boss stalled on it, and only once they were does it
-//! wait on them ([`given_up`]). Only the boss
+//! wait on them ([`given_up`]); words of theirs still to be heard come first,
+//! for a day at most (`helpers::words_wait`). Only the boss
 //! closes an ask, never the hub on its behalf: with `crew.work`, by saying
 //! `done` as it tells the person, or by a reaction that is the whole answer;
 //! and only once it replied to them where they asked it ([`replied`]).
