@@ -312,8 +312,8 @@ async fn main_opens_no_channel_and_still_tells_reads_takes_back_and_closes_an_ea
 
 /// A sweep retires the channels an earlier build opened and the plain
 /// threads of the DM, its helpers left be: archived, their work main's
-/// again, main told once of the open work that came back, and a retired
-/// channel told nothing more.
+/// again, main's Watch, whose lane it is, told once of the open work that
+/// came back, and a retired channel told nothing more.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_sweep_retires_main_s_channels_and_tells_main_once_of_the_work_that_came_back() {
     with_stores(|pool, store| async move {
@@ -361,15 +361,19 @@ async fn a_sweep_retires_main_s_channels_and_tells_main_once_of_the_work_that_ca
             None,
             "its work is main's again"
         );
+        let watch = crate::boss::channels::watching(store.as_ref(), main.id)
+            .await
+            .unwrap()
+            .unwrap();
         let came_back: Vec<String> = store
-            .pending(main.id, 100)
+            .pending(watch.id, 100)
             .await
             .unwrap()
             .into_iter()
             .map(|n| n.notice.text)
             .filter(|t| t.starts_with("Work channels are retired"))
             .collect();
-        assert_eq!(came_back.len(), 1, "told once: {came_back:?}");
+        assert_eq!(came_back.len(), 1, "Watch, whose lane it is, told once: {came_back:?}");
         assert!(came_back[0].contains("“Billing export”"), "{came_back:?}");
 
         assert!(call(

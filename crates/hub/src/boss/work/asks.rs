@@ -215,20 +215,29 @@ fn answering(c: &Conversation) -> Vec<String> {
 
 /// Whether `n` is the person's words given to one of `turns` and in hand.
 fn given_to(turns: &[String], n: &Notice) -> bool {
+    n.notice.kind == NoticeKind::Person && in_hand(turns, n)
+}
+
+/// Whether `n` was given to one of `turns` and is in hand.
+fn in_hand(turns: &[String], n: &Notice) -> bool {
     let of_turn = |given: &str| {
         turns
             .iter()
             .any(|turn| crate::boss::newer_word::given_to_turn(given, turn))
     };
-    n.notice.kind == NoticeKind::Person
-        && n.state == NoticeState::Given
-        && n.given_turn.as_deref().is_some_and(of_turn)
+    n.state == NoticeState::Given && n.given_turn.as_deref().is_some_and(of_turn)
 }
 
 /// Whether `n`, the person's words, were given to `c`'s running turn or the
 /// turn it answers for: what the boss tells them then answers them.
 pub(crate) fn given_this_turn(c: &Conversation, n: &Notice) -> bool {
     given_to(&answering(c), n)
+}
+
+/// Whether `n`, of any kind, was given to `c`'s running turn or the turn it
+/// answers for.
+pub(crate) fn in_this_turn(c: &Conversation, n: &Notice) -> bool {
+    in_hand(&answering(c), n)
 }
 
 /// The open asks of the person's words given to `c`'s running turn, or to
