@@ -254,10 +254,11 @@ const ROW_TRIES: usize = 3;
 /// What a thread of main's DM is to the person's reply in it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Row {
-    /// Its helper at work, or the Watch: it hears the reply.
+    /// Its helper at work: it hears the reply.
     Heard,
-    /// A channel an earlier build opened that no sweep retired yet, or no
-    /// child of main's: main hears the reply.
+    /// The Watch's, a channel an earlier build opened that no sweep retired
+    /// yet, or no child of main's: main hears the reply, as Watch hears
+    /// only notices.
     Main,
     /// No helper yet, one that ended, or a retired thread: the reply starts
     /// one there.
@@ -276,7 +277,7 @@ fn row_of(there: Option<&Conversation>, main: Uuid) -> Row {
             .filter(|k| k.parent == main)
             .map_or((false, false), |k| {
                 (
-                    k.watch || (k.helper && k.state == ChannelState::Open),
+                    k.helper && k.state == ChannelState::Open,
                     k.helper || k.is_retired(),
                 )
             });
@@ -288,14 +289,15 @@ fn row_of(there: Option<&Conversation>, main: Uuid) -> Row {
 }
 
 /// Who hears `heard`, the person's words in the thread `thread` of `main`'s
-/// DM on its row `parent` (DW-1231 §3.1): its helper at work, or the Watch;
-/// else the helper at work beside it that main handed the row's open ask
+/// DM on its row `parent` (DW-1231 §3.1): its helper at work; else the
+/// helper at work beside it that main handed the row's open ask
 /// ([`row_holder`]); else a helper started there, or started again, for the
 /// row's open ask or, with none, the ask of their words, given them as it
 /// starts, their message `shown` kept in the thread first so the files it
 /// carries can be opened by the turn it wakes. The conversation, and
 /// whether this call gave it their words; `None` when main hears them: it
-/// heard them already, a channel no sweep retired yet holds the thread,
+/// heard them already, Watch's thread or a channel no sweep retired yet
+/// holds the thread,
 /// there is no room for another helper beside main, or none could be
 /// started, the ask made of them for one forgotten again. However many
 /// replicas take words in that thread at once, it has one helper, and words

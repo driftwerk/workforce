@@ -279,7 +279,7 @@ fn child_of(c: &Conversation, child: impl FnOnce(Child) -> Child) -> Conversatio
 }
 
 #[tokio::test]
-async fn a_reply_in_a_thread_is_heard_by_its_helper_at_work_or_the_watch_else_starts_one() {
+async fn a_reply_in_a_thread_is_heard_by_its_helper_at_work_main_on_watch_s_else_starts_one() {
     let f = family().await;
     let ask = f
         .bosses
@@ -304,8 +304,8 @@ async fn a_reply_in_a_thread_is_heard_by_its_helper_at_work_or_the_watch_else_st
                 ..k
             })),
             main,
-            Row::Heard,
-            "the Watch",
+            Row::Main,
+            "the Watch's, which hears only notices",
         ),
         (
             Some(child_of(&open, |k| Child {

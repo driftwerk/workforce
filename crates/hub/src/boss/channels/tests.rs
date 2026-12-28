@@ -57,6 +57,43 @@ async fn a_watch_s_row_is_never_among_the_dm_s_threads() {
         .is_empty());
 }
 
+/// An old Watch's thread, left out since Watch was made, is listed again
+/// once the person writes in it: its row is kept out from when Watch was
+/// made, never from what was said in it since.
+#[tokio::test]
+async fn an_old_watch_s_thread_the_person_writes_in_is_listed_again() {
+    let store = MemoryBossStore::default();
+    let sessions = InMemorySessionStore::new();
+    let main = store
+        .ensure(Uuid::new_v4(), &BossKey::main("desk", "the-person"))
+        .await
+        .unwrap();
+    store
+        .ensure_watch(Uuid::new_v4(), &main, "watch-row")
+        .await
+        .unwrap();
+    let mut thread = sessions
+        .get_or_create(
+            &workforce_common::channels::desk::dm_thread_channel("watch-row"),
+            "the-person",
+            "desk",
+        )
+        .unwrap();
+    thread.add_assistant_message("Two sessions finished.", 4);
+    sessions.save(&thread).unwrap();
+    let rows = unlisted_rows(&store, "the-person", "desk").await.unwrap();
+    let left = |sessions: &InMemorySessionStore| {
+        crate::desk_threads::retired_left(sessions, "the-person", &rows).unwrap()
+    };
+    assert_eq!(left(&sessions), ["watch-row"]);
+
+    thread
+        .messages
+        .push(SessionMessage::user("Which two?", None, None, None));
+    sessions.save(&thread).unwrap();
+    assert!(left(&sessions).is_empty(), "listed again");
+}
+
 /// A helper at work on what isn't the person's words, nor under them,
 /// hangs on a row that points only at Desk's own work, so its thread isn't
 /// listed nor its
