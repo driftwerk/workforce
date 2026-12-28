@@ -13,7 +13,7 @@ use eyre::{eyre, Result};
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 use uuid::Uuid;
-use workforce_agent::runner::InjectedMessage;
+use workforce_agent::runner::{InjectedMessage, RunResult};
 use workforce_agent::tools::approval::SelfServe;
 use workforce_common::channels::desk::{DeskScope, DeskTarget};
 use workforce_common::channels::DESK_CHANNEL;
@@ -35,7 +35,7 @@ use super::deliver::{Carded, Word};
 use super::limit::Round;
 use super::roundup::Beside;
 use super::runner::{Ended, Hands};
-use super::store::{Conversation, Notice};
+use super::store::{BossStore, Conversation, Notice};
 use super::transcript::KeptTranscripts;
 use super::{conversation, BossKey, Bosses};
 use crate::agent_turn::AgentTurnRig;
@@ -48,7 +48,7 @@ use crate::hub_core::subscriptions::CliKind;
 use crate::live_turns::{Ending, Shown, Unfreed};
 use crate::quick_reply::QuickTo;
 use crate::serve::AgentService;
-use crate::session_turn_claim::{held, SessionTurnClaim};
+use crate::session_turn_claim::SessionTurnClaim;
 use crate::turn_loop::{Compactor, Pass};
 
 /// The session metadata key of where the conversation's context stood when
@@ -577,7 +577,7 @@ impl Hands for HubHands {
         let (crew, service, _) = self
             .boss(c)
             .ok_or_else(|| eyre!("the boss {} is gone", c.key.agent))?;
-        if has_row(service.sessions.as_ref(), DESK_CHANNEL, &c.key.person, row) {
+        if has_row(service.sessions.as_ref(), DESK_CHANNEL, &c.key.person, row)? {
             return Ok(());
         }
         let extras = Extras {
@@ -697,6 +697,24 @@ impl Hands for HubHands {
         if let Err(e) = delivered {
             tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the boss's word in its DM couldn't be posted");
         }
+    }
+
+    async fn say_once(&self, c: &Conversation, word: &Word) -> Result<()> {
+        let (crew, service, o) = self
+            .boss(c)
+            .ok_or_else(|| eyre!("the boss {} is gone", c.key.agent))?;
+        // Never the thread `c` hangs on: main may be who tries it again.
+        let to = super::person::told_target(word.thread.clone());
+        super::deliver::deliver_once(
+            self.bosses.store.as_ref(),
+            c,
+            &o.updates.cadence,
+            crew.desk().timezone(),
+            word,
+            |row| has_row(service.sessions.as_ref(), &to.channel, &c.key.person, row),
+            |stamp, row| super::deliver::notice_as(&service, c, &to, word, stamp, row),
+        )
+        .await
     }
 
     async fn compact(&self, c: &Conversation) {
@@ -828,10 +846,11 @@ impl Turns {
         seat: Seat,
     ) -> Ended {
         let sid = c.id.to_string();
+        let after_a_stall = super::runner::follows_a_stall(c);
         match crate::live_turns::when_free(
             service,
             || Some(sid.clone()),
-            seat.free_within,
+            claim_wait(after_a_stall, seat.free_within),
             crate::shutdown::begun(),
             || {
                 let attempted = BOSS_TURN.scope(
@@ -854,9 +873,7 @@ impl Turns {
         .await
         {
             Ok(ended) => ended,
-            Err(e) if held(&e) || e.downcast_ref::<Unfreed>().is_some() => Ended::Unrun,
-            Err(_) if crate::shutdown::in_progress() => Ended::Cut,
-            Err(e) => Ended::Failed(format!("{e:#}")),
+            Err(e) => unrun(after_a_stall, &e),
         }
     }
 
@@ -1012,48 +1029,74 @@ async fn attempt(
         }
     }
     let quickly = crate::quick_reply::watch(quick, sid.to_string(), live.untaken());
-    let person = c.key.person.as_str();
-    let setting_up = Box::pin(workforce_agent::runner::with_desk(
-        seat.desk.clone(),
-        service.process_message_with_progress(
-            &seat.channel,
-            person,
-            None,
-            input,
-            None,
-            Some(sid),
-            None,
-            Some(&seat.system),
-            None,
-            None,
-            Some(inbox),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
+    let setting_up = {
+        let (service, desk, carried) = (
+            Arc::clone(service),
+            seat.desk.clone(),
+            workforce_agent::runner::SessionContext::capture(),
+        );
+        let (channel, person, input, sid, system, trust, cancel) = (
+            seat.channel.clone(),
+            c.key.person.clone(),
+            input.to_string(),
+            sid.to_string(),
+            seat.system.clone(),
             seat.trust,
-            Some(live.cancel_token()),
-            None,
-            None,
-        ),
-    ));
-    let progress = match setting_up.await {
-        Ok(progress) => progress,
-        Err(e) => {
+            live.cancel_token(),
+        );
+        within_boss_turn(
+            Some(Arc::clone(turn)),
+            carried.scope(work_use::within_if_present(
+                work_use::current(),
+                workforce_agent::runner::with_desk(desk, async move {
+                    service
+                        .process_message_with_progress(
+                            &channel,
+                            &person,
+                            None,
+                            &input,
+                            None,
+                            Some(sid.as_str()),
+                            None,
+                            Some(system.as_str()),
+                            None,
+                            None,
+                            Some(inbox),
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            trust,
+                            Some(cancel),
+                            None,
+                            None,
+                        )
+                        .await
+                }),
+            )),
+        )
+    };
+    let (set_up, watching) = set_up_watched(c.id, turn, live.cancel_token(), setting_up).await;
+    let progress = match set_up {
+        Some(Ok(progress)) => progress,
+        Some(Err(e)) => {
             if !crate::session_turn_claim::held(&e) {
-                let end = workforce_common::channels::desk::TurnEnd {
-                    turn_ref: None,
-                    reply_id: None,
-                    command: false,
-                };
-                shown.say(sid, ChatProgress::TurnEnd(end)).await;
+                shown
+                    .say(sid, ChatProgress::TurnEnd(unanswered_end()))
+                    .await;
             }
             return Err(e);
+        }
+        None => {
+            shown
+                .say(sid, ChatProgress::TurnEnd(unanswered_end()))
+                .await;
+            return Ok(cut_before_run(turn.stalled()));
         }
     };
     turn.ran_from(Utc::now());
@@ -1062,7 +1105,6 @@ async fn attempt(
         let turn = Arc::clone(turn);
         move || turn.beat(Utc::now())
     });
-    let watching = watch(c.id, Arc::clone(turn), live.cancel_token());
     let forward = shown.forward(&session_id);
     let conducted = crate::live_turns::conduct_handing_over(
         &mut live,
@@ -1076,15 +1118,23 @@ async fn attempt(
     drop(watching);
     alive.abort();
     let _ = alive.await;
-    let told = match &conducted.ending {
+    let store = turns.bosses.store.as_ref();
+    let kept = match &conducted.ending {
+        Ending::Finished(Ok(_)) if !turn.stalled() => true,
         Ending::Finished(Ok(result)) => {
-            super::reply::deliver(&seat.teller, turns.bosses.store.as_ref(), c, turn, result).await
+            let session = service.sessions.get(&session_id);
+            finished_kept(store, c, turn, result, &session).await
+        }
+        _ => false,
+    };
+    let told = match &conducted.ending {
+        Ending::Finished(Ok(result)) if kept => {
+            super::reply::deliver(&seat.teller, store, c, turn, result).await
         }
         _ => None,
     };
     let (ended, reply_id) = match &conducted.ending {
-        Ending::Finished(Ok(result)) => {
-            let store = turns.bosses.store.as_ref();
+        Ending::Finished(Ok(result)) if kept => {
             let closing = turn.closing(store, c, result).await;
             if let super::closing::Closing::Unanswered(still) = &closing {
                 turn.noted_told(super::reply::stood(store, c, turn, result, still).await);
@@ -1108,6 +1158,7 @@ async fn attempt(
             )
         }
         _ if crate::shutdown::in_progress() => (Ended::Cut, None),
+        Ending::Finished(Ok(_)) => (Ended::Stalled, None),
         Ending::Finished(Err(e)) => (Ended::Failed(format!("{e:#}")), None),
         Ending::Stopped => (stopped(turn.stalled()), None),
         Ending::Failed(e) => (Ended::Failed(e.clone()), None),
@@ -1198,12 +1249,102 @@ fn watched(
     stalls
 }
 
+/// How long a turn waits for its session's claim: no longer than a stall
+/// once it follows one (`after_a_stall`), whose cut setup may hold the claim
+/// still, else up to `free_within`.
+fn claim_wait(after_a_stall: bool, free_within: std::time::Duration) -> std::time::Duration {
+    match after_a_stall {
+        true => free_within.min(super::liveness::STALL),
+        false => free_within,
+    }
+}
+
+/// How a turn that never ran for `e` ended, as [`crate::live_turns::when_free`]
+/// gave it up: unrun while another turn held its session, or stalled once
+/// that outlasted a turn after a stall (`after_a_stall`), so the
+/// conversation backs off; cut by the hub shutting down; else failed. A
+/// held session is never `e` itself: the wait goes on past it.
+fn unrun(after_a_stall: bool, e: &eyre::Report) -> Ended {
+    match e.downcast_ref::<Unfreed>() {
+        Some(Unfreed::Busy) if after_a_stall => Ended::Stalled,
+        Some(_) => Ended::Unrun,
+        None if crate::shutdown::in_progress() => Ended::Cut,
+        None => Ended::Failed(format!("{e:#}")),
+    }
+}
+
 /// How a turn that was stopped ended: cut for stalling when it was, else
 /// stopped by the person.
 fn stopped(stalled: bool) -> Ended {
     match stalled {
         true => Ended::Stalled,
         false => Ended::Stopped,
+    }
+}
+
+/// Sets up `turn`'s run with `setting_up` on a task of its own, watched
+/// for stalling through `cut` from now: what it comes to, or `None` once it
+/// is cut, before it comes or failing after. The watch goes on with the
+/// run, which has its whole time from its setup.
+async fn set_up_watched<T: Send + 'static>(
+    conversation: Uuid,
+    turn: &Arc<BossTurn>,
+    cut: tokio_util::sync::CancellationToken,
+    setting_up: impl std::future::Future<Output = Result<T>> + Send + 'static,
+) -> (Option<Result<T>>, tokio_util::task::AbortOnDropHandle<()>) {
+    let watching = watch(conversation, Arc::clone(turn), cut.clone());
+    let mut setting_up = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(setting_up));
+    let set_up = tokio::select! {
+        biased;
+        set_up = &mut setting_up => {
+            Some(set_up.unwrap_or_else(|e| Err(eyre!("the turn's setup ended: {e}"))))
+        }
+        () = cut.cancelled() => None,
+    }
+    .filter(|set_up| set_up.is_ok() || !cut.is_cancelled());
+    if set_up.is_some() {
+        turn.live(Utc::now());
+    }
+    (set_up, watching)
+}
+
+/// Whether `turn` of `c`, cut for stalling and its run finished with
+/// `result` all the same, is kept: once it answered, saying something in
+/// `session` or replying to the person's asks (`store`). A session that
+/// couldn't be read keeps it.
+async fn finished_kept(
+    store: &dyn BossStore,
+    c: &Conversation,
+    turn: &BossTurn,
+    result: &RunResult,
+    session: &Result<Option<Session>>,
+) -> bool {
+    match session {
+        Ok(Some(session)) if super::closing::wrote_in(session, turn) => true,
+        Ok(_) => turn.replied(store, c, result).await,
+        Err(e) => {
+            tracing::warn!(turn = turn.id(), error = %format!("{e:#}"), "a run back after its stall cut couldn't be read: its turn is kept");
+            true
+        }
+    }
+}
+
+/// How a turn cut before its run was set up ended: cut by the hub shutting
+/// down, else as [`stopped`].
+fn cut_before_run(stalled: bool) -> Ended {
+    match crate::shutdown::in_progress() {
+        true => Ended::Cut,
+        false => stopped(stalled),
+    }
+}
+
+/// What Desk is shown of a turn that ended before its run had anything to
+/// say.
+fn unanswered_end() -> workforce_common::channels::desk::TurnEnd {
+    workforce_common::channels::desk::TurnEnd {
+        turn_ref: None,
+        reply_id: None,
+        command: false,
     }
 }
 
@@ -1321,6 +1462,223 @@ mod tests {
     fn a_stopped_turn_ends_as_stalled_when_cut_for_it_else_as_the_person_s_stop() {
         assert_eq!(stopped(true), Ended::Stalled);
         assert_eq!(stopped(false), Ended::Stopped);
+        assert_eq!(cut_before_run(true), Ended::Stalled);
+        assert_eq!(cut_before_run(false), Ended::Stopped);
+    }
+
+    fn stalled_since(id: &str, ago: std::time::Duration) -> Arc<BossTurn> {
+        let turn = BossTurn::new(id.into(), &[]);
+        turn.live(Utc::now() - chrono::TimeDelta::from_std(ago).unwrap());
+        turn
+    }
+
+    /// DW-1302: a setup that hangs is cut once the turn has stalled, so the
+    /// turn on the person's words ends stalled and is started again.
+    #[tokio::test]
+    async fn a_setup_that_hangs_is_cut_as_a_stalled_turn() {
+        let turn = stalled_since("c:1", crate::boss::liveness::STALL);
+        let token = tokio_util::sync::CancellationToken::new();
+        let (set_up, _watching) = tokio::time::timeout(
+            WATCH * 3,
+            set_up_watched(
+                Uuid::nil(),
+                &turn,
+                token.clone(),
+                std::future::pending::<Result<()>>(),
+            ),
+        )
+        .await
+        .expect("a hung setup is cut, never waited on");
+        assert!(set_up.is_none());
+        assert!(token.is_cancelled() && turn.stalled());
+        assert_eq!(cut_before_run(turn.stalled()), Ended::Stalled);
+    }
+
+    /// DW-1302: a setup blocking its thread, as a store read made
+    /// synchronously does, is cut as one waiting is: it runs on a task of
+    /// its own.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_setup_that_blocks_its_thread_is_cut_as_a_stalled_turn() {
+        let turn = stalled_since("c:1", crate::boss::liveness::STALL);
+        let token = tokio_util::sync::CancellationToken::new();
+        let began = std::time::Instant::now();
+        let (set_up, _watching) = set_up_watched(Uuid::nil(), &turn, token.clone(), async {
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            Ok(())
+        })
+        .await;
+        assert!(set_up.is_none());
+        assert!(began.elapsed() < std::time::Duration::from_secs(2));
+        assert!(turn.stalled());
+    }
+
+    /// DW-1302: a setup that fails for the cut, as one that sees its token
+    /// cancelled does, ends as the cut, never as a failing turn.
+    #[tokio::test]
+    async fn a_setup_failing_for_its_cut_ends_as_the_cut() {
+        let turn = stalled_since("c:1", std::time::Duration::ZERO);
+        let token = tokio_util::sync::CancellationToken::new();
+        let cut = token.clone();
+        let (set_up, _watching) = set_up_watched(Uuid::nil(), &turn, token, async move {
+            cut.cancel();
+            Err::<(), _>(eyre!("turn cancelled during setup"))
+        })
+        .await;
+        assert!(set_up.is_none());
+        assert_eq!(cut_before_run(turn.stalled()), Ended::Stopped);
+    }
+
+    /// DW-1302: a setup that took long but came gives the run its whole
+    /// time from then: it isn't cut as the run begins. One still at work,
+    /// reaching its steps, is heard as it goes.
+    #[tokio::test]
+    async fn a_slow_setup_that_comes_gives_its_run_the_whole_time() {
+        use crate::boss::liveness::STALL;
+        let turn = stalled_since("c:2", STALL - std::time::Duration::from_secs(30));
+        let token = tokio_util::sync::CancellationToken::new();
+        let (set_up, _watching) =
+            set_up_watched(Uuid::nil(), &turn, token.clone(), async { Ok(7) }).await;
+        assert_eq!(set_up.map(Result::unwrap), Some(7));
+        let soon = Utc::now() + chrono::TimeDelta::seconds(60);
+        assert!(
+            !watched(&turn, &token, soon),
+            "its run's time starts once set up"
+        );
+        assert!(!token.is_cancelled());
+
+        let working = stalled_since("c:3", STALL);
+        working.reached("crew");
+        assert!(!working.silent(Utc::now()), "a step reached is heard");
+    }
+
+    /// A turn of the person's words `dm:m1`, cut for stalling, its store,
+    /// conversation and run with nothing said at its end, and a boss
+    /// session given its round.
+    async fn cut_on_words() -> (
+        Arc<dyn BossStore>,
+        Conversation,
+        Arc<BossTurn>,
+        RunResult,
+        Session,
+    ) {
+        use crate::boss::closing::tests::{asked, result};
+        let given = [said_in("dm:m1")];
+        let (store, c) = asked(&given).await;
+        let turn = BossTurn::new("c:1".into(), &given);
+        let token = tokio_util::sync::CancellationToken::new();
+        let later = Utc::now() + chrono::TimeDelta::from_std(crate::boss::liveness::STALL).unwrap();
+        assert!(watched(&turn, &token, later));
+        let mut session = Session::new("desk", "ann", "desk");
+        session.metadata = serde_json::json!({
+            (workforce_common::session::BOSS_KEY): { "runtime": "conversation" }
+        });
+        session.add_user_message(crate::desk_surface::CHECK_IN, None);
+        (store, c, turn, result("", &[]), session)
+    }
+
+    /// DW-1302: a run that came back once it was cut is kept when it had
+    /// answered, as a turn whose answer was whole before the cut has: by
+    /// what it said, or by a word told the person elsewhere with nothing
+    /// said at its end. What it answered is done, never given to the next
+    /// turn. Only one that answered nothing is the cut's, and stalled.
+    #[tokio::test]
+    async fn a_run_finished_after_its_cut_is_kept_once_it_answered() {
+        let (store, c, turn, ended, mut session) = cut_on_words().await;
+        let kept = |session: Result<Option<Session>>| {
+            let (store, c, turn, ended) = (Arc::clone(&store), c.clone(), &turn, &ended);
+            async move { finished_kept(store.as_ref(), &c, turn, ended, &session).await }
+        };
+        assert!(
+            !kept(Ok(Some(session.clone()))).await,
+            "cut, it answered nothing"
+        );
+        assert!(!kept(Ok(None)).await);
+        assert!(
+            kept(Err(eyre!("the store is down"))).await,
+            "unread, never given again"
+        );
+
+        session.add_assistant_message("Here is the form.", 4);
+        session.messages.last_mut().unwrap().desk =
+            Some(workforce_common::channels::desk::DeskMark {
+                turn: Some("c:1".into()),
+                ..Default::default()
+            });
+        assert!(
+            kept(Ok(Some(session))).await,
+            "its answer was whole before the cut"
+        );
+
+        crate::boss::work::asks::replied(store.as_ref(), &c, Some(crate::boss::person::DM))
+            .await
+            .unwrap();
+        assert!(
+            kept(Ok(None)).await,
+            "told the person elsewhere, its end saying nothing"
+        );
+    }
+
+    /// DW-1302: the closing row every round saves, empty when the run said
+    /// nothing at its end, is no answer: a cut run that left only it is
+    /// stalled, and its words go to the next turn.
+    #[tokio::test]
+    async fn an_empty_closing_row_is_no_answer_from_a_cut_run() {
+        let (store, c, turn, ended, mut session) = cut_on_words().await;
+        let session = within_boss_turn(Some(Arc::clone(&turn)), async move {
+            crate::turn_loop::records::add_redacted_assistant_message(&mut session, "", None);
+            session
+        })
+        .await;
+        assert_eq!(
+            session
+                .messages
+                .last()
+                .and_then(|m| m.desk.as_ref()?.turn.clone()),
+            Some("c:1".to_string()),
+            "its closing row, saved as any round's"
+        );
+        assert!(!finished_kept(store.as_ref(), &c, &turn, &ended, &Ok(Some(session))).await);
+    }
+
+    /// DW-1302: a turn started again after a stall, whose cut setup may
+    /// hold the session's claim still, waits for it no longer than a stall;
+    /// any other turn waits as long as it may.
+    #[tokio::test]
+    async fn a_held_claim_after_a_stall_cut_is_waited_on_no_longer_than_a_stall() {
+        use crate::boss::liveness::STALL;
+        let free_within = std::time::Duration::from_secs(600);
+        let store = MemoryBossStore::default();
+        let c = store
+            .ensure(Uuid::new_v4(), &BossKey::main("desk", "ann"))
+            .await
+            .unwrap();
+        assert!(!super::super::runner::follows_a_stall(&c));
+        assert_eq!(claim_wait(false, free_within), free_within);
+        store
+            .failed(c.id, super::super::runner::STALLED)
+            .await
+            .unwrap();
+        let c = store.conversation(c.id).await.unwrap().unwrap();
+        assert!(super::super::runner::follows_a_stall(&c));
+        assert_eq!(claim_wait(true, free_within), STALL);
+    }
+
+    /// DW-1302: a turn after a stall whose wait for the session ran out
+    /// ends stalled, so the conversation backs off saying when it tries
+    /// again; any other wait that ran out leaves the turn unrun.
+    #[test]
+    fn a_wait_run_out_after_a_stall_ends_stalled() {
+        let busy = || eyre::Report::new(Unfreed::Busy);
+        assert_eq!(unrun(true, &busy()), Ended::Stalled, "backs off");
+        assert_eq!(unrun(false, &busy()), Ended::Unrun);
+        assert_eq!(
+            unrun(true, &eyre::Report::new(Unfreed::Stopped)),
+            Ended::Unrun
+        );
+        assert!(matches!(
+            unrun(true, &eyre!("the model refused")),
+            Ended::Failed(_)
+        ));
     }
 
     #[test]

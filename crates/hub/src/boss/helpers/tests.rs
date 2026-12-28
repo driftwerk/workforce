@@ -711,3 +711,61 @@ async fn replicas_racing_first_replies_in_a_thread_make_one_helper() {
         "two replies, one helper on their thread"
     );
 }
+
+/// A word of the person's that came at `at`, `state` now.
+fn word(at: DateTime<Utc>, state: NoticeState) -> Notice {
+    Notice {
+        seq: 1,
+        notice: NewNotice {
+            conversation: Uuid::nil(),
+            kind: NoticeKind::Person,
+            source: "desk".into(),
+            about: None,
+            dedupe: "dm:m2".into(),
+            text: "Carry on with it.".into(),
+            at,
+            digest: None,
+        },
+        recorded_at: at,
+        state,
+        given_turn: None,
+        given_at: None,
+        gives: 0,
+        done_at: None,
+        note: None,
+        waited_at: None,
+        wait_claimed_at: None,
+        ended_well: None,
+        phone: None,
+    }
+}
+
+/// VEL-150: words of the person's put off telling them of an ask given up
+/// on, but for a day at most, whether none is ever heard or more keep
+/// coming.
+#[test]
+fn words_put_off_an_ask_given_up_on_for_a_day_at_most() {
+    use NoticeState::{Done, Given, Pending};
+    let now = Utc::now();
+    let ago = |hours: i64| now - chrono::Duration::hours(hours);
+    let waits = |words: &[Notice]| still_to_hear(words, false, ago(40), now);
+    assert!(!waits(&[]), "nobody wrote");
+    assert!(!waits(&[word(ago(1), Done)]), "heard");
+    assert!(waits(&[word(ago(23), Pending)]), "still to be heard");
+    assert!(waits(&[word(ago(1), Given)]), "being heard");
+    assert!(!waits(&[word(ago(25), Pending)]), "never heard");
+    assert!(!waits(&[word(ago(25), Given)]), "a turn on them never ends");
+    assert!(
+        waits(&[word(ago(23), Done), word(ago(0), Pending)]),
+        "more came"
+    );
+    assert!(
+        !waits(&[word(ago(25), Done), word(ago(0), Pending)]),
+        "more keep coming"
+    );
+    assert!(still_to_hear(&[], true, ago(23), now), "a helper left some");
+    assert!(
+        !still_to_hear(&[], true, ago(25), now),
+        "helpers keep leaving some"
+    );
+}

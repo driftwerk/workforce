@@ -816,11 +816,14 @@ pub fn due_notice(item: &WorkItem, due_at: DateTime<Utc>) -> NewNotice {
 }
 
 /// What a sweep of due items did: the conversations it recorded a `due`
-/// notice for, with its `seq`, to wake; and the items it couldn't.
+/// notice for, with its `seq`, to wake; the items it couldn't; and the asks
+/// given up on whose person is still to be told, each with the conversation
+/// to wake for it.
 #[derive(Debug, Default)]
 pub struct Told {
     pub told: Vec<(Uuid, i64)>,
     pub failed: Vec<Uuid>,
+    pub given_up: Vec<(Uuid, Uuid)>,
 }
 
 /// Records the `due` notice of up to `limit` items whose time has come,
