@@ -667,6 +667,94 @@ async fn an_allow_of_a_merge_whose_checks_cant_be_read_is_refused() {
     .await;
 }
 
+/// A merge that isn't written out goes back to its session at once, told
+/// how to write it, and is never left to the person by that; late, her
+/// boss is told to hand it back. One that is, is allowed, whatever its body
+/// says.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merge_not_written_out_goes_back_to_its_session_told_how() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Devbox::start(dir.path(), pool).await;
+        super::decides_at_once::directed(&b.d).await;
+        checks_say(&b.base, &b.head, "completed", r#""success""#);
+        let merge = b.merge();
+        let mut allowed = Vec::new();
+        let others = [
+            format!("{merge} --auto"),
+            format!("{merge} --admin"),
+            format!("{merge} --body {{x,--auto}}"),
+            format!(
+                "SHA={}; gh pr merge 7 --squash --match-head-commit \"$SHA\"",
+                b.head
+            ),
+        ];
+        for command in &others {
+            let asked = ask(&b.url, command);
+            let a = eventually(command, async || {
+                b.d.view(b.session).unwrap().pending.map(|p| p.id)
+            })
+            .await;
+            let given = b.handed().await;
+            let id = &given["decideId"];
+            b.decided(id, "ALLOW: its checks passed", Some(json!([])))
+                .await;
+            let out = answered(asked).await;
+            if behavior(&out) == "allow" {
+                allowed.push(format!("answered: {command}"));
+                continue;
+            }
+            assert_eq!(behavior(&out), "deny", "{command}: {out}");
+            assert!(out.to_string().contains("written out"), "{command}: {out}");
+            b.take(true).await;
+            assert!(
+                !b.notes
+                    .lock()
+                    .iter()
+                    .any(|n| n["of"]["approval"] == json!(a)),
+                "{command}: left to the person"
+            );
+        }
+        for command in &others {
+            let (asked, a) = b.left_by_her_call(command).await;
+            let out = b.allow(a, json!([])).await;
+            if out["status"] == "ok" {
+                allowed.push(format!("late: {command}"));
+                answered(asked).await;
+                continue;
+            }
+            let said = out.to_string();
+            assert!(
+                said.contains("written out") && said.contains("Deny the request"),
+                "{command}: {out}"
+            );
+            let back = json!({"session_id": b.session, "approval_id": a,
+                              "reason": "Run it again with each value written out."});
+            let out = b.post("crew.deny", back).await;
+            assert_eq!(out["status"], "ok", "{command}: {out}");
+            let out = answered(asked).await;
+            assert_eq!(behavior(&out), "deny", "{command}: {out}");
+            assert!(out.to_string().contains("written out"), "{command}: {out}");
+        }
+        assert_eq!(allowed, Vec::<String>::new());
+
+        for command in [
+            merge.clone(),
+            format!("{merge} --delete-branch"),
+            format!("{merge} --body \"Merged without --auto, {{by, hand}}\""),
+        ] {
+            let asked = ask(&b.url, &command);
+            pending(&b.d, b.session, &command).await;
+            let given = b.handed().await;
+            let id = &given["decideId"];
+            b.decided(id, "ALLOW: its checks passed", Some(json!([])))
+                .await;
+            assert_eq!(behavior(&answered(asked).await), "allow", "{command}");
+        }
+    })
+    .await;
+}
+
 /// The checks Desk would read are another pull request's than the one the
 /// merge runs on, or another head's (a push before it), or can't be read as
 /// it names it: refused, though `origin`'s #7 has passed. Named by its
@@ -1158,6 +1246,10 @@ async fn a_merge_beside_anothers_is_let_by_only_where_it_is_read_and_is_its_own(
         for redirect in ["> merged.txt", ">> ~/.zshrc", "2>&1", "< answers"] {
             let command = format!("{merge} {redirect}");
             because(redirect, &command, beside, "nothing else").await;
+        }
+        for more in ["--auto", "--admin", "--body {x,--auto}"] {
+            let command = format!("{merge} {more}");
+            because(more, &command, beside, "written out").await;
         }
         let short = format!(
             "gh pr merge 7 --squash --match-head-commit {}",
