@@ -704,16 +704,17 @@ fn a_search_leaves_out_the_retired_threads_the_listing_does() {
         };
         store.save(&thread).unwrap();
     };
-    said("row-1", false);
-    said("row-2", false);
+    let [left, written_in, threadless] = [1, 2, 3].map(|n| Uuid::from_u128(n).to_string());
+    said(&left, false);
+    said(&written_in, false);
     let at = Utc::now();
     std::thread::sleep(std::time::Duration::from_millis(5));
-    said("row-2", true);
-    let retired: HashMap<String, DateTime<Utc>> = ["row-1", "row-2", "row-3"]
+    said(&written_in, true);
+    let retired: HashMap<String, DateTime<Utc>> = [&left, &written_in, &threadless]
         .into_iter()
-        .map(|row| (row.to_string(), at))
+        .map(|row| (row.clone(), at))
         .collect();
-    assert_eq!(retired_left(&store, ME, &retired).unwrap(), ["row-1"]);
+    assert_eq!(retired_left(&store, ME, &retired).unwrap(), [left]);
 }
 
 /// A boss's working note is no match: a thread holding nothing else is
