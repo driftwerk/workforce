@@ -235,7 +235,7 @@ pub(crate) const CARDS: &str = "cards:v1";
 
 /// The line [`CARDS`] says.
 pub(crate) fn cards_said(_: &Cadence) -> String {
-    "Desk now keeps each session's turn as a short card. The sessions your channels hold report \
+    "Desk now keeps each session's turn as a short card. The sessions your helpers hold report \
 there, the rest to Watch beside you, and you hear of one here only when it needs the person or \
 changes the plan. crew.read with a turn's digest_id gives its whole reply."
         .into()

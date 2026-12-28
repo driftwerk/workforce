@@ -68,7 +68,7 @@ mod hold;
 mod idle;
 mod inside;
 mod items;
-mod left;
+pub(crate) mod left;
 mod line;
 mod logins;
 pub(crate) mod machine_grants;
@@ -350,6 +350,12 @@ pub struct CrewHub {
     redecided: Mutex<picture::Redecided>,
     /// Who writes the updates' paragraphs; none: plainly.
     update_writer: Mutex<Option<Arc<dyn updates::UpdateWriter>>>,
+    /// How long the writer may take over one update
+    /// ([`updates::WRITE_WITHIN`], shorter in tests).
+    update_write_within: Mutex<Duration>,
+    /// How often an update was waited for, held ([`Self::update_waits`]).
+    #[cfg(test)]
+    update_waits: std::sync::atomic::AtomicUsize,
     /// The bosses the person asked for a roundup now ("Roundup now").
     roundup_asked: Mutex<std::collections::HashSet<String>>,
     /// When each boss's full turn was last handed a stall of a session's
@@ -357,6 +363,11 @@ pub struct CrewHub {
     stalls_handed: Mutex<HashMap<(String, uuid::Uuid), DateTime<Utc>>>,
     /// The bosses whose update is being looked at now.
     updating: Mutex<std::collections::HashSet<String>>,
+    /// The bosses whose update waits for a check-in of its own.
+    handing: Mutex<std::collections::HashSet<String>>,
+    /// Woken as a boss's update, or its check-in, is let go
+    /// (`updates::Hold`).
+    updated: tokio::sync::Notify,
     /// The suggestions each boss's quiet check-ins made, and when, for its
     /// next update to show.
     quiet_made:
@@ -490,7 +501,9 @@ pub struct CrewHub {
     /// What each watch's last read said as it ended, for its notice.
     watch_reads: Mutex<HashMap<uuid::Uuid, Option<serde_json::Value>>>,
     /// Notices handed back to the wake loop when their boss no longer runs
-    /// on them, and its end of that, taken once it starts.
+    /// on them, or news the person's own turn kept back
+    /// ([`CrewHub::wake_on_its_own`]), and its end of that, taken once it
+    /// starts.
     #[allow(clippy::type_complexity)]
     wake_back: (
         tokio::sync::mpsc::UnboundedSender<(String, Vec<watcher::Trigger>)>,
@@ -508,6 +521,12 @@ pub struct CrewHub {
 }
 
 static CREWS: Mutex<Vec<Weak<CrewHub>>> = Mutex::new(Vec::new());
+
+/// Whether a crew runs for the hub `state` serves: only a `[desk]` hub starts one.
+#[cfg(feature = "test-support")]
+pub fn runs_for(state: &Arc<GatewayState>) -> bool {
+    for_state(state).is_some()
+}
 
 /// `make`'s future, made and boxed in a frame of its own: a debug build
 /// gives every future built inline a stack slot of its own size in its
@@ -1140,9 +1159,14 @@ impl CrewHub {
             lanes: Mutex::default(),
             redecided: Mutex::default(),
             update_writer: Mutex::default(),
+            update_write_within: Mutex::new(updates::WRITE_WITHIN),
+            #[cfg(test)]
+            update_waits: Default::default(),
             roundup_asked: Mutex::default(),
             stalls_handed: Mutex::default(),
             updating: Mutex::default(),
+            handing: Mutex::default(),
+            updated: tokio::sync::Notify::new(),
             quiet_made: Mutex::default(),
             closing: Mutex::default(),
             github_seen: Mutex::default(),

@@ -79,11 +79,22 @@ pub fn ask_handle(n: &Notice) -> Option<String> {
         .then(|| handle(ask_id(n.notice.conversation, &n.notice.dedupe)))
 }
 
-/// The ask of `n`, when it is the person's words, made at `now`: open, the
-/// boss's, titled by their first line with all of them in its detail.
+/// The ask of `n`, when it is the person's words, made at `now`, held by
+/// `c` ([`asked`]).
 fn ask_of(c: &Conversation, n: &Notice, now: DateTime<Utc>) -> Option<WorkItem> {
-    let words = (n.notice.kind == NoticeKind::Person).then(|| words_of(&n.notice.text))?;
-    let dedupe = &n.notice.dedupe;
+    asked(c.id, c.root(), &n.notice, now).map(|ask| WorkItem {
+        held_by: c.holds(),
+        ..ask
+    })
+}
+
+/// The ask of `notice`, when it is the person's words given the
+/// conversation `to` of the family whose main is `root`, made at `now`:
+/// open, main's and the boss's, titled by their first line with all of them
+/// in its detail.
+pub fn asked(to: Uuid, root: Uuid, notice: &NewNotice, now: DateTime<Utc>) -> Option<WorkItem> {
+    let words = (notice.kind == NoticeKind::Person).then(|| words_of(&notice.text))?;
+    let dedupe = &notice.dedupe;
     Some(WorkItem {
         kind: ItemKind::Ask,
         title: first_line(&words),
@@ -91,8 +102,7 @@ fn ask_of(c: &Conversation, n: &Notice, now: DateTime<Utc>) -> Option<WorkItem> 
             .map(|w| clip(&w, TEXT_MAX))
             .unwrap_or_default(),
         source: Some(format!("{SOURCE}{dedupe}")),
-        held_by: c.holds(),
-        ..blank(ask_id(c.id, dedupe), c.root(), n.notice.at, now)
+        ..blank(ask_id(to, dedupe), root, notice.at, now)
     })
 }
 
@@ -262,6 +272,55 @@ pub(crate) async fn given_open(
         open.extend(held);
     }
     Ok(open)
+}
+
+/// What a session start is refused with when the person's request it is
+/// for has no name yet and the start gives it none.
+pub const UNNAMED: &str = "Not started: name this piece of work in a few words (name).";
+
+/// The person's request a session `c` starts is for: the ask `c` answers,
+/// when it is a helper, else the one open ask of theirs given its running
+/// turn, if just one is.
+async fn started_for(store: &dyn BossStore, c: &Conversation) -> Result<Option<WorkItem>> {
+    let ask = match c.child.as_ref().and_then(|k| k.helps()) {
+        Some(own) => store.item(own).await?,
+        None => match given_open(store, c, None).await?.as_slice() {
+            [one] => Some(one.clone()),
+            _ => None,
+        },
+    };
+    Ok(ask.filter(is_ask))
+}
+
+/// Names the person's request a session `c` starts is for
+/// ([`started_for`]) `named`, when it has no name yet; why not, said to the
+/// boss, when it has none and `named` gives it none it can take. Its title,
+/// their own words, stays as it is.
+pub(crate) async fn named_for_start(
+    store: &dyn BossStore,
+    c: &Conversation,
+    named: Option<&str>,
+) -> std::result::Result<(), String> {
+    let unread = |e: eyre::Report| {
+        tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the request a session is started for couldn't be read");
+        "Not started: Desk couldn't read the request it is for; try again in a moment.".to_string()
+    };
+    let Some(ask) = started_for(store, c)
+        .await
+        .map_err(unread)?
+        .filter(|a| a.name.is_none())
+    else {
+        return Ok(());
+    };
+    let name = match named.map(str::trim).filter(|n| !n.is_empty()) {
+        Some(said) => super::work_name(said).map_err(|why| format!("Not started: {why}"))?,
+        None => return Err(UNNAMED.into()),
+    };
+    store
+        .name_item(ask.id, ask.conversation, &name)
+        .await
+        .map_err(unread)?;
+    Ok(())
 }
 
 /// Closes as answered the asks `named` that `c` holds open, or those

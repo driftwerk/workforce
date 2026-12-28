@@ -28,6 +28,10 @@ async fn a_hub_without_desk_serves_no_line_routes() {
     )
     .await
     .expect("a hub without desk");
+    assert!(
+        !workforce_hub::desk_crew::runs_for(&gateway.state),
+        "a hub without desk starts no crew"
+    );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {

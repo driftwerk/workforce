@@ -733,8 +733,9 @@ impl CrewHub {
                 prepared, order, ..
             } => {
                 let by = self.by_at_level(self.conversing_by(b, prepared), &b.oversight);
-                let done = Box::pin(self.perform_conversing(&prepared.action, by, order)).await?;
-                if let (Some(started), Some(bosses)) = (done.started, self.bosses()) {
+                let done = Box::pin(self.perform_conversing(&prepared.action, by, order)).await;
+                let started = done.as_ref().map_or_else(|r| r.started, |p| p.started);
+                if let (Some(started), Some(bosses)) = (started, self.bosses()) {
                     let charged = bosses
                         .store
                         .charge(&started.to_string(), c.id, c.root())
@@ -743,6 +744,7 @@ impl CrewHub {
                         tracing::warn!(conversation = %c.id, session = %started, error = %format!("{e:#}"), "the session a boss started wasn't charged to its conversation");
                     }
                 }
+                let done = done?;
                 Ok(match (&prepared.action, done.line) {
                     (
                         Action::Nudge {
@@ -761,8 +763,12 @@ impl CrewHub {
                 input,
             } => {
                 let ceiling = self.ceiling_now(agent, &b.oversight);
+                let (sent, unheld) = self
+                    .with_jobs_held(agent, machine, grant, tool, input.clone(), &ceiling)
+                    .await
+                    .map_err(Refused::other)?;
                 let answer = self
-                    .relay(machine, grant, tool, input.clone(), agent, &ceiling)
+                    .relay(machine, grant, tool, sent, agent, &ceiling)
                     .await
                     .map_err(Refused::other)?;
                 let said = super::watcher::reported(
@@ -779,10 +785,14 @@ impl CrewHub {
                         }
                         Ok(Outcome::Done(json!(said)))
                     }
-                    super::served::ServedStatus::Refused => Err(Refused::other(format!(
-                        "Not sent: {}",
-                        super::relay::older(machine, tool, &answer).unwrap_or(said)
-                    ))),
+                    super::served::ServedStatus::Refused => {
+                        let why = super::relay::older(machine, tool, &answer).unwrap_or(said);
+                        let why = match unheld {
+                            true => super::assignments::unheld(machine, &why),
+                            false => why,
+                        };
+                        Err(Refused::other(format!("Not sent: {why}")))
+                    }
                     super::served::ServedStatus::Suggested => Err(Refused::other(format!(
                         "Not sent: {machine}'s grant leaves this to the person there, so nothing went to the session and no card to them. Tell the person, or ask them to widen what {machine} lets you do. {said}"
                     ))),

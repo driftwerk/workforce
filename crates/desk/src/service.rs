@@ -306,6 +306,10 @@ pub enum DeskError {
     /// trying it again.
     #[error("{why}")]
     WorktreeTaken { why: String, holder: Option<Uuid> },
+    /// `session`, started for a ticket, runs, though what was asked with it
+    /// wasn't all done.
+    #[error("{why}")]
+    Running { session: Uuid, why: String },
     /// A grant asked to last longer than this engine gives, `most` hours.
     /// Answered as a 400 with its own `code` and `mostHours`.
     #[error("{why}")]
@@ -10382,6 +10386,32 @@ mod tests {
 
     pub(super) async fn desk(pool: workforce_postgres::PostgresPool, dir: &Path) -> Desk {
         desk_on(pool, options(dir)).await
+    }
+
+    /// The write that moves a ticket to `state`, for [`as_written`].
+    pub(super) fn moved_to(state: crate::board::TicketState) -> String {
+        format!(
+            "UPDATE tickets SET state = '{}', state_at = now(), version = version + 1 \
+             WHERE id = $1",
+            state.as_str()
+        )
+    }
+
+    /// The write that pins a ticket, for [`as_written`].
+    pub(super) const PINNED: &str =
+        "UPDATE tickets SET pinned = true, version = version + 1 WHERE id = $1";
+
+    /// What `doing` comes to while a write of tickets that `sql` makes, of
+    /// `about`, lands between its read of them and its own write.
+    pub(super) async fn as_written<T: std::marker::Send + 'static>(
+        pool: &workforce_postgres::PostgresPool,
+        (about, sql): (Uuid, &str),
+        doing: impl std::future::Future<Output = T> + std::marker::Send + 'static,
+    ) -> T {
+        let mut client = pool.get().await.unwrap();
+        let tx = client.transaction().await.unwrap();
+        assert!(tx.execute(sql, &[&about]).await.unwrap() > 0);
+        workforce_postgres::test_support::once_waited_on(tx, doing).await
     }
 
     /// A desk keeping `options`.
