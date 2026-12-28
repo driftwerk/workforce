@@ -391,7 +391,9 @@ async fn owed(
 
 /// Delivers the reply of `turn` of `c`, which left `result`, to the person
 /// ([`reply`]) as `teller` tells them: kept as its reply on their asks,
-/// closing the one it finished. The id it was told as, when it was. Tried
+/// closing the one it finished. The id it was told as, when it was. One
+/// that only holds them off once they were acknowledged is not told
+/// ([`super::deliver::ACKNOWLEDGED`]). Tried
 /// [`TRIES`] times; past
 /// them the asks it answers are left unreplied, so the turn closes
 /// unanswered and the person is told, as the runner sees to for any turn
@@ -408,6 +410,10 @@ pub(crate) async fn deliver(
     for tried in 1..=TRIES {
         match told(teller, store, c, &reply).await {
             Ok(()) => return Some(reply.id),
+            Err(why) if why == super::deliver::ACKNOWLEDGED => {
+                tracing::info!(conversation = %c.id, turn = turn.id(), "a boss turn's reply only held the person off again: not posted");
+                return None;
+            }
             Err(why) if tried < TRIES => {
                 tracing::info!(conversation = %c.id, turn = turn.id(), %why, tried, "a boss turn's reply wasn't delivered yet: trying again");
                 tokio::time::sleep(wait).await;
@@ -503,6 +509,7 @@ async fn told(
                 done,
                 asks: &[],
                 answer: Some(reply.once()),
+                about: None,
             };
             crew.tell_person(&b, &c, telling).await?
         }
@@ -514,6 +521,7 @@ async fn told(
                 done,
                 named: reply.named(),
                 answer: Some(reply.once()),
+                about: None,
             };
             super::remote::tools::tell(&state, store, &c, telling).await?
         }

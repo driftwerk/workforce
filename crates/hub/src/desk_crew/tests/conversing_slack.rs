@@ -50,6 +50,8 @@ struct Slacked {
     d: Desk,
     store: Arc<dyn BossStore>,
     c: Conversation,
+    /// The piece of work on its list what it tells the person is about.
+    about: String,
     slack: Arc<SentToSlack>,
     raw: PostgresPool,
     /// Ends its crew's loops, the one that sweeps and runs turns included.
@@ -82,12 +84,20 @@ impl Slacked {
             .await
             .unwrap();
         store.begin_turn(c.id).await.unwrap();
+        let now = chrono::Utc::now();
+        let tickets = crate::boss::store::WorkItem {
+            title: "Tickets".into(),
+            state: crate::boss::store::ItemState::Done,
+            ..crate::boss::work::blank(Uuid::new_v4(), c.id, now, now)
+        };
+        store.add_item(&tickets).await.unwrap();
         Self {
             overseer,
             crew,
             d,
             store,
             c,
+            about: tickets.id.to_string(),
             slack,
             raw: pool,
             stop,
@@ -107,9 +117,14 @@ impl Slacked {
         }
     }
 
+    /// Tells the person `text`, a problem with the work [`Self::about`]
+    /// names, which goes as their settings say.
     async fn tell(&self, text: &str) -> String {
         let told = self
-            .call("crew.tell_person", json!({ "text": text }))
+            .call(
+                "crew.tell_person",
+                json!({ "text": text, "kind": "problem", "about": self.about }),
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -231,7 +246,7 @@ async fn the_boss_tells_the_person_in_one_slack_thread_it_opens_once() {
         )
         .await;
 
-        let told = s.tell("Ticket 3 is merged <!channel>.").await;
+        let told = s.tell("Ticket 3 is merged <!here>.").await;
         assert_eq!(
             told,
             "Told the person. It is in your Slack thread with them too."
@@ -244,8 +259,11 @@ async fn the_boss_tells_the_person_in_one_slack_thread_it_opens_once() {
         assert!(first.starts_with("*Desk · Desk*"), "{first}");
         let (_, thread, text) = &sent[1];
         assert_eq!(thread.as_deref(), Some(ts.as_str()));
-        assert!(text.starts_with("Ticket 3 is merged &lt;!"), "{text}");
-        assert!(!text.contains("<!channel"), "{text}");
+        assert!(
+            text.starts_with("Tickets: Ticket 3 is merged &lt;!"),
+            "{text}"
+        );
+        assert!(!text.contains("<!here"), "{text}");
 
         s.tell("Ticket 4 started.").await;
         let sent = s.slack.sent();
@@ -768,7 +786,7 @@ async fn a_report_held_for_the_roundup_is_posted_neither_in_desk_nor_in_slack_an
             &oversight("\"conversation\"", "\"slack\""),
         )
         .await;
-        let merged = json!({ "text": "Ticket 3 is merged.", "kind": "finished" });
+        let merged = json!({ "text": "Ticket 3 is merged.", "kind": "finished", "about": s.about });
         for _ in 0..2 {
             let told = s.call("crew.tell_person", merged.clone()).await.unwrap();
             assert!(

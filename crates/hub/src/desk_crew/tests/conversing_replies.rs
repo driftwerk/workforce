@@ -533,6 +533,7 @@ async fn a_helper_s_tell_lands_in_main_s_dm() {
             done: false,
             asks: &[],
             answer: None,
+            about: None,
         };
         assert_eq!(
             main.crew
@@ -600,6 +601,7 @@ async fn told_where_it_stands(
         done: false,
         asks: &[],
         answer: None,
+        about: None,
     };
     main.crew
         .tell_person(&bound, &helper, telling)

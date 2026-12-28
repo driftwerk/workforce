@@ -1021,11 +1021,19 @@ async fn a_turn_its_runner_runs_acts_as_its_conversation() {
             .await
             .unwrap()
             .expect("made when readied");
+        let now = Utc::now();
+        let promised = crate::boss::store::WorkItem {
+            kind: crate::boss::store::ItemKind::Promise,
+            title: "The build".into(),
+            state: crate::boss::store::ItemState::Done,
+            ..crate::boss::work::blank(Uuid::new_v4(), c.id, now, now)
+        };
+        store.add_item(&promised).await.unwrap();
         calls_tool_once(
             &llm,
             "Tell them it's done.",
             "crew_tell_person",
-            json!({ "text": "The build is green." }),
+            json!({ "text": "The build is green.", "about": promised.id }),
         )
         .await;
 
@@ -1054,9 +1062,9 @@ async fn a_turn_its_runner_runs_acts_as_its_conversation() {
         let messages = overseer.sessions.get(&sid).unwrap().unwrap().messages;
         let told = messages
             .iter()
-            .find(|m| m.content == "The build is green.")
+            .find(|m| m.content == "The build: The build is green.")
             .and_then(|m| m.desk.clone())
-            .expect("told in its DM");
+            .expect("told in its DM, under what it promised");
         assert!(told.told, "marked as the boss's own words to the person");
         assert_eq!(told.turn, Some(c.latest_turn()), "of the turn that told it");
         let note = messages

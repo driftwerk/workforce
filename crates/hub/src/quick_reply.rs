@@ -627,6 +627,83 @@ fn acknowledges(text: &str) -> bool {
         && !workforce_common::security_scanner::contains_credentials(text)
 }
 
+/// How a line that holds the person off may open beyond an
+/// acknowledgement's lead-ins, lowercased.
+const HOLDING_LEADS: &[&str] = &["i'm on it", "on it now", "working on it", "still"];
+/// How a line promises the person their answer without giving it,
+/// lowercased.
+const PROMISES: &[&str] = &[
+    "i'll send",
+    "i will send",
+    "will send",
+    "i'll let you know",
+    "i'll get back",
+    "i'll come back",
+    "i'll report back",
+    "i'll tell you",
+    "i'll update you",
+    "you'll hear",
+    "you'll have",
+];
+/// What ends a sentence of a word to the person.
+const SENTENCE_ENDS: &[&str] = &[". ", "! ", "; ", "\n", "\u{2026} "];
+
+/// Whether `text`, a word to the person, only holds them off: each of its
+/// sentences a lead-in, an acknowledgement ([`acknowledges`]) or a promise
+/// of their answer, so it tells them nothing they weren't told by being
+/// acknowledged. Anything it can't read so is news.
+pub(crate) fn holds_off(text: &str) -> bool {
+    let line = unwrapped(text.trim())
+        .replace('\u{2019}', "'")
+        .to_lowercase();
+    let sentences: Vec<&str> = SENTENCE_ENDS
+        .iter()
+        .fold(vec![line.as_str()], |parts, end| {
+            parts.into_iter().flat_map(|p| p.split(end)).collect()
+        })
+        .into_iter()
+        .map(|s| s.trim().trim_end_matches(['.', '!', '\u{2026}']).trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    !sentences.is_empty() && sentences.into_iter().all(holding)
+}
+
+/// Whether `sentence`, lowercased, is a lead-in alone, an acknowledgement
+/// or a promise of the answer.
+fn holding(sentence: &str) -> bool {
+    let rest = led(sentence);
+    rest.is_empty() || acknowledges(rest) || promises(rest)
+}
+
+/// `sentence` past every lead-in it opens on.
+fn led(sentence: &str) -> &str {
+    std::iter::successors(Some(sentence), |s| {
+        HOLDING_LEADS
+            .iter()
+            .chain(LEAD_INS)
+            .find_map(|lead| opens(s, lead))
+            .map(|rest| {
+                rest.trim_start_matches(|c: char| c.is_whitespace() || PARTING.contains(&c))
+            })
+    })
+    .last()
+    .unwrap_or(sentence)
+}
+
+/// Whether `line`, lowercased, is one short clause promising the person
+/// their answer, denying and hedging nothing.
+fn promises(line: &str) -> bool {
+    PROMISES
+        .iter()
+        .find_map(|promise| opens(line, promise))
+        .is_some_and(|rest| {
+            !rest.contains(CLAUSES)
+                && !BREAKS.iter().any(|b| rest.contains(b))
+                && !rest.split_whitespace().any(negates)
+        })
+        && line.split_whitespace().count() <= ACKNOWLEDGEMENT_WORDS
+}
+
 /// What follows `opening` in `line`, when `line` opens on it as whole
 /// words.
 fn opens<'a>(line: &'a str, opening: &str) -> Option<&'a str> {
@@ -1317,6 +1394,41 @@ mod tests {
         }
         for text in not {
             assert!(!acknowledges(text), "{text}");
+        }
+    }
+
+    /// A word to the person that only says what is being checked, or that
+    /// their answer will come, holds them off; any news, question, denial
+    /// or line it can't read so does not.
+    #[test]
+    fn only_lead_ins_acknowledgements_and_promises_of_the_answer_hold_the_person_off() {
+        let holding = [
+            CHECKING,
+            "On it.",
+            "I'm checking exactly what went into release 12 and will send you the list here.",
+            "On it \u{2014} I'm checking what went into release 12 now; I'll send you the list here.",
+            "Got it. Checking the deploy now. You'll hear from me shortly.",
+            "I\u{2019}m on it, looking into the docs build.",
+            "Still checking.",
+            "**On it: checking the PRs now.**",
+            "I'll let you know what I find.",
+        ];
+        let news = [
+            "Checking now: CI is red.",
+            "On it. CI is red on the docs lint.",
+            "Release 12 carries the new sign-in and two fixes.",
+            "Checking now. The PR is green.",
+            "I'm checking, but I can't see GitHub.",
+            "I'll send it once I can, though GitHub is down.",
+            "On it: which release do you mean?",
+            "Okay, the PR is green.",
+            "",
+        ];
+        for text in holding {
+            assert!(holds_off(text), "{text}");
+        }
+        for text in news {
+            assert!(!holds_off(text), "{text}");
         }
     }
 

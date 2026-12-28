@@ -405,6 +405,20 @@ impl Hub {
             .collect()
     }
 
+    /// The handle of a piece of `c`'s family's work titled `title`, done, put on
+    /// its work list: what a word to the person that isn't its answer
+    /// names it is about (DW-1302 §8.2).
+    async fn work_on(&self, c: &Conversation, title: &str) -> String {
+        let now = Utc::now();
+        let item = WorkItem {
+            title: title.into(),
+            state: ItemState::Done,
+            ..super::work::blank(Uuid::new_v4(), c.root(), now, now)
+        };
+        self.bosses.store.add_item(&item).await.unwrap();
+        super::work::handle(item.id)
+    }
+
     /// The posts in the boss's DM with the person saying `said`: those the
     /// person sees, not the notes the hub wrote its model there, such as a
     /// turn told what the one before it told them.

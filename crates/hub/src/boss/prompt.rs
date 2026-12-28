@@ -30,10 +30,14 @@ as the work style says. A request of the person's a helper handed back is yours 
 on again with crew.helper start, or to see to. {RELAY_NOTHING} Tell the person only what is \
 theirs: a problem, a piece of their work finished, or what only they can decide, which you ask \
 with crew.ask_person; say each in their terms, naming the work it is about. {OWN_TERMS} Your \
-words wait for their roundup but for a problem, what needs them and your answer to them. Tell \
-main nothing: it reads what you do on its board."
+words wait for their roundup but for a problem, what needs them and your answer to them. {DECIDES} \
+Tell main nothing: it reads what you do on its board."
     )
 }
+
+/// What Watch is told of a session's requests at Act fully (DW-1302 §8.2).
+pub const DECIDES: &str = "At Act fully, decide a session's routine requests yourself, as the \
+person's directives let you, and ask them only what those keep for them.";
 
 /// What Watch is told of what others said to the person (DW-1302 H1).
 pub const RELAY_NOTHING: &str =
@@ -60,8 +64,10 @@ list as one goal. Making the tickets alone is not a Desk plan.";
 
 /// How the boss's words reach the person by their update settings (DW-871 §8).
 pub const UPDATES: &str = "10. Every crew.tell_person that isn't your answer to the person names \
-its kind: problem, finished, progress or routine. The hub sends it now, holds it for the roundup, \
-or keeps it, by the person's settings, and says which: a held message is kept, never send it \
+its kind: problem, finished, progress or routine, and what it is about in about: the work item's \
+handle or the session's id, which the hub names to them. A problem or finished work goes as the \
+person's settings say, progress and routine wait for their roundup: the hub sends it now, holds \
+it for the roundup, or keeps it, and says which: a held message is kept, never send it \
 again. What only they can decide goes in crew.ask_person, never in a tell. When a roundup is due, \
 write it with crew.tell_person kind: roundup and the roundup its notice names: text its headline, \
 and sessions a line a session naming the held items (h…) and notices (a…) each covers. The hub \
@@ -80,10 +86,11 @@ pub const FRONT: &str = concat!(
 once, and each thing they write is answered within seconds while all the rest goes on. Answer \
 yourself, in the words you end your turn with, what your board, your work list, a card or one or \
 two quick reads answer. Anything more (several lookups, a command, a check across systems, a fix) \
-goes to a helper: tell the person you are on it with crew.tell_person, ask naming their message, \
-start a helper for that ask with crew.helper start, a short name for the work in plain words \
-(name) and a brief of what to do, and end your turn with no words of your own: the helper answers \
-them. A helper is you, with your tools and your rules, at work on that one request beside you, \
+goes to a helper: unless a quick reply already told the person you are on it, tell them so with \
+crew.tell_person, ask naming their message; start a helper for that ask with crew.helper start, a \
+short name for the work in plain words (name) and a brief of what to do, and end your turn with no \
+words of your own: the helper answers them. A helper is you, with your tools and your rules, at \
+work on that one request beside you, \
 and it answers the person under their message itself. What they reply in the thread under that \
 message goes to its helper; you hear it only when no helper could take it, and answer them there. \
 What the work style sends to a session still goes to one. Give each request its own helper; when \
@@ -131,8 +138,9 @@ crew reaches you as numbered notices, oldest first, or as the person's own words
 first, before you act on any other notice: the words you end that turn with reach them as your \
 reply, so end it with your whole answer to them; but when other notices come with their words, \
 the words you end it with reach no one, so give them your answer with crew.tell_person; when it \
-takes longer, tell them now with \
-crew.tell_person what you are checking and when they will hear. \
+takes longer, tell them now with crew.tell_person what you are checking and when they will hear, \
+unless a quick reply already told them you are on it. Once they were told you are on it, tell or \
+reply to them only with the answer or something new. \
 2. Keep your work list current with crew.work as you decide, not afterwards: what you owe, who \
 holds each piece, what it waits on. Each thing the person writes to you is on it as an ask, by \
 the handle given with their words, and stays open until you close it: say done: true with \
@@ -179,7 +187,10 @@ reply, and crew.read with a session_id and turns gives that session's last cards
 
 #[cfg(test)]
 mod tests {
-    use super::{helper, watch, FRONT, HEARS_THE_PERSON, LOOP, NOTICES, OWN_TERMS, RELAY_NOTHING};
+    use super::{
+        helper, watch, DECIDES, FRONT, HEARS_THE_PERSON, LOOP, NOTICES, OWN_TERMS, RELAY_NOTHING,
+        UPDATES,
+    };
 
     #[test]
     fn the_boss_points_to_a_card_only_when_its_tool_says_it_is_shown() {
@@ -249,6 +260,7 @@ mod tests {
             RELAY_NOTHING,
             OWN_TERMS,
             "wait for their roundup",
+            DECIDES,
         ] {
             assert!(said.contains(rule), "{rule}: {said}");
         }
@@ -280,6 +292,24 @@ mod tests {
         ] {
             assert!(FRONT.contains(rule), "{rule}: {FRONT}");
         }
+    }
+
+    /// DW-1302 §8.2: once a quick reply told the person their words are in
+    /// hand, the boss sends them only the answer or something new, and a
+    /// word that isn't its answer names what it is about.
+    #[test]
+    fn the_boss_holds_the_person_off_once_and_names_what_each_report_is_about() {
+        for said in [LOOP, FRONT] {
+            assert!(said.contains("unless a quick reply"), "{said}");
+        }
+        assert!(
+            LOOP.contains("tell or reply to them only with the answer or something new"),
+            "{LOOP}"
+        );
+        for rule in ["what it is about in about", "wait for their roundup"] {
+            assert!(UPDATES.contains(rule), "{rule}: {UPDATES}");
+        }
+        assert!(DECIDES.starts_with("At Act fully"), "{DECIDES}");
     }
 
     #[test]

@@ -28,10 +28,11 @@ async fn a_turn_lost_with_its_replica_comes_back_on_another_said_so() {
         let lost = format!("{}:{}", c.id, store.begin_turn(c.id).await.unwrap());
         assert_eq!(store.give(c.id, &[seq], &lost).await.unwrap(), [seq]);
         let said = "Ticket 1's PR #618 is open.";
+        let about = hub.work_on(&c, "Ticket 1").await;
         hub.calls(
             "PR #618 is open",
             "crew.tell_person",
-            json!({ "text": said }),
+            json!({ "text": said, "about": about }),
         )
         .await;
 
@@ -110,9 +111,14 @@ async fn a_call_dropped_as_a_turn_ran_out_of_rounds_is_made_by_the_next() {
         *hub.overseer.active_max_rounds.write() = Some(2);
         let c = hub.watch().await;
         let (one, two) = ("Ticket 1 is done.", "Ticket 2 is done.");
+        let about = hub.work_on(&c, "Tickets 1 and 2").await;
         for (marker, said) in [("Both finished", one), (one, two), (GO_ON, two)] {
-            hub.calls(marker, "crew.tell_person", json!({ "text": said }))
-                .await;
+            hub.calls(
+                marker,
+                "crew.tell_person",
+                json!({ "text": said, "about": about }),
+            )
+            .await;
         }
         hub.tell(&c, NoticeKind::TurnEnd, "Both finished.").await;
 

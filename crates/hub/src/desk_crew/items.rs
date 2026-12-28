@@ -49,6 +49,7 @@ use super::answers::{does, goes_to_boss, Does};
 use super::conversing::Untold;
 use super::decisions::Done;
 use super::deliver::{phone_of, theirs_mark};
+use crate::boss::deliver::{card_about, Subject};
 use workforce_desk::open_item_store::Opened;
 use workforce_desk::phone::{speaker, speaking};
 use workforce_desk::update_cadence::Saying;
@@ -159,6 +160,8 @@ const SWEEP_HOUR: u32 = 3;
 pub(super) const MARK_FOR: chrono::TimeDelta = chrono::TimeDelta::days(1);
 /// The most of the open items a turn is given, in characters.
 const CONTEXT_CHARS: usize = 2_400;
+/// The most of a session's request a card about it says, in characters.
+const REQUEST_CHARS: usize = 300;
 
 pub fn schema(name: &str) -> Value {
     match name {
@@ -394,6 +397,52 @@ impl CrewHub {
         "Desk couldn't keep that just now.".to_string()
     }
 
+    /// `text`, a card's about the session `id`, on `machine` when it runs
+    /// on one, opening with what the person reads it by cold
+    /// ([`card_about`]): the session's name, its ticket, its folder, and
+    /// what it asks and why, as this Desk and its last turn say them.
+    async fn opening_on(&self, id: Uuid, machine: Option<&str>, text: &str) -> String {
+        let view = self.desk.view(id).ok();
+        let facts = match self.bosses() {
+            Some(bosses) => bosses
+                .store
+                .latest_digests(&[id])
+                .await
+                .ok()
+                .and_then(|d| d.into_iter().next())
+                .map(|d| d.turn.facts),
+            None => None,
+        };
+        let subject = Subject {
+            work: facts
+                .as_ref()
+                .and_then(|f| f.ticket.as_ref())
+                .map(|(_, title)| title.clone()),
+            session: view
+                .as_ref()
+                .map(|v| v.label().to_string())
+                .or_else(|| facts.map(|f| f.label)),
+            machine: machine.map(str::to_string),
+            followed: false,
+        };
+        let folder = view
+            .as_ref()
+            .and_then(|v| std::path::Path::new(&v.cwd).file_name())
+            .map(|f| f.to_string_lossy().into_owned());
+        let pending = view.as_ref().and_then(|v| v.pending.as_ref());
+        let asks = pending.map(|p| match p.detail.trim() {
+            "" => p.tool.clone(),
+            detail => crew::one_line(&format!("{}: {detail}", p.tool), REQUEST_CHARS),
+        });
+        card_about(
+            &subject,
+            folder.as_deref(),
+            asks.as_deref()
+                .map(|what| (what, pending.and_then(|p| p.why.as_deref()))),
+            text,
+        )
+    }
+
     /// The item tools, for the boss `b`.
     pub(super) async fn items_tool(
         &self,
@@ -500,15 +549,20 @@ impl CrewHub {
         };
         // The session it is about is in its scope, checked before anything
         // is read of it.
-        let session = match input["session_id"].as_str() {
-            Some(s) => {
-                let id: Uuid = s
-                    .parse()
-                    .map_err(|_| "That isn’t a session id from crew.overview.".to_string())?;
-                self.session_seen(id, &b.seen)?;
-                Some(id)
-            }
-            None => None,
+        // One on a machine is named as machine/id, and is about no session
+        // of this Desk's.
+        let (session, on_machine) = match input["session_id"].as_str().map(str::trim) {
+            Some(s) => match super::relay::machine_session(s) {
+                Some((machine, id)) => (None, Some((machine.to_string(), id))),
+                None => {
+                    let id: Uuid = s
+                        .parse()
+                        .map_err(|_| "That isn’t a session id from crew.overview.".to_string())?;
+                    self.session_seen(id, &b.seen)?;
+                    (Some(id), None)
+                }
+            },
+            None => (None, None),
         };
         // At Act fully the boss decides and acts by the person's own
         // instructions; it asks only what they don't cover and it truly
@@ -586,6 +640,14 @@ impl CrewHub {
             }
         }
         let mut new = NewItem::ask(boss, kind, session, text).generalizing(some("generalizes"));
+        let about = session.map(|id| (id, None)).or_else(|| {
+            on_machine
+                .as_ref()
+                .map(|(machine, id)| (*id, Some(machine.as_str())))
+        });
+        if let Some((id, machine)) = about {
+            new.text = self.opening_on(id, machine, &new.text).await;
+        }
         if promise {
             new.dedupe_key = format!("{FOLLOW_KEY}{}", open_item::normalised(text));
             new.needs = Some(NeedsKind::Promise);
