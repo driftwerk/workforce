@@ -2056,7 +2056,7 @@ mod tests {
                     finchs.as_ref(),
                     "finch",
                     "the deploy",
-                    &[finchs_answer.clone()],
+                    std::slice::from_ref(&finchs_answer),
                 );
                 let store = bosses.store.as_ref();
                 let main = store
