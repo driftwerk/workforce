@@ -1,7 +1,6 @@
-//! DW-964: a boss's rounds in the person's own Desk (its Watch, a thread
-//! of its DM, a work channel) are the person's to use their Chrome in,
-//! though no card can be put to them there; main's front hands it to a
-//! helper (DW-1302 §4).
+//! DW-964: a boss's rounds in the person's own Desk (its DM, a thread of
+//! it, a work channel) are the person's to use their Chrome in, though no
+//! card can be put to them there.
 
 use std::sync::Mutex as StdMutex;
 
@@ -51,7 +50,7 @@ impl Tool for Opens {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_boss_acting_fully_uses_the_persons_chrome_in_its_watch_and_helpers_never_in_main() {
+async fn a_boss_acting_fully_uses_the_persons_chrome_in_main_its_watch_and_helpers() {
     on_postgres(|pool, kept| async move {
         let dir = tempfile::tempdir().unwrap();
         let oversight =
@@ -125,20 +124,8 @@ async fn a_boss_acting_fully_uses_the_persons_chrome_in_its_watch_and_helpers_ne
         .await
         .unwrap();
 
-        let in_main = "Open the mockup from main";
-        hub.calls(in_main, "chrome.opens", json!({})).await;
-        hub.tell(&main, NoticeKind::Person, in_main).await;
-        eventually("main's front refuses it", async || {
-            hub.sent()
-                .await
-                .iter()
-                .any(|b| b.contains(crate::boss::front::NOT_RUN))
-                .then_some(())
-        })
-        .await;
-        assert!(opens.decided.lock().unwrap().is_empty(), "never in main");
-
         for (c, marker) in [
+            (&main, "Open the mockup from main"),
             (&watch, "Open the mockup from the Watch"),
             (&helper, "Open the mockup from the helper"),
         ] {

@@ -35,14 +35,9 @@ pub(crate) const FRONT_TURN: Duration = Duration::from_secs(30);
 /// to a helper.
 pub(crate) const FRONT_SOFT: Duration = Duration::from_secs(45);
 
-/// What main is told, once, when its turn runs past [`FRONT_SOFT`].
-pub(crate) const RUNNING_LONG: &str = "You have been on this turn 45 s, and 30 s after the person's words your front runs only your crew tools but crew.github and crew.machines, your notes, memory, preferences, notifications and vault, and your staged answers. Tell the person you're on it, hand what is left to a helper with crew.helper start and end the turn.";
-
-/// What a call of main's stopped at [`FRONT_CALL`] is answered with.
-pub(crate) const HAND_IT_OVER: &str = "This ran past 20 s in your front, so it was stopped. Tell the person you're on it and give this to a helper with crew.helper start.";
-
-/// What every call of main's its front doesn't run is answered with first.
-pub(crate) const NOT_RUN: &str = "Not run: your front answers in seconds";
+/// What main is told, once, when its turn on the person's words runs past
+/// [`FRONT_SOFT`].
+pub(crate) const RUNNING_LONG: &str = "You have been on this turn 45 s, and 30 s after the person's words your front runs only your crew tools but crew.github and crew.machines, your notes, memory, preferences, notifications and vault, and your staged answers. Hand what is left to a helper with crew.helper start and end the turn.";
 
 /// How a call of main's is held.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -120,29 +115,43 @@ pub(crate) enum Handover {
     NoAsk,
 }
 
-/// What main is told of a call its front refused, when it can do `handover`.
-pub(crate) fn refusal(handover: Handover) -> String {
+/// What main's front did with one of its calls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Held {
+    /// It never ran it.
+    Refused,
+    /// It stopped it at [`FRONT_CALL`].
+    Stopped,
+}
+
+/// What main is told of a call its front `held`, when it can do `handover`.
+pub(crate) fn told(held: Held, handover: Handover) -> String {
+    let what = match held {
+        Held::Refused => "Not run: your front answers in seconds",
+        Held::Stopped => "This ran past 20 s in your front, so it was stopped",
+    };
     match handover {
         Handover::Helper => format!(
-            "{NOT_RUN}. Tell the person you're on it and give this to a helper with crew.helper start."
+            "{what}. Tell the person you're on it and give this to a helper with crew.helper start."
         ),
         Handover::Full => format!(
-            "{NOT_RUN}, and no helper can take it: {} Answer the person from what you know now.",
+            "{what}, and no helper can take it: {} Answer the person from what you know now.",
             super::channels::FULL
         ),
         Handover::NoAsk => format!(
-            "{NOT_RUN}, and none of the person's requests is open for a helper to take it. Answer them from what you know now."
+            "{what}, and none of the person's requests is left with you: each is answered or with a helper. Don't tell them again; finish with your crew tools or end your turn."
         ),
     }
 }
 
-/// What main of `main`'s can do now with a call its front refused.
+/// What main of `main`'s can do now with a call its front held: hand it
+/// over on a request of the person's it still holds itself.
 async fn handover_of(store: &dyn BossStore, main: &Conversation) -> eyre::Result<Handover> {
     let open = store
         .items(main.id, true)
         .await?
         .iter()
-        .any(asks::the_boss_holds);
+        .any(|i| asks::the_boss_holds(i) && i.held_by == main.holds());
     Ok(match open {
         false => Handover::NoAsk,
         true if super::channels::room(store, main).await? => Handover::Helper,
@@ -236,6 +245,17 @@ pub(crate) fn is_front(session: &str) -> bool {
         .is_ok_and(|id| FRONTS.lock().contains_key(&id))
 }
 
+/// Whether the main turn `live` carries the person's words.
+fn carries_words(live: &Live) -> bool {
+    live.turn.heard_at().is_some()
+}
+
+/// Whether main's turn of `main` running here carries the person's words,
+/// so its front holds it.
+pub(crate) fn hears(main: Uuid) -> bool {
+    FRONTS.lock().get(&main).is_some_and(carries_words)
+}
+
 /// A main turn running here that carries the person's words.
 struct InFront {
     main: Conversation,
@@ -254,12 +274,24 @@ fn in_front() -> Option<InFront> {
     FRONTS
         .lock()
         .get(&id)
-        .filter(|live| live.turn.heard_at().is_some())
+        .filter(|live| carries_words(live))
         .map(|live| InFront {
             main: live.main.clone(),
             store: Arc::clone(&live.store),
             ran: live.from.map_or(Duration::ZERO, |from| from.elapsed()),
         })
+}
+
+impl InFront {
+    /// What main can do now with a call its front held.
+    async fn handover(&self) -> Handover {
+        handover_of(self.store.as_ref(), &self.main)
+            .await
+            .unwrap_or_else(|e| {
+                tracing::warn!(target: super::HELPERS, main = %self.main.id, error = %e, "what main can hand over is unread");
+                Handover::Helper
+            })
+    }
 }
 
 /// `input`, a call of `tool` weighed [`Weight::Quick`], held to
@@ -302,15 +334,10 @@ where
     match weigh(tool, front.ran) {
         Weight::Bookkeeping => run(input).await,
         Weight::Long => {
-            let handover = handover_of(front.store.as_ref(), &front.main)
-                .await
-                .unwrap_or_else(|e| {
-                    tracing::warn!(target: super::HELPERS, main = %main, error = %e, "what main can hand over is unread");
-                    Handover::Helper
-                });
+            let handover = front.handover().await;
             let ran_ms = front.ran.as_millis() as u64;
             tracing::info!(target: super::HELPERS, main = %main, tool, ran_ms, ?handover, long_refused = true, "a call refused in main's front");
-            Ok(ToolResult::failure(refusal(handover), 0))
+            Ok(ToolResult::failure(told(Held::Refused, handover), 0))
         }
         Weight::Quick => {
             let started = Instant::now();
@@ -321,9 +348,10 @@ where
                 Ok(Ok(result)) if !ran_out(&result, took) => Ok(result),
                 Ok(Err(e)) => Err(e),
                 _ => {
+                    let handover = front.handover().await;
                     let ms = took.as_millis() as u64;
-                    tracing::info!(target: super::HELPERS, main = %main, tool, ms, "a call stopped in main's front");
-                    Ok(ToolResult::failure(HAND_IT_OVER, ms))
+                    tracing::info!(target: super::HELPERS, main = %main, tool, ms, ?handover, "a call stopped in main's front");
+                    Ok(ToolResult::failure(told(Held::Stopped, handover), ms))
                 }
             }
         }
@@ -494,20 +522,27 @@ mod tests {
     }
 
     #[test]
-    fn a_refusal_says_only_what_main_can_do() {
-        let helper = refusal(Handover::Helper);
-        assert!(helper.starts_with(NOT_RUN), "{helper}");
-        assert!(helper.contains("Tell the person you're on it"), "{helper}");
-        assert!(helper.contains("crew.helper start"), "{helper}");
-        for handover in [Handover::Full, Handover::NoAsk] {
-            let told = refusal(handover);
-            assert!(told.starts_with(NOT_RUN), "{told}");
-            assert!(told.contains("from what you know now"), "{told}");
-            for never in ["crew.helper start", "you're on it", "give this to a helper"] {
-                assert!(!told.contains(never), "{handover:?}: {told}");
+    fn what_main_is_told_of_a_held_call_says_only_what_it_can_do() {
+        for (held, first) in [
+            (Held::Refused, "Not run: your front answers in seconds"),
+            (Held::Stopped, "This ran past 20 s in your front"),
+        ] {
+            let helper = told(held, Handover::Helper);
+            assert!(helper.starts_with(first), "{helper}");
+            assert!(helper.contains("Tell the person you're on it"), "{helper}");
+            assert!(helper.contains("crew.helper start"), "{helper}");
+            let full = told(held, Handover::Full);
+            assert!(full.contains(super::super::channels::FULL), "{full}");
+            assert!(full.contains("from what you know now"), "{full}");
+            let no_ask = told(held, Handover::NoAsk);
+            assert!(no_ask.contains("Don't tell them again"), "{no_ask}");
+            for told in [full, no_ask] {
+                assert!(told.starts_with(first), "{told}");
+                for never in ["crew.helper start", "you're on it", "give this to a helper"] {
+                    assert!(!told.contains(never), "{held:?}: {told}");
+                }
             }
         }
-        assert!(refusal(Handover::Full).contains(super::super::channels::FULL));
     }
 
     #[test]
@@ -515,11 +550,10 @@ mod tests {
         let secs = |d: Duration| format!("{} s", d.as_secs());
         assert!(RUNNING_LONG.contains(&secs(FRONT_SOFT)), "{RUNNING_LONG}");
         assert!(RUNNING_LONG.contains(&secs(FRONT_TURN)), "{RUNNING_LONG}");
-        assert!(HAND_IT_OVER.contains(&secs(FRONT_CALL)), "{HAND_IT_OVER}");
-        for told in [RUNNING_LONG, HAND_IT_OVER] {
-            assert!(told.contains("Tell the person you're on it"), "{told}");
-            assert!(told.contains("crew.helper start"), "{told}");
-        }
+        assert!(RUNNING_LONG.contains("crew.helper start"), "{RUNNING_LONG}");
+        assert!(!RUNNING_LONG.contains("you're on it"), "{RUNNING_LONG}");
+        let stopped = told(Held::Stopped, Handover::Helper);
+        assert!(stopped.contains(&secs(FRONT_CALL)), "{stopped}");
     }
 
     #[test]
@@ -571,7 +605,11 @@ mod tests {
         for tool in long {
             let refused = ran(main, tool).await;
             assert!(!refused.success, "{tool}");
-            assert_eq!(refused.error, Some(refusal(Handover::Helper)), "{tool}");
+            assert_eq!(
+                refused.error,
+                Some(told(Held::Refused, Handover::Helper)),
+                "{tool}"
+            );
             assert!(
                 ran(Uuid::new_v4(), tool).await.success,
                 "{tool} in a helper's or Watch's turn"
@@ -584,14 +622,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_turn_of_notices_alone_runs_as_ever() {
+    async fn a_turn_of_notices_alone_runs_as_ever_until_it_is_given_the_person_s_words() {
         let main = Main::new(Uuid::new_v4()).await;
         let given = main.given(NoticeKind::TurnEnd, &["ended"], false).await;
-        let (_, _front) = main.running(&given);
-        assert!(super::is_front(&main.main.id.to_string()));
+        let (turn, _front) = main.running(&given);
+        let id = main.main.id;
+        assert!(super::is_front(&id.to_string()));
+        assert!(!hears(id));
         for tool in ["browser.navigate", "github.pr_merge", "time.sleep"] {
-            assert!(ran(main.main.id, tool).await.success, "{tool}");
+            assert!(ran(id, tool).await.success, "{tool}");
         }
+
+        let words = main.given(NoticeKind::Person, &["dm:later"], true).await;
+        turn.followed_up("f-1", &words);
+        followed(id, "f-1");
+        assert!(hears(id), "once given the person's words");
+        assert!(!ran(id, "browser.navigate").await.success);
     }
 
     #[tokio::test]
@@ -600,7 +646,38 @@ mod tests {
         let given = main.given(NoticeKind::Person, &["dm:said"], false).await;
         let (_, _front) = main.running(&given);
         let refused = ran(main.main.id, "browser.navigate").await;
-        assert_eq!(refused.error, Some(refusal(Handover::NoAsk)));
+        assert_eq!(refused.error, Some(told(Held::Refused, Handover::NoAsk)));
+    }
+
+    #[tokio::test]
+    async fn a_request_a_helper_holds_already_is_not_handed_over_again() {
+        let main = Main::new(Uuid::new_v4()).await;
+        let given = main.given(NoticeKind::Person, &["dm:asked"], true).await;
+        let (_, _front) = main.running(&given);
+        let helper = main
+            .store
+            .ensure_child(Uuid::new_v4(), &main.main, None, "thread")
+            .await
+            .unwrap();
+        let ask = asks::ask_id(main.main.id, "dm:asked");
+        assert!(main.store.hand(ask, helper.id).await.unwrap());
+        let refused = ran(main.main.id, "browser.navigate").await;
+        assert_eq!(refused.error, Some(told(Held::Refused, Handover::NoAsk)));
+    }
+
+    #[tokio::test]
+    async fn with_no_room_beside_it_main_is_not_sent_to_a_helper() {
+        let main = Main::new(Uuid::new_v4()).await;
+        let given = main.given(NoticeKind::Person, &["dm:asked"], true).await;
+        let (_, _front) = main.running(&given);
+        for n in 0..super::super::channels::MAX_OPEN {
+            main.store
+                .ensure_child(Uuid::new_v4(), &main.main, None, &format!("thread-{n}"))
+                .await
+                .unwrap();
+        }
+        let refused = ran(main.main.id, "browser.navigate").await;
+        assert_eq!(refused.error, Some(told(Held::Refused, Handover::Full)));
     }
 
     #[tokio::test(start_paused = true)]
@@ -610,7 +687,7 @@ mod tests {
         assert!(ran(main, "web.fetch").await.success, "within its budget");
         tokio::time::advance(FRONT_TURN).await;
         let refused = ran(main, "web.fetch").await;
-        assert_eq!(refused.error, Some(refusal(Handover::Helper)));
+        assert_eq!(refused.error, Some(told(Held::Refused, Handover::Helper)));
         assert!(ran(main, "crew.helper").await.success, "its bookkeeping");
         assert!(ran(main, "crew.tell_person").await.success);
     }
@@ -640,6 +717,7 @@ mod tests {
         tokio::time::advance(FRONT_TURN).await;
         assert!(!ran(id, "web.fetch").await.success);
 
+        assert!(hears(id));
         let ended = main.given(NoticeKind::TurnEnd, &["ended"], false).await;
         turn.followed_up("f-1", &ended);
         followed(id, "f-1");
@@ -672,7 +750,7 @@ mod tests {
         let _front = hearing(main).await;
         let stopped = ran_for(main, "web.fetch", Duration::from_secs(60)).await;
         assert!(!stopped.success);
-        assert_eq!(stopped.error.as_deref(), Some(HAND_IT_OVER));
+        assert_eq!(stopped.error, Some(told(Held::Stopped, Handover::Helper)));
     }
 
     #[test]
