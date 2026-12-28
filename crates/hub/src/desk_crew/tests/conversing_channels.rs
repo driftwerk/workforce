@@ -205,27 +205,6 @@ async fn crew_channel_only_tells_main_and_reads_and_answers_the_rest_that_channe
                 && read.contains("The guide's first page is done."),
             "{read}"
         );
-        let watched = boss
-            .sessions
-            .get_or_create(&dm_thread_channel("row-watch"), PERSON, &main.key.agent)
-            .unwrap();
-        let watch = store
-            .ensure_watch(watched.id.parse().unwrap(), &main, "row-watch")
-            .await
-            .unwrap();
-        assert_eq!(watch.id.to_string(), watched.id, "a Watch of its own");
-        let mut seen = watched.clone();
-        seen.add_assistant_message("CI went green on the billing fix.", 6);
-        boss.sessions.save(&seen).unwrap();
-        let read = channel(json!({ "action": "read", "channel": watch.id.to_string() }))
-            .await
-            .unwrap();
-        assert!(
-            read.starts_with(&format!("{}:", crate::boss::channels::WATCH_NAME))
-                && read.contains("CI went green on the billing fix."),
-            "{read}"
-        );
-
         store.begin_turn(helper.id).await.unwrap();
         let beside = |input: Value| call(&boss, helper.id, crate::boss::channels::NAME, input);
         assert_eq!(
@@ -254,6 +233,26 @@ async fn crew_channel_only_tells_main_and_reads_and_answers_the_rest_that_channe
             "{told:?}"
         );
         assert!(beside(json!({ "action": "read" })).await.is_ok());
+        let watched = boss
+            .sessions
+            .get_or_create(&dm_thread_channel("row-watch"), PERSON, &main.key.agent)
+            .unwrap();
+        let watch = store
+            .ensure_watch(watched.id.parse().unwrap(), &main, "row-watch")
+            .await
+            .unwrap();
+        assert_eq!(watch.id.to_string(), watched.id, "a Watch of its own");
+        let mut seen = watched.clone();
+        seen.add_assistant_message("CI went green on the billing fix.", 6);
+        boss.sessions.save(&seen).unwrap();
+        let read = channel(json!({ "action": "read", "channel": watch.id.to_string() }))
+            .await
+            .unwrap();
+        assert!(
+            read.starts_with(&format!("{}:", crate::boss::channels::WATCH_NAME))
+                && read.contains("CI went green on the billing fix."),
+            "{read}"
+        );
     })
     .await;
 }

@@ -1056,15 +1056,21 @@ impl CrewHub {
             .as_ref()
             .and_then(|n| person::thread_of(&n.notice.dedupe));
         let answered = thread.clone().unwrap_or_else(|| person::DM.to_string());
+        let heard = given
+            .as_ref()
+            .is_some_and(|n| crate::boss::work::asks::given_this_turn(c, n))
+            || crate::boss::dm::answered_on_card(c, &words);
+        let named = match (heard, named.is_empty(), answer) {
+            (false, true, None) => deliver::asked_about(store, c, about)
+                .await?
+                .into_iter()
+                .collect(),
+            _ => named,
+        };
         if done && named.is_empty() {
             crate::boss::helpers::one_answer(store, c, &answered).await?;
         }
-        let answers = given
-            .as_ref()
-            .is_some_and(|n| crate::boss::work::asks::given_this_turn(c, n))
-            || crate::boss::dm::answered_on_card(c, &words)
-            || !named.is_empty()
-            || answer.is_some();
+        let answers = heard || !named.is_empty() || answer.is_some();
         let target = person::told_in(c, thread.clone());
         let posted = match answer {
             Some(once) => crate::desk_surface::posted(&b.service, &c.key.person, &target, once)
@@ -1078,7 +1084,6 @@ impl CrewHub {
             true => deliver::Passing {
                 text: text.to_string(),
                 roundup: false,
-                answers,
             },
             false => {
                 deliver::passing(
@@ -1099,7 +1104,7 @@ impl CrewHub {
             thread: thread.clone(),
             saying: match answer {
                 Some(_) => Saying::Answer,
-                None => deliver::telling(passing.answers, kind),
+                None => deliver::telling(answers, kind),
             },
             event: c.latest_turn(),
         };

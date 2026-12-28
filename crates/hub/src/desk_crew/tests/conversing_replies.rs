@@ -1333,6 +1333,52 @@ async fn a_turn_closes_only_the_messages_it_answered() {
     .await;
 }
 
+/// A later turn's word about one of the person's open messages, named in
+/// about, is its answer: it reaches them under no other name, is kept as
+/// its reply and, said done, closes that message and no other.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_later_word_about_an_open_message_answers_that_one_alone() {
+    use crate::boss::work::{self, asks};
+    const GREEN: &str = "The nightly build is green again.";
+    with_stores(|pool, store| async move {
+        let main = Main::readied(pool, &store).await;
+        heard(&store, &main.c, "dm:m1", BUILD).await;
+        heard(&store, &main.c, "dm:m2", DOCS).await;
+        store.begin_turn(main.c.id).await.unwrap();
+        let c = store.conversation(main.c.id).await.unwrap().unwrap();
+        let (_, oversight) = main.crew.overseer_named(&c.key.agent).unwrap();
+        let bound = main
+            .crew
+            .conversing_bound(&c.key.agent, &oversight.scope)
+            .unwrap();
+        let build = asks::ask_id(c.id, "dm:m1");
+        let about = work::handle(build);
+        let telling = crate::desk_crew::conversing::Telling {
+            text: GREEN,
+            place: None,
+            kind: Some(workforce_desk::update_write::EventKind::Finished),
+            done: true,
+            asks: &[],
+            answer: None,
+            about: Some(&about),
+        };
+
+        main.crew.tell_person(&bound, &c, telling).await.unwrap();
+
+        assert_eq!(told(&main.rows(&c)), [GREEN], "under no other name");
+        let build = store.item(build).await.unwrap().unwrap();
+        assert_eq!(build.state, ItemState::Done);
+        assert!(build.replied_at.is_some(), "kept as its reply");
+        let docs = store
+            .item(asks::ask_id(c.id, "dm:m2"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(docs.state.is_open(), "the other stays open");
+    })
+    .await;
+}
+
 /// One reply to two messages from a turn that left their work going on
 /// closes neither: each still comes back to the boss until it is finished.
 #[tokio::test(flavor = "multi_thread")]

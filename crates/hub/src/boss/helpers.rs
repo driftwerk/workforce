@@ -220,8 +220,9 @@ pub(crate) async fn start(
 }
 
 /// Whether a row of `main`'s DM holds the person's words of one of its
-/// open requests but `ask`, kept as their row or under their own id: a
-/// helper on `ask` is briefed with none of them as its own.
+/// open requests but `ask`, wherever they said them, kept as their row or
+/// under their own id: a helper on `ask` is briefed with none of them as
+/// its own.
 async fn others_words(
     store: &dyn BossStore,
     main: &Conversation,
@@ -232,12 +233,8 @@ async fn others_words(
         .await?
         .iter()
         .filter(|other| other.id != ask.id)
-        .filter_map(
-            |other| match asks::words_key(other).and_then(Via::of_dedupe) {
-                Some((Via::Desk, id)) => Some(id.to_string()),
-                _ => None,
-            },
-        )
+        .filter_map(|other| asks::words_key(other).and_then(Via::of_dedupe))
+        .map(|(_, id)| id.to_string())
         .collect();
     let root = main.root();
     Ok(move |m: &SessionMessage| {

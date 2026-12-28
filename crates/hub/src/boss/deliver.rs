@@ -184,11 +184,6 @@ const WATCH_DOES: [&str; 12] = [
     "saw", "sees", "says", "said", "found", "finds", "noticed", "told", "tells", "reported",
     "reports", "started",
 ];
-/// What follows "Watch" opening a sentence telling the person to watch
-/// something.
-const WATCHING: [&str; 10] = [
-    "the", "a", "an", "for", "out", "it", "this", "that", "your", "how",
-];
 /// What ends a sentence, so the word after it starts one.
 const SENTENCE_END: [char; 5] = ['.', '!', '?', ':', '\n'];
 
@@ -386,8 +381,7 @@ fn among(word: Option<&Read<'_>>, words: &[&str]) -> bool {
 
 /// Whether `word`, `before` and `after` it, is Watch, Desk's lane: told or
 /// asked (told Watch), its own (Watch's), the Watch, or Watch saying or
-/// seeing, past no other name (Apple Watch); at a sentence's start, any
-/// but Watch telling them to watch something (Watch the build).
+/// seeing, past no other name (Apple Watch).
 fn is_watch(word: &Read<'_>, before: Option<&Read<'_>>, after: Option<&Read<'_>>) -> bool {
     let named = before.is_some_and(|b| b.word.starts_with(char::is_uppercase))
         && !among(before, &WATCH_TOLD)
@@ -397,8 +391,7 @@ fn is_watch(word: &Read<'_>, before: Option<&Read<'_>>, after: Option<&Read<'_>>
         && (among(before, &WATCH_TOLD)
             || among(before, &["the"])
             || among(after, &["s"])
-            || among(after, &WATCH_DOES)
-            || (word.starts && after.is_some() && !among(after, &WATCHING)))
+            || among(after, &WATCH_DOES))
 }
 
 /// Whether each of the person's words `words`, keyed by their notice's
@@ -444,16 +437,18 @@ fn quick_replied(
     c: &Conversation,
     thread: Option<&str>,
 ) -> Option<DateTime<Utc>> {
-    let session = match thread {
-        None => sessions.get(&c.root().to_string()),
-        Some(row) => sessions.find(
-            &workforce_common::channels::desk::dm_thread_channel(row),
-            &c.key.person,
-        ),
+    let id = match thread {
+        None => Some(c.root().to_string()),
+        Some(row) => sessions
+            .find(
+                &workforce_common::channels::desk::dm_thread_channel(row),
+                &c.key.person,
+            )
+            .ok()
+            .flatten()
+            .map(|head| head.id),
     };
-    session
-        .ok()
-        .flatten()
+    id.and_then(|id| sessions.get(&id).ok().flatten())
         .as_ref()
         .and_then(crate::quick_reply::last_replied)
 }
@@ -528,17 +523,14 @@ pub(crate) async fn helper_passing(
 pub(crate) struct Passing {
     pub text: String,
     pub roundup: bool,
-    /// It answers the person's words: given them, or about an open ask of
-    /// theirs.
-    pub answers: bool,
 }
 
 /// How `text`, a word of `kind` of `c`'s boss to the person, goes, as
 /// [`for_person`] weighs it: their answer when it `answers` their words,
-/// those of the asks it `named`, else the last of them `given`, or when
-/// `about` names an open ask of theirs, that ask's words; acknowledged as
-/// `sessions` and `store` keep them. Else named by what `about` names
-/// ([`subject`], sessions named by `label`). Why not, when it doesn't.
+/// those of the asks it `named`, else the last of them `given`,
+/// acknowledged as `sessions` and `store` keep them; else named by what
+/// `about` names ([`subject`], sessions named by `label`). Why not, when
+/// it doesn't.
 pub(crate) async fn passing(
     store: &dyn BossStore,
     sessions: &dyn SessionStore,
@@ -555,17 +547,12 @@ pub(crate) async fn passing(
             .await
             .map_err(|_| UNREAD.to_string())?,
     };
-    let asked = about.and_then(|about| asked_about(&items, about));
-    let (answers, named) = match asked {
-        Some(ask) => (true, vec![ask]),
-        None => (answers, named.to_vec()),
-    };
     let subject = match about.filter(|_| !answers) {
         Some(about) => Some(subject(store, &items, about, label).await?),
         None => None,
     };
     let acknowledged = match answers && crate::quick_reply::holds_off(text) {
-        true => match answered_words(store, given, &named).await {
+        true => match answered_words(store, given, named).await {
             Some(words) => {
                 let quick = |thread: Option<&str>| quick_replied(sessions, c, thread);
                 acknowledged(store, quick, c, &words).await
@@ -587,19 +574,30 @@ pub(crate) async fn passing(
         passed => Ok(Passing {
             text: subject.map_or_else(|| text.to_string(), |s| s.said(text)),
             roundup: passed == Passed::Roundup,
-            answers,
         }),
     }
 }
 
-/// The open ask of the person's words of `items`, its family's work list,
-/// that `about` names by its handle or id, if any.
-fn asked_about(items: &[WorkItem], about: &str) -> Option<Uuid> {
-    work::resolved(items, about.trim())
+/// The open ask of the person's words that `about`, said by `c`'s boss,
+/// names by its handle or id, when `c` holds it itself: a word about it is
+/// its answer.
+pub(crate) async fn asked_about(
+    store: &dyn BossStore,
+    c: &Conversation,
+    about: Option<&str>,
+) -> std::result::Result<Option<Uuid>, String> {
+    let Some(about) = about else {
+        return Ok(None);
+    };
+    let items = store
+        .items(c.root(), true)
+        .await
+        .map_err(|_| UNREAD.to_string())?;
+    Ok(work::resolved(&items, about.trim())
         .ok()
         .and_then(|id| items.iter().find(|i| i.id == id))
-        .filter(|ask| ask.state.is_open() && asks::words_key(ask).is_some())
-        .map(|ask| ask.id)
+        .filter(|ask| asks::words_key(ask).is_some() && ask.held_by == c.holds())
+        .map(|ask| ask.id))
 }
 
 /// What `about` names, as a boss says it: one of `items`, its family's
@@ -1770,6 +1768,7 @@ mod tests {
             ("Moved the date code into a helper.", None),
             ("Its helpers trim every name.", None),
             ("Watch the build: it is green now.", None),
+            ("Watch CI on the dashboard.", None),
             ("I'll watch CI.", None),
             (
                 "Noticed 20261228 builds; the notice period is a week.",
@@ -1871,70 +1870,51 @@ mod tests {
         assert!(subject(&store, &items, "the docs", |_| None).await.is_err());
     }
 
-    /// A word of a later turn naming in about an open ask of the person's
-    /// words is its answer: it goes now, under no other name, and only
-    /// holds them off in vain once that ask was acknowledged; one about
-    /// other work waits for their roundup.
+    /// What about names is an ask of the person's words to answer only
+    /// while it is open and the boss holds it itself: other work, an ask a
+    /// helper holds or one closed is none, and so is a word about nothing.
     #[tokio::test]
-    async fn a_word_about_an_open_ask_of_theirs_is_its_answer() {
-        use crate::boss::closing::tests::said_in;
+    async fn about_names_an_ask_to_answer_only_while_it_is_open_and_the_boss_s() {
         let store = MemoryBossStore::default();
-        let sessions = workforce_common::session::InMemorySessionStore::new();
         let c = conversation(&store).await;
-        let at = said_in("dm:m1").notice.at;
-        let ask = WorkItem {
+        let now = Utc::now();
+        let ask = |key: &str| WorkItem {
             kind: ItemKind::Ask,
             title: "The export".into(),
-            source: Some("asked:dm:m1".into()),
-            ..work::blank(asks::ask_id(c.id, "dm:m1"), c.id, at, at)
+            source: Some(format!("asked:{key}")),
+            ..work::blank(asks::ask_id(c.id, key), c.id, now, now)
         };
-        let other = WorkItem {
-            title: "The retry budget".into(),
-            ..work::blank(Uuid::new_v4(), c.id, at, at)
-        };
-        store.add_item(&ask).await.unwrap();
-        store.add_item(&other).await.unwrap();
-        let pass = |text: &'static str, about: Uuid| {
-            let (store, sessions, c) = (&store, &sessions, &c);
-            async move {
-                passing(
-                    store,
-                    sessions,
-                    c,
-                    (text, Some(EventKind::Progress)),
-                    (false, None, &[]),
-                    Some(&work::handle(about)),
-                    |_| None,
-                )
-                .await
-            }
-        };
-        assert_eq!(
-            pass("The export is fixed.", ask.id).await,
-            Ok(Passing {
-                text: "The export is fixed.".into(),
-                roundup: false,
-                answers: true,
-            })
-        );
-        assert_eq!(
-            pass("A step is done.", other.id).await,
-            Ok(Passing {
-                text: "The retry budget: A step is done.".into(),
-                roundup: true,
-                answers: false,
-            })
-        );
-        let holding = "Checking now, then I'll let you know.";
-        assert!(pass(holding, ask.id).await.is_ok(), "not acknowledged yet");
-        store
-            .save_item(&WorkItem {
-                replied_at: Some(at + Duration::seconds(3)),
-                ..store.item(ask.id).await.unwrap().unwrap()
+        let open = store.add_item(&ask("dm:m1")).await.unwrap();
+        let handed = store
+            .add_item(&WorkItem {
+                held_by: Some(Uuid::new_v4()),
+                ..ask("dm:m2")
             })
             .await
             .unwrap();
-        assert_eq!(pass(holding, ask.id).await, Err(ACKNOWLEDGED.to_string()));
+        let other = store
+            .add_item(&WorkItem {
+                title: "The retry budget".into(),
+                ..work::blank(Uuid::new_v4(), c.id, now, now)
+            })
+            .await
+            .unwrap();
+        let about = |id: Uuid| {
+            let (store, c) = (&store, &c);
+            async move { asked_about(store, c, Some(&work::handle(id))).await }
+        };
+        assert_eq!(about(open.id).await, Ok(Some(open.id)));
+        assert_eq!(about(handed.id).await, Ok(None), "a helper's");
+        assert_eq!(about(other.id).await, Ok(None), "other work");
+        assert_eq!(asked_about(&store, &c, None).await, Ok(None));
+        store
+            .save_item(&WorkItem {
+                state: crate::boss::store::ItemState::Done,
+                ..open.clone()
+            })
+            .await
+            .unwrap();
+        assert_eq!(about(open.id).await, Ok(None), "closed");
     }
 
     /// The person's words were acknowledged once a quick reply came after

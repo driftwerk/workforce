@@ -1875,12 +1875,11 @@ mod tests {
 
     #[tokio::test]
     async fn closing_words_that_only_hold_the_person_off_finish_nothing() {
-        let (store, c) = asked(&[said_in("dm:m1")]).await;
-        let turn = BossTurn::new("t:1".into(), &[said_in("dm:m1")]);
-        let holding = result("Checking now, then I'll let you know.", &[]);
+        let (store, c, turn) = heard(&["dm:m1"]).await;
+        let holding = closing("Checking now, then I'll let you know.", Vec::new());
         let held = reply(store.as_ref(), &c, &turn, &holding).await.unwrap();
         assert_eq!(held.finished, None);
-        let answered = reply(store.as_ref(), &c, &turn, &result(DIAGRAM, &[]))
+        let answered = reply(store.as_ref(), &c, &turn, &closing(DIAGRAM, Vec::new()))
             .await
             .unwrap();
         assert_eq!(answered.finished, Some(ask_of(&c, "dm:m1")));
