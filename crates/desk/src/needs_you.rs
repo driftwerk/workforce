@@ -156,10 +156,13 @@ pub(crate) fn hide_in_items(said: &mut Value, redactor: Option<&dyn Redactor>) {
             }
         }
         if let Some(questions) = item.get_mut("questions").and_then(Value::as_array_mut) {
-            questions
-                .iter_mut()
-                .filter_map(|q| q.get_mut("question"))
-                .for_each(|q| hide_in(q, redactor));
+            for q in questions.iter_mut() {
+                for text in ["question", "answer"] {
+                    if let Some(text) = q.get_mut(text) {
+                        hide_in(text, redactor);
+                    }
+                }
+            }
         }
     };
     if let Some(items) = said.get_mut("items").and_then(Value::as_array_mut) {

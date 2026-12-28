@@ -765,18 +765,18 @@ impl OpenItem {
         crate::crew::clip(&crate::crew::words(&first, QUESTION_WORDS), QUESTION_CHARS)
     }
 
-    /// What it says beyond its one line, behind "more": its full text
-    /// when longer, a form's questions in words, and what it holds up. None
-    /// when there is nothing more.
+    /// What it says beyond its one line, behind "more": a form's questions
+    /// in words, first so a cut keeps them, its full text when longer, and
+    /// what it holds up. None when there is nothing more.
     pub fn detail(&self) -> Option<String> {
         let head = self.headline();
         let mut parts: Vec<String> = Vec::new();
+        if !self.layout.questions.is_empty() {
+            parts.push(crate::questions::listed(&self.layout.questions));
+        }
         let text = self.text.trim();
         if crate::open_item::normalised(text) != crate::open_item::normalised(&head) {
             parts.push(text.to_string());
-        }
-        if !self.layout.questions.is_empty() {
-            parts.push(crate::questions::listed(&self.layout.questions));
         }
         if let Some(h) = self
             .holding_up

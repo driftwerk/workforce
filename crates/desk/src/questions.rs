@@ -46,12 +46,14 @@ pub struct Given {
     pub answer: Option<Picked>,
 }
 
-/// One answer, or the several a question with `multi` takes.
+/// One answer, or the several a question with `multi` takes; anything
+/// else is refused in words.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(untagged)]
 pub enum Picked {
     One(String),
     Many(Vec<String>),
+    Other(Value),
 }
 
 /// `text` on one line: every run of whitespace, line breaks too, one space.
@@ -145,8 +147,9 @@ fn question(n: usize, v: &Value) -> Result<Question, String> {
 }
 
 /// What one answer to `q` says: an option named as it is offered, else the
-/// person's own words, on one line.
-fn answer_to(q: &Question, picked: &Picked) -> String {
+/// person's own words, on one line. Several are refused unless `q` takes
+/// them (`multi`).
+fn answer_to(q: &Question, picked: &Picked) -> Result<String, String> {
     let one = |a: &str| {
         let a = flat(a);
         matching_option(&q.options, &a).map_or(a, str::to_string)
@@ -154,15 +157,18 @@ fn answer_to(q: &Question, picked: &Picked) -> String {
     let picks: Vec<String> = match picked {
         Picked::One(a) => vec![one(a)],
         Picked::Many(all) => all.iter().map(String::as_str).map(one).collect(),
+        Picked::Other(_) => {
+            return Err(format!(
+                "“{}” is answered in words, or with a list of its options.",
+                q.key
+            ))
+        }
     };
-    clip(
-        &picks
-            .into_iter()
-            .filter(|a| !a.is_empty())
-            .collect::<Vec<_>>()
-            .join(", "),
-        ANSWER_CHARS,
-    )
+    let picks: Vec<String> = picks.into_iter().filter(|a| !a.is_empty()).collect();
+    if picks.len() > 1 && !q.multi {
+        return Err(format!("“{}” takes one answer.", q.key));
+    }
+    Ok(clip(&picks.join(", "), ANSWER_CHARS))
 }
 
 /// The person's answers to a form of `questions`, as its boss reads them:
@@ -188,10 +194,11 @@ pub fn answered(questions: &[Question], given: &[Given]) -> Result<String, Strin
                 .find(|g| g.key == q.key)
                 .and_then(|g| g.answer.as_ref())
                 .map(|picked| answer_to(q, picked))
+                .transpose()?
                 .filter(|a| !a.is_empty());
-            (q.key.as_str(), a)
+            Ok((q.key.as_str(), a))
         })
-        .collect();
+        .collect::<Result<_, String>>()?;
     if answers.iter().all(|(_, a)| a.is_none()) {
         return Err("Answer at least one of its questions.".into());
     }
@@ -231,7 +238,13 @@ pub fn with_answers(questions: &[Question], said: Option<&str>) -> Vec<Question>
 /// A form's questions in words, one to a line, for wherever its card isn't
 /// drawn: each with the answers it offers.
 pub fn listed(questions: &[Question]) -> String {
-    questions
+    listed_within(questions, usize::MAX)
+}
+
+/// [`listed`] within `max` characters: the most whole lines that fit, then
+/// how many more questions Desk shows.
+pub fn listed_within(questions: &[Question], max: usize) -> String {
+    let lines: Vec<String> = questions
         .iter()
         .enumerate()
         .map(|(n, q)| match q.options.as_slice() {
@@ -244,8 +257,26 @@ pub fn listed(questions: &[Question]) -> String {
                 if q.multi { ", any of them" } else { "" }
             ),
         })
-        .collect::<Vec<_>>()
-        .join("\n")
+        .collect();
+    let shown = |kept: usize| {
+        let more = lines.len() - kept;
+        let tail = match more {
+            0 => None,
+            1 => Some("…and 1 more question in Desk".to_string()),
+            n => Some(format!("…and {n} more questions in Desk")),
+        };
+        lines[..kept]
+            .iter()
+            .cloned()
+            .chain(tail)
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    (0..=lines.len())
+        .rev()
+        .map(shown)
+        .find(|s| s.chars().count() <= max)
+        .unwrap_or_else(|| shown(0))
 }
 
 #[cfg(test)]
@@ -418,6 +449,36 @@ mod tests {
                 "{not_answers:?}"
             );
         }
+    }
+
+    #[test]
+    fn several_answers_go_only_to_a_question_that_takes_them_and_odd_ones_are_refused() {
+        let refused = |v: Value| answered(&form(), &given(v)).unwrap_err();
+        assert_eq!(
+            refused(json!([{ "key": "region", "answer": ["EU", "US"] }])),
+            "“region” takes one answer."
+        );
+        assert!(refused(json!([{ "key": "name", "answer": 7 }])).contains("in words"));
+        assert!(refused(json!([{ "key": "extras", "answer": [true] }])).contains("in words"));
+        assert_eq!(
+            answered(
+                &form(),
+                &given(json!([{ "key": "region", "answer": ["us"] }]))
+            )
+            .unwrap(),
+            format!("region: US\nname: {UNANSWERED}\nextras: {UNANSWERED}")
+        );
+    }
+
+    #[test]
+    fn a_long_form_in_words_keeps_whole_lines_and_counts_the_rest() {
+        let all = listed(&form());
+        let first = all.lines().next().unwrap();
+        let cut = listed_within(&form(), first.chars().count() + 40);
+        assert_eq!(cut, format!("{first}\n…and 2 more questions in Desk"));
+        assert!(cut.chars().count() <= first.chars().count() + 40);
+        assert_eq!(listed_within(&form(), all.chars().count()), all);
+        assert_eq!(listed_within(&form(), 5), "…and 3 more questions in Desk");
     }
 
     #[test]

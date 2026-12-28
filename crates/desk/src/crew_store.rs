@@ -531,14 +531,14 @@ impl DeskStore {
         Ok(out)
     }
 
-    /// The forms in `extras` as their items are now: their questions as
-    /// last asked, each with the person's answer once given. Kept as posted
-    /// when the items can't be read.
+    /// The items' cards in `extras` with their forms as they are now: the
+    /// questions as last asked, a plain ask asked again as a form too, each
+    /// with the person's answer once given. Kept as posted when the items
+    /// can't be read.
     async fn forms_now(&self, extras: &mut HashMap<String, Extras>) {
         let ids: Vec<uuid::Uuid> = extras
             .values()
             .filter_map(|e| e.item.as_ref())
-            .filter(|i| !i.questions.is_empty())
             .filter_map(|i| i.item_id.parse().ok())
             .collect();
         if ids.is_empty() {

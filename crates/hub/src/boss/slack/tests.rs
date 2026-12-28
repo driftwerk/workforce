@@ -153,3 +153,59 @@ fn a_long_roundup_shows_whole_lines_within_slacks_limits_and_counts_the_rest() {
     assert_eq!(blocks.len(), 2, "no cards, and no next: no footer");
     assert!(text.chars().count() <= DETAIL_SHOWN * 5, "{}", text.len());
 }
+
+#[test]
+fn a_long_forms_card_shows_the_questions_that_fit_and_counts_the_rest() {
+    let now = chrono::Utc::now();
+    let question = |n: usize| json!({ "key": format!("k{n}"), "question": format!("{n} {}?", "word ".repeat(31).trim()), "options": ["Yes", "No"] });
+    let form = OpenItem {
+        id: Uuid::new_v4(),
+        boss: "desk".into(),
+        owner: "you".into(),
+        kind: OpenKind::Ask,
+        session: None,
+        line_message: None,
+        text: "A few details for the export.".into(),
+        holding_up: None,
+        recommendation: None,
+        options: vec![],
+        generalizes: None,
+        done_when: None,
+        dedupe_key: "ask:form".into(),
+        opened_at: now,
+        last_said_at: None,
+        said_count: 1,
+        raised_at: None,
+        sessions: vec![],
+        prefer_scope: None,
+        changed_at: now,
+        state: workforce_desk::open_item::OpenState::Open,
+        closed_at: None,
+        closed_by: None,
+        closed_why: None,
+        layout: workforce_desk::open_item::AskLayout {
+            questions: questions::parsed(&serde_json::Value::Array(
+                (1..=12).map(question).collect(),
+            ))
+            .unwrap(),
+            ..Default::default()
+        },
+        cant_decide: None,
+        due_at: None,
+        chased_at: None,
+        delivered_at: None,
+        needs: None,
+        source: None,
+        option_notes: Default::default(),
+        snoozed_until: None,
+        anchor: None,
+        nudges: 0,
+        next_nudge_at: None,
+    };
+    assert!(questions::listed(&form.layout.questions).chars().count() > DETAIL_SHOWN);
+    let (_, blocks) = card(&form, true);
+    let detail = blocks[1]["elements"][0]["text"].as_str().unwrap();
+    assert!(detail.chars().count() <= DETAIL_SHOWN, "{detail}");
+    assert!(detail.starts_with("1. 1 word"), "{detail}");
+    assert!(detail.ends_with("more questions in Desk"), "{detail}");
+}

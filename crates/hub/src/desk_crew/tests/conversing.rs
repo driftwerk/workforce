@@ -2227,6 +2227,61 @@ async fn a_form_of_five_questions_is_one_card_and_its_answers_come_back_as_one_n
     .await;
 }
 
+/// A plain ask asked again as a form is the same item, and its card in the
+/// DM, posted plain, is the form now.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plain_ask_asked_again_as_a_form_shows_the_form_on_its_card() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Boss::new(dir.path(), pool, store, &conversing("full", "nudge = true")).await;
+        let dm = b
+            .overseer
+            .sessions
+            .get_or_create(DESK_CHANNEL, PERSON, "desk")
+            .unwrap();
+        b.overseer.sessions.save(&dm).unwrap();
+        let text = "Where should the new export run?";
+        let asked = item_of(
+            &b.call(
+                "crew.ask_person",
+                json!({ "text": text, "options": ["EU", "US"] }),
+            )
+            .await
+            .unwrap(),
+        );
+        let card = || async {
+            let rows = b.overseer.sessions.get(&dm.id).unwrap()?.messages;
+            let ids: Vec<String> = rows.iter().map(|m| m.id.clone()).collect();
+            b.d.store()
+                .extras(&ids)
+                .await
+                .unwrap()
+                .into_values()
+                .filter_map(|e| e.item)
+                .find(|i| i.item_id == asked.to_string())
+        };
+        let plain = eventually("the plain card", async || card().await).await;
+        assert!(plain.questions.is_empty());
+
+        let again = b
+            .call(
+                "crew.ask_person",
+                json!({ "text": text, "questions": [
+                    { "key": "region", "question": "Which region?", "options": ["EU", "US"] },
+                    { "key": "when", "question": "From when?" },
+                ] }),
+            )
+            .await
+            .unwrap();
+        assert!(again.to_string().contains("already asked"), "{again}");
+        let formed = card().await.expect("its card");
+        let keys: Vec<&str> = formed.questions.iter().map(|q| q.key.as_str()).collect();
+        assert_eq!(keys, ["region", "when"]);
+        assert_eq!(b.crew.needs_listed().await.unwrap()[0].questions.len(), 2);
+    })
+    .await;
+}
+
 /// With two people's conversations with the boss on this hub, Desk can't
 /// tell whose an answer on its buttons is: it is told to neither, and the
 /// item stays open to say it in the DM.

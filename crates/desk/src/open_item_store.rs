@@ -365,11 +365,13 @@ impl DeskStore {
             false => was.text.clone(),
         };
         // The answer recommended: the one given, else the one kept while it
-        // is still among the options (new options can drop it).
+        // is still among the options (new options can drop it, and a form
+        // has none).
         let recommended = new.layout.recommended.clone().or_else(|| {
             was.layout.recommended.clone().filter(|r| {
-                new.options.is_empty()
-                    || crate::open_item::matching_option(&new.options, r).is_some()
+                new.layout.questions.is_empty()
+                    && (new.options.is_empty()
+                        || crate::open_item::matching_option(&new.options, r).is_some())
             })
         });
         let changed = text != was.text
@@ -397,7 +399,8 @@ impl DeskStore {
                     "UPDATE boss_open_items SET text = $2, \
                      holding_up = COALESCE($3, holding_up), \
                      recommendation = COALESCE($4, recommendation), \
-                     options = CASE WHEN $5 = '[]'::jsonb THEN options ELSE $5 END, \
+                     options = CASE WHEN $5 = '[]'::jsonb AND $24 = '[]'::jsonb THEN options \
+                     ELSE $5 END, \
                      line_message = CASE WHEN $9 = 'promise' THEN COALESCE($6, line_message) \
                      ELSE COALESCE(line_message, $6) END, \
                      generalizes = COALESCE(generalizes, $7), \
@@ -1120,6 +1123,24 @@ mod tests {
             assert!(
                 again.changed_at > i.changed_at,
                 "new questions are a change"
+            );
+            let mut buttons = asked("ask:buttons");
+            buttons.options = vec!["Warm runner".into(), "Cold runner".into()];
+            buttons.layout.recommended = Some("Warm runner".into());
+            store.item_open(&buttons).await.unwrap();
+            let as_form = NewItem {
+                dedupe_key: "ask:buttons".into(),
+                ..three.clone()
+            };
+            let formed = store.item_open(&as_form).await.unwrap();
+            assert_eq!(
+                (
+                    formed.item().options.clone(),
+                    formed.item().layout.recommended.clone(),
+                    formed.item().layout.questions.len()
+                ),
+                (vec![], None, 3),
+                "asked again as a form, its buttons give way to the form"
             );
             assert!(store
                 .item_open(&asked("ask:plain"))
