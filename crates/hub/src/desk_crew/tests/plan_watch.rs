@@ -1098,8 +1098,9 @@ async fn a_head_told_of_isnt_told_again_after_the_hub_restarts() {
     .await;
 }
 
-/// VEL-88: nor is one another boss told the session of, when it ran it.
-/// The next head is told, so the session was looked at.
+/// VEL-88: a head the session was told of by the boss that ran it before
+/// isn't told again by the one that runs it now. The next head is told, so
+/// the session was looked at.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_head_the_sessions_last_boss_told_it_of_isnt_told_again_by_the_next() {
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
