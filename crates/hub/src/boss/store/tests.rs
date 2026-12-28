@@ -3754,7 +3754,10 @@ async fn watch_lanes(store: &dyn BossStore) {
     };
     assert_eq!(
         dedupes(main.id).await,
-        for_main.iter().map(|n| n.dedupe.clone()).collect(),
+        for_main
+            .iter()
+            .map(|n| n.dedupe.clone())
+            .collect::<HashSet<String>>(),
         "the person's lane stays"
     );
     assert_eq!(
@@ -3763,7 +3766,7 @@ async fn watch_lanes(store: &dyn BossStore) {
             .iter()
             .map(|n| n.dedupe.clone())
             .chain(["twice".to_string()])
-            .collect(),
+            .collect::<HashSet<String>>(),
         "Watch's lane is Watch's, beside what it had"
     );
     for n in &settled {
@@ -3789,6 +3792,27 @@ async fn watch_lanes(store: &dyn BossStore) {
         "handed once"
     );
     assert_eq!(dedupes(watch.id).await.len(), for_watch.len() + 1);
+
+    let slot = roundup_notice(main.id, "noon");
+    let at = exact(store.now().await.unwrap());
+    assert!(store
+        .open_roundup(main.id, "noon", at, Some(&slot))
+        .await
+        .unwrap());
+    assert_eq!(store.hand_to_watch(main.id, watch.id).await.unwrap(), 1);
+    let id = store.roundup_at(main.id, "noon").await.unwrap().unwrap().id;
+    let claim = store.claim_roundup(id).await.unwrap().unwrap();
+    assert!(store.tell_roundup(id, claim, "row", &[]).await.unwrap());
+    assert_eq!(
+        store
+            .noticed(watch.id, &slot.dedupe)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        NoticeState::Done,
+        "a roundup the hub told is done in Watch too"
+    );
 }
 
 async fn helper_children(store: &dyn BossStore) {

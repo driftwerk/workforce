@@ -2433,7 +2433,20 @@ impl BossStore for MemoryBossStore {
             .values_mut()
             .filter(|h| h.conversation == conversation && h.is_open() && folded.contains(&h.id))
             .for_each(|h| h.roundup = Some(id));
-        rows.notices(conversation)
+        let watch = rows
+            .conversations
+            .values()
+            .find(|c| {
+                c.child
+                    .as_ref()
+                    .is_some_and(|k| k.watch && k.parent == conversation)
+            })
+            .map(|c| c.id);
+        rows.inbox
+            .values_mut()
+            .filter(|n| {
+                n.notice.conversation == conversation || Some(n.notice.conversation) == watch
+            })
             .filter(|n| n.state == NoticeState::Pending && n.notice.dedupe == dedupe)
             .for_each(|n| {
                 n.state = NoticeState::Done;

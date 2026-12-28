@@ -173,8 +173,25 @@ impl Boss {
     }
 
     pub(super) async fn notices(&self) -> Vec<NewNotice> {
+        self.pending_in(self.conversation).await
+    }
+
+    /// [`Self::notices`], and those pending for its Watch: what of Watch's
+    /// lane the family heard, wherever it waits.
+    pub(super) async fn heard(&self) -> Vec<NewNotice> {
+        let watch = crate::boss::channels::watching(self.store.as_ref(), self.conversation)
+            .await
+            .unwrap();
+        let mut heard = self.notices().await;
+        if let Some(watch) = watch {
+            heard.extend(self.pending_in(watch.id).await);
+        }
+        heard
+    }
+
+    async fn pending_in(&self, conversation: Uuid) -> Vec<NewNotice> {
         self.store
-            .pending(self.conversation, 100)
+            .pending(conversation, 100)
             .await
             .unwrap()
             .into_iter()

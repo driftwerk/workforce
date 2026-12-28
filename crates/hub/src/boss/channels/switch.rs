@@ -3,8 +3,9 @@
 //! The Watch always stands beside a person's own main conversation
 //! (DW-1302 §3.2), opened again when it was closed and back from a pause
 //! an earlier build put on with channels off; a helper an earlier build
-//! paused or closed as a channel is taken up again. Every step is read from the store on each pass and taken by one
-//! caller, so any replica, any number of times, leaves the family the same.
+//! paused or closed as a channel is taken up again. Every step is read
+//! from the store on each pass and taken by one caller, so any replica,
+//! any number of times, leaves the family the same.
 
 use eyre::Result;
 use workforce_common::session::SessionStore;

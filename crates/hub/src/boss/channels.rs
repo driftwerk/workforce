@@ -313,10 +313,10 @@ async fn charged(store: &dyn BossStore, main: Uuid, key: &str) -> Result<Option<
 }
 
 /// `notice`, for a main conversation, for the conversation of its family
-/// that acts on what it is about ([`acting_on`]); of a session none of its
-/// channels acts on, or of Watch's lane ([`lane`]) when none acts on it,
-/// for its family's Watch while it watches; main's own when that can't be
-/// read, which is said.
+/// that acts on what it is about ([`acting_on`]); of Watch's lane
+/// ([`lane`]) when none acts on it, for its family's Watch while it
+/// watches, the person's words main's whatever they are about; main's own
+/// when that can't be read, which is said.
 pub(crate) async fn routed(store: &dyn BossStore, notice: NewNotice) -> NewNotice {
     match heard_by(store, &notice).await {
         Ok(conversation) => NewNotice {
@@ -333,10 +333,8 @@ pub(crate) async fn routed(store: &dyn BossStore, notice: NewNotice) -> NewNotic
 /// The conversation of `notice`'s family that hears of it ([`routed`]).
 async fn heard_by(store: &dyn BossStore, notice: &NewNotice) -> Result<Uuid> {
     let main = notice.conversation;
-    let about = notice.about.as_deref();
-    let acting = acting_on(store, main, about.as_slice()).await?;
-    let watched = about.is_some_and(|a| a.starts_with(SESSION)) || lane_of(notice) == Lane::Watch;
-    if acting != main || !watched {
+    let acting = acting_on(store, main, notice.about.as_deref().as_slice()).await?;
+    if acting != main || lane_of(notice) == Lane::Front {
         return Ok(acting);
     }
     Ok(watching(store, main).await?.map_or(main, |w| w.id))
@@ -362,9 +360,6 @@ pub(crate) async fn noticed(
         None => Ok(None),
     }
 }
-
-/// What a notice about a session is about, before its id.
-const SESSION: &str = "session:";
 
 /// `main`'s Watch while it watches: open, and not paused with its
 /// family's channels off.

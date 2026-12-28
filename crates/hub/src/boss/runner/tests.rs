@@ -2453,11 +2453,12 @@ async fn main_stays_within_its_front_budget_through_a_hundred_turn_ends_of_thirt
         "{}",
         inputs[0]
     );
-    let failed = inputs
-        .iter()
-        .filter(|i| i.contains(" failed (crew.read"))
-        .count();
-    assert!(failed >= 4, "each failed turn is told: {failed}");
+    assert!(
+        inputs
+            .iter()
+            .all(|i| !i.contains(", beside you, heard that session")),
+        "Watch tells main none of its turn ends, failed or not"
+    );
     assert_eq!(store.pending(watch.id, 200).await.unwrap().len(), 100);
 }
 

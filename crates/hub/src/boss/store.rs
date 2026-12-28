@@ -1524,7 +1524,8 @@ pub trait BossStore: Send + Sync {
     async fn release_roundup(&self, id: Uuid, claim: DateTime<Utc>) -> Result<bool>;
     /// Marks the roundup `id` told as the DM row `row_id`, the
     /// conversation's open held rows `folded` as in it, and its notice done
-    /// if it was never given, at once, while `claim` holds. Whether it was.
+    /// if it was never given, in the conversation or its Watch, at once,
+    /// while `claim` holds. Whether it was.
     async fn tell_roundup(
         &self,
         id: Uuid,

@@ -1,5 +1,5 @@
 //! §15.1: a goal of three chained tickets, driven to done by the boss from
-//! what its sessions and watches tell it, with nothing given twice.
+//! what its sessions and watches tell its Watch, with nothing given twice.
 
 use serde_json::json;
 
@@ -118,9 +118,10 @@ async fn three_chained_tickets_are_driven_to_done_and_nothing_is_given_twice() {
     logged();
     on_postgres(|pool, kept| async move {
         let dir = tempfile::tempdir().unwrap();
-        let hub = Hub::start(dir.path(), pool, &kept, &conversing("")).await;
+        let hub = Hub::start(dir.path(), pool, &kept, &as_it_happens()).await;
         let store = kept.store.as_ref();
         let c = hub.conversation().await;
+        let watch = hub.watch().await;
 
         hub.calls(
             "Ship tickets A, B and C",
@@ -198,12 +199,20 @@ async fn three_chained_tickets_are_driven_to_done_and_nothing_is_given_twice() {
         assert_eq!(goal.evidence.as_deref(), Some("all-three-merged"));
         assert!(store.watches(c.id).await.unwrap().is_empty(), "each ended once");
         let rows = eventually("every notice kept", async || {
-            let rows = kept.inbox(c.id).await;
+            let mut rows = kept.inbox(c.id).await;
+            rows.extend(kept.inbox(watch.id).await);
             rows.iter().all(|r| r.state == "done").then_some(rows)
         })
         .await;
         let of = |kind: &str| rows.iter().filter(|r| r.kind == kind).count();
         assert_eq!((of("person"), of("turn_end"), of("watch_end")), (1, 3, 3), "{rows:?}");
+        assert!(
+            kept.inbox(c.id)
+                .await
+                .iter()
+                .all(|r| r.kind != "turn_end" && r.kind != "watch_end"),
+            "main hears no session nor watch"
+        );
         assert!(rows.iter().all(|r| r.gives == 1), "each given once: {rows:?}");
         let sent = hub.sent().await;
         assert!(!sent.iter().any(|b| b.contains(AGAIN)), "nothing was lost");

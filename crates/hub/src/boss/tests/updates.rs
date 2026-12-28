@@ -4,6 +4,7 @@
 //! as it says.
 
 use workforce_common::oversight::{Cadence, Route, WorkingNotes, PRESETS};
+use workforce_common::session::{Session, SessionMessage};
 use workforce_core::desk::DeskMark;
 use workforce_desk::crew::{Crew, RoundupNow};
 use workforce_desk::update_cadence::Saying;
@@ -13,57 +14,38 @@ use super::*;
 use crate::boss::deliver::Word;
 use crate::boss::store::{Held, HeldKind, Keeping, PauseWhy, RoundupState};
 
-/// `c`'s cadence keys as `[oversight.updates]` says them.
-fn written(c: &Cadence) -> String {
-    let quiet = c.quiet_hours.map_or(String::new(), |((fh, fm), (uh, um))| {
-        format!("{fh:02}:{fm:02}-{uh:02}:{um:02}")
-    });
-    let roundup = c
-        .needs_you_roundup
-        .map_or(String::new(), workforce_common::oversight::clock_text);
-    let keys = c
-        .preset_keys()
-        .map(|(k, v)| format!("{k} = \"{v}\""))
-        .chain([
-            format!("quiet_hours = \"{quiet}\""),
-            format!("needs_you_roundup = \"{roundup}\""),
-        ])
-        .collect::<Vec<_>>()
-        .join(", ");
-    conversing(&format!("updates = {{ {keys} }}\n"))
-}
-
-/// `c` with no quiet hours and no morning roundup of what needs the
-/// person, so what it lets through and posts never hangs on the time of
-/// day.
-fn all_day(c: Cadence) -> Cadence {
-    Cadence {
-        quiet_hours: None,
-        needs_you_roundup: None,
-        ..c
-    }
-}
-
 /// The boss's DM rows that say `text`, as the person reads them: never a
 /// round's input the hub wrote for the boss, which quotes what it gives.
-fn rows(hub: &Hub, text: &str) -> Vec<workforce_common::session::SessionMessage> {
-    hub.overseer
-        .sessions
-        .find(DESK_CHANNEL, PERSON)
-        .unwrap()
-        .map_or_else(Vec::new, |dm| {
-            dm.messages
-                .into_iter()
-                .filter(|m| {
-                    m.content.contains(text) && !crate::desk_surface::hub_note(m.content.trim())
-                })
-                .collect()
-        })
+fn rows(hub: &Hub, text: &str) -> Vec<SessionMessage> {
+    rows_of(
+        hub.overseer.sessions.find(DESK_CHANNEL, PERSON).unwrap(),
+        text,
+    )
+}
+
+/// The rows of `session` that say `text`, as [`rows`] reads them.
+fn rows_of(session: Option<Session>, text: &str) -> Vec<SessionMessage> {
+    session.map_or_else(Vec::new, |s| {
+        s.messages
+            .into_iter()
+            .filter(|m| {
+                m.content.contains(text) && !crate::desk_surface::hub_note(m.content.trim())
+            })
+            .collect()
+    })
 }
 
 /// The marks of the boss's DM rows that say `text`.
 fn marks(hub: &Hub, text: &str) -> Vec<DeskMark> {
     rows(hub, text).into_iter().filter_map(|m| m.desk).collect()
+}
+
+/// The marks of the rows that say `text` in `c`'s own session.
+fn marks_in(hub: &Hub, c: &Conversation, text: &str) -> Vec<DeskMark> {
+    rows_of(hub.overseer.sessions.get(&c.id.to_string()).unwrap(), text)
+        .into_iter()
+        .filter_map(|m| m.desk)
+        .collect()
 }
 
 /// What the boss says to the person on a notice: its `text`, of `kind`.
@@ -74,8 +56,8 @@ struct Telling<'a> {
     kind: Option<&'a str>,
 }
 
-/// The boss answers the notice `t.marker` by telling the person `t.text`,
-/// and the turn it does so in is done.
+/// The boss answers the notice `t.marker`, told to `c`, by telling the
+/// person `t.text`, and the turn it does so in is done.
 async fn tells(hub: &Hub, kept: &Kept, c: &Conversation, t: Telling<'_>) {
     let args = match t.kind {
         Some(kind) => json!({ "text": t.text, "kind": kind }),
@@ -90,7 +72,8 @@ async fn tells(hub: &Hub, kept: &Kept, c: &Conversation, t: Telling<'_>) {
     .await;
 }
 
-/// A report of `kind` saying `text` on a session's turn ending `marker`.
+/// A report of `kind` saying `text` on a session's turn ending `marker`,
+/// which its Watch hears.
 fn report<'a>(marker: &'a str, text: &'a str, kind: Option<&'a str>) -> Telling<'a> {
     Telling {
         notice: NoticeKind::TurnEnd,
@@ -107,12 +90,13 @@ async fn each_report_reaches_the_person_as_their_settings_say_and_an_answer_alwa
         let balanced = all_day(Cadence::default());
         let hub = Hub::start(dir.path(), pool, &kept, &written(&balanced)).await;
         let c = hub.conversation().await;
+        let watch = hub.watch().await;
 
         let red = "CI is red on the docs lint.";
         tells(
             &hub,
             &kept,
-            &c,
+            &watch,
             report("Docs sweep failed", red, Some("problem")),
         )
         .await;
@@ -127,7 +111,7 @@ async fn each_report_reaches_the_person_as_their_settings_say_and_an_answer_alwa
         tells(
             &hub,
             &kept,
-            &c,
+            &watch,
             report("Ticket 3 finished", merged, Some("finished")),
         )
         .await;
@@ -139,7 +123,7 @@ async fn each_report_reaches_the_person_as_their_settings_say_and_an_answer_alwa
         tells(
             &hub,
             &kept,
-            &c,
+            &watch,
             report("Search index turn ended", index, None),
         )
         .await;
@@ -151,7 +135,7 @@ async fn each_report_reaches_the_person_as_their_settings_say_and_an_answer_alwa
         tells(
             &hub,
             &kept,
-            &c,
+            &watch,
             report("Docs session quiet", routine, Some("routine")),
         )
         .await;
@@ -192,7 +176,7 @@ async fn each_report_reaches_the_person_as_their_settings_say_and_an_answer_alwa
         tells(
             &hub,
             &kept,
-            &c,
+            &watch,
             report("Deploy waits", problem, Some("problem")),
         )
         .await;
@@ -404,10 +388,11 @@ async fn every_preset_needs_you_off_and_each_working_notes_setting_oversees() {
             quiet_off
         );
 
+        let watch = hub.watch().await;
         let told = "Ticket 4 finished: PR #640 is open.";
-        hub.tell(&c, NoticeKind::TurnEnd, told).await;
+        hub.tell(&watch, NoticeKind::TurnEnd, told).await;
         eventually("the boss took its notice", async || {
-            let rows = kept.inbox(c.id).await;
+            let rows = kept.inbox(watch.id).await;
             rows.iter().all(|r| r.state == "done").then_some(())
         })
         .await;
@@ -441,11 +426,27 @@ async fn every_preset_needs_you_off_and_each_working_notes_setting_oversees() {
     .await;
 }
 
-/// `c` paused, so the sweeps a test runs alone decide what it is given,
-/// with a roundup long told behind it.
-async fn quiet_since_a_roundup(kept: &Kept, c: &Conversation) {
+/// `c` and its Watch, which writes its roundups, stopped, so the sweeps a
+/// test runs alone decide what either is given.
+async fn stopped(hub: &Hub, kept: &Kept, c: &Conversation) {
+    for id in [c.id, hub.watch().await.id] {
+        kept.store.pause(id, PauseWhy::Stop, None).await.unwrap();
+    }
+}
+
+/// `c` and its Watch let go on again, the Watch woken for what waited.
+async fn going_on(hub: &Hub, kept: &Kept, c: &Conversation) {
+    let watch = hub.watch().await;
+    for id in [c.id, watch.id] {
+        kept.store.resume(id, &[PauseWhy::Stop]).await.unwrap();
+    }
+    hub.bosses.bus.kick(watch.id).await;
+}
+
+/// [`stopped`], with a roundup long told behind it.
+async fn quiet_since_a_roundup(hub: &Hub, kept: &Kept, c: &Conversation) {
+    stopped(hub, kept, c).await;
     let store = kept.store.as_ref();
-    store.pause(c.id, PauseWhy::Stop, None).await.unwrap();
     let now = store.now().await.unwrap();
     store
         .open_roundup(c.id, "earlier", now - Duration::hours(2), None)
@@ -493,7 +494,7 @@ async fn the_boss_writes_each_roundup_once_across_replicas_and_it_folds_what_was
         .await;
         let c = hub.conversation().await;
         let store = kept.store.as_ref();
-        quiet_since_a_roundup(&kept, &c).await;
+        quiet_since_a_roundup(&hub, &kept, &c).await;
         let merged = "Merged the retry budget (#620).";
         store
             .hold(&holding(&c, HeldKind::Finished, Keeping::Hold, merged))
@@ -501,10 +502,11 @@ async fn the_boss_writes_each_roundup_once_across_replicas_and_it_folds_what_was
             .unwrap();
 
         swept_twice(&hub).await;
+        let watch = hub.watch().await;
         assert_eq!(
-            kept.texts(c.id, "roundup").await.len(),
+            kept.texts(watch.id, "roundup").await.len(),
             1,
-            "one roundup notice across replicas"
+            "one roundup notice across replicas, for the Watch to write"
         );
         let slot = store.roundups(c.id, 1).await.unwrap().remove(0);
         assert_eq!(slot.state, RoundupState::Due);
@@ -522,8 +524,7 @@ async fn the_boss_writes_each_roundup_once_across_replicas_and_it_folds_what_was
             }),
         )
         .await;
-        store.resume(c.id, &[PauseWhy::Stop]).await.unwrap();
-        hub.bosses.bus.kick(c.id).await;
+        going_on(&hub, &kept, &c).await;
         let told = eventually("its roundup told", async || {
             let told = store.roundup_at(c.id, &slot.slot).await.unwrap()?;
             (told.state == RoundupState::Told).then_some(told)
@@ -560,7 +561,7 @@ async fn a_roundup_left_late_is_posted_plainly_once_even_paused_with_every_sessi
         .await;
         let c = hub.conversation().await;
         let store = kept.store.as_ref();
-        quiet_since_a_roundup(&kept, &c).await;
+        quiet_since_a_roundup(&hub, &kept, &c).await;
         let merged = "Merged the retry budget (#620).";
         store
             .hold(&holding(&c, HeldKind::Finished, Keeping::Hold, merged))
@@ -636,7 +637,7 @@ async fn a_roundup_with_nothing_to_tell_is_skipped_and_gives_the_boss_nothing() 
         .await;
         let c = hub.conversation().await;
         let store = kept.store.as_ref();
-        quiet_since_a_roundup(&kept, &c).await;
+        quiet_since_a_roundup(&hub, &kept, &c).await;
         store
             .hold(&holding(&c, HeldKind::Routine, Keeping::Keep, "Nudged it."))
             .await
@@ -646,7 +647,11 @@ async fn a_roundup_with_nothing_to_tell_is_skipped_and_gives_the_boss_nothing() 
         let last = store.roundups(c.id, 1).await.unwrap().remove(0);
         assert_ne!(last.slot, "earlier");
         assert_eq!(last.state, RoundupState::Skipped);
-        assert!(kept.texts(c.id, "roundup").await.is_empty(), "no notice");
+        let watch = hub.watch().await;
+        assert!(
+            kept.texts(watch.id, "roundup").await.is_empty(),
+            "no notice"
+        );
         assert_eq!(
             store.held(c.id).await.unwrap().len(),
             1,
@@ -700,7 +705,8 @@ async fn asks_held(
         json!({ "text": asked.text, "kind": asked.kind }),
     )
     .await;
-    hub.tell(&c, asked.notice, asked.marker).await;
+    hub.tell(&hub.watch().await, asked.notice, asked.marker)
+        .await;
     let held = eventually("its card held", async || {
         kept.store.held(c.id).await.unwrap().into_iter().next()
     })
@@ -741,8 +747,8 @@ async fn left_late(kept: &Kept, c: &Conversation) -> String {
 }
 
 /// A roundup of `c` left late, quiet since the one before: its slot.
-async fn late_roundup(kept: &Kept, c: &Conversation) -> String {
-    quiet_since_a_roundup(kept, c).await;
+async fn late_roundup(hub: &Hub, kept: &Kept, c: &Conversation) -> String {
+    quiet_since_a_roundup(hub, kept, c).await;
     left_late(kept, c).await
 }
 
@@ -771,7 +777,7 @@ async fn a_card_held_for_the_roundup_waits_unposted_and_comes_once_up_to_the_per
         })
         .await;
 
-        let late = late_roundup(&kept, &c).await;
+        let late = late_roundup(&hub, &kept, &c).await;
         swept_twice(&hub).await;
         assert_eq!(
             kept.store
@@ -806,7 +812,7 @@ async fn a_card_with_needs_you_off_is_never_posted_and_one_answered_meanwhile_is
         let question = "Rename the staging bucket?";
         let (hub, c, held) = asks_held(dir.path(), pool, &kept, Route::Ask, question).await;
         assert_eq!(held.keeping, Keeping::Keep);
-        late_roundup(&kept, &c).await;
+        late_roundup(&hub, &kept, &c).await;
         swept_twice(&hub).await;
         assert_eq!(card_rows(&hub, held.id), 0, "with needs-you off, never");
         assert_eq!(
@@ -828,7 +834,7 @@ async fn a_card_with_needs_you_off_is_never_posted_and_one_answered_meanwhile_is
             kept.store.held(c.id).await.unwrap().is_empty(),
             "settled once answered"
         );
-        late_roundup(&kept, &c).await;
+        late_roundup(&hub, &kept, &c).await;
         swept_twice(&hub).await;
         assert_eq!(card_rows(&hub, held.id), 0, "an answered card isn't posted");
     })
@@ -890,15 +896,17 @@ fn asked_only() -> Cadence {
     all_day(Cadence::preset("as_it_happens").unwrap())
 }
 
-/// The boss asks the person `question` on a notice, and it is open.
-async fn asks(hub: &Hub, c: &Conversation, question: &str) {
+/// The boss asks the person `question` on a notice its Watch hears, and it
+/// is open.
+async fn asks(hub: &Hub, question: &str) {
     hub.calls(
         "Billing fix ready",
         "crew.ask_person",
         json!({ "text": question, "kind": "ask" }),
     )
     .await;
-    hub.tell(c, NoticeKind::TurnEnd, "Billing fix ready").await;
+    hub.tell(&hub.watch().await, NoticeKind::TurnEnd, "Billing fix ready")
+        .await;
     eventually("its item open", async || {
         let open = hub.d.store().items_not_closed(Some(BOSS)).await.unwrap();
         (!open.is_empty()).then_some(())
@@ -928,8 +936,7 @@ async fn writes_roundup(
         json!({ "kind": "roundup", "roundup": slot.slot, "text": headline, "sessions": [] }),
     )
     .await;
-    store.resume(c.id, &[PauseWhy::Stop]).await.unwrap();
-    hub.bosses.bus.kick(c.id).await;
+    going_on(hub, kept, c).await;
     eventually("its roundup told", async || {
         let told = store.roundup_at(c.id, &slot.slot).await.unwrap()?;
         (told.state == RoundupState::Told).then_some(())
@@ -944,7 +951,7 @@ async fn roundup_now_says_nothing_new_or_comes_once_with_what_waits_on_the_perso
         let dir = tempfile::tempdir().unwrap();
         let hub = Hub::start(dir.path(), pool, &kept, &written(&asked_only())).await;
         let c = hub.conversation().await;
-        quiet_since_a_roundup(&kept, &c).await;
+        quiet_since_a_roundup(&hub, &kept, &c).await;
         assert!(
             matches!(roundup_now(&hub).await, Some(RoundupNow::Nothing(n)) if n.starts_with("Nothing new since ")),
             "nothing happened since the last"
@@ -962,10 +969,10 @@ async fn roundup_now_says_nothing_new_or_comes_once_with_what_waits_on_the_perso
             .iter()
             .all(|r| !r.slot.starts_with("now:")));
 
-        kept.store.resume(c.id, &[PauseWhy::Stop]).await.unwrap();
+        going_on(&hub, &kept, &c).await;
         let question = "Ship the billing fix today?";
-        asks(&hub, &c, question).await;
-        kept.store.pause(c.id, PauseWhy::Stop, None).await.unwrap();
+        asks(&hub, question).await;
+        stopped(&hub, &kept, &c).await;
         let (one, two) = tokio::join!(roundup_now(&hub), roundup_now(&hub));
         assert_eq!((one, two), (Some(RoundupNow::Asked), Some(RoundupNow::Asked)));
         assert_eq!(
@@ -980,7 +987,7 @@ async fn roundup_now_says_nothing_new_or_comes_once_with_what_waits_on_the_perso
             "one roundup, however often asked, at once or after"
         );
         assert!(kept
-            .texts(c.id, "roundup")
+            .texts(hub.watch().await.id, "roundup")
             .await
             .iter()
             .any(|t| t.contains("Waiting on the person: 1")));
@@ -998,8 +1005,8 @@ async fn roundup_now_says_nothing_new_or_comes_once_with_what_waits_on_the_perso
         };
         let hub = Hub::start(dir.path(), pool, &kept, &written(&off)).await;
         let c = hub.conversation().await;
-        asks(&hub, &c, "Rename the staging bucket?").await;
-        quiet_since_a_roundup(&kept, &c).await;
+        asks(&hub, "Rename the staging bucket?").await;
+        quiet_since_a_roundup(&hub, &kept, &c).await;
         assert_eq!(roundup_now(&hub).await, Some(RoundupNow::Asked));
         let posted = writes_roundup(&hub, &kept, &c, "One thing waits on you.").await;
         assert!(
@@ -1038,9 +1045,10 @@ async fn the_person_changes_their_updates_by_their_word_at_once_and_on_anything_
         let balanced = all_day(Cadence::default());
         let hub = Hub::start(dir.path(), pool, &kept, &written(&balanced)).await;
         let c = hub.conversation().await;
-        let done = async || {
+        let watch = hub.watch().await;
+        let done = async |id: Uuid| {
             eventually("its turn is done", async || {
-                let rows = kept.inbox(c.id).await;
+                let rows = kept.inbox(id).await;
                 rows.iter().all(|r| r.state == "done").then_some(())
             })
             .await
@@ -1054,7 +1062,7 @@ async fn the_person_changes_their_updates_by_their_word_at_once_and_on_anything_
         )
         .await;
         hub.tell(&c, NoticeKind::Person, asked).await;
-        done().await;
+        done(c.id).await;
         assert!(
             hub.sent()
                 .await
@@ -1072,8 +1080,8 @@ async fn the_person_changes_their_updates_by_their_word_at_once_and_on_anything_
             json!({ "of": "updates", "roundup": "30m", "reason": "lots happening" }),
         )
         .await;
-        hub.tell(&c, NoticeKind::TurnEnd, idle).await;
-        done().await;
+        hub.tell(&watch, NoticeKind::TurnEnd, idle).await;
+        done(watch.id).await;
         assert_eq!(
             configured(&hub).await.roundup,
             RoundupEvery::Minutes(120),
@@ -1085,7 +1093,8 @@ async fn the_person_changes_their_updates_by_their_word_at_once_and_on_anything_
 }
 
 /// Their updates change at once in a turn given their words alone, and are
-/// a card in one given anything beside them.
+/// a card in one given anything else: a session's notice that comes as
+/// main's turn runs is its Watch's, never given to main beside their words.
 #[tokio::test(flavor = "multi_thread")]
 async fn update_settings_follow_the_turn_that_asked_for_them() {
     use workforce_common::oversight::RoundupEvery;
@@ -1098,11 +1107,11 @@ async fn update_settings_follow_the_turn_that_asked_for_them() {
             let cadence = hub.crew.oversight_of(&hub.overseer).updates.cadence;
             cadence.roundup
         };
-        let asks_for = async |every: &str| {
+        let asks_for = async |by: &Conversation, every: &str| {
             let tool = hub.overseer.tools.get("crew.preferences").unwrap();
             let input = json!({ "of": "updates", "roundup": every, "reason": "it suits them" });
             let answer = workforce_agent::runner::CURRENT_SESSION_ID
-                .scope(c.id.to_string(), tool.execute(input))
+                .scope(by.id.to_string(), tool.execute(input))
                 .await
                 .unwrap();
             assert!(answer.success, "{:?}", answer.error);
@@ -1125,18 +1134,25 @@ async fn update_settings_follow_the_turn_that_asked_for_them() {
             .unwrap()
             .latest_turn();
         assert_eq!(kept.given(c.id).await, [Some(turn.clone())]);
-        let said = asks_for("2h").await;
+        let said = asks_for(&c, "2h").await;
         assert!(said.contains("Changed. Their updates now:"), "{said}");
         assert_eq!(roundup(), RoundupEvery::Minutes(120), "theirs: at once");
 
-        hub.tell(&c, NoticeKind::TurnEnd, "Ticket 7 session went idle")
-            .await;
-        eventually("its turn is given the notice", async || {
-            let given = kept.given(c.id).await;
-            (given == [Some(turn.clone()), Some(format!("{turn}:1"))]).then_some(())
+        let watch = hub.watch().await;
+        let idle = "Ticket 7 session went idle";
+        hub.stalls(idle).await;
+        hub.tell(&c, NoticeKind::TurnEnd, idle).await;
+        eventually("the Watch's turn is running on it", async || {
+            let sent = hub.sent().await;
+            sent.iter().any(|b| b.contains(idle)).then_some(())
         })
         .await;
-        let said = asks_for("30m").await;
+        assert_eq!(
+            kept.given(c.id).await,
+            [Some(turn.clone())],
+            "main's turn is given nothing beside their words"
+        );
+        let said = asks_for(&watch, "30m").await;
         assert_eq!(roundup(), RoundupEvery::Minutes(120), "left as it was");
         assert!(said.contains("Suggested to the person (card"), "{said}");
         hub.cancel.cancel();
@@ -1163,9 +1179,10 @@ async fn the_person_moves_where_asks_open_by_their_word_and_only_theirs() {
             workforce_common::settings::OwnerType::User,
         ));
         let c = hub.conversation().await;
-        let done = async || {
+        let watch = hub.watch().await;
+        let done = async |id: Uuid| {
             eventually("its turn is done", async || {
-                let rows = kept.inbox(c.id).await;
+                let rows = kept.inbox(id).await;
                 rows.iter().all(|r| r.state == "done").then_some(())
             })
             .await
@@ -1179,8 +1196,8 @@ async fn the_person_moves_where_asks_open_by_their_word_and_only_theirs() {
 
         let idle = "A job of yours finished";
         hub.calls(idle, "crew.preferences", move_it.clone()).await;
-        hub.tell(&c, NoticeKind::TurnEnd, idle).await;
-        done().await;
+        hub.tell(&watch, NoticeKind::TurnEnd, idle).await;
+        done(watch.id).await;
         assert_eq!(asks_in().await, AsksIn::Boss, "never on a session's word");
         assert!(hub
             .sent()
@@ -1191,7 +1208,7 @@ async fn the_person_moves_where_asks_open_by_their_word_and_only_theirs() {
         let asked = "Ask me about your jobs in your own chat";
         hub.calls(asked, "crew.preferences", move_it).await;
         hub.tell(&c, NoticeKind::Person, asked).await;
-        done().await;
+        done(c.id).await;
         assert_eq!(asks_in().await, AsksIn::Agent, "theirs: changed at once");
         assert!(hub.sent().await.iter().any(|b| b.contains("Changed.")));
     })
@@ -1330,10 +1347,10 @@ async fn each_notice_row_and_working_note_reaches_desk_weighed() {
             &written(&all_day(Cadence::default())),
         )
         .await;
-        let c = hub.conversation().await;
-        let done = async || {
+        let watch = hub.watch().await;
+        let done = async |id: Uuid| {
             eventually("its turn is done", async || {
-                let rows = kept.inbox(c.id).await;
+                let rows = kept.inbox(id).await;
                 rows.iter().all(|r| r.state == "done").then_some(())
             })
             .await
@@ -1341,7 +1358,7 @@ async fn each_notice_row_and_working_note_reaches_desk_weighed() {
         let last_note = || {
             hub.overseer
                 .sessions
-                .find(DESK_CHANNEL, PERSON)
+                .get(&watch.id.to_string())
                 .unwrap()
                 .unwrap()
                 .messages
@@ -1352,9 +1369,12 @@ async fn each_notice_row_and_working_note_reaches_desk_weighed() {
         };
 
         let finished = "Ticket 9 finished its turn.";
-        hub.tell(&c, NoticeKind::TurnEnd, finished).await;
-        done().await;
-        assert_eq!(marks(&hub, finished)[0].weight, Some(Weight::Routine));
+        hub.tell(&watch, NoticeKind::TurnEnd, finished).await;
+        done(watch.id).await;
+        assert_eq!(
+            marks_in(&hub, &watch, finished)[0].weight,
+            Some(Weight::Routine)
+        );
         assert_eq!(
             last_note().weight,
             Some(Weight::Routine),
@@ -1368,9 +1388,12 @@ async fn each_notice_row_and_working_note_reaches_desk_weighed() {
             json!({ "session_id": "s-9", "message": "Go on with the retry budget." }),
         )
         .await;
-        hub.tell(&c, NoticeKind::TurnEnd, nudged).await;
-        done().await;
-        assert_eq!(marks(&hub, nudged)[0].weight, Some(Weight::Routine));
+        hub.tell(&watch, NoticeKind::TurnEnd, nudged).await;
+        done(watch.id).await;
+        assert_eq!(
+            marks_in(&hub, &watch, nudged)[0].weight,
+            Some(Weight::Routine)
+        );
         assert_eq!(
             last_note().weight,
             Some(Weight::Important),
@@ -1378,9 +1401,16 @@ async fn each_notice_row_and_working_note_reaches_desk_weighed() {
         );
 
         let failed = "Ticket 9's session failed: out of disk.";
-        hub.tell(&c, NoticeKind::Failed, failed).await;
-        done().await;
-        assert_eq!(marks(&hub, failed)[0].weight, Some(Weight::Important));
+        hub.tell(&watch, NoticeKind::Failed, failed).await;
+        done(watch.id).await;
+        assert_eq!(
+            marks_in(&hub, &watch, failed)[0].weight,
+            Some(Weight::Important)
+        );
+        assert!(
+            marks(&hub, failed).is_empty(),
+            "none of the Watch's notices is a row of the person's DM"
+        );
         assert_eq!(
             last_note().weight,
             Some(Weight::Important),

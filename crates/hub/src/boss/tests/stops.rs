@@ -17,6 +17,11 @@ async fn a_stop_of_all_cuts_the_turn_running_and_going_on_again_gives_what_waite
         let hub = Hub::start(dir.path(), pool, &kept, &conversing("")).await;
         let store = kept.store.as_ref();
         let c = hub.conversation().await;
+        let sorted = |mut ids: Vec<Uuid>| {
+            ids.sort();
+            ids
+        };
+        let family = sorted(vec![c.id, hub.watch().await.id]);
         hub.stalls("Deploy the export.").await;
         hub.tell(&c, NoticeKind::Person, "Deploy the export.").await;
         eventually("a turn running on it", async || {
@@ -31,7 +36,7 @@ async fn a_stop_of_all_cuts_the_turn_running_and_going_on_again_gives_what_waite
         let stopped = stop_all(&hub.crew, &hub.bosses, None, PERSON, true)
             .await
             .unwrap();
-        assert_eq!(stopped, [c.id]);
+        assert_eq!(sorted(stopped), family, "main and its Watch");
         eventually("cut, what it held waiting", async || {
             let rows = kept.inbox(c.id).await;
             (rows[0].state == "pending" && rows[0].gives == 1).then_some(())
@@ -45,8 +50,7 @@ async fn a_stop_of_all_cuts_the_turn_running_and_going_on_again_gives_what_waite
         );
         assert!(store.person_stopped(PERSON).await.unwrap().is_some());
 
-        hub.tell(&c, NoticeKind::TurnEnd, "Ticket 3 finished.")
-            .await;
+        hub.tell(&c, NoticeKind::Person, "Ship ticket 3 too.").await;
         hub.replica()
             .swept(std::time::Duration::ZERO)
             .await
@@ -55,14 +59,14 @@ async fn a_stop_of_all_cuts_the_turn_running_and_going_on_again_gives_what_waite
             !hub.sent()
                 .await
                 .iter()
-                .any(|b| b.contains("Ticket 3 finished.")),
+                .any(|b| b.contains("Ship ticket 3 too.")),
             "nothing runs while stopped"
         );
         assert_eq!(kept.inbox(c.id).await[1].gives, 0);
 
         let said = "Back on the export and ticket 3.";
         hub.calls(
-            "Ticket 3 finished.",
+            "Ship ticket 3 too.",
             "crew.tell_person",
             json!({ "text": said }),
         )
@@ -70,7 +74,7 @@ async fn a_stop_of_all_cuts_the_turn_running_and_going_on_again_gives_what_waite
         let resumed = stop_all(&hub.crew, &hub.bosses, None, PERSON, false)
             .await
             .unwrap();
-        assert_eq!(resumed, [c.id]);
+        assert_eq!(sorted(resumed), family);
         eventually("told once going on", async || {
             (hub.posted(said) == 1).then_some(())
         })
@@ -79,7 +83,7 @@ async fn a_stop_of_all_cuts_the_turn_running_and_going_on_again_gives_what_waite
             .sent()
             .await
             .into_iter()
-            .find(|b| b.contains("Ticket 3 finished."))
+            .find(|b| b.contains("Ship ticket 3 too."))
             .unwrap();
         assert!(
             given.contains("Deploy the export.") && given.contains(AGAIN),
@@ -137,8 +141,7 @@ async fn the_persons_stop_of_one_conversation_outlasts_their_stop_of_all() {
         stop_all(&hub.crew, &hub.bosses, None, PERSON, true)
             .await
             .unwrap();
-        hub.tell(&c, NoticeKind::TurnEnd, "Ticket 4 finished.")
-            .await;
+        hub.tell(&c, NoticeKind::Person, "Ship ticket 4.").await;
         stop_all(&hub.crew, &hub.bosses, None, PERSON, false)
             .await
             .unwrap();
@@ -153,7 +156,7 @@ async fn the_persons_stop_of_one_conversation_outlasts_their_stop_of_all() {
             !hub.sent()
                 .await
                 .iter()
-                .any(|b| b.contains("Ticket 4 finished.")),
+                .any(|b| b.contains("Ship ticket 4.")),
             "still stopped, as the person left it"
         );
     })

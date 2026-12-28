@@ -2804,8 +2804,9 @@ impl BossStore for PostgresBossStore {
         .await?;
         tx.execute(
             "UPDATE inbox SET state = 'done', done_at = now() \
-             WHERE conversation = $1 AND dedupe = $2 AND state = 'pending'",
-            &[&conversation, &RoundupSlot::dedupe(&slot)],
+             WHERE dedupe = $2 AND state = 'pending' AND (conversation = $1 OR conversation = \
+             (SELECT id FROM conversations WHERE parent = $1 AND role = $3))",
+            &[&conversation, &RoundupSlot::dedupe(&slot), &WATCH_ROLE],
         )
         .await?;
         tx.commit().await?;

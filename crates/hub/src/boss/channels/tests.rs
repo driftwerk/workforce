@@ -738,6 +738,7 @@ async fn watch_stands_beside_main_on_no_row_hears_what_no_channel_holds_and_is_k
     assert!(!k.is_thread());
     assert_eq!((k.parent, k.item), (main.id, None));
     assert_eq!(named(store, &watch).await.unwrap(), "Watch");
+    let its = Some(watch.id.to_string());
     assert!(
         sessions
             .get(&main.id.to_string())
@@ -745,7 +746,7 @@ async fn watch_stands_beside_main_on_no_row_hears_what_no_channel_holds_and_is_k
             .unwrap()
             .messages
             .iter()
-            .all(|m| m.id != k.anchor && m.desk.as_ref().is_none_or(|d| d.channel.is_none())),
+            .all(|m| m.id != k.anchor && m.desk.as_ref().and_then(|d| d.channel.clone()) != its),
         "no row for it in main's DM, so no list shows its thread"
     );
 
@@ -781,16 +782,18 @@ async fn watch_stands_beside_main_on_no_row_hears_what_no_channel_holds_and_is_k
         channel.id,
         "a channel's session is its own"
     );
-    let card = NewNotice {
-        kind: NoticeKind::PersonElsewhere,
-        about: Some("card:1".into()),
-        ..told(loose)
-    };
-    assert_eq!(
-        routed(store, card).await.conversation,
-        main.id,
-        "the person's words are main's"
-    );
+    for about in ["card:1".to_string(), format!("session:{loose}")] {
+        let theirs = NewNotice {
+            kind: NoticeKind::PersonElsewhere,
+            about: Some(about),
+            ..told(loose)
+        };
+        assert_eq!(
+            routed(store, theirs).await.conversation,
+            main.id,
+            "the person's words are main's, whatever they are about"
+        );
+    }
     let ticket = NewNotice {
         about: Some("ticket:DW-1".into()),
         ..told(loose)
