@@ -892,7 +892,11 @@ impl Turns {
         text: String,
         external_id: String,
     ) -> bool {
-        injected(&self.live, service, c, text, external_id).await
+        let given = injected(&self.live, service, c, text, external_id.clone()).await;
+        if given {
+            super::front::followed(c.id, &external_id);
+        }
+        given
     }
 }
 
@@ -920,8 +924,9 @@ async fn injected(
         == Applied::Injected
 }
 
-/// Tells main's turn `c`, live here, once it has run `after`, to hand what
-/// is left to a helper: told once, never cut. Nothing for a child.
+/// Tells main's turn `c`, live here, once it has run `after` on the
+/// person's words, as its front's clock counts it, to hand what is left to
+/// a helper: told once, never cut. Nothing for a child.
 fn running_long(
     live: &Arc<Mutex<HashSet<Uuid>>>,
     service: &Arc<AgentService>,
@@ -932,7 +937,7 @@ fn running_long(
     let (live, service, c) = (Arc::clone(live), Arc::clone(service), c.clone());
     Some(tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
         async move {
-            tokio::time::sleep(after).await;
+            super::front::ran_past(c.id, after).await;
             let id = format!("front-soft:{}", c.latest_turn());
             if injected(&live, &service, &c, super::front::RUNNING_LONG.into(), id).await {
                 tracing::info!(target: super::HELPERS, main = %c.id, "main told it runs long");
@@ -988,8 +993,8 @@ async fn attempt(
         super::conversation::mark(service.sessions.as_ref(), sid, &c.key)?;
     }
     let ours = Own::mark(&turns.live, c.id);
-    let _front =
-        (c.child.is_none() && seat.front_soft.is_some()).then(|| super::front::Front::mark(c.id));
+    let _front = (c.child.is_none() && seat.front_soft.is_some())
+        .then(|| super::front::Front::mark(&turns.bosses.store, c, turn));
     let _long = running_long(&turns.live, service, c, seat.front_soft);
     turn.live(Utc::now());
     let shown = Shown::of(&seat.broadcast, service, sid);
@@ -1107,6 +1112,7 @@ async fn attempt(
         }
     };
     turn.ran_from(Utc::now());
+    super::front::runs(c.id);
     let session_id = progress.session_id.clone();
     let alive = shown.alive(&session_id, {
         let turn = Arc::clone(turn);
