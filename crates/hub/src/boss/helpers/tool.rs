@@ -1,7 +1,7 @@
 //! `crew.helper` (DW-1231 §2.3): main, or Watch beside it, starts a helper
 //! on one of the person's asks, tells a running one what the person added,
-//! stops one they called off, and lists them. Each call answers at once: the helper
-//! runs beside main, and main hears when it ends.
+//! stops one they called off, and lists them. Each call answers at once: the
+//! helper runs beside main, and Watch hears when it ends.
 
 use std::sync::{Arc, Weak};
 use std::time::Instant;

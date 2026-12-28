@@ -5,7 +5,7 @@
 //! request beside main and the rest, durable as every child is: its inbox
 //! and transcript are kept, any replica runs its turns, one at a time, in
 //! a pool of slots of its own. It answers the person under their message,
-//! and main hears it did without being woken.
+//! and Watch hears it did without being woken.
 
 mod tool;
 
@@ -342,8 +342,8 @@ async fn finished(bosses: &Bosses, helper: &Conversation, ask: &WorkItem) -> Res
 }
 
 /// `helper`, whose turn failed with `error`: ended as answered when its ask
-/// is closed, else ended, its request main's again, and main woken to tell
-/// the person and start it again if it should. Left be when it was started
+/// is closed, else ended, its request main's again, and its family woken
+/// to tell the person and start it again if it should. Left be when it was started
 /// again meanwhile.
 pub(crate) async fn failed(bosses: &Bosses, helper: &Conversation, error: &str) -> Result<()> {
     let own = ask_of(bosses.store.as_ref(), helper).await?;
