@@ -265,9 +265,13 @@ pub(crate) async fn asked(store: &dyn BossStore, c: &Conversation, item: Uuid) -
 }
 
 /// The conversation of `main`'s family that acts on the first of `abouts`
-/// one of it acts on: a session or ask charged to it, or a work item it
-/// holds, while it is open. `main` when none is.
-pub(crate) async fn acting_on(store: &dyn BossStore, main: Uuid, abouts: &[&str]) -> Result<Uuid> {
+/// one of it acts on, and that about: a session or ask charged to it, or a
+/// work item it holds, while it is open. None when main acts on them all.
+async fn acting_by<'a>(
+    store: &dyn BossStore,
+    main: Uuid,
+    abouts: &[&'a str],
+) -> Result<Option<(Uuid, &'a str)>> {
     for &about in abouts {
         let acting = match about.split_once(':') {
             Some(("session", on)) => {
@@ -286,11 +290,11 @@ pub(crate) async fn acting_on(store: &dyn BossStore, main: Uuid, abouts: &[&str]
         };
         if let Some(acting) = acting {
             if open_child(store, main, acting).await? {
-                return Ok(acting);
+                return Ok(Some((acting, about)));
             }
         }
     }
-    Ok(main)
+    Ok(None)
 }
 
 /// Whether `id` is a child of `main`'s that is open: one done or archived
@@ -313,13 +317,25 @@ async fn charged(store: &dyn BossStore, main: Uuid, key: &str) -> Result<Option<
 }
 
 /// `notice`, for a main conversation, for the conversation of its family
-/// that acts on what it is about ([`acting_on`]), but the person's words
+/// that acts on what it is about ([`acting_by`]), but the person's words
 /// ([`lane`]) are main's when Watch acts on it, unless they answer what
 /// Watch asked them; of Watch's lane when none acts on it, for its
 /// family's Watch while it watches, unless main has it already; main's
 /// own when that can't be read, which is said.
 pub(crate) async fn routed(store: &dyn BossStore, notice: NewNotice) -> NewNotice {
-    match heard_by(store, &notice).await {
+    let about = notice.about.clone();
+    routed_by(store, notice, about.as_deref().as_slice()).await
+}
+
+/// [`routed`], by the first of `abouts` one of the family acts on, rather
+/// than by `notice`'s own about alone: the person's doing on a card, whose
+/// ask comes before the session it is about.
+pub(crate) async fn routed_by(
+    store: &dyn BossStore,
+    notice: NewNotice,
+    abouts: &[&str],
+) -> NewNotice {
+    match heard_by(store, &notice, abouts).await {
         Ok(conversation) => NewNotice {
             conversation,
             ..notice
@@ -331,16 +347,13 @@ pub(crate) async fn routed(store: &dyn BossStore, notice: NewNotice) -> NewNotic
     }
 }
 
-/// The conversation of `notice`'s family that hears of it ([`routed`]).
-async fn heard_by(store: &dyn BossStore, notice: &NewNotice) -> Result<Uuid> {
+/// The conversation of `notice`'s family that hears of it ([`routed_by`]).
+async fn heard_by(store: &dyn BossStore, notice: &NewNotice, abouts: &[&str]) -> Result<Uuid> {
     let main = notice.conversation;
-    let about = notice.about.as_deref();
-    let acting = acting_on(store, main, about.as_slice()).await?;
     let front = lane_of(notice) == Lane::Front;
-    if acting != main {
-        let asked = about.is_some_and(|a| a.starts_with(ASK));
+    if let Some((acting, about)) = acting_by(store, main, abouts).await? {
         let actor = store.conversation(acting).await?;
-        let theirs = !front || asked || !actor.is_some_and(|c| c.is_watch());
+        let theirs = !front || about.starts_with(ASK) || !actor.is_some_and(|c| c.is_watch());
         return Ok(if theirs { acting } else { main });
     }
     if front || store.noticed(main, &notice.dedupe).await?.is_some() {

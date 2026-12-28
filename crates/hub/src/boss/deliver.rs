@@ -296,19 +296,20 @@ pub(crate) fn needs_you(cadence: &Cadence, now: DateTime<Utc>, tz: &Tz) -> Stamp
 /// What of `saying` Watch, Desk's own lane, never puts before the person
 /// at once (DW-1302 §3.2): all but its answer to them, a problem, what
 /// needs them and its having stopped waits for the roundup where their
-/// settings would post it now, so its work never crowds their chat.
+/// settings would post it now, so its work never crowds their chat. Its
+/// decisions are its own work, an important one too: what of one needs
+/// the person is a card, which goes at once.
 fn braked(c: &Conversation, saying: Saying) -> Option<HeldKind> {
-    let at_once = matches!(
-        saying,
+    c.child.as_ref().filter(|k| k.watch)?;
+    match saying {
         Saying::Answer
-            | Saying::NeedsYou
-            | Saying::Stopped
-            | Saying::Report(EventKind::Problem | EventKind::NeedsYou | EventKind::Stopped)
-    );
-    c.child
-        .as_ref()
-        .filter(|k| k.watch && !at_once)
-        .and_then(|_| kind_of(saying))
+        | Saying::NeedsYou
+        | Saying::Stopped
+        | Saying::Report(EventKind::Problem | EventKind::NeedsYou | EventKind::Stopped) => None,
+        Saying::Report(EventKind::Finished | EventKind::Progress | EventKind::Routine)
+        | Saying::Decision { important: false } => kind_of(saying),
+        Saying::Decision { important: true } => kind_of(saying),
+    }
 }
 
 /// How a word braked at `now` is kept: for the next roundup of `cadence`,
@@ -609,6 +610,7 @@ mod tests {
         for saying in [
             Saying::Report(EventKind::Finished),
             Saying::Report(EventKind::Progress),
+            Saying::Decision { important: true },
         ] {
             let (d, stamp) =
                 delivered(&store, &watch, &all, &word(saying, "PR #620 merged.")).await;
@@ -621,6 +623,7 @@ mod tests {
             Saying::Stopped,
             Saying::Report(EventKind::Problem),
             Saying::Report(EventKind::NeedsYou),
+            Saying::Report(EventKind::Stopped),
         ] {
             let (d, _) = delivered(&store, &watch, &all, &word(saying, "CI is red.")).await;
             assert_eq!(d, Delivered::Now, "{saying:?}");

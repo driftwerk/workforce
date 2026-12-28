@@ -211,6 +211,25 @@ pub(crate) async fn last_given(
         .max_by_key(|n| n.seq))
 }
 
+/// What the person's doing on Desk's buttons is kept by: their answer, drop
+/// or Done on an item, or their taking it back, and their accepting or
+/// dismissing a card.
+const CARD_ANSWERS: [&str; 2] = ["item:", "suggestion:"];
+
+/// Whether `c`'s running turn, or the turn it answers for, was given the
+/// person's answer on one of its cards ([`CARD_ANSWERS`]): what it tells
+/// them then answers them, as their words in the DM are. Their doing in a
+/// session it runs is no answer to it.
+pub(crate) async fn answered_elsewhere(store: &dyn BossStore, c: &Conversation) -> Result<bool> {
+    let since = store.now().await? - GIVEN_WITHIN;
+    Ok(store.person_words(c.id, since).await?.iter().any(|n| {
+        n.notice.kind == NoticeKind::PersonElsewhere
+            && n.state == NoticeState::Given
+            && CARD_ANSWERS.iter().any(|p| n.notice.dedupe.starts_with(p))
+            && super::work::asks::given_this_turn(c, n)
+    }))
+}
+
 /// Keeps `emoji`, the boss's reaction, on the person's message `c`'s
 /// running turn was given last where `place` names, or anywhere: in its DM,
 /// or the thread of it they wrote it in. A message that started its thread
