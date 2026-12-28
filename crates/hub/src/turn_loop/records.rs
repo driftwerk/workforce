@@ -34,6 +34,62 @@ pub(crate) fn begin_turn_record(
     }
 }
 
+/// A turn's record, and the scheduler's messaging context once it is set,
+/// opened by a setup whose run's task hasn't taken them over: given up when
+/// the setup is dropped first, as a turn cut while it sets up is, so no
+/// sweep runs it again and no later job is stamped with its place.
+pub(crate) struct Unhanded {
+    sessions: Arc<dyn workforce_common::session::SessionStore>,
+    session_id: String,
+    token: String,
+    context: Option<(Arc<dyn crate::hosts::SchedulerHost>, String)>,
+    handed: bool,
+}
+
+impl Unhanded {
+    pub(crate) fn opened(
+        sessions: &Arc<dyn workforce_common::session::SessionStore>,
+        session_id: &str,
+        token: &str,
+    ) -> Self {
+        Self {
+            sessions: Arc::clone(sessions),
+            session_id: session_id.to_string(),
+            token: token.to_string(),
+            context: None,
+            handed: false,
+        }
+    }
+
+    /// Notes that `scheduler`'s messaging context was set for `key`.
+    pub(crate) fn set_context(
+        &mut self,
+        scheduler: &Arc<dyn crate::hosts::SchedulerHost>,
+        key: &str,
+    ) {
+        self.context = Some((Arc::clone(scheduler), key.to_string()));
+    }
+
+    /// The run's task has taken them over.
+    pub(crate) fn handed(mut self) {
+        self.handed = true;
+    }
+}
+
+impl Drop for Unhanded {
+    fn drop(&mut self) {
+        if self.handed {
+            return;
+        }
+        if let Some((scheduler, key)) = self.context.take() {
+            tokio::spawn(async move { scheduler.clear_messaging_context(&key).await });
+        }
+        if !crate::shutdown::in_progress() {
+            crate::serve::stop_turn_record(&self.sessions, &self.session_id, &self.token);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn record_task_telemetry_from_result(
     store: &dyn TelemetryStore,
@@ -820,5 +876,37 @@ fn archive_row(
         trust_level: None,
         actor: None,
         desk: Some(mark),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use workforce_common::session::{InMemorySessionStore, SessionStore};
+
+    /// DW-1302: a setup dropped before its run's task took its record over,
+    /// as a turn cut while it sets up is, closes the record; one handed
+    /// over leaves it to the run.
+    #[test]
+    fn a_setup_dropped_before_its_run_closes_its_record_and_one_handed_over_leaves_it() {
+        let sessions: Arc<dyn SessionStore> = Arc::new(InMemorySessionStore::new());
+        let session = Session::new("desk", "ann", "robin");
+        sessions.save(&session).unwrap();
+        let open = || {
+            sessions
+                .begin_turn(&session.id, None, &TurnPrincipal::default())
+                .unwrap()
+        };
+
+        let dropped = open();
+        drop(Unhanded::opened(&sessions, &session.id, &dropped));
+        assert!(!sessions.end_turn(&session.id, &dropped).unwrap(), "closed");
+
+        let handed = open();
+        Unhanded::opened(&sessions, &session.id, &handed).handed();
+        assert!(
+            sessions.end_turn(&session.id, &handed).unwrap(),
+            "the run's to close"
+        );
     }
 }

@@ -807,8 +807,8 @@ impl Drop for LiveTurn {
 
 fn ending(joined: Result<eyre::Result<RunResult>, JoinError>, stopped: bool) -> Ending {
     match joined {
-        Ok(_) if stopped => Ending::Stopped,
         Ok(Ok(result)) => Ending::Finished(Ok(result)),
+        Ok(Err(_)) if stopped => Ending::Stopped,
         Ok(Err(e)) => Ending::Finished(Err(e)),
         Err(e) if e.is_cancelled() && stopped => Ending::Stopped,
         Err(e) => Ending::Failed(e.to_string()),
@@ -1265,20 +1265,6 @@ mod tests {
             matches!(ending, Ending::Finished(Ok(_))),
             "not aborted once answered"
         );
-    }
-
-    /// DW-1302: a run that came back whole once it was cut, before its
-    /// answer settled, is stopped: what it was given is owed still.
-    #[tokio::test]
-    async fn a_run_that_finished_once_cut_before_its_answer_is_stopped() {
-        let turns = LiveTurns::new("allan");
-        let (turn, _inbox) = begin(&turns, "s1").await;
-        let handle = tokio::spawn(async { Ok(crate::serve::reply_only("partial".into())) });
-        while !handle.is_finished() {
-            tokio::task::yield_now().await;
-        }
-        turn.entry.cancel.cancel();
-        assert!(matches!(turn.drive(handle).await, Ending::Stopped));
     }
 
     #[tokio::test]
