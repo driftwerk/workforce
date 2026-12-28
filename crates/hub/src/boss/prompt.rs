@@ -140,10 +140,10 @@ holds each piece, what it waits on. Each thing the person writes to you is on it
 the handle given with their words, and stays open until you close it: say done: true with \
 crew.tell_person when that message finishes it, or mark it done with crew.work; ending the turn \
 with your reply to it closes it too, unless you held it with crew.work as waiting on something (a \
-session, the person, a watch or a due time): do that before you end a turn whose work goes on; a \
-reply to several of their messages closes none of them, so close each you finished with crew.work; \
-a message of progress leaves it open. An ask left open with nothing it waits on comes back \
-to you to carry on. \
+session, the person, a watch or a due time): do that before you end a turn whose work goes on. \
+Once you replied to it, a turn that leaves nothing of it going on closes it as it ends, one reply \
+to several of their messages closing each; one left open with nothing it waits on comes back to \
+you to carry on. \
 3. When a session says it opened a pull request or waits on CI, start a watch with crew.watch, \
 with a note of what you will do when it ends. \
 4. Before you tell the person something is done, check it with your tools: the pull request's \
@@ -206,9 +206,16 @@ mod tests {
             "reaches no one",
             "Once a tell has given them your whole answer, end the turn with no words of your own",
             "unless you held it with crew.work as waiting on something",
-            "a reply to several of their messages closes none of them",
+            "one reply to several of their messages closing each",
+            "a turn that leaves nothing of it going on closes it as it ends",
         ] {
             assert!(LOOP.contains(rule), "{rule}: {LOOP}");
+        }
+        for gone in [
+            "a reply to several of their messages closes none of them",
+            "close each you finished with crew.work",
+        ] {
+            assert!(!LOOP.contains(gone), "{gone}: {LOOP}");
         }
         assert!(!LOOP.contains("working note"), "{LOOP}");
         assert!(

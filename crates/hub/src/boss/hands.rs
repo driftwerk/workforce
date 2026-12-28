@@ -1149,9 +1149,14 @@ async fn attempt(
     let (ended, reply_id) = match &conducted.ending {
         Ending::Finished(Ok(result)) if kept => {
             let closing = turn.closing(store, c, result).await;
-            if let super::closing::Closing::Unanswered(still) = &closing {
-                turn.noted_told(super::reply::stood(store, c, turn, result, still).await);
-            }
+            let still: &[String] = match &closing {
+                super::closing::Closing::Unanswered(still) => {
+                    turn.noted_told(super::reply::stood(store, c, turn, result, still).await);
+                    still.as_slice()
+                }
+                super::closing::Closing::Answered => &[],
+            };
+            super::reply::close_replied(&turns.bosses, c, turn, result, still).await;
             (
                 Ended::Kept {
                     took: result

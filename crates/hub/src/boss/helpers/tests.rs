@@ -155,6 +155,94 @@ async fn an_answer_names_the_requests_its_helper_holds_closed_or_open() {
     );
 }
 
+/// A helper is briefed with its own request's words alone: the others the
+/// person made are listed as being answered elsewhere, by their handles,
+/// and none of their words is given it, so it answers only its own.
+#[tokio::test]
+async fn a_helper_is_briefed_with_its_own_request_and_told_the_others_are_not_its_own() {
+    let f = family().await;
+    let store = f.bosses.store.as_ref();
+    let mut said = Vec::new();
+    for (id, words) in [
+        ("m1", "Why is the export slow?\nIt took an hour last night."),
+        ("m2", "Rename the billing job.\nCall it invoices-nightly."),
+    ] {
+        let seq = store
+            .record(&NewNotice {
+                conversation: f.main.id,
+                kind: NoticeKind::Person,
+                source: "desk".into(),
+                about: None,
+                dedupe: format!("dm:{id}"),
+                text: words.into(),
+                at: Utc::now(),
+                digest: None,
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        said.push(seq);
+    }
+    store
+        .give(f.main.id, &said, &f.main.latest_turn())
+        .await
+        .unwrap();
+    let given = store
+        .person_words(f.main.id, Utc::now() - chrono::Duration::hours(1))
+        .await
+        .unwrap();
+    asks::track(store, &f.main, &given).await.unwrap();
+    let own = store
+        .item(asks::ask_id(f.main.id, "dm:m1"))
+        .await
+        .unwrap()
+        .unwrap();
+    let other = asks::ask_id(f.main.id, "dm:m2");
+
+    let (helper, briefed) = start(
+        &f.bosses,
+        &f.sessions,
+        &f.main,
+        &own,
+        "Find why.",
+        None,
+        chrono_tz::UTC,
+    )
+    .await
+    .unwrap();
+
+    assert!(briefed);
+    let brief = store
+        .pending(helper.id, 10)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|n| n.notice.text)
+        .find(|text| text.contains("You are at work on ask"))
+        .expect("its brief");
+    assert!(
+        brief.contains("It took an hour last night."),
+        "its own words: {brief}"
+    );
+    assert!(
+        brief.contains(super::super::runner::NOT_YOURS) && brief.contains(&work::handle(other)),
+        "the other request listed as not its own: {brief}"
+    );
+    assert!(
+        !brief.contains("Call it invoices-nightly."),
+        "none of the other request's words: {brief}"
+    );
+    assert!(
+        !brief.contains(super::super::runner::OWN_AGAIN_HEAD),
+        "none of the person's words of the day: {brief}"
+    );
+    let listed = &brief[brief.find(super::super::runner::NOT_YOURS).unwrap()..];
+    assert!(
+        !listed.contains(&work::handle(own.id)),
+        "its own request is no other's: {listed}"
+    );
+}
+
 /// `c`, its child as `child` makes it.
 fn child_of(c: &Conversation, child: impl FnOnce(Child) -> Child) -> Conversation {
     Conversation {

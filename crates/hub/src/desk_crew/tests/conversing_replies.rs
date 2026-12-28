@@ -1020,3 +1020,101 @@ async fn the_answer_after_on_it_and_crew_work_done_is_posted_in_main_and_a_helpe
     })
     .await;
 }
+
+const BUILD: &str = "Is the nightly build green?\nIt failed twice this week.";
+const DOCS: &str = "And are the docs up?";
+const BOTH: &str = "The nightly build is green, and the docs are up.";
+
+/// Two of the person's messages given to one turn, answered by one reply:
+/// it reaches them once, closes each as replied, and neither comes back to
+/// be answered again (DW-1302 §7.2).
+#[tokio::test(flavor = "multi_thread")]
+async fn one_reply_to_two_messages_reaches_the_person_once_and_neither_comes_back() {
+    use crate::boss::work::asks;
+    with_stores(|pool, store| async move {
+        let main = Main::readied(pool, &store).await;
+        let c = &main.c;
+        let mut given = heard(&store, c, "dm:m1", BUILD).await;
+        given.extend(heard(&store, c, "dm:m2", DOCS).await);
+        says_once(&main.llm, DOCS, BOTH).await;
+
+        let closing = main.turn(c, &given, &format!("{BUILD} {DOCS}")).await;
+
+        assert_eq!(closing, Closing::Answered);
+        assert_eq!(told(&main.rows(c)), [BOTH], "told once");
+        assert!(asks::after_turn(store.as_ref(), c)
+            .await
+            .unwrap()
+            .is_empty());
+        for key in ["dm:m1", "dm:m2"] {
+            let ask = store.item(asks::ask_id(c.id, key)).await.unwrap().unwrap();
+            assert_eq!(
+                (ask.state, ask.evidence.as_deref(), ask.carry_at),
+                (ItemState::Done, Some(asks::REPLIED), None),
+                "{key}: answered, it never comes back"
+            );
+        }
+    })
+    .await;
+}
+
+/// One reply to two messages from a turn that left their work going on
+/// closes neither: each still comes back to the boss until it is finished.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_reply_to_two_messages_while_their_work_goes_on_closes_neither() {
+    use crate::boss::closing::tests::result;
+    use crate::boss::reply::{close_replied, deliver, Teller};
+    use crate::boss::work::asks;
+    with_stores(|pool, store| async move {
+        let main = Main::readied(pool, &store).await;
+        let c = &main.c;
+        let mut given = heard(&store, c, "dm:m1", BUILD).await;
+        given.extend(heard(&store, c, "dm:m2", DOCS).await);
+        let sent = workforce_agent::runner::ToolInvocation {
+            tool_name: "crew.send".into(),
+            input: json!({ "session_id": "s-1", "message": "Rebuild and publish the docs." }),
+            output: serde_json::Value::Null,
+            success: true,
+            policy_decision: "allow".into(),
+            duration_ms: 1,
+            denial_reason: None,
+            error: None,
+        };
+        let left = workforce_agent::runner::RunResult {
+            tool_invocations: vec![sent],
+            ..result(BOTH, &[])
+        };
+        let turn = BossTurn::new(c.latest_turn(), &given);
+        let teller = Teller::Crew(Arc::downgrade(&main.crew));
+        assert!(deliver(&teller, store.as_ref(), c, &turn, &left)
+            .await
+            .is_some());
+
+        let bosses = crate::boss::Bosses::local(Arc::clone(&store));
+        close_replied(&bosses, c, &turn, &left, &[]).await;
+        asks::after_turn(store.as_ref(), c).await.unwrap();
+
+        for key in ["dm:m1", "dm:m2"] {
+            let ask = store.item(asks::ask_id(c.id, key)).await.unwrap().unwrap();
+            assert!(ask.replied_at.is_some(), "{key}: replied to");
+            assert!(ask.state.is_open(), "{key}: its work goes on");
+            assert!(ask.carry_at.is_some(), "{key}: it comes back to the boss");
+        }
+        let replied = workforce_agent::runner::RunResult {
+            tool_invocations: Vec::new(),
+            ..left
+        };
+        close_replied(&bosses, c, &turn, &replied, &["dm:m2".to_string()]).await;
+        let ask = |key: &str| {
+            let store = Arc::clone(&store);
+            let id = asks::ask_id(c.id, key);
+            async move { store.item(id).await.unwrap().unwrap() }
+        };
+        assert_eq!(ask("dm:m1").await.evidence.as_deref(), Some(asks::REPLIED));
+        assert!(
+            ask("dm:m2").await.state.is_open(),
+            "words the turn left unanswered stay open"
+        );
+    })
+    .await;
+}

@@ -67,7 +67,8 @@ pub(crate) struct Reply {
     pub place: Option<String>,
     /// The ask it finishes: the one ask it answers where it goes, when that
     /// waits on nothing and the turn left no work going on; none when it
-    /// answers several there, so one answer never closes another.
+    /// answers several there, which the turn's end closes once each had a
+    /// reply ([`close_replied`]).
     pub finished: Option<Uuid>,
     /// The asks it answers, wherever they were said.
     pub answers: Vec<Uuid>,
@@ -198,12 +199,7 @@ pub(crate) async fn reply(
         (None, None) => return None,
     };
     let thread = last.thread();
-    let calls = &result.tool_invocations;
-    let finishes = !result.hit_round_cap
-        && !turn.answers_for_another()
-        && !calls
-            .iter()
-            .any(|t| t.output.get(ROUTED).is_some() || goes_on(t));
+    let finishes = finishes(turn, result);
     let here: Vec<&&Owed> = answering
         .iter()
         .filter(|o| !main || o.thread() == thread)
@@ -313,6 +309,67 @@ fn unanswered<'o>(owed: &'o [Owed], said: &[Said], closing: &str, main: bool) ->
     owed.iter()
         .filter(|o| !o.closed() && !said.iter().any(|s| s.answers(o, closing, &items, main)))
         .collect()
+}
+
+/// Whether `turn`, which left `result`, left nothing of what it answers
+/// going on: it ran whole and within its rounds, answers for no turn that
+/// left the person's words unanswered, and no call of it waits on an
+/// approver or left work going on ([`goes_on`]).
+fn finishes(turn: &BossTurn, result: &RunResult) -> bool {
+    !result.budget_capped
+        && !result.refused
+        && !result.hit_round_cap
+        && !turn.answers_for_another()
+        && !result
+            .tool_invocations
+            .iter()
+            .any(|t| t.output.get(ROUTED).is_some() || goes_on(t))
+}
+
+/// Closes as replied ([`asks::REPLIED`]) the asks of the person's words
+/// the turn of `c` that left `result` heard, but those of `still` it left
+/// unanswered, when it left nothing going on ([`finishes`]): each `c`
+/// holds open with nothing it waits on, and a word of the turn's reached
+/// them on since they asked it, so it never comes back to be answered
+/// again, one reply to several of their words closing each. Main is told
+/// of each a helper closed, as of one it said it finished.
+pub(crate) async fn close_replied(
+    bosses: &super::Bosses,
+    c: &Conversation,
+    turn: &BossTurn,
+    result: &RunResult,
+    still: &[String],
+) {
+    if !finishes(turn, result) {
+        return;
+    }
+    let store = bosses.store.as_ref();
+    let closed = async {
+        let now = store.now().await?;
+        let replied = owed(store, c, turn, result)
+            .await
+            .into_iter()
+            .filter(|o| !still.contains(&o.key))
+            .filter_map(|o| o.ask)
+            .filter(|ask| asks::closed_by_reply(c, ask) && asks::replied_since(ask));
+        for ask in replied {
+            let (id, name) = (ask.id, work::name_of(&ask));
+            if asks::close(store, ask, asks::REPLIED, now).await? && super::helpers::is_helper(c) {
+                super::channels::tell_main(
+                    bosses,
+                    c,
+                    super::channels::Event::Answered,
+                    &id.to_string(),
+                    &name,
+                )
+                .await?;
+            }
+        }
+        eyre::Ok(())
+    };
+    if let Err(e) = closed.await {
+        tracing::warn!(conversation = %c.id, turn = turn.id(), error = %format!("{e:#}"), "the asks a boss turn replied to weren't closed: they come back to it");
+    }
 }
 
 /// Whether `call` left work going on past its turn: a card put to the
