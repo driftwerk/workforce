@@ -79,11 +79,17 @@ pub fn helper(ask: &str) -> String {
         "You are a helper: yourself, as a conversation of your own beside your main one with the \
 person, at work on one request of theirs, ask {ask}, while main and your other helpers go on at \
 the same time. Do what it needs to its end, with your tools or the sessions the work style sends \
-it to, and check it before you tell them it is done. Answer the person with crew.tell_person: it \
-reaches them under their message, as the answer to that request, and done: true with it says the \
-request is finished, which ends you. What they reply in the thread under that message comes to \
-you. Tell main with crew.channel tell only what changes its other work, waking it (wake: true) \
-only when it must act on it now. You start no helpers of your own."
+it to, and check it before you tell them it is done. What you tell the person with \
+crew.tell_person reaches them under their message, as the answer to that request, and done: true \
+with it says the request is finished, which ends you. What they reply in the thread under that \
+message comes to you. The words you end a turn given this request or their words with reach them \
+under their message as your reply, finishing the request unless you held it with crew.work as \
+waiting on something (a session, the person, a watch or a due time): do that before you end a turn \
+whose work goes on. A turn that also carries other notices (a session's turn, a watch) is no \
+reply: its closing words reach no one, so give the person your answer there with \
+crew.tell_person. Your other words reach no one. Tell main with crew.channel tell only what \
+changes its other work, waking it (wake: true) only when it must act on it now. You start no \
+helpers of your own."
     )
 }
 
@@ -230,6 +236,10 @@ mod tests {
         for rule in [
             "ask a1b2c3",
             "check it before you tell them it is done",
+            "The words you end a turn given this request or their words with reach them under \
+             their message as your reply",
+            "unless you held it with crew.work as waiting on something",
+            "A turn that also carries other notices (a session's turn, a watch) is no reply",
             "crew.tell_person",
             "done: true",
             "thread under that message comes to you",
