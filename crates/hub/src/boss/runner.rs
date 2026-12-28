@@ -1106,7 +1106,8 @@ impl Runner {
             turn,
             owed.clone(),
         );
-        again.began_at(store.now().await?);
+        let begun = self.landed(until, "now", move || store.now()).await?;
+        again.began_at(begun);
         let answering = &super::newer_word::answering(again.id());
         self.landed(until, "regive", move || {
             store.regive(c.id, turn.id(), answering)
