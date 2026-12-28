@@ -2568,6 +2568,7 @@ mod unbound;
 mod uplink_client;
 mod uplink_notices;
 
+mod late_allow;
 mod machine_close;
 mod relay;
 mod relayed_decide;

@@ -909,6 +909,72 @@ async fn past_the_plan_limit_a_new_session_is_refused_in_words_and_recorded() {
     .await;
 }
 
+/// A session a boss starts for a ticket it is then refused is still its
+/// conversation's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_refused_its_ticket_is_charged_to_the_conversation_that_started_it() {
+    use workforce_desk::board::TicketState;
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Boss::stopped(
+            dir.path(),
+            pool.clone(),
+            Arc::clone(&store),
+            &conversing("act", "hand_out_work = true"),
+        )
+        .await;
+        let (d, conversation) = (b.d.clone(), b.conversation);
+        let board = d
+            .create_board(workforce_desk::NewBoard {
+                name: "Acme".into(),
+                group: None,
+                prefix: None,
+            })
+            .await
+            .unwrap();
+        let t = d
+            .create_ticket(
+                workforce_desk::NewTicket {
+                    board: board.id,
+                    title: "Fix the login".into(),
+                    body: String::new(),
+                    state: Some(TicketState::Todo),
+                    needs: vec![],
+                },
+                &By::you(),
+            )
+            .await
+            .unwrap();
+        let input = json!({
+            "ticket": t.key.unwrap(), "folder": dir.path(), "reason": "It is next."
+        });
+
+        let mut client = pool.get().await.unwrap();
+        let tx = client.transaction().await.unwrap();
+        tx.execute(
+            "UPDATE tickets SET state = 'done', version = version + 1 WHERE id = $1",
+            &[&t.ticket.id],
+        )
+        .await
+        .unwrap();
+        let handed = workforce_postgres::test_support::once_waited_on(tx, async move {
+            b.call("crew.start", input).await
+        })
+        .await;
+
+        let started: Vec<_> = d.list().into_iter().map(|s| s.id).collect();
+        assert_eq!(started.len(), 1, "{handed:?}");
+        let why = handed.unwrap_err();
+        assert!(
+            why.contains(&format!("({}) did start for", started[0])),
+            "{why}"
+        );
+        let charge = store.charged_to(&started[0].to_string()).await.unwrap();
+        assert_eq!(charge.map(|c| c.conversation), Some(conversation));
+    })
+    .await;
+}
+
 /// A turn its runner runs is its conversation's: the boss's acting call in
 /// it passes the turn check and is done.
 #[tokio::test(flavor = "multi_thread")]
