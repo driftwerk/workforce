@@ -1365,7 +1365,10 @@ async fn a_clean_review_waiting_on_the_person_outlasts_failed_github_reads() {
         assert!(!link.settled && !link.recorded, "{link:?}");
         assert_eq!(told_times(&d, web.id, "is clean").await, 0);
 
+        // Read again before they hand it back: a read still failing as they
+        // do would leave it to its boss.
         gh.down.store(false, Ordering::SeqCst);
+        past_its_tries(&crew).await;
         d.hand_back(web.id).await.unwrap();
         told_of(&d, web.id, "is clean").await;
         eventually("its review recorded", async || {
@@ -1374,6 +1377,63 @@ async fn a_clean_review_waiting_on_the_person_outlasts_failed_github_reads() {
         })
         .await;
         assert_eq!(told_times(&d, web.id, "is clean").await, 1, "once");
+    })
+    .await;
+}
+
+/// VEL-88: a clean review that can never be read again, its folder gone, is
+/// left to its boss from what was kept, once, and only once the person hands
+/// its session back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_clean_review_that_can_never_be_read_again_is_left_to_its_boss() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let head = pull_request(&base);
+        let gh = Github::at(&head).await;
+        let (overseer, crew, d, llm) = shipping(&base, pool, &gh.server).await;
+        *crew.close_settle.lock() = chrono::Duration::zero();
+        let web = implementing(&d, &overseer, &base).await;
+        let review = reviewing(&d, &overseer, &base).await;
+        d.drive(web.id).await.unwrap();
+
+        let claude = Claude::started(&base, review.id).await;
+        let asked = eventually("its review asked", async || {
+            d.view(review.id).ok()?.last_prompt
+        })
+        .await;
+        claude.asked(&asked).await;
+        claude
+            .replies(&d, review.id, &format!("Good.\n\nREVIEW: clean {head}"))
+            .await;
+        let pr = PrRef::new("acme", "web", 7);
+        eventually("its verdict kept", async || {
+            let kept = d.store().pr_review_by(review.id, &pr, &head).await;
+            kept.unwrap().filter(|r| r.clean).map(|_| ())
+        })
+        .await;
+
+        std::fs::remove_dir_all(base.join("web-review")).unwrap();
+        eventually("its verdict not read five times", async || {
+            (crew.plan_watch.lock().tries(review.id) == 5).then_some(())
+        })
+        .await;
+        past_its_tries(&crew).await;
+        let untold = "is clean, and Desk couldn't tell";
+        assert_eq!(asked_with(&llm, &[untold]).await, 0, "they drive it");
+        let link = d.store().pr_review_of(review.id).await.unwrap().unwrap();
+        assert!(!link.settled && !link.recorded, "{link:?}");
+
+        d.hand_back(web.id).await.unwrap();
+        boss_told(&llm, untold).await;
+        eventually("its review recorded", async || {
+            let link = d.store().pr_review_of(review.id).await.unwrap();
+            link.unwrap().recorded.then_some(())
+        })
+        .await;
+        past_its_tries(&crew).await;
+        assert_eq!(asked_with(&llm, &[untold]).await, 1, "once");
+        assert_eq!(told_times(&d, web.id, "is clean").await, 0);
     })
     .await;
 }

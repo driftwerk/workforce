@@ -72,7 +72,7 @@ use super::github_seen::Pull;
 use super::plan::Went;
 use super::review::{self, short, Reviewing, Step, Unrecorded};
 use super::workspace::{self, Workspace};
-use super::{AgentService, CrewHub};
+use super::{AgentService, CrewHub, FULL_SPEND_UNREAD};
 
 /// What a session started again is told first.
 pub(crate) const CHECK_FIRST: &str = "Your session ended while your ticket was still in Doing, and Desk started it again. Check what is already done first (your folder, branch, commits and pull requests) and carry on from there; don't redo it.";
@@ -115,7 +115,8 @@ struct Tried {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Untold {
     /// It waits on the person: something they are asked about it is open,
-    /// or they drive it. However long that takes, no try is spent on it.
+    /// or they drive it; or, just started, on Desk reading what Act fully
+    /// spent today. However long that takes, no try is spent on it.
     Person(&'static str),
     /// It couldn't be: tried again a few times ([`RECORD_TRIES`]).
     Failed(String),
@@ -1536,11 +1537,26 @@ impl CrewHub {
                 Err(Unrecorded::No(why)) => {
                     let gave_up = self.record_failed(r.id);
                     // Kept as clean, and still to be told: failing to read it
-                    // again, however often, doesn't lose that. The tries
-                    // counted here only space those reads out.
-                    if self.clean_waits(&l, head).await {
-                        tracing::info!(session = %r.id, %why, "a clean review still to be told couldn't be read again");
-                        continue;
+                    // again, however often, doesn't lose that. Given up on,
+                    // it is told from what was kept.
+                    match self.clean_kept(&l, head).await {
+                        Ok(None) => {}
+                        Ok(Some(work)) => {
+                            tracing::info!(session = %r.id, %why, "a clean review still to be told couldn't be read again");
+                            let plan = plan.as_ref().map(|(id, _)| *id);
+                            if gave_up
+                                && self
+                                    .clean_unread(service, o, plan, &l, work, head, &why)
+                                    .await
+                            {
+                                self.leave(r.id);
+                            }
+                            continue;
+                        }
+                        Err(e) => {
+                            tracing::info!(session = %r.id, %why, error = %format!("{e:#}"), "whether a review was clean couldn't be read");
+                            continue;
+                        }
                     }
                     if gave_up {
                         tell(format!(
@@ -1555,15 +1571,68 @@ impl CrewHub {
         }
     }
 
-    /// Whether review `l` of `head` was kept as clean, and its work's
-    /// session still waits to be told so. What can't be read may be.
-    async fn clean_waits(&self, l: &ReviewLink, head: &str) -> bool {
-        if l.for_session.is_none() {
-            return false;
+    /// The session whose work review `l` of `head` read, when that review
+    /// was kept as clean: it may still wait to be told so.
+    async fn clean_kept(&self, l: &ReviewLink, head: &str) -> eyre::Result<Option<Uuid>> {
+        let Some(work) = l.for_session else {
+            return Ok(None);
+        };
+        let store = self.desk.store();
+        let kept = store.pr_review_by(l.session, &l.pr, head).await?;
+        Ok(kept.filter(|r| r.clean).map(|_| work))
+    }
+
+    /// Leaves it to its boss, or the person, to tell session `work` that its
+    /// review `l` of `head`, kept as clean, is, as it couldn't be read again
+    /// (`why`): once nothing about it waits on the person. Whether nothing
+    /// is left to tell: so too when it was told, or isn't to be.
+    #[allow(clippy::too_many_arguments)]
+    async fn clean_unread(
+        &self,
+        service: &Arc<AgentService>,
+        o: &Oversight,
+        plan: Option<Uuid>,
+        l: &ReviewLink,
+        work: Uuid,
+        head: &str,
+        why: &str,
+    ) -> bool {
+        match self.told_of_clean(service, o, work) {
+            Ok(true) => {}
+            Ok(false) => return true,
+            Err(_) => return false,
         }
-        match self.desk.store().pr_review_by(l.session, &l.pr, head).await {
-            Ok(kept) => kept.is_some_and(|r| r.clean),
-            Err(_) => true,
+        let boss = service.agent_id.as_str();
+        let said = review::clean_said(&l.pr, head);
+        match self.said_already(boss, work, None, &said).await {
+            Ok(true) => true,
+            Ok(false) => {
+                self.clean_untold(boss, plan, l.session, work, &said, why)
+                    .await
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Whether session `work` is told its review is clean: at Act fully,
+    /// while it is open and its boss runs it.
+    fn told_of_clean(
+        &self,
+        service: &Arc<AgentService>,
+        o: &Oversight,
+        work: Uuid,
+    ) -> Result<bool, Untold> {
+        let boss = service.agent_id.as_str();
+        Ok(self.full_now(boss, o)? && self.is_open(work) && self.runs(work, boss))
+    }
+
+    /// Whether `boss` is at Act fully now. Not known yet, just started: what
+    /// depends on it waits, as it would be said wrong, or not at all.
+    fn full_now(&self, boss: &str, o: &Oversight) -> Result<bool, Untold> {
+        match self.level_now(boss, o) {
+            (Level::Full, _) => Ok(true),
+            (_, Some(why)) if why == FULL_SPEND_UNREAD => Err(Untold::Person(FULL_SPEND_UNREAD)),
+            _ => Ok(false),
         }
     }
 
@@ -1726,18 +1795,9 @@ impl CrewHub {
         message: String,
         why: &str,
     ) -> Result<(), Untold> {
-        let told = self.desk.store().line_told(None, Some(session), said).await;
-        if told.map_err(|e| format!("its line couldn't be read: {e:#}"))? {
-            return Ok(());
-        }
         let boss = service.agent_id.as_str();
-        if self.persons_to_settle(boss, session, hold).await {
-            return Err(Untold::Person(
-                "a question about it still waits on the person: only once that is settled",
-            ));
-        }
-        if self.person_drives(boss, session) {
-            return Err(Untold::Person("the person is driving it now"));
+        if self.said_already(boss, session, hold, said).await? {
+            return Ok(());
         }
         let action = Action::Nudge {
             to: Target::Session(session),
@@ -1768,8 +1828,7 @@ impl CrewHub {
         head: &str,
     ) -> Result<(), Untold> {
         let boss = service.agent_id.as_str();
-        if self.level_now(boss, o).0 != Level::Full || !self.is_open(work) || !self.runs(work, boss)
-        {
+        if !self.told_of_clean(service, o, work)? {
             return Ok(());
         }
         let pull = github::in_time(self.pull_now(service, pr)).await?;
@@ -1781,6 +1840,31 @@ impl CrewHub {
         let why = "Its review is clean.";
         self.wait_over(service, o, work, None, &said, message, why)
             .await
+    }
+
+    /// Whether `session`'s line says `said` already. Why it isn't to be said
+    /// now, while that is the person's to settle: something `boss` asks them
+    /// about it is open (the question of its `hold` apart), or they drive it.
+    async fn said_already(
+        &self,
+        boss: &str,
+        session: Uuid,
+        hold: Option<Uuid>,
+        said: &str,
+    ) -> Result<bool, Untold> {
+        let told = self.desk.store().line_told(None, Some(session), said).await;
+        if told.map_err(|e| format!("its line couldn't be read: {e:#}"))? {
+            return Ok(true);
+        }
+        if self.persons_to_settle(boss, session, hold).await {
+            return Err(Untold::Person(
+                "a question about it still waits on the person: only once that is settled",
+            ));
+        }
+        if self.person_drives(boss, session) {
+            return Err(Untold::Person("the person is driving it now"));
+        }
+        Ok(false)
     }
 
     /// Leaves it to `boss` to tell session `work` that its review `review`
@@ -1975,7 +2059,7 @@ impl CrewHub {
         let (service, o) = self
             .overseer_named(&c.boss)
             .ok_or_else(|| "its boss isn't running here".to_string())?;
-        let merging = match self.level_now(&c.boss, &o).0 == Level::Full {
+        let merging = match self.full_now(&c.boss, &o)? {
             true => Some(self.desk.merging(h.session, &c.boss).await),
             false => None,
         };
