@@ -27,7 +27,7 @@ use super::{beyond_title, blank, clip, fenced, first_line, handle, line, Told, T
 use crate::boss::person::{self, Via};
 use crate::boss::store::{
     BossStore, Conversation, Holder, ItemKind, ItemState, NewNotice, Notice, NoticeKind,
-    NoticeState, WorkItem,
+    NoticeState, Waited, WorkItem,
 };
 use crate::desk_crew::deliver::phone_of;
 
@@ -513,13 +513,18 @@ pub(super) fn carry_notice(item: &WorkItem, at: DateTime<Utc>) -> NewNotice {
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
         .map(|session| {
-            match item
+            let runs: Vec<&Waited> = item
                 .work
                 .iter()
-                .any(|w| w.session == session && w.told.is_some())
-            {
-                true => format!("the latest run of {session} (an earlier run of it was told)"),
-                false => session.to_string(),
+                .filter(|w| w.session == session && w.ended.is_some())
+                .collect();
+            match (
+                runs.last().is_some_and(|w| super::waits::owed(w)),
+                runs.iter().any(|w| w.told.is_some()),
+            ) {
+                (true, true) => format!("the latest run of {session} (an earlier run was told)"),
+                (false, _) => format!("an earlier run of {session} (its latest run was told)"),
+                (true, false) => session.to_string(),
             }
         })
         .collect();

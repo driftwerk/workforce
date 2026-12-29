@@ -1127,6 +1127,12 @@ async fn given_words(
     ids: &[&str],
 ) -> (Conversation, String) {
     let turn = crate::boss::newer_word::turn_id(c.id, store.begin_turn(c.id).await.unwrap());
+    gives_words(store, c, ids, &turn).await;
+    (store.conversation(c.id).await.unwrap().unwrap(), turn)
+}
+
+/// Gives the person's words `ids` to `c` as `give`.
+async fn gives_words(store: &dyn BossStore, c: &Conversation, ids: &[&str], give: &str) {
     let dedupes: Vec<String> = ids.iter().map(|id| format!("dm:{id}")).collect();
     let seqs: Vec<i64> = store
         .person_words(c.id, Utc::now() - Duration::hours(1))
@@ -1136,8 +1142,7 @@ async fn given_words(
         .filter(|n| dedupes.contains(&n.notice.dedupe))
         .map(|n| n.seq)
         .collect();
-    store.give(c.id, &seqs, &turn).await.unwrap();
-    (store.conversation(c.id).await.unwrap().unwrap(), turn)
+    store.give(c.id, &seqs, give).await.unwrap();
 }
 
 /// The person's request `id` to `c`, given to a turn that set the sessions
@@ -2613,11 +2618,23 @@ fn a_request_back_from_work_partly_told_says_whose_outcome_is_owed() {
     );
     assert!(
         rerun.text.contains(
-            "weren't told what the work of the latest run of s1 (an earlier run of it was \
-             told) came to;"
+            "weren't told what the work of the latest run of s1 (an earlier run was told) came \
+             to;"
         ) && rerun.text.contains("s1: green"),
         "{}",
         rerun.text
+    );
+    let earlier = asks::carry_notice(
+        &ask(vec![waited("s1", None), waited("s1", Some("pass"))]),
+        now,
+    );
+    assert!(
+        earlier.text.contains(
+            "weren't told what the work of an earlier run of s1 (its latest run was told) came \
+             to;"
+        ),
+        "{}",
+        earlier.text
     );
 }
 
@@ -3656,6 +3673,9 @@ mod table {
         },
         /// The turn's closing words to those it was given.
         Reply(&'static str),
+        /// The person's words of the requests `given` are given the turn in
+        /// a follow-up it takes.
+        Gives(&'static [usize]),
         /// Session `s`'s turn ends.
         End(usize),
         /// The last end of session `s` is given again.
@@ -3761,7 +3781,11 @@ mod table {
                 .unwrap()
                 .unwrap();
             let pending = self.store.pending(self.c.id, 40).await.unwrap();
-            pending.into_iter().find(|n| n.seq == seq).unwrap()
+            let end = pending.into_iter().find(|n| n.seq == seq).unwrap();
+            Notice {
+                gives: end.gives + 1,
+                ..end
+            }
         }
 
         /// Has the turn hear `end`, given it as `give`.
@@ -3791,6 +3815,13 @@ mod table {
                     let carried = self.ids(carried);
                     self.turn.work(|w| w.carried(carried));
                     self.given = self.ids(given);
+                }
+                Gives(given) => {
+                    let words: Vec<String> = given.iter().map(|m| format!("m{m}")).collect();
+                    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+                    let give = format!("{}:1", self.turn.id());
+                    gives_words(store, &self.c, &words, &give).await;
+                    self.given.extend(self.ids(given));
                 }
                 Close(at) => {
                     let ask = store.item(self.asks[at]).await.unwrap().unwrap();
@@ -3861,6 +3892,10 @@ mod table {
                 NotTaken => waits::untaken(store, &self.turn, FOLLOW_UP).await.unwrap(),
                 TurnEnd | Fails => {
                     let kept = matches!(event, TurnEnd);
+                    if !kept {
+                        let give = self.turn.id().to_string();
+                        waits::untaken(store, &self.turn, &give).await.unwrap();
+                    }
                     for ask in waits::turn_left(store, &self.turn, kept).await.unwrap() {
                         let now = store.now().await.unwrap();
                         assert!(store.close_item(&ask, "answered", now).await.unwrap());
@@ -4521,6 +4556,22 @@ mod table {
                     TurnEnd,
                 ],
                 &[Became::Back(Some(green)), Became::Back(None)],
+            ),
+            (
+                "M2: its session sent again once a follow-up gives another, named: still its",
+                &[
+                    given(&[0]),
+                    send(0),
+                    Gives(&[1]),
+                    send(0),
+                    tell(&[1], true, HOLDING, None),
+                    TurnEnd,
+                    NOTICES,
+                    End(0),
+                    about(0, green),
+                    TurnEnd,
+                ],
+                &[Became::Closes, Became::Closes],
             ),
             (
                 "M2: its session set going again beside another named: still its",

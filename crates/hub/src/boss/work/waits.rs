@@ -432,9 +432,9 @@ pub(crate) fn owed(w: &Waited) -> bool {
     w.ended.is_some() && w.told.is_none()
 }
 
-/// Whether `w`'s ended work is kept as more work is set going: its outcome
+/// Whether `w`'s ended work stays as more work is set going: its outcome
 /// still owed, or told of work tied to it, which may close it.
-fn kept(w: &Waited) -> bool {
+fn stays(w: &Waited) -> bool {
     owed(w) || (w.ended.is_some() && w.tied)
 }
 
@@ -450,7 +450,7 @@ fn reworked(ask: &WorkItem, each: impl Fn(&Waited) -> Waited) -> Option<WorkWait
 /// `ask` waiting on `going`'s session too, tied to it when `tied` or when
 /// the work going on there was already, its work counted from `since`: due
 /// at `due_at`, or later when it was due later already, and keeping the
-/// ended work it keeps ([`kept`]), of that session's too. None when it
+/// ended work that stays ([`stays`]), of that session's too. None when it
 /// doesn't take it on ([`takes`]).
 fn work_for(
     ask: &WorkItem,
@@ -477,7 +477,7 @@ fn work_for(
         work: ask
             .work
             .iter()
-            .filter(|w| (w.session != going.session || kept(w)) && (waiting || kept(w)))
+            .filter(|w| (w.session != going.session || stays(w)) && (waiting || stays(w)))
             .cloned()
             .chain(std::iter::once(Waited {
                 session: going.session.clone(),
@@ -618,12 +618,13 @@ fn tie(ask: &WorkItem, session: &str) -> Option<WorkWait> {
     })
 }
 
-/// `ask` with the person told `said` of what its work in `session`, ended
-/// by `end`, came to, where they weren't told of it yet.
+/// `ask` with the person told `said`, as a request keeps it ([`told_as`]),
+/// of what its work in `session`, ended by `end`, came to, where they
+/// weren't told of it yet.
 fn told_of(ask: &WorkItem, session: &str, end: &str, said: &str) -> Option<WorkWait> {
     reworked(ask, |w| Waited {
         told: w.told.clone().or_else(|| {
-            (w.session == session && w.ended.as_deref() == Some(end)).then(|| told_as(said))
+            (w.session == session && w.ended.as_deref() == Some(end)).then(|| said.to_string())
         }),
         ..w.clone()
     })
@@ -859,14 +860,16 @@ where
 }
 
 /// Puts back to wait on their work the requests released for `turn` by
-/// `give`, which it never took ([`unrelease`]).
+/// `give`, which it never took or never ran to its end ([`unrelease`]):
+/// what it told of them kept when that is the turn's own give, as it read
+/// it, and forgotten when it is a follow-up's, which it never read.
 pub(crate) async fn untaken(
     store: &dyn BossStore,
     turn: &crate::boss::closing::BossTurn,
     give: &str,
 ) -> Result<()> {
     let released = turn.work(|w| w.take_released(|r| r.give == give));
-    unrelease(store, &released, false).await
+    unrelease(store, &released, give == turn.id()).await
 }
 
 /// `now`, a request that was `was` before `n`, the end of `session`'s work,
@@ -1023,7 +1026,7 @@ pub(crate) async fn settle(store: &dyn BossStore, released: &[Released]) -> Resu
 /// Puts the work `released` heard end back to going on, when the turn that
 /// heard it was never kept, or never took the give that told it: the end
 /// given again ends it again. What the person was told of it is kept when
-/// `keep_told`, as by a turn that ran; a turn that never took the give
+/// `keep_told`, as by a turn that read the give; one that never took it
 /// told them nothing of it. A request closed or set waiting on other work
 /// meanwhile is let be.
 pub(crate) async fn unrelease(
