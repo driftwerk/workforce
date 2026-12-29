@@ -72,7 +72,7 @@ All of these rules are pure functions over what is already kept, so they are tes
 - **On Check now:** every login (of one kind, when the route is given `?kind=`) is read at once, and the backoff is ignored, except a Claude login that may be at its limit: it is said as last heard, that it wasn't checked and why, with `askAnyway`. A login heard within the last minute, Claude or Codex, is not read again; its last reading is reported.
 - **On Check anyway:** `POST /api/desk/accounts/check` reads one named login at its limit once, whether or not its reset is known, on the yes of the person who holds the hub, warned that it may be charged.
 - **Not read:**
-  - a Claude login that may be at its limit: a window last read at 100%, or a stop, until a minute after its reset, or until a later reading shows room. A stop that named its window but no reset counts for that window's length; one that named neither, for 5 hours, after which it is read as any login is;
+  - a Claude login that may be at its limit: a window last read at 100%, or a stop, until a minute after its reset, or until a later reading shows room;
   - an account whose sign-in is gone;
   - an account the provider turned away, until its re-check time (`REFUSED_RECHECK`). Check now does try it.
   - an account whose backoff has not run out.

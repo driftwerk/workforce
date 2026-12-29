@@ -43,9 +43,12 @@ impl InstallPool for DeskPool {
         person == self.owner
     }
 
-    fn cooling(&self, id: &str, until: DateTime<Utc>, at: DateTime<Utc>) {
+    fn cooling(&self, id: &str, until: DateTime<Utc>, at: DateTime<Utc>, reset_unsaid: bool) {
         if let Ok(id) = Uuid::parse_str(id) {
-            self.desk.hub_cooling(id, until, at);
+            match reset_unsaid {
+                true => self.desk.hub_cooling_unsaid(id, until, at),
+                false => self.desk.hub_cooling(id, until, at),
+            }
         }
     }
 

@@ -6,9 +6,7 @@
 //! last heard until its reset, or until a session on it reports room; the
 //! person can have it read all the same, warned that it may be charged
 //! ([`Desk::check_anyway`]), as after a provider reset it early, and nothing
-//! else can. A stop that said neither its window nor its reset counts for
-//! five hours; if it was the week's, the read after that may be charged.
-//! Desk can't know a limit of a login never read, signed in again, or
+//! else can. Desk can't know this of a login never read, signed in again, or
 //! used up elsewhere since it read with room: such a read may still be
 //! charged. When its answer says the plan's windows, they show the limit,
 //! which stops the next; one that says none shows nothing, and is made again

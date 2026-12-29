@@ -178,5 +178,5 @@ impl super::install_pool::InstallPool for DeskAccounts {
         self.person == Some(person)
     }
 
-    fn cooling(&self, _: &str, _: chrono::DateTime<Utc>, _: chrono::DateTime<Utc>) {}
+    fn cooling(&self, _: &str, _: chrono::DateTime<Utc>, _: chrono::DateTime<Utc>, _: bool) {}
 }

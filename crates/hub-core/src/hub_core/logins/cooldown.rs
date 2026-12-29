@@ -66,11 +66,21 @@ pub struct Refusal {
     pub recheck_at: DateTime<Utc>,
 }
 
+/// A login's cooldown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Cooldown {
+    until: DateTime<Utc>,
+    /// When the refusal that cooled it was last heard.
+    noted: DateTime<Utc>,
+    /// It is at its plan's limit, and `until` is not the plan's reset but
+    /// when a call here tries it again ([`UNKNOWN_RESET_COOLDOWN`]).
+    reset_unsaid: bool,
+}
+
 #[derive(Default)]
 pub struct CooldownStore {
-    /// Each cooling login: until when, and when the refusal that cooled it
-    /// was last heard.
-    cooling: RwLock<HashMap<LoginKey, (DateTime<Utc>, DateTime<Utc>)>>,
+    /// Each cooling login.
+    cooling: RwLock<HashMap<LoginKey, Cooldown>>,
     /// What each slot held when it was refused for good.
     dead: RwLock<HashMap<String, Dead>>,
     /// Each slot and value whose account refusal was news, until the value
@@ -93,7 +103,7 @@ impl CooldownStore {
             return;
         }
         use workforce_common::usage::{window_reach, Reach};
-        let until = match window_reach(signal.window.as_deref()) {
+        let (until, reset_unsaid) = match window_reach(signal.window.as_deref()) {
             // One model's weekly window spent: the login serves the others.
             Reach::Model(_) => {
                 tracing::info!(
@@ -107,15 +117,22 @@ impl CooldownStore {
             // month's). A report that finds a plan window spent is
             // re-read as that window's stop ([`super::limits`]); any other
             // cools the login briefly.
-            Reach::Credit => now + UNKNOWN_RESET_COOLDOWN,
-            Reach::Plan => signal
-                .resets_at
-                .filter(|reset| *reset > now)
-                .unwrap_or(now + UNKNOWN_RESET_COOLDOWN),
+            Reach::Credit => (now + UNKNOWN_RESET_COOLDOWN, false),
+            Reach::Plan => match signal.resets_at.filter(|reset| *reset > now) {
+                Some(reset) => (reset, false),
+                None => (now + UNKNOWN_RESET_COOLDOWN, true),
+            },
         };
         let mut cooling = self.cooling.write();
-        let entry = cooling.entry(key.clone()).or_insert((until, now));
-        *entry = (entry.0.max(until), entry.1.max(now));
+        let entry = cooling.entry(key.clone()).or_insert(Cooldown {
+            until,
+            noted: now,
+            reset_unsaid,
+        });
+        if until > entry.until {
+            (entry.until, entry.reset_unsaid) = (until, reset_unsaid);
+        }
+        entry.noted = entry.noted.max(now);
         tracing::warn!(
             kind = key.kind.label(),
             fingerprint = %key.fingerprint,
@@ -137,12 +154,18 @@ impl CooldownStore {
         key: &LoginKey,
         now: DateTime<Utc>,
     ) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
-        let (until, noted) = self.cooling.read().get(key).copied()?;
-        if until > now {
-            return Some((until, noted));
+        let kept = self.cooling.read().get(key).copied()?;
+        if kept.until > now {
+            return Some((kept.until, kept.noted));
         }
-        self.cooling.write().retain(|_, (until, _)| *until > now);
+        self.cooling.write().retain(|_, c| c.until > now);
         None
+    }
+
+    /// Whether `key` cools for its plan's limit with no reset said: until
+    /// when it cools is then only when a call here tries it again.
+    pub fn reset_unsaid(&self, key: &LoginKey) -> bool {
+        self.cooling.read().get(key).is_some_and(|c| c.reset_unsaid)
     }
 
     /// `key` was signed in again, or a call on it succeeded, at `since`: a
@@ -152,7 +175,7 @@ impl CooldownStore {
             .cooling
             .read()
             .get(key)
-            .is_some_and(|(_, noted)| *noted <= since);
+            .is_some_and(|c| c.noted <= since);
         if stale {
             self.cooling.write().remove(key);
             tracing::info!(
@@ -439,6 +462,7 @@ mod tests {
             Some(now + UNKNOWN_RESET_COOLDOWN),
             "not December"
         );
+        assert!(!store.reset_unsaid(&key("credit")), "not the plan's limit");
         let weekly = LimitSignal {
             status: LimitStatus::Rejected,
             resets_at: Some(now + TimeDelta::days(2)),
@@ -483,6 +507,15 @@ mod tests {
             Some(now + UNKNOWN_RESET_COOLDOWN),
             "a reset already past is no reset"
         );
+        assert!(store.reset_unsaid(&key("a")) && store.reset_unsaid(&key("b")));
+        // The reset, once one is said, is the plan's; and one said stands
+        // though a later refusal says none.
+        let week = now + TimeDelta::days(3);
+        for signal in [rejected(Some(week)), rejected(None)] {
+            store.note(&key("a"), &signal, now);
+            assert_eq!(store.until(&key("a"), now), Some(week));
+            assert!(!store.reset_unsaid(&key("a")));
+        }
     }
 
     #[test]

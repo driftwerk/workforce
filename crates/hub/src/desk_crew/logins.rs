@@ -147,7 +147,6 @@ mod tests {
         let now = Utc::now();
         let stopped = Standing {
             hit_at: Some(now - chrono::Duration::hours(6)),
-            hit_window: Some(10_080),
             ..Default::default()
         };
         assert_eq!(stopped.full_by(now), None);

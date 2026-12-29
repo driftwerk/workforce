@@ -58,9 +58,10 @@ pub trait InstallPool: Send + Sync {
     /// hub and Desk this is, never anyone else on it.
     fn serves(&self, person: uuid::Uuid) -> bool;
 
-    /// Account `id` is at its limit until `until`, as a call here found
-    /// at `at`.
-    fn cooling(&self, id: &str, until: DateTime<Utc>, at: DateTime<Utc>);
+    /// Account `id` is at its limit, as a call here found at `at`: until
+    /// `until`, or, when no reset was said (`reset_unsaid`), for nobody
+    /// knows how long, and a call here tries it again at `until`.
+    fn cooling(&self, id: &str, until: DateTime<Utc>, at: DateTime<Utc>, reset_unsaid: bool);
 
     /// A call here on account `id`, begun at `at`, succeeded: a stop it had
     /// from before then is over.

@@ -3752,6 +3752,43 @@ async fn the_hubs_own_calls_are_offered_the_accounts_default_first_and_tell_desk
     .await;
 }
 
+#[tokio::test]
+async fn a_hub_call_stopped_with_no_reset_said_holds_the_login_past_the_hubs_next_try() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, _) = reading_desk(
+            pool,
+            key_options(dir.path(), Arc::new(MemoryKeys::default())),
+        )
+        .await;
+        d.set_auto_switch(false).await.unwrap();
+        paste(&d, "Work", GOOD, true).await;
+        let next = paste(&d, "Next", USAGE, false).await;
+        let [a, _] = two_idle(&d, dir.path()).await;
+        let now = chrono::Utc::now();
+        let mins = chrono::Duration::minutes;
+        let offered = |d: &Desk| d.pool_accounts()[1].1;
+        // Tried again by the hub five minutes ago, and not heard of since.
+        d.hub_cooling_unsaid(next, now - mins(5), now - mins(20));
+        assert_eq!(offered(&d), None, "the hub's own calls try it as before");
+        d.check_usage(None).await;
+        assert_eq!(probes_on(dir.path(), USAGE), 0, "it may be the week's");
+        let moved = d.switch_account(a, Some(next), None).await;
+        assert!(matches!(moved, Err(DeskError::AtLimit(_))), "{moved:?}");
+        assert_eq!(probes_on(dir.path(), USAGE), 0);
+        // Refused again: passed over until the hub's next try, no longer.
+        d.hub_cooling_unsaid(next, now + mins(15), now);
+        assert_eq!(offered(&d), Some(now + mins(15)));
+        // A reset said is kept, whatever a later refusal leaves out.
+        let week = now + chrono::Duration::days(3);
+        d.hub_cooling(next, week, now);
+        assert_eq!(offered(&d), Some(week));
+        d.hub_cooling_unsaid(next, now + mins(16), chrono::Utc::now());
+        assert_eq!(offered(&d), Some(week));
+    })
+    .await;
+}
+
 /// A refusal Claude Code wrote at `at`, on the weekly window resetting at
 /// `resets`.
 fn weekly_refusal(
@@ -5617,13 +5654,13 @@ async fn a_switch_never_calls_a_login_at_its_limit_to_check_it() {
     .await;
 }
 
-/// `account` stopped on a limit two hours ago, neither its window nor its
+/// `account` stopped on a limit six hours ago, neither its window nor its
 /// reset said.
 fn stopped_with_no_reset_said(d: &Desk, account: Uuid) {
     let mut st = d.0.state.lock();
     let s = st.standing.entry(Some(account)).or_default();
     *s = crate::engine_accounts::Standing {
-        hit_at: Some(chrono::Utc::now() - chrono::Duration::hours(2)),
+        hit_at: Some(chrono::Utc::now() - chrono::Duration::hours(6)),
         ..Default::default()
     };
 }
@@ -5961,6 +5998,7 @@ async fn the_persons_yes_moves_every_session_and_calls_nothing() {
         .await;
         let work = paste(&d, "Work", GOOD, true).await;
         let extra = paste(&d, "Extra", EXTRA, false).await;
+        // Between hour 5 and day 7 of a stop that said no reset.
         stopped_with_no_reset_said(&d, extra);
         let ids = two_idle(&d, dir.path()).await;
         let person = crate::api::sessions_router(d.clone(), crate::testing::paired_desk());

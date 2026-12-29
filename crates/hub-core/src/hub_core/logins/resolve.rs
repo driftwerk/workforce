@@ -540,7 +540,7 @@ fn pooled(
         }
         if let Some((until, at)) = cooling(&login, cooldowns, now) {
             if account.full_until.is_none_or(|f| f < until) {
-                pool.cooling(&account.id, until, at);
+                pool.cooling(&account.id, until, at, cooldowns.reset_unsaid(key));
             }
             soonest = Some(soonest.map_or(until, |s| s.min(until)));
             continue;
@@ -1600,6 +1600,8 @@ mod tests {
         told: parking_lot::Mutex<Vec<(String, DateTime<Utc>)>>,
         /// When each was refused, as told.
         told_at: parking_lot::Mutex<Vec<DateTime<Utc>>>,
+        /// Whether each was told with no reset said.
+        told_unsaid: parking_lot::Mutex<Vec<bool>>,
         /// When each was last signed in or served, as Desk would say.
         cleared: parking_lot::Mutex<std::collections::HashMap<String, DateTime<Utc>>>,
         /// Which were told a call on them succeeded.
@@ -1615,6 +1617,7 @@ mod tests {
                 person: Uuid::parse_str(ALICE).unwrap(),
                 told: parking_lot::Mutex::new(Vec::new()),
                 told_at: parking_lot::Mutex::new(Vec::new()),
+                told_unsaid: parking_lot::Mutex::new(Vec::new()),
                 cleared: parking_lot::Mutex::new(std::collections::HashMap::new()),
                 served: parking_lot::Mutex::new(Vec::new()),
                 read: parking_lot::Mutex::new(Vec::new()),
@@ -1647,9 +1650,10 @@ mod tests {
         fn serves(&self, person: Uuid) -> bool {
             person == self.person
         }
-        fn cooling(&self, id: &str, until: DateTime<Utc>, at: DateTime<Utc>) {
+        fn cooling(&self, id: &str, until: DateTime<Utc>, at: DateTime<Utc>, unsaid: bool) {
             self.told.lock().push((id.into(), until));
             self.told_at.lock().push(at);
+            self.told_unsaid.lock().push(unsaid);
         }
         fn served(&self, id: &str, _at: DateTime<Utc>) {
             self.served.lock().push(id.into());
@@ -1843,6 +1847,23 @@ mod tests {
             pool.told_at.lock().clone(),
             vec![refused_at],
             "as of when it was refused, not now"
+        );
+        assert_eq!(pool.told_unsaid.lock().clone(), vec![false]);
+        // The next is refused with no reset said: Desk is told so, never
+        // that the limit ends when a call here tries it again.
+        let next = super::super::install_pool::login_key("gmail");
+        let unsaid = LimitSignal {
+            status: LimitStatus::Rejected,
+            resets_at: None,
+            window: None,
+        };
+        cooldowns.note(&next, &unsaid, Utc::now());
+        assert!(call(&pool).is_err());
+        let told: Vec<_> = pool.told.lock().iter().map(|(id, _)| id.clone()).collect();
+        let unsaid = pool.told_unsaid.lock().clone();
+        assert_eq!(
+            (told.last().map(String::as_str), unsaid.last()),
+            (Some("gmail"), Some(&true))
         );
         // Signed in again since (or a call on it succeeded): over here too.
         pool.cleared.lock().insert(

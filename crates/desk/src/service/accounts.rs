@@ -565,11 +565,17 @@ impl Desk {
         accounts
             .into_iter()
             .map(|a| {
-                // Full with no reset known: looked at again shortly.
-                let full = Self::full_now(&st, Some(a.id)).map(|until| {
-                    until.unwrap_or_else(|| Utc::now() + chrono::Duration::minutes(15))
-                });
-                let cleared = Self::standing_of(&st, Self::canonical(&st, Some(a.id))).cleared_at();
+                let now = Utc::now();
+                let standing = Self::standing_of(&st, Self::canonical(&st, Some(a.id)));
+                // Full with no reset known: looked at again shortly; by a
+                // stop of the hub's own, when the hub said it would.
+                let full = match standing.hub_tries_at(now) {
+                    Some(again_at) => Some(again_at).filter(|at| *at > now),
+                    None => standing
+                        .full(now)
+                        .map(|until| until.unwrap_or(now + chrono::Duration::minutes(15))),
+                };
+                let cleared = standing.cleared_at();
                 (a.id, full, cleared)
             })
             .collect()
@@ -630,6 +636,29 @@ impl Desk {
         until: chrono::DateTime<Utc>,
         at: chrono::DateTime<Utc>,
     ) {
+        self.hub_stopped(account, Ok(until), at);
+    }
+
+    /// [`Self::hub_cooling`], of a refusal that said no reset: the hub's own
+    /// calls try `account` again at `again_at`, and nothing says its limit
+    /// is over by then, so for Desk its reset isn't said.
+    pub fn hub_cooling_unsaid(
+        &self,
+        account: Uuid,
+        again_at: chrono::DateTime<Utc>,
+        at: chrono::DateTime<Utc>,
+    ) {
+        self.hub_stopped(account, Err(again_at), at);
+    }
+
+    /// `until`: when the limit resets, or (`Err`) when the hub tries again,
+    /// no reset said.
+    fn hub_stopped(
+        &self,
+        account: Uuid,
+        until: Result<chrono::DateTime<Utc>, chrono::DateTime<Utc>>,
+        at: chrono::DateTime<Utc>,
+    ) {
         let now = Utc::now();
         let at = at.min(now);
         {
@@ -640,12 +669,17 @@ impl Desk {
             if !Self::standing_of(&st, Some(account)).counts(at) {
                 return;
             }
-            // Already full until then as it reads now: nothing new.
-            if Self::standing_of(&st, Some(account))
-                .full(now)
-                .flatten()
-                .is_some_and(|t| t >= until)
-            {
+            // Already full until then as it reads now, or until a reset
+            // that was said when this says none: nothing new.
+            let full = Self::standing_of(&st, Some(account)).full_by(now);
+            let known = match until {
+                Ok(until) => full.and_then(|f| f.until).is_some_and(|t| t >= until),
+                Err(_) => {
+                    let s = Self::standing_of(&st, Some(account));
+                    full.is_some_and(|f| f.minutes.is_some() || s.hit_until.is_some())
+                }
+            };
+            if known {
                 return;
             }
             // Kept as the account's own: the call ran on its token.
@@ -654,16 +688,21 @@ impl Desk {
             // A later stop already kept stands; the same one told again
             // (the hub still cooling it) is nothing new.
             if standing.hit_at.is_some_and(|kept| kept > at)
-                || (standing.hit_at == Some(at) && standing.hit_until == Some(until))
+                || (standing.hit_at == Some(at)
+                    && (until.is_err() || standing.hit_until == until.ok()))
             {
                 return;
             }
             standing.hit_at = Some(at);
-            standing.hit_until = Some(until);
+            // A reset said before, and not yet passed, stands.
+            standing.hit_until = until.ok().or(standing.hit_until.filter(|u| *u > now));
             standing.hit_window = None;
+            standing.hub_stop = until
+                .err()
+                .map(|again_at| accounts::HubStop { at, again_at });
             Self::wrote_hit(&mut st, &raw, super::identities::Writer::Pool);
         }
-        tracing::info!(%account, %until, "the hub's own call found an account at its limit");
+        tracing::info!(%account, until = ?until.ok(), "the hub's own call found an account at its limit");
         // Told from wherever a login is resolved, which may have no runtime.
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             let desk = self.clone();
