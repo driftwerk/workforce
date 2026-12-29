@@ -13,7 +13,6 @@ use std::sync::Arc;
 
 use chrono::{DateTime, SubsecRound, Utc};
 use uuid::Uuid;
-use workforce_agent::security::monitor::carries_fence;
 use workforce_common::channels::desk::{dm_thread_channel, DESK_CHANNEL};
 use workforce_common::session::{Session, SessionStore, ThreadHit, ThreadHitCursor, ThreadSearch};
 use workforce_desk::conversations::{
@@ -34,7 +33,7 @@ use crate::gateway::GatewayState;
 
 pub(crate) mod summary;
 
-use summary::{Due, Summary};
+use summary::{Due, Kept};
 
 /// Whose threads a listing reads, and where: the person's, with the agent
 /// `speaker`, in its `store`, unread after `floor` on a hub that keeps read
@@ -56,7 +55,7 @@ struct Head {
     channel: String,
     session: String,
     updated_at: DateTime<Utc>,
-    summary: Option<Summary>,
+    summary: Option<Kept>,
 }
 
 /// The page `page` of the threads on messages of the person's DM that hold
@@ -64,8 +63,8 @@ struct Head {
 /// [`left_retired`](crate::desk_conversations::left_retired) on no page and
 /// in no count: a thread of working notes or notices alone, or of nothing
 /// yet, is none, whatever stands on its parent. Each says whether the agent
-/// answers in it now (`running`, by its session). With them, those of the
-/// page no summary was tried for yet, newest first.
+/// answers in it now (`running`, by its session). With them, the summaries
+/// due for those of the page, newest first.
 pub(crate) fn listed(
     r: &Reading<'_>,
     page: &ThreadsPage,
@@ -90,22 +89,20 @@ pub(crate) fn listed(
         })
         .filter_map(Result::transpose)
         .collect::<Result<Vec<_>, _>>()?;
-    let summaries: HashMap<String, (String, Option<Summary>)> = heads
-        .iter()
-        .map(|head| {
-            let parent = workforce_core::desk::dm_thread_parent(&head.channel).unwrap_or_default();
-            (
-                parent.to_string(),
-                (head.session.clone(), head.summary.clone()),
-            )
-        })
-        .collect();
+    let mut kept: HashMap<String, (String, Option<Kept>)> = HashMap::new();
     let mut listed = walk(heads, page, |head| {
         let parent = workforce_core::desk::dm_thread_parent(&head.channel).unwrap_or_default();
         match crate::desk_conversations::parent_in_dm(r.store, &dm.id, r.owner, parent)
             .map_err(internal)?
         {
-            true => thread(r, &head, parent, running(&head.session)),
+            true => Ok(
+                thread(r, &head, parent, running(&head.session))?.inspect(|_| {
+                    kept.insert(
+                        parent.to_string(),
+                        (head.session.clone(), head.summary.clone()),
+                    );
+                }),
+            ),
             false => Ok(None),
         }
     })?;
@@ -115,17 +112,13 @@ pub(crate) fn listed(
         let line = text.as_deref().and_then(first_line);
         t.name = line.map(|line| clip(line, THREAD_NAME_CHARS));
         t.line = line.map(|line| clip(line, THREAD_LINE_CHARS));
-        let Some((session, summary)) = summaries.get(&t.parent) else {
+        let Some((session, summary)) = kept.get(&t.parent) else {
             continue;
         };
-        t.summary = summary.as_ref().and_then(|s| s.text.clone());
+        t.summary = summary.as_ref().and_then(Kept::text).map(str::to_string);
         due.extend(
-            text.filter(|text| line.is_some() && summary.is_none() && !carries_fence(text))
-                .map(|text| Due {
-                    session: session.clone(),
-                    parent: t.parent.clone(),
-                    asked: clip(&text, summary::ASKED_CHARS),
-                }),
+            text.as_deref()
+                .and_then(|text| Due::of(session, &t.parent, text, summary.as_ref())),
         );
     }
     Ok((listed, due))
@@ -160,13 +153,13 @@ fn heads(store: &dyn SessionStore, owner: &str) -> eyre::Result<Vec<Head>> {
             channel: s.channel.clone(),
             session: s.id.clone(),
             updated_at: s.updated_at,
-            summary: Summary::of(&s),
+            summary: Kept::of(&s),
         };
         heads
             .entry(s.channel.clone())
             .and_modify(|h| {
                 h.updated_at = h.updated_at.max(s.updated_at);
-                h.summary = Summary::either(h.summary.take(), Summary::of(&s));
+                h.summary = Kept::either(h.summary.take(), Kept::of(&s));
                 if !s.is_sealed() {
                     h.session = s.id.clone();
                 }
@@ -763,4 +756,4 @@ fn excerpted(marked: &str) -> (String, String) {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -1259,6 +1259,10 @@ pub async fn mount(
             fallback: config.floor.fallback_providers,
         }));
     }
+    crate::desk_threads::summary::install(Arc::new(crate::floor::gists::HubModel {
+        state: Arc::clone(state),
+        fallback: config.floor.fallback_providers,
+    }));
     if !config.desk.enabled {
         // A boss hub's bosses of Desk groups elsewhere, each group's
         // conversation read through its person's paired Desk.

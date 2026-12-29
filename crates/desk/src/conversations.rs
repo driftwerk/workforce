@@ -261,9 +261,8 @@ pub struct Deleted {
 
 /// One thread on a message of the DM: its parent's id, how many replies it
 /// holds, when the last came, who has replied, and whether the agent is
-/// answering in it now; its name, a few words saying what it is about once
-/// they are written, its parent's whole first line, its latest reply, where
-/// it lives, what it waits on and what of it the person hasn't read.
+/// answering in it now; its name, its latest reply, where it lives, what it
+/// waits on and what of it the person hasn't read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Thread {
     pub parent: String,
@@ -272,7 +271,9 @@ pub struct Thread {
     pub authors: Vec<Author>,
     pub working: bool,
     pub name: Option<String>,
+    /// A few words saying what it is about, once written.
     pub summary: Option<String>,
+    /// Its parent's whole first line.
     pub line: Option<String>,
     pub snippet: Option<Snippet>,
     pub mark: Option<ThreadMark>,

@@ -622,6 +622,16 @@ pub const TURN_CONTENT_SCOPE: &str = "turn_content_scope";
 /// it: none of it is remembered, learned from or read elsewhere.
 pub const PERSONAL_READ_KEY: &str = "personal_read";
 
+/// The metadata key of a Desk thread's summary (DW-1333): the few words
+/// naming it, or that they couldn't be written, or the instance writing
+/// them ([`SessionStore::claim_store_owned`]).
+pub const THREAD_SUMMARY_KEY: &str = "desk_thread_summary";
+
+/// The metadata keys only the store writes, by claim and settlement
+/// ([`SessionStore::claim_store_owned`]): a whole session saved keeps what
+/// is stored of them, whatever it was read with, and a new one holds none.
+pub const STORE_OWNED: &[&str] = &[THREAD_SUMMARY_KEY];
+
 /// A conversation session between a user and an agent.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Session {
@@ -3656,6 +3666,61 @@ fn take_local_pass(metadata: &mut serde_json::Value, passes: u32, me: &str) -> b
     due
 }
 
+/// Claim `key` of `metadata` for `me`, as
+/// [`SessionStore::claim_store_owned`] does in a store no other process
+/// shares: a taker other than this process is one before a restart.
+fn claim_local(metadata: &mut serde_json::Value, key: &str, me: &str) -> bool {
+    let free = metadata.get(key).is_none_or(|held| {
+        held.get("taker")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|taker| taker != me)
+    });
+    if free {
+        apply_metadata_patch(
+            metadata,
+            serde_json::Map::from_iter([(key.to_string(), serde_json::json!({ "taker": me }))]),
+            &[],
+        );
+    }
+    free
+}
+
+/// Settle `me`'s claim on `key` of `metadata` as `value`, or give it up
+/// when none ([`SessionStore::settle_store_owned`]): whether it was `me`'s.
+fn settle_local(
+    metadata: &mut serde_json::Value,
+    key: &str,
+    me: &str,
+    value: Option<serde_json::Value>,
+) -> bool {
+    let ours = metadata
+        .get(key)
+        .and_then(|held| held.get("taker"))
+        .and_then(serde_json::Value::as_str)
+        == Some(me);
+    if ours {
+        match value {
+            Some(value) => apply_metadata_patch(
+                metadata,
+                serde_json::Map::from_iter([(key.to_string(), value)]),
+                &[],
+            ),
+            None => apply_metadata_patch(metadata, serde_json::Map::new(), &[key]),
+        }
+    }
+    ours
+}
+
+/// `incoming` metadata, a whole session's being saved, with the
+/// [`STORE_OWNED`] keys as `stored` holds them: none, for a session not
+/// stored yet (`Null`).
+pub(crate) fn store_owned(
+    incoming: serde_json::Value,
+    stored: &serde_json::Value,
+) -> serde_json::Value {
+    owning(incoming, stored, STORE_OWNED)
+}
+
 pub(crate) fn apply_metadata_patch(
     metadata: &mut serde_json::Value,
     patch: serde_json::Map<String, serde_json::Value>,
@@ -3912,6 +3977,23 @@ pub trait SessionStore: Send + Sync {
     /// [`Self::merge_metadata`], it writes between turns, never bumps the
     /// revision, and the pass it takes is the next turn's to save.
     fn take_pass(&self, session_id: &str, passes: u32) -> eyre::Result<bool>;
+
+    /// Claim the store-owned `key` ([`STORE_OWNED`]) of `session_id` for
+    /// this instance, as `{"taker": <instance>}`: `true` for exactly one
+    /// claimer, while the key is unset or holds the claim of an instance no
+    /// longer live. Like [`Self::take_pass`], it never bumps the revision,
+    /// and no save writes over it.
+    fn claim_store_owned(&self, session_id: &str, key: &str) -> eyre::Result<bool>;
+
+    /// Settle this instance's claim on the store-owned `key` of `session_id`
+    /// as `value`, or give it up when none: `false`, changing nothing, when
+    /// the key holds no claim of this instance's.
+    fn settle_store_owned(
+        &self,
+        session_id: &str,
+        key: &str,
+        value: Option<serde_json::Value>,
+    ) -> eyre::Result<bool>;
 
     /// Turns left unfinished by an instance other than this one — a crashed
     /// process, or one drained mid-turn by a rolling deploy. Our own records
@@ -4613,7 +4695,14 @@ impl SessionStore for InMemorySessionStore {
             .sessions
             .lock()
             .map_err(|e| eyre::eyre!("Lock poisoned: {}", e))?;
-        sessions.insert(session.id.clone(), session.clone());
+        let stored = sessions
+            .get(&session.id)
+            .map_or(serde_json::Value::Null, |s| s.metadata.clone());
+        let saved = Session {
+            metadata: store_owned(session.metadata.clone(), &stored),
+            ..session.clone()
+        };
+        sessions.insert(saved.id.clone(), saved);
         Ok(())
     }
 
@@ -4723,6 +4812,31 @@ impl SessionStore for InMemorySessionStore {
             .map_err(|e| eyre::eyre!("Lock poisoned: {}", e))?;
         Ok(sessions.get_mut(session_id).is_some_and(|session| {
             take_local_pass(&mut session.metadata, passes, &self.instance_id)
+        }))
+    }
+
+    fn claim_store_owned(&self, session_id: &str, key: &str) -> eyre::Result<bool> {
+        let mut sessions = self
+            .sessions
+            .lock()
+            .map_err(|e| eyre::eyre!("Lock poisoned: {}", e))?;
+        Ok(sessions
+            .get_mut(session_id)
+            .is_some_and(|session| claim_local(&mut session.metadata, key, &self.instance_id)))
+    }
+
+    fn settle_store_owned(
+        &self,
+        session_id: &str,
+        key: &str,
+        value: Option<serde_json::Value>,
+    ) -> eyre::Result<bool> {
+        let mut sessions = self
+            .sessions
+            .lock()
+            .map_err(|e| eyre::eyre!("Lock poisoned: {}", e))?;
+        Ok(sessions.get_mut(session_id).is_some_and(|session| {
+            settle_local(&mut session.metadata, key, &self.instance_id, value)
         }))
     }
 
@@ -5550,6 +5664,9 @@ impl JsonlSessionStore {
             let stored = self.cached(&session.id)?;
             let revision = next_revision(stored.as_ref().and_then(|s| s.loaded_revision));
             let shell = session.cached_message_count.is_some();
+            let stored_metadata = stored
+                .as_ref()
+                .map_or(serde_json::Value::Null, |s| s.metadata.clone());
             let (mut saved, was_merged) = match stored {
                 Some(stored) if shell || session.loaded_revision != stored.loaded_revision => {
                     (merged(stored, session, owned), !shell)
@@ -5557,6 +5674,7 @@ impl JsonlSessionStore {
                 _ => (session.clone(), false),
             };
             saved.loaded_revision = Some(revision);
+            saved.metadata = store_owned(std::mem::take(&mut saved.metadata), &stored_metadata);
             self.write_to_disk(&saved)?;
             let kept = was_merged.then(|| saved.clone());
             self.keep_cached(saved)?;
@@ -6193,6 +6311,31 @@ impl SessionStore for JsonlSessionStore {
             .unwrap_or(false))
     }
 
+    fn claim_store_owned(&self, session_id: &str, key: &str) -> eyre::Result<bool> {
+        self.hydrate_in_cache(session_id)?;
+        Ok(self
+            .rewrite(session_id, false, |session| {
+                let claimed = claim_local(&mut session.metadata, key, &self.instance_id);
+                Ok((claimed, claimed))
+            })?
+            .unwrap_or(false))
+    }
+
+    fn settle_store_owned(
+        &self,
+        session_id: &str,
+        key: &str,
+        value: Option<serde_json::Value>,
+    ) -> eyre::Result<bool> {
+        self.hydrate_in_cache(session_id)?;
+        Ok(self
+            .rewrite(session_id, false, |session| {
+                let settled = settle_local(&mut session.metadata, key, &self.instance_id, value);
+                Ok((settled, settled))
+            })?
+            .unwrap_or(false))
+    }
+
     fn interrupted_turns(&self) -> eyre::Result<Vec<InterruptedTurn>> {
         Ok(self
             .read_turn_records()?
@@ -6328,7 +6471,7 @@ impl SessionStore for JsonlSessionStore {
     fn seal_and_insert_successor(&self, sealed: &Session, successor: &Session) -> eyre::Result<()> {
         self.hydrate_in_cache(&sealed.id)?;
         self.change_stored(&sealed.id, |stored| {
-            stored.metadata = sealed.metadata.clone();
+            stored.metadata = store_owned(sealed.metadata.clone(), &stored.metadata);
             stored.updated_at = sealed.updated_at;
         })?;
         self.save(successor)
@@ -7937,6 +8080,88 @@ mod tests {
         assert!(got.is_sealed());
         assert_eq!(ids(&got), [asked.as_str()]);
         assert_eq!(reopened.find("c", "o").unwrap().unwrap().id, successor.id);
+    }
+
+    /// A store-owned key is claimed once, settled only by its taker, given
+    /// up for another claim, and kept by every whole save, however stale
+    /// the copy saved, sealing included; a new session holds none of it.
+    #[test]
+    fn a_store_owned_key_is_claimed_once_and_kept_by_every_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = JsonlSessionStore::new_as(dir.path(), "here").unwrap();
+        let memory = InMemorySessionStore::new_as("here");
+        let key = THREAD_SUMMARY_KEY;
+        for store in [&file as &dyn SessionStore, &memory] {
+            let mut stale = store.get_or_create("desk:thread:p", "o", "a").unwrap();
+            store.save(&stale).unwrap();
+            assert!(
+                !store.settle_store_owned(&stale.id, key, None).unwrap(),
+                "no claim"
+            );
+            assert!(store.claim_store_owned(&stale.id, key).unwrap());
+            assert!(
+                !store.claim_store_owned(&stale.id, key).unwrap(),
+                "claimed once"
+            );
+            assert!(
+                store.settle_store_owned(&stale.id, key, None).unwrap(),
+                "given up"
+            );
+            assert!(
+                store.claim_store_owned(&stale.id, key).unwrap(),
+                "claimed again"
+            );
+            let written = serde_json::json!({ "text": "A few words" });
+            assert!(store
+                .settle_store_owned(&stale.id, key, Some(written.clone()))
+                .unwrap());
+            assert!(!store.claim_store_owned(&stale.id, key).unwrap(), "settled");
+            assert!(!store.settle_store_owned(&stale.id, key, None).unwrap());
+
+            stale.add_user_message("later", None);
+            stale.metadata = serde_json::json!({ "desk_thread_summary": { "taker": "someone" } });
+            store.save(&stale).unwrap();
+            assert_eq!(
+                store.get(&stale.id).unwrap().unwrap().metadata[key],
+                written,
+                "a stale copy's save keeps it"
+            );
+            let mut fresh = store.get(&stale.id).unwrap().unwrap();
+            fresh.metadata = serde_json::json!({ "kept": true });
+            store.save(&fresh).unwrap();
+            let saved = store.get(&stale.id).unwrap().unwrap();
+            assert_eq!(saved.metadata[key], written, "so does a fresh one's");
+            assert_eq!(saved.metadata["kept"], true, "with the rest as it saved it");
+
+            let mut sealed = saved.clone();
+            sealed.metadata = serde_json::json!({});
+            let mut successor = sealed.successor();
+            successor.metadata = serde_json::json!({ "desk_thread_summary": { "text": "copied" } });
+            sealed.seal();
+            store
+                .seal_and_insert_successor(&sealed, &successor)
+                .unwrap();
+            assert_eq!(
+                store.get(&sealed.id).unwrap().unwrap().metadata[key],
+                written,
+                "sealing keeps it"
+            );
+            assert!(store
+                .get(&successor.id)
+                .unwrap()
+                .unwrap()
+                .metadata
+                .get(key)
+                .is_none());
+            assert!(!store.claim_store_owned("missing", key).unwrap());
+        }
+        let claimed = file.get_or_create("desk:thread:q", "o", "a").unwrap();
+        assert!(file.claim_store_owned(&claimed.id, key).unwrap());
+        let after = JsonlSessionStore::new_as(dir.path(), "after").unwrap();
+        assert!(
+            after.claim_store_owned(&claimed.id, key).unwrap(),
+            "a taker before a restart gave it up"
+        );
     }
 
     #[test]

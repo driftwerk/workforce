@@ -31,6 +31,7 @@ use crate::boss::inbox::{lane, Lane};
 use crate::boss::store::NoticeKind;
 use crate::desk_phones::caller_of;
 use crate::desk_surface::shown;
+use crate::desk_threads::summary;
 use crate::gateway::{AuthFailure, CallerContext, GatewayState};
 
 /// How many transcript entries one read of the store asks for: dialogue is
@@ -708,7 +709,11 @@ pub fn router(state: Arc<GatewayState>) -> axum::Router {
 /// [`router`] for `phone`: its person's conversations, whatever a request
 /// carries.
 pub(crate) fn phone_router(state: Arc<GatewayState>, phone: Phone) -> axum::Router {
-    workforce_desk::conversations::router(Arc::new(HubConversations(state, Some(phone))))
+    workforce_desk::conversations::router(Arc::new(HubConversations(
+        state,
+        Some(phone),
+        summary::installed(),
+    )))
 }
 
 /// Parents already found in a person's DM, by person, DM and message: a
@@ -1076,11 +1081,22 @@ pub(crate) fn desk_person(
 /// admin token names no person, so it reads none.
 ///
 /// On the routes built for a phone, every request is that phone's person's.
-pub(crate) struct HubConversations(Arc<GatewayState>, Option<Phone>);
+pub(crate) struct HubConversations(
+    Arc<GatewayState>,
+    Option<Phone>,
+    Option<Arc<summary::Summarist>>,
+);
 
 impl HubConversations {
     pub(crate) fn new(state: Arc<GatewayState>) -> Self {
-        Self(state, None)
+        Self(state, None, summary::installed())
+    }
+
+    /// These conversations, their threads' summaries written by
+    /// `summarist`.
+    #[cfg(test)]
+    pub(crate) fn summarised_by(self, summarist: Arc<summary::Summarist>) -> Self {
+        Self(self.0, self.1, Some(summarist))
     }
 
     /// The person a request is from, when they may read their
@@ -1100,10 +1116,6 @@ impl HubConversations {
     /// the retired ones ([`left_retired`]). A boss's say what each waits on,
     /// read from its family as it stands in the store every replica shares;
     /// what can't be read leaves them listed as any DM's are, none left out.
-    /// A few of those with no summary tried yet, none at work nor named by
-    /// their work, have theirs written after
-    /// ([`summary`](crate::desk_threads::summary)), for a later read; none
-    /// while the family can't be read, which says what is named.
     pub(crate) async fn listed(
         &self,
         owner: &str,
@@ -1136,21 +1148,15 @@ impl HubConversations {
         let (mut listed, due) = crate::desk_threads::listed(&reading, &page, |session| {
             service.live_turns.running(session)
         })?;
-        if let Ok(family) = &family {
-            let working = |parent: &str| {
-                listed
-                    .threads
-                    .iter()
-                    .any(|t| t.parent == parent && t.working)
+        if let Some(summarist) = &self.2 {
+            let due = match &family {
+                Ok(Some(family)) => Some(summary::chosen(due, |d| family.named(&d.parent))),
+                Ok(None) => Some(summary::chosen(due, |_| false)),
+                Err(_) => None,
             };
-            let due = crate::desk_threads::summary::chosen(due, |d| {
-                working(&d.parent) || family.as_ref().is_some_and(|f| f.named(&d.parent))
-            });
-            crate::desk_threads::summary::begin(
-                Arc::clone(&service.sessions),
-                crate::desk_threads::summary::light(Arc::clone(&service), owner),
-                due,
-            );
+            if let Some(due) = due {
+                summarist.begin(&service.sessions, agent, owner, due);
+            }
         }
         if let Ok(Some(family)) = &family {
             if let Err(e) = family
@@ -4039,5 +4045,146 @@ mod tests {
             1,
             "a thread's own rows are its own"
         );
+    }
+
+    /// A plain DM's two threads, with the gateway and the headers of their
+    /// person, on `scout`, whose model answers `reply`.
+    async fn summarised_dm(
+        reply: &str,
+    ) -> (
+        Arc<GatewayState>,
+        HeaderMap,
+        Vec<String>,
+        wiremock::MockServer,
+        tempfile::TempDir,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let (scout, llm) = crate::desk_attachments::tests::agent(
+            dir.path(),
+            "scout",
+            reply,
+            std::time::Duration::ZERO,
+        )
+        .await;
+        let (state, [(alice, token), _]) = crate::desk_attachments::tests::gateway(&scout);
+        let rows = threaded(scout.sessions.as_ref(), &alice, 2);
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
+        (state, headers, rows, llm, dir)
+    }
+
+    async fn summaries(
+        conversations: &HubConversations,
+        headers: &HeaderMap,
+    ) -> Vec<Option<String>> {
+        conversations
+            .threads(headers, None, "scout", ThreadsPage::default())
+            .await
+            .unwrap()
+            .threads
+            .into_iter()
+            .map(|t| t.summary)
+            .collect()
+    }
+
+    /// A listing never waits on its threads' summaries: they are written
+    /// after it, and shown on a read after that.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_listing_never_waits_on_its_threads_summaries() {
+        use crate::desk_threads::tests::Writer;
+        let (state, headers, _rows, _llm, _dir) = summarised_dm("Seen.").await;
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let writer = Writer::gated(
+            summary::Written::Text("Shipping the importer".into()),
+            Some(Arc::clone(&gate)),
+        );
+        let summarist = writer.summarist();
+        let conversations = HubConversations::new(state).summarised_by(Arc::clone(&summarist));
+        let first = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            summaries(&conversations, &headers),
+        )
+        .await
+        .expect("listed while its summaries are written");
+        assert_eq!(first, [None, None]);
+        gate.add_permits(2);
+        summarist.settled().await;
+        assert_eq!(
+            summaries(&conversations, &headers).await,
+            [
+                Some("Shipping the importer".to_string()),
+                Some("Shipping the importer".to_string())
+            ]
+        );
+    }
+
+    /// A listing has its threads summarised on the agent's own model, once
+    /// each, whatever reads it after.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_listing_has_its_threads_summarised_once_on_the_agents_model() {
+        let (state, headers, _rows, llm, _dir) = summarised_dm("Release notes review.").await;
+        let summarist = Arc::new(summary::Summarist::new(Arc::new(
+            crate::floor::gists::HubModel {
+                state: Arc::clone(&state),
+                fallback: false,
+            },
+        )));
+        let conversations = HubConversations::new(state).summarised_by(Arc::clone(&summarist));
+        assert_eq!(summaries(&conversations, &headers).await, [None, None]);
+        summarist.settled().await;
+        let asked = llm.received_requests().await.unwrap().len();
+        assert_eq!(asked, 2, "one call a thread");
+        for _ in 0..2 {
+            assert_eq!(
+                summaries(&conversations, &headers).await,
+                [
+                    Some("Release notes review".to_string()),
+                    Some("Release notes review".to_string())
+                ]
+            );
+            summarist.settled().await;
+        }
+        assert_eq!(llm.received_requests().await.unwrap().len(), asked);
+    }
+
+    /// A boss's thread named by its work's own name is never summarised;
+    /// the rest of its threads are.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_bosss_thread_named_by_its_work_is_never_summarised() {
+        use crate::desk_threads::tests::Writer;
+        let memory = Arc::new(crate::boss::store::MemoryBossStore::default());
+        let (listing, headers, rows, _dir) = retired_channels_are_on_no_page(memory).await;
+        let writer = Writer::new(summary::Written::Text("Some work".into()));
+        let summarist = writer.summarist();
+        let conversations =
+            HubConversations::new(Arc::clone(&listing.0)).summarised_by(Arc::clone(&summarist));
+        paged(
+            &conversations,
+            &headers,
+            workforce_desk::conversations::THREADS_MAX,
+        )
+        .await;
+        summarist.settled().await;
+        let asked = writer.asked.lock().clone();
+        let asked_of = |row: usize| asked.iter().any(|a| a.ends_with(&format!("\nrow {row}")));
+        assert!([1, 2, 3].into_iter().all(asked_of), "{asked:?}");
+        assert!(!asked_of(6), "the helper's named by its ask");
+        let listed = paged(
+            &conversations,
+            &headers,
+            workforce_desk::conversations::THREADS_MAX,
+        )
+        .await
+        .remove(0)
+        .threads;
+        let helped = listed.iter().find(|t| t.parent == rows[6]).unwrap();
+        assert_eq!(
+            (helped.name.as_deref(), helped.summary.as_deref()),
+            (Some("Importer"), None)
+        );
+        assert!(listed
+            .iter()
+            .filter(|t| t.parent != rows[6])
+            .all(|t| t.summary.as_deref() == Some("Some work")));
     }
 }

@@ -58,12 +58,12 @@ use crate::session::{
     appended, compute_stats, context_usage_for, coordination_score, delete_live_message,
     discarded_metadata_keys, format_excerpt_rows, is_searched, matches_every_term,
     message_to_transcript_entry, owning, paginate_entries, rank_search_results, reassigned_channel,
-    replies_to, scrub_message, scrub_messages, search_terms, tool_calls_for, ArchivePage,
-    DeletedMessage, InterruptedTurn, JournalEntry, MessageRole, Reassigned, RedactionStats,
-    Session, SessionAttachment, SessionContextType, SessionContextUsage, SessionExport,
-    SessionKind, SessionMessage, SessionSearchResult, SessionStats, SessionStore, SetAside,
-    SetAsideRows, SetAsideStale, ThreadHit, ThreadHitCursor, ThreadSearch, ToolCallRecord,
-    TranscriptEntry, TurnPrincipal, UnknownCursor, CARRYING_KEY, THREAD_HITS_MAX,
+    replies_to, scrub_message, scrub_messages, search_terms, store_owned, tool_calls_for,
+    ArchivePage, DeletedMessage, InterruptedTurn, JournalEntry, MessageRole, Reassigned,
+    RedactionStats, Session, SessionAttachment, SessionContextType, SessionContextUsage,
+    SessionExport, SessionKind, SessionMessage, SessionSearchResult, SessionStats, SessionStore,
+    SetAside, SetAsideRows, SetAsideStale, ThreadHit, ThreadHitCursor, ThreadSearch,
+    ToolCallRecord, TranscriptEntry, TurnPrincipal, UnknownCursor, CARRYING_KEY, THREAD_HITS_MAX,
 };
 
 mod embedded {
@@ -997,6 +997,76 @@ impl SessionStore for PostgresSessionStore {
         })
     }
 
+    /// One conditional statement, as [`Self::take_pass`]: a claim is
+    /// retaken once its taker's heartbeat is stale.
+    fn claim_store_owned(&self, session_id: &str, key: &str) -> Result<bool> {
+        let id = parse_uuid(session_id)?;
+        let key = key.to_string();
+        self.block_on(async move {
+            let mut conn = self.pool.get().await?;
+            let scoped = self.scope(&mut conn).await?;
+            let claimed = scoped
+                .execute(
+                    "UPDATE sessions
+                        SET metadata = jsonb_set(
+                                CASE WHEN jsonb_typeof(metadata) = 'object'
+                                     THEN metadata ELSE '{}'::jsonb END,
+                                ARRAY[$1::text], jsonb_build_object('taker', $2::text))
+                      WHERE id = $3 AND agent_id = $4 AND tenant_id = $5
+                        AND (metadata->($1::text) IS NULL
+                             OR (metadata->($1::text)->>'taker' <> $2::text
+                                 AND NOT EXISTS (
+                                     SELECT 1 FROM instance_heartbeats h
+                                      WHERE h.instance_id = metadata->($1::text)->>'taker'
+                                        AND h.last_seen >= now() - make_interval(secs => $6::double precision))))",
+                    &[
+                        &key,
+                        &self.instance_id,
+                        &id,
+                        &self.agent_id,
+                        &self.tenant_id(),
+                        &(HEARTBEAT_STALE_SECS as f64),
+                    ],
+                )
+                .await?;
+            scoped.finish().await?;
+            Ok(claimed == 1)
+        })
+    }
+
+    fn settle_store_owned(
+        &self,
+        session_id: &str,
+        key: &str,
+        value: Option<serde_json::Value>,
+    ) -> Result<bool> {
+        let id = parse_uuid(session_id)?;
+        let key = key.to_string();
+        self.block_on(async move {
+            let mut conn = self.pool.get().await?;
+            let scoped = self.scope(&mut conn).await?;
+            let settled = scoped
+                .execute(
+                    "UPDATE sessions
+                        SET metadata = CASE WHEN $3::jsonb IS NULL THEN metadata - $1::text
+                                            ELSE jsonb_set(metadata, ARRAY[$1::text], $3::jsonb) END
+                      WHERE id = $4 AND agent_id = $5 AND tenant_id = $6
+                        AND metadata->($1::text)->>'taker' = $2::text",
+                    &[
+                        &key,
+                        &self.instance_id,
+                        &value,
+                        &id,
+                        &self.agent_id,
+                        &self.tenant_id(),
+                    ],
+                )
+                .await?;
+            scoped.finish().await?;
+            Ok(settled == 1)
+        })
+    }
+
     fn live_turns(
         &self,
         session_ids: &[String],
@@ -1227,6 +1297,14 @@ impl SessionStore for PostgresSessionStore {
             let tx = conn.transaction().await?;
             self.bind_tenant(&tx).await?;
             let sealed_row = SessionRow::from_session(&sealed)?;
+            let stored: serde_json::Value = tx
+                .query_opt(
+                    "SELECT metadata FROM sessions WHERE id = $1 AND tenant_id = $2 FOR UPDATE",
+                    &[&sealed_row.id, &self.tenant_id()],
+                )
+                .await?
+                .map_or(serde_json::Value::Null, |row| row.get(0));
+            let sealed_metadata = store_owned(sealed_row.metadata.clone(), &stored);
             // Seal the predecessor first so the partial-unique index sees no
             // unsealed clash when the successor is inserted in the same tx.
             tx.execute(
@@ -1234,7 +1312,7 @@ impl SessionStore for PostgresSessionStore {
                      revision = revision + 1
                  WHERE id = $3 AND tenant_id = $4",
                 &[
-                    &sealed_row.metadata,
+                    &sealed_metadata,
                     &sealed.updated_at,
                     &sealed_row.id,
                     &self.tenant_id(),
@@ -1242,6 +1320,7 @@ impl SessionStore for PostgresSessionStore {
             )
             .await?;
             let row = SessionRow::from_session(&successor)?;
+            let successor_metadata = store_owned(row.metadata.clone(), &serde_json::Value::Null);
             tx.execute(
                 "INSERT INTO sessions
                  (id, tenant_id, agent_id, channel, owner, label, kind, context_type, created_at,
@@ -1263,7 +1342,7 @@ impl SessionStore for PostgresSessionStore {
                     &row.message_count,
                     &successor.model_override,
                     &row.compaction_history,
-                    &row.metadata,
+                    &successor_metadata,
                     &row.messages,
                     &row.sealed,
                     &row.seq,
@@ -2979,6 +3058,12 @@ impl PostgresSessionStore {
                     )
                 }
             };
+            let metadata = store_owned(
+                metadata,
+                &existing
+                    .as_ref()
+                    .map_or(serde_json::Value::Null, |cur| cur.get(7)),
+            );
 
             let saved = tx
                 .query_one(
@@ -4270,6 +4355,115 @@ pub(crate) mod tests {
             assert!(
                 theirs.try_claim_turn("s2", "u1", 60).unwrap(),
                 "claims are per-session"
+            );
+        })
+        .await;
+    }
+
+    /// A thread's summary is claimed by one replica of two at once, settled
+    /// only by its taker, kept by every save of the session however stale,
+    /// sealing included, and claimed again once its taker dies.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_store_owned_key_has_one_claimer_across_replicas_and_survives_saves() {
+        use crate::session::THREAD_SUMMARY_KEY as KEY;
+        with_embedded_pg_pool(|pool| async move {
+            PostgresSessionStore::with_pool(pool.clone(), "agent-a")
+                .await
+                .expect("run migrations");
+            let one = PostgresSessionStore::with_shared_pool_as(pool.clone(), "agent-a", "hub-1");
+            let two = PostgresSessionStore::with_shared_pool_as(pool.clone(), "agent-a", "hub-2");
+            one.heartbeat_instance().unwrap();
+            two.heartbeat_instance().unwrap();
+            let mut stale = one.get_or_create("desk:thread:p", "u1", "agent-a").unwrap();
+            one.save_refreshing(&mut stale).unwrap();
+
+            let (a, b) = tokio::join!(
+                tokio::task::spawn_blocking({
+                    let one = Arc::clone(&one);
+                    let id = stale.id.clone();
+                    move || one.claim_store_owned(&id, KEY).unwrap()
+                }),
+                tokio::task::spawn_blocking({
+                    let two = Arc::clone(&two);
+                    let id = stale.id.clone();
+                    move || two.claim_store_owned(&id, KEY).unwrap()
+                }),
+            );
+            let (a, b) = (a.unwrap(), b.unwrap());
+            assert!(a ^ b, "exactly one replica claims it: {a} {b}");
+            let (taker, other, taker_id) = if a {
+                (&one, &two, "hub-1")
+            } else {
+                (&two, &one, "hub-2")
+            };
+            assert!(
+                !taker.claim_store_owned(&stale.id, KEY).unwrap(),
+                "nor twice"
+            );
+            assert!(
+                !other.settle_store_owned(&stale.id, KEY, None).unwrap(),
+                "not its claim"
+            );
+
+            let mut later = taker.get(&stale.id).unwrap().unwrap();
+            stale.add_user_message("said meanwhile", None);
+            stale.metadata = serde_json::json!({ "desk_thread_summary": { "taker": "someone" } });
+            one.save(&stale).unwrap();
+            assert_eq!(
+                one.get(&stale.id).unwrap().unwrap().metadata[KEY]["taker"],
+                taker_id,
+                "a stale save keeps the claim"
+            );
+            let written = serde_json::json!({ "text": "A few words" });
+            assert!(taker
+                .settle_store_owned(&stale.id, KEY, Some(written.clone()))
+                .unwrap());
+            assert!(!other.claim_store_owned(&stale.id, KEY).unwrap(), "settled");
+
+            later.metadata = serde_json::json!({ "kept": true });
+            later.add_user_message("and an uncontended save", None);
+            taker.save(&later).unwrap();
+            let saved = one.get(&stale.id).unwrap().unwrap();
+            assert_eq!(saved.metadata[KEY], written, "every save keeps it");
+
+            let mut sealed = saved.clone();
+            sealed.metadata = serde_json::json!({});
+            let mut successor = sealed.successor();
+            successor.metadata = serde_json::json!({ "desk_thread_summary": { "text": "copied" } });
+            sealed.seal();
+            one.seal_and_insert_successor(&sealed, &successor).unwrap();
+            assert_eq!(
+                one.get(&sealed.id).unwrap().unwrap().metadata[KEY],
+                written,
+                "sealing keeps it"
+            );
+            assert!(one
+                .get(&successor.id)
+                .unwrap()
+                .unwrap()
+                .metadata
+                .get(KEY)
+                .is_none());
+
+            assert!(taker.claim_store_owned(&successor.id, KEY).unwrap());
+            assert!(
+                !other.claim_store_owned(&successor.id, KEY).unwrap(),
+                "a live taker keeps it"
+            );
+            pool.get()
+                .await
+                .unwrap()
+                .execute(
+                    "UPDATE instance_heartbeats
+                     SET last_seen = now() - make_interval(secs => $1::double precision)
+                     WHERE instance_id = $2",
+                    &[&((HEARTBEAT_STALE_SECS + 5) as f64), &taker_id],
+                )
+                .await
+                .unwrap();
+            assert!(
+                other.claim_store_owned(&successor.id, KEY).unwrap(),
+                "a dead taker gives it up"
             );
         })
         .await;
