@@ -30,6 +30,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+use workforce_common::open_files;
 
 use crate::pty::{Exit, Frame, Io, Pty, Screen, Spawn, Viewer};
 
@@ -309,6 +310,20 @@ pub fn pid_file(socket: &Path) -> PathBuf {
 pub async fn run(socket: &Path, token: &str) -> Result<()> {
     use tokio::signal::unix::{signal, SignalKind};
 
+    // Each running terminal takes three of them, and a Mac app starts with
+    // 256. Its terminals' programs get the original limit back.
+    match open_files::raise(open_files::SERVER) {
+        Ok(limit) => tracing::info!(
+            from = limit.from,
+            to = limit.to,
+            "the PTY holder's open files limit"
+        ),
+        Err(error) => tracing::warn!(
+            %error,
+            "the PTY holder's open files limit could not be raised; it may run out of open files"
+        ),
+    }
+
     // SAFETY: setsid has no preconditions; it fails harmlessly when this
     // process already leads a group.
     if unsafe { libc::setsid() } == -1 {
@@ -373,9 +388,11 @@ async fn connection(state: Arc<HolderState>, stream: UnixStream, cancel: Cancell
             &[],
         ))
         .await;
-    // This client's viewers (so, while it is attached, the holder leaves
-    // queries to it) and the tasks forwarding their output.
-    let mut attached: HashMap<Uuid, (Viewer, tokio::task::JoinHandle<()>)> = HashMap::new();
+    // The tasks forwarding each terminal's output to this client. Each has
+    // the client's viewer (so, while it is attached, the holder leaves
+    // queries to it), and with it the terminal: both go when the task ends,
+    // not when the client hangs up, which can be days later (DW-1335).
+    let mut attached: HashMap<Uuid, tokio::task::JoinHandle<()>> = HashMap::new();
     loop {
         let next = tokio::select! {
             _ = cancel.cancelled() => break,
@@ -420,21 +437,22 @@ async fn connection(state: Arc<HolderState>, stream: UnixStream, cancel: Cancell
                     .map(|e| (Arc::clone(&e.pty), e.exit.clone()));
                 match found {
                     Some((pty, exit)) => {
-                        if let Some((_, old)) = attached.remove(&id) {
-                            old.abort();
+                        if let Some(old) = attached.remove(&id) {
+                            detach(old).await;
                         }
+                        attached.retain(|_, task| !task.is_finished());
                         // Claimed, snapshotted and subscribed at once: output
                         // (a program's queries) can't fall between them.
                         let (viewer, first, rx) = pty.attach();
                         let task = tokio::spawn(forward(
                             Arc::clone(&state),
                             id,
-                            pty,
+                            (pty, viewer),
                             exit,
                             out.clone(),
                             (first, rx),
                         ));
-                        attached.insert(id, (viewer, task));
+                        attached.insert(id, task);
                         None
                     }
                     None => Some(Msg::Gone { id }),
@@ -478,12 +496,18 @@ async fn connection(state: Arc<HolderState>, stream: UnixStream, cancel: Cancell
             }
         }
     }
-    for (_, (viewer, task)) in attached {
-        task.abort();
-        drop(viewer);
+    for (_, task) in attached {
+        detach(task).await;
     }
     drop(out);
     let _ = writer.await;
+}
+
+/// Ends a task forwarding a terminal's output, its viewer gone once this
+/// returns.
+async fn detach(task: tokio::task::JoinHandle<()>) {
+    task.abort();
+    let _ = task.await;
 }
 
 fn pty_of(state: &HolderState, id: Uuid) -> Option<Arc<Pty>> {
@@ -518,6 +542,16 @@ fn spawn(
         },
     );
     tracing::info!(%id, ?pid, program = %spec.program.display(), "PTY holder started a terminal");
+    if let Ok(files) = open_files::used() {
+        if files.nearly_all() {
+            tracing::warn!(
+                open = files.open,
+                limit = files.limit,
+                terminals = state.ptys.lock().len(),
+                "the PTY holder is close to its open files limit; past it no session or terminal can start"
+            );
+        }
+    }
     Ok(pid)
 }
 
@@ -545,11 +579,12 @@ fn list(state: &HolderState) -> Vec<Held> {
 
 /// Sends one terminal's screen and then its output to a client, a fresh
 /// snapshot whenever the client falls behind, and its end — after which
-/// the holder forgets it, since a hub has seen it.
+/// the holder forgets it, since a hub has seen it. `_viewer` is the
+/// client's: it is attached for as long as this runs.
 async fn forward(
     state: Arc<HolderState>,
     id: Uuid,
-    pty: Arc<Pty>,
+    (pty, _viewer): (Arc<Pty>, Viewer),
     mut exit: watch::Receiver<Option<Exit>>,
     out: mpsc::Sender<Vec<u8>>,
     (first, mut rx): (Vec<Frame>, broadcast::Receiver<Frame>),
@@ -833,9 +868,19 @@ impl Holder {
             .await?;
         match answer {
             Msg::Spawned { pid, .. } => Ok(self.attach(id, pid, cols, rows, history, palette)),
-            Msg::Failed { error, .. } => eyre::bail!("{error}"),
+            Msg::Failed { error, .. } => Err(not_started(error)),
             other => eyre::bail!("unexpected answer {other:?}"),
         }
+    }
+
+    /// Has the holder forget every terminal that has ended: for a hub that
+    /// connects again while it runs, which has already counted what it lost
+    /// as ended and asks for none of it. Those running carry on.
+    pub async fn reap_ended(&self) -> Result<()> {
+        for ended in self.list().await?.iter().filter(|h| h.exited) {
+            self.reap(ended.id);
+        }
+        Ok(())
     }
 
     /// Takes back a terminal the holder kept: its screen comes with it.
@@ -886,6 +931,19 @@ impl Holder {
     /// Forgets a terminal that has ended.
     pub fn reap(&self, id: Uuid) {
         let _ = self.0.send(&Msg::Reap { id }, &[]);
+    }
+}
+
+/// Why the holder couldn't start a terminal, for the person: in plain words
+/// when it has no files left to open, what it said under them.
+fn not_started(error: String) -> eyre::Report {
+    let none_left = error.contains("Too many open files");
+    let said = eyre::eyre!(error);
+    match none_left {
+        true => said.wrap_err(
+            "Desk has too many terminals open to start another. Close sessions or terminals you don't need, then try again.",
+        ),
+        false => said,
     }
 }
 
@@ -1370,22 +1428,26 @@ pub(crate) mod tests {
 
     /// A holder in a process of its own, so that what it has open is its
     /// own and no other test's, and with the 256 files a Mac app may have.
-    struct OwnHolder {
+    pub(crate) struct OwnHolder {
         process: std::process::Child,
-        socket: PathBuf,
+        pub(crate) socket: PathBuf,
         _dir: tempfile::TempDir,
     }
 
     impl OwnHolder {
-        async fn start() -> Self {
+        pub(crate) async fn start() -> Self {
+            // Its hard limit too, so nothing it does gives it more.
+            Self::limited("ulimit -n 256").await
+        }
+
+        async fn limited(ulimit: &str) -> Self {
             let dir = tempfile::Builder::new()
                 .prefix("h")
                 .tempdir_in("/tmp")
                 .unwrap();
             let socket = dir.path().join("pty.sock");
-            // Its hard limit too, so nothing it does gives it more.
             let process = std::process::Command::new("/bin/sh")
-                .args(["-c", "ulimit -n 256 && exec \"$0\" \"$@\""])
+                .args(["-c", &format!("{ulimit} && exec \"$0\" \"$@\"")])
                 .arg(std::env::current_exe().unwrap())
                 .args([
                     "holder::tests::a_holder_in_a_process_of_its_own",
@@ -1414,7 +1476,7 @@ pub(crate) mod tests {
         }
 
         /// How many handles on terminals (`/dev/ptmx`) it has open.
-        fn handles(&self) -> usize {
+        pub(crate) fn handles(&self) -> usize {
             let pid = self.process.id();
             if let Ok(open) = std::fs::read_dir(format!("/proc/{pid}/fd")) {
                 return open
@@ -1432,7 +1494,17 @@ pub(crate) mod tests {
                 .count()
         }
 
-        /// The same, once there are none or 5 s have gone by.
+        /// How many of its threads are called `name`, where `/proc` says.
+        fn threads(&self, name: &str) -> Option<usize> {
+            let all = std::fs::read_dir(format!("/proc/{}/task", self.process.id())).ok()?;
+            let named = all
+                .filter_map(|t| std::fs::read_to_string(t.ok()?.path().join("comm")).ok())
+                .filter(|comm| comm.trim() == name)
+                .count();
+            Some(named)
+        }
+
+        /// [`Self::handles`], once there are none or 5 s have gone by.
         async fn handles_left(&self) -> usize {
             let until = tokio::time::Instant::now() + Duration::from_secs(5);
             while self.handles() > 0 && tokio::time::Instant::now() < until {
@@ -1529,12 +1601,108 @@ pub(crate) mod tests {
         for round in 0..ROUNDS {
             let all = open(&client, AT_ONCE).await.unwrap_or_else(|e| {
                 panic!(
-                    "after {} terminals had ended, a new one couldn't start ({} handles open): {e}",
+                    "after {} terminals had ended, a new one couldn't start ({} handles open): {e:#}",
                     round * AT_ONCE,
                     holder.handles()
                 )
             });
             close(&client, all).await;
         }
+    }
+
+    /// What ended with no hub attached is kept for the next one, which is
+    /// given its last output and its exit code; then nothing of it stays.
+    #[tokio::test]
+    async fn a_hub_that_comes_back_hears_how_a_terminal_ended_and_it_is_let_go() {
+        let holder = OwnHolder::start().await;
+        let client = Holder::connect(&holder.socket, TOKEN).await.unwrap();
+        let spec = sh("sleep 1; echo last words; exit 7");
+        let (pty, _exit) = client
+            .spawn(&spec, 80, 24, 100, json!({}), None)
+            .await
+            .unwrap();
+        client.close();
+        drop(pty);
+        let client = Holder::connect(&holder.socket, TOKEN).await.unwrap();
+        let until = tokio::time::Instant::now() + GONE_WITHIN;
+        let ended = loop {
+            let held = client.list().await.unwrap().remove(0);
+            if held.exited {
+                break held;
+            }
+            assert!(tokio::time::Instant::now() < until, "it never ended");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        // Kept for the hub to come: of its three handles the reading
+        // thread's is closed, and the writing thread's and the terminal's
+        // own stay for as long as anything holds the terminal.
+        assert_eq!(holder.handles(), 2);
+        if let Some(reading) = holder.threads("desk-pty-read") {
+            assert_eq!(reading, 0);
+            assert_eq!(holder.threads("desk-pty-write"), Some(1));
+        }
+        let (pty, exit) = client.adopt(&ended, 100, None);
+        let code = tokio::time::timeout(GONE_WITHIN, exit).await.unwrap();
+        assert_eq!(code.unwrap(), Some(7));
+        assert!(pty.text().contains("last words"), "{:?}", pty.text());
+        assert_eq!(holder.handles_left().await, 0);
+        assert!(client.list().await.unwrap().is_empty());
+    }
+
+    /// It raises its own limit as it starts, and what it runs has the one
+    /// it started with.
+    #[tokio::test]
+    async fn a_holder_runs_more_than_its_first_limit_allows_and_its_shells_keep_that_limit() {
+        // Three handles each: well past 256.
+        const TERMINALS: usize = 100;
+        let holder = OwnHolder::limited("ulimit -Sn 256").await;
+        let client = Holder::connect(&holder.socket, TOKEN).await.unwrap();
+        let spec = sh("echo soft=$(ulimit -Sn) hard=$(ulimit -Hn) up; read l");
+        let mut all = Vec::new();
+        for n in 0..TERMINALS {
+            let (pty, _exit) = client
+                .spawn(&spec, 80, 24, 100, json!({}), None)
+                .await
+                .unwrap_or_else(|e| panic!("terminal {n} couldn't start: {e:#}"));
+            all.push(pty);
+        }
+        let hard = std::process::Command::new("/bin/sh")
+            .args(["-c", "ulimit -Hn"])
+            .output()
+            .unwrap();
+        let hard = String::from_utf8(hard.stdout).unwrap();
+        let limits = format!("soft=256 hard={} up", hard.trim());
+        for pty in &all {
+            let text = wait_for(pty, "up").await;
+            assert!(text.contains(&limits), "{text:?}, not {limits:?}");
+        }
+    }
+
+    /// At its limit it says so in words the person can act on, what the
+    /// system said under them, and starts terminals again once some ended.
+    #[tokio::test]
+    async fn a_holder_with_no_files_left_says_so_plainly_and_recovers() {
+        let holder = OwnHolder::start().await;
+        let client = Holder::connect(&holder.socket, TOKEN).await.unwrap();
+        let spec = sh("read l");
+        let mut all = Vec::new();
+        let refused = loop {
+            match client.spawn(&spec, 80, 24, 100, json!({}), None).await {
+                Ok((pty, _exit)) => all.push(pty),
+                Err(e) => break e,
+            }
+            assert!(all.len() < 100, "its limit doesn't hold");
+        };
+        let said = refused.to_string();
+        assert!(said.contains("Close sessions or terminals"), "{said}");
+        assert!(!said.contains("os error"), "{said}");
+        let whole = format!("{refused:#}");
+        assert!(whole.contains("Too many open files"), "{whole}");
+        all.iter().for_each(Pty::kill);
+        assert_eq!(holder.handles_left().await, 0);
+        client
+            .spawn(&spec, 80, 24, 100, json!({}), None)
+            .await
+            .expect("there is room again");
     }
 }

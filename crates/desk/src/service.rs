@@ -2480,6 +2480,11 @@ impl Desk {
         match Holder::connect(&opts.socket, &opts.token).await {
             Ok(h) => {
                 tracing::info!("reconnected to the PTY holder");
+                // What ended while the link was down, which nobody was there
+                // to see: before anything new is started over this one.
+                if let Err(e) = h.reap_ended().await {
+                    tracing::warn!(error = %e, "the PTY holder kept the terminals that ended while this hub was away from it");
+                }
                 *self.0.holder.lock() = Some(h.clone());
                 Some(h)
             }
@@ -6864,7 +6869,7 @@ impl Desk {
                         .await;
                 }
                 self.claude_ended(r.id);
-                tracing::warn!(session = %r.id, engine = r.engine.as_str(), error = %e, "a session's CLI didn't start");
+                tracing::warn!(session = %r.id, engine = r.engine.as_str(), error = %format!("{e:#}"), "a session's CLI didn't start");
                 return Err(e);
             }
         };
@@ -10871,6 +10876,91 @@ mod tests {
                 .filter(|h| !h.exited && h.meta["session"].as_str() == Some(&s.id.to_string()))
                 .count();
             assert_eq!(running, 1, "one process for the conversation");
+        })
+        .await;
+    }
+
+    /// DW-1335: whether it starts or finds the holder again while it runs,
+    /// a hub that connects has every ended terminal let go of, and what
+    /// still runs carries on.
+    #[tokio::test]
+    async fn a_hub_that_connects_has_the_holder_let_go_of_all_that_ended() {
+        with_test_pool(build_pool, |pool| async move {
+            let own = crate::holder::tests::OwnHolder::start().await;
+            let dir = tempfile::tempdir().unwrap();
+            let mut opts = options(dir.path());
+            opts.holder = Some(HolderOptions {
+                socket: own.socket.clone(),
+                token: crate::holder::tests::TOKEN.into(),
+            });
+            DeskStore::migrate(&pool).await.unwrap();
+            let first_cancel = CancellationToken::new();
+            let first = Desk::start(
+                DeskStore::from_pool(pool.clone()),
+                opts.clone(),
+                Default::default(),
+                first_cancel.clone(),
+            )
+            .await
+            .unwrap();
+            let s = new_session(&first, dir.path()).await;
+            first.persisted().await;
+            let look = Holder::connect(&own.socket, crate::holder::tests::TOKEN)
+                .await
+                .unwrap();
+            let running = look.list().await.unwrap();
+            assert_eq!(running.len(), 1);
+            let live = own.handles();
+            // Six that end with no one attached to see it.
+            let end_unseen = || async {
+                let hub = Holder::connect(&own.socket, crate::holder::tests::TOKEN)
+                    .await
+                    .unwrap();
+                let spec = crate::pty::tests::sh("sleep 3");
+                for _ in 0..6 {
+                    hub.spawn(&spec, 80, 24, 100, Value::Null, None)
+                        .await
+                        .unwrap();
+                }
+                hub.close();
+                let ended = read_until(
+                    1000,
+                    || look.list(),
+                    |all| all.as_ref().unwrap().iter().filter(|h| h.exited).count() == 6,
+                )
+                .await
+                .unwrap();
+                assert_eq!(ended.iter().filter(|h| h.exited).count(), 6);
+            };
+            let all_let_go = || async {
+                let left = read_until(1000, || look.list(), |all| all.as_ref().unwrap().len() == 1)
+                    .await
+                    .unwrap();
+                assert_eq!(left[0].id, running[0].id, "only the session's is left");
+                assert!(!left[0].exited, "and it still runs");
+                let open = read_until(1000, || async { own.handles() }, |open| *open == live).await;
+                assert_eq!(open, live, "handles open");
+            };
+
+            end_unseen().await;
+            first_cancel.cancel();
+            let second = Desk::start(
+                DeskStore::from_pool(pool.clone()),
+                opts.clone(),
+                Default::default(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+            assert!(second.view(s.id).unwrap().live);
+            all_let_go().await;
+
+            // Its link goes while it runs on; the next use of it connects.
+            let link = second.0.holder.lock().clone().unwrap();
+            link.close();
+            end_unseen().await;
+            second.holder().await.unwrap();
+            all_let_go().await;
         })
         .await;
     }
