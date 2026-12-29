@@ -29,6 +29,7 @@ use std::sync::{Arc, LazyLock, Weak};
 use chrono::{DateTime, Utc};
 use parking_lot::RwLock;
 
+use super::cooldown::CoolsTo;
 use crate::vault::Vault;
 
 /// One of the person's Claude accounts, as the pool lists it: never its
@@ -58,9 +59,9 @@ pub trait InstallPool: Send + Sync {
     /// hub and Desk this is, never anyone else on it.
     fn serves(&self, person: uuid::Uuid) -> bool;
 
-    /// Account `id` is at its limit until `until`, as a call here found
-    /// at `at`.
-    fn cooling(&self, id: &str, until: DateTime<Utc>, at: DateTime<Utc>);
+    /// Account `id` is passed over until `until`, as a call here refused at
+    /// `at` found: `to` says whether that is when its limit resets.
+    fn cooling(&self, id: &str, until: DateTime<Utc>, at: DateTime<Utc>, to: CoolsTo);
 
     /// A call here on account `id`, begun at `at`, succeeded: a stop it had
     /// from before then is over.

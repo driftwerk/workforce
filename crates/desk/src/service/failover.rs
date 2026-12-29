@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
-use super::{identities, Desk, DeskError};
-use crate::crew::{By, Event, Kind, Party};
+use super::{identities, Desk, DeskError, MayCost};
+use crate::crew::{By, Event, Kind, Party, PartyKind};
 use crate::engine::Engine;
 use crate::engine_accounts::{self as accounts, AccountNeed, AccountToken, Probe, Side};
 use crate::model::SessionState;
@@ -24,11 +24,15 @@ use crate::model::SessionState;
 pub(super) const REFUSED_RECHECK: chrono::TimeDelta = chrono::TimeDelta::hours(1);
 /// How long a probe that found a login serving stands for further moves.
 const VERIFIED_FOR: Duration = Duration::from_secs(5 * 60);
-/// How long a login whose probe didn't answer is left out of moves, so
-/// each look at the needs doesn't wait on it again.
+/// How long a login whose probe failed is left out of moves, so each look
+/// at the needs doesn't wait on it again; and how long Desk first waits to
+/// check again one whose call taught nothing ([`Untaught`]).
 const UNCHECKED_FOR: Duration = Duration::from_secs(10 * 60);
+/// How long a session the person moved to a login at its limit is left there
+/// when no reset was said.
+const KEPT_AT_LIMIT_FOR: chrono::TimeDelta = chrono::TimeDelta::hours(5);
 /// The longest a probe may take.
-const PROBE_WAIT: Duration = Duration::from_secs(90);
+pub(super) const PROBE_WAIT: Duration = Duration::from_secs(90);
 /// The most moves one look at the needs makes: each login is tried once.
 const MOVES_AT_MOST: usize = 8;
 /// Where what the person was last told of no login having room is kept,
@@ -66,20 +70,167 @@ enum Why {
     Refused { at: DateTime<Utc>, reason: String },
 }
 
-/// What a probe of a login is for: a move to it, which a probe that didn't
-/// answer holds back, or a read of its plan alone, which holds nothing back.
+/// What a probe of a login is for: a move to it, the person's own by hand or
+/// another's (Desk's, a boss's), which a probe that didn't answer holds back,
+/// or a read of its plan alone, which holds nothing back;
+/// or either, made though the login may be at its limit: a move by hand from
+/// an app that can't show the warning, and a read the person had made, warned
+/// that it may be charged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Probing {
     Move,
+    HandMove,
+    OlderMove,
     Usage,
+    Anyway,
+}
+
+impl Probing {
+    pub(super) fn is_move(self) -> bool {
+        matches!(self, Self::Move | Self::HandMove | Self::OlderMove)
+    }
+
+    /// Whether a login that may be at its limit is called for it.
+    pub(super) fn may_cost(self) -> bool {
+        matches!(self, Self::OlderMove | Self::Anyway)
+    }
 }
 
 /// What reading a Claude login found: its name, what its probe said, and
 /// the plan's windows it reported.
+#[derive(Debug, Clone)]
 pub(super) struct Read {
     pub name: String,
     pub said: Probe,
     pub windows: Vec<crate::usage::LimitWindow>,
+}
+
+/// What [`Desk::call_claude`] came to: whether its call was made, and whether
+/// one that may have been charged taught nothing of the plan.
+struct Called {
+    read: Read,
+    made: bool,
+    taught_nothing: bool,
+}
+
+/// The last call made to check or read a plan: on which credential of it,
+/// when it ended, and what it found.
+#[derive(Debug)]
+pub(super) struct Probed {
+    raw: identities::Raw,
+    ended: Instant,
+    read: Read,
+    taught_nothing: bool,
+}
+
+/// A call that checked or read a login, may have been charged, and taught
+/// nothing of its plan; or a move's check after one that failed any other way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Untaught {
+    pub at: DateTime<Utc>,
+    /// Whether it served, though it said none of the plan's windows.
+    pub served: bool,
+    /// Until when no move but the person's own has it checked again.
+    pub until: DateTime<Utc>,
+    /// The checks before such moves that served so, and those that didn't
+    /// answer since anything on the login did.
+    pub answered: u32,
+    pub hung: u32,
+    /// Whether it was a move's check.
+    pub for_move: bool,
+    /// Whether Desk looked at the needs again once it was over.
+    pub woken: bool,
+}
+
+impl Untaught {
+    /// A call for what `by` says, just made at `now`, after `before`, the
+    /// login last heard serving at `ok_at`. Only a check before a move that
+    /// isn't the person's own makes the wait longer: 10 minutes, then 20, 40
+    /// and so on, to 4 hours, counted apart for each way it can go.
+    fn after(
+        before: Option<Self>,
+        by: Probing,
+        served: bool,
+        ok_at: Option<DateTime<Utc>>,
+        now: DateTime<Utc>,
+    ) -> Self {
+        let before = before.map(|b| match served || b.answered_since(ok_at) {
+            true => Self { hung: 0, ..b },
+            false => b,
+        });
+        let running =
+            before.filter(|b| b.served == served && now < b.until && !b.answered_since(ok_at));
+        let (mut answered, mut hung) = before.map_or((0, 0), |b| (b.answered, b.hung));
+        let count = match served {
+            true => &mut answered,
+            false => &mut hung,
+        };
+        let until = match running {
+            _ if by == Probing::Move => {
+                *count = count.saturating_add(1);
+                now + Self::wait(*count)
+            }
+            Some(b) if by.is_move() => b.until.max(now + Self::wait(0)),
+            Some(b) => b.until,
+            None => now + Self::wait(0),
+        };
+        Self {
+            at: now,
+            served,
+            until,
+            answered,
+            hung,
+            for_move: by.is_move() || running.is_some_and(|b| b.for_move),
+            woken: false,
+        }
+    }
+
+    /// How long the wait is after `times` checks in a row.
+    fn wait(times: u32) -> chrono::TimeDelta {
+        const MOST: chrono::TimeDelta = chrono::TimeDelta::hours(4);
+        let first = chrono::TimeDelta::from_std(UNCHECKED_FOR).unwrap_or(MOST);
+        (first * (1 << times.saturating_sub(1).min(5))).min(MOST)
+    }
+
+    /// Whether it didn't answer, and the login served at `ok_at`, since.
+    fn answered_since(&self, ok_at: Option<DateTime<Utc>>) -> bool {
+        !self.served && ok_at.is_some_and(|ok| ok > self.at)
+    }
+
+    /// Whether it served so lately at `now` that moves go by it: as long as
+    /// a reading of a login's plan stands.
+    fn stands(&self, now: DateTime<Utc>) -> bool {
+        self.served && now < self.at + workforce_common::usage::READ_EVERY
+    }
+
+    /// Whether the login is left out of moves for it at `now`.
+    fn holds_back(&self, ok_at: Option<DateTime<Utc>>, now: DateTime<Utc>) -> bool {
+        now < self.until
+            && match self.served {
+                true => !self.stands(now),
+                false => self.for_move && !self.answered_since(ok_at),
+            }
+    }
+
+    /// Whether its wait is over at `now`.
+    fn over(&self, ok_at: Option<DateTime<Utc>>, now: DateTime<Utc>) -> bool {
+        now >= self.until || self.answered_since(ok_at)
+    }
+}
+
+/// Why a probe said nothing, and whether its call may have been made.
+struct NoAnswer {
+    why: String,
+    called: bool,
+}
+
+impl NoAnswer {
+    fn uncalled(why: impl Into<String>) -> Self {
+        Self {
+            why: why.into(),
+            called: false,
+        }
+    }
 }
 
 /// One move a need asks for.
@@ -121,17 +272,42 @@ impl Desk {
     /// last few minutes. A login at its limit is marked full, and one turned
     /// away is marked so: either way nothing moves to it. Only Claude Code is
     /// probed: another engine's login has its sign-in read, as before.
+    ///
+    /// One that may be at its limit isn't called, and is refused, unless the
+    /// person said it `may` cost: then, its sign-in read, until when what is
+    /// moved there is left there. A move by hand from an app that can't warn
+    /// them is checked with a call, and goes where that serves.
     pub(super) async fn verify_login(
         &self,
         engine: Engine,
         side: Option<Uuid>,
-    ) -> Result<(), DeskError> {
+        may: MayCost,
+    ) -> Result<Option<DateTime<Utc>>, DeskError> {
+        let by = match may == MayCost::OlderApp {
+            true => Probing::OlderMove,
+            false => Probing::HandMove,
+        };
+        self.verify_by(engine, side, may, by).await
+    }
+
+    /// [`Self::verify_login`], checked with a call for what `by` says.
+    async fn verify_by(
+        &self,
+        engine: Engine,
+        side: Option<Uuid>,
+        may: MayCost,
+        by: Probing,
+    ) -> Result<Option<DateTime<Utc>>, DeskError> {
         if engine != Engine::Claude {
             if let Some(id) = side {
                 let a = self.account_on(id, engine)?;
                 self.read_token(&a).await?;
             }
-            return Ok(());
+            return Ok(None);
+        }
+        let older = may == MayCost::OlderApp;
+        if let Some(full) = self.limit_on(side).filter(|_| !older) {
+            return self.past_limit(side, full, may).await;
         }
         {
             // A probe's word stands a few minutes, unless the login was
@@ -144,17 +320,26 @@ impl Desk {
                 && Self::full_now(&st, side).is_none()
                 && side.is_none_or(|id| !st.refused.contains_key(&id));
             if still {
-                return Ok(());
+                return Ok(None);
             }
         }
-        let Read { name, said, .. } = self.read_claude(side, Probing::Move).await?;
+        let Read { name, said, .. } = self.read_claude(side, by).await?;
         match said {
-            Probe::Serves => Ok(()),
+            // Served at its limit, extra usage paid for it.
+            Probe::Serves => match self.limit_on(side).filter(|_| !older) {
+                Some(full) => self.past_limit(side, full, may).await,
+                None => Ok(None),
+            },
+            Probe::Full if older => Err(DeskError::Conflict(format!(
+                "{name} is at its plan's limit too: nothing was moved to it"
+            ))),
             Probe::Full => {
                 tracing::info!(login = %name, "a login probed before a move is at its limit");
-                Err(DeskError::Conflict(format!(
-                    "{name} is at its plan's limit too: nothing was moved to it"
-                )))
+                let full = self.limit_on(side).unwrap_or(accounts::Full {
+                    until: None,
+                    minutes: None,
+                });
+                self.past_limit(side, full, may).await
             }
             Probe::Refused(why) => Err(DeskError::Conflict(format!(
                 "{name} was turned away: {why}. Nothing was moved to it"
@@ -166,6 +351,205 @@ impl Desk {
                 )))
             }
         }
+    }
+
+    /// [`Self::verify_login`] for the move `by` asked for: the person's own
+    /// (or nobody's named) as that is, any other as Desk's
+    /// ([`Self::verify_for_desk`]).
+    pub(super) async fn verify_move(
+        &self,
+        by: Option<&By>,
+        engine: Engine,
+        side: Option<Uuid>,
+        may: MayCost,
+    ) -> Result<Option<DateTime<Utc>>, DeskError> {
+        let theirs = by.is_none_or(|by| by.party.kind == PartyKind::You);
+        if theirs || may != MayCost::No {
+            return self.verify_login(engine, side, may).await;
+        }
+        self.verify_for_desk(engine, side).await.map(|()| None)
+    }
+
+    /// [`Self::verify_login`] for a move that isn't the person's own: Desk's
+    /// or a boss's. A login whose last check served but said none of the
+    /// plan's windows is moved to on that answer for as long as a reading
+    /// stands; then, as one that didn't answer, it is refused until its check
+    /// is due again. Calling it, which may be charged, waits longer each time
+    /// ([`Untaught`]).
+    pub(super) async fn verify_for_desk(
+        &self,
+        engine: Engine,
+        side: Option<Uuid>,
+    ) -> Result<(), DeskError> {
+        if engine == Engine::Claude && self.limit_on(side).is_none() {
+            let st = self.0.state.lock();
+            let now = Utc::now();
+            if Self::unchecked_at(&st, side, now) {
+                return Err(DeskError::Conflict(format!(
+                    "{} {}, and Desk waits before it checks again: nothing was moved to it",
+                    opening(&Self::login_called(&st, side)),
+                    Self::unchecked_said(&st, side, now),
+                )));
+            }
+            if Self::answer_stands(&st, side, now) {
+                return Ok(());
+            }
+        }
+        self.verify_by(engine, side, MayCost::No, Probing::Move)
+            .await
+            .map(drop)
+    }
+
+    /// Whether Claude login `side` served its last call, which taught nothing
+    /// of its plan, so lately that moves go by it; nothing heard since says
+    /// it can't serve.
+    pub(super) fn answer_stands(st: &super::State, side: Option<Uuid>, now: DateTime<Utc>) -> bool {
+        let raw = Self::raw_of(st, side);
+        Self::untaught(st, side)
+            .iter()
+            .any(|(on, untaught)| *on == raw && untaught.stands(now))
+            && st.verified.contains_key(&side)
+            && Self::standing_of(st, Self::canonical(st, side))
+                .held(now)
+                .is_none()
+            && side.is_none_or(|id| !st.refused.contains_key(&id))
+    }
+
+    /// The plan limit Claude login `side` may be at now.
+    pub(super) fn limit_on(&self, side: Option<Uuid>) -> Option<accounts::Full> {
+        let st = self.0.state.lock();
+        Self::standing_of(&st, Self::canonical(&st, side)).at_limit(Utc::now())
+    }
+
+    /// What a move to Claude login `side`, at its limit as `full` says, comes
+    /// to: refused, saying why and when it was last read, unless the person
+    /// said it `may` cost. Then its sign-in is read, nothing is
+    /// called, and it is until when what moves there is left there.
+    pub(super) async fn past_limit(
+        &self,
+        side: Option<Uuid>,
+        full: accounts::Full,
+        may: MayCost,
+    ) -> Result<Option<DateTime<Utc>>, DeskError> {
+        let now = Utc::now();
+        if may != MayCost::PersonSaidYes {
+            return Err(self.at_limit_said(side, full));
+        }
+        if let Some(id) = side {
+            let a = self.account_on(id, Engine::Claude)?;
+            if Self::refused_now(&self.0.state.lock(), id, now) {
+                return Err(DeskError::Conflict(format!(
+                    "{} was turned away by its provider: nothing was moved to it",
+                    a.name
+                )));
+            }
+            self.read_token(&a).await?;
+        }
+        Ok(Some(full.until.unwrap_or(now + KEPT_AT_LIMIT_FOR)))
+    }
+
+    /// Why nothing moves to Claude login `side`, at its limit as `full`
+    /// says, and when it was last read.
+    pub(super) fn at_limit_said(&self, side: Option<Uuid>, full: accounts::Full) -> DeskError {
+        let tz = self.timezone();
+        let st = self.0.state.lock();
+        let standing = Self::standing_of(&st, Self::canonical(&st, side));
+        let until = full
+            .until
+            .map(|u| format!(" until {}", when(u, tz)))
+            .unwrap_or_default();
+        DeskError::AtLimit(format!(
+            "{} is at its {}{until}. {}. A move there may use extra usage, which is charged, \
+             so nothing was moved to it: only the person can choose to",
+            opening(&Self::login_called(&st, side)),
+            full.window_name(),
+            last_heard(&standing, tz)
+        ))
+    }
+
+    /// "Extra is at its 5-hour limit until 9:00": why nothing lands on `side`.
+    pub(super) fn full_said(&self, side: Option<Uuid>, full: accounts::Full) -> String {
+        let until = full
+            .until
+            .map(|u| format!(" until {}", when(u, self.timezone())))
+            .unwrap_or_default();
+        format!(
+            "{} is at its {}{until}",
+            Self::login_called(&self.0.state.lock(), side),
+            full.window_name()
+        )
+    }
+
+    /// Session `id` wasn't moved to `to`, as `text` tells the person: one
+    /// line in Activity, that their roundup says too
+    /// ([`crate::crew::NOT_MOVED`]).
+    pub(super) fn tell_not_moved(&self, id: Uuid, to: Option<Uuid>, text: String) {
+        self.note(
+            Event::new(Kind::LoginMoved, Party::desk(), None, text).detail(serde_json::json!({
+                "to": { "id": to },
+                "sessions": [id],
+                "why": crate::crew::NOT_MOVED,
+            })),
+        );
+    }
+
+    /// The limit that keeps session `id` from being carried over to `to`
+    /// now, whatever was so when the move was asked for: what runs there may
+    /// be charged. None when the person's own yes was to this login, or
+    /// their move by hand there went past its limit, as an older app's does.
+    pub(super) fn bars_landing(
+        st: &super::State,
+        id: Uuid,
+        engine: Engine,
+        to: Option<Uuid>,
+    ) -> Option<accounts::Full> {
+        if engine != Engine::Claude {
+            return None;
+        }
+        let now = Utc::now();
+        let side = Self::canonical(st, to);
+        // Until the limit they knew of is over, as `at_limit` counts it.
+        let said_yes = st.kept_at_limit.get(&id).is_some_and(|(yes, until)| {
+            now < *until + workforce_common::usage::RESET_GRACE && Self::canonical(st, *yes) == side
+        });
+        if said_yes || st.older_moves.get(&id) == Some(&to) {
+            return None;
+        }
+        Self::standing_of(st, side).at_limit(now)
+    }
+
+    /// Another Claude login for a session whose own was removed, when the
+    /// one it was to move to can't take it: with room, and found serving.
+    /// One that isn't is marked so, and the next is tried.
+    pub(super) async fn room_instead(&self) -> Option<Uuid> {
+        for _ in 0..MOVES_AT_MOST {
+            let to = Self::first_with_room(&self.0.state.lock(), None)?;
+            match self.verify_for_desk(Engine::Claude, Some(to)).await {
+                Ok(()) => return Some(to),
+                Err(e) => {
+                    tracing::warn!(login = %to, error = %e, "a login wasn't moved to: it can't serve");
+                }
+            }
+        }
+        None
+    }
+
+    /// Whether the person moved session `id` to the login it is on knowing
+    /// it is at its limit, which hasn't reset since: Desk leaves it there,
+    /// unless its provider has turned that login away.
+    pub(super) fn kept_at_limit(st: &super::State, id: Uuid, now: DateTime<Utc>) -> bool {
+        st.kept_at_limit.get(&id).is_some_and(|(side, until)| {
+            let side = Self::canonical(st, *side);
+            now < *until
+                && Self::side_of_session(st, id) == Some(side)
+                && side.is_none_or(|login| !st.refused.contains_key(&login))
+        })
+    }
+
+    /// What login `side` is called.
+    pub(super) fn login_called(st: &super::State, side: Option<Uuid>) -> String {
+        side.and_then(|id| st.accounts.iter().find(|a| a.id == id))
+            .map_or_else(|| accounts::OWN_SIGN_IN.to_string(), |a| a.name.clone())
     }
 
     /// Account `id`, which must be `engine`'s.
@@ -188,12 +572,105 @@ impl Desk {
     /// has room (a stop or refusal from before is over); one at its limit
     /// is marked full; one turned away is marked so until it is re-checked;
     /// one that didn't answer before a move is left out of moves for a
-    /// while.
+    /// while. One that may be at its limit ([`accounts::Standing::at_limit`])
+    /// is called only for a move or a read by hand that may cost
+    /// ([`Probing::may_cost`]): with extra usage on, the call would be
+    /// charged, and nothing Desk has says for certain that it is off.
+    ///
+    /// One call at a time on each plan, whichever of its credentials is
+    /// read: who waited for one goes by what it found.
     pub(super) async fn read_claude(
         &self,
         side: Option<Uuid>,
         by: Probing,
     ) -> Result<Read, DeskError> {
+        if let Some(uncalled) = self.uncalled(side, by) {
+            return Ok(uncalled);
+        }
+        let asked = Instant::now();
+        let plan = {
+            let mut st = self.0.state.lock();
+            let side = Self::canonical(&st, side);
+            std::sync::Arc::clone(st.probing.entry(side).or_default())
+        };
+        let mut last = plan.lock().await;
+        // The call waited for may have found it at its limit.
+        if let Some(uncalled) = self.uncalled(side, by) {
+            return Ok(uncalled);
+        }
+        let raw = Self::raw_of(&self.0.state.lock(), side);
+        if let Some(just) = last.as_ref().filter(|p| p.ended >= asked) {
+            // One credential serving doesn't say that another of the plan's
+            // does; but where that call taught nothing of the plan, another
+            // for the same may be charged too, and isn't made.
+            let read = match just.raw == raw {
+                true => Some(just.read.clone()),
+                false if just.taught_nothing && !by.may_cost() => Some(Read {
+                    name: Self::login_called(&self.0.state.lock(), side),
+                    said: Probe::Failed(
+                        "Desk had just called the same plan and learned nothing of it".into(),
+                    ),
+                    windows: Vec::new(),
+                }),
+                false => None,
+            };
+            if let Some(read) = read {
+                if matches!(read.said, Probe::Failed(_)) && by.is_move() {
+                    self.leave_unchecked(side, &read.name, by);
+                }
+                return Ok(read);
+            }
+        }
+        let Called {
+            read,
+            made,
+            taught_nothing,
+        } = self.call_claude(side, by).await?;
+        // Only a call answers for who waited: they may have the yes this
+        // one hadn't.
+        *last = made.then(|| Probed {
+            raw,
+            ended: Instant::now(),
+            read: read.clone(),
+            taught_nothing,
+        });
+        Ok(read)
+    }
+
+    /// Login `side`, called `name`, didn't answer a move's check, made for
+    /// what `by` says: it is left out of moves for a while. Where a call on it
+    /// taught nothing before, the timer doesn't read it, so this one waits and
+    /// counts as one that didn't answer, and Desk looks again once it is over.
+    fn leave_unchecked(&self, side: Option<Uuid>, name: &str, by: Probing) {
+        let mut st = self.0.state.lock();
+        let now = Utc::now();
+        let ok_at = Self::standing_of(&st, Self::canonical(&st, side)).ok_at;
+        let untaught = Self::untaught(&st, side);
+        let hung: Vec<identities::Raw> = untaught
+            .iter()
+            .filter(|(_, u)| !u.served && now < u.until && !u.answered_since(ok_at))
+            .map(|(raw, _)| raw.clone())
+            .collect();
+        if hung.is_empty() && !untaught.is_empty() {
+            let raw = Self::raw_of(&st, side);
+            let before = untaught
+                .iter()
+                .find_map(|(on, untaught)| (*on == raw).then_some(*untaught));
+            let failed = Untaught::after(before, by, false, ok_at, now);
+            st.told_nothing.insert(raw, failed);
+        } else if hung.is_empty() {
+            st.unchecked
+                .insert(side, (Instant::now(), name.to_string()));
+        }
+        for raw in hung {
+            if let Some(untaught) = st.told_nothing.get_mut(&raw) {
+                untaught.for_move = true;
+            }
+        }
+    }
+
+    /// [`Self::read_claude`]'s call.
+    async fn call_claude(&self, side: Option<Uuid>, by: Probing) -> Result<Called, DeskError> {
         let (name, token) = match side {
             Some(id) => {
                 let a = self.account_on(id, Engine::Claude)?;
@@ -202,11 +679,19 @@ impl Desk {
             }
             None => (accounts::OWN_SIGN_IN.to_string(), None),
         };
+        // A stop may have been heard while its sign-in was read.
+        if let Some(uncalled) = self.uncalled(side, by) {
+            return Ok(Called {
+                read: uncalled,
+                made: false,
+                taught_nothing: false,
+            });
+        }
         let raw = Self::raw_of(&self.0.state.lock(), side);
         let out = self.probe_claude(token.as_ref()).await;
         let now = Utc::now();
         let said = out.as_deref().map_or_else(
-            |w| Probe::Failed(w.to_string()),
+            |no| Probe::Failed(no.why.clone()),
             accounts::claude_probe_said,
         );
         let limits = out.as_deref().ok().and_then(accounts::claude_probe_limits);
@@ -230,11 +715,17 @@ impl Desk {
                 {
                     let mut st = self.0.state.lock();
                     st.verified.remove(&side);
+                    let credit = out
+                        .as_deref()
+                        .is_ok_and(accounts::claude_probe_out_of_credit);
+                    let spent = Self::standing_of(&st, Self::canonical(&st, side))
+                        .plan_window_full(now)
+                        .filter(|_| credit);
                     let s = Self::standing_mut(&mut st, &raw);
                     if s.full(now).is_none() {
                         s.hit_at = Some(now);
-                        s.hit_until = None;
-                        s.hit_window = None;
+                        s.hit_until = spent.and_then(|full| full.until);
+                        s.hit_window = spent.and_then(|full| full.minutes);
                         Self::wrote_hit(&mut st, &raw, identities::Writer::Pool);
                     }
                 }
@@ -249,21 +740,57 @@ impl Desk {
                 }
                 Vec::new()
             }
-            Probe::Failed(_) => {
-                if by == Probing::Move {
-                    self.0
-                        .state
-                        .lock()
-                        .unchecked
-                        .insert(side, (Instant::now(), name.clone()));
-                }
-                Vec::new()
-            }
+            Probe::Failed(_) => Vec::new(),
         };
-        Ok(Read {
-            name,
-            said,
-            windows,
+        let served = said == Probe::Serves;
+        let taught_nothing = match &out {
+            Err(no) => no.called,
+            Ok(_) if served => !windows.iter().any(accounts::plans_own),
+            // An answer of nothing at all; any other error mostly never
+            // reached a model.
+            Ok(_) => said == Probe::Failed(accounts::NO_ANSWER.into()),
+        };
+        {
+            let mut st = self.0.state.lock();
+            if taught_nothing {
+                let before = Self::untaught(&st, side)
+                    .into_iter()
+                    .find_map(|(on, untaught)| (on == raw).then_some(untaught));
+                let ok_at = Self::standing_of(&st, Self::canonical(&st, side)).ok_at;
+                let untaught = Untaught::after(before, by, served, ok_at, now);
+                st.told_nothing.insert(raw, untaught);
+            } else if !matches!(said, Probe::Failed(_)) {
+                // It said how the login stands.
+                st.told_nothing.remove(&raw);
+                st.unchecked.remove(&side);
+            }
+        }
+        if !taught_nothing && by.is_move() && matches!(said, Probe::Failed(_)) {
+            self.leave_unchecked(side, &name, by);
+        }
+        Ok(Called {
+            read: Read {
+                name,
+                said,
+                windows,
+            },
+            made: true,
+            taught_nothing,
+        })
+    }
+
+    /// Claude login `side` as last heard, when it may be at its limit and so
+    /// isn't called for what `by` says.
+    fn uncalled(&self, side: Option<Uuid>, by: Probing) -> Option<Read> {
+        if by.may_cost() {
+            return None;
+        }
+        let st = self.0.state.lock();
+        let standing = Self::standing_of(&st, Self::canonical(&st, side));
+        standing.at_limit(Utc::now()).map(|_| Read {
+            name: Self::login_called(&st, side),
+            said: Probe::Full,
+            windows: standing.windows,
         })
     }
 
@@ -291,11 +818,11 @@ impl Desk {
 
     /// One `claude -p` call on `token` (none: the CLI's own sign-in), as a
     /// session's would run, and what it printed.
-    async fn probe_claude(&self, token: Option<&AccountToken>) -> Result<String, String> {
+    async fn probe_claude(&self, token: Option<&AccountToken>) -> Result<String, NoAnswer> {
         use tokio::io::AsyncWriteExt;
         let program = self
             .program_of(Engine::Claude)
-            .map_err(|e| e.to_string())?
+            .map_err(|e| NoAnswer::uncalled(e.to_string()))?
             .to_path_buf();
         let base = self.0.state.lock().session_env.clone();
         let mut env = self.with_added(&base);
@@ -305,7 +832,8 @@ impl Desk {
         env.remove(accounts::CLAUDE_TOKEN_ENV);
         // Its own folder: no project's settings or instructions are read.
         let cwd = self.0.opts.run_dir.join("probe");
-        std::fs::create_dir_all(&cwd).map_err(|_| "Desk couldn't make a folder to probe in")?;
+        std::fs::create_dir_all(&cwd)
+            .map_err(|_| NoAnswer::uncalled("Desk couldn't make a folder to probe in"))?;
         let mut cmd = match token {
             Some(_) => {
                 env.insert(
@@ -333,7 +861,7 @@ impl Desk {
                 .stderr(std::process::Stdio::piped())
                 .kill_on_drop(true)
                 .spawn()
-                .map_err(|_| "Claude Code couldn't be run".to_string())?;
+                .map_err(|_| NoAnswer::uncalled("Claude Code couldn't be run"))?;
             if let Some(mut stdin) = child.stdin.take() {
                 if let Some(token) = token {
                     let mut line = token.expose().as_bytes().to_vec();
@@ -341,14 +869,18 @@ impl Desk {
                     let _ = stdin.write_all(&line).await;
                 }
             }
-            child
-                .wait_with_output()
-                .await
-                .map_err(|_| "Claude Code couldn't be run".to_string())
+            child.wait_with_output().await.map_err(|_| NoAnswer {
+                why: "Claude Code couldn't be run".into(),
+                called: true,
+            })
         };
-        let out = tokio::time::timeout(PROBE_WAIT, run)
+        let wait = *self.0.probe_wait.lock();
+        let out = tokio::time::timeout(wait, run)
             .await
-            .map_err(|_| "Claude Code didn't answer in time".to_string())??;
+            .map_err(|_| NoAnswer {
+                why: "Claude Code didn't answer in time".into(),
+                called: true,
+            })??;
         let mut said = String::from_utf8_lossy(&out.stdout).into_owned();
         if said.trim().is_empty() {
             said = String::from_utf8_lossy(&out.stderr).into_owned();
@@ -402,13 +934,49 @@ impl Desk {
                 break;
             };
             tried.insert(step.need.clone());
-            if let Err(e) = self.verify_login(step.engine, step.to.id).await {
+            if let Err(e) = self.verify_for_desk(step.engine, step.to.id).await {
                 tracing::warn!(from = %step.from.name, to = %step.to.name, error = %e, "a login wasn't moved to: it can't serve");
                 continue;
             }
             self.move_off(step).await;
         }
         self.tell_no_room().await;
+    }
+
+    /// The person moved sessions `moved` to `engine`'s login `to` by hand,
+    /// from an app that can't warn them. Where that login may be at its
+    /// limit, they are told what it may cost, once for them all, as Desk
+    /// tells its own moves: what such an app does show.
+    pub(crate) fn older_app_moved(&self, engine: Engine, to: Option<Uuid>, moved: &[Uuid]) {
+        let Some(full) = self.limit_on(to).filter(|_| engine == Engine::Claude) else {
+            return;
+        };
+        let labels: Vec<(Uuid, String)> = moved
+            .iter()
+            .filter_map(|id| self.view(*id).ok())
+            .map(|v| (v.id, v.label().to_string()))
+            .collect();
+        if labels.is_empty() {
+            return;
+        }
+        let name = Self::login_called(&self.0.state.lock(), to);
+        let until = full
+            .until
+            .map(|u| format!(" until {}", when(u, self.timezone())))
+            .unwrap_or_default();
+        let text = format!(
+            "You moved {} to {name}, which is at its {}{until}: what runs there may use extra \
+             usage, which is charged.",
+            and_list(&told_apart(&labels)),
+            full.window_name(),
+        );
+        self.note(
+            Event::new(Kind::LoginMoved, Party::desk(), None, text).detail(serde_json::json!({
+                "to": { "id": to, "name": name },
+                "sessions": moved,
+                "why": "by_hand",
+            })),
+        );
     }
 
     /// The next move the needs ask for, not tried already.
@@ -478,9 +1046,11 @@ impl Desk {
     }
 
     /// The sessions of `engine` on `side` a move would take: not closed,
-    /// not in a terminal of their own, and not already moving (one waiting
-    /// for its turn to end is moved, and told of, once).
-    fn moving_off(st: &super::State, engine: Engine, side: Option<Uuid>) -> Vec<Uuid> {
+    /// not in a terminal of their own, not kept there by the person
+    /// ([`Self::kept_at_limit`]), and not already moving (one waiting for its
+    /// turn to end is moved, and told of, once).
+    pub(super) fn moving_off(st: &super::State, engine: Engine, side: Option<Uuid>) -> Vec<Uuid> {
+        let now = Utc::now();
         st.records
             .values()
             .filter(|r| {
@@ -490,6 +1060,7 @@ impl Desk {
                     && r.origin != crate::model::Origin::External
                     && Self::side_of_session(st, r.id) == Some(side)
                     && !st.switches.contains_key(&r.id)
+                    && !Self::kept_at_limit(st, r.id, now)
             })
             .map(|r| r.id)
             .collect()
@@ -541,7 +1112,7 @@ impl Desk {
             step.to.name
         ));
         let done = match self
-            .switch_all(step.engine, step.from.id, step.to.id, by)
+            .move_all_off(step.engine, step.from.id, step.to.id, by)
             .await
         {
             Ok(done) => done,
@@ -649,7 +1220,8 @@ impl Desk {
                     let mut key = Vec::new();
                     let mut parts = Vec::new();
                     for a in st.accounts.iter().filter(|a| a.engine == engine) {
-                        let full = Self::standing_of(&st, Some(a.id)).full_by(now);
+                        let standing = Self::standing_of(&st, Some(a.id));
+                        let full = standing.held(now);
                         // Turned away and not yet seen serving: so, until a
                         // probe or a turn on it says otherwise.
                         let (k, part) = match (st.refused.get(&a.id), full) {
@@ -679,7 +1251,11 @@ impl Desk {
                             ),
                             (None, None) if Self::unchecked_now(&st, Some(a.id)) => (
                                 "unchecked".into(),
-                                format!("{} didn't answer Desk's check just now", a.name),
+                                format!(
+                                    "{} {}",
+                                    a.name,
+                                    Self::unchecked_said(&st, Some(a.id), now)
+                                ),
                             ),
                             (None, None) => (
                                 "unusable".into(),
@@ -691,10 +1267,10 @@ impl Desk {
                     }
                     if engine == Engine::Claude && Self::unchecked_now(&st, None) {
                         key.push("own=unchecked".into());
-                        parts.push(
-                            "this computer's own sign-in didn't answer Desk's check just now"
-                                .into(),
-                        );
+                        parts.push(format!(
+                            "this computer's own sign-in {}",
+                            Self::unchecked_said(&st, None, now)
+                        ));
                     }
                     (
                         Some(format!("{}|{}", engine.as_str(), key.join("|"))),
@@ -720,11 +1296,66 @@ impl Desk {
         }
     }
 
-    /// Whether `side`'s last probe didn't answer, a short while ago.
+    /// Whether `side` is left out of moves until Desk checks it again: its
+    /// last check before one didn't answer, or served without saying the
+    /// plan's windows and is too old to go by.
     pub(super) fn unchecked_now(st: &super::State, side: Option<Uuid>) -> bool {
-        st.unchecked
+        Self::unchecked_at(st, side, Utc::now())
+    }
+
+    /// [`Self::unchecked_now`], at `now`.
+    pub(super) fn unchecked_at(st: &super::State, side: Option<Uuid>, now: DateTime<Utc>) -> bool {
+        let failed = st
+            .unchecked
             .get(&side)
-            .is_some_and(|(at, _)| at.elapsed() < UNCHECKED_FOR)
+            .is_some_and(|(at, _)| at.elapsed() < UNCHECKED_FOR);
+        failed || {
+            let ok_at = Self::standing_of(st, Self::canonical(st, side)).ok_at;
+            Self::untaught(st, side)
+                .iter()
+                .any(|(_, u)| u.holds_back(ok_at, now))
+        }
+    }
+
+    /// Why `side` is left out of moves at `now` ([`Self::unchecked_at`]),
+    /// after its name.
+    fn unchecked_said(st: &super::State, side: Option<Uuid>, now: DateTime<Utc>) -> &'static str {
+        let unsaid = Self::untaught(st, side)
+            .iter()
+            .any(|(_, u)| u.served && u.holds_back(None, now));
+        match unsaid {
+            true => "didn't say how much of its plan is left at Desk's last check",
+            false => "didn't answer Desk's last check",
+        }
+    }
+
+    /// Whether the wait after a call that taught nothing, a move's check or a
+    /// read, is over at `now` and moves may go to its login: true once for
+    /// each such call, so the needs are looked at again though nothing else
+    /// happens (the timer reads no such login).
+    pub(super) fn waits_over(st: &mut super::State, now: DateTime<Utc>) -> bool {
+        let seen: &super::State = st;
+        let over: Vec<identities::Raw> = seen
+            .told_nothing
+            .keys()
+            .filter(|raw| {
+                let Some(side) = Self::side_of_raw(seen, raw) else {
+                    return false;
+                };
+                let ok_at = Self::standing_of(seen, side).ok_at;
+                Self::untaught(seen, side)
+                    .iter()
+                    .any(|(on, u)| on == *raw && !u.woken && u.over(ok_at, now))
+                    && !Self::unchecked_at(seen, side, now)
+            })
+            .cloned()
+            .collect();
+        for raw in &over {
+            if let Some(untaught) = st.told_nothing.get_mut(raw) {
+                untaught.woken = true;
+            }
+        }
+        !over.is_empty()
     }
 }
 
@@ -740,6 +1371,38 @@ fn told_apart(labels: &[(Uuid, String)]) -> Vec<String> {
             },
         )
         .collect()
+}
+
+/// "Work", with its first letter as a sentence begins.
+pub(super) fn opening(name: &str) -> String {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .map_or_else(String::new, |c| c.to_uppercase().chain(chars).collect())
+}
+
+/// When a login at its limit was last heard of since it was signed in: when
+/// it stopped, if nothing was read since, and when its plan was last read, if
+/// it was.
+pub(super) fn last_heard(standing: &accounts::Standing, tz: chrono_tz::Tz) -> String {
+    let since_sign_in = |at: &DateTime<Utc>| {
+        standing
+            .signed_in_at
+            .is_none_or(|signed_in| *at >= signed_in)
+    };
+    let read = standing.read_at.filter(since_sign_in);
+    let stopped = standing
+        .hit_at
+        .filter(since_sign_in)
+        .filter(|hit| read.is_none_or(|read| *hit > read));
+    let plan = match read {
+        Some(read) => format!("Its plan was last read at {}", when(read, tz)),
+        None => "Its plan was never read".into(),
+    };
+    match stopped {
+        Some(hit) => format!("It stopped on a limit at {}. {plan}", when(hit, tz)),
+        None => plan,
+    }
 }
 
 /// "18:53" today, "Fri 16:00" within the week, "21 Nov 16:00" further.

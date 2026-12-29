@@ -306,6 +306,11 @@ pub enum DeskError {
     /// trying it again.
     #[error("{why}")]
     WorktreeTaken { why: String, holder: Option<Uuid> },
+    /// A move to a login that may be at its plan's limit, where it could use
+    /// extra usage: answered as a 409 with its own `code`, so a client warns
+    /// the person and asks again with their yes ([`MayCost::PersonSaidYes`]).
+    #[error("{0}")]
+    AtLimit(String),
     /// `session`, started for a ticket, runs, though what was asked with it
     /// wasn't all done.
     #[error("{why}")]
@@ -316,6 +321,19 @@ pub enum DeskError {
     TooLong { most: u32, why: String },
     #[error(transparent)]
     Internal(#[from] eyre::Report),
+}
+
+/// Whether what is asked for may use extra usage, which is charged. Only a
+/// move by hand makes it so: what Desk, an agent or a boss asks for never
+/// does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MayCost {
+    No,
+    /// A move by hand from an app that can't show the warning: checked with
+    /// a call, as it was before the warning, whatever the login's limit.
+    OlderApp,
+    /// The person's own yes, given once warned.
+    PersonSaidYes,
 }
 
 type Answer = oneshot::Sender<Value>;
@@ -1034,9 +1052,30 @@ struct State {
     /// it runs on the new one, why it moved: with the login it moves to, so
     /// a later move elsewhere is never told it.
     switch_notes: HashMap<Uuid, (Option<Uuid>, String)>,
-    /// Logins (`None`: the CLI's own sign-in) whose probe didn't answer, when
-    /// and their names: left out of moves for a while.
+    /// Logins (`None`: the CLI's own sign-in) whose probe before a move
+    /// failed, when and their names: left out of moves for a while. One whose
+    /// call taught nothing is in `told_nothing` instead.
     unchecked: HashMap<Option<Uuid>, (std::time::Instant, String)>,
+    /// Sessions the person moved to a login at its limit, warned that it may
+    /// use extra usage: to which, and until when Desk doesn't move them off.
+    kept_at_limit: HashMap<Uuid, (Option<Uuid>, DateTime<Utc>)>,
+    /// Waiting switches the person asked for by hand from an app that can't
+    /// warn them, to a login at its limit where a check served: to which.
+    older_moves: HashMap<Uuid, Option<Uuid>>,
+    /// Sessions of a removed account whose person was told that they wait
+    /// for a login with room.
+    waiting_told: HashSet<Uuid>,
+    /// Held over each call Desk makes to check or read a login, one at a time
+    /// for each plan, with what the last found ([`Desk::read_claude`]).
+    probing: HashMap<Option<Uuid>, Arc<tokio::sync::Mutex<Option<failover::Probed>>>>,
+    /// The last call to check or read each login that may have been charged
+    /// and taught nothing of its plan: it didn't answer (in time), or said
+    /// none of the plan's windows. A move's check since that failed any other
+    /// way too.
+    told_nothing: HashMap<identities::Raw, failover::Untaught>,
+    /// When each session's last turn began, as far as Desk heard since it
+    /// started.
+    turns_began: HashMap<Uuid, DateTime<Utc>>,
     /// Desk's last read of each login's plan ([`usage_reads`]).
     usage_tries: HashMap<usage_reads::ReadOf, usage_reads::Tried>,
     /// When the app last said its window is in front of the person
@@ -1444,6 +1483,8 @@ struct Inner {
     reader: Mutex<Option<Weak<dyn crew::Crew>>>,
     /// How long it may take ([`READ_LATER`]; shorter in tests).
     read_wait: Mutex<Duration>,
+    /// The longest a call to check or read a login may take.
+    probe_wait: Mutex<Duration>,
     /// Held while the accounts' needs are acted on.
     accounts_moving: tokio::sync::Mutex<()>,
     /// Desk's own moves off logins that can't serve, one run at a time,
@@ -1457,6 +1498,8 @@ struct Inner {
     usage_kick: tokio::sync::Notify,
     /// The accounts' standing as last written ([`accounts::STANDING`]).
     standing_kept: Mutex<Option<accounts::KeptStanding>>,
+    /// Held over each write of it, so an older one never lands last.
+    standing_writes: tokio::sync::Mutex<()>,
     /// The budgets and every subject's breaker.
     breakers: Mutex<breaker::BreakerRun>,
     /// Reads the local agents' spend for budgets: the hub's telemetry.
@@ -2325,12 +2368,14 @@ impl Desk {
             handoff: Default::default(),
             reader: Mutex::new(None),
             read_wait: Mutex::new(READ_LATER),
+            probe_wait: Mutex::new(failover::PROBE_WAIT),
             accounts_moving: tokio::sync::Mutex::new(()),
             failing_over: tokio::sync::Mutex::new(()),
             fail_over_again: std::sync::atomic::AtomicBool::new(false),
             usage_reads: tokio::sync::Mutex::new(()),
             usage_kick: tokio::sync::Notify::new(),
             standing_kept: Mutex::new(Some(kept_standing.clone())),
+            standing_writes: tokio::sync::Mutex::new(()),
             breakers: Mutex::new(breaker::BreakerRun::default()),
             agent_spend: Mutex::new(None),
             full_judge: Mutex::new(None),
@@ -3231,6 +3276,8 @@ impl Desk {
         }
         let began = std::time::Instant::now();
         let read = self.read_engine(engine, &program).await;
+        let was_out = self.engine_read(engine) == Some(engine::SignIn::Out);
+        let back_in = was_out && matches!(read.sign_in, engine::SignIn::In { .. });
         if engine == Engine::Claude {
             let own = match &read.sign_in {
                 engine::SignIn::Unknown => None,
@@ -3239,6 +3286,9 @@ impl Desk {
             self.own_identity_read(own);
         }
         self.0.engines.lock().insert(engine, read);
+        if engine == Engine::Claude && back_in {
+            self.own_signed_in_again(Utc::now());
+        }
         *last = Some(EngineRead {
             began,
             ended: std::time::Instant::now(),
@@ -5268,6 +5318,7 @@ impl Desk {
             st.deps.remove(&id);
             st.switch_by.remove(&id);
             st.switch_notes.remove(&id);
+            st.older_moves.remove(&id);
             st.live.remove(&id)
         };
         if let Some(live) = &live {
@@ -8321,7 +8372,11 @@ impl Desk {
             }),
             Hook::Woken => {
                 self.breaker_turn(id, false);
-                self.0.state.lock().turn_failures.remove(&id);
+                {
+                    let mut st = self.0.state.lock();
+                    st.turn_failures.remove(&id);
+                    st.turns_began.insert(id, Utc::now());
+                }
                 self.change(id, |r, l| {
                     r.state = SessionState::Working;
                     if let Some(l) = l {
@@ -8491,8 +8546,12 @@ impl Desk {
     /// A turn started on `p`: the person's own words when `person`.
     fn prompted(&self, id: Uuid, p: String, person: bool) {
         self.line_turn_started(id);
-        // Asked again: how its last turn failed is behind it.
-        self.0.state.lock().turn_failures.remove(&id);
+        {
+            // Asked again: how its last turn failed is behind it.
+            let mut st = self.0.state.lock();
+            st.turn_failures.remove(&id);
+            st.turns_began.insert(id, Utc::now());
+        }
         self.change(id, |r, l| {
             r.state = SessionState::Working;
             // What Desk said of a restart first is not what was asked.
@@ -8824,28 +8883,41 @@ impl Desk {
             identities::Waiting::Hit(id, hit.cloned(), now).wait(st);
             return None;
         }
-        // Only the plan's own window fills the account. A model's weekly
-        // window holds that model alone; extra usage or credits spent stops
-        // no plan session.
+        // It can't go on there, whatever the person said yes to. A yes to
+        // another login, where it moves as this turn ends, stands.
+        let kept_there = st.kept_at_limit.get(&id).is_some_and(|(side, _)| {
+            Self::side_of_raw(st, raw) == Some(Self::canonical(st, *side))
+        });
+        if kept_there {
+            st.kept_at_limit.remove(&id);
+        }
+        // The plan's own window fills the account, and extra usage spent says
+        // one is full. A model's weekly window holds that model alone.
         let mut crossed = None;
         match hit.map(|h| h.reach()) {
             Some(crate::limit::Reach::Credit) => {
-                // Extra usage is spent only once the plan's own windows are
-                // too: if the last reading shows one at 100%, the account is
-                // full on it; else (or no reading) it isn't.
-                let full = Self::standing_mut(st, raw).plan_window_full(now);
-                let Some(full) = full else {
-                    tracing::info!(session = %id, window = hit.and_then(|h| h.window.as_deref()), "a session stopped on extra usage; no plan window reads full");
+                // Extra usage is spent only once a window of the plan's own
+                // is too: the one last read at 100%, until it resets; else
+                // one not known, with no reset said. Never until the
+                // credit's own reset (the month's).
+                let standing = match Self::side_of_raw(st, raw) {
+                    Some(side) => Self::standing_of(st, side),
+                    None => Self::standing_mut(st, raw).clone(),
+                };
+                let full = standing.plan_window_full(now);
+                // Not when the plan is known to have room: then it says
+                // nothing of the plan, and holds nothing.
+                if full.is_none() && standing.plan_has_room(st.turns_began.get(&id).copied()) {
+                    tracing::info!(session = %id, "a session stopped on extra usage while its plan has room; the account isn't full");
                     return None;
-                };
-                tracing::info!(session = %id, "a session stopped on extra usage with a plan window full: the account is full");
-                let kind = match full.minutes {
-                    Some(300) => "five_hour",
-                    _ => "seven_day",
-                };
+                }
+                tracing::info!(session = %id, window = ?full.and_then(|f| f.minutes), "a session stopped on extra usage: the account is at its plan's limit");
                 crossed = Some(crate::limit::LimitHit {
-                    window: Some(kind.into()),
-                    resets_at: full.until,
+                    window: full.map(|f| match f.minutes {
+                        Some(300) => "five_hour".into(),
+                        _ => "seven_day".into(),
+                    }),
+                    resets_at: full.and_then(|f| f.until),
                     at: hit.and_then(|h| h.at),
                 });
             }
@@ -9072,7 +9144,7 @@ impl Desk {
                         }
                     } else {
                         // Words read as the plan's; the transcript names a
-                        // model's or extra usage: the account isn't full.
+                        // model's, which fills no account, or extra usage.
                         Self::undo_mark(&mut st, id);
                         Self::mark_session_hit(&mut st, id, &account, Some(&hit));
                     }

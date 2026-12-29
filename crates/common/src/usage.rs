@@ -111,7 +111,7 @@ pub enum ReadDue {
     /// Nothing was ever heard of it, or its plan never read.
     Never,
     /// A window at 100%, or a stop, holds it, with nothing heard for
-    /// [`READ_EVERY`]: a provider turns its read away.
+    /// [`READ_EVERY`].
     Full,
     /// A nearly full window with nothing heard for [`READ_EVERY`], or a
     /// reset of a nearly full window or a stop passed [`RESET_GRACE`] ago
@@ -180,7 +180,7 @@ pub enum Reach {
     /// One model's own weekly window (`opus`, `sonnet`): that model only.
     Model(&'static str),
     /// Extra usage, monthly credits or a spend cap: pay-as-you-go used up,
-    /// which stops no plan session.
+    /// which it only is once a window of the plan's own is.
     Credit,
 }
 

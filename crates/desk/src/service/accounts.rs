@@ -13,7 +13,7 @@ use chrono::Utc;
 use uuid::Uuid;
 
 use super::failover::Probing;
-use super::{Desk, DeskError, SIGN_IN_WAIT};
+use super::{Desk, DeskError, MayCost, SIGN_IN_WAIT};
 use crate::crew::{self, By};
 use crate::engine::{self, Engine};
 use crate::engine_accounts::{
@@ -565,11 +565,18 @@ impl Desk {
         accounts
             .into_iter()
             .map(|a| {
-                // Full with no reset known: looked at again shortly.
-                let full = Self::full_now(&st, Some(a.id)).map(|until| {
-                    until.unwrap_or_else(|| Utc::now() + chrono::Duration::minutes(15))
-                });
-                let cleared = Self::standing_of(&st, Self::canonical(&st, Some(a.id))).cleared_at();
+                let now = Utc::now();
+                let standing = Self::standing_of(&st, Self::canonical(&st, Some(a.id)));
+                // Full with no reset known: looked at again shortly; by a
+                // stop of the hub's own, when the hub said it would.
+                let full = match standing.hub_tries_at(now) {
+                    Some(again_at) => Some(again_at).filter(|at| *at > now),
+                    None => standing
+                        .full(now)
+                        .map(|until| until.unwrap_or(now + chrono::Duration::minutes(15))),
+                }
+                .max(standing.passed_over_until(now));
+                let cleared = standing.cleared_at();
                 (a.id, full, cleared)
             })
             .collect()
@@ -630,6 +637,88 @@ impl Desk {
         until: chrono::DateTime<Utc>,
         at: chrono::DateTime<Utc>,
     ) {
+        self.hub_stopped(account, Ok(until), at);
+    }
+
+    /// [`Self::hub_cooling`], of a refusal that said no reset: the hub's own
+    /// calls try `account` again at `again_at`, and nothing says its limit
+    /// is over by then, so for Desk its reset isn't said.
+    pub fn hub_cooling_unsaid(
+        &self,
+        account: Uuid,
+        again_at: chrono::DateTime<Utc>,
+        at: chrono::DateTime<Utc>,
+    ) {
+        self.hub_stopped(account, Err(again_at), at);
+    }
+
+    /// A call of the hub's own on `account` was refused at `at` because its
+    /// extra usage is spent, and is tried again at `again_at`: a window of
+    /// its plan is full, the one last read so, until it resets, else one
+    /// with no reset said. Where the plan was last read well below full, it
+    /// says nothing of the plan, and the account is only passed over.
+    pub fn hub_credit_spent(
+        &self,
+        account: Uuid,
+        again_at: chrono::DateTime<Utc>,
+        at: chrono::DateTime<Utc>,
+    ) {
+        let standing = Self::standing_of(&self.0.state.lock(), Some(account));
+        let full = standing.plan_window_full(Utc::now());
+        if full.is_none() && standing.plan_has_room(None) {
+            return self.hub_passes_over(account, again_at, at);
+        }
+        let full = full.and_then(|full| full.until);
+        self.hub_stopped(account, full.ok_or(again_at), at);
+    }
+
+    /// A call of the hub's own on `account` was refused at `at` for no limit
+    /// of its plan (a passing throttle), and is tried again at `until`: until
+    /// then nothing calls it or moves to it. That says nothing of the plan's
+    /// limit, so it is kept apart from any stop on it.
+    pub fn hub_passes_over(
+        &self,
+        account: Uuid,
+        until: chrono::DateTime<Utc>,
+        at: chrono::DateTime<Utc>,
+    ) {
+        let at = at.min(Utc::now());
+        {
+            let mut st = self.0.state.lock();
+            if !st.accounts.iter().any(|a| a.id == account)
+                || !Self::standing_of(&st, Some(account)).counts(at)
+            {
+                return;
+            }
+            let raw = super::identities::Raw::Account(account);
+            let standing = Self::standing_mut(&mut st, &raw);
+            // Told again (the hub still passing it over): nothing new.
+            if standing
+                .passed_over
+                .is_some_and(|p| p.at >= at && p.again_at >= until)
+            {
+                return;
+            }
+            standing.passed_over = Some(accounts::HubStop {
+                at,
+                again_at: until,
+            });
+        }
+        tracing::info!(%account, %until, "the hub's own call was refused on an account for no limit of its plan");
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            let desk = self.clone();
+            rt.spawn(async move { desk.accounts_moved().await });
+        }
+    }
+
+    /// `until`: when the limit resets, or (`Err`) when the hub tries again,
+    /// no reset said.
+    fn hub_stopped(
+        &self,
+        account: Uuid,
+        until: Result<chrono::DateTime<Utc>, chrono::DateTime<Utc>>,
+        at: chrono::DateTime<Utc>,
+    ) {
         let now = Utc::now();
         let at = at.min(now);
         {
@@ -640,12 +729,17 @@ impl Desk {
             if !Self::standing_of(&st, Some(account)).counts(at) {
                 return;
             }
-            // Already full until then as it reads now: nothing new.
-            if Self::standing_of(&st, Some(account))
-                .full(now)
-                .flatten()
-                .is_some_and(|t| t >= until)
-            {
+            // Already full until then as it reads now, or until a reset
+            // that was said when this says none: nothing new.
+            let full = Self::standing_of(&st, Some(account)).full_by(now);
+            let known = match until {
+                Ok(until) => full.and_then(|f| f.until).is_some_and(|t| t >= until),
+                Err(_) => {
+                    let s = Self::standing_of(&st, Some(account));
+                    full.is_some_and(|f| f.minutes.is_some() || s.hit_until.is_some())
+                }
+            };
+            if known {
                 return;
             }
             // Kept as the account's own: the call ran on its token.
@@ -654,16 +748,21 @@ impl Desk {
             // A later stop already kept stands; the same one told again
             // (the hub still cooling it) is nothing new.
             if standing.hit_at.is_some_and(|kept| kept > at)
-                || (standing.hit_at == Some(at) && standing.hit_until == Some(until))
+                || (standing.hit_at == Some(at)
+                    && (until.is_err() || standing.hit_until == until.ok()))
             {
                 return;
             }
             standing.hit_at = Some(at);
-            standing.hit_until = Some(until);
+            // A reset said before, and not yet passed, stands.
+            standing.hit_until = until.ok().or(standing.hit_until.filter(|u| *u > now));
             standing.hit_window = None;
+            standing.hub_stop = until
+                .err()
+                .map(|again_at| accounts::HubStop { at, again_at });
             Self::wrote_hit(&mut st, &raw, super::identities::Writer::Pool);
         }
-        tracing::info!(%account, %until, "the hub's own call found an account at its limit");
+        tracing::info!(%account, until = ?until.ok(), "the hub's own call found an account at its limit");
         // Told from wherever a login is resolved, which may have no runtime.
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             let desk = self.clone();
@@ -951,7 +1050,7 @@ impl Desk {
             }
             Err(e) => return Err(e),
         };
-        if by == Probing::Move || problem == accounts::SignInProblem::Gone {
+        if by.is_move() || problem == accounts::SignInProblem::Gone {
             self.sign_in_read(id, Some(problem));
         }
         Err(DeskError::Conflict(match problem {
@@ -1652,6 +1751,8 @@ impl Desk {
             let by = By::desk(&format!("{} was removed", a.name));
             {
                 let mut st = self.0.state.lock();
+                st.older_moves.remove(&s);
+                st.waiting_told.remove(&s);
                 st.switches.insert(s, to);
                 st.switch_by.insert(s, by.clone());
             }
@@ -1736,6 +1837,21 @@ impl Desk {
         to: Option<Uuid>,
         by: Option<By>,
     ) -> Result<SessionView, DeskError> {
+        self.switch_account_as(id, to, by, MayCost::No).await
+    }
+
+    /// [`Self::switch_account`]; to a login at its limit too once the person,
+    /// warned that it may use extra usage, said yes: nothing is called to
+    /// check it, and Desk leaves the session there until the limit resets.
+    /// From an app that can't warn them, a check that serves is enough
+    /// ([`MayCost::OlderApp`]).
+    pub(crate) async fn switch_account_as(
+        &self,
+        id: Uuid,
+        to: Option<Uuid>,
+        by: Option<By>,
+        may: MayCost,
+    ) -> Result<SessionView, DeskError> {
         let r = self.record(id)?;
         if engine::caps(r.engine, r.view).accounts != AccountsVia::Token {
             return Err(DeskError::Invalid(format!(
@@ -1755,14 +1871,32 @@ impl Desk {
         }
         // Never onto a login that can't serve: probed first. Staying on its
         // own, its sign-in is still read.
+        let mut kept = None;
         if r.account != to {
-            self.verify_login(r.engine, to).await?;
-        } else if let Some(to) = to {
-            let a = self.account(to)?;
-            self.read_token(&a).await?;
+            kept = self.verify_move(by.as_ref(), r.engine, to, may).await?;
+        } else {
+            if let Some(to) = to {
+                let a = self.account(to)?;
+                self.read_token(&a).await?;
+            }
+            // Going on where it stopped takes their yes as a move there does.
+            if may == MayCost::PersonSaidYes && r.engine == Engine::Claude {
+                if let Some(full) = self.limit_on(to) {
+                    kept = self.past_limit(to, full, may).await?;
+                }
+            }
         }
         {
             let mut st = self.0.state.lock();
+            match kept {
+                Some(until) => st.kept_at_limit.insert(id, (to, until)),
+                None => st.kept_at_limit.remove(&id),
+            };
+            st.older_moves.remove(&id);
+            st.waiting_told.remove(&id);
+            if may == MayCost::OlderApp && Self::bars_landing(&st, id, r.engine, to).is_some() {
+                st.older_moves.insert(id, to);
+            }
             st.switches.insert(id, to);
             // Said to be by whoever asked for it, when it is carried out.
             match &by {
@@ -1799,8 +1933,10 @@ impl Desk {
         loop {
             // Read each time: a switch asked for while one ran is its
             // asker's.
-            let by = asked
-                .take()
+            let given = asked.take();
+            // Nobody waits on an answer to it: what comes of it is told.
+            let waited = given.is_none();
+            let by = given
                 .or_else(|| self.0.state.lock().switch_by.get(&id).cloned())
                 .unwrap_or_else(|| By::desk("it moves to another account"));
             let Some(to) = self.0.state.lock().switches.get(&id).copied() else {
@@ -1833,11 +1969,7 @@ impl Desk {
             // stopped it.
             let held = !live && (r.account != to || limited) && self.held_untaken(id).await;
             if r.account == to && !hit_limit && !held {
-                let mut st = self.0.state.lock();
-                st.switches.remove(&id);
-                st.switch_by.remove(&id);
-                st.switch_notes.remove(&id);
-                drop(st);
+                Self::forget_switch(&mut self.0.state.lock(), id);
                 return self.view(id);
             }
             let when = match (held, r.state) {
@@ -1867,30 +1999,40 @@ impl Desk {
                     Err(e) => Err(e),
                 };
                 if let Err(e) = read {
-                    let mut st = self.0.state.lock();
-                    st.switches.remove(&id);
-                    st.switch_by.remove(&id);
-                    st.switch_notes.remove(&id);
-                    drop(st);
-                    if let Ok(view) = self.view(id) {
-                        self.announce(DeskEvent::Session {
-                            session: Box::new(view),
-                        });
+                    let why = format!(
+                        "Desk couldn't use {}'s sign-in",
+                        Self::login_called(&self.0.state.lock(), Some(to))
+                    );
+                    if self.didnt_land(id, &r, Some(to), &why, waited).await {
+                        continue;
                     }
                     return Err(e);
                 }
             }
             let from = r.account;
             // Why Desk moved it, when it did: told as it goes on.
-            let note = {
+            let landing = {
                 let mut st = self.0.state.lock();
-                st.switches.remove(&id);
-                st.switch_by.remove(&id);
-                // Only Desk's own move to where it now goes.
-                st.switch_notes
-                    .remove(&id)
-                    .filter(|(for_to, _)| *for_to == to)
-                    .map(|(_, note)| note)
+                // Its limit is looked at again as the move is made: it may
+                // have filled up while the move waited.
+                match Self::bars_landing(&st, id, r.engine, to) {
+                    Some(full) => Err(full),
+                    // Only Desk's own move to where it now goes.
+                    None => Ok(Self::forget_switch(&mut st, id)
+                        .filter(|(for_to, _)| *for_to == to)
+                        .map(|(_, note)| note)),
+                }
+            };
+            let note = match landing {
+                Ok(note) => note,
+                Err(full) => {
+                    let refused = self.at_limit_said(to, full);
+                    let why = self.full_said(to, full);
+                    if self.didnt_land(id, &r, to, &why, waited).await {
+                        continue;
+                    }
+                    return Err(refused);
+                }
             };
             self.change(id, |r, _| r.account = to);
             let restarted = match when {
@@ -1939,6 +2081,157 @@ impl Desk {
             }
             // A switch asked for while it restarted: carried out next.
         }
+    }
+
+    /// Session `id`'s switch is over: what it was to be told of it, and for
+    /// a move to which login.
+    fn forget_switch(st: &mut super::State, id: Uuid) -> Option<(Option<Uuid>, String)> {
+        st.switches.remove(&id);
+        st.switch_by.remove(&id);
+        st.older_moves.remove(&id);
+        st.waiting_told.remove(&id);
+        st.switch_notes.remove(&id)
+    }
+
+    /// Session `r` couldn't be carried over to `to` as its switch was made:
+    /// it is left where it is, and the needs are looked at again, so that
+    /// Desk moves it on if its own login can't serve. That never comes back
+    /// to `to`: a login full, or whose sign-in couldn't be read, is offered
+    /// to no move until it is heard to be otherwise.
+    ///
+    /// One whose own login was removed has none to be left on, and no need
+    /// says so: it goes to another with room (true: carry that out), or its
+    /// switch waits for the next change of the logins
+    /// ([`Self::drive_off_removed`]). True too when another switch was asked
+    /// for meanwhile.
+    ///
+    /// The person is told `why` once: of a session that waits so, and of a
+    /// move of their own that `waited` and is dropped.
+    async fn didnt_land(
+        &self,
+        id: Uuid,
+        r: &crate::model::SessionRecord,
+        to: Option<Uuid>,
+        why: &str,
+        waited: bool,
+    ) -> bool {
+        let label = self
+            .view(id)
+            .map_or_else(|_| "a session".to_string(), |v| v.label().to_string());
+        let (removed, asked_since) = {
+            let st = self.0.state.lock();
+            (Self::on_removed(&st, r), st.switches.get(&id) != Some(&to))
+        };
+        if asked_since {
+            return true;
+        }
+        if removed {
+            if r.engine != Engine::Claude {
+                return false;
+            }
+            let other = self.room_instead().await;
+            {
+                let mut st = self.0.state.lock();
+                // Unless another was asked for meanwhile.
+                if st.switches.get(&id) != Some(&to) {
+                    return true;
+                }
+                if other.is_some() {
+                    st.switches.insert(id, other);
+                    return true;
+                }
+                if !st.waiting_told.insert(id) {
+                    return false;
+                }
+            }
+            self.tell_not_moved(
+                id,
+                to,
+                format!(
+                    "{label} still runs on a login that was removed: {why}, and no other has \
+                     room. Desk moves it once one does."
+                ),
+            );
+            return false;
+        }
+        let (theirs, on) = {
+            let mut st = self.0.state.lock();
+            let theirs = waited
+                && st
+                    .switch_by
+                    .get(&id)
+                    .is_some_and(|by| by.party.kind == crate::crew::PartyKind::You);
+            Self::forget_switch(&mut st, id);
+            (theirs, Self::login_called(&st, r.account))
+        };
+        if theirs {
+            let text = format!("{label} wasn't moved as you asked: {why}, so it stayed on {on}.");
+            self.tell_not_moved(id, to, text);
+        }
+        if let Ok(view) = self.view(id) {
+            self.announce(DeskEvent::Session {
+                session: Box::new(view),
+            });
+        }
+        let desk = self.clone();
+        tokio::spawn(async move { desk.accounts_moved().await });
+        false
+    }
+
+    /// Whether the account session `r` runs on was removed.
+    fn on_removed(st: &super::State, r: &crate::model::SessionRecord) -> bool {
+        r.account
+            .is_some_and(|on| !st.accounts.iter().any(|a| a.id == on))
+    }
+
+    /// Carries out the switches still waiting of sessions whose account was
+    /// removed, their turns over: no login could take them until now.
+    fn drive_off_removed(&self) {
+        let waiting: Vec<Uuid> = {
+            let st = self.0.state.lock();
+            st.switches
+                .keys()
+                .filter_map(|id| st.records.get(id))
+                .filter(|r| {
+                    Self::on_removed(&st, r)
+                        && !matches!(
+                            r.state,
+                            SessionState::Starting | SessionState::Working | SessionState::Blocked
+                        )
+                })
+                .map(|r| r.id)
+                .collect()
+        };
+        for id in waiting {
+            self.drive_waiting_switch(id);
+        }
+    }
+
+    /// The first Claude account a move may go to now, the default before the
+    /// rest and one well under its plan before one nearly full, `besides`
+    /// apart.
+    pub(super) fn first_with_room(st: &super::State, besides: Option<Uuid>) -> Option<Uuid> {
+        let now = Utc::now();
+        let mut ordered: Vec<&accounts::Account> = st
+            .accounts
+            .iter()
+            .filter(|a| a.engine == Engine::Claude)
+            .collect();
+        ordered.sort_by_key(|a| !a.is_default);
+        let room: Vec<Option<Uuid>> = ordered
+            .iter()
+            .filter(|a| {
+                Some(a.id) != besides
+                    && st.signed_in_accounts.contains(&a.id)
+                    && !st.sign_in_problems.contains_key(&a.id)
+                    && !Self::refused_now(st, a.id, now)
+                    && !Self::unchecked_now(st, Some(a.id))
+                    && Self::standing_of(st, Some(a.id)).held(now).is_none()
+            })
+            .map(|a| Some(a.id))
+            .collect();
+        let used = Self::plans_used(&Self::effective_standing(st), now);
+        accounts::with_headroom(&room, &used).flatten()
     }
 }
 
@@ -2042,10 +2335,13 @@ impl Desk {
             if last.as_ref() == Some(&kept) {
                 return;
             }
-            *last = Some(kept.clone());
+            *last = Some(kept);
         }
-        let store = Arc::clone(&self.0.store);
+        let desk = self.clone();
         tokio::spawn(async move {
+            let _one = desk.0.standing_writes.lock().await;
+            // The newest, whichever change asked for this write.
+            let kept = desk.0.standing_kept.lock().clone();
             let value = match serde_json::to_value(&kept) {
                 Ok(v) => v,
                 Err(e) => {
@@ -2053,7 +2349,7 @@ impl Desk {
                     return;
                 }
             };
-            if let Err(e) = store.put_state(STANDING, &value).await {
+            if let Err(e) = desk.0.store.put_state(STANDING, &value).await {
                 tracing::warn!(error = %format!("{e:#}"), "couldn't keep accounts' standing");
             }
         });
@@ -2088,34 +2384,13 @@ fn sign_in_needs(st: &super::State) -> Vec<accounts::AccountNeed> {
 /// why, and the account Desk uses meanwhile (the first, the default first,
 /// signed in and neither turned away nor full).
 fn refused_needs(st: &super::State) -> Vec<accounts::AccountNeed> {
-    let mut ordered: Vec<&accounts::Account> = st
-        .accounts
-        .iter()
-        .filter(|a| a.engine == Engine::Claude)
-        .collect();
-    ordered.sort_by_key(|a| !a.is_default);
-    let now = Utc::now();
-    let used = Desk::plans_used(&Desk::effective_standing(st), now);
     let mut out: Vec<accounts::AccountNeed> = st
         .refused
         .iter()
         .filter_map(|(id, refused)| {
             let account = st.accounts.iter().find(|a| a.id == *id)?;
-            let room: Vec<Option<Uuid>> = ordered
-                .iter()
-                .filter(|a| {
-                    a.id != *id
-                        && st.signed_in_accounts.contains(&a.id)
-                        && !st.sign_in_problems.contains_key(&a.id)
-                        && !Desk::refused_now(st, a.id, now)
-                        && !Desk::unchecked_now(st, Some(a.id))
-                        && Desk::full_now(st, Some(a.id)).is_none()
-                })
-                .map(|a| Some(a.id))
-                .collect();
-            let using = accounts::with_headroom(&room, &used)
-                .flatten()
-                .and_then(|to| ordered.iter().find(|a| a.id == to))
+            let using = Desk::first_with_room(st, Some(*id))
+                .and_then(|to| st.accounts.iter().find(|a| a.id == to))
                 .map(|a| accounts::Side {
                     id: Some(a.id),
                     name: a.name.clone(),
@@ -2141,6 +2416,16 @@ fn refused_needs(st: &super::State) -> Vec<accounts::AccountNeed> {
         .collect();
     out.sort_by(|a, b| a.id().cmp(b.id()));
     out
+}
+
+/// Which sessions on a login a move of them all takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Taking {
+    /// Every one: the person's Switch all.
+    All,
+    /// Those Desk moves by itself ([`Desk::moving_off`]): not one the person
+    /// chose to leave there, nor one already on its way elsewhere.
+    MovingOff,
 }
 
 /// What moving every session off an account did.
@@ -2209,6 +2494,19 @@ impl Desk {
             &used,
             now,
         );
+        // Those the person moved there knowing it is at its limit stay.
+        let needs = needs
+            .into_iter()
+            .filter_map(|mut n| {
+                if let accounts::AccountNeed::Limit { sessions, .. } = &mut n {
+                    sessions.retain(|id| !Self::kept_at_limit(&st, *id, now));
+                    if sessions.is_empty() {
+                        return None;
+                    }
+                }
+                Some(n)
+            })
+            .collect();
         let needs = Self::ask_which_sign_in(&st, own_on_plan, needs);
         let mut seen = std::collections::HashSet::new();
         needs
@@ -2432,6 +2730,8 @@ impl Desk {
             s.read_at = Some(at);
             Self::wrote_read(&mut st, raw, by);
         }
+        // Kept here: a Desk with no accounts has no moves to keep it after.
+        self.keep_standing();
         let desk = self.clone();
         tokio::spawn(async move { desk.accounts_moved().await });
     }
@@ -2443,11 +2743,17 @@ impl Desk {
         if self.0.opts.account_keys.is_none() {
             return;
         }
+        self.drive_off_removed();
         // One at a time: two reports close together never move the same
         // sessions twice.
         let Ok(_one) = self.0.accounts_moving.try_lock() else {
-            // Another is acting on the needs; what changed is kept all the same.
+            // Another is acting on the needs, maybe as they were before this
+            // change: it is kept, acted on and told all the same.
             self.keep_standing();
+            if self.auto_switch() {
+                self.fail_over_soon();
+            }
+            self.announce_accounts();
             return;
         };
         let needs = self.account_needs_all();
@@ -2495,6 +2801,44 @@ impl Desk {
         to: Option<Uuid>,
         by: By,
     ) -> Result<SwitchedAll, DeskError> {
+        self.switch_all_as(engine, from, to, by, MayCost::No).await
+    }
+
+    /// [`Self::switch_all`], as [`Self::switch_account_as`] moves each.
+    pub(crate) async fn switch_all_as(
+        &self,
+        engine: Engine,
+        from: Option<Uuid>,
+        to: Option<Uuid>,
+        by: By,
+        may: MayCost,
+    ) -> Result<SwitchedAll, DeskError> {
+        self.switch_those(engine, from, to, by, may, Taking::All)
+            .await
+    }
+
+    /// [`Self::switch_all`] for Desk's own move off a login that can't
+    /// serve: only the sessions that move takes ([`Self::moving_off`]).
+    pub(super) async fn move_all_off(
+        &self,
+        engine: Engine,
+        from: Option<Uuid>,
+        to: Option<Uuid>,
+        by: By,
+    ) -> Result<SwitchedAll, DeskError> {
+        self.switch_those(engine, from, to, by, MayCost::No, Taking::MovingOff)
+            .await
+    }
+
+    async fn switch_those(
+        &self,
+        engine: Engine,
+        from: Option<Uuid>,
+        to: Option<Uuid>,
+        by: By,
+        may: MayCost,
+        taking: Taking,
+    ) -> Result<SwitchedAll, DeskError> {
         if from == to {
             return Err(DeskError::Invalid("they are the same account".into()));
         }
@@ -2502,7 +2846,7 @@ impl Desk {
             self.account_for(engine, Some(Some(to)))?;
         }
         // It must serve before any session is stopped: probed first.
-        self.verify_login(engine, to).await?;
+        self.verify_move(Some(&by), engine, to, may).await?;
         let (ids, full) = {
             let st = self.0.state.lock();
             let ids: Vec<(Uuid, bool, bool)> = st
@@ -2530,7 +2874,14 @@ impl Desk {
                 done.in_terminals.push(id);
                 continue;
             }
-            match self.switch_account(id, to, Some(by.clone())).await {
+            // Asked of each as its turn comes: the person may have moved it
+            // while those before it did.
+            if taking == Taking::MovingOff
+                && !Self::moving_off(&self.0.state.lock(), engine, from).contains(&id)
+            {
+                continue;
+            }
+            match self.switch_account_as(id, to, Some(by.clone()), may).await {
                 Ok(v) if v.switching_to.is_some() => done.after_turn.push(id),
                 Ok(_) if live => done.now.push(id),
                 Ok(_) => done.next_start.push(id),

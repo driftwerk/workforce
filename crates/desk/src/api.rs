@@ -28,6 +28,7 @@ use crate::providers::{self, AccountError, Accounts, Catalog, ConnectBody, Entry
 use crate::pty::Frame;
 use crate::realtime::{Engine, Realtime, RealtimeError};
 use crate::rooms::{Bound, NewMessage, NewRoom, Page, RoomPatch, SearchFilters};
+use crate::service::MayCost;
 use crate::service::{
     Clearing, Desk, DeskError, Import, Layout, NewTerminal, Removal, TerminalPatch,
 };
@@ -126,6 +127,9 @@ pub struct TokenQuery {
 
 /// The `code` of a 409 that only a move may get past (`DeskError::CrossesBoss`).
 pub const CROSSES_BOSS: &str = "crosses_boss";
+/// The `code` of a 409 for a move to a login at its limit
+/// (`DeskError::AtLimit`): asked again with `mayCost`, it goes ahead.
+pub const AT_LIMIT: &str = "at_limit";
 /// The `code` of a 400 for a grant asking to last longer than the engine
 /// gives (`DeskError::TooLong`), with the most it gives as `mostHours`.
 pub const GRANT_TOO_LONG: &str = "grant_too_long";
@@ -140,6 +144,13 @@ impl IntoResponse for DeskError {
                 return (
                     StatusCode::CONFLICT,
                     Json(json!({ "error": self.to_string(), "code": CROSSES_BOSS })),
+                )
+                    .into_response()
+            }
+            DeskError::AtLimit(_) => {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(json!({ "error": self.to_string(), "code": AT_LIMIT })),
                 )
                     .into_response()
             }
@@ -254,6 +265,35 @@ pub(crate) fn header_only(q: &TokenQuery) -> Result<(), Response> {
 /// An engine's own sign-in is the hub holder's alone: it signs that
 /// engine's CLI in for every session after, and shows its one-time code.
 const ONLY_YOU_SIGN_IN: &str = "Only the person whose Desk this is signs its engines in.";
+
+/// What may use extra usage is the hub holder's alone to say yes to.
+const ONLY_YOU_SPEND: &str = "Only the person whose Desk this is can agree to extra usage.";
+
+/// What a move by hand may cost, once whoever asks may ask it. The person's
+/// yes to extra usage (`said_yes`) is taken only from the hub's holder, by
+/// their own sign-in or the Desk paired with it. An app that says it can show
+/// the warning (`warns`) has it to show first. One that says neither is an
+/// older app, which moves sessions with the hub's own token: its move is
+/// made as it was before the warning, and no one else's is.
+async fn may_cost(
+    s: &ApiState,
+    h: &HeaderMap,
+    q: &TokenQuery,
+    said_yes: bool,
+    warns: bool,
+) -> Result<MayCost, Response> {
+    if said_yes {
+        holder_guard(&*s.auth, h, q, ONLY_YOU_SPEND).await?;
+        return Ok(MayCost::PersonSaidYes);
+    }
+    guard(&*s.auth, h, q).await?;
+    let theirs = !warns
+        && (s.auth.is_hub_token(h) || holder_guard(&*s.auth, h, q, ONLY_YOU_SPEND).await.is_ok());
+    Ok(match theirs {
+        true => MayCost::OlderApp,
+        false => MayCost::No,
+    })
+}
 
 macro_rules! holder_only {
     ($s:expr, $h:expr, $q:expr, $why:expr) => {
@@ -756,6 +796,12 @@ struct SwitchAllBody {
     /// The account they're on; `null`, the CLI's own sign-in.
     from: Option<Uuid>,
     to: Option<Uuid>,
+    /// The person was warned that it may use extra usage, and said yes.
+    #[serde(default)]
+    may_cost: bool,
+    /// The app can show that warning, and ask again with their yes.
+    #[serde(default)]
+    warns_of_cost: bool,
 }
 
 fn claude() -> crate::engine::Engine {
@@ -769,12 +815,19 @@ async fn switch_all(
     Query(q): Q,
     Json(b): Json<SwitchAllBody>,
 ) -> Response {
-    guarded!(s, h, q);
-    s.desk
-        .switch_all(b.engine, b.from, b.to, By::you())
-        .await
-        .map(Json)
-        .into_response()
+    let may = match may_cost(&s, &h, &q, b.may_cost, b.warns_of_cost).await {
+        Ok(may) => may,
+        Err(refused) => return refused,
+    };
+    let done = s
+        .desk
+        .switch_all_as(b.engine, b.from, b.to, By::you(), may)
+        .await;
+    if let (Ok(done), MayCost::OlderApp) = (&done, may) {
+        let moved = [&done.now[..], &done.after_turn[..], &done.next_start[..]].concat();
+        s.desk.older_app_moved(b.engine, b.to, &moved);
+    }
+    done.map(Json).into_response()
 }
 
 /// "Not now" on an account need.
@@ -876,9 +929,50 @@ async fn cancel_sign_in(State(s): S, h: HeaderMap, Query(q): Q, Path(id): Path<U
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct SwitchBody {
     /// The account; `null`, the CLI's own sign-in.
     account: Option<Uuid>,
+    /// The person was warned that it may use extra usage, and said yes.
+    #[serde(default)]
+    may_cost: bool,
+    /// The app can show that warning, and ask again with their yes.
+    #[serde(default)]
+    warns_of_cost: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CheckAnywayBody {
+    /// The account; `null`, the CLI's own sign-in. Left out, it is refused:
+    /// the read may be charged, so it is never of a login not named.
+    #[serde(default, deserialize_with = "crate::model::present")]
+    account: Option<Option<Uuid>>,
+    /// The person was warned that it may use extra usage, and said yes.
+    #[serde(default)]
+    may_cost: bool,
+}
+
+/// Reads one Claude login at its limit, once, when the person, warned that
+/// the read may be charged as extra usage, says yes (`mayCost`): Check now's
+/// `askAnyway`.
+async fn check_anyway(
+    State(s): S,
+    h: HeaderMap,
+    Query(q): Q,
+    Json(b): Json<CheckAnywayBody>,
+) -> Response {
+    holder_only!(s, h, q, ONLY_YOU_SPEND);
+    let Some(account) = b.account else {
+        return DeskError::Invalid("Say which login to check: `account`.".into()).into_response();
+    };
+    if !b.may_cost {
+        return DeskError::Invalid(
+            "This check may be charged as extra usage: it needs your yes.".into(),
+        )
+        .into_response();
+    }
+    s.desk.check_anyway(account).await.map(Json).into_response()
 }
 
 /// Moves a session to another account: now when it is idle, once its turn
@@ -890,12 +984,21 @@ async fn switch_account(
     Path(id): Path<Uuid>,
     Json(b): Json<SwitchBody>,
 ) -> Response {
-    guarded!(s, h, q);
-    s.desk
-        .switch_account(id, b.account, Some(By::you()))
-        .await
-        .map(Json)
-        .into_response()
+    let may = match may_cost(&s, &h, &q, b.may_cost, b.warns_of_cost).await {
+        Ok(may) => may,
+        Err(refused) => return refused,
+    };
+    let was = s.desk.view(id).map(|v| v.account.map(|a| a.id)).ok();
+    let done = s
+        .desk
+        .switch_account_as(id, b.account, Some(By::you()), may)
+        .await;
+    if let (Ok(view), MayCost::OlderApp) = (&done, may) {
+        if was != Some(b.account) {
+            s.desk.older_app_moved(view.engine, b.account, &[id]);
+        }
+    }
+    done.map(Json).into_response()
 }
 
 /// A start as New session asks it, or as a plan's ticket on this machine
@@ -2545,6 +2648,7 @@ pub fn sessions_router(desk: Desk, auth: Arc<dyn Authorize>) -> Router {
             get(sign_in_direct),
         )
         .route("/api/desk/accounts/switch-all", post(switch_all))
+        .route("/api/desk/accounts/check", post(check_anyway))
         .route(
             "/api/desk/accounts/own-sign-in",
             axum::routing::put(own_sign_in),

@@ -17,11 +17,12 @@ use workforce_common::subscription::{
     split_per_user_key, AgentOwner, CredentialTier, LoginOwner, Payer, Served, SharedServes,
     SubscriptionKind, SubscriptionRoute,
 };
+use workforce_common::usage::{window_reach, Reach};
 
 use super::chatgpt_auth::{unstored, AuthJson, API_KEY_FILE};
-use super::cooldown::{CooldownStore, LimitSignal, LimitStatus};
+use super::cooldown::{CooldownStore, LimitSignal, LimitStatus, OFF_PLAN, THROTTLED};
 use super::errors::{SubscriptionError, THROTTLE_COOLDOWN};
-use super::limits::{classify, Notice};
+use super::limits::{classify, notice_window, Notice};
 use crate::user_config::per_user_key;
 use crate::vault::Vault;
 
@@ -291,8 +292,14 @@ impl Login {
         let limit = match (rejected, round.failed) {
             (Some(signal), _) => signal,
             (None, true) => match classify(self.kind, round.notice, round.stderr_tail) {
-                Notice::Capped => refused(None),
-                Notice::Throttled => refused(Some(Utc::now() + THROTTLE_COOLDOWN)),
+                Notice::Capped => LimitSignal {
+                    window: self.capped_window(round),
+                    ..refused(None)
+                },
+                Notice::Throttled => LimitSignal {
+                    window: Some(THROTTLED.into()),
+                    ..refused(Some(Utc::now() + THROTTLE_COOLDOWN))
+                },
                 Notice::Auth => return Some(self.refuse(round.failure_line.clone(), caller)),
                 Notice::Refused => return Some(self.turn_away(round.notice, caller)),
                 Notice::Other => return None,
@@ -306,7 +313,28 @@ impl Login {
                 return None;
             }
         };
+        // Extra usage spent while the round's own report shows room in every
+        // window of the plan: no stop of the plan's.
+        let credit = window_reach(limit.window.as_deref()) == Reach::Credit;
+        let limit = match credit && plan_has_room(&round.usage) {
+            true => LimitSignal {
+                window: Some(OFF_PLAN.into()),
+                ..refused(None)
+            },
+            false => limit,
+        };
         Some(self.cool(&limit, caller))
+    }
+
+    /// What a failed round's limit notice stopped, when it wasn't the plan
+    /// or one model of it: extra usage, or nothing of the plan's.
+    fn capped_window(&self, round: &RoundEnd<'_>) -> Option<String> {
+        [round.notice, round.stderr_tail]
+            .into_iter()
+            .filter(|_| matches!(self.kind, SubscriptionKind::Claude))
+            .find_map(notice_window)
+            .filter(|w| !matches!(window_reach(Some(w)), Reach::Model(_)))
+            .map(str::to_string)
     }
 
     /// A round on this login, begun at `began`, succeeded: a refusal heard
@@ -321,6 +349,16 @@ impl Login {
             }
         }
     }
+}
+
+/// Whether `windows`, as a round reported them, show room in every window of
+/// the plan's own.
+fn plan_has_room(windows: &[workforce_common::usage::Window]) -> bool {
+    let mut own = windows
+        .iter()
+        .filter(|w| w.minutes <= workforce_common::usage::SEVEN_DAY)
+        .peekable();
+    own.peek().is_some() && own.all(|w| w.used_percent < 100.0)
 }
 
 /// What a CLI round says about the login it ran on: the limit its report
@@ -540,7 +578,9 @@ fn pooled(
         }
         if let Some((until, at)) = cooling(&login, cooldowns, now) {
             if account.full_until.is_none_or(|f| f < until) {
-                pool.cooling(&account.id, until, at);
+                if let Some(to) = cooldowns.cools_to(key) {
+                    pool.cooling(&account.id, until, at, to);
+                }
             }
             soonest = Some(soonest.map_or(until, |s| s.min(until)));
             continue;
@@ -855,7 +895,7 @@ pub fn read(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hub_core::logins::cooldown::{LimitSignal, LimitStatus};
+    use crate::hub_core::logins::cooldown::{CoolsTo, LimitSignal, LimitStatus};
     use crate::hub_core::logins::test_support::{login as chatgpt_login, member_login};
     use std::collections::BTreeSet;
     use uuid::Uuid;
@@ -1600,6 +1640,8 @@ mod tests {
         told: parking_lot::Mutex<Vec<(String, DateTime<Utc>)>>,
         /// When each was refused, as told.
         told_at: parking_lot::Mutex<Vec<DateTime<Utc>>>,
+        /// What each cools to, as told.
+        told_to: parking_lot::Mutex<Vec<CoolsTo>>,
         /// When each was last signed in or served, as Desk would say.
         cleared: parking_lot::Mutex<std::collections::HashMap<String, DateTime<Utc>>>,
         /// Which were told a call on them succeeded.
@@ -1615,6 +1657,7 @@ mod tests {
                 person: Uuid::parse_str(ALICE).unwrap(),
                 told: parking_lot::Mutex::new(Vec::new()),
                 told_at: parking_lot::Mutex::new(Vec::new()),
+                told_to: parking_lot::Mutex::new(Vec::new()),
                 cleared: parking_lot::Mutex::new(std::collections::HashMap::new()),
                 served: parking_lot::Mutex::new(Vec::new()),
                 read: parking_lot::Mutex::new(Vec::new()),
@@ -1647,9 +1690,10 @@ mod tests {
         fn serves(&self, person: Uuid) -> bool {
             person == self.person
         }
-        fn cooling(&self, id: &str, until: DateTime<Utc>, at: DateTime<Utc>) {
+        fn cooling(&self, id: &str, until: DateTime<Utc>, at: DateTime<Utc>, to: CoolsTo) {
             self.told.lock().push((id.into(), until));
             self.told_at.lock().push(at);
+            self.told_to.lock().push(to);
         }
         fn served(&self, id: &str, _at: DateTime<Utc>) {
             self.served.lock().push(id.into());
@@ -1844,6 +1888,23 @@ mod tests {
             vec![refused_at],
             "as of when it was refused, not now"
         );
+        assert_eq!(pool.told_to.lock().clone(), vec![CoolsTo::Reset]);
+        // The next is refused with no reset said: Desk is told so, never
+        // that the limit ends when a call here tries it again.
+        let next = super::super::install_pool::login_key("gmail");
+        let unsaid = LimitSignal {
+            status: LimitStatus::Rejected,
+            resets_at: None,
+            window: None,
+        };
+        cooldowns.note(&next, &unsaid, Utc::now());
+        assert!(call(&pool).is_err());
+        let told: Vec<_> = pool.told.lock().iter().map(|(id, _)| id.clone()).collect();
+        let to = pool.told_to.lock().clone();
+        assert_eq!(
+            (told.last().map(String::as_str), to.last()),
+            (Some("gmail"), Some(&CoolsTo::Unsaid))
+        );
         // Signed in again since (or a call on it succeeded): over here too.
         pool.cleared.lock().insert(
             "starmoire".into(),
@@ -1901,6 +1962,71 @@ mod tests {
         assert!(
             matches!(&call(&pool).unwrap().credential, Credential::Pooled(id) if id == "starmoire")
         );
+        super::super::install_pool::set(&f.global, None);
+    }
+
+    #[test]
+    fn a_failed_rounds_notice_that_is_no_plan_limit_only_passes_the_login_over() {
+        let f = Fixture::new();
+        let pool = Pool::of(vec![("seatless", "sk-ant-oat01-seatless", None)]);
+        let login = pooled_for(
+            &f,
+            &pool,
+            &alice(),
+            &AgentOwner::Unowned,
+            &install_policy(),
+            &CooldownStore::default(),
+        )
+        .unwrap();
+        let read = |five: f64, week: f64| {
+            [(300, five), (10_080, week)]
+                .map(|(minutes, used_percent)| workforce_common::usage::Window {
+                    used_percent,
+                    resets_at: None,
+                    minutes,
+                })
+                .to_vec()
+        };
+        let credit = "You're out of extra usage";
+        let streamed = LimitSignal {
+            status: LimitStatus::Rejected,
+            resets_at: None,
+            window: Some("overage".into()),
+        };
+        for (notice, limit, usage, to) in [
+            (
+                "Your seat type doesn't include access to this model",
+                None,
+                Vec::new(),
+                CoolsTo::Passing,
+            ),
+            (
+                "Fable 5 requires usage credits",
+                None,
+                Vec::new(),
+                CoolsTo::Passing,
+            ),
+            (credit, None, Vec::new(), CoolsTo::Credit),
+            // Spent while a plan window is full, or while each has room.
+            (credit, None, read(100.0, 40.0), CoolsTo::Credit),
+            (credit, None, read(99.0, 40.0), CoolsTo::Passing),
+            ("", Some(streamed), read(20.0, 40.0), CoolsTo::Passing),
+        ] {
+            let round = RoundEnd {
+                limit,
+                usage,
+                failed: true,
+                succeeded: false,
+                started_at: Utc::now(),
+                notice,
+                stderr_tail: "",
+                failure_line: String::new(),
+            };
+            assert!(login.settle(&round, "desk").is_some());
+            let store = CooldownStore::global();
+            assert_eq!(store.cools_to(&login.key), Some(to), "{notice}");
+            store.clear_since(&login.key, Utc::now() + chrono::Duration::seconds(1));
+        }
         super::super::install_pool::set(&f.global, None);
     }
 

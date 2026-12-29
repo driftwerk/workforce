@@ -725,6 +725,7 @@ pub(super) fn charge_plain(e: workforce_desk::DeskError) -> String {
         workforce_desk::DeskError::Conflict(why)
         | workforce_desk::DeskError::Invalid(why)
         | workforce_desk::DeskError::NotHeld(why)
+        | workforce_desk::DeskError::AtLimit(why)
         | workforce_desk::DeskError::Running { why, .. }
         | workforce_desk::DeskError::WorktreeTaken { why, .. } => why,
         e @ (workforce_desk::DeskError::AskedAnew
@@ -822,6 +823,7 @@ pub(super) fn board_plain(e: workforce_desk::DeskError) -> String {
         workforce_desk::DeskError::Conflict(why)
         | workforce_desk::DeskError::Invalid(why)
         | workforce_desk::DeskError::NotHeld(why)
+        | workforce_desk::DeskError::AtLimit(why)
         | workforce_desk::DeskError::Running { why, .. }
         | workforce_desk::DeskError::WorktreeTaken { why, .. } => why,
         e @ (workforce_desk::DeskError::AskedAnew
@@ -2752,6 +2754,7 @@ impl CrewHub {
                     .await
                     .map_err(|e| match e {
                         workforce_desk::DeskError::Conflict(why)
+                        | workforce_desk::DeskError::AtLimit(why)
                         | workforce_desk::DeskError::Invalid(why) => why,
                         e => plain(e),
                     })?;
