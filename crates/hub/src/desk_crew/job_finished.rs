@@ -299,7 +299,7 @@ impl CrewHub {
         if pr["merged"] == true {
             if !is_the_pull(&pr["html_url"], repo, n) {
                 return Err(format!(
-                    "{repo}#{n} couldn't be checked: the merged pull request that was read doesn't have its link on {DEFAULT_HOST}, so it may be another server's, or its repository's name changed"
+                    "{repo}#{n} couldn't be checked: by its link, the merged pull request that was read isn't {repo}#{n} on {DEFAULT_HOST}, so it may be another server's, or its repository's name changed"
                 ));
             }
             let at = pr["merged_at"]
