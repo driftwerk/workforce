@@ -424,6 +424,8 @@ impl Access {
             .take(MAX_ERROR_CHARS)
             .collect();
         let message = match status.as_u16() {
+            // A key being connected has no account yet.
+            401 if self.account.is_empty() => format!("{name} refused the key: {said}"),
             401 => format!(
                 "{name} refused the key of account '{}': {said}",
                 self.account
