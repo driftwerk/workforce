@@ -2484,9 +2484,12 @@ impl Desk {
         // One at a time: two reports close together never move the same
         // sessions twice.
         let Ok(_one) = self.0.accounts_moving.try_lock() else {
-            // Another is acting on the needs; what changed is kept, and told,
-            // all the same.
+            // Another is acting on the needs, maybe as they were before this
+            // change: it is kept, acted on and told all the same.
             self.keep_standing();
+            if self.auto_switch() {
+                self.fail_over_soon();
+            }
             self.announce_accounts();
             return;
         };
