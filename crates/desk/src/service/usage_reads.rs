@@ -609,11 +609,13 @@ mod tests {
     fn check_now_reports_a_login_as_it_stands_only_when_its_plan_was_read_lately() {
         let now = Utc::now();
         let mins = chrono::Duration::minutes;
-        let mut st = State::default();
-        st.codex = Standing {
-            windows: vec![window(40.0, 300, Some(now + mins(120)))],
-            read_at: Some(now - mins(10)),
-            ok_at: Some(now),
+        let mut st = State {
+            codex: Standing {
+                windows: vec![window(40.0, 300, Some(now + mins(120)))],
+                read_at: Some(now - mins(10)),
+                ok_at: Some(now),
+                ..Default::default()
+            },
             ..Default::default()
         };
         assert!(
