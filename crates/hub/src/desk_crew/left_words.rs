@@ -459,12 +459,8 @@ fn unread_lines(
             continue;
         }
         let mut line_id = unread_id(id);
-        if let Some((_, line)) = message_in_chain(sessions, &over.id, &line_id)? {
-            // A line there since it was sent again tells of it; one from
-            // before told of the first, and has that id already.
-            if line.timestamp > said.timestamp {
-                continue;
-            }
+        // One told of there has that id already: this line is another.
+        if message_in_chain(sessions, &over.id, &line_id)?.is_some() {
             line_id = unread_id(&format!("{}:{id}", over.id));
         }
         if message_in_chain(sessions, &head.id, &line_id)?.is_some() {
@@ -487,7 +483,7 @@ fn unread_id(id: &str) -> String {
 
 /// The id of the DM's row saying what became of the words of `n`: of a
 /// message sent by its id, the one it has when it is sent again
-/// ([`unread_id`]), so both say it once.
+/// ([`unread_id`]), so both say it once in the DM they have now.
 pub(crate) fn told_id(n: &Notice) -> String {
     let sent = Via::of_dedupe(own_key(&n.notice.dedupe)).map(|(_, sent)| sent);
     let id = sent.and_then(|s| s.rsplit(':').next()?.parse::<Uuid>().ok());

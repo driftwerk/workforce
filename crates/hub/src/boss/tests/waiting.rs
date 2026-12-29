@@ -983,8 +983,9 @@ enum Besides {
 
 /// Taken in by a classic turn that never read it, while its boss moves to one
 /// conversation over a group: that turn's DM is over, so its person has one
-/// line in the one they have now, and no turn runs it. They have none when
-/// they were told since they sent it, sent it once more or deleted it.
+/// line in the one they have now, whatever they were told in the one before,
+/// and no turn runs it. They have none when they sent it once more, to the
+/// conversation, or deleted it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_message_left_in_a_dm_that_is_over_has_one_line() {
     use crate::desk_crew::tests::ModelHeld;
@@ -1056,6 +1057,10 @@ async fn a_message_left_in_a_dm_that_is_over_has_one_line() {
             if let Some(telling) = telling.take() {
                 telling.release().await;
             }
+            // The hub tells of it by itself.
+            if matches!(besides, Nothing | ToldBefore) {
+                eventually("told", async || (told(&hub, &[SAID]) > 0).then_some(())).await;
+            }
             // Again and again, as after a stop before the first is closed.
             for _ in 0..3 {
                 hub.crew
@@ -1064,13 +1069,15 @@ async fn a_message_left_in_a_dm_that_is_over_has_one_line() {
             }
             let (now, earlier, note) = match besides {
                 Nothing => (1, 0, RESENT),
-                ToldBefore => (1, 1, TOLD),
-                ToldThenMoved => (0, 1, TOLD),
+                ToldBefore | ToldThenMoved => (1, 1, TOLD),
                 MovedThenTold => (1, 0, TOLD),
                 Taken | Deleted => (0, 0, RESENT),
             };
             assert_eq!(done(&hub, &kept, &notice).await.as_deref(), Some(note));
             assert_eq!(told(&hub, &[SAID]), now, "{besides:?}");
+            if besides == Deleted {
+                assert_eq!(told(&hub, &["moved on before this reached me"]), 0);
+            }
             let lines = |of: &[SessionMessage]| -> Vec<String> {
                 let of = of.iter().filter(|m| m.role == MessageRole::Assistant);
                 let of = of.filter(|m| m.content.contains(SAID));
