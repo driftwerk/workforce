@@ -119,6 +119,7 @@ async fn an_old_watch_s_thread_is_listed_again_once_the_person_writes_after_its_
     );
 
     thread.messages.push(theirs("And session 5?", at(30)));
+    thread.updated_at = at(30);
     sessions.save(&thread).unwrap();
     assert!(left().await.is_empty(), "listed again");
 
@@ -145,6 +146,7 @@ async fn an_old_watch_s_thread_is_listed_again_once_the_person_writes_after_its_
         let row = thread.messages.last_mut().unwrap();
         row.timestamp = when;
         row.desk = Some(mark);
+        thread.updated_at = when;
     }
     sessions.save(&thread).unwrap();
     assert!(
