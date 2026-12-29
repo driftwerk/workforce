@@ -231,11 +231,18 @@ pub async fn replied(store: &dyn BossStore, c: &Conversation, place: Option<&str
         .items(c.root(), true)
         .await?
         .iter()
-        .filter(|i| c.child.is_some() || i.held_by.is_none())
-        .filter(|i| asked_of(c, i).is_some_and(|via| place.is_none_or(|p| via.said_in(p))))
+        .filter(|i| counts(c, place, i))
         .map(|i| i.id)
         .collect();
     store.replied(&asks, now).await
+}
+
+/// Whether a word of `c`'s where it named `place`, naming no ask, replies
+/// to `item` ([`replied`]): one of the person's words to `c` said there,
+/// or anywhere for no `place`, that no child of `c` has.
+pub(super) fn counts(c: &Conversation, place: Option<&str>, item: &WorkItem) -> bool {
+    (c.child.is_some() || item.held_by.is_none())
+        && asked_of(c, item).is_some_and(|via| place.is_none_or(|p| via.said_in(p)))
 }
 
 /// Has the boss replied to the person now on those of the asks `named` that
@@ -261,7 +268,7 @@ pub async fn untaken(store: &dyn BossStore, c: &Conversation, dedupes: &[String]
 
 /// Where the person's words `item` is the ask of were said, when they were
 /// said to `c`.
-pub(super) fn asked_of<'a>(c: &Conversation, item: &'a WorkItem) -> Option<Via<'a>> {
+fn asked_of<'a>(c: &Conversation, item: &'a WorkItem) -> Option<Via<'a>> {
     let dedupe = item.source.as_deref()?.strip_prefix(SOURCE)?;
     match item.id == ask_id(c.id, dedupe) {
         true => Via::of_dedupe(dedupe).map(|(via, _)| via),

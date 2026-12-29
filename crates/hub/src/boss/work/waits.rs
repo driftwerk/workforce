@@ -283,18 +283,17 @@ impl TurnWork {
         said: &str,
         about: Option<&str>,
     ) -> Vec<(Uuid, Change)> {
-        let counted = |asks: &[Uuid]| -> Vec<Uuid> {
-            asks.iter()
-                .copied()
-                .filter(|ask| !uncounted.contains(ask))
-                .collect()
-        };
+        let counted: Vec<Uuid> = answers
+            .iter()
+            .copied()
+            .filter(|ask| !uncounted.contains(ask))
+            .collect();
         self.worded.extend(to);
         if named {
-            self.named.extend(counted(to));
+            self.named.extend(to);
         }
-        self.named.extend(counted(answers));
-        self.answered.extend(counted(answers));
+        self.named.extend(&counted);
+        self.answered.extend(counted);
         let session = about.and_then(|about| self.released_in(about));
         let said = told_as(said);
         let (follow_ups, untaken) = (&self.follow_ups, self.untaken.as_ref());
@@ -341,21 +340,16 @@ impl TurnWork {
         asks.is_empty() && about.is_some_and(|a| names_session(a) || self.released_in(a).is_some())
     }
 
-    /// Notes that its closing words, `said`, replied to `to`, as the one of
-    /// them it was for names it ([`answering`]), but for `uncounted`: the
-    /// changes that makes.
+    /// Notes that its closing words, `said`, replied to `to`, answering
+    /// `answers` ([`replies_to`]), but for `uncounted`: the changes that
+    /// makes.
     fn replied(
         &mut self,
-        to: &[Uuid],
+        (to, answers): (&[Uuid], &[Uuid]),
         said: &str,
         uncounted: &BTreeSet<Uuid>,
     ) -> Vec<(Uuid, Change)> {
-        self.said((to, false), (replies_to(to, said), uncounted), said, None)
-    }
-
-    /// The requests whose work it heard end.
-    fn released_asks(&self) -> BTreeSet<Uuid> {
-        self.released.iter().map(|r| r.ask).collect()
+        self.said((to, false), (answers, uncounted), said, None)
     }
 
     /// The requests whose work it heard end that a word to the person
@@ -1127,7 +1121,7 @@ fn answering(outcome: bool, named: bool, of_session: bool, to: &[Uuid]) -> &[Uui
 /// work came to, it answers them ([`answering`]); `about` a session, it
 /// tells what the ended work of that session came to, so that each request
 /// it ended for, the person told of it, may be closed without telling them
-/// again: none main's word naming none is no reply on ([`uncounted`]).
+/// again: none it is no reply on ([`uncounted`]).
 pub(crate) async fn told(
     store: &dyn BossStore,
     c: &Conversation,
@@ -1159,7 +1153,7 @@ pub(crate) async fn told(
             true => &to,
             false => &[],
         };
-        let no_reply = uncounted(store, c, turn, (answers, about), naming).await?;
+        let no_reply = uncounted(store, c, &turn, (answers, about), (naming, place)).await;
         let changes = turn.work(|w| w.said((&to, named), (answers, &no_reply), text, about));
         let heard: Vec<Uuid> = noted(store, &changes).await.into_iter().collect();
         match heard.is_empty() {
@@ -1174,31 +1168,35 @@ pub(crate) async fn told(
 
 /// Those of the requests `turn` heard the work of end that a word of
 /// `c`'s answering `answers`, `about` what it is about, tells of but is
-/// no reply on, as [`asks::replied`] counts one: when it is main's, those
-/// it didn't name among `named` that are held by a helper, or of words
-/// said to another. Told of their work, they come back for it to name them.
+/// no reply on: when it is main's, those it didn't name among `named` that
+/// a word of it where it named `place` never replies to ([`asks::counts`]),
+/// and any that can't be read. Told of their work, they come back for it
+/// to name them.
 async fn uncounted(
     store: &dyn BossStore,
     c: &Conversation,
     turn: &crate::boss::closing::BossTurn,
     (answers, about): (&[Uuid], Option<&str>),
-    named: &[Uuid],
-) -> Result<BTreeSet<Uuid>> {
+    (named, place): (&[Uuid], Option<&str>),
+) -> BTreeSet<Uuid> {
     let mut uncounted = BTreeSet::new();
     if c.child.is_some() {
-        return Ok(uncounted);
+        return uncounted;
     }
     let reached = turn.work(|w| w.reached(answers, about));
     for id in reached.into_iter().filter(|id| !named.contains(id)) {
-        if store
-            .item(id)
-            .await?
-            .is_some_and(|i| i.held_by.is_some() || asks::asked_of(c, &i).is_none())
-        {
+        let counts = match store.item(id).await {
+            Ok(item) => item.is_some_and(|i| asks::counts(c, place, &i)),
+            Err(e) => {
+                tracing::warn!(conversation = %c.id, ask = %id, error = %format!("{e:#}"), "a request a word to the person told of couldn't be read: the word is no reply on it");
+                false
+            }
+        };
+        if !counts {
             uncounted.insert(id);
         }
     }
-    Ok(uncounted)
+    uncounted
 }
 
 /// Those of `to` that closing words, `said`, answer ([`answering`]).
@@ -1219,8 +1217,8 @@ fn names_session(about: &str) -> bool {
 
 /// Notes on `turn` of `c` that its closing words, `said`, replied to `to`,
 /// the requests it was given ([`TurnWork::replied`]), none it is no reply
-/// on ([`uncounted`]), and makes what that changes of their work: those it
-/// can't tell, none. A guard: `owed` gives main only its own requests.
+/// on ([`uncounted`]), and makes what that changes of their work. A
+/// guard: `owed` gives main only its own requests.
 pub(crate) async fn reply_told(
     store: &dyn BossStore,
     c: &Conversation,
@@ -1228,14 +1226,9 @@ pub(crate) async fn reply_told(
     to: &[Uuid],
     said: &str,
 ) {
-    let no_reply = match uncounted(store, c, turn, (replies_to(to, said), None), &[]).await {
-        Ok(no_reply) => no_reply,
-        Err(e) => {
-            tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "a turn's reply couldn't be told from no reply: it is counted a reply on none");
-            turn.work(|w| w.released_asks())
-        }
-    };
-    let changes = turn.work(|w| w.replied(to, said, &no_reply));
+    let answers = replies_to(to, said);
+    let no_reply = uncounted(store, c, turn, (answers, None), (&[], None)).await;
+    let changes = turn.work(|w| w.replied((to, answers), said, &no_reply));
     noted(store, &changes).await;
 }
 
