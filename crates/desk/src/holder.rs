@@ -17,7 +17,7 @@
 //! the terminal. One that ended with no hub told is kept, exit code and last
 //! screen, until a hub has seen it or enough more recent ones have ended.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -227,6 +227,7 @@ enum Attaching {
 struct HolderState {
     token: String,
     ptys: Mutex<HashMap<Uuid, Entry>>,
+    starting: Mutex<HashSet<Uuid>>,
 }
 
 impl HolderState {
@@ -234,6 +235,7 @@ impl HolderState {
         Arc::new(Self {
             token: token.to_string(),
             ptys: Mutex::new(HashMap::new()),
+            starting: Mutex::new(HashSet::new()),
         })
     }
 }
@@ -568,6 +570,29 @@ fn seen(state: &HolderState, id: Uuid) {
     }
 }
 
+/// An id kept from a second start while its program starts, with no lock
+/// on the terminals held meanwhile.
+struct Starting<'a> {
+    state: &'a HolderState,
+    id: Uuid,
+}
+
+impl<'a> Starting<'a> {
+    fn reserve(state: &'a HolderState, id: Uuid) -> Result<Self> {
+        let ptys = state.ptys.lock();
+        if ptys.contains_key(&id) || !state.starting.lock().insert(id) {
+            eyre::bail!("there is already a terminal {id}");
+        }
+        Ok(Self { state, id })
+    }
+}
+
+impl Drop for Starting<'_> {
+    fn drop(&mut self) {
+        self.state.starting.lock().remove(&self.id);
+    }
+}
+
 fn spawn(
     state: &Arc<HolderState>,
     id: Uuid,
@@ -577,25 +602,23 @@ fn spawn(
     history: usize,
     meta: Value,
 ) -> Result<Option<u32>> {
-    // Held until it is in: two starts of one id can't both be.
-    let mut ptys = state.ptys.lock();
-    let std::collections::hash_map::Entry::Vacant(free) = ptys.entry(id) else {
-        eyre::bail!("there is already a terminal {id}");
-    };
+    let _starting = Starting::reserve(state, id)?;
     let (pty, exit) = Pty::spawn(spec, cols, rows, history)?;
     let pty = Arc::new(pty);
     let pid = pty.pid();
     let (code_tx, code_rx) = watch::channel(None);
-    free.insert(Entry {
-        pid,
-        meta,
-        exit: code_rx,
-        kept: Kept::Live {
-            pty: Arc::clone(&pty),
-            seen: false,
+    state.ptys.lock().insert(
+        id,
+        Entry {
+            pid,
+            meta,
+            exit: code_rx,
+            kept: Kept::Live {
+                pty: Arc::clone(&pty),
+                seen: false,
+            },
         },
-    });
-    drop(ptys);
+    );
     tokio::spawn(on_end(Arc::clone(state), id, pty, exit, code_tx));
     tracing::info!(%id, ?pid, program = %spec.program.display(), "PTY holder started a terminal");
     Ok(pid)
@@ -1073,6 +1096,17 @@ pub(crate) mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         (dir, socket, cancel)
+    }
+
+    #[test]
+    fn an_id_starting_is_kept_from_a_second_start_until_it_is_in_or_given_up() {
+        let state = HolderState::new(TOKEN);
+        let id = Uuid::new_v4();
+        let first = Starting::reserve(&state, id).unwrap();
+        assert!(Starting::reserve(&state, id).is_err());
+        assert!(Starting::reserve(&state, Uuid::new_v4()).is_ok());
+        drop(first);
+        assert!(Starting::reserve(&state, id).is_ok());
     }
 
     #[tokio::test]
