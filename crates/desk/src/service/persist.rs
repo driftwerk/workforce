@@ -5,7 +5,8 @@
 //! A write the database gives up for a moment's reason holds the queue and
 //! is tried again, so nothing newer is written before it. One it refuses is
 //! kept beside the queue, which goes on, and tried again until it is
-//! written or a newer write takes its place.
+//! written or a newer write takes its place. What a refused change tells
+//! the bosses is kept apart, until they are told: nothing replaces it.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -47,14 +48,14 @@ pub(super) enum Persist {
     Attention(Uuid, DateTime<Utc>),
     /// Sessions forgotten with all Activity says of them and how far they
     /// were read, and the CLI sessions of those removed hidden, in one
-    /// transaction; `done` hears whether it was written, and one it hears
-    /// was not is never written later.
+    /// transaction; `done` hears once it is written, however late, and is
+    /// dropped when a session of it is there again.
     Forget {
         ids: Vec<Uuid>,
         hidden: Vec<lifecycle::Hidden>,
         /// Whether what Desk remembers of them goes too.
         memory: crate::memory_store::Memory,
-        done: Option<oneshot::Sender<bool>>,
+        done: Option<oneshot::Sender<()>>,
     },
     Unhide(Engine, String),
     Event(Box<Event>),
@@ -65,8 +66,8 @@ pub(super) enum Persist {
     Heard(Uuid, Vec<u8>, DateTime<Utc>),
     /// What a session asks the person now (nothing: it asks nothing).
     Asks(Uuid, Vec<asks::KeptAsk>),
-    /// Told once everything sent before it was tried: whether all of it is
-    /// written.
+    /// Told once everything sent before it was tried: whether none of it is
+    /// still to be written ([`Desk::flush`]).
     Flush(oneshot::Sender<bool>),
 }
 
@@ -106,13 +107,12 @@ impl Persist {
     /// Tells who waits on it that it is written.
     fn written(self) {
         match self {
-            Self::Begins(_, done) | Self::Delete(_, Some(done)) => {
-                let _ = done.send(());
-            }
-            Self::Forget {
+            Self::Begins(_, done)
+            | Self::Delete(_, Some(done))
+            | Self::Forget {
                 done: Some(done), ..
             } => {
-                let _ = done.send(true);
+                let _ = done.send(());
             }
             _ => {}
         }
@@ -122,21 +122,6 @@ impl Persist {
     /// something is now. The rest are lines of a log, each of its own.
     fn refused(self) -> Option<Self> {
         match self {
-            Self::Forget {
-                ids,
-                hidden,
-                memory,
-                done,
-            } => {
-                // Who hears it wasn't written goes by that, so it stands.
-                let heard = done.is_some_and(|done| done.send(false).is_ok());
-                (!heard).then_some(Self::Forget {
-                    ids,
-                    hidden,
-                    memory,
-                    done: None,
-                })
-            }
             Self::Delete(id, _) => Some(Self::Delete(id, None)),
             Self::Now(..)
             | Self::Begins(..)
@@ -151,7 +136,7 @@ impl Persist {
 }
 
 /// How long a caller waits for what it sent to be written.
-const NOW_WAIT: Duration = Duration::from_secs(30);
+pub(super) const NOW_WAIT: Duration = Duration::from_secs(30);
 
 impl Desk {
     pub(super) fn persist(&self, op: Persist) {
@@ -159,7 +144,9 @@ impl Desk {
     }
 
     /// Waits until everything queued so far is written, `within` at most:
-    /// whether all of it is. What the database refuses is tried once more.
+    /// whether nothing of it is still to be. What the database refused is
+    /// tried once more. Not said here: a line of a log (Activity, who gave a
+    /// prompt) it refused, which was let go, and said in the hub's log, then.
     pub async fn flush(&self, within: Duration) -> bool {
         let (done, wrote) = oneshot::channel();
         self.persist(Persist::Flush(done));
@@ -213,10 +200,10 @@ impl Desk {
         }
     }
 
-    /// Whether a removal was written, as `written` hears. One late is still
-    /// written once it can be.
-    pub(super) async fn removal_written(written: oneshot::Receiver<bool>) -> bool {
-        matches!(tokio::time::timeout(NOW_WAIT, written).await, Ok(Ok(true)))
+    /// Whether a removal is written by now, as `written` hears. One that
+    /// isn't is still tried until it is, and `written` hears it then.
+    pub(super) async fn removal_written(written: &mut oneshot::Receiver<()>) -> bool {
+        matches!(tokio::time::timeout(NOW_WAIT, written).await, Ok(Ok(())))
     }
 
     /// Deletes the record of a session that never ran, after what was sent
@@ -233,7 +220,7 @@ impl Desk {
 /// longest well within what the hub's stop gives [`Desk::flush`].
 const HELD_WAITS: (Duration, Duration) = (Duration::from_millis(100), Duration::from_secs(2));
 /// How often a held write is tried before the database is asked whether it
-/// answers at all: one that does refuses this write alone.
+/// takes any at all: one that does refuses this write alone.
 const HELD_TRIES: u32 = 15;
 /// The first and longest wait before refused writes are tried again.
 const REFUSED_WAITS: (Duration, Duration) = (Duration::from_secs(1), Duration::from_secs(60));
@@ -244,6 +231,8 @@ pub(super) struct Writer {
     turns: Option<Arc<dyn TurnLog>>,
     /// Refused, each the latest of its kind for what it is of, oldest first.
     refused: Vec<Persist>,
+    /// What refused changes tell the bosses, still to be told, in order.
+    unheard: Vec<SessionChange>,
 }
 
 impl Writer {
@@ -252,14 +241,20 @@ impl Writer {
             store,
             turns,
             refused: Vec::new(),
+            unheard: Vec::new(),
         }
+    }
+
+    /// Whether nothing taken so far is still to be written.
+    fn settled(&self) -> bool {
+        self.refused.is_empty() && self.unheard.is_empty()
     }
 
     pub(super) async fn run(mut self, mut rx: mpsc::UnboundedReceiver<Persist>) {
         let mut wait = REFUSED_WAITS.0;
         let mut again = Instant::now() + wait;
         loop {
-            if self.refused.is_empty() {
+            if self.settled() {
                 wait = REFUSED_WAITS.0;
                 again = Instant::now() + wait;
             }
@@ -268,7 +263,8 @@ impl Writer {
                     Some(op) => self.take(op).await,
                     None => return,
                 },
-                () = tokio::time::sleep_until(again), if !self.refused.is_empty() => {
+                () = tokio::time::sleep_until(again), if !self.settled() => {
+                    self.tell(None).await;
                     self.try_refused(None).await;
                     wait = (wait * 2).min(REFUSED_WAITS.1);
                     again = Instant::now() + wait;
@@ -277,18 +273,28 @@ impl Writer {
         }
     }
 
-    async fn take(&mut self, op: Persist) {
+    async fn take(&mut self, mut op: Persist) {
         if matches!(&op, Persist::Now(_, done) if done.is_closed()) {
             return;
         }
         self.overrule(&op);
         match &op {
-            Persist::Flush(_) => self.try_refused(None).await,
+            Persist::Flush(_) => {
+                self.tell(None).await;
+                self.try_refused(None).await;
+            }
             // What was refused of its session goes before it, if it can now.
             _ => {
                 if let Some(id) = op.session() {
+                    self.tell(Some(id)).await;
                     self.try_refused(Some(id)).await;
                 }
+            }
+        }
+        // The bosses hear of its changes in the order they were made.
+        if let Persist::Put(r, change) = &mut op {
+            if self.unheard.iter().any(|c| c.session.id == r.id) {
+                self.unheard.extend(change.take().map(|c| *c));
             }
         }
         let wrote = match self.waits_for_record(&op) {
@@ -296,11 +302,11 @@ impl Writer {
             false => self.write(&op).await,
         };
         if wrote.is_ok() {
-            self.refused.retain(|old| !op.replaces(old));
+            self.landed(&op);
         }
         let op = match op {
             Persist::Flush(done) => {
-                let _ = done.send(self.refused.is_empty());
+                let _ = done.send(self.settled());
                 return;
             }
             Persist::Now(_, done) => {
@@ -315,9 +321,51 @@ impl Writer {
                 // The whole chain: the outermost context alone ("saving desk
                 // session") never says why.
                 tracing::error!(error = format!("{e:#}"), "desk registry write failed");
+                let op = match op {
+                    Persist::Put(r, Some(change)) => {
+                        self.unheard.push(*change);
+                        Persist::Put(r, None)
+                    }
+                    op => op,
+                };
                 if let Some(op) = op.refused() {
                     self.keep(op);
                 }
+            }
+        }
+    }
+
+    /// `op` is written: nothing refused before it undoes it.
+    fn landed(&mut self, op: &Persist) {
+        self.refused.retain(|old| !op.replaces(old));
+        if let Persist::Put(r, _) | Persist::Now(r, _) = op {
+            self.spare(r.id);
+        }
+    }
+
+    /// Session `id` is there again: a removal refused before forgets it no
+    /// more, and who waits to hear it gone never does. What it hides stays
+    /// to be hidden.
+    fn spare(&mut self, id: Uuid) {
+        for old in &mut self.refused {
+            if let Persist::Forget { ids, done, .. } = old {
+                if ids.contains(&id) {
+                    ids.retain(|i| *i != id);
+                    *done = None;
+                }
+            }
+        }
+    }
+
+    /// Tells the bosses what they are still to be told, in order: all of
+    /// it, or what is of one session.
+    async fn tell(&mut self, of: Option<Uuid>) {
+        for change in std::mem::take(&mut self.unheard) {
+            let id = change.session.id;
+            let next =
+                of.is_none_or(|of| of == id) && !self.unheard.iter().any(|c| c.session.id == id);
+            if !next || self.store.notice(&change).await.is_err() {
+                self.unheard.push(change);
             }
         }
     }
@@ -334,6 +382,11 @@ impl Writer {
                 };
                 self.refused
                     .retain(|old| !matches!(old, Persist::Delete(id, _) if Some(*id) == begun));
+                // What it writes beside the queue would go with a removal
+                // of the one before, too.
+                if let Persist::Begins(id, _) = op {
+                    self.spare(*id);
+                }
             }
             // Tracked again: forgotten still, but not hidden.
             Persist::Unhide(engine, cli) => {
@@ -377,10 +430,21 @@ impl Writer {
     async fn try_refused(&mut self, of: Option<Uuid>) {
         for op in std::mem::take(&mut self.refused) {
             let tried = (of.is_none() || op.session() == of) && !self.waits_for_record(&op);
-            if !tried || self.apply(&op).await.is_err() {
+            if tried && self.apply(&op).await.is_ok() {
+                self.landed(&op);
+                op.written();
+            } else {
                 self.refused.push(op);
             }
         }
+    }
+
+    /// Whether the database answers, but takes no write now: a standby
+    /// does, while another takes over.
+    async fn read_only(&self) -> Result<bool> {
+        let client = self.store.pool().get().await?;
+        let row = client.query_one("SHOW transaction_read_only", &[]).await?;
+        Ok(row.try_get::<_, String>(0)? == "on")
     }
 
     /// Writes `op`, again for as long as the database gives it up for a
@@ -397,7 +461,7 @@ impl Writer {
             if matches!(op, Persist::Now(..)) || !workforce_postgres::passes(&e) {
                 return Err(e);
             }
-            if tries >= HELD_TRIES && self.store.pool().ping().await.is_ok() {
+            if tries >= HELD_TRIES && matches!(self.read_only().await, Ok(false)) {
                 return Err(e);
             }
             if tries == 1 || tries % HELD_TRIES == 0 {

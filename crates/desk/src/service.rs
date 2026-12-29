@@ -2167,6 +2167,13 @@ impl Desk {
                 // One started in a terminal is started there again, not by Desk.
                 r.restore_offer = opts.restore != RestorePolicy::Off && r.terminal_id.is_none();
                 r.updated_at = Utc::now();
+            }
+            // One that runs carries on as it was started.
+            if !r.state.is_running() {
+                r.account =
+                    crate::engine_accounts::still_kept(&engine_accounts, r.engine, r.account);
+            }
+            if lost {
                 recovered.push(r.clone());
             }
             records.insert(r.id, r);
@@ -2965,19 +2972,16 @@ impl Desk {
                 }
             });
         }
-        let _ = self
-            .0
-            .persist
-            .send(Persist::Put(Box::new(r), change.map(Box::new)));
+        self.persist(Persist::Put(Box::new(r), change.map(Box::new)));
         let closed = view.state == SessionState::Closed;
         if before
             .as_ref()
             .is_none_or(|b| (b.state == SessionState::Closed) != closed)
         {
-            let _ = self.0.persist.send(Persist::Closed(id, closed));
+            self.persist(Persist::Closed(id, closed));
         }
         if noticed {
-            let _ = self.0.persist.send(Persist::Attention(id, view.updated_at));
+            self.persist(Persist::Attention(id, view.updated_at));
         }
         let view = match read {
             true => SessionView { deps: None, ..view },
@@ -2991,9 +2995,8 @@ impl Desk {
     }
 
     fn log_turns(&self, ops: Vec<TurnOp>) {
-        ops.into_iter().for_each(|op| {
-            let _ = self.0.persist.send(Persist::Turn(Box::new(op)));
-        });
+        ops.into_iter()
+            .for_each(|op| self.persist(Persist::Turn(Box::new(op))));
     }
 
     /// The floor's writes for a session's change, keeping its open turn and
@@ -3525,7 +3528,7 @@ impl Desk {
     /// Records `event` in Activity and tells every Desk watching.
     pub fn note(&self, mut event: Event) {
         self.stamp(&mut event);
-        let _ = self.0.persist.send(Persist::Event(Box::new(event.clone())));
+        self.persist(Persist::Event(Box::new(event.clone())));
         let _ = self.0.events.send(DeskEvent::Activity {
             event: Box::new(event),
         });
@@ -3955,15 +3958,7 @@ impl Desk {
                 .collect()
         };
         for change in lost {
-            let Some(notices) = self
-                .0
-                .store
-                .addressed(Some(crate::boss_notice::Noticed::Session(&change)))
-                .await
-            else {
-                continue;
-            };
-            if let Err(e) = self.0.store.with_notices(&*notices, async |_| Ok(())).await {
+            if let Err(e) = self.0.store.notice(&change).await {
                 tracing::warn!(session = %change.session.id, error = %format!("{e:#}"), "the bosses weren't told of a session lost with the hub");
             }
         }
@@ -4422,10 +4417,8 @@ impl Desk {
         // before its process is: after a stop between the two, its id is
         // known, and the process the holder kept for it is adopted rather
         // than a second one started, so its first prompt goes in once.
-        let mut unsaved = false;
         if placed.is_ok() && named {
             placed = self.save_now(id).await;
-            unsaved = placed.is_err();
         }
         // Linked before it runs, to the boss that started it: a review it
         // can't be found by is never recorded.
@@ -4485,8 +4478,9 @@ impl Desk {
             self.not_given(id, given.as_ref()).await;
             self.start_unplaced(id, group.is_some(), boss.is_some())
                 .await;
-            // Refused or late, it may be written all the same.
-            if unsaved && boss.is_none() {
+            // Written down before it failed, or late: it never ran. A
+            // boss's went with its charge.
+            if boss.is_none() {
                 self.delete_record(id).await;
             }
             return Err(e);
@@ -5198,14 +5192,14 @@ impl Desk {
 
     /// [`Self::forget`], once `may` agrees under the lock it is forgotten
     /// under, and with `hide` hidden in the same transaction that forgets
-    /// it: removed. What it returns says whether the registry wrote it.
+    /// it: removed. What it returns hears once the registry wrote it.
     async fn forget_as(
         &self,
         id: Uuid,
         hide: Option<lifecycle::Hidden>,
         memory: crate::memory_store::Memory,
         may: impl FnOnce(&State, &SessionRecord) -> Result<(), DeskError>,
-    ) -> Result<oneshot::Receiver<bool>, DeskError> {
+    ) -> Result<oneshot::Receiver<()>, DeskError> {
         self.load(id).await?;
         let gone;
         let devin;
@@ -5792,7 +5786,7 @@ impl Desk {
 
     /// Keeps that `given` went into `id`, in the order of its other writes.
     pub(super) fn gave(&self, id: Uuid, given: Given) {
-        let _ = self.0.persist.send(Persist::Given(id, Box::new(given)));
+        self.persist(Persist::Given(id, Box::new(given)));
     }
 
     /// [`Self::type_prompt`], who gave it kept by its caller.

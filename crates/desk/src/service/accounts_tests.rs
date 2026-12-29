@@ -5709,3 +5709,39 @@ async fn check_now_of_one_kind_reads_only_its_logins() {
     })
     .await;
 }
+
+/// A copy of its record queued before its account was removed can be the
+/// last one written before the hub stops.
+#[tokio::test]
+async fn a_session_left_on_a_removed_account_starts_on_the_default() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        DeskStore::migrate(&pool).await.unwrap();
+        let store = DeskStore::from_pool(pool);
+        let work = crate::engine_accounts::Account {
+            id: Uuid::new_v4(),
+            engine: Engine::Claude,
+            name: "Work".into(),
+            is_default: true,
+            created_at: chrono::Utc::now(),
+        };
+        store.put_account(&work).await.unwrap();
+        let mut ids = Vec::new();
+        // A closed one is read only when it is asked for.
+        for state in [SessionState::Stopped, SessionState::Closed] {
+            let mut r = crate::store::tests::record_fixture("left");
+            r.state = state;
+            r.account = Some(Uuid::new_v4());
+            store.put(&r).await.unwrap();
+            ids.push(r.id);
+        }
+        let o = account_options(dir.path(), Arc::new(MemoryKeys::default()));
+        let d = Desk::start(store, o, Default::default(), CancellationToken::new())
+            .await
+            .unwrap();
+        for id in ids {
+            assert_eq!(d.load(id).await.unwrap().account, Some(work.id));
+        }
+    })
+    .await;
+}

@@ -106,6 +106,9 @@ pub struct KeptSession {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
     pub created_at: DateTime<Utc>,
+    /// Its removal isn't written yet: it is still tried until it is.
+    #[serde(skip)]
+    pub unwritten: bool,
 }
 
 impl KeptSession {
@@ -134,6 +137,7 @@ impl KeptSession {
             last_reply: r.last_reply.clone(),
             group,
             created_at: r.created_at,
+            unwritten: false,
         })
     }
 
@@ -452,11 +456,12 @@ impl Desk {
         if let Ok(r) = self.record(id) {
             return Ok(r);
         }
-        let kept = self.0.store.get(id).await?.ok_or(DeskError::NotFound)?;
+        let mut kept = self.0.store.get(id).await?.ok_or(DeskError::NotFound)?;
         let mut st = self.0.state.lock();
         if st.forgotten.contains(&id) {
             return Err(DeskError::NotFound);
         }
+        kept.account = crate::engine_accounts::still_kept(&st.accounts, kept.engine, kept.account);
         Ok(st.records.entry(id).or_insert(kept).clone())
     }
 
@@ -566,7 +571,7 @@ impl Desk {
             hidden_at: Utc::now(),
         });
         let deleting = !files.is_empty();
-        let written = self
+        let mut written = self
             .forget_as(id, hidden, memory, |st, now| {
                 if deleting && st.live.contains_key(&id) {
                     // Started since it was looked at.
@@ -579,10 +584,16 @@ impl Desk {
         if deleting {
             // Only once the removal is written: a transcript never goes
             // while the registry could still bring the session back.
-            if Self::removal_written(written).await {
+            if Self::removal_written(&mut written).await {
                 transcripts = self.delete_transcripts(&r, &files);
             } else {
-                tracing::warn!(%id, "a removed session's transcript stays: the registry didn't write its removal");
+                tracing::warn!(%id, "a removed session's transcript stays until the registry has written its removal");
+                let desk = self.clone();
+                tokio::spawn(async move {
+                    if written.await.is_ok() {
+                        desk.delete_transcripts(&r, &files);
+                    }
+                });
             }
         }
         Ok(Removed {
@@ -915,7 +926,9 @@ impl Desk {
     /// ([`Self::restore_removed`]). What is kept for that; none when it
     /// stays closed instead: it has no conversation of its engine's to
     /// resume, or it is a Devin session, whose files go with its record.
-    /// Refused when it isn't closed, or runs, by the time it is removed.
+    /// One whose removal isn't written in time is removed all the same, and
+    /// says so ([`KeptSession::unwritten`]). Refused when it isn't closed, or
+    /// runs, by the time it is removed.
     pub async fn remove_closed(&self, id: Uuid) -> Result<Option<KeptSession>, DeskError> {
         let r = self.load(id).await?;
         if r.engine == Engine::Devin {
@@ -923,7 +936,7 @@ impl Desk {
         }
         let group =
             crate::scope::group_of(&super::session_item(id), &self.layout()).map(str::to_string);
-        let Some(kept) = KeptSession::of(&r, group) else {
+        let Some(mut kept) = KeptSession::of(&r, group) else {
             return Ok(None);
         };
         let hidden = Hidden {
@@ -933,7 +946,7 @@ impl Desk {
             cwd: r.cwd.clone(),
             hidden_at: Utc::now(),
         };
-        let written = self
+        let mut written = self
             .forget_as(id, Some(hidden), Memory::Keep, |st, now| {
                 if now.state != SessionState::Closed || st.live.contains_key(&id) {
                     return Err(DeskError::Conflict(
@@ -943,12 +956,9 @@ impl Desk {
                 Ok(())
             })
             .await?;
-        // Written before it is said removed, so no Undo can run ahead of
-        // the write and be undone by it.
-        if !Self::removal_written(written).await {
-            tracing::warn!(%id, "a removed session's removal wasn't written in time: it may come back closed when the hub restarts");
-            // Not said removed: its decision has no removal to undo.
-            return Ok(None);
+        if !Self::removal_written(&mut written).await {
+            tracing::warn!(%id, "a session's removal isn't written yet: until it is, a restart of the hub brings it back closed");
+            kept.unwritten = true;
         }
         Ok(Some(kept))
     }
@@ -963,16 +973,15 @@ impl Desk {
         if let Ok(v) = self.view(id) {
             return Ok(v);
         }
-        // Still in the registry (its removal never written): as it is.
+        // Whether it was removed here: one the registry has, removed by an
+        // earlier hub that never wrote it, isn't deleted when this fails.
+        let mut removed = true;
         if self.0.store.get(id).await?.is_some() {
-            self.0.state.lock().forgotten.remove(&id);
+            // Its removal isn't written: as it is.
+            removed = self.0.state.lock().forgotten.remove(&id);
             self.load(id).await?;
-            self.unhide(kept.engine, &kept.cli_session_id);
-            self.publish(id);
-            return self.view(id);
-        }
-        let record = kept.record();
-        {
+        } else {
+            let record = kept.record();
             let mut st = self.0.state.lock();
             if st.records.contains_key(&id) {
                 drop(st);
@@ -989,14 +998,19 @@ impl Desk {
             st.forgotten.remove(&id);
             st.records.insert(id, record);
         }
-        // Written before anything can resume it.
+        // Written before anything can resume it, and after its removal if
+        // that is still to be, which then takes nothing of it.
         if let Err(e) = self.save_now(id).await {
             {
                 let mut st = self.0.state.lock();
                 st.records.remove(&id);
-                st.forgotten.insert(id);
+                if removed {
+                    st.forgotten.insert(id);
+                }
             }
-            self.delete_record(id).await;
+            if removed {
+                self.delete_record(id).await;
+            }
             return Err(e);
         }
         self.unhide(kept.engine, &kept.cli_session_id);

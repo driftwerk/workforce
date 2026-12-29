@@ -5,6 +5,7 @@
 use std::path::Path;
 use std::time::Duration;
 
+use async_trait::async_trait;
 use chrono::Utc;
 use uuid::Uuid;
 use workforce_postgres::test_support::with_test_pool;
@@ -15,6 +16,7 @@ use super::lifecycle::Hidden;
 use super::terminals::{TerminalPatch, TerminalRecord, TerminalState};
 use super::tests::{desk, eventually, new_session};
 use super::{Desk, DeskError, Persist};
+use crate::boss_notice::{Addressed, BossNotices, Listening, Noticed};
 use crate::crew::{By, Party};
 use crate::memory_store::Memory;
 use crate::model::{Engine, SessionPatch, SessionState};
@@ -72,6 +74,29 @@ async fn refuse(pool: &PostgresPool, session: Option<Uuid>, code: &str) {
         )
         .await
         .unwrap();
+}
+
+/// Refuses every delete of a session's record, and nothing else.
+async fn refuse_deletes(pool: &PostgresPool) {
+    refuse(pool, Some(Uuid::new_v4()), REFUSING).await;
+    sql(pool, "UPDATE refusing SET deletes = TRUE").await;
+}
+
+/// Returns once something sent to be written is held or refused.
+async fn left_unwritten(d: &Desk) {
+    eventually("something left unwritten", async || {
+        (!d.flush(Duration::from_millis(300)).await).then_some(())
+    })
+    .await;
+}
+
+/// Has the longest wait for a write be over, without waiting it.
+pub(super) async fn wait_over() {
+    // Its caller has yet to begin waiting: a moment after it is sent.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    tokio::time::pause();
+    tokio::time::advance(super::persist::NOW_WAIT + Duration::from_secs(1)).await;
+    tokio::time::resume();
 }
 
 async fn allow(pool: &PostgresPool) {
@@ -299,7 +324,7 @@ async fn a_terminal_changed_twice_at_once_is_kept_as_it_was_left() {
         let dir = tempfile::tempdir().unwrap();
         let d = desk(pool, dir.path()).await;
         let terminals: Vec<_> = (0..1500).map(|n| terminal_named(&n.to_string())).collect();
-        for r in &terminals {
+        for (n, r) in terminals.iter().enumerate() {
             keep_terminal(&d, r);
             let together = std::sync::Barrier::new(6);
             std::thread::scope(|s| {
@@ -311,6 +336,10 @@ async fn a_terminal_changed_twice_at_once_is_kept_as_it_was_left() {
                     });
                 }
             });
+            // Written as it goes: the queue is never long.
+            if n % 50 == 49 {
+                d.persisted().await;
+            }
         }
         d.persisted().await;
         let kept = d.0.store.terminals().await.unwrap();
@@ -344,6 +373,9 @@ async fn a_terminal_changed_as_it_is_closed_stays_closed() {
                 together.wait();
                 d.close_terminal(r.id).unwrap();
             });
+            if n % 20 == 19 {
+                d.persisted().await;
+            }
         }
         d.persisted().await;
         assert_eq!(d.terminals().len(), 0, "back on Desk");
@@ -524,6 +556,185 @@ async fn a_resume_that_fails_undoes_only_what_it_changed() {
             kept_name(&d, id).await.as_deref(),
             Some("renamed meanwhile")
         );
+    })
+    .await;
+}
+
+/// Nobody waits to hear whether [`Desk::forget`]'s removal was written.
+#[tokio::test]
+async fn a_refused_removal_is_written_once_it_can_be() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, id) = watched(&pool, dir.path()).await;
+
+        refuse_deletes(&pool).await;
+        d.forget(id).await.unwrap();
+        assert!(!d.flush(Duration::from_secs(5)).await);
+        assert!(kept_name(&d, id).await.is_some(), "refused");
+        allow(&pool).await;
+        assert!(d.flush(Duration::from_secs(5)).await);
+        assert_eq!(kept_name(&d, id).await, None);
+    })
+    .await;
+}
+
+/// Closes session `id`, which runs here.
+async fn close(d: &Desk, id: Uuid) {
+    drop(d.0.state.lock().live.remove(&id));
+    d.change(id, |r, _| r.state = SessionState::Closed);
+    d.persisted().await;
+}
+
+#[tokio::test]
+async fn a_removal_refused_past_the_wait_is_said_so_and_its_undo_stands() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, id) = watched(&pool, dir.path()).await;
+        close(&d, id).await;
+
+        refuse_deletes(&pool).await;
+        let removing = tokio::spawn({
+            let d = d.clone();
+            async move { d.remove_closed(id).await }
+        });
+        left_unwritten(&d).await;
+        wait_over().await;
+        let kept = removing
+            .await
+            .unwrap()
+            .unwrap()
+            .expect("what brings it back");
+        assert!(kept.unwritten);
+
+        d.restore_removed(&kept).await.unwrap();
+        allow(&pool).await;
+        assert!(d.flush(Duration::from_secs(5)).await);
+        assert!(kept_name(&d, id).await.is_some(), "removed after its undo");
+        assert!(d.0.store.hidden().await.unwrap().is_empty());
+        assert_eq!(d.view(id).unwrap().state, SessionState::Closed);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_removal_held_past_the_wait_is_undone_after_it_is_written() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, id) = watched(&pool, dir.path()).await;
+        close(&d, id).await;
+
+        let mut client = pool.get().await.unwrap();
+        let held = client.transaction().await.unwrap();
+        held.batch_execute("LOCK TABLE hidden_sessions IN EXCLUSIVE MODE")
+            .await
+            .unwrap();
+        let removing = tokio::spawn({
+            let d = d.clone();
+            async move { d.remove_closed(id).await }
+        });
+        left_unwritten(&d).await;
+        wait_over().await;
+        let kept = removing
+            .await
+            .unwrap()
+            .unwrap()
+            .expect("what brings it back");
+        assert!(kept.unwritten);
+
+        let restoring = tokio::spawn({
+            let d = d.clone();
+            async move { d.restore_removed(&kept).await }
+        });
+        eventually("back on Desk", async || d.view(id).ok()).await;
+        held.commit().await.unwrap();
+        restoring.await.unwrap().unwrap();
+        assert!(d.flush(Duration::from_secs(5)).await);
+        assert!(kept_name(&d, id).await.is_some(), "removed after its undo");
+        assert!(d.0.store.hidden().await.unwrap().is_empty());
+    })
+    .await;
+}
+
+/// Keeps, in the transaction it is given, what it is told happened.
+#[derive(Default)]
+struct Inbox(String);
+
+#[async_trait]
+impl BossNotices for Inbox {
+    async fn listening(&self) -> Option<Box<dyn Listening>> {
+        Some(Box::new(Self::default()))
+    }
+}
+
+#[async_trait]
+impl Listening for Inbox {
+    async fn address(&self, noticed: Noticed<'_>) -> Option<Box<dyn Addressed>> {
+        match noticed {
+            Noticed::Session(change) => Some(Box::new(Self(format!("{:?}", change.happened)))),
+            _ => None,
+        }
+    }
+}
+
+#[async_trait]
+impl Addressed for Inbox {
+    async fn record(&self, tx: &tokio_postgres::Transaction<'_>) -> eyre::Result<()> {
+        tx.execute("INSERT INTO inbox (said) VALUES ($1)", &[&self.0])
+            .await?;
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_boss_hears_of_a_refused_change_a_newer_one_was_saved_over() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, id) = watched(&pool, dir.path()).await;
+        d.change(id, |r, _| r.state = SessionState::Working);
+        d.persisted().await;
+        sql(
+            &pool,
+            "CREATE TABLE inbox (n BIGSERIAL, said TEXT);
+             ALTER TABLE sessions ADD CONSTRAINT never_done CHECK (state <> 'done') NOT VALID;",
+        )
+        .await;
+        d.store()
+            .notice_bosses_with(std::sync::Arc::new(Inbox::default()));
+
+        d.change(id, |r, _| {
+            r.state = SessionState::Done;
+            r.last_reply = Some("All green.".into());
+        });
+        d.change(id, |r, _| r.state = SessionState::Working);
+        assert!(d.flush(Duration::from_secs(5)).await);
+        let client = pool.get().await.unwrap();
+        let said: Vec<String> = client
+            .query("SELECT said FROM inbox ORDER BY n", &[])
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        assert_eq!(said, ["[Finished]"]);
+    })
+    .await;
+}
+
+/// Written down first, and failed after: the record goes with it.
+#[tokio::test]
+async fn a_named_start_that_fails_once_written_down_leaves_no_record() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, _) = watched(&pool, dir.path()).await;
+        let id = Uuid::new_v4();
+        // Its prompt can't be kept.
+        sql(&pool, "ALTER TABLE session_prompts RENAME TO prompts_gone").await;
+        let new = asking(dir.path(), "unstarted", "Fix the login");
+        assert!(d.create_handed(new, id).await.is_err());
+        assert_eq!(names_written(&pool, id).await, ["unstarted"]);
+        sql(&pool, "ALTER TABLE prompts_gone RENAME TO session_prompts").await;
+        assert!(d.flush(Duration::from_secs(5)).await);
+        assert_eq!(kept_name(&d, id).await, None);
     })
     .await;
 }

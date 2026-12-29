@@ -189,6 +189,41 @@ async fn a_transcript_is_deleted_only_when_asked_and_never_while_it_runs() {
 }
 
 #[tokio::test]
+async fn a_transcript_asked_for_goes_once_a_late_removal_is_written() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let file = claude_transcript(&home, "cc-5");
+        let was = closed_external("app-5", "cc-5", None);
+        let claude = claude_listing(dir.path(), Some(&[]));
+        let d = desk_at_home(pool.clone(), dir.path(), Some(&home), claude, &[&was]).await;
+        let rename = async |from: &str, to: &str| {
+            let sql = format!("ALTER TABLE {from} RENAME TO {to}");
+            pool.get().await.unwrap().batch_execute(&sql).await.unwrap();
+        };
+        rename("hidden_sessions", "hidden_gone").await;
+        let removing = tokio::spawn({
+            let (d, id) = (d.clone(), was.id);
+            async move { d.remove(id, Removal { transcript: true }).await }
+        });
+        eventually("its removal refused", async || {
+            (!d.flush(Duration::from_secs(5)).await).then_some(())
+        })
+        .await;
+        super::persist_tests::wait_over().await;
+        assert_eq!(removing.await.unwrap().unwrap().transcripts, 0);
+        assert!(file.exists(), "its removal isn't written");
+        rename("hidden_gone", "hidden_sessions").await;
+        assert!(d.flush(Duration::from_secs(5)).await);
+        eventually("its transcript gone", async || {
+            (!file.exists()).then_some(())
+        })
+        .await;
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn a_transcript_running_in_another_terminal_or_unknown_stays() {
     with_test_pool(build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();

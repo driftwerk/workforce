@@ -1238,10 +1238,18 @@ fn holder_options(desk: &workforce_common::settings::DeskConfig) -> Option<Holde
 /// How long the hub's stop waits for Desk's last changes to be written.
 const LAST_SAVES: Duration = Duration::from_secs(10);
 
-/// Has what Desk's sessions changed written, what was refused tried once
-/// more, and waits for it: as the hub's stop begins, and as its last step,
-/// when nothing changes them any more. What is still queued then goes with
-/// the process.
+/// Has what Desk's sessions changed so far written as the hub's stop
+/// begins, what was refused tried once more. What isn't in time is tried
+/// again by [`save_last_changes`], which says what is lost.
+pub async fn save_changes_so_far() {
+    if let Some(desk) = desk() {
+        desk.flush(LAST_SAVES).await;
+    }
+}
+
+/// Waits for what Desk's sessions changed to be written, what was refused
+/// tried once more, as the hub's last step. What is still to be written
+/// then goes with the process.
 pub async fn save_last_changes() {
     let Some(desk) = desk() else { return };
     if !desk.flush(LAST_SAVES).await {
@@ -1553,7 +1561,7 @@ mod last_saves_tests {
     use workforce_postgres::test_support::with_test_pool;
 
     #[tokio::test]
-    async fn the_hubs_stop_waits_for_desks_last_changes() {
+    async fn save_last_changes_waits_until_what_is_queued_is_written() {
         with_test_pool(workforce_desk::store::build_pool, |pool| async move {
             let dir = tempfile::tempdir().unwrap();
             let desk = crate::desk_crew::tests::desk(pool.clone(), dir.path()).await;

@@ -261,7 +261,7 @@ impl Desk {
             true => st.asks.remove(&id),
             false => st.asks.insert(id, now.clone()),
         };
-        let _ = self.0.persist.send(Persist::Asks(id, now));
+        self.persist(Persist::Asks(id, now));
     }
 
     /// What each session asks now, by its waits' keys.

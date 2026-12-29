@@ -6503,7 +6503,7 @@ rules:
             // Tried again now, beside the wait for turns: whoever stops the
             // hub may end it before that wait is over (Desk's helper gives
             // it 20 seconds).
-            tokio::spawn(workforce_hub::desk_driver::save_last_changes());
+            tokio::spawn(workforce_hub::desk_driver::save_changes_so_far());
 
             // Wait for in-flight turns to finish (with configurable timeout).
             // `active_runner_count` covers claimed runner slots; the in-flight
@@ -6568,8 +6568,13 @@ rules:
             // requests complete, then hard-stop transport + dispatch.
             http_shutdown.cancel();
             let _ = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-                let _ = (&mut admin_task).await;
-                let _ = (&mut gateway_task).await;
+                // One that ended the wait above has nothing left to give:
+                // awaited again, it panics.
+                for task in [&mut admin_task, &mut gateway_task] {
+                    if !task.is_finished() {
+                        let _ = task.await;
+                    }
+                }
             })
             .await;
             slack_manager.lock().await.stop().await;
@@ -6580,7 +6585,9 @@ rules:
                 tracing::warn!("shutting down with work still settling");
             }
             teams_manager.stop().await;
-            // Nothing changes Desk's sessions any more.
+            // Last, as little changes Desk's sessions by now: a request that
+            // outlasted the wait above still may, and what it changes after
+            // this goes with the process.
             workforce_hub::desk_driver::save_last_changes().await;
             // Final backstop: a claim renewal already in flight when the
             // drain began can land after finish_drain's release — sweep once

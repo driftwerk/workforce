@@ -146,6 +146,14 @@ impl DeskStore {
         }
     }
 
+    /// Records the notices `change` makes, apart from the change itself.
+    pub(crate) async fn notice(&self, change: &SessionChange) -> Result<()> {
+        match self.addressed(Some(Noticed::Session(change))).await {
+            None => Ok(()),
+            Some(notices) => self.with_notices(&*notices, async |_| Ok(())).await,
+        }
+    }
+
     /// Has the bosses that run as one conversation hear of what is
     /// recorded, as `notices` addresses it.
     pub fn notice_bosses_with(&self, notices: Arc<dyn BossNotices>) {
