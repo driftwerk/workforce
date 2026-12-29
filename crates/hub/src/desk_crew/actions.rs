@@ -1901,10 +1901,28 @@ impl CrewHub {
         by: By,
         order: &super::assignments::Order,
     ) -> Result<String, Refused> {
+        self.performed(action, by, order).await.map(|p| p.said)
+    }
+
+    /// Sends `action`, a message of Desk's own to a session: done only when
+    /// it is on the session's line. [`Self::perform`] says one kept back
+    /// (the person drives the session, or it was just said) is no failure;
+    /// here that is why it wasn't sent.
+    pub(super) async fn sent(&self, action: &Action, by: By) -> Result<(), String> {
+        let order = super::assignments::Order::default();
+        let done = Box::pin(self.performed(action, by, &order)).await?;
+        done.line.map(|_| ()).ok_or(done.said)
+    }
+
+    /// [`Self::perform_judged`], with all that came of it.
+    async fn performed(
+        &self,
+        action: &Action,
+        by: By,
+        order: &super::assignments::Order,
+    ) -> Result<Performed, Refused> {
         let to = Self::lane_of(action, &by).map(|s| (by.party.id.clone(), s));
-        let done = Box::pin(self.perform_typed(action, by, order))
-            .await
-            .map(|p| p.said);
+        let done = Box::pin(self.perform_typed(action, by, order)).await;
         // What became of a boss's step for a session whose refused next
         // step its full turn has (`super::idle`).
         if let Some((boss, s)) = to {

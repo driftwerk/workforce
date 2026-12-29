@@ -57,7 +57,7 @@ use workforce_desk::crew::PartyKind;
 use workforce_desk::hold_store::Hold;
 use workforce_desk::merging::{self, Merging, HOLD_STANDS};
 use workforce_desk::model::{Origin, SessionState};
-use workforce_desk::open_item::{NewItem, OpenKind};
+use workforce_desk::open_item::{ClosedBy, NewItem, OpenKind};
 use workforce_desk::open_item_store::Opened;
 use workforce_desk::plan::PlanState;
 use workforce_desk::{DeskError, PlanDetail, PlanTicketView};
@@ -89,12 +89,11 @@ pub(crate) struct Watch {
     saying: HashMap<(Uuid, String), Vec<String>>,
     /// How many times in a row each such line was dropped.
     dropped: HashMap<(Uuid, String), u32>,
-    /// Each review Desk couldn't record yet, by its session: how many
+    /// Each review Desk couldn't record yet, or whose clean verdict its
+    /// work's session couldn't be told, by its session; and each hold that
+    /// is over whose session couldn't be told, by its question: how many
     /// times it tried, and when it tries again.
     unrecorded: HashMap<Uuid, (u32, std::time::Instant)>,
-    /// Each hold that is over whose session couldn't be told yet: how many
-    /// times it tried, and when it tries again.
-    unheld: HashMap<String, (u32, std::time::Instant)>,
     /// How many looks at the plans finished.
     #[cfg(test)]
     pub(super) looks: u64,
@@ -104,6 +103,12 @@ impl Watch {
     /// Whether anything done opens with `with`.
     fn any(&self, with: &str) -> bool {
         self.done.iter().any(|k| k.starts_with(with))
+    }
+
+    /// How many times what is known by `id` ([`Self::unrecorded`]) failed.
+    #[cfg(test)]
+    pub(super) fn tries(&self, id: Uuid) -> u32 {
+        self.unrecorded.get(&id).map_or(0, |(tries, _)| *tries)
     }
 
     /// Whether `record` is kept, and how many lines are under way.
@@ -127,16 +132,13 @@ impl Watch {
 /// A line to a plan's boss, and what keeps it as said.
 type Line = (String, Vec<String>);
 
-/// The most doublings of a minute between tries to tell a session its hold
-/// is over: about an hour.
-const UNHELD_MOST: u32 = 6;
-
 /// The most a line that keeps being dropped waits to be said again, in
 /// minutes.
 const DROPPED_MOST: u32 = 15;
 
-/// How many times Desk tries to record a review it can't before it tells
-/// the boss, once, and leaves it to them.
+/// How many times Desk tries to record a review it can't, or to tell a
+/// session what it waits on is over, before it tells the boss, once, and
+/// leaves it to them.
 const RECORD_TRIES: u32 = 5;
 
 /// Where one of a plan's tickets stands, as the watchdog reads it.
@@ -1059,23 +1061,11 @@ impl CrewHub {
                 }
                 // What it waits on the person for (a wait or a question
                 // given to them) is theirs to settle, not CI's line.
-                match self
-                    .desk
-                    .store()
-                    .items_not_closed(Some(service.agent_id.as_str()))
+                if self
+                    .persons_to_settle(service.agent_id.as_str(), v.id, None)
                     .await
                 {
-                    Ok(items)
-                        if items.iter().any(|i| {
-                            i.session == Some(v.id)
-                                && (super::waiting::is_waiting(&i.dedupe_key)
-                                    || matches!(i.kind, OpenKind::Ask | OpenKind::Confirm))
-                        }) =>
-                    {
-                        return
-                    }
-                    Ok(_) => {}
-                    Err(_) => return,
+                    return;
                 }
                 // What it was told before the hub last started is on its
                 // line, by whichever boss ran it then: not said again
@@ -1131,8 +1121,8 @@ impl CrewHub {
                     return;
                 }
                 let by = self.by_at_level(self.by_boss(service, &why), o);
-                match self.perform(&action, by).await {
-                    Ok(_) => {
+                match self.sent(&action, by).await {
+                    Ok(()) => {
                         self.plan_watch.lock().done.extend(on_record(""));
                         tracing::info!(session = %v.id, n, "a session waiting on CI was told it finished");
                     }
@@ -1433,16 +1423,21 @@ impl CrewHub {
                         .await
                     }
                     if let (true, Some(work)) = (done.clean, l.for_session) {
-                        self.clean_told(
-                            service,
-                            o,
-                            r.id,
-                            plan.as_ref(),
-                            work,
-                            &done.pr,
-                            &done.head_sha,
-                        )
-                        .await
+                        let (pr, head) = (&done.pr, done.head_sha.as_str());
+                        if let Err(why) = self.clean_told(service, o, work, pr, head).await {
+                            tracing::info!(session = %work, %why, "a session wasn't told its review is clean");
+                            // Unrecorded, it is looked at again.
+                            if !self.record_failed(r.id) {
+                                continue;
+                            }
+                            let line = format!(
+                                "{}, and Desk couldn't tell {}, whose work it is ({why}): tell it with crew.nudge.",
+                                review::clean_said(pr, head),
+                                self.session_name(work)
+                            );
+                            self.wake_about(boss, work, format!("clean:{}", r.id), line);
+                        }
+                        self.plan_watch.lock().unrecorded.remove(&r.id);
                     }
                     // Kept once its plan is told: a restart between the
                     // two tells it again, never not at all.
@@ -1509,8 +1504,9 @@ impl CrewHub {
         }
     }
 
-    /// Whether Desk tries to record review session `id` now: not while it
-    /// waits to try again, nor once it gave up on it.
+    /// Whether Desk tries to record review session `id` now, or to say that
+    /// the hold question `id` is over: not while it waits to try again, nor
+    /// once it gave up on it.
     fn record_due(&self, id: Uuid) -> bool {
         self.plan_watch
             .lock()
@@ -1519,9 +1515,9 @@ impl CrewHub {
             .is_none_or(|(tries, at)| *tries < RECORD_TRIES && *at <= std::time::Instant::now())
     }
 
-    /// Review session `id` couldn't be recorded: it is tried again a look
-    /// later each time, twice as long each time. Whether Desk gives up on
-    /// it now, its boss to be told.
+    /// What is known by `id` ([`Self::record_due`]) couldn't be done: it is
+    /// tried again a look later each time, twice as long each time. Whether
+    /// Desk gives up on it now, its boss to be told.
     fn record_failed(&self, id: Uuid) -> bool {
         let mut w = self.plan_watch.lock();
         let (tries, at) = w
@@ -1580,8 +1576,8 @@ impl CrewHub {
             reply_to: None,
         };
         let by = self.by_at_level(self.by_boss(service, "Its review asked for changes."), o);
-        match self.perform(&action, by).await {
-            Ok(_) => self.wake_plan(id, review::changes_line(key, pr, head, merging)),
+        match self.sent(&action, by).await {
+            Ok(()) => self.wake_plan(id, review::changes_line(key, pr, head, merging)),
             Err(e) => {
                 tracing::info!(session = %work, error = %e, "a review's changes weren't given to its session");
                 self.wake_plan(
@@ -1596,72 +1592,97 @@ impl CrewHub {
         }
     }
 
-    /// Tells session `work`, as its boss at Act fully, that its review
-    /// session `review` of `pr` at `head` is clean: the person's rules may
-    /// have it wait on that, and nothing else says so. Once a review, a hub
-    /// restart between or not. Not one that closed, that `service`'s boss
-    /// doesn't run, or whose pull request is no longer open; when it can't
-    /// be told, the boss of its `plan` (and ticket's key) is.
+    /// Whether something `boss` asked the person about `session` is still
+    /// theirs to settle (a question, or a wait given to them), or can't be
+    /// read. Of a session whose hold on question `hold` is over, only
+    /// another question: its waits were the hold's.
+    async fn persons_to_settle(&self, boss: &str, session: Uuid, hold: Option<Uuid>) -> bool {
+        let Ok(items) = self.desk.store().items_not_closed(Some(boss)).await else {
+            return true;
+        };
+        items
+            .iter()
+            .filter(|i| i.session == Some(session))
+            .any(|i| {
+                let waits = super::waiting::is_waiting(&i.dedupe_key);
+                let asks = matches!(i.kind, OpenKind::Ask | OpenKind::Confirm);
+                match hold {
+                    None => waits || asks,
+                    Some(question) => asks && !waits && i.id != question,
+                }
+            })
+    }
+
+    /// Tells `session`, as `service`'s boss, that what it waited on is over:
+    /// `message`, which says `said`. Done once that is on its line, whoever
+    /// put it there and whatever restarted since; else why it isn't yet:
+    /// something of the person's is still open ([`Self::persons_to_settle`]
+    /// with `hold`), or it couldn't be sent.
     #[allow(clippy::too_many_arguments)]
+    async fn wait_over(
+        &self,
+        service: &Arc<AgentService>,
+        o: &Oversight,
+        session: Uuid,
+        hold: Option<Uuid>,
+        said: &str,
+        message: String,
+        why: &str,
+    ) -> Result<(), String> {
+        let told = self.desk.store().line_told(None, Some(session), said).await;
+        if told.map_err(|e| format!("its line couldn't be read: {e:#}"))? {
+            return Ok(());
+        }
+        let boss = service.agent_id.as_str();
+        if self.persons_to_settle(boss, session, hold).await {
+            return Err("a question about it still waits on the person".into());
+        }
+        let action = Action::Nudge {
+            to: Target::Session(session),
+            message,
+            reply_to: None,
+        };
+        if self.gate(&action, o) != Gate::Run {
+            return Err("its boss may not message it at its level".into());
+        }
+        let by = self.by_at_level(self.by_boss(service, why), o);
+        self.sent(&action, by).await
+    }
+
+    /// Tells session `work`, as its boss at Act fully, that its review of
+    /// `pr` at `head` is clean ([`Self::wait_over`]): the person's rules may
+    /// have it wait on that, and nothing else says so. Nothing is left to
+    /// tell one that closed, that `service`'s boss doesn't run, or whose
+    /// pull request is no longer open as GitHub says it now.
     pub(super) async fn clean_told(
         &self,
         service: &Arc<AgentService>,
         o: &Oversight,
-        review: Uuid,
-        plan: Option<&(Uuid, String)>,
         work: Uuid,
         pr: &PrRef,
         head: &str,
-    ) {
+    ) -> Result<(), String> {
         let boss = service.agent_id.as_str();
-        if self.level_now(boss, o).0 != Level::Full
-            || !self.is_open(work)
-            || !self.runs(work, boss)
-            || !self
-                .plan_watch
-                .lock()
-                .done
-                .insert(format!("clean:{review}"))
+        if self.level_now(boss, o).0 != Level::Full || !self.is_open(work) || !self.runs(work, boss)
         {
-            return;
+            return Ok(());
         }
-        // What can't be read is said: once more is better than never.
+        if self.pull_now(service, pr).await?["state"] != "open" {
+            return Ok(());
+        }
+        let message = review::clean_message(pr, head, self.desk.merging(work, boss).await);
         let said = review::clean_said(pr, head);
-        let told = self.desk.store().line_told(None, Some(work), &said).await;
-        if told.unwrap_or(false) {
-            return;
-        }
-        if let Ok(n) = u64::try_from(pr.number) {
-            let seen = self.pull(service, &review::full_name(pr), n).await;
-            if seen.is_some_and(|p| !p.open) {
-                return;
-            }
-        }
-        let action = Action::Nudge {
-            to: Target::Session(work),
-            message: review::clean_message(pr, head, self.desk.merging(work, boss).await),
-            reply_to: None,
-        };
-        if let Err(e) = self
-            .as_boss(service, o, &action, "Its review is clean.")
+        let why = "Its review is clean.";
+        self.wait_over(service, o, work, None, &said, message, why)
             .await
-        {
-            tracing::info!(session = %work, error = %e, "a session wasn't told its review is clean");
-            if let Some((id, key)) = plan {
-                self.wake_plan(
-                    *id,
-                    format!("{key}: {said}, and Desk couldn't tell its session ({e}): tell it with crew.nudge."),
-                );
-            }
-        }
     }
 
-    /// One look at every hold kept: one whose directive was withdrawn is
-    /// over, and is dropped once its session is told
-    /// ([`Self::hold_over_said`]), so one that couldn't be told is by a
-    /// later look, twice as long after each try. Dropped with nothing said
-    /// when its session closed, or when the person had answered it: what
-    /// that means is its boss's to say.
+    /// One look at every hold kept. One of a session that closed or is gone
+    /// is dropped. One whose directive was withdrawn is over: its session is
+    /// told ([`Self::hold_over_said`]), or after a few tries its boss, or
+    /// the person, is ([`Self::hold_untold`]); then it is dropped and its
+    /// question closed. Nothing is said when the person had answered it:
+    /// what that means is its boss's to say.
     pub(super) async fn sweep_holds(&self) {
         let store = self.desk.store();
         let holds = match store.holds().await {
@@ -1672,50 +1693,42 @@ impl CrewHub {
             }
         };
         for h in holds {
-            if !matches!(store.hold_withdrawn(&h).await, Ok(true)) {
-                continue;
-            }
-            // One on another computer is its own Desk's to tell.
-            let Ok(v) = self.desk.view(h.session) else {
-                continue;
+            let open = match self.desk.view(h.session) {
+                Ok(v) => v.state != SessionState::Closed,
+                Err(DeskError::NotFound) => false,
+                Err(_) => continue,
             };
-            let once = format!("unheld:{}:{}:{}", h.session, h.question, h.directive_id);
-            let (told, waits) = {
-                let w = self.plan_watch.lock();
-                let next = w.unheld.get(&once).map(|(_, at)| *at);
-                (
-                    w.done.contains(&once),
-                    next.is_some_and(|at| at > std::time::Instant::now()),
-                )
-            };
-            if waits {
-                continue;
-            }
-            let over = told
-                || v.state == SessionState::Closed
-                || match store.hold_answered(&h).await {
-                    Ok(true) => true,
-                    Ok(false) => self.hold_over_said(&h).await,
-                    Err(_) => false,
-                };
-            let now = std::time::Instant::now();
-            if !over {
-                let mut w = self.plan_watch.lock();
-                let (tries, at) = w.unheld.entry(once).or_insert((0, now));
-                *at = now + self.timing.minute * 2u32.pow((*tries).min(UNHELD_MOST));
-                *tries += 1;
-                continue;
-            }
-            // Kept as told till it is dropped, should that fail.
-            {
-                let mut w = self.plan_watch.lock();
-                w.unheld.remove(&once);
-                w.done.insert(once.clone());
-            }
-            match store.hold_over(&h).await {
-                Ok(_) => {
-                    self.plan_watch.lock().done.remove(&once);
+            if open {
+                if !matches!(store.hold_withdrawn(&h).await, Ok(true)) {
+                    continue;
                 }
+                let Ok(answered) = store.hold_answered(&h).await else {
+                    continue;
+                };
+                if !answered {
+                    if !self.record_due(h.question) {
+                        continue;
+                    }
+                    if let Err(why) = self.hold_over_said(&h).await {
+                        tracing::info!(session = %h.session, %why, "a session wasn't told its hold is over");
+                        if !self.record_failed(h.question) {
+                            continue;
+                        }
+                        self.hold_untold(&h, &why).await;
+                    }
+                }
+            }
+            self.plan_watch.lock().unrecorded.remove(&h.question);
+            match store.hold_over(&h).await {
+                // Nothing left to ask: closed as a met condition's is.
+                Ok(true) => {
+                    let why = "The directive it was asked for no longer stands.";
+                    if let Err(e) = store.item_close(h.question, ClosedBy::Boss, why).await {
+                        tracing::warn!(session = %h.session, error = %format!("{e:#}"), "an ended hold's question wasn't closed");
+                    }
+                }
+                // Another took its place, or it went.
+                Ok(false) => {}
                 Err(e) => {
                     tracing::info!(session = %h.session, error = %format!("{e:#}"), "a hold that is over is dropped by a later look");
                 }
@@ -1725,34 +1738,68 @@ impl CrewHub {
 
     /// Tells `h`'s session, as the boss that runs it now, that `h` is over,
     /// its directive withdrawn, with what it may do with its pull request
-    /// now: whether nothing is left to tell. Nobody's to tell when no boss
-    /// runs it. One that reads as held after all (its directive stands
-    /// again, or can't be read) isn't told, and keeps its hold.
-    async fn hold_over_said(&self, h: &Hold) -> bool {
+    /// now ([`Self::wait_over`]). One no boss runs is the person's, and is
+    /// told nothing.
+    async fn hold_over_said(&self, h: &Hold) -> Result<(), String> {
         let Some(c) = self.desk.charge_of(h.session).filter(|c| c.live()) else {
-            return true;
+            return Ok(());
         };
-        let Some((service, o)) = self.overseer_named(&c.boss) else {
-            return false;
-        };
+        let (service, o) = self
+            .overseer_named(&c.boss)
+            .ok_or("its boss isn't running here")?;
         let merging = match self.level_now(&c.boss, &o).0 == Level::Full {
             true => Some(self.desk.merging(h.session, &c.boss).await),
             false => None,
         };
+        // Held again since on something else, or `h` couldn't be read.
         if merging == Some(Merging::Held) {
-            return false;
+            return Err("it still reads as held".into());
         }
-        let action = Action::Nudge {
-            to: Target::Session(h.session),
-            message: merging::hold_over(merging),
-            reply_to: None,
-        };
+        let said = merging::hold_said(h.directive_id);
+        let message = merging::hold_over(h.directive_id, merging);
         let why = "The directive it was held on no longer stands.";
-        match self.as_boss(&service, &o, &action, why).await {
-            Ok(_) => true,
+        self.wait_over(
+            &service,
+            &o,
+            h.session,
+            Some(h.question),
+            &said,
+            message,
+            why,
+        )
+        .await
+    }
+
+    /// Leaves it to the boss that runs `h`'s session to tell it that `h` is
+    /// over, as Desk couldn't (`untold`); to the person when that boss isn't
+    /// on here.
+    pub(super) async fn hold_untold(&self, h: &Hold, untold: &str) {
+        let boss = self
+            .desk
+            .charge_of(h.session)
+            .filter(|c| c.live())
+            .map_or_else(|| h.boss.clone(), |c| c.boss);
+        let name = self.session_name(h.session);
+        let text = format!(
+            "The hold on {name} is over, as the directive it was for was withdrawn, and Desk couldn't tell it ({untold})"
+        );
+        let key = format!("unheld:{}:{}", h.session, h.directive_id);
+        if self.overseer_named(&boss).is_some() {
+            let line = format!("{text}: tell it with crew.nudge.");
+            self.wake_about(&boss, h.session, key, line);
+            return;
+        }
+        let text = format!("{text}. Tell {name} it may go on.");
+        let mut new = NewItem::ask(&h.boss, OpenKind::Todo, Some(h.session), &text);
+        new.dedupe_key = key;
+        match self.desk.store().item_open(&new).await {
+            Ok(Opened::New(i)) => {
+                self.post_item(&h.boss, &i, super::items::needs_you(&i), Vec::new())
+                    .await;
+            }
+            Ok(Opened::Again(_)) => {}
             Err(e) => {
-                tracing::info!(session = %h.session, error = %e, "a session wasn't told its hold is over; a later look tries again");
-                false
+                tracing::warn!(session = %h.session, error = %format!("{e:#}"), "raising an ended hold to the person failed")
             }
         }
     }

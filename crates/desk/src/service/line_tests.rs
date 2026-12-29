@@ -4408,6 +4408,24 @@ async fn at_act_fully_a_session_is_told_of_merging_as_its_hold_and_the_persons_r
         );
         store.preference_put(&elsewhere).await.unwrap();
         assert_eq!(d.merging(s.id, "sarah").await, Merging::Own);
+        // A hold its closed question ended: their answer may not have reached
+        // its boss, so it isn't told it may merge as if never held.
+        let again = store.directive_own(YOU, MAIN, "Releases need my OK").await;
+        let again = again.unwrap().unwrap();
+        store
+            .hold_put(&Hold {
+                session: s.id,
+                boss: "sarah".into(),
+                owner: YOU.into(),
+                directive_id: again.id,
+                question: Uuid::new_v4(),
+                until: Until::PersonAnswers,
+            })
+            .await
+            .unwrap();
+        assert_eq!(d.merging(s.id, "sarah").await, Merging::Rules);
+        store.hold_end(s.id).await.unwrap();
+        assert_eq!(d.merging(s.id, "sarah").await, Merging::Own);
         store
             .directive_own(YOU, MAIN, "Every PR gets an independent review")
             .await

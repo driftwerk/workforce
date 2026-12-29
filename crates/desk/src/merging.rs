@@ -18,6 +18,8 @@
 //! with no rule found names what the rules may ask for too: finding one only
 //! makes the wording stricter.
 
+use uuid::Uuid;
+
 use crate::directive;
 
 /// Said with every automatic note on a pull request's checks or review but
@@ -109,19 +111,30 @@ impl Merging {
     }
 }
 
-/// What a session is told once the directive its hold was for no longer
-/// stands, with what `merging` lets it do now; none when its boss doesn't
-/// act fully, and merging isn't spoken of.
-pub fn hold_over(merging: Option<Merging>) -> String {
+/// How a session is told that its hold for `directive` is over: said once,
+/// as its line keeps it. A directive withdrawn never stands again, so no
+/// later hold is for the same one.
+pub fn hold_said(directive: Uuid) -> String {
+    let short = directive.simple().to_string();
+    format!(
+        "The hold Desk kept on you for the person's directive {} is over",
+        &short[..8]
+    )
+}
+
+/// What a session is told once `directive`, which its hold was for, no
+/// longer stands, with what `merging` lets it do now; none when its boss
+/// doesn't act fully, and merging isn't spoken of.
+pub fn hold_over(directive: Uuid, merging: Option<Merging>) -> String {
     let next = merging.map_or_else(
         || format!("Carry on with your ticket as it stands. {HOLD_STANDS}"),
         Merging::said,
     );
-    format!("{HOLD_OVER}: the person's directive it was for no longer stands. That ends this hold alone. {next}")
+    format!(
+        "{}: that directive no longer stands. That ends this hold alone. {next}",
+        hold_said(directive)
+    )
 }
-
-/// How [`hold_over`] opens.
-pub const HOLD_OVER: &str = "The hold Desk kept on you is over";
 
 /// Whether `rule`, one of the person's in words, speaks of merging or of
 /// reviews: it may ask for more than green checks before a merge. Read
@@ -218,7 +231,7 @@ mod tests {
             Some(Merging::Rules),
             Some(Merging::Persons),
         ] {
-            let note = hold_over(m);
+            let note = hold_over(Uuid::new_v4(), m);
             assert!(!crate::line::holds(&note, "Desk"), "{note}");
             assert!(!crate::line::holds_for_person(&note), "{note}");
         }

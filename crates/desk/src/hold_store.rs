@@ -144,10 +144,21 @@ impl DeskStore {
         Ok(!open.iter().any(|i| i.id == h.question))
     }
 
-    /// Every hold kept, over or not.
+    /// The hold kept on `session` that its answered question ended, its
+    /// directive still standing. The answer may not have reached its boss
+    /// yet, and may not reach it: it is never read as if no hold was.
+    pub async fn hold_closed(&self, session: Uuid) -> Result<Option<Hold>> {
+        let Some(h) = self.hold_of(session).await? else {
+            return Ok(None);
+        };
+        let closed = !self.hold_withdrawn(&h).await? && self.hold_answered(&h).await?;
+        Ok(closed.then_some(h))
+    }
+
+    /// Every hold kept, over or not; one that can't be read is passed over.
     pub async fn holds(&self) -> Result<Vec<Hold>> {
         let client = self.pool().get().await?;
-        client
+        Ok(client
             .query(
                 "SELECT session_id, boss, owner, directive_id, question, until, condition \
                  FROM boss_holds ORDER BY session_id",
@@ -155,8 +166,15 @@ impl DeskStore {
             )
             .await?
             .iter()
-            .map(hold)
-            .collect()
+            .filter_map(|r| {
+                hold(r)
+                    .inspect_err(|e| {
+                        let session = r.try_get::<_, Uuid>(0).ok();
+                        tracing::warn!(?session, error = %format!("{e:#}"), "a kept hold couldn't be read");
+                    })
+                    .ok()
+            })
+            .collect())
     }
 
     /// Drops `h`, over, unless its session is held on another directive or
@@ -259,9 +277,11 @@ mod tests {
             let answered = store.item_close(question, ClosedBy::Person, "You answered: Merge");
             assert!(answered.await.unwrap().is_some());
             assert_eq!(store.hold_standing(s).await.unwrap(), None);
+            assert_eq!(store.hold_closed(s).await.unwrap(), Some(h.clone()));
 
             assert!(store.item_reopen(question).await.unwrap());
             assert_eq!(store.hold_standing(s).await.unwrap(), Some(h.clone()));
+            assert_eq!(store.hold_closed(s).await.unwrap(), None);
 
             // Its directive withdrawn, it is over whatever its question.
             store
@@ -269,6 +289,16 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(store.hold_standing(s).await.unwrap(), None);
+            // One that can't be read hides none of the others.
+            let client = store.pool().get().await.unwrap();
+            client
+                .execute(
+                    "INSERT INTO boss_holds (session_id, boss, owner, directive_id, question, until) \
+                     VALUES ($1, 'sarah', 'you', $1, $1, 'someday')",
+                    &[&Uuid::new_v4()],
+                )
+                .await
+                .unwrap();
             assert_eq!(store.holds().await.unwrap(), vec![h]);
         })
         .await;

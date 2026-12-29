@@ -1593,13 +1593,28 @@ impl CrewHub {
     /// What Desk itself knows that bears on `session`'s merge under `boss`:
     /// the hold it keeps on it, and the newest review it recorded of each
     /// pull request reviewed for the session's work, at which head.
-    async fn merge_facts(&self, boss: &str, session: Uuid) -> String {
+    pub(super) async fn merge_facts(&self, boss: &str, session: Uuid) -> String {
         let store = self.desk.store();
         let hold = match self.hold_on(session).await {
             Ok(Some(_)) => "the session is on hold".to_string(),
-            Ok(None) => {
-                "no hold on the session is kept (one given only in words isn't known here)".into()
-            }
+            Ok(None) => match store.hold_closed(session).await {
+                Ok(Some(h)) => {
+                    let closed = store.open_item(h.question).await.ok().flatten();
+                    let how = closed
+                        .and_then(|i| i.closed_why)
+                        .map(|w| format!(" (“{}”)", workforce_desk::crew::one_line(&w, 200)))
+                        .unwrap_or_default();
+                    format!("the session was on hold until the person answered, and that question is closed now{how}: unless their answer reached you and lets it merge, it is still held")
+                }
+                Ok(None) => {
+                    "no hold on the session is kept (one given only in words isn't known here)"
+                        .into()
+                }
+                Err(e) => {
+                    tracing::info!(%session, error = %format!("{e:#}"), "a session's ended hold couldn't be read for its merge");
+                    "whether the session was held couldn't be read".into()
+                }
+            },
             Err(why) => why,
         };
         let unread = |e: eyre::Report| {

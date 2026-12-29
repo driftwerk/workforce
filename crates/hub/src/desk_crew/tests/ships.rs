@@ -30,6 +30,7 @@ use workforce_desk::plan::PrRef;
 
 use super::super::directives::NAME as DIRECTIVES;
 use super::super::github_seen::Pull;
+use super::super::hold::{Hold, Until};
 use super::super::review::{tests::github, NO_VERDICT, RECORD, UNPASSED};
 use super::act_fully::{git, repo};
 use super::decides_at_once::calls_about;
@@ -39,8 +40,12 @@ use super::plans::started;
 use super::unbound::UNBOUND;
 use super::*;
 use workforce_desk::board::TicketState;
+use workforce_desk::merging::{hold_said, Merging};
 use workforce_desk::model::SessionState;
+use workforce_desk::open_item::{ClosedBy, NewItem, OpenKind, OpenState};
 use workforce_desk::plan::{Draft, DraftTicket, ReviewLink};
+use workforce_desk::preference::{PrefState, MAIN};
+use workforce_desk::rooms::YOU;
 use workforce_desk::NewPlan;
 
 const MERGED: &str = "3333333333333333333333333333333333333333";
@@ -1067,8 +1072,6 @@ async fn asked_for_changes(
 /// review asks for changes, and by neither to merge.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_held_session_is_told_its_hold_never_to_merge() {
-    use super::super::hold::{Hold, Until};
-    use workforce_desk::{preference::MAIN, rooms::YOU};
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
         let base = std::fs::canonicalize(dir.path()).unwrap();
@@ -1112,8 +1115,7 @@ async fn a_held_session_is_told_its_hold_never_to_merge() {
 /// neither note says a review isn't needed; both still say it may merge.
 #[tokio::test(flavor = "multi_thread")]
 async fn with_a_rule_that_asks_for_reviews_no_note_says_one_isnt_needed() {
-    use workforce_desk::preference::{PrefScope, PrefSource, Preference, MAIN};
-    use workforce_desk::rooms::YOU;
+    use workforce_desk::preference::{PrefScope, PrefSource, Preference};
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
         let base = std::fs::canonicalize(dir.path()).unwrap();
@@ -1161,7 +1163,7 @@ async fn with_a_rule_that_asks_for_reviews_no_note_says_one_isnt_needed() {
 /// pull request merged meanwhile isn't told of one.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_session_waiting_on_its_review_is_told_once_that_it_is_clean() {
-    use workforce_desk::preference::{PrefScope, PrefSource, Preference, MAIN};
+    use workforce_desk::preference::{PrefScope, PrefSource, Preference};
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
         let base = std::fs::canonicalize(dir.path()).unwrap();
@@ -1200,94 +1202,248 @@ async fn a_session_waiting_on_its_review_is_told_once_that_it_is_clean() {
         // Told again by none: not by a hub that forgot it said so.
         let (service, o) = crew.overseer_named("desk").unwrap();
         let pr = PrRef::new("acme", "web", 7);
-        let told_at = async |head: &str| {
-            let review = uuid::Uuid::new_v4();
-            crew.clean_told(&service, &o, review, None, first.id, &pr, head)
-                .await;
-        };
-        told_at(&head).await;
+        let tell = async |head: &str| crew.clean_told(&service, &o, first.id, &pr, head).await;
+        assert_eq!(tell(&head).await, Ok(()));
         assert_eq!(told_times(&d, first.id, &clean).await, 1, "once");
 
-        gh.merged.store(true, Ordering::SeqCst);
+        // Nor while a question about it waits on the person.
+        let ask = NewItem::ask("desk", OpenKind::Ask, Some(first.id), "Merge it now?");
+        let asked = d.store().item_open(&ask).await.unwrap().item().id;
+        assert!(tell(MERGED).await.is_err());
+        let answered = d
+            .store()
+            .item_close(asked, ClosedBy::Person, "You answered: Yes");
+        assert!(answered.await.unwrap().is_some());
+
+        // Merged since Desk last looked: GitHub is asked, not what is kept.
         crew.pull_seen(
             "acme/web",
             7,
             Pull {
                 number: 7,
-                merged: true,
+                open: true,
                 head: Some(head.clone()),
+                branch: Some("dw-761".into()),
+                checks: Some("success".into()),
                 ..Default::default()
             },
         );
-        told_at(MERGED).await;
+        gh.merged.store(true, Ordering::SeqCst);
+        assert_eq!(tell(MERGED).await, Ok(()));
         assert_eq!(told_times(&d, first.id, "is clean").await, 1, "merged");
     })
     .await;
 }
 
-/// VEL-88: a session held on a directive the person withdrew is told once
-/// that its hold is over, whoever read the hold first, with what it may do
-/// now; one the person had answered is dropped with nothing said, as what
-/// their answer means is its boss's to say.
+/// VEL-88: a clean review its session can't be told of, as the person
+/// drives it, stays unrecorded and is told once they hand it back, with no
+/// plan to pass it on.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_session_whose_holds_directive_is_withdrawn_is_told_once_that_it_is_over() {
-    use super::super::hold::{Hold, Until};
-    use workforce_desk::merging::{Merging, HOLD_OVER};
-    use workforce_desk::preference::{PrefState, MAIN};
-    use workforce_desk::rooms::YOU;
+async fn a_clean_review_kept_back_while_the_person_drives_is_told_once_they_hand_back() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let head = pull_request(&base);
+        let gh = Github::at(&head).await;
+        let (overseer, crew, d, _llm) = shipping(&base, pool, &gh.server).await;
+        *crew.close_settle.lock() = chrono::Duration::zero();
+        let web = implementing(&d, &overseer, &base).await;
+        let review = reviewing(&d, &overseer, &base).await;
+        let recorded = async || {
+            let link = d.store().pr_review_of(review.id).await.unwrap();
+            link.unwrap().recorded
+        };
+        d.drive(web.id).await.unwrap();
+
+        let claude = Claude::started(&base, review.id).await;
+        let asked = eventually("its review asked", async || {
+            d.view(review.id).ok()?.last_prompt
+        })
+        .await;
+        claude.asked(&asked).await;
+        claude
+            .replies(&d, review.id, &format!("Good.\n\nREVIEW: clean {head}"))
+            .await;
+        eventually("Desk to try to tell it", async || {
+            (crew.plan_watch.lock().tries(review.id) > 0).then_some(())
+        })
+        .await;
+        assert_eq!(told_times(&d, web.id, "is clean").await, 0);
+        assert!(!recorded().await, "looked at again");
+
+        d.hand_back(web.id).await.unwrap();
+        told_of(&d, web.id, "is clean").await;
+        eventually("its review recorded", async || {
+            recorded().await.then_some(())
+        })
+        .await;
+        assert_eq!(told_times(&d, web.id, "is clean").await, 1, "once");
+    })
+    .await;
+}
+
+/// VEL-88: a session the person drives as its CI goes green isn't taken as
+/// told: it is once they hand it back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_green_kept_back_while_the_person_drives_is_told_once_they_hand_back() {
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
         let base = std::fs::canonicalize(dir.path()).unwrap();
         let head = pull_request(&base);
         let gh = Github::at(&head).await;
         let (_overseer, _crew, d, _llm, first) = a_plan_of_two(&base, pool, &gh).await;
-        let held = async |until: Until| {
-            let directive = d
-                .store()
-                .directive_own(YOU, MAIN, "Releases need my OK")
-                .await
-                .unwrap()
-                .unwrap();
-            let h = Hold {
-                session: first.id,
-                boss: "desk".into(),
-                owner: YOU.into(),
-                directive_id: directive.id,
-                question: uuid::Uuid::new_v4(),
-                until,
-            };
-            d.store().hold_put(&h).await.unwrap();
-            directive.id
-        };
-        let withdrawn = async |directive: uuid::Uuid| {
-            d.store()
-                .preference_set_state(directive, PrefState::Retired)
-                .await
-                .unwrap();
-        };
-        let dropped = async || {
-            eventually("the hold dropped", async || {
-                let kept = d.store().hold_of(first.id).await.unwrap();
-                kept.is_none().then_some(())
-            })
-            .await;
-        };
+        d.drive(first.id).await.unwrap();
+        names_pr(&d, first.id, 7).await;
+        turn_ends(&d, &base, &first, "Opened #7; CI is green.").await;
+        // Its look came as far as the review it starts once green.
+        reviewed_by_desk(&d, &head).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(told_times(&d, first.id, "CI on #7's head").await, 0);
 
-        let directive = held(Until::DirectiveWithdrawn).await;
-        turn_ends(&d, &base, &first, "Opened #7; it waits on the hold.").await;
+        d.hand_back(first.id).await.unwrap();
+        told_of(&d, first.id, "CI on #7's head").await;
+    })
+    .await;
+}
+
+/// A hold of `session`'s on a directive of the person's, with a question
+/// open for it, as `boss` keeps one until `until`.
+async fn held_on(d: &Desk, session: uuid::Uuid, boss: &str, until: Until) -> Hold {
+    let store = d.store();
+    let directive = store.directive_own(YOU, MAIN, "Releases need my OK").await;
+    let ask = NewItem::ask(boss, OpenKind::Ask, Some(session), "Merge it now?");
+    let h = Hold {
+        session,
+        boss: boss.into(),
+        owner: YOU.into(),
+        directive_id: directive.unwrap().unwrap().id,
+        question: store.item_open(&ask).await.unwrap().item().id,
+        until,
+    };
+    store.hold_put(&h).await.unwrap();
+    h
+}
+
+/// The person withdraws the directive `h` is for.
+async fn withdrawn(d: &Desk, h: &Hold) {
+    let gone = d
+        .store()
+        .preference_set_state(h.directive_id, PrefState::Retired)
+        .await;
+    assert!(gone.unwrap().is_some());
+}
+
+/// Waits for `h` to be dropped, and its question to be closed.
+async fn hold_dropped(d: &Desk, h: &Hold) {
+    eventually("the hold dropped, its question closed", async || {
+        let kept = d.store().hold_of(h.session).await.unwrap();
+        let asked = d.store().open_item(h.question).await.unwrap().unwrap();
+        (kept.is_none() && asked.state == OpenState::Closed).then_some(())
+    })
+    .await;
+}
+
+/// VEL-88: a session held on a directive the person withdrew is told once
+/// that its hold is over, with what it may do now, once they no longer
+/// drive it, and never by a hub started again; its question is closed. One
+/// the person had answered is dropped with nothing said, as what their
+/// answer means is its boss's to say; so is one of a session that is gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_whose_holds_directive_is_withdrawn_is_told_once_that_it_is_over() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let head = pull_request(&base);
+        let gh = Github::at(&head).await;
+        let (_overseer, crew, d, _llm, first) = a_plan_of_two(&base, pool, &gh).await;
+        turn_ends(&d, &base, &first, "Opened #7.").await;
+        d.drive(first.id).await.unwrap();
+        let h = held_on(&d, first.id, "desk", Until::DirectiveWithdrawn).await;
+        let over = hold_said(h.directive_id);
         assert_eq!(d.merging(first.id, "desk").await, Merging::Held);
-        withdrawn(directive).await;
-        assert_eq!(d.merging(first.id, "desk").await, Merging::Own);
-        let told = told_of(&d, first.id, HOLD_OVER).await;
+        withdrawn(&d, &h).await;
+        eventually("Desk to try to tell it", async || {
+            (crew.plan_watch.lock().tries(h.question) > 0).then_some(())
+        })
+        .await;
+        let kept = d.store().hold_of(first.id).await.unwrap();
+        assert_eq!(kept.as_ref(), Some(&h), "not told, so kept");
+        assert_eq!(told_times(&d, first.id, &over).await, 0);
+
+        d.hand_back(first.id).await.unwrap();
+        let told = told_of(&d, first.id, &over).await;
         assert!(told.contains("Merge your own pull request"), "{told}");
         assert!(!told.contains("You are on hold"), "{told}");
-        dropped().await;
+        hold_dropped(&d, &h).await;
 
-        let directive = held(Until::PersonAnswers).await;
-        withdrawn(directive).await;
-        dropped().await;
-        tokio::time::sleep(Duration::from_millis(600)).await;
-        assert_eq!(told_times(&d, first.id, HOLD_OVER).await, 1, "once");
+        // As a hub that stopped before it dropped it finds it.
+        d.store().hold_put(&h).await.unwrap();
+        hold_dropped(&d, &h).await;
+        assert_eq!(told_times(&d, first.id, &over).await, 1, "once");
+
+        let h = held_on(&d, first.id, "desk", Until::PersonAnswers).await;
+        let answered = d
+            .store()
+            .item_close(h.question, ClosedBy::Person, "You answered: Wait");
+        assert!(answered.await.unwrap().is_some());
+        withdrawn(&d, &h).await;
+        hold_dropped(&d, &h).await;
+        let over = hold_said(h.directive_id);
+        assert_eq!(told_times(&d, first.id, &over).await, 0);
+
+        let gone = held_on(&d, uuid::Uuid::new_v4(), "desk", Until::PersonAnswers).await;
+        hold_dropped(&d, &gone).await;
+    })
+    .await;
+}
+
+/// VEL-88: a session that can't be told its hold is over is tried a few
+/// times, twice as long apart each time; then its boss is told to, and the
+/// person when that boss isn't on here.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hold_whose_session_cant_be_told_it_is_over_is_left_to_its_boss_or_the_person() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let head = pull_request(&base);
+        let gh = Github::at(&head).await;
+        let (_overseer, crew, d, llm, first) = a_plan_of_two(&base, pool, &gh).await;
+        d.drive(first.id).await.unwrap();
+        let h = held_on(&d, first.id, "desk", Until::DirectiveWithdrawn).await;
+        let began = std::time::Instant::now();
+        withdrawn(&d, &h).await;
+        hold_dropped(&d, &h).await;
+        // 1, 2, 4 and 8 minutes between its five tries.
+        assert!(
+            began.elapsed() >= crew.timing.minute * 15,
+            "{:?}",
+            began.elapsed()
+        );
+        let over = hold_said(h.directive_id);
+        assert_eq!(told_times(&d, first.id, &over).await, 0);
+        eventually("its boss told", async || {
+            llm.received_requests()
+                .await
+                .unwrap_or_default()
+                .iter()
+                .any(|r| {
+                    String::from_utf8_lossy(&r.body)
+                        .contains("the directive it was for was withdrawn")
+                })
+                .then_some(())
+        })
+        .await;
+
+        let beside = new_session(&d, &base.join("web"), "beside").await;
+        let h = held_on(&d, beside.id, "elsewhere", Until::DirectiveWithdrawn).await;
+        crew.hold_untold(&h, "its boss isn't running here").await;
+        let theirs = d.store().items_not_closed(Some("elsewhere")).await.unwrap();
+        assert!(
+            theirs.iter().any(|i| i.kind == OpenKind::Todo
+                && i.session == Some(beside.id)
+                && i.text.contains("Tell beside it may go on")),
+            "{theirs:?}"
+        );
     })
     .await;
 }
@@ -1489,7 +1645,7 @@ async fn a_sessions_own_merge_is_decided_at_once_by_the_checks_at_its_pinned_hea
         let head = pull_request(&base);
         let gh = MockServer::start().await;
         super::super::github::tests::no_writes(&gh).await;
-        let (overseer, _crew, d, llm) = shipping(&base, pool, &gh).await;
+        let (overseer, crew, d, llm) = shipping(&base, pool, &gh).await;
         let web = implementing(&d, &overseer, &base).await;
         let url = hook_url(&base, web.id).await;
         let decided = async |command: String| {
@@ -1633,6 +1789,20 @@ async fn a_sessions_own_merge_is_decided_at_once_by_the_checks_at_its_pinned_hea
                 .await
                 .iter()
                 .any(|c| c.contains(&facts)),
+            "{facts}"
+        );
+
+        // A hold its answered question ended: their answer may not have
+        // reached the boss, so it is told of both.
+        let h = held_on(&d, web.id, "desk", Until::PersonAnswers).await;
+        let answered = d
+            .store()
+            .item_close(h.question, ClosedBy::Person, "You answered: Wait");
+        assert!(answered.await.unwrap().is_some());
+        let facts = crew.merge_facts("desk", web.id).await;
+        assert!(
+            facts.contains("on hold until the person answered")
+                && facts.contains("You answered: Wait"),
             "{facts}"
         );
     })

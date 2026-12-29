@@ -1168,8 +1168,9 @@ impl Desk {
     /// Act fully, as every automatic note to it says
     /// ([`crate::merging`]): the strictest of its hold, the person's answer
     /// on merging, and their directives, preferences and open orders that
-    /// speak of merging or reviews. A boss served from another computer
-    /// keeps them there: they are the person's rules then, as they are when
+    /// speak of merging or reviews. One whose hold ended with the person's
+    /// answer goes by their rules: what they answered is for its boss to
+    /// say. A boss served from another computer keeps them there: they are the person's rules then, as they are when
     /// they can't be read; a hold kept here is read first either way. A
     /// group's boss is read with its own preferences alone, not the main
     /// boss's, as everywhere: one of those only misses the stricter words.
@@ -1177,7 +1178,15 @@ impl Desk {
         let read = match self.store().hold_standing(session).await {
             Ok(Some(_)) => return Merging::Held,
             Ok(None) if crate::grant::is_served(boss) => return Merging::Rules,
-            Ok(None) => self.merging_read(session, boss).await,
+            // Ended by an answer that may not have reached its boss yet:
+            // never as if there had been no hold.
+            Ok(None) => match self.merging_read(session, boss).await {
+                Ok(Merging::Own) => self.store().hold_closed(session).await.map(|h| match h {
+                    Some(_) => Merging::Rules,
+                    None => Merging::Own,
+                }),
+                read => read,
+            },
             Err(e) => Err(e),
         };
         match read {
