@@ -1304,6 +1304,52 @@ async fn a_green_kept_back_while_the_person_drives_is_told_once_they_hand_back()
     .await;
 }
 
+/// VEL-88: a review's changes kept back while the person drives the session
+/// aren't taken as given to it: its boss is told Desk couldn't.
+#[tokio::test(flavor = "multi_thread")]
+async fn changes_kept_back_while_the_person_drives_are_left_to_the_boss() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let head = pull_request(&base);
+        let gh = Github::at(&head).await;
+        let (_overseer, crew, d, llm, first) = a_plan_of_two(&base, pool, &gh).await;
+        let (plan, _, key) = crew.plan_ticket_of(first.id).await.unwrap();
+        let (service, o) = crew.overseer_named("desk").unwrap();
+        let pr = PrRef::new("acme", "web", 7);
+        d.drive(first.id).await.unwrap();
+        crew.changes_asked(
+            &service,
+            &o,
+            uuid::Uuid::new_v4(),
+            plan,
+            &key,
+            first.id,
+            &pr,
+            &head,
+            "The error state is missing.",
+        )
+        .await;
+        eventually("its boss told Desk couldn't", async || {
+            llm.received_requests()
+                .await
+                .unwrap_or_default()
+                .iter()
+                .any(|r| {
+                    String::from_utf8_lossy(&r.body)
+                        .contains("asked for changes, and Desk couldn't tell its session")
+                })
+                .then_some(())
+        })
+        .await;
+        assert_eq!(
+            told_times(&d, first.id, "The error state is missing.").await,
+            0
+        );
+    })
+    .await;
+}
+
 /// A hold of `session`'s on a directive of the person's, with a question
 /// open for it, as `boss` keeps one until `until`.
 async fn held_on(d: &Desk, session: uuid::Uuid, boss: &str, until: Until) -> Hold {
@@ -1388,6 +1434,35 @@ async fn a_session_whose_holds_directive_is_withdrawn_is_told_once_that_it_is_ov
 
         let gone = held_on(&d, uuid::Uuid::new_v4(), "desk", Until::PersonAnswers).await;
         hold_dropped(&d, &gone).await;
+    })
+    .await;
+}
+
+/// VEL-88: a session held again, on another directive, before it was told
+/// that its hold is over isn't told so: it still reads as held.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_that_still_reads_as_held_isnt_told_its_hold_is_over() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let head = pull_request(&base);
+        let gh = Github::at(&head).await;
+        let (_overseer, crew, d, _llm, first) = a_plan_of_two(&base, pool, &gh).await;
+        let old = held_on(&d, first.id, "desk", Until::DirectiveWithdrawn).await;
+        // The same question, so that no other one keeps the note back.
+        let directive = d.store().directive_own(YOU, MAIN, "Ship on Fridays").await;
+        let new = Hold {
+            directive_id: directive.unwrap().unwrap().id,
+            ..old.clone()
+        };
+        d.store().hold_put(&new).await.unwrap();
+        withdrawn(&d, &old).await;
+
+        let untold = crew.hold_over_said(&old).await.unwrap_err();
+        assert!(untold.contains("still reads as held"), "{untold}");
+        let over = hold_said(old.directive_id);
+        assert_eq!(told_times(&d, first.id, &over).await, 0);
+        assert_eq!(d.store().hold_of(first.id).await.unwrap(), Some(new));
     })
     .await;
 }

@@ -1745,7 +1745,7 @@ impl CrewHub {
     /// its directive withdrawn, with what it may do with its pull request
     /// now ([`Self::wait_over`]). One no boss runs is the person's, and is
     /// told nothing.
-    async fn hold_over_said(&self, h: &Hold) -> Result<(), String> {
+    pub(super) async fn hold_over_said(&self, h: &Hold) -> Result<(), String> {
         let Some(c) = self.desk.charge_of(h.session).filter(|c| c.live()) else {
             return Ok(());
         };
