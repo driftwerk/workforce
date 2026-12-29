@@ -318,8 +318,9 @@ impl Desk {
     /// Whether login `of` is read now by the loop: due by what was last
     /// heard of it ([`Standing::read_due`]) and not waiting after failed
     /// reads; a Claude login never while it may be at its limit, after a read
-    /// that taught nothing ([`Self::told_nothing`]), while a session works on it or it is turned away until a re-check, and, once read,
-    /// only while Desk is in front of the person.
+    /// that taught nothing ([`Self::told_nothing`]), while a session works on
+    /// it or while it is turned away until a re-check, and, once read, only
+    /// while Desk is in front of the person.
     pub(super) fn read_due(st: &State, of: ReadOf, now: DateTime<Utc>) -> bool {
         let waits = st
             .usage_tries
