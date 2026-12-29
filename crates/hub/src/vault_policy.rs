@@ -807,6 +807,8 @@ mod tests {
             "skills/grafana/instances/prod/site_url",
             "skills/grafana/site_url",
             "users/sam/skills/email/accounts/work/smtp_host",
+            "skills/elevenlabs/region",
+            "users/sam/skills/elevenlabs/workspaces/acme/region",
         ] {
             assert!(is_connection_address(path), "{path}");
             assert_eq!(
@@ -879,6 +881,7 @@ mod tests {
             ("email", "smtp_host"),
             ("email", "smtp_port"),
             ("email", "tls"),
+            ("elevenlabs", "region"),
         ];
         for (connector, field) in read {
             assert!(is_connection_address(&format!(

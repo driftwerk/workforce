@@ -368,6 +368,12 @@ mod tests {
         "bank.accounts",
         "bank.balances",
         "bank.transactions",
+        "elevenlabs.workspaces",
+        "elevenlabs.models",
+        "elevenlabs.voices",
+        "fish_audio.workspaces",
+        "fish_audio.models",
+        "fish_audio.voices",
     ];
 
     fn registered(connector: &str) -> Vec<&'static str> {
