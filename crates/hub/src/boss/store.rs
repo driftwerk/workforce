@@ -218,6 +218,21 @@ impl Conversation {
             .any(|p| p.why == PauseWhy::Stop)
     }
 
+    /// Whether it was handed back ([`BossStore::switch_off`]) after it was
+    /// read as this, `now` being how it stands: it has another key, a pause
+    /// for its boss's settings, or its classic state owed again.
+    pub fn handed_back_since(&self, now: &Self) -> bool {
+        let off = |c: &Self| {
+            [&c.pause, &c.beneath]
+                .into_iter()
+                .flatten()
+                .any(|p| p.why == PauseWhy::Config)
+        };
+        now.key != self.key
+            || (off(now) && !off(self))
+            || (now.imported_at.is_none() && self.imported_at.is_some())
+    }
+
     /// The row of its main conversation's DM it is the thread of, when it
     /// is a child: where Desk shows it.
     pub fn anchor(&self) -> Option<&str> {
@@ -1154,10 +1169,23 @@ pub trait BossStore: Send + Sync {
     async fn set_reseed(&self, id: Uuid, owed: bool) -> Result<()>;
     /// Marks classic state imported; true only the first time.
     async fn mark_imported(&self, id: Uuid) -> Result<bool>;
+    /// Lifts the pause for its boss's settings off `main`, a main
+    /// conversation as its boss's sweep read it, and off its children, all
+    /// at once: those it lifted. `None`, nothing changed, when another sweep
+    /// handed it back since ([`Conversation::handed_back_since`]).
+    async fn switch_on(&self, main: &Conversation) -> Result<Option<Vec<Uuid>>>;
+    /// Pauses `main`, a main conversation, for its boss's settings and owes
+    /// it its classic state again, its children paused with it, and moves
+    /// them all to the scope `aside` when given, all at once: a
+    /// [`switch_on`](Self::switch_on) of it comes whole before or after. One
+    /// another sweep moved since `main` was read stays where it is.
+    async fn switch_off(&self, main: &Conversation, aside: Option<&str>) -> Result<()>;
     /// Owes the conversation its classic state again: it was handed back.
+    #[cfg(test)]
     async fn owe_import(&self, id: Uuid) -> Result<()>;
     /// Moves the conversation to `scope` of its agent and person, out of its
     /// key's way, its children with it; an error when another has that key.
+    #[cfg(test)]
     async fn rescope(&self, id: Uuid, scope: &str) -> Result<()>;
     /// Counts a failed turn; the failures in a row now.
     async fn failed(&self, id: Uuid, error: &str) -> Result<i32>;

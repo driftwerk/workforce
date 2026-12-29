@@ -101,14 +101,14 @@ impl RemoteHands {
             return Ok(());
         }
         hands::keep_transcripts(service, &self.bosses, chrono_tz::UTC);
+        let Some(lifted) = store.switch_on(c).await? else {
+            return Ok(());
+        };
         if c.imported_at.is_none() {
             store.mark_imported(c.id).await?;
         }
-        for c in std::iter::once(c.clone()).chain(store.children(c.id, false).await?) {
-            if c.pause.as_ref().is_some_and(|p| p.why == PauseWhy::Config) {
-                store.resume(c.id, &[PauseWhy::Config]).await?;
-                self.bosses.bus.kick(c.id).await;
-            }
+        for id in lifted {
+            self.bosses.bus.kick(id).await;
         }
         hands::retire(&self.bosses, service, c.id).await;
         Ok(())
