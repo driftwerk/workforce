@@ -283,6 +283,7 @@ const ADDRESS_FIELDS: &[(&str, &[&str])] = &[
     ("datadog", &["site", "base_url"]),
     ("metabase", &["site_url"]),
     ("grafana", &["site_url"]),
+    ("elevenlabs", &["region"]),
     (
         "email",
         &["imap_host", "smtp_host", "imap_port", "smtp_port", "tls"],
@@ -303,6 +304,8 @@ const CONNECTION_CONNECTORS: &[&str] = &[
     "grafana",
     "metabase",
     "bank",
+    "elevenlabs",
+    "fish_audio",
 ];
 
 /// `path` below `skills/`, however its case, slashes or `.` segments are

@@ -523,6 +523,8 @@ async fn services(github: Arc<Github>) -> Services {
         datadog_api: Some(base.clone()),
         cloudflare_api: format!("{base}/cloudflare"),
         bank_api: format!("{base}/banksync"),
+        media: workforce_skills::adapters::media::account::Net::fake(&format!("{base}/media"))
+            .map_err(|e| e.to_string()),
         bank_limiter: Default::default(),
         google_auth: format!("{base}/auth"),
         google_token: format!("{base}/token"),

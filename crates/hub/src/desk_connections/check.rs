@@ -36,6 +36,8 @@ pub struct Services {
     pub datadog_api: Option<String>,
     pub cloudflare_api: String,
     pub bank_api: String,
+    /// How the media providers are reached.
+    pub media: Result<workforce_skills::adapters::media::account::Net, String>,
     /// BankSync's per-person limit, which a check spends: the process's one
     /// outside tests.
     pub bank_limiter: std::sync::Arc<workforce_skills::adapters::bank::banksync::Limiter>,
@@ -71,6 +73,8 @@ impl Services {
             datadog_api: None,
             cloudflare_api: workforce_skills::adapters::cloudflare::client::API.into(),
             bank_api: workforce_skills::adapters::bank::banksync::API.into(),
+            media: workforce_skills::adapters::media::account::Net::live()
+                .map_err(|e| e.to_string()),
             bank_limiter: workforce_skills::adapters::bank::banksync::Limiter::shared(),
             google_auth: workforce_skills::adapters::google::oauth::AUTH_URL.into(),
             google_token: workforce_skills::adapters::google::oauth::TOKEN_URL.into(),
@@ -329,8 +333,37 @@ impl Services {
             "cloudflare" => self.cloudflare(f).await,
             "grafana" => self.grafana(f).await?,
             "bank" => self.bank(person, f).await,
-            other => Found::Failed(format!("{other} can't be tested")),
+            other => match workforce_skills::adapters::media_connector(other) {
+                Some(media) => self.media(media.service, f).await,
+                None => Found::Failed(format!("{other} can't be tested")),
+            },
         })
+    }
+
+    /// A media provider's key, with the call it offers that costs nothing.
+    async fn media(
+        &self,
+        service: &'static workforce_skills::adapters::media::account::Service,
+        f: &Fields,
+    ) -> Found {
+        use workforce_skills::adapters::media::account::{Access, Trouble};
+        let access = match &self.media {
+            Ok(net) => Access::given(service, field(f, "api_key"), opt(f, "region"), net.clone()),
+            Err(e) => return Found::Failed(e.clone()),
+        };
+        let access = match access {
+            Ok(access) => access,
+            Err(e) => return Found::Refused(e.to_string()),
+        };
+        match (service.check)(&access).await {
+            Ok(account) => Found::Works { account },
+            Err(Trouble::Refused {
+                status: 401 | 403,
+                message,
+                ..
+            }) => Found::Refused(message),
+            Err(e) => Found::Failed(e.to_string()),
+        }
     }
 
     async fn cloudflare(&self, f: &Fields) -> Found {

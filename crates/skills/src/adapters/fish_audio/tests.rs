@@ -1,0 +1,174 @@
+use serde_json::{json, Value};
+use wiremock::matchers::{body_partial_json, header, method, path, query_param};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+use workforce_agent::runner::CURRENT_AGENT_ID;
+use workforce_agent::tools::image_gen::parse_generated_images;
+use workforce_agent::tools::ToolResult;
+
+use super::*;
+use crate::adapters::media::account::{Access, Net};
+use crate::adapters::media::tools::{tool_names, MediaSkill};
+use crate::adapters::test_support::{assert_read_write_partition, fresh_agent_id, People};
+
+const KEY: &str = "fake-fish-key";
+
+async fn provider(speech_ids: &[&str]) -> MockServer {
+    let server = MockServer::start().await;
+    listing(&server, speech_ids, None).await;
+    server
+}
+
+async fn listing(server: &MockServer, ids: &[&str], times: Option<u64>) {
+    let speech = ids.iter().map(|id| {
+        json!({ "id": format!("fish-audio/{id}"), "name": id, "architecture": { "output_modalities": ["speech"] } })
+    });
+    let heard = json!({ "id": "fish-audio/transcribe-9", "architecture": { "output_modalities": ["text"] } });
+    let data: Vec<Value> = speech.chain([heard]).collect();
+    let answer = Mock::given(path("/compat/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "data": data })));
+    match times {
+        Some(times) => answer.up_to_n_times(times).mount(server).await,
+        None => answer.mount(server).await,
+    }
+}
+
+fn skill(server: &MockServer) -> MediaSkill {
+    let store = People::new(&[
+        ("skills/fish_audio/workspaces/main/api_key", KEY),
+        ("skills/fish_audio/workspaces/main/speech_model", "s9"),
+    ]);
+    MediaSkill::with_store(&CONNECTOR, store, None, Net::fake(&server.uri()).unwrap())
+}
+
+async fn call(skill: &MediaSkill, tool: &str, input: Value) -> ToolResult {
+    let tool = skill
+        .tools()
+        .into_iter()
+        .find(|t| t.name() == tool)
+        .unwrap();
+    CURRENT_AGENT_ID
+        .scope(fresh_agent_id("fish"), tool.execute(input))
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn speech_is_sent_with_the_accounts_model_and_kept() {
+    let server = provider(&["s9"]).await;
+    Mock::given(method("POST"))
+        .and(path("/v1/tts"))
+        .and(header("authorization", format!("Bearer {KEY}").as_str()))
+        .and(header("model", "s9"))
+        .and(body_partial_json(
+            json!({ "text": "Hi", "reference_id": "voice1", "format": "mp3" }),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(&b"ID3\x04fish"[..]))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let input = json!({ "text": "Hi", "voice_id": "voice1" });
+    let made = call(&skill(&server), "fish_audio.speech", input).await;
+    assert!(made.success, "{:?}", made.error);
+    assert_eq!(made.output["model"], "s9");
+    assert_eq!(parse_generated_images(&made.output).len(), 1);
+}
+
+#[tokio::test]
+async fn a_model_fish_does_not_list_is_never_sent_as_it_would_be_billed_as_another() {
+    let server = provider(&["s9"]).await;
+    let input = json!({ "text": "Hi", "model": "s9-fre" });
+    let refused = call(&skill(&server), "fish_audio.speech", input).await;
+    let said = refused.error.unwrap_or_default();
+    assert!(
+        said.contains("nothing was sent") && said.contains("s9"),
+        "{said}"
+    );
+    let sent = server.received_requests().await.unwrap();
+    assert!(sent.iter().all(|r| r.url.path() != "/v1/tts"));
+}
+
+#[tokio::test]
+async fn a_model_released_after_the_list_was_read_is_found() {
+    let server = MockServer::start().await;
+    listing(&server, &["s9"], Some(1)).await;
+    listing(&server, &["s9", "s10"], None).await;
+    Mock::given(path("/v1/tts"))
+        .and(header("model", "s10"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(&b"ID3\x04fish"[..]))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let skill = skill(&server);
+    let before = call(&skill, "fish_audio.models", json!({})).await;
+    assert_eq!(before.output["models"].as_array().unwrap().len(), 1);
+    let input = json!({ "text": "Hi", "model": "s10" });
+    let made = call(&skill, "fish_audio.speech", input).await;
+    assert!(made.success, "{:?}", made.error);
+}
+
+#[tokio::test]
+async fn an_empty_balance_is_said() {
+    let server = provider(&["s9"]).await;
+    Mock::given(path("/v1/tts"))
+        .respond_with(
+            ResponseTemplate::new(402)
+                .set_body_json(json!({ "status": 402, "message": "Insufficient balance" })),
+        )
+        .mount(&server)
+        .await;
+    let refused = call(
+        &skill(&server),
+        "fish_audio.speech",
+        json!({ "text": "Hi" }),
+    )
+    .await;
+    assert!(refused.error.unwrap_or_default().contains("no credit left"));
+}
+
+#[tokio::test]
+async fn voices_are_searched_and_paged() {
+    let server = provider(&["s9"]).await;
+    Mock::given(path("/model"))
+        .and(query_param("title", "narrator"))
+        .and(query_param("self", "true"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "items": [{ "_id": "v1", "title": "Narrator" }], "has_more": true,
+        })))
+        .mount(&server)
+        .await;
+    let input = json!({ "search": "narrator", "mine": true });
+    let found = call(&skill(&server), "fish_audio.voices", input)
+        .await
+        .output;
+    assert_eq!(found["voices"][0]["voice_id"], "v1");
+    assert_eq!(found["next_page"], 2);
+}
+
+#[tokio::test]
+async fn a_key_is_checked_for_free_and_must_be_able_to_speak() {
+    for (status, body, works) in [
+        (
+            200,
+            json!({ "effective_scopes": [], "masked_key": "x" }),
+            true,
+        ),
+        (200, json!({ "effective_scopes": ["tts:write"] }), true),
+        (200, json!({ "effective_scopes": ["models:read"] }), false),
+        (401, json!({ "message": "invalid" }), false),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(path("/apikey/self"))
+            .respond_with(ResponseTemplate::new(status).set_body_json(body))
+            .mount(&server)
+            .await;
+        let net = Net::fake(&server.uri()).unwrap();
+        let access = Access::given(&SERVICE, KEY, None, net).unwrap();
+        assert_eq!((SERVICE.check)(&access).await.is_ok(), works);
+    }
+}
+
+#[test]
+fn every_tool_is_defined_and_sorted() {
+    assert_read_write_partition(tool_names(&CONNECTOR), READ_TOOLS, WRITE_TOOLS);
+    assert!(definition().validate().is_ok());
+}

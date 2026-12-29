@@ -1,0 +1,397 @@
+//! The tools of a connector that makes media. Each takes `workspace`, the
+//! account to use; one that makes something also takes `model`, `title`,
+//! `deliver` and `again`.
+
+use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use eyre::{bail, eyre, Result};
+use futures::future::BoxFuture;
+use parking_lot::Mutex;
+use serde_json::{json, Map, Value};
+use workforce_agent::llm::environment::{resolve_instance, InstanceSource};
+use workforce_agent::tools::{Tool, ToolResult};
+use workforce_common::settings::SecretStore;
+
+use super::account::{Access, Account, Net, Service, Trouble};
+use super::stage::{self, Media};
+use crate::adapters::utils::{
+    unknown_instance, LiveInstances, WorkspacesTool, LIVE_INSTANCE_DESCRIPTION,
+};
+use crate::definition::{
+    CredentialRequirement, SkillDefinition, SkillPolicy, SkillRequirements, SkillTool,
+};
+
+type Accounts = Arc<LiveInstances<Account>>;
+type Handler = fn(Access, Value) -> BoxFuture<'static, Result<Value>>;
+
+/// One tool of a connector.
+pub struct Spec {
+    pub name: &'static str,
+    pub description: &'static str,
+    /// Its own inputs: a JSON Schema object.
+    pub schema: Value,
+    /// It makes something the account is charged for.
+    pub paid: bool,
+    pub run: Handler,
+}
+
+/// A connector: its provider and its tools beside `workspaces` and
+/// `models`, which every one has.
+pub struct Connector {
+    pub service: &'static Service,
+    pub about: &'static str,
+    pub workspaces_tool: &'static str,
+    pub models_tool: &'static str,
+    pub specs: fn() -> Vec<Spec>,
+}
+
+/// A connector loaded for an agent.
+pub struct MediaSkill {
+    connector: &'static Connector,
+    accounts: Accounts,
+}
+
+impl MediaSkill {
+    /// Every account the caller has in `store`, read as they call;
+    /// `selector` names the one a call naming none uses.
+    pub fn with_store(
+        connector: &'static Connector,
+        store: Arc<dyn SecretStore>,
+        selector: Option<String>,
+        net: Net,
+    ) -> Self {
+        let service = connector.service;
+        let paths = service.instance_paths();
+        let keys = Arc::clone(&store);
+        let accounts = LiveInstances::live(store, paths, selector, move |name| {
+            Ok(Account::new(service, name, Arc::clone(&keys), net.clone()))
+        });
+        Self {
+            connector,
+            accounts: Arc::new(accounts),
+        }
+    }
+
+    pub fn instance_source(&self) -> Arc<dyn InstanceSource> {
+        Arc::clone(&self.accounts) as Arc<dyn InstanceSource>
+    }
+
+    pub fn tools(&self) -> Vec<Arc<dyn Tool>> {
+        let workspaces: Arc<dyn Tool> = Arc::new(WorkspacesTool::new(
+            self.connector.workspaces_tool,
+            WORKSPACES,
+            Arc::clone(&self.accounts),
+            None,
+        ));
+        std::iter::once(workspaces)
+            .chain(specs(self.connector).into_iter().map(|spec| {
+                Arc::new(MediaTool {
+                    accounts: Arc::clone(&self.accounts),
+                    service: self.connector.service,
+                    spec,
+                }) as Arc<dyn Tool>
+            }))
+            .collect()
+    }
+}
+
+const WORKSPACES: &str =
+    "The accounts connected here by name, and the one used when a call names none.";
+
+fn specs(connector: &'static Connector) -> Vec<Spec> {
+    let models = Spec {
+        name: connector.models_tool,
+        description: "The provider's models now, read live from it, with what each makes and this \
+                      account's chosen defaults. `refresh` reads the list again. A default is \
+                      chosen by the person in the account's settings; `model` on a call overrides \
+                      it for that call.",
+        schema: object(
+            json!({ "refresh": { "type": "boolean", "description": "Read the list again now" } }),
+            &[],
+        ),
+        paid: false,
+        run: |access, input| {
+            Box::pin(async move { models_answer(&access, input["refresh"] == true).await })
+        },
+    };
+    std::iter::once(models).chain((connector.specs)()).collect()
+}
+
+/// The account's live models and its defaults.
+pub async fn models_answer(access: &Access, refresh: bool) -> Result<Value> {
+    let listed = access.models(refresh).await?;
+    let mut out = serde_json::to_value(&listed)?;
+    let chosen: Map<String, Value> = access
+        .service
+        .makes
+        .iter()
+        .map(|(makes, _)| (makes.to_string(), json!(access.default_model(makes))))
+        .collect();
+    out["defaults"] = Value::Object(chosen);
+    Ok(out)
+}
+
+pub fn tool_names(connector: &'static Connector) -> Vec<&'static str> {
+    std::iter::once(connector.workspaces_tool)
+        .chain(specs(connector).into_iter().map(|s| s.name))
+        .collect()
+}
+
+pub fn definition(connector: &'static Connector) -> SkillDefinition {
+    let service = connector.service;
+    let allow = |name: &str| SkillPolicy {
+        tool: name.to_string(),
+        action: "allow".to_string(),
+    };
+    let tool = |name: &str, description: &str, input_schema: Value| SkillTool {
+        name: name.to_string(),
+        description: description.to_string(),
+        input_schema,
+    };
+    let specs = specs(connector);
+    SkillDefinition {
+        name: format!("{}-integration", service.id.replace('_', "-")),
+        version: "1.0.0".to_string(),
+        description: connector.about.to_string(),
+        author: "workforce".to_string(),
+        license: "MIT".to_string(),
+        tools: std::iter::once(tool(
+            connector.workspaces_tool,
+            WORKSPACES,
+            object(json!({}), &[]),
+        ))
+        .chain(
+            specs
+                .iter()
+                .map(|s| tool(s.name, s.description, whole_schema(service, s))),
+        )
+        .collect(),
+        event_sources: Vec::new(),
+        default_policies: std::iter::once(allow(connector.workspaces_tool))
+            .chain(specs.iter().map(|s| allow(s.name)))
+            .collect(),
+        memory_schemas: Vec::new(),
+        requirements: SkillRequirements {
+            credentials: vec![CredentialRequirement {
+                name: format!("{}_api_key", service.id),
+                r#type: "api_key".to_string(),
+                description: format!("{} API key", service.name),
+            }],
+            config: Vec::new(),
+        },
+        dependencies: Vec::new(),
+    }
+}
+
+/// `{type: object}` of `properties`.
+pub fn object(properties: Value, required: &[&str]) -> Value {
+    json!({ "type": "object", "properties": properties, "required": required })
+}
+
+/// `input[key]`, trimmed, when it says something.
+pub fn text<'a>(input: &'a Value, key: &str) -> Option<&'a str> {
+    input[key].as_str().map(str::trim).filter(|s| !s.is_empty())
+}
+
+pub fn needed<'a>(input: &'a Value, key: &str) -> Result<&'a str> {
+    text(input, key).ok_or_else(|| eyre!("'{key}' is needed"))
+}
+
+/// The keys of `input` among `keys` that say something, as a request's body.
+pub fn given(input: &Value, keys: &[&str]) -> Map<String, Value> {
+    keys.iter()
+        .filter_map(|k| {
+            Some((
+                k.to_string(),
+                input.get(*k).filter(|v| !v.is_null())?.clone(),
+            ))
+        })
+        .collect()
+}
+
+/// What to name a file by: its `title`, else the start of what was asked.
+pub fn stem(input: &Value, asked: &str) -> String {
+    let words: String = text(input, "title")
+        .unwrap_or(asked)
+        .split_whitespace()
+        .take(7)
+        .collect::<Vec<_>>()
+        .join("-")
+        .chars()
+        .filter(|c| c.is_alphanumeric() || *c == '-')
+        .take(48)
+        .collect();
+    match words.trim_matches('-') {
+        "" => "clip".to_string(),
+        words => words.to_lowercase(),
+    }
+}
+
+/// Keeps what was just made and answers for it. A file that can't be kept
+/// was still paid for, and says so.
+pub fn finish(
+    access: &Access,
+    tool: &str,
+    model: &str,
+    input: &Value,
+    asked: &str,
+    media: Media,
+) -> Result<Value> {
+    let staged = stage::stage(tool, &stem(input, asked), media)
+        .map_err(|e| Trouble::Unclear(format!("It was made, but {e}")))?;
+    let mut out = stage::answer(&[staged], input["deliver"] != false);
+    out["model"] = json!(model);
+    out["workspace"] = json!(access.account);
+    Ok(out)
+}
+
+// ── Never paying twice ──────────────────────────────────────────────────────
+
+/// How long an unclear request is remembered.
+const REMEMBERED: Duration = Duration::from_secs(24 * 3600);
+const MAX_REMEMBERED: usize = 4096;
+
+/// Requests whose outcome isn't known, by who made them and what they
+/// asked: the same one is refused until the person says to repeat it.
+static UNCLEAR: LazyLock<Mutex<HashMap<u64, Instant>>> = LazyLock::new(Mutex::default);
+
+fn print_of(tool: &str, account: &str, input: &Value) -> u64 {
+    use workforce_agent::runner::{CURRENT_AGENT_ID, CURRENT_USER_ID};
+    let mut asked = input.clone();
+    if let Some(map) = asked.as_object_mut() {
+        for key in ["again", "workspace", "deliver", "title"] {
+            map.remove(key);
+        }
+    }
+    let who = |local: &'static tokio::task::LocalKey<String>| {
+        local.try_with(Clone::clone).unwrap_or_default()
+    };
+    let mut hasher = DefaultHasher::new();
+    (
+        who(&CURRENT_AGENT_ID),
+        who(&CURRENT_USER_ID),
+        tool,
+        account,
+        asked.to_string(),
+    )
+        .hash(&mut hasher);
+    hasher.finish()
+}
+
+fn remember(print: u64) {
+    let mut unclear = UNCLEAR.lock();
+    unclear.retain(|_, at| at.elapsed() < REMEMBERED);
+    if unclear.len() >= MAX_REMEMBERED {
+        let oldest = unclear.iter().min_by_key(|(_, at)| **at).map(|(p, _)| *p);
+        oldest.and_then(|p| unclear.remove(&p));
+    }
+    unclear.insert(print, Instant::now());
+}
+
+/// `spec`'s inputs with the ones every tool of its kind has.
+fn whole_schema(service: &Service, spec: &Spec) -> Value {
+    let mut schema = spec.schema.clone();
+    let mut also = json!({
+        "workspace": { "type": "string", "description": LIVE_INSTANCE_DESCRIPTION },
+    });
+    if spec.paid {
+        also["model"] = json!({ "type": "string", "description": format!(
+            "Model id for this call only, from {}.models. Omit for the account's default.",
+            service.id
+        )});
+        also["title"] = json!({ "type": "string", "description": "What to name the file" });
+        also["deliver"] = json!({ "type": "boolean", "description": "false keeps the file without showing it in the chat, for a part of something you are still making. Default true." });
+        also["again"] = json!({ "type": "boolean", "description": "Only after the person agreed to repeat a request that may already have been charged for." });
+    }
+    if let (Some(props), Some(also)) = (schema["properties"].as_object_mut(), also.as_object()) {
+        props.extend(also.clone());
+    }
+    schema
+}
+
+struct MediaTool {
+    accounts: Accounts,
+    service: &'static Service,
+    spec: Spec,
+}
+
+impl MediaTool {
+    fn account(&self, input: &Value) -> Result<Arc<Account>> {
+        let (accounts, default) = self.accounts.for_caller();
+        let name = resolve_instance(
+            self.service.id,
+            input["workspace"].as_str(),
+            &default,
+            &*accounts,
+        )
+        .map_err(|d| eyre!("{}", d.message))?;
+        accounts.get(&name).cloned().ok_or_else(|| {
+            unknown_instance(&format!("{} account", self.service.name), &name, &accounts)
+        })
+    }
+
+    async fn run(&self, input: Value) -> Result<Value> {
+        let account = self.account(&input)?;
+        let access = account.access()?;
+        if !self.spec.paid {
+            return (self.spec.run)(access, input).await;
+        }
+        stage::ready()?;
+        let print = print_of(self.spec.name, &account.name, &input);
+        let known = UNCLEAR
+            .lock()
+            .get(&print)
+            .is_some_and(|at| at.elapsed() < REMEMBERED);
+        if known && input["again"] != true {
+            bail!(
+                "This same request was sent before and may have been made and charged for, so it \
+                 wasn't sent again. Ask the person; if they say to repeat it, pass `again`: true."
+            );
+        }
+        let done = (self.spec.run)(access, input).await;
+        match &done {
+            Err(e) if matches!(e.downcast_ref(), Some(Trouble::Unclear(_))) => remember(print),
+            Err(_) => {}
+            Ok(_) => {
+                UNCLEAR.lock().remove(&print);
+            }
+        }
+        done
+    }
+}
+
+#[async_trait]
+impl Tool for MediaTool {
+    fn name(&self) -> &str {
+        self.spec.name
+    }
+
+    fn description(&self) -> &str {
+        self.spec.description
+    }
+
+    fn input_schema(&self) -> Value {
+        whole_schema(self.service, &self.spec)
+    }
+
+    fn reach(&self, _input: &Value) -> Option<workforce_agent::tools::Reach> {
+        (!self.spec.paid).then_some(workforce_agent::tools::Reach::Reads)
+    }
+
+    async fn execute(&self, input: Value) -> Result<ToolResult> {
+        let start = Instant::now();
+        let done = self.run(input).await;
+        let took = start.elapsed().as_millis() as u64;
+        Ok(match done {
+            Ok(output) => ToolResult::success(output, took),
+            Err(e) => {
+                tracing::warn!(tool = self.spec.name, error = %e, "media tool failed");
+                ToolResult::from_report(&e, took)
+            }
+        })
+    }
+}

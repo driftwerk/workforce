@@ -1,0 +1,243 @@
+//! Brings in a file from the address a provider gave for it. The address is
+//! the provider's word, so it is held to what any outside address is: https,
+//! public hosts only (as the connection is made and on every redirect), a
+//! size cap counted as the bytes arrive, and a type read from the bytes.
+//!
+//! Such an address is often signed: whoever holds it can read the file. It
+//! is never logged, put in an error or given to the model, and no key of
+//! ours is ever sent to it.
+
+use std::net::IpAddr;
+use std::time::Duration;
+
+use eyre::{bail, eyre, Result};
+use workforce_agent::security::ssrf::{is_private_ip, Reach, BOT_USER_AGENT};
+
+use super::stage::Media;
+use super::Kind;
+
+const TIMEOUT: Duration = Duration::from_secs(300);
+/// Reading a finished file again costs nothing, so a dropped read is tried
+/// again.
+const TRIES: u32 = 3;
+
+#[derive(Clone)]
+pub struct Downloader {
+    http: reqwest::Client,
+    /// Hosts reached whatever their address, over http too: a test's.
+    trusted: Vec<String>,
+}
+
+enum Failed {
+    /// Trying again may do.
+    Passing(eyre::Report),
+    Final(eyre::Report),
+}
+
+impl Downloader {
+    /// Reaches public https addresses only.
+    pub fn public() -> Result<Self> {
+        Self::trusting(Vec::new())
+    }
+
+    /// [`Self::public`], and `hosts` too: for a fake provider on this
+    /// computer.
+    pub fn trusting(hosts: Vec<String>) -> Result<Self> {
+        let http = Reach::with_private_hosts(hosts.iter().cloned())
+            .guard(reqwest::Client::builder())
+            .timeout(TIMEOUT)
+            .user_agent(BOT_USER_AGENT)
+            .build()
+            .map_err(|e| eyre!("building the download client: {e}"))?;
+        Ok(Self {
+            http,
+            trusted: hosts,
+        })
+    }
+
+    /// The file of `kind` at `url`.
+    pub async fn fetch(&self, url: &str, kind: Kind) -> Result<Media> {
+        self.fetch_within(url, kind, kind.max_bytes()).await
+    }
+
+    async fn fetch_within(&self, url: &str, kind: Kind, max: usize) -> Result<Media> {
+        let url = self.allowed(url)?;
+        let mut tried = 1;
+        loop {
+            match self.once(&url, max).await {
+                Ok(bytes) => {
+                    let mime = kind.check(&bytes)?;
+                    return Ok(Media { bytes, mime });
+                }
+                Err(Failed::Passing(_)) if tried < TRIES => {
+                    tokio::time::sleep(Duration::from_millis(500 * u64::from(tried))).await;
+                    tried += 1;
+                }
+                Err(Failed::Passing(e) | Failed::Final(e)) => return Err(e),
+            }
+        }
+    }
+
+    fn allowed(&self, url: &str) -> Result<reqwest::Url> {
+        let url = reqwest::Url::parse(url)
+            .map_err(|_| eyre!("the provider gave no usable address for the file"))?;
+        let host = url.host_str().unwrap_or_default();
+        if self.trusted.iter().any(|h| h == host) {
+            return Ok(url);
+        }
+        if url.scheme() != "https" {
+            bail!("the provider's address for the file isn't https, so it wasn't fetched");
+        }
+        // A name is held to public addresses by the client's resolver; an
+        // address written out never reaches it.
+        let literal = host.trim_matches(['[', ']']).parse::<IpAddr>();
+        if literal.is_ok_and(|ip| is_private_ip(&ip)) {
+            bail!("the provider's address for the file is a private one, so it wasn't fetched");
+        }
+        Ok(url)
+    }
+
+    async fn once(&self, url: &reqwest::Url, max: usize) -> Result<Vec<u8>, Failed> {
+        let unread = |e: reqwest::Error| {
+            Failed::Passing(eyre!("the finished file couldn't be read: {}", plain(e)))
+        };
+        let too_big = || {
+            Failed::Final(eyre!(
+                "the finished file is over the {} MB limit",
+                max / (1024 * 1024)
+            ))
+        };
+        let mut response = self.http.get(url.clone()).send().await.map_err(unread)?;
+        let status = response.status();
+        if !status.is_success() {
+            let e = eyre!("the finished file couldn't be read: the provider answered {status}");
+            return Err(match status.is_server_error() || status.as_u16() == 429 {
+                true => Failed::Passing(e),
+                false => Failed::Final(e),
+            });
+        }
+        if response.content_length().is_some_and(|n| n > max as u64) {
+            return Err(too_big());
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(unread)? {
+            if bytes.len() + chunk.len() > max {
+                return Err(too_big());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(bytes)
+    }
+}
+
+/// `e` and what caused it, without the address it was for.
+fn plain(e: reqwest::Error) -> String {
+    let e = e.without_url();
+    std::error::Error::source(&e).map_or_else(|| e.to_string(), |cause| format!("{e}: {cause}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use wiremock::matchers::path;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use super::*;
+
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\nrest";
+
+    fn local() -> Downloader {
+        Downloader::trusting(vec!["127.0.0.1".into()]).unwrap()
+    }
+
+    async fn serving(at: &str, answer: ResponseTemplate) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(path(at))
+            .respond_with(answer)
+            .mount(&server)
+            .await;
+        server
+    }
+
+    #[tokio::test]
+    async fn a_file_comes_in_with_the_type_its_bytes_say() {
+        let answer = ResponseTemplate::new(200).set_body_raw(PNG, "text/plain");
+        let server = serving("/a", answer).await;
+        let got = local()
+            .fetch(&format!("{}/a", server.uri()), Kind::Image)
+            .await
+            .unwrap();
+        assert_eq!((got.mime, got.bytes.as_slice()), ("image/png", PNG));
+    }
+
+    #[tokio::test]
+    async fn a_file_of_another_kind_or_over_the_limit_is_refused() {
+        let server = serving("/a", ResponseTemplate::new(200).set_body_bytes(PNG)).await;
+        let url = format!("{}/a", server.uri());
+        let wrong = local().fetch(&url, Kind::Video).await.unwrap_err();
+        assert!(wrong.to_string().contains("not video"), "{wrong}");
+        let big = local()
+            .fetch_within(&url, Kind::Image, 4)
+            .await
+            .unwrap_err();
+        assert!(big.to_string().contains("limit"), "{big}");
+    }
+
+    #[tokio::test]
+    async fn private_and_plain_http_addresses_are_never_fetched() {
+        let public = Downloader::public().unwrap();
+        let server = serving("/a", ResponseTemplate::new(200).set_body_bytes(PNG)).await;
+        for url in [
+            format!("{}/a", server.uri()),
+            "http://example.com/a.png".into(),
+            "https://127.0.0.1/a.png".into(),
+            "https://169.254.169.254/latest/meta-data".into(),
+            "https://[::1]/a.png".into(),
+            "https://localhost/a.png".into(),
+            "file:///etc/hosts".into(),
+            "nonsense".into(),
+        ] {
+            assert!(public.fetch(&url, Kind::Image).await.is_err(), "{url}");
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_redirect_to_a_private_address_is_not_followed() {
+        let answer = ResponseTemplate::new(302).insert_header("location", "https://10.0.0.1/a.png");
+        let server = serving("/a", answer).await;
+        let refused = local()
+            .fetch(&format!("{}/a", server.uri()), Kind::Image)
+            .await;
+        assert!(refused.is_err());
+    }
+
+    #[tokio::test]
+    async fn an_error_never_says_the_signed_address() {
+        let server = serving("/gone", ResponseTemplate::new(403)).await;
+        for at in [
+            format!("{}/gone?sig=opensesame", server.uri()),
+            "http://127.0.0.1:1/a?sig=opensesame".into(),
+        ] {
+            let e = local().fetch(&at, Kind::Image).await.unwrap_err();
+            assert!(!format!("{e:#}").contains("opensesame"), "{e:#}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dropped_read_is_tried_again() {
+        let server = MockServer::start().await;
+        Mock::given(path("/a"))
+            .respond_with(ResponseTemplate::new(503))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(path("/a"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(PNG))
+            .mount(&server)
+            .await;
+        let got = local()
+            .fetch(&format!("{}/a", server.uri()), Kind::Image)
+            .await;
+        assert!(got.is_ok());
+    }
+}
