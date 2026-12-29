@@ -1439,7 +1439,7 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let typed = dir.path().join("typed");
         let (pty, exit) = spawn(&format!(
-            "exec 3<&0; (trap '' HUP; read l <&3 && echo typed > {}) & echo \"job=$!\"; echo up",
+            "exec 3<&0; (trap '' HUP; read l <&3 && echo typed > {}) & echo \"job=$!\"; sleep 0.5; echo up",
             typed.display()
         ));
         let text = wait_for(&pty, "up").await;
@@ -1451,9 +1451,14 @@ pub(crate) mod tests {
         let given_up = gives_up_its_tty(&pty).await;
         tokio::time::sleep(Duration::from_millis(500)).await;
         let was_typed = typed.exists();
-        // SAFETY: the job this test started, seen running a moment ago.
+        // SAFETY: kill with no signal only asks.
+        let ran = unsafe { libc::kill(job, 0) } == 0;
+        // SAFETY: the job this test started, which a Linux pty leaves
+        // running past its shell.
         unsafe { libc::kill(job, libc::SIGKILL) };
         assert!(given_up);
+        // macOS takes the terminal from what is left when its shell ends.
+        assert!(ran || cfg!(not(target_os = "linux")), "the job was gone");
         assert!(!was_typed, "the job read a line no one typed");
     }
 
