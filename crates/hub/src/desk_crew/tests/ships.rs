@@ -1645,6 +1645,51 @@ async fn a_session_that_still_reads_as_held_isnt_told_its_hold_is_over() {
     .await;
 }
 
+/// VEL-88: a session held again on the question of a hold that is over, just
+/// as it is told so, keeps the new hold, and its question stays open: it is
+/// the new hold's now.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hold_that_takes_an_ended_ones_place_keeps_its_question_open() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let head = pull_request(&base);
+        let gh = Github::at(&head).await;
+        let (_overseer, crew, d, _llm, first) = a_plan_of_two(&base, pool.clone(), &gh).await;
+        turn_ends(&d, &base, &first, "Opened #7.").await;
+        let old = held_on(&d, first.id, "desk", Until::DirectiveWithdrawn).await;
+        let directive = d.store().directive_own(YOU, MAIN, "Ship on Fridays").await;
+        let new = Hold {
+            directive_id: directive.unwrap().unwrap().id,
+            ..old.clone()
+        };
+        // Put in the old one's place as the note that it is over is kept:
+        // after Desk read the holds, before it closes the question.
+        let sql = format!(
+            "CREATE FUNCTION held_again() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN UPDATE boss_holds SET directive_id = '{}' WHERE session_id = '{}'; \
+             RETURN NULL; END $$; \
+             CREATE TRIGGER held_again AFTER INSERT ON line_messages FOR EACH ROW \
+             WHEN (NEW.text LIKE '%The hold Desk kept on you%') EXECUTE FUNCTION held_again();",
+            new.directive_id, first.id
+        );
+        let client = pool.get().await.unwrap();
+        client.batch_execute(&sql).await.unwrap();
+        drop(client);
+        withdrawn(&d, &old).await;
+
+        let over = hold_said(old.directive_id);
+        told_of(&d, first.id, &over).await;
+        past_its_tries(&crew).await;
+        assert_eq!(d.store().hold_of(first.id).await.unwrap(), Some(new));
+        let asked = d.store().open_item(old.question).await.unwrap().unwrap();
+        assert_eq!(asked.state, OpenState::Open, "{asked:?}");
+        assert_eq!(d.merging(first.id, "desk").await, Merging::Held);
+        assert_eq!(told_times(&d, first.id, &over).await, 1, "once");
+    })
+    .await;
+}
+
 /// VEL-88: a session that can't be told its hold is over is tried a few
 /// times, twice as long apart each time; then its boss is told to, once,
 /// and its question closed before the hold is dropped, however long that
