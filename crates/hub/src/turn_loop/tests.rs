@@ -2274,6 +2274,62 @@ fn a_streamed_turn_learns_from_its_question_and_answer_when_its_save_merged() {
     assert!(turn.messages.iter().any(|m| m.id == notice));
 }
 
+/// The marks a turn put on the rows that carry the person's words and its
+/// board are kept by its save, though a quick reply posted during the turn
+/// moved the session on and the save merged into it.
+fn a_turns_marks_survive_a_save_that_merged(
+    sessions: &std::sync::Arc<dyn workforce_common::session::SessionStore>,
+) {
+    use workforce_common::session::WordsAt;
+    let mut turn = sessions.get_or_create("desk", "u", "agent-a").unwrap();
+    let base = turn.messages.len();
+    let asked = turn.add_user_message("what's in release 12?", None);
+    sessions.save_refreshing(&mut turn).unwrap();
+
+    let mut quick = sessions.get(&turn.id).unwrap().unwrap();
+    quick.add_assistant_message("On it.", 1);
+    quick
+        .metadata_object_mut()
+        .insert("channel_name".into(), serde_json::json!("DM"));
+    sessions.save(&quick).unwrap();
+    turn.hold_person_words(&asked, vec![WordsAt::new("dm:m1".into(), "release 12?", 0)]);
+    turn.hold_board(&asked, 42);
+    turn.add_assistant_message("It carries the new sign-in.", 3);
+    super::save_turn(sessions, &mut turn, base..).unwrap();
+
+    let stored = sessions.get(&turn.id).unwrap().unwrap();
+    assert_eq!(stored.person_words(), [asked.clone()].into_iter().collect());
+    assert_eq!(stored.words_at().get(&asked).map(Vec::len), Some(1));
+    assert_eq!(stored.boards().get(&asked), Some(&42));
+    assert_eq!(
+        stored.metadata.get("channel_name"),
+        Some(&serde_json::json!("DM")),
+        "the other write's metadata is kept beside them"
+    );
+}
+
+#[test]
+fn a_turns_marks_survive_a_save_that_merged_in_the_file_store() {
+    let tmp = tempfile::tempdir().unwrap();
+    a_turns_marks_survive_a_save_that_merged(&jsonl_store(tmp.path()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turns_marks_survive_a_save_that_merged_in_postgres() {
+    use workforce_common::session_postgres::PostgresSessionStore;
+    workforce_postgres::test_support::with_test_pool(
+        PostgresSessionStore::build_pool,
+        |pool| async move {
+            let store = PostgresSessionStore::with_pool(pool, "agent-a")
+                .await
+                .expect("store");
+            let sessions: std::sync::Arc<dyn workforce_common::session::SessionStore> = store;
+            a_turns_marks_survive_a_save_that_merged(&sessions);
+        },
+    )
+    .await;
+}
+
 /// A follow-up sent now into a turn that is then stopped is still the
 /// person's: kept, as said, once the turn's task is gone.
 #[tokio::test(flavor = "multi_thread")]

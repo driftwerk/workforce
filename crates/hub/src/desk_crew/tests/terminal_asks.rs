@@ -262,6 +262,55 @@ async fn a_prompt_only_the_terminal_answers_is_cleared_and_asked_again_in_desk()
     .await;
 }
 
+/// A question or a plan answered just after Desk looked at the session is
+/// still what it was: never taken for a permission prompt, which its boss
+/// would be told to bring back to Desk, or would clear with Esc. A real one
+/// is still one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dialog_closed_since_it_was_looked_at_is_no_permission_prompt() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        // Not at Act fully: no dialog is held for the boss to answer.
+        let act = "[oversight]\nenabled = true\nlevel = \"act\"\n";
+        let (_overseer, crew, d, _llm) = overseeing(&base, pool, "ok", act, &[]).await;
+        let s = new_session(&d, &base, "Cufflink Migration").await;
+        let url = hook_url(&base, s.id).await;
+        let question = json!({"questions": [{"question": "Which customer first?", "header": "First",
+            "multiSelect": false,
+            "options": [{"label": "Acme", "description": "A."},
+                        {"label": "Globex", "description": "G."}]}]});
+        let plan = json!({"plan": "# Plan: migrate on staging"});
+        for (tool, call, input) in [
+            ("AskUserQuestion", "toolu_q", question),
+            ("ExitPlanMode", "toolu_p", plan),
+        ] {
+            let start = json!({"hook_event_name": "PreToolUse", "tool_name": tool,
+                               "tool_use_id": call, "tool_input": input});
+            hook(&url, start).await;
+            let looked = d.view(s.id).unwrap();
+            let p = looked.pending.clone().expect("its dialog waits");
+            assert!(!crew.asks_permission(&looked, &p), "{tool}: open");
+            // Answered between the look and what is made of it.
+            let done = json!({"hook_event_name": "PostToolUse", "tool_name": tool,
+                              "tool_use_id": call});
+            hook(&url, done).await;
+            assert!(d.view(s.id).unwrap().pending.is_none(), "{tool}: over");
+            assert!(!crew.asks_permission(&looked, &p), "{tool}: closed since");
+        }
+        hook(
+            &url,
+            json!({"hook_event_name": "Notification", "notification_type": "permission_prompt",
+                "message": "Claude needs your permission to use Bash"}),
+        )
+        .await;
+        let looked = d.view(s.id).unwrap();
+        let p = looked.pending.clone().expect("its prompt waits");
+        assert!(crew.asks_permission(&looked, &p), "a real one");
+    })
+    .await;
+}
+
 /// The boss's own turn answers a request its decision call answered a
 /// moment before: it is told that is done, not that something waits.
 #[tokio::test(flavor = "multi_thread")]

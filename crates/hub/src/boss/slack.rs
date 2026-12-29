@@ -41,6 +41,7 @@ use workforce_common::session::SessionAttachment;
 use workforce_desk::attachments::MAX_PER_MESSAGE;
 use workforce_desk::crew::{clip, Crew, ItemRefused, REWORDED};
 use workforce_desk::open_item::{OpenItem, OpenKind};
+use workforce_desk::questions;
 use workforce_desk::update_cadence::{self, Roundup, SectionKey};
 use workforce_desk::update_write::capitalised;
 
@@ -544,7 +545,13 @@ fn card(item: &OpenItem, full: bool) -> (String, Vec<Value>) {
         "text": { "type": "mrkdwn", "text": format!("*{lead}.* {headline}") },
     })];
     if let Some(detail) = item.detail() {
-        let detail = plain(&clip(&detail, DETAIL_SHOWN));
+        // A form too long to show whole shows the questions that fit.
+        let form = &item.layout.questions;
+        let detail = match questions::listed(form).chars().count() > DETAIL_SHOWN {
+            true => questions::listed_within(form, DETAIL_SHOWN),
+            false => clip(&detail, DETAIL_SHOWN),
+        };
+        let detail = plain(&detail);
         blocks.push(json!({
             "type": "context",
             "elements": [{ "type": "mrkdwn", "text": detail }],

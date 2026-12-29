@@ -1713,11 +1713,30 @@ async fn a_plan_at_its_warning_stops_starting_until_the_person_says_continue_and
     .await;
 }
 
+/// The boss `desk` held by Desk's breaker, over its own budget for the day.
+pub(super) fn boss_held(d: &Desk) {
+    use workforce_core::budget::{OnExceed, Period, Standing, Status, Unit};
+    let now = chrono::Utc::now();
+    let over = Standing {
+        budget: uuid::Uuid::new_v4(),
+        period: Period::Day,
+        unit: Unit::Usd,
+        used: 12.0,
+        of: 11.0,
+        status: Status::Over,
+        on_exceed: OnExceed::Pause,
+        from: now - chrono::Duration::hours(1),
+        to: now + chrono::Duration::hours(10),
+        shared: false,
+    };
+    d.agent_stand("desk", "Desk", vec![over], false);
+    assert!(d.agent_held("desk").is_some());
+}
+
 /// A boss held by Desk's breaker takes no turns: its plans pause until the
 /// person lets it go on, and start again then.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_held_bosss_plans_pause_until_the_person_lets_it_go_on() {
-    use workforce_core::budget::{OnExceed, Period, Standing, Status, Unit};
     use workforce_desk::plan::Paused;
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
@@ -1727,21 +1746,7 @@ async fn a_held_bosss_plans_pause_until_the_person_lets_it_go_on() {
             overseer.tools.has("crew.plan").then_some(())
         })
         .await;
-        let now = chrono::Utc::now();
-        let over = Standing {
-            budget: uuid::Uuid::new_v4(),
-            period: Period::Day,
-            unit: Unit::Usd,
-            used: 12.0,
-            of: 11.0,
-            status: Status::Over,
-            on_exceed: OnExceed::Pause,
-            from: now - chrono::Duration::hours(1),
-            to: now + chrono::Duration::hours(10),
-            shared: false,
-        };
-        d.agent_stand("desk", "Desk", vec![over], false);
-        assert!(d.agent_held("desk").is_some());
+        boss_held(&d);
         let p = proposed(&d, dir.path(), 2).await;
         let id = p.summary.plan.id;
         d.approve_plan(id, 1, &By::you()).await.unwrap();

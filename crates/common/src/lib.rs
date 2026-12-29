@@ -27,6 +27,7 @@ pub mod instance;
 pub mod learning_plan;
 pub mod locking;
 pub mod logging;
+pub mod marks;
 pub mod metabase_schema;
 #[cfg(feature = "postgres")]
 pub mod metabase_schema_postgres;

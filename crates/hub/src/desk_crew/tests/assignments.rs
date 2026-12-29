@@ -75,7 +75,7 @@ async fn in_turn<F: Future>(sid: &str, f: F) -> F::Output {
 }
 
 /// The boss's messages on `s`'s line that are there to go in, oldest first.
-async fn told(d: &Desk, s: uuid::Uuid) -> Vec<workforce_desk::line::LineMessage> {
+pub(super) async fn told(d: &Desk, s: uuid::Uuid) -> Vec<workforce_desk::line::LineMessage> {
     d.line_thread(s, None, None)
         .await
         .unwrap()
@@ -89,7 +89,7 @@ async fn told(d: &Desk, s: uuid::Uuid) -> Vec<workforce_desk::line::LineMessage>
 
 /// `s`'s session in its own folder, `folder` under `dir`: a job is keyed
 /// by where it is done.
-async fn session_in(
+pub(super) async fn session_in(
     d: &Desk,
     dir: &std::path::Path,
     folder: &str,
@@ -591,7 +591,7 @@ async fn a_job_whose_holder_has_gone_moves_at_once() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_bosss_turns_read_its_open_assignments_and_it_closes_them() {
+async fn the_bosss_turns_read_its_open_assignments_and_its_word_alone_closes_none() {
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
         let (overseer, crew, d, _llm) = overseeing(dir.path(), pool, "ok", ACT, &[]).await;
@@ -614,7 +614,7 @@ async fn the_bosss_turns_read_its_open_assignments_and_it_closes_them() {
         assert!(block.contains(&line), "{block}");
         assert!(block.contains("can't be undone"), "{block}");
 
-        // Its tools: the list, and closing one, which frees the job.
+        // Its tools: the list, and closing one once its work is finished.
         let call = async |name: &str, input: Value| {
             let tool = super::super::tools::CrewTool::for_level(&crew, "desk", &Default::default(), false)
                 .into_iter()
@@ -630,7 +630,18 @@ async fn the_bosss_turns_read_its_open_assignments_and_it_closes_them() {
             json!({ "id": short(a.id), "state": "done", "note": "Release 4 is live in production." }),
         )
         .await;
-        assert!(closed.contains("closed a:"), "{closed}");
+        // Its word that it is done closes nothing: a release names nothing
+        // Desk can check, so the person closes it.
+        assert!(
+            closed.contains("stays open") && closed.contains("nothing Desk can check it by"),
+            "{closed}"
+        );
+        assert!(crew.assignments_block("desk").await.is_some());
+        d.store()
+            .assignment_close(a.id, AssignmentState::Done, "person", "It is live.")
+            .await
+            .unwrap()
+            .unwrap();
         assert!(crew.assignments_block("desk").await.is_none());
         let other = session_in(&d, dir.path(), "harbor", "harbor-auth-reset").await;
         crew.perform_with(&nudge(other.id, URGENT_4), by(), &release("4"))
@@ -841,7 +852,7 @@ async fn a_job_moved_before_its_order_went_in_is_withdrawn_and_goes_at_once() {
 }
 
 /// The stand-down `new`'s held order waits on.
-async fn moved_and_held(
+pub(super) async fn moved_and_held(
     crew: &Arc<CrewHub>,
     d: &Desk,
     old: uuid::Uuid,
@@ -1203,6 +1214,81 @@ async fn replaces_with_no_job_is_refused_before_anything_is_held_or_stood_down()
             1
         );
         assert_eq!(held_by(&d, old.id).await.state, AssignmentState::Open);
+    })
+    .await;
+}
+
+/// A merge moved to a machine's session waits on what Desk there says of
+/// its repository, and its old holder's order goes in meanwhile: that
+/// holder has it, so it is told to stand down (VEL-135).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_order_that_goes_in_while_its_job_is_moved_is_stood_down() {
+    use workforce_desk::assignment::{Assignment, Job};
+    use workforce_desk::assignment_store::Reserved;
+
+    use super::super::relay::RelayAnswer;
+    use super::super::served::ServedStatus;
+
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (_overseer, crew, d, _llm) = overseeing(dir.path(), pool, "ok", ACT, &[]).await;
+        d.picture_load().await;
+        let old = session_in(&d, dir.path(), "web", "web-merge").await;
+        let new = uuid::Uuid::new_v4();
+        // Being sent: neither on its session's line yet nor delivered.
+        let mut was = Assignment::new("desk", old.id, "Merge #1.");
+        let job = Job::new("merge", "acme/web", "#1").unwrap();
+        was.job = Some(job.said());
+        was.job_key = Some(job.as_key());
+        was.irreversible = true;
+        was.claims = true;
+        let kept = d.store().assignment_reserve(&was, None).await.unwrap();
+        assert!(matches!(kept, Reserved::Kept { .. }), "{kept:?}");
+
+        let (there, desk, id) = (Arc::clone(&crew), d.clone(), was.id);
+        let poller = tokio::spawn(async move {
+            loop {
+                for c in there.relay_take(Duration::from_millis(200)).await {
+                    let body = match c.tool.as_str() {
+                        // Only the look for this order, never Desk's own.
+                        "desk.sessions" if c.input["ids"] == json!([new]) => {
+                            let store = desk.store();
+                            store.assignment_sent(id, None, true).await.unwrap();
+                            let now = chrono::Utc::now();
+                            store.assignment_delivered_by_id(id, now).await.unwrap();
+                            json!([{ "id": new, "cwd": "/work/web" }])
+                        }
+                        "desk.folders" => json!({ "remote": "github.com/acme/web" }),
+                        _ => json!([]),
+                    };
+                    let status = ServedStatus::Ok;
+                    there.relay_answer(c.id, RelayAnswer { status, body });
+                }
+            }
+        });
+        eventually("Desk relaying", async || crew.relaying().then_some(())).await;
+        let input = json!({
+            "session_id": new, "message": "Merge #1.", "reason": "Moved.",
+            "replaces": short(was.id),
+            "job": { "kind": "merge", "target": "acme/web", "key": "#1" },
+        });
+        let relayed = crew
+            .assign_relayed("desk", "devbox", new, "crew.nudge", &input)
+            .await
+            .unwrap()
+            .expect("a job");
+        poller.abort();
+        let held = relayed.held.expect("held until its old holder answers");
+        assert!(held.contains("stand down"), "{held}");
+        assert!(
+            told(&d, old.id)
+                .await
+                .iter()
+                .any(|m| m.text.starts_with("Stand down from")),
+            "the old holder is told"
+        );
+        let now = d.store().assignment(relayed.id).await.unwrap().unwrap();
+        assert_eq!(now.state, AssignmentState::Held);
     })
     .await;
 }

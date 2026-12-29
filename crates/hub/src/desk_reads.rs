@@ -13,8 +13,9 @@ pub(crate) const UNREAD_CAP: i64 = 100;
 /// What is unread on `page`, a conversation's newest messages oldest
 /// first, after `point` (or `floor`, when it is later): the agent's
 /// messages, a notice only new, and a boss's asides ([`DeskMark::is_aside`])
-/// not at all, though marking it read passes them. `more` says older
-/// messages remain beyond the page.
+/// and the rows its children hang on ([`DeskMark::is_anchor`]) not at all,
+/// though marking it read passes them. `more` says older messages remain
+/// beyond the page.
 ///
 /// A point is kept to the microsecond, as Postgres keeps time, and a
 /// message in the live session is stamped to the nanosecond: it is
@@ -34,7 +35,11 @@ pub(crate) fn unread_of(
     let unread: Vec<_> = theirs
         .iter()
         .filter(|m| {
-            m.at.trunc_subsecs(6) > from && !m.mark.as_ref().is_some_and(DeskMark::is_aside)
+            m.at.trunc_subsecs(6) > from
+                && !m
+                    .mark
+                    .as_ref()
+                    .is_some_and(|mark: &DeskMark| mark.is_aside() || mark.is_anchor())
         })
         .rev()
         .take(UNREAD_CAP as usize)
@@ -239,6 +244,15 @@ mod tests {
             delivery: Some(DeliveryKind::Notice),
             noticed: true,
             notice: Some("turn_end".into()),
+            ..DeskMark::default()
+        });
+    }
+
+    #[test]
+    fn a_row_a_child_hangs_on_is_never_new() {
+        is_never_new(DeskMark {
+            noticed: true,
+            channel: Some("a-child".into()),
             ..DeskMark::default()
         });
     }
