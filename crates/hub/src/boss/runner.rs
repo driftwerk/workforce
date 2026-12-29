@@ -1541,7 +1541,10 @@ impl Runner {
             "a boss turn was followed up"
         );
         match taken {
-            true => gives.follow_ups.push(give),
+            true => {
+                turn.work(|w| w.handed(&give));
+                gives.follow_ups.push(give);
+            }
             false => {
                 self.untaken(&c, &turn, &give).await;
                 store.withdraw(id, &give).await?;

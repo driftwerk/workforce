@@ -991,6 +991,7 @@ async fn attempt(
         .begin_live_turn(sid, SelfServe::answerable_if(false), None)
         .await?;
     turn.reached("live");
+    turn.work(|w| w.runs_with(live.untaken()));
     if turns
         .bosses
         .store

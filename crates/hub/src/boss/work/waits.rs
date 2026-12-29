@@ -26,6 +26,7 @@ use super::asks::{self, carry_wait, owed_at, stalled, CARRIES_MAX};
 use crate::boss::store::{
     Behind, BossStore, Conversation, Holder, Notice, NoticeKind, Waited, WorkItem, WorkWait,
 };
+use crate::hub_core::live_turns::Untaken;
 
 /// What a request waits on while the sessions at work for it run.
 pub(crate) const WORK_WAIT: &str =
@@ -229,12 +230,37 @@ pub(crate) struct TurnWork {
     named: BTreeSet<Uuid>,
     /// Those it told the person what answers them.
     answered: BTreeSet<Uuid>,
+    /// The gives of the follow-ups it heard work end in, each with whether
+    /// it was handed to its run.
+    follow_ups: BTreeMap<String, bool>,
+    /// The follow-ups handed to its run that it hasn't taken in yet, where
+    /// its run says.
+    untaken: Option<Untaken>,
+    /// What its words told of work a follow-up's give heard end, by that
+    /// give: made once it ends having taken it in ([`turn_left`]).
+    held: Vec<(String, (Uuid, Change))>,
 }
 
 impl TurnWork {
     /// Notes `asks`, whose work it heard end.
     pub(crate) fn release(&mut self, asks: Vec<Released>) {
         self.released.extend(asks);
+    }
+
+    /// Notes that it heard work end in the follow-up given as `give`.
+    fn followed(&mut self, give: &str) {
+        self.follow_ups.entry(give.to_string()).or_default();
+    }
+
+    /// Notes that the follow-up given as `give` was handed to its run.
+    pub(crate) fn handed(&mut self, give: &str) {
+        self.follow_ups.insert(give.to_string(), true);
+    }
+
+    /// Notes `untaken`, what of the follow-ups handed to its run it hasn't
+    /// taken in yet.
+    pub(crate) fn runs_with(&mut self, untaken: Untaken) {
+        self.untaken = Some(untaken);
     }
 
     /// Notes `asks`, come back to carry on, as given it.
@@ -247,7 +273,8 @@ impl TurnWork {
     /// names as those it was for; and, `about` a session, what that
     /// session's ended work came to. Gives the changes that makes: each
     /// request released for it that it answers, or whose work it heard end
-    /// in that session, told of that work, and so given words.
+    /// in that session, told of that work, and so given words, as it read
+    /// that end ([`told_in`]); those of a follow-up's it holds.
     fn said(
         &mut self,
         (to, named): (&[Uuid], bool),
@@ -263,11 +290,13 @@ impl TurnWork {
         self.answered.extend(answers);
         let session = about.and_then(|about| self.released_in(about));
         let said = told_as(said);
-        let changes: Vec<(Uuid, Change)> = self
+        let (follow_ups, untaken) = (&self.follow_ups, self.untaken.as_ref());
+        let told: Vec<(Option<String>, (Uuid, Change))> = self
             .released
             .iter_mut()
             .filter(|r| answers.contains(&r.ask) || session.as_ref() == Some(&r.session))
-            .map(|r| {
+            .filter_map(|r| {
+                let held = told_in(follow_ups, untaken, &r.give)?;
                 if answers.contains(&r.ask) {
                     r.answered = Some(said.clone());
                 }
@@ -276,11 +305,16 @@ impl TurnWork {
                     end: r.end.clone(),
                     said: said.clone(),
                 };
-                (r.ask, told)
+                Some((held, (r.ask, told)))
             })
             .collect();
-        self.worded.extend(changes.iter().map(|(ask, _)| *ask));
-        changes
+        self.worded.extend(told.iter().map(|(_, (ask, _))| *ask));
+        let (now, held): (Vec<_>, Vec<_>) = told.into_iter().partition(|(held, _)| held.is_none());
+        self.held.extend(
+            held.into_iter()
+                .filter_map(|(give, change)| Some((give?, change))),
+        );
+        now.into_iter().map(|(_, change)| change).collect()
     }
 
     /// The session of the work it heard end that `about`, what a word to
@@ -325,6 +359,16 @@ impl TurnWork {
         if !asks.is_empty() {
             self.working.push(Working { session, asks });
         }
+    }
+
+    /// Takes what its words told of work a follow-up's give heard end
+    /// ([`Self::said`]), when that is `give`'s or any give's.
+    fn take_held(&mut self, give: Option<&str>) -> Vec<(Uuid, Change)> {
+        let (taken, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.held)
+            .into_iter()
+            .partition(|(of, _)| give.is_none_or(|give| give == of.as_str()));
+        self.held = kept;
+        taken.into_iter().map(|(_, change)| change).collect()
     }
 
     /// Takes the requests released for it that `of` picks, to settle or
@@ -410,6 +454,33 @@ fn logged<T>(ask: Uuid, changed: Result<T>) -> Option<T> {
 /// `said`, a word to the person, as a request keeps it.
 fn told_as(said: &str) -> String {
     super::clip(said, TOLD_MOST)
+}
+
+/// How a word to the person tells of work a turn heard end in `give`, as
+/// it read that end: at once (`Some(None)`) when that is the turn's own
+/// give; held for that follow-up (`Some(Some(give))`) once it was handed
+/// to the run and, where `untaken` says, taken in, to count only should
+/// the turn end having taken it; not at all (`None`) before, as the word
+/// came before the end was read. `follow_ups` has the follow-ups' gives,
+/// each with whether it was handed to the run.
+fn told_in(
+    follow_ups: &BTreeMap<String, bool>,
+    untaken: Option<&Untaken>,
+    give: &str,
+) -> Option<Option<String>> {
+    let waits = || {
+        let id = crate::boss::inbox::given_as(give);
+        untaken.is_some_and(|u| {
+            u.waiting()
+                .iter()
+                .any(|h| h.external_id.as_deref() == Some(id.as_str()))
+        })
+    };
+    match follow_ups.get(give).copied() {
+        None => Some(None),
+        Some(true) if !waits() => Some(Some(give.to_string())),
+        Some(_) => None,
+    }
 }
 
 /// `wait`, with its work `work`, waiting on nothing, due at no time, and
@@ -554,9 +625,9 @@ fn heard(ask: &WorkItem, session: &str, n: &Notice, went_in: &WentIn) -> Option<
 }
 
 /// `ask` with the work of `ended` going on again, what the person was told
-/// of it kept when `keep_told`, when it still waits on it, or waits on
-/// nothing still owed back when it was due.
-fn unended(ask: &WorkItem, ended: &[&Released], keep_told: bool) -> Option<WorkWait> {
+/// of it kept, when it still waits on it, or waits on nothing still owed
+/// back when it was due.
+fn unended(ask: &WorkItem, ended: &[&Released]) -> Option<WorkWait> {
     let work: Vec<Waited> = ask
         .work
         .iter()
@@ -567,7 +638,6 @@ fn unended(ask: &WorkItem, ended: &[&Released], keep_told: bool) -> Option<WorkW
             {
                 true => Waited {
                     ended: None,
-                    told: w.told.clone().filter(|_| keep_told),
                     ..w.clone()
                 },
                 false => w.clone(),
@@ -746,9 +816,11 @@ pub(crate) struct Working {
 
 /// Settles what `turn` heard end and set going of the person's requests'
 /// work, however it ended: once it was `kept`, makes what its words and
-/// end changed ([`TurnWork::take_ending`]) and gives the requests to close
-/// as replied ([`settle`]); else puts back to wait on their work those it
-/// heard it end for ([`unrelease`]), letting go of nothing.
+/// end changed ([`TurnWork::take_ending`]), and what they told of work its
+/// follow-ups heard end, those it took in, the requests told replied to,
+/// and gives the requests to close as replied ([`settle`]); else puts back
+/// to wait on their work those it heard it end for ([`unrelease`]),
+/// letting go of nothing and telling none.
 pub(crate) async fn turn_left(
     store: &dyn BossStore,
     turn: &crate::boss::closing::BossTurn,
@@ -758,12 +830,24 @@ pub(crate) async fn turn_left(
         return Ok(Vec::new());
     }
     let now = store.now().await?;
-    let (released, ending) = turn.work(|w| (w.take_released(|_| true), w.take_ending(kept, now)));
+    let (released, ending, held) = turn.work(|w| {
+        (
+            w.take_released(|_| true),
+            w.take_ending(kept, now),
+            w.take_held(None),
+        )
+    });
     if !kept {
-        unrelease(store, &released, true).await?;
+        unrelease(store, &released).await?;
         return Ok(Vec::new());
     }
     noted(store, &ending).await;
+    let told: Vec<Uuid> = noted(store, &held).await.into_iter().collect();
+    if !told.is_empty() {
+        if let Err(e) = store.replied(&told, now).await {
+            tracing::warn!(error = %format!("{e:#}"), "the requests a turn's follow-ups told of weren't marked replied to");
+        }
+    }
     settle(store, &released).await
 }
 
@@ -855,21 +939,28 @@ where
     Fut: Future<Output = WentIn>,
 {
     let released = work_ended(store, c, given, give, went_in).await?;
-    turn.work(|w| w.release(released));
+    turn.work(|w| {
+        if give != turn.id() {
+            w.followed(give);
+        }
+        w.release(released)
+    });
     Ok(())
 }
 
 /// Puts back to wait on their work the requests released for `turn` by
-/// `give`, which it never took or never ran to its end ([`unrelease`]):
-/// what it told of them kept when that is the turn's own give, as it read
-/// it, and forgotten when it is a follow-up's, which it never read.
+/// `give`, which it never took or never ran to its end ([`unrelease`]),
+/// what it held of a follow-up's tells forgotten.
 pub(crate) async fn untaken(
     store: &dyn BossStore,
     turn: &crate::boss::closing::BossTurn,
     give: &str,
 ) -> Result<()> {
-    let released = turn.work(|w| w.take_released(|r| r.give == give));
-    unrelease(store, &released, give == turn.id()).await
+    let released = turn.work(|w| {
+        w.take_held(Some(give));
+        w.take_released(|r| r.give == give)
+    });
+    unrelease(store, &released).await
 }
 
 /// `now`, a request that was `was` before `n`, the end of `session`'s work,
@@ -1025,24 +1116,16 @@ pub(crate) async fn settle(store: &dyn BossStore, released: &[Released]) -> Resu
 
 /// Puts the work `released` heard end back to going on, when the turn that
 /// heard it was never kept, or never took the give that told it: the end
-/// given again ends it again. What the person was told of it is kept when
-/// `keep_told`, as by a turn that read the give; one that never took it
-/// told them nothing of it. A request closed or set waiting on other work
-/// meanwhile is let be.
-pub(crate) async fn unrelease(
-    store: &dyn BossStore,
-    released: &[Released],
-    keep_told: bool,
-) -> Result<()> {
+/// given again ends it again, what the person was told of it kept: a
+/// follow-up's tells are held till its turn ends ([`turn_left`]). A request
+/// closed or set waiting on other work meanwhile is let be.
+pub(crate) async fn unrelease(store: &dyn BossStore, released: &[Released]) -> Result<()> {
     let by: BTreeMap<Uuid, Vec<&Released>> = released.iter().fold(BTreeMap::new(), |mut by, r| {
         by.entry(r.ask).or_default().push(r);
         by
     });
     for (ask, ended) in by {
-        logged(
-            ask,
-            rewaited(store, ask, |i| unended(i, &ended, keep_told)).await,
-        );
+        logged(ask, rewaited(store, ask, |i| unended(i, &ended)).await);
     }
     Ok(())
 }

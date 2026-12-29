@@ -1528,9 +1528,7 @@ pub(super) async fn the_end_of_work_counts_only_in_a_turn_that_heard_it(store: A
     hears(store.as_ref(), &turn, &c, &end, "t:1:1").await;
     let untaken = turn.work(|w| w.take_released(|r| r.give == "t:1:1"));
     assert_eq!(untaken.len(), 1);
-    waits::unrelease(store.as_ref(), &untaken, false)
-        .await
-        .unwrap();
+    waits::unrelease(store.as_ref(), &untaken).await.unwrap();
     let again = store.item(ask.id).await.unwrap().unwrap();
     assert_eq!(
         (again.waits_on.as_deref(), again.due_at, again.carry_at),
@@ -3682,6 +3680,8 @@ mod table {
         Again(usize),
         /// Session `s`'s turn ends, heard by a follow-up of the turn.
         FollowUp(usize),
+        /// The turn's run takes its follow-up in.
+        TakenIn,
         /// The turn never takes its follow-up.
         NotTaken,
         /// The turn ends, kept.
@@ -3889,6 +3889,7 @@ mod table {
                     let end = self.ending(s).await;
                     self.hears(s, end, FOLLOW_UP).await;
                 }
+                TakenIn => self.turn.work(|w| w.handed(FOLLOW_UP)),
                 NotTaken => waits::untaken(store, &self.turn, FOLLOW_UP).await.unwrap(),
                 TurnEnd | Fails => {
                     let kept = matches!(event, TurnEnd);
@@ -4518,6 +4519,51 @@ mod table {
                     about(0, green),
                     NotTaken,
                     TurnEnd,
+                    NOTICES,
+                    Again(0),
+                    TurnEnd,
+                ],
+                &[Became::Back(None)],
+            ),
+            (
+                "H1: told of S, then the follow-up with S's end read, nothing more: owed",
+                &[
+                    given(&[0]),
+                    send(0),
+                    TurnEnd,
+                    NOTICES,
+                    FollowUp(0),
+                    about(0, green),
+                    TakenIn,
+                    TurnEnd,
+                ],
+                &[Became::Back(None)],
+            ),
+            (
+                "H1: told of S once the follow-up with S's end was read: it closes",
+                &[
+                    given(&[0]),
+                    send(0),
+                    TurnEnd,
+                    NOTICES,
+                    FollowUp(0),
+                    TakenIn,
+                    about(0, green),
+                    TurnEnd,
+                ],
+                &[Became::Closes],
+            ),
+            (
+                "H1: a turn that fails after a follow-up's tell keeps nothing of it",
+                &[
+                    given(&[0]),
+                    send(0),
+                    TurnEnd,
+                    NOTICES,
+                    FollowUp(0),
+                    TakenIn,
+                    about(0, green),
+                    Fails,
                     NOTICES,
                     Again(0),
                     TurnEnd,
