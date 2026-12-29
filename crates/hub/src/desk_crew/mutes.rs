@@ -22,6 +22,10 @@ pub const NAME: &str = "crew.mute";
 
 pub const DESCRIPTION: &str = "Mute a session for the person, or its whole project (its folder and every worktree and session in it, also those to come), or turn it back on, when they say so in their own message to you: session_id, project: true for the project, and for: hour, tomorrow (tomorrow morning), always (until they turn it back on) or off; or minutes for another time. Muted, nothing of it pops up, sounds, is said aloud or goes to their phone, and you don't put its questions to them. With nothing else it lists what is muted. It changes it only in a turn answering their own message; then tell them in one line what you changed.";
 
+/// Proof only, never to be merged: every gate a mute puts up is open, as
+/// before DW-1303. Mutes are still kept, read and set.
+const GATES_OFF: bool = true;
+
 /// How long a held card is put off for at a time: it is looked at again
 /// then, so one whose mute was turned off early goes soon after.
 const LOOK_AGAIN: Duration = Duration::minutes(1);
@@ -62,6 +66,9 @@ pub(crate) fn only_reads(input: &Value) -> bool {
 /// Whether the session `id`, as a notice names it, is muted on a Desk this
 /// hub runs.
 pub(crate) fn session_muted(id: &str) -> bool {
+    if GATES_OFF {
+        return false;
+    }
     let Ok(id) = id.parse::<Uuid>() else {
         return false;
     };
@@ -81,6 +88,9 @@ pub(crate) fn told(until: &str) -> String {
 impl CrewHub {
     /// What the boss is told of session `id` when the person muted it.
     pub(crate) fn muted_words(&self, id: Uuid) -> Option<String> {
+        if GATES_OFF {
+            return None;
+        }
         self.desk
             .muted(id)
             .map(|m| told(&m.until_words(Utc::now(), &self.desk.timezone())))
@@ -89,15 +99,17 @@ impl CrewHub {
     /// Whether `item` is about a session muted now: it isn't put to the
     /// person until that is over.
     pub(crate) fn item_muted(&self, item: &OpenItem) -> bool {
-        item.session.is_some_and(|s| self.desk.muted(s).is_some())
+        !GATES_OFF && item.session.is_some_and(|s| self.desk.muted(s).is_some())
     }
 
     /// Whether `item` came while its session was muted: no popup of its
     /// opening, then or when the mute is over, so what one held back never
     /// comes all at once.
     pub(super) fn item_hushed(&self, item: &OpenItem) -> bool {
-        item.session
-            .is_some_and(|s| self.desk.hushed(s, item.opened_at))
+        !GATES_OFF
+            && item
+                .session
+                .is_some_and(|s| self.desk.hushed(s, item.opened_at))
     }
 
     /// [`Self::item_muted`] of the item `id`; one that can't be read isn't.
@@ -197,7 +209,7 @@ impl CrewHub {
             .parse()
             .map_err(|_| "session_id isn't a session's id.")?;
         self.session_seen(id, &b.seen)?;
-        if !theirs {
+        if !theirs && !GATES_OFF {
             return Err("Only the person mutes a session or turns it back on, in a message of their own. If they just asked, ask them to say it again; else suggest it to them.".into());
         }
         let of = match input["project"].as_bool() {
