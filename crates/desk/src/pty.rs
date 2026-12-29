@@ -994,8 +994,10 @@ impl Shell {
     }
 }
 
-/// A terminal's side of its PTY, given up (its descriptors closed) once its
-/// process has ended, however long the [`Pty`] is kept.
+/// The master of a terminal's PTY and its writer's queue: closed, the writer
+/// with them, once its process is reaped, however long the [`Pty`] is kept.
+/// The reader keeps a descriptor of its own until the PTY's last other end
+/// closes, which a job its shell left can put off.
 struct Tty {
     master: Box<dyn MasterPty + Send>,
     /// To the thread that writes to the terminal, so a terminal that isn't
@@ -1011,6 +1013,8 @@ pub(crate) struct Local {
 }
 
 impl Local {
+    /// Its shell inherits this process's open files limit, raised or not:
+    /// portable-pty has no hook to give it back (`open_files::restore_in`).
     pub(crate) fn spawn(
         spec: &Spawn,
         cols: u16,
@@ -1277,16 +1281,38 @@ pub(crate) mod tests {
         std::fs::read_dir("/dev/fd").unwrap().count()
     }
 
-    /// How many files this process has open once that stops changing:
-    /// `None` where other tests run in the same process (all but nextest),
-    /// so the count can't tell what this one's terminals hold.
+    /// How long a test waits for something to come about.
+    pub(crate) const WITHIN: Duration = Duration::from_secs(5);
+
+    /// What `f` comes to once it comes to something, asked every 20 ms for
+    /// up to `within`.
+    pub(crate) async fn eventually<T, F: std::future::Future<Output = Option<T>>>(
+        within: Duration,
+        mut f: impl FnMut() -> F,
+    ) -> Option<T> {
+        let until = Instant::now() + within;
+        loop {
+            if let Some(found) = f().await {
+                return Some(found);
+            }
+            if Instant::now() >= until {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// How many files this process has open once that stops changing, or
+    /// [`WITHIN`] on: `None` where other tests run in the same process (all
+    /// but nextest), so the count can't tell what this one's terminals hold.
     pub(crate) async fn open_files_settled() -> Option<usize> {
         std::env::var_os("NEXTEST")?;
+        let until = Instant::now() + WITHIN;
         let mut was = open_files();
         loop {
             tokio::time::sleep(Duration::from_millis(100)).await;
             let now = open_files();
-            if now == was {
+            if now == was || Instant::now() >= until {
                 return Some(now);
             }
             was = now;
@@ -1294,27 +1320,43 @@ pub(crate) mod tests {
     }
 
     /// That this process's open files come back down to `before` (from
-    /// [`open_files_settled`]) within 5 s.
+    /// [`open_files_settled`]).
     pub(crate) async fn assert_open_files_back_to(before: Option<usize>, what: &str) {
         let Some(before) = before else {
             return;
         };
-        let until = Instant::now() + Duration::from_secs(5);
-        let mut now = open_files();
-        while now > before && Instant::now() < until {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            now = open_files();
-        }
-        assert!(now <= before, "{what}: {now} files open, {before} before");
+        let down = eventually(WITHIN, || async { (open_files() <= before).then_some(()) }).await;
+        assert!(
+            down.is_some(),
+            "{what}: {} files open, {before} before",
+            open_files()
+        );
     }
 
-    /// Whether `pty` gives up its side of the terminal within 5 s.
+    /// Whether `pty` gives up its side of the terminal.
     pub(crate) async fn gives_up_its_tty(pty: &Pty) -> bool {
-        let until = Instant::now() + Duration::from_secs(5);
-        while pty.holds_tty() && Instant::now() < until {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        !pty.holds_tty()
+        eventually(WITHIN, || async { (!pty.holds_tty()).then_some(()) })
+            .await
+            .is_some()
+    }
+
+    pub(crate) fn runs(pid: u32) -> bool {
+        // SAFETY: kill with no signal only asks.
+        unsafe { libc::kill(libc::pid_t::try_from(pid).unwrap(), 0) == 0 }
+    }
+
+    pub(crate) fn end(pid: u32) {
+        // SAFETY: a process this test started and saw still running.
+        unsafe { libc::kill(libc::pid_t::try_from(pid).unwrap(), libc::SIGKILL) };
+    }
+
+    /// The number after `name=` on the terminal's screen, once `up` shows.
+    pub(crate) async fn number(pty: &Pty, name: &str) -> u32 {
+        let text = wait_for(pty, "up").await;
+        text.lines()
+            .find_map(|l| l.trim().strip_prefix(name)?.strip_prefix('='))
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_else(|| panic!("no {name} in {text:?}"))
     }
 
     pub(crate) async fn wait_for(pty: &Pty, needle: &str) -> String {
@@ -1411,8 +1453,6 @@ pub(crate) mod tests {
         pty.resize(100, 30).unwrap();
     }
 
-    /// Its writer types an end of line and of file as it goes: never while
-    /// the program may still read them.
     #[tokio::test]
     async fn a_terminal_let_go_of_while_it_runs_is_typed_nothing() {
         let dir = tempfile::tempdir().unwrap();
@@ -1426,9 +1466,7 @@ pub(crate) mod tests {
         drop(pty);
         tokio::time::sleep(Duration::from_secs(1)).await;
         let was_typed = typed.exists();
-        // SAFETY: the child this test started, not yet reaped: its exit
-        // watcher waits for it to be seen out.
-        unsafe { libc::kill(libc::pid_t::try_from(pid).unwrap(), libc::SIGKILL) };
+        end(pid);
         assert!(!was_typed, "the program read a line no one typed");
     }
 
@@ -1442,20 +1480,15 @@ pub(crate) mod tests {
             "exec 3<&0; (trap '' HUP; read l <&3 && echo typed > {}) & echo \"job=$!\"; sleep 0.5; echo up",
             typed.display()
         ));
-        let text = wait_for(&pty, "up").await;
-        let job: libc::pid_t = text
-            .lines()
-            .find_map(|l| l.trim().strip_prefix("job=")?.parse().ok())
-            .unwrap_or_else(|| panic!("no job in {text:?}"));
+        let job = number(&pty, "job").await;
         assert_eq!(exit.await.unwrap(), Some(0));
         let given_up = gives_up_its_tty(&pty).await;
         tokio::time::sleep(Duration::from_millis(500)).await;
         let was_typed = typed.exists();
-        // SAFETY: kill with no signal only asks.
-        let ran = unsafe { libc::kill(job, 0) } == 0;
-        // SAFETY: the job this test started, which a Linux pty leaves
-        // running past its shell.
-        unsafe { libc::kill(job, libc::SIGKILL) };
+        let ran = runs(job);
+        if ran {
+            end(job);
+        }
         assert!(given_up);
         // macOS takes the terminal from what is left when its shell ends.
         assert!(ran || cfg!(not(target_os = "linux")), "the job was gone");

@@ -11,10 +11,11 @@
 //!
 //! The holder keeps each terminal's screen (as the hub does, [`crate::vt`]),
 //! so an attaching hub is sent a snapshot and then the output. While no hub
-//! is attached to a terminal the holder answers its queries. A terminal
-//! gives up its files as soon as its process is reaped; one that ended with
-//! no hub told is kept, exit code and last screen, until a hub has seen it
-//! or enough more recent ones have ended.
+//! is attached to a terminal the holder answers its queries. Once a
+//! terminal's process is reaped the holder lets go of it, and its PTY closes
+//! but for the reader's descriptor, kept while a job its shell left holds
+//! the terminal. One that ended with no hub told is kept, exit code and last
+//! screen, until a hub has seen it or enough more recent ones have ended.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -228,6 +229,15 @@ struct HolderState {
     ptys: Mutex<HashMap<Uuid, Entry>>,
 }
 
+impl HolderState {
+    fn new(token: &str) -> Arc<Self> {
+        Arc::new(Self {
+            token: token.to_string(),
+            ptys: Mutex::new(HashMap::new()),
+        })
+    }
+}
+
 /// Prepares `socket`'s folder (owner-only) and clears a stale socket.
 /// `Ok(false)` when a holder already answers there.
 async fn claim_socket(socket: &Path) -> Result<bool> {
@@ -280,10 +290,7 @@ pub async fn serve(socket: &Path, token: &str, cancel: CancellationToken) -> Res
     let pid_file = pid_file(socket);
     std::fs::write(&pid_file, format!("{}\n", std::process::id()))?;
     tracing::info!(socket = %socket.display(), "PTY holder listening");
-    let state = Arc::new(HolderState {
-        token: token.to_string(),
-        ptys: Mutex::new(HashMap::new()),
-    });
+    let state = HolderState::new(token);
     loop {
         tokio::select! {
             _ = cancel.cancelled() => break,
@@ -529,7 +536,10 @@ async fn connection(state: Arc<HolderState>, stream: UnixStream, cancel: Cancell
             }
         }
     }
-    attached.into_values().for_each(|task| task.abort());
+    for task in attached.into_values() {
+        task.abort();
+        let _ = task.await;
+    }
     drop(out);
     let _ = writer.await;
 }
@@ -567,36 +577,38 @@ fn spawn(
     history: usize,
     meta: Value,
 ) -> Result<Option<u32>> {
-    if state.ptys.lock().contains_key(&id) {
+    // Held until it is in: two starts of one id can't both be.
+    let mut ptys = state.ptys.lock();
+    let std::collections::hash_map::Entry::Vacant(free) = ptys.entry(id) else {
         eyre::bail!("there is already a terminal {id}");
-    }
+    };
     let (pty, exit) = Pty::spawn(spec, cols, rows, history)?;
     let pty = Arc::new(pty);
     let pid = pty.pid();
     let (code_tx, code_rx) = watch::channel(None);
-    state.ptys.lock().insert(
-        id,
-        Entry {
-            pid,
-            meta,
-            exit: code_rx,
-            kept: Kept::Live {
-                pty: Arc::clone(&pty),
-                seen: false,
-            },
+    free.insert(Entry {
+        pid,
+        meta,
+        exit: code_rx,
+        kept: Kept::Live {
+            pty: Arc::clone(&pty),
+            seen: false,
         },
-    );
+    });
+    drop(ptys);
     tokio::spawn(on_end(Arc::clone(state), id, pty, exit, code_tx));
     tracing::info!(%id, ?pid, program = %spec.program.display(), "PTY holder started a terminal");
     Ok(pid)
 }
 
 /// Tells a terminal's end to whoever waits on `code`, and once its process
-/// is reaped (what a closed shell left running has been ended), gives up
-/// its files: forgotten when a hub was told it ended, else kept as its last
-/// screen, and the oldest ended beyond [`ENDED_KEPT`] forgotten. One whose
-/// exit watcher never says it was reaped is given up as a stopping holder
-/// gives up waiting: unreaped, its number can't be another's.
+/// is reaped (what a closed shell left running has been ended), lets go of
+/// it, its exit watcher closing its PTY ([`crate::pty`]): forgotten when a
+/// hub was told it ended, else kept as its last screen, and the oldest
+/// ended beyond [`ENDED_KEPT`] forgotten. One whose exit watcher never says
+/// it was reaped is let go of as a stopping holder gives up waiting,
+/// unreaped (so its number can't be another's), its PTY left open until
+/// the watcher is done.
 async fn on_end(
     state: Arc<HolderState>,
     id: Uuid,
@@ -1035,7 +1047,8 @@ pub fn socket_in(run_dir: &Path) -> PathBuf {
 pub(crate) mod tests {
     use super::*;
     use crate::pty::tests::{
-        assert_open_files_back_to, gives_up_its_tty, open_files_settled, sh, wait_for,
+        assert_open_files_back_to, end, eventually, gives_up_its_tty, number, open_files_settled,
+        runs, sh, wait_for, WITHIN,
     };
     use serde_json::json;
 
@@ -1232,21 +1245,12 @@ pub(crate) mod tests {
 
     /// Terminal `id` as the holder lists it once it has ended.
     async fn ended(client: &Holder, id: Uuid) -> Held {
-        for _ in 0..250 {
+        eventually(WITHIN, || async {
             let held = client.list().await.unwrap();
-            if let Some(h) = held.into_iter().find(|h| h.id == id && h.exited) {
-                return h;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        panic!("terminal {id} never ended");
-    }
-
-    fn holder_state() -> Arc<HolderState> {
-        Arc::new(HolderState {
-            token: TOKEN.into(),
-            ptys: Mutex::new(HashMap::new()),
+            held.into_iter().find(|h| h.id == id && h.exited)
         })
+        .await
+        .unwrap_or_else(|| panic!("terminal {id} never ended"))
     }
 
     /// Starts `script` in `state` with no client attached to it.
@@ -1257,21 +1261,19 @@ pub(crate) mod tests {
         (id, pty)
     }
 
-    /// Whether the holder lets go of `pty` within 5 s, so that only the
-    /// caller holds it.
+    /// Whether the holder lets go of `pty`, so that only the caller holds
+    /// it.
     async fn let_go_of(pty: &Arc<Pty>) -> bool {
-        for _ in 0..250 {
-            if Arc::strong_count(pty) == 1 {
-                return true;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        false
+        eventually(WITHIN, || async {
+            (Arc::strong_count(pty) == 1).then_some(())
+        })
+        .await
+        .is_some()
     }
 
     #[tokio::test]
     async fn a_terminal_that_ends_with_no_client_attached_gives_up_its_files() {
-        let state = holder_state();
+        let state = HolderState::new(TOKEN);
         let (_, warm) = start(&state, "exit 0");
         assert!(let_go_of(&warm).await);
         let before = open_files_settled().await;
@@ -1289,7 +1291,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_terminal_that_ends_watched_is_let_go_of_with_its_viewer() {
-        let state = holder_state();
+        let state = HolderState::new(TOKEN);
         let (id, pty) = start(&state, "sleep 0.2; exit 0");
         let exit = state.ptys.lock()[&id].exit.clone();
         let (viewer, first, rx) = pty.attach();
@@ -1425,25 +1427,10 @@ pub(crate) mod tests {
     /// the 20 s Desk's smoke test gives them.
     const GONE_WITHIN: Duration = Duration::from_secs(15);
 
-    fn runs(pid: u32) -> bool {
-        // SAFETY: kill with no signal only asks.
-        unsafe { libc::kill(libc::pid_t::try_from(pid).unwrap(), 0) == 0 }
-    }
-
-    fn end(pid: u32) {
-        // SAFETY: a process this test started and saw still running.
-        unsafe { libc::kill(libc::pid_t::try_from(pid).unwrap(), libc::SIGKILL) };
-    }
-
     async fn gone(pid: u32) -> bool {
-        let until = tokio::time::Instant::now() + GONE_WITHIN;
-        while runs(pid) {
-            if tokio::time::Instant::now() > until {
-                return false;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        true
+        eventually(GONE_WITHIN, || async { (!runs(pid)).then_some(()) })
+            .await
+            .is_some()
     }
 
     fn bash(args: &[&str], home: &Path) -> Spawn {
@@ -1454,15 +1441,6 @@ pub(crate) mod tests {
             .insert("HOME".into(), home.to_string_lossy().into_owned());
         spec.env.insert("TERM".into(), "xterm-256color".into());
         spec
-    }
-
-    /// The number after `name=` on the terminal's screen, once `up` shows.
-    async fn number(pty: &Pty, name: &str) -> u32 {
-        let text = wait_for(pty, "up").await;
-        text.lines()
-            .find_map(|l| l.trim().strip_prefix(name)?.strip_prefix('='))
-            .and_then(|n| n.parse().ok())
-            .unwrap_or_else(|| panic!("no {name} in {text:?}"))
     }
 
     /// DW-1323 as it happened: a real login bash, closed at every moment
