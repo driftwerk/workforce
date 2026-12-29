@@ -87,8 +87,9 @@ impl CrewHub {
             at: Utc::now(),
             digest: None,
         };
+        let notice = crate::boss::channels::routed(bosses.store.as_ref(), notice).await;
         match bosses.store.record(&notice).await {
-            Ok(Some(_)) => bosses.bus.kick(c.id).await,
+            Ok(Some(_)) => bosses.bus.kick(notice.conversation).await,
             Ok(None) => {}
             Err(e) => {
                 self.plans_left.lock().remove(&id);
@@ -123,9 +124,7 @@ impl CrewHub {
         let (Some(bosses), Some(c)) = (self.bosses(), self.conversation_of_plan(p).await) else {
             return false;
         };
-        bosses
-            .store
-            .noticed(c.id, &settled_dedupe(p))
+        crate::boss::channels::noticed(bosses.store.as_ref(), c.id, &settled_dedupe(p))
             .await
             .inspect_err(|e| tracing::warn!(plan = %p.id, error = %format!("{e:#}"), "whether a settled plan's boss was told wasn't read"))
             .map_or(true, |told| told.is_some())
@@ -198,12 +197,13 @@ impl CrewHub {
             at: chrono::Utc::now(),
             digest: None,
         };
+        let notice = crate::boss::channels::routed(bosses.store.as_ref(), notice).await;
         let kept = bosses.store.record(&notice).await;
         // Nothing waits on a closing turn: the boss's own call, the goal
         // read met, or the person's answer moves a settled plan on.
         self.closing_over(id);
         match kept {
-            Ok(Some(_)) => bosses.bus.kick(c.id).await,
+            Ok(Some(_)) => bosses.bus.kick(notice.conversation).await,
             Ok(None) => {}
             Err(e) => {
                 tracing::warn!(plan = %id, error = %format!("{e:#}"), "a plan's notice wasn't kept for its boss");

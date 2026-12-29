@@ -4305,7 +4305,9 @@ mod uplink_tests {
     /// A group's boss replies to the person with the words a turn given
     /// theirs ends on, as its tell is: posted once however often their words
     /// are given, and finishing none of the several messages it answers,
-    /// though one of them waits on something.
+    /// though one of them waits on something. A later turn's word about the
+    /// open one, named in about, is its answer: told under no other name,
+    /// it closes that one alone.
     #[cfg(feature = "postgres")]
     #[tokio::test]
     async fn a_remote_boss_replies_once_with_its_closing_words_and_finishes_none_of_several() {
@@ -4382,6 +4384,7 @@ mod uplink_tests {
                 done: false,
                 named: &[],
                 answer: once.as_deref().map(crate::desk_surface::Once::of),
+                about: None,
             },
         )
         .await
@@ -4413,6 +4416,39 @@ mod uplink_tests {
                 "one reply to several messages closes none: {ask:?}"
             );
         }
+
+        const FIXED: &str = "The release flow is fixed.";
+        store.begin_turn(c.id).await.unwrap();
+        let c = store.conversation(c.id).await.unwrap().unwrap();
+        let open = asks::ask_id(c.id, "dm:m1");
+        let about = crate::boss::work::handle(open);
+        crate::boss::remote::tools::tell(
+            &hub.fx.state,
+            store,
+            &c,
+            crate::boss::remote::tools::Telling {
+                text: FIXED.into(),
+                kind: Some(workforce_desk::update_write::EventKind::Finished),
+                done: true,
+                named: &[],
+                answer: None,
+                about: Some(&about),
+            },
+        )
+        .await
+        .unwrap();
+        let rows = sessions.get(&head.id).unwrap().unwrap().messages;
+        assert!(
+            rows.iter()
+                .any(|m| m.content == FIXED && m.desk.as_ref().is_some_and(|mark| mark.told)),
+            "under no other name"
+        );
+        let state = |key: &str| {
+            let id = asks::ask_id(c.id, key);
+            async move { store.item(id).await.unwrap().unwrap().state }
+        };
+        assert_eq!(state("dm:m1").await, crate::boss::store::ItemState::Done);
+        assert!(state("dm:m2").await.is_open(), "the other stays open");
     }
 
     /// A group's conversation keeps what waits for it through a config

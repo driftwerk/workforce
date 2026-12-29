@@ -30,6 +30,7 @@ use crate::crew::{
 };
 use crate::preference::{plain_when, PrefScope, PrefState, Preference};
 use crate::preference_store::PrefChange;
+use crate::questions::Given;
 use crate::reads::{AllScope, Read, ReadPut};
 use crate::rooms::YOU;
 use crate::service::{Desk, DeskError};
@@ -299,11 +300,29 @@ async fn undo(
 
 #[derive(Deserialize)]
 struct ItemAnswer {
+    #[serde(default)]
     answer: String,
+    /// A form's answers, by each question's key, in place of `answer`.
+    #[serde(default)]
+    questions: Vec<Given>,
     /// "Always": the answer is kept as a preference for the kind of case
     /// the item settles, at once.
     #[serde(default)]
     always: bool,
+}
+
+/// The person's answers to the form item `id` asks, as its boss reads them
+/// ([`crate::questions::answered`]).
+async fn form_answer(s: &CrewApi, id: uuid::Uuid, given: &[Given]) -> Result<String, Response> {
+    let item = s
+        .desk
+        .store()
+        .open_item(id)
+        .await
+        .map_err(failed)?
+        .ok_or_else(|| error(StatusCode::NOT_FOUND, GONE))?;
+    crate::questions::answered(&item.layout.questions, given)
+        .map_err(|why| error(StatusCode::BAD_REQUEST, why))
 }
 
 fn item_result(r: Result<String, ItemRefused>) -> Response {
@@ -333,10 +352,17 @@ async fn item_answer(
         Ok(id) => id,
         Err(r) => return r,
     };
-    if body.answer.trim().is_empty() {
+    let answer = match body.questions.is_empty() {
+        true => body.answer.trim().to_string(),
+        false => match form_answer(&s, id, &body.questions).await {
+            Ok(answer) => answer,
+            Err(r) => return r,
+        },
+    };
+    if answer.is_empty() {
         return error(StatusCode::BAD_REQUEST, "Say your answer.");
     }
-    let done = match s.crew.answer_item(id, body.answer.trim()).await {
+    let done = match s.crew.answer_item(id, &answer).await {
         Ok(done) => done,
         Err(e) => return item_result(Err(e)),
     };
@@ -344,7 +370,7 @@ async fn item_answer(
         return Json(json!({ "done": done })).into_response();
     }
     // Answered either way: what keeping it said, or why it couldn't.
-    match s.crew.always_item(id, Some(body.answer.trim())).await {
+    match s.crew.always_item(id, Some(answer.as_str())).await {
         Ok(kept) => Json(json!({ "done": done, "kept": kept })).into_response(),
         Err(e) => Json(json!({ "done": done, "notKept": refused_why(&e) })).into_response(),
     }
@@ -403,6 +429,9 @@ async fn needs_you(State(s): S, h: HeaderMap, Query(q): Query<TokenQuery>) -> Re
 struct NeedsBody {
     #[serde(default)]
     answer: Option<String>,
+    /// A form's answers, by each question's key, in place of `answer`.
+    #[serde(default)]
+    questions: Vec<Given>,
     #[serde(default)]
     until: Option<String>,
     /// The item's revision as the person read it.
@@ -449,6 +478,12 @@ async fn needs_you_act(
     };
     let mut body = body.map(|Json(b)| b).unwrap_or_default();
     let seen = body.revision.take();
+    if act == "answer" && !body.questions.is_empty() {
+        match form_answer(&s, id, &body.questions).await {
+            Ok(answer) => body.answer = Some(answer),
+            Err(r) => return r,
+        }
+    }
     let act = match needs_act_of(&act, body) {
         Ok(act) => act,
         Err(why) => return error(StatusCode::BAD_REQUEST, why),
@@ -1469,6 +1504,84 @@ mod tests {
             assert_eq!(
                 call(&app, "POST", "/api/desk/decisions/nope/undo").await.0,
                 StatusCode::NOT_FOUND
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_forms_answers_by_key_are_answered_as_one_line_each_on_both_routes() {
+        with_test_pool(build_pool, |pool| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let d = desk(pool, dir.path()).await;
+            let mut form = crate::open_item::NewItem::ask(
+                "desk",
+                crate::open_item::OpenKind::Ask,
+                None,
+                "A few details for the export.",
+            );
+            form.layout.questions = crate::questions::parsed(&json!([
+                { "key": "region", "question": "Which region?", "options": ["EU", "US"] },
+                { "key": "name", "question": "What is it called?" },
+            ]))
+            .unwrap();
+            let opened = d.store().item_open(&form).await.unwrap().item().id;
+            d.store()
+                .pool()
+                .get()
+                .await
+                .unwrap()
+                .execute(
+                    "UPDATE boss_open_items SET id = $1 WHERE id = $2",
+                    &[&uuid::Uuid::from_u128(1), &opened],
+                )
+                .await
+                .unwrap();
+            let hub = Arc::new(Hub::default());
+            let app = crew_router(d, Arc::new(Bearer), hub.clone());
+            let id = uuid::Uuid::from_u128(1);
+            let answers = json!({ "questions": [
+                { "key": "name", "answer": "Nightly\nexport" },
+                { "key": "region", "answer": "eu" },
+            ] });
+            let (status, said) =
+                call_json(&app, &format!("/api/desk/items/{id}/answer"), &answers).await;
+            assert_eq!(
+                (status, said["done"].as_str()),
+                (
+                    StatusCode::OK,
+                    Some("Sent: region: EU\nname: Nightly export")
+                )
+            );
+            let needs = format!("/api/desk/needs-you/{id}/answer");
+            assert_eq!(call_json(&app, &needs, &answers).await.0, StatusCode::OK);
+            assert_eq!(
+                hub.0.lock().clone(),
+                vec!["Answer(\"region: EU\\nname: Nightly export\")"]
+            );
+            for (refused, why) in [
+                (
+                    json!({ "questions": [{ "key": "colour", "answer": "Red" }] }),
+                    "“colour” isn't",
+                ),
+                (
+                    json!({ "questions": [{ "key": "name", "answer": " " }] }),
+                    "at least one",
+                ),
+            ] {
+                for uri in [format!("/api/desk/items/{id}/answer"), needs.clone()] {
+                    let (status, said) = call_json(&app, &uri, &refused).await;
+                    assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}");
+                    assert!(said["error"].as_str().unwrap().contains(why), "{said}");
+                }
+            }
+            let gone = uuid::Uuid::from_u128(5);
+            assert_eq!(
+                call_json(&app, &format!("/api/desk/items/{gone}/answer"), &answers)
+                    .await
+                    .0,
+                StatusCode::NOT_FOUND,
+                "a form that isn't kept isn't answered"
             );
         })
         .await;

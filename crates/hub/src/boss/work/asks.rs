@@ -5,12 +5,14 @@
 //! most [`CARRIES_MAX`] times and further apart each time; past that the
 //! person is told the boss stalled on it, and only once they were does it
 //! wait on them ([`given_up`]); words of theirs still to be heard come first,
-//! for a day at most (`helpers::words_wait`). Only the boss
-//! closes an ask, never the hub on its behalf: with `crew.work`, by saying
-//! `done` as it tells the person, by a reaction that is the whole answer,
-//! or by ending a turn with its reply to them while it waits on nothing for
-//! it ([`closed_by_reply`]); and only once it replied to them where they
-//! asked it ([`replied`]).
+//! for a day at most (`helpers::words_wait`). An ask is closed only once
+//! the boss replied to them where they asked it ([`replied`]): with
+//! `crew.work`, by saying `done` as it tells the person, by a reaction that
+//! is the whole answer, or by ending a turn with its reply to them while it
+//! waits on nothing for it ([`closed_by_reply`]); and, answered stays
+//! answered, by a turn that heard it, replied to it and left nothing of it
+//! going on, however many of their words that reply answered
+//! ([`REPLIED`]).
 
 use std::collections::HashSet;
 
@@ -160,15 +162,20 @@ pub(crate) fn reacted(emoji: &str) -> String {
 }
 
 /// Whether `ask` was closed by what answered the person: a reaction to
-/// their words, or a tell that said it finished it, the boss's or its
-/// helper's; not by marking it done with `crew.work`, which tells them
-/// nothing.
+/// their words, a tell that said it finished it, the boss's or its
+/// helper's, or a turn's reply that left nothing of it going on; not by
+/// marking it done with `crew.work`, which tells them nothing.
 pub(crate) fn answered_whole(ask: &WorkItem) -> bool {
     ask.state == ItemState::Done
-        && ask
-            .evidence
-            .as_deref()
-            .is_some_and(|e| e == ANSWERED || e == HELPER_ANSWERED || e.starts_with(REACTED))
+        && ask.evidence.as_deref().is_some_and(|e| {
+            [ANSWERED, HELPER_ANSWERED, REPLIED].contains(&e) || e.starts_with(REACTED)
+        })
+}
+
+/// Whether a word of the boss's reached the person where they asked `ask`
+/// since they asked it.
+pub(crate) fn replied_since(ask: &WorkItem) -> bool {
+    ask.replied_at.is_some_and(|at| at >= ask.created_at)
 }
 
 /// What the boss is told when it closes an ask it never replied to.
@@ -241,6 +248,10 @@ pub const GIVEN_WITHIN: chrono::Duration = chrono::Duration::days(1);
 pub(crate) const ANSWERED: &str = "You told the person it was done, in the turn you were given it.";
 /// What shows an ask done that a helper answered.
 pub(crate) const HELPER_ANSWERED: &str = "Your helper told the person it was done.";
+/// What shows an ask done that a turn which heard it replied to, leaving
+/// nothing of it going on.
+pub(crate) const REPLIED: &str =
+    "You replied to the person in the turn you were given it, and it waited on nothing.";
 
 /// The turns whose given words `c`'s running turn answers: those the turn
 /// in scope answers ([`crate::boss::closing::BossTurn::answering`]), else
@@ -254,20 +265,29 @@ fn answering(c: &Conversation) -> Vec<String> {
 
 /// Whether `n` is the person's words given to one of `turns` and in hand.
 fn given_to(turns: &[String], n: &Notice) -> bool {
+    n.notice.kind == NoticeKind::Person && in_hand(turns, n)
+}
+
+/// Whether `n` was given to one of `turns` and is in hand.
+fn in_hand(turns: &[String], n: &Notice) -> bool {
     let of_turn = |given: &str| {
         turns
             .iter()
             .any(|turn| crate::boss::newer_word::given_to_turn(given, turn))
     };
-    n.notice.kind == NoticeKind::Person
-        && n.state == NoticeState::Given
-        && n.given_turn.as_deref().is_some_and(of_turn)
+    n.state == NoticeState::Given && n.given_turn.as_deref().is_some_and(of_turn)
 }
 
 /// Whether `n`, the person's words, were given to `c`'s running turn or the
 /// turn it answers for: what the boss tells them then answers them.
 pub(crate) fn given_this_turn(c: &Conversation, n: &Notice) -> bool {
     given_to(&answering(c), n)
+}
+
+/// Whether `n`, of any kind, was given to `c`'s running turn or the turn it
+/// answers for.
+pub(crate) fn in_this_turn(c: &Conversation, n: &Notice) -> bool {
+    in_hand(&answering(c), n)
 }
 
 /// The asks of the person's words given to `c`'s running turn, or to the

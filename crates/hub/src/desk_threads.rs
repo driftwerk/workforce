@@ -21,7 +21,7 @@ use workforce_desk::model::SessionState;
 use workforce_desk::needs_you::{NeedsItem, NeedsState};
 use workforce_desk::rooms::{MATCH_END, MATCH_START};
 use workforce_desk::{
-    ConversationError, Cursor, FoundThread, FoundThreads, MatchKind, Said, Snippet, Speaker,
+    ConversationError, Cursor, FoundThread, FoundThreads, MatchKind, Page, Said, Snippet, Speaker,
     Thread, ThreadMark, ThreadMatch, ThreadOrigin, Threads, ThreadsPage, ThreadsSearch,
 };
 
@@ -32,7 +32,7 @@ use crate::gateway::GatewayState;
 /// Whose threads a listing reads, and where: the person's, with the agent
 /// `speaker`, in its `store`, unread after `floor` on a hub that keeps read
 /// points, but for the threads on `retired` rows
-/// ([`crate::boss::channels::retired_rows`]) the person hasn't written in
+/// ([`crate::boss::channels::unlisted_rows`]) the person hasn't written in
 /// since.
 pub(crate) struct Reading<'a> {
     pub store: &'a dyn SessionStore,
@@ -50,15 +50,15 @@ struct Head {
     updated_at: DateTime<Utc>,
 }
 
-/// The page `page` of the threads on messages of the person's DM, those
+/// The page `page` of the threads on messages of the person's DM that hold
+/// a conversation between the person and the agent (DW-1302 §6.2), those
 /// [`left_retired`](crate::desk_conversations::left_retired) on no page and
-/// in no count. A thread with no replies yet is listed while the agent
-/// answers in it (`running`, by its session) and when `kept` says something
-/// stands on its parent.
+/// in no count: a thread of working notes or notices alone, or of nothing
+/// yet, is none, whatever stands on its parent. Each says whether the agent
+/// answers in it now (`running`, by its session).
 pub(crate) fn listed(
     r: &Reading<'_>,
     page: &ThreadsPage,
-    kept: impl Fn(&str) -> bool,
     running: impl Fn(&str) -> bool,
 ) -> Result<Threads, ConversationError> {
     let internal = |e: eyre::Report| ConversationError::Internal(format!("{e:#}"));
@@ -85,7 +85,7 @@ pub(crate) fn listed(
         match crate::desk_conversations::parent_in_dm(r.store, &dm.id, r.owner, parent)
             .map_err(internal)?
         {
-            true => thread(r, &head, parent, kept(parent), running(&head.session)),
+            true => thread(r, &head, parent, running(&head.session)),
             false => Ok(None),
         }
     })?;
@@ -159,27 +159,48 @@ fn edge(found: &[Thread], limit: usize) -> Option<DateTime<Utc>> {
     keys.iter().rev().nth(limit).map(|(at, _)| *at)
 }
 
-/// The thread on `parent` whose channel is `head`'s, if it is listed.
+/// The thread on `parent` whose channel is `head`'s, if it is listed: once
+/// it holds a message of the conversation ([`Said::is_conversation`]), read
+/// back a page at a time past those that hold none, so working notes after
+/// an answer never hide it.
 fn thread(
     r: &Reading<'_>,
     head: &Head,
     parent: &str,
-    kept: bool,
     working: bool,
 ) -> Result<Option<Thread>, ConversationError> {
-    let page = crate::desk_conversations::page(
-        r.store,
-        r.speaker,
-        r.owner,
-        &head.channel,
-        Cursor::Newest,
-        PAGE_MAX,
-    )?;
-    let replies: Vec<&Said> = page.messages.iter().filter(|m| m.is_reply()).collect();
-    let last = replies.last();
-    if last.is_none() && !(working || kept) {
-        return Ok(None);
+    let read = |cursor: Cursor<'_>| {
+        crate::desk_conversations::page(
+            r.store,
+            r.speaker,
+            r.owner,
+            &head.channel,
+            cursor,
+            PAGE_MAX,
+        )
+    };
+    let conversation = |page: &Page| -> Vec<Said> {
+        page.messages
+            .iter()
+            .filter(|m| m.is_conversation())
+            .cloned()
+            .collect()
+    };
+    let older = |page: &Page| {
+        page.messages
+            .first()
+            .filter(|_| page.more)
+            .map(|m| m.id.clone())
+    };
+    let page = read(Cursor::Newest)?;
+    let (mut replies, mut before) = (conversation(&page), older(&page));
+    while let Some(oldest) = before.take().filter(|_| replies.is_empty()) {
+        let earlier = read(Cursor::Before(&oldest))?;
+        (replies, before) = (conversation(&earlier), older(&earlier));
     }
+    let Some(last) = replies.last() else {
+        return Ok(None);
+    };
     let authors = replies.iter().fold(Vec::new(), |mut authors, m| {
         if !authors.contains(&m.from) {
             authors.push(m.from);
@@ -196,14 +217,14 @@ fn thread(
     Ok(Some(Thread {
         parent: parent.to_string(),
         replies: replies.len(),
-        last_at: last.map_or(head.updated_at, |m| m.at),
+        last_at: last.at,
         authors,
         working,
         name: None,
-        snippet: last.map(|m| Snippet {
-            who: m.author.clone(),
-            text: clip(&m.text, SNIPPET_CHARS),
-            at: m.at,
+        snippet: Some(Snippet {
+            who: last.author.clone(),
+            text: clip(&last.text, SNIPPET_CHARS),
+            at: last.at,
         }),
         mark: None,
         origin: ThreadOrigin::Dm,
@@ -434,7 +455,8 @@ pub(crate) struct Searched {
 /// Of the `retired` rows, those whose threads in `owner`'s DM in `store`
 /// are left out of the listing
 /// ([`left_retired`](crate::desk_conversations::left_retired)), so a
-/// search finds none of them either.
+/// search finds none of them either, and those with no thread yet, which
+/// the person never wrote in: the DM shows no row of either.
 pub(crate) fn retired_left(
     store: &dyn SessionStore,
     owner: &str,
@@ -445,6 +467,7 @@ pub(crate) fn retired_left(
     for row in retired.keys() {
         let channel = dm_thread_channel(row);
         let Some(head) = store.find(&channel, owner).map_err(internal)? else {
+            left.push(row.clone());
             continue;
         };
         if crate::desk_conversations::left_retired(
