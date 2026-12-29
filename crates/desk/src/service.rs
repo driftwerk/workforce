@@ -2321,8 +2321,13 @@ impl Desk {
         let lost_now: HashSet<Uuid> = recovered.iter().map(|r| r.id).collect();
         desk.0.state.lock().lost_at_start = failed.iter().map(|(id, _)| *id).collect();
         recovered.into_iter().for_each(|r| desk.save(r));
-        for (id, at) in failed {
-            let _ = desk.0.persist.send(Persist::Attention(id, at));
+        {
+            let st = desk.0.state.lock();
+            for (id, _) in failed {
+                if let Some(at) = st.attention.get(&id) {
+                    desk.persist(Persist::Attention(id, *at));
+                }
+            }
         }
         let running = held.running();
         // The holder outlived the last hub (it still runs some of its
@@ -5229,12 +5234,20 @@ impl Desk {
         self.board_forgotten(id).await;
         self.lineage_forgotten(id).await;
         let (done, written) = oneshot::channel();
-        let _ = self.0.persist.send(Persist::Forget {
-            ids: vec![id],
-            hidden: hide.into_iter().collect(),
-            memory,
-            done: Some(done),
-        });
+        {
+            // Tracked again since it was hidden, it stays so.
+            let st = self.0.state.lock();
+            let hidden = hide
+                .into_iter()
+                .filter(|h| st.hidden.contains(&(h.engine, h.cli_session_id.clone())))
+                .collect();
+            self.persist(Persist::Forget {
+                ids: vec![id],
+                hidden,
+                memory,
+                done: Some(done),
+            });
+        }
         self.log_turns(vec![TurnOp::Forget {
             subjects: vec![SubjectKey::session(id)],
         }]);

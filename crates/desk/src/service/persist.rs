@@ -146,7 +146,7 @@ impl Persist {
     }
 }
 
-/// How long a session's start waits for its record to be written.
+/// How long a caller waits for what it sent to be written.
 const NOW_WAIT: Duration = Duration::from_secs(30);
 
 impl Desk {
@@ -188,6 +188,12 @@ impl Desk {
         }
     }
 
+    /// Whether a removal was written, as `written` hears. One late is still
+    /// written once it can be.
+    pub(super) async fn removal_written(written: oneshot::Receiver<bool>) -> bool {
+        matches!(tokio::time::timeout(NOW_WAIT, written).await, Ok(Ok(true)))
+    }
+
     /// Deletes the record of a session that never ran, after what was sent
     /// of it before.
     pub(super) async fn delete_record(&self, id: Uuid) {
@@ -203,7 +209,7 @@ impl Desk {
 const HELD_WAITS: (Duration, Duration) = (Duration::from_millis(100), Duration::from_secs(2));
 /// How often a held write is tried before the database is asked whether it
 /// answers at all: one that does refuses this write alone.
-const HELD_TRIES: u32 = 30;
+const HELD_TRIES: u32 = 15;
 /// The first and longest wait before refused writes are tried again.
 const REFUSED_WAITS: (Duration, Duration) = (Duration::from_secs(1), Duration::from_secs(60));
 
@@ -247,6 +253,7 @@ impl Writer {
     }
 
     async fn take(&mut self, op: Persist) {
+        self.overrule(&op);
         match &op {
             Persist::Now(_, done) if done.is_closed() => return,
             Persist::Flush(_) => self.try_refused(None).await,
@@ -285,6 +292,30 @@ impl Writer {
                     self.keep(op);
                 }
             }
+        }
+    }
+
+    /// Has what was refused undo nothing of `op`, sent after it, however
+    /// `op` itself goes.
+    fn overrule(&mut self, op: &Persist) {
+        match op {
+            // Its session is there again: a delete meant the one before.
+            Persist::Put(r, _) | Persist::Now(r, _) => self
+                .refused
+                .retain(|old| !matches!(old, Persist::Delete(id, _) if *id == r.id)),
+            // Tracked again: forgotten still, but not hidden.
+            Persist::Unhide(engine, cli) => {
+                for old in &mut self.refused {
+                    if let Persist::Forget { hidden, .. } = old {
+                        hidden.retain(|h| h.engine != *engine || h.cli_session_id != *cli);
+                    }
+                }
+            }
+            Persist::Forget { hidden, .. } => self.refused.retain(|old| {
+                !matches!(old, Persist::Unhide(engine, cli)
+                    if hidden.iter().any(|h| h.engine == *engine && h.cli_session_id == *cli))
+            }),
+            _ => {}
         }
     }
 

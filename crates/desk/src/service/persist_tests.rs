@@ -5,14 +5,18 @@
 use std::path::Path;
 use std::time::Duration;
 
+use chrono::Utc;
 use uuid::Uuid;
 use workforce_postgres::test_support::with_test_pool;
 use workforce_postgres::PostgresPool;
 
 use super::given_tests::asking;
+use super::lifecycle::Hidden;
+use super::terminals::{TerminalPatch, TerminalRecord, TerminalState};
 use super::tests::{desk, eventually, new_session};
-use super::{Desk, DeskError};
-use crate::model::SessionPatch;
+use super::{Desk, DeskError, Persist};
+use crate::memory_store::Memory;
+use crate::model::{Engine, SessionPatch, SessionState};
 use crate::store::build_pool;
 
 /// Gives up for a moment's reason: what failed is worth trying again.
@@ -25,7 +29,7 @@ const REFUSING: &str = "P0001";
 async fn watch_writes(pool: &PostgresPool) {
     sql(
         pool,
-        "CREATE TABLE refusing (session UUID, code TEXT NOT NULL);
+        "CREATE TABLE refusing (session UUID, code TEXT NOT NULL, deletes BOOLEAN DEFAULT FALSE);
          CREATE TABLE names_written (n BIGSERIAL, session UUID, name TEXT);
          CREATE FUNCTION session_written() RETURNS trigger LANGUAGE plpgsql AS $$
          DECLARE refused TEXT;
@@ -39,7 +43,16 @@ async fn watch_writes(pool: &PostgresPool) {
              RETURN NEW;
          END $$;
          CREATE TRIGGER session_written BEFORE INSERT OR UPDATE ON sessions
-             FOR EACH ROW EXECUTE FUNCTION session_written();",
+             FOR EACH ROW EXECUTE FUNCTION session_written();
+         CREATE FUNCTION session_deleted() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             IF EXISTS (SELECT 1 FROM refusing WHERE deletes) THEN
+                 RAISE EXCEPTION 'refused by the test';
+             END IF;
+             RETURN NULL;
+         END $$;
+         CREATE TRIGGER session_deleted AFTER DELETE ON sessions
+             FOR EACH STATEMENT EXECUTE FUNCTION session_deleted();",
     )
     .await;
 }
@@ -52,7 +65,10 @@ async fn sql(pool: &PostgresPool, sql: &str) {
 async fn refuse(pool: &PostgresPool, session: Option<Uuid>, code: &str) {
     let client = pool.get().await.unwrap();
     client
-        .execute("INSERT INTO refusing VALUES ($1, $2)", &[&session, &code])
+        .execute(
+            "INSERT INTO refusing (session, code) VALUES ($1, $2)",
+            &[&session, &code],
+        )
         .await
         .unwrap();
 }
@@ -246,6 +262,186 @@ async fn a_named_start_that_cant_be_written_down_fails_and_leaves_nothing() {
         }
         let new = asking(dir.path(), "written", "Fix the login");
         assert_eq!(d.create_handed(new, id).await.unwrap().id, id);
+    })
+    .await;
+}
+
+fn terminal_named(name: &str) -> TerminalRecord {
+    let now = Utc::now();
+    TerminalRecord {
+        id: Uuid::new_v4(),
+        name: name.into(),
+        cwd: "/".into(),
+        env: Default::default(),
+        shell: "/bin/sh".into(),
+        state: TerminalState::Exited,
+        exit_code: None,
+        created_at: now,
+        updated_at: now,
+    }
+}
+
+/// Keeps `r` as a terminal that isn't running.
+fn keep_terminal(d: &Desk, r: &TerminalRecord) {
+    d.0.state.lock().terminals.insert(r.id, r.clone());
+    d.persist(Persist::Terminal(Box::new(r.clone())));
+}
+
+fn rename_terminal(d: &Desk, id: Uuid, name: String) -> Result<(), DeskError> {
+    d.update_terminal(id, TerminalPatch { name: Some(name) })
+        .map(drop)
+}
+
+#[tokio::test]
+async fn a_terminal_changed_twice_at_once_is_kept_as_it_was_left() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk(pool, dir.path()).await;
+        let terminals: Vec<_> = (0..1500).map(|n| terminal_named(&n.to_string())).collect();
+        for r in &terminals {
+            keep_terminal(&d, r);
+            let together = std::sync::Barrier::new(6);
+            std::thread::scope(|s| {
+                for thread in 0..6 {
+                    let (d, together) = (&d, &together);
+                    s.spawn(move || {
+                        together.wait();
+                        rename_terminal(d, r.id, format!("by {thread}")).unwrap();
+                    });
+                }
+            });
+        }
+        d.persisted().await;
+        let kept = d.0.store.terminals().await.unwrap();
+        let older: Vec<_> = kept
+            .iter()
+            .filter(|t| d.terminal(t.id).unwrap().name != t.name)
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(kept.len(), terminals.len());
+        assert!(older.is_empty(), "{} kept an older name", older.len());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_terminal_changed_as_it_is_closed_stays_closed() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk(pool, dir.path()).await;
+        for n in 0..300 {
+            let r = terminal_named(&n.to_string());
+            keep_terminal(&d, &r);
+            let together = std::sync::Barrier::new(2);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    together.wait();
+                    for _ in 0..20 {
+                        let _ = rename_terminal(&d, r.id, "renamed".into());
+                    }
+                });
+                together.wait();
+                d.close_terminal(r.id).unwrap();
+            });
+        }
+        d.persisted().await;
+        assert_eq!(d.terminals().len(), 0, "back on Desk");
+        assert_eq!(d.0.store.terminals().await.unwrap().len(), 0, "still kept");
+    })
+    .await;
+}
+
+/// Its removal takes a while to be written: what is said of its CLI
+/// session meanwhile stands.
+#[tokio::test]
+async fn a_cli_session_tracked_again_while_its_removal_is_written_stays_tracked() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, id) = watched(&pool, dir.path()).await;
+        drop(d.0.state.lock().live.remove(&id));
+        d.change(id, |r, _| r.state = SessionState::Closed);
+        let cli = d.record(id).unwrap().cli_session_id.unwrap();
+
+        let ending = d.run_lock(id);
+        let held = ending.lock().await;
+        let removing = tokio::spawn({
+            let d = d.clone();
+            async move { d.remove_closed(id).await }
+        });
+        eventually("its removal", async || {
+            d.is_hidden(Engine::Claude, &cli).then_some(())
+        })
+        .await;
+        d.unhide(Engine::Claude, &cli);
+        drop(held);
+        assert!(removing.await.unwrap().unwrap().is_some());
+        d.persisted().await;
+        assert!(d.0.store.hidden().await.unwrap().is_empty());
+        assert_eq!(kept_name(&d, id).await, None);
+    })
+    .await;
+}
+
+/// The record of a start that failed goes, but never that of one started
+/// since under the same id.
+#[tokio::test]
+async fn a_delete_refused_after_a_failed_start_spares_the_next_start() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, _) = watched(&pool, dir.path()).await;
+        let id = Uuid::new_v4();
+        refuse(&pool, Some(id), REFUSING).await;
+        sql(&pool, "UPDATE refusing SET deletes = TRUE").await;
+        let new = asking(dir.path(), "unwritten", "Fix the login");
+        assert!(d.create_handed(new, id).await.is_err());
+        allow(&pool).await;
+
+        let new = asking(dir.path(), "written", "Fix the login");
+        d.create_handed(new, id).await.unwrap();
+        assert!(d.flush(Duration::from_secs(5)).await);
+        assert_eq!(kept_name(&d, id).await.as_deref(), Some("written"));
+    })
+    .await;
+}
+
+/// Hiding a CLI session and tracking it again: the last said stands,
+/// whichever of the two was refused at first.
+#[tokio::test]
+async fn a_refused_hide_or_unhide_never_undoes_the_one_after_it() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, _) = watched(&pool, dir.path()).await;
+        let hide = |cli: &str| Persist::Forget {
+            ids: vec![],
+            hidden: vec![Hidden {
+                engine: Engine::Claude,
+                cli_session_id: cli.into(),
+                name: cli.into(),
+                cwd: "/".into(),
+                hidden_at: Utc::now(),
+            }],
+            memory: Memory::Keep,
+            done: None,
+        };
+        let unhide = |cli: &str| Persist::Unhide(Engine::Claude, cli.into());
+
+        sql(&pool, "ALTER TABLE hidden_sessions RENAME TO hidden_gone").await;
+        d.persist(unhide("hidden last"));
+        d.persist(hide("tracked last"));
+        assert!(!d.flush(Duration::from_secs(5)).await);
+        // Together, so neither is tried again between the two.
+        let mut client = pool.get().await.unwrap();
+        let back = client.transaction().await.unwrap();
+        back.batch_execute("ALTER TABLE hidden_gone RENAME TO hidden_sessions")
+            .await
+            .unwrap();
+        d.persist(hide("hidden last"));
+        d.persist(unhide("tracked last"));
+        back.commit().await.unwrap();
+        assert!(d.flush(Duration::from_secs(5)).await);
+        let hidden = d.0.store.hidden().await.unwrap();
+        let hidden: Vec<_> = hidden.iter().map(|h| h.cli_session_id.as_str()).collect();
+        assert_eq!(hidden, ["hidden last"]);
     })
     .await;
 }

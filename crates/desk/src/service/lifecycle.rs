@@ -579,7 +579,7 @@ impl Desk {
         if deleting {
             // Only once the removal is written: a transcript never goes
             // while the registry could still bring the session back.
-            if written.await.unwrap_or(false) {
+            if Self::removal_written(written).await {
                 transcripts = self.delete_transcripts(&r, &files);
             } else {
                 tracing::warn!(%id, "a removed session's transcript stays: the registry didn't write its removal");
@@ -640,17 +640,10 @@ impl Desk {
     /// Starts tracking a removed CLI session again: adoption takes it the
     /// next time it runs in another terminal.
     pub fn unhide(&self, engine: Engine, cli: &str) {
-        let was = self
-            .0
-            .state
-            .lock()
-            .hidden
-            .remove(&(engine, cli.to_string()));
-        if was {
-            let _ = self
-                .0
-                .persist
-                .send(Persist::Unhide(engine, cli.to_string()));
+        // Sent under the lock, as what hides it is.
+        let mut st = self.0.state.lock();
+        if st.hidden.remove(&(engine, cli.to_string())) {
+            self.persist(Persist::Unhide(engine, cli.to_string()));
         }
     }
 
@@ -952,8 +945,8 @@ impl Desk {
             .await?;
         // Written before it is said removed, so no Undo can run ahead of
         // the write and be undone by it.
-        if !written.await.unwrap_or(false) {
-            tracing::warn!(%id, "a removed session's removal wasn't written: it comes back closed when the hub restarts");
+        if !Self::removal_written(written).await {
+            tracing::warn!(%id, "a removed session's removal wasn't written in time: it may come back closed when the hub restarts");
             // Not said removed: its decision has no removal to undo.
             return Ok(None);
         }
