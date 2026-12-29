@@ -275,8 +275,9 @@ pub fn finish_all(
 }
 
 /// What tells this request from every other, for [`ledger`]. Spacing, and
-/// naming the model it would use anyway, make no other request of it; nor
-/// does an argument the tool doesn't have, which changes nothing it sends.
+/// naming the model or a value it would use anyway (its `default` in the
+/// schema), make no other request of it; nor does an argument the tool
+/// doesn't have, which changes nothing it sends.
 fn print_of(spec: &Spec, access: &Access, input: &Value) -> String {
     use workforce_agent::runner::{CURRENT_AGENT_ID, CURRENT_USER_ID};
     let mut asked = input.clone();
@@ -285,7 +286,9 @@ fn print_of(spec: &Spec, access: &Access, input: &Value) -> String {
             let word = value.as_str().map(str::trim);
             let usual = key == "model"
                 && word.is_none_or(|m| m.is_empty() || access.defaults().values().any(|d| d == m));
-            let sent = key == "model" || spec.schema["properties"].get(key).is_some();
+            let has = spec.schema["properties"].get(key);
+            let usual = usual || has.is_some_and(|p| p.get("default") == Some(&*value));
+            let sent = key == "model" || has.is_some();
             sent && !usual && !value.is_null()
         });
         for value in map.values_mut() {

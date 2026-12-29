@@ -269,7 +269,17 @@ async fn a_server_error_is_never_sent_again_by_itself() {
     let f = Fake::new().await;
     f.answers(ResponseTemplate::new(500), 1).await;
     assert!(error(&f.call("seedream.image", ask()).await).contains("may have been made"));
-    assert!(error(&f.call("seedream.image", ask()).await).contains("wasn't sent again"));
+    // Nor when it says what it would have used anyway.
+    for (key, value) in [
+        ("prompt", ask()["prompt"].clone()),
+        ("watermark", json!(false)),
+        ("set", json!(1)),
+    ] {
+        let mut same = ask();
+        same[key] = value;
+        let again = error(&f.call("seedream.image", same).await);
+        assert!(again.contains("wasn't sent again"), "{key}: {again}");
+    }
 }
 
 /// Codex waits ten minutes for a coding round's call: enough for one image,
