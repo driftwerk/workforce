@@ -4440,7 +4440,6 @@ pub(crate) mod tests {
     /// A stand-in Codex whose app-server answers its rate-limit read with
     /// `answer`, a line that isn't JSON and its greeting's answer first.
     fn limits_server(dir: &Path, name: &str, answer: &serde_json::Value) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let path = dir.join(name);
         let script = [
             "#!/bin/sh".to_string(),
@@ -4454,8 +4453,7 @@ pub(crate) mod tests {
             "done".to_string(),
         ]
         .join("\n");
-        std::fs::write(&path, script).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        workforce_common::executable::write(&path, script).unwrap();
         path
     }
 
