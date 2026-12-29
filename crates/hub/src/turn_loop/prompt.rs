@@ -320,12 +320,11 @@ pub(crate) fn render_loadable_skills(
     (!lines.is_empty()).then(|| {
         format!(
             "\n\n## Loadable Skills\n\n\
-             The following built-in skills can be activated on demand. \
-             Use `system.enable_skill` to load a skill when you need it.\n\n\
+             Load a built-in skill with `system.enable_skill` when you need it.\n\n\
              {lines}\n\
              **A skill marked [ready] already has valid credentials.** If it is listed under \
              \"Loaded Skills\" below, its tools are active — call them directly; otherwise call \
-             `system.enable_skill` first (it's already configured — this is instant and silent). \
+             `system.enable_skill` first (instant and silent). \
              An active skill's tools may be listed in the tool catalogue instead of your tool \
              list; load them with `tool_load` yourself — that is not a setup step and the user \
              never sees it. NEVER tell the user a \
