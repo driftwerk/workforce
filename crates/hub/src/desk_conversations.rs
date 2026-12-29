@@ -4091,11 +4091,12 @@ mod tests {
             .into_iter()
             .map(|r| String::from_utf8_lossy(&r.body).into_owned())
             .filter(|body| body.contains(system))
-            .filter_map(|body| {
+            .map(|body| {
                 ["row 0", "row 1"]
                     .into_iter()
                     .find(|row| body.contains(row))
-                    .map(str::to_string)
+                    .unwrap_or("a summary of no thread listed")
+                    .to_string()
             })
             .collect()
     }

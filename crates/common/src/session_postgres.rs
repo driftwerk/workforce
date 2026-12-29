@@ -58,12 +58,12 @@ use crate::session::{
     appended, compute_stats, context_usage_for, coordination_score, delete_live_message,
     discarded_metadata_keys, format_excerpt_rows, is_searched, matches_every_term,
     message_to_transcript_entry, owning, paginate_entries, rank_search_results, reassigned_channel,
-    replies_to, scrub_message, scrub_messages, search_terms, store_owned, tool_calls_for,
-    ArchivePage, DeletedMessage, InterruptedTurn, JournalEntry, MessageRole, Reassigned,
-    RedactionStats, Session, SessionAttachment, SessionContextType, SessionContextUsage,
-    SessionExport, SessionKind, SessionMessage, SessionSearchResult, SessionStats, SessionStore,
-    SetAside, SetAsideRows, SetAsideStale, ThreadHit, ThreadHitCursor, ThreadSearch,
-    ToolCallRecord, TranscriptEntry, TurnPrincipal, UnknownCursor, CARRYING_KEY, STORE_OWNED,
+    replies_to, scrub_message, scrub_messages, search_terms, store_owned, store_owns,
+    tool_calls_for, ArchivePage, DeletedMessage, InterruptedTurn, JournalEntry, MessageRole,
+    Reassigned, RedactionStats, Session, SessionAttachment, SessionContextType,
+    SessionContextUsage, SessionExport, SessionKind, SessionMessage, SessionSearchResult,
+    SessionStats, SessionStore, SetAside, SetAsideRows, SetAsideStale, ThreadHit, ThreadHitCursor,
+    ThreadSearch, ToolCallRecord, TranscriptEntry, TurnPrincipal, UnknownCursor, CARRYING_KEY,
     THREAD_HITS_MAX,
 };
 
@@ -998,15 +998,15 @@ impl SessionStore for PostgresSessionStore {
         })
     }
 
-    fn claim_store_owned(&self, session_id: &str, key: &str) -> Result<bool> {
-        debug_assert!(STORE_OWNED.contains(&key), "{key} is no store-owned key");
+    fn claim_store_owned(&self, session_id: &str, key: &str) -> Result<Option<serde_json::Value>> {
+        store_owns(key);
         let id = parse_uuid(session_id)?;
         let key = key.to_string();
         self.block_on(async move {
             let mut conn = self.pool.get().await?;
             let scoped = self.scope(&mut conn).await?;
             let claimed = scoped
-                .execute(
+                .query_opt(
                     "UPDATE sessions
                         SET metadata = jsonb_set(
                                 CASE WHEN jsonb_typeof(metadata) = 'object'
@@ -1024,7 +1024,8 @@ impl SessionStore for PostgresSessionStore {
                                       WHERE h.instance_id = metadata->($1::text)->>'taker'
                                         AND h.last_seen >= now() - make_interval(secs => $6::double precision)))
                              OR (metadata->($1::text)->>'taker' IS NULL
-                                 AND (metadata->($1::text)->>'retry_after')::timestamptz <= now()))",
+                                 AND (metadata->($1::text)->>'retry_after')::timestamptz <= now()))
+                  RETURNING metadata->($1::text)",
                     &[
                         &key,
                         &self.instance_id,
@@ -1036,7 +1037,7 @@ impl SessionStore for PostgresSessionStore {
                 )
                 .await?;
             scoped.finish().await?;
-            Ok(claimed == 1)
+            Ok(claimed.map(|row| row.get(0)))
         })
     }
 
@@ -1046,7 +1047,7 @@ impl SessionStore for PostgresSessionStore {
         key: &str,
         value: Option<serde_json::Value>,
     ) -> Result<bool> {
-        debug_assert!(STORE_OWNED.contains(&key), "{key} is no store-owned key");
+        store_owns(key);
         let id = parse_uuid(session_id)?;
         let key = key.to_string();
         self.block_on(async move {
@@ -4391,12 +4392,12 @@ pub(crate) mod tests {
                 tokio::task::spawn_blocking({
                     let one = Arc::clone(&one);
                     let id = stale.id.clone();
-                    move || one.claim_store_owned(&id, KEY).unwrap()
+                    move || one.claim_store_owned(&id, KEY).unwrap().is_some()
                 }),
                 tokio::task::spawn_blocking({
                     let two = Arc::clone(&two);
                     let id = stale.id.clone();
-                    move || two.claim_store_owned(&id, KEY).unwrap()
+                    move || two.claim_store_owned(&id, KEY).unwrap().is_some()
                 }),
             );
             let (a, b) = (a.unwrap(), b.unwrap());
@@ -4407,11 +4408,11 @@ pub(crate) mod tests {
                 (&two, &one, "hub-2")
             };
             assert!(
-                taker.claim_store_owned(&stale.id, KEY).unwrap(),
+                taker.claim_store_owned(&stale.id, KEY).unwrap().is_some(),
                 "its own claim, retaken"
             );
             assert!(
-                !other.claim_store_owned(&stale.id, KEY).unwrap(),
+                other.claim_store_owned(&stale.id, KEY).unwrap().is_none(),
                 "a live taker keeps it"
             );
             assert!(
@@ -4429,7 +4430,10 @@ pub(crate) mod tests {
                 )
                 .unwrap());
             for store in [&one, &two] {
-                assert!(!store.claim_store_owned(&stale.id, KEY).unwrap(), "waiting");
+                assert!(
+                    store.claim_store_owned(&stale.id, KEY).unwrap().is_none(),
+                    "waiting"
+                );
             }
             one.merge_metadata(
                 &stale.id,
@@ -4440,8 +4444,11 @@ pub(crate) mod tests {
                 &[],
             )
             .unwrap();
-            assert!(taker.claim_store_owned(&stale.id, KEY).unwrap(), "waited");
-            assert!(!other.claim_store_owned(&stale.id, KEY).unwrap());
+            assert!(
+                taker.claim_store_owned(&stale.id, KEY).unwrap().is_some(),
+                "waited"
+            );
+            assert!(other.claim_store_owned(&stale.id, KEY).unwrap().is_none());
             let claimed = &one.get(&stale.id).unwrap().unwrap().metadata[KEY];
             assert_eq!(
                 (claimed["tries"].clone(), claimed["taker"].clone()),
@@ -4462,7 +4469,10 @@ pub(crate) mod tests {
             assert!(taker
                 .settle_store_owned(&stale.id, KEY, Some(written.clone()))
                 .unwrap());
-            assert!(!other.claim_store_owned(&stale.id, KEY).unwrap(), "settled");
+            assert!(
+                other.claim_store_owned(&stale.id, KEY).unwrap().is_none(),
+                "settled"
+            );
 
             later.metadata = serde_json::json!({ "kept": true });
             later.add_user_message("and a save read before both", None);
@@ -4493,9 +4503,15 @@ pub(crate) mod tests {
                 .get(KEY)
                 .is_none());
 
-            assert!(taker.claim_store_owned(&successor.id, KEY).unwrap());
+            assert!(taker
+                .claim_store_owned(&successor.id, KEY)
+                .unwrap()
+                .is_some());
             assert!(
-                !other.claim_store_owned(&successor.id, KEY).unwrap(),
+                other
+                    .claim_store_owned(&successor.id, KEY)
+                    .unwrap()
+                    .is_none(),
                 "a live taker keeps it"
             );
             pool.get()
@@ -4510,7 +4526,10 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
             assert!(
-                other.claim_store_owned(&successor.id, KEY).unwrap(),
+                other
+                    .claim_store_owned(&successor.id, KEY)
+                    .unwrap()
+                    .is_some(),
                 "a dead taker gives it up"
             );
         })
@@ -5430,13 +5449,27 @@ pub(crate) mod tests {
 
     #[test]
     fn discarded_metadata_keys_names_additions_changes_and_removals() {
-        let incoming = serde_json::json!({"kept": 1, "changed": "new", "added": true});
-        let stored = serde_json::json!({"kept": 1, "changed": "old", "removed": true});
+        let incoming = serde_json::json!({
+            "kept": 1, "changed": "new", "added": true,
+            "desk_thread_summary": { "taker": "a-copy" },
+        });
+        let stored = serde_json::json!({
+            "kept": 1, "changed": "old", "removed": true,
+            "desk_thread_summary": { "text": "A few words" },
+        });
         assert_eq!(
             discarded_metadata_keys(&incoming, &stored),
             vec!["added", "changed", "removed"]
         );
         assert!(discarded_metadata_keys(&incoming, &incoming).is_empty());
+        assert!(
+            discarded_metadata_keys(
+                &serde_json::json!({}),
+                &serde_json::json!({ "desk_thread_summary": { "text": "A few words" } })
+            )
+            .is_empty(),
+            "the store's own keys are no save's to lose"
+        );
         assert!(
             discarded_metadata_keys(&serde_json::Value::Null, &serde_json::Value::Null).is_empty()
         );

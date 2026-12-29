@@ -12,10 +12,9 @@ use workforce_common::channels::desk::DESK_CHANNEL;
 use workforce_common::session::{Session, SessionStore, THREAD_SUMMARY_KEY};
 use workforce_desk::conversations::THREAD_NAME_CHARS;
 use workforce_desk::crew::clip;
-use workforce_desk::floor::Subject;
 
 use super::Parent;
-use crate::floor::gists::{Call, HubModel};
+use crate::floor::gists::{Call, HubModel, NoPlan};
 use crate::serve::AgentService;
 
 /// The most threads a listing has summaries written for.
@@ -33,11 +32,12 @@ const TRIES: u32 = 5;
 /// How long after its first try with no answer a summary is tried again,
 /// doubling with each try after.
 const RETRY_AFTER: chrono::Duration = chrono::Duration::minutes(5);
-/// What wraps a summary.
+/// How long a summary no plan could take a call for waits, uncounted: the
+/// longest wait of one no answer came for.
+const NO_PLAN_WAIT: chrono::Duration = chrono::Duration::minutes(40);
 const QUOTES: &[char] = &[
     '"', '\'', '`', '*', '_', '\u{201C}', '\u{201D}', '\u{2018}', '\u{2019}',
 ];
-/// What never ends a summary.
 const ENDINGS: &[char] = &[
     '.', ',', ';', ':', '!', '?', '-', '\u{2013}', '\u{2014}', '\u{2026}',
 ];
@@ -141,15 +141,14 @@ impl Held {
 }
 
 /// A summary due for a thread: the session it is kept in, the thread's
-/// parent, what it is asked from, whether it was claimed already, perhaps
-/// by an instance gone since, and how many tries had no answer.
+/// parent, what it is asked from, and whether it was claimed already,
+/// perhaps by an instance gone since.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Due {
     pub session: String,
     pub parent: String,
     pub asked: String,
     pub claimed: bool,
-    pub tries: u32,
 }
 
 impl Due {
@@ -175,24 +174,34 @@ impl Due {
                 parent: parent.to_string(),
                 asked: format!("{ASKED}\n{}", clip(&shown.text, ASKED_CHARS)),
                 claimed: matches!(kept, Some(Kept::Pending { claimed: true, .. })),
-                tries: match kept {
-                    Some(Kept::Pending { tries, .. }) => *tries,
-                    _ => 0,
-                },
             })
     }
+}
 
-    /// What its session keeps once a try of it came to `written`, at `now`:
-    /// after the last try with no answer, that it failed.
-    fn settled(&self, written: Written, now: DateTime<Utc>) -> serde_json::Value {
-        match written {
-            Written::Text(text) => serde_json::json!({ "text": text }),
-            Written::Unanswered if self.tries + 1 < TRIES => serde_json::json!({
-                "retry_after": (now + RETRY_AFTER * 2_i32.pow(self.tries)).to_rfc3339(),
-                "tries": self.tries + 1,
-            }),
-            Written::Failed | Written::Unanswered => serde_json::json!({ "text": null }),
+/// What a summary's session keeps once the try of it that claimed
+/// `claimed` came to `written` at `now`, or `None` when this instance
+/// stopped first: after the last try with no answer, that it failed; while
+/// no plan could take a call, a wait that counts no try; stopped, the wait
+/// it had, passed, or no claim when it had none.
+fn settled(
+    claimed: &serde_json::Value,
+    written: Option<Written>,
+    now: DateTime<Utc>,
+) -> Option<serde_json::Value> {
+    let tries = match Kept::of(claimed) {
+        Kept::Pending { tries, .. } => tries,
+        Kept::Written(_) | Kept::Failed => 0,
+    };
+    let waiting = |wait: chrono::Duration, tries: u32| serde_json::json!({ "retry_after": (now + wait).to_rfc3339(), "tries": tries });
+    match written {
+        None if tries == 0 => None,
+        None => Some(waiting(chrono::Duration::zero(), tries)),
+        Some(Written::Text(text)) => Some(serde_json::json!({ "text": text })),
+        Some(Written::Unplanned) => Some(waiting(NO_PLAN_WAIT, tries)),
+        Some(Written::Unanswered) if tries + 1 < TRIES => {
+            Some(waiting(RETRY_AFTER * 2_i32.pow(tries), tries + 1))
         }
+        Some(Written::Failed | Written::Unanswered) => Some(serde_json::json!({ "text": null })),
     }
 }
 
@@ -212,6 +221,8 @@ pub(crate) enum Written {
     Failed,
     /// No answer came, so it is tried again later.
     Unanswered,
+    /// No plan could take the call, so none was made.
+    Unplanned,
 }
 
 /// What writes a thread's summary for `agent`'s `owner`.
@@ -223,21 +234,12 @@ pub(crate) trait Writes: Send + Sync {
 #[async_trait::async_trait]
 impl Writes for HubModel {
     async fn write(&self, agent: &str, owner: &str, asked: &str) -> Written {
-        let subject = Subject::Agent {
-            agent_id: agent.to_string(),
-            session_id: String::new(),
-        };
         match self
-            .answer_for(
-                Some(&subject),
-                Some(owner),
-                SYSTEM,
-                asked,
-                Call::THREAD_SUMMARY,
-            )
+            .answer_as(agent, Some(owner), SYSTEM, asked, Call::THREAD_SUMMARY)
             .await
         {
             Ok((text, _)) => shortened(&text).map_or(Written::Failed, Written::Text),
+            Err(e) if e.downcast_ref::<NoPlan>().is_some() => Written::Unplanned,
             Err(e) => {
                 tracing::warn!(agent, error = %format!("{e:#}"), "a thread's summary had no answer");
                 Written::Unanswered
@@ -281,17 +283,9 @@ impl Drop for Writing {
 
 static INSTALLED: OnceLock<Arc<Summarist>> = OnceLock::new();
 
-/// Has the thread summaries of the hub's one Desk written by `writes`
-/// until `cancel`, which waits for those being written to end.
+/// Has the hub's thread summaries written by `writes` until `cancel`.
 pub(crate) fn install(writes: Arc<dyn Writes>, cancel: CancellationToken) {
-    let summarist = Arc::new(Summarist::new(writes, cancel.clone()));
-    if INSTALLED.set(Arc::clone(&summarist)).is_ok() {
-        tokio::spawn(async move {
-            cancel.cancelled().await;
-            summarist.tasks.close();
-            summarist.tasks.wait().await;
-        });
-    }
+    let _ = INSTALLED.set(Arc::new(Summarist::new(writes, cancel)));
 }
 
 pub(crate) fn installed() -> Option<Arc<Summarist>> {
@@ -396,7 +390,7 @@ impl Summarist {
     }
 
     /// The summary of `d`, written by whoever claims it, and settled as
-    /// [`Due::settled`] has it; given up when this instance stops first.
+    /// [`settled`] has it.
     async fn written(
         &self,
         store: &dyn SessionStore,
@@ -404,9 +398,9 @@ impl Summarist {
         owner: &str,
         d: &Due,
     ) -> eyre::Result<()> {
-        if !store.claim_store_owned(&d.session, THREAD_SUMMARY_KEY)? {
+        let Some(claimed) = store.claim_store_owned(&d.session, THREAD_SUMMARY_KEY)? else {
             return Ok(());
-        }
+        };
         let written = tokio::select! {
             biased;
             () = self.cancel.cancelled() => None,
@@ -414,8 +408,8 @@ impl Summarist {
                 Some(written.unwrap_or(Written::Unanswered))
             }
         };
-        let settled = written.map(|written| d.settled(written, Utc::now()));
-        let settle = || store.settle_store_owned(&d.session, THREAD_SUMMARY_KEY, settled.clone());
+        let kept = settled(&claimed, written, Utc::now());
+        let settle = || store.settle_store_owned(&d.session, THREAD_SUMMARY_KEY, kept.clone());
         settle().or_else(|_| settle()).map(drop)
     }
 

@@ -3666,11 +3666,16 @@ fn take_local_pass(metadata: &mut serde_json::Value, passes: u32, me: &str) -> b
     due
 }
 
+/// Asserts `key` is one only the store writes ([`STORE_OWNED`]).
+pub(crate) fn store_owns(key: &str) {
+    debug_assert!(STORE_OWNED.contains(&key), "{key} is no store-owned key");
+}
+
 /// Claim `key` of `metadata` for `me`, as
 /// [`SessionStore::claim_store_owned`] does in a store no other process
 /// shares: a taker other than this process is one before a restart.
-fn claim_local(metadata: &mut serde_json::Value, key: &str, me: &str) -> bool {
-    debug_assert!(STORE_OWNED.contains(&key), "{key} is no store-owned key");
+fn claim_local(metadata: &mut serde_json::Value, key: &str, me: &str) -> Option<serde_json::Value> {
+    store_owns(key);
     let held = metadata.get(key).filter(|held| held.is_object());
     let free = held.is_none_or(|held| {
         held.get("taker").is_some()
@@ -3680,16 +3685,16 @@ fn claim_local(metadata: &mut serde_json::Value, key: &str, me: &str) -> bool {
                 .and_then(|at| at.parse::<DateTime<Utc>>().ok())
                 .is_some_and(|at| at <= Utc::now())
     });
-    if free {
+    free.then(|| {
         let mut claim = held.cloned().unwrap_or_else(|| serde_json::json!({}));
         claim["taker"] = serde_json::json!(me);
         apply_metadata_patch(
             metadata,
-            serde_json::Map::from_iter([(key.to_string(), claim)]),
+            serde_json::Map::from_iter([(key.to_string(), claim.clone())]),
             &[],
         );
-    }
-    free
+        claim
+    })
 }
 
 /// Settle `me`'s claim on `key` of `metadata` as `value`, or give it up
@@ -3700,7 +3705,7 @@ fn settle_local(
     me: &str,
     value: Option<serde_json::Value>,
 ) -> bool {
-    debug_assert!(STORE_OWNED.contains(&key), "{key} is no store-owned key");
+    store_owns(key);
     let ours = metadata
         .get(key)
         .and_then(|held| held.get("taker"))
@@ -3997,10 +4002,14 @@ pub trait SessionStore: Send + Sync {
     /// this instance, setting its `taker` to the instance: `true` for
     /// exactly one claimer, while the key is unset, holds a claim of this
     /// instance or of one no longer live, or holds no claim and a
-    /// `retry_after` (an RFC 3339 time) that has passed. Like
-    /// [`Self::take_pass`], it never bumps the revision, and no save writes
-    /// over it.
-    fn claim_store_owned(&self, session_id: &str, key: &str) -> eyre::Result<bool>;
+    /// `retry_after` (an RFC 3339 time) that has passed: the value claimed,
+    /// for exactly one claimer. Like [`Self::take_pass`], it never bumps the
+    /// revision, and no save writes over it.
+    fn claim_store_owned(
+        &self,
+        session_id: &str,
+        key: &str,
+    ) -> eyre::Result<Option<serde_json::Value>>;
 
     /// Settle this instance's claim on the store-owned `key` of `session_id`
     /// as `value`, or give it up when none: `false`, changing nothing, when
@@ -4832,14 +4841,18 @@ impl SessionStore for InMemorySessionStore {
         }))
     }
 
-    fn claim_store_owned(&self, session_id: &str, key: &str) -> eyre::Result<bool> {
+    fn claim_store_owned(
+        &self,
+        session_id: &str,
+        key: &str,
+    ) -> eyre::Result<Option<serde_json::Value>> {
         let mut sessions = self
             .sessions
             .lock()
             .map_err(|e| eyre::eyre!("Lock poisoned: {}", e))?;
         Ok(sessions
             .get_mut(session_id)
-            .is_some_and(|session| claim_local(&mut session.metadata, key, &self.instance_id)))
+            .and_then(|session| claim_local(&mut session.metadata, key, &self.instance_id)))
     }
 
     fn settle_store_owned(
@@ -6330,14 +6343,19 @@ impl SessionStore for JsonlSessionStore {
             .unwrap_or(false))
     }
 
-    fn claim_store_owned(&self, session_id: &str, key: &str) -> eyre::Result<bool> {
+    fn claim_store_owned(
+        &self,
+        session_id: &str,
+        key: &str,
+    ) -> eyre::Result<Option<serde_json::Value>> {
         self.hydrate_in_cache(session_id)?;
         Ok(self
             .rewrite(session_id, false, |session| {
                 let claimed = claim_local(&mut session.metadata, key, &self.instance_id);
-                Ok((claimed, claimed))
+                let changed = claimed.is_some();
+                Ok((claimed, changed))
             })?
-            .unwrap_or(false))
+            .flatten())
     }
 
     fn settle_store_owned(
@@ -8165,9 +8183,9 @@ mod tests {
                 !store.settle_store_owned(&stale.id, key, None).unwrap(),
                 "no claim"
             );
-            assert!(store.claim_store_owned(&stale.id, key).unwrap());
+            assert!(store.claim_store_owned(&stale.id, key).unwrap().is_some());
             assert!(
-                store.claim_store_owned(&stale.id, key).unwrap(),
+                store.claim_store_owned(&stale.id, key).unwrap().is_some(),
                 "its own claim, retaken"
             );
             let after =
@@ -8179,7 +8197,10 @@ mod tests {
                     Some(serde_json::json!({ "retry_after": after(5), "tries": 1 }))
                 )
                 .unwrap());
-            assert!(!store.claim_store_owned(&stale.id, key).unwrap(), "waiting");
+            assert!(
+                store.claim_store_owned(&stale.id, key).unwrap().is_none(),
+                "waiting"
+            );
             assert!(
                 !store.settle_store_owned(&stale.id, key, None).unwrap(),
                 "no claim"
@@ -8192,7 +8213,10 @@ mod tests {
                     &[],
                 )
                 .unwrap();
-            assert!(store.claim_store_owned(&stale.id, key).unwrap(), "waited");
+            assert!(
+                store.claim_store_owned(&stale.id, key).unwrap().is_some(),
+                "waited"
+            );
             let claimed = &store.get(&stale.id).unwrap().unwrap().metadata[key];
             assert_eq!(
                 (claimed["tries"].clone(), claimed["taker"].clone()),
@@ -8204,14 +8228,17 @@ mod tests {
                 "given up"
             );
             assert!(
-                store.claim_store_owned(&stale.id, key).unwrap(),
+                store.claim_store_owned(&stale.id, key).unwrap().is_some(),
                 "claimed again"
             );
             let written = serde_json::json!({ "text": "A few words" });
             assert!(store
                 .settle_store_owned(&stale.id, key, Some(written.clone()))
                 .unwrap());
-            assert!(!store.claim_store_owned(&stale.id, key).unwrap(), "settled");
+            assert!(
+                store.claim_store_owned(&stale.id, key).unwrap().is_none(),
+                "settled"
+            );
             assert!(!store.settle_store_owned(&stale.id, key, None).unwrap());
 
             stale.add_user_message("later", None);
@@ -8249,13 +8276,13 @@ mod tests {
                 .metadata
                 .get(key)
                 .is_none());
-            assert!(!store.claim_store_owned("missing", key).unwrap());
+            assert!(store.claim_store_owned("missing", key).unwrap().is_none());
         }
         let claimed = file.get_or_create("desk:thread:q", "o", "a").unwrap();
-        assert!(file.claim_store_owned(&claimed.id, key).unwrap());
+        assert!(file.claim_store_owned(&claimed.id, key).unwrap().is_some());
         let after = JsonlSessionStore::new_as(dir.path(), "after").unwrap();
         assert!(
-            after.claim_store_owned(&claimed.id, key).unwrap(),
+            after.claim_store_owned(&claimed.id, key).unwrap().is_some(),
             "a taker before a restart gave it up"
         );
     }

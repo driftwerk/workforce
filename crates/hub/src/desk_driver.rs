@@ -1262,6 +1262,7 @@ pub async fn mount(
             .gists
             .serve(Arc::clone(&model) as Arc<dyn crate::floor::gists::Model>);
     }
+    crate::desk_threads::summary::install(model, cancel.clone());
     if !config.desk.enabled {
         // A boss hub's bosses of Desk groups elsewhere, each group's
         // conversation read through its person's paired Desk.
@@ -1281,7 +1282,6 @@ pub async fn mount(
     let cancel_sync = cancel.clone();
     let cancel_phones = cancel.clone();
     let cancel_voices = cancel.clone();
-    let cancel_summaries = cancel.clone();
     let floor = workforce_desk::Floor {
         pricer: Some(Arc::new(crate::desk_ledger::HubPricer::new(Arc::clone(
             &state.registry,
@@ -1312,7 +1312,6 @@ pub async fn mount(
     if DESK.set(desk.clone()).is_err() {
         eyre::bail!("desk sessions started twice");
     }
-    crate::desk_threads::summary::install(model, cancel_summaries);
     // A session a boss oversees has its turn-end gist written from its
     // account, by the same rule the account writer keeps.
     if let Some(floor) = crate::floor::installed() {
@@ -1537,6 +1536,32 @@ pub(crate) fn desk_api(routes: Router) -> Router {
 
 #[cfg(test)]
 mod tests {
+
+    /// A hub with no Desk of its own still serves its Threads lists, so it
+    /// has their summaries written.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_hub_without_a_desk_has_its_threads_summarised() {
+        let dir = tempfile::tempdir().unwrap();
+        let (scout, _llm) = crate::desk_attachments::tests::agent(
+            dir.path(),
+            "scout",
+            "ok",
+            std::time::Duration::ZERO,
+        )
+        .await;
+        let (state, _) = crate::desk_attachments::tests::gateway(&scout);
+        let config = workforce_common::settings::WorkforceConfig::default();
+        assert!(!config.desk.enabled);
+        super::mount(
+            axum::Router::new(),
+            &state,
+            &config,
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .expect("mounted");
+        assert!(crate::desk_threads::summary::installed().is_some());
+    }
 
     /// A Desk route carries the gateway's headers and takes a hook's payload
     /// up to the limit, and a route's own smaller limit still holds.

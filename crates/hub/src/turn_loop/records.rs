@@ -1009,7 +1009,7 @@ mod tests {
         journals(prefix: &str) -> eyre::Result<Vec<String>>;
         merge_metadata(session_id: &str, patch: serde_json::Map<String, serde_json::Value>, remove: &[&str]) -> eyre::Result<()>;
         take_pass(session_id: &str, passes: u32) -> eyre::Result<bool>;
-        claim_store_owned(session_id: &str, key: &str) -> eyre::Result<bool>;
+        claim_store_owned(session_id: &str, key: &str) -> eyre::Result<Option<serde_json::Value>>;
         settle_store_owned(session_id: &str, key: &str, value: Option<serde_json::Value>) -> eyre::Result<bool>;
         interrupted_turns() -> eyre::Result<Vec<InterruptedTurn>>;
         get(session_id: &str) -> eyre::Result<Option<Session>>;

@@ -1231,7 +1231,6 @@ fn a_threads_line_is_its_parents_whole_first_line() {
                 "[The message the thread was started on]\n{first}  \nand the changelog too"
             ),
             claimed: false,
-            tries: 0,
         }]
     );
 }
@@ -1382,39 +1381,94 @@ async fn a_summary_written_too_slowly_waits_to_be_tried_again() {
     assert_eq!(held(store.as_ref(), &session)["tries"], 1);
 }
 
-/// A summary whose writing is stopped as its instance stops is given up,
-/// and due again, untried.
+/// A summary whose writing is stopped as its instance stops is given up:
+/// due again at once, untried, or with the tries it had.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_summary_stopped_with_its_instance_is_given_up() {
+    for tries in [0, 2] {
+        let (store, session) = one_thread("plan the offsite");
+        if tries > 0 {
+            hold(
+                store.as_ref(),
+                &session,
+                serde_json::json!({
+                    "retry_after": (Utc::now() - Duration::seconds(1)).to_rfc3339(),
+                    "tries": tries,
+                }),
+            );
+        }
+        let speaker = scout();
+        let r = reading(store.as_ref(), &speaker, None);
+        let writer = Writer::gated(
+            summary::Written::Text("Planning the offsite".into()),
+            Some(Arc::new(tokio::sync::Semaphore::new(0))),
+        );
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let summarist = Arc::new(summary::Summarist::new(
+            Arc::clone(&writer) as Arc<dyn summary::Writes>,
+            cancel.clone(),
+        ));
+        let (_, due) = listed_due(&r);
+        summarist.begin(&store, "scout", ME, due.clone());
+        while writer.asked() == 0 {
+            tokio::task::yield_now().await;
+        }
+        cancel.cancel();
+        summarist.settled().await;
+        let kept = held(store.as_ref(), &session);
+        match tries {
+            0 => assert!(kept.is_null(), "{kept}"),
+            _ => {
+                assert_eq!(
+                    (kept["tries"].clone(), kept.get("taker")),
+                    (tries.into(), None)
+                );
+                let at: DateTime<Utc> = kept["retry_after"].as_str().unwrap().parse().unwrap();
+                assert!(at <= Utc::now());
+            }
+        }
+        assert_eq!(listed_due(&r).1, due);
+        summarised(&store, &summarist, due).await;
+        assert_eq!(writer.asked(), 1, "none begun once stopped");
+    }
+}
+
+/// A summary no plan could take a call for waits the longest wait, its
+/// tries uncounted, however often that happens: it is never failed for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_summary_no_plan_could_take_waits_and_never_fails_for_it() {
     let (store, session) = one_thread("plan the offsite");
     let speaker = scout();
     let r = reading(store.as_ref(), &speaker, None);
-    let writer = Writer::gated(
-        summary::Written::Text("Planning the offsite".into()),
-        Some(Arc::new(tokio::sync::Semaphore::new(0))),
+    hold(
+        store.as_ref(),
+        &session,
+        serde_json::json!({ "retry_after": (Utc::now() - Duration::seconds(1)).to_rfc3339(), "tries": 2 }),
     );
-    let cancel = tokio_util::sync::CancellationToken::new();
-    let summarist = Arc::new(summary::Summarist::new(
-        Arc::clone(&writer) as Arc<dyn summary::Writes>,
-        cancel.clone(),
-    ));
-    let (_, due) = listed_due(&r);
-    summarist.begin(&store, "scout", ME, due.clone());
-    while writer.asked() == 0 {
-        tokio::task::yield_now().await;
+    let writer = Writer::new(summary::Written::Unplanned);
+    let summarist = writer.summarist();
+    for asked in 1..=8 {
+        summarised(&store, &summarist, listed_due(&r).1).await;
+        assert!(listed_due(&r).1.is_empty(), "waiting");
+        assert_eq!(writer.asked(), asked);
+        let kept = held(store.as_ref(), &session);
+        assert_eq!(kept["tries"], 2, "uncounted");
+        let wait = kept["retry_after"]
+            .as_str()
+            .unwrap()
+            .parse::<DateTime<Utc>>()
+            .unwrap()
+            - Utc::now();
+        assert!(
+            wait > Duration::minutes(39) && wait <= Duration::minutes(40),
+            "{wait:?}"
+        );
+        hold(
+            store.as_ref(),
+            &session,
+            serde_json::json!({ "retry_after": (Utc::now() - Duration::seconds(1)).to_rfc3339(), "tries": 2 }),
+        );
     }
-    cancel.cancel();
-    summarist.settled().await;
-    assert!(store
-        .get(&session)
-        .unwrap()
-        .unwrap()
-        .metadata
-        .get(THREAD_SUMMARY_KEY)
-        .is_none());
-    assert_eq!(listed_due(&r).1, due);
-    summarised(&store, &summarist, due).await;
-    assert_eq!(writer.asked(), 1, "none begun once stopped");
 }
 
 /// A summary begun twice at once on this instance is written once.
@@ -1548,13 +1602,7 @@ async fn a_rolled_over_threads_summary_is_written_where_it_was_claimed() {
     let (got, due) = listed_due(&r);
     assert_eq!(got.threads[0].summary.as_deref(), Some("The first thing"));
     assert!(due.is_empty());
-    assert!(store
-        .get(&successor)
-        .unwrap()
-        .unwrap()
-        .metadata
-        .get(THREAD_SUMMARY_KEY)
-        .is_none());
+    assert!(held(store.as_ref(), &successor).is_null());
 }
 
 /// A thread on a message the agent wrote in a DM that read a person's
@@ -1621,13 +1669,7 @@ async fn a_threads_first_turn_has_its_summary_written_once() {
     for session in [&rolled, &boss] {
         summarist.after_turn(&service, session);
         summarist.settled().await;
-        assert!(store
-            .get(&session.id)
-            .unwrap()
-            .unwrap()
-            .metadata
-            .get(THREAD_SUMMARY_KEY)
-            .is_none());
+        assert!(held(store.as_ref(), &session.id).is_null());
     }
     assert_eq!(
         *writer.asked.lock(),
@@ -1678,7 +1720,6 @@ fn a_listing_has_a_few_summaries_written_past_those_left_out() {
         parent: format!("p{n}"),
         asked: "ask".into(),
         claimed: n == 0,
-        tries: 0,
     };
     let chosen = summary::chosen((0..10).map(due).collect(), |d| d.parent == "p1");
     assert_eq!(
