@@ -3738,6 +3738,7 @@ async fn rewaits(store: &dyn BossStore) {
             told_end: None,
             behind: None,
             tied: true,
+            unclear: false,
             line: Some(Uuid::new_v4()),
         }],
     };

@@ -765,6 +765,10 @@ pub struct Waited {
     /// what it came to answers the item.
     #[serde(default)]
     pub tied: bool,
+    /// Whether an end came too near its line message going in to tell
+    /// whose it was, so it is never tied, and never closes its item.
+    #[serde(default)]
+    pub unclear: bool,
     /// The line message that set it to work, when the hub can read when it
     /// went in: an end heard before then is of other work.
     #[serde(default)]

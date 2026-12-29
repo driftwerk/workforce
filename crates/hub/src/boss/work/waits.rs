@@ -52,11 +52,6 @@ const TOLD_MOST: usize = 400;
 /// by different clocks.
 const LINE_SKEW: Duration = Duration::seconds(2);
 
-/// The most runs of one session a request waits on at once ([`work_for`]):
-/// a session sent again and again while it runs is waited on for the
-/// earliest, each end heard ending one.
-const RUNS_MOST: usize = 3;
-
 /// How soon a request whose end its line message went in too near to tell
 /// is due, so that whether its session is at work is asked then.
 const SKEWED_DUE: Duration = Duration::minutes(3);
@@ -538,9 +533,7 @@ fn reworked(ask: &WorkItem, each: impl Fn(&Waited) -> Waited) -> Option<WorkWait
 /// from `since`: due at `due_at`, or later when it was due later already,
 /// and keeping the ended work that stays ([`stays`]), of that session's
 /// too. Each end heard there ends the first of its work going on
-/// ([`heard`]); with [`RUNS_MOST`] going on there that it keeps, it waits
-/// on those, the earliest, untied, as more may run there than it waits on.
-/// None when it doesn't take it on ([`takes`]).
+/// ([`heard`]). None when it doesn't take it on ([`takes`]).
 fn work_for(
     ask: &WorkItem,
     going: &Going,
@@ -549,15 +542,6 @@ fn work_for(
     due_at: DateTime<Utc>,
 ) -> Option<WorkWait> {
     let waiting = work_waited(ask);
-    let kept: Vec<&Waited> = ask
-        .work
-        .iter()
-        .filter(|w| {
-            (w.session != going.session || w.ended.is_none() || stays(w)) && (waiting || stays(w))
-        })
-        .collect();
-    let there = |w: &Waited| w.session == going.session && w.ended.is_none();
-    let capped = kept.iter().filter(|w| there(w)).count() >= RUNS_MOST;
     takes(ask).then(|| WorkWait {
         waits_on: Some(WORK_WAIT.to_string()),
         due_at: Some(
@@ -567,13 +551,15 @@ fn work_for(
         ),
         due_told_at: None,
         carry_at: None,
-        work: kept
+        work: ask
+            .work
             .iter()
-            .map(|w| Waited {
-                tied: w.tied && !(capped && there(w)),
-                ..(*w).clone()
+            .filter(|w| {
+                (w.session != going.session || w.ended.is_none() || stays(w))
+                    && (waiting || stays(w))
             })
-            .chain((!capped).then(|| Waited {
+            .cloned()
+            .chain(std::iter::once(Waited {
                 session: going.session.clone(),
                 since,
                 ended: None,
@@ -581,6 +567,7 @@ fn work_for(
                 told_end: None,
                 behind: going.behind.then_some(Behind::Turn),
                 tied,
+                unclear: false,
                 line: going.line,
             }))
             .collect(),
@@ -591,10 +578,10 @@ fn work_for(
 /// of its work there going on ([`reads`]): the turn passed of each that
 /// went in behind it; the first that can end ended, and with it each whose
 /// line message is known to have gone in before ([`ended_by`]); due soon
-/// ([`SKEWED_DUE`]) when one went in too near `n` to tell, that one untied,
-/// as a later end may be taken for its. As it is when
-/// `n`, given again, ended its work already, its outcome still owed. None
-/// when `n` changes none of it.
+/// ([`SKEWED_DUE`]) when one went in too near `n` to tell, that one untied
+/// for good ([`Waited::unclear`]), as a later end may be taken for its. As
+/// it is when `n`, given again, ended its work already, its outcome still
+/// owed. None when `n` changes none of it.
 fn heard(ask: &WorkItem, session: &str, n: &Notice, went_in: &WentIn) -> Option<WorkWait> {
     let end = &n.notice.dedupe;
     if let Some(was) = ask
@@ -627,6 +614,7 @@ fn heard(ask: &WorkItem, session: &str, n: &Notice, went_in: &WentIn) -> Option<
             },
             Reads::Near => Waited {
                 tied: false,
+                unclear: true,
                 ..w.clone()
             },
             Reads::Ends { lined } if *lined || first == Some(at) => ended_by(w, end),
@@ -752,12 +740,12 @@ fn unworked(ask: &WorkItem, run: &Run, now: DateTime<Utc>) -> Option<WorkWait> {
         .then(|| settled(ask.work_wait(), work, ask.carry_at.or(Some(now))))
 }
 
-/// `ask` with `run`, going on still, tied to it. Its other work is left as
-/// it is: ended before, it brings its request back once more, never closes
-/// it unanswered.
+/// `ask` with `run`, going on still, tied to it, unless an end too near to
+/// tell made it unclear. Its other work is left as it is: ended before, it
+/// brings its request back once more, never closes it unanswered.
 fn tie(ask: &WorkItem, run: &Run) -> Option<WorkWait> {
     reworked(ask, |w| Waited {
-        tied: w.tied || run.going(w),
+        tied: w.tied || (run.going(w) && !w.unclear),
         ..w.clone()
     })
 }
@@ -861,10 +849,7 @@ pub(crate) async fn set_going(store: &dyn BossStore, c: &Conversation, going: Op
             work_for(item, &going, tied, since, due_at)
         })
         .await;
-        if logged(ask, set)
-            .flatten()
-            .is_some_and(|(_, now)| now.work.iter().any(|w| run.going(w)))
-        {
+        if logged(ask, set).flatten().is_some() {
             left.push((ask, tied));
         }
     }
@@ -1306,6 +1291,7 @@ pub(crate) fn waiting_on(session: &str, since: DateTime<Utc>, due_at: DateTime<U
             told_end: None,
             behind: None,
             tied: true,
+            unclear: false,
             line: None,
         }],
     }
@@ -1494,6 +1480,7 @@ mod tests {
             told_end: told_end.map(Into::into),
             behind: None,
             tied: true,
+            unclear: false,
             line: None,
         };
         let after = |w: Waited, end: &str| ended_by(&w, end).told;
