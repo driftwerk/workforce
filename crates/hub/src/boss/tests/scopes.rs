@@ -172,6 +172,9 @@ async fn a_boss_that_leaves_its_scope_sets_main_aside_with_its_threads_once() {
             .ensure_child(Uuid::new_v4(), &main, None, "row-1")
             .await
             .unwrap();
+        // Forced here: another sweep, as the hub's own first one can be,
+        // archives the thread before its boss leaves.
+        hub.ready().await;
 
         hub.d
             .change_layout(|l| l.create("acme", "Acme", &[], None))
