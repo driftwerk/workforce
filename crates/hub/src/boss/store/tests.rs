@@ -3735,6 +3735,7 @@ async fn rewaits(store: &dyn BossStore) {
             since: exact(Utc::now()),
             ended: None,
             told: None,
+            told_end: None,
             behind: None,
             tied: true,
             line: Some(Uuid::new_v4()),

@@ -2556,6 +2556,7 @@ fn a_request_back_from_work_partly_told_says_whose_outcome_is_owed() {
         since: now,
         ended: Some("e".into()),
         told: told.map(Into::into),
+        told_end: told.map(|_| "e".into()),
         behind: None,
         tied: false,
         line: None,
@@ -2607,11 +2608,7 @@ fn a_request_back_from_work_partly_told_says_whose_outcome_is_owed() {
         owed.text
     );
     let rerun = asks::carry_notice(
-        &ask(vec![
-            waited("s1", Some("green")),
-            waited("s1", None),
-            waited("s1", None),
-        ]),
+        &ask(vec![waited("s1", Some("green")), waited("s1", None)]),
         now,
     );
     assert!(
@@ -2621,6 +2618,22 @@ fn a_request_back_from_work_partly_told_says_whose_outcome_is_owed() {
         ) && rerun.text.contains("s1: green"),
         "{}",
         rerun.text
+    );
+    let reruns = asks::carry_notice(
+        &ask(vec![
+            waited("s1", None),
+            waited("s1", Some("green")),
+            waited("s1", None),
+        ]),
+        now,
+    );
+    assert!(
+        reruns.text.contains(
+            "weren't told what the work of the latest run and an earlier run of s1 (the rest \
+             were told) came to;"
+        ),
+        "{}",
+        reruns.text
     );
     let earlier = asks::carry_notice(
         &ask(vec![waited("s1", None), waited("s1", Some("pass"))]),
@@ -4566,6 +4579,81 @@ mod table {
                     Fails,
                     NOTICES,
                     Again(0),
+                    TurnEnd,
+                ],
+                &[Became::Back(None)],
+            ),
+            (
+                "H1: a follow-up's tell, the follow-up then never taken: nothing kept",
+                &[
+                    given(&[0]),
+                    send(0),
+                    TurnEnd,
+                    NOTICES,
+                    FollowUp(0),
+                    TakenIn,
+                    about(0, green),
+                    NotTaken,
+                    TurnEnd,
+                    NOTICES,
+                    Again(0),
+                    TurnEnd,
+                ],
+                &[Became::Back(None)],
+            ),
+            (
+                "a session sent again while at work: the first run's end, untold, is owed",
+                &[
+                    given(&[0]),
+                    SendTo { s: 0, line: true },
+                    GoesIn(0),
+                    Gives(&[1]),
+                    SendTo { s: 0, line: true },
+                    tell(&[1], true, HOLDING, None),
+                    TurnEnd,
+                    NOTICES,
+                    End(0),
+                    TurnEnd,
+                    NOTICES,
+                    GoesIn(0),
+                    End(0),
+                    about(0, fixed),
+                    TurnEnd,
+                ],
+                &[Became::Back(None), Became::Closes],
+            ),
+            (
+                "a session sent again into the turn it is in: the second run waits till due",
+                &[
+                    given(&[0]),
+                    SendTo { s: 0, line: true },
+                    GoesIn(0),
+                    SendTo { s: 0, line: true },
+                    GoesIn(0),
+                    TurnEnd,
+                    NOTICES,
+                    End(0),
+                    about(0, green),
+                    TurnEnd,
+                    Due {
+                        minutes: 120,
+                        at_work: Some(false),
+                    },
+                ],
+                &[Became::Back(Some(green))],
+            ),
+            (
+                "told in a turn that then fails, its end lost: a later end is untold",
+                &[
+                    given(&[0]),
+                    send(0),
+                    TurnEnd,
+                    NOTICES,
+                    End(0),
+                    tell(&[0], true, green, None),
+                    Fails,
+                    NOTICES,
+                    End(0),
                     TurnEnd,
                 ],
                 &[Became::Back(None)],

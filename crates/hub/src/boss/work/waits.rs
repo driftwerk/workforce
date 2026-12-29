@@ -291,30 +291,33 @@ impl TurnWork {
         let session = about.and_then(|about| self.released_in(about));
         let said = told_as(said);
         let (follow_ups, untaken) = (&self.follow_ups, self.untaken.as_ref());
-        let told: Vec<(Option<String>, (Uuid, Change))> = self
-            .released
+        let (worded, held) = (&mut self.worded, &mut self.held);
+        self.released
             .iter_mut()
             .filter(|r| answers.contains(&r.ask) || session.as_ref() == Some(&r.session))
             .filter_map(|r| {
-                let held = told_in(follow_ups, untaken, &r.give)?;
+                let reading = told_in(follow_ups, untaken, &r.give);
+                if reading == Told::Unread {
+                    return None;
+                }
                 if answers.contains(&r.ask) {
                     r.answered = Some(said.clone());
                 }
+                worded.insert(r.ask);
                 let told = Change::ToldOf {
                     session: r.session.clone(),
                     end: r.end.clone(),
                     said: said.clone(),
                 };
-                Some((held, (r.ask, told)))
+                match reading {
+                    Told::Held(give) => {
+                        held.push((give, (r.ask, told)));
+                        None
+                    }
+                    _ => Some((r.ask, told)),
+                }
             })
-            .collect();
-        self.worded.extend(told.iter().map(|(_, (ask, _))| *ask));
-        let (now, held): (Vec<_>, Vec<_>) = told.into_iter().partition(|(held, _)| held.is_none());
-        self.held.extend(
-            held.into_iter()
-                .filter_map(|(give, change)| Some((give?, change))),
-        );
-        now.into_iter().map(|(_, change)| change).collect()
+            .collect()
     }
 
     /// The session of the work it heard end that `about`, what a word to
@@ -456,18 +459,25 @@ fn told_as(said: &str) -> String {
     super::clip(said, TOLD_MOST)
 }
 
-/// How a word to the person tells of work a turn heard end in `give`, as
-/// it read that end: at once (`Some(None)`) when that is the turn's own
-/// give; held for that follow-up (`Some(Some(give))`) once it was handed
-/// to the run and, where `untaken` says, taken in, to count only should
-/// the turn end having taken it; not at all (`None`) before, as the word
-/// came before the end was read. `follow_ups` has the follow-ups' gives,
-/// each with whether it was handed to the run.
-fn told_in(
-    follow_ups: &BTreeMap<String, bool>,
-    untaken: Option<&Untaken>,
-    give: &str,
-) -> Option<Option<String>> {
+/// How a word to the person tells of work a turn heard end in a give, as
+/// the turn read that end ([`told_in`]).
+#[derive(Debug, PartialEq)]
+enum Told {
+    /// At once: the give is the turn's own.
+    Now,
+    /// Held for the follow-up of this give, to count only should the turn
+    /// end having taken it.
+    Held(String),
+    /// Not at all: the word came before the end was read.
+    Unread,
+}
+
+/// How a word to the person tells of work a turn heard end in `give`: at
+/// once when that is the turn's own give; held for that follow-up once it
+/// was handed to the run and, where `untaken` says, taken in; not at all
+/// before. `follow_ups` has the follow-ups' gives, each with whether it was
+/// handed to the run.
+fn told_in(follow_ups: &BTreeMap<String, bool>, untaken: Option<&Untaken>, give: &str) -> Told {
     let waits = || {
         let id = crate::boss::inbox::given_as(give);
         untaken.is_some_and(|u| {
@@ -477,9 +487,9 @@ fn told_in(
         })
     };
     match follow_ups.get(give).copied() {
-        None => Some(None),
-        Some(true) if !waits() => Some(Some(give.to_string())),
-        Some(_) => None,
+        None => Told::Now,
+        Some(true) if !waits() => Told::Held(give.to_string()),
+        Some(_) => Told::Unread,
     }
 }
 
@@ -518,11 +528,12 @@ fn reworked(ask: &WorkItem, each: impl Fn(&Waited) -> Waited) -> Option<WorkWait
     })
 }
 
-/// `ask` waiting on `going`'s session too, tied to it when `tied` or when
-/// the work going on there was already, its work counted from `since`: due
-/// at `due_at`, or later when it was due later already, and keeping the
-/// ended work that stays ([`stays`]), of that session's too. None when it
-/// doesn't take it on ([`takes`]).
+/// `ask` waiting on `going`'s session too, the work it sets going there
+/// apart from any it was set going before, tied to it when `tied`, counted
+/// from `since`: due at `due_at`, or later when it was due later already,
+/// and keeping the ended work that stays ([`stays`]), of that session's
+/// too. Each end heard there ends the first of its work going on
+/// ([`heard`]). None when it doesn't take it on ([`takes`]).
 fn work_for(
     ask: &WorkItem,
     going: &Going,
@@ -531,11 +542,6 @@ fn work_for(
     due_at: DateTime<Utc>,
 ) -> Option<WorkWait> {
     let waiting = work_waited(ask);
-    let tied = tied
-        || ask
-            .work
-            .iter()
-            .any(|w| w.session == going.session && w.ended.is_none() && w.tied);
     takes(ask).then(|| WorkWait {
         waits_on: Some(WORK_WAIT.to_string()),
         due_at: Some(
@@ -548,13 +554,17 @@ fn work_for(
         work: ask
             .work
             .iter()
-            .filter(|w| (w.session != going.session || stays(w)) && (waiting || stays(w)))
+            .filter(|w| {
+                (w.session != going.session || w.ended.is_none() || stays(w))
+                    && (waiting || stays(w))
+            })
             .cloned()
             .chain(std::iter::once(Waited {
                 session: going.session.clone(),
                 since,
                 ended: None,
                 told: None,
+                told_end: None,
                 behind: going.behind.then_some(Behind::Turn),
                 tied,
                 line: going.line,
@@ -563,13 +573,14 @@ fn work_for(
     })
 }
 
-/// `ask` once the end `n` of `session`'s work is heard: its work there
-/// ended, or, when it went in behind the turn `n` ends, that turn passed;
-/// as it is when `n`, given again, ended it already, its outcome still
-/// owed. None when it ended otherwise, or `n` is of work before it: from
-/// before it was set going, or before its line message went in, as
-/// `went_in` has when each did, the one not there still to; due soon
-/// ([`SKEWED_DUE`]) when that went in too near `n` to tell.
+/// `ask` once the end `n` of `session`'s work is heard: the first of its
+/// work there going on ended, what the person was told of it kept only
+/// when that was of `n`, or, when it went in behind the turn `n` ends, that
+/// turn passed; as it is when `n`, given again, ended it already, its
+/// outcome still owed. None when it ended otherwise, or `n` is of work
+/// before it: from before it was set going, or before its own line message
+/// went in, as `went_in` has when each did, the one not there still to;
+/// due soon ([`SKEWED_DUE`]) when that went in too near `n` to tell.
 fn heard(ask: &WorkItem, session: &str, n: &Notice, went_in: &WentIn) -> Option<WorkWait> {
     let end = &n.notice.dedupe;
     let of = |w: &&Waited| w.session == session;
@@ -609,6 +620,11 @@ fn heard(ask: &WorkItem, session: &str, n: &Notice, went_in: &WentIn) -> Option<
         Some(Behind::Passed(passed)) if passed == end => return None,
         _ => Waited {
             ended: Some(end.clone()),
+            told: was
+                .told
+                .clone()
+                .filter(|_| was.told_end.as_ref() == Some(end)),
+            told_end: was.told_end.clone().filter(|told| told == end),
             ..was.clone()
         },
     };
@@ -667,15 +683,16 @@ fn unended(ask: &WorkItem, ended: &[&Released]) -> Option<WorkWait> {
 
 /// `ask` no longer waiting on the work going on in `session` that isn't
 /// tied to it: with none of its work left going on, owed back to the boss
-/// at `now` unless it is already.
+/// at `now` unless it is already. None when it waits on none such.
 fn unworked(ask: &WorkItem, session: &str, now: DateTime<Utc>) -> Option<WorkWait> {
-    let work = ask
+    let work: Vec<Waited> = ask
         .work
         .iter()
         .filter(|w| w.session != session || w.ended.is_some() || w.tied)
         .cloned()
         .collect();
-    work_waited(ask).then(|| settled(ask.work_wait(), work, ask.carry_at.or(Some(now))))
+    (work_waited(ask) && work != ask.work)
+        .then(|| settled(ask.work_wait(), work, ask.carry_at.or(Some(now))))
 }
 
 /// `ask` with the work going on in `session` tied to it. Work there that
@@ -692,11 +709,15 @@ fn tie(ask: &WorkItem, session: &str) -> Option<WorkWait> {
 /// of what its work in `session`, ended by `end`, came to, where they
 /// weren't told of it yet.
 fn told_of(ask: &WorkItem, session: &str, end: &str, said: &str) -> Option<WorkWait> {
-    reworked(ask, |w| Waited {
-        told: w.told.clone().or_else(|| {
-            (w.session == session && w.ended.as_deref() == Some(end)).then(|| said.to_string())
-        }),
-        ..w.clone()
+    reworked(ask, |w| {
+        match w.told.is_none() && w.session == session && w.ended.as_deref() == Some(end) {
+            true => Waited {
+                told: Some(said.to_string()),
+                told_end: Some(end.to_string()),
+                ..w.clone()
+            },
+            false => w.clone(),
+        }
     })
 }
 
@@ -1204,6 +1225,7 @@ pub(crate) fn waiting_on(session: &str, since: DateTime<Utc>, due_at: DateTime<U
             since,
             ended: None,
             told: None,
+            told_end: None,
             behind: None,
             tied: true,
             line: None,
@@ -1381,6 +1403,69 @@ mod tests {
             )),
             None,
             "only a session's id is waited on"
+        );
+    }
+
+    /// DW-1308: a word to the person tells of an end a follow-up gave only
+    /// once the turn's run took that follow-up in, as its live turn says,
+    /// and then holds it for when the turn ends.
+    #[tokio::test]
+    async fn a_word_tells_of_a_follow_ups_end_only_once_the_run_takes_it_in() {
+        use crate::hub_core::live_turns::{relay, Applied, Control, LiveTurns};
+        use workforce_agent::runner::{InjectedMessage, ProgressEvent};
+        use workforce_agent::tools::approval::SelfServe;
+
+        let turns = LiveTurns::new("agent");
+        let (live, _inbox) = turns
+            .begin("s1", SelfServe::Unanswerable, None, None)
+            .await
+            .unwrap();
+        let (give, session) = ("t:1:1", Uuid::new_v4().to_string());
+        let mut work = TurnWork::default();
+        work.runs_with(live.untaken());
+        work.followed(give);
+        work.release(vec![Released {
+            ask: Uuid::new_v4(),
+            session: session.clone(),
+            end: "end:1".into(),
+            give: give.into(),
+            due_at: Utc::now(),
+            all: true,
+            answered: None,
+        }]);
+        let injected = InjectedMessage::UserMessage {
+            text: "A session finished its turn.".into(),
+            user: "person".into(),
+            external_id: Some(crate::boss::inbox::given_as(give)),
+        };
+        assert_eq!(
+            turns.apply("s1", Control::Inject(injected)).await,
+            Applied::Injected
+        );
+        work.handed(give);
+        let about = format!("session:{session}");
+        let tells = |work: &mut TurnWork| {
+            let now = work.said((&[], false), &[], "The tests passed.", Some(&about));
+            (now.len(), work.held.len())
+        };
+        assert_eq!(
+            tells(&mut work),
+            (0, 0),
+            "handed, not taken in: no word of it"
+        );
+
+        let (progress, events) = tokio::sync::mpsc::channel(4);
+        let (relayed, mut heard) = tokio::sync::mpsc::channel(4);
+        tokio::spawn(relay(events, relayed, live.watch()));
+        progress
+            .send(ProgressEvent::InjectedMessage { count: 1 })
+            .await
+            .unwrap();
+        heard.recv().await.unwrap();
+        assert_eq!(
+            tells(&mut work),
+            (0, 1),
+            "taken in: held for the turn's end"
         );
     }
 }

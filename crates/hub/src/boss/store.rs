@@ -746,7 +746,8 @@ pub struct WorkItem {
 
 /// A session set to work for a work item, as the hub names it
 /// (`machine/id` for one on a machine), since when; the key of the end its
-/// work ended by, and what the person was told it came to, as they were.
+/// work ended by, and what the person was told it came to, as they were,
+/// with the key of the end that was of.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Waited {
     pub session: String,
@@ -755,6 +756,9 @@ pub struct Waited {
     pub ended: Option<String>,
     #[serde(default)]
     pub told: Option<String>,
+    /// The key of the end what the person was told came to was of.
+    #[serde(default)]
+    pub told_end: Option<String>,
     /// Set going behind the turn the session was in, whose end is not its.
     #[serde(default)]
     pub behind: Option<Behind>,

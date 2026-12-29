@@ -15,7 +15,7 @@
 //! left nothing of it going on, however many of their words that reply
 //! answered ([`REPLIED`]).
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use chrono::{DateTime, Utc};
 use eyre::Result;
@@ -492,6 +492,34 @@ pub(super) fn carry_wait(carries: i32) -> chrono::Duration {
     CARRY_FIRST * CARRY_GROWS.pow(u32::try_from(carries.clamp(0, CARRIES_MAX)).unwrap_or(0))
 }
 
+/// The runs of `session`'s ended `work` whose outcome the person is still
+/// owed, as a carry notice names them: by the session alone when they were
+/// told of none of its runs, else by which runs they weren't told of.
+fn owed_runs(session: &str, work: &[Waited]) -> String {
+    let runs: Vec<&Waited> = work
+        .iter()
+        .filter(|w| w.session == session && w.ended.is_some())
+        .collect();
+    let owed = runs.iter().filter(|w| super::waits::owed(w)).count();
+    let earlier = |runs: usize| match runs {
+        1 => "an earlier run".to_string(),
+        runs => format!("{runs} earlier runs"),
+    };
+    match (
+        runs.iter().any(|w| w.told.is_some()),
+        runs.last().is_some_and(|w| super::waits::owed(w)),
+        owed,
+    ) {
+        (false, ..) => session.to_string(),
+        (true, true, 1) => format!("the latest run of {session} (an earlier run was told)"),
+        (true, true, owed) => format!(
+            "the latest run and {} of {session} (the rest were told)",
+            earlier(owed - 1)
+        ),
+        (true, false, owed) => format!("{} of {session} (its latest run was told)", earlier(owed)),
+    }
+}
+
 /// The `carry_on` notice of `item`, owed at `at`: one per time it comes
 /// back, saying what became of the work it waited on, when it did.
 pub(super) fn carry_notice(item: &WorkItem, at: DateTime<Utc>) -> NewNotice {
@@ -510,23 +538,9 @@ pub(super) fn carry_notice(item: &WorkItem, at: DateTime<Utc>) -> NewNotice {
         .iter()
         .filter(|w| super::waits::owed(w))
         .map(|w| w.session.as_str())
-        .collect::<std::collections::BTreeSet<_>>()
+        .collect::<BTreeSet<_>>()
         .into_iter()
-        .map(|session| {
-            let runs: Vec<&Waited> = item
-                .work
-                .iter()
-                .filter(|w| w.session == session && w.ended.is_some())
-                .collect();
-            match (
-                runs.last().is_some_and(|w| super::waits::owed(w)),
-                runs.iter().any(|w| w.told.is_some()),
-            ) {
-                (true, true) => format!("the latest run of {session} (an earlier run was told)"),
-                (false, _) => format!("an earlier run of {session} (its latest run was told)"),
-                (true, false) => session.to_string(),
-            }
-        })
+        .map(|session| owed_runs(session, &item.work))
         .collect();
     let told_all = !item.work.is_empty() && going.is_empty() && owed.is_empty();
     let why = match (item.work.is_empty(), going.is_empty(), runs_long) {
