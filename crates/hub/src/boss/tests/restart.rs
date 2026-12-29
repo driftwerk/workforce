@@ -1,7 +1,7 @@
-//! §15.2: the hub restarts mid-plan. The conversation goes on where it
-//! was, on what came while it was away and what its lost turn was given,
-//! and hears of the session the hub lost with it mid-turn, never of one
-//! lost idle.
+//! §15.2: the hub restarts mid-plan. Main goes on where it was, on what
+//! its lost turn was given, and its Watch on what came while it was away,
+//! hearing of the session the hub lost with it mid-turn, never of one lost
+//! idle.
 
 use serde_json::json;
 
@@ -14,6 +14,7 @@ async fn a_restart_mid_plan_goes_on_where_it_was_and_tells_of_a_session_lost_wit
         let hub = Hub::start(first.path(), pool.clone(), &kept, &conversing("")).await;
         let store = kept.store.as_ref();
         let c = hub.conversation().await;
+        let watch = hub.watch().await;
         hub.calls(
             "Ship tickets A and B",
             "crew.work",
@@ -64,13 +65,15 @@ async fn a_restart_mid_plan_goes_on_where_it_was_and_tells_of_a_session_lost_wit
             hook(&url, event).await;
         }
         eventually("ticket A's turn end, kept for the hub's return", async || {
-            let rows = kept.inbox(c.id).await;
+            let rows = kept.inbox(watch.id).await;
             rows.iter()
                 .any(|r| r.kind == "turn_end" && r.state == "pending")
                 .then_some(())
         })
         .await;
-        kept.earlier(c.id, std::time::Duration::from_secs(60)).await;
+        for away in [c.id, watch.id] {
+            kept.earlier(away, std::time::Duration::from_secs(60)).await;
+        }
 
         hub.calls(
             "Opened PR #10",
@@ -91,16 +94,13 @@ async fn a_restart_mid_plan_goes_on_where_it_was_and_tells_of_a_session_lost_wit
 
         item_in(store, c.id, "Ticket A", ItemState::Waiting).await;
         item_in(store, c.id, "Ticket B", ItemState::Doing).await;
-        let sent = hub.sent().await;
-        let resumed = sent
-            .iter()
-            .find(|body| body.contains("Opened PR #10"))
-            .expect("the first turn after the restart");
-        let at = |text: &str| resumed.find(text).unwrap();
-        assert!(
-            at("Keep ticket B small.") < at("Opened PR #10"),
-            "oldest first: {resumed}"
-        );
+        let resumed = eventually("main's first turn after the restart", async || {
+            hub.sent()
+                .await
+                .into_iter()
+                .find(|body| body.contains("Keep ticket B small."))
+        })
+        .await;
         assert!(
             resumed.contains(&format!("the person wrote to you {AGAIN}:\\nKeep ticket B small.")),
             "what the lost turn was given, said maybe seen: {resumed}"
@@ -124,22 +124,30 @@ async fn a_restart_mid_plan_goes_on_where_it_was_and_tells_of_a_session_lost_wit
             [watched.id],
             "its watch waits on"
         );
-        let rows = eventually("every notice kept", async || {
-            let rows = kept.inbox(c.id).await;
-            rows.iter().all(|r| r.state == "done").then_some(rows)
-        })
-        .await;
+        let kept_all = async |id: Uuid| {
+            eventually("every notice kept", async || {
+                let rows = kept.inbox(id).await;
+                rows.iter().all(|r| r.state == "done").then_some(rows)
+            })
+            .await
+        };
+        let rows = kept_all(c.id).await;
+        assert!(
+            rows.iter()
+                .all(|r| r.kind != "turn_end" && r.kind != "failed"),
+            "main hears no session: {rows:?}"
+        );
         assert_eq!(
             resumed.matches(AGAIN).count(),
             rows.iter().filter(|r| r.gives > 1).count(),
             "only what a lost turn was given may have been seen: {resumed}"
         );
-        let failed = kept.texts(c.id, "failed").await;
+        let failed = kept.texts(watch.id, "failed").await;
         assert!(
             matches!(failed.as_slice(), [one] if one.contains("ticket-B") && !one.contains("ticket-A")),
             "only the session lost mid-turn: {failed:?}"
         );
-        assert!(rows.iter().all(|r| r.state == "done"), "{rows:?}");
+        kept_all(watch.id).await;
     })
     .await;
 }

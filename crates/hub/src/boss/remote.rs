@@ -129,14 +129,15 @@ pub(crate) fn target(c: &Conversation) -> DeskTarget {
 
 /// Tells `word`, the boss's own, to the person of `c` in its group's boss
 /// conversation, where their Desk shows it, and to their devices, as their
-/// update settings let it: told in its turn
-/// `turn`, when a turn told it.
+/// update settings let it, or at their roundup when `at_roundup`
+/// ([`super::deliver::deliver_at_roundup`]): told in its turn `turn`, when
+/// a turn told it.
 pub(crate) async fn told(
     state: &GatewayState,
     store: &dyn BossStore,
     service: &AgentService,
     c: &Conversation,
-    word: &Word,
+    (word, at_roundup): (&Word, bool),
     turn: Option<String>,
     once: Option<crate::desk_surface::Once<'_>>,
 ) -> Result<Delivered> {
@@ -153,23 +154,22 @@ pub(crate) async fn told(
         state.uplinks.oversight.of(service).updates.cadence,
     )
     .await;
-    super::deliver::deliver(
-        store,
-        c,
-        &cadence,
-        service.config.user_timezone(),
-        word,
-        |stamp| async move {
-            let delivery = crate::desk_surface::Delivery::told(&word.text, turn)
-                .stamped(stamp)
-                .once(once);
-            let id = crate::desk_surface::post_id(once.map(|o| o.id));
-            crate::desk_surface::deliver_as(service, &c.key.person, &target(c), delivery, id)
-                .await?;
-            Ok(())
-        },
-    )
-    .await
+    let tz = service.config.user_timezone();
+    match at_roundup {
+        true => super::deliver::deliver_at_roundup(store, c, &cadence, tz, word).await,
+        false => {
+            super::deliver::deliver(store, c, &cadence, tz, word, |stamp| async move {
+                let delivery = crate::desk_surface::Delivery::told(&word.text, turn)
+                    .stamped(stamp)
+                    .once(once);
+                let id = crate::desk_surface::post_id(once.map(|o| o.id));
+                crate::desk_surface::deliver_as(service, &c.key.person, &target(c), delivery, id)
+                    .await?;
+                Ok(())
+            })
+            .await
+        }
+    }
 }
 
 /// [`told`], by no turn, once for the word's event however often it is
@@ -226,10 +226,54 @@ pub(crate) fn system(group: &str) -> String {
          and each engine decides every call you make under what the person lets you see and do \
          there: a refusal says why, and is theirs to change, never yours. Name a session as \
          <engine>/<id>, as crew.sessions names it. Your other tools ask the person first, call by \
-         call.\n\n{} {}",
-        super::prompt::LOOP,
+         call.\n\n{} {} {}",
+        its_loop(),
+        super::prompt::NOTICES,
         super::prompt::UPDATES
     )
+}
+
+/// What the loop says of what only a boss here can do, and what it says
+/// instead to one of a Desk elsewhere: it closes no session, moves no
+/// ticket, waits only on a time, reacts to nothing, and has no turn's card
+/// to read back.
+const SAID_THERE: [(&str, &str); 7] = [
+    (
+        "start a watch with crew.watch, with a note of what you will do when it ends.",
+        "you hear how that goes only when that session says so. To look again, start a wait with \
+         crew.watch (minutes), with a note of what you will do then.",
+    ),
+    (
+        "When a watch ends green on a pull request the person's directives let you merge, merge it \
+         as they direct; then move its ticket to Done, close the finished session, start the next \
+         ticket, and tell the person in plain words.",
+        "When the checks of a pull request the person's directives let you merge are green, merge \
+         it as they direct, and tell the person in plain words.",
+    ),
+    (
+        "close them with person_asked: true; never ask them to do it.",
+        "tell them you can't from here: they close them in their Desk.",
+    ),
+    (
+        "keep it for them with crew.ask_person, kind promise, with a check_in at that time;",
+        "keep it for them with crew.work, kind promise, with due_at that time;",
+    ),
+    (
+        "A session's turn reaches you as a short card: crew.read with its digest_id gives its \
+         whole reply, and crew.read with a session_id and turns gives that session's last cards.",
+        "crew.read with a session_id gives a session's last reply.",
+    ),
+    (" or a reaction (rule 9)", ""),
+    (", and settle the ask once they answered it anywhere", ""),
+];
+
+/// The loop of a boss of a Desk elsewhere: a local one's, but for what it
+/// has no tool for.
+fn its_loop() -> String {
+    let local = super::prompt::LOOP.to_string();
+    SAID_THERE
+        .iter()
+        .fold(local, |said, (here, there)| said.replace(here, there))
 }
 
 static STARTED: OnceLock<()> = OnceLock::new();

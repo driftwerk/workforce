@@ -19,7 +19,7 @@ use serde::Serialize;
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
-use super::{Desk, DeskError};
+use super::{Desk, DeskError, Live};
 use crate::charge::{self, Charge, How, NotChargeable, Wheel};
 use crate::crew::{self, By, Kind, Party, PartyKind};
 use crate::line::{Delivery, LineKind, LineMessage};
@@ -493,6 +493,18 @@ impl Desk {
     /// The repository `folder` here is a checkout of, as its `origin` names
     /// it (`owner/name`, lowercased). `None` when it is none.
     pub fn repo_of_folder(folder: &str) -> Option<String> {
+        Self::origin_of_folder(folder).map(|r| r.path)
+    }
+
+    /// The repository session `id`'s folder is a checkout of, with the host
+    /// its `origin` names.
+    pub fn origin_of_session(&self, id: Uuid) -> Option<charge::RepoName> {
+        Self::origin_of_folder(&self.view(id).ok()?.cwd)
+    }
+
+    /// The repository `folder` here is a checkout of, with the host its
+    /// `origin` names.
+    pub fn origin_of_folder(folder: &str) -> Option<charge::RepoName> {
         let own = charge::own_folder(std::path::Path::new(folder));
         git_line_within(
             &own,
@@ -500,7 +512,6 @@ impl Desk {
             Duration::from_secs(2),
         )
         .and_then(|o| charge::repo_name(&o))
-        .map(|r| r.path)
     }
 
     /// How long the person's input holds a session `boss` runs, as the hub
@@ -905,15 +916,7 @@ impl Desk {
     /// server's), not a permission request.
     pub fn asks_in_dialog(&self, id: Uuid) -> bool {
         let st = self.0.state.lock();
-        let Some(l) = st.live.get(&id) else {
-            return false;
-        };
-        let Some(p) = l.pending.as_ref() else {
-            return false;
-        };
-        l.holder().is_some_and(|h| h.question)
-            || l.open_question.as_ref().is_some_and(|(q, _)| q.id == p.id)
-            || l.codex_question.as_ref().is_some_and(|(_, q)| q.id == p.id)
+        st.live.get(&id).is_some_and(Live::asks_in_dialog)
     }
 
     /// Whether the person has the wheel of `id`, which a boss runs: its

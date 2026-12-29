@@ -415,6 +415,7 @@ async fn decisions_and_needs_you_are_laid_out() {
                 points: vec!["A user with no organisation.".into()],
                 recommended: Some("Deactivate the roles".into()),
                 not_blocking: Some("The docs PR doesn't depend on it.".into()),
+                ..Default::default()
             };
             d.store().item_open(&ask).await.unwrap();
             crew.perform(

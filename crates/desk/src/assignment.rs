@@ -144,6 +144,24 @@ pub struct Assignment {
 }
 
 impl Assignment {
+    /// The job it was given as, its kind and key as they were when it was
+    /// kept. Its one key ([`Job::as_key`]) can't say that alone: in
+    /// `acme/web/merge/feat/x` a key with a slash reads as another kind.
+    /// None when the two don't tell.
+    pub fn kept_job(&self) -> Option<Job> {
+        let (key, said) = (self.job_key.as_deref()?, self.job.as_deref()?);
+        let parts: Vec<&str> = key.split('/').collect();
+        let mut fits = (1..parts.len().saturating_sub(1))
+            .map(|i| Job {
+                target: parts[..i].join("/"),
+                kind: parts[i].to_string(),
+                key: parts[i + 1..].join("/"),
+            })
+            .filter(|j| j.said() == said);
+        let job = fits.next()?;
+        fits.next().is_none().then_some(job)
+    }
+
     /// A new assignment, now, about to be sent.
     pub fn new(boss: &str, session: Uuid, text: &str) -> Self {
         Self {
@@ -1781,6 +1799,25 @@ mod tests {
         assert!(Job::new("release", "acme/harbor", " ").is_none());
         let job = Job::of_key(four).unwrap();
         assert_eq!(job.said(), "release 4 of mantis-crm/monorepo");
+    }
+
+    #[test]
+    fn a_kept_jobs_kind_is_the_one_it_was_given_whatever_its_key_says() {
+        for (kind, target, key) in [
+            ("merge", "acme/web", "#711"),
+            ("merge", "acme/web", "feat/vel-135"),
+            ("merge", "acme/web", "https://github.com/acme/web/pull/3"),
+            ("release", "acme/web", "ticket/vel-7"),
+            ("release", "acme", "merge/5"),
+            ("ticket", "acme/web", "VEL-7"),
+        ] {
+            let job = Job::new(kind, target, key).unwrap();
+            let mut a = Assignment::new("boss", Uuid::new_v4(), "Do it.");
+            a.job_key = Some(job.as_key());
+            assert_eq!(a.kept_job(), None, "{key}: its key alone can't say");
+            a.job = Some(job.said());
+            assert_eq!(a.kept_job(), Some(job), "{kind} {key}");
+        }
     }
 
     #[test]

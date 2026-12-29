@@ -126,6 +126,7 @@ pub mod preference_store;
 mod procs;
 pub mod providers;
 mod pty;
+pub mod questions;
 pub mod reads;
 pub mod realtime;
 pub mod repos;

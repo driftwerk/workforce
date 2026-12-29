@@ -1,6 +1,8 @@
 //! DW-964: a boss's rounds in the person's own Desk (its DM, a thread of
 //! it, a work channel) are the person's to use their Chrome in, though no
-//! card can be put to them there.
+//! card can be put to them there. Main's own rounds use it when they
+//! aren't answering the person's words, whose front hands such work to a
+//! helper (DW-1302 §4).
 
 use std::sync::Mutex as StdMutex;
 
@@ -78,7 +80,6 @@ async fn a_boss_acting_fully_uses_the_persons_chrome_in_main_its_watch_and_helpe
             .register(Arc::clone(&opens) as Arc<dyn Tool>);
         let sessions = hub.overseer.sessions.as_ref();
         let main = hub.conversation().await;
-        crate::boss::channels::shows(sessions, &main.id.to_string()).unwrap();
         let watch = crate::boss::channels::keep_watch(&hub.bosses, sessions, &main)
             .await
             .unwrap();
@@ -126,13 +127,21 @@ async fn a_boss_acting_fully_uses_the_persons_chrome_in_main_its_watch_and_helpe
         .await
         .unwrap();
 
-        for (c, marker) in [
-            (&main, "Open the mockup from main"),
-            (&watch, "Open the mockup from the Watch"),
-            (&helper, "Open the mockup from the helper"),
+        for (c, kind, marker) in [
+            (&main, NoticeKind::CarryOn, "Open the mockup from main"),
+            (
+                &watch,
+                NoticeKind::TurnEnd,
+                "Open the mockup from the Watch",
+            ),
+            (
+                &helper,
+                NoticeKind::TurnEnd,
+                "Open the mockup from the helper",
+            ),
         ] {
             hub.calls(marker, "chrome.opens", json!({})).await;
-            hub.tell(c, NoticeKind::TurnEnd, marker).await;
+            hub.tell(c, kind, marker).await;
             let (cardless, verdict) =
                 eventually(marker, async || opens.decided.lock().unwrap().pop()).await;
             assert!(

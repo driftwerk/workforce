@@ -931,13 +931,25 @@ async fn a_plan_left_to_a_conversation_still_tells_it_what_became_of_a_pull_requ
         let key = crate::boss::BossKey::main("desk", PERSON);
         let c = store.ensure(uuid::Uuid::new_v4(), &key).await.unwrap();
         store.begin_turn(c.id).await.unwrap();
+        // Held, as main's Stop holds its Watch too, no turn takes its
+        // notices before they are counted.
+        let stopped = crate::boss::store::PauseWhy::Stop;
+        store.pause(c.id, stopped, None).await.unwrap();
         let plan = d.plan(id).await.unwrap().summary.plan;
         assert!(!crew.runs_plan(&plan).await, "left to its boss");
 
         let noticed = async |words: &str| {
-            let all = store.pending(c.id, 100).await.unwrap();
+            // They wait in it, or in its Watch once handed there.
+            let mut all = store.pending(c.id, 100).await.unwrap();
+            let watch = crate::boss::channels::watching(store.as_ref(), c.id);
+            if let Some(watch) = watch.await.unwrap() {
+                all.extend(store.pending(watch.id, 100).await.unwrap());
+            }
+            // One handed over between the two reads is in both.
             let of = all.iter().filter(|n| n.notice.text.contains(words));
-            of.count()
+            of.map(|n| &n.notice.dedupe)
+                .collect::<std::collections::HashSet<_>>()
+                .len()
         };
         crew.pull_seen(REPO, 1487, green("on-devbox", "633bd9a8c0ffee"));
         names_pr(&d, s.id, 1487).await;

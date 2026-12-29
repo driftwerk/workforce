@@ -825,6 +825,7 @@ async fn with_the_desk_store_off_a_dm_shows_the_files_its_person_sent() {
         DESK_CHANNEL,
         workforce_desk::Cursor::Newest,
         50,
+        &std::collections::HashSet::new(),
     )
     .unwrap()
     .0;
@@ -877,6 +878,7 @@ async fn a_file_that_has_gone_stays_on_its_message_as_it_was_named() {
         DESK_CHANNEL,
         workforce_desk::Cursor::Newest,
         50,
+        &std::collections::HashSet::new(),
     )
     .unwrap();
     described(
@@ -1029,6 +1031,7 @@ async fn shown_from(
         DESK_CHANNEL,
         workforce_desk::Cursor::Newest,
         50,
+        &std::collections::HashSet::new(),
     )
     .unwrap();
     workforce_agent::runner::CURRENT_ARTIFACT_STORE
@@ -1349,6 +1352,7 @@ async fn with_the_desk_store_on_kept_files_win_with_no_duplicates() {
             DESK_CHANNEL,
             workforce_desk::Cursor::Newest,
             50,
+            &std::collections::HashSet::new(),
         )
         .unwrap();
         with_attachments(

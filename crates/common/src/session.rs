@@ -951,7 +951,7 @@ const COMPACTION_SUMMARY_PREFIX: &str = "[Compaction Summary";
 pub const BOARD_HEAD: &str = "[The situation now";
 /// Session metadata key holding the rows that carry a situation board
 /// ([`Session::hold_board`]).
-const BOARDS_KEY: &str = "boards";
+pub const BOARDS_KEY: &str = "boards";
 /// What a superseded board is cut to.
 pub const EARLIER_BOARD: &str = "[earlier board]";
 /// The key of a summary's data naming the CLI transcripts that start afresh
@@ -962,10 +962,10 @@ const RESTARTS: &str = "restarts";
 const DESK_ORIGIN_KEY: &str = "desk_origin";
 /// Session metadata key holding the ids of the rows that carry the
 /// person's own words ([`Session::hold_person_words`]).
-const PERSON_WORDS_KEY: &str = "person_words";
+pub const PERSON_WORDS_KEY: &str = "person_words";
 /// Session metadata key holding where in each row that carries the
 /// person's own words they sit ([`Session::words_at`]).
-const WORDS_AT_KEY: &str = "words_at";
+pub const WORDS_AT_KEY: &str = "words_at";
 
 /// The person's words a row carries, by the key of the notice that gave
 /// them: where they sit, counted back from the row's end so a cut before
@@ -3720,6 +3720,13 @@ pub trait SessionStore: Send + Sync {
     fn save_refreshing_owning(&self, session: &mut Session, owned: &[&str]) -> eyre::Result<()> {
         let _ = owned;
         self.save_refreshing(session)
+    }
+
+    /// [`Self::save_refreshing_owning`] of a turn's end, which keeps what the
+    /// turn did: a store whose saves give up on a busy connection pool waits
+    /// longer for this one. The default is plain `save_refreshing_owning`.
+    fn save_turn_end(&self, session: &mut Session, owned: &[&str]) -> eyre::Result<()> {
+        self.save_refreshing_owning(session, owned)
     }
 
     /// Saves `session` only when nothing was written to it since it was read
